@@ -1616,20 +1616,37 @@ static void check_decode_fast_select_gate() {
     };
     {
         ScopedSegExtEnv on("1");
-        if (keys::decode_select_num_segs(1, 32767) != 1 || keys::decode_select_num_segs(1, 32768) != 16 ||
-            keys::decode_select_num_segs(2, 50000) != 16 || keys::decode_select_num_segs(3, 50000) != 8 ||
-            keys::decode_select_num_segs(4, 50000) != 8 || keys::decode_select_num_segs(6, 50000) != 1 ||
-            keys::decode_select_num_segs(6, 131072) != 8 || keys::decode_select_num_segs(8, 262144) != 8 ||
-            keys::decode_select_num_segs(4, 524256) != 8 || keys::decode_select_num_segs(4, 524257) != 16 ||
-            keys::decode_select_num_segs(8, 524288) != 16 || keys::decode_select_num_segs(9, 262144) != 1) {
-            throw std::runtime_error("decode_select_num_segs policy mismatch with EXTENDED=1");
+        if (keys::decode_select_num_segs(1, 32767, 18) != 1 || keys::decode_select_num_segs(1, 32768, 18) != 16 ||
+            keys::decode_select_num_segs(2, 50000, 18) != 16 || keys::decode_select_num_segs(3, 50000, 18) != 8 ||
+            keys::decode_select_num_segs(4, 50000, 18) != 8 || keys::decode_select_num_segs(6, 50000, 18) != 1 ||
+            keys::decode_select_num_segs(6, 131072, 18) != 8 || keys::decode_select_num_segs(8, 262144, 18) != 8 ||
+            keys::decode_select_num_segs(4, 524256, 18) != 8 || keys::decode_select_num_segs(4, 524257, 18) != 16 ||
+            keys::decode_select_num_segs(8, 524288, 18) != 16 || keys::decode_select_num_segs(9, 262144, 18) != 1) {
+            throw std::runtime_error("decode_select_num_segs policy mismatch with EXTENDED=1 (<=32 cores)");
+        }
+        // >32-core GPU expands narrow long-context decode to 32/16 segments when fast mode is forced.
+        if (keys::decode_select_num_segs(1, 131072, 80) != 32 || keys::decode_select_num_segs(2, 262144, 80) != 32 ||
+            keys::decode_select_num_segs(3, 262144, 80) != 16 || keys::decode_select_num_segs(4, 262144, 80) != 16 ||
+            keys::decode_select_num_segs(2, 50000, 80) != 16 || keys::decode_select_num_segs(8, 262144, 80) != 8) {
+            throw std::runtime_error("decode_select_num_segs policy mismatch with EXTENDED=1 (>32 cores)");
         }
     }
     {
         ScopedSegExtEnv off("0");
-        if (keys::decode_select_num_segs(1, 50000) != 1 || keys::decode_select_num_segs(4, 262144) != 1 ||
-            keys::decode_select_num_segs(8, 262144) != 1 || keys::decode_select_num_segs(2, 262144) != 16) {
+        if (keys::decode_select_num_segs(1, 50000, 18) != 1 || keys::decode_select_num_segs(4, 262144, 18) != 1 ||
+            keys::decode_select_num_segs(8, 262144, 18) != 1 || keys::decode_select_num_segs(2, 262144, 18) != 16 ||
+            keys::decode_select_num_segs(2, 262144, 80) != 16 || keys::decode_select_num_segs(4, 262144, 80) != 1) {
             throw std::runtime_error("decode_select_num_segs fallback mismatch with EXTENDED=0");
+        }
+    }
+    {
+        ::unsetenv("VESPERFORGE_QSA_DECODE_SEG_EXTENDED");
+        // Auto mode: <=32 cores uses extended segmented policy; >32 cores keeps baseline gate.
+        if (keys::decode_select_num_segs(1, 50000, 18) != 16 || keys::decode_select_num_segs(4, 262144, 18) != 8 ||
+            keys::decode_select_num_segs(8, 262144, 18) != 8 ||
+            keys::decode_select_num_segs(1, 50000, 80) != 1 || keys::decode_select_num_segs(4, 262144, 80) != 1 ||
+            keys::decode_select_num_segs(8, 262144, 80) != 1 || keys::decode_select_num_segs(2, 262144, 80) != 16) {
+            throw std::runtime_error("decode_select_num_segs auto core-count gate mismatch");
         }
     }
 
@@ -1722,7 +1739,151 @@ static void check_decode_fast_select_gate() {
         mx::clear_cache();
     }
 
-    std::puts("PASS: decode_fast_select_gate (single-TG, segmented, extended 1..8 rows, ragged, in-cap/overflow ties, ushort boundary, tails=0..3, +4B align, ENV=0): 0 ULP");
+    // 5. Refined monotonic binning (qsa_fast_hi_bin) parity:
+    //    - clustered [4.0, 4.99] and log-normal [2.0, 32.0] across select_fast_tg & select_fast_segmented (8/16/32)
+    //    - coarse-zone boundaries (all +0.0f, mixed special keys, 0x3B000000 +/- 1, 0x49000000 +/- 1,
+    //      0xBB000000 +/- 1, 0xC9000000 +/- 1) in both in-cap (<=3072) and overflow (>3072) regimes
+    //    - tri-state VESPERFORGE_QSA_DECODE_SELECT_FAST=0/1/unset parity.
+    {
+        auto check_all_decode_paths = [&](const mx::array& km, std::span<const int> bvec,
+                                          std::span<const int> tvec, const std::string& label) {
+            const int rows = static_cast<int>(bvec.size());
+            const int slots = rows == 1 ? 2048 + tvec[0] : keys::token_slots;
+            mx::array stock_out(0);
+            {
+                ScopedFastEnv off("0");
+                auto ref = keys::select_tokens(km, bvec, tvec, slots);
+                if (!ref) throw std::runtime_error(label + ": stock select_tokens declined");
+                stock_out = std::move(*ref);
+                mx::eval(stock_out);
+            }
+            {
+                ScopedFastEnv on("1");
+                auto fast = keys::select_tokens(km, bvec, tvec, slots);
+                if (!fast) throw std::runtime_error(label + ": FAST=1 select_tokens declined");
+                mx::eval(*fast);
+                for (int r = 0; r < rows; ++r) {
+                    const int len = 2048 + tvec[r];
+                    equal_ids(mx::slice(*fast, {r, 0}, {r + 1, len}),
+                              mx::slice(stock_out, {r, 0}, {r + 1, len}),
+                              label + " FAST=1 row=" + std::to_string(r));
+                }
+            }
+            {
+                ::unsetenv("VESPERFORGE_QSA_DECODE_SELECT_FAST");
+                auto auto_out = keys::select_tokens(km, bvec, tvec, slots);
+                if (!auto_out) throw std::runtime_error(label + ": FAST=unset select_tokens declined");
+                mx::eval(*auto_out);
+                for (int r = 0; r < rows; ++r) {
+                    const int len = 2048 + tvec[r];
+                    equal_ids(mx::slice(*auto_out, {r, 0}, {r + 1, len}),
+                              mx::slice(stock_out, {r, 0}, {r + 1, len}),
+                              label + " FAST=unset row=" + std::to_string(r));
+                }
+            }
+            auto tg_out = keys::select_fast_tg(km, bvec, tvec, slots);
+            mx::eval(tg_out);
+            for (int r = 0; r < rows; ++r) {
+                const int len = 2048 + tvec[r];
+                equal_ids(mx::slice(tg_out, {r, 0}, {r + 1, len}),
+                          mx::slice(stock_out, {r, 0}, {r + 1, len}),
+                          label + " fast_tg row=" + std::to_string(r));
+            }
+            for (int segs : {8, 16, 32}) {
+                auto seg_out = keys::select_fast_segmented(km, bvec, tvec, slots, segs);
+                mx::eval(seg_out);
+                for (int r = 0; r < rows; ++r) {
+                    const int len = 2048 + tvec[r];
+                    equal_ids(mx::slice(seg_out, {r, 0}, {r + 1, len}),
+                              mx::slice(stock_out, {r, 0}, {r + 1, len}),
+                              label + " seg=" + std::to_string(segs) + " row=" + std::to_string(r));
+                }
+            }
+        };
+
+        // 5a. Narrow cluster [4.0, 4.99] and log-normal [2.0, 32.0] at 50000 and 262144 blocks.
+        for (int blocks : {50000, 262144}) {
+            const int rows = 2;
+            std::vector<uint32_t> raw(static_cast<size_t>(rows) * blocks);
+            uint64_t rng = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(blocks);
+            auto next_u32 = [&]() -> uint32_t {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+            };
+            for (int i = 0; i < blocks; ++i) {
+                const float u0 = static_cast<float>(next_u32() & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+                const float v0 = 4.0f + 0.99f * u0;
+                raw[static_cast<size_t>(i)] = std::bit_cast<uint32_t>(v0);
+
+                const float u1 = static_cast<float>(next_u32() & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+                const float v1 = std::exp2(1.0f + 4.0f * u1); // [2.0, 32.0] log-uniform
+                raw[static_cast<size_t>(blocks) + i] = std::bit_cast<uint32_t>(v1);
+            }
+            auto km = mx::array(raw.data(), {rows, blocks}, mx::uint32);
+            mx::eval(km);
+            const std::array<int, 2> bvec{blocks, blocks}, tvec{1, 3};
+            check_all_decode_paths(km, bvec, tvec, "decode-hibin-clustered b=" + std::to_string(blocks));
+            mx::clear_cache();
+        }
+
+        // 5b. Coarse-zone boundaries (in-cap <=3072 and overflow >3072) + all +0.0f + mixed special keys.
+        for (int bin_fill : {1200, 4200}) {
+            const int blocks = 10000;
+            const std::array<uint32_t, 6> anchors{
+                0x00000000u, // all +0.0f / low coarse zone
+                0x3AFFFFFFu, // 0x3B000000 - 1 (coarse/hot boundary)
+                0x3B000001u, // 0x3B000000 + 1 (hot lower edge)
+                0x48FFFFFFu, // 0x49000000 - 1 (hot upper edge)
+                0x49000001u, // 0x49000000 + 1 (high coarse boundary)
+                0xC9000001u, // high-bit coarse zone
+            };
+            const int rows = static_cast<int>(anchors.size()) + 1;
+            std::vector<uint32_t> raw(static_cast<size_t>(rows) * blocks, 0x00000000u);
+            for (size_t r = 0; r < anchors.size(); ++r) {
+                uint32_t* row = raw.data() + r * blocks;
+                const uint32_t anchor = anchors[r];
+                if (anchor == 0x00000000u) {
+                    // Row 0: pure all +0.0f exact ties (bin_fill ignored for full tie test when bin_fill==4200).
+                    if (bin_fill == 1200) {
+                        for (int i = 0; i < 400; ++i) row[i] = 0x3B000000u;
+                        for (int i = 0; i < bin_fill; ++i) row[1000 + i] = static_cast<uint32_t>(i & 0xFFu);
+                    }
+                } else {
+                    for (int i = 0; i < 400; ++i) row[i] = 0xFFFFFFFFu;
+                    for (int i = 0; i < bin_fill; ++i) {
+                        const uint32_t delta = static_cast<uint32_t>((i * 17) & 0xFFFFu);
+                        row[1000 + i] = (anchor >= delta) ? (anchor - delta) : anchor;
+                    }
+                }
+            }
+            // Extra row: mixed special decode keys (+0, subnormal, 1e-4, 4.5, 1e6, +Inf, qNaN=0xFFFFFFFF).
+            {
+                uint32_t* row = raw.data() + anchors.size() * blocks;
+                const std::array<uint32_t, 7> specials{
+                    0x00000000u,
+                    std::bit_cast<uint32_t>(std::numeric_limits<float>::denorm_min()),
+                    std::bit_cast<uint32_t>(1e-4f),
+                    std::bit_cast<uint32_t>(4.5f),
+                    std::bit_cast<uint32_t>(1e6f),
+                    std::bit_cast<uint32_t>(std::numeric_limits<float>::infinity()),
+                    0xFFFFFFFFu,
+                };
+                for (int i = 0; i < blocks; ++i) {
+                    row[i] = specials[static_cast<size_t>(i % 7)];
+                }
+            }
+            auto km = mx::array(raw.data(), {rows, blocks}, mx::uint32);
+            mx::eval(km);
+            std::vector<int> bvec(rows, blocks), tvec(rows, 2);
+            check_all_decode_paths(km, bvec, tvec,
+                                   "decode-hibin-coarse-fill=" + std::to_string(bin_fill));
+            mx::clear_cache();
+        }
+    }
+
+    std::puts("PASS: decode_fast_select_gate (single-TG, segmented 8/16/32, extended 1..8 rows, ragged, clustered/coarse hi-bin in-cap+overflow, tri-state FAST=0/1/unset, ushort boundary, tails=0..3, +4B align): 0 ULP");
 }
 
 static void check_prefill_fast_select_gate() {
@@ -1916,13 +2077,97 @@ static void check_prefill_fast_select_gate() {
         mx::clear_cache();
     }
 
-    // 6. prewarm() covers new prefill fast select pipelines cleanly.
+    // 6. Refined monotonic binning (qsa_fast_hi_bin) parity on prefill_select_fast & PrefillSelectBanded:
+    //    clustered [4.0, 4.99], log-normal [2.0, 32.0], all +0.0f, all negative [-10, -0.1],
+    //    mixed [-Inf, -0.0, +0.0, subnormal, 1e-4, 4.5, 1e6, +Inf, qNaN], and
+    //    0xBB000000 +/- 1, 0xC9000000 +/- 1 boundaries in both in-cap (<=3072) and overflow (>3072).
+    {
+        // 6a. Clustered [4.0, 4.99] and log-normal [2.0, 32.0] on prefill_select_fast (width=32768).
+        {
+            const int width = 32768;
+            const int rows = 4;
+            std::vector<float> raw(static_cast<size_t>(rows) * width);
+            uint64_t rng = 0x517cc1b727220a95ULL;
+            auto next_u32 = [&]() -> uint32_t {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+            };
+            for (int i = 0; i < width; ++i) {
+                const float u = static_cast<float>(next_u32() & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+                raw[static_cast<size_t>(0) * width + i] = 4.0f + 0.99f * u;
+                raw[static_cast<size_t>(1) * width + i] = std::exp2(1.0f + 4.0f * u); // [2.0, 32.0]
+                raw[static_cast<size_t>(2) * width + i] = -10.0f + 9.9f * u;          // all negative [-10, -0.1]
+                raw[static_cast<size_t>(3) * width + i] = 0.0f;                       // all +0.0f exact ties
+            }
+            auto scores = mx::array(raw.data(), {1, rows, width}, mx::float32);
+            mx::eval(scores);
+            run_select_pair(scores, 4 * width - 1, "prefill-hibin-clustered-neg-zero");
+            mx::clear_cache();
+        }
+
+        // 6b. Coarse/hot boundary anchors (0xBB000000 +/- 1, 0xC9000000 +/- 1, negative coarse, mixed special)
+        //     across both in-cap (1200 <= 3072) and overflow (4200 > 3072).
+        for (int bin_fill : {1200, 4200}) {
+            const int width = 10000;
+            // Ordered prefill keys -> float: for >= 0x80000000, float bits = key & 0x7FFFFFFF.
+            const std::array<float, 6> anchors{
+                std::bit_cast<float>(0x3AFFFFFFu), // qsa_prefill_key = 0xBAFFFFFF (0xBB000000 - 1)
+                std::bit_cast<float>(0x3B000001u), // qsa_prefill_key = 0xBB000001 (0xBB000000 + 1)
+                std::bit_cast<float>(0x48FFFFFFu), // qsa_prefill_key = 0xC8FFFFFF (0xC9000000 - 1)
+                std::bit_cast<float>(0x49000001u), // qsa_prefill_key = 0xC9000001 (0xC9000000 + 1)
+                -2.5f,                             // negative coarse zone (< 0x80000000)
+                1e-4f,                             // small positive coarse zone [0x80000000, 0xBB000000)
+            };
+            const int rows = static_cast<int>(anchors.size()) + 1;
+            std::vector<float> raw(static_cast<size_t>(rows) * width, -100.0f);
+            for (size_t r = 0; r < anchors.size(); ++r) {
+                float* row = raw.data() + r * width;
+                for (int i = 0; i < 400; ++i) row[i] = std::numeric_limits<float>::infinity();
+                const uint32_t abits = std::bit_cast<uint32_t>(anchors[r]);
+                for (int i = 0; i < bin_fill; ++i) {
+                    const uint32_t delta = static_cast<uint32_t>((i * 13) & 0x3FFu);
+                    if (anchors[r] >= 0.0f) {
+                        row[1000 + i] = std::bit_cast<float>(abits >= delta ? abits - delta : abits);
+                    } else {
+                        row[1000 + i] = -10.0f + 9.9f * static_cast<float>(i % 1024) / 1024.0f;
+                    }
+                }
+            }
+            // Extra row: mixed [-Inf, -0.0, +0.0, subnormal, 1e-4, 4.5, 1e6, +Inf, qNaN].
+            {
+                float* row = raw.data() + anchors.size() * width;
+                const std::array<float, 9> specials{
+                    -std::numeric_limits<float>::infinity(),
+                    -0.0f,
+                    +0.0f,
+                    std::numeric_limits<float>::denorm_min(),
+                    1e-4f,
+                    4.5f,
+                    1e6f,
+                    std::numeric_limits<float>::infinity(),
+                    std::numeric_limits<float>::quiet_NaN(),
+                };
+                for (int i = 0; i < width; ++i) {
+                    row[i] = specials[static_cast<size_t>(i % 9)];
+                }
+            }
+            auto scores = mx::array(raw.data(), {1, rows, width}, mx::float32);
+            mx::eval(scores);
+            run_select_pair(scores, 4 * width - 1,
+                            "prefill-hibin-boundaries-fill=" + std::to_string(bin_fill));
+            mx::clear_cache();
+        }
+    }
+
+    // 7. prewarm() covers new prefill fast select pipelines cleanly.
     {
         ScopedEnv on("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "1");
         keys::prewarm();
     }
 
-    std::puts("PASS: prefill_fast_select_gate (bin_count=3072/3073, special floats, short rows, +2B/+4B align, banded peak shave, FAST_FINISH=0/1 cross-parity, prewarm): 0 ULP");
+    std::puts("PASS: prefill_fast_select_gate (bin_count=3072/3073, clustered/neg/zero/coarse hi-bin in-cap+overflow, special floats, short rows, +2B/+4B align, banded peak shave, FAST_FINISH=0/1 cross-parity, prewarm): 0 ULP");
 }
 
 int main(int argc, char** argv) {

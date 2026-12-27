@@ -484,10 +484,27 @@ inline bool decode_select_fast_enabled() {
     return !flag || std::string_view(flag) != "0";
 }
 
-// VESPERFORGE_QSA_DECODE_SEG_EXTENDED=0 restores the baseline 16-seg gate (rows < 4 && widest > 131072).
-inline bool decode_select_seg_extended_enabled() {
+// VESPERFORGE_QSA_DECODE_SEG_EXTENDED controls extended segmented decode selection:
+// 0 restores the baseline 16-seg gate (rows < 4 && widest > 131072),
+// 1 forces extended segmented selection on all GPUs,
+// unset (auto) enables it on GPUs with <= 32 cores and keeps the baseline gate on > 32 cores.
+inline int decode_select_seg_extended_mode() {
     const auto* flag = std::getenv("VESPERFORGE_QSA_DECODE_SEG_EXTENDED");
-    return !flag || std::string_view(flag) != "0";
+    if (!flag || flag[0] == '\0') {
+        return -1;
+    }
+    if (std::string_view(flag) == "0") {
+        return 0;
+    }
+    if (std::string_view(flag) == "1") {
+        return 1;
+    }
+    return -1;
+}
+
+inline bool decode_select_seg_extended_enabled(int gpu_cores = vf::device_gpu_cores()) {
+    const int mode = decode_select_seg_extended_mode();
+    return mode == 1 || (mode < 0 && gpu_cores <= 32);
 }
 
 inline constexpr int decode_fast_seg_min_blocks = 32768;
@@ -496,13 +513,15 @@ inline constexpr int decode_fast_tg_cap = 3072;
 inline constexpr int decode_fast_seg_cap = 3584;
 inline constexpr int decode_fast_seg_bin_cap = 3072;
 
-inline int decode_select_num_segs(int rows, int widest) {
-    if (!decode_select_seg_extended_enabled()) {
+inline int decode_select_num_segs(int rows, int widest, int gpu_cores = vf::device_gpu_cores()) {
+    if (!decode_select_seg_extended_enabled(gpu_cores)) {
         return (rows < 4 && widest > decode_fast_single_tg_max_blocks) ? 16 : 1;
     }
     int num_segs = 1;
     if (widest >= decode_fast_seg_min_blocks) {
-        if (rows <= 2) {
+        if (gpu_cores > 32 && widest >= decode_fast_single_tg_max_blocks && rows <= 4) {
+            num_segs = rows <= 2 ? 32 : 16;
+        } else if (rows <= 2) {
             num_segs = 16;
         } else if (rows <= 4 || (rows <= 8 && widest >= decode_fast_single_tg_max_blocks)) {
             num_segs = 8;
@@ -514,7 +533,7 @@ inline int decode_select_num_segs(int rows, int widest) {
               static_cast<uint32_t>(num_segs)) +
              3u) &
             ~3u;
-        if (seg_len > 65535u) {
+        if (seg_len > 65535u && num_segs < 16) {
             num_segs = 16;
         }
     }
@@ -533,6 +552,21 @@ inline Array make_fast_select_counts(std::span<const int> blocks, std::span<cons
 }
 
 inline constexpr auto decode_fast_helpers = R"metal(
+// Strictly monotonic map from decode qsa_order_key uint32 -> [0, 2047] with 6-bit mantissa
+// (64 bins/octave = 16x finer than key>>21) across positive float32 exp [118, 145] ([2^-9, 2^18)).
+inline uint qsa_fast_hi_bin(uint key) {
+    if (key < 0x3B000000u) {
+        return key >> 24u;                                      // [0..58]: exp [0..117] (< 2^-9, incl. +0.0)
+    }
+    if (key < 0x49000000u) {                                    // exp in [118..145] ([2^-9, 2^18))
+        return 64u + ((key - 0x3B000000u) >> 17u);              // [64..1855] (28 * 64 = 1792 bins)
+    }
+    if (key < 0x80000000u) {                                    // exp in [146..255] (>= 2^18, +Inf)
+        return 1856u + ((key - 0x49000000u) >> 23u);            // [1856..1965]
+    }
+    return 1968u + ((key - 0x80000000u) >> 25u);                // [1968..2031]: NaN (0xFFFFFFFF) & high-bit keys
+}
+
 inline uint4 qsa_load_keys4(const device uint* hs, uint off, uint n) {
     if (off + 3u < n) {
         return uint4(*reinterpret_cast<const device packed_uint4*>(hs + off));
@@ -613,7 +647,7 @@ inline constexpr auto decode_select_fast_tg_source = R"metal(
 
     const uint shard = sg & 1u;
 
-    // Pass 1: 11-bit top histogram (bits [31:21]).
+    // Pass 1: 11-bit refined monotonic histogram.
     for (uint b = tid; b < BINS11; b += TG) {
         atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
         atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
@@ -623,7 +657,7 @@ inline constexpr auto decode_select_fast_tg_source = R"metal(
         const uint off = base + 4u * tid;
         const uint4 kv = qsa_load_keys4(hs, off, n);
         for (uint j = 0u; j < 4u; ++j) {
-            const uint bin = (off + j < n) ? (kv[j] >> 21u) : BINS11;
+            const uint bin = (off + j < n) ? qsa_fast_hi_bin(kv[j]) : BINS11;
             const bool uni = simd_all(simd_broadcast_first(bin) == bin);
             if (bin < BINS11 && (!uni || lane == 0u)) {
                 atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
@@ -677,7 +711,7 @@ inline constexpr auto decode_select_fast_tg_source = R"metal(
             uint s_mask = 0u, c_mask = 0u;
             for (uint j = 0u; j < 4u; ++j) {
                 if (off + j < n) {
-                    const uint hi = kv[j] >> 21u;
+                    const uint hi = qsa_fast_hi_bin(kv[j]);
                     s_mask |= uint(hi > hi_cut) << j;
                     c_mask |= uint(hi == hi_cut) << j;
                 }
@@ -695,33 +729,103 @@ inline constexpr auto decode_select_fast_tg_source = R"metal(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Select top `need` from cutoff-bin candidates using in-SRAM 3-subpass radix (5+8+8 bits).
+        // Select top `need` from cutoff-bin candidates using in-SRAM radix refinement.
         if (need == bin_count) {
             for (uint i = tid; i < need; i += TG) {
                 scratch.cap.strict_ids[strict_above + i] = scratch.cap.cand_ids[i];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            // Sub-pass 1: bits [20:16] (32 bins).
-            if (tid < 32u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = tid; i < bin_count; i += TG) {
-                atomic_fetch_add_explicit(&sub_hist[(scratch.cap.cand_keys[i] >> 16u) & 31u], 1u,
-                                          memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u) {
-                const uint r = 31u - lane;
-                const uint c = atomic_load_explicit(&sub_hist[r], memory_order_relaxed);
-                const uint bef = simd_prefix_exclusive_sum(c);
-                if (bef < need && need <= bef + c) {
-                    tg_cut = r;
-                    tg_strict_above = need - bef;
+            // Sub-pass 1: resolve top 16 bits [31:16].
+            uint sub_prefix = 0u;
+            uint sub_rem = need;
+            if (hi_cut >= 64u && hi_cut < 1856u) {
+                const uint p15 = 0x1D80u + (hi_cut - 64u);
+                if (tid < 2u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < bin_count; i += TG) {
+                    atomic_fetch_add_explicit(&sub_hist[(scratch.cap.cand_keys[i] >> 16u) & 1u], 1u,
+                                              memory_order_relaxed);
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    const uint c1 = atomic_load_explicit(&sub_hist[1], memory_order_relaxed);
+                    if (need <= c1) {
+                        tg_cut = 1u;
+                        tg_strict_above = need;
+                    } else {
+                        tg_cut = 0u;
+                        tg_strict_above = need - c1;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                sub_prefix = (p15 << 1u) | tg_cut;
+                sub_rem = tg_strict_above;
+            } else {
+                if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < bin_count; i += TG) {
+                    atomic_fetch_add_explicit(&sub_hist[scratch.cap.cand_keys[i] >> 24u], 1u,
+                                              memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    uint cnts[8];
+                    uint owned = 0u;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                        owned += cnts[j];
+                    }
+                    const uint above = simd_prefix_exclusive_sum(owned);
+                    if (above < need && need <= above + owned) {
+                        uint acc = above;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            if (acc + cnts[j] >= need) {
+                                tg_cut = 255u - 8u * lane - j;
+                                tg_strict_above = need - acc;
+                                break;
+                            }
+                            acc += cnts[j];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint b31_24 = tg_cut;
+                const uint rem_24 = tg_strict_above;
+
+                if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < bin_count; i += TG) {
+                    const uint key = scratch.cap.cand_keys[i];
+                    if ((key >> 24u) == b31_24) {
+                        atomic_fetch_add_explicit(&sub_hist[(key >> 16u) & 255u], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    uint cnts[8];
+                    uint owned = 0u;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                        owned += cnts[j];
+                    }
+                    const uint above = simd_prefix_exclusive_sum(owned);
+                    if (above < rem_24 && rem_24 <= above + owned) {
+                        uint acc = above;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            if (acc + cnts[j] >= rem_24) {
+                                tg_cut = 255u - 8u * lane - j;
+                                tg_strict_above = rem_24 - acc;
+                                break;
+                            }
+                            acc += cnts[j];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                sub_prefix = (b31_24 << 8u) | tg_cut;
+                sub_rem = tg_strict_above;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint sub_prefix = (hi_cut << 5u) | tg_cut;
-            uint sub_rem = tg_strict_above;
 
             // Sub-pass 2: bits [15:8] (256 bins).
             if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
@@ -899,9 +1003,45 @@ inline constexpr auto decode_select_fast_tg_source = R"metal(
         return;
     }
 
-    // Overflow fallback: finish remaining 21 bits in 2 vectorized radix passes (11 + 10 bits).
-    uint prefix = hi_cut;
+    // Overflow fallback: finish remaining bits in vectorized radix passes.
+    const bool hot_hi = (hi_cut >= 64u && hi_cut < 1856u);
+    uint prefix = hot_hi ? ((0x1D80u + (hi_cut - 64u)) >> 4u) : 0u;
     uint rem = need;
+
+    if (!hot_hi) {
+        // Pass 1.5 (coarse zone): resolve top 11 bits [31:21] within hi_cut.
+        for (uint b = tid; b < BINS11; b += TG) {
+            atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
+            atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint base = 0u; base < n; base += 4u * TG) {
+            const uint off = base + 4u * tid;
+            const uint4 kv = qsa_load_keys4(hs, off, n);
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint key = kv[j];
+                const uint bin = (off + j < n && qsa_fast_hi_bin(key) == hi_cut) ? (key >> 21u) : BINS11;
+                const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+                if (bin < BINS11 && (!uni || lane == 0u)) {
+                    atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint p15_c0 = load_bin(r0);
+        const uint p15_c1 = load_bin(r1);
+        const uint p15_bef = tg_scan(p15_c0 + p15_c1, dummy_total);
+        if (p15_bef < rem && rem <= p15_bef + p15_c0) {
+            tg_cut = r0;
+            tg_strict_above = rem - p15_bef;
+        } else if (p15_bef + p15_c0 < rem && rem <= p15_bef + p15_c0 + p15_c1) {
+            tg_cut = r1;
+            tg_strict_above = rem - (p15_bef + p15_c0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = tg_cut;
+        rem = tg_strict_above;
+    }
 
     // Pass 2: bits [20:10] (11 bits, 2048 bins).
     for (uint b = tid; b < BINS11; b += TG) {
@@ -914,7 +1054,9 @@ inline constexpr auto decode_select_fast_tg_source = R"metal(
         const uint4 kv = qsa_load_keys4(hs, off, n);
         for (uint j = 0u; j < 4u; ++j) {
             const uint key = kv[j];
-            const uint bin = (off + j < n && (key >> 21u) == prefix) ? ((key >> 10u) & 0x7FFu) : BINS11;
+            const bool match = (off + j < n) && (hot_hi ? (qsa_fast_hi_bin(key) == hi_cut)
+                                                        : ((key >> 21u) == prefix));
+            const uint bin = match ? ((key >> 10u) & 0x7FFu) : BINS11;
             const bool uni = simd_all(simd_broadcast_first(bin) == bin);
             if (bin < BINS11 && (!uni || lane == 0u)) {
                 atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
@@ -1052,7 +1194,7 @@ inline constexpr auto decode_seg_hist_source = R"metal(
         const uint off = base + 4u * tid;
         const uint4 kv = qsa_load_keys4(hs, off, seg_n);
         for (uint j = 0u; j < 4u; ++j) {
-            const uint bin = (off + j < seg_n) ? (kv[j] >> 21u) : BINS11;
+            const uint bin = (off + j < seg_n) ? qsa_fast_hi_bin(kv[j]) : BINS11;
             const bool uni = simd_all(simd_broadcast_first(bin) == bin);
             if (bin < BINS11 && (!uni || lane == 0u)) {
                 atomic_fetch_add_explicit(&hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
@@ -1202,7 +1344,7 @@ inline constexpr auto decode_seg_capture_source = R"metal(
         uint s_mask = 0u, c_mask = 0u;
         for (uint j = 0u; j < 4u; ++j) {
             if (off + j < seg_n) {
-                const uint hi = kv[j] >> 21u;
+                const uint hi = qsa_fast_hi_bin(kv[j]);
                 s_mask |= uint(hi > hi_cut) << j;
                 c_mask |= uint(hi == hi_cut) << j;
             }
@@ -1294,25 +1436,95 @@ inline constexpr auto decode_seg_finish_source = R"metal(
                 }
                 return simd_broadcast_first(base_slot) + rank;
             };
-            if (tid < 32u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = tid; i < bin_count; i += TG) {
-                atomic_fetch_add_explicit(&sub_hist[(scratch.cap.cand_keys[i] >> 16u) & 31u], 1u,
-                                          memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u) {
-                const uint r = 31u - lane;
-                const uint c = atomic_load_explicit(&sub_hist[r], memory_order_relaxed);
-                const uint bef = simd_prefix_exclusive_sum(c);
-                if (bef < need && need <= bef + c) {
-                    tg_cut = r;
-                    tg_rem = need - bef;
+            uint sub_prefix = 0u;
+            uint sub_rem = need;
+            if (hi_cut >= 64u && hi_cut < 1856u) {
+                const uint p15 = 0x1D80u + (hi_cut - 64u);
+                if (tid < 2u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < bin_count; i += TG) {
+                    atomic_fetch_add_explicit(&sub_hist[(scratch.cap.cand_keys[i] >> 16u) & 1u], 1u,
+                                              memory_order_relaxed);
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    const uint c1 = atomic_load_explicit(&sub_hist[1], memory_order_relaxed);
+                    if (need <= c1) {
+                        tg_cut = 1u;
+                        tg_rem = need;
+                    } else {
+                        tg_cut = 0u;
+                        tg_rem = need - c1;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                sub_prefix = (p15 << 1u) | tg_cut;
+                sub_rem = tg_rem;
+            } else {
+                if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < bin_count; i += TG) {
+                    atomic_fetch_add_explicit(&sub_hist[scratch.cap.cand_keys[i] >> 24u], 1u,
+                                              memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    uint cnts[8];
+                    uint owned = 0u;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                        owned += cnts[j];
+                    }
+                    const uint above = simd_prefix_exclusive_sum(owned);
+                    if (above < need && need <= above + owned) {
+                        uint acc = above;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            if (acc + cnts[j] >= need) {
+                                tg_cut = 255u - 8u * lane - j;
+                                tg_rem = need - acc;
+                                break;
+                            }
+                            acc += cnts[j];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint b31_24 = tg_cut;
+                const uint rem_24 = tg_rem;
+
+                if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < bin_count; i += TG) {
+                    const uint key = scratch.cap.cand_keys[i];
+                    if ((key >> 24u) == b31_24) {
+                        atomic_fetch_add_explicit(&sub_hist[(key >> 16u) & 255u], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    uint cnts[8];
+                    uint owned = 0u;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                        owned += cnts[j];
+                    }
+                    const uint above = simd_prefix_exclusive_sum(owned);
+                    if (above < rem_24 && rem_24 <= above + owned) {
+                        uint acc = above;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            if (acc + cnts[j] >= rem_24) {
+                                tg_cut = 255u - 8u * lane - j;
+                                tg_rem = rem_24 - acc;
+                                break;
+                            }
+                            acc += cnts[j];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                sub_prefix = (b31_24 << 8u) | tg_cut;
+                sub_rem = tg_rem;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint sub_prefix = (hi_cut << 5u) | tg_cut;
-            uint sub_rem = tg_rem;
 
             if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1513,9 +1725,44 @@ inline constexpr auto decode_seg_finish_source = R"metal(
     const uint shard = sg & 1u;
     const uint r0 = 2047u - 2u * tid;
     const uint r1 = 2046u - 2u * tid;
+    const bool hot_hi = (hi_cut >= 64u && hi_cut < 1856u);
     uint dummy_total = 0u;
-    uint prefix = hi_cut;
+    uint prefix = hot_hi ? ((0x1D80u + (hi_cut - 64u)) >> 4u) : 0u;
     uint rem = need;
+
+    if (!hot_hi) {
+        for (uint b = tid; b < BINS11; b += TG) {
+            atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
+            atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint base = 0u; base < n; base += 4u * TG) {
+            const uint off = base + 4u * tid;
+            const uint4 kv = qsa_load_keys4(hs, off, n);
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint key = kv[j];
+                const uint bin = (off + j < n && qsa_fast_hi_bin(key) == hi_cut) ? (key >> 21u) : BINS11;
+                const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+                if (bin < BINS11 && (!uni || lane == 0u)) {
+                    atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c0 = load_bin(r0);
+        const uint c1 = load_bin(r1);
+        const uint bef = tg_scan(c0 + c1, dummy_total);
+        if (bef < rem && rem <= bef + c0) {
+            tg_cut = r0;
+            tg_rem = rem - bef;
+        } else if (bef + c0 < rem && rem <= bef + c0 + c1) {
+            tg_cut = r1;
+            tg_rem = rem - (bef + c0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = tg_cut;
+        rem = tg_rem;
+    }
 
     for (uint b = tid; b < BINS11; b += TG) {
         atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
@@ -1527,7 +1774,9 @@ inline constexpr auto decode_seg_finish_source = R"metal(
         const uint4 kv = qsa_load_keys4(hs, off, n);
         for (uint j = 0u; j < 4u; ++j) {
             const uint key = kv[j];
-            const uint bin = (off + j < n && (key >> 21u) == prefix) ? ((key >> 10u) & 0x7FFu) : BINS11;
+            const bool match = (off + j < n) && (hot_hi ? (qsa_fast_hi_bin(key) == hi_cut)
+                                                        : ((key >> 21u) == prefix));
+            const uint bin = match ? ((key >> 10u) & 0x7FFu) : BINS11;
             const bool uni = simd_all(simd_broadcast_first(bin) == bin);
             if (bin < BINS11 && (!uni || lane == 0u)) {
                 atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
@@ -1727,6 +1976,21 @@ inline uint qsa_prefill_key(float score) {
 )metal";
 
 inline constexpr auto prefill_fast_select_header = R"metal(
+// Strictly monotonic map from prefill qsa_prefill_key uint32 -> [0, 2047] with 6-bit mantissa
+// (64 bins/octave = 16x finer than key>>21) across positive float32 exp [118, 145] ([2^-9, 2^18)).
+inline uint qsa_fast_hi_bin(uint key) {
+    if (key < 0x80000000u) {
+        return key >> 25u;                                      // [0..63]: negative floats
+    }
+    if (key < 0xBB000000u) {                                    // exp in [0..117] (< 2^-9, incl. +0.0)
+        return 64u + (((key >> 23u) & 0xFFu) >> 1u);            // [64..122]
+    }
+    if (key < 0xC9000000u) {                                    // exp in [118..145] ([2^-9, 2^18))
+        return 128u + ((key - 0xBB000000u) >> 17u);             // [128..1919] (28 * 64 = 1792 bins)
+    }
+    return 1920u + ((key - 0xC9000000u) >> 23u);                // [1920..2029]: >= 2^18, +Inf, NaN
+}
+
 inline uint4 qsa_load_prefill_keys4(const device float* hs, uint off, uint n) {
     if (off + 3u < n) {
         const float4 fv = float4(*reinterpret_cast<const device packed_float4*>(hs + off));
@@ -1841,7 +2105,7 @@ inline constexpr auto prefill_fast_select_body = R"metal(
 
     const uint shard = sg & 1u;
 
-    // Pass 1: 11-bit top histogram (bits [31:21]).
+    // Pass 1: 11-bit refined monotonic histogram.
     for (uint b = tid; b < BINS11; b += TG) {
         atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
         atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
@@ -1851,7 +2115,7 @@ inline constexpr auto prefill_fast_select_body = R"metal(
         const uint off = base + 4u * tid;
         const uint4 kv = qsa_load_prefill_keys4(hs, off, n);
         for (uint j = 0u; j < 4u; ++j) {
-            const uint bin = (off + j < n) ? (kv[j] >> 21u) : BINS11;
+            const uint bin = (off + j < n) ? qsa_fast_hi_bin(kv[j]) : BINS11;
             const bool uni = simd_all(simd_broadcast_first(bin) == bin);
             if (bin < BINS11 && (!uni || lane == 0u)) {
                 atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
@@ -1905,7 +2169,7 @@ inline constexpr auto prefill_fast_select_body = R"metal(
             uint s_mask = 0u, c_mask = 0u;
             for (uint j = 0u; j < 4u; ++j) {
                 if (off + j < n) {
-                    const uint hi = kv[j] >> 21u;
+                    const uint hi = qsa_fast_hi_bin(kv[j]);
                     s_mask |= uint(hi > hi_cut) << j;
                     c_mask |= uint(hi == hi_cut) << j;
                 }
@@ -1923,33 +2187,103 @@ inline constexpr auto prefill_fast_select_body = R"metal(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Select top `need` from cutoff-bin candidates using in-SRAM 3-subpass radix (5+8+8 bits).
+        // Select top `need` from cutoff-bin candidates using in-SRAM radix refinement.
         if (need == bin_count) {
             for (uint i = tid; i < need; i += TG) {
                 scratch.cap.strict_ids[strict_above + i] = scratch.cap.cand_ids[i];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            // Sub-pass 1: bits [20:16] (32 bins).
-            if (tid < 32u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = tid; i < bin_count; i += TG) {
-                atomic_fetch_add_explicit(&sub_hist[(scratch.cap.cand_keys[i] >> 16u) & 31u], 1u,
-                                          memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u) {
-                const uint r = 31u - lane;
-                const uint c = atomic_load_explicit(&sub_hist[r], memory_order_relaxed);
-                const uint bef = simd_prefix_exclusive_sum(c);
-                if (bef < need && need <= bef + c) {
-                    tg_cut = r;
-                    tg_strict_above = need - bef;
+            // Sub-pass 1: resolve top 16 bits [31:16].
+            uint sub_prefix = 0u;
+            uint sub_rem = need;
+            if (hi_cut >= 128u && hi_cut < 1920u) {
+                const uint p15 = 0x5D80u + (hi_cut - 128u);
+                if (tid < 2u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < bin_count; i += TG) {
+                    atomic_fetch_add_explicit(&sub_hist[(scratch.cap.cand_keys[i] >> 16u) & 1u], 1u,
+                                              memory_order_relaxed);
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    const uint c1 = atomic_load_explicit(&sub_hist[1], memory_order_relaxed);
+                    if (need <= c1) {
+                        tg_cut = 1u;
+                        tg_strict_above = need;
+                    } else {
+                        tg_cut = 0u;
+                        tg_strict_above = need - c1;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                sub_prefix = (p15 << 1u) | tg_cut;
+                sub_rem = tg_strict_above;
+            } else {
+                if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < bin_count; i += TG) {
+                    atomic_fetch_add_explicit(&sub_hist[scratch.cap.cand_keys[i] >> 24u], 1u,
+                                              memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    uint cnts[8];
+                    uint owned = 0u;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                        owned += cnts[j];
+                    }
+                    const uint above = simd_prefix_exclusive_sum(owned);
+                    if (above < need && need <= above + owned) {
+                        uint acc = above;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            if (acc + cnts[j] >= need) {
+                                tg_cut = 255u - 8u * lane - j;
+                                tg_strict_above = need - acc;
+                                break;
+                            }
+                            acc += cnts[j];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint b31_24 = tg_cut;
+                const uint rem_24 = tg_strict_above;
+
+                if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < bin_count; i += TG) {
+                    const uint key = scratch.cap.cand_keys[i];
+                    if ((key >> 24u) == b31_24) {
+                        atomic_fetch_add_explicit(&sub_hist[(key >> 16u) & 255u], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    uint cnts[8];
+                    uint owned = 0u;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                        owned += cnts[j];
+                    }
+                    const uint above = simd_prefix_exclusive_sum(owned);
+                    if (above < rem_24 && rem_24 <= above + owned) {
+                        uint acc = above;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            if (acc + cnts[j] >= rem_24) {
+                                tg_cut = 255u - 8u * lane - j;
+                                tg_strict_above = rem_24 - acc;
+                                break;
+                            }
+                            acc += cnts[j];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                sub_prefix = (b31_24 << 8u) | tg_cut;
+                sub_rem = tg_strict_above;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint sub_prefix = (hi_cut << 5u) | tg_cut;
-            uint sub_rem = tg_strict_above;
 
             // Sub-pass 2: bits [15:8] (256 bins).
             if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
@@ -2122,9 +2456,45 @@ inline constexpr auto prefill_fast_select_body = R"metal(
         return;
     }
 
-    // Overflow fallback: finish remaining 21 bits in 2 vectorized radix passes (11 + 10 bits).
-    uint prefix = hi_cut;
+    // Overflow fallback: finish remaining bits in vectorized radix passes.
+    const bool hot_hi = (hi_cut >= 128u && hi_cut < 1920u);
+    uint prefix = hot_hi ? ((0x5D80u + (hi_cut - 128u)) >> 4u) : 0u;
     uint rem = need;
+
+    if (!hot_hi) {
+        // Pass 1.5 (coarse zone): resolve top 11 bits [31:21] within hi_cut.
+        for (uint b = tid; b < BINS11; b += TG) {
+            atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
+            atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint base = 0u; base < n; base += 4u * TG) {
+            const uint off = base + 4u * tid;
+            const uint4 kv = qsa_load_prefill_keys4(hs, off, n);
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint key = kv[j];
+                const uint bin = (off + j < n && qsa_fast_hi_bin(key) == hi_cut) ? (key >> 21u) : BINS11;
+                const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+                if (bin < BINS11 && (!uni || lane == 0u)) {
+                    atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint p15_c0 = load_bin(r0);
+        const uint p15_c1 = load_bin(r1);
+        const uint p15_bef = tg_scan(p15_c0 + p15_c1, dummy_total);
+        if (p15_bef < rem && rem <= p15_bef + p15_c0) {
+            tg_cut = r0;
+            tg_strict_above = rem - p15_bef;
+        } else if (p15_bef + p15_c0 < rem && rem <= p15_bef + p15_c0 + p15_c1) {
+            tg_cut = r1;
+            tg_strict_above = rem - (p15_bef + p15_c0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = tg_cut;
+        rem = tg_strict_above;
+    }
 
     // Pass 2: bits [20:10] (11 bits, 2048 bins).
     for (uint b = tid; b < BINS11; b += TG) {
@@ -2137,7 +2507,9 @@ inline constexpr auto prefill_fast_select_body = R"metal(
         const uint4 kv = qsa_load_prefill_keys4(hs, off, n);
         for (uint j = 0u; j < 4u; ++j) {
             const uint key = kv[j];
-            const uint bin = (off + j < n && (key >> 21u) == prefix) ? ((key >> 10u) & 0x7FFu) : BINS11;
+            const bool match = (off + j < n) && (hot_hi ? (qsa_fast_hi_bin(key) == hi_cut)
+                                                        : ((key >> 21u) == prefix));
+            const uint bin = match ? ((key >> 10u) & 0x7FFu) : BINS11;
             const bool uni = simd_all(simd_broadcast_first(bin) == bin);
             if (bin < BINS11 && (!uni || lane == 0u)) {
                 atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
@@ -4127,6 +4499,9 @@ inline void prewarm() {
         mx::eval(select_fast_tg(k_small, b_small, t_small, token_slots, stream));
         mx::eval(select_fast_segmented(k_small, b_small, t_small, token_slots, 8, stream));
         mx::eval(select_fast_segmented(k_small, b_small, t_small, token_slots, 16, stream));
+        if (vf::device_gpu_cores() > 32) {
+            mx::eval(select_fast_segmented(k_small, b_small, t_small, token_slots, 32, stream));
+        }
     }
     if (prefill_fast_select_enabled()) {
         auto scores_small = mx::zeros({1, 1, 520}, mx::float32, stream);
