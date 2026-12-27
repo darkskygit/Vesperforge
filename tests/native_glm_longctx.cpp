@@ -560,6 +560,206 @@ int main(int argc, char** argv) {
             check_pool(bit_eq(c_fused.pools.active(), c_stock.pools.active()),
                        "glm_append_pools_remainder_0ulp");
         }
+        // Fused 2D Rows::append growth (vf_glm_rows_grow_append) 0-ULP, special values,
+        // non-contiguous/+4B offset views, <8 fallback, truncate rollback, zero tail,
+        // CPU fallback, and >=64K per-layer immediate release checks.
+        {
+            for (int dim : {8, 6}) {
+                constexpr int old_rows = 12, past = 7, add = 3, capacity = 16;
+                const int src_cols = dim + 2;  // col 2 -> +4B byte offset for BF16
+                std::vector<uint16_t> raw(old_rows * src_cols, 0x3f80u);
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    raw[i] = static_cast<uint16_t>(0x3c00u + ((i * 17u) & 0x03ffu));
+                }
+                raw[2] = 0x7fc7u;             // qNaN payload A
+                raw[3] = 0x7f80u;             // +Inf
+                raw[4] = 0xff80u;             // -Inf
+                raw[5] = 0x8000u;             // -0.0
+                raw[src_cols + 2] = 0x7fe1u;  // qNaN payload B
+                auto base = mx::view(Array(raw.data(), {old_rows, src_cols}, mx::uint16),
+                                     mx::bfloat16);
+                auto old_off = mx::slice(base, {0, 2}, {old_rows, 2 + dim});
+                auto old_strided = mx::slice(base, {0, 2}, {old_rows, 2 + dim}, {2, 1});
+                auto add_t = mx::transpose(
+                    mx::slice(mx::contiguous(mx::transpose(base, {1, 0})), {2, 0}, {2 + dim, add}),
+                    {1, 0});
+                mx::eval(old_off, old_strided, add_t);
+                check_pool(old_off.offset() == 4, "glm_rows_grow_bf16_plus4b_offset");
+
+                Array fused(0.f), stock(0.f);
+                {
+                    ScopedEnv on("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
+                    fused = glm::rows_grow_append(old_off, add_t, past, capacity);
+                    mx::eval(fused);
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_GLM_FUSED_KV_GROW", "0");
+                    stock = glm::rows_grow_append(old_off, add_t, past, capacity);
+                    mx::eval(stock);
+                }
+                check_pool(bit_eq(fused, stock), "glm_rows_grow_bf16_special_noncontig_0ulp");
+                auto tail = mx::slice(fused, {past + add, 0}, {capacity, dim});
+                check_pool(bit_eq(tail, mx::zeros(tail.shape(), tail.dtype())),
+                           "glm_rows_grow_bf16_zero_tail");
+
+                {
+                    ScopedEnv on("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
+                    fused = glm::rows_grow_append(old_strided, add_t, 5, capacity);
+                    mx::eval(fused);
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_GLM_FUSED_KV_GROW", "0");
+                    stock = glm::rows_grow_append(old_strided, add_t, 5, capacity);
+                    mx::eval(stock);
+                }
+                check_pool(bit_eq(fused, stock), "glm_rows_grow_bf16_strided_row_slice_0ulp");
+            }
+            for (int dim : {8, 5}) {
+                constexpr int old_rows = 10, past = 6, add = 3, capacity = 16;
+                const int src_cols = dim + 1;  // col 1 -> +4B byte offset for FP32
+                std::vector<uint32_t> raw(old_rows * src_cols, 0x3f800000u);
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    raw[i] = 0x3e800000u + static_cast<uint32_t>((i * 131u) & 0x000fffffu);
+                }
+                raw[1] = 0x7fc01234u;  // qNaN payload
+                raw[2] = 0x7f800000u;  // +Inf
+                raw[3] = 0xff800000u;  // -Inf
+                raw[4] = 0x80000000u;  // -0.0
+                auto base = mx::view(Array(raw.data(), {old_rows, src_cols}, mx::uint32),
+                                     mx::float32);
+                auto old_off = mx::slice(base, {0, 1}, {old_rows, 1 + dim});
+                auto add_rows = mx::slice(base, {2, 1}, {2 + add, 1 + dim});
+                mx::eval(old_off, add_rows);
+                check_pool(old_off.offset() == 4, "glm_rows_grow_fp32_plus4b_offset");
+
+                Array fused(0.f), stock(0.f);
+                {
+                    ScopedEnv on("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
+                    fused = glm::rows_grow_append(old_off, add_rows, past, capacity);
+                    mx::eval(fused);
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_GLM_FUSED_KV_GROW", "0");
+                    stock = glm::rows_grow_append(old_off, add_rows, past, capacity);
+                    mx::eval(stock);
+                }
+                check_pool(bit_eq(fused, stock), "glm_rows_grow_fp32_special_0ulp");
+            }
+            // <8 elements fallback and no-old initial grow.
+            {
+                auto old_small = mx::ones({1, 4}, mx::bfloat16);
+                auto add_small = mx::full({1, 4}, Array(2.0f), mx::bfloat16);
+                mx::eval(old_small, add_small);
+                Array fused(0.f), stock(0.f);
+                {
+                    ScopedEnv on("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
+                    fused = glm::rows_grow_append(old_small, add_small, 1, 8);
+                    mx::eval(fused);
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_GLM_FUSED_KV_GROW", "0");
+                    stock = glm::rows_grow_append(old_small, add_small, 1, 8);
+                    mx::eval(stock);
+                }
+                check_pool(bit_eq(fused, stock), "glm_rows_grow_lt8_fallback_0ulp");
+
+                auto init_rows = make_bf16({16, 32}, 61);
+                {
+                    ScopedEnv on("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
+                    fused = glm::rows_grow_append(std::nullopt, init_rows, 0, 64);
+                    mx::eval(fused);
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_GLM_FUSED_KV_GROW", "0");
+                    stock = glm::rows_grow_append(std::nullopt, init_rows, 0, 64);
+                    mx::eval(stock);
+                }
+                check_pool(bit_eq(fused, stock), "glm_rows_grow_no_old_0ulp");
+            }
+            // CPU fallback path.
+            {
+                mx::set_default_device(mx::Device::cpu);
+                auto old_cpu = mx::ones({8, 8}, mx::bfloat16);
+                auto add_cpu = mx::full({4, 8}, Array(3.0f), mx::bfloat16);
+                mx::eval(old_cpu, add_cpu);
+                Array fused(0.f), stock(0.f);
+                {
+                    ScopedEnv on("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
+                    fused = glm::rows_grow_append(old_cpu, add_cpu, 6, 16);
+                    mx::eval(fused);
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_GLM_FUSED_KV_GROW", "0");
+                    stock = glm::rows_grow_append(old_cpu, add_cpu, 6, 16);
+                    mx::eval(stock);
+                }
+                check_pool(bit_eq(fused, stock), "glm_rows_grow_cpu_fallback_0ulp");
+                mx::set_default_device(mx::Device::gpu);
+            }
+            // Rows::truncate rollback + growth + zero tail + FP32 promotion parity.
+            {
+                auto r1 = make_bf16({256, 16}, 67);
+                auto r2 = make_bf16({128, 16}, 71);
+                glm::Rows a(1024), b(1024);
+                {
+                    ScopedEnv on("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
+                    a.append(r1);
+                    a.truncate(200);
+                    a.append(r2);
+                    (void)a.float32_active(true);
+                    a.append(r2);
+                    mx::eval(*a.storage());
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_GLM_FUSED_KV_GROW", "0");
+                    b.append(r1);
+                    b.truncate(200);
+                    b.append(r2);
+                    (void)b.float32_active(true);
+                    b.append(r2);
+                    mx::eval(*b.storage());
+                }
+                check_pool(bit_eq(*a.storage(), *b.storage()),
+                           "glm_rows_truncate_promote_grow_0ulp");
+            }
+            // >=64K per-layer immediate release: satisfies Decode::check_cache invariant
+            // (is_available() && !has_primitive()) and lowers layered growth peak memory.
+            {
+                auto measure_peak = [&](bool fused) -> size_t {
+                    ScopedEnv env("VESPERFORGE_GLM_FUSED_KV_GROW", fused ? "1" : "0");
+                    constexpr int layers = 8, past = 65536, dim = 64;
+                    std::vector<glm::Rows> banks;
+                    banks.reserve(layers);
+                    for (int i = 0; i < layers; ++i) {
+                        banks.emplace_back(131072);
+                        auto seed = mx::contiguous(mx::full({past, dim}, Array(float(i + 1)),
+                                                            mx::bfloat16));
+                        mx::eval(seed);
+                        banks.back().assign(seed, past, false);
+                    }
+                    mx::synchronize();
+                    mx::reset_peak_memory();
+                    auto row = mx::ones({1, dim}, mx::bfloat16);
+                    mx::eval(row);
+                    std::vector<Array> roots;
+                    for (auto& bank : banks) {
+                        bank.append(row);
+                        if (fused) {
+                            const auto& buf = *bank.storage();
+                            check_pool(buf.is_available() && !buf.has_primitive(),
+                                       "glm_rows_grow_64k_immediate_eval_invariant");
+                        }
+                        roots.push_back(*bank.storage());
+                    }
+                    mx::eval(roots);
+                    mx::synchronize();
+                    return mx::get_peak_memory();
+                };
+                const size_t peak_off = measure_peak(false);
+                const size_t peak_on = measure_peak(true);
+                check_pool(peak_on < peak_off, "glm_rows_grow_64k_layered_peak_drop");
+            }
+        }
     }
     // Decode radix 2-pass packed_ushort4 + TG SRAM capture parity checks:
     // single + batch, capture_cap 3072/3073 tight boundary, +2B/+4B offsets,

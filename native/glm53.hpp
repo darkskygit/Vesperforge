@@ -62,6 +62,75 @@ inline std::string layer_name(int layer) {
 }
 inline bool sparse(int layer) { return layer % 4 == 3; }
 
+// Set VESPERFORGE_GLM_FUSED_KV_GROW=0 to fall back to stock zeros + slice_update growth
+// without per-layer release.
+inline bool glm_fused_kv_grow_enabled() {
+    const char* flag = std::getenv("VESPERFORGE_GLM_FUSED_KV_GROW");
+    return !(flag && flag[0] == '0' && flag[1] == '\0');
+}
+
+// Copy the active prefix and new rows, and zero the unused tail in one pass.
+inline Array rows_grow_append(const std::optional<Array>& old, const Array& rows, int past,
+                              int capacity) {
+    const int add = rows.shape(0), dim = rows.shape(1);
+    const mx::Shape shape{capacity, dim};
+    const auto dtype = rows.dtype();
+    if (glm_fused_kv_grow_enabled() && mx::default_device() == mx::Device::gpu &&
+        rows.size() >= 8 && (!old || (old->size() >= 8 && old->dtype() == dtype)) &&
+        (rows.itemsize() == 2 || rows.itemsize() == 4)) {
+        // Keep the grid axes separate and use 64-bit offsets for the output address.
+        // Use integer loads and stores to preserve NaN payloads and signed zero.
+        static const auto kernel = vf::metal_kernel(
+            "vf_glm_rows_grow_append", {"old_rows", "rows", "params"}, {"out"}, R"(
+            const uint2 p = thread_position_in_grid.xy;
+            const uint col = p.x * (Wide ? 4 : 1), row = p.y;
+            const uint past = params[0], end = params[1];
+            const uint capacity = params[2], dim = params[3];
+            if (row >= capacity || col >= dim) return;
+            const device Bits* src = nullptr;
+            long stride = 1;
+            if (row < past && params[4]) {
+                stride = old_rows_strides[1];
+                const long i = long(row) * old_rows_strides[0] + long(col) * stride;
+                src = reinterpret_cast<device const Bits*>(old_rows) + i;
+            } else if (row >= past && row < end) {
+                stride = rows_strides[1];
+                const long i = long(row - past) * rows_strides[0] + long(col) * stride;
+                src = reinterpret_cast<device const Bits*>(rows) + i;
+            }
+            const size_t i = size_t(row) * size_t(dim) + col;
+            device Bits* dst = reinterpret_cast<device Bits*>(out) + i;
+            if constexpr (Wide) {
+                using Pack = packed_vec<Bits, 4>;
+                Pack bits = Pack(vec<Bits, 4>(0));
+                if (src) {
+                    if (stride == 1) bits = *reinterpret_cast<device const Pack*>(src);
+                    else for (int j = 0; j < 4; ++j) bits[j] = src[j * stride];
+                }
+                *reinterpret_cast<device Pack*>(dst) = bits;
+            } else {
+                *dst = src ? *src : Bits(0);
+            }
+        )", "", false);
+        const bool wide = dim % 4 == 0;
+        const int columns = wide ? dim / 4 : dim;
+        const std::array<int32_t, 8> meta{past, past + add, capacity, dim, old.has_value() ? 1 : 0,
+                                          0, 0, 0};
+        const auto params = Array(meta.data(), {8}, mx::int32);
+        return kernel({old ? *old : rows, rows, params}, {shape}, {dtype}, {columns, capacity, 1},
+                      {std::min(columns, 128), std::min(capacity, 2), 1},
+                      {{"Bits", rows.itemsize() == 2 ? mx::uint16 : mx::uint32}, {"Wide", wide}},
+                      std::nullopt, false, {})[0];
+    }
+
+    auto next = mx::zeros(shape, dtype);
+    if (old && past > 0) {
+        auto prefix = mx::slice(*old, {0, 0}, {past, dim});
+        next = mx::slice_update(next, prefix, {0, 0}, prefix.shape());
+    }
+    return mx::slice_update(next, rows, {past, 0}, {past + add, dim});
+}
+
 class Rows {
 public:
     explicit Rows(int max_capacity = 0) : max_capacity(max_capacity) {}
@@ -73,18 +142,17 @@ public:
     void append(const Array& input) {
         const auto rows = promoted ? mx::astype(input, mx::float32) : input;
         const int end = length + rows.shape(0);
-        auto shape = rows.shape();
-        shape[0] = end;
         if (!data || data->shape(0) < end) {
-            auto capacity = rows.shape();
-            capacity[0] = kv_capacity(end, max_capacity);
-            auto next = mx::zeros(capacity, rows.dtype());
-            if (data) {
-                auto prefix = stored();
-                next = mx::slice_update(next, prefix, {0, 0}, prefix.shape());
+            const bool replacing = data.has_value();
+            const int cap = kv_capacity(end, max_capacity);
+            data = rows_grow_append(data, rows, length, cap);
+            if (replacing && cap >= 65536 && mx::default_device() == mx::Device::gpu &&
+                glm_fused_kv_grow_enabled()) {
+                mx::eval(*data);
             }
-            data = mx::slice_update(next, rows, {length, 0}, shape);
         } else {
+            auto shape = rows.shape();
+            shape[0] = end;
             data = mx::slice_update(*data, rows, {length, 0}, shape);
         }
         length = end;
