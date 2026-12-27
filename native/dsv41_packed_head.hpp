@@ -149,11 +149,8 @@ inline ushort4 packed_head_bits(ushort4 code, ushort base) {
     return ((code & 0x800u) << 4) | (base + (code & 0x7ffu));
 }
 
-inline bfloat4 packed_head_exact(const device uchar* tile, uint row, uint col,
-                                 ushort base, uint begin, uint end,
-                                 const device ushort* cols, const device ushort* rare) {
-    const ushort4 code = packed_head_codes(tile, row % 32, col % 128);
-    ushort4 bits = packed_head_bits(code, base);
+inline ushort4 packed_head_restore(ushort4 bits, ushort4 code, uint col, uint begin, uint end,
+                                   const device ushort* cols, const device ushort* rare) {
     if (begin < end && any(code == 0)) {
         for (uint p = begin; p < end; ++p) {
             const uint slot = uint(cols[p]) - col;
@@ -164,7 +161,15 @@ inline bfloat4 packed_head_exact(const device uchar* tile, uint row, uint col,
             bits.w = slot == 3 && code.w == 0 ? value : bits.w;
         }
     }
-    return as_type<bfloat4>(bits);
+    return bits;
+}
+
+inline bfloat4 packed_head_exact(const device uchar* tile, uint row, uint col,
+                                 ushort base, uint begin, uint end,
+                                 const device ushort* cols, const device ushort* rare) {
+    const ushort4 code = packed_head_codes(tile, row % 32, col % 128);
+    return as_type<bfloat4>(packed_head_restore(packed_head_bits(code, base), code, col,
+                                               begin, end, cols, rare));
 }
 )metal";
 
@@ -186,69 +191,108 @@ inline Array unpack_gpu(const PackedHead& packed) {
                   {}, std::nullopt, false, {})[0];
 }
 
-inline Array simt(const PackedHead& packed, const Array& x) {
+inline Array simt(const PackedHead& packed, const Array& x, mx::Dtype out_dtype = mx::bfloat16) {
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_packed_head_simt", {"x", "blocks", "at", "cols", "rare", "params"}, {"out"},
         R"metal(
         const uint n = params[0];
         const uint k = params[1];
         const ushort base = ushort(params[2]);
-        const uint row = threadgroup_position_in_grid.x * (SG * RPS) +
-                         simdgroup_index_in_threadgroup * RPS;
+        constexpr uint tile_rows = SG * RPS;
+        const uint group = threadgroup_position_in_grid.x;
+        const uint row = group * tile_rows + simdgroup_index_in_threadgroup * RPS;
         const uint lane = thread_index_in_simdgroup;
-        const uint first = threadgroup_position_in_grid.z * W_LANES;
-        const uint active = min(uint(W_LANES), uint(x_shape[0]) - first);
-        const bool full = active == W_LANES;
+        const uint first = TILED ? threadgroup_position_in_grid.z * W_LANES : 0u;
+        const uint active = TILED ? min(uint(W_LANES), uint(x_shape[0]) - first) : W_LANES;
         const uint k4 = k / 4;
         const device packed_bfloat4* x_tile = (const device packed_bfloat4*)x + size_t(first) * k4;
-        uint p_beg[RPS], p_end[RPS];
+        uint rare_mask = 0;
         #pragma unroll
         for (uint r = 0; r < RPS; ++r) {
-            p_beg[r] = at[row + r];
-            p_end[r] = at[row + r + 1];
+            rare_mask |= uint(at[row + r] != at[row + r + 1]) << r;
         }
         float acc[RPS][W_LANES] = {};
+        threadgroup bfloat4 x_smem[W_LANES * 32];
+        const uint local_row = row % 32;
         const device uchar* tile = blocks + size_t(row / 32) * (k / 128) * 6144;
-        for (uint col = 4 * lane; col < k; col += 128, tile += 6144) {
-            bfloat4 wv[RPS];
+        for (uint kb = 0; kb < k; kb += 128, tile += 6144) {
+            // A contiguous BF16 view may start at any two-byte offset.
             #pragma unroll
-            for (uint r = 0; r < RPS; ++r) {
-                wv[r] = packed_head_exact(tile, row + r, col, base, p_beg[r], p_end[r], cols, rare);
+            for (uint i = thread_position_in_threadgroup.x; i < W_LANES * 32; i += SG * 32) {
+                const uint m = i / 32;
+                x_smem[i] = !TILED || m < active
+                    ? bfloat4(x_tile[size_t(m) * k4 + kb / 4 + i % 32])
+                    : bfloat4(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            bfloat4 wv[RPS];
+            if (rare_mask == 0) {
+                #pragma unroll
+                for (uint r = 0; r < RPS; ++r) {
+                    wv[r] = as_type<bfloat4>(packed_head_bits(packed_head_codes(tile, local_row + r, 4 * lane), base));
+                }
+            } else {
+                #pragma unroll
+                for (uint r = 0; r < RPS; ++r) {
+                    const ushort4 code = packed_head_codes(tile, local_row + r, 4 * lane);
+                    ushort4 bits = packed_head_bits(code, base);
+                    if ((rare_mask & (1u << r)) && any(code == 0)) {
+                        bits = packed_head_restore(bits, code, kb + 4 * lane, at[row + r],
+                                                   at[row + r + 1], cols, rare);
+                    }
+                    wv[r] = as_type<bfloat4>(bits);
+                }
             }
             #pragma unroll
             for (uint m = 0; m < W_LANES; ++m) {
-                const float4 xv = full || m < active ? float4(x_tile[size_t(m) * k4 + col / 4])
-                                                     : float4(0);
+                const float4 xv = float4(x_smem[m * 32 + lane]);
                 #pragma unroll
                 for (uint r = 0; r < RPS; ++r) {
-                    acc[r][m] += wv[r].x * xv.x;
-                    acc[r][m] += wv[r].y * xv.y;
-                    acc[r][m] += wv[r].z * xv.z;
-                    acc[r][m] += wv[r].w * xv.w;
+                    if constexpr (FP32) {
+                        const float4 w = float4(wv[r]);
+                        acc[r][m] += xv.x * w.x;
+                        acc[r][m] += xv.y * w.y;
+                        acc[r][m] += xv.z * w.z;
+                        acc[r][m] += xv.w * w.w;
+                    } else {
+                        acc[r][m] += wv[r].x * xv.x;
+                        acc[r][m] += wv[r].y * xv.y;
+                        acc[r][m] += wv[r].z * xv.z;
+                        acc[r][m] += wv[r].w * xv.w;
+                    }
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         #pragma unroll
         for (uint r = 0; r < RPS; ++r) {
             #pragma unroll
             for (uint m = 0; m < W_LANES; ++m) {
-                #pragma unroll
-                for (ushort delta = 16; delta >= 1; delta >>= 1) {
-                    acc[r][m] += simd_shuffle_down(acc[r][m], delta);
+                // Match Bailing's FP32 dense rows and DeepSeek's BF16 GEMV reduction trees.
+                if constexpr (FP32) {
+                    acc[r][m] = simd_sum(acc[r][m]);
+                } else {
+                    #pragma unroll
+                    for (ushort delta = 16; delta >= 1; delta >>= 1) {
+                        acc[r][m] += simd_shuffle_down(acc[r][m], delta);
+                    }
                 }
-                if (lane == 0 && m < active) out[size_t(first + m) * n + row + r] = bfloat(acc[r][m]);
+                if (lane == 0 && (!TILED || m < active)) {
+                    out[size_t(first + m) * n + row + r] = static_cast<Out>(acc[r][m]);
+                }
             }
         }
         )metal", decode_header, true);
     const int rows = x.shape(0);
-    const int lanes = std::min(rows, 16);
-    const int sg = lanes >= 7 || lanes == 1 ? 4 : 2;
-    const int rps = lanes <= 6 ? 2 : 1;
+    const int lanes = std::min(rows, 32);
+    const int sg = lanes <= 8 ? 8 : 16;
+    const int rps = lanes <= 8 ? 4 : lanes <= 16 ? 2 : 1;
     return kernel({x, packed.blocks, packed.rare_at, packed.rare_col, packed.rare_bits,
-                   packed.params}, {{rows, packed.n}}, {mx::bfloat16},
+                   packed.params}, {{rows, packed.n}}, {out_dtype},
                   {uint32_t(packed.n / (sg * rps) * sg * 32), 1u,
                    uint32_t((rows + lanes - 1) / lanes)}, {uint32_t(sg * 32), 1u, 1u},
-                  {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}}, std::nullopt, false, {})[0];
+                  {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}, {"TILED", rows > lanes},
+                   {"FP32", out_dtype == mx::float32}, {"Out", out_dtype}}, std::nullopt, false, {})[0];
 }
 
 inline Array nax(const PackedHead& packed, const Array& x) {

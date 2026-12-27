@@ -4,11 +4,13 @@
 //   tests/native_dsv41_packed_head.cpp -L "$MLX_ROOT/lib" \
 //   -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o native_dsv41_packed_head
 
+#include "bailing_quant.hpp"
 #include "deepseek41_linear.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -68,7 +70,7 @@ void parity() {
     constexpr int n = 4096;
     constexpr int k = 5120;
     const auto weight = fixture(n, k, true);
-    const auto inputs = fixture(17, k, false);
+    const auto inputs = fixture(33, k, false);
     vf::Weights weights;
     weights.tensors.emplace("proj.tq_words", mx::zeros({128, 8}, mx::uint32));
     weights.tensors.emplace("proj.tq_rscale", mx::ones({128}, mx::float32));
@@ -136,22 +138,58 @@ void parity() {
     same_bits(weight, head::unpack(packed), "host unpack changed BF16 bits");
     same_bits(weight, head::unpack_gpu(packed), "GPU unpack changed BF16 bits");
 
-    for (const int rows : {1, 5, 8, 12, 16, 17}) {
+    for (int rows = 1; rows <= inputs.shape(0); ++rows) {
         const auto x = mx::slice(inputs, {0, 0}, {rows, k});
+        std::printf("Exact parity rows=%d\n", rows);
         same_bits(stock_project(x, weight), head::project(packed, x, true),
                   "Exact SIMT changed BF16 GEMV bits");
+        same_bits(vf::bailing::dense_linear_exact_metal(x, weight, mx::float32),
+                  head::simt(packed, x, mx::float32), "Exact SIMT changed FP32 dense row bits");
     }
-    const auto flat = fixture(1, k + 2, false);
-    const auto sliced = mx::slice(mx::reshape(flat, {k + 2}), {2}, {k + 2});
+    constexpr int offset_rows = 24;
+    const auto flat = fixture(1, offset_rows * k + 2, false);
+    const auto sliced = mx::slice(mx::reshape(flat, {offset_rows * k + 2}), {2}, {offset_rows * k + 2});
     mx::eval(sliced);
     require(sliced.ndim() == 1 && sliced.offset() == 4u &&
             reinterpret_cast<uintptr_t>(sliced.data<uint16_t>()) % 16 == 4u,
             "expected a genuine 4-byte BF16 input slice");
-    const auto x_offset = mx::reshape(sliced, {1, k});
-    const auto x_aligned = array(sliced.data<uint16_t>(), {1, k}, mx::uint16);
+    const auto x_offset = mx::reshape(sliced, {offset_rows, k});
+    const auto x_aligned = array(sliced.data<uint16_t>(), {offset_rows, k}, mx::uint16);
     const auto aligned_bf16 = mx::view(x_aligned, mx::bfloat16);
+    mx::eval(x_offset);
+    require(x_offset.offset() == 4u, "reshape must retain the BF16 offset");
     same_bits(stock_project(aligned_bf16, weight), head::simt(packed, x_offset),
               "SIMT changed Exact bits for a 4-byte input slice");
+    same_bits(head::simt(packed, aligned_bf16, mx::float32), head::simt(packed, x_offset, mx::float32),
+              "SIMT changed FP32 bits for a 4-byte input slice");
+
+    auto poisoned = fixture(24, k, false);
+    auto* poison = poisoned.data<uint16_t>();
+    constexpr std::array nonfinite_rows{1, 9, 17};
+    poison[nonfinite_rows[0] * k + 9] = 0x7fc0;
+    poison[nonfinite_rows[1] * k + 9] = 0x7f80;
+    poison[nonfinite_rows[2] * k + 9] = 0xff80;
+    for (const auto dtype : {mx::bfloat16, mx::float32}) {
+        const auto result = head::simt(packed, poisoned, dtype);
+        const auto clean = head::simt(packed, mx::slice(inputs, {0, 0}, {24, k}), dtype);
+        mx::eval(result, clean);
+        for (int m = 0; m < poisoned.shape(0); ++m) {
+            const auto actual = mx::slice(result, {m, 0}, {m + 1, n});
+            if (std::find(nonfinite_rows.begin(), nonfinite_rows.end(), m) == nonfinite_rows.end()) {
+                same_bits(mx::slice(clean, {m, 0}, {m + 1, n}), actual, "nonfinite input crossed rows");
+            } else {
+                const auto solo = head::simt(packed, mx::slice(poisoned, {m, 0}, {m + 1, k}), dtype);
+                same_bits(solo, actual, "nonfinite input changed with batch width");
+                const auto values = mx::astype(actual, mx::float32);
+                mx::eval(values);
+                const auto* p = values.data<float>();
+                const bool expect_nan = m == nonfinite_rows[0];
+                require(std::all_of(p, p + n, [expect_nan](float value) {
+                    return expect_nan ? std::isnan(value) : std::isinf(value);
+                }), "nonfinite row did not exercise the expected values");
+            }
+        }
+    }
 
     const auto x = mx::slice(inputs, {0, 0}, {1, k});
     mx::set_default_device(mx::Device::cpu);
