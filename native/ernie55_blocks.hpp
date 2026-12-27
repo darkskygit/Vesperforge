@@ -3048,7 +3048,12 @@ inline bool latent_moe_mxfp4_decode_supported(const Array& z, const Array& ids,
     // At 205 rows the non-exact stock path can use sorted matrix NAX.
     // Below that boundary, keep the measured row-vector wins.
     const int rows = z.shape(0);
-    if (rows < 1 || rows > 204 || rows == (exact_lanes ? 1 : 8)) {
+    if (rows < 1 || rows == (exact_lanes ? 1 : 8)) {
+        return false;
+    }
+    // Wide exact lanes keep the row-vector reduction. The 224-row union
+    // exceeded the stock peak memory.
+    if (rows > 204 && (!exact_lanes || rows == 224 || rows > 512)) {
         return false;
     }
     return latent_moe_mxfp4_banks_supported(w);

@@ -575,10 +575,11 @@ void test_latent_moe_mxfp4_decode() {
         }
     }
 
-    for (int rows : {0, 205}) {
+    for (int rows : {0, 205, 513}) {
         auto outside_z = mx::zeros({rows, width}, mx::bfloat16);
         auto outside_ids = mx::zeros({rows, 10}, mx::uint32);
         for (bool exact : {false, true}) {
+            if (rows == 205 && exact) continue;
             check(!latent_moe_mxfp4_decode_supported(outside_z, outside_ids, w, exact),
                   "SiTU MXFP4 decode must reject rows outside the kernel range");
         }

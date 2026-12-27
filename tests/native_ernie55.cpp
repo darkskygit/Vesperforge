@@ -3,6 +3,7 @@
 //   -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -o /tmp/native_ernie55
 
 #include "ernie55.hpp"
+#include "ernie55_blocks.hpp"
 #include "history_copy.hpp"
 #include "history_copy_fixture.hpp"
 
@@ -14,10 +15,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <span>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -622,6 +625,104 @@ bool bits_equal(const Array& a, const Array& b) {
            std::memcmp(x.data<void>(), y.data<void>(), x.nbytes()) == 0;
 }
 
+void test_wide_exact_mxfp4_moe() {
+    constexpr int width = 2048;
+    constexpr int top_k = 10;
+    constexpr int first = 205;
+    constexpr int last = 512;
+    const Ernie55Config cfg;
+    LatentMoeWeights w;
+    const auto make_bank = [](unsigned seed) {
+        auto packed = mx::random::bits({512, width, width / 8}, mx::random::key(seed));
+        auto scales = mx::random::randint(121, 126, {512, width, width / 32}, mx::uint8,
+                                          mx::random::key(seed + 1));
+        mx::eval(packed, scales);
+        return Mxfp4ExpertBank3D::make(packed, scales);
+    };
+    w.w1_bank = make_bank(801);
+    w.w2_bank = make_bank(803);
+    w.w3_bank = make_bank(805);
+
+    const auto compare_routes = [&](const Array& z, const Array& ids, bool fused_expected) {
+        std::optional<Array> stock_inverse;
+        auto stock = project_latent_moe_stock(z, ids, w, cfg, true, stock_inverse);
+        std::optional<Array> inverse;
+        auto actual = project_latent_moe_routes(z, ids, w, cfg, true, inverse);
+        check(!fused_expected || !inverse, "wide exact union must preserve route order");
+        if (stock_inverse) stock = mx::take(stock, *stock_inverse, 0);
+        if (inverse) actual = mx::take(actual, *inverse, 0);
+        return std::pair{std::move(actual), std::move(stock)};
+    };
+
+    check(!latent_moe_mxfp4_decode_supported(mx::zeros({205, width}, mx::bfloat16),
+              mx::zeros({205, top_k}, mx::uint32), w, false),
+          "non-exact MXFP4 must use stock at 205 rows");
+    for (int rows : {224, last + 1}) {
+        check(!latent_moe_mxfp4_decode_supported(mx::zeros({rows, width}, mx::bfloat16),
+                  mx::zeros({rows, top_k}, mx::uint32), w, true),
+              "exact MXFP4 must use stock outside the qualified wide rows");
+    }
+
+    std::mt19937 rng(381);
+    for (int rows : {first, 216, 223, 225, 384, last}) {
+        auto storage = random_array({rows * width + 2}, mx::bfloat16, rng, 0.5f);
+        auto z = mx::reshape(mx::slice(storage, {2}, {rows * width + 2}), {rows, width});
+        std::vector<uint32_t> data(rows * top_k + 1);
+        for (int row = 0; row < rows; ++row) {
+            for (int k = 0; k < top_k; ++k) {
+                data[1 + row * top_k + k] = (row * 19 + k * 7) % 512;
+            }
+        }
+        const Array route_storage(data.data(), {rows * top_k + 1}, mx::uint32);
+        auto ids = mx::reshape(mx::slice(route_storage, {1}, {rows * top_k + 1}), {rows, top_k});
+        mx::eval(z, ids);
+        check(z.offset() == 4 && reinterpret_cast<uintptr_t>(z.data<mx::bfloat16_t>()) % 16 == 4 &&
+              ids.offset() == 4 && reinterpret_cast<uintptr_t>(ids.data<uint32_t>()) % 16 == 4,
+              "wide exact MXFP4 must cover 4-byte offsets");
+        check(latent_moe_mxfp4_decode_supported(z, ids, w, true),
+              "qualified wide exact MXFP4 must select union");
+        const auto [actual, stock] = compare_routes(z, ids, true);
+        check(bits_equal(actual, stock), "wide exact MXFP4 must match stock at 0 ULP");
+
+        if (rows != first) continue;
+        const auto nonfinite = mx::broadcast_to(mx::reshape(mx::astype(
+            Array({std::numeric_limits<float>::quiet_NaN(),
+                   std::numeric_limits<float>::infinity(),
+                   -std::numeric_limits<float>::infinity()}), mx::bfloat16), {3, 1}), {3, width});
+        const auto edge = mx::concatenate({nonfinite, mx::slice(z, {3, 0}, {rows, width})}, 0);
+        const auto [edge_actual, edge_stock] = compare_routes(edge, ids, true);
+        const auto actual_nan = mx::isnan(edge_actual);
+        const auto stock_nan = mx::isnan(edge_stock);
+        check(bits_equal(actual_nan, stock_nan) &&
+              bits_equal(mx::isinf(edge_actual), mx::isinf(edge_stock)),
+              "wide exact MXFP4 must preserve NaN and infinity classifications");
+        check(bits_equal(mx::where(actual_nan, mx::zeros_like(edge_actual), edge_actual),
+                         mx::where(stock_nan, mx::zeros_like(edge_stock), edge_stock)),
+              "wide exact MXFP4 must preserve every non-NaN bit");
+        check(bits_equal(mx::slice(edge_actual, {3 * top_k, 0}, {rows * top_k, width}),
+                         mx::slice(actual, {3 * top_k, 0}, {rows * top_k, width})),
+              "NaN and infinity in one row must not affect other rows");
+
+        constexpr char env[] = "VESPERFORGE_ERNIE55_MXFP4_DECODE";
+        const char* value = std::getenv(env);
+        const auto saved = value ? std::optional<std::string>(value) : std::nullopt;
+        ::setenv(env, "0", 1);
+        const bool enabled_with_env_off = latent_moe_mxfp4_decode_supported(z, ids, w, true);
+        const auto [fallback, reference] = compare_routes(z, ids, false);
+        if (saved) ::setenv(env, saved->c_str(), 1);
+        else ::unsetenv(env);
+        check(!enabled_with_env_off && bits_equal(fallback, reference),
+              "ENV=0 must use the wide stock projection at 0 ULP");
+
+        const auto saved_device = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        const bool enabled_on_cpu = latent_moe_mxfp4_decode_supported(z, ids, w, true);
+        mx::set_default_device(saved_device);
+        check(!enabled_on_cpu, "CPU must use the wide stock projection");
+    }
+    std::cout << "wide exact MXFP4 MoE matches stock at 0 ULP\n";
+}
+
 Array decode_one(const Ernie55Model& model, Ernie55Session& session, int32_t token) {
     Ernie55Session* lane = &session;
     return forward_decode_batch(model, {&lane, 1}, {&token, 1});
@@ -939,6 +1040,7 @@ int main() {
         test_want_readout_parity();
         test_copy_cap_keeps_a_cohort_within_eight_rows();
         test_wide_cohort_exact_verify_parity();
+        test_wide_exact_mxfp4_moe();
         test_verify_cohort_truncates_each_lane();
         test_copy_drafts_match_single_row_decode();
         test_copy_rejection_across_ring_block_and_page_boundaries();
