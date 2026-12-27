@@ -376,12 +376,151 @@ struct Ernie55MlaDsaWeights {
 // Fixed-page incremental BF16 pool and COW SWA ring
 // ---------------------------------------------------------------------------
 
+// Set VESPERFORGE_ERNIE55_FUSED_PAGE_INIT=0 to initialize new paged BF16 pages with stock zeros + slice_update.
+inline bool ernie55_fused_page_init_enabled() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_FUSED_PAGE_INIT");
+    return !value || std::string_view(value) != "0";
+}
+
+inline thread_local uint64_t paged_bf16_init_dispatches = 0;
+
+// Initialize a [alloc_rows, dim] BF16 page in one GPU pass.
+// Rows [0, take) copy raw uint16 bits from src, and rows [take, alloc_rows)
+// are zeroed to 0x0000 to uphold the NAX zero-tail invariant.
+inline Array init_paged_bf16_page(const Array& src, int alloc_rows) {
+    const int take = src.shape(0);
+    const int dim = src.shape(1);
+    if (take == alloc_rows && src.ndim() == 2 && src.dtype() == mx::bfloat16) {
+        return vf::is_known_row_contiguous(src) ? src : mx::contiguous(src);
+    }
+    if (ernie55_fused_page_init_enabled() && mx::default_device() == mx::Device::gpu &&
+        src.ndim() == 2 && src.dtype() == mx::bfloat16 &&
+        take > 0 && alloc_rows > take && dim > 0 && src.size() >= 8) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_ernie55_init_bf16_page", {"src", "params"}, {"out"}, R"metal(
+            const size_t tid = size_t(thread_position_in_grid.x);
+            const uint take = uint(params[0]);
+            const uint alloc_rows = uint(params[1]);
+            const uint dim = uint(params[2]);
+            const uint cols8 = (dim + 7u) >> 3u;
+            const size_t total = size_t(alloc_rows) * size_t(cols8);
+            const size_t base = tid * 4u;
+            if (base >= total) return;
+
+            if ((dim & 7u) == 0u && base >= size_t(take) * size_t(cols8)) {
+                device uint4* dst4 = reinterpret_cast<device uint4*>(out) + base;
+                if (base + 4u <= total) {
+                    dst4[0] = uint4(0u);
+                    dst4[1] = uint4(0u);
+                    dst4[2] = uint4(0u);
+                    dst4[3] = uint4(0u);
+                } else {
+                    const size_t rem = total - base;
+                    for (size_t k = 0u; k < rem; ++k) {
+                        dst4[k] = uint4(0u);
+                    }
+                }
+                return;
+            }
+
+            const long s0 = src_strides[0];
+            const long s1 = src_strides[1];
+            const device uint16_t* src_base = reinterpret_cast<const device uint16_t*>(src);
+            device uint16_t* out_base = reinterpret_cast<device uint16_t*>(out);
+            for (size_t k = 0u; k < 4u; ++k) {
+                const size_t elem = base + k;
+                if (elem >= total) break;
+                const size_t row = elem / size_t(cols8);
+                const uint col = uint(elem - row * size_t(cols8)) * 8u;
+                device uint16_t* dst = out_base + row * size_t(dim) + size_t(col);
+                const bool full8 = (col + 8u <= dim);
+                if (row >= size_t(take)) {
+                    if (full8) {
+                        *reinterpret_cast<device packed_ushort4*>(dst) = packed_ushort4(0u, 0u, 0u, 0u);
+                        *reinterpret_cast<device packed_ushort4*>(dst + 4u) = packed_ushort4(0u, 0u, 0u, 0u);
+                    } else {
+                        for (uint i = 0u; col + i < dim; ++i) {
+                            dst[i] = uint16_t(0u);
+                        }
+                    }
+                    continue;
+                }
+
+                const device uint16_t* src_u16 = src_base + long(row) * s0 + long(col) * s1;
+                if (full8) {
+                    if (s1 == 1 && (reinterpret_cast<uintptr_t>(src_u16) & 7u) == 0u) {
+                        const ushort4 v0 = ushort4(*reinterpret_cast<const device packed_ushort4*>(src_u16));
+                        const ushort4 v1 = ushort4(*reinterpret_cast<const device packed_ushort4*>(src_u16 + 4u));
+                        *reinterpret_cast<device packed_ushort4*>(dst) = packed_ushort4(v0);
+                        *reinterpret_cast<device packed_ushort4*>(dst + 4u) = packed_ushort4(v1);
+                    } else {
+                        const ushort4 v0(src_u16[0], src_u16[s1], src_u16[2 * s1], src_u16[3 * s1]);
+                        const ushort4 v1(src_u16[4 * s1], src_u16[5 * s1], src_u16[6 * s1], src_u16[7 * s1]);
+                        *reinterpret_cast<device packed_ushort4*>(dst) = packed_ushort4(v0);
+                        *reinterpret_cast<device packed_ushort4*>(dst + 4u) = packed_ushort4(v1);
+                    }
+                } else {
+                    for (uint i = 0u; col + i < dim; ++i) {
+                        dst[i] = src_u16[long(i) * s1];
+                    }
+                }
+            }
+            )metal",
+            "", /*ensure_row_contiguous=*/false);
+        struct ParamsCache {
+            struct Entry {
+                int take = 0;
+                int alloc_rows = 0;
+                int dim = 0;
+                std::optional<Array> arr;
+            };
+            std::array<Entry, 16> entries{};
+            size_t next_slot = 0;
+            Array get(int t, int a, int d) {
+                for (const auto& e : entries) {
+                    if (e.arr.has_value() && e.take == t && e.alloc_rows == a && e.dim == d) {
+                        return *e.arr;
+                    }
+                }
+                const std::array<int32_t, 8> meta{t, a, d, 0, 0, 0, 0, 0};
+                Array arr(meta.data(), {8}, mx::int32);
+                auto& slot = entries[next_slot];
+                slot.take = t;
+                slot.alloc_rows = a;
+                slot.dim = d;
+                slot.arr = arr;
+                next_slot = (next_slot + 1) % entries.size();
+                return arr;
+            }
+        };
+        thread_local ParamsCache params_cache;
+        const size_t cols8 = static_cast<size_t>((dim + 7) / 8);
+        const size_t total_vec8 = static_cast<size_t>(alloc_rows) * cols8;
+        const size_t total_threads = (total_vec8 + 3u) / 4u;
+        if (total_threads <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+            const int grid_x = static_cast<int>(total_threads);
+            const int tg_x = std::min(grid_x, 256);
+            ++paged_bf16_init_dispatches;
+            return kernel({src, params_cache.get(take, alloc_rows, dim)},
+                          {{alloc_rows, dim}}, {mx::bfloat16},
+                          {grid_x, 1, 1}, {tg_x, 1, 1}, {},
+                          std::nullopt, false, {})[0];
+        }
+    }
+
+    Array page = mx::zeros({alloc_rows, dim}, mx::bfloat16);
+    return mx::slice_update(page, src, {0, 0}, {take, dim});
+}
+
 struct PagedBf16Page {
     Array rows;  // [capacity_rows, dim] BF16
     int capacity_rows = 0;
 
     PagedBf16Page(int cap_rows, int dim)
         : rows(mx::zeros({cap_rows, dim}, mx::bfloat16)), capacity_rows(cap_rows) {}
+
+    PagedBf16Page(int cap_rows, Array data)
+        : rows(std::move(data)), capacity_rows(cap_rows) {}
 
     PagedBf16Page(const PagedBf16Page& other)
         : rows(mx::copy(other.rows)), capacity_rows(other.capacity_rows) {}
@@ -451,7 +590,13 @@ public:
             throw std::invalid_argument("paged pool append shape mismatch");
         }
         const int end = length_ + count;
-        ensure_capacity(end);
+        if (max_rows_ > 0 && end > max_rows_) {
+            throw std::length_error("paged pool append exceeds max_position_embeddings");
+        }
+        const bool fused_init = ernie55_fused_page_init_enabled();
+        if (!fused_init) {
+            ensure_capacity(end);
+        }
 
         Array src_bf16 = src.dtype() == mx::bfloat16 ? src : mx::astype(src, mx::bfloat16);
         int src_off = 0;
@@ -459,6 +604,33 @@ public:
         while (src_off < count) {
             const int page_idx = dst_pos / page_rows_;
             const int page_off = dst_pos % page_rows_;
+            const bool fresh_page_write =
+                fused_init && page_off == 0 && length_ <= page_idx * page_rows_;
+            if (fresh_page_write) {
+                const bool exists = static_cast<size_t>(page_idx) < pages_.size();
+                const int alloc_rows = exists
+                    ? pages_[static_cast<size_t>(page_idx)]->capacity_rows
+                    : std::min(page_rows_,
+                               max_rows_ > 0 ? (max_rows_ - capacity_rows()) : page_rows_);
+                const int take = std::min(count - src_off, alloc_rows);
+                Array part = (src_off == 0 && take == count)
+                                 ? src_bf16
+                                 : mx::slice(src_bf16, {src_off, 0}, {src_off + take, dim_});
+                auto new_page = std::make_shared<PagedBf16Page>(
+                    alloc_rows, init_paged_bf16_page(part, alloc_rows));
+                if (exists) {
+                    pages_[static_cast<size_t>(page_idx)] = std::move(new_page);
+                } else {
+                    pages_.push_back(std::move(new_page));
+                }
+                src_off += take;
+                dst_pos += take;
+                continue;
+            }
+
+            if (static_cast<size_t>(page_idx) >= pages_.size()) {
+                ensure_capacity(dst_pos + 1);
+            }
             auto& owner = pages_[static_cast<size_t>(page_idx)];
             if (owner.use_count() > 1) {
                 owner = std::make_shared<PagedBf16Page>(*owner);

@@ -6666,6 +6666,248 @@ static void test_radix_seg_multi_tg_0ulp_and_boundaries() {
     std::cout << "[PASS] test_radix_seg_multi_tg_0ulp_and_boundaries\n";
 }
 
+// ---------------------------------------------------------------------------
+// Test: PagedBf16Pool single-pass page initialization & zero-tail invariant
+// ---------------------------------------------------------------------------
+void test_paged_bf16_pool_single_pass_page_init() {
+    std::cout << "[PASS-CHECK] PagedBf16Pool single-pass page init, 0-ULP, NaN-pool, alignment, COW...\n";
+    std::mt19937 rng(60300);
+
+    struct EnvGuard {
+        std::optional<std::string> prev;
+        EnvGuard() {
+            if (const char* v = std::getenv("VESPERFORGE_ERNIE55_FUSED_PAGE_INIT")) {
+                prev = std::string(v);
+            }
+        }
+        ~EnvGuard() {
+            if (prev.has_value()) {
+                setenv("VESPERFORGE_ERNIE55_FUSED_PAGE_INIT", prev->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_ERNIE55_FUSED_PAGE_INIT");
+            }
+        }
+    } env_guard;
+
+    auto run_pool_single = [](const Array& src, int page_rows, int max_rows, bool fused) -> Array {
+        setenv("VESPERFORGE_ERNIE55_FUSED_PAGE_INIT", fused ? "1" : "0", 1);
+        PagedBf16Pool pool(src.shape(1), page_rows, max_rows);
+        pool.append(src);
+        Array out = pool.page_ptr(0)->rows;
+        mx::eval(out);
+        return out;
+    };
+
+    // 1. Matrix of dim in {576, 128, 512, 38} x take in {1, 37, 1024, 4096}
+    //    covering both take < alloc_rows (kernel) and take == alloc_rows (direct fast path).
+    for (int dim : {576, 128, 512, 38}) {
+        const int page_rows = (dim == 512) ? 1024 : (dim == 38 ? 64 : 4096);
+        for (int take : {1, 37, 1024, 4096}) {
+            if (take > page_rows) continue;
+            Array src = rand_bf16({take, dim}, rng, 2.0f);
+            mx::eval(src);
+            const uint64_t d0 = paged_bf16_init_dispatches;
+            Array ref = run_pool_single(src, page_rows, 1048576, false);
+            const uint64_t d1 = paged_bf16_init_dispatches;
+            Array got = run_pool_single(src, page_rows, 1048576, true);
+            const uint64_t d2 = paged_bf16_init_dispatches;
+            check(d1 == d0, "ENV=0 must not dispatch fused page init kernel");
+            if (take < page_rows) {
+                check(d2 == d1 + 1, "GPU fused path must dispatch once for take < page_rows");
+            } else {
+                check(d2 == d1, "take == page_rows row-contiguous must take zero-copy fast path");
+            }
+            check(bits_equal(got, ref),
+                  "0-ULP mismatch for dim=" + std::to_string(dim) + " take=" + std::to_string(take));
+        }
+    }
+
+    // 2. Poisoned qNaN buffer reuse: verify every tail uint16 is exact 0x0000.
+    for (int dim : {576, 128, 512, 38}) {
+        const int page_rows = (dim == 512) ? 1024 : (dim == 38 ? 64 : 4096);
+        const int take = (dim == 38) ? 7 : 37;
+        {
+            std::vector<uint16_t> poison_bits(static_cast<size_t>(page_rows) * static_cast<size_t>(dim),
+                                              uint16_t{0x7FC1u});
+            Array poison = mx::view(Array(poison_bits.data(), {page_rows, dim}, mx::uint16), mx::bfloat16);
+            mx::eval(poison);
+            mx::synchronize();
+        }
+        Array src = rand_bf16({take, dim}, rng, 1.5f);
+        mx::eval(src);
+        setenv("VESPERFORGE_ERNIE55_FUSED_PAGE_INIT", "1", 1);
+        PagedBf16Pool pool(dim, page_rows, 1048576);
+        pool.append(src);
+        Array page = mx::contiguous(pool.page_ptr(0)->rows);
+        mx::eval(page);
+        Array tail_u16 = mx::view(mx::slice(page, {take, 0}, {page_rows, dim}), mx::uint16);
+        Array max_tail = mx::max(tail_u16);
+        mx::eval(max_tail);
+        check(max_tail.item<uint16_t>() == 0u,
+              "qNaN poisoned pool tail must be exact 0x0000 for dim=" + std::to_string(dim));
+    }
+
+    // 3. Special IEEE BF16 bit patterns (qNaN payloads, sNaN, +/-Inf, -0.0, +0.0, subnormals).
+    {
+        const std::vector<uint16_t> specials = {
+            0x0000u, 0x8000u, 0x0001u, 0x007Fu, 0x8001u, 0x807Fu,
+            0x7F80u, 0xFF80u, 0x7FC1u, 0x7FFFu, 0xFFC3u, 0x7F81u,
+            0x3F80u, 0xBF80u, 0x0080u, 0x7F7Fu
+        };
+        for (int dim : {576, 38}) {
+            const int take = 5;
+            const int page_rows = 16;
+            std::vector<uint16_t> bits(static_cast<size_t>(take) * static_cast<size_t>(dim));
+            for (size_t i = 0; i < bits.size(); ++i) {
+                bits[i] = specials[i % specials.size()];
+            }
+            Array src = mx::view(Array(bits.data(), {take, dim}, mx::uint16), mx::bfloat16);
+            mx::eval(src);
+            Array ref = run_pool_single(src, page_rows, 1024, false);
+            Array got = run_pool_single(src, page_rows, 1024, true);
+            check(bits_equal(got, ref),
+                  "special BF16 bit preservation failed for dim=" + std::to_string(dim));
+        }
+    }
+
+    // 4. +2B / +4B / +6B unaligned column slices and transposed non-contiguous views.
+    for (int offset_elems : {1, 2, 3}) {
+        for (int dim : {512, 38}) {
+            const int take = 9;
+            const int page_rows = 32;
+            Array base = rand_bf16({take, dim + 8}, rng, 1.0f);
+            mx::eval(base);
+            mx::synchronize();
+            Array sliced = mx::slice(base, {0, offset_elems}, {take, offset_elems + dim});
+            mx::eval(sliced);
+            mx::synchronize();
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(sliced.data<void>());
+            check((addr % 8u) == static_cast<uintptr_t>(offset_elems * 2),
+                  "expected +2B/+4B/+6B slice alignment");
+            Array ref = run_pool_single(sliced, page_rows, 1024, false);
+            Array got = run_pool_single(sliced, page_rows, 1024, true);
+            check(bits_equal(got, ref),
+                  "unaligned slice +" + std::to_string(offset_elems * 2) + "B mismatch for dim=" +
+                      std::to_string(dim));
+
+            // Full-page non-contiguous slice (take == page_rows)
+            Array full_ref = run_pool_single(sliced, take, 1024, false);
+            Array full_got = run_pool_single(sliced, take, 1024, true);
+            check(bits_equal(full_got, full_ref),
+                  "full-page unaligned slice mismatch for dim=" + std::to_string(dim));
+        }
+    }
+    for (int dim : {512, 38}) {
+        const int take = 11;
+        const int page_rows = 32;
+        Array base_t = rand_bf16({dim, take}, rng, 1.0f);
+        mx::eval(base_t);
+        Array transposed = mx::transpose(base_t);  // [take, dim], s1 != 1
+        Array ref = run_pool_single(transposed, page_rows, 1024, false);
+        Array got = run_pool_single(transposed, page_rows, 1024, true);
+        check(bits_equal(got, ref), "transposed non-contiguous mismatch for dim=" + std::to_string(dim));
+
+        Array full_ref = run_pool_single(transposed, take, 1024, false);
+        Array full_got = run_pool_single(transposed, take, 1024, true);
+        check(bits_equal(full_got, full_ref),
+              "full-page transposed mismatch for dim=" + std::to_string(dim));
+    }
+
+    // 5. Small tensor (< 8 elements) and CPU device fallback guards.
+    {
+        Array tiny = rand_bf16({1, 4}, rng, 1.0f);  // size = 4 < 8
+        mx::eval(tiny);
+        const uint64_t d0 = paged_bf16_init_dispatches;
+        Array ref = run_pool_single(tiny, 8, 64, false);
+        Array got = run_pool_single(tiny, 8, 64, true);
+        check(paged_bf16_init_dispatches == d0, "size < 8 must fall back without kernel dispatch");
+        check(bits_equal(got, ref), "size < 8 fallback 0-ULP mismatch");
+    }
+    {
+        struct DeviceGuard {
+            mx::Device prev;
+            DeviceGuard() : prev(mx::default_device()) {}
+            ~DeviceGuard() { mx::set_default_device(prev); }
+        } dev_guard;
+        mx::set_default_device(mx::Device::cpu);
+        Array src_cpu = rand_bf16({4, 32}, rng, 1.0f);
+        mx::eval(src_cpu);
+        const uint64_t d0 = paged_bf16_init_dispatches;
+        Array ref_cpu = run_pool_single(src_cpu, 16, 128, false);
+        Array got_cpu = run_pool_single(src_cpu, 16, 128, true);
+        check(paged_bf16_init_dispatches == d0, "CPU device must fall back without GPU kernel dispatch");
+        check(bits_equal(got_cpu, ref_cpu), "CPU fallback 0-ULP mismatch");
+    }
+
+    // 6. Cross-page overflow, max_rows truncation, length_error, and truncate/mark COW isolation.
+    {
+        constexpr int dim = 128;
+        constexpr int page_rows = 16;
+        constexpr int max_rows = 38;  // pages: 16, 16, 6
+        Array c0 = rand_bf16({10, dim}, rng, 1.0f);
+        Array c1 = rand_bf16({15, dim}, rng, 1.0f);  // fills page 0 [10..16), creates page 1 [0..9)
+        Array c2 = rand_bf16({13, dim}, rng, 1.0f);  // fills page 1 [9..16), creates truncated page 2 [0..6)
+        Array c_alt = rand_bf16({5, dim}, rng, 1.0f);
+        mx::eval({c0, c1, c2, c_alt});
+
+        auto build_seq = [&](bool fused) -> PagedBf16Pool {
+            setenv("VESPERFORGE_ERNIE55_FUSED_PAGE_INIT", fused ? "1" : "0", 1);
+            PagedBf16Pool p(dim, page_rows, max_rows);
+            p.append(c0);
+            p.append(c1);
+            p.append(c2);
+            return p;
+        };
+
+        PagedBf16Pool p_ref = build_seq(false);
+        PagedBf16Pool p_got = build_seq(true);
+        check(p_got.length() == 38 && p_got.page_count() == 3, "cross-page + max_rows length/pages");
+        check(p_got.page_ptr(2)->capacity_rows == 6, "final page must truncate to max_rows remainder");
+        for (size_t i = 0; i < 3; ++i) {
+            check(bits_equal(p_got.page_ptr(i)->rows, p_ref.page_ptr(i)->rows),
+                  "cross-page full page 0-ULP mismatch at page " + std::to_string(i));
+        }
+
+        // Exceeding max_rows must throw std::length_error without mutating length
+        setenv("VESPERFORGE_ERNIE55_FUSED_PAGE_INIT", "1", 1);
+        bool threw = false;
+        try {
+            p_got.append(rand_bf16({1, dim}, rng, 1.0f));
+        } catch (const std::length_error&) {
+            threw = true;
+        }
+        check(threw && p_got.length() == 38, "append past max_rows must throw std::length_error");
+
+        // Capture mark at 38, truncate back to page boundary 16, append c_alt (replaces page 1 via fused init)
+        const PagedPoolMark mark38 = p_got.capture_mark();
+        const Array orig_page1 = mx::copy(p_got.page_ptr(1)->rows);
+        mx::eval(orig_page1);
+
+        p_got.truncate(16);
+        p_got.append(c_alt);
+        check(p_got.length() == 21, "length after truncate(16) + append(5)");
+        // Verify mark38's page 1 was NOT mutated (COW isolation)
+        check(bits_equal(mark38.pages[1]->rows, orig_page1),
+              "capture_mark COW isolation violated on fresh-page replacement");
+        // Verify new page 1 has c_alt in [0..5) and exact 0x0000 in [5..16)
+        Array new_p1 = mx::contiguous(p_got.page_ptr(1)->rows);
+        mx::eval(new_p1);
+        check(bits_equal(mx::slice(new_p1, {0, 0}, {5, dim}), c_alt),
+              "replaced page 1 prefix must match c_alt");
+        Array tail_max = mx::max(mx::view(mx::slice(new_p1, {5, 0}, {16, dim}), mx::uint16));
+        mx::eval(tail_max);
+        check(tail_max.item<uint16_t>() == 0u, "replaced page 1 tail must be exact 0x0000");
+
+        // Restore mark38 and verify full pool matches p_ref at 0-ULP
+        p_got.restore_mark(mark38);
+        check(p_got.length() == 38, "restore_mark must restore length");
+        check(bits_equal(p_got.read_prefix_eval(38), p_ref.read_prefix_eval(38)),
+              "restore_mark full content must match original at 0-ULP");
+    }
+
+    std::cout << "[PASS] test_paged_bf16_pool_single_pass_page_init\n";
+}
+
 int main() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cerr << "FAIL: Metal GPU device is required\n";
@@ -6673,6 +6915,7 @@ int main() {
     }
 
     test_config_and_zero_prealloc();
+    test_paged_bf16_pool_single_pass_page_init();
     test_rope_and_hadamard_parity();
     test_vha_and_output_inv_rope();
     test_hca_c128_boundaries_and_rollback();
