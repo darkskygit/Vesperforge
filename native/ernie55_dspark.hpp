@@ -2241,7 +2241,7 @@ inline uint32_t sample_categorical(const std::vector<double>& probs, std::mt1993
 inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
                                            const Ernie55DsparkWeights& w,
                                            const Array& embed_tokens,
-                                           const LinearWeight& lm_head,
+                                           const LmHead& lm_head,
                                            const MultiMaxWeights* multimax,
                                            const Ernie55DsparkState& state,
                                            uint32_t anchor_token,
@@ -2354,7 +2354,7 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
     // 3. Draft contract + norm + reused target LM head.
     Array h_pre_norm = mhc_contract_collapse(x, w.mhc_contract, cfg, std::nullopt, opts.exact_lanes);
     Array h_normed = mx::fast::rms_norm(h_pre_norm, w.norm, cfg.rms_norm_eps);
-    Array base_logits = ernie55_linear(h_normed, lm_head, opts.exact_lanes, mx::float32);
+    Array base_logits = ernie55_head_project(h_normed, lm_head, opts.exact_lanes);
 
     const bool apply_mm = cfg.use_multimax && (multimax != nullptr);
     const bool eval_conf = opts.eval_confidence || (opts.confidence_threshold > 0.0f);
@@ -2607,7 +2607,7 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
     const Ernie55Config& cfg,
     const Ernie55DsparkWeights& w,
     const Array& embed_tokens,
-    const LinearWeight& lm_head,
+    const LmHead& lm_head,
     const MultiMaxWeights* multimax,
     std::span<const DsparkProposeLane> lanes) {
     std::vector<DsparkProposal> proposals(lanes.size());
@@ -2778,7 +2778,7 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
     // 3. Draft contract + norm + single batched LM head across all lanes.
     Array h_pre_norm = mhc_contract_collapse(x, w.mhc_contract, cfg, std::nullopt, exact_lanes);
     Array h_normed = mx::fast::rms_norm(h_pre_norm, w.norm, cfg.rms_norm_eps);
-    Array base_logits = ernie55_linear(h_normed, lm_head, exact_lanes, mx::float32);
+    Array base_logits = ernie55_head_project(h_normed, lm_head, exact_lanes);
 
     const bool apply_mm = cfg.use_multimax && (multimax != nullptr);
     std::vector<Array> step_readouts;

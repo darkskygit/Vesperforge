@@ -77,6 +77,23 @@ Ernie55Model::Ernie55Model(Ernie55Config cfg, bool with_dspark) : config(std::mo
 }
 
 void Ernie55Model::load_tensor(std::string name, Array tensor) {
+    if (name == "lm_head.weight") {
+        if (std::holds_alternative<dsv41::packed_head::PackedHead>(lm_head)) {
+            throw std::invalid_argument("duplicate ERNIE 5.5 tensor");
+        }
+        // VESPERFORGE_PACKED_HEAD=0 keeps the ERNIE head in its original format.
+        const char* packed_head = std::getenv("VESPERFORGE_PACKED_HEAD");
+        if (!config.tie_word_embeddings && !tensors_.contains(name) &&
+            tensor.ndim() == 2 && tensor.shape(0) == config.vocab_size &&
+            tensor.shape(1) == config.hidden_size &&
+            (!packed_head || std::string_view(packed_head) != "0")) {
+            if (auto packed = dsv41::packed_head::pack(tensor)) {
+                loaded_bytes_ += packed->nbytes();
+                lm_head = std::move(*packed);
+                return;
+            }
+        }
+    }
     const auto bytes = tensor.nbytes();
     if (!tensors_.try_emplace(std::move(name), std::move(tensor)).second) {
         throw std::invalid_argument("duplicate ERNIE 5.5 tensor");
@@ -152,7 +169,9 @@ void Ernie55Model::finish_weights() {
     load("model.mhc_contract.hc_head_base", contract.hc_head_base);
     load("model.mhc_contract.hc_head_scale", contract.hc_head_scale);
     load("model.norm.weight", norm);
-    linear("lm_head.weight", lm_head);
+    if (auto* dense = std::get_if<LinearWeight>(&lm_head)) {
+        linear("lm_head.weight", *dense);
+    }
     load("model.lm_head.multimax_ranges", multimax.ranges);
     load("model.lm_head.multimax_ts", multimax.ts);
     multimax.params_f32 = multimax.metal_params();
@@ -344,6 +363,18 @@ void Ernie55Model::finish_weights() {
     if (mx::default_device() == mx::Device::gpu && config.hc_mult == 4 && config.hidden_size == 4096 &&
         !layers.empty()) {
         prewarm_mhc_rows(layers.front().attention_mix, layers.front().attention_norm, contract, norm, config);
+    }
+    if (mx::default_device() == mx::Device::gpu &&
+        std::holds_alternative<dsv41::packed_head::PackedHead>(lm_head)) {
+        for (const int rows : {1, 2, 4, 7, 8, 12, 16, 28, 32}) {
+            const auto x = mx::zeros({rows, config.hidden_size}, mx::bfloat16);
+            mx::eval(ernie55_head_project(x, lm_head, true));
+        }
+        if (mx::metal::is_nax_available()) {
+            const auto x = mx::zeros({16, config.hidden_size}, mx::bfloat16);
+            mx::eval(ernie55_head_project(x, lm_head, false));
+        }
+        mx::synchronize();
     }
     bool warmed_moe = false;
     if (mx::default_device() == mx::Device::gpu) {
@@ -798,7 +829,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     }
     detail::prefill_lm_head_dispatches.fetch_add(1, std::memory_order_relaxed);
     const auto h = mhc_contract_norm(x, model.contract, model.norm, cfg, std::nullopt, head_exact);
-    const auto raw_logits = ernie55_linear(h, model.lm_head, head_exact, mx::float32);
+    const auto raw_logits = ernie55_head_project(h, model.lm_head, head_exact);
     const auto logits = verify_readout_only ? multimax_verify_readout(raw_logits, model.multimax)
                                            : multimax_apply(raw_logits, model.multimax);
     for (const auto& lane : lanes) lane.session->position_ += static_cast<int>(lane.tokens.size());

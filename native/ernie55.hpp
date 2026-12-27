@@ -37,7 +37,7 @@ struct Ernie55Model {
     Array embed_tokens{0.0f};
     MhcContractWeights contract;
     Array norm{0.0f};
-    LinearWeight lm_head;
+    LmHead lm_head;
     MultiMaxWeights multimax;
     std::optional<Ernie55DsparkWeights> dspark;
 

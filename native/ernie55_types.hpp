@@ -5,6 +5,7 @@
 // and stores routed experts as native 3D MXFP4 banks without BF16 expansion.
 
 #include "bailing_quant.hpp"
+#include "dsv41_packed_head.hpp"
 
 #include <mlx/mlx.h>
 
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace vf::ernie55 {
@@ -41,6 +43,25 @@ inline Array ernie55_linear(const Array& x, const LinearWeight& w, bool exact_la
         return vf::bailing::dense_linear_exact_metal(x, w.weight, out_dtype);
     }
     return vf::bailing::linear_project(x, w, exact_lanes, out_dtype);
+}
+
+using LmHead = std::variant<LinearWeight, dsv41::packed_head::PackedHead>;
+
+inline Array ernie55_head_project(const Array& x, const LmHead& head, bool exact_lanes) {
+    namespace packed_head = dsv41::packed_head;
+    const auto* packed = std::get_if<packed_head::PackedHead>(&head);
+    if (!packed) return ernie55_linear(x, std::get<LinearWeight>(head), exact_lanes, mx::float32);
+
+    if (packed_head::supports_gpu(*packed, x)) {
+        if (!exact_lanes && x.shape(0) >= 16 && mx::metal::is_nax_available()) {
+            return packed_head::nax(*packed, x);
+        }
+        // SIMT tiles wider exact projections without materializing the BF16 head.
+        if (exact_lanes || x.shape(0) <= 16) return packed_head::simt(*packed, x, mx::float32);
+    }
+    const auto dense = mx::default_device() == mx::Device::gpu
+        ? packed_head::unpack_gpu(*packed) : packed_head::unpack(*packed);
+    return ernie55_linear(x, LinearWeight::make_dense(dense), exact_lanes, mx::float32);
 }
 
 // VESPERFORGE_ERNIE55_FP8_PACKED_PREFILL=0 uses separate prefill matmuls.

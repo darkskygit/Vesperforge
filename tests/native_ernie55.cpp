@@ -76,8 +76,12 @@ Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100, int n
     return cfg;
 }
 
-Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100, int num_layers = 4) {
-    Ernie55Model model(fixture_config(with_dspark, max_pos, num_layers), with_dspark);
+Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100, int num_layers = 4,
+                     bool packable_head = false, bool tied_head = false) {
+    auto config = fixture_config(with_dspark, max_pos, num_layers);
+    if (packable_head) config.hidden_size = 128;
+    config.tie_word_embeddings = tied_head;
+    Ernie55Model model(std::move(config), with_dspark);
     const auto& cfg = model.config;
     std::mt19937 rng(81);
     const int d = cfg.hidden_size;
@@ -97,7 +101,18 @@ Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100, int num_layer
     };
 
     load("model.embed_tokens.weight", {cfg.vocab_size, d});
-    load("lm_head.weight", {cfg.vocab_size, d});
+    if (packable_head) {
+        Array head(mx::allocator::malloc(static_cast<size_t>(cfg.vocab_size) * d * sizeof(uint16_t)),
+                   {cfg.vocab_size, d}, mx::bfloat16);
+        auto* bits = head.data<uint16_t>();
+        for (size_t i = 0; i < head.size(); ++i) {
+            bits[i] = static_cast<uint16_t>(0x3d00 + rng() % 1024);
+        }
+        bits[13] = 0x8000;
+        model.load_tensor("lm_head.weight", std::move(head));
+    } else {
+        load("lm_head.weight", {cfg.vocab_size, d});
+    }
     load("model.mhc_contract.hc_head_fn", {cfg.mhc_flat_dim(), cfg.hc_mult}, mx::float32);
     load("model.mhc_contract.hc_head_base", {cfg.hc_mult}, mx::float32);
     model.load_tensor("model.mhc_contract.hc_head_scale", Array({0.8f}));
@@ -257,6 +272,93 @@ void identical(const Array& a, const Array& b, std::string_view label) {
         throw std::runtime_error(std::string(label));
     }
     std::cout << label << ": " << x.size() << " values at 0 ULP\n";
+}
+
+void test_packed_head() {
+    constexpr auto env = "VESPERFORGE_PACKED_HEAD";
+    const char* current = std::getenv(env);
+    const auto saved = current ? std::optional<std::string>(current) : std::nullopt;
+    unsetenv(env);
+    namespace head = vf::dsv41::packed_head;
+    auto packed = fixture(false, 1100, 4, true);
+    check(std::holds_alternative<head::PackedHead>(packed.lm_head), "eligible head packs by default");
+    auto tied = fixture(false, 1100, 4, true, true);
+    check(std::holds_alternative<LinearWeight>(tied.lm_head), "tied head must stay dense");
+    setenv(env, "0", 1);
+    auto stock = fixture(false, 1100, 4, true);
+    check(std::holds_alternative<LinearWeight>(stock.lm_head), "packed head control must keep BF16 weights");
+    unsetenv(env);
+    check(stock.weight_bytes() - packed.weight_bytes() ==
+              std::get<LinearWeight>(stock.lm_head).nbytes() -
+                  std::get<head::PackedHead>(packed.lm_head).nbytes(),
+          "model must account for exactly the packed head saving");
+
+    const int k = packed.config.hidden_size;
+    const int n = packed.config.vocab_size;
+    for (int rows = 1; rows <= 33; ++rows) {
+        std::mt19937 rng(191);
+        std::vector<uint16_t> values(2 + size_t(rows) * k);
+        for (auto& bits : values) {
+            bits = static_cast<uint16_t>(0x3c00 + rng() % 768);
+            if (rng() & 2) bits |= 0x8000;
+        }
+        const auto backing = mx::view(Array(values.data(), {static_cast<int>(values.size())},
+                                                mx::uint16), mx::bfloat16);
+        const auto x = mx::reshape(mx::slice(backing, {2}, {2 + rows * k}), {rows, k});
+        mx::eval(x);
+        check(x.offset() == 4, "packed head fixture must have a 4-byte offset");
+        identical(ernie55_head_project(x, stock.lm_head, true),
+                  ernie55_head_project(x, packed.lm_head, true), "packed head GPU parity");
+        if (rows == 1) {
+            mx::set_default_device(mx::Device::cpu);
+            identical(ernie55_head_project(x, stock.lm_head, true),
+                      ernie55_head_project(x, packed.lm_head, true), "packed head CPU parity");
+            mx::set_default_device(mx::Device::gpu);
+        }
+
+        if (rows >= 16 && mx::metal::is_nax_available()) {
+            const auto& w = std::get<head::PackedHead>(packed.lm_head);
+            identical(head::nax(w, x), ernie55_head_project(x, packed.lm_head, false),
+                      "packed head NAX dispatch");
+        }
+        if (rows != 4) continue;
+        values[2] = 0x7fc0;
+        values[2 + k] = 0x7f80;
+        values[2 + 2 * k] = 0xff80;
+        const auto poisoned = mx::view(
+            Array(values.data() + 2, {rows, k}, mx::uint16), mx::bfloat16);
+        const auto a = ernie55_head_project(poisoned, stock.lm_head, true);
+        const auto b = ernie55_head_project(poisoned, packed.lm_head, true);
+        mx::eval(a, b);
+        for (int row = 0; row < 3; ++row) {
+            const auto pair = mx::concatenate({slice(poisoned, row, row + 1), slice(x, 3, 4)}, 0);
+            const auto narrow = ernie55_head_project(pair, packed.lm_head, true);
+            mx::eval(narrow);
+            for (int i = 0; i < n; ++i) {
+                const float expected = a.data<float>()[row * n + i];
+                const float actual = narrow.data<float>()[i];
+                check(std::isnan(expected) ? std::isnan(actual) : actual == expected,
+                      "narrow packed head must preserve nonfinite classification and sign");
+            }
+            identical(slice(narrow, 1, 2), slice(a, 3, 4), "packed head must isolate nonfinite rows");
+        }
+        for (int i = 0; i < 3 * n; ++i) {
+            const float expected = a.data<float>()[i];
+            const float actual = b.data<float>()[i];
+            if (i < n) {
+                check(std::isnan(expected) && std::isnan(actual), "packed head must preserve qNaN");
+            } else {
+                const auto inf = std::numeric_limits<float>::infinity();
+                const float value = i < 2 * n ? inf : -inf;
+                check(expected == value && actual == value, "packed head must preserve signed infinity");
+            }
+        }
+        identical(slice(a, 3, rows), slice(b, 3, rows), "packed head nonfinite row isolation");
+        identical(slice(b, 3, rows), ernie55_head_project(slice(x, 3, rows), stock.lm_head, true),
+                  "nonfinite inputs must leave other rows unchanged");
+    }
+    if (saved) setenv(env, saved->c_str(), 1);
+    else unsetenv(env);
 }
 
 void test_trunk() {
@@ -1033,6 +1135,7 @@ void test_wide_cohort_exact_verify_parity() {
 int main() {
     mx::set_default_device(mx::Device::gpu);
     try {
+        test_packed_head();
         test_trunk();
         test_nax_prefill_parity();
         test_dspark_end_to_end();
