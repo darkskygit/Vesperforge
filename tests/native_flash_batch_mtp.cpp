@@ -1588,9 +1588,231 @@ int run_wide_qsa(const Geo& g) {
     return 0;
 }
 
+struct ScopedSinglePassGroupEnv {
+    std::string saved;
+    bool had = false;
+    explicit ScopedSinglePassGroupEnv(const char* value) {
+        if (const char* prev = std::getenv("VESPERFORGE_FLASH_BATCH_QSA_SINGLE_PASS_GROUP")) {
+            had = true;
+            saved = prev;
+        }
+        if (value) {
+            setenv("VESPERFORGE_FLASH_BATCH_QSA_SINGLE_PASS_GROUP", value, 1);
+        } else {
+            unsetenv("VESPERFORGE_FLASH_BATCH_QSA_SINGLE_PASS_GROUP");
+        }
+    }
+    ~ScopedSinglePassGroupEnv() {
+        if (had) {
+            setenv("VESPERFORGE_FLASH_BATCH_QSA_SINGLE_PASS_GROUP", saved.c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_FLASH_BATCH_QSA_SINGLE_PASS_GROUP");
+        }
+    }
+};
+
+Array unaligned_bf16_slice(const mx::Shape& shape, int elem_shift, uint64_t seed) {
+    int total = 1;
+    for (int d : shape) {
+        total *= d;
+    }
+    auto flat = normal({total + elem_shift}, seed, 1.0f);
+    mx::eval(flat);
+    auto sliced = mx::reshape(mx::slice(flat, {elem_shift}, {elem_shift + total}), shape);
+    mx::eval(sliced);
+    return sliced;
+}
+
+void check_flash_batch_qsa_single_pass() {
+    namespace fb = vf::flash_batch_qsa;
+    namespace qid = vf::qsa_indexed_decode;
+    auto run_pair = [](std::span<const Array> q, std::span<const Array> k, std::span<const Array> v,
+                       std::span<const Array> idx, int rpl, const Array* packed = nullptr,
+                       const Array* q_packed = nullptr) {
+        Array grouped_out(0), fallback_out(0);
+        {
+            ScopedSinglePassGroupEnv env(nullptr);
+            CHECK(fb::single_pass_grouped_enabled(), "grouped single pass should be enabled by default");
+            grouped_out = fb::launch_single_pass(q, k, v, idx, rpl, packed, q_packed);
+            mx::eval(grouped_out);
+        }
+        {
+            ScopedSinglePassGroupEnv env("1");
+            CHECK(!fb::single_pass_grouped_enabled(), "ENV=1 must disable grouped single pass");
+            fallback_out = fb::launch_single_pass(q, k, v, idx, rpl, packed, q_packed);
+            mx::eval(fallback_out);
+        }
+        CHECK(qid::same_bits(grouped_out, fallback_out),
+              "grouped single pass differs from ENV=1 fallback (rows=%zu, heads=%d, rpl=%d)",
+              q.size(), q[0].shape(1), rpl);
+        for (size_t r = 0; r < q.size(); ++r) {
+            const size_t cache = r / static_cast<size_t>(rpl);
+            auto row_out = mx::contiguous(mx::slice(grouped_out, {static_cast<int>(r), 0, 0},
+                                                    {static_cast<int>(r) + 1, q[0].shape(1), 256}));
+            auto one_lane = qid::launch_single_pass(q[r], k[cache], v[cache], idx[r]);
+            mx::eval(row_out, one_lane);
+            CHECK(qid::same_bits(row_out, one_lane),
+                  "grouped single pass row %zu differs from one-lane single pass (heads=%d, rpl=%d)",
+                  r, q[0].shape(1), rpl);
+            if (qid::stock_single_pass() && qid::supports(q[r], k[cache], v[cache], idx[r])) {
+                auto stock = qid::stock_attention(q[r], k[cache], v[cache], idx[r]);
+                mx::eval(stock);
+                CHECK(qid::same_bits(row_out, stock),
+                      "grouped single pass row %zu differs from stock attention (heads=%d, rpl=%d)",
+                      r, q[0].shape(1), rpl);
+            }
+        }
+        return grouped_out;
+    };
+
+    // 1. rpl in {1, 2, 4, 6, 8} x GQA in {3, 5, 8, 12} (divisible and non-divisible).
+    for (const int gqa : {3, 5, 8, 12}) {
+        const int heads = qid::kv_heads * gqa;
+        for (const auto& [kv_lanes, rpl] :
+             std::array<std::pair<int, int>, 5>{{{2, 1}, {2, 2}, {1, 4}, {1, 6}, {1, 8}}}) {
+            const int rows = kv_lanes * rpl;
+            constexpr int keys = 4200;
+            std::vector<Array> q, k, v, idx, pad;
+            for (int lane = 0; lane < kv_lanes; ++lane) {
+                auto kc = normal({2, keys + 32, 256}, 1100 + gqa * 17 + lane, 1.0f);
+                auto vc = normal({2, keys + 32, 256}, 1200 + gqa * 17 + lane, 1.0f);
+                k.push_back(mx::slice(kc, {0, 0, 0}, {2, keys, 256}));
+                v.push_back(mx::slice(vc, {0, 0, 0}, {2, keys, 256}));
+            }
+            for (int r = 0; r < rows; ++r) {
+                const int count = 2048 + (r % 4);
+                q.push_back(normal({1, heads, 256}, 1300 + gqa * 31 + rpl * 11 + r, 1.0f));
+                auto ids = mx::reshape(mx::arange(r, r + 2 * count, 2, mx::int32), {1, count});
+                idx.push_back(ids);
+                pad.push_back(count == fb::token_slots
+                    ? ids
+                    : mx::concatenate({ids, mx::full({1, fb::token_slots - count}, -1, mx::int32)}, 1));
+            }
+            auto packed = mx::contiguous(mx::concatenate(pad, 0));
+            mx::eval(packed);
+            (void)run_pair(q, k, v, idx, rpl, nullptr, nullptr);
+            (void)run_pair(q, k, v, idx, rpl, &packed, nullptr);
+        }
+    }
+
+    // 2. +2B and +4B row-contiguous non-16B-aligned slices across q_packed, k, and v.
+    for (const int elem_shift : {1, 2}) {
+        const int64_t expected_offset = static_cast<int64_t>(elem_shift) * 2;
+        for (const int heads : {10, 24}) {
+            constexpr int kv_lanes = 2, rpl = 2, rows = kv_lanes * rpl, keys = 2100;
+            auto q_packed = unaligned_bf16_slice({rows, heads, 256}, elem_shift, 1500 + heads);
+            CHECK(q_packed.flags().row_contiguous && q_packed.offset() == expected_offset,
+                  "q_packed unaligned invariant failed shift=%d off=%lld",
+                  elem_shift, static_cast<long long>(q_packed.offset()));
+            std::vector<Array> q, k, v, idx;
+            for (int lane = 0; lane < kv_lanes; ++lane) {
+                auto ku = unaligned_bf16_slice({2, keys, 256}, elem_shift, 1600 + heads + lane);
+                auto vu = unaligned_bf16_slice({2, keys, 256}, elem_shift, 1700 + heads + lane);
+                CHECK(ku.flags().row_contiguous && ku.offset() == expected_offset &&
+                      vu.flags().row_contiguous && vu.offset() == expected_offset,
+                      "k/v unaligned invariant failed shift=%d off=%lld/%lld",
+                      elem_shift, static_cast<long long>(ku.offset()), static_cast<long long>(vu.offset()));
+                k.push_back(std::move(ku));
+                v.push_back(std::move(vu));
+            }
+            for (int r = 0; r < rows; ++r) {
+                const int count = 2048 + (r % 4);
+                q.push_back(mx::contiguous(mx::slice(q_packed, {r, 0, 0}, {r + 1, heads, 256})));
+                idx.push_back(mx::reshape(mx::arange(0, count, 1, mx::int32), {1, count}));
+            }
+            (void)run_pair(q, k, v, idx, rpl, nullptr, &q_packed);
+        }
+    }
+
+    // 3. qNaN / +/-Inf / -0.0 / subnormal rows and sibling head isolation.
+    {
+        constexpr int kv_lanes = 2, rpl = 2, rows = kv_lanes * rpl, heads = 24, kv_rows = 64;
+        std::vector<Array> q, k, v, idx;
+        for (int lane = 0; lane < kv_lanes; ++lane) {
+            std::vector<uint16_t> k_bits(2 * kv_rows * 256, 0x3b80u);
+            std::vector<uint16_t> v_bits(2 * kv_rows * 256, 0x3b80u);
+            auto set_row = [](std::vector<uint16_t>& buf, int kv, int row, uint16_t val) {
+                for (int d = 0; d < 256; ++d) {
+                    buf[(kv * kv_rows + row) * 256 + d] = val;
+                }
+            };
+            // Poison unselected rows with qNaN and +/-Inf.
+            set_row(k_bits, 0, 0, 0x7fc0u);
+            set_row(v_bits, 0, 0, 0x7fc0u);
+            set_row(k_bits, 1, 1, 0x7f80u);
+            set_row(v_bits, 1, 1, 0xff80u);
+            // Put -0.0 and BF16 subnormals on selected rows.
+            set_row(k_bits, 0, 2, 0x8000u);
+            set_row(v_bits, 0, 2, 0x8000u);
+            set_row(k_bits, 0, 3, 0x0001u);
+            set_row(v_bits, 0, 3, 0x0001u);
+            set_row(k_bits, 1, 3, 0x8001u);
+            set_row(v_bits, 1, 3, 0x0002u);
+            auto k_sp = mx::view(Array(k_bits.data(), {2, kv_rows, 256}, mx::uint16), mx::bfloat16);
+            auto v_sp = mx::view(Array(v_bits.data(), {2, kv_rows, 256}, mx::uint16), mx::bfloat16);
+            mx::eval(k_sp, v_sp);
+            k.push_back(std::move(k_sp));
+            v.push_back(std::move(v_sp));
+        }
+        std::vector<int32_t> sel;
+        for (int r = 2; r < 35; ++r) {
+            sel.push_back(r);
+        }
+        for (int r = 0; r < rows; ++r) {
+            std::vector<uint16_t> q_bits(heads * 256, 0x3c00u);
+            if (r == 0) {
+                // Poison head 0 (qNaN), head 2 (+Inf), head 12 (-Inf); keep sibling heads 1, 3, 13, 23 finite.
+                for (int d = 0; d < 256; ++d) {
+                    q_bits[0 * 256 + d] = 0x7fc0u;
+                    q_bits[2 * 256 + d] = 0x7f80u;
+                    q_bits[12 * 256 + d] = 0xff80u;
+                    q_bits[1 * 256 + d] = (d & 1) ? 0x8000u : 0x0001u;
+                }
+            }
+            auto q_sp = mx::view(Array(q_bits.data(), {1, heads, 256}, mx::uint16), mx::bfloat16);
+            auto ids_sp = Array(sel.data(), {1, static_cast<int>(sel.size())}, mx::int32);
+            mx::eval(q_sp, ids_sp);
+            q.push_back(std::move(q_sp));
+            idx.push_back(std::move(ids_sp));
+        }
+        auto out = mx::astype(run_pair(q, k, v, idx, rpl), mx::float32);
+        mx::eval(out);
+        const float* ptr = out.data<float>();
+        for (int finite_head : {1, 3, 13, 23}) {
+            for (int d = 0; d < 256; ++d) {
+                CHECK(std::isfinite(ptr[finite_head * 256 + d]),
+                      "sibling head %d polluted at d=%d", finite_head, d);
+            }
+        }
+        for (int r = 1; r < rows; ++r) {
+            for (int h = 0; h < heads; ++h) {
+                for (int d = 0; d < 256; ++d) {
+                    CHECK(std::isfinite(ptr[(r * heads + h) * 256 + d]),
+                          "sibling row %d head %d polluted at d=%d", r, h, d);
+                }
+            }
+        }
+    }
+
+    // 4. Prewarm hits without polluting call counters.
+    {
+        const auto saved_select = fb::select_calls;
+        const auto saved_attn = fb::attention_calls;
+        const auto saved_gate = fb::gate_calls;
+        fb::prewarm(true, 16);
+        fb::prewarm(true, 24);
+        CHECK(fb::select_calls == saved_select && fb::attention_calls == saved_attn &&
+              fb::gate_calls == saved_gate,
+              "flash_batch_qsa::prewarm polluted call counters");
+        CHECK(fb::launches(16) && fb::launches(24), "flash_batch_qsa::launches failed after prewarm");
+    }
+    std::printf("   grouped single-pass attention: rpl 1/2/4/6/8, GQA 3/5/8/12, +2B/+4B, special values, prewarm PASS\n");
+}
+
 int run_qsa(const Geo& g, int ctx) {
     mx::set_default_device(mx::Device::gpu);
     mx::set_cache_limit(size_t{512} << 20);
+    check_flash_batch_qsa_single_pass();
     // K1: selector. Lanes of different lengths and tails, random and tied scores.
     for (int lanes : {2, 3, 4}) {
         for (int base : {600, 4097, 50001, 70000}) {
