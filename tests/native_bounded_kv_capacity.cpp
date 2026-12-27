@@ -4,8 +4,10 @@
 
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace {
@@ -32,6 +34,23 @@ static_assert(kv_capacity(131073, 1048576) == 196608);
 static_assert(kv_capacity(524287, 1048576) == 524288);
 static_assert(kv_capacity(524288, 1048576) == 1048576);
 static_assert(kv_capacity(1048576, 1048576) == 1048576);
+
+static_assert(attention_detail::index_bank_capacity(1, 1048576) == 256);
+static_assert(attention_detail::index_bank_capacity(256, 1048576) == 256);
+static_assert(attention_detail::index_bank_capacity(257, 1048576) == 512);
+static_assert(attention_detail::index_bank_capacity(1024, 1048576) == 1024);
+static_assert(attention_detail::index_bank_capacity(16384, 1048576) == 16384);
+static_assert(attention_detail::index_bank_capacity(16385, 1048576) == 32768);
+static_assert(attention_detail::index_bank_capacity(49152, 1048576) == 49152);
+static_assert(attention_detail::index_bank_capacity(50000, 1048576) == 65536);
+static_assert(attention_detail::index_bank_capacity(245760, 1048576) == 245760);
+static_assert(attention_detail::index_bank_capacity(245761, 1048576) == 262144);
+static_assert(attention_detail::index_bank_capacity(262144, 1048576) == 262144);
+static_assert(attention_detail::index_bank_capacity(16385, limit) == 16416);
+static_assert(attention_detail::index_bank_capacity(1, 100) == 25);
+static_assert(attention_detail::index_bank_capacity(30, 100) == 30);
+static_assert(attention_detail::index_bank_capacity(16385, 0) == 32768);
+static_assert(attention_detail::index_bank_capacity(245761, 0) == 262144);
 
 Array stock_grow(const Array& old, const Array& block, int past, int capacity) {
     auto prefix = attention_detail::kv_prefix(old, past);
@@ -194,6 +213,219 @@ void check_segmented_1m_and_rollback() {
     auto expected = attention_detail::append_kv(unbounded, retry, cache.kv_length, true, 0);
     assert(glm_g6::same_bits(after, expected));
 }
+
+struct ScopedIndexGrowEnv {
+    std::optional<std::string> prior;
+    explicit ScopedIndexGrowEnv(const char* value) {
+        if (const char* cur = std::getenv("VESPERFORGE_QSA_FUSED_INDEX_GROW")) {
+            prior = cur;
+        }
+        setenv("VESPERFORGE_QSA_FUSED_INDEX_GROW", value, 1);
+    }
+    ~ScopedIndexGrowEnv() {
+        if (prior) {
+            setenv("VESPERFORGE_QSA_FUSED_INDEX_GROW", prior->c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_QSA_FUSED_INDEX_GROW");
+        }
+    }
+};
+
+void check_index_bank_grow_parity(mx::Device device) {
+    mx::set_default_device(device);
+    constexpr int old_rows = 12, add_rows = 5, D = attention_detail::index_head_dim;
+    std::vector<uint16_t> old_bits(size_t(old_rows) * (D + 4), 0x3f80);
+    for (size_t i = 0; i < old_bits.size(); ++i) {
+        old_bits[i] = static_cast<uint16_t>(0x3c00 + (i * 29) % 1024);
+    }
+    old_bits[2] = 0x7fc7;  // qNaN payload
+    old_bits[3] = 0x7f80;  // +Inf
+    old_bits[4] = 0xff80;  // -Inf
+    old_bits[5] = 0x8000;  // -0.0
+    old_bits[6] = 0x7fe1;  // qNaN payload 2
+    auto old_base = mx::view(Array(old_bits.begin(), {old_rows, D + 4}, mx::uint16), mx::bfloat16);
+    auto old_slice = mx::slice(old_base, {0, 2}, {old_rows, 2 + D});
+
+    std::vector<uint16_t> add_bits(size_t(add_rows) * (D + 4), 0x4000);
+    for (size_t i = 0; i < add_bits.size(); ++i) {
+        add_bits[i] = static_cast<uint16_t>(0x3e00 + (i * 17) % 1024);
+    }
+    add_bits[2] = 0x7fd3;  // qNaN
+    add_bits[3] = 0x8000;  // -0.0
+    add_bits[4] = 0xff80;  // -Inf
+    add_bits[5] = 0x7f80;  // +Inf
+    auto add_base = mx::view(Array(add_bits.begin(), {add_rows, D + 4}, mx::uint16), mx::bfloat16);
+    auto add_slice = mx::slice(add_base, {0, 2}, {add_rows, 2 + D});
+    mx::eval(old_slice, add_slice);
+    assert(old_slice.offset() == 4 && add_slice.offset() == 4);
+
+    AttentionCache fused, stock;
+    fused.max_capacity = 1048576;
+    stock.max_capacity = 1048576;
+    fused.index_keys = old_slice;
+    fused.index_bank_rows = old_rows;
+    stock.index_keys = old_slice;
+    stock.index_bank_rows = old_rows;
+
+    const auto grows0 = qsa_singleton::bank_grows;
+    const auto updates0 = qsa_singleton::bank_updates;
+    {
+        ScopedIndexGrowEnv env("1");
+        attention_detail::append_pooled_index(fused, add_slice, true);
+    }
+    assert(qsa_singleton::bank_grows == grows0 + 1);
+    assert(qsa_singleton::bank_updates == updates0 + 1);
+    assert(fused.index_bank_rows == old_rows + add_rows);
+    assert(fused.index_keys->shape(0) == 256);
+
+    // Second append fits inside 256 blocks: in-place update without growing.
+    auto inplace_rows = mx::slice(add_slice, {0, 0}, {3, D});
+    {
+        ScopedIndexGrowEnv env("1");
+        attention_detail::append_pooled_index(fused, inplace_rows, true);
+    }
+    assert(qsa_singleton::bank_grows == grows0 + 1);
+    assert(qsa_singleton::bank_updates == updates0 + 2);
+    assert(fused.index_bank_rows == old_rows + add_rows + 3);
+
+    {
+        ScopedIndexGrowEnv env("0");
+        attention_detail::append_pooled_index(stock, add_slice, true);
+        assert(stock.index_keys->shape(0) == 262144);
+        attention_detail::append_pooled_index(stock, inplace_rows, true);
+    }
+    assert(qsa_singleton::bank_grows == grows0 + 2);
+    assert(qsa_singleton::bank_updates == updates0 + 4);
+    assert(glm_g6::same_bits(attention_detail::index_prefix(fused),
+                             attention_detail::index_prefix(stock)));
+    const auto tail = mx::slice(*fused.index_keys, {fused.index_bank_rows, 0},
+                                {fused.index_keys->shape(0), D});
+    assert(glm_g6::same_bits(tail, mx::zeros(tail.shape(), tail.dtype())));
+}
+
+size_t layered_index_growth_peak(bool fused) {
+    constexpr int layers = 17, past = 16384, cap_tokens = 131072;
+    constexpr int D = attention_detail::index_head_dim;
+    std::vector<AttentionCache> caches(layers);
+    for (int i = 0; i < layers; ++i) {
+        caches[i].max_capacity = cap_tokens;
+        auto seed = mx::full({past, D}, Array(float(i + 1) * 0.01f), mx::bfloat16);
+        caches[i].index_keys = mx::contiguous(seed);
+        caches[i].index_bank_rows = past;
+        mx::eval(*caches[i].index_keys);
+    }
+    mx::synchronize();
+    mx::reset_peak_memory();
+    const auto block = mx::zeros({1, D}, mx::bfloat16);
+    std::vector<Array> roots;
+    roots.reserve(layers);
+    {
+        ScopedIndexGrowEnv env(fused ? "1" : "0");
+        for (auto& cache : caches) {
+            attention_detail::append_pooled_index(cache, block, true);
+            roots.push_back(*cache.index_keys);
+        }
+    }
+    mx::eval(roots);
+    mx::synchronize();
+    return mx::get_peak_memory();
+}
+
+void check_index_bank_bounds_and_rollback() {
+    mx::set_default_device(mx::Device::gpu);
+    constexpr int one_m = 1048576;
+    constexpr int D = attention_detail::index_head_dim;
+    constexpr size_t row_bytes = size_t(D) * 2;  // bfloat16
+
+    auto make_rows = [](int rows, uint16_t salt) {
+        std::vector<uint16_t> bits(size_t(rows) * D);
+        for (size_t i = 0; i < bits.size(); ++i) {
+            bits[i] = static_cast<uint16_t>(0x3d00 + (i * 19 + salt) % 1024);
+        }
+        if (!bits.empty()) bits[0] = 0x7fc9;
+        if (bits.size() > 1) bits[1] = 0x8000;
+        return mx::view(Array(bits.begin(), {rows, D}, mx::uint16), mx::bfloat16);
+    };
+
+    // 4K / 64K / 200K allocated_bytes upper bounds under max_capacity = 1M.
+    {
+        ScopedIndexGrowEnv env("1");
+        AttentionCache cache;
+        cache.max_capacity = one_m;
+
+        // 4K tokens = 1024 blocks -> capacity 1024 (256 KiB).
+        attention_detail::append_pooled_index(cache, mx::zeros({1024, D}, mx::bfloat16), true);
+        assert(cache.index_keys->shape(0) == 1024);
+        assert(cache.index_keys->nbytes() == 1024 * row_bytes);
+
+        // 64K tokens = 16384 blocks -> capacity 16384 (4 MiB).
+        attention_detail::append_pooled_index(cache, mx::zeros({16384 - 1024, D}, mx::bfloat16), true);
+        assert(cache.index_keys->shape(0) == 16384);
+        assert(cache.index_keys->nbytes() == 16384 * row_bytes);
+
+        // 200K tokens = 50000 blocks -> capacity 65536 (16 MiB).
+        attention_detail::append_pooled_index(cache, mx::zeros({50000 - 16384, D}, mx::bfloat16), true);
+        assert(cache.index_keys->shape(0) == 65536);
+        assert(cache.index_keys->nbytes() == 65536 * row_bytes);
+    }
+
+    // Rollback truncation + cross-slab grow + zero tail + ENV=0 parity.
+    {
+        AttentionCache fused, stock;
+        fused.max_capacity = one_m;
+        stock.max_capacity = one_m;
+        auto b1 = make_rows(200, 1);
+        {
+            ScopedIndexGrowEnv env("1");
+            attention_detail::append_pooled_index(fused, b1, true);
+        }
+        {
+            ScopedIndexGrowEnv env("0");
+            attention_detail::append_pooled_index(stock, b1, true);
+        }
+        assert(fused.index_keys->shape(0) == 256);
+        assert(stock.index_keys->shape(0) == 262144);
+
+        const auto mark_fused = transaction::capture(fused);
+        const auto mark_stock = transaction::capture(stock);
+        auto spec = make_rows(50, 77);
+        {
+            ScopedIndexGrowEnv env("1");
+            attention_detail::append_pooled_index(fused, spec, true);
+        }
+        {
+            ScopedIndexGrowEnv env("0");
+            attention_detail::append_pooled_index(stock, spec, true);
+        }
+        const auto fused_id = transaction::buffer_identity(fused.index_keys);
+        transaction::restore(fused, mark_fused);
+        transaction::restore(stock, mark_stock);
+        assert(transaction::buffer_identity(fused.index_keys) == fused_id);
+        assert(fused.index_bank_rows == 200);
+        assert(stock.index_bank_rows == 200);
+
+        auto b2 = make_rows(100, 33);
+        {
+            ScopedIndexGrowEnv env("1");
+            attention_detail::append_pooled_index(fused, b2, true);
+        }
+        {
+            ScopedIndexGrowEnv env("0");
+            attention_detail::append_pooled_index(stock, b2, true);
+        }
+        assert(fused.index_keys->shape(0) == 512);
+        assert(fused.index_bank_rows == 300);
+        assert(glm_g6::same_bits(attention_detail::index_prefix(fused),
+                                 attention_detail::index_prefix(stock)));
+        const auto tail = mx::slice(*fused.index_keys, {300, 0}, {512, D});
+        assert(glm_g6::same_bits(tail, mx::zeros(tail.shape(), tail.dtype())));
+    }
+
+    const auto stock_peak = layered_index_growth_peak(false);
+    const auto fused_peak = layered_index_growth_peak(true);
+    assert(fused_peak < stock_peak);
+    std::cout << "layered index growth peak bytes " << stock_peak << " -> " << fused_peak << "\n";
+}
 }  // namespace
 
 int main() {
@@ -221,5 +453,8 @@ int main() {
     check_rows(limit, 65536);
     check_rows((limit + glm53::pool_width - 1) / glm53::pool_width, 16384);
     check_segmented_1m_and_rollback();
+    check_index_bank_grow_parity(mx::Device::cpu);
+    check_index_bank_grow_parity(mx::Device::gpu);
+    check_index_bank_bounds_and_rollback();
     std::cout << "bounded KV capacity and active-prefix bits match expectations\n";
 }

@@ -1700,6 +1700,37 @@ inline Array gated_delta(const Weights& weights, const std::string& prefix,
         ? mx::depends({projected}, {*cache.conv_tail})[0] : projected;
 }
 
+inline Array kv_grow_append(const std::optional<Array>& old, const Array& block, int past,
+                            int capacity);
+
+// Set VESPERFORGE_QSA_FUSED_INDEX_GROW=0 to fall back to stock index bank allocation.
+inline bool fused_index_grow_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_QSA_FUSED_INDEX_GROW");
+    return !value || std::string_view(value) != "0";
+}
+
+// Grow pooled index banks by powers of two from 256 to 16384 blocks (64K tokens), then in
+// fixed 16384-block slabs clamped to max_capacity blocks when bounded.
+inline constexpr int index_bank_capacity(int end, int max_capacity) {
+    constexpr int min_blocks = 256;
+    constexpr uint64_t slab_blocks = 16384;
+    const uint64_t safe_end = static_cast<uint64_t>(std::max(end, 1));
+    const uint64_t growth = safe_end <= slab_blocks
+        ? static_cast<uint64_t>(std::bit_ceil(static_cast<unsigned>(std::max(end, min_blocks))))
+        : ((safe_end + slab_blocks - 1) / slab_blocks) * slab_blocks;
+    if (max_capacity > 0) {
+        const uint64_t limit_blocks =
+            static_cast<uint64_t>(std::max(end, (max_capacity - 1) / block_size + 1));
+        if (growth > limit_blocks) {
+            return static_cast<int>(limit_blocks);
+        }
+    }
+    if (growth > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        throw std::length_error("index bank capacity is too large");
+    }
+    return static_cast<int>(growth);
+}
+
 inline Array index_prefix(const AttentionCache& cache) {
     const auto& bank = *cache.index_keys;
     if (!cache.index_bank_rows || cache.index_bank_rows == bank.shape(0)) {
@@ -1720,18 +1751,35 @@ inline void append_pooled_index(AttentionCache& cache, const Array& pooled, bool
     }
     const int end = start + pooled.shape(0);
     if (!cache.index_keys || !cache.index_bank_rows || cache.index_keys->shape(0) < end) {
-        constexpr int growth_blocks = 256;
-        const int capacity = cache.max_capacity > 0
-            ? std::max(end, (cache.max_capacity - 1) / block_size + 1)
-            : ((end + growth_blocks - 1) / growth_blocks) * growth_blocks;
-        auto grown = mx::zeros({capacity, index_head_dim}, block.dtype());
-        if (start) {
-            grown = mx::slice_update(grown, index_prefix(cache), {0, 0}, {start, index_head_dim});
+        if (fused_index_grow_enabled()) {
+            const int capacity = index_bank_capacity(end, cache.max_capacity);
+            const bool replacing = cache.index_keys.has_value();
+            std::optional<Array> old;
+            if (start > 0) {
+                old = mx::expand_dims(*cache.index_keys, 0);
+            }
+            auto grown = kv_grow_append(old, mx::expand_dims(block, 0), start, capacity);
+            cache.index_keys = mx::squeeze(std::move(grown), 0);
+            // Retire the old bank before advancing to the next layer.
+            if (replacing && capacity >= 16384 && mx::default_device() == mx::Device::gpu) {
+                mx::eval(*cache.index_keys);
+            }
+            ++qsa_singleton::bank_grows;
+        } else {
+            constexpr int growth_blocks = 256;
+            const int capacity = cache.max_capacity > 0
+                ? std::max(end, (cache.max_capacity - 1) / block_size + 1)
+                : ((end + growth_blocks - 1) / growth_blocks) * growth_blocks;
+            auto grown = mx::zeros({capacity, index_head_dim}, block.dtype());
+            if (start) {
+                grown = mx::slice_update(grown, index_prefix(cache), {0, 0}, {start, index_head_dim});
+            }
+            cache.index_keys = mx::slice_update(grown, block, {start, 0}, {end, index_head_dim});
+            ++qsa_singleton::bank_grows;
         }
-        cache.index_keys = std::move(grown);
-        ++qsa_singleton::bank_grows;
+    } else {
+        cache.index_keys = mx::slice_update(*cache.index_keys, block, {start, 0}, {end, index_head_dim});
     }
-    cache.index_keys = mx::slice_update(*cache.index_keys, block, {start, 0}, {end, index_head_dim});
     cache.index_bank_rows = end;
     ++qsa_singleton::bank_updates;
 }
