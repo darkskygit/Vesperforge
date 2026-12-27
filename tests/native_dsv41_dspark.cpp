@@ -3202,12 +3202,14 @@ void test_dspark_fold_tap_and_cohort_preslice_checks() {
     //    Trellis (oQ?h) + Affine (oQ?e) + BF16, offset()==4u taps, heterogeneous ring lengths,
     //    prefix qNaN/Inf isolation, ENV=0 bypass, and CPU fallback (+0 counters).
     auto add_trellis_proj = [](Weights& weights, const std::string& key, int out_dim, int in_dim,
-                               TrellisCode code, uint32_t seed) {
+                               TrellisCode code, uint32_t seed, int rot = 128, const Array* shared_sign = nullptr) {
         const int twidth = static_cast<int>(code);
         auto words = mx::random::randint(0, 1 << 30, {out_dim, (in_dim * twidth) / 256},
                                          mx::uint32, mx::random::key(seed));
         auto rscale = mx::random::uniform(0.01f, 0.03f, {out_dim}, mx::float32, mx::random::key(seed + 1));
-        auto isign = mx::random::randint(0, 1 << 30, {in_dim / 128, 4}, mx::uint32, mx::random::key(seed + 2));
+        auto isign = shared_sign ? *shared_sign
+            : mx::random::randint(0, 1 << 30, {in_dim / rot, rot / 32},
+                                  mx::uint32, mx::random::key(seed + 2));
         auto osign = mx::random::randint(0, 1 << 30, {out_dim / 128, 4}, mx::uint32, mx::random::key(seed + 3));
         mx::eval({words, rscale, isign, osign});
         weights.tensors.insert_or_assign(key + ".tq_words", std::move(words));
@@ -3251,6 +3253,8 @@ void test_dspark_fold_tap_and_cohort_preslice_checks() {
     const std::string pfx = "language_model";
     const int tap_in = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
 
+    const auto shared_kv_sign = mx::random::randint(
+        0, 1 << 30, {cfg.hidden_size / 128, 4}, mx::uint32, mx::random::key(9934u));
     auto build_dspark_only_weights = [&](int mode, uint32_t seed) {
         Weights w;
         const std::string p0 = pfx + ".mtp.0";
@@ -3267,7 +3271,7 @@ void test_dspark_fold_tap_and_cohort_preslice_checks() {
             const std::string ap = pfx + ".mtp." + std::to_string(s) + ".attn";
             if (mode == 0) {
                 add_trellis_proj(w, ap + ".wkv", cfg.head_dim, cfg.hidden_size, TrellisCode::T3,
-                                 seed + 20u + static_cast<uint32_t>(s) * 10u);
+                                 seed + 20u + static_cast<uint32_t>(s) * 10u, 128, &shared_kv_sign);
             } else if (mode == 1) {
                 add_affine_proj(w, ap + ".wkv", cfg.head_dim, cfg.hidden_size, 4, 64,
                                 seed + 20u + static_cast<uint32_t>(s) * 10u);
@@ -3283,6 +3287,150 @@ void test_dspark_fold_tap_and_cohort_preslice_checks() {
         }
         return w;
     };
+
+    {
+        constexpr char stack_env[] = "VESPERFORGE_TRELLIS_SIBLING_STACK";
+        EnvGuard stack_guard{stack_env};
+        EnvGuard norm_guard{"VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512"};
+        unsetenv("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512");
+        const auto grouped = [] { return trellis::nax_sibling_group_calls; };
+        const auto shared = [] { return trellis::nax_shared_rotate_calls; };
+        const auto fused = [] { return trellis::rms_norm_rot512_hits.load(); };
+        const auto counters = [&] { return std::array{grouped(), shared(), fused()}; };
+        const auto exercise = [&](Weights& weights, int mode) {
+            for (const int rows : {4, 20, 32}) {
+                const auto x = make_bf16_off4({rows, cfg.hidden_size}, 9910u, 0.3f);
+                const auto ap = pfx + ".mtp.0.attn";
+                const auto eval_draft = [&](const Array& input) {
+                    auto [q, kv] = dspark_attention_project(weights, input, ap, cfg.norm_eps, true);
+                    mx::eval({q, kv});
+                    return std::array{std::move(q), std::move(kv)};
+                };
+                setenv(stack_env, "0", 1);
+                const auto before = counters();
+                const auto draft_ref = eval_draft(x);
+                require(dspark_context_kv_siblings(weights, pfx, cfg, x).empty(),
+                        "disabled DSpark sibling KV must fall back");
+                require(counters() == before, "disabled DSpark projections must leave counters unchanged");
+                unsetenv(stack_env);
+                const auto draft = eval_draft(x);
+                const bool use_nax = mode == 0 && mx::metal::is_nax_available();
+                const bool wide = rows > trellis::nax_tile_rows;
+                require(grouped() == before[0] + (use_nax && rows == 20 ? 1u : 0u) &&
+                        shared() == before[1] + (use_nax && wide ? 1u : 0u) &&
+                        fused() == before[2] + (use_nax && wide ? 1u : 0u),
+                        "DSpark draft projection counters");
+                for (size_t i = 0; i < draft.size(); ++i) {
+                    assert_exact_bf16(draft[i], draft_ref[i], "DSpark draft stack offset 4");
+                }
+
+                const auto kv_before = counters();
+                auto kv = dspark_context_kv_siblings(weights, pfx, cfg, x);
+                if (mode != 0) {
+                    require(kv.empty() && counters() == kv_before,
+                            "affine and BF16 DSpark KV must retain separate projections");
+                    continue;
+                }
+                require(kv.size() == 3, "DSpark must emit KV for all three stages in order");
+                require(grouped() == kv_before[0] + (use_nax && rows < 32 ? 1u : 0u) &&
+                        shared() == kv_before[1] + (use_nax && wide ? 1u : 0u),
+                        "DSpark context projection counters at rows=" + std::to_string(rows));
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    auto ref = decode_linear(
+                        weights, x, pfx + ".mtp." + std::to_string(s) + ".attn.wkv", true);
+                    assert_exact_bf16(kv[static_cast<size_t>(s)], ref, "DSpark context stack offset 4");
+                }
+                if (rows != 20) continue;
+                for (const float poison : {std::numeric_limits<float>::quiet_NaN(),
+                                           std::numeric_limits<float>::infinity()}) {
+                    const auto tail = mx::slice(x, {1, 0}, {rows, cfg.hidden_size});
+                    const auto bad = mx::concatenate({
+                        mx::full({1, cfg.hidden_size}, poison, mx::bfloat16), tail}, 0);
+                    const auto bad_draft = eval_draft(bad);
+                    const auto bad_kv = dspark_context_kv_siblings(weights, pfx, cfg, bad);
+                    const auto check_tail = [&](const Array& actual, const Array& expected) {
+                        const mx::Shape start{1, 0}, end{rows, actual.shape(1)};
+                        assert_exact_bf16(mx::slice(actual, start, end), mx::slice(expected, start, end),
+                                          "nonfinite DSpark row must not contaminate neighbors");
+                    };
+                    for (size_t i = 0; i < draft.size(); ++i) check_tail(bad_draft[i], draft[i]);
+                    for (size_t i = 0; i < kv.size(); ++i) check_tail(bad_kv[i], kv[i]);
+                }
+            }
+        };
+        for (const int mode : {0, 1, 2}) {
+            const auto ap = pfx + ".mtp.0.attn";
+            constexpr int q_rank = 1536;
+            Weights weights;
+            for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                const auto key = pfx + ".mtp." + std::to_string(s) + ".attn.wkv";
+                if (mode == 0) {
+                    add_trellis_proj(weights, key, cfg.head_dim, cfg.hidden_size,
+                                     TrellisCode::T3, 9901u + s * 3u, 128, &shared_kv_sign);
+                } else if (mode == 1) {
+                    add_affine_proj(weights, key, cfg.head_dim, cfg.hidden_size, 4, 64, 9912u);
+                } else {
+                    insert_tensor(weights, key + ".weight",
+                                  synth_array({cfg.head_dim, cfg.hidden_size}, mx::bfloat16, 9912u, 0.08f));
+                }
+            }
+            if (mode == 0) {
+                add_trellis_proj(weights, ap + ".wq_a", q_rank, cfg.hidden_size, TrellisCode::T3,
+                                 9940u, 128, &shared_kv_sign);
+                add_trellis_proj(weights, ap + ".wq_b", 256, q_rank, TrellisCode::T3, 9950u, 512);
+                weights.finalize_trellis();
+            } else if (mode == 1) {
+                add_affine_proj(weights, ap + ".wq_a", q_rank, cfg.hidden_size, 4, 64, 9940u);
+                add_affine_proj(weights, ap + ".wq_b", 256, q_rank, 4, 64, 9950u);
+            } else {
+                insert_tensor(weights, ap + ".wq_a.weight",
+                              synth_array({q_rank, cfg.hidden_size}, mx::bfloat16, 9940u, 0.08f));
+                insert_tensor(weights, ap + ".wq_b.weight",
+                              synth_array({256, q_rank}, mx::bfloat16, 9950u, 0.08f));
+            }
+            auto norm = mx::ones({q_rank}, mx::bfloat16);
+            mx::eval(norm);
+            insert_tensor(weights, ap + ".q_norm.weight", std::move(norm));
+            exercise(weights, mode);
+        }
+    }
+
+    // Exercise both context injection callers with the same shared-sign Trellis weights.
+    {
+        constexpr char stack_env[] = "VESPERFORGE_TRELLIS_SIBLING_STACK";
+        EnvGuard stack_guard{stack_env};
+        constexpr int rows = 4;
+        Weights w = build_dspark_only_weights(0, 9960u);
+        std::vector<Array> taps;
+        for (size_t t = 0; t < cfg.dspark_target_layer_ids.size(); ++t) {
+            taps.push_back(make_bf16_off4({rows, cfg.hidden_size}, 9965u + t, 0.3f));
+        }
+        for (const bool cohort : {false, true}) {
+            std::array<Session, 2> a{Session(cfg), Session(cfg)}, b{Session(cfg), Session(cfg)};
+            const auto inject = [&](std::array<Session, 2>& sessions) {
+                if (cohort) {
+                    std::vector<Session*> lanes{&sessions[0], &sessions[1]};
+                    inject_dspark_context_kv_cohort(w, pfx, cfg, lanes, taps, {12, 19}, {2, 2}, true);
+                } else {
+                    inject_dspark_context_kv(w, pfx, cfg, sessions[0], taps, 12, true);
+                }
+            };
+            const auto before = trellis::nax_sibling_group_calls;
+            setenv(stack_env, "0", 1);
+            inject(a);
+            require(trellis::nax_sibling_group_calls == before, "disabled context KV stack");
+            unsetenv(stack_env);
+            inject(b);
+            require(trellis::nax_sibling_group_calls == before + (mx::metal::is_nax_available() ? 1u : 0u),
+                    "context injection must stack three sibling projections");
+            for (int lane = 0; lane < (cohort ? 2 : 1); ++lane) {
+                for (int stage = 0; stage < cfg.dspark_num_stages; ++stage) {
+                    assert_exact_bf16(a[lane].dspark_rings[stage].ring_array(),
+                                      b[lane].dspark_rings[stage].ring_array(), "DSpark KV ring stack");
+                }
+            }
+        }
+    }
 
     const std::vector<std::vector<int>> len_cases{
         {16, 128, 65, 256},

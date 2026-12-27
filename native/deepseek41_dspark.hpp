@@ -11,6 +11,7 @@
 #include "text_readout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -928,6 +929,59 @@ inline Array dspark_inv_freqs_gpu(const Config& cfg) {
         1.0f, cfg.beta_fast, cfg.beta_slow));
 }
 
+inline std::vector<Array> dspark_context_kv_siblings(
+    const Weights& weights, const std::string& prefix, const Config& cfg, const Array& main_x) {
+    // Above 64 rows, the shared rotation no longer pays for this KV geometry.
+    if (main_x.shape(0) > 64 || cfg.dspark_num_stages < 2 ||
+        !trellis::nax_sibling_stacking_enabled()) return {};
+    std::vector<const TrellisLinearEntry*> siblings;
+    siblings.reserve(static_cast<size_t>(cfg.dspark_num_stages));
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const auto* entry = weights.trellis_linear(
+            dspark_key(prefix, "mtp." + std::to_string(s) + ".attn.wkv"));
+        if (entry == nullptr) return {};
+        siblings.push_back(entry);
+    }
+    return trellis::project_siblings(siblings, main_x);
+}
+
+inline std::pair<Array, Array> dspark_attention_project(
+    const Weights& weights, const Array& x, const std::string& ap, float eps, bool exact_lanes) {
+    const std::string qa_key = ap + ".wq_a";
+    const std::string qb_key = ap + ".wq_b";
+    const std::string kv_key = ap + ".wkv";
+    std::vector<Array> siblings;
+    // The narrow draft stack increases peak scratch. Use the wide path where
+    // the fused Q normalization can also remove a dispatch and its intermediate.
+    const auto* qb = weights.trellis_linear(qb_key);
+    const bool enabled = x.shape(0) > trellis::nax_tile_rows && x.shape(0) <= 32 &&
+        qb != nullptr && qb->k == 1536 && qb->rot_in == 512 &&
+        trellis::rms_norm_rot512_enabled() && trellis::nax_sibling_stacking_enabled();
+    if (enabled) {
+        const auto* qa = weights.trellis_linear(qa_key);
+        const auto* kv = weights.trellis_linear(kv_key);
+        if (qa != nullptr && kv != nullptr) {
+            const std::array<const TrellisLinearEntry*, 2> entries{qa, kv};
+            siblings = trellis::project_siblings(entries, x);
+        }
+    }
+    auto qa = siblings.empty() ? decode_linear(weights, x, qa_key, exact_lanes)
+                               : std::move(siblings[0]);
+    const auto& norm = weights.get(ap + ".q_norm.weight");
+    auto q = [&] {
+        if (enabled) {
+            if (auto fused = trellis::try_rms_norm_project_512(
+                    qb, nullptr, qa, norm, eps)) {
+                return std::move(fused->primary);
+            }
+        }
+        return decode_linear(weights, rms_norm(qa, norm, eps), qb_key, exact_lanes);
+    }();
+    auto kv = siblings.empty() ? decode_linear(weights, x, kv_key, exact_lanes)
+                               : std::move(siblings[1]);
+    return {std::move(q), std::move(kv)};
+}
+
 // Project trailing target taps through mtp.0.main_proj -> mtp.0.main_norm and each
 // draft stage's wkv -> kv_norm -> SWA RoPE -> FP8 round-trip, writing into dspark_rings.
 inline void inject_dspark_captured(const Weights& weights, const std::string& prefix,
@@ -941,9 +995,12 @@ inline void inject_dspark_captured(const Weights& weights, const std::string& pr
     auto main_x = rms_norm(main_proj, weights.get(p0 + ".main_norm.weight"), cfg.norm_eps);
 
     const Array inv_freqs = dspark_inv_freqs_gpu(cfg);
+    auto kv_siblings = dspark_context_kv_siblings(weights, prefix, cfg, main_x);
     for (int s = 0; s < cfg.dspark_num_stages; ++s) {
         const std::string ap = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn");
-        auto kv = rms_norm(decode_linear(weights, main_x, ap + ".wkv", exact_lanes),
+        auto kv_raw = kv_siblings.empty() ? decode_linear(weights, main_x, ap + ".wkv", exact_lanes)
+                                         : std::move(kv_siblings[static_cast<size_t>(s)]);
+        auto kv = rms_norm(kv_raw,
                            weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
         kv = rope::apply_partial_traditional_gpu(kv, inv_freqs, pos_base, 1, cfg.rope_head_dim, false);
         kv = quant::act_quant_bf16_gpu(kv, cfg.swa_main_group_size);
@@ -1587,9 +1644,12 @@ inline void inject_dspark_context_kv_cohort(const Weights& weights,
         ? Array(row_info_vals.data(), {kept_total, 2}, mx::int32)
         : mx::zeros({0, 2}, mx::int32);
 
+    auto kv_siblings = dspark_context_kv_siblings(weights, prefix, cfg, main_x);
     for (int s = 0; s < cfg.dspark_num_stages; ++s) {
         const std::string ap = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn");
-        auto kv_all = rms_norm(decode_linear(weights, main_x, ap + ".wkv", exact_lanes),
+        auto kv_raw = kv_siblings.empty() ? decode_linear(weights, main_x, ap + ".wkv", exact_lanes)
+                                         : std::move(kv_siblings[static_cast<size_t>(s)]);
+        auto kv_all = rms_norm(kv_raw,
                                weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
         if (use_spans) {
             auto kv_quant = dspark_kv_rope_act_quant_spans_gpu(
@@ -1952,13 +2012,12 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
             weights.get(lp + ".hc_attn_base"),
             pre_mix, weights.get(lp + ".attn_norm.weight"), stage_cfg, exact_lanes);
 
-        auto qr = rms_norm(decode_linear(weights, x_attn, ap + ".wq_a", exact_lanes),
-                           weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
-        auto q = mx::reshape(decode_linear(weights, qr, ap + ".wq_b", exact_lanes),
-                             {block_len, cfg.num_heads, cfg.head_dim});
+        auto [q_flat, kv_raw] = dspark_attention_project(
+            weights, x_attn, ap, cfg.norm_eps, exact_lanes);
+        auto q = mx::reshape(q_flat, {block_len, cfg.num_heads, cfg.head_dim});
         q = rope::apply_partial_traditional_gpu(q, inv_freqs, block_start_pos, 1, cfg.rope_head_dim, false);
 
-        auto kv_blk = rms_norm(decode_linear(weights, x_attn, ap + ".wkv", exact_lanes),
+        auto kv_blk = rms_norm(kv_raw,
                                weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
         kv_blk = rope::apply_partial_traditional_gpu(kv_blk, inv_freqs, block_start_pos, 1, cfg.rope_head_dim, false);
         kv_blk = quant::act_quant_bf16_gpu(kv_blk, cfg.swa_main_group_size);
@@ -2254,11 +2313,10 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
             weights.get(lp + ".hc_attn_base"),
             pre_mix, weights.get(lp + ".attn_norm.weight"), stage_cfg, exact_lanes);
 
-        auto qr = rms_norm(decode_linear(weights, x_attn, ap + ".wq_a", exact_lanes),
-                           weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
-        auto q_all = mx::reshape(decode_linear(weights, qr, ap + ".wq_b", exact_lanes),
-                                 {total_rows, cfg.num_heads, cfg.head_dim});
-        auto kv_all = rms_norm(decode_linear(weights, x_attn, ap + ".wkv", exact_lanes),
+        auto [q_flat, kv_raw] = dspark_attention_project(
+            weights, x_attn, ap, cfg.norm_eps, exact_lanes);
+        auto q_all = mx::reshape(q_flat, {total_rows, cfg.num_heads, cfg.head_dim});
+        auto kv_all = rms_norm(kv_raw,
                                weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
 
         const Array& attn_sink = weights.get(ap + ".attn_sink");
