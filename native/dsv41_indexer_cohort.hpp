@@ -1910,7 +1910,8 @@ inline Array indexer_topk_ragged_hist_gpu(const Array& keys,
 // Consumes inline uint16 rank16 block_keys and packs [C, max_mask_words] uint32 in one launch.
 inline Array cohort_cand_mask_all_blocks_gpu(const Array& block_keys,
                                              std::span<const int32_t> vis_lens,
-                                             int block_size) {
+                                             int block_size,
+                                             int output_words = 0) {
     if (block_keys.ndim() != 2 || block_keys.dtype() != mx::uint16 ||
         static_cast<int>(vis_lens.size()) != block_keys.shape(0) || block_size <= 0) {
         throw std::invalid_argument(
@@ -1924,7 +1925,7 @@ inline Array cohort_cand_mask_all_blocks_gpu(const Array& block_keys,
             max_blocks = std::max(max_blocks, 1 + (v - 1) / block_size);
         }
     }
-    const int max_words = 1 + (max_blocks - 1) / 32;
+    const int max_words = std::max(output_words, 1 + (max_blocks - 1) / 32);
 
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_cohort_cand_mask_fast",
@@ -1973,7 +1974,8 @@ inline Array cohort_cand_mask_all_blocks_gpu(const Array& block_keys,
 inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys,
                                                          std::span<const int32_t> vis_lens,
                                                          int block_size,
-                                                         int topk_blocks) {
+                                                         int topk_blocks,
+                                                         int output_words = 0) {
     const int c_lanes = block_keys.shape(0);
     const int max_blocks_in = block_keys.shape(1);
     if (c_lanes <= 0 || static_cast<int>(vis_lens.size()) != c_lanes ||
@@ -1986,7 +1988,7 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
             max_blocks = std::max(max_blocks, 1 + (v - 1) / block_size);
         }
     }
-    const int max_words = 1 + (max_blocks - 1) / 32;
+    const int max_words = std::max(output_words, 1 + (max_blocks - 1) / 32);
 
     static const auto select_kernel = vf::metal_kernel(
         "vf_dsv41_cohort_cand_select_hist",
@@ -2607,6 +2609,69 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
         }
     }
 
+    const int owner_idx = ratio > 0 ? cfg.kv_source_index(layer) : -1;
+    const bool nax_ok = iq_rot && iw && !stock_indexer_control() &&
+                        indexer_nax_route(iq_rot->dtype(), cfg.index_n_heads, cfg.index_head_dim,
+                                          cfg.index_k_group_size);
+    const Array* batch_mask = nullptr;
+    const Array* batch_blocks = nullptr;
+    if (is_index_src && uses_cands && shared_attns.front().cand_mask_batched) {
+        batch_mask = &*shared_attns.front().cand_mask_batched;
+        const auto& first_blocks = shared_attns.front().cand_blocks_batched;
+        batch_blocks = first_blocks ? &*first_blocks : nullptr;
+        bool direct = nax_ok && cfg.index_topk > 0 && batch_mask->shape(0) == total_rows;
+        for (size_t lane = 0; direct && lane < sessions.size(); ++lane) {
+            const auto& shared = shared_attns[lane];
+            const int min_vis = (starts[lane] + 1) / ratio;
+            const int max_vis = (starts[lane] + lengths[lane]) / ratio;
+            const auto& pool = sessions[lane]->global_pools[static_cast<size_t>(owner_idx)];
+            direct = shared.cand_mask_batched && shared.cand_mask_batched->id() == batch_mask->id() &&
+                     shared.cand_batched_row == lane_row_offsets[lane] &&
+                     shared.cand_blocks_batched.has_value() == (batch_blocks != nullptr) &&
+                     (!batch_blocks || shared.cand_blocks_batched->id() == batch_blocks->id()) &&
+                     min_vis >= 256 && pool.page_ptr(0) != nullptr &&
+                     batch_mask->shape(1) >= (max_vis + cfg.candidate_block_size * 32 - 1) /
+                                                 (cfg.candidate_block_size * 32) &&
+                     (lengths[lane] != 1 || !shard_prefill ||
+                      !use_sharded_indexer(1, min_vis, cfg.index_topk) ||
+                      (batch_blocks && use_compact_cone(cfg, min_vis)));
+        }
+        if (!direct) {
+            for (size_t lane = 0; lane < sessions.size(); ++lane) {
+                auto& shared = shared_attns[lane];
+                if (!shared.cand_mask_batched) continue;
+                const auto& mask = *shared.cand_mask_batched;
+                shared.cand_by_row.clear();
+                shared.cand_blocks_by_row.clear();
+                for (int r = 0; r < lengths[lane]; ++r) {
+                    const int row = shared.cand_batched_row + r;
+                    const int vis = (starts[lane] + r + 1) / ratio;
+                    const int words = (vis + cfg.candidate_block_size * 32 - 1) /
+                                      (cfg.candidate_block_size * 32);
+                    auto mask_row = mx::slice(mask, {row, 0}, {row + 1, words});
+                    std::optional<Array> blocks_row;
+                    if (shared.cand_blocks_batched && use_compact_cone(cfg, vis)) {
+                        blocks_row = mx::slice(*shared.cand_blocks_batched, {row, 0},
+                                               {row + 1, cfg.candidate_topk_blocks});
+                    }
+                    if (lengths[lane] == 1) {
+                        shared.cand_mask = std::move(mask_row);
+                        shared.cand_blocks = std::move(blocks_row);
+                    } else {
+                        shared.cand_by_row.push_back(std::move(mask_row));
+                        shared.cand_blocks_by_row.push_back(
+                            blocks_row ? std::move(*blocks_row) : make_host_zero_int32_1x1());
+                    }
+                }
+                shared.cand_mask_batched.reset();
+                shared.cand_blocks_batched.reset();
+                shared.cand_batched_row = -1;
+            }
+            batch_mask = nullptr;
+            batch_blocks = nullptr;
+        }
+    }
+
     if (all_single && (!is_index_src || !iq_rot || !iw || stock_indexer_control() ||
                        !indexer_nax_route(iq_rot->dtype(), cfg.index_n_heads, cfg.index_head_dim,
                                           cfg.index_k_group_size))) {
@@ -2638,7 +2703,6 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
         return out;
     }
 
-    const int owner_idx = cfg.kv_source_index(layer);
     if (!is_index_src) {
         CohortGlobalSelection out;
         out.lanes.reserve(static_cast<size_t>(total_rows));
@@ -2689,9 +2753,19 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
 
     const bool is_cand_src = (layer == cfg.candidate_source_layer);
     const int idx_stride = cfg.packed_index_k_bytes_per_row();
-    const bool nax_ok = iq_rot && iw && !stock_indexer_control() &&
-                        indexer_nax_route(iq_rot->dtype(), cfg.index_n_heads, cfg.index_head_dim,
-                                          cfg.index_k_group_size);
+    // Set VESPERFORGE_DSV41_COHORT_CAND_DIRECT=0 to use per-row candidates.
+    const char* direct_control = is_cand_src && width > 1
+                                     ? std::getenv("VESPERFORGE_DSV41_COHORT_CAND_DIRECT")
+                                     : nullptr;
+    const bool cand_block_ok = !is_cand_src || (cfg.candidate_topk_blocks > 0 &&
+                                                (cfg.candidate_block_size == 8 || cfg.candidate_block_size == 4));
+    bool publish_batch = direct_control == nullptr || std::strcmp(direct_control, "0") != 0;
+    publish_batch = publish_batch && is_cand_src && width > 1 &&
+                    nax_ok && cfg.index_topk > 0 && cand_block_ok;
+    for (size_t lane = 0; publish_batch && lane < sessions.size(); ++lane) {
+        const auto& pool = sessions[lane]->global_pools[static_cast<size_t>(owner_idx)];
+        publish_batch = (starts[lane] + 1) / ratio >= 256 && pool.page_ptr(0) != nullptr;
+    }
 
     std::vector<std::optional<std::tuple<Array, Array, bool>>> slots(static_cast<size_t>(total_rows));
 
@@ -2716,13 +2790,22 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
         const auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
         const GlobalKvSlab* slab = pool.page_ptr(0);
 
+        if (is_cand_src) {
+            shared.cand_mask_batched.reset();
+            shared.cand_blocks_batched.reset();
+            shared.cand_batched_row = -1;
+        }
         if (len > 1) {
             shared.topk_by_row.assign(static_cast<size_t>(len), dummy_topk_buf());
             shared.topk_batched.reset();
             shared.topk_batched_row = -1;
             if (is_cand_src) {
-                shared.cand_by_row.assign(static_cast<size_t>(len), make_host_zero_uint32_1x1());
-                shared.cand_blocks_by_row.assign(static_cast<size_t>(len), make_host_zero_int32_1x1());
+                shared.cand_by_row.clear();
+                shared.cand_blocks_by_row.clear();
+                if (!publish_batch) {
+                    shared.cand_by_row.assign(static_cast<size_t>(len), make_host_zero_uint32_1x1());
+                    shared.cand_blocks_by_row.assign(static_cast<size_t>(len), make_host_zero_int32_1x1());
+                }
             }
         }
 
@@ -2731,8 +2814,8 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             const int pos_r = starts[static_cast<size_t>(i)] + r;
             const int vis_r = (pos_r + 1) / ratio;
 
-            const Array* cm_ptr = nullptr;
-            if (uses_cands) {
+            const Array* cm_ptr = batch_mask;
+            if (uses_cands && !batch_mask) {
                 if (len == 1 && shared.cand_mask.has_value()) {
                     cm_ptr = &*shared.cand_mask;
                 } else if (len > 1 && r < static_cast<int>(shared.cand_by_row.size())) {
@@ -2749,7 +2832,9 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             }
             const Array* cb_ptr = nullptr;
             if (uses_cands && has_cm && use_compact_cone(cfg, vis_r)) {
-                if (len == 1 && shared.cand_blocks) {
+                if (batch_mask) {
+                    cb_ptr = batch_blocks;
+                } else if (len == 1 && shared.cand_blocks) {
                     cb_ptr = &*shared.cand_blocks;
                 } else if (len > 1 && r < static_cast<int>(shared.cand_blocks_by_row.size()) &&
                            valid_block_row(shared.cand_blocks_by_row[static_cast<size_t>(r)])) {
@@ -2759,8 +2844,6 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             const bool sharded = (len == 1) && !is_cand_src && shard_prefill &&
                                  use_sharded_indexer(1, vis_r, cfg.index_topk);
             // Compact chunks budget candidate slots independently of the visible length.
-            const bool cand_block_ok = !is_cand_src || (cfg.candidate_topk_blocks > 0 &&
-                                                        (cfg.candidate_block_size == 8 || cfg.candidate_block_size == 4));
             const bool ok = nax_ok && cfg.index_topk > 0 && cand_block_ok &&
                             vis_r >= 256 && slab != nullptr &&
                             (cb_ptr || !sharded);
@@ -2838,6 +2921,11 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
     if (!eligible.empty()) {
         const int topk_k = std::min(cfg.index_topk, max_vis_eligible);
         const bool all_eligible = static_cast<int>(eligible.size()) == total_rows;
+        const int global_mask_words = publish_batch
+            ? 1 + (max_vis_eligible - 1) / cfg.candidate_block_size / 32
+            : 0;
+        std::vector<Array> mask_chunks;
+        std::vector<std::optional<Array>> candidate_block_chunks;
         Array iq_cont = mx::contiguous(*iq_rot);
         Array iw_cont = mx::contiguous(*iw);
         std::optional<Array> zero_mask;
@@ -2897,13 +2985,21 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
                 slab_ids.push_back(sid);
                 src_rows.push_back(e.row_idx);
                 chunk_elig_indices.push_back(idx);
-                if (compact) block_rows.push_back(*e.compact_blocks);
+                if (compact && !batch_mask) block_rows.push_back(*e.compact_blocks);
             }
 
             const int c_lanes = static_cast<int>(chunk_elig_indices.size());
             int max_mask_words = 1;
             Array cm_chunk = zero_mask_buf();
-            if (uses_cands) {
+            const auto candidate_slice = [&](const Array& batch) {
+                const int first = eligible[pos].row_idx;
+                return c_lanes == batch.shape(0) ? batch
+                    : mx::slice(batch, {first, 0}, {first + c_lanes, batch.shape(1)});
+            };
+            if (batch_mask) {
+                cm_chunk = candidate_slice(*batch_mask);
+                max_mask_words = cm_chunk.shape(1);
+            } else if (uses_cands) {
                 auto get_cm = [&](size_t eidx) -> const Array& {
                     const auto& e = eligible[eidx];
                     const auto& shared = shared_attns[static_cast<size_t>(e.lane)];
@@ -2934,7 +3030,8 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             // The histogram emits global IDs in slot order even when fewer than k survive.
             std::optional<Array> blocks_chunk;
             if (compact) {
-                blocks_chunk = block_rows.size() == 1 ? block_rows.front() : mx::concatenate(block_rows, 0);
+                blocks_chunk = batch_blocks ? candidate_slice(*batch_blocks)
+                    : block_rows.size() == 1 ? block_rows.front() : mx::concatenate(block_rows, 0);
             }
             std::vector<Array> scored = is_cand_src
                 ? indexer_score_nax_cohort_chunk_gpu<true>(
@@ -2956,7 +3053,19 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
                         break;
                     }
                 }
-                if (!needs_topk_blocks) {
+                if (publish_batch) {
+                    if (needs_topk_blocks) {
+                        auto [mask, blocks] = cohort_cand_mask_topk_gpu(
+                            block_keys_chunk, vis_lens, cfg.candidate_block_size,
+                            cfg.candidate_topk_blocks, global_mask_words);
+                        mask_chunks.push_back(std::move(mask));
+                        candidate_block_chunks.emplace_back(std::move(blocks));
+                    } else {
+                        mask_chunks.push_back(cohort_cand_mask_all_blocks_gpu(
+                            block_keys_chunk, vis_lens, cfg.candidate_block_size, global_mask_words));
+                        candidate_block_chunks.emplace_back();
+                    }
+                } else if (!needs_topk_blocks) {
                     Array mask_chunk = cohort_cand_mask_all_blocks_gpu(
                         block_keys_chunk, vis_lens, cfg.candidate_block_size);
                     for (int l = 0; l < c_lanes; ++l) {
@@ -3018,6 +3127,27 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             pos = end;
         }
 
+        if (publish_batch) {
+            std::vector<Array> blocks;
+            if (std::any_of(candidate_block_chunks.begin(), candidate_block_chunks.end(),
+                            [](const auto& chunk) { return chunk.has_value(); })) {
+                for (size_t c = 0; c < mask_chunks.size(); ++c) {
+                    auto& cb = candidate_block_chunks[c];
+                    blocks.push_back(cb ? std::move(*cb) :
+                        mx::full({mask_chunks[c].shape(0), cfg.candidate_topk_blocks}, -1, mx::int32));
+                }
+            }
+            const Array mask = mask_chunks.size() == 1 ? mask_chunks.front() : mx::concatenate(mask_chunks, 0);
+            const auto compact = blocks.empty() ? std::optional<Array>{}
+                : std::optional<Array>{blocks.size() == 1 ? blocks.front() : mx::concatenate(blocks, 0)};
+            for (size_t lane = 0; lane < sessions.size(); ++lane) {
+                auto& shared = shared_attns[lane];
+                shared.cand_mask_batched = mask;
+                shared.cand_blocks_batched = compact;
+                shared.cand_batched_row = lane_row_offsets[lane];
+            }
+        }
+
         Array all_topk = any_compact_chunk
             ? indexer_topk_ragged_hist_chunks_gpu(
                   chunk_keys_list, topk_chunk_ids, topk_local_rows,
@@ -3059,7 +3189,15 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
                                                : shared.topk_by_row[static_cast<size_t>(e.local_r)];
             if (active_profile) {
                 if (is_cand_src) {
-                    if (e.lane_len == 1 && shared.cand_mask) {
+                    if (publish_batch) {
+                        if (shared.cand_blocks_batched) {
+                            profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
+                                               *shared.cand_mask_batched, *shared.cand_blocks_batched);
+                        } else {
+                            profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
+                                               *shared.cand_mask_batched);
+                        }
+                    } else if (e.lane_len == 1 && shared.cand_mask) {
                         if (shared.cand_blocks) {
                             profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
                                                *shared.cand_mask, *shared.cand_blocks);

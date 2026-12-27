@@ -1103,6 +1103,9 @@ struct LaneSharedAttn {
     int topk_batched_row = -1;
     std::optional<Array> cand_blocks; // Ascending global block IDs, for compact index scoring.
     std::optional<Array> cand_mask;   // [seqlen, mask_words] uint32 bitmask on GPU (Layer 20 -> 24/28/32/36)
+    std::optional<Array> cand_mask_batched;
+    std::optional<Array> cand_blocks_batched;
+    int cand_batched_row = -1;
     std::vector<Array> topk_by_row;   // Per-row [1, topk_k] for row-exact multi-row verify
     std::vector<Array> cand_blocks_by_row;
     std::vector<Array> cand_by_row;   // Per-row [1, mask_words] for row-exact multi-row verify

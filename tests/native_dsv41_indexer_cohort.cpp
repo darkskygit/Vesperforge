@@ -949,6 +949,128 @@ void test_single_session_verify_selector_parity() {
     std::puts("[dsv41 single-session verify] L2 and L20 widths 1, 4, 6, 12, 16 at 8K/64K/200K exact at 0 ULP vs argpartition");
 }
 
+void test_batched_candidate_reuse() {
+    const auto cfg = Config::production_40();
+    if (!indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim,
+                           cfg.index_k_group_size)) return;
+
+    constexpr char control[] = "VESPERFORGE_DSV41_COHORT_CAND_DIRECT";
+    const char* old_value = std::getenv(control);
+    const std::optional<std::string> old_control = old_value ? std::optional<std::string>(old_value) : std::nullopt;
+    struct Shape {
+        std::vector<int> ends;
+        std::vector<int> lengths;
+    };
+    const std::array cases{
+        Shape{{32768}, {4}},
+        Shape{{32768, 32768}, {4, 4}},
+        Shape{{16100, 100000, 84000}, {1, 4, 6}},
+        Shape{{200000, 200000, 200000, 200000}, {6, 6, 6, 6}},
+    };
+
+    for (const auto& [ends, lengths] : cases) {
+        const auto width = lengths.size();
+        const int rows = std::accumulate(lengths.begin(), lengths.end(), 0);
+        const int heads = cfg.index_n_heads;
+        std::vector<std::unique_ptr<Session>> owners;
+        std::vector<Session*> sessions;
+        std::vector<int> starts;
+        constexpr int period = 257;
+        const int source = cfg.candidate_source_layer;
+        const int owner = cfg.kv_source_index(source);
+        for (size_t lane = 0; lane < width; ++lane) {
+            owners.push_back(std::make_unique<Session>(cfg));
+            sessions.push_back(owners.back().get());
+            starts.push_back(ends[lane] - lengths[lane]);
+            auto& pool = sessions.back()->global_pools[static_cast<size_t>(owner)];
+            const auto tile = quant::pack_fp4_ue8m0_gpu(
+                synth_bf16({period, cfg.index_head_dim}, 9560u + static_cast<uint32_t>(lane), 0.7f),
+                cfg.index_k_group_size);
+            const int end = ends[lane];
+            const auto packed = mx::slice(mx::tile(tile, {(end + period - 1) / period, 1}),
+                                          {0, 0}, {end, pool.index_stride()});
+            pool.append_gpu(mx::zeros({end, pool.main_stride()}, mx::uint8), packed);
+        }
+
+        const auto iq = synth_bf16({rows, heads, cfg.index_head_dim}, 9550u, 0.7f);
+        const auto inf = std::numeric_limits<float>::infinity();
+        // Keep one finite row beside poisoned rows in the same session and in the same chunk.
+        const auto iw = mx::concatenate({
+            mx::full({1, heads}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16),
+            mx::full({1, heads}, inf, mx::bfloat16),
+            mx::full({1, heads}, -inf, mx::bfloat16),
+            synth_bf16({rows - 3, heads}, 9551u, 0.7f),
+        }, 0);
+        auto select = [&](int layer, std::vector<LaneSharedAttn>& shared) {
+            return attention_select_globals_ragged_cohort_batched(
+                &iq, &iw, starts, lengths, layer, sessions, shared, false);
+        };
+        auto compare = [](const CohortGlobalSelection& want, const CohortGlobalSelection& got) {
+            require_true(want.batched_topk && got.batched_topk, "all candidate test rows stay batched");
+            require_equal_bits(*want.batched_topk, *got.batched_topk, "batched candidate Top-K");
+            for (size_t r = 0; r < got.lanes.size(); ++r) {
+                require_true(std::get<2>(want.lanes[r]) == std::get<2>(got.lanes[r]),
+                             "candidate reuse keeps global selection state");
+                require_equal_bits(std::get<1>(want.lanes[r]), std::get<1>(got.lanes[r]),
+                                   "per-row candidate Top-K");
+            }
+        };
+
+        std::vector<LaneSharedAttn> legacy(width), direct(width);
+        ::setenv(control, "0", 1);
+        const auto want_source = select(source, legacy);
+        ::setenv(control, "1", 1);
+        compare(want_source, select(source, direct));
+        if (width == 1) {
+            require_true(!direct.front().cand_mask_batched && !direct.front().cand_by_row.empty(),
+                         "one stream keeps per-row candidates");
+        } else {
+            const auto& mask = direct.front().cand_mask_batched;
+            require_true(mask && mask->shape(0) == rows, "candidate producer publishes one full carrier");
+            int row = 0;
+            for (size_t lane = 0; lane < width; ++lane) {
+                const auto& shared = direct[lane];
+                require_true(shared.cand_mask_batched && shared.cand_mask_batched->id() == mask->id() &&
+                                 shared.cand_batched_row == row && !legacy[lane].cand_mask_batched &&
+                                 shared.cand_by_row.empty() && shared.cand_blocks_by_row.empty() &&
+                                 !shared.cand_mask && !shared.cand_blocks,
+                             "lane shares the producer carrier without per-row candidate slices");
+                row += lengths[lane];
+            }
+        }
+
+        auto fallback = direct;
+        if (width > 1) {
+            // Give the first lane its own view to force the carrier identity check to fail.
+            auto& first = fallback.front();
+            const auto mask = *first.cand_mask_batched;
+            first.cand_mask_batched = mx::slice(mask, {0, 0}, {lengths.front(), mask.shape(1)});
+            if (first.cand_blocks_batched) {
+                const auto blocks = *first.cand_blocks_batched;
+                first.cand_blocks_batched = mx::slice(blocks, {0, 0}, {lengths.front(), blocks.shape(1)});
+            }
+        }
+        for (int layer : {24, 28, 32, 36}) {
+            const auto want = select(layer, legacy);
+            compare(want, select(layer, direct));
+            compare(want, select(layer, fallback));
+            for (size_t lane = 0; lane < width; ++lane) {
+                require_true(!fallback[lane].cand_mask_batched && !fallback[lane].cand_blocks_batched,
+                             "fallback releases the batched references after unpacking");
+                if (width > 1) {
+                    require_true(direct[lane].cand_mask_batched && direct[lane].cand_by_row.empty() &&
+                                     direct[lane].cand_blocks_by_row.empty(),
+                                 "consumer keeps using the same carrier");
+                }
+            }
+        }
+        mx::synchronize();
+    }
+    if (old_control) ::setenv(control, old_control->c_str(), 1);
+    else ::unsetenv(control);
+    std::puts("[dsv41 candidate reuse] same-length, ragged, poisoned rows, and fallback exact at 0 ULP");
+}
+
 void test_sparse_attention_binds_one_global_slab() {
     constexpr int capacity_rows = 4096;
     constexpr int visible_rows = 1024;
@@ -2103,6 +2225,7 @@ int main(int argc, char** argv) {
     test_sparse_attention_binds_one_global_slab();
     test_grouped_slab_scorer_parity();
     test_single_session_verify_selector_parity();
+    test_batched_candidate_reuse();
     test_compact_cone_4sg_and_w16_long_parity();
     test_inline_block_keys_nan_and_mixed_compact_parity();
     return 0;
