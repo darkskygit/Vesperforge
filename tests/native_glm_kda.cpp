@@ -771,6 +771,328 @@ void test_prefill(int batch, int steps) {
     std::puts("");
     check(output == 0 && recurrent == 0, "prefill y and FP32 state are bitwise equal");
 }
+
+void test_decode_state_vec4() {
+    using namespace decode;
+    auto make_q8 = [](int seed) {
+        auto packed = mx::random::bits({width, dim * 8 / 32}, 4, mx::random::key(seed));
+        auto scales = mx::astype(
+            mx::random::uniform(Array(0.0001f), Array(0.0005f), {width, dim / 64},
+                                mx::float32, mx::random::key(seed + 1)),
+            mx::bfloat16);
+        auto biases = mx::astype(mx::astype(scales, mx::float32) * (-127.5f), mx::bfloat16);
+        mx::eval(packed, scales, biases);
+        return std::tuple{packed, scales, biases};
+    };
+    auto [fbw, fbs, fbb] = make_q8(1100);
+    auto [gbw, gbs, gbb] = make_q8(1110);
+    auto conv_weight = normal({channels, 4}, 1120, 0.5f, mx::bfloat16);
+    auto a_log = normal({heads}, 1121, 0.5f, mx::float32);
+    auto dt_bias = normal({width}, 1122, 0.5f, mx::float32);
+    auto norm = normal({dim}, 1123, 0.5f, mx::bfloat16);
+    mx::eval(conv_weight, a_log, dt_bias, norm);
+    const Layer layer{
+        conv_weight, a_log, dt_bias, norm,
+        Projection{fbw, fbs, fbb, vf::Quant{64, 8}},
+        Projection{gbw, gbs, gbb, vf::Quant{64, 8}},
+    };
+    const auto constants = pair_constants(layer);
+
+    auto shift_f32 = [](const Array& src) {
+        const int n = static_cast<int>(src.size());
+        auto pad = mx::concatenate({mx::zeros({1}, mx::float32), mx::reshape(src, {n})}, 0);
+        mx::eval(pad);
+        return mx::reshape(mx::slice(pad, {1}, {1 + n}), src.shape());
+    };
+    auto is_4b = [](const Array& a) {
+        return a.flags().row_contiguous && a.offset() == 4u && (a.offset() % 16u) == 4u;
+    };
+    auto eval_step = [](const Result& r) {
+        std::vector<Array> all{r.mixed};
+        all.insert(all.end(), r.conv.begin(), r.conv.end());
+        all.insert(all.end(), r.state.begin(), r.state.end());
+        mx::eval(all);
+    };
+
+    // 1. VESPERFORGE_GLM_KDA_STATE_VEC4=0 vs 1 across step W=1..4, step_pair, pairs_w2..w4, second_state.
+    int env_diff = 0;
+    for (int w_lanes = 1; w_lanes <= max_lanes; ++w_lanes) {
+        const Inputs in{normal({w_lanes, channels}, 1200 + w_lanes),
+                        normal({w_lanes, dim}, 1210 + w_lanes),
+                        normal({w_lanes, dim}, 1220 + w_lanes),
+                        normal({w_lanes, heads}, 1230 + w_lanes)};
+        std::vector<Array> convs, states;
+        for (int l = 0; l < w_lanes; ++l) {
+            convs.push_back(normal({3, channels}, 1240 + 8 * w_lanes + l));
+            states.push_back(normal({heads, dim, dim}, 1280 + 8 * w_lanes + l, 0.05f, mx::float32));
+        }
+        mx::eval(in.combined, in.fa, in.ga, in.beta);
+        mx::eval(convs);
+        mx::eval(states);
+        std::vector<Lane> lanes;
+        for (int l = 0; l < w_lanes; ++l) lanes.push_back({convs[l], states[l]});
+
+        unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+        auto fast = step(in, lanes, layer, 0, false);
+        eval_step(fast);
+        setenv("VESPERFORGE_GLM_KDA_STATE_VEC4", "0", 1);
+        auto ref = step(in, lanes, layer, 0, false);
+        eval_step(ref);
+        unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+        env_diff += differences(fast.mixed, ref.mixed);
+        for (int l = 0; l < w_lanes; ++l) {
+            env_diff += differences(fast.conv[l], ref.conv[l]) +
+                        differences(fast.state[l], ref.state[l]);
+        }
+    }
+
+    // step_pair (W=1, TOKENS=2) against VEC4=0 and step_sequential.
+    int pair_diff = 0;
+    {
+        const Inputs in{normal({2, channels}, 1300), normal({2, dim}, 1301),
+                        normal({2, dim}, 1302), normal({2, heads}, 1303)};
+        auto conv = normal({3, channels}, 1304);
+        auto st = normal({heads, dim, dim}, 1305, 0.05f, mx::float32);
+        mx::eval(in.combined, in.fa, in.ga, in.beta, conv, st);
+        const std::array<Lane, 1> lanes{Lane{conv, st}};
+        unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+        auto fast = step(in, lanes, layer, 0, true);
+        auto seq = step_sequential(in, lanes[0], layer, 0);
+        eval_step(fast);
+        eval_step(seq);
+        setenv("VESPERFORGE_GLM_KDA_STATE_VEC4", "0", 1);
+        auto ref = step(in, lanes, layer, 0, true);
+        eval_step(ref);
+        unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+        pair_diff += differences(fast.mixed, ref.mixed) + differences(fast.mixed, seq.mixed);
+        for (int r = 0; r < 2; ++r) {
+            pair_diff += differences(fast.conv[r], ref.conv[r]) +
+                         differences(fast.state[r], ref.state[r]) +
+                         differences(fast.conv[r], seq.conv[r]) +
+                         differences(fast.state[r], seq.state[r]);
+        }
+    }
+
+    // pairs_w2..w4 (fold=0 and fold=1) and second_state against VEC4=0 and step_sequential.
+    unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+    const bool pairs_seq_ok = pairs_match(layer, constants, 0);
+    int pairs_env_diff = 0;
+    for (int count = 2; count <= max_lanes; ++count) {
+        const Inputs in{normal({2 * count, channels}, 1320 + count),
+                        normal({2 * count, dim}, 1330 + count),
+                        normal({2 * count, dim}, 1340 + count),
+                        normal({2 * count, heads}, 1350 + count)};
+        mx::eval(in.combined, in.fa, in.ga, in.beta);
+        std::vector<Array> convs, raw_states, recs;
+        for (int l = 0; l < count; ++l) {
+            convs.push_back(normal({3, channels}, 1360 + 8 * count + l));
+            raw_states.push_back(normal({heads, dim, dim}, 1400 + 8 * count + l, 0.05f, mx::float32));
+            recs.push_back(normal({record_size}, 1440 + 8 * count + l, 0.05f, mx::float32));
+        }
+        mx::eval(convs);
+        mx::eval(raw_states);
+        mx::eval(recs);
+        for (int fold : {0, 1}) {
+            std::vector<Array> deferred;
+            if (fold) {
+                for (int l = 0; l < count; ++l) deferred.push_back(second_state(recs[l]));
+            }
+            std::vector<Lane> lanes;
+            for (int l = 0; l < count; ++l) {
+                lanes.push_back({convs[l], fold ? deferred[l] : raw_states[l]});
+            }
+            unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+            auto fast = step_pairs(in, lanes, layer, constants, 0);
+            setenv("VESPERFORGE_GLM_KDA_STATE_VEC4", "0", 1);
+            auto ref = step_pairs(in, lanes, layer, constants, 0);
+            unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+            mx::eval(fast.mixed, ref.mixed);
+            pairs_env_diff += differences(fast.mixed, ref.mixed);
+            for (int l = 0; l < count; ++l) {
+                const auto* rf = deferred_record(fast.second[l].state);
+                const auto* rr = deferred_record(ref.second[l].state);
+                if (!rf || !rr) {
+                    pairs_env_diff = -1;
+                    break;
+                }
+                mx::eval(fast.first[l].conv, ref.first[l].conv,
+                         fast.first[l].state, ref.first[l].state, *rf, *rr);
+                pairs_env_diff += differences(fast.first[l].conv, ref.first[l].conv) +
+                                  differences(fast.first[l].state, ref.first[l].state) +
+                                  differences(*rf, *rr);
+                // Also compare second_state VEC4=1 vs VEC4=0 on the produced record.
+                unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+                auto s2_fast = second_state(*rf);
+                setenv("VESPERFORGE_GLM_KDA_STATE_VEC4", "0", 1);
+                auto s2_ref = second_state(*rf);
+                unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+                mx::eval(s2_fast, s2_ref);
+                pairs_env_diff += differences(s2_fast, s2_ref);
+            }
+        }
+    }
+    check(env_diff == 0 && pair_diff == 0 && pairs_seq_ok && pairs_env_diff == 0,
+          "decode VEC4=1 matches VEC4=0 and sequential reference at 0-ULP");
+
+    // 2. +4B non-16B-aligned 1D offset slice views (row_contiguous && offset()==4u) at 0-ULP.
+    auto s0 = normal({heads, dim, dim}, 1500, 0.05f, mx::float32);
+    auto s1 = normal({heads, dim, dim}, 1501, 0.05f, mx::float32);
+    auto rec0 = normal({record_size}, 1502, 0.05f, mx::float32);
+    auto rec1 = normal({record_size}, 1503, 0.05f, mx::float32);
+    mx::eval(s0, s1, rec0, rec1);
+    auto s0_off = shift_f32(s0);
+    auto s1_off = shift_f32(s1);
+    auto rec0_off = shift_f32(rec0);
+    auto rec1_off = shift_f32(rec1);
+    mx::eval(s0_off, s1_off, rec0_off, rec1_off);
+    const bool off4_ok = is_4b(s0_off) && is_4b(s1_off) && is_4b(rec0_off) && is_4b(rec1_off);
+    check(off4_ok, "decode 1D +4B offset views are row_contiguous with offset()==4u");
+
+    int off_diff = 0;
+    {
+        auto c0 = normal({3, channels}, 1510);
+        auto c1 = normal({3, channels}, 1511);
+        const Inputs in1{normal({1, channels}, 1512), normal({1, dim}, 1513),
+                         normal({1, dim}, 1514), normal({1, heads}, 1515)};
+        const Inputs in2{normal({2, channels}, 1516), normal({2, dim}, 1517),
+                         normal({2, dim}, 1518), normal({2, heads}, 1519)};
+        const Inputs in4{normal({4, channels}, 1520), normal({4, dim}, 1521),
+                         normal({4, dim}, 1522), normal({4, heads}, 1523)};
+        mx::eval(c0, c1, in1.combined, in1.fa, in1.ga, in1.beta,
+                 in2.combined, in2.fa, in2.ga, in2.beta,
+                 in4.combined, in4.fa, in4.ga, in4.beta);
+        const std::array<Lane, 1> l_al{Lane{c0, s0}};
+        const std::array<Lane, 1> l_of{Lane{c0, s0_off}};
+        auto st_al = step(in1, l_al, layer, 0, false);
+        auto st_of = step(in1, l_of, layer, 0, false);
+        eval_step(st_al);
+        eval_step(st_of);
+        off_diff += differences(st_al.mixed, st_of.mixed) +
+                    differences(st_al.state[0], st_of.state[0]);
+
+        auto pr_al = step(in2, l_al, layer, 0, true);
+        auto pr_of = step(in2, l_of, layer, 0, true);
+        eval_step(pr_al);
+        eval_step(pr_of);
+        off_diff += differences(pr_al.mixed, pr_of.mixed) +
+                    differences(pr_al.state[0], pr_of.state[0]) +
+                    differences(pr_al.state[1], pr_of.state[1]);
+
+        auto rec1_s2 = second_state(rec1);
+        auto rec1_off_s2 = second_state(rec1_off);
+        const std::array<Lane, 2> pl_al{Lane{c0, s0}, Lane{c1, rec1_s2}};
+        const std::array<Lane, 2> pl_of{Lane{c0, s0_off}, Lane{c1, rec1_off_s2}};
+        auto pp_al = step_pairs(in4, pl_al, layer, constants, 0);
+        auto pp_of = step_pairs(in4, pl_of, layer, constants, 0);
+        mx::eval(pp_al.mixed, pp_of.mixed);
+        off_diff += differences(pp_al.mixed, pp_of.mixed);
+        for (int l = 0; l < 2; ++l) {
+            const auto* ra = deferred_record(pp_al.second[l].state);
+            const auto* ro = deferred_record(pp_of.second[l].state);
+            if (!ra || !ro) {
+                off_diff = -1;
+                break;
+            }
+            mx::eval(pp_al.first[l].state, pp_of.first[l].state, *ra, *ro);
+            off_diff += differences(pp_al.first[l].state, pp_of.first[l].state) +
+                        differences(*ra, *ro);
+        }
+
+        auto s2_al = second_state(rec0);
+        auto s2_of = second_state(rec0_off);
+        mx::eval(s2_al, s2_of);
+        off_diff += differences(s2_al, s2_of);
+    }
+    check(off4_ok && off_diff == 0, "decode +4B offset fallback is 0-ULP across step/pair/pairs/second_state");
+
+    // 3. Isolated qNaN / +Inf / -Inf / -0.0 / FP32 subnormal row isolation.
+    {
+        auto qnan_pool = mx::full({4, heads, dim, dim}, std::numeric_limits<float>::quiet_NaN(), mx::float32);
+        mx::eval(qnan_pool);
+        mx::synchronize();
+    }
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const float f32_sub = std::ldexp(1.0f, -149);
+    auto sub_tile = mx::full({1, dim / 2, dim}, f32_sub, mx::float32);
+    mx::eval(sub_tile);
+    const uint32_t sub_bits = mx::slice(mx::view(sub_tile, mx::uint32), {0, 0, 0}, {1, 1, 1}).item<uint32_t>();
+    check(sub_bits == 0x00000001u, "FP32 subnormal tile is 0x00000001");
+
+    auto sp_head3 = mx::concatenate({sub_tile, mx::full({1, dim / 2, dim}, -0.0f, mx::float32)}, 1);
+    auto sp_state = mx::concatenate({
+        mx::full({1, dim, dim}, qnan, mx::float32),
+        mx::full({1, dim, dim}, pinf, mx::float32),
+        mx::full({1, dim, dim}, ninf, mx::float32),
+        sp_head3,
+        normal({heads - 4, dim, dim}, 1600, 0.05f, mx::float32),
+    }, 0);
+    auto sp_rec = mx::concatenate({
+        mx::reshape(sp_state, {state_size}),
+        normal({3 * width}, 1601, 0.05f, mx::float32),
+    }, 0);
+    auto sp_conv = normal({3, channels}, 1602);
+    auto sp_conv1 = normal({3, channels}, 1603);
+    const Inputs sp_in2{normal({2, channels}, 1604), normal({2, dim}, 1605),
+                        normal({2, dim}, 1606), normal({2, heads}, 1607)};
+    const Inputs sp_in4{normal({4, channels}, 1608), normal({4, dim}, 1609),
+                        normal({4, dim}, 1610), normal({4, heads}, 1611)};
+    mx::eval(sp_state, sp_rec, sp_conv, sp_conv1,
+             sp_in2.combined, sp_in2.fa, sp_in2.ga, sp_in2.beta,
+             sp_in4.combined, sp_in4.fa, sp_in4.ga, sp_in4.beta);
+
+    // step_pair special isolation
+    const std::array<Lane, 1> sp_l1{Lane{sp_conv, sp_state}};
+    unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+    auto sp_pr_fast = step(sp_in2, sp_l1, layer, 0, true);
+    auto sp_s2_fast = second_state(sp_rec);
+    auto sp_rec_def_fast = second_state(sp_rec);
+    const std::array<Lane, 2> sp_l2{Lane{sp_conv, sp_state}, Lane{sp_conv1, sp_rec_def_fast}};
+    auto sp_pp_fast = step_pairs(sp_in4, sp_l2, layer, constants, 0);
+
+    setenv("VESPERFORGE_GLM_KDA_STATE_VEC4", "0", 1);
+    auto sp_pr_ref = step(sp_in2, sp_l1, layer, 0, true);
+    auto sp_s2_ref = second_state(sp_rec);
+    auto sp_rec_def_ref = second_state(sp_rec);
+    const std::array<Lane, 2> sp_l2_ref{Lane{sp_conv, sp_state}, Lane{sp_conv1, sp_rec_def_ref}};
+    auto sp_pp_ref = step_pairs(sp_in4, sp_l2_ref, layer, constants, 0);
+    unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+
+    eval_step(sp_pr_fast);
+    eval_step(sp_pr_ref);
+    mx::eval(sp_s2_fast, sp_s2_ref, sp_pp_fast.mixed, sp_pp_ref.mixed,
+             sp_pp_fast.first[0].state, sp_pp_ref.first[0].state,
+             sp_pp_fast.first[1].state, sp_pp_ref.first[1].state);
+
+    // Finite slice: heads [3..64) (includes subnormal/-0.0 in head 3 and normal data in 4..63).
+    auto finite_slice = [](const Array& st) {
+        return mx::slice(st, {3, 0, 0}, {heads, dim, dim});
+    };
+    const int sp_diff =
+        differences(finite_slice(sp_pr_fast.state[0]), finite_slice(sp_pr_ref.state[0])) +
+        differences(finite_slice(sp_pr_fast.state[1]), finite_slice(sp_pr_ref.state[1])) +
+        differences(finite_slice(sp_s2_fast), finite_slice(sp_s2_ref)) +
+        differences(finite_slice(sp_pp_fast.first[0].state), finite_slice(sp_pp_ref.first[0].state)) +
+        differences(finite_slice(sp_pp_fast.first[1].state), finite_slice(sp_pp_ref.first[1].state));
+    const bool sp_finite_clean =
+        !mx::any(mx::isnan(finite_slice(sp_pr_fast.state[1]))).item<bool>() &&
+        !mx::any(mx::isinf(finite_slice(sp_pr_fast.state[1]))).item<bool>() &&
+        !mx::any(mx::isnan(finite_slice(sp_s2_fast))).item<bool>() &&
+        !mx::any(mx::isinf(finite_slice(sp_s2_fast))).item<bool>() &&
+        !mx::any(mx::isnan(finite_slice(sp_pp_fast.first[1].state))).item<bool>() &&
+        !mx::any(mx::isinf(finite_slice(sp_pp_fast.first[1].state))).item<bool>();
+    const bool sp_head0_nan =
+        mx::all(mx::isnan(mx::slice(sp_pr_fast.state[0], {0, 0, 0}, {1, dim, dim}))).item<bool>() &&
+        mx::all(mx::isnan(mx::slice(sp_s2_fast, {0, 0, 0}, {1, dim, dim}))).item<bool>();
+    const bool sp_ok = sub_bits == 0x00000001u && sp_diff == 0 && sp_finite_clean && sp_head0_nan;
+    check(sp_ok, "decode qNaN/+Inf/-Inf/-0.0/subnormal row isolation is 0-ULP");
+    if (env_diff == 0 && pair_diff == 0 && pairs_seq_ok && pairs_env_diff == 0 &&
+        off4_ok && off_diff == 0 && sp_ok) {
+        std::printf("PASS test_decode_state_vec4 env=%d pair=%d pairs=%d off4=%d sp=%d\n",
+                    env_diff, pair_diff, pairs_env_diff, off_diff, sp_diff);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -783,6 +1105,7 @@ int main(int argc, char** argv) {
     test_decode("all-6", {6, 6, 6, 6, 6, 6, 6, 6, 6});
     test_decode("layer-20", {6, 8, 6, 8, 8, 8, 8, 8, 8});
     test_decode("all-4", {4, 4, 4, 4, 4, 4, 4, 4, 4});
+    test_decode_state_vec4();
     test_prefill_entry();
     test_prefill_qnan_poison_and_isolated_specials();
     test_prefill_4byte_offset_alignment();

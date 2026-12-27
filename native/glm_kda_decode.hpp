@@ -33,6 +33,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -49,6 +50,12 @@ inline constexpr int dim = 128;
 inline constexpr int width = heads * dim;  // 8192
 inline constexpr int channels = 3 * width; // 24576
 inline constexpr int max_lanes = 4;
+
+// Set VESPERFORGE_GLM_KDA_STATE_VEC4=0 to use the scalar state loads and stores.
+inline bool state_vec4_enabled() {
+    const char* v = std::getenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
 
 using KernelFunction = decltype(vf::metal_kernel("", {}, {}, ""));
 
@@ -432,33 +439,87 @@ inline std::string step_source(int lanes, bool pair = false) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const float b = float(vf_glm_sigmoid<T>(beta[row * 64 + head]));
-            for (uint c = sg; c < 128; c += 16) {
+            if constexpr (TOKENS == 2 && VEC4 != 0) {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
                 const uint key = 4 * lane;
-                const uint base = (head * 128 + c) * 128 + key;
-                float memory[4];
-                float prediction = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    const float stored = token == 0 ? state[base + t] : previous[c / 16][t];
-                    memory[t] = stored * decay[key + t];
-                    prediction += memory[t] * float(signal[1][key + t]);
-                }
-                const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
-                float value = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    memory[t] += float(signal[1][key + t]) * delta;
-                    value += memory[t] * float(signal[0][key + t]);
+                const bool aligned16 =
+                    ((uintptr_t(state) | uintptr_t(state_next) | uintptr_t(state_second)) & 15ul) == 0ul;
+                for (uint c = sg; c < 128; c += 16) {
+                    const uint base = (head * 128 + c) * 128 + key;
+                    float stored[4];
                     if (token == 0) {
-                        state_next[base + t] = memory[t];
-                        if constexpr (TOKENS == 2) {
-                            previous[c / 16][t] = memory[t];
+                        if (aligned16) {
+                            const float4 s4 = *(const device float4*)(state + base);
+                            stored[0] = s4.x; stored[1] = s4.y; stored[2] = s4.z; stored[3] = s4.w;
+                        } else {
+                            for (uint t = 0; t < 4; ++t) stored[t] = state[base + t];
                         }
                     } else {
-                        state_second[base + t] = memory[t];
+                        for (uint t = 0; t < 4; ++t) stored[t] = previous[c / 16][t];
+                    }
+                    float memory[4];
+                    float prediction = 0.0f;
+                    for (uint t = 0; t < 4; ++t) {
+                        memory[t] = stored[t] * decay[key + t];
+                        prediction = metal::fma(memory[t], float(signal[1][key + t]), prediction);
+                    }
+                    const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
+                    float value = 0.0f;
+                    for (uint t = 0; t < 4; ++t) {
+                        memory[t] = metal::fma(float(signal[1][key + t]), delta, memory[t]);
+                        value = metal::fma(memory[t], float(signal[0][key + t]), value);
+                    }
+                    if (token == 0) {
+                        if (aligned16) {
+                            *(device float4*)(state_next + base) =
+                                float4(memory[0], memory[1], memory[2], memory[3]);
+                        } else {
+                            for (uint t = 0; t < 4; ++t) state_next[base + t] = memory[t];
+                        }
+                        for (uint t = 0; t < 4; ++t) previous[c / 16][t] = memory[t];
+                    } else {
+                        if (aligned16) {
+                            *(device float4*)(state_second + base) =
+                                float4(memory[0], memory[1], memory[2], memory[3]);
+                        } else {
+                            for (uint t = 0; t < 4; ++t) state_second[base + t] = memory[t];
+                        }
+                    }
+                    value = simd_sum(value);
+                    if (lane == 0) {
+                        output[c] = static_cast<T>(value);
                     }
                 }
-                value = simd_sum(value);
-                if (lane == 0) {
-                    output[c] = static_cast<T>(value);
+            } else {
+                for (uint c = sg; c < 128; c += 16) {
+                    const uint key = 4 * lane;
+                    const uint base = (head * 128 + c) * 128 + key;
+                    float memory[4];
+                    float prediction = 0.0f;
+                    for (uint t = 0; t < 4; ++t) {
+                        const float stored = token == 0 ? state[base + t] : previous[c / 16][t];
+                        memory[t] = stored * decay[key + t];
+                        prediction += memory[t] * float(signal[1][key + t]);
+                    }
+                    const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
+                    float value = 0.0f;
+                    for (uint t = 0; t < 4; ++t) {
+                        memory[t] += float(signal[1][key + t]) * delta;
+                        value += memory[t] * float(signal[0][key + t]);
+                        if (token == 0) {
+                            state_next[base + t] = memory[t];
+                            if constexpr (TOKENS == 2) {
+                                previous[c / 16][t] = memory[t];
+                            }
+                        } else {
+                            state_second[base + t] = memory[t];
+                        }
+                    }
+                    value = simd_sum(value);
+                    if (lane == 0) {
+                        output[c] = static_cast<T>(value);
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -572,10 +633,12 @@ inline Result step(const Inputs& in, std::span<const Lane> lanes, const Layer& l
         shapes.push_back(lane.state.shape());
         dtypes.push_back(mx::float32);
     }
+    const int vec4 = (pair && state_vec4_enabled()) ? 1 : 0;
     auto out = step_kernel(sequences, pair)(inputs, shapes, dtypes, {512 * heads, sequences, 1},
                                  {512, 1, 1}, {{"T", in.combined.dtype()}, {"FB", fb_mode},
                                  {"BITS", layer.fb.quant.bits}, {"FG", layer.fb.quant.group_size},
-                                 {"GG", layer.gb.quant.group_size}, {"TOKENS", pair ? 2 : 1}},
+                                 {"GG", layer.gb.quant.group_size}, {"TOKENS", pair ? 2 : 1},
+                                 {"VEC4", vec4}},
                                  std::nullopt, false, {});
     Result result{out[0], {}, {}};
     for (int row = 0; row < rows; ++row) {
@@ -634,18 +697,45 @@ inline float vf_kda_decay(float stored, float decay) {
 inline Array second_state(const Array& record) {
     static const auto kernel = vf::metal_kernel(
         "vf_glm_kda_second_state", {"record"}, {"state"}, R"metal(
+        #pragma clang fp reassociate(off)
         #pragma clang fp contract(off)
         constexpr uint size = 1048576, width = 8192;
-        const uint i = thread_position_in_grid.x;
-        const uint head = i / 16384, row = i / 128;
-        const uint key = head * 128 + i % 128;
         const device float* decay = record + size;
         const device float* keys = decay + width;
         const device float* delta = keys + width;
-        state[i] = vf_kda_advance(vf_kda_decay(record[i], decay[key]), keys[key], delta[row]);
+        if constexpr (VEC4 != 0) {
+            const uint j = thread_position_in_grid.x;
+            const uint base = j * 4;
+            const uint head = j / 4096, row = j / 32;
+            const uint key = head * 128 + (j & 31u) * 4;
+            const float dl = delta[row];
+            const bool aligned16 = ((uintptr_t(record) | uintptr_t(state)) & 15ul) == 0ul;
+            if (aligned16) {
+                const float4 s1 = *(const device float4*)(record + base);
+                const float4 d4 = *(const device float4*)(decay + key);
+                const float4 k4 = *(const device float4*)(keys + key);
+                *(device float4*)(state + base) = float4(
+                    vf_kda_advance(vf_kda_decay(s1.x, d4.x), k4.x, dl),
+                    vf_kda_advance(vf_kda_decay(s1.y, d4.y), k4.y, dl),
+                    vf_kda_advance(vf_kda_decay(s1.z, d4.z), k4.z, dl),
+                    vf_kda_advance(vf_kda_decay(s1.w, d4.w), k4.w, dl));
+            } else {
+                for (uint t = 0; t < 4; ++t) {
+                    state[base + t] = vf_kda_advance(
+                        vf_kda_decay(record[base + t], decay[key + t]), keys[key + t], dl);
+                }
+            }
+        } else {
+            const uint i = thread_position_in_grid.x;
+            const uint head = i / 16384, row = i / 128;
+            const uint key = head * 128 + i % 128;
+            state[i] = vf_kda_advance(vf_kda_decay(record[i], decay[key]), keys[key], delta[row]);
+        }
         )metal", advance_header);
-    return kernel({record}, {{heads, dim, dim}}, {mx::float32}, {state_size, 1, 1}, {256, 1, 1},
-                  {}, std::nullopt, false, {})[0];
+    const bool vec4 = state_vec4_enabled();
+    return kernel({record}, {{heads, dim, dim}}, {mx::float32},
+                  {vec4 ? state_size / 4 : state_size, 1, 1}, {256, 1, 1},
+                  {{"VEC4", vec4 ? 1 : 0}}, std::nullopt, false, {})[0];
 }
 
 // The record behind a state that second_state made and nothing has evaluated yet. Only
@@ -764,49 +854,137 @@ inline std::string pairs_source(int lanes) {
 
             const float b = float(vf_glm_sigmoid<T>(beta[row * 64 + head]));
             const uint key = 4 * lane;
-            // The factors of the previous verification for this lane's four key columns.
-            float folded_decay[4], folded_key[4];
-            for (uint t = 0; t < 4; ++t) {
-                const bool read = token == 0 && fold;
-                folded_decay[t] = read ? state[size + head * 128 + key + t] : 0.0f;
-                folded_key[t] = read ? state[size + width + head * 128 + key + t] : 0.0f;
-            }
-            if (token == 1 && sg == 0) {
-                for (uint t = 0; t < 4; ++t) {
-                    record[size + head * 128 + key + t] = decay[key + t];
-                    record[size + width + head * 128 + key + t] = float(signal[1][key + t]);
-                }
-            }
-            for (uint c = sg; c < 128; c += 16) {
-                const uint base = (head * 128 + c) * 128 + key;
-                const float folded_delta =
-                    token == 0 && fold ? state[size + 2 * width + head * 128 + c] : 0.0f;
-                float memory[4];
-                float prediction = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    float stored = token == 0 ? state[base + t] : previous[c / 16][t];
-                    if (token == 0 && fold) {
-                        stored = vf_kda_advance(vf_kda_decay(stored, folded_decay[t]),
-                                                folded_key[t], folded_delta);
+            if constexpr (VEC4 != 0) {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                const bool aligned16 = ((uintptr_t(state) | uintptr_t(record)) & 15ul) == 0ul;
+                float folded_decay[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float folded_key[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (token == 0 && fold) {
+                    if (aligned16) {
+                        const float4 fd = *(const device float4*)(state + size + head * 128 + key);
+                        const float4 fk = *(const device float4*)(state + size + width + head * 128 + key);
+                        folded_decay[0] = fd.x; folded_decay[1] = fd.y;
+                        folded_decay[2] = fd.z; folded_decay[3] = fd.w;
+                        folded_key[0] = fk.x; folded_key[1] = fk.y;
+                        folded_key[2] = fk.z; folded_key[3] = fk.w;
+                    } else {
+                        for (uint t = 0; t < 4; ++t) {
+                            folded_decay[t] = state[size + head * 128 + key + t];
+                            folded_key[t] = state[size + width + head * 128 + key + t];
+                        }
                     }
-                    memory[t] = vf_kda_decay(stored, decay[key + t]);
-                    prediction += memory[t] * float(signal[1][key + t]);
                 }
-                const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
-                float value = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    memory[t] = vf_kda_advance(memory[t], float(signal[1][key + t]), delta);
-                    value += memory[t] * float(signal[0][key + t]);
+                if (token == 1 && sg == 0) {
+                    if (aligned16) {
+                        const float4 d4 = float4(
+                            decay[key + 0], decay[key + 1], decay[key + 2], decay[key + 3]);
+                        const float4 k4 = float4(
+                            float(signal[1][key + 0]), float(signal[1][key + 1]),
+                            float(signal[1][key + 2]), float(signal[1][key + 3]));
+                        *(device float4*)(record + size + head * 128 + key) = d4;
+                        *(device float4*)(record + size + width + head * 128 + key) = k4;
+                    } else {
+                        for (uint t = 0; t < 4; ++t) {
+                            record[size + head * 128 + key + t] = decay[key + t];
+                            record[size + width + head * 128 + key + t] = float(signal[1][key + t]);
+                        }
+                    }
+                }
+                for (uint c = sg; c < 128; c += 16) {
+                    const uint base = (head * 128 + c) * 128 + key;
+                    const float folded_delta =
+                        token == 0 && fold ? state[size + 2 * width + head * 128 + c] : 0.0f;
+                    float stored[4];
                     if (token == 0) {
-                        record[base + t] = memory[t];
-                        previous[c / 16][t] = memory[t];
+                        if (aligned16) {
+                            const float4 s4 = *(const device float4*)(state + base);
+                            stored[0] = s4.x; stored[1] = s4.y; stored[2] = s4.z; stored[3] = s4.w;
+                        } else {
+                            for (uint t = 0; t < 4; ++t) stored[t] = state[base + t];
+                        }
+                    } else {
+                        for (uint t = 0; t < 4; ++t) stored[t] = previous[c / 16][t];
+                    }
+                    float memory[4];
+                    float prediction = 0.0f;
+                    for (uint t = 0; t < 4; ++t) {
+                        float st = stored[t];
+                        if (token == 0 && fold) {
+                            st = vf_kda_advance(vf_kda_decay(st, folded_decay[t]),
+                                                folded_key[t], folded_delta);
+                        }
+                        memory[t] = vf_kda_decay(st, decay[key + t]);
+                        prediction = metal::fma(memory[t], float(signal[1][key + t]), prediction);
+                    }
+                    const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
+                    float value = 0.0f;
+                    for (uint t = 0; t < 4; ++t) {
+                        memory[t] = vf_kda_advance(memory[t], float(signal[1][key + t]), delta);
+                        value = metal::fma(memory[t], float(signal[0][key + t]), value);
+                    }
+                    if (token == 0) {
+                        if (aligned16) {
+                            *(device float4*)(record + base) =
+                                float4(memory[0], memory[1], memory[2], memory[3]);
+                        } else {
+                            for (uint t = 0; t < 4; ++t) record[base + t] = memory[t];
+                        }
+                        for (uint t = 0; t < 4; ++t) previous[c / 16][t] = memory[t];
+                    }
+                    value = simd_sum(value);
+                    if (lane == 0) {
+                        output[c] = static_cast<T>(value);
+                        if (token == 1) {
+                            record[size + 2 * width + head * 128 + c] = delta;
+                        }
                     }
                 }
-                value = simd_sum(value);
-                if (lane == 0) {
-                    output[c] = static_cast<T>(value);
-                    if (token == 1) {
-                        record[size + 2 * width + head * 128 + c] = delta;
+            } else {
+                // The factors of the previous verification for this lane's four key columns.
+                float folded_decay[4], folded_key[4];
+                for (uint t = 0; t < 4; ++t) {
+                    const bool read = token == 0 && fold;
+                    folded_decay[t] = read ? state[size + head * 128 + key + t] : 0.0f;
+                    folded_key[t] = read ? state[size + width + head * 128 + key + t] : 0.0f;
+                }
+                if (token == 1 && sg == 0) {
+                    for (uint t = 0; t < 4; ++t) {
+                        record[size + head * 128 + key + t] = decay[key + t];
+                        record[size + width + head * 128 + key + t] = float(signal[1][key + t]);
+                    }
+                }
+                for (uint c = sg; c < 128; c += 16) {
+                    const uint base = (head * 128 + c) * 128 + key;
+                    const float folded_delta =
+                        token == 0 && fold ? state[size + 2 * width + head * 128 + c] : 0.0f;
+                    float memory[4];
+                    float prediction = 0.0f;
+                    for (uint t = 0; t < 4; ++t) {
+                        float stored = token == 0 ? state[base + t] : previous[c / 16][t];
+                        if (token == 0 && fold) {
+                            stored = vf_kda_advance(vf_kda_decay(stored, folded_decay[t]),
+                                                    folded_key[t], folded_delta);
+                        }
+                        memory[t] = vf_kda_decay(stored, decay[key + t]);
+                        prediction += memory[t] * float(signal[1][key + t]);
+                    }
+                    const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
+                    float value = 0.0f;
+                    for (uint t = 0; t < 4; ++t) {
+                        memory[t] = vf_kda_advance(memory[t], float(signal[1][key + t]), delta);
+                        value += memory[t] * float(signal[0][key + t]);
+                        if (token == 0) {
+                            record[base + t] = memory[t];
+                            previous[c / 16][t] = memory[t];
+                        }
+                    }
+                    value = simd_sum(value);
+                    if (lane == 0) {
+                        output[c] = static_cast<T>(value);
+                        if (token == 1) {
+                            record[size + 2 * width + head * 128 + c] = delta;
+                        }
                     }
                 }
             }
@@ -911,10 +1089,11 @@ inline PairResult step_pairs(const Inputs& in, std::span<const Lane> lanes, cons
     dtypes.insert(dtypes.end(), count, in.combined.dtype());
     shapes.insert(shapes.end(), count, mx::Shape{record_size});
     dtypes.insert(dtypes.end(), count, mx::float32);
+    const int vec4 = state_vec4_enabled() ? 1 : 0;
     auto out = pairs_kernel(count)(inputs, shapes, dtypes, {512 * heads, count, 1}, {512, 1, 1},
                                    {{"T", in.combined.dtype()}, {"FB", fb_mode},
                                     {"BITS", layer.fb.quant.bits}, {"FG", layer.fb.quant.group_size},
-                                    {"GG", layer.gb.quant.group_size}},
+                                    {"GG", layer.gb.quant.group_size}, {"VEC4", vec4}},
                                    std::nullopt, false, {});
     PairResult result{out[0], {}, {}};
     for (int lane = 0; lane < count; ++lane) {
