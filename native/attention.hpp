@@ -6,6 +6,7 @@
 #include "kv_capacity.hpp"
 
 #include "flash_qk_prep.hpp"
+#include "gdn_chunk_wy.hpp"
 #include "gdn_multi_step.hpp"
 #include "gdn_native.hpp"
 #include "gdn_out_norm.hpp"
@@ -556,6 +557,10 @@ inline std::vector<Array> delta_scan(const Array& q, const Array& k, const Array
                        {"ValueHeads", value_heads}, {"InType", q.dtype()}},
                       std::nullopt, false, {});
     };
+    if (tb12 && gdn::chunk_wy_enabled() &&
+        gdn::chunk_wy_eligible(q, k, v, decay, beta, initial)) {
+        return gdn::chunk_wy(q, k, v, decay, beta, initial);
+    }
     if (!tb12 || !gdn::tb12_eligible(q, k, v, decay, beta, initial)) {
         return reference();
     }
