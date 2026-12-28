@@ -2,9 +2,17 @@
 #include "ernie55.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 
 namespace vf::ernie55 {
+
+namespace detail {
+std::atomic<uint64_t> ernie55_collected_pool_pages{0};
+}  // namespace detail
+
 namespace {
 
 Ernie55AttnConfig attention_config(const Ernie55Config& c, int ratio) {
@@ -539,6 +547,79 @@ void Ernie55Session::collect_roots(std::vector<Array>& roots) const {
 
 namespace {
 
+// VESPERFORGE_ERNIE55_INCREMENTAL_ROOTS=0 falls back to scanning all history pages and stages.
+bool ernie55_incremental_roots_enabled() {
+    const char* env = std::getenv("VESPERFORGE_ERNIE55_INCREMENTAL_ROOTS");
+    return !env || std::string_view(env) != "0";
+}
+
+void collect_pool_append_roots(const PagedBf16Pool& pool, int start_rows,
+                               std::vector<Array>& out) {
+    const int pr = pool.page_rows();
+    const size_t first_page = (pr > 0 && start_rows > 0)
+        ? static_cast<size_t>(start_rows / pr)
+        : 0u;
+    const size_t total_pages = pool.page_count();
+    for (size_t idx = first_page; idx < total_pages; ++idx) {
+        if (const auto* page = pool.page_ptr(idx)) {
+            out.push_back(page->rows);
+            detail::ernie55_collected_pool_pages.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void collect_layer_append_roots(const AttentionState& layer, int start_pos,
+                                std::vector<Array>& out, bool incremental) {
+    if (!incremental) {
+        std::visit([&](const auto& state) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(state)>, Ernie55MlaDsaState>) {
+                detail::ernie55_collected_pool_pages.fetch_add(
+                    state.latent_pool.page_count() + state.index_k_pool.page_count(),
+                    std::memory_order_relaxed);
+            } else {
+                detail::ernie55_collected_pool_pages.fetch_add(
+                    state.global_pool.page_count(), std::memory_order_relaxed);
+            }
+            state.collect_roots(out);
+        }, layer);
+        return;
+    }
+    if (const auto* mla = std::get_if<Ernie55MlaDsaState>(&layer)) {
+        collect_pool_append_roots(mla->latent_pool, start_pos, out);
+        collect_pool_append_roots(mla->index_k_pool, start_pos, out);
+    } else {
+        const auto& hca = std::get<Ernie55HcaState>(layer);
+        const int ratio = std::max(1, hca.compress_ratio);
+        const int start_global = start_pos > 0 ? (start_pos / ratio) : 0;
+        collect_pool_append_roots(hca.global_pool, start_global, out);
+        hca.swa_ring.collect_roots(out);
+        if (hca.pending) {
+            out.push_back(hca.pending->kv_f32);
+            out.push_back(hca.pending->gate_f32);
+        }
+        if (hca.prev_completed) {
+            out.push_back(hca.prev_completed->kv_f32);
+            out.push_back(hca.prev_completed->gate_f32);
+        }
+    }
+}
+
+void collect_session_tail_roots(const Ernie55Session& session, int start_pos,
+                                size_t tail_stage_start, std::vector<Array>& out,
+                                bool incremental) {
+    if (!incremental) {
+        for (const auto& layer : session.layers) {
+            collect_layer_append_roots(layer, 0, out, false);
+        }
+    } else {
+        for (size_t l = tail_stage_start; l < session.layers.size(); ++l) {
+            collect_layer_append_roots(session.layers[l], start_pos, out, true);
+        }
+    }
+    if (session.dspark_state) session.dspark_state->collect_roots(out);
+    if (session.capture) out.push_back(session.capture->rows);
+}
+
 Array join(const std::vector<Array>& rows) {
     return rows.size() == 1 ? rows.front() : mx::concatenate(rows, 0);
 }
@@ -546,8 +627,10 @@ Array join(const std::vector<Array>& rows) {
 Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, bool full_logits,
                 bool exact_prefill, bool draft_exact_lanes, bool defer_dspark_commit = false,
                 Array* verify_capture = nullptr, std::span<const size_t> remaining_after = {},
-                bool prune_readout = false, bool verify_readout_only = false) {
+                bool prune_readout = false, bool verify_readout_only = false,
+                size_t* out_tail_stage_start = nullptr) {
     const auto& cfg = model.config;
+    const bool inc_roots = ernie55_incremental_roots_enabled();
     std::vector<int32_t> tokens;
     std::vector<int> offsets{0};
     std::vector<int> positions;
@@ -737,10 +820,10 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
                 stage.push_back(attn_mix->post);
                 stage.push_back(attn_mix->comb);
             }
-            for (const auto& lane : lanes) {
+            for (size_t lane_idx = 0; lane_idx < lanes.size(); ++lane_idx) {
                 for (size_t s = stage_start; s <= l; ++s) {
-                    std::visit([&](const auto& state) { state.collect_roots(stage); },
-                               lane.session->layers[s]);
+                    collect_layer_append_roots(lanes[lane_idx].session->layers[s],
+                                               positions[lane_idx], stage, inc_roots);
                 }
             }
             for (const auto& capture : captures) {
@@ -818,6 +901,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
                 std::memory_order_relaxed);
         }
         if (readout_pruned_empty) {
+            if (out_tail_stage_start) *out_tail_stage_start = stage_start;
             for (const auto& lane : lanes) {
                 lane.session->position_ += static_cast<int>(lane.tokens.size());
             }
@@ -827,6 +911,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
             x = mx::take(x, Array(readout_rows.data(), {static_cast<int>(readout_rows.size())}, mx::int32), 0);
         }
     }
+    if (out_tail_stage_start) *out_tail_stage_start = stage_start;
     detail::prefill_lm_head_dispatches.fetch_add(1, std::memory_order_relaxed);
     const auto h = mhc_contract_norm(x, model.contract, model.norm, cfg, std::nullopt, head_exact);
     const auto raw_logits = ernie55_head_project(h, model.lm_head, head_exact);
@@ -860,12 +945,14 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
     constexpr size_t chunk_rows = 1024;
     const size_t per_lane = chunk_rows / lanes.size();
     const bool prune_readout = !full_logits && ernie55_prune_prefill_readout_enabled();
+    const bool inc_roots = ernie55_incremental_roots_enabled();
     std::vector<std::vector<Array>> outputs(lanes.size());
     for (const auto& lane : lanes) lane.session->capture.reset();
     for (size_t offset = 0;; offset += per_lane) {
         std::vector<PrefillLane> chunk;
         std::vector<size_t> active;
         std::vector<size_t> remaining_after;
+        std::vector<int> chunk_start_pos;
         bool more = false;
         for (size_t i = 0; i < lanes.size(); ++i) {
             const auto& lane = lanes[i];
@@ -876,9 +963,12 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
             chunk.push_back({lane.session, lane.tokens.subspan(offset, count), lane.want_readout});
             active.push_back(i);
             remaining_after.push_back(rem);
+            chunk_start_pos.push_back(lane.session->position());
         }
+        size_t tail_stage_start = 0;
         const auto logits = run_chunk(model, chunk, full_logits, exact_prefill, draft_exact_lanes,
-                                      false, nullptr, remaining_after, prune_readout);
+                                      false, nullptr, remaining_after, prune_readout, false,
+                                      &tail_stage_start);
         int start = 0;
         std::vector<Array> roots;
         for (size_t i = 0; i < chunk.size(); ++i) {
@@ -888,14 +978,17 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
                               (lanes[lane_index].want_readout &&
                                offset + chunk[i].tokens.size() == lanes[lane_index].tokens.size());
             if (emit) {
-                auto scores = mx::slice(logits, {start, 0}, {start + count, model.config.vocab_size});
+                auto scores = (start == 0 && logits.shape(0) == count)
+                    ? logits
+                    : mx::slice(logits, {start, 0}, {start + count, model.config.vocab_size});
                 outputs[lane_index].push_back(scores);
                 roots.push_back(scores);
             }
             if (!prune_readout || emit) {
                 start += count;
             }
-            chunk[i].session->collect_roots(roots);
+            collect_session_tail_roots(*chunk[i].session, chunk_start_pos[i], tail_stage_start,
+                                       roots, inc_roots);
         }
         if (!more) {
             vf::async_eval(roots);
@@ -910,9 +1003,16 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
     }
     std::vector<Array> result;
     result.reserve(outputs.size());
-    Array zero_row = mx::zeros({1, model.config.vocab_size}, mx::float32);
+    std::optional<Array> zero_row;
     for (const auto& lane : outputs) {
-        result.push_back(lane.empty() ? zero_row : join(lane));
+        if (lane.empty()) {
+            if (!zero_row) {
+                zero_row = mx::zeros({1, model.config.vocab_size}, mx::float32);
+            }
+            result.push_back(*zero_row);
+        } else {
+            result.push_back(join(lane));
+        }
     }
     return join(result);
 }
@@ -947,6 +1047,8 @@ std::vector<DsparkVerifyResult> forward_dspark_verify(const Ernie55Model& model,
         throw std::invalid_argument("invalid ERNIE 5.5 DSpark verify request");
     }
     std::vector<PrefillLane> chunk;
+    std::vector<int> verify_start_pos;
+    verify_start_pos.reserve(lanes.size());
     for (size_t i = 0; i < lanes.size(); ++i) {
         const auto& [session, tokens, stop_ids] = lanes[i];
         if (!session || &session->model != &model || !session->dspark_ready() || tokens.empty() ||
@@ -960,11 +1062,14 @@ std::vector<DsparkVerifyResult> forward_dspark_verify(const Ernie55Model& model,
             throw std::invalid_argument("invalid ERNIE 5.5 DSpark verify lane");
         }
         chunk.push_back({session, tokens});
+        verify_start_pos.push_back(session->position());
     }
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    const bool inc_roots = ernie55_incremental_roots_enabled();
     Array captures(0.0f);
+    size_t tail_stage_start = 0;
     const auto readout = run_chunk(model, chunk, true, true, draft_exact_lanes, true, &captures,
-                                  {}, false, true);
+                                  {}, false, true, &tail_stage_start);
     mx::eval(readout);
     const auto* pairs = readout.data<uint32_t>();
     std::vector<uint32_t> targets(static_cast<size_t>(readout.shape(0)));
@@ -1005,8 +1110,9 @@ std::vector<DsparkVerifyResult> forward_dspark_verify(const Ernie55Model& model,
     if (!commit_lanes.empty()) {
         commit_context_cohort(model.config, *model.dspark, commit_lanes, draft_exact_lanes);
     }
-    for (const auto& [session, tokens, stop_ids] : lanes) {
-        session->collect_roots(roots);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        collect_session_tail_roots(*lanes[i].session, verify_start_pos[i], tail_stage_start,
+                                   roots, inc_roots);
     }
     vf::async_eval(roots);
     return results;

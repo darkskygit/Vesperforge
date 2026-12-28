@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +22,10 @@
 #include <span>
 #include <string_view>
 #include <utility>
+
+namespace vf::ernie55::detail {
+extern std::atomic<uint64_t> ernie55_collected_pool_pages;
+}  // namespace vf::ernie55::detail
 
 namespace {
 
@@ -38,7 +43,8 @@ Array random_array(const mx::Shape& shape, mx::Dtype dtype, std::mt19937& rng, f
     return mx::astype(Array(values.data(), shape), dtype);
 }
 
-Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100, int num_layers = 4) {
+Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100, int num_layers = 4,
+                             int compress_ratio = 128) {
     Ernie55Config cfg;
     cfg.vocab_size = 96;
     cfg.hidden_size = 64;
@@ -47,7 +53,7 @@ Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100, int n
     cfg.max_position_embeddings = max_pos;
     cfg.compress_ratios.clear();
     for (int l = 0; l < num_layers; ++l) {
-        cfg.compress_ratios.push_back((l % 4 == 3) ? -2 : 128);
+        cfg.compress_ratios.push_back((l % 4 == 3) ? -2 : compress_ratio);
     }
     cfg.num_attention_heads = 4;
     cfg.head_dim = cfg.v_head_dim = 64;
@@ -77,8 +83,8 @@ Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100, int n
 }
 
 Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100, int num_layers = 4,
-                     bool packable_head = false, bool tied_head = false) {
-    auto config = fixture_config(with_dspark, max_pos, num_layers);
+                     bool packable_head = false, bool tied_head = false, int compress_ratio = 128) {
+    auto config = fixture_config(with_dspark, max_pos, num_layers, compress_ratio);
     if (packable_head) config.hidden_size = 128;
     config.tie_word_embeddings = tied_head;
     Ernie55Model model(std::move(config), with_dspark);
@@ -143,7 +149,7 @@ Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100, int num_layer
             load(attn + "linear_kv_proj.weight", {64, d});
             norm(attn + "kv_layernorm.weight", 64);
             load(core + "attn_sink", {4}, mx::float32);
-            load(core + "compressor.ape", {128, 64}, mx::float32);
+            load(core + "compressor.ape", {cfg.compress_ratios[layer], 64}, mx::float32);
             load(core + "compressor.linear_wkv.weight", {64, d});
             load(core + "compressor.linear_wgate.weight", {64, d});
             norm(core + "compressor.norm.weight", 64);
@@ -1199,6 +1205,174 @@ void test_wide_cohort_exact_verify_parity() {
     std::cout << "wide exact verify cohort 9..17 rows match single-row decode at 0 ULP\n";
 }
 
+void assert_session_state_equal(const Ernie55Session& a, const Ernie55Session& b, std::string_view label) {
+    check(a.position() == b.position() && a.layers.size() == b.layers.size(), label);
+    mx::synchronize();
+    for (size_t l = 0; l < a.layers.size(); ++l) {
+        if (const auto* ma = std::get_if<Ernie55MlaDsaState>(&a.layers[l])) {
+            const auto& mb = std::get<Ernie55MlaDsaState>(b.layers[l]);
+            check(ma->total_tokens == mb.total_tokens, label);
+            check(bits_equal(ma->latent_pool.read_prefix_eval(ma->total_tokens),
+                             mb.latent_pool.read_prefix_eval(mb.total_tokens)), label);
+            check(bits_equal(ma->index_k_pool.read_prefix_eval(ma->total_tokens),
+                             mb.index_k_pool.read_prefix_eval(mb.total_tokens)), label);
+            for (size_t p = 0; p < mb.latent_pool.page_count(); ++p) {
+                check(mb.latent_pool.page_ptr(p)->rows.is_available(), "MLA latent page available");
+            }
+            for (size_t p = 0; p < mb.index_k_pool.page_count(); ++p) {
+                check(mb.index_k_pool.page_ptr(p)->rows.is_available(), "MLA index_k page available");
+            }
+        } else {
+            const auto& ha = std::get<Ernie55HcaState>(a.layers[l]);
+            const auto& hb = std::get<Ernie55HcaState>(b.layers[l]);
+            check(ha.total_tokens == hb.total_tokens &&
+                  ha.global_count() == hb.global_count() &&
+                  ha.pending_count() == hb.pending_count(), label);
+            if (ha.global_count() > 0) {
+                check(bits_equal(ha.global_pool.read_prefix_eval(ha.global_count()),
+                                 hb.global_pool.read_prefix_eval(hb.global_count())), label);
+            }
+            check(bits_equal(ha.swa_ring.read_recent_chronological(ha.swa_ring.window_size()),
+                             hb.swa_ring.read_recent_chronological(hb.swa_ring.window_size())), label);
+            check(static_cast<bool>(ha.pending) == static_cast<bool>(hb.pending), label);
+            if (ha.pending) {
+                check(bits_equal(ha.pending->kv_f32, hb.pending->kv_f32) &&
+                      bits_equal(ha.pending->gate_f32, hb.pending->gate_f32), label);
+            }
+            for (size_t p = 0; p < hb.global_pool.page_count(); ++p) {
+                check(hb.global_pool.page_ptr(p)->rows.is_available(), "HCA global page available");
+            }
+        }
+    }
+    check(a.dspark_state.has_value() == b.dspark_state.has_value(), label);
+    if (a.dspark_state) {
+        check(a.dspark_state->committed_length() == b.dspark_state->committed_length(), label);
+        for (size_t s = 0; s < a.dspark_state->stage_rings.size(); ++s) {
+            check(bits_equal(a.dspark_state->stage_rings[s].read_recent_chronological(
+                                 a.dspark_state->stage_rings[s].window_size()),
+                             b.dspark_state->stage_rings[s].read_recent_chronological(
+                                 b.dspark_state->stage_rings[s].window_size())), label);
+        }
+    }
+    check(a.capture.has_value() == b.capture.has_value(), label);
+    if (a.capture) {
+        check(a.capture->start == b.capture->start &&
+              bits_equal(a.capture->rows, b.capture->rows), label);
+    }
+}
+
+void test_incremental_roots_parity_and_rollback() {
+    auto model = fixture(true, 1600, 14, false, false, 8);
+    for (auto& ac : model.attention_configs) {
+        ac.mla_page_rows = 16;
+        ac.hca_global_page_rows = 4;
+    }
+
+    constexpr char env[] = "VESPERFORGE_ERNIE55_INCREMENTAL_ROOTS";
+    const char* prev = std::getenv(env);
+    const auto saved = prev ? std::optional<std::string>(prev) : std::nullopt;
+    const auto restore_env = [&]() {
+        if (saved) ::setenv(env, saved->c_str(), 1);
+        else ::unsetenv(env);
+    };
+
+    // 1. Multi-chunk prefill (1040 tokens -> 2 chunks, 65 MLA pages/pool, 33 HCA global pages/pool)
+    //    with capture_targets=true, followed by capture_mark/restore_mark and W=1..4 decode + verify rollback.
+    std::vector<int32_t> long_prompt(1040);
+    for (size_t i = 0; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>((13 * i + 5) % model.config.vocab_size);
+    }
+
+    auto run_scenario = [&](const char* mode) {
+        ::setenv(env, mode, 1);
+        detail::ernie55_collected_pool_pages.store(0, std::memory_order_relaxed);
+        Ernie55Session cap_sess(model, true);
+        Array prefill_logits = forward_prefill(
+            model, cap_sess, long_prompt, vf::precision::exact, false, true, true);
+        const auto mark = cap_sess.capture_mark();
+
+        // Advance past another MLA page boundary (1040 -> 1060) then restore_mark back to 1040.
+        Ernie55Session* cap_ptr = &cap_sess;
+        for (int i = 0; i < 20; ++i) {
+            int32_t tok = (7 * i + 3) % model.config.vocab_size;
+            (void)forward_decode_batch(model, {&cap_ptr, 1}, {&tok, 1});
+        }
+        cap_sess.restore_mark(mark);
+
+        // Now measure pool page scans across W=4 decode + cross-boundary verify rollback.
+        const uint64_t pages_before_steps =
+            detail::ernie55_collected_pool_pages.load(std::memory_order_relaxed);
+        std::vector<Ernie55Session> cohort;
+        cohort.reserve(4);
+        for (int w = 0; w < 4; ++w) {
+            cohort.emplace_back(model, false);
+            std::vector<int32_t> p(141 + w * 2);
+            for (size_t i = 0; i < p.size(); ++i) {
+                p[i] = static_cast<int32_t>((11 * i + w * 7 + 1) % model.config.vocab_size);
+            }
+            (void)forward_prefill(model, cohort.back(), p, vf::precision::exact, false, true, true);
+        }
+        std::array<Ernie55Session*, 4> ptrs{&cohort[0], &cohort[1], &cohort[2], &cohort[3]};
+        const uint64_t pages_before_decode =
+            detail::ernie55_collected_pool_pages.load(std::memory_order_relaxed);
+        std::vector<Array> decode_outs;
+        for (int step = 0; step < 6; ++step) {
+            std::array<int32_t, 4> toks{
+                (step * 5 + 1) % model.config.vocab_size,
+                (step * 5 + 2) % model.config.vocab_size,
+                (step * 5 + 3) % model.config.vocab_size,
+                (step * 5 + 4) % model.config.vocab_size};
+            decode_outs.push_back(forward_decode_batch(model, ptrs, toks));
+        }
+        // Cross compress_ratio=8 and mla_page_rows=16 boundaries with partial accept & full reject.
+        std::vector<uint32_t> verify_emitted;
+        for (int step = 0; step < 4; ++step) {
+            std::array<std::array<int32_t, 5>, 4> ids;
+            std::array<VerifyLane, 4> vlanes;
+            for (int w = 0; w < 4; ++w) {
+                for (int k = 0; k < 5; ++k) {
+                    ids[w][static_cast<size_t>(k)] = (step * 9 + w * 13 + k * 3) % model.config.vocab_size;
+                }
+                vlanes[static_cast<size_t>(w)] = {&cohort[static_cast<size_t>(w)], ids[w]};
+            }
+            auto vres = forward_dspark_verify(model, vlanes);
+            for (const auto& r : vres) {
+                verify_emitted.insert(verify_emitted.end(), r.emitted_tokens.begin(), r.emitted_tokens.end());
+            }
+        }
+        std::array<int32_t, 4> final_toks{11, 22, 33, 44};
+        decode_outs.push_back(forward_decode_batch(model, ptrs, final_toks));
+        const uint64_t pages_after_steps =
+            detail::ernie55_collected_pool_pages.load(std::memory_order_relaxed);
+        return std::tuple{
+            std::move(cap_sess), std::move(prefill_logits), std::move(cohort),
+            mx::concatenate(decode_outs, 0), std::move(verify_emitted),
+            pages_before_steps, pages_after_steps - pages_before_decode};
+    };
+
+    try {
+        auto [cap0, pre0, coh0, dec0, em0, pre_pages0, step_pages0] = run_scenario("0");
+        auto [cap1, pre1, coh1, dec1, em1, pre_pages1, step_pages1] = run_scenario("1");
+        restore_env();
+
+        identical(pre0, pre1, "incremental roots multi-chunk prefill logits 0-ULP");
+        identical(dec0, dec1, "incremental roots W=4 decode and post-verify logits 0-ULP");
+        check(em0 == em1, "incremental roots verify emitted tokens 0-bit-diff");
+        assert_session_state_equal(cap0, cap1, "incremental roots capture/restore session state 0-ULP");
+        for (size_t w = 0; w < 4; ++w) {
+            assert_session_state_equal(coh0[w], coh1[w], "incremental roots cohort state after rollback 0-ULP");
+        }
+        check(pre_pages1 * 5 < pre_pages0, "incremental roots must sharply reduce prefill pool page scans");
+        check(step_pages1 * 5 < step_pages0, "incremental roots must sharply reduce decode/verify pool page scans");
+        std::cout << "incremental roots parity & rollback 0-ULP: prefill pages "
+                  << pre_pages0 << "->" << pre_pages1
+                  << ", decode+verify pages " << step_pages0 << "->" << step_pages1 << '\n';
+    } catch (...) {
+        restore_env();
+        throw;
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1216,6 +1390,7 @@ int main() {
         test_verify_cohort_truncates_each_lane();
         test_copy_drafts_match_single_row_decode();
         test_copy_rejection_across_ring_block_and_page_boundaries();
+        test_incremental_roots_parity_and_rollback();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ERNIE 5.5 trunk test failed: " << error.what() << '\n';
