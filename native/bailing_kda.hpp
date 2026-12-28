@@ -1150,6 +1150,15 @@ inline uint64_t kda_stock_fused_dispatch_count() {
     return kda_stock_fused_dispatch_counter();
 }
 
+inline std::atomic<uint64_t>& kda_prefill_fused_cohort_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t kda_prefill_fused_cohort_dispatch_count() {
+    return kda_prefill_fused_cohort_dispatch_counter().load(std::memory_order_relaxed);
+}
+
 // Set VESPERFORGE_BAILING_KDA_FUSED=0 for the stock three-kernel KDA control path.
 inline bool kda_fused_env_enabled() {
     const char* setting = std::getenv("VESPERFORGE_BAILING_KDA_FUSED");
@@ -1171,6 +1180,12 @@ inline bool kda_cohort_env_enabled() {
 // Set VESPERFORGE_BAILING_KDA_COHORT_COMMIT=0 to disable W=2..4 batched KDA rs_replay commit.
 inline bool kda_cohort_commit_env_enabled() {
     const char* setting = std::getenv("VESPERFORGE_BAILING_KDA_COHORT_COMMIT");
+    return !(setting && std::string_view(setting) == "0");
+}
+
+// Set VESPERFORGE_BAILING_KDA_PREFILL_FUSED_COHORT=0 to disable single-pass prefill KDA cohort fusion.
+inline bool kda_prefill_fused_cohort_env_enabled() {
+    const char* setting = std::getenv("VESPERFORGE_BAILING_KDA_PREFILL_FUSED_COHORT");
     return !(setting && std::string_view(setting) == "0");
 }
 
@@ -1832,6 +1847,415 @@ inline KdaPercoreVGatedResult vf_bailing_kda_recurrence_percore_v_gated_metal(
         {1024, num_heads, 1}, {1024, 1, 1},
         {{"T", mx::bfloat16}}, std::nullopt, false, {});
     return {outs[0], outs[1], outs[2]};
+}
+
+// Single-pass W=1..4 prefill KDA kernel for D=128:
+// Fuses q/k/decay/beta/v_conv1d prework inline per TB=12 tile into threadgroup SRAM (24,624 B),
+// runs exact percore recurrence and fused RMSNorm * sigmoid(g) output gate in one launch,
+// eliminating 3x[T, H, 128] FP32 intermediate DRAM traffic and cross-lane slice/concatenate.
+inline KdaCohortGatedResult vf_bailing_kda_percore_fused_cohort_metal(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw, const Array& g_raw,
+    const Array& conv_all,
+    const Array& w_q, const Array& w_k, const Array& w_v,
+    const Array& a_log, const Array& dt_bias, const Array& o_norm,
+    const std::array<const Array*, 4>& state_ins,
+    int width, const std::array<int, 5>& lane_offsets, int num_heads, int head_dim,
+    float q_scale, float eps, float lower_bound,
+    bool write_conv_state = true, bool write_state = true) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_kda_percore_fused_cohort_metal",
+        {"q_raw", "k_raw", "v_raw", "f_raw", "b_raw", "g_raw",
+         "conv_all", "w_q", "w_k", "w_v", "a_log", "dt_bias", "o_norm",
+         "state_in0", "state_in1", "state_in2", "state_in3", "dims", "params"},
+        {"gated", "next_conv", "state_out0", "state_out1", "state_out2", "state_out3"},
+        R"metal(
+        #pragma clang fp contract(off)
+        constexpr uint DK = 128u;
+        constexpr uint TB = 12u;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = tid & 7u;
+        const uint row = tid >> 3;
+        const uint W = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint write_conv = uint(dims[3]);
+        const uint write_s = uint(dims[4]);
+        const uint hw = threadgroup_position_in_grid.y;
+        const uint w = hw / H;
+        const uint h = hw % H;
+        if (w >= W || h >= H || row >= DK) return;
+
+        const uint t_base = uint(dims[5u + w]);
+        const uint t_end = uint(dims[6u + w]);
+        if (t_end <= t_base) return;
+        const uint T_len = t_end - t_base;
+
+        const device float* st_in =
+            (w == 0u) ? state_in0 : ((w == 1u) ? state_in1 : ((w == 2u) ? state_in2 : state_in3));
+        device float* st_out =
+            (w == 0u) ? state_out0 : ((w == 1u) ? state_out1 : ((w == 2u) ? state_out2 : state_out3));
+
+        const size_t P = size_t(H) * size_t(DK);
+        const size_t s_base = (size_t(h) * size_t(DK) + size_t(row)) * size_t(DK);
+        const uint chunk = lane * 4u;
+
+        threadgroup float4 q_s[TB][DK / 4];
+        threadgroup float4 k_s[TB][DK / 4];
+        threadgroup float4 decay_s[TB][DK / 4];
+        threadgroup float v_s[TB][DK];
+        threadgroup float beta_s[TB];
+
+        const uint sg = tid >> 5;
+        const uint sg_lane = tid & 31u;
+        const float q_scale = params[0];
+        const float eps_val = params[1];
+        const float lb = params[2];
+        const float slope = metal::precise::exp(a_log[h]);
+
+        float state[4][4];
+        for (uint j = 0u; j < 4u; ++j) {
+            const packed_float4 sv = *(const device packed_float4*)(
+                st_in + s_base + size_t(chunk + j) * size_t(4));
+            state[j][0] = sv.x; state[j][1] = sv.y; state[j][2] = sv.z; state[j][3] = sv.w;
+        }
+
+        for (uint start = 0u; start < T_len; start += TB) {
+            const uint count = min(T_len - start, TB);
+            {
+                const uint col0 = sg_lane * 4u;
+                const size_t ch0 = size_t(h) * size_t(DK) + size_t(col0);
+                const size_t conv_lane_base = size_t(w) * size_t(9);
+
+                if (sg < 12u) {
+                    const uint t = sg;
+                    if (t < count) {
+                        const uint t_abs = start + t;
+                        const bool emit_tail = (write_conv != 0u) && (t_abs + 1u == T_len);
+                        const vec<T, 4> w0 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_q + (ch0 + 0u) * size_t(4)));
+                        const vec<T, 4> w1 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_q + (ch0 + 1u) * size_t(4)));
+                        const vec<T, 4> w2 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_q + (ch0 + 2u) * size_t(4)));
+                        const vec<T, 4> w3 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_q + (ch0 + 3u) * size_t(4)));
+                        float acc0 = 0.0f;
+                        float acc1 = 0.0f;
+                        float acc2 = 0.0f;
+                        float acc3 = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint tap = 0u; tap < 4u; ++tap) {
+                            const int64_t idx = int64_t(t_abs) + int64_t(tap) - 3;
+                            const vec<T, 4> xv = (idx < 0)
+                                ? vec<T, 4>(*(const device packed_vec<T, 4>*)(conv_all + (conv_lane_base + size_t(idx + 3)) * P + ch0))
+                                : vec<T, 4>(*(const device packed_vec<T, 4>*)(q_raw + size_t(t_base + uint(idx)) * P + ch0));
+                            if (emit_tail && tap > 0u) {
+                                *(device packed_vec<T, 4>*)(next_conv + (conv_lane_base + size_t(tap - 1u)) * P + ch0) = packed_vec<T, 4>(xv);
+                            }
+                            acc0 = metal::fma(float(xv[0]), float(w0[tap]), acc0);
+                            acc1 = metal::fma(float(xv[1]), float(w1[tap]), acc1);
+                            acc2 = metal::fma(float(xv[2]), float(w2[tap]), acc2);
+                            acc3 = metal::fma(float(xv[3]), float(w3[tap]), acc3);
+                        }
+                        const float s0 = acc0 * vf_bailing_sigmoid_f32(acc0);
+                        const float s1 = acc1 * vf_bailing_sigmoid_f32(acc1);
+                        const float s2 = acc2 * vf_bailing_sigmoid_f32(acc2);
+                        const float s3 = acc3 * vf_bailing_sigmoid_f32(acc3);
+                        q_s[t][sg_lane] = float4(s0, s1, s2, s3);
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                        const threadgroup float* q_sf = (const threadgroup float*)&q_s[t][0];
+                        float sumsq = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0u; i < 4u; ++i) {
+                            const float a = q_sf[sg_lane + i * 32u];
+                            sumsq = metal::fma(a, a, sumsq);
+                        }
+                        const float inv = metal::precise::rsqrt(simd_sum(sumsq) + eps_val);
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        q_s[t][sg_lane] = float4(
+                            (s0 * inv) * q_scale,
+                            (s1 * inv) * q_scale,
+                            (s2 * inv) * q_scale,
+                            (s3 * inv) * q_scale);
+                    }
+                } else if (sg < 24u) {
+                    const uint t = sg - 12u;
+                    if (t < count) {
+                        const uint t_abs = start + t;
+                        const bool emit_tail = (write_conv != 0u) && (t_abs + 1u == T_len);
+                        const vec<T, 4> w0 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_k + (ch0 + 0u) * size_t(4)));
+                        const vec<T, 4> w1 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_k + (ch0 + 1u) * size_t(4)));
+                        const vec<T, 4> w2 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_k + (ch0 + 2u) * size_t(4)));
+                        const vec<T, 4> w3 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_k + (ch0 + 3u) * size_t(4)));
+                        float acc0 = 0.0f;
+                        float acc1 = 0.0f;
+                        float acc2 = 0.0f;
+                        float acc3 = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint tap = 0u; tap < 4u; ++tap) {
+                            const int64_t idx = int64_t(t_abs) + int64_t(tap) - 3;
+                            const vec<T, 4> xv = (idx < 0)
+                                ? vec<T, 4>(*(const device packed_vec<T, 4>*)(conv_all + (conv_lane_base + 3u + size_t(idx + 3)) * P + ch0))
+                                : vec<T, 4>(*(const device packed_vec<T, 4>*)(k_raw + size_t(t_base + uint(idx)) * P + ch0));
+                            if (emit_tail && tap > 0u) {
+                                *(device packed_vec<T, 4>*)(next_conv + (conv_lane_base + 3u + size_t(tap - 1u)) * P + ch0) = packed_vec<T, 4>(xv);
+                            }
+                            acc0 = metal::fma(float(xv[0]), float(w0[tap]), acc0);
+                            acc1 = metal::fma(float(xv[1]), float(w1[tap]), acc1);
+                            acc2 = metal::fma(float(xv[2]), float(w2[tap]), acc2);
+                            acc3 = metal::fma(float(xv[3]), float(w3[tap]), acc3);
+                        }
+                        const float s0 = acc0 * vf_bailing_sigmoid_f32(acc0);
+                        const float s1 = acc1 * vf_bailing_sigmoid_f32(acc1);
+                        const float s2 = acc2 * vf_bailing_sigmoid_f32(acc2);
+                        const float s3 = acc3 * vf_bailing_sigmoid_f32(acc3);
+                        k_s[t][sg_lane] = float4(s0, s1, s2, s3);
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                        const threadgroup float* k_sf = (const threadgroup float*)&k_s[t][0];
+                        float sumsq = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0u; i < 4u; ++i) {
+                            const float a = k_sf[sg_lane + i * 32u];
+                            sumsq = metal::fma(a, a, sumsq);
+                        }
+                        const float inv = metal::precise::rsqrt(simd_sum(sumsq) + eps_val);
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        k_s[t][sg_lane] = float4(
+                            s0 * inv,
+                            s1 * inv,
+                            s2 * inv,
+                            s3 * inv);
+                    }
+                } else {
+                    for (uint t = sg - 24u; t < count; t += 8u) {
+                        const uint t_abs = start + t;
+                        const bool emit_tail = (write_conv != 0u) && (t_abs + 1u == T_len);
+                        const vec<T, 4> fv = vec<T, 4>(*(const device packed_vec<T, 4>*)(f_raw + size_t(t_base + t_abs) * P + ch0));
+                        const float4 db = float4(*(const device packed_float4*)(dt_bias + ch0));
+                        decay_s[t][sg_lane] = float4(
+                            metal::precise::exp(lb * vf_bailing_sigmoid_f32(slope * (float(fv[0]) + db[0]))),
+                            metal::precise::exp(lb * vf_bailing_sigmoid_f32(slope * (float(fv[1]) + db[1]))),
+                            metal::precise::exp(lb * vf_bailing_sigmoid_f32(slope * (float(fv[2]) + db[2]))),
+                            metal::precise::exp(lb * vf_bailing_sigmoid_f32(slope * (float(fv[3]) + db[3]))));
+                        if (sg_lane == 0u) {
+                            beta_s[t] = vf_bailing_sigmoid_f32(
+                                float(b_raw[size_t(t_base + t_abs) * size_t(H) + size_t(h)]));
+                        }
+
+                        const vec<T, 4> w0 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_v + (ch0 + 0u) * size_t(4)));
+                        const vec<T, 4> w1 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_v + (ch0 + 1u) * size_t(4)));
+                        const vec<T, 4> w2 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_v + (ch0 + 2u) * size_t(4)));
+                        const vec<T, 4> w3 = vec<T, 4>(*(const device packed_vec<T, 4>*)(w_v + (ch0 + 3u) * size_t(4)));
+                        float acc0 = 0.0f;
+                        float acc1 = 0.0f;
+                        float acc2 = 0.0f;
+                        float acc3 = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint tap = 0u; tap < 4u; ++tap) {
+                            const int64_t idx = int64_t(t_abs) + int64_t(tap) - 3;
+                            const vec<T, 4> xv = (idx < 0)
+                                ? vec<T, 4>(*(const device packed_vec<T, 4>*)(conv_all + (conv_lane_base + 6u + size_t(idx + 3)) * P + ch0))
+                                : vec<T, 4>(*(const device packed_vec<T, 4>*)(v_raw + size_t(t_base + uint(idx)) * P + ch0));
+                            if (emit_tail && tap > 0u) {
+                                *(device packed_vec<T, 4>*)(next_conv + (conv_lane_base + 6u + size_t(tap - 1u)) * P + ch0) = packed_vec<T, 4>(xv);
+                            }
+                            acc0 = metal::fma(float(xv[0]), float(w0[tap]), acc0);
+                            acc1 = metal::fma(float(xv[1]), float(w1[tap]), acc1);
+                            acc2 = metal::fma(float(xv[2]), float(w2[tap]), acc2);
+                            acc3 = metal::fma(float(xv[3]), float(w3[tap]), acc3);
+                        }
+                        v_s[t][col0 + 0u] = acc0 * vf_bailing_sigmoid_f32(acc0);
+                        v_s[t][col0 + 1u] = acc1 * vf_bailing_sigmoid_f32(acc1);
+                        v_s[t][col0 + 2u] = acc2 * vf_bailing_sigmoid_f32(acc2);
+                        v_s[t][col0 + 3u] = acc3 * vf_bailing_sigmoid_f32(acc3);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint t = 0u; t < count; ++t) {
+                float prediction[4];
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint pos = chunk + j;
+                    const float4 gate = decay_s[t][pos];
+                    const float4 kv = k_s[t][pos];
+                    float acc = 0.0f;
+                    state[j][0] = state[j][0] * gate.x; acc = metal::fma(state[j][0], kv.x, acc);
+                    state[j][1] = state[j][1] * gate.y; acc = metal::fma(state[j][1], kv.y, acc);
+                    state[j][2] = state[j][2] * gate.z; acc = metal::fma(state[j][2], kv.z, acc);
+                    state[j][3] = state[j][3] * gate.w; acc = metal::fma(state[j][3], kv.w, acc);
+                    prediction[j] = acc;
+                }
+                const float v_err = beta_s[t] * (v_s[t][row] - vf_bailing_percore_sum(prediction));
+                float result[4];
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint pos = chunk + j;
+                    const float4 kv = k_s[t][pos];
+                    const float4 q4 = q_s[t][pos];
+                    float acc = 0.0f;
+                    state[j][0] = metal::fma(v_err, kv.x, state[j][0]); acc = metal::fma(state[j][0], q4.x, acc);
+                    state[j][1] = metal::fma(v_err, kv.y, state[j][1]); acc = metal::fma(state[j][1], q4.y, acc);
+                    state[j][2] = metal::fma(v_err, kv.z, state[j][2]); acc = metal::fma(state[j][2], q4.z, acc);
+                    state[j][3] = metal::fma(v_err, kv.w, state[j][3]); acc = metal::fma(state[j][3], q4.w, acc);
+                    result[j] = acc;
+                }
+                const float out = vf_bailing_percore_sum(result);
+                if (lane == 0u) {
+                    v_s[t][row] = out;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < count) {
+                const size_t off = (size_t(t_base + start + sg) * size_t(H) + size_t(h)) * size_t(DK);
+                float vals[4];
+                float sumsq = 0.0f;
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint col = sg_lane + i * 32u;
+                    const float v = v_s[sg][col];
+                    vals[i] = v;
+                    sumsq = metal::fma(v, v, sumsq);
+                }
+                const float inv_rms = metal::precise::rsqrt(simd_sum(sumsq) / 128.0f + eps_val);
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint col = sg_lane + i * 32u;
+                    const float normed = (vals[i] * inv_rms) * float(o_norm[col]);
+                    const float g = vf_bailing_sigmoid_f32(float(g_raw[off + size_t(col)]));
+                    gated[off + size_t(col)] = T(normed * g);
+                }
+            }
+            if (start + TB < T_len) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        if (write_s != 0u) {
+            for (uint j = 0u; j < 4u; ++j) {
+                *(device packed_float4*)(st_out + s_base + size_t(chunk + j) * size_t(4)) =
+                    packed_float4(state[j][0], state[j][1], state[j][2], state[j][3]);
+            }
+        }
+        )metal",
+        std::string(bailing_sigmoid_source) + R"metal(
+        inline float vf_bailing_percore_sum(const thread float* partial) {
+            #pragma clang fp contract(off)
+            float out = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+            out += simd_shuffle_xor(out, ushort(1));
+            out += simd_shuffle_xor(out, ushort(2));
+            out += simd_shuffle_xor(out, ushort(4));
+            return out;
+        }
+        )metal",
+        true);
+
+    if (head_dim != 128 || width < 1 || width > 4 || num_heads <= 0) {
+        throw std::invalid_argument(
+            "bailing KDA prefill fused cohort kernel requires head_dim == 128, width in 1..4, and num_heads > 0");
+    }
+    if (lane_offsets[0] != 0) {
+        throw std::invalid_argument("bailing KDA prefill fused cohort kernel requires lane_offsets[0] == 0");
+    }
+    for (int w = 0; w < width; ++w) {
+        const int t_w = lane_offsets[static_cast<size_t>(w + 1)] - lane_offsets[static_cast<size_t>(w)];
+        if (t_w <= 0) {
+            throw std::invalid_argument("bailing KDA prefill fused cohort kernel requires positive per-lane lengths");
+        }
+    }
+    const int total_t = lane_offsets[static_cast<size_t>(width)];
+    const int64_t int_max = static_cast<int64_t>(std::numeric_limits<int>::max());
+    if (static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim) > int_max ||
+        static_cast<int64_t>(num_heads) * static_cast<int64_t>(width) > int_max ||
+        total_t <= 0) {
+        throw std::invalid_argument("bailing KDA prefill fused cohort kernel dimensions overflow int");
+    }
+    const int proj_dim = num_heads * head_dim;
+
+    validate_kda_float_dtype(q_raw, "q_raw");
+    validate_kda_float_dtype(k_raw, "k_raw");
+    validate_kda_float_dtype(v_raw, "v_raw");
+    validate_kda_float_dtype(f_raw, "f_raw");
+    validate_kda_float_dtype(b_raw, "b_raw");
+    validate_kda_float_dtype(g_raw, "g_raw");
+    validate_kda_float_dtype(conv_all, "conv_all");
+    validate_kda_conv_weight(w_q, proj_dim, "w_q");
+    validate_kda_conv_weight(w_k, proj_dim, "w_k");
+    validate_kda_conv_weight(w_v, proj_dim, "w_v");
+    validate_kda_float_dtype(a_log, "a_log");
+    validate_kda_float_dtype(dt_bias, "dt_bias");
+    validate_kda_float_dtype(o_norm, "o_norm");
+    if (q_raw.ndim() != 2 || q_raw.shape(0) != total_t || q_raw.shape(1) != proj_dim ||
+        k_raw.ndim() != 2 || k_raw.shape(0) != total_t || k_raw.shape(1) != proj_dim ||
+        v_raw.ndim() != 2 || v_raw.shape(0) != total_t || v_raw.shape(1) != proj_dim ||
+        f_raw.ndim() != 2 || f_raw.shape(0) != total_t || f_raw.shape(1) != proj_dim ||
+        g_raw.ndim() != 2 || g_raw.shape(0) != total_t || g_raw.shape(1) != proj_dim ||
+        b_raw.ndim() != 2 || b_raw.shape(0) != total_t || b_raw.shape(1) != num_heads ||
+        conv_all.ndim() != 2 || conv_all.shape(0) != width * 9 || conv_all.shape(1) != proj_dim ||
+        a_log.ndim() != 1 || a_log.shape(0) != num_heads ||
+        dt_bias.ndim() != 1 || dt_bias.shape(0) != proj_dim ||
+        o_norm.ndim() != 1 || o_norm.shape(0) != head_dim) {
+        throw std::invalid_argument("bailing KDA prefill fused cohort kernel input shape mismatch");
+    }
+    for (int w = 0; w < width; ++w) {
+        const Array* sp = state_ins[static_cast<size_t>(w)];
+        if (sp == nullptr) {
+            throw std::invalid_argument("bailing KDA prefill fused cohort kernel null state_in pointer");
+        }
+        validate_kda_float_dtype(*sp, "state_in");
+        if (sp->ndim() != 3 || sp->shape(0) != num_heads ||
+            sp->shape(1) != head_dim || sp->shape(2) != head_dim) {
+            throw std::invalid_argument("bailing KDA prefill fused cohort kernel state_in shape mismatch");
+        }
+    }
+
+    auto ensure_bf16_contig = [](const Array& a) {
+        Array b = (a.dtype() == mx::bfloat16) ? a : mx::astype(a, mx::bfloat16);
+        return vf::is_known_row_contiguous(b) ? b : mx::contiguous(b);
+    };
+    auto ensure_f32_contig = [](const Array& a) {
+        Array b = (a.dtype() == mx::float32) ? a : mx::astype(a, mx::float32);
+        return vf::is_known_row_contiguous(b) ? b : mx::contiguous(b);
+    };
+
+    const std::array<int32_t, 11> dims_arr = {
+        width, num_heads, head_dim,
+        write_conv_state ? 1 : 0, write_state ? 1 : 0,
+        lane_offsets[0], lane_offsets[1], lane_offsets[2], lane_offsets[3], lane_offsets[4],
+        total_t};
+    const std::array<float, 3> params_arr = {q_scale, eps, lower_bound};
+    Array dims(dims_arr.data(), {11}, mx::int32);
+    Array params(params_arr.data(), {3}, mx::float32);
+
+    const Array s0 = ensure_f32_contig(*state_ins[0]);
+    const Array s1 = (width > 1) ? ensure_f32_contig(*state_ins[1]) : s0;
+    const Array s2 = (width > 2) ? ensure_f32_contig(*state_ins[2]) : s0;
+    const Array s3 = (width > 3) ? ensure_f32_contig(*state_ins[3]) : s0;
+
+    const mx::Shape gated_shape{total_t, proj_dim};
+    const mx::Shape conv_shape = write_conv_state ? mx::Shape{width * 9, proj_dim} : mx::Shape{1};
+    const mx::Shape s_full{num_heads, head_dim, head_dim};
+    const mx::Shape s_dummy{1};
+
+    kda_prefill_fused_cohort_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    ++kda_percore_v_epilogue_dispatch_counter();
+    auto outs = kernel(
+        {ensure_bf16_contig(q_raw), ensure_bf16_contig(k_raw), ensure_bf16_contig(v_raw),
+         ensure_bf16_contig(f_raw), ensure_bf16_contig(b_raw), ensure_bf16_contig(g_raw),
+         ensure_bf16_contig(conv_all),
+         ensure_bf16_contig(w_q), ensure_bf16_contig(w_k), ensure_bf16_contig(w_v),
+         ensure_f32_contig(a_log), ensure_f32_contig(dt_bias), ensure_bf16_contig(o_norm),
+         s0, s1, s2, s3, dims, params},
+        {gated_shape, conv_shape,
+         write_state ? s_full : s_dummy,
+         (write_state && width > 1) ? s_full : s_dummy,
+         (write_state && width > 2) ? s_full : s_dummy,
+         (write_state && width > 3) ? s_full : s_dummy},
+        {mx::bfloat16, mx::bfloat16, mx::float32, mx::float32, mx::float32, mx::float32},
+        {1024, num_heads * width, 1}, {1024, 1, 1},
+        {{"T", mx::bfloat16}}, std::nullopt, false, {});
+
+    KdaCohortGatedResult res;
+    res.gated = outs[0];
+    res.next_conv = outs[1];
+    res.state_out = {outs[2], outs[3], outs[4], outs[5]};
+    res.width = width;
+    return res;
 }
 
 // Single-launch W=2..4 cross-lane KDA prework + recurrence + output gate for D=128 (T_lane < 64).
@@ -3543,6 +3967,204 @@ inline bool kda_cohort_commit_probe_once() {
     return ok;
 }
 
+// Runtime parity and pipeline launchability probe for single-pass W=1..4 prefill KDA cohort kernel
+// against per-lane prework_qkd + percore_v_gated, keeping dispatch counters untouched.
+inline bool kda_prefill_fused_cohort_probe_once() {
+    auto run_probe = []() -> bool {
+        const uint64_t saved_pfc = kda_prefill_fused_cohort_dispatch_counter().load(std::memory_order_relaxed);
+        const uint64_t saved_qkd = kda_qkd_vfuse_dispatch_counter();
+        const uint64_t saved_epi = kda_percore_v_epilogue_dispatch_counter();
+        const uint64_t saved_stock = kda_stock_fused_dispatch_counter();
+        struct CounterRestore {
+            uint64_t pfc;
+            uint64_t qkd;
+            uint64_t epi;
+            uint64_t stock;
+            ~CounterRestore() {
+                kda_prefill_fused_cohort_dispatch_counter().store(pfc, std::memory_order_relaxed);
+                kda_qkd_vfuse_dispatch_counter() = qkd;
+                kda_percore_v_epilogue_dispatch_counter() = epi;
+                kda_stock_fused_dispatch_counter() = stock;
+            }
+        } restore{saved_pfc, saved_qkd, saved_epi, saved_stock};
+
+        try {
+            constexpr int width = 2;
+            const std::array<int, 5> lane_offsets = {0, 17, 81, 0, 0};
+            constexpr int heads = 4;
+            constexpr int head_dim = 128;
+            const int proj_dim = heads * head_dim;
+            const int total_t = lane_offsets[width];
+            const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+            constexpr float eps = 1e-6f;
+            constexpr float lb = -5.0f;
+            const size_t tp = static_cast<size_t>(total_t) * static_cast<size_t>(proj_dim);
+            const size_t th = static_cast<size_t>(total_t) * static_cast<size_t>(heads);
+            const size_t cp = size_t(3) * static_cast<size_t>(proj_dim);
+            const size_t wp = static_cast<size_t>(proj_dim) * size_t(4);
+            const size_t hdd = static_cast<size_t>(heads) * head_dim * head_dim;
+
+            std::vector<float> q_b(tp), k_b(tp), v_b(tp), f_b(tp), g_b(tp), b_b(th);
+            std::vector<float> wq_b(wp), wk_b(wp), wv_b(wp);
+            std::vector<float> al_b(static_cast<size_t>(heads)), dt_b(static_cast<size_t>(proj_dim));
+            std::vector<float> on_b(static_cast<size_t>(head_dim));
+            uint64_t rng = 0x517CC1B727220A95ULL;
+            auto next_unit = [&]() -> float {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                const uint32_t bits = static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 40);
+                return static_cast<float>(bits) * (1.0f / 16777216.0f);
+            };
+            for (size_t i = 0; i < tp; ++i) {
+                q_b[i] = (next_unit() - 0.5f) * 0.5f;
+                k_b[i] = (next_unit() - 0.5f) * 0.5f;
+                v_b[i] = (next_unit() - 0.5f) * 0.5f;
+                f_b[i] = (next_unit() - 0.5f) * 1.0f;
+                g_b[i] = (next_unit() - 0.5f) * 1.0f;
+            }
+            for (size_t i = 0; i < th; ++i) b_b[i] = (next_unit() - 0.5f) * 1.0f;
+            for (size_t i = 0; i < wp; ++i) {
+                wq_b[i] = (next_unit() - 0.5f) * 0.5f;
+                wk_b[i] = (next_unit() - 0.5f) * 0.5f;
+                wv_b[i] = (next_unit() - 0.5f) * 0.5f;
+            }
+            for (size_t i = 0; i < static_cast<size_t>(heads); ++i) al_b[i] = (next_unit() - 0.5f) * 1.0f;
+            for (size_t i = 0; i < static_cast<size_t>(proj_dim); ++i) dt_b[i] = (next_unit() - 0.5f) * 1.0f;
+            for (size_t i = 0; i < static_cast<size_t>(head_dim); ++i) on_b[i] = 0.5f + next_unit();
+
+            Array q_raw = mx::astype(Array(q_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array k_raw = mx::astype(Array(k_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array v_raw = mx::astype(Array(v_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array f_raw = mx::astype(Array(f_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array g_raw = mx::astype(Array(g_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array b_raw = mx::astype(Array(b_b.data(), {total_t, heads}, mx::float32), mx::bfloat16);
+            Array w_q = mx::astype(Array(wq_b.data(), {proj_dim, 4}, mx::float32), mx::bfloat16);
+            Array w_k = mx::astype(Array(wk_b.data(), {proj_dim, 4}, mx::float32), mx::bfloat16);
+            Array w_v = mx::astype(Array(wv_b.data(), {proj_dim, 4}, mx::float32), mx::bfloat16);
+            Array a_log(al_b.data(), {heads}, mx::float32);
+            Array dt_bias(dt_b.data(), {proj_dim}, mx::float32);
+            Array o_norm = mx::astype(Array(on_b.data(), {head_dim}, mx::float32), mx::bfloat16);
+
+            std::vector<Array> cq, ck, cv, st, conv_parts;
+            for (int w = 0; w < width; ++w) {
+                std::vector<float> cqb(cp), ckb(cp), cvb(cp), sb(hdd);
+                for (size_t i = 0; i < cp; ++i) {
+                    cqb[i] = (next_unit() - 0.5f) * 0.5f;
+                    ckb[i] = (next_unit() - 0.5f) * 0.5f;
+                    cvb[i] = (next_unit() - 0.5f) * 0.5f;
+                }
+                for (size_t i = 0; i < hdd; ++i) sb[i] = (next_unit() - 0.5f) * 0.2f;
+                cq.push_back(mx::astype(Array(cqb.data(), {3, proj_dim}, mx::float32), mx::bfloat16));
+                ck.push_back(mx::astype(Array(ckb.data(), {3, proj_dim}, mx::float32), mx::bfloat16));
+                cv.push_back(mx::astype(Array(cvb.data(), {3, proj_dim}, mx::float32), mx::bfloat16));
+                st.push_back(Array(sb.data(), {heads, head_dim, head_dim}, mx::float32));
+                conv_parts.push_back(cq.back());
+                conv_parts.push_back(ck.back());
+                conv_parts.push_back(cv.back());
+            }
+            Array conv_all = mx::concatenate(conv_parts, 0);
+            std::array<const Array*, 4> st_ptrs = {&st[0], &st[1], nullptr, nullptr};
+
+            KdaCohortGatedResult coh = vf_bailing_kda_percore_fused_cohort_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, conv_all,
+                w_q, w_k, w_v, a_log, dt_bias, o_norm, st_ptrs,
+                width, lane_offsets, heads, head_dim, q_scale, eps, lb, true, true);
+
+            std::vector<Array> ref_g;
+            std::vector<KdaPreworkQkdResult> ref_qkd;
+            std::vector<KdaPercoreVGatedResult> ref_vr;
+            for (int w = 0; w < width; ++w) {
+                const int s0 = lane_offsets[static_cast<size_t>(w)];
+                const int s1 = lane_offsets[static_cast<size_t>(w + 1)];
+                KdaPreworkQkdResult pqkd = vf_bailing_kda_prework_qkd_metal(
+                    mx::slice(q_raw, {s0, 0}, {s1, proj_dim}),
+                    mx::slice(k_raw, {s0, 0}, {s1, proj_dim}),
+                    mx::slice(f_raw, {s0, 0}, {s1, proj_dim}),
+                    mx::slice(b_raw, {s0, 0}, {s1, heads}),
+                    cq[static_cast<size_t>(w)], ck[static_cast<size_t>(w)],
+                    w_q, w_k, a_log, dt_bias, heads, head_dim, q_scale, eps, lb, true);
+                KdaPercoreVGatedResult vr = vf_bailing_kda_recurrence_percore_v_gated_metal(
+                    pqkd.q_h, pqkd.k_h, pqkd.decay, pqkd.beta,
+                    mx::slice(v_raw, {s0, 0}, {s1, proj_dim}),
+                    cv[static_cast<size_t>(w)], w_v,
+                    mx::slice(g_raw, {s0, 0}, {s1, proj_dim}),
+                    o_norm, st[static_cast<size_t>(w)], eps, true, true);
+                ref_g.push_back(vr.gated);
+                ref_qkd.push_back(std::move(pqkd));
+                ref_vr.push_back(std::move(vr));
+            }
+            Array gp = mx::contiguous(coh.gated);
+            Array gref = mx::contiguous(mx::concatenate(ref_g, 0));
+            Array nc = mx::contiguous(coh.next_conv);
+            std::vector<Array> eval_all = {gp, gref, nc};
+            for (int w = 0; w < width; ++w) {
+                eval_all.push_back(mx::contiguous(coh.state_out[static_cast<size_t>(w)]));
+                eval_all.push_back(mx::contiguous(ref_vr[static_cast<size_t>(w)].state_out));
+                eval_all.push_back(mx::contiguous(ref_qkd[static_cast<size_t>(w)].next_cq));
+                eval_all.push_back(mx::contiguous(ref_qkd[static_cast<size_t>(w)].next_ck));
+                eval_all.push_back(mx::contiguous(ref_vr[static_cast<size_t>(w)].next_cv));
+            }
+            mx::eval(eval_all);
+
+            bool match = gp.nbytes() == gref.nbytes() &&
+                         std::memcmp(gp.data<void>(), gref.data<void>(), gp.nbytes()) == 0;
+            const size_t row_bytes = size_t(3) * static_cast<size_t>(proj_dim) * sizeof(uint16_t);
+            const auto* nc_bytes = static_cast<const uint8_t*>(nc.data<void>());
+            match = match && nc.nbytes() == static_cast<size_t>(width) * 3 * row_bytes;
+            for (int w = 0; w < width && match; ++w) {
+                const size_t base = 3 + static_cast<size_t>(w) * 5;
+                const Array& sp = eval_all[base];
+                const Array& sr = eval_all[base + 1];
+                const Array& cqr = eval_all[base + 2];
+                const Array& ckr = eval_all[base + 3];
+                const Array& cvr = eval_all[base + 4];
+                match = sp.nbytes() == sr.nbytes() &&
+                        cqr.nbytes() == row_bytes &&
+                        ckr.nbytes() == row_bytes &&
+                        cvr.nbytes() == row_bytes &&
+                        std::memcmp(sp.data<void>(), sr.data<void>(), sp.nbytes()) == 0 &&
+                        std::memcmp(nc_bytes + static_cast<size_t>(w * 3) * row_bytes, cqr.data<void>(), row_bytes) == 0 &&
+                        std::memcmp(nc_bytes + static_cast<size_t>(w * 3 + 1) * row_bytes, ckr.data<void>(), row_bytes) == 0 &&
+                        std::memcmp(nc_bytes + static_cast<size_t>(w * 3 + 2) * row_bytes, cvr.data<void>(), row_bytes) == 0;
+            }
+            if (!match) {
+                std::fprintf(stderr,
+                             "vesperforge: bailing KDA prefill fused cohort disabled: parity mismatch, falling back to two-kernel path\n");
+            }
+            return match;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "vesperforge: bailing KDA prefill fused cohort disabled: %s, falling back to two-kernel path\n",
+                         e.what());
+            return false;
+        } catch (...) {
+            std::fprintf(stderr,
+                         "vesperforge: bailing KDA prefill fused cohort disabled: unknown error, falling back to two-kernel path\n");
+            return false;
+        }
+    };
+
+    static std::once_flag flag;
+    static bool ok = false;
+    std::call_once(flag, [&] { ok = run_probe(); });
+    return ok;
+}
+
+// Returns true when single-pass W=1..4 prefill KDA cohort fusion is eligible on GPU.
+inline bool kda_prefill_fused_cohort_eligible(int width, int max_len, int num_heads, int head_dim) {
+    return width >= 1 && width <= 4 &&
+           max_len >= 64 &&
+           head_dim == 128 &&
+           num_heads * width >= 64 &&
+           mx::default_device() == mx::Device::gpu &&
+           kda_fused_env_enabled() &&
+           kda_percore_env_enabled() &&
+           kda_fused_epilogue_env_enabled() &&
+           kda_prefill_fused_cohort_env_enabled() &&
+           kda_prefill_fused_cohort_probe_once();
+}
+
 // Unified GPU KDA prework + recurrence + output gate entrypoint with 0-ULP parity.
 // For D=128, H>=64, T>=64 (CB==128), fuses output_gate directly inside percore_v_gated_metal
 // to eliminate [T, H, 128] FP32 DRAM materialization and the separate output_gate launch.
@@ -3589,17 +4211,36 @@ inline KdaFusedGatedResult vf_bailing_kda_fused_gated_metal(
     if (write_y && head_dim == 128 && num_heads >= 64 && seq_len >= 64 &&
         mx::default_device() == mx::Device::gpu &&
         kda_fused_env_enabled() && kda_percore_env_enabled() &&
-        kda_fused_epilogue_env_enabled() && kda_qkd_vfuse_epilogue_probe_once()) {
-        KdaPreworkQkdResult pqkd = vf_bailing_kda_prework_qkd_metal(
-            q_raw, k_raw, f_raw, b_raw,
-            conv_q, conv_k, w_q, w_k,
-            a_log, dt_bias, num_heads, head_dim, q_scale, eps, lower_bound,
-            write_conv_state);
-        KdaPercoreVGatedResult vr = vf_bailing_kda_recurrence_percore_v_gated_metal(
-            pqkd.q_h, pqkd.k_h, pqkd.decay, pqkd.beta,
-            v_raw, conv_v, w_v, g_raw, o_norm, state_in, eps,
-            write_conv_state, write_state);
-        return {vr.gated, vr.state_out, pqkd.next_cq, pqkd.next_ck, vr.next_cv};
+        kda_fused_epilogue_env_enabled()) {
+        if (kda_prefill_fused_cohort_eligible(1, seq_len, num_heads, head_dim)) {
+            Array conv_all = mx::concatenate({conv_q, conv_k, conv_v}, 0);
+            const std::array<const Array*, 4> st_ptrs = {&state_in, nullptr, nullptr, nullptr};
+            const std::array<int, 5> lane_offsets = {0, seq_len, 0, 0, 0};
+            KdaCohortGatedResult coh = vf_bailing_kda_percore_fused_cohort_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, conv_all,
+                w_q, w_k, w_v, a_log, dt_bias, o_norm, st_ptrs,
+                1, lane_offsets, num_heads, head_dim, q_scale, eps, lower_bound,
+                write_conv_state, write_state);
+            return {
+                coh.gated,
+                coh.state_out[0],
+                write_conv_state ? mx::slice(coh.next_conv, {0, 0}, {3, proj_dim}) : Array(0.0f),
+                write_conv_state ? mx::slice(coh.next_conv, {3, 0}, {6, proj_dim}) : Array(0.0f),
+                write_conv_state ? mx::slice(coh.next_conv, {6, 0}, {9, proj_dim}) : Array(0.0f),
+            };
+        }
+        if (kda_qkd_vfuse_epilogue_probe_once()) {
+            KdaPreworkQkdResult pqkd = vf_bailing_kda_prework_qkd_metal(
+                q_raw, k_raw, f_raw, b_raw,
+                conv_q, conv_k, w_q, w_k,
+                a_log, dt_bias, num_heads, head_dim, q_scale, eps, lower_bound,
+                write_conv_state);
+            KdaPercoreVGatedResult vr = vf_bailing_kda_recurrence_percore_v_gated_metal(
+                pqkd.q_h, pqkd.k_h, pqkd.decay, pqkd.beta,
+                v_raw, conv_v, w_v, g_raw, o_norm, state_in, eps,
+                write_conv_state, write_state);
+            return {vr.gated, vr.state_out, pqkd.next_cq, pqkd.next_ck, vr.next_cv};
+        }
     }
 
     KdaFusedResult fus = vf_bailing_kda_fused_metal(
@@ -3824,6 +4465,86 @@ inline Array vf_bailing_kda_cohort_apply_lanes(
         q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
         weights, states, width, lane_offsets, config,
         write_conv_state, write_state, pending);
+}
+
+// Runs the single-pass W=1..4 prefill KDA cohort kernel across lanes, updating per-lane states
+// in place when write_conv_state/write_state are true, and returns concatenated BF16 gated [total_t, H*D].
+inline Array vf_bailing_kda_prefill_cohort_apply_lanes(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw, const Array& g_raw,
+    const KdaLayerWeights& weights,
+    const std::array<KdaLayerState*, 4>& states,
+    int width, const std::array<int, 5>& lane_offsets, const BailingV3Config& config,
+    bool write_conv_state, bool write_state,
+    std::vector<Array>* pending = nullptr) {
+    if (width < 1 || width > 4 || lane_offsets[0] != 0) {
+        throw std::invalid_argument("bailing KDA prefill cohort apply_lanes requires width in 1..4 and valid lane_offsets");
+    }
+    for (int w = 0; w < width; ++w) {
+        if (lane_offsets[static_cast<size_t>(w + 1)] - lane_offsets[static_cast<size_t>(w)] <= 0) {
+            throw std::invalid_argument("bailing KDA prefill cohort apply_lanes requires positive per-lane lengths");
+        }
+    }
+    const int num_heads = config.num_heads;
+    const int head_dim = config.head_dim;
+    if (num_heads <= 0 || head_dim != 128) {
+        throw std::invalid_argument("bailing KDA prefill cohort apply_lanes requires num_heads > 0 and head_dim == 128");
+    }
+    if (static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim) >
+        static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("bailing KDA prefill cohort apply_lanes num_heads * head_dim overflows int");
+    }
+    const int proj_dim = num_heads * head_dim;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    std::vector<Array> conv_parts;
+    conv_parts.reserve(static_cast<size_t>(width) * 3);
+    std::array<const Array*, 4> st_ptrs = {nullptr, nullptr, nullptr, nullptr};
+    for (int w = 0; w < width; ++w) {
+        const auto* st = states[static_cast<size_t>(w)];
+        if (st == nullptr) {
+            throw std::invalid_argument("bailing KDA prefill cohort apply_lanes null lane state pointer");
+        }
+        if (st->conv_q.ndim() != 2 || st->conv_q.shape(0) != 3 || st->conv_q.shape(1) != proj_dim ||
+            st->conv_k.ndim() != 2 || st->conv_k.shape(0) != 3 || st->conv_k.shape(1) != proj_dim ||
+            st->conv_v.ndim() != 2 || st->conv_v.shape(0) != 3 || st->conv_v.shape(1) != proj_dim ||
+            st->recurrent.ndim() != 3 || st->recurrent.shape(0) != num_heads ||
+            st->recurrent.shape(1) != head_dim || st->recurrent.shape(2) != head_dim) {
+            throw std::invalid_argument("bailing KDA prefill cohort apply_lanes lane state shape mismatch");
+        }
+        conv_parts.push_back(st->conv_q);
+        conv_parts.push_back(st->conv_k);
+        conv_parts.push_back(st->conv_v);
+        st_ptrs[static_cast<size_t>(w)] = &st->recurrent;
+    }
+    Array conv_all = mx::concatenate(conv_parts, 0);
+
+    KdaCohortGatedResult coh = vf_bailing_kda_percore_fused_cohort_metal(
+        q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, conv_all,
+        weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
+        weights.a_log, weights.dt_bias, weights.o_norm, st_ptrs,
+        width, lane_offsets, num_heads, head_dim, q_scale,
+        config.rms_norm_eps, config.kda_lower_bound,
+        write_conv_state, write_state);
+
+    if (write_conv_state || write_state) {
+        for (int w = 0; w < width; ++w) {
+            auto* st = states[static_cast<size_t>(w)];
+            if (write_conv_state) {
+                const int base = w * 9;
+                st->conv_q = mx::slice(coh.next_conv, {base, 0}, {base + 3, proj_dim});
+                st->conv_k = mx::slice(coh.next_conv, {base + 3, 0}, {base + 6, proj_dim});
+                st->conv_v = mx::slice(coh.next_conv, {base + 6, 0}, {base + 9, proj_dim});
+            }
+            if (write_state) {
+                st->recurrent = coh.state_out[static_cast<size_t>(w)];
+            }
+            if (pending) {
+                st->collect_roots(*pending);
+            }
+        }
+    }
+    return coh.gated;
 }
 
 // Unified GPU KDA prework + recurrence entrypoint with 0-ULP parity against the stock path.

@@ -275,6 +275,33 @@ inline Array kda_layer_prefill_cohort(const Array& x, const KdaLayerWeights& wei
         return linear_project(gated, weights.o_proj, exact_lanes);
     }
 
+    bool long_cohort_lanes = (k_conv == 4 && width >= 1 && width <= 4 &&
+                              ends.size() == lanes.size() + 1 && ends[0] == 0);
+    int long_max_len = 0;
+    std::array<int, 5> long_lane_offsets = {0, 0, 0, 0, 0};
+    if (long_cohort_lanes) {
+        for (int i = 0; i < width; ++i) {
+            const int len_i = ends[static_cast<size_t>(i + 1)] - ends[static_cast<size_t>(i)];
+            if (len_i < 1) {
+                long_cohort_lanes = false;
+                break;
+            }
+            long_lane_offsets[static_cast<size_t>(i + 1)] = ends[static_cast<size_t>(i + 1)];
+            long_max_len = std::max(long_max_len, len_i);
+        }
+    }
+    if (long_cohort_lanes &&
+        kda_prefill_fused_cohort_eligible(width, long_max_len, num_heads, head_dim)) {
+        std::array<KdaLayerState*, 4> states = {nullptr, nullptr, nullptr, nullptr};
+        for (int i = 0; i < width; ++i) {
+            states[static_cast<size_t>(i)] = &lanes[static_cast<size_t>(i)].session->kda_state(layer);
+        }
+        Array gated = vf_bailing_kda_prefill_cohort_apply_lanes(
+            q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+            weights, states, width, long_lane_offsets, config, true, true, &pending);
+        return linear_project(gated, weights.o_proj, exact_lanes);
+    }
+
     std::vector<Array> gated_lanes;
     gated_lanes.reserve(lanes.size());
     for (size_t i = 0; i < lanes.size(); ++i) {
