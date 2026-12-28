@@ -2379,6 +2379,35 @@ inline Array decode_pool_scores(const Array& q, const Array& weights, const Arra
 inline constexpr bool decode_head_tiles_stage = true;
 inline constexpr int decode_head_tiles_pools = 16;
 
+// VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC=0 selects the scalar PAD=129 head-tiled
+// pool scoring kernel for A/B comparison.
+inline bool decode_head_tiles_vec_enabled() {
+    return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", true);
+}
+
+inline constexpr const char* decode_pool_scores_vec_header = R"metal(
+#include <metal_simdgroup_matrix>
+template <typename Elem> struct GlmPackTraits;
+template <> struct GlmPackTraits<bfloat> {
+    using pack4 = packed_bfloat4;
+    using vec4 = bfloat4;
+    using pack2 = packed_bfloat2;
+    using vec2 = bfloat2;
+};
+template <> struct GlmPackTraits<float> {
+    using pack4 = packed_float4;
+    using vec4 = float4;
+    using pack2 = packed_float2;
+    using vec2 = float2;
+};
+template <> struct GlmPackTraits<half> {
+    using pack4 = packed_half4;
+    using vec4 = half4;
+    using pack2 = packed_half2;
+    using vec2 = half2;
+};
+)metal";
+
 // Same dots and head reduction as decode_pool_scores, with the 8x8 SIMD-group tiles
 // laid out as [8 heads x 8 dims] x [8 dims x 8 pools] instead of [8 query rows x 8 dims]:
 // at one to four decode rows the row layout leaves 4..7 of 8 fragment rows empty, so the
@@ -2386,12 +2415,12 @@ inline constexpr int decode_head_tiles_pools = 16;
 // sixteen 8-dim tiles in order from zero, and the per-pool sum walks heads 0..31 as
 // before. A threadgroup of 4 * ROWS SIMD-groups (row, 8-head block) covers P pools.
 // stage: copy each threadgroup's keys to threadgroup memory first (in the bank's own
-// type) instead of reading the fragments from device memory; pools: pools per
-// threadgroup (0 picks the measured default).
+// type) instead of reading the fragments from device memory. pools_per_group: pools per
+// threadgroup (0 picks the default).
 inline Array decode_pool_scores_heads(const Array& q, const Array& weights, const Array& bank,
                                       int stage = -1, int pools_per_group = 0) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm_decode_pool_scores_heads", {"query", "weights", "bank"}, {"scores"}, R"metal(
+    static const auto scalar_kernel = vf::metal_kernel(
+        "vf_glm_decode_pool_scores_heads_scalar", {"query", "weights", "bank"}, {"scores"}, R"metal(
         #pragma clang fp contract(off)
         constexpr int D = 128, PAD = D + 1;
         const uint lane = thread_index_in_simdgroup;
@@ -2461,17 +2490,128 @@ inline Array decode_pool_scores_heads(const Array& q, const Array& weights, cons
             }
         }
         )metal", "#include <metal_simdgroup_matrix>\n");
+    static const auto vec_kernel = vf::metal_kernel(
+        "vf_glm_decode_pool_scores_heads", {"query", "weights", "bank"}, {"scores"}, R"metal(
+        #pragma clang fp contract(off)
+        constexpr int D = 128, PAD = 136, DOT_STRIDE = P + 1;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const uint tid = thread_position_in_threadgroup.x;
+        constexpr uint threads = 4 * ROWS * 32;
+        const int first = int(threadgroup_position_in_grid.x) * P;
+        const int pools = int(bank_shape[0]);
+        const uint fragment_row = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+        const uint fragment_col = (((lane >> 2) & 2) | (lane & 1)) * 2;
+        constexpr uint KEYS_BYTES = STAGE ? uint(P * PAD * sizeof(B)) : 16u;
+        constexpr uint DOTS_BYTES = uint(ROWS * 32 * DOT_STRIDE * sizeof(float));
+        constexpr uint SMEM_BYTES = KEYS_BYTES > DOTS_BYTES ? KEYS_BYTES : DOTS_BYTES;
+        threadgroup uint4 smem[(SMEM_BYTES + 15u) / 16u];
+        threadgroup B* keys = reinterpret_cast<threadgroup B*>(smem);
+
+        if (STAGE) {
+            threadgroup typename GlmPackTraits<B>::vec4* keys4 =
+                reinterpret_cast<threadgroup typename GlmPackTraits<B>::vec4*>(smem);
+            for (uint i4 = tid; i4 < uint(P * 32); i4 += threads) {
+                const uint p_idx = i4 >> 5;
+                const uint c4 = i4 & 31u;
+                const int pool = first + int(p_idx);
+                keys4[p_idx * 34u + c4] = pool < pools
+                    ? typename GlmPackTraits<B>::vec4(
+                          *(const device typename GlmPackTraits<B>::pack4*)(bank + size_t(pool) * D + (c4 << 2)))
+                    : typename GlmPackTraits<B>::vec4(B(0));
+            }
+        }
+        const uint row = group / 4;
+        const uint heads = (group % 4) * 8;
+        const device T* q_row = query + (row * 32 + heads + fragment_row) * D + fragment_col;
+        simdgroup_matrix<float, 8, 8> queries[16];
+        #pragma unroll
+        for (int tile = 0; tile < 16; ++tile) {
+            const auto pair = typename GlmPackTraits<T>::vec2(
+                *(const device typename GlmPackTraits<T>::pack2*)(q_row + tile * 8));
+            reinterpret_cast<thread float2&>(queries[tile].thread_elements()) = float2(pair);
+        }
+        const float w_h = float(weights[row * 32 + heads + fragment_row]);
+        if (STAGE) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float2 acc_vals[P / 8];
+        for (int block = 0; block < P / 8; ++block) {
+            simdgroup_matrix<float, 8, 8> acc(0.0f);
+            for (int tile = 0; tile < 16; ++tile) {
+                float2 values(0.0f);
+                if (STAGE) {
+                    const threadgroup B* key = keys + (block * 8 + fragment_col) * PAD
+                        + tile * 8 + fragment_row;
+                    values = float2(float(key[0]), float(key[PAD]));
+                } else {
+                    for (int c = 0; c < 2; ++c) {
+                        const int pool = first + block * 8 + int(fragment_col) + c;
+                        if (pool < pools) {
+                            values[c] = float(bank[size_t(pool) * D + tile * 8 + fragment_row]);
+                        }
+                    }
+                }
+                simdgroup_matrix<float, 8, 8> k;
+                reinterpret_cast<thread float2&>(k.thread_elements()) = values;
+                simdgroup_multiply_accumulate(acc, queries[tile], k, acc);
+            }
+            acc_vals[block] = reinterpret_cast<thread float2&>(acc.thread_elements());
+        }
+        if (STAGE) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup float* dots = reinterpret_cast<threadgroup float*>(smem);
+        const uint dot_row = (row * 32 + heads + fragment_row) * DOT_STRIDE + fragment_col;
+        #pragma unroll
+        for (int block = 0; block < P / 8; ++block) {
+            const float2 v = acc_vals[block];
+            const float p0 = isnan(v.x) ? v.x : max(v.x, 0.0f);
+            const float p1 = isnan(v.y) ? v.y : max(v.y, 0.0f);
+            dots[dot_row + block * 8] = p0 * w_h;
+            dots[dot_row + block * 8 + 1] = p1 * w_h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < uint(ROWS * P)) {
+            const uint r = tid / P;
+            const uint col = tid % P;
+            if (first + int(col) < pools) {
+                const threadgroup float* col_dots = dots + (r * 32) * DOT_STRIDE + col;
+                float sum = 0.0f;
+                #pragma unroll
+                for (int head = 0; head < 32; ++head) {
+                    sum += col_dots[head * DOT_STRIDE];
+                }
+                scores[size_t(r) * pools + first + col] = T(sum);
+            }
+        }
+        )metal", decode_pool_scores_vec_header);
     const int rows = q.shape(0), pools = bank.shape(0);
     const bool staged = stage < 0 ? decode_head_tiles_stage : stage != 0;
-    // Threadgroup memory: dots take ROWS * 32 * P floats, staged keys P * 129 elements.
-    const int limit = (staged ? 32 : 64) / (rows <= 2 ? rows : 4);
-    const int per_group = std::min(pools_per_group > 0 ? pools_per_group
-                                                       : decode_head_tiles_pools, limit);
-    return kernel({q, weights, bank}, {{rows, pools}}, {q.dtype()},
-                  {((pools + per_group - 1) / per_group) * 128 * rows, 1, 1}, {128 * rows, 1, 1},
-                  {{"T", q.dtype()}, {"B", bank.dtype()}, {"ROWS", rows}, {"P", per_group},
-                   {"STAGE", staged}},
-                  std::nullopt, false, {})[0];
+    if (!decode_head_tiles_vec_enabled()) {
+        // Threadgroup memory: dots take ROWS * 32 * P floats, staged keys P * 129 elements.
+        const int limit = (staged ? 32 : 64) / (rows <= 2 ? rows : 4);
+        const int per_group = std::min(pools_per_group > 0 ? pools_per_group
+                                                           : decode_head_tiles_pools, limit);
+        return scalar_kernel({q, weights, bank}, {{rows, pools}}, {q.dtype()},
+                             {((pools + per_group - 1) / per_group) * 128 * rows, 1, 1},
+                             {128 * rows, 1, 1},
+                             {{"T", q.dtype()}, {"B", bank.dtype()}, {"ROWS", rows},
+                              {"P", per_group}, {"STAGE", staged}},
+                             std::nullopt, false, {})[0];
+    }
+    const bool bf16_bank = bank.dtype() == mx::bfloat16;
+    const int limit = staged
+        ? ((bf16_bank ? 64 : 32) / (rows <= 2 ? rows : 4))
+        : (64 / (rows <= 2 ? rows : 4));
+    const int default_pools = (bf16_bank && rows <= 2) ? 32 : decode_head_tiles_pools;
+    const int per_group = std::min(pools_per_group > 0 ? pools_per_group : default_pools, limit);
+    return vec_kernel({q, weights, bank}, {{rows, pools}}, {q.dtype()},
+                      {((pools + per_group - 1) / per_group) * 128 * rows, 1, 1},
+                      {128 * rows, 1, 1},
+                      {{"T", q.dtype()}, {"B", bank.dtype()}, {"ROWS", rows}, {"P", per_group},
+                       {"STAGE", staged}},
+                      std::nullopt, false, {})[0];
 }
 
 inline constexpr int decode_radix_max_words = 16;
@@ -3891,8 +4031,8 @@ inline Array decode_pool_scores_heads_batch(const Array& q, const Array& weights
                                             std::span<const Array* const> banks,
                                             const Array& bounds, int rows_per_lane, int max_pools,
                                             int stage = -1, int pools_per_group = 0) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm_decode_pool_scores_heads_batch",
+    static const auto scalar_kernel = vf::metal_kernel(
+        "vf_glm_decode_pool_scores_heads_batch_scalar",
         {"query", "weights", "bank0", "bank1", "bank2", "bank3", "bounds"}, {"scores"}, R"metal(
         #pragma clang fp contract(off)
         constexpr int D = 128, PAD = D + 1;
@@ -3973,23 +4113,148 @@ inline Array decode_pool_scores_heads_batch(const Array& q, const Array& weights
             }
         }
         )metal", "#include <metal_simdgroup_matrix>\n");
+    static const auto vec_kernel = vf::metal_kernel(
+        "vf_glm_decode_pool_scores_heads_batch",
+        {"query", "weights", "bank0", "bank1", "bank2", "bank3", "bounds"}, {"scores"}, R"metal(
+        #pragma clang fp contract(off)
+        constexpr int D = 128, PAD = 136, DOT_STRIDE = P + 1;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const uint tid = thread_position_in_threadgroup.x;
+        constexpr uint threads = 4 * ROWS * 32;
+        const int batch_lane = int(threadgroup_position_in_grid.z);
+        const int pools = bounds[batch_lane * 4 + 2];
+        const int stride = bounds[batch_lane * 4 + 3];
+        const int first = int(threadgroup_position_in_grid.x) * P;
+        if (first >= pools) {
+            return;
+        }
+        const device B* bank = batch_lane == 0 ? bank0
+                             : batch_lane == 1 ? bank1
+                             : batch_lane == 2 ? bank2 : bank3;
+        const device T* q_lane = query + size_t(batch_lane * ROWS) * (32 * D);
+        const device T* w_lane = weights + size_t(batch_lane * ROWS) * 32;
+        device T* s_lane = scores + size_t(batch_lane * ROWS) * size_t(stride);
+        const uint fragment_row = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+        const uint fragment_col = (((lane >> 2) & 2) | (lane & 1)) * 2;
+        constexpr uint KEYS_BYTES = STAGE ? uint(P * PAD * sizeof(B)) : 16u;
+        constexpr uint DOTS_BYTES = uint(ROWS * 32 * DOT_STRIDE * sizeof(float));
+        constexpr uint SMEM_BYTES = KEYS_BYTES > DOTS_BYTES ? KEYS_BYTES : DOTS_BYTES;
+        threadgroup uint4 smem[(SMEM_BYTES + 15u) / 16u];
+        threadgroup B* keys = reinterpret_cast<threadgroup B*>(smem);
+
+        if (STAGE) {
+            threadgroup typename GlmPackTraits<B>::vec4* keys4 =
+                reinterpret_cast<threadgroup typename GlmPackTraits<B>::vec4*>(smem);
+            for (uint i4 = tid; i4 < uint(P * 32); i4 += threads) {
+                const uint p_idx = i4 >> 5;
+                const uint c4 = i4 & 31u;
+                const int pool = first + int(p_idx);
+                keys4[p_idx * 34u + c4] = pool < pools
+                    ? typename GlmPackTraits<B>::vec4(
+                          *(const device typename GlmPackTraits<B>::pack4*)(bank + size_t(pool) * D + (c4 << 2)))
+                    : typename GlmPackTraits<B>::vec4(B(0));
+            }
+        }
+        const uint row = group / 4;
+        const uint heads = (group % 4) * 8;
+        const device T* q_row = q_lane + (row * 32 + heads + fragment_row) * D + fragment_col;
+        simdgroup_matrix<float, 8, 8> queries[16];
+        #pragma unroll
+        for (int tile = 0; tile < 16; ++tile) {
+            const auto pair = typename GlmPackTraits<T>::vec2(
+                *(const device typename GlmPackTraits<T>::pack2*)(q_row + tile * 8));
+            reinterpret_cast<thread float2&>(queries[tile].thread_elements()) = float2(pair);
+        }
+        const float w_h = float(w_lane[row * 32 + heads + fragment_row]);
+        if (STAGE) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float2 acc_vals[P / 8];
+        for (int block = 0; block < P / 8; ++block) {
+            simdgroup_matrix<float, 8, 8> acc(0.0f);
+            for (int tile = 0; tile < 16; ++tile) {
+                float2 values(0.0f);
+                if (STAGE) {
+                    const threadgroup B* key = keys + (block * 8 + fragment_col) * PAD
+                        + tile * 8 + fragment_row;
+                    values = float2(float(key[0]), float(key[PAD]));
+                } else {
+                    for (int c = 0; c < 2; ++c) {
+                        const int pool = first + block * 8 + int(fragment_col) + c;
+                        if (pool < pools) {
+                            values[c] = float(bank[size_t(pool) * D + tile * 8 + fragment_row]);
+                        }
+                    }
+                }
+                simdgroup_matrix<float, 8, 8> k;
+                reinterpret_cast<thread float2&>(k.thread_elements()) = values;
+                simdgroup_multiply_accumulate(acc, queries[tile], k, acc);
+            }
+            acc_vals[block] = reinterpret_cast<thread float2&>(acc.thread_elements());
+        }
+        if (STAGE) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup float* dots = reinterpret_cast<threadgroup float*>(smem);
+        const uint dot_row = (row * 32 + heads + fragment_row) * DOT_STRIDE + fragment_col;
+        #pragma unroll
+        for (int block = 0; block < P / 8; ++block) {
+            const float2 v = acc_vals[block];
+            const float p0 = isnan(v.x) ? v.x : max(v.x, 0.0f);
+            const float p1 = isnan(v.y) ? v.y : max(v.y, 0.0f);
+            dots[dot_row + block * 8] = p0 * w_h;
+            dots[dot_row + block * 8 + 1] = p1 * w_h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < uint(ROWS * P)) {
+            const uint r = tid / P;
+            const uint col = tid % P;
+            if (first + int(col) < pools) {
+                const threadgroup float* col_dots = dots + (r * 32) * DOT_STRIDE + col;
+                float sum = 0.0f;
+                #pragma unroll
+                for (int head = 0; head < 32; ++head) {
+                    sum += col_dots[head * DOT_STRIDE];
+                }
+                s_lane[size_t(r) * size_t(stride) + first + col] = T(sum);
+            }
+        }
+        )metal", decode_pool_scores_vec_header);
     const size_t width = banks.size();
     const int total_rows = static_cast<int>(width) * rows_per_lane;
     const bool staged = stage < 0 ? decode_head_tiles_stage : stage != 0;
-    const int limit = (staged ? 32 : 64) / (rows_per_lane <= 2 ? rows_per_lane : 4);
-    const int per_group = std::min(pools_per_group > 0 ? pools_per_group
-                                                       : decode_head_tiles_pools, limit);
     const Array& b0 = *banks[0];
     const Array& b1 = *banks[1];
     const Array& b2 = width > 2 ? *banks[2] : b0;
     const Array& b3 = width > 3 ? *banks[3] : b0;
-    return kernel({q, weights, b0, b1, b2, b3, bounds}, {{total_rows, max_pools}}, {q.dtype()},
-                  {((max_pools + per_group - 1) / per_group) * 128 * rows_per_lane, 1,
-                   static_cast<int>(width)},
-                  {128 * rows_per_lane, 1, 1},
-                  {{"T", q.dtype()}, {"B", b0.dtype()}, {"ROWS", rows_per_lane},
-                   {"P", per_group}, {"STAGE", staged}},
-                  std::nullopt, false, {})[0];
+    if (!decode_head_tiles_vec_enabled()) {
+        const int limit = (staged ? 32 : 64) / (rows_per_lane <= 2 ? rows_per_lane : 4);
+        const int per_group = std::min(pools_per_group > 0 ? pools_per_group
+                                                           : decode_head_tiles_pools, limit);
+        return scalar_kernel({q, weights, b0, b1, b2, b3, bounds}, {{total_rows, max_pools}},
+                             {q.dtype()},
+                             {((max_pools + per_group - 1) / per_group) * 128 * rows_per_lane, 1,
+                              static_cast<int>(width)},
+                             {128 * rows_per_lane, 1, 1},
+                             {{"T", q.dtype()}, {"B", b0.dtype()}, {"ROWS", rows_per_lane},
+                              {"P", per_group}, {"STAGE", staged}},
+                             std::nullopt, false, {})[0];
+    }
+    const bool bf16_bank = b0.dtype() == mx::bfloat16;
+    const int limit = staged
+        ? ((bf16_bank ? 64 : 32) / (rows_per_lane <= 2 ? rows_per_lane : 4))
+        : (64 / (rows_per_lane <= 2 ? rows_per_lane : 4));
+    const int default_pools = (bf16_bank && rows_per_lane <= 2) ? 32 : decode_head_tiles_pools;
+    const int per_group = std::min(pools_per_group > 0 ? pools_per_group : default_pools, limit);
+    return vec_kernel({q, weights, b0, b1, b2, b3, bounds}, {{total_rows, max_pools}},
+                      {q.dtype()},
+                      {((max_pools + per_group - 1) / per_group) * 128 * rows_per_lane, 1,
+                       static_cast<int>(width)},
+                      {128 * rows_per_lane, 1, 1},
+                      {{"T", q.dtype()}, {"B", b0.dtype()}, {"ROWS", rows_per_lane},
+                       {"P", per_group}, {"STAGE", staged}},
+                      std::nullopt, false, {})[0];
 }
 
 // Multi-lane top-512 radix pool index selection (3 Metal buffer slots <= 31).

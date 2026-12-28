@@ -3428,6 +3428,422 @@ void bench_draft_batch_fused_norms() {
     unsetenv("VESPERFORGE_GLM_BATCH_READOUT");
 }
 
+void test_decode_pool_scores_heads_vec_mechanical() {
+    auto compare_bf16_bits = [](const Array& got, const Array& ref, const std::string& label) {
+        auto g = mx::view(got, mx::uint16);
+        auto r = mx::view(ref, mx::uint16);
+        mx::eval(g, r);
+        check(mx::array_equal(g, r).item<bool>(), "bitwise mismatch in " + label);
+    };
+
+    auto make_offset_slice = [](const Array& src, int elem_shift, const mx::Shape& shape) {
+        auto flat = mx::reshape(src, {static_cast<int>(src.size())});
+        int total = 1;
+        for (int d : shape) total *= d;
+        auto sliced = mx::slice(flat, {elem_shift}, {elem_shift + total});
+        auto out = mx::reshape(sliced, shape);
+        mx::eval(out);
+        check(out.offset() > 0, "expected non-zero byte offset on sliced tensor");
+        return out;
+    };
+
+    // Single-lane matrix: ROWS in {1..4}, BF16 and FP32 bank, tail pools {513, 4099},
+    // staged/unstaged, P in {0, 16, 32}, plus +2B/+4B offset slices.
+    for (int rows : {1, 2, 3, 4}) {
+        for (int pools : {513, 4099}) {
+            auto q_raw = random_bf16({rows * glm::index_heads * glm::index_dim + 3}, 9901 + rows * 17 + pools, 0.5f);
+            auto w_raw = random_bf16({rows * glm::index_heads + 3}, 9902 + rows * 17 + pools, 0.5f);
+            auto q = make_offset_slice(q_raw, 1, {rows, glm::index_heads, glm::index_dim});
+            auto w = make_offset_slice(w_raw, 1, {rows, glm::index_heads});
+            for (bool bf16_bank : {true, false}) {
+                Array bank_raw = bf16_bank
+                    ? random_bf16({pools * glm::index_dim + 3}, 9903 + rows * 17 + pools, 0.5f)
+                    : random_fp32({pools * glm::index_dim + 3}, 9904 + rows * 17 + pools, 0.5f);
+                auto bank = make_offset_slice(bank_raw, 1, {pools, glm::index_dim});
+                auto ref_row = glm::decode_pool_scores(q, w, glm::fp32(bank));
+                mx::eval(ref_row);
+
+                setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "0", 1);
+                auto ref_scalar = glm::decode_pool_scores_heads(q, w, bank);
+                mx::eval(ref_scalar);
+
+                setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+                for (int stage : {0, 1}) {
+                    for (int p : {0, 16, 32}) {
+                        auto got = glm::decode_pool_scores_heads(q, w, bank, stage, p);
+                        const std::string tag = "single rows=" + std::to_string(rows) +
+                            " pools=" + std::to_string(pools) +
+                            " bf16=" + std::to_string(bf16_bank) +
+                            " stage=" + std::to_string(stage) +
+                            " P=" + std::to_string(p);
+                        compare_bf16_bits(got, ref_row, tag + " vs row");
+                        compare_bf16_bits(got, ref_scalar, tag + " vs scalar");
+                    }
+                }
+            }
+        }
+    }
+
+    // Batch matrix: W=4 heterogeneous non-32-multiple pools, ROWS in {1..4}, BF16 and FP32 bank,
+    // +2B/+4B offset slices, staged/unstaged, P in {0, 16, 32}.
+    const std::array<std::array<int, 4>, 2> pool_sets{{
+        {513, 520, 527, 535},
+        {4099, 4105, 4111, 4117},
+    }};
+    for (int rows : {1, 2, 3, 4}) {
+        for (const auto& pset : pool_sets) {
+            constexpr int W = 4;
+            const int total_rows = W * rows;
+            const int max_pools = *std::max_element(pset.begin(), pset.end());
+            auto q_raw = random_bf16({total_rows * glm::index_heads * glm::index_dim + 3}, 9931 + rows * 13 + max_pools, 0.5f);
+            auto w_raw = random_bf16({total_rows * glm::index_heads + 3}, 9932 + rows * 13 + max_pools, 0.5f);
+            auto q = make_offset_slice(q_raw, 1, {total_rows, glm::index_heads, glm::index_dim});
+            auto w = make_offset_slice(w_raw, 1, {total_rows, glm::index_heads});
+            std::array<int32_t, 16> bounds_host{};
+            for (int l = 0; l < W; ++l) {
+                bounds_host[l * 4 + 0] = pset[l] * glm::pool_width - 1;
+                bounds_host[l * 4 + 1] = pset[l] * glm::pool_width;
+                bounds_host[l * 4 + 2] = pset[l];
+                bounds_host[l * 4 + 3] = max_pools;
+            }
+            Array bounds(bounds_host.data(), {16}, mx::int32);
+            mx::eval(bounds);
+
+            for (bool bf16_bank : {true, false}) {
+                std::vector<Array> bank_storage;
+                bank_storage.reserve(W);
+                for (int l = 0; l < W; ++l) {
+                    Array raw = bf16_bank
+                        ? random_bf16({pset[l] * glm::index_dim + 3}, 9940 + l * 101 + rows * 7 + max_pools, 0.5f)
+                        : random_fp32({pset[l] * glm::index_dim + 3}, 9941 + l * 101 + rows * 7 + max_pools, 0.5f);
+                    bank_storage.push_back(make_offset_slice(raw, 1, {pset[l], glm::index_dim}));
+                }
+                std::array<const Array*, W> banks{
+                    &bank_storage[0], &bank_storage[1], &bank_storage[2], &bank_storage[3]};
+
+                std::vector<Array> ref_lanes;
+                ref_lanes.reserve(W);
+                for (int l = 0; l < W; ++l) {
+                    const int r0 = l * rows, r1 = r0 + rows;
+                    auto ql = mx::slice(q, {r0, 0, 0}, {r1, glm::index_heads, glm::index_dim});
+                    auto wl = glm::row_slice(w, r0, r1);
+                    auto r = glm::decode_pool_scores(ql, wl, glm::fp32(bank_storage[l]));
+                    mx::eval(r);
+                    ref_lanes.push_back(std::move(r));
+                }
+
+                setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "0", 1);
+                auto ref_scalar = glm::decode_pool_scores_heads_batch(q, w, banks, bounds, rows, max_pools);
+                mx::eval(ref_scalar);
+
+                setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+                for (int stage : {0, 1}) {
+                    for (int p : {0, 16, 32}) {
+                        auto got = glm::decode_pool_scores_heads_batch(
+                            q, w, banks, bounds, rows, max_pools, stage, p);
+                        mx::eval(got);
+                        for (int l = 0; l < W; ++l) {
+                            const int r0 = l * rows, r1 = r0 + rows;
+                            auto gl = mx::slice(got, {r0, 0}, {r1, pset[l]});
+                            auto sl = mx::slice(ref_scalar, {r0, 0}, {r1, pset[l]});
+                            const std::string tag = "batch lane=" + std::to_string(l) +
+                                " rows=" + std::to_string(rows) +
+                                " max_pools=" + std::to_string(max_pools) +
+                                " bf16=" + std::to_string(bf16_bank) +
+                                " stage=" + std::to_string(stage) +
+                                " P=" + std::to_string(p);
+                            compare_bf16_bits(gl, ref_lanes[l], tag + " vs row");
+                            compare_bf16_bits(gl, sl, tag + " vs scalar");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Non-finite and signed-zero poison test: qNaN, +Inf, -Inf, -0.0f in bank, query, weights.
+    {
+        constexpr int rows = 2;
+        constexpr int pools = 67;
+        std::vector<float> q_host(static_cast<size_t>(rows * glm::index_heads * glm::index_dim), 0.125f);
+        std::vector<float> w_host(static_cast<size_t>(rows * glm::index_heads), 0.5f);
+        std::vector<float> b_host(static_cast<size_t>(pools * glm::index_dim), -0.25f);
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        b_host[0 * glm::index_dim + 0] = qnan;
+        b_host[1 * glm::index_dim + 7] = inf;
+        b_host[2 * glm::index_dim + 13] = -inf;
+        b_host[3 * glm::index_dim + 31] = -0.0f;
+        b_host[33 * glm::index_dim + 64] = qnan;
+        b_host[66 * glm::index_dim + 127] = inf;
+        q_host[0 * glm::index_heads * glm::index_dim + 5 * glm::index_dim + 3] = -0.0f;
+        q_host[1 * glm::index_heads * glm::index_dim + 19 * glm::index_dim + 11] = -inf;
+        w_host[0 * glm::index_heads + 7] = -0.0f;
+        w_host[1 * glm::index_heads + 15] = qnan;
+        auto q_bf16 = mx::astype(Array(q_host.data(), {rows, glm::index_heads, glm::index_dim}), mx::bfloat16);
+        auto w_bf16 = mx::astype(Array(w_host.data(), {rows, glm::index_heads}), mx::bfloat16);
+        auto b_bf16 = mx::astype(Array(b_host.data(), {pools, glm::index_dim}), mx::bfloat16);
+        auto b_fp32 = Array(b_host.data(), {pools, glm::index_dim});
+        mx::eval(q_bf16, w_bf16, b_bf16, b_fp32);
+
+        for (bool bf16_bank : {true, false}) {
+            const Array& bank = bf16_bank ? b_bf16 : b_fp32;
+            auto ref_row = glm::decode_pool_scores(q_bf16, w_bf16, glm::fp32(bank));
+            setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "0", 1);
+            auto ref_scalar = glm::decode_pool_scores_heads(q_bf16, w_bf16, bank);
+            setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+            auto got = glm::decode_pool_scores_heads(q_bf16, w_bf16, bank);
+            compare_bf16_bits(got, ref_row, "poison single vs row");
+            compare_bf16_bits(got, ref_scalar, "poison single vs scalar");
+
+            // Batch poison check across W=2 lanes.
+            auto q2 = mx::concatenate({q_bf16, q_bf16}, 0);
+            auto w2 = mx::concatenate({w_bf16, w_bf16}, 0);
+            std::array<const Array*, 2> banks2{&bank, &bank};
+            std::array<int32_t, 16> bounds_host{};
+            for (int l = 0; l < 2; ++l) {
+                bounds_host[l * 4 + 0] = pools * glm::pool_width - 1;
+                bounds_host[l * 4 + 1] = pools * glm::pool_width;
+                bounds_host[l * 4 + 2] = pools;
+                bounds_host[l * 4 + 3] = pools;
+            }
+            Array bounds(bounds_host.data(), {16}, mx::int32);
+            setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "0", 1);
+            auto ref_b = glm::decode_pool_scores_heads_batch(q2, w2, banks2, bounds, rows, pools);
+            setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+            auto got_b = glm::decode_pool_scores_heads_batch(q2, w2, banks2, bounds, rows, pools);
+            compare_bf16_bits(got_b, ref_b, "poison batch vs scalar");
+        }
+    }
+
+    // Verify select_decode and select_decode_batch probes pass with zero disables.
+    unsetenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC");
+    {
+        const auto before = glm::fast_select_counts;
+        constexpr int pools = glm::pool_budget + 1;
+        constexpr int past = glm::pool_budget * glm::pool_width;
+        constexpr int context = pools * glm::pool_width;
+        auto q1 = random_bf16({1, glm::index_heads, glm::index_dim}, 9981, 0.5f);
+        auto w1 = random_bf16({1, glm::index_heads}, 9982, 0.5f);
+        auto b1 = random_bf16({pools, glm::index_dim}, 9983, 0.5f);
+        mx::eval(q1, w1, b1);
+        auto ids1 = glm::select_decode(q1, w1, b1, past, 1, context);
+        mx::eval(ids1);
+        check(glm::fast_select_counts.disabled == before.disabled,
+              "select_decode probe unexpectedly disabled fast path");
+
+        auto q2 = random_bf16({4, glm::index_heads, glm::index_dim}, 9984, 0.5f);
+        auto w2 = random_bf16({4, glm::index_heads}, 9985, 0.5f);
+        auto b2 = random_bf16({pools + 16, glm::index_dim}, 9986, 0.5f);
+        mx::eval(q2, w2, b2);
+        std::array<const Array*, 2> banks2{&b1, &b2};
+        std::array<int, 2> pasts{past, past + 16 * glm::pool_width};
+        std::array<int, 2> contexts{context, (pools + 16) * glm::pool_width};
+        auto ids_b = glm::select_decode_batch(q2, w2, banks2, pasts, contexts, 2);
+        check(ids_b.has_value(), "select_decode_batch must succeed");
+        mx::eval(*ids_b);
+        check(glm::fast_select_counts.batch_disabled == before.batch_disabled,
+              "select_decode_batch probe unexpectedly disabled fast path");
+    }
+
+    std::printf("PASS decode_pool_scores_heads_vec_mechanical (+2B/+4B, tail pools, qNaN/Inf/-0, single/batch, probes)\n");
+}
+
+void bench_decode_pool_scores_heads() {
+    auto verify_bits = [](const Array& a, const Array& b, const std::string& label) {
+        auto va = mx::view(a, mx::uint16);
+        auto vb = mx::view(b, mx::uint16);
+        mx::eval(va, vb);
+        check(mx::array_equal(va, vb).item<bool>(), "bench bitwise mismatch: " + label);
+    };
+
+    auto run_3arm_abba = [&](const std::string& cell, auto run_a, auto run_b1, auto run_b2) {
+        auto measure_pair = [&](auto fn0, auto fn1) {
+            std::vector<double> t0v, t1v;
+            t0v.reserve(16);
+            t1v.reserve(16);
+            fn0();
+            fn1();
+            mx::synchronize();
+            for (int cyc = 0; cyc < 8; ++cyc) {
+                for (int arm : {0, 1, 1, 0}) {
+                    mx::synchronize();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (arm == 0) fn0(); else fn1();
+                    mx::synchronize();
+                    const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    (arm == 0 ? t0v : t1v).push_back(ms);
+                }
+            }
+            std::sort(t0v.begin(), t0v.end());
+            std::sort(t1v.begin(), t1v.end());
+            return std::pair<double, double>{0.5 * (t0v[7] + t0v[8]), 0.5 * (t1v[7] + t1v[8])};
+        };
+        auto [base1, b1] = measure_pair(run_a, run_b1);
+        auto [base2, b2] = measure_pair(run_a, run_b2);
+        const double gain_b1 = (base1 - b1) / base1 * 100.0;
+        const double gain_b2 = (base2 - b2) / base2 * 100.0;
+        std::printf("CSV,%s,%.4f,%.4f,%+.2f%%,%.4f,%.4f,%+.2f%%\n",
+                    cell.c_str(), base1, b1, gain_b1, base2, b2, gain_b2);
+        std::fflush(stdout);
+    };
+
+    std::printf("CSV,cell,base_vs_b1_ms,b1_p16_ms,gain_b1,base_vs_b2_ms,b2_p32_ms,gain_b2\n");
+    constexpr int layers = 12;
+
+    // Single-lane cells: 64K (16,000 pools) and 200K (50,000 pools) x ROWS in {1, 2}.
+    for (int pools : {16000, 50000}) {
+        std::vector<Array> banks;
+        banks.reserve(layers);
+        for (int l = 0; l < layers; ++l) {
+            banks.push_back(random_bf16({pools, glm::index_dim}, 12000 + pools + l, 0.5f));
+        }
+        mx::eval(banks);
+        for (int rows : {1, 2}) {
+            auto q = random_bf16({rows, glm::index_heads, glm::index_dim}, 12100 + pools + rows, 0.5f);
+            auto w = random_bf16({rows, glm::index_heads}, 12200 + pools + rows, 0.5f);
+            mx::eval(q, w);
+
+            // Bitwise 0-ULP check on layer 0 before timing.
+            setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "0", 1);
+            auto ref_a = glm::decode_pool_scores_heads(q, w, banks[0], 1, 16);
+            setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+            auto out_b1 = glm::decode_pool_scores_heads(q, w, banks[0], 1, 16);
+            auto out_b2 = glm::decode_pool_scores_heads(q, w, banks[0], 1, 32);
+            const std::string cell = "single_" + std::string(pools == 16000 ? "64k" : "200k") +
+                "_r" + std::to_string(rows);
+            verify_bits(out_b1, ref_a, cell + " b1");
+            verify_bits(out_b2, ref_a, cell + " b2");
+
+            run_3arm_abba(
+                cell,
+                [&] {
+                    setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "0", 1);
+                    std::vector<Array> outs;
+                    outs.reserve(layers);
+                    for (int l = 0; l < layers; ++l)
+                        outs.push_back(glm::decode_pool_scores_heads(q, w, banks[l], 1, 16));
+                    mx::eval(std::move(outs));
+                },
+                [&] {
+                    setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+                    std::vector<Array> outs;
+                    outs.reserve(layers);
+                    for (int l = 0; l < layers; ++l)
+                        outs.push_back(glm::decode_pool_scores_heads(q, w, banks[l], 1, 16));
+                    mx::eval(std::move(outs));
+                },
+                [&] {
+                    setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+                    std::vector<Array> outs;
+                    outs.reserve(layers);
+                    for (int l = 0; l < layers; ++l)
+                        outs.push_back(glm::decode_pool_scores_heads(q, w, banks[l], 1, 32));
+                    mx::eval(std::move(outs));
+                });
+        }
+    }
+
+    // Batch W=4 cells: 64K and 200K heterogeneous pool counts x ROWS in {1, 2}.
+    const std::array<std::pair<const char*, std::array<int, 4>>, 2> batch_sets{{
+        {"64k", {15500, 15700, 15900, 16000}},
+        {"200k", {48500, 49200, 49800, 50000}},
+    }};
+    for (const auto& [name, pset] : batch_sets) {
+        constexpr int W = 4;
+        const int max_pools = *std::max_element(pset.begin(), pset.end());
+        std::array<int32_t, 16> bounds_host{};
+        for (int l = 0; l < W; ++l) {
+            bounds_host[l * 4 + 0] = pset[l] * glm::pool_width - 1;
+            bounds_host[l * 4 + 1] = pset[l] * glm::pool_width;
+            bounds_host[l * 4 + 2] = pset[l];
+            bounds_host[l * 4 + 3] = max_pools;
+        }
+        Array bounds(bounds_host.data(), {16}, mx::int32);
+        mx::eval(bounds);
+
+        std::vector<std::array<Array, W>> layer_banks;
+        layer_banks.reserve(layers);
+        for (int ly = 0; ly < layers; ++ly) {
+            layer_banks.push_back({
+                random_bf16({pset[0], glm::index_dim}, 13000 + max_pools + ly * 10 + 0, 0.5f),
+                random_bf16({pset[1], glm::index_dim}, 13000 + max_pools + ly * 10 + 1, 0.5f),
+                random_bf16({pset[2], glm::index_dim}, 13000 + max_pools + ly * 10 + 2, 0.5f),
+                random_bf16({pset[3], glm::index_dim}, 13000 + max_pools + ly * 10 + 3, 0.5f),
+            });
+            mx::eval(layer_banks.back()[0], layer_banks.back()[1],
+                     layer_banks.back()[2], layer_banks.back()[3]);
+        }
+
+        for (int rows : {1, 2}) {
+            auto q = random_bf16({W * rows, glm::index_heads, glm::index_dim}, 13500 + max_pools + rows, 0.5f);
+            auto w = random_bf16({W * rows, glm::index_heads}, 13600 + max_pools + rows, 0.5f);
+            mx::eval(q, w);
+
+            std::array<const Array*, W> b0_ptrs{
+                &layer_banks[0][0], &layer_banks[0][1], &layer_banks[0][2], &layer_banks[0][3]};
+            setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "0", 1);
+            auto ref_a = glm::decode_pool_scores_heads_batch(q, w, b0_ptrs, bounds, rows, max_pools, 1, 16);
+            setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+            auto out_b1 = glm::decode_pool_scores_heads_batch(q, w, b0_ptrs, bounds, rows, max_pools, 1, 16);
+            auto out_b2 = glm::decode_pool_scores_heads_batch(q, w, b0_ptrs, bounds, rows, max_pools, 1, 32);
+            mx::eval(ref_a, out_b1, out_b2);
+            const std::string cell = "batch_w4_" + std::string(name) + "_r" + std::to_string(rows);
+            for (int l = 0; l < W; ++l) {
+                const int r0 = l * rows, r1 = r0 + rows;
+                verify_bits(mx::slice(out_b1, {r0, 0}, {r1, pset[l]}),
+                            mx::slice(ref_a, {r0, 0}, {r1, pset[l]}), cell + " b1");
+                verify_bits(mx::slice(out_b2, {r0, 0}, {r1, pset[l]}),
+                            mx::slice(ref_a, {r0, 0}, {r1, pset[l]}), cell + " b2");
+            }
+
+            run_3arm_abba(
+                cell,
+                [&] {
+                    setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "0", 1);
+                    std::vector<Array> outs;
+                    outs.reserve(layers);
+                    for (int ly = 0; ly < layers; ++ly) {
+                        std::array<const Array*, W> ptrs{
+                            &layer_banks[ly][0], &layer_banks[ly][1],
+                            &layer_banks[ly][2], &layer_banks[ly][3]};
+                        outs.push_back(glm::decode_pool_scores_heads_batch(
+                            q, w, ptrs, bounds, rows, max_pools, 1, 16));
+                    }
+                    mx::eval(std::move(outs));
+                },
+                [&] {
+                    setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+                    std::vector<Array> outs;
+                    outs.reserve(layers);
+                    for (int ly = 0; ly < layers; ++ly) {
+                        std::array<const Array*, W> ptrs{
+                            &layer_banks[ly][0], &layer_banks[ly][1],
+                            &layer_banks[ly][2], &layer_banks[ly][3]};
+                        outs.push_back(glm::decode_pool_scores_heads_batch(
+                            q, w, ptrs, bounds, rows, max_pools, 1, 16));
+                    }
+                    mx::eval(std::move(outs));
+                },
+                [&] {
+                    setenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC", "1", 1);
+                    std::vector<Array> outs;
+                    outs.reserve(layers);
+                    for (int ly = 0; ly < layers; ++ly) {
+                        std::array<const Array*, W> ptrs{
+                            &layer_banks[ly][0], &layer_banks[ly][1],
+                            &layer_banks[ly][2], &layer_banks[ly][3]};
+                        outs.push_back(glm::decode_pool_scores_heads_batch(
+                            q, w, ptrs, bounds, rows, max_pools, 1, 32));
+                    }
+                    mx::eval(std::move(outs));
+                });
+        }
+    }
+    unsetenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3440,6 +3856,12 @@ int main(int argc, char** argv) {
         mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
         if (argc == 2 && std::string_view(argv[1]) == "bench-pool-mla") {
             bench_pool_and_mixed_mla();
+            std::printf("ALL PASSED\n");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "bench-pool-scores") {
+            test_decode_pool_scores_heads_vec_mechanical();
+            bench_decode_pool_scores_heads();
             std::printf("ALL PASSED\n");
             return 0;
         }
@@ -3476,6 +3898,7 @@ int main(int argc, char** argv) {
         test_append_pools_and_mixed_mla_mechanical();
         test_draft_batch_fused_norms_mechanical();
         test_mla_decode_sdpa_fast_mechanical();
+        test_decode_pool_scores_heads_vec_mechanical();
         if (argc == 2 && std::string_view(argv[1]) == "layers") {
             std::printf("ALL PASSED peak_bytes=%zu\n", mx::get_peak_memory());
             return 0;
