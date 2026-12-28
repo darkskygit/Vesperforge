@@ -333,8 +333,9 @@ struct Config {
 };
 
 // Set VESPERFORGE_DSV41_FUSED_POOL_GROW=0 to fall back to stock zeros and slice_update growth,
-// or =1 to force synchronous mx::eval on every replacement grow. Unset enables the fused kernel
-// and gates replacement-grow drains by GPU working-set size.
+// or =1 to force synchronous mx::eval on every replacement grow. Unset (-1, auto) enables the
+// fused kernel, eagerly drains on < 36 GiB working sets, and drains at capacity >= 65536 on
+// >= 36 GiB working sets.
 inline int dsv41_fused_pool_grow_mode() {
     const char* flag = std::getenv("VESPERFORGE_DSV41_FUSED_POOL_GROW");
     if (flag == nullptr || flag[0] == '\0') {
@@ -367,14 +368,10 @@ inline size_t dsv41_pool_working_set_bytes() {
 
 inline constexpr int dsv41_pool_eager_release_min_capacity(int mode, size_t working_set_bytes) {
     constexpr size_t kMediumWorkingSetBytes = 36ull * 1024 * 1024 * 1024;
-    constexpr size_t kHighWorkingSetBytes = 128ull * 1024 * 1024 * 1024;
     if (mode != -1 || working_set_bytes < kMediumWorkingSetBytes) {
         return 0;
     }
-    if (working_set_bytes < kHighWorkingSetBytes) {
-        return 524288;
-    }
-    return std::numeric_limits<int>::max();
+    return 65536;
 }
 
 inline bool dsv41_pool_should_eager_eval(int new_cap, bool unsubmitted_old) {

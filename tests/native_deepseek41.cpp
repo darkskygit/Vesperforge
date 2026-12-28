@@ -13094,9 +13094,21 @@ void test_paged_global_pool_growth_policy() {
     // 1. Working-set threshold pure function across all tiers and override modes.
     {
         constexpr size_t kGiB = 1024ull * 1024 * 1024;
-        constexpr int kInf = std::numeric_limits<int>::max();
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, 0) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, 48 * kGiB) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, 256 * kGiB) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(1, 0) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(1, 48 * kGiB) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(1, 256 * kGiB) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 0) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 16 * kGiB) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 35 * kGiB) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 36 * kGiB) == 65536);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 48 * kGiB) == 65536);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 128 * kGiB) == 65536);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 256 * kGiB) == 65536);
         for (int mode : {0, 1}) {
-            for (size_t ws : {size_t{0}, 16 * kGiB, 48 * kGiB, 192 * kGiB}) {
+            for (size_t ws : {size_t{0}, 16 * kGiB, 36 * kGiB, 48 * kGiB, 128 * kGiB, 256 * kGiB}) {
                 require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(mode, ws) == 0,
                              "explicit pool grow mode must return 0");
             }
@@ -13105,13 +13117,9 @@ void test_paged_global_pool_growth_policy() {
             require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws) == 0,
                          "working set below 36 GiB must eagerly drain");
         }
-        for (size_t ws : {36 * kGiB, 48 * kGiB, 96 * kGiB, 127 * kGiB}) {
-            require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws) == 524288,
-                         "medium working set must drain at 524288 rows and above");
-        }
-        for (size_t ws : {128 * kGiB, 192 * kGiB, 256 * kGiB}) {
-            require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws) == kInf,
-                         "high working set must defer all replacement drains");
+        for (size_t ws : {36 * kGiB, 48 * kGiB, 128 * kGiB, 256 * kGiB}) {
+            require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws) == 65536,
+                         "working set at or above 36 GiB must drain at 65536 rows and above");
         }
     }
 
