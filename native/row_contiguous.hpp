@@ -4,10 +4,18 @@
 #include <mlx/primitives.h>
 
 #include <cstddef>
+#include <cstdlib>
 #include <string_view>
 #include <tuple>
 
 namespace vf {
+
+inline bool lazy_custom_row_contiguous_enabled() {
+    // Set VESPERFORGE_LAZY_CUSTOM_ROW_CONTIG=0 to treat custom row-major primitives
+    // other than TrellisNaxRowsSplit as unknown for A/B comparisons.
+    const char* env = std::getenv("VESPERFORGE_LAZY_CUSTOM_ROW_CONTIG");
+    return env == nullptr || std::string_view(env) != "0";
+}
 
 // Returns true when `a` is a lazy fill whose source holds one element.
 inline bool is_single_element_fill(const mlx::core::array& a) {
@@ -133,9 +141,19 @@ inline bool is_known_row_contiguous(const mlx::core::array& a, int depth = 0) {
         }
         return covers_output;
     }
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Load" || op == "RandomBits" ||
-           op == "Gather" || op == "Pad" || op == "RoPE" || op == "TrellisNaxRowsSplit";
+    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+        op == "CustomKernel" || op == "Concatenate" || op == "Load" || op == "RandomBits" ||
+        op == "Gather" || op == "Pad" || op == "RoPE" || op == "TrellisNaxRowsSplit") {
+        return true;
+    }
+    if (!lazy_custom_row_contiguous_enabled()) {
+        return false;
+    }
+    return op == "TrellisFoldedMoE" || op == "TrellisNaxRowsGroup" ||
+           op == "TrellisNaxPairedSwiglu" || op == "TrellisMoePrefillNax" ||
+           op == "TrellisMoePrefillInt8Nax" || op == "Metal41NAXMatmul" ||
+           op == "Metal41NAXFp8Scaled" || op == "Metal41NAXFp8Block128" ||
+           op == "Metal41NAXMxfp4Block32";
 }
 
 } // namespace vf

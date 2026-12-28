@@ -10,9 +10,13 @@
 
 #include "row_contiguous.hpp"
 
+#include <mlx/allocator.h>
 #include <mlx/compile.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +31,33 @@ struct Case {
     Array graph;
     bool known;
 };
+
+class NamedPackedPrimitive final : public mx::Primitive {
+  public:
+    NamedPackedPrimitive(mx::Stream stream, const char* op_name)
+        : mx::Primitive(stream), name_(op_name) {}
+
+    void eval_cpu(const std::vector<Array>&, std::vector<Array>& outputs) override {
+        auto& out = outputs[0];
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+        std::memset(out.data<void>(), 0, out.nbytes());
+    }
+
+    void eval_gpu(const std::vector<Array>&, std::vector<Array>& outputs) override {
+        auto& out = outputs[0];
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+    }
+
+    const char* name() const override { return name_; }
+
+  private:
+    const char* name_;
+};
+
+Array make_named_packed(const char* op_name, const mx::Shape& shape) {
+    auto s = mx::default_stream(mx::default_device());
+    return Array(shape, mx::bfloat16, std::make_shared<NamedPackedPrimitive>(s, op_name), {});
+}
 
 } // namespace
 
@@ -105,6 +136,49 @@ int main() {
         const bool actual = out.flags().row_contiguous;
         const bool ok = lazy && compiled && got == known && actual == known;
         std::printf("%s %s known=%d evaluated=%d\n", ok ? "PASS" : "FAIL", name.c_str(), got, actual);
+        failures += !ok;
+    }
+
+    const char* custom_ops[] = {
+        "TrellisFoldedMoE",
+        "TrellisNaxRowsGroup",
+        "TrellisNaxPairedSwiglu",
+        "TrellisMoePrefillNax",
+        "TrellisMoePrefillInt8Nax",
+        "Metal41NAXMatmul",
+        "Metal41NAXFp8Scaled",
+        "Metal41NAXFp8Block128",
+        "Metal41NAXMxfp4Block32",
+    };
+    unsetenv("VESPERFORGE_LAZY_CUSTOM_ROW_CONTIG");
+    for (const char* op_name : custom_ops) {
+        Array arr = make_named_packed(op_name, {rows, dim});
+        const bool lazy = arr.status() == Array::Status::unscheduled;
+        const bool got_default = vf::is_known_row_contiguous(arr);
+        setenv("VESPERFORGE_LAZY_CUSTOM_ROW_CONTIG", "0", 1);
+        const bool got_disabled = vf::is_known_row_contiguous(arr);
+        unsetenv("VESPERFORGE_LAZY_CUSTOM_ROW_CONTIG");
+        mx::eval(arr);
+        const bool actual = arr.flags().row_contiguous;
+        const bool ok = lazy && got_default && !got_disabled && actual;
+        std::printf(
+            "%s custom %s default=%d disabled=%d evaluated=%d\n",
+            ok ? "PASS" : "FAIL",
+            op_name,
+            got_default,
+            got_disabled,
+            actual);
+        failures += !ok;
+    }
+    {
+        Array split = make_named_packed("TrellisNaxRowsSplit", {rows, dim});
+        setenv("VESPERFORGE_LAZY_CUSTOM_ROW_CONTIG", "0", 1);
+        const bool got_split = vf::is_known_row_contiguous(split);
+        unsetenv("VESPERFORGE_LAZY_CUSTOM_ROW_CONTIG");
+        Array unknown = make_named_packed("UnknownCustomOp", {rows, dim});
+        const bool got_unknown = vf::is_known_row_contiguous(unknown);
+        const bool ok = got_split && !got_unknown;
+        std::printf("%s custom gate split=%d unknown=%d\n", ok ? "PASS" : "FAIL", got_split, got_unknown);
         failures += !ok;
     }
     return failures == 0 ? 0 : 1;

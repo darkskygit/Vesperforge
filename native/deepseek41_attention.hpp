@@ -1122,17 +1122,24 @@ inline Array rms_norm_stock(const Array& x, const Array& weight, float eps) {
 
 // MLX preserves the layout of dense transposes through the BF16 to FP32 cast.
 // Qualify lazy producers whose cast uses the same reduction tree as a packed row.
-inline bool rms_norm_row_reduction(const Array& x) {
-    if (x.status() != Array::unscheduled) {
-        return x.flags().row_contiguous;
+inline bool rms_norm_row_reduction(const Array& x, int depth = 0) {
+    if (depth > 16) {
+        return false;
+    }
+    if (vf::is_known_row_contiguous(x)) {
+        return true;
+    }
+    if (x.status() != Array::unscheduled || !x.has_primitive()) {
+        return false;
     }
     const std::string_view op = x.primitive().name();
-    if (op == "Slice" || op == "AsType" || op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
-        return rms_norm_row_reduction(x.inputs()[0]);
+    if (op == "Reduce") {
+        return true;
     }
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Reduce" ||
-           op == "TrellisNaxRowsSplit";
+    if (op == "AsType" || op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
+        return x.inputs().size() == 1 && rms_norm_row_reduction(x.inputs()[0], depth + 1);
+    }
+    return false;
 }
 
 // Match the MLX 0.32.5 reduce_row FP32 accumulation and SIMD reduction order.
