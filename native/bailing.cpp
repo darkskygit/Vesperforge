@@ -17,6 +17,33 @@ namespace vf::bailing {
 
 namespace {
 
+// Set VESPERFORGE_BAILING_DECODE_STAGE_ASYNC=0 to disable per-group async_eval
+// during decode and verify and fall back to full-model state root collection.
+inline bool bailing_decode_stage_async_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_DECODE_STAGE_ASYNC");
+    return !env || std::strcmp(env, "0") != 0;
+}
+
+// Set VESPERFORGE_BAILING_ASYNC_TAIL_COMMIT=0 to keep synchronous mx::eval at
+// the end of decode and verify commits.
+inline bool bailing_async_tail_commit_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_ASYNC_TAIL_COMMIT");
+    return !env || std::strcmp(env, "0") != 0;
+}
+
+inline void collect_decode_layer_range_roots(BailingSession& sess, int start_pos,
+                                             int layer_begin, int layer_end,
+                                             std::vector<Array>& out) {
+    const auto& cfg = sess.config();
+    for (int s = layer_begin; s < layer_end; ++s) {
+        if (cfg.is_mla_layer(s)) {
+            sess.mla_kv(s).retain_append_roots(start_pos, out);
+        } else {
+            sess.kda_state(s).collect_roots(out);
+        }
+    }
+}
+
 inline Array bailing_dense_mlp_forward(const Array& x, const BailingLayerWeights& lw,
                                        float swiglu_limit, bool exact_lanes) {
     const auto& w = *lw.dense_mlp;
@@ -1304,7 +1331,11 @@ Array forward_prefill_multimodal(const BailingModel& model,
     }
     Array last = mx::take(h_norm, mx::arange(seq_len - 1, seq_len, mx::int32), 0);
     session.set_last_hidden(last);
-    session.collect_state_roots(pending);
+    if (bailing_decode_stage_async_enabled() && cfg.num_hidden_layers > 0) {
+        pending.push_back(last);
+    } else {
+        session.collect_state_roots(pending);
+    }
     session.set_positions(kv_start_pos + seq_len, next_rope_pos);
     Array logits(0.0f);
     if (full_logits || want_readout) {
@@ -1373,6 +1404,7 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
 
     Array h_norm = std::move(u);
     fold_mtp_prefix_cohort(model, lanes, ends, h_norm, plan, pending, exact_lanes);
+    const bool stage_async = bailing_decode_stage_async_enabled() && cfg.num_hidden_layers > 0;
     std::vector<Array> last;
     last.reserve(lanes.size());
     for (size_t i = 0; i < lanes.size(); ++i) {
@@ -1380,7 +1412,11 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
         const int end = ends[i + 1];
         last.push_back(mx::take(h_norm, mx::arange(end - 1, end, mx::int32), 0));
         session.set_last_hidden(last.back());
-        session.collect_state_roots(pending);
+        if (stage_async) {
+            pending.push_back(last.back());
+        } else {
+            session.collect_state_roots(pending);
+        }
         session.set_position(session.position() + static_cast<int>(lanes[i].tokens.size()));
     }
     Array logits(0.0f);
@@ -1445,6 +1481,10 @@ Array forward_decode_batch(const BailingModel& model,
 
     const auto& cfg = model.config;
     const bool exact_lanes = true;
+    const bool stage_async = bailing_decode_stage_async_enabled();
+    const bool async_tail = bailing_async_tail_commit_enabled();
+    int stage_start = 0;
+    std::vector<Array> stage;
 
     Array h = embed_tokens(model.word_embeddings, tokens);
     Array u = cfg.num_hidden_layers > 0
@@ -1467,6 +1507,17 @@ Array forward_decode_batch(const BailingModel& model,
                                 next_norm, cfg.rms_norm_eps);
         h = std::move(h_next);
         u = std::move(u_next);
+        if (stage_async && (l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
+            for (int lane = 0; lane < width; ++lane) {
+                auto* sess = sessions[static_cast<size_t>(lane)];
+                collect_decode_layer_range_roots(*sess, sess->position(), stage_start, l + 1, stage);
+            }
+            stage.push_back(h);
+            stage.push_back(u);
+            vf::async_eval(std::move(stage));
+            stage.clear();
+            stage_start = l + 1;
+        }
     }
 
     Array h_norm = std::move(u);
@@ -1497,14 +1548,27 @@ Array forward_decode_batch(const BailingModel& model,
     }
     for (int lane = 0; lane < width; ++lane) {
         auto* sess = sessions[static_cast<size_t>(lane)];
-        sess->set_last_hidden(mx::slice(h_norm, {lane, 0}, {lane + 1, cfg.hidden_size}));
-        sess->collect_state_roots(pending);
-        sess->set_positions(sess->position() + 1, sess->rope_pos() + 1);
+        const int old_pos = sess->position();
+        Array lane_h = (width == 1)
+            ? h_norm
+            : mx::slice(h_norm, {lane, 0}, {lane + 1, cfg.hidden_size});
+        sess->set_last_hidden(lane_h);
+        if (stage_async) {
+            collect_decode_layer_range_roots(*sess, old_pos, stage_start, cfg.num_hidden_layers, pending);
+            pending.push_back(std::move(lane_h));
+        } else {
+            sess->collect_state_roots(pending);
+        }
+        sess->set_positions(old_pos + 1, sess->rope_pos() + 1);
     }
 
     Array logits = head_project(h_norm, model.lm_head, exact_lanes);
     pending.push_back(logits);
-    mx::eval(pending);
+    if (async_tail) {
+        vf::async_eval(std::move(pending));
+    } else {
+        mx::eval(pending);
+    }
     return logits;
 }
 
@@ -1582,6 +1646,10 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
         }
     } guard{session, cfg, saved_pos, saved_mtp_len};
 
+    const bool stage_async = bailing_decode_stage_async_enabled();
+    const bool async_tail = bailing_async_tail_commit_enabled();
+    std::vector<Array> stage;
+
     // Non-mutating KDA verify (zero state snapshots) + tentative MLA KV append.
     Array h = embed_tokens(model.word_embeddings, tokens);
     Array u = cfg.num_hidden_layers > 0
@@ -1609,12 +1677,25 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
                                 next_norm, cfg.rms_norm_eps);
         h = std::move(h_next);
         u = std::move(u_next);
+        if (stage_async && (l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
+            if (cfg.is_mla_layer(l)) {
+                session.mla_kv(l).retain_append_roots(saved_pos, stage);
+            }
+            stage.push_back(h);
+            stage.push_back(u);
+            vf::async_eval(std::move(stage));
+            stage.clear();
+        }
     }
+    stage.clear();
 
     Array h_norm = std::move(u);
     Array logits = head_project(h_norm, model.lm_head, true);
     auto readout = mtp_logit_readout(logits);
     mx::eval(readout);
+    if (stage_async || async_tail) {
+        logits = Array(0.0f);
+    }
 
     // Only the kept rows must be finite: a rejected row is never read.
     MtpVerifyResult res;
@@ -1636,9 +1717,49 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
     res.kept_inputs = kept;
     res.emitted = res.argmax;
 
-    // Stage the kept prefix. KDA replay states and the last hidden row become session state
-    // only after they evaluate. The guard drops the NextN prefix rows if a step fails.
+    // Stage the kept prefix. The guard drops the NextN prefix rows if a step fails.
     std::vector<Array> pending;
+    if (stage_async || async_tail) {
+        if (session.mtp_enabled && kept > 1) {
+            forward_mtp_cache_prefix_kv_only(model, session,
+                mx::slice(h_norm, {0, 0}, {kept - 1, cfg.hidden_size}),
+                tokens.subspan(1, kept - 1), saved_pos, plan);
+            session.mla_kv(cfg.num_hidden_layers).retain_append_roots(saved_pos, pending);
+        }
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (cfg.is_mla_layer(l)) {
+                session.mla_kv(l).truncate(saved_pos + kept);
+            } else {
+                const auto slot = static_cast<size_t>(cfg.kda_slot(l));
+                auto& st = session.kda_state(l);
+                kda_commit_replay(st, *model.layers[static_cast<size_t>(l)].kda, cfg, kda_records[slot], kept);
+                st.collect_roots(pending);
+            }
+        }
+        kda_records.clear();
+        if (cfg.num_nextn_layers > 0) {
+            auto& mtp_kv = session.mla_kv(cfg.num_hidden_layers);
+            if (mtp_kv.length() > saved_pos + kept - 1) {
+                mtp_kv.truncate(saved_pos + kept - 1);
+            }
+        }
+        if (session.mtp_enabled && kept > 1) {
+            session.mtp_stats[4] += kept - 1;
+        }
+        Array last_hidden = mx::slice(h_norm, {kept - 1, 0}, {kept, cfg.hidden_size});
+        h_norm = Array(0.0f);
+        pending.push_back(last_hidden);
+        session.set_last_hidden(last_hidden);
+        session.set_position(saved_pos + kept);
+        guard.committed = true;
+        if (async_tail) {
+            vf::async_eval(std::move(pending));
+        } else {
+            mx::eval(pending);
+        }
+        return res;
+    }
+
     std::vector<KdaLayerState> kda_next(static_cast<size_t>(cfg.num_kda_slots()));
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if (!cfg.is_mla_layer(l)) {
@@ -1855,9 +1976,11 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         }
     } guard{lanes, saved_pos, saved_mtp_len, cfg, false};
 
+    const bool stage_async = bailing_decode_stage_async_enabled();
+    const bool async_tail = bailing_async_tail_commit_enabled();
     std::vector<std::vector<KdaReplayRecord>> kda_records;
     std::vector<KdaCohortReplayRecord> kda_cohort_records(static_cast<size_t>(cfg.num_kda_slots()));
-    std::vector<Array> unused_pending;
+    std::vector<Array> stage;
 
     Array h = embed_tokens(model.word_embeddings, flat_tokens);
     Array u = cfg.num_hidden_layers > 0
@@ -1866,7 +1989,7 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const auto& lw = model.layers[static_cast<size_t>(l)];
         Array attn = cfg.is_mla_layer(l)
-            ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, true, unused_pending, false)
+            ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, true, stage, false)
             : kda_layer_verify_batch(u, *lw.kda, lanes, ends, l, cfg, kda_records, kda_cohort_records);
         auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
         h = std::move(h_mid);
@@ -1880,12 +2003,22 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
                                 next_norm, cfg.rms_norm_eps);
         h = std::move(h_next);
         u = std::move(u_next);
+        if (stage_async && (l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
+            stage.push_back(h);
+            stage.push_back(u);
+            vf::async_eval(std::move(stage));
+            stage.clear();
+        }
     }
 
     Array h_norm = std::move(u);
     Array logits = head_project(h_norm, model.lm_head, true);
     auto readout = mtp_logit_readout(logits);
     mx::eval(readout);
+    stage.clear();
+    if (stage_async || async_tail) {
+        logits = Array(0.0f);
+    }
 
     const auto* summary = readout.data<uint32_t>();
     const int total_rows = ends.back();
@@ -1952,6 +2085,14 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         }
     }
 
+    if (!mtp_lanes.empty()) {
+        forward_mtp_cache_prefix_kv_batch(model, mtp_lanes, plan, true);
+        for (size_t idx : mtp_lane_indices) {
+            auto& sess = *lanes[idx].session;
+            sess.mla_kv(cfg.num_hidden_layers).retain_append_roots(saved_pos[idx], pending);
+        }
+    }
+
     const int num_lanes = static_cast<int>(lanes.size());
     const int proj_dim = cfg.kda_proj_dim();
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -1992,15 +2133,6 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         }
     }
 
-    if (!mtp_lanes.empty()) {
-        forward_mtp_cache_prefix_kv_batch(model, mtp_lanes, plan, true);
-        for (size_t idx : mtp_lane_indices) {
-            auto& sess = *lanes[idx].session;
-            sess.mla_kv(cfg.num_hidden_layers).retain_append_roots(saved_pos[idx], pending);
-            sess.mtp_stats[4] += static_cast<uint64_t>(kept_counts[idx] - 1);
-        }
-    }
-
     for (size_t i = 0; i < lanes.size(); ++i) {
         auto& sess = *lanes[i].session;
         const int s0 = ends[i];
@@ -2016,11 +2148,22 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         sess.collect_state_roots(pending);
     }
 
-    mx::eval(pending);
+    mtp_lanes.clear();
+    kda_cohort_records.clear();
+    kda_records.clear();
+    h_norm = Array(0.0f);
+    for (size_t idx : mtp_lane_indices) {
+        lanes[idx].session->mtp_stats[4] += static_cast<uint64_t>(kept_counts[idx] - 1);
+    }
     for (size_t i = 0; i < lanes.size(); ++i) {
         lanes[i].session->set_position(saved_pos[i] + kept_counts[i]);
     }
     guard.committed = true;
+    if (async_tail) {
+        vf::async_eval(std::move(pending));
+    } else {
+        mx::eval(pending);
+    }
     return results;
 }
 

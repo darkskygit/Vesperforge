@@ -7096,6 +7096,431 @@ void test_paged_latent_kv_single_pass_page_init() {
     std::cout << "PASS test_paged_latent_kv_single_pass_page_init (0 ULP)\n";
 }
 
+void test_decode_verify_stage_async_and_tail_commit() {
+    struct ScopedEnv {
+        std::string name;
+        std::optional<std::string> saved;
+        explicit ScopedEnv(const char* key) : name(key) {
+            if (const char* v = std::getenv(key)) saved = v;
+        }
+        ~ScopedEnv() {
+            if (saved) ::setenv(name.c_str(), saved->c_str(), 1);
+            else ::unsetenv(name.c_str());
+        }
+        void set(const char* val) const { ::setenv(name.c_str(), val, 1); }
+    };
+
+    ScopedEnv env_stage("VESPERFORGE_BAILING_DECODE_STAGE_ASYNC");
+    ScopedEnv env_tail("VESPERFORGE_BAILING_ASYNC_TAIL_COMMIT");
+
+    auto cfg = BailingV3Config::mini_air();
+    cfg.num_hidden_layers = 12;
+    cfg.layer_group_size = 4;  // 3 groups -> 2 mid-pass stage flushes
+    cfg.first_k_dense_replace = 2;
+    cfg.num_nextn_layers = 1;
+    cfg.kv_page_rows = 8;
+    const int mtp_layer = cfg.num_hidden_layers;
+    auto model = build_synth_model(cfg, 1264, false, 4);
+
+    auto same_session_state = [&](const BailingSession& a, const BailingSession& b, const std::string& label) {
+        check(a.position() == b.position() && a.rope_pos() == b.rope_pos(), label + ": position");
+        check(a.has_last_hidden() == b.has_last_hidden(), label + ": has_last_hidden");
+        if (a.has_last_hidden()) {
+            check(bits_equal(a.last_hidden(), b.last_hidden()), label + ": last_hidden");
+        }
+        for (int l = 0; l < cfg.total_layers(); ++l) {
+            if (cfg.is_mla_layer(l)) {
+                const auto& ka = a.mla_kv(l);
+                const auto& kb = b.mla_kv(l);
+                check(ka.length() == kb.length(), label + ": MLA KV len layer " + std::to_string(l));
+                if (ka.length() > 0) {
+                    auto [ca, pa] = ka.read_latent(ka.length());
+                    auto [cb, pb] = kb.read_latent(kb.length());
+                    check(bits_equal(ca, cb) && bits_equal(pa, pb),
+                          label + ": MLA KV bits layer " + std::to_string(l));
+                }
+            } else {
+                const auto& sa = a.kda_state(l);
+                const auto& sb = b.kda_state(l);
+                check(bits_equal(sa.recurrent, sb.recurrent) &&
+                          bits_equal(sa.conv_q, sb.conv_q) &&
+                          bits_equal(sa.conv_k, sb.conv_k) &&
+                          bits_equal(sa.conv_v, sb.conv_v),
+                      label + ": KDA state layer " + std::to_string(l));
+            }
+        }
+    };
+
+    const std::array<std::pair<const char*, const char*>, 3> modes = {{
+        {"1", "1"},
+        {"1", "0"},
+        {"0", "1"},
+    }};
+
+    // 1. forward_prefill_cohort + forward_decode_batch (W=1 and W=4, MTP on/off, bf16 and q8_0).
+    for (LatentKvMode kv_mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+        for (bool mtp_on : {false, true}) {
+            for (int width : {1, 4}) {
+                const std::string tag = "decode W=" + std::to_string(width) +
+                    " mtp=" + std::to_string(mtp_on) +
+                    " q8=" + std::to_string(kv_mode == LatentKvMode::q8_0);
+                std::vector<std::vector<int32_t>> prompts(static_cast<size_t>(width));
+                for (int w = 0; w < width; ++w) {
+                    prompts[static_cast<size_t>(w)].resize(static_cast<size_t>(6 + w));
+                    for (size_t j = 0; j < prompts[static_cast<size_t>(w)].size(); ++j) {
+                        prompts[static_cast<size_t>(w)][j] = static_cast<int32_t>((w * 19 + j * 7 + 3) % cfg.vocab_size);
+                    }
+                }
+
+                auto run_decode = [&](const char* stage_v, const char* tail_v,
+                                      std::vector<BailingSession>& sessions,
+                                      std::vector<Array>& logits_out) {
+                    env_stage.set(stage_v);
+                    env_tail.set(tail_v);
+                    sessions.clear();
+                    logits_out.clear();
+                    sessions.reserve(static_cast<size_t>(width));
+                    std::vector<PrefillLane> pf_lanes;
+                    for (int w = 0; w < width; ++w) {
+                        sessions.emplace_back(cfg, kv_mode);
+                        sessions.back().mtp_enabled = mtp_on;
+                        pf_lanes.push_back({&sessions.back(), prompts[static_cast<size_t>(w)], true});
+                    }
+                    Array pf_logits = forward_prefill_cohort(model, pf_lanes, vf::precision::exact, false);
+                    logits_out.push_back(pf_logits);
+
+                    std::vector<BailingSession*> ptrs;
+                    std::vector<int32_t> toks(static_cast<size_t>(width));
+                    Array ids = mx::argmax(pf_logits, -1);
+                    mx::eval(ids);
+                    const auto* p = ids.data<uint32_t>();
+                    for (int w = 0; w < width; ++w) {
+                        ptrs.push_back(&sessions[static_cast<size_t>(w)]);
+                        toks[static_cast<size_t>(w)] = static_cast<int32_t>(p[w]);
+                    }
+                    for (int step = 0; step < 3; ++step) {
+                        Array dec = forward_decode_batch(model, ptrs, toks, vf::precision::exact);
+                        logits_out.push_back(dec);
+                        Array next_ids = mx::argmax(dec, -1);
+                        mx::eval(next_ids);
+                        const auto* np = next_ids.data<uint32_t>();
+                        for (int w = 0; w < width; ++w) {
+                            toks[static_cast<size_t>(w)] = static_cast<int32_t>(np[w]);
+                        }
+                    }
+                };
+
+                std::vector<BailingSession> ref_s;
+                std::vector<Array> ref_logits;
+                run_decode("0", "0", ref_s, ref_logits);
+                for (const auto& [sv, tv] : modes) {
+                    std::vector<BailingSession> cand_s;
+                    std::vector<Array> cand_logits;
+                    run_decode(sv, tv, cand_s, cand_logits);
+                    const std::string mtag = tag + " (" + sv + "," + tv + ")";
+                    check(cand_logits.size() == ref_logits.size(), mtag + ": logits count");
+                    for (size_t i = 0; i < ref_logits.size(); ++i) {
+                        check(bits_equal(ref_logits[i], cand_logits[i]), mtag + ": logits " + std::to_string(i));
+                    }
+                    for (int w = 0; w < width; ++w) {
+                        same_session_state(ref_s[static_cast<size_t>(w)], cand_s[static_cast<size_t>(w)],
+                                           mtag + " lane " + std::to_string(w));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. forward_mtp_verify -> forward_mtp_draft multi-step chain
+    //    (kept=1 full reject, kept=seq_len full accept, crossing kv_page_rows=8 boundary).
+    {
+        const std::vector<int32_t> prompt = {2, 5, 9, 14, 21, 30};  // pos=6, verify seq=4 crosses page_rows=8
+        std::vector<int32_t> oracle;
+        {
+            env_stage.set("0");
+            env_tail.set("0");
+            BailingSession o(cfg);
+            Array lg = forward_prefill(model, o, prompt, vf::precision::exact);
+            int32_t tok = static_cast<int32_t>(mx::argmax(lg, -1).item<uint32_t>());
+            oracle.push_back(tok);
+            for (int k = 0; k < 10; ++k) {
+                std::vector<BailingSession*> one{&o};
+                Array d = forward_decode_batch(model, one, {&tok, 1}, vf::precision::exact);
+                tok = static_cast<int32_t>(mx::argmax(d, -1).item<uint32_t>());
+                oracle.push_back(tok);
+            }
+        }
+
+        auto run_verify_chain = [&](const char* stage_v, const char* tail_v,
+                                    BailingSession& sess, std::vector<int32_t>& emitted_all) {
+            env_stage.set(stage_v);
+            env_tail.set(tail_v);
+            sess.reset();
+            sess.mtp_enabled = true;
+            emitted_all.clear();
+            (void)forward_prefill(model, sess, prompt, vf::precision::exact);
+            (void)forward_mtp_draft(model, sess, sess.last_hidden(), oracle[0], sess.position() - 1, vf::precision::exact);
+
+            // Step A: kept=1 (full reject) crossing kv_page_rows=8 (tentative 6+4=10 -> truncate to 7).
+            std::vector<int32_t> s1 = {oracle[0], (oracle[1] + 1) % cfg.vocab_size,
+                                       (oracle[2] + 2) % cfg.vocab_size, (oracle[3] + 3) % cfg.vocab_size};
+            auto r1 = forward_mtp_verify(model, sess, s1, vf::precision::exact);
+            check(r1.kept_inputs == 1 && r1.accepted_drafts == 0, "stage async verify full-reject kept");
+            emitted_all.insert(emitted_all.end(), r1.emitted.begin(), r1.emitted.end());
+            auto d1 = forward_mtp_draft(model, sess, sess.last_hidden(), r1.emitted.back(),
+                                        sess.position() - 1, vf::precision::exact);
+            emitted_all.push_back(d1.draft_token);
+
+            // Step B: kept=4 (full accept, crosses page boundary 7+4=11).
+            std::vector<int32_t> s2 = {oracle[1], oracle[2], oracle[3], oracle[4]};
+            auto r2 = forward_mtp_verify(model, sess, s2, vf::precision::exact);
+            check(r2.kept_inputs == 4 && r2.accepted_drafts == 3, "stage async verify full-accept kept");
+            emitted_all.insert(emitted_all.end(), r2.emitted.begin(), r2.emitted.end());
+            auto d2 = forward_mtp_draft(model, sess, sess.last_hidden(), r2.emitted.back(),
+                                        sess.position() - 1, vf::precision::exact);
+            emitted_all.push_back(d2.draft_token);
+        };
+
+        BailingSession ref_v(cfg);
+        std::vector<int32_t> ref_em;
+        run_verify_chain("0", "0", ref_v, ref_em);
+        for (const auto& [sv, tv] : modes) {
+            BailingSession cand_v(cfg);
+            std::vector<int32_t> cand_em;
+            run_verify_chain(sv, tv, cand_v, cand_em);
+            const std::string tag = std::string("verify_chain (") + sv + "," + tv + ")";
+            check(cand_em == ref_em, tag + ": emitted tokens");
+            same_session_state(ref_v, cand_v, tag);
+        }
+    }
+
+    // 3. forward_mtp_verify_batch -> forward_mtp_draft_batch multi-step chain
+    //    (heterogeneous lengths [1,2,2,2] and mixed kept={1,2,2,1}).
+    {
+        const std::array<std::vector<int32_t>, 4> prompts = {{
+            {3, 7, 11, 15, 19},
+            {4, 8, 12, 16, 20, 24},
+            {5, 9, 13, 17, 21, 25, 29},
+            {6, 10, 14, 18, 22, 26},
+        }};
+        std::array<std::vector<int32_t>, 4> oracles;
+        {
+            env_stage.set("0");
+            env_tail.set("0");
+            for (int i = 0; i < 4; ++i) {
+                BailingSession o(cfg);
+                Array lg = forward_prefill(model, o, prompts[static_cast<size_t>(i)], vf::precision::exact);
+                int32_t tok = static_cast<int32_t>(mx::argmax(lg, -1).item<uint32_t>());
+                oracles[static_cast<size_t>(i)].push_back(tok);
+                for (int k = 0; k < 6; ++k) {
+                    std::vector<BailingSession*> one{&o};
+                    Array d = forward_decode_batch(model, one, {&tok, 1}, vf::precision::exact);
+                    tok = static_cast<int32_t>(mx::argmax(d, -1).item<uint32_t>());
+                    oracles[static_cast<size_t>(i)].push_back(tok);
+                }
+            }
+        }
+
+        auto run_batch_chain = [&](const char* stage_v, const char* tail_v,
+                                   std::vector<BailingSession>& sessions,
+                                   std::vector<int32_t>& emitted_all) {
+            env_stage.set(stage_v);
+            env_tail.set(tail_v);
+            sessions.clear();
+            emitted_all.clear();
+            sessions.reserve(4);
+            for (int i = 0; i < 4; ++i) {
+                sessions.emplace_back(cfg);
+                sessions.back().mtp_enabled = true;
+                (void)forward_prefill(model, sessions.back(), prompts[static_cast<size_t>(i)], vf::precision::exact);
+            }
+            std::array<MtpDraftLane, 4> init_dl{};
+            for (int i = 0; i < 4; ++i) {
+                init_dl[static_cast<size_t>(i)] = {&sessions[static_cast<size_t>(i)],
+                                                   &sessions[static_cast<size_t>(i)].last_hidden(),
+                                                   oracles[static_cast<size_t>(i)][0],
+                                                   sessions[static_cast<size_t>(i)].position() - 1};
+            }
+            (void)forward_mtp_draft_batch(model, init_dl, vf::precision::exact);
+
+            // Step 1: heterogeneous [1, 2, 2, 2] with kept = {1, 2, 2, 1}.
+            const std::vector<int32_t> l0 = {oracles[0][0]};
+            const std::vector<int32_t> l1 = {oracles[1][0], oracles[1][1]};
+            const std::vector<int32_t> l2 = {oracles[2][0], oracles[2][1]};
+            const std::vector<int32_t> l3 = {oracles[3][0], (oracles[3][1] + 1) % cfg.vocab_size};
+            const std::array<PrefillLane, 4> vl1 = {{
+                {&sessions[0], l0}, {&sessions[1], l1}, {&sessions[2], l2}, {&sessions[3], l3},
+            }};
+            auto r1 = forward_mtp_verify_batch(model, vl1, vf::precision::exact);
+            check(r1[0].kept_inputs == 1 && r1[1].kept_inputs == 2 &&
+                      r1[2].kept_inputs == 2 && r1[3].kept_inputs == 1,
+                  "batch verify step 1 mixed kept");
+            std::array<MtpDraftLane, 4> dl1{};
+            for (int i = 0; i < 4; ++i) {
+                emitted_all.insert(emitted_all.end(), r1[static_cast<size_t>(i)].emitted.begin(),
+                                   r1[static_cast<size_t>(i)].emitted.end());
+                dl1[static_cast<size_t>(i)] = {&sessions[static_cast<size_t>(i)],
+                                               &sessions[static_cast<size_t>(i)].last_hidden(),
+                                               r1[static_cast<size_t>(i)].emitted.back(),
+                                               sessions[static_cast<size_t>(i)].position() - 1};
+            }
+            auto dr1 = forward_mtp_draft_batch(model, dl1, vf::precision::exact);
+            for (int i = 0; i < 4; ++i) emitted_all.push_back(dr1[static_cast<size_t>(i)].draft_token);
+
+            // Step 2: all 2-row verify with mixed kept = {2, 1, 2, 2}.
+            const std::vector<int32_t> m0 = {oracles[0][1], oracles[0][2]};
+            const std::vector<int32_t> m1 = {oracles[1][2], (oracles[1][3] + 1) % cfg.vocab_size};
+            const std::vector<int32_t> m2 = {oracles[2][2], oracles[2][3]};
+            const std::vector<int32_t> m3 = {oracles[3][1], oracles[3][2]};
+            const std::array<PrefillLane, 4> vl2 = {{
+                {&sessions[0], m0}, {&sessions[1], m1}, {&sessions[2], m2}, {&sessions[3], m3},
+            }};
+            auto r2 = forward_mtp_verify_batch(model, vl2, vf::precision::exact);
+            check(r2[0].kept_inputs == 2 && r2[1].kept_inputs == 1 &&
+                      r2[2].kept_inputs == 2 && r2[3].kept_inputs == 2,
+                  "batch verify step 2 mixed kept");
+            for (int i = 0; i < 4; ++i) {
+                emitted_all.insert(emitted_all.end(), r2[static_cast<size_t>(i)].emitted.begin(),
+                                   r2[static_cast<size_t>(i)].emitted.end());
+            }
+        };
+
+        std::vector<BailingSession> ref_b;
+        std::vector<int32_t> ref_em;
+        run_batch_chain("0", "0", ref_b, ref_em);
+        for (const auto& [sv, tv] : modes) {
+            std::vector<BailingSession> cand_b;
+            std::vector<int32_t> cand_em;
+            run_batch_chain(sv, tv, cand_b, cand_em);
+            const std::string tag = std::string("verify_batch_chain (") + sv + "," + tv + ")";
+            check(cand_em == ref_em, tag + ": emitted tokens");
+            for (int i = 0; i < 4; ++i) {
+                same_session_state(ref_b[static_cast<size_t>(i)], cand_b[static_cast<size_t>(i)],
+                                   tag + " lane " + std::to_string(i));
+            }
+        }
+    }
+
+    // 4. forward_mtp_verify_batch late_model rollback (corrupt eh_proj triggers exception in
+    //    forward_mtp_cache_prefix_kv_batch before any KDA mutation).
+    {
+        env_stage.set("1");
+        env_tail.set("1");
+        std::mt19937 late_rng(1265);
+        auto late_model = build_synth_model(cfg, 1264, false, 4);
+        late_model.mtp->eh_proj = make_dense_linear(cfg.hidden_size, cfg.hidden_size, late_rng);
+
+        const std::vector<int32_t> p0 = {1, 4, 7, 10, 13};
+        const std::vector<int32_t> p1 = {2, 5, 8, 11, 14, 17};
+        BailingSession s0(cfg), s1(cfg);
+        s0.mtp_enabled = true;
+        s1.mtp_enabled = true;
+        Array l0 = forward_prefill(model, s0, p0, vf::precision::exact);
+        Array l1 = forward_prefill(model, s1, p1, vf::precision::exact);
+        int32_t t0 = static_cast<int32_t>(mx::argmax(l0, -1).item<uint32_t>());
+        int32_t t1 = static_cast<int32_t>(mx::argmax(l1, -1).item<uint32_t>());
+
+        // Compute true next token for lane 0 so kept == 2 enters forward_mtp_cache_prefix_kv_batch.
+        int32_t next0 = 0;
+        {
+            BailingSession probe = s0;
+            std::vector<BailingSession*> one{&probe};
+            Array d = forward_decode_batch(model, one, {&t0, 1}, vf::precision::exact);
+            next0 = static_cast<int32_t>(mx::argmax(d, -1).item<uint32_t>());
+        }
+        (void)forward_mtp_draft(model, s0, s0.last_hidden(), t0, s0.position() - 1, vf::precision::exact);
+        (void)forward_mtp_draft(model, s1, s1.last_hidden(), t1, s1.position() - 1, vf::precision::exact);
+
+        BailingSession before0 = s0;
+        BailingSession before1 = s1;
+        const std::vector<uint64_t> stats0(s0.mtp_stats, s0.mtp_stats + 6);
+        const std::vector<uint64_t> stats1(s1.mtp_stats, s1.mtp_stats + 6);
+
+        const std::vector<int32_t> v0 = {t0, next0};
+        const std::vector<int32_t> v1 = {t1, (t1 + 1) % cfg.vocab_size};
+        const std::array<PrefillLane, 2> vl = {{{&s0, v0}, {&s1, v1}}};
+        bool threw = false;
+        try {
+            (void)forward_mtp_verify_batch(late_model, vl, vf::precision::exact);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "verify_batch late NextN failure must throw");
+        same_session_state(s0, before0, "verify_batch late rollback lane 0");
+        same_session_state(s1, before1, "verify_batch late rollback lane 1");
+        check(std::equal(stats0.begin(), stats0.end(), s0.mtp_stats) &&
+                  std::equal(stats1.begin(), stats1.end(), s1.mtp_stats),
+              "verify_batch late rollback keeps mtp_stats");
+
+        // Continuing on valid model must match clean reference at 0-ULP.
+        const std::array<PrefillLane, 2> vl_ref = {{{&before0, v0}, {&before1, v1}}};
+        auto res_after = forward_mtp_verify_batch(model, vl, vf::precision::exact);
+        auto res_clean = forward_mtp_verify_batch(model, vl_ref, vf::precision::exact);
+        check(res_after[0].emitted == res_clean[0].emitted &&
+                  res_after[1].emitted == res_clean[1].emitted,
+              "verify_batch post-rollback recovery emitted mismatch");
+        same_session_state(s0, before0, "verify_batch post-rollback lane 0");
+        same_session_state(s1, before1, "verify_batch post-rollback lane 1");
+    }
+
+    // 5. Snapshot export/import directly after async tail commit (no manual mx::eval).
+    {
+        env_stage.set("1");
+        env_tail.set("1");
+        const auto identity = compute_identity(model, LatentKvMode::bf16);
+        std::vector<int32_t> long_prompt(static_cast<size_t>(kSnapshotBlockTokens + 4));
+        for (size_t i = 0; i < long_prompt.size(); ++i) {
+            long_prompt[i] = static_cast<int32_t>((i * 11 + 5) % cfg.vocab_size);
+        }
+        BailingSession live(cfg, LatentKvMode::bf16);
+        live.mtp_enabled = true;
+        Array pf = forward_prefill(model, live, long_prompt, vf::precision::exact);
+        int32_t tok = static_cast<int32_t>(mx::argmax(pf, -1).item<uint32_t>());
+        std::vector<BailingSession*> one{&live};
+        // Async tail commit without manual mx::eval before snapshot export.
+        Array dec1 = forward_decode_batch(model, one, {&tok, 1}, vf::precision::exact);
+        auto blk0 = export_block(live, identity, kSnapshotBlockTokens);
+        auto anc = export_anchor(live, identity);
+
+        BailingSession restored(cfg, LatentKvMode::bf16);
+        restored.mtp_enabled = true;
+        SnapshotImporter imp(restored, anc, identity, live.position());
+        imp.stage_block(0, blk0);
+        imp.finish();
+
+        same_session_state(live, restored, "snapshot restore after async decode");
+        int32_t next_tok = static_cast<int32_t>(mx::argmax(dec1, -1).item<uint32_t>());
+        std::vector<BailingSession*> live_one{&live};
+        std::vector<BailingSession*> rest_one{&restored};
+        Array dec_live = forward_decode_batch(model, live_one, {&next_tok, 1}, vf::precision::exact);
+        Array dec_rest = forward_decode_batch(model, rest_one, {&next_tok, 1}, vf::precision::exact);
+        check(bits_equal(dec_live, dec_rest), "post-snapshot decode 0-ULP mismatch");
+
+        // Also test snapshot export directly after async forward_mtp_verify (no manual mx::eval).
+        int32_t vtok = static_cast<int32_t>(mx::argmax(dec_live, -1).item<uint32_t>());
+        (void)forward_mtp_draft(model, live, live.last_hidden(), vtok, live.position() - 1, vf::precision::exact);
+        std::vector<int32_t> vpair = {vtok, (vtok + 1) % cfg.vocab_size};
+        (void)forward_mtp_verify(model, live, vpair, vf::precision::exact);
+        auto blk0_v = export_block(live, identity, kSnapshotBlockTokens);
+        auto anc_v = export_anchor(live, identity);
+        BailingSession restored_v(cfg, LatentKvMode::bf16);
+        restored_v.mtp_enabled = true;
+        SnapshotImporter imp_v(restored_v, anc_v, identity, live.position());
+        imp_v.stage_block(0, blk0_v);
+        imp_v.finish();
+        same_session_state(live, restored_v, "snapshot restore after async verify");
+        int32_t follow = (vtok + 3) % cfg.vocab_size;
+        std::vector<BailingSession*> lv2{&live};
+        std::vector<BailingSession*> rv2{&restored_v};
+        check(bits_equal(forward_decode_batch(model, lv2, {&follow, 1}, vf::precision::exact),
+                         forward_decode_batch(model, rv2, {&follow, 1}, vf::precision::exact)),
+              "post-verify-snapshot decode 0-ULP mismatch");
+    }
+
+    (void)mtp_layer;
+    std::cout << "PASS test_decode_verify_stage_async_and_tail_commit (0 ULP)\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -7126,6 +7551,7 @@ int main(int argc, char** argv) {
     test_mla_prefill_precision_plan();
     test_final_mla_query_pruning();
     test_mtp_draft_and_verify_batch_parity();
+    test_decode_verify_stage_async_and_tail_commit();
     test_multimodal_3d_mrope_and_rope_pos_decoupling();
     test_want_readout_parity();
     test_kda_percore_prefill_parity();
