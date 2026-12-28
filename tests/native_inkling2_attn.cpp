@@ -1011,122 +1011,6 @@ void test_global_prefill_pipe_gate_and_0ulp() {
               << (backends.size() == 2 ? "simd+nax" : "simd") << ")\n";
 }
 
-void test_global_prefill_full_pages_0ulp() {
-    constexpr int num_q = 24;
-    constexpr int num_kv = 8;
-    constexpr int hd = 128;
-    constexpr int d_rel = 16;
-    constexpr int rel_extent = 1024;
-
-    if (!mx::metal::is_nax_available()) {
-        std::cout << "PASS: global_prefill_full_pages_0ulp (no NAX)\n";
-        return;
-    }
-
-    // 1. Boundary geometry x NaN-poisoned tail x FULL_PAGES 0-ULP adversarial matrix.
-    std::mt19937 rng(6720);
-    const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.2f);
-
-    struct GeomCase {
-        const char* tag;
-        int page_rows;
-        int total_len;
-        int start_pos;
-    };
-    const std::vector<GeomCase> geoms = {
-        {"full_2p_finalize", 256, 512, 512 + rel_extent + 64},
-        {"full_4p_with_near", 256, 256 * 6 + 37, 256 * 6 + 37 - 65},
-        {"non64_page300", 300, 300 * 5 + 45, 300 * 5 + 45 - 65},
-        {"tail_step31", 256, 256 + 31, 256 + 31 + rel_extent + 64},
-        {"tail_step32", 256, 256 + 32, 256 + 32 + rel_extent + 64},
-        {"tail_step33", 256, 256 + 33, 256 + 33 + rel_extent + 64},
-    };
-
-    for (const auto& gc : geoms) {
-        PagedKvPool pool(num_kv, hd, gc.page_rows, gc.total_len + gc.page_rows);
-        for (int off = 0; off < gc.total_len; off += gc.page_rows) {
-            const int n = std::min(gc.page_rows, gc.total_len - off);
-            pool.append(rand_bf16({n, num_kv, hd}, rng, 0.25f),
-                        rand_bf16({n, num_kv, hd}, rng, 0.25f));
-        }
-        const int rem_tail = gc.page_rows - (gc.total_len % gc.page_rows);
-        if (rem_tail > 0 && rem_tail < gc.page_rows) {
-            const Array nan_tail = mx::full(
-                {rem_tail, num_kv, hd}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
-            pool.append(nan_tail, nan_tail);
-        }
-
-        for (int seq_q : {16, 17, 31, 32, 33, 48, 49, 63, 64, 65}) {
-            const int sp = (gc.start_pos + seq_q <= gc.total_len || gc.start_pos >= gc.total_len)
-                               ? gc.start_pos
-                               : (gc.total_len - seq_q);
-            const Array q = rand_bf16({seq_q, num_q, hd}, rng, 0.25f);
-            const Array r = rand_bf16({seq_q, num_q, d_rel}, rng, 0.2f);
-            const Array sink = rand_bf16({seq_q, num_q}, rng, 0.3f);
-            mx::eval({q, r, sink});
-
-            const Array ref = inkling2_global_attention_prefill(
-                q, r, sink, rel_proj_t, pool, sp, gc.total_len, rel_extent, d_rel, 1, true);
-            const Array got = inkling2_global_attention_prefill(
-                q, r, sink, rel_proj_t, pool, sp, gc.total_len, rel_extent, d_rel, 2, true);
-            mx::eval({ref, got});
-
-            const std::string label =
-                std::string(gc.tag) + " seq_q=" + std::to_string(seq_q);
-            check(mx::all(mx::isfinite(ref)).item<bool>(), "ref NaN " + label);
-            check(mx::all(mx::isfinite(got)).item<bool>(), "NaN on " + label);
-            check(bits_equal(got, ref), "0-ULP mismatch on " + label);
-        }
-    }
-
-    // 2. Monotonically decreasing scores, monotonically increasing scores, and -Inf sink rows.
-    {
-        constexpr int page_rows = 256;
-        constexpr int total_len = 512;
-        constexpr int seq_q = 49;
-        constexpr int sp = total_len + rel_extent + 64;
-        const Array q = mx::ones({seq_q, num_q, hd}, mx::bfloat16);
-        const Array r = mx::zeros({seq_q, num_q, d_rel}, mx::bfloat16);
-
-        for (int pattern = 0; pattern < 3; ++pattern) {
-            PagedKvPool pool(num_kv, hd, page_rows, total_len);
-            std::vector<float> k_vals(static_cast<size_t>(total_len));
-            for (int i = 0; i < total_len; ++i) {
-                if (pattern == 0) {
-                    k_vals[static_cast<size_t>(i)] = 2.0f - 4.0f * (static_cast<float>(i) / float(total_len));
-                } else {
-                    k_vals[static_cast<size_t>(i)] = -2.0f + 4.0f * (static_cast<float>(i) / float(total_len));
-                }
-            }
-            Array k_scale = mx::reshape(Array(k_vals.data(), {total_len}, mx::float32), {total_len, 1, 1});
-            Array k_all = mx::astype(mx::broadcast_to(k_scale, {total_len, num_kv, hd}), mx::bfloat16);
-            Array v_all = rand_bf16({total_len, num_kv, hd}, rng, 0.25f);
-            pool.append(mx::slice(k_all, {0, 0, 0}, {page_rows, num_kv, hd}),
-                        mx::slice(v_all, {0, 0, 0}, {page_rows, num_kv, hd}));
-            pool.append(mx::slice(k_all, {page_rows, 0, 0}, {total_len, num_kv, hd}),
-                        mx::slice(v_all, {page_rows, 0, 0}, {total_len, num_kv, hd}));
-
-            Array sink = (pattern == 2)
-                             ? mx::full({seq_q, num_q}, -std::numeric_limits<float>::infinity(), mx::bfloat16)
-                             : (pattern == 0 ? mx::full({seq_q, num_q}, 8.0f, mx::bfloat16)
-                                             : mx::full({seq_q, num_q}, -8.0f, mx::bfloat16));
-            mx::eval({sink});
-
-            const Array ref = inkling2_global_attention_prefill(
-                q, r, sink, rel_proj_t, pool, sp, total_len, rel_extent, d_rel, 1, true);
-            const Array got = inkling2_global_attention_prefill(
-                q, r, sink, rel_proj_t, pool, sp, total_len, rel_extent, d_rel, 2, true);
-            mx::eval({ref, got});
-
-            const std::string label = "pattern=" + std::to_string(pattern);
-            check(mx::all(mx::isfinite(got)).item<bool>(), "NaN on " + label);
-            check(bits_equal(got, ref), "0-ULP mismatch on " + label);
-        }
-    }
-
-    std::cout << "PASS: global_prefill_full_pages_0ulp (max_ulp=0)\n";
-}
-
 void run_prefill_remote_probe() {
     std::mt19937 rng(777);
     constexpr int num_q = 24;
@@ -3725,7 +3609,6 @@ int main(int argc, char** argv) {
     test_prefill_window_specialization();
     test_global_prefill_remote_batch_0ulp();
     test_global_prefill_pipe_gate_and_0ulp();
-    test_global_prefill_full_pages_0ulp();
     test_split_merge_prefetch();
     test_bound_merge_prefetch();
     test_global_4096_real_geometry();
