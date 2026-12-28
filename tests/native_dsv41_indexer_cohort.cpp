@@ -376,29 +376,66 @@ Array scores_to_block_keys16_cpu(const float* scores, std::span<const int32_t> v
 }
 
 void test_dispatch_and_guards() {
-    require_true(indexer_choose_segments(32768, 1) == 1, "32K must stay single-TG");
-    require_true(indexer_choose_segments(65535, 1) == 1, "65535 must stay wide single-TG");
-    require_true(indexer_choose_segments(65536, 1) == 11, "64K must unlock segmented multi-TG");
-    require_true(indexer_choose_segments(65536, 8) == 8, "W=8 64K must use 8 segments");
-    require_true(indexer_choose_segments(65536, 16) == 4, "W=16 64K must use 4 segments");
-    {
-        const char* prev = std::getenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
+    auto with_seg_mode = [](const char* mode, auto&& fn) {
+        const char* prev = std::getenv("VESPERFORGE_DSV41_COHORT_SEG_MODE");
         std::string saved = prev ? std::string(prev) : std::string();
         const bool had_prev = (prev != nullptr);
-        setenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED", "0", 1);
-        require_true(indexer_choose_segments(65536, 1) == 1, "ENV=0 must revert 64K to wide single-TG");
-        if (had_prev) {
-            setenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED", saved.c_str(), 1);
+        if (mode != nullptr) {
+            setenv("VESPERFORGE_DSV41_COHORT_SEG_MODE", mode, 1);
         } else {
-            unsetenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
+            unsetenv("VESPERFORGE_DSV41_COHORT_SEG_MODE");
         }
-    }
-    require_true(indexer_choose_segments(200000, 32) == 1, "W=32 200K must fall back to wide single-TG");
-    require_true(indexer_choose_segments(200000, 24) == 3, "W=24 200K must use 3 segments");
-    require_true(indexer_choose_segments(200000, 16) == 4, "W=16 200K must use 4 segments");
-    require_true(indexer_choose_segments(200000, 1) == 32, "W=1 200K must use 32 segments");
-    require_true(indexer_choose_segments(200000, 4) == 16, "W=4 200K must use 16 segments");
-    require_true(indexer_choose_segments(1048576, 1) == 32, "W=1 1M must cap at 32 segments");
+        fn();
+        if (had_prev) {
+            setenv("VESPERFORGE_DSV41_COHORT_SEG_MODE", saved.c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_DSV41_COHORT_SEG_MODE");
+        }
+    };
+
+    with_seg_mode("0", [&]() {
+        require_true(indexer_choose_segments(32768, 1) == 1, "32K must stay single-TG");
+        require_true(indexer_choose_segments(65535, 1) == 1, "65535 must stay wide single-TG");
+        require_true(indexer_choose_segments(65536, 1) == 11, "64K must unlock segmented multi-TG");
+        require_true(indexer_choose_segments(65536, 8) == 8, "W=8 64K must use 8 segments");
+        require_true(indexer_choose_segments(65536, 16) == 4, "W=16 64K must use 4 segments");
+        {
+            const char* prev = std::getenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
+            std::string saved = prev ? std::string(prev) : std::string();
+            const bool had_prev = (prev != nullptr);
+            setenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED", "0", 1);
+            require_true(indexer_choose_segments(65536, 1) == 1, "ENV=0 must revert 64K to wide single-TG");
+            if (had_prev) {
+                setenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED", saved.c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
+            }
+        }
+        require_true(indexer_choose_segments(200000, 32) == 1, "W=32 200K narrow must fall back to wide single-TG");
+        require_true(indexer_choose_segments(200000, 24) == 3, "W=24 200K narrow must use 3 segments");
+        require_true(indexer_choose_segments(200000, 16) == 4, "W=16 200K narrow must use 4 segments");
+        require_true(indexer_choose_segments(200000, 1) == 32, "W=1 200K narrow must use 32 segments");
+        require_true(indexer_choose_segments(200000, 4) == 16, "W=4 200K narrow must use 16 segments");
+        require_true(indexer_choose_segments(1048576, 1) == 32, "W=1 1M narrow must cap at 32 segments");
+        require_true(indexer_choose_cand_segments(25600, 4) == 16, "cand W=4 25600 narrow must use 16 segments");
+    });
+
+    with_seg_mode("1", [&]() {
+        require_true(indexer_choose_segments(200000, 32) == 4, "W=32 200K wide must use 4 segments");
+        require_true(indexer_choose_segments(200000, 16) == 8, "W=16 200K wide must use 8 segments");
+        require_true(indexer_choose_segments(200000, 8) == 16, "W=8 200K wide must use 16 segments");
+        require_true(indexer_choose_segments(200000, 4) == 32, "W=4 200K wide must cap at 32 segments");
+        require_true(indexer_choose_segments(200000, 1) == 32, "W=1 200K wide must cap at 32 segments");
+        require_true(indexer_choose_cand_segments(25600, 4) == 17, "cand W=4 25600 wide must use 17 segments");
+        require_true(indexer_choose_cand_segments(65536, 2) == 32, "cand W=2 65536 wide must cap at 32 segments");
+    });
+
+    with_seg_mode(nullptr, [&]() {
+        require_true(indexer_choose_segments(200000, 4, 20) == 16, "auto 20C must use narrow target");
+        require_true(indexer_choose_segments(200000, 4, 80) == 32, "auto 80C must use wide target");
+        require_true(indexer_choose_cand_segments(65536, 4, 20) == 16, "cand auto 20C must use narrow target");
+        require_true(indexer_choose_cand_segments(65536, 4, 80) == 32, "cand auto 80C must use wide target");
+    });
 
     auto chunk_sizes = [](const std::vector<IndexerCohortChunkItem>& items, int compact_slots,
                           bool single_session = false) {
@@ -2639,9 +2676,506 @@ void test_segmented_multi_tg_4096_capture() {
     std::puts("[dsv41 segmented multi-tg 4096] cap={2049,3000,4096,4097}, +2B/+4B, sentinels, ENV=0 & prewarm exact at 0 ULP");
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    std::string saved;
+    bool had_prev = false;
+
+    ScopedEnvVar(const char* key, const char* value) : name(key) {
+        const char* prev = std::getenv(key);
+        if (prev != nullptr) {
+            had_prev = true;
+            saved = prev;
+        }
+        if (value != nullptr) {
+            setenv(key, value, 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            setenv(name.c_str(), saved.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+uint32_t cpu_rank16_hi_bin(uint32_t rk) {
+    if (rk < 0x3900u) return rk >> 8u;
+    if (rk < 0x3B00u) return 57u + ((rk - 0x3900u) >> 4u);
+    if (rk < 0x4100u) return 89u + ((rk - 0x3B00u) >> 3u);
+    if (rk < 0x4300u) return 281u + ((rk - 0x4100u) >> 4u);
+    return 313u + ((rk - 0x4300u) >> 8u);
+}
+
+void cpu_rank16_bin_range(uint32_t bin, uint32_t& base, uint32_t& rem_mask) {
+    if (bin < 57u) {
+        base = bin << 8u;
+        rem_mask = 0xFFu;
+    } else if (bin < 89u) {
+        base = 0x3900u + ((bin - 57u) << 4u);
+        rem_mask = 0x0Fu;
+    } else if (bin < 281u) {
+        base = 0x3B00u + ((bin - 89u) << 3u);
+        rem_mask = 0x07u;
+    } else if (bin < 313u) {
+        base = 0x4100u + ((bin - 281u) << 4u);
+        rem_mask = 0x0Fu;
+    } else {
+        base = 0x4300u + ((bin - 313u) << 8u);
+        rem_mask = 0xFFu;
+    }
+}
+
+void fill_clustered_rank16_row(uint16_t* row, int len, uint16_t band_base, uint16_t band_span, uint32_t& rng) {
+    // Concentrate the top ~6000 keys inside one 256-wide >>8 byte (overflowing 4096 capture on legacy >>8),
+    // while spreading across multiple refined 8-wide or 16-wide bins so refined bucketing stays <= 4096.
+    const uint16_t bg_lo = static_cast<uint16_t>(band_base + band_span);
+    const uint32_t bg_span = std::max<uint32_t>(1u, 0xFF00u - bg_lo);
+    for (int i = 0; i < len; ++i) {
+        row[i] = static_cast<uint16_t>(bg_lo + (xorshift32(rng) % bg_span));
+    }
+    const int cluster_cnt = std::min(len, 6000);
+    for (int i = 0; i < cluster_cnt; ++i) {
+        const int pos = static_cast<int>(xorshift32(rng) % static_cast<uint32_t>(len));
+        const uint16_t offset = static_cast<uint16_t>((static_cast<uint32_t>(i) * band_span) /
+                                                      static_cast<uint32_t>(cluster_cnt));
+        row[pos] = static_cast<uint16_t>(band_base + offset);
+    }
+}
+
+void test_rank16_refined_bins_adversarial_parity() {
+    // 0. Exhaustive CPU bijection and monotonicity check across all 65,536 uint16 rank keys.
+    uint32_t prev_bin = 0u;
+    for (uint32_t rk = 0u; rk <= 0xFFFFu; ++rk) {
+        const uint32_t b = cpu_rank16_hi_bin(rk);
+        require_true(b <= 501u, "rank16 refined bin must be <= 501");
+        require_true(b >= prev_bin, "rank16 refined bin must be monotonic");
+        uint32_t base = 0u, rem_mask = 0u;
+        cpu_rank16_bin_range(b, base, rem_mask);
+        require_true(rem_mask <= 0xFFu, "rank16 rem_mask must fit in 8 bits");
+        require_true(rk >= base && rk <= base + rem_mask, "rank16 bin range must enclose key");
+        prev_bin = b;
+    }
+
+    auto require_cand_equal = [](const std::pair<Array, Array>& a,
+                                 const std::pair<Array, Array>& b,
+                                 const std::string& label) {
+        require_equal_bits(a.first, b.first, label + " mask");
+        require_equal_i32(a.second, b.second, label + " blocks");
+    };
+
+    // 1. Realistic 200K clustered scores across all three refined bands:
+    //    (+0.5, +2048] -> [0x3B00..0x40FF], (+0.0156, +0.5] -> [0x4100..0x42FF], (+2048, +32768] -> [0x3900..0x3AFF].
+    //    Verify legacy >>8 overflows 4096 capture while refined hits can_capture fast path at 0 ULP.
+    {
+        struct BandCase {
+            const char* name;
+            uint16_t base;
+            uint16_t span;
+        };
+        const std::array<BandCase, 3> bands{{
+            {"pos_mid_0p5_2048", 0x3E00u, 0x00F0u},
+            {"pos_lo_0p0156_0p5", 0x4100u, 0x00F0u},
+            {"pos_hi_2048_32768", 0x3900u, 0x00F0u},
+        }};
+        constexpr int kLen = 204800;
+        constexpr int kTopk = 2048;
+        uint32_t rng = 0x9A111001u;
+        for (const auto& band : bands) {
+            std::vector<uint16_t> host(static_cast<size_t>(kLen));
+            fill_clustered_rank16_row(host.data(), kLen, band.base, band.span, rng);
+
+            // Verify legacy >>8 overflows 4096 while refined 502-bin stays <= 4096.
+            std::array<uint32_t, 256> h_old{};
+            std::array<uint32_t, 512> h_new{};
+            for (uint16_t k : host) {
+                ++h_old[k >> 8u];
+                ++h_new[cpu_rank16_hi_bin(k)];
+            }
+            uint32_t old_cap = 0u, new_cap = 0u;
+            for (uint32_t b = 0u; b < 256u; ++b) {
+                old_cap += h_old[b];
+                if (old_cap >= kTopk) break;
+            }
+            for (uint32_t b = 0u; b < 512u; ++b) {
+                new_cap += h_new[b];
+                if (new_cap >= kTopk) break;
+            }
+            require_true(old_cap > 4096u, std::string(band.name) + ": legacy >>8 must overflow 4096 capture");
+            require_true(new_cap <= 4096u, std::string(band.name) + ": refined bins must fit 4096 capture");
+
+            Array keys16(host.data(), {1, kLen}, mx::uint16);
+            mx::eval(keys16);
+            const std::vector<int32_t> vis{kLen};
+
+            Array want = [&]() {
+                ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", "0");
+                Array out = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                mx::eval(out);
+                return out;
+            }();
+            for (const char* seg_mode : {"0", "1"}) {
+                ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "1");
+                ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", seg_mode);
+                Array got = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                mx::eval(got);
+                require_equal_i32(want, got, std::string("clustered200k ") + band.name + " seg=" + seg_mode);
+            }
+            mx::synchronize();
+        }
+    }
+
+    // 2. Heavy-tie / all-equal extreme inputs:
+    //    (a) size = 200,000 all-equal across refined and coarse bands (uint16 part_hist path),
+    //    (b) g_rows = 16, size = 262,148 (num_segs = 4 under SEG_MODE=0 -> seg_len = 65,537 > 65535 -> uint32 part_hist fallback).
+    {
+        constexpr int kTopk = 2048;
+        for (uint16_t tie_key : {uint16_t(0x3E40u), uint16_t(0x4120u), uint16_t(0x3980u), uint16_t(0x0080u), uint16_t(0xFF00u)}) {
+            Array keys16 = mx::full({1, 200000}, tie_key, mx::uint16);
+            mx::eval(keys16);
+            const std::vector<int32_t> vis{200000};
+            Array want = [&]() {
+                ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", "0");
+                Array out = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                mx::eval(out);
+                return out;
+            }();
+            for (const char* seg_mode : {"0", "1"}) {
+                ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "1");
+                ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", seg_mode);
+                Array got = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                mx::eval(got);
+                require_equal_i32(want, got, "all_equal_200k key=" + std::to_string(tie_key) + " seg=" + seg_mode);
+            }
+            mx::synchronize();
+        }
+
+        // seg_len > 65535 boundary (g_rows=16, len=262148, SEG_MODE=0 -> num_segs=4, seg_len=65537).
+        {
+            constexpr int kRows = 16;
+            constexpr int kLen = 262148;
+            {
+                ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", "0");
+                const int ns = indexer_choose_segments(kLen, kRows);
+                require_true(ns == 4 && ((kLen + ns - 1) / ns) > 65535, "must exercise seg_len > 65535 uint32 fallback");
+            }
+            Array keys16 = mx::full({kRows, kLen}, uint16_t(0x3E40u), mx::uint16);
+            mx::eval(keys16);
+            const std::vector<int32_t> vis(static_cast<size_t>(kRows), kLen);
+            Array want = [&]() {
+                ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", "0");
+                Array out = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                mx::eval(out);
+                return out;
+            }();
+            Array got = [&]() {
+                ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "1");
+                ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", "0");
+                Array out = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                mx::eval(out);
+                return out;
+            }();
+            require_equal_i32(want, got, "all_equal_seg_len_gt_65535");
+            mx::synchronize();
+        }
+    }
+
+    // 3. All 4 piecewise boundaries + special floats (+inf, -inf, NaN, -0.0, +0.0,
+    //    0x38FF/0x3900/0x3AFF/0x3B00/0x40FF/0x4100/0x42FF/0x4300) across:
+    //    (a) indexer_topk_ragged_hist_chunks_gpu segmented multi-TG,
+    //    (b) wide_kernel single-TG,
+    //    (c) cohort_cand_mask_topk_gpu (both single-TG select_kernel and segmented cand_seg_*).
+    {
+        const auto float_to_rank16 = [](float v) -> uint16_t {
+            return static_cast<uint16_t>(score_to_sort_key_cpu(v, 0u) >> 48);
+        };
+        const std::vector<uint16_t> edge_keys{
+            0x38FFu, 0x3900u, 0x3AFFu, 0x3B00u, 0x40FFu, 0x4100u, 0x42FFu, 0x4300u,
+            0x0000u, 0x007Eu, 0x007Fu, 0x0080u, 0xFF7Fu, 0xFF80u, 0xFFFFu,
+            float_to_rank16(std::numeric_limits<float>::infinity()),
+            float_to_rank16(-std::numeric_limits<float>::infinity()),
+            float_to_rank16(std::numeric_limits<float>::quiet_NaN()),
+            float_to_rank16(-0.0f),
+            float_to_rank16(+0.0f),
+        };
+
+        auto fill_boundary_rows = [&](int rows, int len, uint32_t seed) {
+            std::vector<uint16_t> h(static_cast<size_t>(rows) * static_cast<size_t>(len));
+            uint32_t rng = seed;
+            for (int r = 0; r < rows; ++r) {
+                uint16_t* row = h.data() + static_cast<size_t>(r) * static_cast<size_t>(len);
+                const uint16_t focus = edge_keys[static_cast<size_t>(r) % edge_keys.size()];
+                for (int i = 0; i < len; ++i) {
+                    const uint32_t pick = xorshift32(rng) % 16u;
+                    if (pick < 4u) {
+                        row[i] = edge_keys[xorshift32(rng) % edge_keys.size()];
+                    } else if (pick < 6u) {
+                        row[i] = focus;
+                    } else {
+                        row[i] = static_cast<uint16_t>(xorshift32(rng) & 0xFFFFu);
+                    }
+                }
+                // Place every edge key explicitly near the start and non-4-multiple tail.
+                for (size_t e = 0; e < edge_keys.size() && static_cast<int>(e) < len; ++e) {
+                    row[e] = edge_keys[e];
+                    row[len - 1 - static_cast<int>(e)] = edge_keys[e];
+                }
+            }
+            return h;
+        };
+
+        // (a) segmented multi-TG (len=65541) and (b) wide_kernel single-TG (len=49155).
+        for (int len : {49155, 65541}) {
+            constexpr int kRows = 8;
+            constexpr int kTopk = 2048;
+            auto h = fill_boundary_rows(kRows, len, 0x9A112000u + static_cast<uint32_t>(len));
+            Array keys16(h.data(), {kRows, len}, mx::uint16);
+            mx::eval(keys16);
+            const std::vector<int32_t> vis(static_cast<size_t>(kRows), len);
+
+            for (const char* cap_mode : {"1", "0"}) {
+                ScopedEnvVar e_cap("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE", cap_mode);
+                Array want = [&]() {
+                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                    ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", "0");
+                    Array out = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                    mx::eval(out);
+                    return out;
+                }();
+                for (const char* seg_mode : {"0", "1"}) {
+                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "1");
+                    ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", seg_mode);
+                    Array got = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                    mx::eval(got);
+                    require_equal_i32(want, got,
+                                      "boundaries_topk len=" + std::to_string(len) +
+                                          " cap=" + cap_mode + " seg=" + seg_mode);
+                }
+            }
+            mx::synchronize();
+        }
+
+        // (c) cohort_cand_mask_topk_gpu: single-TG select_kernel (25,600 blocks) and segmented cand_seg_* (36,867 blocks).
+        for (int nblocks : {25600, 36867}) {
+            constexpr int kLanes = 2;
+            constexpr int kBlockSize = 8;
+            constexpr int kTopkBlocks = 2048;
+            auto h = fill_boundary_rows(kLanes, nblocks, 0x9A113000u + static_cast<uint32_t>(nblocks));
+            Array bkeys(h.data(), {kLanes, nblocks}, mx::uint16);
+            mx::eval(bkeys);
+            const std::vector<int32_t> vis(static_cast<size_t>(kLanes), nblocks * kBlockSize);
+
+            for (const char* cap_mode : {"1", "0"}) {
+                ScopedEnvVar e_cap("VESPERFORGE_DSV41_COHORT_CAND_CAPTURE", cap_mode);
+                auto want = [&]() {
+                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                    ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", "0");
+                    auto out = cohort_cand_mask_topk_gpu(bkeys, vis, kBlockSize, kTopkBlocks);
+                    mx::eval(out.first, out.second);
+                    return out;
+                }();
+                for (const char* seg_mode : {"0", "1"}) {
+                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "1");
+                    ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", seg_mode);
+                    auto got = cohort_cand_mask_topk_gpu(bkeys, vis, kBlockSize, kTopkBlocks);
+                    mx::eval(got.first, got.second);
+                    require_cand_equal(want, got,
+                                       "boundaries_cand nblocks=" + std::to_string(nblocks) +
+                                           " cap=" + cap_mode + " seg=" + seg_mode);
+                }
+            }
+            mx::synchronize();
+        }
+    }
+
+    std::puts("[dsv41 rank16 refined 502-bin] bijection, 200K clustered capture, heavy-tie/uint32 fallback & boundaries exact at 0 ULP");
+}
+
+bool bench_rank16_refined_bins_abba() {
+    using Clock = std::chrono::steady_clock;
+    constexpr int kRounds = 8;
+    constexpr int kWarmup = 16;
+    std::puts("kernel,shape,dist,seg_mode,round,sample,arm,wall_ms,peak_bytes");
+    std::fflush(stdout);
+
+    auto measure_abba = [&](const char* kernel_name,
+                            const std::string& shape_name,
+                            const char* dist_name,
+                            const char* seg_mode,
+                            auto&& run_arm_a,
+                            auto&& run_arm_b,
+                            auto&& verify_parity) -> bool {
+        mx::synchronize();
+        verify_parity();
+        for (int w = 0; w < kWarmup; ++w) {
+            run_arm_a();
+            run_arm_b();
+            mx::synchronize();
+        }
+        std::array<std::vector<double>, 2> times;
+        std::array<size_t, 2> peaks{};
+        for (int round = 0; round < kRounds; ++round) {
+            int sample = 0;
+            for (int arm : {0, 1, 1, 0}) {
+                mx::synchronize();
+                mx::reset_peak_memory();
+                const auto t0 = Clock::now();
+                if (arm == 0) {
+                    run_arm_a();
+                } else {
+                    run_arm_b();
+                }
+                mx::synchronize();
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                const size_t peak = mx::get_peak_memory();
+                times[static_cast<size_t>(arm)].push_back(ms);
+                peaks[static_cast<size_t>(arm)] = std::max(peaks[static_cast<size_t>(arm)], peak);
+                std::printf("%s,%s,%s,%s,%d,%d,%c,%.6f,%zu\n",
+                            kernel_name, shape_name.c_str(), dist_name, seg_mode,
+                            round, sample++, 'A' + arm, ms, peak);
+            }
+        }
+        std::fflush(stdout);
+        auto median = [](std::vector<double> v) {
+            std::sort(v.begin(), v.end());
+            return 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+        };
+        const double med_a = median(times[0]);
+        const double med_b = median(times[1]);
+        const double gain_pct = (med_a - med_b) / med_a * 100.0;
+        const int64_t delta_peak = static_cast<int64_t>(peaks[1]) - static_cast<int64_t>(peaks[0]);
+        std::fprintf(stderr,
+                     "SUMMARY %s %s %s seg=%s: medA=%.4fms medB=%.4fms gain=%+.2f%% peakA=%zu peakB=%zu dPeak=%lld\n",
+                     kernel_name, shape_name.c_str(), dist_name, seg_mode,
+                     med_a, med_b, gain_pct, peaks[0], peaks[1], static_cast<long long>(delta_peak));
+        return delta_peak <= 0;
+    };
+
+    bool all_ok = true;
+    // 1. indexer_topk_ragged_hist_gpu: 204,800 x g_rows in {1, 2, 4, 8} x {clustered, uniform, heavy_tie} x SEG_MODE in {0, 1}.
+    constexpr int kLen = 204800;
+    constexpr int kTopk = 2048;
+    for (int g_rows : {1, 2, 4, 8}) {
+        const std::vector<int32_t> vis(static_cast<size_t>(g_rows), kLen);
+        const std::string shape = "204800x" + std::to_string(g_rows);
+        for (const char* dist : {"clustered", "uniform", "heavy_tie"}) {
+            std::vector<uint16_t> h(static_cast<size_t>(g_rows) * static_cast<size_t>(kLen));
+            uint32_t rng = 0x9A11A000u + static_cast<uint32_t>(g_rows * 17 + dist[0]);
+            for (int r = 0; r < g_rows; ++r) {
+                uint16_t* row = h.data() + static_cast<size_t>(r) * static_cast<size_t>(kLen);
+                if (std::strcmp(dist, "clustered") == 0) {
+                    fill_clustered_rank16_row(row, kLen, 0x3E00u, 0x00F0u, rng);
+                } else if (std::strcmp(dist, "uniform") == 0) {
+                    for (int i = 0; i < kLen; ++i) {
+                        row[i] = static_cast<uint16_t>(0x0080u + (xorshift32(rng) % 0xFF00u));
+                    }
+                } else {
+                    for (int i = 0; i < kLen; ++i) {
+                        row[i] = (i % 16 == 0) ? uint16_t(0x3E40u) : uint16_t(0x7000u + (xorshift32(rng) & 0x0FFFu));
+                    }
+                }
+            }
+            Array keys16(h.data(), {g_rows, kLen}, mx::uint16);
+            mx::eval(keys16);
+
+            for (const char* seg_mode : {"0", "1"}) {
+                ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", seg_mode);
+                auto run_a = [&]() {
+                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                    mx::eval(indexer_topk_ragged_hist_gpu(keys16, vis, kTopk));
+                };
+                auto run_b = [&]() {
+                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "1");
+                    mx::eval(indexer_topk_ragged_hist_gpu(keys16, vis, kTopk));
+                };
+                auto verify = [&]() {
+                    Array a = [&]() {
+                        ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                        Array out = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                        mx::eval(out);
+                        return out;
+                    }();
+                    Array b = [&]() {
+                        ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "1");
+                        Array out = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
+                        mx::eval(out);
+                        return out;
+                    }();
+                    require_equal_i32(a, b, "bench topk " + shape + " " + dist + " seg=" + seg_mode);
+                };
+                all_ok &= measure_abba("indexer_topk", shape, dist, seg_mode, run_a, run_b, verify);
+            }
+        }
+    }
+
+    // 2. cohort_cand_mask_topk_gpu: 25,600 blocks x c_lanes in {1, 4} x {clustered, uniform}.
+    constexpr int kBlocks = 25600;
+    constexpr int kBlockSize = 8;
+    constexpr int kTopkBlocks = 2048;
+    for (int c_lanes : {1, 4}) {
+        const std::vector<int32_t> vis(static_cast<size_t>(c_lanes), kBlocks * kBlockSize);
+        const std::string shape = "25600x" + std::to_string(c_lanes);
+        for (const char* dist : {"clustered", "uniform"}) {
+            std::vector<uint16_t> h(static_cast<size_t>(c_lanes) * static_cast<size_t>(kBlocks));
+            uint32_t rng = 0x9A11B000u + static_cast<uint32_t>(c_lanes * 23 + dist[0]);
+            for (int r = 0; r < c_lanes; ++r) {
+                uint16_t* row = h.data() + static_cast<size_t>(r) * static_cast<size_t>(kBlocks);
+                if (std::strcmp(dist, "clustered") == 0) {
+                    fill_clustered_rank16_row(row, kBlocks, 0x3E00u, 0x00F0u, rng);
+                } else {
+                    for (int i = 0; i < kBlocks; ++i) {
+                        row[i] = static_cast<uint16_t>(0x0080u + (xorshift32(rng) % 0xFF00u));
+                    }
+                }
+            }
+            Array bkeys(h.data(), {c_lanes, kBlocks}, mx::uint16);
+            mx::eval(bkeys);
+
+            ScopedEnvVar e_seg("VESPERFORGE_DSV41_COHORT_SEG_MODE", "0");
+            auto run_a = [&]() {
+                ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                auto out = cohort_cand_mask_topk_gpu(bkeys, vis, kBlockSize, kTopkBlocks);
+                mx::eval(out.first, out.second);
+            };
+            auto run_b = [&]() {
+                ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "1");
+                auto out = cohort_cand_mask_topk_gpu(bkeys, vis, kBlockSize, kTopkBlocks);
+                mx::eval(out.first, out.second);
+            };
+            auto verify = [&]() {
+                auto a = [&]() {
+                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                    auto out = cohort_cand_mask_topk_gpu(bkeys, vis, kBlockSize, kTopkBlocks);
+                    mx::eval(out.first, out.second);
+                    return out;
+                }();
+                auto b = [&]() {
+                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "1");
+                    auto out = cohort_cand_mask_topk_gpu(bkeys, vis, kBlockSize, kTopkBlocks);
+                    mx::eval(out.first, out.second);
+                    return out;
+                }();
+                require_equal_bits(a.first, b.first, "bench cand mask " + shape + " " + dist);
+                require_equal_i32(a.second, b.second, "bench cand blocks " + shape + " " + dist);
+            };
+            all_ok &= measure_abba("cand_mask_topk", shape, dist, "0", run_a, run_b, verify);
+        }
+    }
+    return all_ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--bench-rank16-bins") {
+        return bench_rank16_refined_bins_abba() ? 0 : 1;
+    }
     if (argc == 2 && (std::string_view(argv[1]) == "--bench-single-row-decode" ||
                       std::string_view(argv[1]) == "--bench-single-row-decode-remaining")) {
         return bench_single_row_decode_indexer_cohort(std::string_view(argv[1]).ends_with("-remaining")) ? 0 : 1;
@@ -2684,5 +3218,6 @@ int main(int argc, char** argv) {
     test_topk_pass2_capture_boundaries();
     test_cand_mask_pass2_capture_boundaries();
     test_segmented_multi_tg_4096_capture();
+    test_rank16_refined_bins_adversarial_parity();
     return 0;
 }
