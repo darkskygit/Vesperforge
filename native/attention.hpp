@@ -2733,30 +2733,7 @@ inline bool is_exclusive_contiguous_block(const Array& block) {
 inline std::atomic<uint64_t> kv_grow_fused_hits{0};
 
 inline uint64_t kv_grow_working_set_bytes() {
-    static const uint64_t bytes = []() -> uint64_t {
-        try {
-            if (!mx::metal::is_available()) {
-                return 0;
-            }
-            const auto& info = mx::device_info(mx::Device::gpu);
-            const auto it = info.find("max_recommended_working_set_size");
-            if (it == info.end()) {
-                return 0;
-            }
-            return std::visit(
-                [](const auto& value) -> uint64_t {
-                    using T = std::decay_t<decltype(value)>;
-                    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
-                        return static_cast<uint64_t>(value);
-                    }
-                    return 0;
-                },
-                it->second);
-        } catch (...) {
-            return 0;
-        }
-    }();
-    return bytes;
+    return vf::gpu_working_set_bytes();
 }
 
 inline int kv_fused_grow_mode() {

@@ -3146,12 +3146,7 @@ int resolve_resident_layers(const Weights& w, const DitConfig& cfg, size_t activ
         }
         return value;
     }
-    const auto& info = mx::device_info(mx::Device::gpu);
-    const auto it = info.find("max_recommended_working_set_size");
-    if (it == info.end() || !std::holds_alternative<size_t>(it->second)) {
-        return cfg.num_layers;
-    }
-    const size_t working_set = std::get<size_t>(it->second);
+    const size_t working_set = static_cast<size_t>(vf::gpu_working_set_bytes());
     if (working_set == 0) {
         return cfg.num_layers;
     }

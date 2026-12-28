@@ -181,6 +181,34 @@ inline int32_t device_gpu_cores() noexcept {
     return cached_cores;
 }
 
+// Return the active Metal GPU recommended working set size in bytes, or 0 when unavailable.
+inline uint64_t gpu_working_set_bytes() noexcept {
+    static const uint64_t bytes = []() noexcept -> uint64_t {
+        try {
+            if (!mlx::core::metal::is_available()) {
+                return 0;
+            }
+            const auto& info = mlx::core::device_info(mlx::core::Device::gpu);
+            const auto it = info.find("max_recommended_working_set_size");
+            if (it == info.end()) {
+                return 0;
+            }
+            return std::visit(
+                [](const auto& value) noexcept -> uint64_t {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+                        return static_cast<uint64_t>(value);
+                    }
+                    return 0;
+                },
+                it->second);
+        } catch (...) {
+            return 0;
+        }
+    }();
+    return bytes;
+}
+
 // `[[max_total_threads_per_threadgroup(bound)]] ` for a kernel of `threads` threads declared
 // with `kernel void`, or nothing where the plain build serves.
 inline std::string threadgroup_attribute(int threads) {

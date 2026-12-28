@@ -1332,18 +1332,7 @@ inline int global_decode_pipe_mode() {
 }
 
 inline size_t global_decode_working_set_bytes() {
-    static const size_t cached = []() -> size_t {
-        try {
-            if (!mx::metal::is_available()) return 0;
-            const auto& info = mx::device_info(mx::Device::gpu);
-            const auto it = info.find("max_recommended_working_set_size");
-            if (it == info.end() || !std::holds_alternative<size_t>(it->second)) return 0;
-            return std::get<size_t>(it->second);
-        } catch (...) {
-            return 0;
-        }
-    }();
-    return cached;
+    return static_cast<size_t>(vf::gpu_working_set_bytes());
 }
 
 inline constexpr size_t global_decode_pipe_min_bytes(int mode, size_t working_set_bytes) {
