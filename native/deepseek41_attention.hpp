@@ -9410,6 +9410,27 @@ inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
 
 inline constexpr size_t kIndexerPipeLongInflight = 1;
 inline constexpr size_t kIndexerPipeDefaultInflight = 2;
+inline constexpr size_t kCompactConeTileBytes = 6u * 1024u * 1024u;
+
+// Set VESPERFORGE_DSV41_COMPACT_CONE_TILE_ROWS=0 or 16 to fall back to the legacy tile height,
+// or to a positive integer in [16, 512] to override the compact-cone prefill tile height.
+inline int compact_cone_prefill_tile_rows(int cols, bool rank16, int fallback_rows) {
+    if (const auto* value = std::getenv("VESPERFORGE_DSV41_COMPACT_CONE_TILE_ROWS"); value && *value != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(value, &end, 10);
+        if (end != value && *end == '\0') {
+            if (parsed <= 0 || parsed == indexer_long_query_tile) {
+                return fallback_rows;
+            }
+            return std::clamp(static_cast<int>(parsed), indexer_long_query_tile, 512);
+        }
+    }
+    const size_t row_bytes =
+        static_cast<size_t>(std::max(cols, 1)) * (rank16 ? sizeof(uint16_t) : sizeof(uint32_t));
+    int rows = static_cast<int>(kCompactConeTileBytes / row_bytes);
+    rows = (rows / 3) * 3;
+    return std::clamp(rows, std::min(fallback_rows, indexer_long_query_tile), 512);
+}
 
 // Set VESPERFORGE_DSV41_INDEXER_PIPE=0 to evaluate all query tiles in one lazy graph.
 inline bool indexer_pipe_enabled() {
@@ -9497,12 +9518,34 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                     indexer_nax_prefill_rows, indexer_rank_tile_rows);
                 const int cand_words = uses_cands && shared.cand_mask ? shared.cand_mask->shape(1) : 1;
                 const int block_cols = select_compact ? shared.cand_blocks->shape(1) : 0;
+                const bool compact_short_shard_tail = select_compact && shard_prefill &&
+                    iq->dtype() == mx::bfloat16 &&
+                    use_sharded_indexer(full_tile_rows, max_vis_len, cfg.index_topk) &&
+                    (max_vis_len % indexer_shard_width(full_tile_rows)) > 0 &&
+                    (max_vis_len % indexer_shard_width(full_tile_rows)) <= 64;
+                const int compact_tile_rows =
+                    (select_compact && !compact_short_shard_tail)
+                        ? compact_cone_prefill_tile_rows(block_cols * 8, cone_select_rank16_enabled(), full_tile_rows)
+                        : full_tile_rows;
+                const bool compact_wide =
+                    select_compact && !compact_short_shard_tail && compact_tile_rows > full_tile_rows;
+                // Keep a trailing 2-row full-selector split-K tile so widened compact tiles stay 0-ULP
+                // identical to the full selector on cancelling keys when seqlen % full_tile_rows == 2.
+                const int compact_body_rows =
+                    (compact_wide && seqlen > 2 && (seqlen % full_tile_rows) == 2) ? (seqlen - 2) : seqlen;
+                auto next_compact_tile = [&](int pos) -> int {
+                    if (pos < compact_body_rows) {
+                        return std::min(compact_tile_rows, compact_body_rows - pos);
+                    }
+                    return seqlen - pos;
+                };
 
                 if (is_cand_src) shared.cand_blocks.reset();
                 const bool pipe_requested = indexer_pipe_enabled();
                 const size_t pipe_inflight_limit =
-                    (is_cand_src || max_vis_len > indexer_long_visible) ? kIndexerPipeLongInflight
-                                                                        : kIndexerPipeDefaultInflight;
+                    compact_wide ? kIndexerPipeDefaultInflight
+                                 : ((is_cand_src || max_vis_len > indexer_long_visible) ? kIndexerPipeLongInflight
+                                                                                        : kIndexerPipeDefaultInflight);
                 bool pipe_active = false;
                 std::deque<std::vector<Array>> pipe_inflight;
                 struct PipeDrainGuard {
@@ -9545,13 +9588,17 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
 
                 size_t total_tiles = 0;
                 for (int t0 = 0, tn = 0; t0 < seqlen; t0 += tn) {
-                    const int rem = seqlen - t0;
-                    const bool wt = wide && rem >= indexer_nax_prefill_rows;
-                    const bool rt = rank16 && wt;
-                    tn = wt ? indexer_nax_prefill_rows : std::min(full_tile_rows, rem);
-                    if (rt) {
-                        const int wide_rows = rem - rem % indexer_nax_prefill_rows;
-                        tn = std::min(max_rank_rows, wide_rows);
+                    if (select_compact) {
+                        tn = next_compact_tile(t0);
+                    } else {
+                        const int rem = seqlen - t0;
+                        const bool wt = wide && rem >= indexer_nax_prefill_rows;
+                        const bool rt = rank16 && wt;
+                        tn = wt ? indexer_nax_prefill_rows : std::min(full_tile_rows, rem);
+                        if (rt) {
+                            const int wide_rows = rem - rem % indexer_nax_prefill_rows;
+                            tn = std::min(max_rank_rows, wide_rows);
+                        }
                     }
                     ++total_tiles;
                 }
@@ -9561,10 +9608,14 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                     const int remaining_rows = seqlen - q0;
                     const bool wide_tile = wide && remaining_rows >= indexer_nax_prefill_rows;
                     const bool rank_tile = rank16 && wide_tile;
-                    qn = wide_tile ? indexer_nax_prefill_rows : std::min(full_tile_rows, remaining_rows);
-                    if (rank_tile) {
-                        const int wide_rows = remaining_rows - remaining_rows % indexer_nax_prefill_rows;
-                        qn = std::min(max_rank_rows, wide_rows);
+                    if (select_compact) {
+                        qn = next_compact_tile(q0);
+                    } else {
+                        qn = wide_tile ? indexer_nax_prefill_rows : std::min(full_tile_rows, remaining_rows);
+                        if (rank_tile) {
+                            const int wide_rows = remaining_rows - remaining_rows % indexer_nax_prefill_rows;
+                            qn = std::min(max_rank_rows, wide_rows);
+                        }
                     }
                     // Keep the old key shard boundaries so short tails still split K at the same positions.
                     const int shard_width = wide_tile ? indexer_shard_width(full_tile_rows) : 0;

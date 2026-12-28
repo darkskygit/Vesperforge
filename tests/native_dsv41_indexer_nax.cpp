@@ -3558,6 +3558,216 @@ void bench_cone_m32_and_mask_skip() {
     }
 }
 
+void test_compact_cone_prefill_tile_parity() {
+    {
+        const EnvGuard g_unset("VESPERFORGE_DSV41_COMPACT_CONE_TILE_ROWS", nullptr);
+        const int auto_r16 = compact_cone_prefill_tile_rows(16384, true, indexer_long_query_tile);
+        const int auto_u32 = compact_cone_prefill_tile_rows(16384, false, indexer_long_query_tile);
+        require_true(auto_r16 > indexer_long_query_tile && auto_r16 <= 512 && (auto_r16 % 3) == 0,
+                     "auto rank16 compact cone tile rows must be a multiple of 3 above 16");
+        require_true(auto_u32 >= indexer_long_query_tile && auto_u32 * 2 == auto_r16 && (auto_u32 % 3) == 0,
+                     "auto u32 compact cone tile rows must halve rank16 and stay a multiple of 3");
+    }
+    {
+        const EnvGuard g0("VESPERFORGE_DSV41_COMPACT_CONE_TILE_ROWS", "0");
+        require_true(compact_cone_prefill_tile_rows(16384, true, 16) == 16 &&
+                         compact_cone_prefill_tile_rows(16384, true, 64) == 64,
+                     "TILE_ROWS=0 must fall back to fallback_rows");
+    }
+    {
+        const EnvGuard g16("VESPERFORGE_DSV41_COMPACT_CONE_TILE_ROWS", "16");
+        require_true(compact_cone_prefill_tile_rows(16384, true, 16) == 16 &&
+                         compact_cone_prefill_tile_rows(16384, true, 64) == 64,
+                     "TILE_ROWS=16 must fall back to fallback_rows");
+    }
+    {
+        const EnvGuard g_lo("VESPERFORGE_DSV41_COMPACT_CONE_TILE_ROWS", "8");
+        require_true(compact_cone_prefill_tile_rows(16384, true, 16) == 16,
+                     "TILE_ROWS below 16 must clamp to 16");
+    }
+    {
+        const EnvGuard g_hi("VESPERFORGE_DSV41_COMPACT_CONE_TILE_ROWS", "1024");
+        require_true(compact_cone_prefill_tile_rows(16384, true, 16) == 512,
+                     "TILE_ROWS above 512 must clamp to 512");
+    }
+
+    const auto cfg = Config::production_40();
+    int cases = 0;
+    uint32_t seed = 9800u;
+
+    for (const int max_vis : {65536, 65537, 200000}) {
+        const int num_blocks = (max_vis + kBlock - 1) / kBlock;
+        const int words = (num_blocks + 31) / 32;
+        Session session(cfg);
+        auto& pool = session.global_pools[static_cast<size_t>(cfg.kv_source_index(24))];
+        auto raw_k = synth_array({max_vis, kDim}, mx::bfloat16, seed + 1u, 0.7f);
+        auto packed = quant::pack_fp4_ue8m0_gpu(raw_k, kGroup);
+        pool.append_gpu(mx::zeros({max_vis, cfg.packed_global_kv_bytes_per_row()}, mx::uint8), packed);
+        mx::eval(pool.index_view(max_vis));
+
+        const std::vector<int> seqlens = (max_vis == 200000)
+                                             ? std::vector<int>{16, 49, 98, 256, 2048}
+                                             : std::vector<int>{16, 49, 98, 256};
+        for (const int seqlen : seqlens) {
+            const int start = max_vis - seqlen;
+            auto iq = synth_array({seqlen, kHeads, kDim}, mx::bfloat16, seed + 2u, 0.7f);
+            auto iw = synth_array({seqlen, kHeads}, mx::bfloat16, seed + 3u, 0.7f);
+            auto blocks = synth_cone_blocks(seqlen, num_blocks, cfg.candidate_topk_blocks, seed + 4u);
+            auto dense_mask = pack_candidate_bitmask_gpu(
+                blocks, mx::ones({seqlen, cfg.candidate_topk_blocks}, mx::float32), num_blocks);
+            auto sparse_mask = mx::bitwise_and(dense_mask, synth_mask(seqlen, words, seed + 5u));
+            mx::eval(iq, iw, blocks, dense_mask, sparse_mask);
+            seed += 11u;
+
+            for (const bool sparse : {false, true}) {
+                const Array& mask = sparse ? sparse_mask : dense_mask;
+                const std::vector<bool> rank16_modes =
+                    (seqlen == 2048) ? std::vector<bool>{true, false} : std::vector<bool>{true, false};
+                for (const bool rank16 : rank16_modes) {
+                    const EnvGuard g_r16("VESPERFORGE_DSV41_CONE_SELECT_RANK16", rank16 ? nullptr : "0");
+                    const auto run_tile = [&](const char* tile_env) {
+                        const EnvGuard g_tile("VESPERFORGE_DSV41_COMPACT_CONE_TILE_ROWS", tile_env);
+                        LaneSharedAttn sh;
+                        sh.cand_mask = mask;
+                        sh.cand_blocks = blocks;
+                        auto [g, topk, ok] = attention_select_globals(&iq, &iw, start, seqlen, 24, session, sh, true);
+                        require_true(ok, "compact cone tile parity must produce global selection");
+                        mx::eval(topk);
+                        return topk;
+                    };
+                    const auto want = run_tile("16");
+                    for (const char* tile_env : {static_cast<const char*>(nullptr), "48", "96", "192"}) {
+                        const auto got = run_tile(tile_env);
+                        const std::string label =
+                            "compact_cone_tile vis=" + std::to_string(max_vis) +
+                            " seqlen=" + std::to_string(seqlen) +
+                            " sparse=" + std::to_string(sparse ? 1 : 0) +
+                            " rank16=" + std::to_string(rank16 ? 1 : 0) +
+                            " tile=" + std::string(tile_env ? tile_env : "auto");
+                        require_same(got, want, label);
+                        ++cases;
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("[indexer nax] %d compact cone prefill tile parity cases exact\n", cases);
+}
+
+void bench_compact_cone_tile() {
+    constexpr int pairs = 8;
+    std::puts("cell,tile_rows,pair,order,baseline_ms,candidate_ms,delta_pct,baseline_peak_mib,candidate_peak_mib,delta_peak_bytes");
+    std::fflush(stdout);
+
+    const auto cfg = Config::production_40();
+    struct BenchCell {
+        const char* name;
+        int visible;
+        int seqlen;
+        uint32_t seed;
+    };
+    const std::array<BenchCell, 4> cells{{
+        {"C1_200K_L24_s1024", 204800, 1024, 9910u},
+        {"C2_200K_L24_s2048", 204800, 2048, 9920u},
+        {"C3_200K_L24_s4096", 204800, 4096, 9930u},
+        {"C4_100K_L24_s2048", 102400, 2048, 9940u},
+    }};
+    constexpr std::array<int, 4> tile_candidates{48, 96, 192, 384};
+
+    for (const auto& cell : cells) {
+        Session session(cfg);
+        auto& pool = session.global_pools[static_cast<size_t>(cfg.kv_source_index(24))];
+        auto raw_k = synth_array({cell.visible, kDim}, mx::bfloat16, cell.seed + 1u, 0.7f);
+        auto packed = quant::pack_fp4_ue8m0_gpu(raw_k, kGroup);
+        pool.append_gpu(mx::zeros({cell.visible, cfg.packed_global_kv_bytes_per_row()}, mx::uint8), packed);
+
+        const int start = cell.visible - cell.seqlen;
+        auto iq20 = synth_array({cell.seqlen, kHeads, kDim}, mx::bfloat16, cell.seed + 2u, 0.7f);
+        auto iw20 = synth_array({cell.seqlen, kHeads}, mx::bfloat16, cell.seed + 3u, 0.7f);
+        auto iq24 = synth_array({cell.seqlen, kHeads, kDim}, mx::bfloat16, cell.seed + 4u, 0.7f);
+        auto iw24 = synth_array({cell.seqlen, kHeads}, mx::bfloat16, cell.seed + 5u, 0.7f);
+        mx::eval(iq20, iw20, iq24, iw24, pool.index_view(cell.visible));
+
+        LaneSharedAttn src_shared;
+        auto [g20, t20, ok20] = attention_select_globals(&iq20, &iw20, start, cell.seqlen, 20, session, src_shared, true);
+        require_true(ok20 && src_shared.cand_mask && src_shared.cand_blocks, "L20 must produce cand_mask and cand_blocks");
+        mx::eval(t20, *src_shared.cand_mask, *src_shared.cand_blocks);
+
+        auto run_l24 = [&](const char* tile_env) {
+            const EnvGuard g("VESPERFORGE_DSV41_COMPACT_CONE_TILE_ROWS", tile_env);
+            LaneSharedAttn sh;
+            sh.cand_mask = src_shared.cand_mask;
+            sh.cand_blocks = src_shared.cand_blocks;
+            auto [g24, t24, ok24] = attention_select_globals(&iq24, &iw24, start, cell.seqlen, 24, session, sh, true);
+            require_true(ok24, "L24 must produce global selection");
+            mx::eval(t24);
+            return t24;
+        };
+
+        const auto base_ref = run_l24("16");
+        for (const int tile : tile_candidates) {
+            const std::string tile_str = std::to_string(tile);
+            require_same(run_l24(tile_str.c_str()), base_ref,
+                         std::string(cell.name) + " tile=" + tile_str + " 0-ULP");
+
+            const auto once = [&](bool cand) {
+                mx::synchronize();
+                mx::clear_cache();
+                mx::reset_peak_memory();
+                const auto t0 = std::chrono::steady_clock::now();
+                (void)run_l24(cand ? tile_str.c_str() : "16");
+                mx::synchronize();
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                const size_t peak = mx::get_peak_memory();
+                return std::pair{ms, peak};
+            };
+            once(false);
+            once(true);
+            once(false);
+            once(true);
+
+            std::vector<double> base_ms, cand_ms;
+            std::vector<size_t> base_pk, cand_pk;
+            for (int p = 0; p < pairs; ++p) {
+                const bool ab = (p % 4 == 0 || p % 4 == 3);
+                const auto first = once(!ab);
+                const auto second = once(ab);
+                const auto b = ab ? first : second;
+                const auto c = ab ? second : first;
+                base_ms.push_back(b.first);
+                cand_ms.push_back(c.first);
+                base_pk.push_back(b.second);
+                cand_pk.push_back(c.second);
+                const double delta_pct = (b.first - c.first) / b.first * 100.0;
+                const int64_t dp = static_cast<int64_t>(c.second) - static_cast<int64_t>(b.second);
+                std::printf("%s,%d,%d,%s,%.4f,%.4f,%+.2f%%,%.2f,%.2f,%lld\n",
+                            cell.name, tile, p, ab ? "AB" : "BA",
+                            b.first, c.first, delta_pct,
+                            b.second / 1048576.0, c.second / 1048576.0,
+                            static_cast<long long>(dp));
+                std::fflush(stdout);
+            }
+            std::sort(base_ms.begin(), base_ms.end());
+            std::sort(cand_ms.begin(), cand_ms.end());
+            std::sort(base_pk.begin(), base_pk.end());
+            std::sort(cand_pk.begin(), cand_pk.end());
+            const double mb = (base_ms[3] + base_ms[4]) * 0.5;
+            const double mc = (cand_ms[3] + cand_ms[4]) * 0.5;
+            const double delta_pct = (mb - mc) / mb * 100.0;
+            const size_t pb = base_pk[pairs / 2];
+            const size_t pc = cand_pk[pairs / 2];
+            const int64_t dp = static_cast<int64_t>(pc) - static_cast<int64_t>(pb);
+            std::printf("%s,%d,median,%.3fx,%.4f,%.4f,%+.2f%%,%.2f,%.2f,%lld\n",
+                        cell.name, tile, mb / mc, mb, mc, delta_pct,
+                        pb / 1048576.0, pc / 1048576.0,
+                        static_cast<long long>(dp));
+            std::fflush(stdout);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3593,17 +3803,20 @@ int main(int argc, char** argv) {
     const bool run_bench_shard_merge = argc == 2 && std::string_view(argv[1]) == "--bench-shard-merge";
     const bool run_bench_select_topk = argc == 2 && std::string_view(argv[1]) == "--bench-select-topk";
     const bool run_bench_cone_m32 = argc == 2 && std::string_view(argv[1]) == "--bench-cone-m32";
+    const bool run_bench_compact_cone_tile = argc == 2 && std::string_view(argv[1]) == "--bench-compact-cone-tile";
     if (argc != 1 && !ranks_only && !select_topk_only && !run_bench && !run_bench_cohort &&
         !run_bench_cohort_mixed && !run_bench_cone && !run_bench_shortlist &&
-        !run_bench_shard_merge && !run_bench_select_topk && !run_bench_cone_m32) {
+        !run_bench_shard_merge && !run_bench_select_topk && !run_bench_cone_m32 &&
+        !run_bench_compact_cone_tile) {
         std::fprintf(stderr,
-                     "usage: %s [--bench|--bench-cohort|--bench-cohort-mixed|--bench-cone|--bench-cone-m32|--bench-shortlist|--bench-shard-merge|--bench-select-topk|--test-select-topk]\n",
+                     "usage: %s [--bench|--bench-cohort|--bench-cohort-mixed|--bench-cone|--bench-cone-m32|--bench-compact-cone-tile|--bench-shortlist|--bench-shard-merge|--bench-select-topk|--test-select-topk]\n",
                      argv[0]);
         return 2;
     }
     if (!mx::metal::is_available() || !mx::metal::is_nax_available()) {
         if (!run_bench && !run_bench_cohort && !run_bench_cohort_mixed && !run_bench_cone &&
-            !run_bench_shortlist && !run_bench_shard_merge && !run_bench_select_topk && !run_bench_cone_m32) {
+            !run_bench_shortlist && !run_bench_shard_merge && !run_bench_select_topk &&
+            !run_bench_cone_m32 && !run_bench_compact_cone_tile) {
             std::puts("skip: this GPU does not support NAX");
             return 0;
         }
@@ -3632,6 +3845,10 @@ int main(int argc, char** argv) {
             bench_cone_m32_and_mask_skip();
             return 0;
         }
+        if (run_bench_compact_cone_tile) {
+            bench_compact_cone_tile();
+            return 0;
+        }
         if (run_bench_shortlist) {
             bench_shortlist();
             return 0;
@@ -3656,6 +3873,7 @@ int main(int argc, char** argv) {
         test_ordered_shard_merge_and_fused_ranked_ids();
         if (ranks_only) return 0;
         test_cone_m32_and_mask_skip_parity();
+        test_compact_cone_prefill_tile_parity();
         test_split_order();
         test_fused_candidate_block_selection();
         test_shared_rows();
