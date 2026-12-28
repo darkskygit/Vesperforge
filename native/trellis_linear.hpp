@@ -1369,6 +1369,18 @@ inline bool nax_sibling_stacking_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Set VESPERFORGE_TRELLIS_T6_SIBLING_GROUP=0 to disable the 64-column two-pass T6 sibling group kernel.
+inline bool nax_t6_sibling_group_enabled() {
+    const char* env = std::getenv("VESPERFORGE_TRELLIS_T6_SIBLING_GROUP");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// Set VESPERFORGE_TRELLIS_MID_UNFUSED_NSPLIT=0 to keep the legacy rot_in split-K cap on rows 17..31.
+inline bool nax_mid_unfused_nsplit_enabled() {
+    const char* env = std::getenv("VESPERFORGE_TRELLIS_MID_UNFUSED_NSPLIT");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 inline int nax_nsplit_for_target(int n, int k, int xg, int rot_in, int target_tgs) {
     if (n <= 0 || k <= 0 || xg <= 0 || n % 128 != 0 || k % xg != 0) return 1;
     const int nblk = n / 128;
@@ -1473,6 +1485,32 @@ inline std::optional<int> nax_scratch_size_checked(int n, int rows, int splits, 
     return static_cast<int>(body);
 }
 
+// Choose split-K for rows 17..31 after device rotation, without fused-rotation rot_in caps.
+inline int nax_mid_rows_unfused_nsplit_for(int n, int k, int xg, int rot_in, int cores) {
+    if (!nax_mid_unfused_nsplit_enabled()) {
+        return nax_nsplit_for_target(n, k, xg, rot_in, cores + cores / 2);
+    }
+    if (n <= 0 || k <= 0 || xg <= 0 || n % 128 != 0 || k % xg != 0) return 1;
+    if (cores <= 32) {
+        return nax_nsplit_for_target(n, k, xg, 0, cores + cores / 2);
+    }
+    const int nblk = n / 128;
+    const int s_total = k / xg;
+    const int target_tgs = cores * 2;
+    if (nblk >= target_tgs) return 1;
+    int best = 1;
+    int best_dist = std::abs(nblk - target_tgs);
+    for (int s = 2; s <= s_total; ++s) {
+        if (s_total % s != 0) continue;
+        const int dist = std::abs(nblk * s - target_tgs);
+        if (dist < best_dist || (dist == best_dist && s > best)) {
+            best_dist = dist;
+            best = s;
+        }
+    }
+    return best;
+}
+
 // A 32-row device tile pays for split K only when the output blocks underfill the GPU.
 inline int nax_mid_rows_nsplit(const TrellisLinearEntry& tr, int rows) {
     if (rows <= nax_tile_rows || rows > nax_group_max_rows || !nax_adaptive_nsplit_enabled() ||
@@ -1483,7 +1521,7 @@ inline int nax_mid_rows_nsplit(const TrellisLinearEntry& tr, int rows) {
     const int xg = rotation_group(tr.rot_in);
     if (xg <= 0 || xg % 128 != 0 || tr.k % xg != 0) return 1;
     const int cores = std::max(1, vf::device_gpu_cores());
-    const int splits = nax_nsplit_for_target(tr.n, tr.k, xg, tr.rot_in, cores + cores / 2);
+    const int splits = nax_mid_rows_unfused_nsplit_for(tr.n, tr.k, xg, tr.rot_in, cores);
     const int groups = tr.k / xg;
     const int g_max = (groups + splits - 1) / splits;
     constexpr size_t stage_bytes = 8u * 128u * 16u;
@@ -1894,6 +1932,232 @@ inline array nax_t6_rows(const TrellisLinearEntry& tr, const array& x, int kr,
         {{"N", n}, {"K", k}, {"S", segments}, {"NUM", num},
          {"NORM_BITS", std::bit_cast<int>(rscale_normalizer(tr.rot_in))}},
         std::nullopt, false, mx::Device::gpu)[0];
+}
+
+inline constexpr auto nax_t6_group_partial_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr float centre = as_type<float>(uint(CENTRE_BITS));
+    constexpr int S = K / XG, G = KR / XG, P = K / KR;
+    constexpr int N_TOTAL = N0 + N1 + N2 + N3;
+    constexpr int T0 = N0 / 64, T1 = N1 / 64, T2 = N2 / 64;
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int t = int(threadgroup_position_in_grid.x);
+    const int tile64 = t / P;
+    const int split = t % P;
+    const int k0 = split * KR;
+    const int dg = int(lane) >> 3, dt = int(lane) & 7;
+    const device uint* w_p = w0;
+    int local_tile64 = tile64;
+    if constexpr (PARTS >= 2) {
+        if (tile64 >= T0 && tile64 < T0 + T1) { w_p = w1; local_tile64 = tile64 - T0; }
+    }
+    if constexpr (PARTS >= 3) {
+        if (tile64 >= T0 + T1 && tile64 < T0 + T1 + T2) { w_p = w2; local_tile64 = tile64 - T0 - T1; }
+    }
+    if constexpr (PARTS >= 4) {
+        if (tile64 >= T0 + T1 + T2) { w_p = w3; local_tile64 = tile64 - T0 - T1 - T2; }
+    }
+    const int local_tile16 = local_tile64 * 4 + sg;
+    const int global_col16 = (tile64 * 4 + sg) * 16;
+    const device uint4* wrow = (const device uint4*)w_p + size_t(local_tile16) * size_t((K / 16) * 12);
+    threadgroup uint4 stage[4 * 128];
+    threadgroup uchar* b_sg = (threadgroup uchar*)(stage + 128 * sg);
+    auto words = trellis_load_nax_row_group<K, 48, 8, 4>(wrow, k0 / 16 + dt, dg, lane);
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using InputB = metal::tensor<threadgroup uchar, Extents, metal::tensor_inline>;
+    using InputA = metal::tensor<device half, Extents, metal::tensor_inline>;
+    InputB tb(b_sg, Extents(128, 16), Strides{1, 128});
+    InputA ta((device half*)xh, Extents(K, rows), Strides{1, K});
+    using SliceA = decltype(ta.template slice<128, metal::dynamic_extent>(0, 0));
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 16, 128, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto c0 = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
+    auto c1 = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
+    for (int g = 0; g < G; ++g) {
+        #pragma unroll
+        for (uint16_t i = 0; i < c0.get_capacity(); ++i) c0[i] = 0.0f;
+        if constexpr (TILE_M == 32) {
+            #pragma unroll
+            for (uint16_t i = 0; i < c1.get_capacity(); ++i) c1[i] = 0.0f;
+        }
+        for (int s = 0; s < XG / 128; ++s) {
+            const int kb = g * XG + s * 128;
+            #pragma unroll
+            for (int rl = 0; rl < 4; ++rl) {
+                uint4 v;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    v[q] = as_type<uint>(decode_quad<8, 4>(words, rl * 4 + q));
+                *(threadgroup uint4*)(b_sg + (dg * 4 + rl) * 128 + dt * 16) = v;
+            }
+            if (kb + 128 < KR) {
+                words = trellis_load_nax_row_group<K, 48, 8, 4>(wrow, (k0 + kb) / 16 + 8 + dt, dg, lane);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto a0 = ta.template slice<128, metal::dynamic_extent>(k0 + kb, 0);
+            op.run(a0, tb, c0);
+            if constexpr (TILE_M == 32) {
+                auto a1 = ta.template slice<128, metal::dynamic_extent>(k0 + kb, 16);
+                op.run(a1, tb, c1);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const int seg = split * G + g;
+        #pragma unroll
+        for (uint16_t i = 0; i < c0.get_capacity(); ++i) {
+            auto ij = c0.get_multidimensional_index(i);
+            const int m = int(ij[1]);
+            if (m < rows) {
+                const float v = (c0[i] * 64.0f) - (centre * xs[size_t(m) * size_t(S) + size_t(seg)]);
+                partial[(size_t(seg) * size_t(rows) + size_t(m)) * size_t(N_TOTAL) + size_t(global_col16 + int(ij[0]))] = v;
+            }
+        }
+        if constexpr (TILE_M == 32) {
+            #pragma unroll
+            for (uint16_t i = 0; i < c1.get_capacity(); ++i) {
+                auto ij = c1.get_multidimensional_index(i);
+                const int m = 16 + int(ij[1]);
+                if (m < rows) {
+                    const float v = (c1[i] * 64.0f) - (centre * xs[size_t(m) * size_t(S) + size_t(seg)]);
+                    partial[(size_t(seg) * size_t(rows) + size_t(m)) * size_t(N_TOTAL) + size_t(global_col16 + int(ij[0]))] = v;
+                }
+            }
+        }
+    }
+)metal";
+
+inline std::string nax_t6_group_finish_source(int parts) {
+    std::string src = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int N_TOTAL = N0 + N1 + N2 + N3;
+    constexpr int B_TOTAL = N_TOTAL / 128;
+    constexpr int B0 = N0 / 128, B1 = N1 / 128, B2 = N2 / 128;
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int idx = int(threadgroup_position_in_grid.x) * 8 + sg;
+    const int m = idx / B_TOTAL;
+    if (m >= rows) return;
+    const int blk128 = idx % B_TOTAL;
+    const device float* rs_p = r0;
+    const device uint* signs_p = s0 + K / 32;
+    device bfloat* y_p = y0;
+    int n_p = N0;
+    int local_blk128 = blk128;
+)metal";
+    if (parts >= 2) {
+        src += "    if (blk128 >= B0 && blk128 < B0 + B1) { rs_p = r1; signs_p = s1 + K / 32; y_p = y1; n_p = N1; local_blk128 = blk128 - B0; }\n";
+    }
+    if (parts >= 3) {
+        src += "    else if (blk128 >= B0 + B1 && blk128 < B0 + B1 + B2) { rs_p = r2; signs_p = s2 + K / 32; y_p = y2; n_p = N2; local_blk128 = blk128 - B0 - B1; }\n";
+    }
+    if (parts >= 4) {
+        src += "    else if (blk128 >= B0 + B1 + B2) { rs_p = r3; signs_p = s3 + K / 32; y_p = y3; n_p = N3; local_blk128 = blk128 - B0 - B1 - B2; }\n";
+    }
+    src += R"metal(
+    const int global_n = blk128 * 128 + int(lane) * 4;
+    const int local_n = local_blk128 * 128 + int(lane) * 4;
+    const float norm = as_type<float>(uint(NORM_BITS));
+    float4 acc = float4(0.0f);
+    for (int g = 0; g < S; ++g) {
+        acc = acc + *(const device float4*)(partial + (size_t(g) * size_t(rows) + size_t(m)) * size_t(N_TOTAL) + size_t(global_n));
+    }
+    float v[4];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) v[c] = acc[c] * (rs_p[local_n + c] * norm);
+    fwht128_simd(v, lane);
+    bfloat4 out;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        out[c] = as_type<bfloat>(ushort(f2bf(with_sign(v[c], signs_p, local_n + c))));
+    }
+    *(device packed_bfloat4*)(y_p + size_t(m) * size_t(n_p) + size_t(local_n)) = packed_bfloat4(out);
+)metal";
+    return src;
+}
+
+inline int nax_t6_group_split_k(const TrellisLinearEntry& first, int n_total, int rows) {
+    if (!nax_t6_sibling_group_enabled() || first.code != TrellisCode::T6 ||
+        first.grouped_words || rows < 1 || rows > nax_group_max_rows ||
+        n_total <= 0 || n_total > 5120 || n_total % 128 != 0) {
+        return 0;
+    }
+    if (first.k == 5120 && first.rot_in == 1024) return 512;
+    if (first.k == 8192 && first.rot_in == 4096) {
+        return rows > 10 && vf::device_gpu_cores() <= 32 ? 0 : 1024;
+    }
+    if (first.k == 2304 && first.rot_in == 256) return 256;
+    return 0;
+}
+
+inline std::vector<array> nax_t6_rows_group(
+    std::span<const TrellisLinearEntry* const> entries, const array& flat, int kr,
+    const std::vector<array>* shared_rotated = nullptr) {
+    static const auto project = vf::metal_kernel(
+        "trellis_nax_t6_group_partial", {"w0", "w1", "w2", "w3", "xh", "xs", "rows"}, {"partial"},
+        nax_t6_group_partial_source,
+        std::string("#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
+            codes_header + nax_rows_header);
+    static const std::string finish_header = std::string(signs_header) + codes_header + nax_rows_header;
+    static const auto reduce2 = vf::metal_kernel(
+        "trellis_nax_t6_group_finish2", {"partial", "r0", "s0", "r1", "s1", "r2", "s2", "r3", "s3", "rows"},
+        {"y0", "y1"}, nax_t6_group_finish_source(2), finish_header);
+    static const auto reduce3 = vf::metal_kernel(
+        "trellis_nax_t6_group_finish3", {"partial", "r0", "s0", "r1", "s1", "r2", "s2", "r3", "s3", "rows"},
+        {"y0", "y1", "y2"}, nax_t6_group_finish_source(3), finish_header);
+    static const auto reduce4 = vf::metal_kernel(
+        "trellis_nax_t6_group_finish4", {"partial", "r0", "s0", "r1", "s1", "r2", "s2", "r3", "s3", "rows"},
+        {"y0", "y1", "y2", "y3"}, nax_t6_group_finish_source(4), finish_header);
+
+    const int parts = static_cast<int>(entries.size());
+    const auto& first = *entries[0];
+    const int k = first.k;
+    const int rows = flat.shape(0);
+    const int xg = rotation_group(first.rot_in);
+    const int segments = k / xg;
+    const int tile_m = rows > nax_tile_rows ? 32 : 16;
+    std::array<int, 4> ns{0, 0, 0, 0};
+    int n_total = 0;
+    for (int p = 0; p < parts; ++p) {
+        ns[static_cast<size_t>(p)] = entries[static_cast<size_t>(p)]->n;
+        n_total += ns[static_cast<size_t>(p)];
+    }
+    const auto& e0 = *entries[0];
+    const auto& e1 = *entries[1];
+    const auto& e2 = parts >= 3 ? *entries[2] : e0;
+    const auto& e3 = parts >= 4 ? *entries[3] : e0;
+    std::optional<std::vector<array>> local_rot;
+    const auto& rot = shared_rotated != nullptr ? *shared_rotated : *(local_rot = rotate(first, flat));
+    const auto partial = project(
+        {e0.words, e1.words, e2.words, e3.words, rot[0], rot[1], array(rows)},
+        {{segments, rows, n_total}}, {mx::float32},
+        {(n_total / 64) * (k / kr) * 128, 1, 1}, {128, 1, 1},
+        {{"PARTS", parts}, {"N0", ns[0]}, {"N1", ns[1]}, {"N2", ns[2]}, {"N3", ns[3]},
+         {"K", k}, {"KR", kr}, {"XG", xg}, {"TILE_M", tile_m},
+         {"CENTRE_BITS", std::bit_cast<int>(parameters(first.code).centre)}},
+        std::nullopt, false, mx::Device::gpu)[0];
+
+    std::vector<mx::Shape> out_shapes;
+    std::vector<mx::Dtype> out_dtypes;
+    out_shapes.reserve(static_cast<size_t>(parts));
+    out_dtypes.reserve(static_cast<size_t>(parts));
+    for (int p = 0; p < parts; ++p) {
+        out_shapes.push_back({rows, ns[static_cast<size_t>(p)]});
+        out_dtypes.push_back(mx::bfloat16);
+    }
+    const int finish_tgs = (rows * (n_total / 128) + 7) / 8;
+    const auto& reduce = parts == 2 ? reduce2 : (parts == 3 ? reduce3 : reduce4);
+    return reduce(
+        {partial, e0.rscale, e0.signs_concat, e1.rscale, e1.signs_concat,
+         e2.rscale, e2.signs_concat, e3.rscale, e3.signs_concat, array(rows)},
+        out_shapes, out_dtypes, {finish_tgs * 256, 1, 1}, {256, 1, 1},
+        {{"PARTS", parts}, {"N0", ns[0]}, {"N1", ns[1]}, {"N2", ns[2]}, {"N3", ns[3]},
+         {"K", k}, {"S", segments},
+         {"NORM_BITS", std::bit_cast<int>(rscale_normalizer(first.rot_in))}},
+        std::nullopt, false, mx::Device::gpu);
 }
 
 inline array nax_rows(const TrellisLinearEntry& tr, const array& x,
@@ -4782,6 +5046,7 @@ inline std::optional<std::vector<array>> nax_rows_group(
     if (xg <= 0 || first.k % xg != 0) return std::nullopt;
     std::array<int, 4> ns{0, 0, 0, 0};
     int n_total = 0;
+    bool any_grouped_words = false;
     for (int p = 0; p < parts; ++p) {
         const auto& e = *entries[static_cast<size_t>(p)];
         if (e.n <= 0 || e.code != first.code || e.k != first.k || e.rot_in != first.rot_in ||
@@ -4791,8 +5056,16 @@ inline std::optional<std::vector<array>> nax_rows_group(
         if (n_total > std::numeric_limits<int>::max() - e.n) {
             return std::nullopt;
         }
+        if (e.grouped_words) any_grouped_words = true;
         ns[static_cast<size_t>(p)] = e.n;
         n_total += e.n;
+    }
+    if (!any_grouped_words) {
+        if (const int kr = nax_t6_group_split_k(first, n_total, rows)) {
+            if (rows > nax_tile_rows && rotated == nullptr) return std::nullopt;
+            ++nax_sibling_group_calls;
+            return nax_t6_rows_group(entries, flat, kr, rotated);
+        }
     }
     const int s_total = first.k / xg;
     const int legacy = nax_nsplit_legacy(first);
@@ -4801,7 +5074,7 @@ inline std::optional<std::vector<array>> nax_rows_group(
         ? (nax_adaptive_nsplit_enabled()
                ? std::max(legacy, nax_nsplit_for(n_total, first.k, xg, first.rot_in))
                : legacy)
-        : nax_nsplit_for_target(n_total, first.k, xg, first.rot_in, cores + cores / 2);
+        : nax_mid_rows_unfused_nsplit_for(n_total, first.k, xg, first.rot_in, cores);
     const int g_max = (s_total + splits - 1) / splits;
     const int m_cap = nax_group_row_bucket(rows);
     const bool fused = (rows <= nax_tile_rows) && (rotated == nullptr) &&
@@ -4951,6 +5224,7 @@ inline std::vector<array> project_siblings(
             return *shared_rotated;
         };
         // Partition sign_group into same-code subgroups (mixed-code subgroup stacking).
+        std::vector<std::vector<size_t>> code_groups;
         std::vector<bool> sub_done(sign_group.size(), false);
         for (size_t a = 0; a < sign_group.size(); ++a) {
             if (sub_done[a]) continue;
@@ -4964,6 +5238,9 @@ inline std::vector<array> project_siblings(
                     sub_done[b] = true;
                 }
             }
+            code_groups.push_back(std::move(code_sub));
+        }
+        for (const auto& code_sub : code_groups) {
             size_t pos = 0;
             while (pos < code_sub.size()) {
                 const size_t rem = code_sub.size() - pos;
@@ -4971,11 +5248,19 @@ inline std::vector<array> project_siblings(
                 if (chunk_len >= 2) {
                     std::vector<const TrellisLinearEntry*> chunk_entries;
                     chunk_entries.reserve(chunk_len);
+                    int chunk_n_total = 0;
                     for (size_t t = 0; t < chunk_len; ++t) {
-                        chunk_entries.push_back(entries[code_sub[pos + t]]);
+                        const auto* e = entries[code_sub[pos + t]];
+                        chunk_entries.push_back(e);
+                        chunk_n_total += e->n;
                     }
-                    auto grouped = nax_rows_group(chunk_entries, flat, nullptr);
-                    if (!grouped) {
+                    const bool share_t6_rot =
+                        code_groups.size() > 1 && chunk_entries[0]->code == TrellisCode::T6 &&
+                        nax_t6_group_split_k(*chunk_entries[0], chunk_n_total, rows) > 0;
+                    auto grouped = share_t6_rot
+                        ? nax_rows_group(chunk_entries, flat, &get_rotated())
+                        : nax_rows_group(chunk_entries, flat, nullptr);
+                    if (!grouped && !share_t6_rot) {
                         grouped = nax_rows_group(chunk_entries, flat, &get_rotated());
                     }
                     if (grouped) {
