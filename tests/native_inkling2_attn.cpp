@@ -46,6 +46,30 @@ void check(bool cond, const std::string& msg) {
     }
 }
 
+struct EnvGuard {
+    const char* name;
+    bool had_prev = false;
+    std::string prev;
+    EnvGuard(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(name)) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+    ~EnvGuard() {
+        if (had_prev) {
+            setenv(name, prev.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
 Array rand_f32(const mx::Shape& shape, std::mt19937& rng, float scale = 0.25f) {
     size_t count = 1;
     for (int d : shape) count *= static_cast<size_t>(d);
@@ -1519,6 +1543,62 @@ void test_global_decode_pipe() {
     using namespace attn_decode_detail;
     constexpr int heads = 24, kv_heads = 8, hd = 128, d_rel = 16;
     constexpr int page_rows = 4096, extent = 1024, max_pages = 64;
+    constexpr const char* kPipeEnv = "VESPERFORGE_INKLING2_GLOBAL_DECODE_PIPE";
+    constexpr size_t kGiB = 1024ull * 1024 * 1024;
+    constexpr size_t kLowBytes = 48ull * 1024 * 1024;
+    constexpr size_t kHighBytes = 256ull * 1024 * 1024;
+    constexpr size_t kTightWs = 36ull * kGiB;
+
+    // 1. Tri-state env switch x working_set_bytes threshold matrix.
+    const auto threshold_query = mx::zeros({1, 1, 60}, mx::bfloat16);
+    const auto q_1m_t3 = mx::zeros({3, heads, hd}, mx::bfloat16);
+    constexpr int threshold_48m = static_cast<int>(kLowBytes / 256);
+    constexpr int threshold_256m = static_cast<int>(kHighBytes / 256);
+    constexpr int splits_1m_t3 = 3914;  // 148.8 MiB temp buffer (48 MiB < 148.8 MiB < 256 MiB)
+    const std::array<size_t, 6> working_sets{
+        0, 24 * kGiB, kTightWs - 1, kTightWs, 48 * kGiB, 192 * kGiB};
+    const std::array<std::pair<const char*, int>, 4> env_modes{{
+        {"0", 0}, {"1", 1}, {nullptr, -1}, {"auto", -1}
+    }};
+    for (const auto& [env_val, expected_mode] : env_modes) {
+        EnvGuard guard(kPipeEnv, env_val);
+        check(global_decode_pipe_mode() == expected_mode, "global_decode_pipe_mode mismatch");
+        for (size_t ws : working_sets) {
+            const size_t expected_min =
+                (expected_mode == 1 || (expected_mode < 0 && ws > 0 && ws < kTightWs))
+                    ? kLowBytes
+                    : kHighBytes;
+            check(global_decode_pipe_min_bytes(expected_mode, ws) == expected_min,
+                  "global_decode_pipe_min_bytes mismatch");
+            const auto tag = " mode=" + std::to_string(expected_mode) + " ws=" + std::to_string(ws);
+            if (expected_mode == 0) {
+                check(bound_global_decode_group_size(threshold_query, 60, threshold_48m, 128, ws) == 0,
+                      "mode=0 must disable pipe at 48 MiB" + tag);
+                check(bound_global_decode_group_size(threshold_query, 60, threshold_256m, 128, ws) == 0,
+                      "mode=0 must disable pipe at 256 MiB" + tag);
+                check(bound_global_decode_group_size(q_1m_t3, hd, splits_1m_t3, 32, ws) == 0,
+                      "mode=0 must disable pipe at 1:1M t=3" + tag);
+            } else if (expected_min == kLowBytes) {
+                check(bound_global_decode_group_size(threshold_query, 60, threshold_48m - 1, 128, ws) == 0,
+                      "global decode chained below 48 MiB" + tag);
+                check(bound_global_decode_group_size(threshold_query, 60, threshold_48m, 128, ws) == 22,
+                      "global decode missed inclusive 48 MiB threshold" + tag);
+                check(bound_global_decode_group_size(q_1m_t3, hd, splits_1m_t3, 32, ws) == 6,
+                      "1:1M t=3 must chain under 48 MiB threshold" + tag);
+            } else {
+                check(bound_global_decode_group_size(threshold_query, 60, threshold_48m, 128, ws) == 0,
+                      "global decode chained at 48 MiB under 256 MiB threshold" + tag);
+                check(bound_global_decode_group_size(threshold_query, 60, threshold_256m - 1, 128, ws) == 0,
+                      "global decode chained below 256 MiB" + tag);
+                check(bound_global_decode_group_size(threshold_query, 60, threshold_256m, 128, ws) == 22,
+                      "global decode missed inclusive 256 MiB threshold" + tag);
+                check(bound_global_decode_group_size(q_1m_t3, hd, splits_1m_t3, 32, ws) == 0,
+                      "1:1M t=3 must stay unchained at >=36 GiB working set" + tag);
+            }
+        }
+    }
+
+    // 2. End-to-end 0-ULP parity and fence count checks across PIPE="1", auto, and PIPE="0".
     std::mt19937 rng(572);
     const auto rel = rand_bf16({extent, d_rel}, rng);
     PagedKvPool pool(kv_heads, hd, page_rows, max_pages * page_rows);
@@ -1531,56 +1611,104 @@ void test_global_decode_pipe() {
         const auto& page = pool.raw_page(i);
         mx::eval(page.k, page.v);
     }
-    for (int width : {1, 4}) {
-        const int t = width == 1 ? 8 : 4;
-        const int rows = width * t;
-        const int q_elements = rows * heads * hd;
-        const auto backing = rand_bf16({q_elements + 2}, rng);
-        const auto q = mx::reshape(mx::slice(backing, {2}, {q_elements + 2}), {rows, heads, hd});
-        const auto r = rand_bf16({rows, heads, d_rel}, rng);
-        const auto sink = rand_f32({rows, heads}, rng);
-        mx::eval(q, r, sink, rel);
-        check(q.offset() == 4, "global decode query must retain its 4-byte offset");
-        const std::vector<const PagedKvPool*> sources(width, &pool);
-        for (int pages : {1, 8, 16, 17, 33, 64}) {
-            const int context = pages * page_rows;
-            const std::vector<int> starts(width, context - t), lengths(width, context);
-            const auto run = [&] {
-                return inkling2_global_attention_batch(q, r, sink, rel, sources, starts, lengths,
-                                                       extent, hd, d_rel);
-            };
-            global_decode_pipe_enabled = false;
-            const auto expected = run();
-            global_decode_pipe_enabled = true;
-            const auto fences = global_decode_pipe_fences;
-            const auto actual = run();
-            const uint64_t expected_fences = width == 1 ? (pages == 33 ? 2 : pages == 64 ? 3 : 0)
-                                                       : (pages == 64 ? 12 : 0);
-            const auto label = " pages=" + std::to_string(pages) + " width=" + std::to_string(width);
-            check(global_decode_pipe_fences - fences == expected_fences, "global decode wait count" + label);
-            check(bits_equal(actual, expected), "global decode pipe changed output bits" + label);
+    {
+        EnvGuard force_low(kPipeEnv, "1");
+        for (int width : {1, 4}) {
+            const int t = width == 1 ? 8 : 4;
+            const int rows = width * t;
+            const int q_elements = rows * heads * hd;
+            const auto backing = rand_bf16({q_elements + 2}, rng);
+            const auto q = mx::reshape(mx::slice(backing, {2}, {q_elements + 2}), {rows, heads, hd});
+            const auto r = rand_bf16({rows, heads, d_rel}, rng);
+            const auto sink = rand_f32({rows, heads}, rng);
+            mx::eval(q, r, sink, rel);
+            check(q.offset() == 4, "global decode query must retain its 4-byte offset");
+            const std::vector<const PagedKvPool*> sources(width, &pool);
+            for (int pages : {1, 8, 16, 17, 33, 64}) {
+                const int context = pages * page_rows;
+                const std::vector<int> starts(width, context - t), lengths(width, context);
+                const auto run = [&] {
+                    return inkling2_global_attention_batch(q, r, sink, rel, sources, starts, lengths,
+                                                           extent, hd, d_rel);
+                };
+                global_decode_pipe_enabled = false;
+                const auto expected = run();
+                global_decode_pipe_enabled = true;
+                const auto fences = global_decode_pipe_fences;
+                const auto actual = run();
+                const uint64_t expected_fences = width == 1 ? (pages == 33 ? 2 : pages == 64 ? 3 : 0)
+                                                            : (pages == 64 ? 12 : 0);
+                const auto label = " pages=" + std::to_string(pages) + " width=" + std::to_string(width);
+                check(global_decode_pipe_fences - fences == expected_fences, "global decode wait count" + label);
+                check(bits_equal(actual, expected), "global decode pipe changed output bits" + label);
+            }
         }
     }
 
-    // Use exactly 256 bytes per split to exercise the inclusive byte threshold.
-    const auto threshold_query = mx::zeros({1, 1, 60}, mx::bfloat16);
-    constexpr int threshold_splits = 48 * 1024 * 1024 / 256;
-    check(bound_global_decode_group_size(threshold_query, 60, threshold_splits - 1, 128) == 0,
-          "global decode chained below 48 MiB");
-    check(bound_global_decode_group_size(threshold_query, 60, threshold_splits, 128) == 22,
-          "global decode missed the inclusive 48 MiB threshold");
-    const auto empty_query = mx::zeros({0, heads, hd}, mx::bfloat16);
-    const auto empty_sink = mx::zeros({0, heads}, mx::float32);
-    const auto fences = global_decode_pipe_fences;
-    mx::set_default_device(mx::Device::cpu);
-    check(bound_global_decode_group_size(threshold_query, 60, threshold_splits, 128) == 0,
-          "CPU decode must use the lazy path");
-    BoundGlobalDecodeMerge empty(empty_query, empty_sink, hd, threshold_splits, 128);
-    check(empty.finish().size() == 0 && global_decode_pipe_fences == fences,
-          "empty decode must finish without a GPU fence");
-    mx::set_default_device(mx::Device::gpu);
-    check(bound_global_decode_group_size(empty_query, hd, threshold_splits, 128) == 0,
-          "empty GPU query must bypass chaining");
+    // Verify width=1, t=8, pages=64 (< 256 MiB) uses 0 fences in auto (>= 36 GiB) and PIPE="0"
+    // while matching PIPE="1" and global_decode_pipe_enabled=false at 0 ULP.
+    {
+        constexpr int t = 8;
+        const int context = max_pages * page_rows;
+        const auto q = rand_bf16({t, heads, hd}, rng);
+        const auto r = rand_bf16({t, heads, d_rel}, rng);
+        const auto sink = rand_f32({t, heads}, rng);
+        mx::eval(q, r, sink);
+        const std::vector<const PagedKvPool*> sources{&pool};
+        const std::vector<int> starts{context - t}, lengths{context};
+        const auto run = [&] {
+            return inkling2_global_attention_batch(q, r, sink, rel, sources, starts, lengths,
+                                                   extent, hd, d_rel);
+        };
+        global_decode_pipe_enabled = false;
+        const auto ref_disabled = run();
+        global_decode_pipe_enabled = true;
+
+        Array ref_pipe1 = ref_disabled;
+        {
+            EnvGuard g1(kPipeEnv, "1");
+            const auto f0 = global_decode_pipe_fences;
+            ref_pipe1 = run();
+            check(global_decode_pipe_fences - f0 == 3, "PIPE=1 must emit 3 fences at w=1 t=8 pages=64");
+            check(bits_equal(ref_pipe1, ref_disabled), "PIPE=1 must match disabled at 0 ULP");
+        }
+        {
+            EnvGuard g0(kPipeEnv, "0");
+            const auto f0 = global_decode_pipe_fences;
+            const auto out0 = run();
+            check(global_decode_pipe_fences - f0 == 0, "PIPE=0 must emit 0 fences at w=1 t=8 pages=64");
+            check(bits_equal(out0, ref_pipe1) && bits_equal(out0, ref_disabled),
+                  "PIPE=0 must match PIPE=1 and disabled at 0 ULP");
+        }
+        {
+            EnvGuard ga(kPipeEnv, nullptr);
+            const auto f0 = global_decode_pipe_fences;
+            const auto out_auto = run();
+            const size_t host_ws = global_decode_working_set_bytes();
+            const uint64_t expected_auto_fences = (host_ws > 0 && host_ws < kTightWs) ? 3 : 0;
+            check(global_decode_pipe_fences - f0 == expected_auto_fences,
+                  "auto mode fence count mismatch at w=1 t=8 pages=64");
+            check(bits_equal(out_auto, ref_pipe1) && bits_equal(out_auto, ref_disabled),
+                  "auto mode must match PIPE=1 and disabled at 0 ULP");
+        }
+    }
+
+    // 3. CPU and empty-query guards.
+    {
+        EnvGuard force_low(kPipeEnv, "1");
+        const auto empty_query = mx::zeros({0, heads, hd}, mx::bfloat16);
+        const auto empty_sink = mx::zeros({0, heads}, mx::float32);
+        const auto fences = global_decode_pipe_fences;
+        mx::set_default_device(mx::Device::cpu);
+        check(bound_global_decode_group_size(threshold_query, 60, threshold_48m, 128) == 0,
+              "CPU decode must use the lazy path");
+        BoundGlobalDecodeMerge empty(empty_query, empty_sink, hd, threshold_48m, 128);
+        check(empty.finish().size() == 0 && global_decode_pipe_fences == fences,
+              "empty decode must finish without a GPU fence");
+        mx::set_default_device(mx::Device::gpu);
+        check(bound_global_decode_group_size(empty_query, hd, threshold_48m, 128) == 0,
+              "empty GPU query must bypass chaining");
+    }
     std::cout << "PASS: global_decode_pipe (max_ulp=0)\n";
 }
 
@@ -1606,7 +1734,7 @@ void test_global_pipe_special_rows() {
         poisoned.emplace_back(normal.data(), mx::Shape{1, 1, heads, stride}, mx::float32);
     }
     const auto reference = merge_bound_partials(poisoned, sink, 1, heads, hd);
-    BoundGlobalDecodeMerge merge(q, sink, hd, 60000, poisoned.size());
+    BoundGlobalDecodeMerge merge(q, sink, hd, 320000, poisoned.size());
     const auto fences = global_decode_pipe_fences;
     for (const auto& part : poisoned) {
         merge.query();
@@ -2896,9 +3024,169 @@ void run_nax_remote_probe() {
     }
 }
 
+void run_global_decode_pipe_bench() {
+    using namespace attn_decode_detail;
+    constexpr int heads = 24, kv_heads = 8, dim = 128, d_rel = 16, extent = 1024;
+    constexpr int page_rows = kDefaultKvPageRows;
+    constexpr const char* kPipeEnv = "VESPERFORGE_INKLING2_GLOBAL_DECODE_PIPE";
+    constexpr int kAbbaRounds = 8;
+    constexpr int kWarmupSteps = 2;
+
+    mx::random::seed(6320);
+    const auto random_bf16 = [](const mx::Shape& shape) {
+        return mx::random::uniform(-0.2f, 0.2f, shape, mx::bfloat16);
+    };
+    const auto rel = random_bf16({extent, d_rel});
+    mx::eval(rel);
+
+    struct Cell {
+        const char* name;
+        int width;
+        int pages;
+        int t_len;
+        int visits;
+    };
+    const std::array<Cell, 4> cells{{
+        {"C1_1M_t3", 1, 245, 3, 8},
+        {"C2_512K_t3", 1, 128, 3, 8},
+        {"C3_256K_t8", 1, 64, 8, 8},
+        {"C4_4x200K_t4", 4, 49, 4, 4},
+    }};
+
+    std::printf("# working_set_bytes=%zu\n", global_decode_working_set_bytes());
+    std::printf("cell,width,pages,t_len,visits,fences_a,fences_b,zero_ulp,"
+                "a_median_ms,b_median_ms,a_mean_ms,b_mean_ms,speedup_pct,"
+                "peak_a_bytes,peak_b_bytes,delta_peak_bytes,temp_a_bytes,temp_b_bytes\n");
+    std::fflush(stdout);
+
+    for (const auto& cell : cells) {
+        const int context = cell.pages * page_rows;
+        const int layers = 2;
+        std::vector<PagedKvPool> pools;
+        pools.reserve(static_cast<size_t>(layers * cell.width));
+        for (int i = 0; i < layers * cell.width; ++i) {
+            pools.emplace_back(kv_heads, dim, page_rows, context);
+            for (int pos = 0; pos < context; pos += page_rows) {
+                const int rows = std::min(page_rows, context - pos);
+                pools.back().append(random_bf16({rows, kv_heads, dim}),
+                                    random_bf16({rows, kv_heads, dim}));
+                const auto& page = pools.back().raw_page(static_cast<size_t>(pos / page_rows));
+                mx::eval({page.k, page.v});
+            }
+        }
+        const int rows = cell.width * cell.t_len;
+        const auto q = random_bf16({rows, heads, dim});
+        const auto r = random_bf16({rows, heads, d_rel});
+        const auto sink = mx::astype(random_bf16({rows, heads}), mx::float32);
+        mx::eval({q, r, sink});
+        mx::synchronize();
+
+        const std::vector<int> starts(static_cast<size_t>(cell.width), context - cell.t_len);
+        const std::vector<int> lengths(static_cast<size_t>(cell.width), context);
+
+        const auto run_step = [&](const char* env_val, uint64_t* fence_delta) -> std::vector<Array> {
+            EnvGuard guard(kPipeEnv, env_val);
+            const uint64_t f0 = global_decode_pipe_fences;
+            std::vector<Array> outs;
+            outs.reserve(static_cast<size_t>(cell.visits));
+            for (int v = 0; v < cell.visits; ++v) {
+                const int layer = v % layers;
+                std::vector<const PagedKvPool*> sources;
+                sources.reserve(static_cast<size_t>(cell.width));
+                for (int lane = 0; lane < cell.width; ++lane) {
+                    sources.push_back(&pools[static_cast<size_t>(layer * cell.width + lane)]);
+                }
+                const Array q_in = outs.empty() ? q : mx::depends({q}, {outs.back()})[0];
+                outs.push_back(inkling2_global_attention_batch(
+                    q_in, r, sink, rel, sources, starts, lengths, extent, dim, d_rel));
+            }
+            mx::eval(outs.back());
+            mx::synchronize();
+            if (fence_delta) *fence_delta = global_decode_pipe_fences - f0;
+            return outs;
+        };
+
+        // Warmup + 0-ULP + fence count verification.
+        uint64_t fences_a = 0, fences_b = 0;
+        for (int w = 0; w < kWarmupSteps; ++w) {
+            (void)run_step("1", nullptr);
+            (void)run_step(nullptr, nullptr);
+        }
+        const auto outs_a = run_step("1", &fences_a);
+        const auto outs_b = run_step(nullptr, &fences_b);
+        bool exact = outs_a.size() == outs_b.size();
+        for (size_t i = 0; exact && i < outs_a.size(); ++i) {
+            exact = bits_equal(outs_a[i], outs_b[i]);
+        }
+        check(exact, std::string("bench-global-decode-pipe 0-ULP mismatch on ") + cell.name);
+
+        // Peak memory check for A (PIPE="1") vs B (auto/unset).
+        const auto measure_peak = [&](const char* env_val, size_t& peak_out, size_t& temp_out) {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const size_t base = mx::get_active_memory();
+            {
+                auto outs = run_step(env_val, nullptr);
+                (void)outs;
+            }
+            mx::synchronize();
+            peak_out = mx::get_peak_memory();
+            temp_out = peak_out > base ? peak_out - base : 0;
+            mx::clear_cache();
+        };
+        size_t peak_a = 0, temp_a = 0, peak_b = 0, temp_b = 0;
+        measure_peak("1", peak_a, temp_a);
+        measure_peak(nullptr, peak_b, temp_b);
+
+        // 8 x ABBA timing.
+        const auto time_step = [&](const char* env_val) -> double {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)run_step(env_val, nullptr);
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                .count();
+        };
+        std::vector<double> samples_a, samples_b;
+        samples_a.reserve(static_cast<size_t>(kAbbaRounds * 2));
+        samples_b.reserve(static_cast<size_t>(kAbbaRounds * 2));
+        for (int round = 0; round < kAbbaRounds; ++round) {
+            samples_a.push_back(time_step("1"));
+            samples_b.push_back(time_step(nullptr));
+            samples_b.push_back(time_step(nullptr));
+            samples_a.push_back(time_step("1"));
+        }
+        auto median = [](std::vector<double> v) {
+            std::sort(v.begin(), v.end());
+            const size_t n = v.size();
+            return (n % 2 == 0) ? 0.5 * (v[n / 2 - 1] + v[n / 2]) : v[n / 2];
+        };
+        auto mean = [](const std::vector<double>& v) {
+            double s = 0.0;
+            for (double x : v) s += x;
+            return s / static_cast<double>(v.size());
+        };
+        const double a_med = median(samples_a);
+        const double b_med = median(samples_b);
+        const double a_avg = mean(samples_a);
+        const double b_avg = mean(samples_b);
+        const double speedup_pct = (a_med / std::max(b_med, 1e-9) - 1.0) * 100.0;
+        const int64_t delta_peak = static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_a);
+
+        std::printf("%s,%d,%d,%d,%d,%llu,%llu,%d,%.3f,%.3f,%.3f,%.3f,%+.2f,%zu,%zu,%lld,%zu,%zu\n",
+                    cell.name, cell.width, cell.pages, cell.t_len, cell.visits,
+                    static_cast<unsigned long long>(fences_a),
+                    static_cast<unsigned long long>(fences_b),
+                    exact ? 1 : 0, a_med, b_med, a_avg, b_avg, speedup_pct,
+                    peak_a, peak_b, static_cast<long long>(delta_peak), temp_a, temp_b);
+        std::fflush(stdout);
+    }
+}
+
 int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     bool global_probe = false;
+    bool bench_global_decode_pipe = false;
     bool prefill_remote_probe = false;
     bool nax_remote_probe = false;
     bool mtp_probe = false;
@@ -2908,11 +3196,16 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--mtp-probe") == 0) mtp_probe = true;
         if (std::strcmp(argv[i], "--global-probe") == 0) global_probe = true;
+        if (std::strcmp(argv[i], "--bench-global-decode-pipe") == 0) bench_global_decode_pipe = true;
         if (std::strcmp(argv[i], "--prefill-remote-probe") == 0) prefill_remote_probe = true;
         if (std::strcmp(argv[i], "--nax-remote-probe") == 0) nax_remote_probe = true;
         if (std::strcmp(argv[i], "--1m") == 0) long_context = true;
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
         if (std::strcmp(argv[i], "--200k") == 0) include_200k = true;
+    }
+    if (bench_global_decode_pipe) {
+        run_global_decode_pipe_bench();
+        return 0;
     }
     if (mtp_probe) {
         run_mtp_window_probe();

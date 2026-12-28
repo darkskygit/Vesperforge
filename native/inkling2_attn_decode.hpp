@@ -28,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace vf::inkling2 {
@@ -1319,12 +1320,52 @@ inline Array merge_bound_partials(const std::vector<Array>& partials, const Arra
 inline thread_local bool global_decode_pipe_enabled = true;
 inline thread_local uint64_t global_decode_pipe_fences = 0;
 
-inline size_t bound_global_decode_group_size(const Array& q, int head_dim, int splits, size_t batches) {
-    constexpr size_t min_temp_bytes = 48 * 1024 * 1024;
+// Set VESPERFORGE_INKLING2_GLOBAL_DECODE_PIPE=0 to disable decode pipe chaining
+// or =1 to force the 48 MiB threshold for A/B runs. Unset uses the working-set default.
+inline int global_decode_pipe_mode() {
+    const char* setting = std::getenv("VESPERFORGE_INKLING2_GLOBAL_DECODE_PIPE");
+    if (!setting || setting[0] == '\0') return -1;
+    const std::string_view view(setting);
+    if (view == "0") return 0;
+    if (view == "1") return 1;
+    return -1;
+}
+
+inline size_t global_decode_working_set_bytes() {
+    static const size_t cached = []() -> size_t {
+        try {
+            if (!mx::metal::is_available()) return 0;
+            const auto& info = mx::device_info(mx::Device::gpu);
+            const auto it = info.find("max_recommended_working_set_size");
+            if (it == info.end() || !std::holds_alternative<size_t>(it->second)) return 0;
+            return std::get<size_t>(it->second);
+        } catch (...) {
+            return 0;
+        }
+    }();
+    return cached;
+}
+
+inline constexpr size_t global_decode_pipe_min_bytes(int mode, size_t working_set_bytes) {
+    constexpr size_t kLowBytes = 48ull * 1024 * 1024;
+    constexpr size_t kHighBytes = 256ull * 1024 * 1024;
+    constexpr size_t kTightWorkingSetBytes = 36ull * 1024 * 1024 * 1024;
+    if (mode == 1) return kLowBytes;
+    if (mode < 0 && working_set_bytes > 0 && working_set_bytes < kTightWorkingSetBytes) {
+        return kLowBytes;
+    }
+    return kHighBytes;
+}
+
+inline size_t bound_global_decode_group_size(
+    const Array& q, int head_dim, int splits, size_t batches,
+    size_t working_set_bytes = global_decode_working_set_bytes()) {
+    const int mode = global_decode_pipe_mode();
+    const size_t min_temp_bytes = global_decode_pipe_min_bytes(mode, working_set_bytes);
     const size_t temp_bytes = static_cast<size_t>(splits) * q.shape(0) * q.shape(1) *
                               (head_dim + 4) * sizeof(float);
-    if (!global_decode_pipe_enabled || q.size() == 0 || mx::default_device() != mx::Device::gpu ||
-        temp_bytes < min_temp_bytes) {
+    if (!global_decode_pipe_enabled || mode == 0 || q.size() == 0 ||
+        mx::default_device() != mx::Device::gpu || temp_bytes < min_temp_bytes) {
         return 0;
     }
     return std::clamp((batches + 5) / 6, size_t{4}, kBoundMergeBuffers);
@@ -1333,9 +1374,8 @@ inline size_t bound_global_decode_group_size(const Array& q, int head_dim, int s
 class BoundGlobalDecodeMerge {
 public:
     BoundGlobalDecodeMerge(const Array& q, const Array& sink, int head_dim,
-                           int splits, size_t batches, std::optional<Array>* lane_tail = nullptr,
-                           bool defer_tail = false)
-        : q_(q), sink_(sink), head_dim_(head_dim), lane_tail_(lane_tail), defer_tail_(defer_tail),
+                           int splits, size_t batches)
+        : q_(q), sink_(sink), head_dim_(head_dim),
           group_size_(bound_global_decode_group_size(q, head_dim, splits, batches)),
           query_(q) {
         parts_.reserve(group_size_ ? std::min(batches, group_size_) : batches);
@@ -1369,14 +1409,7 @@ private:
             mx::eval(*wait_state);
             ++global_decode_pipe_fences;
         }
-        if (lane_tail_ && *lane_tail_) {
-            mx::eval(**lane_tail_);
-            lane_tail_->reset();
-            ++global_decode_pipe_fences;
-        }
-        if (last && defer_tail_ && lane_tail_) {
-            *lane_tail_ = state;
-        } else if (last) {
+        if (last) {
             mx::eval(state);
             ++global_decode_pipe_fences;
         }
@@ -1386,8 +1419,6 @@ private:
     const Array& q_;
     const Array& sink_;
     int head_dim_;
-    std::optional<Array>* lane_tail_;
-    bool defer_tail_;
     size_t group_size_;
     Array query_;
     std::optional<Array> previous_;
@@ -2039,9 +2070,7 @@ template <bool BindPages = true>
 inline Array inkling2_global_attention_decode(const Array& q, const Array& r, const Array& sink,
                                               const Array& rel_proj_t, const PagedKvPool& pool,
                                               int start_pos, int total_len, int rel_extent,
-                                              int head_dim, int d_rel, bool nax_sdpa = false,
-                                              std::optional<Array>* lane_tail = nullptr,
-                                              bool defer_tail = false) {
+                                              int head_dim, int d_rel, bool nax_sdpa = false) {
     const int t_len = q.shape(0);
     const int num_q_heads = q.shape(1);
     const int num_kv_heads = pool.num_kv_heads();
@@ -2102,8 +2131,7 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
         if (active_pages > 2 && page_rows % kDecodeSplitBlockK == 0) {
             attn_decode_detail::BoundGlobalDecodeMerge merge(
                 q, sink, head_dim, (end_pos - 1) / kDecodeSplitBlockK + 1,
-                (active_pages - 1) / attn_decode_detail::kGlobalBatchPages + 2,
-                lane_tail, defer_tail);
+                (active_pages - 1) / attn_decode_detail::kGlobalBatchPages + 2);
             for (int p = 0; p < active_pages;) {
                 const int page_start = p * page_rows;
                 int rows = pool.page_valid_rows(static_cast<size_t>(p), end_pos);
@@ -2374,7 +2402,6 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
     const int num_q = q_all.shape(1);
     std::vector<Array> out_lanes;
     out_lanes.reserve(static_cast<size_t>(b));
-    std::optional<Array> lane_tail;
     for (int i = 0; i < b; ++i) {
         const size_t idx = static_cast<size_t>(i);
         out_lanes.push_back(inkling2_global_attention_decode(
@@ -2382,11 +2409,7 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
             mx::slice(r_all, {i * t_len, 0, 0}, {(i + 1) * t_len, num_q, d_rel}),
             mx::slice(sink_all, {i * t_len, 0}, {(i + 1) * t_len, num_q}),
             rel_proj_t, *pools[idx], start_positions[idx], total_lens[idx],
-            rel_extent, head_dim, d_rel, nax_sdpa, &lane_tail, i + 1 < b));
-    }
-    if (lane_tail) {
-        mx::eval(*lane_tail);
-        ++attn_decode_detail::global_decode_pipe_fences;
+            rel_extent, head_dim, d_rel, nax_sdpa));
     }
     return mx::concatenate(out_lanes, 0);
 }
