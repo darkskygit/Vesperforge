@@ -1136,7 +1136,7 @@ inline bool rms_norm_row_reduction(const Array& x, int depth = 0) {
     if (op == "Reduce") {
         return true;
     }
-    if (op == "AsType" || op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
+    if (op == "Slice" || op == "AsType" || op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
         return x.inputs().size() == 1 && rms_norm_row_reduction(x.inputs()[0], depth + 1);
     }
     return false;
