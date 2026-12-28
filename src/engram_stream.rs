@@ -1199,6 +1199,14 @@ impl<T> PrefetchSlot<T> {
     fn is_pending_or_ok(&self) -> bool {
         self.done.lock().unwrap().as_ref().is_none_or(Result::is_ok)
     }
+    #[cfg(test)]
+    fn wait_inspect<R>(&self, f: impl FnOnce(&io::Result<T>) -> R) -> R {
+        let mut guard = self.done.lock().unwrap();
+        while guard.is_none() {
+            guard = self.cvar.wait(guard).unwrap();
+        }
+        f(guard.as_ref().unwrap())
+    }
 }
 
 impl<T: Clone> PrefetchSlot<T> {
@@ -1245,11 +1253,30 @@ struct OpenRowTable {
     request: Mutex<RowRequest>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StagedLaneSnapshot {
+    pub(crate) tokens: Box<[u32]>,
+    pub(crate) history: [Option<u32>; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StagedPrefetchKey {
+    pub(crate) lanes: Box<[StagedLaneSnapshot]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StagedTableExtents {
+    pub(crate) extents: Vec<Vec<u8>>,
+    pub(crate) row_count: usize,
+    #[cfg(test)]
+    pub(crate) rows: Vec<u64>,
+}
+
 #[derive(Default)]
 struct RowRequest {
     generation: Option<u64>,
     cancelled: Arc<AtomicBool>,
-    pending: Option<RowPrefetch>,
+    pending: Option<PendingRowPrefetch>,
 }
 
 impl RowRequest {
@@ -1274,9 +1301,19 @@ impl RowRequest {
     }
 }
 
+enum PendingRowPrefetch {
+    Rows(RowPrefetch),
+    Staged(StagedRowPrefetch),
+}
+
 struct RowPrefetch {
     rows: Vec<u64>,
     slot: Option<Arc<PrefetchSlot<Vec<u8>>>>,
+}
+
+struct StagedRowPrefetch {
+    key: Arc<StagedPrefetchKey>,
+    slot: Arc<PrefetchSlot<StagedTableExtents>>,
 }
 
 struct RowCache {
@@ -1507,11 +1544,7 @@ impl RowTableReader {
 
     fn table_for_rows(&self, table_id: u32, rows: &[u64]) -> io::Result<&Arc<OpenRowTable>> {
         let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
-        if rows.len().checked_mul(table.width).is_none()
-            || rows.iter().any(|&row| row >= table.spec.rows)
-        {
-            return Err(invalid_rows());
-        }
+        validate_table_rows(table, rows)?;
         Ok(table)
     }
 
@@ -1526,14 +1559,15 @@ impl RowTableReader {
         let mut request = table.request.lock().unwrap();
         request.select(generation)?;
         if let Some(pending) = &request.pending {
-            if pending.rows != rows {
-                return Err(invalid_rows());
+            match pending {
+                PendingRowPrefetch::Rows(pending) if pending.rows == rows => {}
+                _ => return Err(invalid_rows()),
             }
         } else {
-            request.pending = Some(RowPrefetch {
+            request.pending = Some(PendingRowPrefetch::Rows(RowPrefetch {
                 rows: rows.to_vec(),
                 slot: None,
-            });
+            }));
         }
         Ok(())
     }
@@ -1548,7 +1582,7 @@ impl RowTableReader {
         }
         let cancelled = request.select(generation)?;
         if let Some(pool) = pool
-            && let Some(pending) = &mut request.pending
+            && let Some(PendingRowPrefetch::Rows(pending)) = &mut request.pending
             && pending.slot.is_none()
         {
             self.launch_prefetch(pool, table, pending, cancelled);
@@ -1573,6 +1607,31 @@ impl RowTableReader {
         #[cfg(test)]
         self.counters.prefetches_launched.fetch_add(1, Ordering::Relaxed);
         pending.slot = Some(slot);
+    }
+
+    fn launch_staged_prefetch(
+        &self,
+        pool: &PrefetchPool,
+        table: &Arc<OpenRowTable>,
+        key: &Arc<StagedPrefetchKey>,
+        compute_rows: impl FnOnce(&StagedPrefetchKey) -> Vec<u64> + Send + 'static,
+        cancelled: Arc<AtomicBool>,
+    ) -> Arc<PrefetchSlot<StagedTableExtents>> {
+        let slot = Arc::new(PrefetchSlot::new());
+        let key = Arc::clone(key);
+        let (table, cache, guard, counters) =
+            (table.clone(), self.cache.clone(), self.guard.clone(), self.counters.clone());
+        pool.spawn(slot.clone(), move || {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(stale_rows());
+            }
+            let rows = compute_rows(&key);
+            validate_table_rows(&table, &rows)?;
+            read_table_extents(&table, &cache, &guard, &counters, &rows, &cancelled)
+        });
+        #[cfg(test)]
+        self.counters.prefetches_launched.fetch_add(1, Ordering::Relaxed);
+        slot
     }
 
     /// Return whether this call queued a prefetch for the table and generation.
@@ -1604,8 +1663,88 @@ impl RowTableReader {
         let Ok(cancelled) = request.select(generation) else { return false };
         let mut pending = RowPrefetch { rows, slot: None };
         self.launch_prefetch(pool, table, &mut pending, cancelled);
-        request.pending = Some(pending);
+        request.pending = Some(PendingRowPrefetch::Rows(pending));
         true
+    }
+
+    /// Queue a token-keyed planar prefetch on a worker when no request occupies this generation.
+    pub(crate) fn prefetch_staged_if_idle(
+        &self,
+        table_id: u32,
+        generation: u64,
+        make_key: impl FnOnce() -> Arc<StagedPrefetchKey>,
+        compute_rows: impl FnOnce(&StagedPrefetchKey) -> Vec<u64> + Send + 'static,
+    ) -> bool {
+        self.prefetch_staged_if_idle_with(
+            PrefetchPool::global(),
+            table_id,
+            generation,
+            make_key,
+            compute_rows,
+        )
+    }
+
+    fn prefetch_staged_if_idle_with(
+        &self,
+        pool: Option<&PrefetchPool>,
+        table_id: u32,
+        generation: u64,
+        make_key: impl FnOnce() -> Arc<StagedPrefetchKey>,
+        compute_rows: impl FnOnce(&StagedPrefetchKey) -> Vec<u64> + Send + 'static,
+    ) -> bool {
+        let Some(pool) = pool else { return false };
+        let Some(table) = self.tables.get(&table_id) else { return false };
+        let unavailable = |request: &RowRequest| request.generation.is_some_and(|current| {
+            current > generation || (current == generation
+                && (request.pending.is_some() || request.cancelled.load(Ordering::Acquire)))
+        });
+        if unavailable(&table.request.lock().unwrap()) {
+            return false;
+        }
+        let key = make_key();
+        let mut request = table.request.lock().unwrap();
+        if unavailable(&request) {
+            return false;
+        }
+        let Ok(cancelled) = request.select(generation) else { return false };
+        let slot = self.launch_staged_prefetch(pool, table, &key, compute_rows, cancelled);
+        request.pending = Some(PendingRowPrefetch::Staged(StagedRowPrefetch { key, slot }));
+        true
+    }
+
+    /// Queue a token-keyed planar prefetch for the next generation on a worker.
+    pub(crate) fn prefetch_staged(
+        &self,
+        table_id: u32,
+        generation: u64,
+        key: Arc<StagedPrefetchKey>,
+        compute_rows: impl FnOnce(&StagedPrefetchKey) -> Vec<u64> + Send + 'static,
+    ) -> io::Result<()> {
+        self.prefetch_staged_with(PrefetchPool::global(), table_id, generation, key, compute_rows)
+    }
+
+    fn prefetch_staged_with(
+        &self,
+        pool: Option<&PrefetchPool>,
+        table_id: u32,
+        generation: u64,
+        key: Arc<StagedPrefetchKey>,
+        compute_rows: impl FnOnce(&StagedPrefetchKey) -> Vec<u64> + Send + 'static,
+    ) -> io::Result<()> {
+        let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
+        let mut request = table.request.lock().unwrap();
+        let cancelled = request.select(generation)?;
+        if let Some(pending) = &request.pending {
+            return match pending {
+                PendingRowPrefetch::Staged(staged) if *staged.key == *key => Ok(()),
+                _ => Err(invalid_rows()),
+            };
+        }
+        if let Some(pool) = pool {
+            let slot = self.launch_staged_prefetch(pool, table, &key, compute_rows, cancelled);
+            request.pending = Some(PendingRowPrefetch::Staged(StagedRowPrefetch { key, slot }));
+        }
+        Ok(())
     }
 
     /// Cancel an unused prefetch without waiting for its worker.
@@ -1622,9 +1761,19 @@ impl RowTableReader {
     #[cfg(test)]
     pub(crate) fn wait_for_queued_prefetches(&self) {
         for table in self.tables.values() {
-            let slot = table.request.lock().unwrap().pending.as_ref().and_then(|pending| pending.slot.clone());
-            if let Some(slot) = slot {
-                slot.wait_cloned().unwrap();
+            enum PendingSlot {
+                Rows(Arc<PrefetchSlot<Vec<u8>>>),
+                Staged(Arc<PrefetchSlot<StagedTableExtents>>),
+            }
+            let slot = match table.request.lock().unwrap().pending.as_ref() {
+                Some(PendingRowPrefetch::Rows(pending)) => pending.slot.clone().map(PendingSlot::Rows),
+                Some(PendingRowPrefetch::Staged(pending)) => Some(PendingSlot::Staged(pending.slot.clone())),
+                None => None,
+            };
+            match slot {
+                Some(PendingSlot::Rows(slot)) => slot.wait_inspect(|res| assert!(res.is_ok())),
+                Some(PendingSlot::Staged(slot)) => slot.wait_inspect(|res| assert!(res.is_ok())),
+                None => {}
             }
         }
     }
@@ -1634,16 +1783,32 @@ impl RowTableReader {
         let Some(table) = self.tables.get(&table_id) else {
             return false;
         };
+        enum PendingSlot {
+            Rows(Arc<PrefetchSlot<Vec<u8>>>),
+            Staged(Arc<PrefetchSlot<StagedTableExtents>>),
+        }
         let slot = {
             let request = table.request.lock().unwrap();
             if request.generation != Some(generation) {
                 return false;
             }
-            request.pending.as_ref()
-                .filter(|pending| pending.rows == rows)
-                .and_then(|pending| pending.slot.clone())
+            match request.pending.as_ref() {
+                Some(PendingRowPrefetch::Rows(pending)) if pending.rows == rows => {
+                    pending.slot.clone().map(PendingSlot::Rows)
+                }
+                Some(PendingRowPrefetch::Staged(pending)) => {
+                    Some(PendingSlot::Staged(pending.slot.clone()))
+                }
+                _ => None,
+            }
         };
-        slot.is_some_and(|slot| slot.wait_cloned().is_ok())
+        match slot {
+            Some(PendingSlot::Rows(slot)) => slot.wait_inspect(Result::is_ok),
+            Some(PendingSlot::Staged(slot)) => {
+                slot.wait_inspect(|res| res.as_ref().is_ok_and(|staged| staged.rows == rows))
+            }
+            None => false,
+        }
     }
 
     pub fn prefetch(&self, table_id: u32, generation: u64, rows: &[u64]) -> io::Result<()> {
@@ -1677,12 +1842,18 @@ impl RowTableReader {
         let (cancelled, slot) = {
             let mut request = table.request.lock().unwrap();
             if request.generation == Some(generation)
-                && request.pending.as_ref().is_some_and(|pending| pending.rows != rows)
+                && request.pending.as_ref().is_some_and(|pending| match pending {
+                    PendingRowPrefetch::Rows(pending) => pending.rows != rows,
+                    PendingRowPrefetch::Staged(_) => true,
+                })
             {
                 request.discard_pending();
             }
             let cancelled = request.select(generation)?;
-            let slot = request.pending.take().and_then(|pending| pending.slot);
+            let slot = match request.pending.take() {
+                Some(PendingRowPrefetch::Rows(pending)) => pending.slot,
+                _ => None,
+            };
             (cancelled, slot)
         };
         let result = match slot {
@@ -1700,6 +1871,150 @@ impl RowTableReader {
         }
         result
     }
+
+    /// Return planar extents in caller row order without hashing on a prefetch hit.
+    pub(crate) fn fetch_extents_ordered(
+        &self,
+        table_id: u32,
+        generation: u64,
+        key: &StagedPrefetchKey,
+        fallback_rows: impl FnOnce() -> Vec<u64>,
+    ) -> io::Result<StagedTableExtents> {
+        let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
+        enum FetchPlan {
+            StagedSlot(Arc<PrefetchSlot<StagedTableExtents>>),
+            RowSlot {
+                rows: Vec<u64>,
+                slot: Arc<PrefetchSlot<Vec<u8>>>,
+            },
+            Sync(Option<Vec<u64>>),
+        }
+        let mut fallback_rows = Some(fallback_rows);
+        let (cancelled, plan) = {
+            let mut request = table.request.lock().unwrap();
+            let mut precomputed_rows = None;
+            if request.generation == Some(generation) {
+                match &request.pending {
+                    Some(PendingRowPrefetch::Staged(staged)) if *staged.key != *key => {
+                        request.discard_pending();
+                    }
+                    Some(PendingRowPrefetch::Rows(pending)) => {
+                        let rows = (fallback_rows.take().unwrap())();
+                        if pending.rows != rows {
+                            request.discard_pending();
+                        }
+                        precomputed_rows = Some(rows);
+                    }
+                    _ => {}
+                }
+            }
+            let cancelled = request.select(generation)?;
+            let plan = match request.pending.take() {
+                Some(PendingRowPrefetch::Staged(staged)) => FetchPlan::StagedSlot(staged.slot),
+                Some(PendingRowPrefetch::Rows(pending)) => match pending.slot {
+                    Some(slot) => FetchPlan::RowSlot {
+                        rows: precomputed_rows.unwrap_or_else(|| (fallback_rows.take().unwrap())()),
+                        slot,
+                    },
+                    None => FetchPlan::Sync(precomputed_rows),
+                },
+                None => FetchPlan::Sync(precomputed_rows),
+            };
+            (cancelled, plan)
+        };
+        let result = match plan {
+            // The files can change between the end of the prefetch and this call.
+            FetchPlan::StagedSlot(slot) => slot.wait().and_then(|staged| {
+                self.guard.verify(&table.distinct)?;
+                #[cfg(test)]
+                self.counters.prefetches_hit.fetch_add(1, Ordering::Relaxed);
+                Ok(staged)
+            }),
+            FetchPlan::RowSlot { rows, slot } => {
+                validate_table_rows(table, &rows)?;
+                slot.wait().and_then(|bytes| {
+                    self.guard.verify(&table.distinct)?;
+                    #[cfg(test)]
+                    self.counters.prefetches_hit.fetch_add(1, Ordering::Relaxed);
+                    unpack_interleaved_extents(table, &bytes, rows)
+                })
+            }
+            FetchPlan::Sync(precomputed) => {
+                let rows = precomputed.unwrap_or_else(|| (fallback_rows.take().unwrap())());
+                validate_table_rows(table, &rows)?;
+                read_table_extents(table, &self.cache, &self.guard, &self.counters, &rows, &cancelled)
+            }
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Err(stale_rows());
+        }
+        result
+    }
+}
+
+fn validate_table_rows(table: &OpenRowTable, rows: &[u64]) -> io::Result<()> {
+    if rows.len().checked_mul(table.width).is_none()
+        || rows.iter().any(|&row| row >= table.spec.rows)
+    {
+        return Err(invalid_rows());
+    }
+    Ok(())
+}
+
+fn unpack_interleaved_extents(
+    table: &OpenRowTable,
+    bytes: &[u8],
+    rows: Vec<u64>,
+) -> io::Result<StagedTableExtents> {
+    let row_count = rows.len();
+    if bytes.len() != row_count * table.width {
+        return Err(invalid_rows());
+    }
+    let extents = match table.spec.extents.as_slice() {
+        [e0, e1] => {
+            let (b0, b1) = (e0.bytes, e1.bytes);
+            let mut dst0 = Vec::with_capacity(row_count * b0);
+            let mut dst1 = Vec::with_capacity(row_count * b1);
+            for payload in bytes.chunks_exact(table.width) {
+                dst0.extend_from_slice(&payload[..b0]);
+                dst1.extend_from_slice(&payload[b0..b0 + b1]);
+            }
+            vec![dst0, dst1]
+        }
+        [e0, e1, e2] => {
+            let (b0, b1, b2) = (e0.bytes, e1.bytes, e2.bytes);
+            let o2 = b0 + b1;
+            let mut dst0 = Vec::with_capacity(row_count * b0);
+            let mut dst1 = Vec::with_capacity(row_count * b1);
+            let mut dst2 = Vec::with_capacity(row_count * b2);
+            for payload in bytes.chunks_exact(table.width) {
+                dst0.extend_from_slice(&payload[..b0]);
+                dst1.extend_from_slice(&payload[b0..o2]);
+                dst2.extend_from_slice(&payload[o2..o2 + b2]);
+            }
+            vec![dst0, dst1, dst2]
+        }
+        specs => {
+            let mut extents: Vec<Vec<u8>> = specs
+                .iter()
+                .map(|extent| Vec::with_capacity(row_count * extent.bytes))
+                .collect();
+            for payload in bytes.chunks_exact(table.width) {
+                let mut offset = 0;
+                for (dst, extent) in extents.iter_mut().zip(specs) {
+                    dst.extend_from_slice(&payload[offset..offset + extent.bytes]);
+                    offset += extent.bytes;
+                }
+            }
+            extents
+        }
+    };
+    Ok(StagedTableExtents {
+        extents,
+        row_count,
+        #[cfg(test)]
+        rows,
+    })
 }
 
 impl Drop for RowTableReader {
@@ -1715,22 +2030,18 @@ impl Drop for RowTableReader {
     }
 }
 
-fn read_table_rows(
+fn fetch_unique_staging(
     table: &OpenRowTable,
     cache: &RowCache,
     guard: &StreamGuard,
     counters: &StreamCounters,
     rows: &[u64],
     cancelled: &AtomicBool,
-) -> io::Result<Vec<u8>> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err(stale_rows());
-    }
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut indices = HashMap::new();
-    let mut unique = Vec::new();
+) -> io::Result<(Vec<usize>, Vec<u8>)> {
+    let unique_cap = usize::try_from(table.spec.rows)
+        .map_or(rows.len(), |limit| rows.len().min(limit));
+    let mut indices = HashMap::with_capacity(unique_cap);
+    let mut unique = Vec::with_capacity(unique_cap);
     let scatter: Vec<_> = rows
         .iter()
         .map(|&row| {
@@ -1741,6 +2052,7 @@ fn read_table_rows(
             })
         })
         .collect();
+    drop(indices);
 
     guard.verify(&table.distinct)?;
     cache.ensure_initialized();
@@ -1790,6 +2102,7 @@ fn read_table_rows(
             }
         }
     }
+    drop(unique);
     if cancelled.load(Ordering::Acquire) {
         return Err(stale_rows());
     }
@@ -1808,6 +2121,24 @@ fn read_table_rows(
             cache.put(key(row), &scratch);
         }
     }
+    Ok((scatter, staging))
+}
+
+fn read_table_rows(
+    table: &OpenRowTable,
+    cache: &RowCache,
+    guard: &StreamGuard,
+    counters: &StreamCounters,
+    rows: &[u64],
+    cancelled: &AtomicBool,
+) -> io::Result<Vec<u8>> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(stale_rows());
+    }
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (scatter, staging) = fetch_unique_staging(table, cache, guard, counters, rows, cancelled)?;
     let mut ordered = Vec::with_capacity(rows.len() * table.width);
     for index in scatter {
         let start = index * table.width;
@@ -1815,6 +2146,77 @@ fn read_table_rows(
     }
     guard.check()?;
     Ok(ordered)
+}
+
+fn read_table_extents(
+    table: &OpenRowTable,
+    cache: &RowCache,
+    guard: &StreamGuard,
+    counters: &StreamCounters,
+    rows: &[u64],
+    cancelled: &AtomicBool,
+) -> io::Result<StagedTableExtents> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(stale_rows());
+    }
+    if rows.is_empty() {
+        return Ok(StagedTableExtents {
+            extents: vec![Vec::new(); table.spec.extents.len()],
+            row_count: 0,
+            #[cfg(test)]
+            rows: Vec::new(),
+        });
+    }
+    let (scatter, staging) = fetch_unique_staging(table, cache, guard, counters, rows, cancelled)?;
+    let row_count = rows.len();
+    let extents = match table.spec.extents.as_slice() {
+        [e0, e1] => {
+            let (b0, b1) = (e0.bytes, e1.bytes);
+            let mut dst0 = Vec::with_capacity(row_count * b0);
+            let mut dst1 = Vec::with_capacity(row_count * b1);
+            for index in scatter {
+                let start = index * table.width;
+                dst0.extend_from_slice(&staging[start..start + b0]);
+                dst1.extend_from_slice(&staging[start + b0..start + b0 + b1]);
+            }
+            vec![dst0, dst1]
+        }
+        [e0, e1, e2] => {
+            let (b0, b1, b2) = (e0.bytes, e1.bytes, e2.bytes);
+            let o2 = b0 + b1;
+            let mut dst0 = Vec::with_capacity(row_count * b0);
+            let mut dst1 = Vec::with_capacity(row_count * b1);
+            let mut dst2 = Vec::with_capacity(row_count * b2);
+            for index in scatter {
+                let start = index * table.width;
+                dst0.extend_from_slice(&staging[start..start + b0]);
+                dst1.extend_from_slice(&staging[start + b0..start + o2]);
+                dst2.extend_from_slice(&staging[start + o2..start + o2 + b2]);
+            }
+            vec![dst0, dst1, dst2]
+        }
+        specs => {
+            let mut extents: Vec<Vec<u8>> = specs
+                .iter()
+                .map(|extent| Vec::with_capacity(row_count * extent.bytes))
+                .collect();
+            for index in scatter {
+                let mut offset = index * table.width;
+                for (dst, extent) in extents.iter_mut().zip(specs) {
+                    dst.extend_from_slice(&staging[offset..offset + extent.bytes]);
+                    offset += extent.bytes;
+                }
+            }
+            extents
+        }
+    };
+    guard.check()?;
+    Ok(StagedTableExtents {
+        extents,
+        row_count,
+        #[cfg(test)]
+        rows: rows.to_vec(),
+    })
 }
 
 struct EngramLayerTable {
@@ -3475,10 +3877,10 @@ mod tests {
         {
             let mut request = reader.tables[&0].request.lock().unwrap();
             request.select(1).unwrap();
-            request.pending = Some(RowPrefetch {
+            request.pending = Some(PendingRowPrefetch::Rows(RowPrefetch {
                 rows: rows.to_vec(),
                 slot: Some(slot.clone()),
-            });
+            }));
         }
 
         pool.spawn(slot, || panic!("injected Engram read panic"));
@@ -3531,10 +3933,10 @@ mod tests {
                 let mut request = reader.tables[&0].request.lock().unwrap();
                 let cancelled = request.select(generation).unwrap();
                 // Leave the producer unfinished. None of these paths may wait for it.
-                request.pending = Some(RowPrefetch {
+                request.pending = Some(PendingRowPrefetch::Rows(RowPrefetch {
                     rows: pending_rows.to_vec(),
                     slot: Some(Arc::new(PrefetchSlot::new())),
-                });
+                }));
                 cancelled
             };
             if generation == 5 {
@@ -3567,7 +3969,10 @@ mod tests {
                 if case == "prefetched" {
                     reader.prefetch(0, 2, rows).unwrap();
                     let request = reader.tables[&0].request.lock().unwrap();
-                    let slot = request.pending.as_ref().unwrap().slot.clone().unwrap();
+                    let slot = match request.pending.as_ref().unwrap() {
+                        PendingRowPrefetch::Rows(pending) => pending.slot.clone().unwrap(),
+                        PendingRowPrefetch::Staged(_) => panic!("expected row prefetch"),
+                    };
                     drop(request);
                     let mut done = slot.done.lock().unwrap();
                     while done.is_none() {
@@ -3696,6 +4101,125 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn staged_prefetch_offloads_hashing_matches_rows_and_propagates_errors() {
+        let files = RowFiles::new("staged-prefetch");
+        let reader = files.reader();
+        let rows = vec![4u64, 11, 4, 27, 11, 0];
+        let expected_interleaved = reader.fetch_rows_ordered(0, 0, &rows).unwrap();
+        let expected_extents = unpack_interleaved_extents(&reader.tables[&0], &expected_interleaved, rows.clone()).unwrap();
+        let pool = PrefetchPool::try_new(1, PrefetchPool::start_worker).unwrap();
+
+        let key = Arc::new(StagedPrefetchKey {
+            lanes: vec![StagedLaneSnapshot {
+                tokens: vec![10, 20, 30].into_boxed_slice(),
+                history: [Some(1), None, Some(2)],
+            }]
+            .into_boxed_slice(),
+        });
+        let rows_for_worker = rows.clone();
+        assert!(reader.prefetch_staged_if_idle_with(
+            Some(&pool),
+            0,
+            1,
+            || Arc::clone(&key),
+            move |_| rows_for_worker,
+        ));
+        // Duplicate idle prefetch on the same generation skips make_key and compute_rows.
+        assert!(!reader.prefetch_staged_if_idle_with(
+            Some(&pool),
+            0,
+            1,
+            || panic!("already queued"),
+            |_| panic!("already queued"),
+        ));
+        assert!(reader.wait_for_row_prefetch(0, 1, &rows));
+        let before_hit = reader.stats().prefetches_hit;
+        let staged = reader
+            .fetch_extents_ordered(0, 1, &key, || panic!("must not hash on prefetch hit"))
+            .unwrap();
+        assert_eq!(staged.extents, expected_extents.extents);
+        assert_eq!(staged.row_count, rows.len());
+        assert_eq!(reader.stats().prefetches_hit, before_hit + 1);
+
+        // Next-generation staged prefetch hits without fallback hashing.
+        let rows_for_next = rows.clone();
+        reader
+            .prefetch_staged_with(Some(&pool), 0, 2, Arc::clone(&key), move |_| rows_for_next)
+            .unwrap();
+        let staged_next = reader
+            .fetch_extents_ordered(0, 2, &key, || panic!("must not hash on staged hit"))
+            .unwrap();
+        assert_eq!(staged_next.extents, expected_extents.extents);
+
+        // Mismatched key discards pending without waiting and falls back synchronously.
+        let wrong_key = Arc::new(StagedPrefetchKey {
+            lanes: vec![StagedLaneSnapshot {
+                tokens: vec![99].into_boxed_slice(),
+                history: [None; 3],
+            }]
+            .into_boxed_slice(),
+        });
+        let cancelled = {
+            let mut request = reader.tables[&0].request.lock().unwrap();
+            let cancelled = request.select(3).unwrap();
+            request.pending = Some(PendingRowPrefetch::Staged(StagedRowPrefetch {
+                key: Arc::clone(&wrong_key),
+                slot: Arc::new(PrefetchSlot::new()),
+            }));
+            cancelled
+        };
+        let fallback = reader
+            .fetch_extents_ordered(0, 3, &key, || rows.clone())
+            .unwrap();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(fallback.extents, expected_extents.extents);
+
+        // Out-of-range row from worker propagates InvalidInput.
+        reader
+            .prefetch_staged_with(Some(&pool), 0, 4, Arc::clone(&key), |_| vec![ROWS])
+            .unwrap();
+        let err = reader
+            .fetch_extents_ordered(0, 4, &key, || panic!("should consume worker error"))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Worker panic during hash completes the slot and keeps the worker alive.
+        reader
+            .prefetch_staged_with(Some(&pool), 0, 5, Arc::clone(&key), |_| {
+                panic!("injected staged hash panic")
+            })
+            .unwrap();
+        let err = reader
+            .fetch_extents_ordered(0, 5, &key, || panic!("should consume panic error"))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "engram prefetch worker panicked");
+        let rows_after_panic = rows.clone();
+        reader
+            .prefetch_staged_with(Some(&pool), 0, 6, Arc::clone(&key), move |_| rows_after_panic)
+            .unwrap();
+        assert_eq!(
+            reader
+                .fetch_extents_ordered(0, 6, &key, || panic!("must hit after panic"))
+                .unwrap()
+                .extents,
+            expected_extents.extents
+        );
+
+        // File overwrite after staged prefetch completes still triggers StreamGuard.
+        let rows_for_guard = rows.clone();
+        reader
+            .prefetch_staged_with(Some(&pool), 0, 7, Arc::clone(&key), move |_| rows_for_guard)
+            .unwrap();
+        assert!(reader.wait_for_row_prefetch(0, 7, &rows));
+        files.overwrite(0);
+        assert_changed(
+            reader.fetch_extents_ordered(0, 7, &key, || panic!("should verify prefetched slot")),
+            &reader,
+            "staged prefetched overwrite",
+        );
     }
 
     #[test]
