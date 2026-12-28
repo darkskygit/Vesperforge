@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <variant>
 
 namespace vf::bailing {
 
@@ -849,6 +850,65 @@ inline Array bound_reduce(const std::vector<std::vector<Array>>& rounds, const m
         {128, rows, 1}, {128, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
+inline thread_local uint64_t bailing_mla_decode_pipe_fences = 0;
+
+// Set VESPERFORGE_BAILING_MLA_DECODE_PIPE=0 to disable decode pipe chaining
+// or =1 to force the 48 MiB threshold for A/B runs. Unset or "auto" uses the
+// working-set default.
+inline int bailing_mla_decode_pipe_mode() {
+    const char* setting = std::getenv("VESPERFORGE_BAILING_MLA_DECODE_PIPE");
+    if (!setting || setting[0] == '\0') return -1;
+    const std::string_view view(setting);
+    if (view == "0") return 0;
+    if (view == "1") return 1;
+    return -1;
+}
+
+inline size_t bailing_mla_decode_working_set_bytes() {
+    static const size_t cached = []() -> size_t {
+        try {
+            if (!mx::metal::is_available()) return 0;
+            const auto& info = mx::device_info(mx::Device::gpu);
+            const auto it = info.find("max_recommended_working_set_size");
+            if (it == info.end() || !std::holds_alternative<size_t>(it->second)) return 0;
+            return std::get<size_t>(it->second);
+        } catch (...) {
+            return 0;
+        }
+    }();
+    return cached;
+}
+
+inline constexpr size_t bailing_mla_decode_pipe_min_bytes(int mode, size_t working_set_bytes) {
+    constexpr size_t kLowBytes = 48ull * 1024 * 1024;
+    constexpr size_t kHighBytes = 384ull * 1024 * 1024;
+    constexpr size_t kTightWorkingSetBytes = 36ull * 1024 * 1024 * 1024;
+    if (mode == 1) return kLowBytes;
+    if (mode < 0 && working_set_bytes > 0 && working_set_bytes < kTightWorkingSetBytes) {
+        return kLowBytes;
+    }
+    return kHighBytes;
+}
+
+inline size_t pipe_group_size(
+    const Array& query, int pages, int total, int block_rows, int lanes,
+    size_t working_set_bytes = bailing_mla_decode_working_set_bytes(),
+    bool fence_free_single_group = false) {
+    const int mode = bailing_mla_decode_pipe_mode();
+    if (mode == 0 || pages <= batch_pages) return 0;
+    const size_t group = lanes > 1 ? 2 : 3;
+    // Apply the threshold per lane so short multi-lane decodes stay lazy.
+    const auto blocks = (total - 1) / block_rows + 1;
+    const auto bytes = size_t(blocks) * query.size() / lanes * sizeof(float);
+    const size_t supers = static_cast<size_t>((pages - 1) / batch_pages + 1);
+    if (fence_free_single_group && supers <= group && bytes >= (48ull * 1024 * 1024)) {
+        return group;
+    }
+    const size_t min_bytes = bailing_mla_decode_pipe_min_bytes(mode, working_set_bytes);
+    if (bytes < min_bytes) return 0;
+    return group;
+}
+
 // Keep two groups in flight. Leave the final group lazy unless the next lane
 // can consume its in-flight tail.
 class BoundDecode {
@@ -856,7 +916,10 @@ public:
     BoundDecode(const Array& query, int pages, int total, int block_rows, int lanes,
                 std::vector<Array>* lane_tail = nullptr, bool defer_tail = false)
         : query_(query), lane_tail_(lane_tail), defer_tail_(defer_tail),
-          group_size_(pipe_group_size(query, pages, total, block_rows, lanes)) {}
+          group_size_(pipe_group_size(
+              query, pages, total, block_rows, lanes,
+              bailing_mla_decode_working_set_bytes(),
+              !defer_tail && (!lane_tail || lane_tail->empty()))) {}
 
     const Array& query() {
         if (group_size_ && states_.size() - submitted_ == group_size_) {
@@ -884,22 +947,17 @@ public:
     }
 
 private:
-    static size_t pipe_group_size(const Array& query, int pages, int total, int block_rows,
-                                  int lanes) {
-        // Apply the threshold per lane so short multi-lane decodes stay lazy.
-        const auto blocks = (total - 1) / block_rows + 1;
-        const auto bytes = size_t(blocks) * query.size() / lanes * sizeof(float);
-        if (pages <= batch_pages || bytes < 48ul * 1024 * 1024) return 0;
-        return lanes > 1 ? 2 : 3;
-    }
-
     void submit() {
         std::vector<Array> group(states_.begin() + submitted_, states_.end());
         vf::async_eval(group);
-        if (!in_flight_.empty()) mx::eval(in_flight_);
+        if (!in_flight_.empty()) {
+            mx::eval(in_flight_);
+            ++bailing_mla_decode_pipe_fences;
+        }
         if (lane_tail_ && !lane_tail_->empty()) {
             mx::eval(*lane_tail_);
             lane_tail_->clear();
+            ++bailing_mla_decode_pipe_fences;
         }
         query_ = mx::depends({query_}, group)[0];
         submitted_ = states_.size();

@@ -1766,6 +1766,248 @@ void test_bound_decode_reduction(std::mt19937& rng) {
     std::puts("PASS bound MLA decode page boundaries, row isolation, scheduling and guards");
 }
 
+void test_bound_decode_pipe_gate(std::mt19937& rng) {
+    using namespace mla_decode_detail;
+    struct ScopedEnv {
+        const char* name;
+        bool had = false;
+        std::string prev;
+        ScopedEnv(const char* key, const char* value) : name(key) {
+            if (const char* cur = std::getenv(name)) {
+                had = true;
+                prev = cur;
+            }
+            if (value) setenv(name, value, 1);
+            else unsetenv(name);
+        }
+        ~ScopedEnv() {
+            if (had) setenv(name, prev.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+
+    constexpr const char* kPipeEnv = "VESPERFORGE_BAILING_MLA_DECODE_PIPE";
+    constexpr size_t kGiB = 1024ull * 1024 * 1024;
+    constexpr size_t kLowBytes = 48ull * 1024 * 1024;
+    constexpr size_t kHighBytes = 384ull * 1024 * 1024;
+    constexpr size_t kTightWs = 36ull * kGiB;
+
+    // 1. Tri-state env switch x working_set_bytes threshold matrix.
+    const std::array<size_t, 7> working_sets{
+        0, 16 * kGiB, 32 * kGiB, kTightWs - 1, kTightWs, 64 * kGiB, 512 * kGiB};
+    const std::array<std::pair<const char*, int>, 5> env_modes{{
+        {"0", 0}, {"1", 1}, {nullptr, -1}, {"", -1}, {"auto", -1}
+    }};
+
+    const auto q_1m_q1 = mx::zeros({64, 1, latent}, mx::float32);
+    const auto q_1m_q2 = mx::zeros({64, 2, latent}, mx::float32);
+    const auto q_1m_w4 = mx::zeros({64, 4, latent}, mx::float32);
+    const auto q_1m_q3 = mx::zeros({64, 3, latent}, mx::float32);
+    constexpr int k1MPages = 256;
+    constexpr int k1MTotal = 1048576;
+    constexpr int kBlockRows = 1024;
+
+    for (const auto& [env_val, expected_mode] : env_modes) {
+        ScopedEnv guard(kPipeEnv, env_val);
+        check(bailing_mla_decode_pipe_mode() == expected_mode,
+              "bailing_mla_decode_pipe_mode mismatch");
+        for (size_t ws : working_sets) {
+            const size_t expected_min =
+                (expected_mode == 1 || (expected_mode < 0 && ws > 0 && ws < kTightWs))
+                    ? kLowBytes
+                    : kHighBytes;
+            check(bailing_mla_decode_pipe_min_bytes(expected_mode, ws) == expected_min,
+                  "bailing_mla_decode_pipe_min_bytes mismatch");
+            const std::string tag =
+                " mode=" + std::to_string(expected_mode) + " ws=" + std::to_string(ws);
+            // At or below batch_pages, pipe_group_size must always return 0.
+            check(pipe_group_size(q_1m_q3, batch_pages, k1MTotal, kBlockRows, 1, ws) == 0,
+                  "pages <= batch_pages must stay unchained" + tag);
+            if (expected_mode == 0) {
+                check(pipe_group_size(q_1m_q1, k1MPages, k1MTotal, kBlockRows, 1, ws) == 0,
+                      "mode=0 must disable pipe for 1M q=1" + tag);
+                check(pipe_group_size(q_1m_q2, k1MPages, k1MTotal, kBlockRows, 1, ws) == 0,
+                      "mode=0 must disable pipe for 1M q=2" + tag);
+                check(pipe_group_size(q_1m_w4, k1MPages, k1MTotal, kBlockRows, 4, ws) == 0,
+                      "mode=0 must disable pipe for 1M W=4" + tag);
+                check(pipe_group_size(q_1m_q3, k1MPages, k1MTotal, kBlockRows, 1, ws) == 0,
+                      "mode=0 must disable pipe at 384 MiB" + tag);
+            } else if (expected_min == kLowBytes) {
+                check(pipe_group_size(q_1m_q1, k1MPages, k1MTotal, kBlockRows, 1, ws) == 3,
+                      "1M q=1 (128 MiB) must chain under 48 MiB threshold" + tag);
+                check(pipe_group_size(q_1m_q2, k1MPages, k1MTotal, kBlockRows, 1, ws) == 3,
+                      "1M q=2 (256 MiB) must chain under 48 MiB threshold" + tag);
+                check(pipe_group_size(q_1m_w4, k1MPages, k1MTotal, kBlockRows, 4, ws) == 2,
+                      "1M W=4 (128 MiB/lane) must chain with group=2 under 48 MiB threshold" + tag);
+                check(pipe_group_size(q_1m_q1, k1MPages, 383 * kBlockRows, kBlockRows, 1, ws) == 0,
+                      "below 48 MiB must stay unchained" + tag);
+                check(pipe_group_size(q_1m_q1, k1MPages, 384 * kBlockRows, kBlockRows, 1, ws) == 3,
+                      "inclusive 48 MiB threshold must chain" + tag);
+            } else {
+                check(pipe_group_size(q_1m_q1, k1MPages, k1MTotal, kBlockRows, 1, ws) == 0,
+                      "1M q=1 (128 MiB) must stay unchained under 384 MiB threshold" + tag);
+                check(pipe_group_size(q_1m_q2, k1MPages, k1MTotal, kBlockRows, 1, ws) == 0,
+                      "1M q=2 (256 MiB) must stay unchained under 384 MiB threshold" + tag);
+                check(pipe_group_size(q_1m_w4, k1MPages, k1MTotal, kBlockRows, 4, ws) == 0,
+                      "1M W=4 (128 MiB/lane) must stay unchained under 384 MiB threshold" + tag);
+                check(pipe_group_size(q_1m_q3, k1MPages, 1023 * kBlockRows, kBlockRows, 1, ws) == 0,
+                      "below 384 MiB must stay unchained" + tag);
+                check(pipe_group_size(q_1m_q3, k1MPages, k1MTotal, kBlockRows, 1, ws) == 3,
+                      "inclusive 384 MiB threshold must chain" + tag);
+            }
+        }
+    }
+
+    // 2. Real GPU cross-super-batch parity and fence counter assertions.
+    // 384 pages x 256 rows = 98304 rows (18 super-batches <= bound_supers=24).
+    // With heads=64 and block_rows=256: W=1 q=1 is 48 MiB, W=1 q=2 is 96 MiB, W=4 q=1 is 48 MiB/lane.
+    constexpr int heads = 64;
+    constexpr int cap = 256;
+    constexpr int np = 384;
+    constexpr int total_rows = np * cap;
+    const auto pool = make_pool(total_rows, cap, LatentKvMode::q8_0, rng);
+    const auto qa4 = random_array({heads, 4, latent}, rng, 0.5f);
+    const auto qp4 = random_array({heads, 4, rope}, rng, 0.5f);
+    mx::eval(qa4, qp4);
+    const bool nax = mx::metal::is_nax_available();
+    const size_t host_ws = bailing_mla_decode_working_set_bytes();
+    const bool auto_chains = host_ws > 0 && host_ws < kTightWs;
+
+    const auto run_w1 = [&](int q_len) {
+        const auto qa = query_slice(qa4, 0, q_len);
+        const auto qp = query_slice(qp4, 0, q_len);
+        const int start_pos = total_rows - q_len;
+        const Array ref_pipe1 = [&] {
+            ScopedEnv env(kPipeEnv, "1");
+            std::vector<Array> tail;
+            const uint64_t f0 = bailing_mla_decode_pipe_fences;
+            Array out = run(qa, qp, pool, start_pos, scale, nax, &tail, true);
+            const uint64_t df = bailing_mla_decode_pipe_fences - f0;
+            check(df > 0, "PIPE=1 must emit pipe fences for W=1 q=" + std::to_string(q_len));
+            check(!tail.empty(), "PIPE=1 defer_tail must populate lane_tail");
+            mx::eval(tail);
+            mx::eval(out);
+            return out;
+        }();
+        {
+            ScopedEnv env(kPipeEnv, "0");
+            std::vector<Array> tail;
+            const uint64_t f0 = bailing_mla_decode_pipe_fences;
+            Array out = run(qa, qp, pool, start_pos, scale, nax, &tail, true);
+            const uint64_t df = bailing_mla_decode_pipe_fences - f0;
+            check(df == 0, "PIPE=0 must emit zero pipe fences for W=1 q=" + std::to_string(q_len));
+            check(tail.empty(), "PIPE=0 must keep lane_tail empty");
+            mx::eval(out);
+            check(bits_equal(ref_pipe1, out), "PIPE=0 0-ULP mismatch for W=1 q=" + std::to_string(q_len));
+        }
+        {
+            ScopedEnv env(kPipeEnv, "auto");
+            std::vector<Array> tail;
+            const uint64_t f0 = bailing_mla_decode_pipe_fences;
+            Array out = run(qa, qp, pool, start_pos, scale, nax, &tail, true);
+            const uint64_t df = bailing_mla_decode_pipe_fences - f0;
+            if (auto_chains) {
+                check(df > 0, "PIPE=auto on tight working set must emit pipe fences");
+                check(!tail.empty(), "PIPE=auto on tight working set must populate lane_tail");
+                mx::eval(tail);
+            } else {
+                check(df == 0, "PIPE=auto on >=36 GiB working set must emit zero pipe fences");
+                check(tail.empty(), "PIPE=auto on >=36 GiB working set must keep lane_tail empty");
+            }
+            mx::eval(out);
+            check(bits_equal(ref_pipe1, out), "PIPE=auto 0-ULP mismatch for W=1 q=" + std::to_string(q_len));
+        }
+    };
+    run_w1(1);
+    run_w1(2);
+
+    // W=4 batched cross-super-batch parity and fence checks.
+    const std::array<const PagedLatentKvPool*, 4> pools{&pool, &pool, &pool, &pool};
+    const std::array<int, 4> starts{total_rows - 1, total_rows - 1, total_rows - 1, total_rows - 1};
+    const Array batch_pipe1 = [&] {
+        ScopedEnv env(kPipeEnv, "1");
+        const uint64_t f0 = bailing_mla_decode_pipe_fences;
+        Array out = run_batch(qa4, qp4, pools, starts, scale, nax);
+        const uint64_t df = bailing_mla_decode_pipe_fences - f0;
+        check(df > 0, "PIPE=1 must emit pipe fences for W=4");
+        mx::eval(out);
+        return out;
+    }();
+    {
+        ScopedEnv env(kPipeEnv, "0");
+        const uint64_t f0 = bailing_mla_decode_pipe_fences;
+        Array out = run_batch(qa4, qp4, pools, starts, scale, nax);
+        const uint64_t df = bailing_mla_decode_pipe_fences - f0;
+        check(df == 0, "PIPE=0 must emit zero pipe fences for W=4");
+        mx::eval(out);
+        check(bits_equal(batch_pipe1, out), "PIPE=0 0-ULP mismatch for W=4");
+    }
+    {
+        ScopedEnv env(kPipeEnv, "auto");
+        const uint64_t f0 = bailing_mla_decode_pipe_fences;
+        Array out = run_batch(qa4, qp4, pools, starts, scale, nax);
+        const uint64_t df = bailing_mla_decode_pipe_fences - f0;
+        if (auto_chains) {
+            check(df > 0, "PIPE=auto on tight working set must emit pipe fences for W=4");
+        } else {
+            check(df == 0, "PIPE=auto on >=36 GiB working set must emit zero pipe fences for W=4");
+        }
+        mx::eval(out);
+        check(bits_equal(batch_pipe1, out), "PIPE=auto 0-ULP mismatch for W=4");
+    }
+    // 3. Fence-free single-group async launch (pages=64, total=262144, q=2, defer_tail=false, lane_tail=nullptr).
+    {
+        ScopedEnv env_auto(kPipeEnv, "auto");
+        for (size_t ws : working_sets) {
+            check(pipe_group_size(q_1m_q2, 64, 262144, kBlockRows, 1, ws, true) == 3,
+                  "fence-free single-group 256K q=2 must keep group_size=3");
+            if (ws == 0 || ws >= kTightWs) {
+                check(pipe_group_size(q_1m_q2, 64, 262144, kBlockRows, 1, ws, false) == 0,
+                      "non-fence-free 256K q=2 must stay unchained at >=36 GiB");
+            }
+        }
+        ScopedEnv env_off(kPipeEnv, "0");
+        check(pipe_group_size(q_1m_q2, 64, 262144, kBlockRows, 1, 64 * kGiB, true) == 0,
+              "mode=0 must disable fence-free single-group async launch");
+    }
+    {
+        constexpr int k256KRows = 262144;
+        PagedLatentKvPool pool_256k(latent, rope, page_rows, k256KRows, LatentKvMode::q8_0);
+        const Array c_page = mx::astype(random_array({page_rows, latent}, rng, 0.25f), mx::bfloat16);
+        const Array pe_page = mx::astype(random_array({page_rows, rope}, rng, 0.25f), mx::bfloat16);
+        mx::eval(c_page, pe_page);
+        for (int start = 0; start < k256KRows; start += page_rows) {
+            pool_256k.append(c_page, pe_page);
+            std::vector<Array> roots;
+            pool_256k.retain_append_roots(start, roots);
+            mx::eval(roots);
+        }
+        const auto qa2 = query_slice(qa4, 0, 2);
+        const auto qp2 = query_slice(qp4, 0, 2);
+        const Array ref_256k = [&] {
+            ScopedEnv env(kPipeEnv, "0");
+            const uint64_t f0 = bailing_mla_decode_pipe_fences;
+            Array out = run(qa2, qp2, pool_256k, k256KRows - 2, scale, nax, nullptr, false);
+            check(bailing_mla_decode_pipe_fences - f0 == 0, "256K q=2 PIPE=0 must emit zero fences");
+            mx::eval(out);
+            return out;
+        }();
+        {
+            ScopedEnv env(kPipeEnv, "auto");
+            check(pipe_group_size(qa2, 64, k256KRows, kBlockRows, 1, host_ws, true) == 3,
+                  "256K q=2 PIPE=auto fence-free single-group must select group_size=3");
+            const uint64_t f0 = bailing_mla_decode_pipe_fences;
+            Array out = run(qa2, qp2, pool_256k, k256KRows - 2, scale, nax, nullptr, false);
+            check(bailing_mla_decode_pipe_fences - f0 == 0,
+                  "256K q=2 PIPE=auto fence-free single-group must emit zero fences");
+            mx::eval(out);
+            check(bits_equal(ref_256k, out), "256K q=2 PIPE=auto 0-ULP mismatch");
+        }
+    }
+    std::printf("PASS bound MLA decode pipe gate (working_set=%.1f GiB, 0-ULP)\n",
+                double(host_ws) / double(kGiB));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1789,6 +2031,7 @@ int main(int argc, char** argv) {
         test_mla_kv_prep_and_rope_spans_0ulp_and_guards();
         test_mla_decode_batch_0ulp_and_guards(rng);
         test_bound_decode_reduction(rng);
+        test_bound_decode_pipe_gate(rng);
         test_mla_absorb_rows_0ulp_and_guards(rng);
         test_latent_kv_pack_0ulp_and_guards(rng);
         test_mla_absorb_lanes_0ulp_and_guards(rng);
