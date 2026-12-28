@@ -2703,6 +2703,12 @@ inline std::array<array, 2> project_shared_int8_gate_up(
             dense_prefill_int8_nax(tr3, quantized, rows)};
 }
 
+// Set VESPERFORGE_TRELLIS_PREFILL_PAIRED_SWIGLU=0 to fall back to separate prefill gate and up projections.
+inline bool prefill_paired_swiglu_enabled() {
+    const char* env = std::getenv("VESPERFORGE_TRELLIS_PREFILL_PAIRED_SWIGLU");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
                                                   const TrellisLinearEntry& tr3,
                                                   const array& x,
@@ -2725,7 +2731,21 @@ inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
             const auto [gate, up] = project_shared_int8_gate_up(tr1, tr3, x);
             return swiglu_clamped_bf16_pair(gate, up, swiglu_limit);
         }
-        if (rows > nax_group_max_rows || tr3.grouped_words) return std::nullopt;
+        if (rows > nax_group_max_rows) {
+            if (!prefill_paired_swiglu_enabled() || tr1.grouped_words || tr3.grouped_words ||
+                !same_input_signs(tr1, tr3) ||
+                !prefill_tile_aligned(tr1) || !prefill_tile_aligned(tr3)) {
+                return std::nullopt;
+            }
+            const auto xc = mx::contiguous(x, false, mx::Device::gpu);
+            const auto rot = rotate(tr1, xc);
+            ++nax_shared_rotate_calls;
+            return swiglu_clamped_bf16_pair(
+                dense_prefill_nax(tr1, rot, rows),
+                dense_prefill_nax(tr3, rot, rows),
+                swiglu_limit);
+        }
+        if (tr3.grouped_words) return std::nullopt;
     }
     if (tr1.code != tr3.code || (!mid_rows && !nax_rows_supported(tr1))) {
         return std::nullopt;
@@ -4274,14 +4294,29 @@ inline array swiglu_clamped_bf16_pair(const array& gate, const array& up, float 
         {"out"},
         R"metal(
         #pragma clang fp reassociate(off) contract(off)
-        const uint idx = thread_position_in_grid.x;
-        if (idx >= total) return;
+        const uint vec = thread_position_in_grid.x;
+        const uint base = vec * 4u;
+        if (base >= total) return;
         const float lim = limit_buf[0];
-        out[idx] = trellis_swiglu_bf16_elem(float(gate[idx]), float(up[idx]), lim);
+        if (base + 4u <= total) {
+            const float4 g = float4(((const device packed_bfloat4*)gate)[vec]);
+            const float4 u = float4(((const device packed_bfloat4*)up)[vec]);
+            bfloat4 act;
+            act.x = trellis_swiglu_bf16_elem(g.x, u.x, lim);
+            act.y = trellis_swiglu_bf16_elem(g.y, u.y, lim);
+            act.z = trellis_swiglu_bf16_elem(g.z, u.z, lim);
+            act.w = trellis_swiglu_bf16_elem(g.w, u.w, lim);
+            ((device packed_bfloat4*)out)[vec] = packed_bfloat4(act);
+        } else {
+            for (uint idx = base; idx < total; ++idx) {
+                out[idx] = trellis_swiglu_bf16_elem(float(gate[idx]), float(up[idx]), lim);
+            }
+        }
         )metal",
         std::string(nax_rows_header) + nax_swiglu_header);
     const uint32_t total = static_cast<uint32_t>(gate.size());
-    const uint32_t gx = ((total + 255u) / 256u) * 256u;
+    const uint32_t vecs = (total + 3u) / 4u;
+    const uint32_t gx = ((vecs + 255u) / 256u) * 256u;
     const std::array<float, 4> lim_arr{limit, 0.0f, 0.0f, 0.0f};
     const array lim_buf(lim_arr.data(), {4}, mx::float32);
     return kernel(

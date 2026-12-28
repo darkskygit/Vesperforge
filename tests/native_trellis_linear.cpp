@@ -2700,13 +2700,15 @@ void test_sibling_group_rows_17_to_31() {
         const uint64_t linear0 = gpu::nax_rows_calls;
         const uint64_t paired0 = gpu::nax_paired_swiglu_calls;
         const uint64_t prefill0 = gpu::nax_prefill_calls;
+        const uint64_t shared_rot0 = gpu::nax_shared_rotate_calls;
         const Array linear = gpu::project_linear(sw1, x);
         const auto paired = gpu::project_paired_swiglu(sw1, sw3, x, 7.0f);
         const bool row_tile = rows <= gpu::nax_group_max_rows;
-        require(paired.has_value() == row_tile &&
+        require(paired.has_value() &&
                 gpu::nax_rows_calls == linear0 + row_tile &&
                 gpu::nax_paired_swiglu_calls == paired0 + row_tile &&
-                gpu::nax_prefill_calls == prefill0 + !row_tile, label + " dispatch");
+                gpu::nax_shared_rotate_calls == shared_rot0 + !row_tile &&
+                gpu::nax_prefill_calls == prefill0 + (row_tile ? 0u : 3u), label + " dispatch");
         if (split) {
             require(linear.has_primitive() && std::string_view(linear.primitive().name()) == "TrellisNaxRowsSplit" &&
                     linear.inputs().size() == 5, label + " device split K");
@@ -4009,6 +4011,157 @@ void test_narrow_query_projection_decode(bool single_target) {
     }
 }
 
+void test_prefill_paired_swiglu_0ulp() {
+    std::mt19937 rng(6432026);
+    gpu::PrefillInt8Scope no_int8(false);
+
+    auto run_case = [&](TrellisCode code1, TrellisCode code3, int n, int k, int rot_in, int rows,
+                        bool same_signs, float limit, const Array* custom_x,
+                        const std::string& label) {
+        vf::Weights weights;
+        add_trellis_weights(weights, "w1", code1, n, k, rot_in, rng);
+        const auto& w1 = *weights.trellis_linear("w1");
+        add_trellis_weights(weights, "w3", code3, n, k, rot_in, rng,
+                            same_signs ? &w1.isign : nullptr);
+        const auto& w3 = *weights.trellis_linear("w3");
+        require(gpu::same_input_signs(w1, w3) == same_signs, label + " sign setup");
+
+        Array x = custom_x ? *custom_x : [&] {
+            std::vector<Bf> values(size_t(rows) * k);
+            for (auto& v : values) v = Bf(float(int(rng() % 2047) - 1023) / 64.0f);
+            return Array(values.data(), {rows, k}, mx::bfloat16);
+        }();
+        mx::eval(x);
+
+        Array stock(0.0f);
+        {
+            ScopedEnv off("VESPERFORGE_TRELLIS_PREFILL_PAIRED_SWIGLU", "0");
+            const uint64_t r0 = gpu::nax_shared_rotate_calls;
+            require(!gpu::project_paired_swiglu(w1, w3, x, limit).has_value(),
+                    label + " env=0 must return nullopt");
+            require(gpu::nax_shared_rotate_calls == r0,
+                    label + " env=0 must not increment shared rotate counter");
+            stock = vf::dsv41::swiglu_clamped_bf16(
+                gpu::project_linear(w1, x), gpu::project_linear(w3, x), limit, mx::bfloat16);
+            stock = mx::contiguous(stock);
+            mx::eval(stock);
+        }
+        {
+            ScopedEnv on("VESPERFORGE_TRELLIS_PREFILL_PAIRED_SWIGLU", "1");
+            const uint64_t r0 = gpu::nax_shared_rotate_calls;
+            const uint64_t p0 = gpu::nax_prefill_calls;
+            const auto out = gpu::project_paired_swiglu(w1, w3, x, limit);
+            if (!same_signs) {
+                require(!out.has_value(), label + " distinct signs must return nullopt");
+                require(gpu::nax_shared_rotate_calls == r0, label + " distinct signs counter");
+                return;
+            }
+            require(out.has_value(), label + " env=1 must dispatch");
+            require(gpu::nax_shared_rotate_calls == r0 + 1u &&
+                    gpu::nax_prefill_calls == p0 + 2u,
+                    label + " env=1 must increment shared rotate and prefill counters");
+            const Array fused = mx::contiguous(*out);
+            mx::eval(fused);
+            mx::synchronize();
+            require(stock.shape() == fused.shape() && stock.dtype() == fused.dtype(),
+                    label + " shape/dtype mismatch");
+            if (std::memcmp(stock.data<uint8_t>(), fused.data<uint8_t>(), stock.nbytes()) != 0) {
+                equal_bits({fused.data<Bf>(), fused.size()}, {stock.data<Bf>(), stock.size()}, label);
+            }
+        }
+    };
+
+    // Cover rows across non-preunpack (32..513) and preunpacked (1025), codes, sign sharing, and limits.
+    constexpr int row_cases[] = {32, 33, 64, 65, 256, 512, 513, 1025};
+    constexpr TrellisCode code_cases[] = {TrellisCode::T2p5, TrellisCode::T3, TrellisCode::T6};
+    for (const int rows : row_cases) {
+        const TrellisCode code = code_cases[rows % 3];
+        const bool same_signs = (rows != 65 && rows != 513);
+        const float limit = (rows % 2 == 0) ? 7.0f : 0.0f;
+        run_case(code, code, 256, 512, 256, rows, same_signs, limit, nullptr,
+                 "prefill_paired_rows_" + std::to_string(rows));
+    }
+
+    // Cover all three codes plus mixed code (T2p5 + T3) on both routes and distinct-sign fallback.
+    for (const TrellisCode code : code_cases) {
+        for (const bool same_signs : {true, false}) {
+            run_case(code, code, 256, 512, 256, 65, same_signs, 7.0f, nullptr,
+                     "prefill_paired_nonpreunpack_c" + std::to_string(int(code)) +
+                     "_s" + std::to_string(int(same_signs)));
+            run_case(code, code, 256, 512, 256, 1025, same_signs, 7.0f, nullptr,
+                     "prefill_paired_preunpacked_c" + std::to_string(int(code)) +
+                     "_s" + std::to_string(int(same_signs)));
+        }
+    }
+    run_case(TrellisCode::T2p5, TrellisCode::T3, 256, 512, 256, 1025, true, 7.0f, nullptr,
+             "prefill_paired_mixed_code");
+
+    // Cover rot_in in {128, 256, 512, 1024, 2048}.
+    for (const int rot_in : {128, 256, 512, 1024, 2048}) {
+        run_case(TrellisCode::T2p5, TrellisCode::T2p5, 256, 2048, rot_in, 65, true, 7.0f, nullptr,
+                 "prefill_paired_rot_" + std::to_string(rot_in));
+    }
+
+    // Verify limit changes do not reuse stale cached values on identical weights and inputs.
+    {
+        constexpr int n = 256, k = 512, rot_in = 256, rows = 64;
+        vf::Weights weights;
+        add_trellis_weights(weights, "w1", TrellisCode::T2p5, n, k, rot_in, rng);
+        const auto& w1 = *weights.trellis_linear("w1");
+        add_trellis_weights(weights, "w3", TrellisCode::T2p5, n, k, rot_in, rng, &w1.isign);
+        const auto& w3 = *weights.trellis_linear("w3");
+        std::vector<Bf> values(size_t(rows) * k);
+        for (auto& v : values) v = Bf(float(int(rng() % 2047) - 1023) / 16.0f);
+        const Array x(values.data(), {rows, k}, mx::bfloat16);
+        mx::eval(x);
+        ScopedEnv on("VESPERFORGE_TRELLIS_PREFILL_PAIRED_SWIGLU", "1");
+        auto check_limit = [&](float lim) {
+            const auto fused_opt = gpu::project_paired_swiglu(w1, w3, x, lim);
+            require(fused_opt.has_value(), "limit switch must dispatch");
+            const Array fused = mx::contiguous(*fused_opt);
+            const Array stock = mx::contiguous(vf::dsv41::swiglu_clamped_bf16(
+                gpu::project_linear(w1, x), gpu::project_linear(w3, x), lim, mx::bfloat16));
+            mx::eval(fused, stock);
+            mx::synchronize();
+            equal_bits({fused.data<Bf>(), fused.size()}, {stock.data<Bf>(), stock.size()},
+                       "prefill_paired_limit_" + std::to_string(lim));
+            return fused;
+        };
+        const Array out_lim7 = check_limit(7.0f);
+        const Array out_lim0 = check_limit(0.0f);
+        const Array out_lim1 = check_limit(1.0f);
+        require(std::memcmp(out_lim0.data<uint8_t>(), out_lim1.data<uint8_t>(), out_lim0.nbytes()) != 0,
+                "changing limit must change output");
+        (void)out_lim7;
+    }
+
+    // Edge values: NaN, -0.0, subnormals, and large magnitudes on both non-preunpack and preunpacked routes.
+    for (const int rows : {33, 1025}) {
+        constexpr int n = 256, k = 512, rot_in = 256;
+        std::vector<Bf> values(size_t(rows) * k, Bf(0.0f));
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < k; ++c) {
+                values[size_t(r) * k + c] = Bf(float(int(rng() % 1023) - 511) / 128.0f);
+            }
+        }
+        for (int c = 0; c < k; ++c) values[c] = std::bit_cast<Bf>(uint16_t(0x8000u));
+        for (int c = 0; c < k; ++c) {
+            values[size_t(1) * k + c] = std::bit_cast<Bf>(uint16_t((c & 1) ? 0x8001u : 0x0001u));
+        }
+        for (int c = 0; c < k; ++c) {
+            values[size_t(2) * k + c] = Bf((c & 1) ? -12000.0f : 12000.0f);
+        }
+        values[size_t(3) * k] = std::bit_cast<Bf>(uint16_t(0x7FC0u));
+        values[size_t(rows - 1) * k + (k - 1)] = std::bit_cast<Bf>(uint16_t(0xFFC0u));
+        const Array x(values.data(), {rows, k}, mx::bfloat16);
+        for (const float limit : {0.0f, 7.0f}) {
+            run_case(TrellisCode::T2p5, TrellisCode::T2p5, n, k, rot_in, rows, true, limit, &x,
+                     "prefill_paired_edge_r" + std::to_string(rows) + "_lim" + std::to_string(int(limit)));
+        }
+    }
+    std::cout << "Trellis prefill paired SwiGLU shared-rotation 0-ULP parity passed\n";
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -4030,6 +4183,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--nax-prefill-only") {
             require(nax, "NAX prefill test needs a NAX GPU");
             test_nax_prefill(codes);
+            test_prefill_paired_swiglu_0ulp();
             test_prefill_int8_nax_guards();
             test_shared_swiglu_quant();
             test_dense_quant_wide_rot_vec();
@@ -4043,6 +4197,7 @@ int main(int argc, char** argv) {
             test_t6_dense_split_k();
             test_t6_paired_swiglu_split_k();
             test_nax_prefill(codes);
+            test_prefill_paired_swiglu_0ulp();
             test_prefill_int8_nax_guards();
             test_shared_swiglu_quant();
             test_dense_quant_wide_rot_vec();
