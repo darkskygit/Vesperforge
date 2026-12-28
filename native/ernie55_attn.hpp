@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace vf::ernie55 {
@@ -2865,14 +2866,79 @@ inline bool decode_fast_enabled() {
     return value == nullptr || std::string_view(value) != "0";
 }
 
-// Set VESPERFORGE_ERNIE55_SPLITK_PIPE=0 to disable one-lag pipelined async_eval
-// in chunked HCA and MLA Split-K attention tile loops for A/B comparison.
+// Set VESPERFORGE_ERNIE55_SPLITK_PIPE=0 to disable one-lag pipelined eval
+// or =1 to force the 48 MiB threshold for A/B comparison. Unset uses the
+// working-set default (48 MiB below 36 GiB, 128 MiB HCA / 256 MiB MLA for
+// 36 to 64 GiB, and 384 MiB at 64 GiB and above).
+inline int splitk_pipe_mode() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_SPLITK_PIPE");
+    if (value == nullptr || value[0] == '\0') {
+        return -1;
+    }
+    const std::string_view view(value);
+    if (view == "0") {
+        return 0;
+    }
+    if (view == "1") {
+        return 1;
+    }
+    return -1;
+}
+
 inline bool splitk_pipe_enabled() {
     if (mx::default_device() != mx::Device::gpu) {
         return false;
     }
-    const char* value = std::getenv("VESPERFORGE_ERNIE55_SPLITK_PIPE");
-    return value == nullptr || std::string_view(value) != "0";
+    return splitk_pipe_mode() != 0;
+}
+
+inline size_t splitk_working_set_bytes() {
+    static const size_t cached = []() -> size_t {
+        try {
+            if (!mx::metal::is_available()) {
+                return 0;
+            }
+            const auto& info = mx::device_info(mx::Device::gpu);
+            const auto it = info.find("max_recommended_working_set_size");
+            if (it == info.end() || !std::holds_alternative<size_t>(it->second)) {
+                return 0;
+            }
+            return std::get<size_t>(it->second);
+        } catch (...) {
+            return 0;
+        }
+    }();
+    return cached;
+}
+
+inline constexpr size_t splitk_pipe_min_bytes(int mode, size_t working_set_bytes, bool is_hca = false) {
+    constexpr size_t kLowBytes = 48ull * 1024 * 1024;
+    constexpr size_t kMidHcaBytes = 128ull * 1024 * 1024;
+    constexpr size_t kMidMlaBytes = 256ull * 1024 * 1024;
+    constexpr size_t kHighBytes = 384ull * 1024 * 1024;
+    constexpr size_t kTightWorkingSetBytes = 36ull * 1024 * 1024 * 1024;
+    constexpr size_t kLargeWorkingSetBytes = 64ull * 1024 * 1024 * 1024;
+    if (mode == 1) {
+        return kLowBytes;
+    }
+    if (mode < 0 && working_set_bytes > 0) {
+        if (working_set_bytes < kTightWorkingSetBytes) {
+            return kLowBytes;
+        }
+        if (working_set_bytes < kLargeWorkingSetBytes) {
+            return is_hca ? kMidHcaBytes : kMidMlaBytes;
+        }
+    }
+    return kHighBytes;
+}
+
+inline bool splitk_pipe_should_fence(size_t partial_bytes,
+                                     bool is_hca = false,
+                                     size_t working_set_bytes = splitk_working_set_bytes()) {
+    if (!splitk_pipe_enabled()) {
+        return false;
+    }
+    return partial_bytes >= splitk_pipe_min_bytes(splitk_pipe_mode(), working_set_bytes, is_hca);
 }
 
 inline bool is_vec8_aligned_2d(const Array& a, int cols, int depth = 0) {
@@ -4051,7 +4117,11 @@ inline Array hca_run_chunked_splitk_swa(const Ernie55AttnConfig& cfg,
     };
     if (seq <= q_step) return run_sub(q_rot, pos_arr, lq_arr);
     std::vector<Array> parts;
-    const bool use_pipe = detail::splitk_pipe_enabled();
+    const size_t hca_partial_bytes = static_cast<size_t>(seq) *
+                                     static_cast<size_t>(cfg.num_attention_heads) *
+                                     static_cast<size_t>(n_sp_total) *
+                                     static_cast<size_t>(cfg.head_dim + 2) * sizeof(float);
+    const bool use_pipe = detail::splitk_pipe_should_fence(hca_partial_bytes, true);
     std::optional<Array> prev_part;
     for (int q0 = 0; q0 < seq; q0 += q_step) {
         const int q1 = std::min(seq, q0 + q_step);
@@ -4912,7 +4982,13 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
                        !m_out_debug && !l_out_debug && !acc_out_debug &&
                        sink_f32.size() >= 8 &&
                        static_cast<size_t>(seq) * num_heads * splits_per_batch >= 8;
-    const bool pipe_groups = chain && splitk_pipe_enabled() &&
+    const size_t mla_partial_bytes = static_cast<size_t>(seq) *
+                                     static_cast<size_t>(num_heads) *
+                                     static_cast<size_t>(n_batches) *
+                                     static_cast<size_t>(splits_per_batch) *
+                                     static_cast<size_t>(r_kv + 2) * sizeof(float);
+    const bool allow_pipe = splitk_pipe_should_fence(mla_partial_bytes, false);
+    const bool pipe_groups = chain && allow_pipe &&
                              n_batches > 3 &&
                              int64_t{seq} * n_batches * splits_per_batch > 512;
     const int batches_per_reduce =
@@ -4924,7 +5000,7 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
     const int q_step = chain ? std::max(8, budget_step) : std::max(1, budget_step);
     if (seq > q_step) {
         std::vector<Array> parts;
-        const bool use_pipe = splitk_pipe_enabled();
+        const bool use_pipe = allow_pipe;
         std::optional<Array> prev_part;
         for (int q0 = 0; q0 < seq; q0 += q_step) {
             const int q1 = std::min(seq, q0 + q_step);

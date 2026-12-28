@@ -18,12 +18,14 @@
 #include <mlx/memory.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -3599,7 +3601,12 @@ void test_mla_splitk_direct_reduce_0ulp() {
             check(detail::mla_splitk_reduce_dispatches == before, "MLA stock reducer dispatch" + cell);
             const Array got = detail::run_mla_sparse_splitk_decode(
                 q, qr, sink, ids, pos, pages, page_rows, total, candidates, rank, rope, scale);
-            const int group = batches > 3 && seq * batches * 5 > 512 ? 3 : 4;
+            const size_t partial_bytes = static_cast<size_t>(seq) * static_cast<size_t>(heads) *
+                                         static_cast<size_t>(batches) * 5u *
+                                         static_cast<size_t>(rank + 2) * sizeof(float);
+            const bool pipe_groups = detail::splitk_pipe_should_fence(partial_bytes, false) &&
+                                     batches > 3 && seq * batches * 5 > 512;
+            const int group = pipe_groups ? 3 : 4;
             const uint64_t expected = static_cast<uint64_t>((batches + group - 1) / group);
             check(detail::mla_splitk_reduce_dispatches == before + expected,
                   "MLA direct reducer dispatch count" + cell);
@@ -7478,10 +7485,506 @@ void test_decode_vec8_reg_reuse_0ulp_and_guards() {
     std::cout << "[PASS] test_decode_vec8_reg_reuse_0ulp_and_guards\n";
 }
 
-int main() {
+void test_splitk_pipe_working_set_gate_and_0ulp() {
+    struct ScopedEnv {
+        const char* name;
+        std::string prev;
+        bool had_prev = false;
+        explicit ScopedEnv(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) {
+                prev = v;
+                had_prev = true;
+            }
+        }
+        void set(const char* val) const { setenv(name, val, 1); }
+        void unset() const { unsetenv(name); }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name, prev.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+
+    struct ScopedDevice {
+        mx::Device prev;
+        explicit ScopedDevice(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+
+    constexpr size_t kMiB = 1024ull * 1024;
+    constexpr size_t kGiB = 1024ull * 1024 * 1024;
+    constexpr size_t kLow = 48ull * kMiB;
+    constexpr size_t kMidHca = 128ull * kMiB;
+    constexpr size_t kMidMla = 256ull * kMiB;
+    constexpr size_t kHigh = 384ull * kMiB;
+    constexpr size_t kTightWs = 36ull * kGiB;
+    constexpr size_t kLargeWs = 64ull * kGiB;
+
+    // 1. Threshold table across mode, working-set size, and HCA vs MLA.
+    struct MinBytesCase {
+        int mode;
+        size_t ws;
+        bool is_hca;
+        size_t expected;
+        const char* label;
+    };
+    const MinBytesCase cases[] = {
+        {1, 0, false, kLow, "mode=1 ws=0 MLA -> 48 MiB"},
+        {1, 0, true, kLow, "mode=1 ws=0 HCA -> 48 MiB"},
+        {1, 24ull * kGiB, false, kLow, "mode=1 ws=24GiB MLA -> 48 MiB"},
+        {1, 24ull * kGiB, true, kLow, "mode=1 ws=24GiB HCA -> 48 MiB"},
+        {1, 36ull * kGiB, false, kLow, "mode=1 ws=36GiB MLA -> 48 MiB"},
+        {1, 36ull * kGiB, true, kLow, "mode=1 ws=36GiB HCA -> 48 MiB"},
+        {1, 48ull * kGiB, false, kLow, "mode=1 ws=48GiB MLA -> 48 MiB"},
+        {1, 48ull * kGiB, true, kLow, "mode=1 ws=48GiB HCA -> 48 MiB"},
+        {1, 64ull * kGiB, false, kLow, "mode=1 ws=64GiB MLA -> 48 MiB"},
+        {1, 64ull * kGiB, true, kLow, "mode=1 ws=64GiB HCA -> 48 MiB"},
+        {1, 192ull * kGiB, false, kLow, "mode=1 ws=192GiB MLA -> 48 MiB"},
+        {1, 192ull * kGiB, true, kLow, "mode=1 ws=192GiB HCA -> 48 MiB"},
+        {-1, 24ull * kGiB, false, kLow, "mode=-1 ws=24GiB MLA -> 48 MiB"},
+        {-1, 24ull * kGiB, true, kLow, "mode=-1 ws=24GiB HCA -> 48 MiB"},
+        {-1, kTightWs - 1, false, kLow, "mode=-1 ws=36GiB-1 MLA -> 48 MiB"},
+        {-1, kTightWs - 1, true, kLow, "mode=-1 ws=36GiB-1 HCA -> 48 MiB"},
+        {-1, 36ull * kGiB, false, kMidMla, "mode=-1 ws=36GiB MLA -> 256 MiB"},
+        {-1, 36ull * kGiB, true, kMidHca, "mode=-1 ws=36GiB HCA -> 128 MiB"},
+        {-1, 48ull * kGiB, false, kMidMla, "mode=-1 ws=48GiB MLA -> 256 MiB"},
+        {-1, 48ull * kGiB, true, kMidHca, "mode=-1 ws=48GiB HCA -> 128 MiB"},
+        {-1, kLargeWs - 1, false, kMidMla, "mode=-1 ws=64GiB-1 MLA -> 256 MiB"},
+        {-1, kLargeWs - 1, true, kMidHca, "mode=-1 ws=64GiB-1 HCA -> 128 MiB"},
+        {-1, 64ull * kGiB, false, kHigh, "mode=-1 ws=64GiB MLA -> 384 MiB"},
+        {-1, 64ull * kGiB, true, kHigh, "mode=-1 ws=64GiB HCA -> 384 MiB"},
+        {-1, 192ull * kGiB, false, kHigh, "mode=-1 ws=192GiB MLA -> 384 MiB"},
+        {-1, 192ull * kGiB, true, kHigh, "mode=-1 ws=192GiB HCA -> 384 MiB"},
+        {-1, 0, false, kHigh, "mode=-1 ws=0 MLA -> 384 MiB"},
+        {-1, 0, true, kHigh, "mode=-1 ws=0 HCA -> 384 MiB"},
+    };
+    for (const auto& c : cases) {
+        check(detail::splitk_pipe_min_bytes(c.mode, c.ws, c.is_hca) == c.expected, c.label);
+    }
+
+    // 2. Three-state env x working_set_bytes x HCA/MLA x partial_bytes boundary matrix.
+    ScopedEnv pipe_env("VESPERFORGE_ERNIE55_SPLITK_PIPE");
+    {
+        pipe_env.set("0");
+        check(detail::splitk_pipe_mode() == 0, "splitk_pipe_mode == 0 when env=0");
+        for (const size_t ws : {24ull * kGiB, 36ull * kGiB, 48ull * kGiB, 64ull * kGiB, 192ull * kGiB}) {
+            check(!detail::splitk_pipe_should_fence(kHigh, false, ws), "env=0 disables MLA fencing");
+            check(!detail::splitk_pipe_should_fence(kHigh, true, ws), "env=0 disables HCA fencing");
+        }
+
+        pipe_env.set("1");
+        check(detail::splitk_pipe_mode() == 1, "splitk_pipe_mode == 1 when env=1");
+        for (const size_t ws : {24ull * kGiB, 36ull * kGiB, 48ull * kGiB, 64ull * kGiB, 192ull * kGiB}) {
+            check(!detail::splitk_pipe_should_fence(kLow - 1, false, ws), "env=1 MLA below 48 MiB");
+            check(detail::splitk_pipe_should_fence(kLow, false, ws), "env=1 MLA at 48 MiB");
+            check(!detail::splitk_pipe_should_fence(kLow - 1, true, ws), "env=1 HCA below 48 MiB");
+            check(detail::splitk_pipe_should_fence(kLow, true, ws), "env=1 HCA at 48 MiB");
+        }
+
+        pipe_env.unset();
+        check(detail::splitk_pipe_mode() == -1, "splitk_pipe_mode == -1 when unset");
+        check(!detail::splitk_pipe_should_fence(kLow - 1, false, 24ull * kGiB), "unset 24GiB MLA below 48 MiB");
+        check(detail::splitk_pipe_should_fence(kLow, false, 24ull * kGiB), "unset 24GiB MLA at 48 MiB");
+        check(!detail::splitk_pipe_should_fence(kLow - 1, true, 24ull * kGiB), "unset 24GiB HCA below 48 MiB");
+        check(detail::splitk_pipe_should_fence(kLow, true, 24ull * kGiB), "unset 24GiB HCA at 48 MiB");
+
+        for (const size_t ws : {36ull * kGiB, 48ull * kGiB}) {
+            check(!detail::splitk_pipe_should_fence(kMidMla - 1, false, ws), "unset 36-48GiB MLA below 256 MiB");
+            check(detail::splitk_pipe_should_fence(kMidMla, false, ws), "unset 36-48GiB MLA at 256 MiB");
+            check(!detail::splitk_pipe_should_fence(kMidHca - 1, true, ws), "unset 36-48GiB HCA below 128 MiB");
+            check(detail::splitk_pipe_should_fence(kMidHca, true, ws), "unset 36-48GiB HCA at 128 MiB");
+        }
+
+        for (const size_t ws : {64ull * kGiB, 192ull * kGiB}) {
+            check(!detail::splitk_pipe_should_fence(kHigh - 1, false, ws), "unset >=64GiB MLA below 384 MiB");
+            check(detail::splitk_pipe_should_fence(kHigh, false, ws), "unset >=64GiB MLA at 384 MiB");
+            check(!detail::splitk_pipe_should_fence(kHigh - 1, true, ws), "unset >=64GiB HCA below 384 MiB");
+            check(detail::splitk_pipe_should_fence(kHigh, true, ws), "unset >=64GiB HCA at 384 MiB");
+        }
+
+        pipe_env.set("auto");
+        check(detail::splitk_pipe_mode() == -1, "splitk_pipe_mode == -1 when env=auto");
+        check(!detail::splitk_pipe_should_fence(kMidMla - 1, false, 48ull * kGiB), "auto 48GiB MLA below 256 MiB");
+        check(detail::splitk_pipe_should_fence(kMidHca, true, 48ull * kGiB), "auto 48GiB HCA at 128 MiB");
+        check(!detail::splitk_pipe_should_fence(kHigh - 1, true, 64ull * kGiB), "auto 64GiB HCA below 384 MiB");
+        check(detail::splitk_pipe_should_fence(kHigh, true, 64ull * kGiB), "auto 64GiB HCA at 384 MiB");
+
+        ScopedDevice cpu_guard(mx::Device::cpu);
+        pipe_env.set("1");
+        check(!detail::splitk_pipe_should_fence(kHigh, false, 24ull * kGiB), "CPU device never fences MLA");
+        check(!detail::splitk_pipe_should_fence(kHigh, true, 24ull * kGiB), "CPU device never fences HCA");
+    }
+
+    const size_t host_ws = detail::splitk_working_set_bytes();
+    const bool host_mla_wide = (host_ws == 0 || host_ws >= kTightWs);
+    const bool host_hca_wide = (host_ws == 0 || host_ws >= kLargeWs);
+
+    // 3. Live GPU 1M seq=8 Sparse MLA (171.67 MiB): PIPE=1 fences > 0, unset fences == 0 on >=36GiB, 0-ULP.
+    {
+        Ernie55AttnConfig cfg;
+        const int H = cfg.mla_num_attention_heads;
+        const int r_kv = cfg.mla_kv_lora_rank;
+        const int rope_dim = cfg.mla_qk_rope_head_dim;
+        const int topk_w = cfg.index_topk;
+        const int near_w = cfg.mla_sliding_window;
+        const int m_sel = topk_w + near_w;
+        const int page_rows = kDefaultMlaPageRows;
+        const int ctx = 1048576;
+        const int seq = 8;
+        const int start_pos = ctx - seq;
+        const int n_pages = (ctx + page_rows - 1) / page_rows;
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(cfg.mla_qk_nope_head_dim + rope_dim));
+
+        mx::random::seed(55650);
+        Array q_abs = mx::astype(mx::random::normal({seq, H, r_kv}) * 0.1f, mx::bfloat16);
+        Array q_rope = mx::astype(mx::random::normal({seq, H, rope_dim}) * 0.1f, mx::bfloat16);
+        Array sink_f32 = mx::zeros({H}, mx::float32);
+        std::vector<int32_t> pos_v(seq);
+        std::vector<int32_t> sel_v(static_cast<size_t>(seq) * static_cast<size_t>(m_sel));
+        for (int i = 0; i < seq; ++i) {
+            const int pos = start_pos + i;
+            pos_v[static_cast<size_t>(i)] = pos;
+            const int old_lim = std::max(1, pos - near_w);
+            const int stride = std::max(1, old_lim / topk_w);
+            for (int j = 0; j < topk_w; ++j) {
+                sel_v[static_cast<size_t>(i) * static_cast<size_t>(m_sel) + static_cast<size_t>(j)] =
+                    std::min(old_lim - 1, j * stride);
+            }
+            for (int j = 0; j < near_w; ++j) {
+                sel_v[static_cast<size_t>(i) * static_cast<size_t>(m_sel) + static_cast<size_t>(topk_w + j)] =
+                    pos - near_w + 1 + j;
+            }
+        }
+        Array pos_arr(pos_v.data(), {seq}, mx::int32);
+        Array sel_arr(sel_v.data(), {seq, m_sel}, mx::int32);
+        Array proto = mx::astype(mx::random::normal({page_rows, r_kv + rope_dim}) * 0.1f, mx::bfloat16);
+        mx::eval({q_abs, q_rope, sink_f32, pos_arr, sel_arr, proto});
+        mx::synchronize();
+
+        std::vector<std::unique_ptr<PagedBf16Page>> owned_pages;
+        std::vector<const PagedBf16Page*> page_ptrs;
+        owned_pages.reserve(static_cast<size_t>(n_pages));
+        page_ptrs.reserve(static_cast<size_t>(n_pages));
+        for (int p = 0; p < n_pages; ++p) {
+            auto pg = std::make_unique<PagedBf16Page>(page_rows, r_kv + rope_dim);
+            pg->rows = proto;
+            page_ptrs.push_back(pg.get());
+            owned_pages.push_back(std::move(pg));
+        }
+
+        auto run_mla = [&]() {
+            return detail::run_mla_sparse_splitk_decode(
+                q_abs, q_rope, sink_f32, sel_arr, pos_arr, page_ptrs,
+                page_rows, ctx, topk_w, r_kv, rope_dim, sm_scale);
+        };
+
+        pipe_env.set("0");
+        const uint64_t f0_before = detail::mla_splitk_pipe_fences;
+        Array out0 = run_mla();
+        mx::eval(out0);
+        mx::synchronize();
+        check(detail::mla_splitk_pipe_fences == f0_before, "1M seq=8 MLA PIPE=0 fences == 0");
+
+        pipe_env.set("1");
+        const uint64_t f1_before = detail::mla_splitk_pipe_fences;
+        Array out1 = run_mla();
+        mx::eval(out1);
+        mx::synchronize();
+        check(detail::mla_splitk_pipe_fences > f1_before, "1M seq=8 MLA PIPE=1 fences > 0");
+        check(memcmp_equal(out1, out0), "1M seq=8 MLA PIPE=1 matches PIPE=0 at 0 ULP");
+
+        pipe_env.unset();
+        const uint64_t fa_before = detail::mla_splitk_pipe_fences;
+        Array outa = run_mla();
+        mx::eval(outa);
+        mx::synchronize();
+        if (host_mla_wide) {
+            check(detail::mla_splitk_pipe_fences == fa_before, "1M seq=8 MLA unset fences == 0 on >=36GiB");
+        } else {
+            check(detail::mla_splitk_pipe_fences > fa_before, "1M seq=8 MLA unset fences > 0 on <36GiB");
+        }
+        check(memcmp_equal(outa, out0), "1M seq=8 MLA unset matches PIPE=0 at 0 ULP");
+        check(memcmp_equal(outa, out1), "1M seq=8 MLA unset matches PIPE=1 at 0 ULP");
+    }
+
+    // 4. Live GPU 1M seq=16 HCA (128.50 MiB): PIPE=1 fences > 0, unset fences == 0 on >=36GiB, 0-ULP.
+    {
+        Ernie55AttnConfig cfg;
+        const int H = cfg.num_attention_heads;
+        const int D = cfg.head_dim;
+        const int page_rows = cfg.hca_global_page_rows;
+        const int ctx = 1048576;
+        const int seq = 16;
+        const int start_pos = ctx - seq;
+        const int max_global = ctx / cfg.compress_ratio;
+        const int n_pages = (max_global + page_rows - 1) / page_rows;
+
+        mx::random::seed(55651);
+        Array q_rot = mx::astype(mx::random::normal({seq, H, D}) * 0.1f, mx::bfloat16);
+        Array sink_f32 = mx::zeros({H}, mx::float32);
+        std::vector<int32_t> pos_v(seq), lq_v(seq, 0);
+        for (int i = 0; i < seq; ++i) pos_v[static_cast<size_t>(i)] = start_pos + i;
+        Array pos_arr(pos_v.data(), {seq}, mx::int32);
+        Array lq_arr(lq_v.data(), {seq}, mx::int32);
+
+        const int swa_len = cfg.sliding_window - 1 + seq;
+        Array swa_src = mx::astype(mx::random::normal({swa_len, D}) * 0.1f, mx::bfloat16);
+        const int32_t sm_v[2] = {0, start_pos - (cfg.sliding_window - 1)};
+        Array swa_meta_arr(sm_v, {2}, mx::int32);
+        std::vector<Array> swa_arrs{swa_src};
+
+        Array proto = mx::astype(mx::random::normal({page_rows, D}) * 0.1f, mx::bfloat16);
+        std::vector<Array> page_arrays(static_cast<size_t>(n_pages), proto);
+        const int32_t lpo_v[2] = {0, n_pages};
+        Array lane_page_off(lpo_v, {2}, mx::int32);
+        mx::eval({q_rot, sink_f32, pos_arr, lq_arr, swa_src, swa_meta_arr, proto, lane_page_off});
+        mx::synchronize();
+
+        auto run_hca = [&]() {
+            return hca_run_chunked_splitk_swa(
+                cfg, q_rot, sink_f32, pos_arr, lq_arr, swa_meta_arr, swa_arrs,
+                page_arrays, lane_page_off, page_rows, 0, max_global);
+        };
+
+        pipe_env.set("0");
+        const uint64_t f0_before = detail::hca_splitk_pipe_fences;
+        Array out0 = run_hca();
+        mx::eval(out0);
+        mx::synchronize();
+        check(detail::hca_splitk_pipe_fences == f0_before, "1M seq=16 HCA PIPE=0 fences == 0");
+
+        pipe_env.set("1");
+        const uint64_t f1_before = detail::hca_splitk_pipe_fences;
+        Array out1 = run_hca();
+        mx::eval(out1);
+        mx::synchronize();
+        check(detail::hca_splitk_pipe_fences > f1_before, "1M seq=16 HCA PIPE=1 fences > 0");
+        check(memcmp_equal(out1, out0), "1M seq=16 HCA PIPE=1 matches PIPE=0 at 0 ULP");
+
+        pipe_env.unset();
+        const uint64_t fa_before = detail::hca_splitk_pipe_fences;
+        Array outa = run_hca();
+        mx::eval(outa);
+        mx::synchronize();
+        if (host_hca_wide) {
+            check(detail::hca_splitk_pipe_fences == fa_before, "1M seq=16 HCA unset fences == 0 on >=64GiB");
+        } else {
+            check(detail::hca_splitk_pipe_fences > fa_before, "1M seq=16 HCA unset fences > 0 on <64GiB");
+        }
+        check(memcmp_equal(outa, out0), "1M seq=16 HCA unset matches PIPE=0 at 0 ULP");
+        check(memcmp_equal(outa, out1), "1M seq=16 HCA unset matches PIPE=1 at 0 ULP");
+    }
+
+    std::cout << "[PASS] test_splitk_pipe_working_set_gate_and_0ulp\n";
+}
+
+int bench_splitk_pipe_gate(const char* cell_filter = nullptr) {
+    using Clock = std::chrono::steady_clock;
+    constexpr int kRounds = 8;  // 8x ABBA => 16 samples per arm.
+    constexpr double kMiB = 1024.0 * 1024.0;
+
+    auto median_ms = [](std::vector<double> v) -> double {
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        return (n % 2 == 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    };
+
+    struct Cell {
+        const char* label;
+        int ctx;
+        int seq;
+    };
+    const Cell cells[] = {
+        {"200K_seq8", 204800, 8},
+        {"200K_seq16", 204800, 16},
+        {"200K_seq32", 204800, 32},
+        {"1M_seq4", 1048576, 4},
+        {"1M_seq8", 1048576, 8},
+        {"1M_seq16", 1048576, 16},
+        {"1M_seq32", 1048576, 32},
+    };
+
+    std::cout << "cell,workload,ctx,seq,med_a_ms,med_b_ms,speedup,peak_a_mib,peak_b_mib,delta_peak_mib,fences_a,fences_b,ulp\n";
+
+    Ernie55AttnConfig cfg;
+    const int H_hca = cfg.num_attention_heads;
+    const int D_hca = cfg.head_dim;
+    const int hca_page_rows = cfg.hca_global_page_rows;
+    const int H_mla = cfg.mla_num_attention_heads;
+    const int r_kv = cfg.mla_kv_lora_rank;
+    const int rope_dim = cfg.mla_qk_rope_head_dim;
+    const int topk_w = cfg.index_topk;
+    const int near_w = cfg.mla_sliding_window;
+    const int m_sel = topk_w + near_w;
+    const int mla_page_rows = kDefaultMlaPageRows;
+    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(cfg.mla_qk_nope_head_dim + rope_dim));
+
+    for (const auto& cell : cells) {
+        if (cell_filter != nullptr && std::string_view(cell.label) != cell_filter) {
+            continue;
+        }
+        const int ctx = cell.ctx;
+        const int seq = cell.seq;
+        const int start_pos = ctx - seq;
+        const int max_global = ctx / cfg.compress_ratio;
+        const int hca_n_pages = (max_global + hca_page_rows - 1) / hca_page_rows;
+        const int mla_n_pages = (ctx + mla_page_rows - 1) / mla_page_rows;
+
+        mx::random::seed(55700 + seq + (ctx / 1024));
+        Array q_rot = mx::astype(mx::random::normal({seq, H_hca, D_hca}) * 0.1f, mx::bfloat16);
+        Array hca_sink = mx::zeros({H_hca}, mx::float32);
+        std::vector<int32_t> pos_v(seq), lq_v(seq, 0);
+        for (int i = 0; i < seq; ++i) pos_v[static_cast<size_t>(i)] = start_pos + i;
+        Array pos_arr(pos_v.data(), {seq}, mx::int32);
+        Array lq_arr(lq_v.data(), {seq}, mx::int32);
+        const int swa_len = cfg.sliding_window - 1 + seq;
+        Array swa_src = mx::astype(mx::random::normal({swa_len, D_hca}) * 0.1f, mx::bfloat16);
+        const int32_t sm_v[2] = {0, start_pos - (cfg.sliding_window - 1)};
+        Array swa_meta_arr(sm_v, {2}, mx::int32);
+        std::vector<Array> swa_arrs{swa_src};
+        Array hca_proto = mx::astype(mx::random::normal({hca_page_rows, D_hca}) * 0.1f, mx::bfloat16);
+        std::vector<Array> hca_pages(static_cast<size_t>(hca_n_pages), hca_proto);
+        const int32_t lpo_v[2] = {0, hca_n_pages};
+        Array lane_page_off(lpo_v, {2}, mx::int32);
+
+        Array q_abs = mx::astype(mx::random::normal({seq, H_mla, r_kv}) * 0.1f, mx::bfloat16);
+        Array q_rope = mx::astype(mx::random::normal({seq, H_mla, rope_dim}) * 0.1f, mx::bfloat16);
+        Array mla_sink = mx::zeros({H_mla}, mx::float32);
+        std::vector<int32_t> sel_v(static_cast<size_t>(seq) * static_cast<size_t>(m_sel));
+        for (int i = 0; i < seq; ++i) {
+            const int pos = start_pos + i;
+            const int old_lim = std::max(1, pos - near_w);
+            const int stride = std::max(1, old_lim / topk_w);
+            for (int j = 0; j < topk_w; ++j) {
+                sel_v[static_cast<size_t>(i) * static_cast<size_t>(m_sel) + static_cast<size_t>(j)] =
+                    std::min(old_lim - 1, j * stride);
+            }
+            for (int j = 0; j < near_w; ++j) {
+                sel_v[static_cast<size_t>(i) * static_cast<size_t>(m_sel) + static_cast<size_t>(topk_w + j)] =
+                    pos - near_w + 1 + j;
+            }
+        }
+        Array sel_arr(sel_v.data(), {seq, m_sel}, mx::int32);
+        Array mla_proto = mx::astype(mx::random::normal({mla_page_rows, r_kv + rope_dim}) * 0.1f, mx::bfloat16);
+        mx::eval({q_rot, hca_sink, pos_arr, lq_arr, swa_src, swa_meta_arr, hca_proto, lane_page_off,
+                  q_abs, q_rope, mla_sink, sel_arr, mla_proto});
+        mx::synchronize();
+
+        std::vector<std::unique_ptr<PagedBf16Page>> owned_pages;
+        std::vector<const PagedBf16Page*> mla_pages;
+        owned_pages.reserve(static_cast<size_t>(mla_n_pages));
+        mla_pages.reserve(static_cast<size_t>(mla_n_pages));
+        for (int p = 0; p < mla_n_pages; ++p) {
+            auto pg = std::make_unique<PagedBf16Page>(mla_page_rows, r_kv + rope_dim);
+            pg->rows = mla_proto;
+            mla_pages.push_back(pg.get());
+            owned_pages.push_back(std::move(pg));
+        }
+
+        auto run_chain = [&](int n_hca, int n_mla) -> Array {
+            Array last(0.0f);
+            bool has_last = false;
+            for (int l = 0; l < n_hca; ++l) {
+                Array q_in = has_last ? mx::depends({q_rot}, {last})[0] : q_rot;
+                last = hca_run_chunked_splitk_swa(
+                    cfg, q_in, hca_sink, pos_arr, lq_arr, swa_meta_arr, swa_arrs,
+                    hca_pages, lane_page_off, hca_page_rows, 0, max_global);
+                has_last = true;
+            }
+            for (int l = 0; l < n_mla; ++l) {
+                Array qa_in = has_last ? mx::depends({q_abs}, {last})[0] : q_abs;
+                last = detail::run_mla_sparse_splitk_decode(
+                    qa_in, q_rope, mla_sink, sel_arr, pos_arr, mla_pages,
+                    mla_page_rows, ctx, topk_w, r_kv, rope_dim, sm_scale);
+                has_last = true;
+            }
+            return last;
+        };
+
+        auto bench_workload = [&](const char* wname, int n_hca, int n_mla) -> bool {
+            auto run_arm = [&](bool arm_b, uint64_t& fences_out, Array* out_save) -> double {
+                if (arm_b) unsetenv("VESPERFORGE_ERNIE55_SPLITK_PIPE");
+                else setenv("VESPERFORGE_ERNIE55_SPLITK_PIPE", "1", 1);
+                mx::synchronize();
+                const uint64_t fb = detail::hca_splitk_pipe_fences + detail::mla_splitk_pipe_fences;
+                const auto t0 = Clock::now();
+                Array out = run_chain(n_hca, n_mla);
+                mx::eval(out);
+                mx::synchronize();
+                const auto t1 = Clock::now();
+                fences_out = (detail::hca_splitk_pipe_fences + detail::mla_splitk_pipe_fences) - fb;
+                if (out_save) *out_save = out;
+                return std::chrono::duration<double, std::milli>(t1 - t0).count();
+            };
+
+            // Warmup + 0-ULP + clean peak memory probe.
+            uint64_t fa = 0, fb = 0;
+            Array out_a(0.0f), out_b(0.0f);
+            run_arm(false, fa, nullptr);
+            run_arm(true, fb, nullptr);
+
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            run_arm(false, fa, &out_a);
+            const uint64_t peak_a = mx::get_peak_memory();
+
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            run_arm(true, fb, &out_b);
+            const uint64_t peak_b = mx::get_peak_memory();
+
+            const int ulp = memcmp_equal(out_a, out_b) ? 0 : 1;
+
+            std::vector<double> samples_a, samples_b;
+            samples_a.reserve(kRounds * 2);
+            samples_b.reserve(kRounds * 2);
+            for (int r = 0; r < kRounds; ++r) {
+                uint64_t tmp = 0;
+                samples_a.push_back(run_arm(false, tmp, nullptr));
+                samples_b.push_back(run_arm(true, tmp, nullptr));
+                samples_b.push_back(run_arm(true, tmp, nullptr));
+                samples_a.push_back(run_arm(false, tmp, nullptr));
+            }
+
+            const double med_a = median_ms(samples_a);
+            const double med_b = median_ms(samples_b);
+            const double speedup = med_a / med_b;
+            const double peak_a_mib = static_cast<double>(peak_a) / kMiB;
+            const double peak_b_mib = static_cast<double>(peak_b) / kMiB;
+            const double delta_peak_mib = peak_b_mib - peak_a_mib;
+
+            std::cout << std::fixed << std::setprecision(3)
+                      << cell.label << "," << wname << "," << ctx << "," << seq << ","
+                      << med_a << "," << med_b << "," << speedup << ","
+                      << peak_a_mib << "," << peak_b_mib << "," << delta_peak_mib << ","
+                      << fa << "," << fb << "," << ulp << "\n"
+                      << std::flush;
+            return ulp == 0;
+        };
+
+        if (!bench_workload("mla_6l", 0, 6)) return 1;
+        if (ctx >= 1048576 && seq >= 16) {
+            if (!bench_workload("hca_37l", 37, 0)) return 1;
+        }
+        if (!bench_workload("full_43l", 37, 6)) return 1;
+    }
+
+    unsetenv("VESPERFORGE_ERNIE55_SPLITK_PIPE");
+    return 0;
+}
+
+int main(int argc, char** argv) {
     if (mx::default_device() != mx::Device::gpu) {
         std::cerr << "FAIL: Metal GPU device is required\n";
         return 1;
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--bench-splitk-pipe-gate") {
+            const char* filter = (i + 1 < argc) ? argv[i + 1] : nullptr;
+            return bench_splitk_pipe_gate(filter);
+        }
     }
 
     test_config_and_zero_prealloc();
@@ -7501,6 +8004,7 @@ int main() {
     test_indexer_tile_pipeline_and_nax_guards();
     test_mla_splitk_direct_reduce_0ulp();
     test_splitk_chunked_pipe_0ulp_nan_pool_and_peak();
+    test_splitk_pipe_working_set_gate_and_0ulp();
     test_radix_capture_boundaries_0ulp();
     test_radix_chunk_loop_0ulp_and_guards();
     test_radix_seg_multi_tg_0ulp_and_boundaries();
