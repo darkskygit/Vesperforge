@@ -74,13 +74,6 @@ inline int global_prefill_pipe_stride(
     return static_cast<int>(std::clamp<uint64_t>(raw_stride, 1ULL, 32ULL));
 }
 
-// Set VESPERFORGE_INKLING2_PREFILL_FAST_RESCALE=0 to disable alpha==1 accumulator
-// rescale skip and full-page unmasked specialization in NAX prefill kernels.
-inline bool prefill_fast_rescale_enabled() {
-    const char* setting = std::getenv("VESPERFORGE_INKLING2_PREFILL_FAST_RESCALE");
-    return !setting || std::string_view(setting) != "0";
-}
-
 inline constexpr auto kPrefillHeaderNax = R"metal(
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -343,15 +336,13 @@ inline constexpr auto kPrefillNaxSource = R"metal(
                 l_row[s] += lt;
             }
 
-            if (!ALPHA_SKIP || alpha[0] != 1.0f || alpha[1] != 1.0f) {
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
-                    const auto idx = o0.get_multidimensional_index(i);
-                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                    const float a = alpha[slot];
-                    o0[i] *= a;
-                    o1[i] *= a;
-                }
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                const auto idx = o0.get_multidimensional_index(i);
+                const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                const float a = alpha[slot];
+                o0[i] *= a;
+                o1[i] *= a;
             }
 
             threadgroup_barrier(mem_flags::mem_none);
@@ -682,7 +673,7 @@ inline std::vector<Array> prefill_flash_step_metal(
             {32 * q_blocks, gqa_ratio * num_kv_heads, 1}, {32, gqa_ratio, 1},
             {{"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio}, {"IS_RING", is_ring},
              {"FIRST_PAGE", first_page}, {"HAS_REL_BIAS", has_rel_bias}, {"FINALIZE", finalize},
-             {"HAS_WINDOW", window_size > 0}, {"ALPHA_SKIP", prefill_fast_rescale_enabled()}},
+             {"HAS_WINDOW", window_size > 0}},
             std::nullopt, false, {});
     }
 
@@ -890,15 +881,13 @@ inline constexpr auto kPrefillNaxRemote2pSource = R"metal(
                     l_row[s] += lt;
                 }
 
-                if (!ALPHA_SKIP || alpha[0] != 1.0f || alpha[1] != 1.0f) {
-                    #pragma clang loop unroll(full)
-                    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
-                        const auto idx = o0.get_multidimensional_index(i);
-                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                        const float a = alpha[slot];
-                        o0[i] *= a;
-                        o1[i] *= a;
-                    }
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                    const auto idx = o0.get_multidimensional_index(i);
+                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                    const float a = alpha[slot];
+                    o0[i] *= a;
+                    o1[i] *= a;
                 }
 
                 threadgroup_barrier(mem_flags::mem_none);
@@ -1198,9 +1187,8 @@ inline std::vector<Array> prefill_flash_remote_pair_metal(
     const mx::Shape out_sh = finalize ? mx::Shape{seq_q, num_q_heads, 128} : mx::Shape{1};
 
     if (use_nax) {
-        const bool fast_rescale = prefill_fast_rescale_enabled();
-        const bool full_pages = fast_rescale && (page_rows > 0) &&
-                                ((page_rows & 63) == 0) && (batch_valid_rows == 2 * page_rows);
+        const bool full_pages =
+            (page_rows > 0) && ((page_rows & 63) == 0) && (batch_valid_rows == 2 * page_rows);
         static const auto kernel = vf::metal_kernel(
             "vf_inkling2_prefill_nax_remote_2p",
             {"q", "sink", "k0", "v0", "k1", "v1", "m_in", "l_in", "acc_in", "params"},
@@ -1212,7 +1200,7 @@ inline std::vector<Array> prefill_flash_remote_pair_metal(
             {mx::float32, mx::float32, mx::float32, mx::bfloat16},
             {32 * q_blocks, gqa_ratio * num_kv_heads, 1}, {32, gqa_ratio, 1},
             {{"GQA_RATIO", gqa_ratio}, {"FIRST_PAGE", first_page}, {"FINALIZE", finalize},
-             {"FULL_PAGES", full_pages}, {"ALPHA_SKIP", fast_rescale}},
+             {"FULL_PAGES", full_pages}},
             std::nullopt, false, {});
     }
 

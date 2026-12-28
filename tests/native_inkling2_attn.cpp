@@ -1011,34 +1011,21 @@ void test_global_prefill_pipe_gate_and_0ulp() {
               << (backends.size() == 2 ? "simd+nax" : "simd") << ")\n";
 }
 
-void test_global_prefill_fast_rescale_0ulp() {
-    using namespace attn_prefill_detail;
-    constexpr const char* kFastRescaleEnv = "VESPERFORGE_INKLING2_PREFILL_FAST_RESCALE";
+void test_global_prefill_full_pages_0ulp() {
     constexpr int num_q = 24;
     constexpr int num_kv = 8;
     constexpr int hd = 128;
     constexpr int d_rel = 16;
     constexpr int rel_extent = 1024;
-    constexpr int window = 1024;
-
-    // 1. Environment switch parsing.
-    const std::array<std::pair<const char*, bool>, 4> fast_modes{{
-        {"0", false}, {"1", true}, {nullptr, true}, {"auto", true},
-    }};
-    for (const auto& [env_val, expected] : fast_modes) {
-        EnvGuard guard(kFastRescaleEnv, env_val);
-        check(prefill_fast_rescale_enabled() == expected, "prefill_fast_rescale_enabled mismatch");
-    }
 
     if (!mx::metal::is_nax_available()) {
-        std::cout << "PASS: global_prefill_fast_rescale_0ulp (env only, no NAX)\n";
+        std::cout << "PASS: global_prefill_full_pages_0ulp (no NAX)\n";
         return;
     }
 
-    // 2. Boundary geometry x NaN-poisoned tail x FULL_PAGES 0-ULP adversarial matrix.
+    // 1. Boundary geometry x NaN-poisoned tail x FULL_PAGES 0-ULP adversarial matrix.
     std::mt19937 rng(6720);
     const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.2f);
-    const std::array<const char*, 2> rescale_arms{"0", "1"};
 
     struct GeomCase {
         const char* tag;
@@ -1078,32 +1065,21 @@ void test_global_prefill_fast_rescale_0ulp() {
             const Array sink = rand_bf16({seq_q, num_q}, rng, 0.3f);
             mx::eval({q, r, sink});
 
-            const Array ref = [&]() {
-                EnvGuard g_fr(kFastRescaleEnv, "0");
-                Array out = inkling2_global_attention_prefill(
-                    q, r, sink, rel_proj_t, pool, sp, gc.total_len, rel_extent, d_rel, 1, true);
-                mx::eval(out);
-                return out;
-            }();
-            check(mx::all(mx::isfinite(ref)).item<bool>(),
-                  std::string("ref NaN ") + gc.tag + " seq_q=" + std::to_string(seq_q));
+            const Array ref = inkling2_global_attention_prefill(
+                q, r, sink, rel_proj_t, pool, sp, gc.total_len, rel_extent, d_rel, 1, true);
+            const Array got = inkling2_global_attention_prefill(
+                q, r, sink, rel_proj_t, pool, sp, gc.total_len, rel_extent, d_rel, 2, true);
+            mx::eval({ref, got});
 
-            for (const char* fr_val : rescale_arms) {
-                EnvGuard g_fr(kFastRescaleEnv, fr_val);
-                const Array got = inkling2_global_attention_prefill(
-                    q, r, sink, rel_proj_t, pool, sp, gc.total_len, rel_extent, d_rel, 2, true);
-                mx::eval(got);
-                const std::string label =
-                    std::string(gc.tag) + " seq_q=" + std::to_string(seq_q) +
-                    " fast_rescale=" + fr_val;
-                check(mx::all(mx::isfinite(got)).item<bool>(), "NaN on " + label);
-                check(bits_equal(got, ref), "0-ULP mismatch on " + label);
-            }
+            const std::string label =
+                std::string(gc.tag) + " seq_q=" + std::to_string(seq_q);
+            check(mx::all(mx::isfinite(ref)).item<bool>(), "ref NaN " + label);
+            check(mx::all(mx::isfinite(got)).item<bool>(), "NaN on " + label);
+            check(bits_equal(got, ref), "0-ULP mismatch on " + label);
         }
     }
 
-    // 3. Monotonically decreasing scores (100% alpha==1 skip), monotonically increasing scores
-    //    (100% alpha<1 rescale), and -Inf sink rows under FAST_RESCALE=0/1.
+    // 2. Monotonically decreasing scores, monotonically increasing scores, and -Inf sink rows.
     {
         constexpr int page_rows = 256;
         constexpr int total_len = 512;
@@ -1136,60 +1112,19 @@ void test_global_prefill_fast_rescale_0ulp() {
                                              : mx::full({seq_q, num_q}, -8.0f, mx::bfloat16));
             mx::eval({sink});
 
-            const Array ref = [&]() {
-                EnvGuard g_fr(kFastRescaleEnv, "0");
-                Array out = inkling2_global_attention_prefill(
-                    q, r, sink, rel_proj_t, pool, sp, total_len, rel_extent, d_rel, 1, true);
-                mx::eval(out);
-                return out;
-            }();
-            for (const char* fr_val : rescale_arms) {
-                EnvGuard g_fr(kFastRescaleEnv, fr_val);
-                const Array got = inkling2_global_attention_prefill(
-                    q, r, sink, rel_proj_t, pool, sp, total_len, rel_extent, d_rel, 2, true);
-                mx::eval(got);
-                const std::string label =
-                    "pattern=" + std::to_string(pattern) + " fast_rescale=" + fr_val;
-                check(mx::all(mx::isfinite(got)).item<bool>(), "NaN on " + label);
-                check(bits_equal(got, ref), "0-ULP mismatch on " + label);
-            }
+            const Array ref = inkling2_global_attention_prefill(
+                q, r, sink, rel_proj_t, pool, sp, total_len, rel_extent, d_rel, 1, true);
+            const Array got = inkling2_global_attention_prefill(
+                q, r, sink, rel_proj_t, pool, sp, total_len, rel_extent, d_rel, 2, true);
+            mx::eval({ref, got});
+
+            const std::string label = "pattern=" + std::to_string(pattern);
+            check(mx::all(mx::isfinite(got)).item<bool>(), "NaN on " + label);
+            check(bits_equal(got, ref), "0-ULP mismatch on " + label);
         }
     }
 
-    // 4. SWA-1040 ring + linear prefill 0-ULP under FAST_RESCALE=0 vs FAST_RESCALE=1.
-    {
-        constexpr int swa_total = 1056;
-        constexpr int swa_q = 49;
-        constexpr int swa_start = 1007;
-        Array k_swa = rand_bf16({swa_total, num_kv, hd}, rng, 0.25f);
-        Array v_swa = rand_bf16({swa_total, num_kv, hd}, rng, 0.25f);
-        Array q_swa = rand_bf16({swa_q, num_q, hd}, rng, 0.25f);
-        Array r_swa = rand_bf16({swa_q, num_q, d_rel}, rng, 0.2f);
-        Array s_swa = rand_bf16({swa_q, num_q}, rng, 0.3f);
-        SwaRingKvCache ring(num_kv, hd, window, 16);
-        ring.append(mx::slice(k_swa, {0, 0, 0}, {1024, num_kv, hd}),
-                    mx::slice(v_swa, {0, 0, 0}, {1024, num_kv, hd}));
-        Array q_ring = mx::slice(q_swa, {0, 0, 0}, {16, num_q, hd});
-        Array r_ring = mx::slice(r_swa, {0, 0, 0}, {16, num_q, d_rel});
-        Array s_ring = mx::slice(s_swa, {0, 0}, {16, num_q});
-        mx::eval({k_swa, v_swa, q_swa, r_swa, s_swa});
-
-        auto run_swa_pair = [&](const char* fr_val) -> std::pair<Array, Array> {
-            EnvGuard g_fr(kFastRescaleEnv, fr_val);
-            Array lin = inkling2_swa_attention_linear_prefill(
-                q_swa, r_swa, s_swa, rel_proj_t, k_swa, v_swa, swa_start, 0, window, rel_extent, d_rel);
-            Array rng_out = inkling2_swa_attention_prefill(
-                q_ring, r_ring, s_ring, rel_proj_t, ring, 1008, window, rel_extent, d_rel);
-            mx::eval({lin, rng_out});
-            return {lin, rng_out};
-        };
-        const auto [lin_0, ring_0] = run_swa_pair("0");
-        const auto [lin_1, ring_1] = run_swa_pair("1");
-        check(bits_equal(lin_0, lin_1), "SWA linear prefill FAST_RESCALE 0-ULP mismatch");
-        check(bits_equal(ring_0, ring_1), "SWA ring prefill FAST_RESCALE 0-ULP mismatch");
-    }
-
-    std::cout << "PASS: global_prefill_fast_rescale_0ulp (max_ulp=0, remote+SWA)\n";
+    std::cout << "PASS: global_prefill_full_pages_0ulp (max_ulp=0)\n";
 }
 
 void run_prefill_remote_probe() {
@@ -3736,168 +3671,11 @@ void run_prefill_pipe_gate_bench(const std::string& cell_filter) {
     }
 }
 
-void run_prefill_fast_rescale_bench(const std::string& cell_filter) {
-    using namespace attn_prefill_detail;
-    constexpr int num_q = 24;
-    constexpr int num_kv = 8;
-    constexpr int hd = 128;
-    constexpr int d_rel = 16;
-    constexpr int rel_extent = 1024;
-    constexpr int page_rows = kDefaultKvPageRows;
-    constexpr const char* kFastRescaleEnv = "VESPERFORGE_INKLING2_PREFILL_FAST_RESCALE";
-    constexpr int kAbbaRounds = 8;
-    constexpr int kWarmupSteps = 2;
-
-    struct Cell {
-        const char* name;
-        int pages;
-        int t_len;
-        int layers;
-    };
-    const std::array<Cell, 8> cells{{
-        {"G1_200K_t2048_1L", 49, 2048, 1},
-        {"G2_200K_t2048_8L", 49, 2048, 8},
-        {"G3_200K_t1024_8L", 49, 1024, 8},
-        {"G4_200K_t512_8L", 49, 512, 8},
-        {"G5_512K_t2048_1L", 128, 2048, 1},
-        {"G6_1M_t1024_1L", 256, 1024, 1},
-        {"G7_1M_t2048_1L", 256, 2048, 1},
-        {"G8_1M_t4096_1L", 256, 4096, 1},
-    }};
-
-    const int gpu_cores = vf::device_gpu_cores();
-    const uint64_t host_ws = global_prefill_pipe_working_set_bytes();
-    mx::random::seed(6721);
-    const auto random_bf16 = [](const mx::Shape& shape) {
-        return mx::random::uniform(-0.2f, 0.2f, shape, mx::bfloat16);
-    };
-    const Array rel = random_bf16({rel_extent, d_rel});
-    mx::eval(rel);
-
-    std::printf("# gpu_cores=%d working_set_bytes=%llu nax=%d\n",
-                gpu_cores, static_cast<unsigned long long>(host_ws),
-                mx::metal::is_nax_available() ? 1 : 0);
-    std::printf("cell,pages,context,t_len,layers,zero_ulp,"
-                "b0_med_ms,b1_med_ms,delta_pct,"
-                "peak_b0_bytes,peak_b1_bytes,delta_peak_bytes\n");
-    std::fflush(stdout);
-
-    auto median = [](std::vector<double> v) {
-        std::sort(v.begin(), v.end());
-        const size_t n = v.size();
-        return (n % 2 == 0) ? 0.5 * (v[n / 2 - 1] + v[n / 2]) : v[n / 2];
-    };
-
-    for (const auto& cell : cells) {
-        if (!cell_filter.empty() && std::string(cell.name).find(cell_filter) == std::string::npos) {
-            continue;
-        }
-        const int context = cell.pages * page_rows;
-        const int start_pos = context - cell.t_len;
-
-        std::vector<PagedKvPool> pools;
-        pools.reserve(static_cast<size_t>(cell.layers));
-        for (int l = 0; l < cell.layers; ++l) {
-            pools.emplace_back(num_kv, hd, page_rows, context);
-            for (int pos = 0; pos < context; pos += page_rows) {
-                const int rows = std::min(page_rows, context - pos);
-                pools.back().append(random_bf16({rows, num_kv, hd}),
-                                    random_bf16({rows, num_kv, hd}));
-                const auto& page = pools.back().raw_page(static_cast<size_t>(pos / page_rows));
-                mx::eval({page.k, page.v});
-            }
-        }
-        const Array q = random_bf16({cell.t_len, num_q, hd});
-        const Array r = random_bf16({cell.t_len, num_q, d_rel});
-        const Array sink = random_bf16({cell.t_len, num_q});
-        mx::eval({q, r, sink});
-        mx::synchronize();
-
-        const auto run_arm = [&](const char* fr_val) -> std::vector<Array> {
-            EnvGuard g_fr(kFastRescaleEnv, fr_val);
-            std::vector<Array> outs;
-            outs.reserve(static_cast<size_t>(cell.layers));
-            for (int l = 0; l < cell.layers; ++l) {
-                const Array q_in = outs.empty() ? q : mx::depends({q}, {outs.back()})[0];
-                outs.push_back(inkling2_global_attention_prefill(
-                    q_in, r, sink, rel, pools[static_cast<size_t>(l)],
-                    start_pos, context, rel_extent, d_rel));
-            }
-            mx::eval(outs.back());
-            mx::synchronize();
-            return outs;
-        };
-
-        for (int w = 0; w < kWarmupSteps; ++w) {
-            (void)run_arm("0");
-            (void)run_arm("1");
-        }
-
-        const auto outs_b0 = run_arm("0");
-        const auto outs_b1 = run_arm("1");
-        bool exact = (outs_b0.size() == outs_b1.size());
-        for (size_t i = 0; exact && i < outs_b0.size(); ++i) {
-            exact = bits_equal(outs_b0[i], outs_b1[i]);
-        }
-        check(exact, std::string("bench-prefill-fast-rescale 0-ULP mismatch on ") + cell.name);
-
-        const auto measure_peak = [&](const char* fr_val) -> size_t {
-            mx::synchronize();
-            mx::clear_cache();
-            mx::reset_peak_memory();
-            {
-                auto outs = run_arm(fr_val);
-                (void)outs;
-            }
-            mx::synchronize();
-            const size_t peak = mx::get_peak_memory();
-            mx::clear_cache();
-            return peak;
-        };
-        const size_t peak_b0 = measure_peak("0");
-        const size_t peak_b1 = measure_peak("1");
-        const int64_t delta_peak =
-            static_cast<int64_t>(peak_b1) - static_cast<int64_t>(peak_b0);
-
-        const auto time_arm = [&](const char* fr_val) -> double {
-            const auto t0 = std::chrono::steady_clock::now();
-            (void)run_arm(fr_val);
-            return std::chrono::duration<double, std::milli>(
-                       std::chrono::steady_clock::now() - t0)
-                .count();
-        };
-        std::vector<double> s_b0, s_b1;
-        s_b0.reserve(static_cast<size_t>(kAbbaRounds * 2));
-        s_b1.reserve(static_cast<size_t>(kAbbaRounds * 2));
-        for (int round = 0; round < kAbbaRounds; ++round) {
-            s_b0.push_back(time_arm("0"));
-            s_b1.push_back(time_arm("1"));
-            s_b1.push_back(time_arm("1"));
-            s_b0.push_back(time_arm("0"));
-        }
-
-        const double b0_med = median(s_b0);
-        const double b1_med = median(s_b1);
-        const double delta_pct = (b0_med / std::max(b1_med, 1e-9) - 1.0) * 100.0;
-
-        std::printf("%s,%d,%d,%d,%d,%d,%.3f,%.3f,%+.2f,%zu,%zu,%lld\n",
-                    cell.name, cell.pages, context, cell.t_len, cell.layers,
-                    exact ? 1 : 0, b0_med, b1_med, delta_pct,
-                    peak_b0, peak_b1, static_cast<long long>(delta_peak));
-        std::fflush(stdout);
-
-        pools.clear();
-        mx::synchronize();
-        mx::clear_cache();
-    }
-}
-
 int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     bool global_probe = false;
     bool bench_global_decode_pipe = false;
     bool bench_prefill_pipe_gate = false;
-    bool bench_prefill_fast_rescale = false;
     std::string cell_filter;
     bool prefill_remote_probe = false;
     bool nax_remote_probe = false;
@@ -3910,7 +3688,6 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--global-probe") == 0) global_probe = true;
         if (std::strcmp(argv[i], "--bench-global-decode-pipe") == 0) bench_global_decode_pipe = true;
         if (std::strcmp(argv[i], "--bench-prefill-pipe-gate") == 0) bench_prefill_pipe_gate = true;
-        if (std::strcmp(argv[i], "--bench-prefill-fast-rescale") == 0) bench_prefill_fast_rescale = true;
         if (std::strcmp(argv[i], "--cell") == 0 && i + 1 < argc) cell_filter = argv[++i];
         if (std::strcmp(argv[i], "--prefill-remote-probe") == 0) prefill_remote_probe = true;
         if (std::strcmp(argv[i], "--nax-remote-probe") == 0) nax_remote_probe = true;
@@ -3924,10 +3701,6 @@ int main(int argc, char** argv) {
     }
     if (bench_prefill_pipe_gate) {
         run_prefill_pipe_gate_bench(cell_filter);
-        return 0;
-    }
-    if (bench_prefill_fast_rescale) {
-        run_prefill_fast_rescale_bench(cell_filter);
         return 0;
     }
     if (mtp_probe) {
@@ -3952,7 +3725,7 @@ int main(int argc, char** argv) {
     test_prefill_window_specialization();
     test_global_prefill_remote_batch_0ulp();
     test_global_prefill_pipe_gate_and_0ulp();
-    test_global_prefill_fast_rescale_0ulp();
+    test_global_prefill_full_pages_0ulp();
     test_split_merge_prefetch();
     test_bound_merge_prefetch();
     test_global_4096_real_geometry();
