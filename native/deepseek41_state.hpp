@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace vf::dsv41 {
@@ -331,10 +332,70 @@ struct Config {
     }
 };
 
-// Set VESPERFORGE_DSV41_FUSED_POOL_GROW=0 to fall back to stock zeros + slice_update growth.
-inline bool dsv41_fused_pool_grow_enabled() {
+// Set VESPERFORGE_DSV41_FUSED_POOL_GROW=0 to fall back to stock zeros and slice_update growth,
+// or =1 to force synchronous mx::eval on every replacement grow. Unset enables the fused kernel
+// and gates replacement-grow drains by GPU working-set size.
+inline int dsv41_fused_pool_grow_mode() {
     const char* flag = std::getenv("VESPERFORGE_DSV41_FUSED_POOL_GROW");
+    if (flag == nullptr || flag[0] == '\0') {
+        return -1;
+    }
+    const std::string_view view(flag);
+    if (view == "0") {
+        return 0;
+    }
+    if (view == "1") {
+        return 1;
+    }
+    return -1;
+}
+
+inline bool dsv41_fused_pool_grow_enabled() {
+    return dsv41_fused_pool_grow_mode() != 0;
+}
+
+// Set VESPERFORGE_DSV41_POOL_FINAL_JUMP=0 to disable the final jump to max_rows_ when
+// max_rows_ <= 2 * needed above the exponential growth region.
+inline bool dsv41_pool_final_jump_enabled() {
+    const char* flag = std::getenv("VESPERFORGE_DSV41_POOL_FINAL_JUMP");
     return !(flag && flag[0] == '0' && flag[1] == '\0');
+}
+
+inline size_t dsv41_pool_working_set_bytes() {
+    static const size_t cached = []() -> size_t {
+        try {
+            if (!mx::metal::is_available()) {
+                return 0;
+            }
+            const auto& info = mx::device_info(mx::Device::gpu);
+            const auto it = info.find("max_recommended_working_set_size");
+            if (it == info.end() || !std::holds_alternative<size_t>(it->second)) {
+                return 0;
+            }
+            return std::get<size_t>(it->second);
+        } catch (...) {
+            return 0;
+        }
+    }();
+    return cached;
+}
+
+inline constexpr int dsv41_pool_eager_release_min_capacity(int mode, size_t working_set_bytes) {
+    constexpr size_t kMediumWorkingSetBytes = 36ull * 1024 * 1024 * 1024;
+    constexpr size_t kHighWorkingSetBytes = 128ull * 1024 * 1024 * 1024;
+    if (mode != -1 || working_set_bytes < kMediumWorkingSetBytes) {
+        return 0;
+    }
+    if (working_set_bytes < kHighWorkingSetBytes) {
+        return 524288;
+    }
+    return std::numeric_limits<int>::max();
+}
+
+inline bool dsv41_pool_should_eager_eval(int new_cap, bool unsubmitted_old) {
+    return unsubmitted_old ||
+           new_cap >= dsv41_pool_eager_release_min_capacity(
+                          dsv41_fused_pool_grow_mode(), dsv41_pool_working_set_bytes());
 }
 
 // Copy active prefix rows, append new rows, and zero the unused tail in a single 2D GPU pass.
@@ -483,6 +544,10 @@ public:
 
     int next_capacity(int needed) const {
         const int step_cap = page_rows_ * 16;  // 65536 for page_rows=4096
+        if (max_rows_ > 0 && needed > step_cap && dsv41_pool_final_jump_enabled() &&
+            static_cast<uint64_t>(max_rows_) <= 2ull * static_cast<uint64_t>(needed)) {
+            return max_rows_;
+        }
         int cap = capacity_rows();
         if (cap == 0) {
             cap = page_rows_;
@@ -501,22 +566,34 @@ public:
     }
 
     void ensure_capacity(int needed) {
+        if (max_rows_ > 0 && needed > max_rows_) {
+            throw std::length_error("CSA2 global pool resize exceeds session context limit");
+        }
         if (needed <= capacity_rows()) {
             return;
         }
         ProfileTimer resize(active_profile ? &active_profile->totals.phase(ProfilePhase::pool_resize) : nullptr);
         const int new_cap = next_capacity(needed);
+        const bool has_old = slab_ && length_ > 0;
+        const bool unsubmitted_old =
+            has_old &&
+            ((slab_->main_bytes.status() == mx::array::Status::unscheduled &&
+              slab_->main_bytes.has_primitive()) ||
+             (slab_->index_bytes.status() == mx::array::Status::unscheduled &&
+              slab_->index_bytes.has_primitive()));
         auto next = std::make_shared<GlobalKvSlab>(new_cap, main_stride_, index_stride_);
-        if (slab_ && length_ > 0) {
+        if (has_old) {
             next->main_bytes = mx::slice_update(
                 next->main_bytes, mx::slice(slab_->main_bytes, {0, 0}, {length_, main_stride_}),
                 {0, 0}, {length_, main_stride_});
             next->index_bytes = mx::slice_update(
                 next->index_bytes, mx::slice(slab_->index_bytes, {0, 0}, {length_, index_stride_}),
                 {0, 0}, {length_, index_stride_});
-            // Materialize the copy before releasing the old slab so only one owner's
-            // previous slab coexists with its replacement at a time.
-            mx::eval({next->main_bytes, next->index_bytes});
+            if (dsv41_pool_should_eager_eval(new_cap, unsubmitted_old)) {
+                mx::eval({next->main_bytes, next->index_bytes});
+            } else {
+                profile_materialize(next->main_bytes, next->index_bytes);
+            }
         } else {
             profile_materialize(next->main_bytes, next->index_bytes);
         }
@@ -543,15 +620,19 @@ public:
             ProfileTimer resize(active_profile ? &active_profile->totals.phase(ProfilePhase::pool_resize) : nullptr);
             const int new_cap = next_capacity(end_rows);
             const bool has_old = slab_ && length_ > 0;
+            const bool unsubmitted_old =
+                has_old &&
+                ((slab_->main_bytes.status() == mx::array::Status::unscheduled &&
+                  slab_->main_bytes.has_primitive()) ||
+                 (slab_->index_bytes.status() == mx::array::Status::unscheduled &&
+                  slab_->index_bytes.has_primitive()));
             const std::optional<Array> old_main =
                 has_old ? std::optional<Array>(slab_->main_bytes) : std::nullopt;
             const std::optional<Array> old_index =
                 has_old ? std::optional<Array>(slab_->index_bytes) : std::nullopt;
             Array next_main = pool_bytes_grow_append(old_main, main_src, length_, new_cap);
             Array next_index = pool_bytes_grow_append(old_index, index_src, length_, new_cap);
-            if (has_old) {
-                // Materialize the fused copy and append before releasing the old slab so only
-                // one owner's previous slab coexists with its replacement at a time.
+            if (has_old && dsv41_pool_should_eager_eval(new_cap, unsubmitted_old)) {
                 mx::eval({next_main, next_index});
             } else {
                 profile_materialize(next_main, next_index);

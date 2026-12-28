@@ -13061,6 +13061,591 @@ void test_paged_global_pool_fused_grow() {
     std::puts("PagedGlobalPool fused grow-append: all boundary gates passed");
 }
 
+void test_paged_global_pool_growth_policy() {
+    struct ScopedEnvOpt {
+        const char* key;
+        std::optional<std::string> prev;
+        ScopedEnvOpt(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) prev = std::string(cur);
+            if (v) setenv(key, v, 1);
+            else unsetenv(key);
+        }
+        ~ScopedEnvOpt() {
+            if (prev) setenv(key, prev->c_str(), 1);
+            else unsetenv(key);
+        }
+    };
+
+    auto bytes_eq = [](const Array& a_in, const Array& b_in) {
+        auto a = mx::contiguous(a_in);
+        auto b = mx::contiguous(b_in);
+        mx::eval({a, b});
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) return false;
+        return std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) == 0;
+    };
+    auto make_u8 = [](int rows, int cols, uint32_t seed) {
+        std::vector<uint8_t> buf(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+        for (size_t i = 0; i < buf.size(); ++i) {
+            buf[i] = static_cast<uint8_t>((i * 131u + seed * 17u + (i >> 7)) & 0xffu);
+        }
+        return Array(buf.data(), {rows, cols}, mx::uint8);
+    };
+
+    // 1. Working-set threshold pure function across all tiers and override modes.
+    {
+        constexpr size_t kGiB = 1024ull * 1024 * 1024;
+        constexpr int kInf = std::numeric_limits<int>::max();
+        for (int mode : {0, 1}) {
+            for (size_t ws : {size_t{0}, 16 * kGiB, 48 * kGiB, 192 * kGiB}) {
+                require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(mode, ws) == 0,
+                             "explicit pool grow mode must return 0");
+            }
+        }
+        for (size_t ws : {size_t{0}, 16 * kGiB, 35 * kGiB}) {
+            require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws) == 0,
+                         "working set below 36 GiB must eagerly drain");
+        }
+        for (size_t ws : {36 * kGiB, 48 * kGiB, 96 * kGiB, 127 * kGiB}) {
+            require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws) == 524288,
+                         "medium working set must drain at 524288 rows and above");
+        }
+        for (size_t ws : {128 * kGiB, 192 * kGiB, 256 * kGiB}) {
+            require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws) == kInf,
+                         "high working set must defer all replacement drains");
+        }
+    }
+
+    // 2. next_capacity ladder and final-step jump.
+    {
+        auto walk_caps = [](int page_rows, int max_rows, const char* jump_env) {
+            ScopedEnvOpt env("VESPERFORGE_DSV41_POOL_FINAL_JUMP", jump_env);
+            const auto prev_dev = mx::default_device();
+            mx::set_default_device(mx::Device::cpu);
+            std::vector<int> seq;
+            try {
+                PagedGlobalPool p(1, page_rows, 1, 1, max_rows);
+                int cap = 0;
+                while (cap < max_rows) {
+                    const int next = p.next_capacity(cap + 1);
+                    require_true(next > cap && next <= max_rows, "next_capacity must advance");
+                    seq.push_back(next);
+                    p.allocate_restored_slab(cap + 1);
+                    require_true(p.capacity_rows() == next, "restored slab capacity mismatch");
+                    cap = next;
+                }
+            } catch (...) {
+                mx::set_default_device(prev_dev);
+                throw;
+            }
+            mx::set_default_device(prev_dev);
+            return seq;
+        };
+
+        // 200K L20 (max_rows=200704): jumps 131072 -> 200704, skipping 196608.
+        const auto seq_200k_jump = walk_caps(4096, 200704, nullptr);
+        const std::vector<int> exp_200k_jump{4096, 8192, 16384, 32768, 65536, 131072, 200704};
+        require_true(seq_200k_jump == exp_200k_jump, "200K L20 final-step jump sequence mismatch");
+
+        const auto seq_200k_linear = walk_caps(4096, 200704, "0");
+        const std::vector<int> exp_200k_linear{
+            4096, 8192, 16384, 32768, 65536, 131072, 196608, 200704};
+        require_true(seq_200k_linear == exp_200k_linear,
+                     "200K L20 linear fallback sequence mismatch");
+
+        // 1M L20 (max_rows=1048576): jumps 524288 -> 1048576, skipping 7 linear steps.
+        const auto seq_1m_jump = walk_caps(4096, 1048576, nullptr);
+        const std::vector<int> exp_1m_jump{
+            4096, 8192, 16384, 32768, 65536, 131072, 196608, 262144, 327680, 393216, 458752,
+            524288, 1048576};
+        require_true(seq_1m_jump == exp_1m_jump, "1M L20 final-step jump sequence mismatch");
+
+        const auto seq_1m_linear = walk_caps(4096, 1048576, "0");
+        require_true(seq_1m_linear.size() == exp_1m_jump.size() + 7u &&
+                         seq_1m_linear.back() == 1048576,
+                     "1M L20 linear fallback must take 7 more steps");
+
+        // 1M L2/8/14 (max_rows=524288): jumps 262144 -> 524288, skipping 3 linear steps.
+        const auto seq_512k_jump = walk_caps(4096, 524288, nullptr);
+        const std::vector<int> exp_512k_jump{
+            4096, 8192, 16384, 32768, 65536, 131072, 196608, 262144, 524288};
+        require_true(seq_512k_jump == exp_512k_jump, "1M ratio-2 final-step jump sequence mismatch");
+
+        // Small context below step_cap must not jump early.
+        {
+            ScopedEnvOpt env("VESPERFORGE_DSV41_POOL_FINAL_JUMP", nullptr);
+            PagedGlobalPool small_pool(1, 4096, 288, 68, 6000);
+            require_true(small_pool.next_capacity(3100) == 4096,
+                         "small context below step_cap must keep page_rows capacity");
+            bool threw = false;
+            try {
+                small_pool.ensure_capacity(6001);
+            } catch (const std::length_error&) {
+                threw = true;
+            }
+            require_true(threw, "ensure_capacity past max_rows must throw std::length_error");
+        }
+    }
+
+    // 3. Lazy deferral on >= 36 GiB GPU vs unsubmitted_old guard in tight un-evaled loops.
+    {
+        constexpr size_t kMediumWs = 36ull * 1024 * 1024 * 1024;
+        auto m0 = make_u8(4096, 288, 41u);
+        auto i0 = make_u8(4096, 68, 42u);
+        auto m1 = make_u8(4096, 288, 43u);
+        auto i1 = make_u8(4096, 68, 44u);
+        auto m2 = make_u8(4096, 288, 45u);
+        auto i2 = make_u8(4096, 68, 46u);
+        mx::eval({m0, i0, m1, i1, m2, i2});
+
+        auto run_ref = [&](const char* grow_val, bool third) {
+            ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", grow_val);
+            ScopedEnvOpt e2("VESPERFORGE_DSV41_POOL_FINAL_JUMP", "0");
+            PagedGlobalPool p(1, 4096, 288, 68, 32768);
+            p.append_gpu(m0, i0);
+            p.append_gpu(m1, i1);
+            if (third) p.append_gpu(m2, i2);
+            mx::eval({p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes});
+            return std::pair<Array, Array>{p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes};
+        };
+
+        const auto [ref0_m2, ref0_i2] = run_ref("0", false);
+        const auto [ref1_m2, ref1_i2] = run_ref("1", false);
+        const auto [ref0_m3, ref0_i3] = run_ref("0", true);
+
+        // Submitted first slab -> second replacement grow stays lazy on >= 36 GiB GPU.
+        {
+            ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", nullptr);
+            ScopedEnvOpt e2("VESPERFORGE_DSV41_POOL_FINAL_JUMP", nullptr);
+            PagedGlobalPool p(1, 4096, 288, 68, 32768);
+            p.append_gpu(m0, i0);
+            vf::async_eval({p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes});
+            p.append_gpu(m1, i1);
+            if (vf::dsv41::dsv41_pool_working_set_bytes() >= kMediumWs) {
+                require_true(p.page_ptr(0)->main_bytes.status() == mx::array::Status::unscheduled &&
+                                 p.page_ptr(0)->main_bytes.has_primitive() &&
+                                 p.page_ptr(0)->index_bytes.status() ==
+                                     mx::array::Status::unscheduled &&
+                                 p.page_ptr(0)->index_bytes.has_primitive(),
+                             "submitted old slab replacement grow must stay lazy on >= 36 GiB GPU");
+            }
+            mx::eval({p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes});
+            require_true(bytes_eq(p.page_ptr(0)->main_bytes, ref0_m2) &&
+                             bytes_eq(p.page_ptr(0)->index_bytes, ref0_i2) &&
+                             bytes_eq(p.page_ptr(0)->main_bytes, ref1_m2) &&
+                             bytes_eq(p.page_ptr(0)->index_bytes, ref1_i2),
+                         "deferred replacement grow byte parity mismatch");
+        }
+
+        // Tight un-evaled loop -> unsubmitted_old guard eagerly materializes replacement grow.
+        {
+            ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", nullptr);
+            ScopedEnvOpt e2("VESPERFORGE_DSV41_POOL_FINAL_JUMP", nullptr);
+            PagedGlobalPool p(1, 4096, 288, 68, 32768);
+            p.append_gpu(m0, i0);  // unsubmitted lazy slab
+            p.append_gpu(m1, i1);  // unsubmitted_old == true -> eager mx::eval
+            require_true(p.page_ptr(0)->main_bytes.is_available() &&
+                             p.page_ptr(0)->index_bytes.is_available(),
+                         "unsubmitted_old guard must materialize replacement grow");
+            p.append_gpu(m2, i2);
+            mx::eval({p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes});
+            require_true(bytes_eq(p.page_ptr(0)->main_bytes, ref0_m3) &&
+                             bytes_eq(p.page_ptr(0)->index_bytes, ref0_i3),
+                         "unsubmitted_old tight loop byte parity mismatch");
+        }
+    }
+
+    // 4. End-to-end mini_4 W=4 forward_prefill_cohort (DS_CONE + replay_cone_decoder) +
+    //    forward_decode_batch across step_cap final-step jump at strict 0-ULP.
+    {
+        Config cfg = Config::mini_4();
+        cfg.max_position_embeddings = 1800;  // page_rows=32, step_cap=512
+        Model model = build_mini_model(cfg, 6571u);
+        const SnapshotIdentity identity{6571u, config_digest(cfg), vf::precision::exact,
+                                        kSnapshotVersion};
+
+        constexpr int width = 4;
+        constexpr int total_tokens = 1100;
+        constexpr int chunk = 256;
+
+        std::vector<std::vector<int32_t>> prompts(width);
+        for (int lane = 0; lane < width; ++lane) {
+            prompts[lane].resize(total_tokens);
+            for (int t = 0; t < total_tokens; ++t) {
+                prompts[lane][t] = static_cast<int32_t>((t * 17 + lane * 31 + 3) % cfg.vocab_size);
+            }
+        }
+
+        using BlocksT = decltype(export_blocks(std::declval<const Session&>(), identity));
+        using AnchorT = decltype(export_anchor(std::declval<const Session&>(), identity));
+        struct RunOut {
+            std::vector<Array> prefill_logits;
+            std::vector<Array> decode_logits;
+            std::vector<BlocksT> blocks;
+            std::vector<AnchorT> anchors;
+            int owner_ratio1_cap = 0;
+        };
+
+        auto run_e2e = [&](const char* grow_val, const char* jump_val) -> RunOut {
+            ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", grow_val);
+            ScopedEnvOpt e2("VESPERFORGE_DSV41_POOL_FINAL_JUMP", jump_val);
+            std::vector<Session> sessions;
+            sessions.reserve(width);
+            std::vector<Session*> ptrs;
+            for (int lane = 0; lane < width; ++lane) {
+                ptrs.push_back(&sessions.emplace_back(cfg));
+            }
+            std::vector<Array> prefill_logits;
+            for (int start = 0; start < total_tokens; start += chunk) {
+                const int end = std::min(total_tokens, start + chunk);
+                const bool is_last = (end == total_tokens);
+                std::vector<PrefillSegment> segs(width);
+                for (int lane = 0; lane < width; ++lane) {
+                    segs[lane].tokens.assign(prompts[lane].begin() + start,
+                                             prompts[lane].begin() + end);
+                    segs[lane].flush_cone = is_last;
+                    segs[lane].emit_logits = is_last;
+                }
+                forward_prefill_cohort(model, ptrs, segs, nullptr, vf::precision::exact, true,
+                                       prefill_logits);
+            }
+            std::vector<Array> decode_logits;
+            for (int step = 0; step < 4; ++step) {
+                std::vector<int32_t> tokens(width);
+                for (int lane = 0; lane < width; ++lane) {
+                    tokens[lane] = static_cast<int32_t>((step * 13 + lane * 23 + 5) % cfg.vocab_size);
+                }
+                Array step_logits(0.0f);
+                forward_decode_batch(model, ptrs, tokens, nullptr, nullptr, vf::precision::exact,
+                                     step_logits);
+                decode_logits.push_back(step_logits);
+            }
+            RunOut out;
+            out.prefill_logits = std::move(prefill_logits);
+            out.decode_logits = std::move(decode_logits);
+            out.blocks.reserve(width);
+            out.anchors.reserve(width);
+            for (int lane = 0; lane < width; ++lane) {
+                out.blocks.push_back(export_blocks(sessions[lane], identity));
+                out.anchors.push_back(export_anchor(sessions[lane], identity));
+            }
+            for (const auto& pool : sessions[0].global_pools) {
+                if (pool.ratio() == 1) {
+                    out.owner_ratio1_cap = pool.capacity_rows();
+                }
+            }
+            return out;
+        };
+
+        const auto cand = run_e2e(nullptr, nullptr);
+        const auto stock = run_e2e("0", "0");
+        const auto eager = run_e2e("1", "0");
+
+        require_true(cand.owner_ratio1_cap == 1800,
+                     "candidate mini_4 ratio-1 owner must jump to max_rows=1800");
+        require_true(stock.owner_ratio1_cap == 1536 && eager.owner_ratio1_cap == 1536,
+                     "linear fallback mini_4 ratio-1 owner must stay at 1536");
+
+        for (int lane = 0; lane < width; ++lane) {
+            require_true(compare_exact_f32(cand.prefill_logits[lane], stock.prefill_logits[lane],
+                                           "pool jump e2e prefill vs stock")
+                             .equal,
+                         "pool jump e2e prefill mismatch vs stock");
+            require_true(compare_exact_f32(cand.prefill_logits[lane], eager.prefill_logits[lane],
+                                           "pool jump e2e prefill vs eager")
+                             .equal,
+                         "pool jump e2e prefill mismatch vs eager");
+            require_true(cand.blocks[lane] == stock.blocks[lane] &&
+                             cand.anchors[lane] == stock.anchors[lane] &&
+                             cand.blocks[lane] == eager.blocks[lane] &&
+                             cand.anchors[lane] == eager.anchors[lane],
+                         "pool jump e2e state/SWA export mismatch");
+        }
+        for (size_t step = 0; step < cand.decode_logits.size(); ++step) {
+            require_true(compare_exact_f32(cand.decode_logits[step], stock.decode_logits[step],
+                                           "pool jump e2e decode vs stock")
+                             .equal,
+                         "pool jump e2e decode mismatch vs stock");
+            require_true(compare_exact_f32(cand.decode_logits[step], eager.decode_logits[step],
+                                           "pool jump e2e decode vs eager")
+                             .equal,
+                         "pool jump e2e decode mismatch vs eager");
+        }
+    }
+
+    std::puts("PagedGlobalPool working-set gating and final-step jump: all gates passed");
+}
+
+void bench_dsv41_pool_grow() {
+    struct ScopedEnvOpt {
+        const char* key;
+        std::optional<std::string> prev;
+        ScopedEnvOpt(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) prev = std::string(cur);
+            if (v) setenv(key, v, 1);
+            else unsetenv(key);
+        }
+        ~ScopedEnvOpt() {
+            if (prev) setenv(key, prev->c_str(), 1);
+            else unsetenv(key);
+        }
+    };
+
+    struct CellSpec {
+        const char* id;
+        int width;
+        int context_limit;
+        int chunk_rows;
+    };
+    const std::array<CellSpec, 4> cells{{
+        {"G1_W1_200K_c4096", 1, 200704, 4096},
+        {"G2_W4_200K_c1024", 4, 200704, 1024},
+        {"G3_W1_1M_c4096", 1, 1048576, 4096},
+        {"G4_W4_1M_c4096", 4, 1048576, 4096},
+    }};
+
+    const char* cell_filter = std::getenv("VESPERFORGE_BENCH_DSV41_POOL_CELL");
+    int abba_blocks = 8;
+    if (const char* raw = std::getenv("VESPERFORGE_BENCH_DSV41_POOL_BLOCKS")) {
+        const int parsed = std::atoi(raw);
+        if (parsed > 0) abba_blocks = parsed;
+    }
+
+    // 4 CSA2 owner layers in production_40: L2, L8, L14 (ratio=2), L20 (ratio=1).
+    constexpr std::array<int, 4> kOwnerRatios{2, 2, 2, 1};
+    constexpr int kPageRows = 4096;
+    constexpr int kMainStride = 288;
+    constexpr int kIndexStride = 68;
+    constexpr int kRowBytes = kMainStride + kIndexStride;
+
+    // Lightweight GPU layer compute tensors to keep the Metal command pipeline realistically busy
+    // between owner pool appends, matching run_trunk per-layer vf::async_eval(step_roots).
+    Array w_layer = synth_array({512, 512}, mx::bfloat16, 7001u, 0.05f);
+    Array x_layer = synth_array({512, 512}, mx::bfloat16, 7002u, 0.05f);
+    mx::eval({w_layer, x_layer});
+    mx::synchronize();
+
+    auto make_chunk_u8 = [](int rows, int cols, uint32_t seed) {
+        std::vector<uint8_t> buf(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+        for (size_t i = 0; i < buf.size(); ++i) {
+            buf[i] = static_cast<uint8_t>((i * 73u + seed * 29u + (i >> 6)) & 0xffu);
+        }
+        Array arr(buf.data(), {rows, cols}, mx::uint8);
+        mx::eval(arr);
+        return arr;
+    };
+
+    struct RunStats {
+        double ms = 0.0;
+        int sync_evals = 0;
+        int resizes = 0;
+        uint64_t copied_rw_bytes = 0;
+        size_t peak_bytes = 0;
+    };
+
+    auto run_once = [&](const CellSpec& cell,
+                        bool candidate,
+                        const std::array<Array, 4>& main_src,
+                        const std::array<Array, 4>& index_src,
+                        bool keep_pools,
+                        std::vector<std::array<PagedGlobalPool, 4>>* out_pools) -> RunStats {
+        ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", candidate ? nullptr : "1");
+        ScopedEnvOpt e2("VESPERFORGE_DSV41_POOL_FINAL_JUMP", candidate ? nullptr : "0");
+
+        std::vector<std::array<PagedGlobalPool, 4>> pools(static_cast<size_t>(cell.width));
+        for (int w = 0; w < cell.width; ++w) {
+            for (int o = 0; o < 4; ++o) {
+                const int ratio = kOwnerRatios[o];
+                const int max_rows = (cell.context_limit + ratio - 1) / ratio;
+                pools[w][o] = PagedGlobalPool(ratio, kPageRows, kMainStride, kIndexStride, max_rows);
+            }
+        }
+
+        const int num_chunks = cell.context_limit / cell.chunk_rows;
+        RunStats st;
+        mx::synchronize();
+        const auto t0 = std::chrono::steady_clock::now();
+
+        Array h = x_layer;
+        for (int c = 0; c < num_chunks; ++c) {
+            for (int o = 0; o < 4; ++o) {
+                // Simulate preceding trunk layer compute before owner projection append.
+                h = mx::matmul(h, w_layer);
+                std::vector<Array> step_roots;
+                step_roots.reserve(static_cast<size_t>(cell.width) * 2u + 1u);
+                step_roots.push_back(h);
+                for (int w = 0; w < cell.width; ++w) {
+                    auto& pool = pools[w][o];
+                    const int old_cap = pool.capacity_rows();
+                    const int old_len = pool.length();
+                    const int add = main_src[o].shape(0);
+                    const bool will_grow = (old_len + add > old_cap);
+                    const bool has_old = (old_cap > 0 && old_len > 0);
+                    int next_cap = old_cap;
+                    if (will_grow) {
+                        next_cap = pool.next_capacity(old_len + add);
+                    }
+                    pool.append_gpu(main_src[o], index_src[o]);
+                    if (will_grow && has_old) {
+                        st.resizes += 1;
+                        st.copied_rw_bytes +=
+                            2ull * static_cast<uint64_t>(old_len) * static_cast<uint64_t>(kRowBytes);
+                        if (vf::dsv41::dsv41_pool_should_eager_eval(next_cap, false)) {
+                            st.sync_evals += 1;
+                        }
+                    }
+                    if (const auto* slab = pool.page_ptr(0)) {
+                        step_roots.push_back(slab->main_bytes);
+                        step_roots.push_back(slab->index_bytes);
+                    }
+                }
+                if (o < 3) {
+                    vf::async_eval(std::move(step_roots));
+                } else {
+                    mx::eval(std::move(step_roots));
+                }
+            }
+            // Keep activation bounded across chunks.
+            h = x_layer;
+        }
+        mx::synchronize();
+        const auto t1 = std::chrono::steady_clock::now();
+        st.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        st.peak_bytes = mx::get_peak_memory();
+        if (keep_pools && out_pools) {
+            *out_pools = std::move(pools);
+        }
+        return st;
+    };
+
+    auto median_of = [](std::vector<double> vals) {
+        std::sort(vals.begin(), vals.end());
+        const size_t n = vals.size();
+        return (n % 2 == 1) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+    };
+
+    std::printf(
+        "cell,width,context_limit,chunk_rows,blocks,base_ms,cand_ms,speedup_x,delta_pct,"
+        "base_sync_evals,cand_sync_evals,base_resizes,cand_resizes,base_copied_mb,cand_copied_mb,"
+        "saved_copied_mb,cold_base_peak_mib,cold_cand_peak_mib,warm320_base_peak_mib,"
+        "warm320_cand_peak_mib,max_ulp\n");
+    std::fflush(stdout);
+
+    for (const auto& cell : cells) {
+        if (cell_filter && cell_filter[0] != '\0' && std::string_view(cell_filter) != cell.id) {
+            continue;
+        }
+
+        std::array<Array, 4> main_src{Array(0), Array(0), Array(0), Array(0)};
+        std::array<Array, 4> index_src{Array(0), Array(0), Array(0), Array(0)};
+        for (int o = 0; o < 4; ++o) {
+            const int rows = cell.chunk_rows / kOwnerRatios[o];
+            main_src[o] = make_chunk_u8(rows, kMainStride, static_cast<uint32_t>(8100 + o * 10));
+            index_src[o] = make_chunk_u8(rows, kIndexStride, static_cast<uint32_t>(8200 + o * 10));
+        }
+
+        // 0-ULP byte-exact check on full cell + cold peak memory.
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        std::vector<std::array<PagedGlobalPool, 4>> base_pools;
+        const RunStats base_cold = run_once(cell, false, main_src, index_src, true, &base_pools);
+
+        // Hash/fingerprint final bytes so we do not hold two 3.5 GiB pools simultaneously on 1M W=4.
+        auto fingerprint_pools = [](const std::vector<std::array<PagedGlobalPool, 4>>& ps) {
+            std::vector<uint64_t> hashes;
+            for (const auto& lane : ps) {
+                for (const auto& p : lane) {
+                    auto mv = mx::contiguous(p.main_view(p.length()));
+                    auto iv = mx::contiguous(p.index_view(p.length()));
+                    mx::eval({mv, iv});
+                    mx::synchronize();
+                    auto fnv = [](const uint8_t* ptr, size_t n) {
+                        uint64_t h = 14695981039346656037ull;
+                        for (size_t i = 0; i < n; ++i) {
+                            h ^= static_cast<uint64_t>(ptr[i]);
+                            h *= 1099511628211ull;
+                        }
+                        return h;
+                    };
+                    hashes.push_back(static_cast<uint64_t>(p.length()));
+                    hashes.push_back(fnv(mv.data<uint8_t>(), mv.nbytes()));
+                    hashes.push_back(fnv(iv.data<uint8_t>(), iv.nbytes()));
+                }
+            }
+            return hashes;
+        };
+        const auto base_fp = fingerprint_pools(base_pools);
+        base_pools.clear();
+
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        std::vector<std::array<PagedGlobalPool, 4>> cand_pools;
+        const RunStats cand_cold = run_once(cell, true, main_src, index_src, true, &cand_pools);
+        const auto cand_fp = fingerprint_pools(cand_pools);
+        cand_pools.clear();
+
+        int max_ulp = (base_fp == cand_fp) ? 0 : 1;
+        require_true(max_ulp == 0, std::string("pool grow bench 0-ULP mismatch on ") + cell.id);
+
+        // Steady-state 320 MiB pre-warmed BufferCache peak memory check.
+        auto measure_warm320_peak = [&](bool candidate) {
+            mx::synchronize();
+            mx::clear_cache();
+            {
+                Array warm = mx::zeros({320 * 1024 * 1024}, mx::uint8);
+                mx::eval(warm);
+                mx::synchronize();
+            }
+            mx::reset_peak_memory();
+            const RunStats st = run_once(cell, candidate, main_src, index_src, false, nullptr);
+            mx::synchronize();
+            mx::clear_cache();
+            return st.peak_bytes;
+        };
+        const size_t warm_base_peak = measure_warm320_peak(false);
+        const size_t warm_cand_peak = measure_warm320_peak(true);
+
+        // Timed ABBA blocks.
+        std::vector<double> base_times;
+        std::vector<double> cand_times;
+        base_times.reserve(static_cast<size_t>(abba_blocks) * 2u);
+        cand_times.reserve(static_cast<size_t>(abba_blocks) * 2u);
+        for (int b = 0; b < abba_blocks; ++b) {
+            for (bool cand : {false, true, true, false}) {
+                mx::synchronize();
+                mx::clear_cache();
+                const RunStats st = run_once(cell, cand, main_src, index_src, false, nullptr);
+                if (cand) cand_times.push_back(st.ms);
+                else base_times.push_back(st.ms);
+            }
+        }
+
+        const double base_med = median_of(base_times);
+        const double cand_med = median_of(cand_times);
+        const double speedup = base_med / cand_med;
+        const double delta_pct = (base_med - cand_med) / base_med * 100.0;
+        const double base_copied_mb = static_cast<double>(base_cold.copied_rw_bytes) / 1e6;
+        const double cand_copied_mb = static_cast<double>(cand_cold.copied_rw_bytes) / 1e6;
+        const double saved_mb = base_copied_mb - cand_copied_mb;
+        constexpr double kMiB = 1024.0 * 1024.0;
+
+        std::printf(
+            "%s,%d,%d,%d,%d,%.3f,%.3f,%.4f,%.2f,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d\n",
+            cell.id, cell.width, cell.context_limit, cell.chunk_rows, abba_blocks,
+            base_med, cand_med, speedup, delta_pct,
+            base_cold.sync_evals, cand_cold.sync_evals,
+            base_cold.resizes, cand_cold.resizes,
+            base_copied_mb, cand_copied_mb, saved_mb,
+            static_cast<double>(base_cold.peak_bytes) / kMiB,
+            static_cast<double>(cand_cold.peak_bytes) / kMiB,
+            static_cast<double>(warm_base_peak) / kMiB,
+            static_cast<double>(warm_cand_peak) / kMiB,
+            max_ulp);
+        std::fflush(stdout);
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -13158,12 +13743,20 @@ int main(int argc, char** argv) {
             test_trellis_folded_t6_shared_model_zero_ulp();
             return 0;
         }
+        if (const char* bench_pool = std::getenv("VESPERFORGE_BENCH_DSV41_POOL_GROW");
+            (bench_pool && std::string_view(bench_pool) == "1") ||
+            (argc == 2 && std::string_view(argv[1]) == "--bench-pool-grow")) {
+            bench_dsv41_pool_grow();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--pool-grow") {
             test_paged_global_pool_fused_grow();
+            test_paged_global_pool_growth_policy();
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
         test_paged_global_pool_fused_grow();
+        test_paged_global_pool_growth_policy();
         test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
         test_hc_mixes_zero_ulp();
