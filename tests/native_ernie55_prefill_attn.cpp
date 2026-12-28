@@ -582,9 +582,9 @@ void prefill_pipe_parity() {
     using namespace e::prefill_detail;
     {
         ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_PIPE", nullptr);
-        if (prefill_pipe_active(510, 64, 3) ||
-            prefill_pipe_active(511, 64, 2) ||
-            !prefill_pipe_active(511, 64, 3)) {
+        if (prefill_pipe_active(255, 64, 2) ||
+            prefill_pipe_active(256, 64, 1) ||
+            !prefill_pipe_active(256, 64, 2)) {
             throw std::runtime_error("prefill pipeline eligibility at the state size or batch threshold");
         }
     }
@@ -653,6 +653,253 @@ void prefill_pipe_parity() {
     std::printf("Prefill pipe gate, dispatch count, lazy output, exact scheduling and Auto parity passed\n");
 }
 
+void prefill_hg2_and_wide_parity() {
+    using namespace e::prefill_detail;
+    auto make_offset_slice_3d = [](int d0, int d1, int d2, int elem_off, uint64_t seed) -> array {
+        const size_t n = static_cast<size_t>(d0) * static_cast<size_t>(d1) * static_cast<size_t>(d2);
+        array flat = random({static_cast<int>(n) + elem_off + 4}, seed);
+        mx::eval(flat);
+        array sl = mx::reshape(
+            mx::slice(flat, {elem_off}, {static_cast<int>(n) + elem_off}), {d0, d1, d2});
+        mx::eval(sl);
+        const int64_t expected_bytes = static_cast<int64_t>(elem_off) * 2;
+        if (!sl.flags().row_contiguous || static_cast<int64_t>(sl.offset()) != expected_bytes) {
+            throw std::runtime_error("offset slice must preserve row_contiguous and byte offset");
+        }
+        return sl;
+    };
+
+    auto check_hg2_0ulp = [](const Case& c, bool expect_hg2, const char* label) {
+        array out_off(0.0f), out_on(0.0f);
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_HG2", "0");
+            const uint64_t before = prefill_hg2_dispatches;
+            out_off = candidate(c);
+            if (prefill_hg2_dispatches != before) {
+                throw std::runtime_error(std::string(label) + ": HG2=0 must not dispatch HG=2 kernel");
+            }
+        }
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_HG2", nullptr);
+            const uint64_t before = prefill_hg2_dispatches;
+            out_on = candidate(c);
+            const bool dispatched = prefill_hg2_dispatches > before;
+            if (expect_hg2 != dispatched) {
+                throw std::runtime_error(std::string(label) + ": default entry HG=2 dispatch mismatch");
+            }
+        }
+        if (!bitwise_equal(out_off, out_on)) {
+            throw std::runtime_error(std::string(label) + ": HG2=1 vs HG2=0 0-ULP mismatch");
+        }
+    };
+
+    // 1. Head counts covering <=16 fallback, 32-divisible, and non-32-divisible tail head groups.
+    for (int heads : {16, 32, 35, 48, 51, 64}) {
+        const bool expect_hg2 = heads > 16;
+        check_hg2_0ulp(make_case(false, 24, 128 * 18 - 5, 32, 0, heads), expect_hg2, "HCA heads");
+        check_hg2_0ulp(make_case(true, 24, 127, 64, 137, heads), expect_hg2, "Sparse MLA heads");
+        check_hg2_0ulp(make_case(true, 24, 15 * 64 + 17, 64, 0, heads), expect_hg2, "Dense MLA heads");
+    }
+
+    // 2. +2B and +4B offset slices on q, rope, and swa.
+    auto make_offset_slice_2d = [](int d0, int d1, int elem_off, uint64_t seed) -> array {
+        const size_t n = static_cast<size_t>(d0) * static_cast<size_t>(d1);
+        array flat = random({static_cast<int>(n) + elem_off + 4}, seed);
+        mx::eval(flat);
+        array sl = mx::reshape(
+            mx::slice(flat, {elem_off}, {static_cast<int>(n) + elem_off}), {d0, d1});
+        mx::eval(sl);
+        const int64_t expected_bytes = static_cast<int64_t>(elem_off) * 2;
+        if (!sl.flags().row_contiguous || static_cast<int64_t>(sl.offset()) != expected_bytes) {
+            throw std::runtime_error("2d offset slice must preserve row_contiguous and byte offset");
+        }
+        return sl;
+    };
+    for (int elem_off : {1, 2}) {
+        for (bool mla : {false, true}) {
+            auto c = make_case(mla, 24, mla ? 127 : 128 * 4 - 7, 64, mla ? 137 : 0, 48);
+            c.q = make_offset_slice_3d(24, 48, 512, elem_off, 710 + elem_off + (mla ? 10 : 0));
+            if (mla) {
+                c.rope = make_offset_slice_3d(24, 48, 64, elem_off, 730 + elem_off);
+            } else {
+                c.swa = make_offset_slice_2d(c.swa.shape(0), 512, elem_off, 740 + elem_off);
+            }
+            check_hg2_0ulp(c, true, elem_off == 1 ? "+2B offset slice" : "+4B offset slice");
+            if (!mla) parity(c);
+        }
+    }
+
+    // 3. Multi-batch Sparse MLA with all-empty intermediate page batches (Warp-0 zero-barrier skip).
+    {
+        auto c = make_case(true, 32, 46 * 64 - 32, 64, 160, 64);
+        std::vector<int> ids(static_cast<size_t>(c.seq) * 160u, -1);
+        for (int t = 0; t < c.seq; ++t) {
+            const int pos = c.start + t;
+            // First 32 keys in page 0 (batch 0); batch 1 (pages 22..43) is 100% empty; last 32 keys in batch 2.
+            for (int k = 0; k < 32; ++k) ids[static_cast<size_t>(t) * 160u + k] = k;
+            for (int k = 0; k < 32; ++k) ids[static_cast<size_t>(t) * 160u + 128 + k] = pos - 31 + k;
+        }
+        c.selected = array(ids.data(), {c.seq, 160}, mx::int32);
+        mx::eval(c.selected);
+        check_hg2_0ulp(c, true, "Sparse MLA all-empty middle batch");
+        parity(c);
+    }
+
+    // 4. Boundary page counts (15, 16, 22, 23, 44, 45) + non-32-divisible page_rows=24 fallback.
+    for (int npages : {15, 16, 22, 23, 44, 45}) {
+        auto c_mla = make_case(true, 16, npages * 32 - 16, 32, 0, 64);
+        check_hg2_0ulp(c_mla, true, "Dense MLA boundary pages");
+        // Verify 22-page vs 15-page is 0-ULP on sequential keys (page_rows % 32 == 0).
+        const int total = std::min(c_mla.pool.length(), c_mla.start + c_mla.seq);
+        const array ref15 = run_batches<kPageBindings>(
+            c_mla.q, c_mla.rope, c_mla.sink, c_mla.q, c_mla.selected, c_mla.pool,
+            c_mla.start, 1, 0, 0, 0, c_mla.scale, true, 0, total, false);
+        if (!bitwise_equal(ref15, candidate(c_mla))) {
+            throw std::runtime_error("Dense MLA 22-page vs 15-page 0-ULP mismatch");
+        }
+    }
+    {
+        auto c_odd = make_case(true, 16, 17 * 24 - 16, 24, 0, 48);
+        check_hg2_0ulp(c_odd, true, "Non-32-divisible page_rows=24");
+        parity(c_odd);
+    }
+
+    // 5. Cross-ring SWA wraparound for HCA (direct + non-direct ring boundary).
+    {
+        const int ring = 128;
+        const int seq = 32;
+        const int start = 128 * 3 - 10;
+        auto pool = pages((start + seq) / 128, 32, 512);
+        array q = random({seq, 64, 512}, 801);
+        array sink = mx::astype(random({64}, 802), mx::float32);
+        array swa_ring = random({ring, 512}, 803);
+        mx::eval(q, sink, swa_ring);
+        array out_off(0.0f), out_on(0.0f);
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_HG2", "0");
+            out_off = e::hca_prefill_attention(q, sink, pool, swa_ring, start, 128, 128, 0, ring);
+        }
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_HG2", nullptr);
+            out_on = e::hca_prefill_attention(q, sink, pool, swa_ring, start, 128, 128, 0, ring);
+        }
+        if (!bitwise_equal(out_off, out_on)) {
+            throw std::runtime_error("HCA cross-ring SWA wraparound HG2 0-ULP mismatch");
+        }
+    }
+
+    // 6. Isolated special values (qNaN, +Inf, -Inf, -0.0f, subnormal) across distinct query rows.
+    {
+        auto c = make_case(true, 16, 95, 64, 64, 64);
+        array q_f32 = mx::astype(mx::contiguous(c.q), mx::float32);
+        mx::eval(q_f32);
+        std::vector<float> qh(q_f32.data<float>(), q_f32.data<float>() + q_f32.size());
+        const size_t row_stride = 64u * 512u;
+        qh[1u * row_stride + 7u] = std::numeric_limits<float>::quiet_NaN();
+        qh[2u * row_stride + 11u] = std::numeric_limits<float>::infinity();
+        qh[3u * row_stride + 13u] = -std::numeric_limits<float>::infinity();
+        for (size_t j = 0; j < 512u; ++j) {
+            qh[4u * row_stride + j] = -0.0f;
+            qh[5u * row_stride + j] = 1e-40f;
+        }
+        c.q = mx::astype(array(qh.data(), {16, 64, 512}, mx::float32), mx::bfloat16);
+        mx::eval(c.q);
+        check_hg2_0ulp(c, true, "Isolated special values");
+        // Verify unaffected normal rows (row 0 and rows 6..15) stay finite.
+        array out = candidate(c);
+        const auto ok0 = mx::all(mx::isfinite(mx::slice(out, {0, 0, 0}, {1, 64, 512})));
+        const auto ok_tail = mx::all(mx::isfinite(mx::slice(out, {6, 0, 0}, {16, 64, 512})));
+        mx::eval(ok0, ok_tail);
+        if (!ok0.item<bool>() || !ok_tail.item<bool>()) {
+            throw std::runtime_error("Isolated special values leaked across query rows");
+        }
+    }
+
+    // 7. NaN-poisoned page tails with heads=64 (exercising HG=2).
+    {
+        auto c = make_case(true, 16, 128 * 64, 128, 0, 64);
+        for (int step : {1, 31, 32, 33, 63, 64}) {
+            c.pool = pages(step, 128, 576, true);
+            const auto finite = mx::all(mx::isfinite(candidate(c)));
+            mx::eval(finite);
+            if (!finite.item<bool>()) {
+                throw std::runtime_error("HG=2 consumed a NaN-poisoned KV tail row");
+            }
+        }
+    }
+
+    // 8. Multi-batch HCA 22-page 1-lag pipeline submission count + 0-ULP vs 15-page no-pipe.
+    {
+        constexpr int seq = 256;
+        constexpr int heads = 64;
+        auto c = make_case(false, seq, 128 * 24 * 32 - seq, 32, 0, heads);
+        const uint64_t before = prefill_pipe_submissions;
+        array actual(0.0f);
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_PIPE", nullptr);
+            actual = candidate(c);
+        }
+        if (prefill_pipe_submissions != before + 1u || actual.is_available()) {
+            throw std::runtime_error("2-batch HCA >=32MiB must submit 1-lag state and return lazy output");
+        }
+        const int total = std::min(c.pool.length(), (c.start + c.seq) / c.ratio);
+        const array ref15 = run_batches<kPageBindings>(
+            c.q, c.q, c.sink, c.swa, mx::zeros({1, 8}, mx::int32), c.pool,
+            c.start, c.ratio, c.window, c.base, 0, 1.0f / std::sqrt(512.0f), false, 0, total, false);
+        if (!bitwise_equal(ref15, actual)) {
+            throw std::runtime_error("Multi-batch HCA 22-page 1-lag vs 15-page no-pipe 0-ULP mismatch");
+        }
+    }
+
+    // 9. Multi-batch Sparse MLA empty-middle-batch peak regression guard (must stay within 3 state buffers).
+    {
+        constexpr int seq = 256;
+        constexpr int heads = 64;
+        constexpr int page_rows = 32;
+        constexpr int num_pages = 6 * kWidePageBindings; // 6 batches of 22 pages
+        auto c = make_case(true, seq, num_pages * page_rows - seq, page_rows, 160, heads);
+        std::vector<int> ids(static_cast<size_t>(seq) * 160u, -1);
+        for (int t = 0; t < seq; ++t) {
+            const int pos = c.start + t;
+            // Batch 0 active, batches 1..4 100% empty, batch 5 active.
+            for (int k = 0; k < 32; ++k) ids[static_cast<size_t>(t) * 160u + k] = k;
+            for (int k = 0; k < 32; ++k) ids[static_cast<size_t>(t) * 160u + 128 + k] = pos - 31 + k;
+        }
+        c.selected = array(ids.data(), {seq, 160}, mx::int32);
+        mx::eval(c.selected);
+        mx::synchronize();
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_PIPE", nullptr);
+            array warm = candidate(c);
+            mx::eval(warm);
+            mx::synchronize();
+        }
+        const size_t state_bytes = static_cast<size_t>(seq) * static_cast<size_t>(heads) * 514u * sizeof(float);
+        const size_t out_bytes = static_cast<size_t>(seq) * static_cast<size_t>(heads) * 512u * 2u;
+        const size_t max_delta = 3u * state_bytes + out_bytes + (4ull << 20);
+        for (int iter = 0; iter < 5; ++iter) {
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t base_active = mx::get_active_memory();
+            mx::reset_peak_memory();
+            {
+                ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_PIPE", nullptr);
+                array out = candidate(c);
+                mx::eval(out);
+                mx::synchronize();
+            }
+            const size_t peak = mx::get_peak_memory();
+            const size_t delta = peak > base_active ? (peak - base_active) : 0u;
+            if (delta > max_delta) {
+                throw std::runtime_error(
+                    "Sparse MLA empty-middle-batch 1-lag pipeline allocated >3 state buffers");
+            }
+        }
+    }
+
+    std::printf("Prefill HG=2, +2B/+4B slices, empty batches, boundary pages, SWA ring, special values, HCA 22-page 1-lag, and empty-batch peak guard passed\n");
+}
+
 } // namespace
 
 int main() {
@@ -676,6 +923,7 @@ int main() {
         hca_compressor_fused_parity();
         prefill_dedup_parity_and_peak();
         prefill_pipe_parity();
+        prefill_hg2_and_wide_parity();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
