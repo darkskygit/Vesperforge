@@ -412,11 +412,223 @@ void bench_prefill(int context) {
 
 }  // namespace
 
+int bench_decode_refine() {
+    struct ScopedOptEnv {
+        const char* key;
+        std::optional<std::string> prev;
+        ScopedOptEnv(const char* k, const char* val) : key(k) {
+            if (const char* p = std::getenv(k)) prev = p;
+            if (val) setenv(k, val, 1);
+            else unsetenv(k);
+        }
+        ~ScopedOptEnv() {
+            if (prev) setenv(key, prev->c_str(), 1);
+            else unsetenv(key);
+        }
+    };
+    auto bit_eq = [](const Array& a, const Array& b) {
+        auto ac = mx::contiguous(a);
+        auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return ac.dtype() == bc.dtype() && ac.shape() == bc.shape() &&
+               ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+    auto make_scores = [](int rows, int pools, std::string_view dist, uint32_t seed) {
+        std::mt19937 rng(seed);
+        if (dist == "heavy_tie") {
+            // BF16 -4.0f (0xC080) background, 200 winners at -0.5f (0xBF00),
+            // and 6000 tied pools at -1.0f (0xBF80) in the refined hot zone.
+            std::vector<uint16_t> raw(static_cast<size_t>(rows) * pools, 0xC080u);
+            for (int r = 0; r < rows; ++r) {
+                const size_t base = static_cast<size_t>(r) * pools;
+                for (int i = 0; i < 200; ++i) {
+                    raw[base + static_cast<size_t>((i * 193 + r * 37) % pools)] = 0xBF00u;
+                }
+                int tied = 0;
+                for (int p = pools - 1; p >= 0 && tied < 6000; --p) {
+                    if (raw[base + static_cast<size_t>(p)] == 0xC080u) {
+                        raw[base + static_cast<size_t>(p)] = 0xBF80u;
+                        ++tied;
+                    }
+                }
+            }
+            auto a = mx::view(Array(raw.data(), {rows, pools}, mx::uint16), mx::bfloat16);
+            mx::eval(a);
+            return a;
+        }
+        std::vector<float> vals(static_cast<size_t>(rows) * pools);
+        if (dist == "clustered_neg") {
+            std::uniform_real_distribution<float> d(-8.0f, -2.0f);
+            for (float& v : vals) v = d(rng);
+        } else {
+            std::uniform_real_distribution<float> d(-1000.0f, 1000.0f);
+            for (float& v : vals) v = d(rng);
+        }
+        auto a = mx::astype(Array(vals.data(), {rows, pools}, mx::float32), mx::bfloat16);
+        mx::eval(a);
+        return a;
+    };
+
+    std::printf(
+        "pools,rows,path,dist,seg_mode,segs_a,segs_b,med_a_us,med_b_us,speedup,"
+        "peak_a_bytes,peak_b_bytes,delta_peak_bytes,ulp_ok\n");
+    std::fflush(stdout);
+
+    int bench_failures = 0;
+    constexpr int kBlocks = 8;
+    constexpr int kIters = 12;
+
+    for (int pools : {50000, 262144}) {
+        const int context = pools * glm::pool_width;
+        for (int rows : {1, 2, 4, 8}) {
+            const bool use_batch = (rows >= 4);
+            const int lanes = use_batch ? 4 : 1;
+            const int rpl = rows / lanes;
+            const int past = context - rpl;
+            std::array<int32_t, 16> bh{};
+            for (int l = 0; l < lanes; ++l) {
+                bh[l * 4 + 0] = context - rpl;
+                bh[l * 4 + 1] = context;
+                bh[l * 4 + 2] = pools;
+                bh[l * 4 + 3] = pools;
+            }
+            Array bounds(bh.data(), {16}, mx::int32);
+            mx::eval(bounds);
+
+            for (std::string_view dist : {"clustered_neg", "heavy_tie", "uniform"}) {
+                const uint32_t seed =
+                    0x53454C00u ^ static_cast<uint32_t>(pools) ^ (static_cast<uint32_t>(rows) << 4);
+                Array scores = make_scores(rows, pools, dist, seed);
+                mx::synchronize();
+
+                auto run_once = [&]() {
+                    return use_batch
+                               ? glm::decode_pool_indices_batch(scores, bounds, lanes, rpl)
+                               : glm::decode_pool_indices(scores, past, context);
+                };
+
+                // Stock 4-pass 8-bit baseline for 0-ULP verification.
+                Array ref(0.f);
+                {
+                    ScopedOptEnv e_fast("VESPERFORGE_GLM_DECODE_FAST_SELECT", "0");
+                    ref = run_once();
+                    mx::eval(ref);
+                }
+
+                for (int seg_mode : {0, 1}) {
+                    const char* mode_str = seg_mode == 0 ? "0" : "1";
+                    ScopedOptEnv e_fast("VESPERFORGE_GLM_DECODE_FAST_SELECT", "1");
+                    ScopedOptEnv e_seg("VESPERFORGE_GLM_DECODE_SELECT_SEG", "1");
+                    ScopedOptEnv e_mode("VESPERFORGE_GLM_DECODE_SEG_MODE", mode_str);
+
+                    int segs_a = 0;
+                    int segs_b = 0;
+                    Array out_a(0.f);
+                    Array out_b(0.f);
+                    {
+                        ScopedOptEnv e_ref("VESPERFORGE_GLM_DECODE_REFINE_BIN", "0");
+                        segs_a = glm::decode_select_seg_count(pools, rows);
+                        out_a = run_once();
+                        mx::eval(out_a);
+                    }
+                    {
+                        ScopedOptEnv e_ref("VESPERFORGE_GLM_DECODE_REFINE_BIN", "1");
+                        segs_b = glm::decode_select_seg_count(pools, rows);
+                        out_b = run_once();
+                        mx::eval(out_b);
+                    }
+                    const bool ulp_ok = bit_eq(out_a, ref) && bit_eq(out_b, ref);
+                    if (!ulp_ok) {
+                        ++bench_failures;
+                    }
+                    out_a = Array(0.f);
+                    out_b = Array(0.f);
+
+                    auto measure_peak = [&](const char* ref_val) {
+                        ScopedOptEnv e_ref("VESPERFORGE_GLM_DECODE_REFINE_BIN", ref_val);
+                        mx::synchronize();
+                        mx::clear_cache();
+                        mx::reset_peak_memory();
+                        auto o = run_once();
+                        mx::eval(o);
+                        mx::synchronize();
+                        return mx::get_peak_memory();
+                    };
+                    const size_t peak_a = measure_peak("0");
+                    const size_t peak_b = measure_peak("1");
+                    const int64_t delta_peak =
+                        static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_a);
+
+                    // Warmup both arms before 8xABBA timing.
+                    for (int w = 0; w < 3; ++w) {
+                        for (const char* rv : {"0", "1"}) {
+                            ScopedOptEnv e_ref("VESPERFORGE_GLM_DECODE_REFINE_BIN", rv);
+                            auto o = run_once();
+                            mx::eval(o);
+                        }
+                    }
+                    mx::synchronize();
+
+                    auto sample_us = [&](const char* ref_val) {
+                        ScopedOptEnv e_ref("VESPERFORGE_GLM_DECODE_REFINE_BIN", ref_val);
+                        std::vector<Array> outs;
+                        outs.reserve(kIters);
+                        mx::synchronize();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int it = 0; it < kIters; ++it) {
+                            outs.push_back(run_once());
+                        }
+                        mx::eval(outs);
+                        mx::synchronize();
+                        const auto t1 = std::chrono::steady_clock::now();
+                        return std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+                    };
+
+                    std::vector<double> samples_a;
+                    std::vector<double> samples_b;
+                    samples_a.reserve(kBlocks * 2);
+                    samples_b.reserve(kBlocks * 2);
+                    for (int blk = 0; blk < kBlocks; ++blk) {
+                        samples_a.push_back(sample_us("0"));
+                        samples_b.push_back(sample_us("1"));
+                        samples_b.push_back(sample_us("1"));
+                        samples_a.push_back(sample_us("0"));
+                    }
+                    auto median = [](std::vector<double>& v) {
+                        std::sort(v.begin(), v.end());
+                        const size_t n = v.size();
+                        return (n & 1u) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+                    };
+                    const double med_a = median(samples_a);
+                    const double med_b = median(samples_b);
+                    const double speedup = med_a / med_b;
+
+                    std::printf(
+                        "%d,%d,%s,%.*s,%d,%d,%d,%.3f,%.3f,%.4f,%zu,%zu,%lld,%d\n",
+                        pools, rows, use_batch ? "batch4" : "single",
+                        static_cast<int>(dist.size()), dist.data(),
+                        seg_mode, segs_a, segs_b, med_a, med_b, speedup,
+                        peak_a, peak_b, static_cast<long long>(delta_peak),
+                        ulp_ok ? 1 : 0);
+                    std::fflush(stdout);
+                }
+            }
+        }
+    }
+    return bench_failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string_view(argv[1]) == "--bench";
+    const bool bench_refine = argc > 1 && std::string_view(argv[1]) == "--bench-decode-refine";
     if (mx::default_device() != mx::Device::gpu) {
         std::printf("SKIP needs a Metal GPU\n");
         return 0;
+    }
+    if (bench_refine) {
+        return bench_decode_refine();
     }
     run_checks();
 
@@ -1403,6 +1615,180 @@ int main(int argc, char** argv) {
                     }
                 }
                 verify_3state("mixed_qnan_inf_neg0", make_bf16_from_u16(raw));
+            }
+        }
+
+        // 3. Refined decode high-bin bijection, 3-region boundaries, lo_bins=2/128
+        // overflow fallbacks, and core-aware multi-row segmentation schedule checks.
+        {
+            // (a) Exhaustive 2^16 domain monotonicity, inverse range, and mirror identity.
+            auto prefill_hi_bin_ref = [](uint32_t asc) -> uint32_t {
+                if (asc < 0x3800u) return asc >> 7u;
+                if (asc < 0x4400u) return 112u + ((asc - 0x3800u) >> 1u);
+                return 1648u + ((asc - 0x4400u) >> 7u);
+            };
+            bool map_ok = (glm::decode_hi_bin_host(0x10000u) == 2048u);
+            uint32_t prev_bin = 0u;
+            for (uint32_t k = 0u; k <= 0xFFFFu && map_ok; ++k) {
+                const uint32_t bin = glm::decode_hi_bin_host(k);
+                uint32_t base = 0u;
+                uint32_t rem_mask = 0u;
+                uint32_t lo_bins = 0u;
+                glm::decode_bin_range_host(bin, base, rem_mask, lo_bins);
+                if (bin > 2023u || bin < prev_bin || rem_mask + 1u != lo_bins ||
+                    (lo_bins != 2u && lo_bins != 128u) || k < base || k > base + rem_mask) {
+                    map_ok = false;
+                }
+                const uint32_t asc = 0xFFFFu - k;
+                if (bin != 2023u - prefill_hi_bin_ref(asc)) {
+                    map_ok = false;
+                }
+                prev_bin = bin;
+            }
+            check(map_ok, "decode_hi_bin_exhaustive_65536_monotone_mirror");
+
+            // (b) Segmentation schedule checks for narrow/wide GPU and legacy fallback.
+            {
+                ScopedOptEnv e_ref("VESPERFORGE_GLM_DECODE_REFINE_BIN", "0");
+                ScopedOptEnv e_mode("VESPERFORGE_GLM_DECODE_SEG_MODE", "0");
+                check(glm::decode_select_seg_count(50000, 1) == 12 &&
+                          glm::decode_select_seg_count(50000, 2) == 0 &&
+                          glm::decode_select_seg_count(262144, 8) == 4 &&
+                          glm::decode_select_seg_count(262144, 9) == 0,
+                      "decode_select_seg_count legacy refine=0 mode=0");
+            }
+            {
+                ScopedOptEnv e_ref("VESPERFORGE_GLM_DECODE_REFINE_BIN", "1");
+                ScopedOptEnv e_mode("VESPERFORGE_GLM_DECODE_SEG_MODE", "0");
+                check(glm::decode_select_seg_count(50000, 1) == 12 &&
+                          glm::decode_select_seg_count(50000, 2) == 0 &&
+                          glm::decode_select_seg_count(50000, 4) == 0 &&
+                          glm::decode_select_seg_count(50000, 8) == 0 &&
+                          glm::decode_select_seg_count(262144, 1) == 16 &&
+                          glm::decode_select_seg_count(262144, 8) == 4 &&
+                          glm::decode_select_seg_count(262144, 9) == 0,
+                      "decode_select_seg_count narrow refine=1 mode=0");
+            }
+            {
+                ScopedOptEnv e_ref("VESPERFORGE_GLM_DECODE_REFINE_BIN", "1");
+                ScopedOptEnv e_mode("VESPERFORGE_GLM_DECODE_SEG_MODE", "1");
+                check(glm::decode_select_seg_count(50000, 4) == 12 &&
+                          glm::decode_select_seg_count(50000, 8) == 12 &&
+                          glm::decode_select_seg_count(50000, 16) == 8 &&
+                          glm::decode_select_seg_count(50000, 17) == 0 &&
+                          glm::decode_select_seg_count(262144, 8) == 16 &&
+                          glm::decode_select_seg_count(262144, 16) == 8,
+                      "decode_select_seg_count wide refine=1 mode=1");
+            }
+
+            // (c) GPU 0-ULP checks across refined hot-zone boundaries, lo_bins=2 overflow,
+            // lo_bins=128 cold-zone overflow, and heavy ties on single-TG and segmented paths.
+            auto verify_refined = [&](const std::string& label, int pools, int lanes, int rpl,
+                                      const std::vector<uint16_t>& raw) {
+                const int total_rows = lanes * rpl;
+                const int context = pools * glm::pool_width;
+                const int past = context - total_rows;
+                std::array<int32_t, 16> bh{};
+                for (int l = 0; l < lanes; ++l) {
+                    bh[l * 4 + 0] = context - rpl;
+                    bh[l * 4 + 1] = context;
+                    bh[l * 4 + 2] = pools;
+                    bh[l * 4 + 3] = pools;
+                }
+                Array bounds(bh.data(), {16}, mx::int32);
+                Array scores = mx::view(Array(raw.data(), {total_rows, pools}, mx::uint16),
+                                        mx::bfloat16);
+                mx::eval(scores, bounds);
+
+                Array ref_s(0.f);
+                Array ref_b(0.f);
+                {
+                    ScopedOptEnv e_fast("VESPERFORGE_GLM_DECODE_FAST_SELECT", "0");
+                    ref_s = glm::decode_pool_indices(scores, past, context);
+                    ref_b = glm::decode_pool_indices_batch(scores, bounds, lanes, rpl);
+                    mx::eval(ref_s, ref_b);
+                }
+                for (const char* seg_val : {"0", "1"}) {
+                    for (const char* mode_val : {"0", "1"}) {
+                        ScopedOptEnv e_fast("VESPERFORGE_GLM_DECODE_FAST_SELECT", "1");
+                        ScopedOptEnv e_seg("VESPERFORGE_GLM_DECODE_SELECT_SEG", seg_val);
+                        ScopedOptEnv e_ref("VESPERFORGE_GLM_DECODE_REFINE_BIN", "1");
+                        ScopedOptEnv e_mode("VESPERFORGE_GLM_DECODE_SEG_MODE", mode_val);
+                        auto out_s = glm::decode_pool_indices(scores, past, context);
+                        auto out_b = glm::decode_pool_indices_batch(scores, bounds, lanes, rpl);
+                        mx::eval(out_s, out_b);
+                        const std::string tag = label + " seg=" + seg_val + " mode=" + mode_val;
+                        check(bit_eq(out_s, ref_s) && bit_eq(out_b, ref_b), tag + " 0-ULP");
+                    }
+                }
+            };
+
+            // Three-region boundary values: desc_key 0xBBFF/0xBC00/0xC7FF/0xC800 plus specials.
+            // desc_key = 0x8000 | mag for negative finite BF16:
+            // 0xBBFF -> BF16 0xBBFF, 0xBC00 -> BF16 0xBC00, 0xC7FF -> BF16 0xC7FF, 0xC800 -> BF16 0xC800.
+            {
+                constexpr int pools = 50000;
+                constexpr int lanes = 4;
+                constexpr int rpl = 2;
+                const std::array<uint16_t, 12> boundary_vals{
+                    0x7f80u, 0x0000u, 0x8000u, 0xbbfeu, 0xbbffu, 0xbc00u,
+                    0xbc01u, 0xc7feu, 0xc7ffu, 0xc800u, 0xff80u, 0x7fc0u};
+                std::vector<uint16_t> raw(static_cast<size_t>(lanes * rpl) * pools, 0xc801u);
+                for (int r = 0; r < lanes * rpl; ++r) {
+                    const size_t base = static_cast<size_t>(r) * pools;
+                    for (int p = 0; p < pools; ++p) {
+                        if (p % 73 == 0) {
+                            raw[base + static_cast<size_t>(p)] =
+                                boundary_vals[static_cast<size_t>(p / 73 + r) % boundary_vals.size()];
+                        }
+                    }
+                }
+                verify_refined("refine_3region_boundaries_50k", pools, lanes, rpl, raw);
+            }
+
+            // Hot-zone lo_bins=2 overflow (>3584 pools in bin for 0xBC10/0xBC11) at 50K and 16K.
+            for (int pools : {16384, 50000}) {
+                constexpr int lanes = 4;
+                constexpr int rpl = 1;
+                std::vector<uint16_t> raw(static_cast<size_t>(lanes * rpl) * pools, 0xc400u);
+                for (int r = 0; r < lanes * rpl; ++r) {
+                    const size_t base = static_cast<size_t>(r) * pools;
+                    for (int i = 0; i < 180; ++i) {
+                        raw[base + static_cast<size_t>((i * 67 + r * 13) % pools)] = 0xbc02u;
+                    }
+                    int placed = 0;
+                    for (int p = pools - 1; p >= 0 && placed < 4500; --p) {
+                        if (raw[base + static_cast<size_t>(p)] == 0xc400u) {
+                            raw[base + static_cast<size_t>(p)] = (placed & 1) ? 0xbc11u : 0xbc10u;
+                            ++placed;
+                        }
+                    }
+                }
+                verify_refined("refine_lo2_overflow_" + std::to_string(pools), pools, lanes, rpl,
+                               raw);
+            }
+
+            // Cold-zone lo_bins=128 overflow (>3584 pools in [0xC800..0xC87F]) at 50K and 16K.
+            for (int pools : {16384, 50000}) {
+                constexpr int lanes = 4;
+                constexpr int rpl = 1;
+                std::vector<uint16_t> raw(static_cast<size_t>(lanes * rpl) * pools, 0xd000u);
+                for (int r = 0; r < lanes * rpl; ++r) {
+                    const size_t base = static_cast<size_t>(r) * pools;
+                    for (int i = 0; i < 120; ++i) {
+                        raw[base + static_cast<size_t>((i * 89 + r * 29) % pools)] = 0xc700u;
+                    }
+                    int placed = 0;
+                    for (int p = pools - 1; p >= 0 && placed < 4500; --p) {
+                        if (raw[base + static_cast<size_t>(p)] == 0xd000u) {
+                            raw[base + static_cast<size_t>(p)] =
+                                static_cast<uint16_t>(0xc800u + (placed & 0x7fu));
+                            ++placed;
+                        }
+                    }
+                }
+                verify_refined("refine_lo128_overflow_" + std::to_string(pools), pools, lanes, rpl,
+                               raw);
             }
         }
     }
