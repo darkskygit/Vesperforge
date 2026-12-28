@@ -566,7 +566,7 @@ void test_latent_moe_mxfp4_decode() {
               ids.offset() == 4 && reinterpret_cast<uintptr_t>(ids.data<uint32_t>()) % 16 == 4,
               "SiTU MXFP4 inputs must use true 4-byte offset slices");
         for (bool exact : {false, true}) {
-            const bool expected = exact ? rows != 1 : rows != 8;
+            const bool expected = exact || rows != 8;
             check(latent_moe_mxfp4_decode_supported(z, ids, w, exact) == expected,
                   "SiTU MXFP4 decode must use only measured winning rows");
             if (expected) {
