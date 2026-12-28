@@ -352,11 +352,11 @@ bool two_pass_check() {
         return indexed::same_bits(fast_out, ref_out);
     };
 
-    // Default toggle (unset) must keep the shared two-pass path disabled.
+    // Default toggle (unset) must enable the shared two-pass path.
     {
         ScopedTwoPassFastEnv env(nullptr);
-        if (indexed::two_pass_fast_enabled()) {
-            std::fprintf(stderr, "two_pass_check default toggle expected false\n");
+        if (!indexed::two_pass_fast_enabled()) {
+            std::fprintf(stderr, "two_pass_check default toggle expected true\n");
             return false;
         }
     }

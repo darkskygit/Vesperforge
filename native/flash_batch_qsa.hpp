@@ -813,10 +813,10 @@ inline array launch_single_pass(std::span<const array> q, std::span<const array>
                    std::nullopt, false, {})[0];
 }
 
-// Set VESPERFORGE_FLASH_BATCH_QSA_2PASS_FAST=1 to opt into the shared-KV two-pass kernels.
+// Set VESPERFORGE_FLASH_BATCH_QSA_2PASS_FAST=0 to fall back to the vendored two-pass partials kernel.
 inline bool two_pass_fast_enabled() {
     const auto* flag = std::getenv("VESPERFORGE_FLASH_BATCH_QSA_2PASS_FAST");
-    return flag && std::string_view(flag) == "1";
+    return !flag || std::string_view(flag) != "0";
 }
 
 inline constexpr auto batch_two_pass_shared_partials_header = R"metal(

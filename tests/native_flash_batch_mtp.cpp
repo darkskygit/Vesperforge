@@ -1837,16 +1837,44 @@ void check_flash_batch_qsa_two_pass() {
     namespace qid = vf::qsa_indexed_decode;
     {
         ScopedTwoPassFastEnv env_default(nullptr);
-        CHECK(!fb::two_pass_fast_enabled(), "two-pass fast path should be disabled by default");
+        CHECK(fb::two_pass_fast_enabled(), "two-pass fast path should be enabled by default");
         ScopedTwoPassFastEnv env_on("1");
         CHECK(fb::two_pass_fast_enabled(), "VESPERFORGE_FLASH_BATCH_QSA_2PASS_FAST=1 must enable fast path");
         ScopedTwoPassFastEnv env_off("0");
         CHECK(!fb::two_pass_fast_enabled(), "VESPERFORGE_FLASH_BATCH_QSA_2PASS_FAST=0 must disable fast path");
     }
 
-    pipeline_counter::install();
-    (void)pipeline_counter::take();
     bool checked_fast_pso = false;
+    auto inspect_built = [&](const std::vector<std::string>& built, bool require_fast_only) {
+        for (const auto& name : built) {
+            CHECK(name.find("_2_fast") == std::string::npos,
+                  "unexpected _2_fast PSO compiled: %s",
+                  name.c_str());
+            const auto pos = name.find("vf_flash_batch_qsa_indexed_");
+            if (pos == std::string::npos) {
+                continue;
+            }
+            const std::string_view suffix = std::string_view(name).substr(pos);
+            const bool is_shared_p1 =
+                suffix.starts_with("vf_flash_batch_qsa_indexed_1_shared");
+            const bool is_vendored_p2 =
+                suffix == "vf_flash_batch_qsa_indexed_2" ||
+                suffix.starts_with("vf_flash_batch_qsa_indexed_2_BLOCKS_") ||
+                suffix.starts_with("vf_flash_batch_qsa_indexed_2_D_") ||
+                suffix.starts_with("vf_flash_batch_qsa_indexed_2_T_");
+            if (require_fast_only) {
+                CHECK(is_shared_p1 || is_vendored_p2,
+                      "unexpected batched two-pass PSO compiled under FAST=1: %s",
+                      name.c_str());
+            }
+            if (is_shared_p1) {
+                checked_fast_pso = true;
+            }
+        }
+    };
+
+    pipeline_counter::install();
+    inspect_built(pipeline_counter::take(), false);
 
     auto run_pair = [&](std::span<const Array> q, std::span<const Array> k, std::span<const Array> v,
                         std::span<const Array> idx, int rpl, const Array* packed = nullptr,
@@ -1855,35 +1883,17 @@ void check_flash_batch_qsa_two_pass() {
         {
             ScopedTwoPassFastEnv env("1");
             CHECK(fb::two_pass_fast_enabled(), "FAST=1 must enable shared two-pass path");
-            (void)pipeline_counter::take();
+            inspect_built(pipeline_counter::take(), false);
             fast_out = fb::launch_two_pass(q, k, v, idx, rpl, packed, q_packed);
             mx::eval(fast_out);
-            const auto built = pipeline_counter::take();
-            for (const auto& name : built) {
-                const auto pos = name.find("vf_flash_batch_qsa_indexed_");
-                if (pos != std::string::npos) {
-                    const std::string_view suffix = std::string_view(name).substr(pos);
-                    const bool is_shared_p1 =
-                        suffix.starts_with("vf_flash_batch_qsa_indexed_1_shared");
-                    const bool is_vendored_p2 =
-                        suffix == "vf_flash_batch_qsa_indexed_2" ||
-                        suffix.starts_with("vf_flash_batch_qsa_indexed_2_BLOCKS_") ||
-                        suffix.starts_with("vf_flash_batch_qsa_indexed_2_D_") ||
-                        suffix.starts_with("vf_flash_batch_qsa_indexed_2_T_");
-                    CHECK(is_shared_p1 || is_vendored_p2,
-                          "unexpected batched two-pass PSO compiled under FAST=1: %s",
-                          name.c_str());
-                    if (is_shared_p1) {
-                        checked_fast_pso = true;
-                    }
-                }
-            }
+            inspect_built(pipeline_counter::take(), true);
         }
         {
             ScopedTwoPassFastEnv env("0");
             CHECK(!fb::two_pass_fast_enabled(), "FAST=0 must select vendored two-pass fallback");
             ref_out = fb::launch_two_pass(q, k, v, idx, rpl, packed, q_packed);
             mx::eval(ref_out);
+            inspect_built(pipeline_counter::take(), false);
         }
         CHECK(qid::same_bits(fast_out, ref_out),
               "two-pass fast path differs from FAST=0 fallback (rows=%zu, heads=%d, rpl=%d)",
@@ -3103,6 +3113,8 @@ int main(int argc, char** argv) {
             }
         }
         if (command == "all") {
+            pipeline_counter::install();
+            (void)pipeline_counter::take();
             check_centered_norm_cohort();
             check_fuse_batch();
             run_spec_draft(g);
@@ -3135,6 +3147,8 @@ int main(int argc, char** argv) {
         } else if (command == "bench-qsa-2pass") {
             run_bench_qsa_2pass();
         } else if (command == "qsa") {
+            pipeline_counter::install();
+            (void)pipeline_counter::take();
             run_qsa(g, ctx);
         } else if (command == "seg") {
             run_seg(g);
