@@ -813,15 +813,355 @@ inline array launch_single_pass(std::span<const array> q, std::span<const array>
                    std::nullopt, false, {})[0];
 }
 
-// Indexed decode attention of W lanes without the device plan check (the caller checks it):
-// q [1, heads, 256], k/v [2, keys, 256] (strided), indices [1, 2048..2051] int32 per lane.
-// Returns [W, heads, 256].
-inline array launch(std::span<const array> q, std::span<const array> k, std::span<const array> v,
-                    std::span<const array> indices, int rpl = 1, const array* packed = nullptr,
-                    const array* q_packed = nullptr) {
+// Set VESPERFORGE_FLASH_BATCH_QSA_2PASS_FAST=0 to fall back to the vendored two-pass kernels.
+inline bool two_pass_fast_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_FLASH_BATCH_QSA_2PASS_FAST");
+    return !flag || std::string_view(flag) != "0";
+}
+
+inline constexpr auto batch_two_pass_shared_partials_header = R"metal(
+template <typename T>
+inline uint4 vf_load_kv_vec(const device T* ptr, bool aligned16) {
+    if (aligned16) {
+        return *reinterpret_cast<const device uint4*>(ptr);
+    }
+    const packed_bfloat4 p0 = *reinterpret_cast<const device packed_bfloat4*>(ptr);
+    const packed_bfloat4 p1 = *reinterpret_cast<const device packed_bfloat4*>(ptr + 4);
+    return uint4(
+        as_type<uint>(bfloat2(p0[0], p0[1])),
+        as_type<uint>(bfloat2(p0[2], p0[3])),
+        as_type<uint>(bfloat2(p1[0], p1[1])),
+        as_type<uint>(bfloat2(p1[2], p1[3])));
+}
+)metal";
+
+// Cooperative shared-KV first pass for batched two-pass QSA decode (GQA >= 8):
+// simdgroups 0..3 load TILE K rows and simdgroups 4..7 load TILE V rows into
+// double-buffered threadgroup SRAM so all GQA query heads reuse each KV load
+// while keeping exact per-slot FP32 accumulation order.
+inline constexpr auto batch_two_pass_shared_partials_source = R"metal(
+    constexpr int components = 8;
+    constexpr int TILE = 4;
+    static_assert(GQA >= 8, "shared KV tile loader requires at least 8 simdgroups");
+    const uint kv_head = threadgroup_position_in_grid.x;
+    const uint z = threadgroup_position_in_grid.z;
+    const uint lane_id = z / uint(BLOCKS);
+    const uint block = z % uint(BLOCKS);
+    const uint kv_lane = lane_id / uint(rpl[0]);
+    const uint sg = thread_position_in_threadgroup.y;
+    const uint lane = thread_index_in_simdgroup;
+    const uint head = kv_head * uint(GQA) + sg;
+    const uint col = lane * uint(components);
+    const int count = counts[lane_id];
+
+    const device T* query_row = queries_all + size_t(lane_id) * (2u * uint(GQA)) * 256u;
+    const device int* token_row = indices_all + size_t(lane_id) * uint(SLOTS);
+    const device T* key_bank = kv_lane == 0u ? keys0 : kv_lane == 1u ? keys1
+        : kv_lane == 2u ? keys2 : keys3;
+    const device T* value_bank = kv_lane == 0u ? values0 : kv_lane == 1u ? values1
+        : kv_lane == 2u ? values2 : values3;
+    const auto ks = kv_lane == 0u ? keys0_strides : kv_lane == 1u ? keys1_strides
+        : kv_lane == 2u ? keys2_strides : keys3_strides;
+    const auto vs = kv_lane == 0u ? values0_strides : kv_lane == 1u ? values1_strides
+        : kv_lane == 2u ? values2_strides : values3_strides;
+    const auto key_token_stride = ks[1];
+    const auto value_token_stride = vs[1];
+    const device T* key_base = key_bank + size_t(kv_head) * ks[0] + size_t(col);
+    const device T* value_base = value_bank + size_t(kv_head) * vs[0] + size_t(col);
+
+    thread float q[components];
+    thread float out[components] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    {
+        const device T* qp = query_row + size_t(head) * 256u + size_t(col);
+        const packed_bfloat4 q0 = *reinterpret_cast<const device packed_bfloat4*>(qp);
+        const packed_bfloat4 q1 = *reinterpret_cast<const device packed_bfloat4*>(qp + 4);
+        q[0] = 0.0625f * float(q0[0]);
+        q[1] = 0.0625f * float(q0[1]);
+        q[2] = 0.0625f * float(q0[2]);
+        q[3] = 0.0625f * float(q0[3]);
+        q[4] = 0.0625f * float(q1[0]);
+        q[5] = 0.0625f * float(q1[1]);
+        q[6] = 0.0625f * float(q1[2]);
+        q[7] = 0.0625f * float(q1[3]);
+    }
+
+    threadgroup uint4 k_sram[2][TILE][32];
+    threadgroup uint4 v_sram[2][TILE][32];
+    static_assert(sizeof(k_sram) + sizeof(v_sram) <= 32 * 1024,
+                  "shared KV threadgroup memory exceeds 32 KiB");
+
+    const bool kv_aligned16 =
+        ((uintptr_t(key_base) | uintptr_t(value_base) |
+          (size_t(key_token_stride) * sizeof(T)) |
+          (size_t(value_token_stride) * sizeof(T))) & 15ul) == 0ul;
+
+    float max_score = Limits<float>::finite_min;
+    float sum_exp_score = 0.f;
+    int slot = int(block);
+    const int full_limit = count - (TILE - 1) * BLOCKS;
+    uint buf = 0u;
+
+    if (slot < full_limit) {
+        if (sg < 4u) {
+            const size_t tok = size_t(token_row[size_t(slot + int(sg) * BLOCKS)]);
+            k_sram[0][sg][lane] = vf_load_kv_vec(key_base + tok * key_token_stride, kv_aligned16);
+        } else if (sg < 8u) {
+            const uint t = sg - 4u;
+            const size_t tok = size_t(token_row[size_t(slot + int(t) * BLOCKS)]);
+            v_sram[0][t][lane] = vf_load_kv_vec(value_base + tok * value_token_stride, kv_aligned16);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        while (slot < full_limit) {
+            const int next_slot = slot + TILE * BLOCKS;
+            const uint next_buf = buf ^ 1u;
+            if (next_slot < full_limit) {
+                if (sg < 4u) {
+                    const size_t tok = size_t(token_row[size_t(next_slot + int(sg) * BLOCKS)]);
+                    k_sram[next_buf][sg][lane] = vf_load_kv_vec(key_base + tok * key_token_stride, kv_aligned16);
+                } else if (sg < 8u) {
+                    const uint t = sg - 4u;
+                    const size_t tok = size_t(token_row[size_t(next_slot + int(t) * BLOCKS)]);
+                    v_sram[next_buf][t][lane] = vf_load_kv_vec(value_base + tok * value_token_stride, kv_aligned16);
+                }
+            }
+            for (int t = 0; t < TILE; ++t) {
+                const uint4 kw = k_sram[buf][t][lane];
+                const bfloat2 k01 = as_type<bfloat2>(kw.x);
+                const bfloat2 k23 = as_type<bfloat2>(kw.y);
+                const bfloat2 k45 = as_type<bfloat2>(kw.z);
+                const bfloat2 k67 = as_type<bfloat2>(kw.w);
+                float score = 0.f;
+                {
+                    #pragma clang fp reassociate(off)
+                    score += q[0] * float(k01.x);
+                    score += q[1] * float(k01.y);
+                    score += q[2] * float(k23.x);
+                    score += q[3] * float(k23.y);
+                    score += q[4] * float(k45.x);
+                    score += q[5] * float(k45.y);
+                    score += q[6] * float(k67.x);
+                    score += q[7] * float(k67.y);
+                }
+                score = simd_sum(score);
+                const float next = max(max_score, score);
+                const float keep = fast::exp(max_score - next);
+                const float add = fast::exp(score - next);
+                max_score = next;
+                sum_exp_score = sum_exp_score * keep + add;
+                const uint4 vw = v_sram[buf][t][lane];
+                const bfloat2 v01 = as_type<bfloat2>(vw.x);
+                const bfloat2 v23 = as_type<bfloat2>(vw.y);
+                const bfloat2 v45 = as_type<bfloat2>(vw.z);
+                const bfloat2 v67 = as_type<bfloat2>(vw.w);
+                out[0] = out[0] * keep + add * float(v01.x);
+                out[1] = out[1] * keep + add * float(v01.y);
+                out[2] = out[2] * keep + add * float(v23.x);
+                out[3] = out[3] * keep + add * float(v23.y);
+                out[4] = out[4] * keep + add * float(v45.x);
+                out[5] = out[5] * keep + add * float(v45.y);
+                out[6] = out[6] * keep + add * float(v67.x);
+                out[7] = out[7] * keep + add * float(v67.y);
+            }
+            slot = next_slot;
+            buf = next_buf;
+            if (slot < full_limit) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    for (; slot < count; slot += BLOCKS) {
+        const size_t tok = size_t(token_row[size_t(slot)]);
+        if (sg == 0u) {
+            k_sram[buf][0][lane] = vf_load_kv_vec(key_base + tok * key_token_stride, kv_aligned16);
+        } else if (sg == 1u) {
+            v_sram[buf][0][lane] = vf_load_kv_vec(value_base + tok * value_token_stride, kv_aligned16);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint4 kw = k_sram[buf][0][lane];
+        const bfloat2 k01 = as_type<bfloat2>(kw.x);
+        const bfloat2 k23 = as_type<bfloat2>(kw.y);
+        const bfloat2 k45 = as_type<bfloat2>(kw.z);
+        const bfloat2 k67 = as_type<bfloat2>(kw.w);
+        float score = 0.f;
+        {
+            #pragma clang fp reassociate(off)
+            score += q[0] * float(k01.x);
+            score += q[1] * float(k01.y);
+            score += q[2] * float(k23.x);
+            score += q[3] * float(k23.y);
+            score += q[4] * float(k45.x);
+            score += q[5] * float(k45.y);
+            score += q[6] * float(k67.x);
+            score += q[7] * float(k67.y);
+        }
+        score = simd_sum(score);
+        const float next = max(max_score, score);
+        const float keep = fast::exp(max_score - next);
+        const float add = fast::exp(score - next);
+        max_score = next;
+        sum_exp_score = sum_exp_score * keep + add;
+        const uint4 vw = v_sram[buf][0][lane];
+        const bfloat2 v01 = as_type<bfloat2>(vw.x);
+        const bfloat2 v23 = as_type<bfloat2>(vw.y);
+        const bfloat2 v45 = as_type<bfloat2>(vw.z);
+        const bfloat2 v67 = as_type<bfloat2>(vw.w);
+        out[0] = out[0] * keep + add * float(v01.x);
+        out[1] = out[1] * keep + add * float(v01.y);
+        out[2] = out[2] * keep + add * float(v23.x);
+        out[3] = out[3] * keep + add * float(v23.y);
+        out[4] = out[4] * keep + add * float(v45.x);
+        out[5] = out[5] * keep + add * float(v45.y);
+        out[6] = out[6] * keep + add * float(v67.x);
+        out[7] = out[7] * keep + add * float(v67.y);
+        if (slot + BLOCKS < count) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const size_t partial = (size_t(lane_id) * (2u * uint(GQA)) + size_t(head)) * uint(BLOCKS) + size_t(block);
+    if (lane == 0u) {
+        sums[partial] = sum_exp_score;
+        maxs[partial] = max_score;
+    }
+    device T* dst = partials + partial * 256u + size_t(col);
+    *reinterpret_cast<device packed_bfloat4*>(dst) =
+        packed_bfloat4(T(out[0]), T(out[1]), T(out[2]), T(out[3]));
+    *reinterpret_cast<device packed_bfloat4*>(dst + 4) =
+        packed_bfloat4(T(out[4]), T(out[5]), T(out[6]), T(out[7]));
+)metal";
+
+// Vectorized second pass for batched two-pass QSA decode: 16B partial loads,
+// bank-conflict-free 4-way transpose (3 barriers instead of 16), and packed 8B stores.
+inline constexpr auto batch_two_pass_fast_reduce_source = R"metal(
+    constexpr int BN = 32;
+    constexpr int BD = 32;
+    constexpr int elem_per_thread = D / BD;
+    typedef float U;
+
+    thread U o[elem_per_thread] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    threadgroup U outputs[4][BD][BN + 1];
+    static_assert(sizeof(outputs) <= 32 * 1024, "reduce threadgroup memory exceeds 32 KiB");
+
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const size_t q_offset = size_t(threadgroup_position_in_grid.x);
+    const device T* pp = partials + q_offset * uint(BLOCKS) * uint(D) + size_t(simd_gid) * uint(D)
+        + size_t(simd_lid) * uint(elem_per_thread);
+    const device float* sp = sums + q_offset * uint(BLOCKS);
+    const device float* mp = maxs + q_offset * uint(BLOCKS);
+
+    U sum_exp_score = 0.0f;
+    U max_score = Limits<U>::finite_min;
+
+    for (int b = 0; b < BLOCKS / BN; ++b) {
+        max_score = max(max_score, mp[simd_lid + uint(BN * b)]);
+    }
+    max_score = simd_max(max_score);
+
+    for (int b = 0; b < BLOCKS / BN; ++b) {
+        const U factor = fast::exp(mp[simd_lid + uint(BN * b)] - max_score);
+        sum_exp_score += factor * sp[simd_lid + uint(BN * b)];
+    }
+    sum_exp_score = simd_sum(sum_exp_score);
+
+    const bool pp_aligned16 = (uintptr_t(pp) & 15ul) == 0ul;
+    if (pp_aligned16) {
+        for (int b = 0; b < BLOCKS / BN; ++b) {
+            const U factor = fast::exp(mp[simd_gid] - max_score);
+            const uint4 pw = *reinterpret_cast<const device uint4*>(pp);
+            const bfloat2 p01 = as_type<bfloat2>(pw.x);
+            const bfloat2 p23 = as_type<bfloat2>(pw.y);
+            const bfloat2 p45 = as_type<bfloat2>(pw.z);
+            const bfloat2 p67 = as_type<bfloat2>(pw.w);
+            o[0] += factor * static_cast<U>(p01.x);
+            o[1] += factor * static_cast<U>(p01.y);
+            o[2] += factor * static_cast<U>(p23.x);
+            o[3] += factor * static_cast<U>(p23.y);
+            o[4] += factor * static_cast<U>(p45.x);
+            o[5] += factor * static_cast<U>(p45.y);
+            o[6] += factor * static_cast<U>(p67.x);
+            o[7] += factor * static_cast<U>(p67.y);
+            mp += BN;
+            sp += BN;
+            pp += BN * D;
+        }
+    } else {
+        for (int b = 0; b < BLOCKS / BN; ++b) {
+            const U factor = fast::exp(mp[simd_gid] - max_score);
+            const packed_bfloat4 p0 = *reinterpret_cast<const device packed_bfloat4*>(pp);
+            const packed_bfloat4 p1 = *reinterpret_cast<const device packed_bfloat4*>(pp + 4);
+            o[0] += factor * static_cast<U>(p0[0]);
+            o[1] += factor * static_cast<U>(p0[1]);
+            o[2] += factor * static_cast<U>(p0[2]);
+            o[3] += factor * static_cast<U>(p0[3]);
+            o[4] += factor * static_cast<U>(p1[0]);
+            o[5] += factor * static_cast<U>(p1[1]);
+            o[6] += factor * static_cast<U>(p1[2]);
+            o[7] += factor * static_cast<U>(p1[3]);
+            mp += BN;
+            sp += BN;
+            pp += BN * D;
+        }
+    }
+
+    for (int base = 0; base < elem_per_thread; base += 4) {
+        for (int k = 0; k < 4; ++k) {
+            outputs[k][simd_lid][simd_gid] = o[base + k];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k = 0; k < 4; ++k) {
+            const U merged = simd_sum(outputs[k][simd_gid][simd_lid]);
+            o[base + k] = sum_exp_score == 0.0f ? merged : (merged / sum_exp_score);
+        }
+        if (base + 4 < elem_per_thread) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (simd_lid == 0u) {
+        device T* dst = out + q_offset * uint(D) + size_t(simd_gid) * uint(elem_per_thread);
+        *reinterpret_cast<device packed_bfloat4*>(dst) =
+            packed_bfloat4(static_cast<T>(o[0]), static_cast<T>(o[1]),
+                           static_cast<T>(o[2]), static_cast<T>(o[3]));
+        *reinterpret_cast<device packed_bfloat4*>(dst + 4) =
+            packed_bfloat4(static_cast<T>(o[4]), static_cast<T>(o[5]),
+                           static_cast<T>(o[6]), static_cast<T>(o[7]));
+    }
+)metal";
+
+inline array launch_two_pass(std::span<const array> q, std::span<const array> k,
+                             std::span<const array> v, std::span<const array> indices,
+                             int rpl = 1, const array* packed = nullptr,
+                             const array* q_packed = nullptr) {
     namespace qid = qsa_indexed_decode;
-    if (qid::stock_single_pass()) {
-        return launch_single_pass(q, k, v, indices, rpl, packed, q_packed);
+    const int lanes = static_cast<int>(q.size());
+    const int heads = q[0].shape(1);
+    const int gqa = heads / qid::kv_heads;
+    const mx::Shape q_shape{lanes, heads, qid::head_dim};
+    auto inputs = pack_attention_inputs(q, k, v, indices, rpl, packed, q_packed);
+    const mx::Shape sums_shape{lanes * heads, qid::blocks};
+    if (two_pass_fast_enabled() && gqa >= 8) {
+        static const auto first = vf::metal_kernel(
+            "vf_flash_batch_qsa_indexed_1_shared",
+            {"queries_all", "indices_all", "counts", "keys0", "keys1", "keys2", "keys3",
+             "values0", "values1", "values2", "values3", "rpl"},
+            {"partials", "sums", "maxs"}, batch_two_pass_shared_partials_source,
+            batch_two_pass_shared_partials_header, false);
+        static const auto second = vf::metal_kernel(
+            "vf_flash_batch_qsa_indexed_2_fast", {"partials", "sums", "maxs"}, {"out"},
+            batch_two_pass_fast_reduce_source, "", true);
+        const auto partial = first(
+            inputs, {{lanes * heads, qid::blocks, qid::head_dim}, sums_shape, sums_shape},
+            {q[0].dtype(), mx::float32, mx::float32}, {32 * qid::kv_heads, gqa, qid::blocks * lanes},
+            {32, gqa, 1}, {{"BLOCKS", qid::blocks}, {"T", q[0].dtype()}, {"GQA", gqa}, {"SLOTS", token_slots}},
+            std::nullopt, false, {});
+        auto out = second(partial, {{1, lanes * heads, qid::head_dim}}, {q[0].dtype()},
+                          {1024 * lanes * heads, 1, 1}, {1024, 1, 1},
+                          {{"BLOCKS", qid::blocks}, {"D", qid::head_dim}, {"T", q[0].dtype()}},
+                          std::nullopt, false, {})[0];
+        return mx::reshape(out, q_shape);
     }
     static const auto first = vf::metal_kernel(
         "vf_flash_batch_qsa_indexed_1",
@@ -831,12 +1171,6 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
     static const auto second = vf::metal_kernel(
         "vf_flash_batch_qsa_indexed_2", {"partials", "sums", "maxs"}, {"out"},
         omlx_qsa::indexed_decode_reduce, "", true);
-    const int lanes = static_cast<int>(q.size());
-    const int heads = q[0].shape(1);
-    const int gqa = heads / qid::kv_heads;
-    const mx::Shape q_shape{lanes, heads, qid::head_dim};
-    auto inputs = pack_attention_inputs(q, k, v, indices, rpl, packed, q_packed);
-    const mx::Shape sums_shape{lanes * heads, qid::blocks};
     const auto partial = first(
         inputs, {{lanes * heads, qid::blocks, qid::head_dim}, sums_shape, sums_shape},
         {q[0].dtype(), mx::float32, mx::float32}, {32 * qid::kv_heads, gqa, qid::blocks * lanes},
@@ -847,6 +1181,19 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
                       {{"BLOCKS", qid::blocks}, {"D", qid::head_dim}, {"T", q[0].dtype()}},
                       std::nullopt, false, {})[0];
     return mx::reshape(out, q_shape);
+}
+
+// Indexed decode attention of W lanes without the device plan check (the caller checks it):
+// q [1, heads, 256], k/v [2, keys, 256] (strided), indices [1, 2048..2051] int32 per lane.
+// Returns [W, heads, 256].
+inline array launch(std::span<const array> q, std::span<const array> k, std::span<const array> v,
+                    std::span<const array> indices, int rpl = 1, const array* packed = nullptr,
+                    const array* q_packed = nullptr) {
+    namespace qid = qsa_indexed_decode;
+    if (qid::stock_single_pass()) {
+        return launch_single_pass(q, k, v, indices, rpl, packed, q_packed);
+    }
+    return launch_two_pass(q, k, v, indices, rpl, packed, q_packed);
 }
 
 // Verify four ragged queries over two distinct caches before enabling the batch route.
