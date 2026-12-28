@@ -211,7 +211,7 @@ void test_prefill_entry() {
     const auto fused_before = counts.fused_gate_launches;
     auto fast = run();
     const auto fused_after = counts.fused_gate_launches;
-    if (percore_groups(1) == heads) {
+    if (percore_groups(1, true) == heads) {
         check(fused_after == fused_before + 1, "prefill entry W=1 increments fused_gate_launches");
     }
     setenv("VESPERFORGE_GLM_KDA_FUSED_GATE", "0", 1);
@@ -289,7 +289,7 @@ void test_prefill_qnan_poison_and_isolated_specials() {
     auto dt_bias = normal({width}, 608, 0.5f, mx::float32);
     auto norm = normal({dim}, 609);
     auto state = normal({lanes_n, heads, dim, dim}, 610, 0.05f, mx::float32);
-    // Isolate qNaN in lane 0, finite specials (true BF16 subnormal 0x0001 / -0.0 / +0.0) in lane 1,
+    // Isolate Inf and qNaN in lane 0, finite specials (true BF16 subnormal 0x0001 / -0.0 / +0.0) in lane 1,
     // and normal finite data in lane 2 so lane 0 NaNs cannot contaminate lanes 1..2.
     const float qnan = std::numeric_limits<float>::quiet_NaN();
     const float bf16_subnorm = std::ldexp(1.0f, -133);
@@ -297,7 +297,12 @@ void test_prefill_qnan_poison_and_isolated_specials() {
     mx::eval(sub_tile);
     const uint16_t sub_bits = mx::slice(mx::view(sub_tile, mx::uint16), {0, 0}, {1, 1}).item<uint16_t>();
     check(sub_bits == 0x0001u, "BF16 subnormal tile is non-zero 0x0001");
-    auto lane0_v = mx::full({steps, width}, qnan, mx::bfloat16);
+    const float inf = std::numeric_limits<float>::infinity();
+    auto lane0_v = mx::concatenate({
+        mx::full({1, width}, inf, mx::bfloat16),
+        mx::full({1, width}, -inf, mx::bfloat16),
+        mx::full({steps - 2, width}, qnan, mx::bfloat16),
+    }, 0);
     auto lane1_v = mx::concatenate({
         sub_tile,
         mx::full({steps / 3, width}, -0.0f, mx::bfloat16),
@@ -325,7 +330,7 @@ void test_prefill_qnan_poison_and_isolated_specials() {
     const bool finite_no_nan = !mx::any(mx::isnan(mx::astype(m_fused_finite, mx::float32))).item<bool>() &&
                                !mx::any(mx::isnan(s_fused_finite)).item<bool>();
     const bool lane0_has_nan = mx::all(mx::isnan(mx::astype(
-        mx::slice(m_fused, {0, 0}, {steps, width}), mx::float32))).item<bool>();
+        mx::slice(m_fused, {2, 0}, {steps, width}), mx::float32))).item<bool>();
     const bool ok = sub_bits == 0x0001u && finite_m_diff == 0 && finite_s_diff == 0 &&
                     finite_no_nan && lane0_has_nan;
     check(ok, "qNaN poisoned pool and isolated special-value lanes");
@@ -340,17 +345,17 @@ void test_prefill_4byte_offset_alignment() {
     constexpr int batch = 2;
     constexpr int steps = 65;
     const int flat = batch * steps;
-    auto shift_bf16 = [](const Array& src) {
-        const size_t n = src.size();
-        auto pad = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::reshape(src, {static_cast<int>(n)})}, 0);
-        mx::eval(pad);
-        return mx::reshape(mx::slice(pad, {2}, {2 + static_cast<int>(n)}), src.shape());
-    };
-    auto shift_f32 = [](const Array& src) {
-        const size_t n = src.size();
-        auto pad = mx::concatenate({mx::zeros({1}, mx::float32), mx::reshape(src, {static_cast<int>(n)})}, 0);
-        mx::eval(pad);
-        return mx::reshape(mx::slice(pad, {1}, {1 + static_cast<int>(n)}), src.shape());
+    auto offset_view = [](const Array& src) {
+        const int pad_elements = 4 / src.itemsize();
+        auto padded = mx::concatenate({
+            mx::zeros({pad_elements}, src.dtype()),
+            mx::reshape(src, {static_cast<int>(src.size())}),
+        }, 0);
+        mx::eval(padded);
+        // Take the shaped view directly so reshape cannot materialize the slice.
+        auto view = mx::as_strided(padded, src.shape(), src.strides(), pad_elements);
+        mx::eval(view);
+        return view;
     };
     auto q = normal({flat, width}, 701, 0.01f);
     auto k = normal({flat, width}, 702, 0.1f);
@@ -368,20 +373,24 @@ void test_prefill_4byte_offset_alignment() {
     mx::eval(q, k, v, forget, beta, gate, a_log, dt_bias, norm, state, table);
 
     // 4-byte offset views (2 BF16 elements = 4B, 1 FP32 element = 4B)
-    auto q_off = shift_bf16(q);
-    auto k_off = shift_bf16(k);
-    auto f_off = shift_bf16(forget);
-    auto g_off = shift_bf16(gate);
-    auto s_off = shift_f32(state);
+    auto q_off = offset_view(q);
+    auto k_off = offset_view(k);
+    auto v_off = offset_view(v);
+    auto f_off = offset_view(forget);
+    auto g_off = offset_view(gate);
+    auto s_off = offset_view(state);
     auto [decay, beta_s] = lane_gates(forget, beta, a_log, dt_bias);
     mx::eval(decay, beta_s);
-    auto decay_off = shift_f32(decay);
-    mx::eval(q_off, k_off, f_off, g_off, s_off, decay_off);
-    const bool offsets_ok = q_off.offset() == 4 && k_off.offset() == 4 && f_off.offset() == 4 &&
-                            g_off.offset() == 4 && s_off.offset() == 4 && decay_off.offset() == 4;
+    auto decay_off = offset_view(decay);
+    mx::eval(q_off, k_off, v_off, g_off, s_off, decay_off);
+    const std::array views{q_off, k_off, v_off, f_off, g_off, s_off, decay_off};
+    const bool offsets_ok = std::all_of(views.begin(), views.end(), [](const Array& view) {
+        return view.flags().row_contiguous && view.offset() == 4 && view.offset() % 16 == 4;
+    });
     if (!offsets_ok) {
-        std::printf("  offsets: q=%lld k=%lld f=%lld g=%lld s=%lld decay=%lld\n",
+        std::printf("  offsets: q=%lld k=%lld v=%lld f=%lld g=%lld s=%lld decay=%lld\n",
                     static_cast<long long>(q_off.offset()), static_cast<long long>(k_off.offset()),
+                    static_cast<long long>(v_off.offset()),
                     static_cast<long long>(f_off.offset()), static_cast<long long>(g_off.offset()),
                     static_cast<long long>(s_off.offset()), static_cast<long long>(decay_off.offset()));
     }
@@ -389,11 +398,11 @@ void test_prefill_4byte_offset_alignment() {
 
     auto [y_ref, s_ref] = rows_recurrence(q, k, v, decay, beta_s, state, table, batch, 4);
     auto m_ref = norm_gate(y_ref, gate, norm, table, batch, steps);
-    auto [y_rows_off, s_rows_off] = rows_recurrence(q_off, k_off, v, decay_off, beta_s, s_off, table, batch, 4);
+    auto [y_rows_off, s_rows_off] = rows_recurrence(q_off, k_off, v_off, decay_off, beta_s, s_off, table, batch, 4);
     auto [y_pc_off, s_pc_off] = percore_recurrence(
-        q_off, k_off, v, f_off, beta, a_log, dt_bias, s_off, table, batch, 64);
+        q_off, k_off, v_off, f_off, beta, a_log, dt_bias, s_off, table, batch, 64);
     auto [m_fused_off, s_fused_off] = percore_recurrence_fused_gate(
-        q_off, k_off, v, f_off, beta, g_off, a_log, dt_bias, norm, s_off, table, batch);
+        q_off, k_off, v_off, f_off, beta, g_off, a_log, dt_bias, norm, s_off, table, batch);
     mx::eval(m_ref, s_ref, y_rows_off, s_rows_off, y_pc_off, s_pc_off, m_fused_off, s_fused_off);
 
     const int d_rows = differences(y_ref, y_rows_off) + differences(s_ref, s_rows_off);
@@ -421,6 +430,25 @@ void test_prefill_causal_and_groups_policy() {
         percore_groups_for_cores(3, 64) == 64 &&
         percore_groups_for_cores(4, 64) == 64;
     check(groups_ok, "percore_groups_for_cores selects CB=128 for <=40C and 64C W>=2");
+
+    unsetenv("VESPERFORGE_GLM_KDA_FUSED_WIDE_CORES");
+    for (int cores : {64, 80}) {
+        check(percore_groups_for_cores(1, cores, false) == 128,
+              "high-core W=1 keeps 128 groups without fused gate");
+        check(percore_groups_for_cores(1, cores, true) == 64,
+              "high-core W=1 selects 64 groups with fused gate");
+    }
+    setenv("VESPERFORGE_GLM_KDA_FUSED_WIDE_CORES", "0", 1);
+    check(percore_groups_for_cores(1, 80, true) == 128,
+          "wide-core opt-out restores the unfused W=1 group count");
+    setenv("VESPERFORGE_GLM_KDA_PERCORE_NTG", "64", 1);
+    check(percore_groups_for_cores(1, 80, true) == 64,
+          "explicit 64 groups override wide-core opt-out");
+    unsetenv("VESPERFORGE_GLM_KDA_FUSED_WIDE_CORES");
+    setenv("VESPERFORGE_GLM_KDA_PERCORE_NTG", "128", 1);
+    check(percore_groups_for_cores(1, 80, true) == 128,
+          "explicit 128 groups override wide-core fusion");
+    unsetenv("VESPERFORGE_GLM_KDA_PERCORE_NTG");
 
     // 2. Causal isolation across ragged multi-lane batch (W=4) and empty lane guard.
     const std::array<int, 4> lens{64, 77, 127, 130};

@@ -150,6 +150,12 @@ inline bool split_requested() { return env_flag("VESPERFORGE_GLM_KDA_SPLIT_QKV",
 // and runs the separate norm_gate launch for A/B verification.
 inline bool fused_gate_requested() { return env_flag("VESPERFORGE_GLM_KDA_FUSED_GATE", true); }
 
+// VESPERFORGE_GLM_KDA_FUSED_WIDE_CORES=0 keeps the 128-group unfused split
+// for one lane on GPUs with at least 60 cores.
+inline bool fused_wide_cores_requested() {
+    return env_flag("VESPERFORGE_GLM_KDA_FUSED_WIDE_CORES", true);
+}
+
 inline int rows_requested() {
     const auto* setting = std::getenv("VESPERFORGE_GLM_KDA_SCAN_ROWS");
     const std::string_view value = setting ? setting : "";
@@ -574,7 +580,8 @@ inline std::array<Array, 2> percore_recurrence_fused_gate(
         {"q", "k", "v", "forget", "beta", "gate", "a_log", "dt_bias", "norm", "initial", "lanes"},
         {"mixed", "next"},
         R"metal(
-        constexpr uint H = 64, DK = 128, TB = 12, CB = 128, NT = CB * 8;
+        constexpr uint H = 64, DK = 128, TB = 12, CB = 128;
+        constexpr uint V_START = TB * (DK / 4), BETA_START = V_START + TB * (CB / 4);
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = tid % 8;
         const uint sg = simdgroup_index_in_threadgroup;
@@ -603,9 +610,10 @@ inline std::array<Array, 2> percore_recurrence_fused_gate(
 
         for (int start = 0; start < steps; start += TB) {
             const uint count = min(uint(steps - start), TB);
-            for (uint j = tid; j < count * (DK / 4); j += NT) {
-                const uint t = j / (DK / 4);
-                const uint d = j % (DK / 4);
+            // Give q/k/decay and v separate SIMD groups with one group per token.
+            if (tid < count * (DK / 4)) {
+                const uint t = tid / (DK / 4);
+                const uint d = tid % (DK / 4);
                 const size_t token_head = size_t(uint(offset + start + t)) * H + h;
                 const size_t off = token_head * DK + d * 4;
                 q_s[t][d] = vec<T, 4>(*(const device packed_vec<T, 4>*)(q + off));
@@ -617,13 +625,17 @@ inline std::array<Array, 2> percore_recurrence_fused_gate(
                     decay[i] = metal::precise::exp(-5.0f * vf_kda_sigmoid<float>(shifted * rate));
                 }
                 decay_s[t][d] = decay;
-                if (d == 0) beta_s[t] = float(vf_kda_sigmoid<T>(beta[token_head]));
-            }
-            for (uint j = tid; j < count * CB; j += NT) {
-                const uint t = j / CB;
-                const uint col = j % CB;
-                const size_t off = (size_t(uint(offset + start + t)) * H + h) * DK;
-                v_s[t][col] = v[off + col];
+            } else if (tid >= V_START && tid < V_START + count * (CB / 4)) {
+                const uint j = tid - V_START;
+                const uint t = j / (CB / 4);
+                const uint col = (j % (CB / 4)) * 4;
+                const size_t off = (size_t(uint(offset + start + t)) * H + h) * DK + col;
+                const vec<T, 4> v4 = vec<T, 4>(*(const device packed_vec<T, 4>*)(v + off));
+                for (uint i = 0; i < 4; ++i) v_s[t][col + i] = v4[i];
+            } else if (tid >= BETA_START && tid < BETA_START + count) {
+                const uint t = tid - BETA_START;
+                const size_t token_head = size_t(uint(offset + start + t)) * H + h;
+                beta_s[t] = float(vf_kda_sigmoid<T>(beta[token_head]));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -722,7 +734,7 @@ inline int gpu_core_count() {
     return count;
 }
 
-inline int percore_groups_for_cores(int lanes, int cores) {
+inline int percore_groups_for_cores(int lanes, int cores, bool fused_gate = false) {
     // Keep the head partition even and cap each group at 1024 threads.
     const auto* setting = std::getenv("VESPERFORGE_GLM_KDA_PERCORE_NTG");
     if (setting) {
@@ -731,15 +743,17 @@ inline int percore_groups_for_cores(int lanes, int cores) {
         }
     }
     const int active_lanes = std::max(1, lanes);
-    const int min_groups = (cores >= 60 && heads * active_lanes < 128) ? 128 : 64;
+    const bool wide_single_lane = cores >= 60 && heads * active_lanes < 128;
+    if (wide_single_lane && fused_gate && fused_wide_cores_requested()) return heads;
+    const int min_groups = wide_single_lane ? 128 : 64;
     for (int groups : {64, 128, 256}) {
         if (groups >= min_groups && cores <= groups * active_lanes) return groups;
     }
     return 512;
 }
 
-inline int percore_groups(int lanes = 1) {
-    return percore_groups_for_cores(lanes, gpu_core_count());
+inline int percore_groups(int lanes = 1, bool fused_gate = false) {
+    return percore_groups_for_cores(lanes, gpu_core_count(), fused_gate);
 }
 
 // rms_norm(fp32(y), fp32(norm), 1e-5) * sigmoid(fp32(gate)) -> BF16, lane rows only.
@@ -806,8 +820,9 @@ Advanced advance_lanes(const Array& forget, const Array& beta, const Array& gate
     Array next = mx::zeros({0}, mx::float32);
     if (plan.scan == Scan::percore && longest >= min_rows &&
         env_flag("VESPERFORGE_GLM_KDA_PERCORE", true)) {
-        const int groups = percore_groups(count);
-        if (groups == heads && plan.fused_norm_gate && fused_gate_requested()) {
+        const bool want_fused_gate = plan.fused_norm_gate && fused_gate_requested();
+        const int groups = percore_groups(count, want_fused_gate);
+        if (groups == heads && want_fused_gate) {
             auto [m, n] = percore_recurrence_fused_gate(
                 q, k, v, forget, beta, gate, a_log, dt_bias, norm_weight, initial, table, count);
             mixed = std::move(m);
@@ -935,10 +950,12 @@ const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
         return ineligible;
     }
     const uint64_t active_gen = generation ? generation : vf::precision::current().model_generation;
+    const bool want_fused_gate = fused_gate_requested();
     const uint32_t env_bits =
         (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true) ? 1u : 0u) |
         (split_requested() ? 2u : 0u) |
-        (fused_gate_requested() ? 4u : 0u) |
+        (want_fused_gate ? 4u : 0u) |
+        (want_fused_gate && fused_wide_cores_requested() ? 8u : 0u) |
         (static_cast<uint32_t>(rows_requested()) << 4) |
         (static_cast<uint32_t>(percore_groups(1)) << 10) |
         (static_cast<uint32_t>(percore_groups(2)) << 20);
@@ -1012,8 +1029,9 @@ const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
         if (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true)) {
             const int groups1 = percore_groups(1);
             const int groups2 = percore_groups(2);
-            if (fused_gate_requested() && (groups1 == heads || groups2 == heads)) {
-                candidates.push_back({true, true, Scan::percore, groups1, false, true});
+            const int fused_groups1 = percore_groups(1, want_fused_gate);
+            if (want_fused_gate && (fused_groups1 == heads || groups2 == heads)) {
+                candidates.push_back({true, true, Scan::percore, fused_groups1, false, true});
             }
             candidates.push_back({true, true, Scan::percore, groups1, false, false});
         }
