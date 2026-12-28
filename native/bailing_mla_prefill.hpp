@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -58,6 +59,16 @@ namespace mla_prefill_detail {
 inline constexpr int kBlockQ = 64;
 inline constexpr int kNumSimdgroups = 4;
 inline constexpr int kThreadsPerTg = kNumSimdgroups * 32;
+
+// VESPERFORGE_BAILING_MLA_PREFILL_UNMASKED=0 disables the pure-past unmasked
+// score fast path and unit-alpha rescale skip for A/B control runs.
+inline bool bailing_mla_prefill_unmasked_enabled() {
+    if (const char* env = std::getenv("VESPERFORGE_BAILING_MLA_PREFILL_UNMASKED");
+        env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
 
 inline constexpr auto kFlashMlaHeaderNax = R"metal(
 #include <metal_stdlib>
@@ -192,7 +203,9 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
     }
 
     // Uniform TG-wide K limit so mem_none barriers never diverge across simdgroups.
-    const int k_limit = min(sub_rows, max(0, start_pos + q_tg_end - sub_start + 1));
+    const int k_limit = UNMASKED
+        ? sub_rows
+        : min(sub_rows, max(0, start_pos + q_tg_end - sub_start + 1));
     const int sg_q_max_pos = start_pos + q_sg + q_valid - 1;
     const float scale_log2 = scale * 1.4426950408889634f;
     const int q_pos0 = start_pos + q_sg + r0;
@@ -203,7 +216,9 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
         threadgroup_barrier(mem_flags::mem_none);
 
         const int k_tile_valid = min(BK, k_limit - k_off);
-        const bool sg_work = sg_active && (sub_start + k_off <= sg_q_max_pos);
+        const bool sg_work = UNMASKED
+            ? sg_active
+            : (sg_active && (sub_start + k_off <= sg_q_max_pos));
         const device bfloat* kv_tile_ptr = kv_head + size_t(k_off) * KV_STRIDE;
 
         auto run_tile = [&](auto& cur_qk, auto& cur_pv, auto& cur_p) {
@@ -229,20 +244,47 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
 
                 // Register-level FP32 online softmax directly from s_acc into cur_p.
                 float m_tile[2] = {-INFINITY, -INFINITY};
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                    const auto idx = s_acc.get_multidimensional_index(i);
-                    const int r = int(idx[1]);
-                    const int c = int(idx[0]);
-                    const int slot = (r >= 8) ? 1 : 0;
-                    const bool rv = (slot == 0) ? valid0 : valid1;
-                    const int q_pos = (slot == 0) ? q_pos0 : q_pos1;
-                    const int k_global = sub_start + k_off + c;
-                    const float val = (rv && c < k_tile_valid && k_global <= q_pos)
-                        ? (s_acc[i] * scale_log2)
-                        : -INFINITY;
-                    s_acc[i] = val;
-                    m_tile[slot] = max(m_tile[slot], val);
+                if constexpr (UNMASKED) {
+                    if (q_valid == 16 && k_tile_valid == BK) {
+                        #pragma clang loop unroll(full)
+                        for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+                            const auto idx = s_acc.get_multidimensional_index(i);
+                            const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                            const float val = s_acc[i] * scale_log2;
+                            s_acc[i] = val;
+                            m_tile[slot] = max(m_tile[slot], val);
+                        }
+                    } else {
+                        #pragma clang loop unroll(full)
+                        for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+                            const auto idx = s_acc.get_multidimensional_index(i);
+                            const int r = int(idx[1]);
+                            const int c = int(idx[0]);
+                            const int slot = (r >= 8) ? 1 : 0;
+                            const bool rv = (slot == 0) ? valid0 : valid1;
+                            const float val = (rv && c < k_tile_valid)
+                                ? (s_acc[i] * scale_log2)
+                                : -INFINITY;
+                            s_acc[i] = val;
+                            m_tile[slot] = max(m_tile[slot], val);
+                        }
+                    }
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+                        const auto idx = s_acc.get_multidimensional_index(i);
+                        const int r = int(idx[1]);
+                        const int c = int(idx[0]);
+                        const int slot = (r >= 8) ? 1 : 0;
+                        const bool rv = (slot == 0) ? valid0 : valid1;
+                        const int q_pos = (slot == 0) ? q_pos0 : q_pos1;
+                        const int k_global = sub_start + k_off + c;
+                        const float val = (rv && c < k_tile_valid && k_global <= q_pos)
+                            ? (s_acc[i] * scale_log2)
+                            : -INFINITY;
+                        s_acc[i] = val;
+                        m_tile[slot] = max(m_tile[slot], val);
+                    }
                 }
 
                 float safe_m[2];
@@ -281,13 +323,15 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
                     l_row[s] += lt;
                 }
 
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
-                    const auto idx = o0.get_multidimensional_index(i);
-                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                    const float a = alpha[slot];
-                    o0[i] *= a;
-                    o1[i] *= a;
+                if (!ALPHA_SKIP || !simd_all(alpha[0] == 1.0f && alpha[1] == 1.0f)) {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                        const auto idx = o0.get_multidimensional_index(i);
+                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                        const float a = alpha[slot];
+                        o0[i] *= a;
+                        o1[i] *= a;
+                    }
                 }
             }
 
@@ -622,7 +666,8 @@ inline std::vector<Array> flash_mla_page_step(const Array& q_nope_h, const Array
                                               const Array& in_o, const Array& in_m,
                                               const Array& in_l, int num_heads, int seq_q,
                                               int sub_rows, int sub_start, int start_pos,
-                                              float scale, int first_page) {
+                                              float scale, int first_page,
+                                              bool unmasked = false, bool alpha_skip = false) {
     static const auto nax_kernel = vf::metal_kernel(
         "vf_bailing_flash_mla_step_nax",
         {"q_nope", "q_pe", "kv_exp", "k_pe", "in_o", "in_m", "in_l", "params", "scale_buf"},
@@ -643,8 +688,15 @@ inline std::vector<Array> flash_mla_page_step(const Array& q_nope_h, const Array
     const auto grid = std::tuple<int, int, int>{num_heads * kThreadsPerTg, n_qblocks, 1};
     const auto tg = std::tuple<int, int, int>{kThreadsPerTg, 1, 1};
 
-    const auto& kernel = mx::metal::is_nax_available() ? nax_kernel : simd_kernel;
-    return kernel(
+    if (mx::metal::is_nax_available()) {
+        return nax_kernel(
+            {q_nope_h, q_pe_h, kv_exp, k_pe_sub, in_o, in_m, in_l, params, scale_buf},
+            {{num_heads, seq_q, 128}, {num_heads, seq_q}, {num_heads, seq_q}},
+            {mx::float32, mx::float32, mx::float32},
+            grid, tg, {{"UNMASKED", unmasked}, {"ALPHA_SKIP", alpha_skip}},
+            std::nullopt, false, {});
+    }
+    return simd_kernel(
         {q_nope_h, q_pe_h, kv_exp, k_pe_sub, in_o, in_m, in_l, params, scale_buf},
         {{num_heads, seq_q, 128}, {num_heads, seq_q}, {num_heads, seq_q}},
         {mx::float32, mx::float32, mx::float32},
@@ -1021,6 +1073,7 @@ inline MlaFlashRawResult mla_prefill_flash_paged_raw(const Array& q_nope, const 
     bool has_state = false;
 
     const int seq_max_pos = start_pos + seq_q - 1;
+    const bool unmasked_enabled = mla_prefill_detail::bailing_mla_prefill_unmasked_enabled();
     for (size_t p = 0; p < kv_pool.page_count(); ++p) {
         const int rows = kv_pool.page_valid_rows(p, total_k);
         if (rows <= 0) {
@@ -1057,13 +1110,14 @@ inline MlaFlashRawResult mla_prefill_flash_paged_raw(const Array& q_nope, const 
             // Single batched GEMM expansion into head-contiguous [H, sub_rows, 256] BF16.
             Array kv_exp = mx::matmul(mx::expand_dims(c_sub, 0), kv_b_t_h);
 
+            const bool step_unmasked = unmasked_enabled && (sub_start + sub_rows <= start_pos);
             auto step_out = mla_prefill_detail::flash_mla_page_step(
                 qn_h, qp_h, kv_exp, k_pe_sub,
                 has_state ? o_run : dummy_o,
                 has_state ? m_run : dummy_ml,
                 has_state ? l_run : dummy_ml,
                 num_heads, seq_q, sub_rows, sub_start, start_pos, scale,
-                has_state ? 0 : 1);
+                has_state ? 0 : 1, step_unmasked, unmasked_enabled);
 
             o_run = std::move(step_out[0]);
             m_run = std::move(step_out[1]);

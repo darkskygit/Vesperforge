@@ -902,6 +902,118 @@ void test_mla_flash_post_lanes_and_hoisted_rope() {
     std::cout << "[PASS] test_mla_flash_post_lanes_and_hoisted_rope (max_ulp=0)\n";
 }
 
+struct ScopedUnmaskedEnv {
+    std::string old_val;
+    bool had_val = false;
+
+    explicit ScopedUnmaskedEnv(int enabled) {
+        if (const char* e = std::getenv("VESPERFORGE_BAILING_MLA_PREFILL_UNMASKED")) {
+            had_val = true;
+            old_val = e;
+        }
+        setenv("VESPERFORGE_BAILING_MLA_PREFILL_UNMASKED", std::to_string(enabled).c_str(), 1);
+    }
+
+    ~ScopedUnmaskedEnv() {
+        if (had_val) {
+            setenv("VESPERFORGE_BAILING_MLA_PREFILL_UNMASKED", old_val.c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_BAILING_MLA_PREFILL_UNMASKED");
+        }
+    }
+};
+
+void check_f32_bits(const Array& actual, const Array& expected, const std::string& name) {
+    Array a = mx::contiguous(actual);
+    Array b = mx::contiguous(expected);
+    mx::eval({a, b});
+    mx::synchronize();
+    check(a.shape() == b.shape(), name + ": shape mismatch");
+    check(a.dtype() == mx::float32 && b.dtype() == mx::float32, name + ": dtype mismatch");
+    check(a.flags().row_contiguous && b.flags().row_contiguous, name + ": contiguity mismatch");
+    check(std::memcmp(a.data<float>(), b.data<float>(), a.nbytes()) == 0,
+          name + ": fp32 bits differ (>0 ULP)");
+}
+
+void test_unmasked_and_alpha_skip_zero_ulp() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "[SKIP] test_unmasked_and_alpha_skip_zero_ulp requires NAX\n";
+        return;
+    }
+    constexpr int nope_dim = 128;
+    constexpr int rope_dim = 64;
+    constexpr int v_dim = 128;
+    constexpr int r_kv = 512;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(nope_dim + rope_dim));
+    std::mt19937 rng(671671);
+
+    struct ShapeCase {
+        const char* name;
+        int num_heads;
+        int seq_q;
+        int total_k;
+        int page_rows;
+        int start_pos;
+        LatentKvMode mode;
+    };
+    const std::vector<ShapeCase> cases = {
+        {"H32_3p_causal_tail", 32, 64, 3 * 256 + 100, 256, 3 * 256 + 36, LatentKvMode::bf16},
+        {"H32_5p_nondiv_k31", 32, 37, 5 * 256 + 31, 256, 5 * 256 - 6, LatentKvMode::bf16},
+        {"H32_7p_nondiv_q65", 32, 65, 7 * 128 + 17, 128, 7 * 128 - 48, LatentKvMode::bf16},
+        {"H32_5p_q8_0", 32, 64, 5 * 256, 256, 4 * 256, LatentKvMode::q8_0},
+        {"H64_5p_flash", 64, 64, 5 * 256 + 32, 256, 5 * 256 - 32, LatentKvMode::bf16},
+        {"H64_7p_flash_q37", 64, 37, 7 * 128 + 33, 128, 7 * 128 - 4, LatentKvMode::bf16},
+    };
+
+    Array kv_b_32 = rand_bf16({32 * (nope_dim + v_dim), r_kv}, rng, 0.12f);
+    Array kv_b_64 = rand_bf16({64 * (nope_dim + v_dim), r_kv}, rng, 0.12f);
+    mx::eval({kv_b_32, kv_b_64});
+
+    for (const auto& tc : cases) {
+        const Array& kv_b = (tc.num_heads == 32) ? kv_b_32 : kv_b_64;
+        Array q_nope = rand_bf16({tc.seq_q, tc.num_heads, nope_dim}, rng, 0.25f);
+        Array q_pe = rand_bf16({tc.seq_q, tc.num_heads, rope_dim}, rng, 0.25f);
+        Array g_gate = mx::sigmoid(rand_f32({tc.seq_q, tc.num_heads}, rng, 1.0f));
+        Array c_kv = rand_bf16({tc.total_k, r_kv}, rng, 0.25f);
+        Array k_pe = rand_bf16({tc.total_k, rope_dim}, rng, 0.25f);
+
+        PagedLatentKvPool pool(r_kv, rope_dim, tc.page_rows, tc.total_k + 256, tc.mode);
+        pool.append(c_kv, k_pe);
+        std::vector<Array> roots = {q_nope, q_pe, g_gate};
+        pool.retain_append_roots(0, roots);
+        mx::eval(roots);
+
+        MlaFlashRawResult base_raw{Array(0.0f), Array(0.0f), false};
+        Array base_out = Array(0.0f);
+        {
+            ScopedUnmaskedEnv env(0);
+            base_raw = mla_prefill_flash_paged_raw(
+                q_nope, q_pe, pool, kv_b, tc.start_pos, scale, nope_dim, v_dim);
+            base_out = mla_flash_post(base_raw.o_run, base_raw.l_run, g_gate);
+            mx::eval({base_raw.o_run, base_raw.l_run, base_out});
+        }
+
+        // Poison recycled Metal buffer pool with qNaN before running the unmasked path.
+        {
+            Array poison = mx::astype(
+                mx::full({32, 64, nope_dim + v_dim},
+                         std::numeric_limits<float>::quiet_NaN(), mx::float32),
+                mx::bfloat16);
+            mx::eval(poison);
+            mx::synchronize();
+        }
+        ScopedUnmaskedEnv env(1);
+        auto raw = mla_prefill_flash_paged_raw(
+            q_nope, q_pe, pool, kv_b, tc.start_pos, scale, nope_dim, v_dim);
+        Array out = mla_flash_post(raw.o_run, raw.l_run, g_gate);
+        const std::string tag = std::string(tc.name) + "_unmasked";
+        check_f32_bits(raw.o_run, base_raw.o_run, tag + "_o_run");
+        check_f32_bits(raw.l_run, base_raw.l_run, tag + "_l_run");
+        check_bf16_bits(out, base_out, tag + "_bf16");
+    }
+    std::cout << "[PASS] test_unmasked_and_alpha_skip_zero_ulp (max_ulp=0)\n";
+}
+
 void run_ab_benchmark(int max_old_pages, int seq_q, const std::vector<int>& page_counts) {
     constexpr int num_heads = 32;
     constexpr int nope_dim = 128;
@@ -1051,6 +1163,7 @@ int main(int argc, char** argv) {
         test_v_tail_nan_regression();
         test_nax_prefill_nonfinite_and_page_chain();
         test_mla_flash_post_lanes_and_hoisted_rope();
+        test_unmasked_and_alpha_skip_zero_ulp();
         test_memory_watermark_200k();
     } else if (bench_seq_q > 0) {
         run_ab_benchmark(max_old_pages, bench_seq_q, {2, 16, 50});
