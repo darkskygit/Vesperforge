@@ -1011,6 +1011,281 @@ void test_global_prefill_pipe_gate_and_0ulp() {
               << (backends.size() == 2 ? "simd+nax" : "simd") << ")\n";
 }
 
+void test_global_prefill_alpha_skip_0ulp() {
+    using namespace attn_prefill_detail;
+    constexpr const char* kAlphaSkipEnv = "VESPERFORGE_INKLING2_PREFILL_ALPHA_SKIP";
+    constexpr int num_q = 24;
+    constexpr int num_kv = 8;
+    constexpr int hd = 128;
+    constexpr int d_rel = 16;
+    constexpr int rel_extent = 1024;
+    constexpr int window = kDefaultSwaWindow;
+
+    // 1. Environment switch parsing.
+    const std::array<std::pair<const char*, bool>, 4> env_cases{{
+        {"0", false}, {"1", true}, {nullptr, true}, {"auto", true},
+    }};
+    for (const auto& [env_val, expected] : env_cases) {
+        EnvGuard guard(kAlphaSkipEnv, env_val);
+        check(prefill_alpha_skip_enabled() == expected, "prefill_alpha_skip_enabled mismatch");
+    }
+
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "PASS: global_prefill_alpha_skip_0ulp (env only, no NAX)\n";
+        return;
+    }
+
+    std::mt19937 rng(4242);
+    const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.2f);
+    const Array dummy = mx::zeros({1}, mx::float32);
+
+    // 2. 99% alpha==1 long chain across remote 2-page and single-page paths
+    //    (exercising FIRST_PAGE=true/false and FINALIZE=true/false).
+    {
+        constexpr int page_rows = 256;
+        constexpr int num_pages = 8;
+        constexpr int total_len = page_rows * num_pages;
+        constexpr int seq_q = 33;
+        constexpr int start_pos = total_len + rel_extent + 64;
+
+        PagedKvPool pool(num_kv, hd, page_rows, total_len + page_rows);
+        for (int p = 0; p < num_pages; ++p) {
+            Array k = rand_bf16({page_rows, num_kv, hd}, rng, 0.2f);
+            if (p == 0) {
+                k = mx::slice_update(k, mx::full({64, num_kv, hd}, 2.0f, mx::bfloat16),
+                                     {0, 0, 0}, {64, num_kv, hd});
+            }
+            Array v = rand_bf16({page_rows, num_kv, hd}, rng, 0.25f);
+            pool.append(k, v);
+        }
+        const Array q = mx::full({seq_q, num_q, hd}, 0.25f, mx::bfloat16);
+        const Array r = rand_bf16({seq_q, num_q, d_rel}, rng, 0.2f);
+        const Array sink = mx::full({seq_q, num_q}, 4.0f, mx::bfloat16);
+        mx::eval({q, r, sink});
+
+        for (int max_batch : {1, 2}) {
+            const Array out0 = [&]() {
+                EnvGuard g(kAlphaSkipEnv, "0");
+                Array o = inkling2_global_attention_prefill(
+                    q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel, max_batch, true);
+                mx::eval(o);
+                return o;
+            }();
+            const Array out1 = [&]() {
+                EnvGuard g(kAlphaSkipEnv, "1");
+                Array o = inkling2_global_attention_prefill(
+                    q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel, max_batch, true);
+                mx::eval(o);
+                return o;
+            }();
+            check(mx::all(mx::isfinite(out1)).item<bool>(), "alpha_skip long chain NaN");
+            check(bits_equal(out0, out1),
+                  "alpha_skip long chain 0-ULP mismatch max_batch=" + std::to_string(max_batch));
+        }
+
+        // Direct step checks for FIRST_PAGE x FINALIZE combinations (intermediate m/l/acc and final bf16).
+        const auto& raw0 = pool.raw_page(0);
+        const auto& raw1 = pool.raw_page(1);
+        for (bool finalize : {false, true}) {
+            const auto run_pair = [&](const char* env_val, bool first_page,
+                                      const Array& m_in, const Array& l_in, const Array& acc_in) {
+                EnvGuard g(kAlphaSkipEnv, env_val);
+                auto res = prefill_flash_remote_pair_metal(
+                    q, sink, raw0.k, raw0.v, raw1.k, raw1.v, m_in, l_in, acc_in,
+                    page_rows, 2 * page_rows, num_q / num_kv, first_page, finalize, true);
+                mx::eval(res);
+                return res;
+            };
+            const auto r0 = run_pair("0", true, dummy, dummy, dummy);
+            const auto r1 = run_pair("1", true, dummy, dummy, dummy);
+            if (finalize) {
+                check(bits_equal(r0[3], r1[3]), "alpha_skip remote_2p first+finalize 0-ULP mismatch");
+            } else {
+                check(bits_equal(r0[0], r1[0]) && bits_equal(r0[1], r1[1]) && bits_equal(r0[2], r1[2]),
+                      "alpha_skip remote_2p first+nonfinalize 0-ULP mismatch");
+                const auto c0 = run_pair("0", false, r0[0], r0[1], r0[2]);
+                const auto c1 = run_pair("1", false, r1[0], r1[1], r1[2]);
+                check(bits_equal(c0[0], c1[0]) && bits_equal(c0[1], c1[1]) && bits_equal(c0[2], c1[2]),
+                      "alpha_skip remote_2p carry+nonfinalize 0-ULP mismatch");
+            }
+        }
+    }
+
+    // 3. Mixed rows within a 16-row BQ block: 15 rows stay alpha==1 while 1 row
+    //    has monotonically increasing logits so simd_all(...) == false.
+    {
+        constexpr int page_rows = 256;
+        constexpr int total_len = 512;
+        constexpr int seq_q = 16;
+        constexpr int start_pos = total_len + rel_extent + 64;
+
+        std::vector<float> q_buf(static_cast<size_t>(seq_q) * num_q * hd, 0.0f);
+        for (int h = 0; h < num_q; ++h) {
+            for (int d = 0; d < hd; ++d) {
+                // Row 7 gets positive Q so ascending K increases its logits every tile.
+                q_buf[(static_cast<size_t>(7) * num_q + h) * hd + d] = 0.5f;
+            }
+        }
+        const Array q = mx::astype(Array(q_buf.data(), {seq_q, num_q, hd}, mx::float32), mx::bfloat16);
+        const Array r = rand_bf16({seq_q, num_q, d_rel}, rng, 0.2f);
+        const Array sink = mx::full({seq_q, num_q}, 1.0f, mx::bfloat16);
+
+        PagedKvPool pool(num_kv, hd, page_rows, total_len + page_rows);
+        for (int p = 0; p < 2; ++p) {
+            std::vector<float> k_buf(static_cast<size_t>(page_rows) * num_kv * hd, 0.0f);
+            for (int row = 0; row < page_rows; ++row) {
+                const int tile = (p * page_rows + row) / 64;
+                const float val = 0.5f * static_cast<float>(tile + 1);
+                for (int h = 0; h < num_kv; ++h) {
+                    for (int d = 0; d < hd; ++d) {
+                        k_buf[(static_cast<size_t>(row) * num_kv + h) * hd + d] = val;
+                    }
+                }
+            }
+            const Array k = mx::astype(Array(k_buf.data(), {page_rows, num_kv, hd}, mx::float32), mx::bfloat16);
+            const Array v = rand_bf16({page_rows, num_kv, hd}, rng, 0.25f);
+            pool.append(k, v);
+        }
+        mx::eval({q, r, sink});
+
+        for (int max_batch : {1, 2}) {
+            const Array out0 = [&]() {
+                EnvGuard g(kAlphaSkipEnv, "0");
+                Array o = inkling2_global_attention_prefill(
+                    q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel, max_batch, true);
+                mx::eval(o);
+                return o;
+            }();
+            const Array out1 = [&]() {
+                EnvGuard g(kAlphaSkipEnv, "1");
+                Array o = inkling2_global_attention_prefill(
+                    q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel, max_batch, true);
+                mx::eval(o);
+                return o;
+            }();
+            check(bits_equal(out0, out1),
+                  "alpha_skip mixed-row simd_all==false 0-ULP mismatch max_batch=" + std::to_string(max_batch));
+        }
+    }
+
+    // 4. Signed zero (-0.0f) accumulator preservation across alpha==1 skip.
+    {
+        constexpr int page_rows = 128;
+        constexpr int seq_q = 16;
+        const Array q = mx::zeros({seq_q, num_q, hd}, mx::bfloat16);
+        const Array r = mx::zeros({seq_q, num_q, d_rel}, mx::bfloat16);
+        const Array sink = mx::zeros({seq_q, num_q}, mx::bfloat16);
+        const Array k = mx::zeros({page_rows, num_kv, hd}, mx::bfloat16);
+        const Array v = mx::zeros({page_rows, num_kv, hd}, mx::bfloat16);
+        const Array m_in = mx::full({seq_q, num_q}, 10.0f, mx::float32);
+        const Array l_in = mx::ones({seq_q, num_q}, mx::float32);
+        const Array acc_in = mx::full({seq_q, num_q, hd}, -0.0f, mx::float32);
+        mx::eval({q, r, sink, k, v, m_in, l_in, acc_in});
+
+        for (bool finalize : {false, true}) {
+            const auto run_step = [&](const char* env_val) {
+                EnvGuard g(kAlphaSkipEnv, env_val);
+                auto res = prefill_flash_step_metal(
+                    q, r, sink, rel_proj_t, k, v, m_in, l_in, acc_in,
+                    page_rows + rel_extent + 64, 0, page_rows, 0, 0, rel_extent,
+                    d_rel, num_q / num_kv, false, false, false, finalize, true);
+                mx::eval(res);
+                return res;
+            };
+            const auto s0 = run_step("0");
+            const auto s1 = run_step("1");
+            if (finalize) {
+                check(bits_equal(s0[3], s1[3]), "alpha_skip step -0.0 finalize 0-ULP mismatch");
+            } else {
+                check(bits_equal(s0[2], s1[2]), "alpha_skip step -0.0 nonfinalize 0-ULP mismatch");
+            }
+
+            const auto run_2p = [&](const char* env_val) {
+                EnvGuard g(kAlphaSkipEnv, env_val);
+                auto res = prefill_flash_remote_pair_metal(
+                    q, sink, k, v, k, v, m_in, l_in, acc_in,
+                    page_rows, 2 * page_rows, num_q / num_kv, false, finalize, true);
+                mx::eval(res);
+                return res;
+            };
+            const auto p0 = run_2p("0");
+            const auto p1 = run_2p("1");
+            if (finalize) {
+                check(bits_equal(p0[3], p1[3]), "alpha_skip remote_2p -0.0 finalize 0-ULP mismatch");
+            } else {
+                check(bits_equal(p0[2], p1[2]), "alpha_skip remote_2p -0.0 nonfinalize 0-ULP mismatch");
+            }
+        }
+    }
+
+    // 5. HAS_REL_BIAS=true (global near pages + SWA linear/ring prefill) 0-ULP.
+    {
+        constexpr int swa_total = 1056;
+        constexpr int swa_q = 49;
+        constexpr int swa_start = 1007;
+        const Array k_swa = rand_bf16({swa_total, num_kv, hd}, rng, 0.25f);
+        const Array v_swa = rand_bf16({swa_total, num_kv, hd}, rng, 0.25f);
+        const Array q_swa = rand_bf16({swa_q, num_q, hd}, rng, 0.25f);
+        const Array r_swa = rand_bf16({swa_q, num_q, d_rel}, rng, 0.2f);
+        const Array s_swa = mx::full({swa_q, num_q}, 4.0f, mx::bfloat16);
+        SwaRingKvCache ring(num_kv, hd, window, 16);
+        ring.append(mx::slice(k_swa, {0, 0, 0}, {1024, num_kv, hd}),
+                    mx::slice(v_swa, {0, 0, 0}, {1024, num_kv, hd}));
+        const Array q_ring = mx::slice(q_swa, {0, 0, 0}, {16, num_q, hd});
+        const Array r_ring = mx::slice(r_swa, {0, 0, 0}, {16, num_q, d_rel});
+        const Array s_ring = mx::slice(s_swa, {0, 0}, {16, num_q});
+        mx::eval({k_swa, v_swa, q_swa, r_swa, s_swa});
+
+        const auto run_swa = [&](const char* env_val) -> std::pair<Array, Array> {
+            EnvGuard g(kAlphaSkipEnv, env_val);
+            Array lin = inkling2_swa_attention_linear_prefill(
+                q_swa, r_swa, s_swa, rel_proj_t, k_swa, v_swa, swa_start, 0, window, rel_extent, d_rel);
+            Array rng_out = inkling2_swa_attention_prefill(
+                q_ring, r_ring, s_ring, rel_proj_t, ring, 1008, window, rel_extent, d_rel);
+            mx::eval({lin, rng_out});
+            return {lin, rng_out};
+        };
+        const auto [lin0, rng0] = run_swa("0");
+        const auto [lin1, rng1] = run_swa("1");
+        check(bits_equal(lin0, lin1), "alpha_skip SWA linear HAS_REL_BIAS 0-ULP mismatch");
+        check(bits_equal(rng0, rng1), "alpha_skip SWA ring HAS_REL_BIAS 0-ULP mismatch");
+
+        // Global mixed remote + near pages (HAS_REL_BIAS=false then true).
+        constexpr int page_rows = 256;
+        constexpr int total_len = 256 * 7 + 19;
+        constexpr int g_q = 31;
+        constexpr int g_start = total_len - g_q;
+        PagedKvPool g_pool(num_kv, hd, page_rows, total_len + page_rows);
+        for (int off = 0; off < total_len; off += page_rows) {
+            const int n = std::min(page_rows, total_len - off);
+            g_pool.append(rand_bf16({n, num_kv, hd}, rng, 0.25f),
+                          rand_bf16({n, num_kv, hd}, rng, 0.25f));
+        }
+        const Array gq = rand_bf16({g_q, num_q, hd}, rng, 0.25f);
+        const Array gr = rand_bf16({g_q, num_q, d_rel}, rng, 0.2f);
+        const Array gs = mx::full({g_q, num_q}, 3.0f, mx::bfloat16);
+        mx::eval({gq, gr, gs});
+
+        const Array g0 = [&]() {
+            EnvGuard g(kAlphaSkipEnv, "0");
+            Array o = inkling2_global_attention_prefill(
+                gq, gr, gs, rel_proj_t, g_pool, g_start, total_len, rel_extent, d_rel, 2, true);
+            mx::eval(o);
+            return o;
+        }();
+        const Array g1 = [&]() {
+            EnvGuard g(kAlphaSkipEnv, "1");
+            Array o = inkling2_global_attention_prefill(
+                gq, gr, gs, rel_proj_t, g_pool, g_start, total_len, rel_extent, d_rel, 2, true);
+            mx::eval(o);
+            return o;
+        }();
+        check(bits_equal(g0, g1), "alpha_skip global remote+near HAS_REL_BIAS 0-ULP mismatch");
+    }
+
+    std::cout << "PASS: global_prefill_alpha_skip_0ulp (max_ulp=0, remote+near+SWA)\n";
+}
+
 void run_prefill_remote_probe() {
     std::mt19937 rng(777);
     constexpr int num_q = 24;
@@ -3555,11 +3830,170 @@ void run_prefill_pipe_gate_bench(const std::string& cell_filter) {
     }
 }
 
+void run_alpha_skip_bench() {
+    using namespace attn_prefill_detail;
+    constexpr const char* kAlphaSkipEnv = "VESPERFORGE_INKLING2_PREFILL_ALPHA_SKIP";
+    constexpr int num_q = 24;
+    constexpr int num_kv = 8;
+    constexpr int hd = 128;
+    constexpr int d_rel = 16;
+    constexpr int rel_extent = 1024;
+    constexpr int page_rows = kDefaultKvPageRows;  // 4096
+    constexpr int kWarmupSteps = 2;
+    constexpr int kAbbaRounds = 8;
+
+    check(mx::metal::is_nax_available(), "bench-alpha-skip requires Metal 4 NAX");
+
+    struct Cell {
+        const char* name;
+        int seq_q;
+        int pages;
+        bool worst_case_ascending;
+    };
+    const std::vector<Cell> cells = {
+        {"q2048_p2_skip99", 2048, 2, false},
+        {"q2048_p4_skip99", 2048, 4, false},
+        {"q2048_p8_skip99", 2048, 8, false},
+        {"q4096_p2_skip99", 4096, 2, false},
+        {"q4096_p4_skip99", 4096, 4, false},
+        {"q4096_p8_skip99", 4096, 8, false},
+        {"q2048_p2_skip0_sentinel", 2048, 2, true},
+        {"q4096_p2_skip0_sentinel", 4096, 2, true},
+    };
+
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        return (n % 2 == 0) ? 0.5 * (v[n / 2 - 1] + v[n / 2]) : v[n / 2];
+    };
+
+    std::printf("cell,seq_q,pages,page_rows,pattern,base_ms,skip_ms,speedup_pct,"
+                "peak_base_bytes,peak_skip_bytes,delta_peak_bytes,exact_0ulp\n");
+    std::fflush(stdout);
+
+    std::mt19937 rng(4243);
+    const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.15f);
+    mx::eval(rel_proj_t);
+
+    for (const auto& cell : cells) {
+        const int total_len = cell.pages * page_rows;
+        const int start_pos = total_len + rel_extent + 64;
+
+        PagedKvPool pool(num_kv, hd, page_rows, total_len + page_rows);
+        if (cell.worst_case_ascending) {
+            const int total_tiles = total_len / 64;
+            const float tile_step = 16.0f / static_cast<float>(total_tiles);
+            for (int p = 0; p < cell.pages; ++p) {
+                std::vector<float> k_buf(static_cast<size_t>(page_rows) * num_kv * hd);
+                for (int row = 0; row < page_rows; ++row) {
+                    const int tile = (p * page_rows + row) / 64;
+                    const float val = static_cast<float>(tile + 1) * tile_step;
+                    const size_t row_off = static_cast<size_t>(row) * num_kv * hd;
+                    std::fill(k_buf.begin() + row_off,
+                              k_buf.begin() + row_off + static_cast<size_t>(num_kv * hd), val);
+                }
+                Array k = mx::astype(Array(k_buf.data(), {page_rows, num_kv, hd}, mx::float32), mx::bfloat16);
+                Array v = rand_bf16({page_rows, num_kv, hd}, rng, 0.25f);
+                pool.append(k, v);
+            }
+        } else {
+            for (int p = 0; p < cell.pages; ++p) {
+                Array k = rand_bf16({page_rows, num_kv, hd}, rng, 0.2f);
+                if (p == 0) {
+                    k = mx::slice_update(k, mx::full({64, num_kv, hd}, 2.0f, mx::bfloat16),
+                                         {0, 0, 0}, {64, num_kv, hd});
+                }
+                Array v = rand_bf16({page_rows, num_kv, hd}, rng, 0.25f);
+                pool.append(k, v);
+            }
+        }
+
+        const Array q = mx::full({cell.seq_q, num_q, hd},
+                                 cell.worst_case_ascending ? 0.5f : 0.25f, mx::bfloat16);
+        const Array r = rand_bf16({cell.seq_q, num_q, d_rel}, rng, 0.15f);
+        const Array sink = mx::full({cell.seq_q, num_q},
+                                    cell.worst_case_ascending ? -8.0f : 4.0f, mx::bfloat16);
+        mx::eval({q, r, sink});
+        mx::synchronize();
+
+        const auto run_once = [&](const char* env_val) -> Array {
+            EnvGuard guard(kAlphaSkipEnv, env_val);
+            Array out = inkling2_global_attention_prefill(
+                q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel, 2, true);
+            mx::eval(out);
+            mx::synchronize();
+            return out;
+        };
+
+        for (int w = 0; w < kWarmupSteps; ++w) {
+            (void)run_once("0");
+            (void)run_once("1");
+        }
+
+        const Array ref_out = run_once("0");
+        const Array skip_out = run_once("1");
+        const bool exact = bits_equal(ref_out, skip_out);
+        check(exact, std::string("bench-alpha-skip 0-ULP mismatch on ") + cell.name);
+
+        const auto measure_peak = [&](const char* env_val) -> size_t {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            {
+                Array out = run_once(env_val);
+                (void)out;
+            }
+            mx::synchronize();
+            const size_t peak = mx::get_peak_memory();
+            mx::clear_cache();
+            return peak;
+        };
+        const size_t peak_base = measure_peak("0");
+        const size_t peak_skip = measure_peak("1");
+        const int64_t delta_peak =
+            static_cast<int64_t>(peak_skip) - static_cast<int64_t>(peak_base);
+
+        const auto time_once = [&](const char* env_val) -> double {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)run_once(env_val);
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                .count();
+        };
+
+        std::vector<double> samples_base, samples_skip;
+        samples_base.reserve(static_cast<size_t>(kAbbaRounds * 2));
+        samples_skip.reserve(static_cast<size_t>(kAbbaRounds * 2));
+        for (int round = 0; round < kAbbaRounds; ++round) {
+            samples_base.push_back(time_once("0"));
+            samples_skip.push_back(time_once("1"));
+            samples_skip.push_back(time_once("1"));
+            samples_base.push_back(time_once("0"));
+        }
+
+        const double base_ms = median(samples_base);
+        const double skip_ms = median(samples_skip);
+        const double speedup_pct = (base_ms / std::max(skip_ms, 1e-9) - 1.0) * 100.0;
+
+        std::printf("%s,%d,%d,%d,%s,%.3f,%.3f,%+.2f,%zu,%zu,%lld,%d\n",
+                    cell.name, cell.seq_q, cell.pages, page_rows,
+                    cell.worst_case_ascending ? "skip0" : "skip99",
+                    base_ms, skip_ms, speedup_pct,
+                    peak_base, peak_skip, static_cast<long long>(delta_peak),
+                    exact ? 1 : 0);
+        std::fflush(stdout);
+
+        mx::synchronize();
+        mx::clear_cache();
+    }
+}
+
 int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     bool global_probe = false;
     bool bench_global_decode_pipe = false;
     bool bench_prefill_pipe_gate = false;
+    bool bench_alpha_skip = false;
     std::string cell_filter;
     bool prefill_remote_probe = false;
     bool nax_remote_probe = false;
@@ -3572,6 +4006,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--global-probe") == 0) global_probe = true;
         if (std::strcmp(argv[i], "--bench-global-decode-pipe") == 0) bench_global_decode_pipe = true;
         if (std::strcmp(argv[i], "--bench-prefill-pipe-gate") == 0) bench_prefill_pipe_gate = true;
+        if (std::strcmp(argv[i], "--bench-alpha-skip") == 0) bench_alpha_skip = true;
         if (std::strcmp(argv[i], "--cell") == 0 && i + 1 < argc) cell_filter = argv[++i];
         if (std::strcmp(argv[i], "--prefill-remote-probe") == 0) prefill_remote_probe = true;
         if (std::strcmp(argv[i], "--nax-remote-probe") == 0) nax_remote_probe = true;
@@ -3585,6 +4020,10 @@ int main(int argc, char** argv) {
     }
     if (bench_prefill_pipe_gate) {
         run_prefill_pipe_gate_bench(cell_filter);
+        return 0;
+    }
+    if (bench_alpha_skip) {
+        run_alpha_skip_bench();
         return 0;
     }
     if (mtp_probe) {
@@ -3609,6 +4048,7 @@ int main(int argc, char** argv) {
     test_prefill_window_specialization();
     test_global_prefill_remote_batch_0ulp();
     test_global_prefill_pipe_gate_and_0ulp();
+    test_global_prefill_alpha_skip_0ulp();
     test_split_merge_prefetch();
     test_bound_merge_prefetch();
     test_global_4096_real_geometry();

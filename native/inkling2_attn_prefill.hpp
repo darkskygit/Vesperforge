@@ -74,6 +74,13 @@ inline int global_prefill_pipe_stride(
     return static_cast<int>(std::clamp<uint64_t>(raw_stride, 1ULL, 32ULL));
 }
 
+// Set VESPERFORGE_INKLING2_PREFILL_ALPHA_SKIP=0 to disable the SIMD-uniform
+// alpha==1 accumulator rescale skip in NAX prefill kernels.
+inline bool prefill_alpha_skip_enabled() {
+    const char* setting = std::getenv("VESPERFORGE_INKLING2_PREFILL_ALPHA_SKIP");
+    return !setting || std::string_view(setting) != "0";
+}
+
 inline constexpr auto kPrefillHeaderNax = R"metal(
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -336,13 +343,15 @@ inline constexpr auto kPrefillNaxSource = R"metal(
                 l_row[s] += lt;
             }
 
-            #pragma clang loop unroll(full)
-            for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
-                const auto idx = o0.get_multidimensional_index(i);
-                const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                const float a = alpha[slot];
-                o0[i] *= a;
-                o1[i] *= a;
+            if (!ALPHA_SKIP || !simd_all(alpha[0] == 1.0f && alpha[1] == 1.0f)) {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                    const auto idx = o0.get_multidimensional_index(i);
+                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                    const float a = alpha[slot];
+                    o0[i] *= a;
+                    o1[i] *= a;
+                }
             }
 
             threadgroup_barrier(mem_flags::mem_none);
@@ -673,7 +682,7 @@ inline std::vector<Array> prefill_flash_step_metal(
             {32 * q_blocks, gqa_ratio * num_kv_heads, 1}, {32, gqa_ratio, 1},
             {{"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio}, {"IS_RING", is_ring},
              {"FIRST_PAGE", first_page}, {"HAS_REL_BIAS", has_rel_bias}, {"FINALIZE", finalize},
-             {"HAS_WINDOW", window_size > 0}},
+             {"HAS_WINDOW", window_size > 0}, {"ALPHA_SKIP", prefill_alpha_skip_enabled()}},
             std::nullopt, false, {});
     }
 
@@ -892,13 +901,15 @@ inline constexpr auto kPrefillNaxRemote2pSource = R"metal(
                     l_row[s] += lt;
                 }
 
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
-                    const auto idx = o0.get_multidimensional_index(i);
-                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                    const float a = alpha[slot];
-                    o0[i] *= a;
-                    o1[i] *= a;
+                if (!ALPHA_SKIP || !simd_all(alpha[0] == 1.0f && alpha[1] == 1.0f)) {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                        const auto idx = o0.get_multidimensional_index(i);
+                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                        const float a = alpha[slot];
+                        o0[i] *= a;
+                        o1[i] *= a;
+                    }
                 }
 
                 threadgroup_barrier(mem_flags::mem_none);
@@ -1195,7 +1206,8 @@ inline std::vector<Array> prefill_flash_remote_pair_metal(
             {ml_sh, ml_sh, acc_sh, out_sh},
             {mx::float32, mx::float32, mx::float32, mx::bfloat16},
             {32 * q_blocks, gqa_ratio * num_kv_heads, 1}, {32, gqa_ratio, 1},
-            {{"GQA_RATIO", gqa_ratio}, {"FIRST_PAGE", first_page}, {"FINALIZE", finalize}},
+            {{"GQA_RATIO", gqa_ratio}, {"FIRST_PAGE", first_page}, {"FINALIZE", finalize},
+             {"ALPHA_SKIP", prefill_alpha_skip_enabled()}},
             std::nullopt, false, {});
     }
 
