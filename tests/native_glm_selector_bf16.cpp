@@ -1,12 +1,18 @@
 #include "glm53.hpp"
 #include "mlx/config.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -203,6 +209,218 @@ void check_prefill_radix_v2(std::mt19937& rng) {
         assert(glm_g6::same_bits(ref, seg_u32));
     }
 }
+
+void check_prefill_radix_refine_bin(std::mt19937& rng) {
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* p = std::getenv(k)) prev = std::string(p);
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (prev) setenv(key.c_str(), prev->c_str(), 1);
+            else unsetenv(key.c_str());
+        }
+    };
+
+    auto host_order_key = [](uint16_t bits) -> uint32_t {
+        const uint32_t mag = bits & 0x7fffu;
+        if (mag == 0u) return 0x8000u;
+        if (mag > 0x7f80u) return 0xffffu;
+        return (bits & 0x8000u) ? ((~uint32_t(bits)) & 0xffffu) : (uint32_t(bits) | 0x8000u);
+    };
+    auto host_hi_bin = [](uint32_t k) -> uint32_t {
+        if (k < 0x3800u) return k >> 7u;
+        if (k < 0x4400u) return 112u + ((k - 0x3800u) >> 1u);
+        return 1648u + ((k - 0x4400u) >> 7u);
+    };
+    auto host_bf16_bits = [](float x) -> uint16_t {
+        uint32_t u = 0u;
+        std::memcpy(&u, &x, sizeof(u));
+        return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+    };
+    auto bits_from_order_key = [](uint32_t k) -> uint16_t {
+        if (k < 0x8000u) return static_cast<uint16_t>((~k) & 0xffffu);
+        if (k == 0x8000u) return 0x0000u;
+        return static_cast<uint16_t>(k & 0x7fffu);
+    };
+    auto cutoff_candidates = [&](const std::vector<uint16_t>& row_bits, bool refined) -> uint32_t {
+        std::array<uint32_t, 2048> hist{};
+        for (uint16_t b : row_bits) {
+            const uint32_t k = host_order_key(b);
+            const uint32_t bin = refined ? host_hi_bin(k) : (k >> 5u);
+            ++hist[bin];
+        }
+        uint32_t before = 0u;
+        for (uint32_t c : hist) {
+            if (before < uint32_t(pool_budget) && uint32_t(pool_budget) <= before + c) {
+                return before + c;
+            }
+            before += c;
+        }
+        return before;
+    };
+
+    auto assert_refine_parity = [&](const Array& scores, int past, int context,
+                                    bool check_segmented, bool check_stock = true) {
+        const int rows = scores.shape(0);
+        auto ref_stock = check_stock ? std::optional<Array>(glm_prefill_select::stock(scores, past, context))
+                                     : std::nullopt;
+        auto wide_old = glm_prefill_select::radix_wide(scores, past, context, false);
+        auto wide_new = glm_prefill_select::radix_wide(scores, past, context, true);
+        assert(glm_g6::same_bits(wide_old, wide_new));
+        if (ref_stock) {
+            assert(glm_g6::same_bits(*ref_stock, wide_new));
+        }
+        if (check_segmented) {
+            for (const char* seg_mode : {"0", "1"}) {
+                ScopedEnv sm("VESPERFORGE_GLM_PREFILL_RADIX_SEG_MODE", seg_mode);
+                const int segs = glm_prefill_select::seg_count_for(rows);
+                auto seg_old = glm_prefill_select::radix_segmented(
+                    scores, past, context, segs, std::nullopt, false);
+                auto seg_new = glm_prefill_select::radix_segmented(
+                    scores, past, context, segs, std::nullopt, true);
+                assert(glm_g6::same_bits(wide_old, seg_old));
+                assert(glm_g6::same_bits(wide_old, seg_new));
+            }
+        }
+    };
+
+    // 0. Core-aware segmentation schedule check under SEG_MODE=0 and SEG_MODE=1.
+    {
+        ScopedEnv sm0("VESPERFORGE_GLM_PREFILL_RADIX_SEG_MODE", "0");
+        assert(glm_prefill_select::seg_count_for(1) == 16);
+        assert(glm_prefill_select::seg_count_for(2) == 16);
+        assert(glm_prefill_select::seg_count_for(4) == 8);
+        assert(glm_prefill_select::seg_count_for(8) == 4);
+    }
+    {
+        ScopedEnv sm1("VESPERFORGE_GLM_PREFILL_RADIX_SEG_MODE", "1");
+        assert(glm_prefill_select::seg_count_for(1) == 16);
+        assert(glm_prefill_select::seg_count_for(4) == 16);
+        assert(glm_prefill_select::seg_count_for(8) == 8);
+    }
+
+    // 1. Clustered negative score distributions at 200K (51,200 pools) and 1M (262,144 pools):
+    //    verify old >> 5 overflows (> 3584 candidates) while refined stays inside capture (<= 3584).
+    struct RangeSpec {
+        float lo;
+        float hi;
+    };
+    const std::array<RangeSpec, 3> ranges{{
+        {-16.0f, -0.5f},
+        {-1024.0f, -16.0f},
+        {-0.1f, -0.01f},
+    }};
+    for (int pools : {51200, 262144}) {
+        const int rows = 4;
+        const int past = pools * pool_width - rows;
+        const int context = pools * pool_width;
+        for (const auto& rspec : ranges) {
+            std::vector<uint16_t> bits(size_t(rows) * size_t(pools));
+            const float split = rspec.lo + 0.15f * (rspec.hi - rspec.lo);
+            std::uniform_real_distribution<float> spike_dist(rspec.lo, split);
+            std::uniform_real_distribution<float> bulk_dist(split, rspec.hi);
+            for (int r = 0; r < rows; ++r) {
+                std::vector<uint16_t> row_bits(static_cast<size_t>(pools));
+                for (int c = 0; c < pools; ++c) {
+                    const float v = (c < 320) ? spike_dist(rng) : bulk_dist(rng);
+                    row_bits[size_t(c)] = host_bf16_bits(v);
+                }
+                const uint32_t old_cands = cutoff_candidates(row_bits, false);
+                const uint32_t ref_cands = cutoff_candidates(row_bits, true);
+                assert(old_cands > 3584u);
+                assert(ref_cands <= 3584u);
+                std::memcpy(bits.data() + size_t(r) * size_t(pools), row_bits.data(),
+                            size_t(pools) * sizeof(uint16_t));
+            }
+            auto scores = mask_future(bf16_from_bits(bits, {rows, pools}), past);
+            assert_refine_parity(scores, past, context, pools >= glm_prefill_select::seg_min_pools,
+                                 pools == 51200);
+        }
+    }
+
+    // 2. Heavy ties, all-equal, all-NaN, +-0.0, +-inf covering both lo_bins==2 and lo_bins==128
+    //    overflow fallback paths on wide and segmented kernels.
+    {
+        constexpr int pools = 65536;
+        constexpr int rows = 8;
+        const int past = pools * pool_width;
+        const int context = pools * pool_width + rows;
+        std::vector<uint16_t> bits(size_t(rows) * size_t(pools));
+        for (int r = 0; r < rows; ++r) {
+            uint16_t* row_p = bits.data() + size_t(r) * size_t(pools);
+            if (r == 0) {
+                // All equal inside refined band (lo_bins == 2 overflow).
+                std::fill(row_p, row_p + pools, host_bf16_bits(-1.5f));
+            } else if (r == 1) {
+                // Heavy tie inside refined band (lo_bins == 2 overflow with strict hits before).
+                for (int c = 0; c < pools; ++c) {
+                    if (c % 257 == 0) row_p[c] = host_bf16_bits(-8.0f);
+                    else if (c % 5 == 0) row_p[c] = host_bf16_bits(-1.5f);
+                    else row_p[c] = host_bf16_bits(-0.25f);
+                }
+            } else if (r == 2) {
+                // All -inf (bin 0, lo_bins == 128 overflow).
+                std::fill(row_p, row_p + pools, uint16_t(0xff80u));
+            } else if (r == 3) {
+                // Signed zeros +-0.0 (bin >= 1648, lo_bins == 128 overflow).
+                for (int c = 0; c < pools; ++c) {
+                    row_p[c] = (c & 1) ? uint16_t(0x8000u) : uint16_t(0x0000u);
+                }
+            } else if (r == 4) {
+                // All +inf (bin 2022, lo_bins == 128 overflow).
+                std::fill(row_p, row_p + pools, uint16_t(0x7f80u));
+            } else if (r == 5) {
+                // Heavy tie in high coarse band (lo_bins == 128 overflow with strict hits).
+                for (int c = 0; c < pools; ++c) {
+                    if (c % 311 == 0) row_p[c] = host_bf16_bits(-2.0f);
+                    else if (c % 3 == 0) row_p[c] = host_bf16_bits(2.0f);
+                    else row_p[c] = host_bf16_bits(8.0f);
+                }
+            } else if (r == 6) {
+                // All NaN mix (qNaN + sNaN, bin 2023, lo_bins == 128 overflow).
+                for (int c = 0; c < pools; ++c) {
+                    row_p[c] = (c % 2 == 0) ? uint16_t(0x7fc0u) : uint16_t(0xff81u);
+                }
+            } else {
+                // All -1e6f (low coarse band bin < 112, lo_bins == 128 overflow).
+                std::fill(row_p, row_p + pools, host_bf16_bits(-1.0e6f));
+            }
+        }
+        auto scores = mask_future(bf16_from_bits(bits, {rows, pools}), past);
+        assert_refine_parity(scores, past, context, true, true);
+    }
+
+    // 3. Exact boundary crossings around order_key 0x37FF/0x3800 and 0x43FF/0x4400.
+    {
+        constexpr int pools = 65536;
+        constexpr int rows = 4;
+        const int past = pools * pool_width - rows;
+        const int context = pools * pool_width;
+        std::vector<uint16_t> bits(size_t(rows) * size_t(pools));
+        const std::array<uint32_t, 4> boundary_keys{0x37FFu, 0x3800u, 0x43FFu, 0x4400u};
+        for (int r = 0; r < rows; ++r) {
+            uint16_t* row_p = bits.data() + size_t(r) * size_t(pools);
+            const uint32_t pivot = boundary_keys[size_t(r)];
+            for (int c = 0; c < pools; ++c) {
+                uint32_t k = pivot + 64u + uint32_t(c % 256);
+                if (c % 211 == 0) {
+                    k = pivot - 1u;
+                } else if (c % 131 == 0) {
+                    k = pivot;
+                } else if (c % 97 == 0) {
+                    k = pivot + 1u;
+                }
+                row_p[c] = bits_from_order_key(k);
+            }
+        }
+        auto scores = mask_future(bf16_from_bits(bits, {rows, pools}), past);
+        assert_refine_parity(scores, past, context, true, true);
+    }
+}
 }  // namespace
 
 int main() {
@@ -213,5 +431,6 @@ int main() {
         check_pool(initial, rng);
     }
     check_prefill_radix_v2(rng);
+    check_prefill_radix_refine_bin(rng);
     std::cout << "GLM pool dots, scores and chosen indices match stock MLX bitwise\n";
 }

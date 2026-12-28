@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -57,7 +58,39 @@ inline bool radix_v2_enabled() {
     return !flag || std::string_view(flag) != "0";
 }
 
+// Set VESPERFORGE_GLM_PREFILL_RADIX_REFINE_BIN=0 to disable refined high-bin
+// partitioning in prefill radix top-K and fall back to the uniform >> 5 map.
+inline bool radix_refine_bin_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_GLM_PREFILL_RADIX_REFINE_BIN");
+    return !flag || std::string_view(flag) != "0";
+}
+
+// Set VESPERFORGE_GLM_PREFILL_RADIX_SEG_MODE to select segmented radix
+// scheduling for A/B runs: 0 forces the narrow-GPU schedule, 1 forces the
+// wide-GPU schedule, and unset uses vf::device_gpu_cores() > 32.
+inline int radix_seg_mode() {
+    const auto* flag = std::getenv("VESPERFORGE_GLM_PREFILL_RADIX_SEG_MODE");
+    if (!flag) {
+        return -1;
+    }
+    if (std::string_view(flag) == "0") {
+        return 0;
+    }
+    if (std::string_view(flag) == "1") {
+        return 1;
+    }
+    return -1;
+}
+
 inline int seg_count_for(int rows) {
+    const int mode = radix_seg_mode();
+    const bool wide_gpu = mode == 1 || (mode < 0 && vf::device_gpu_cores() > 32);
+    if (wide_gpu) {
+        if (rows <= 4) {
+            return 16;
+        }
+        return 8;
+    }
     if (rows <= 2) {
         return 16;
     }
@@ -65,6 +98,22 @@ inline int seg_count_for(int rows) {
         return 8;
     }
     return 4;
+}
+
+inline const std::string& prefill_bin_header() {
+    static const std::string header = R"metal(
+inline uint glm_prefill_hi_bin(uint k) {
+    if (k < 0x3800u) return k >> 7u;                                // [0..111]     rem=7 (128 vals/bin)
+    if (k < 0x4400u) return 112u + ((k - 0x3800u) >> 1u);           // [112..1647]  rem=1 (2 bf16/bin, 16x finer)
+    return 1648u + ((k - 0x4400u) >> 7u);                           // [1648..2023] rem=7 (128 vals/bin)
+}
+inline void glm_prefill_bin_range(uint bin, thread uint& base, thread uint& rem_mask, thread uint& lo_bins) {
+    if (bin < 112u)       { base = bin << 7u;                       rem_mask = 0x7Fu; lo_bins = 128u; }
+    else if (bin < 1648u) { base = 0x3800u + ((bin - 112u) << 1u);  rem_mask = 0x01u; lo_bins = 2u;   }
+    else                  { base = 0x4400u + ((bin - 1648u) << 7u); rem_mask = 0x7Fu; lo_bins = 128u; }
+}
+)metal";
+    return header;
 }
 
 inline Array radix_v1(const Array& scores, int past, int context) {
@@ -362,16 +411,17 @@ inline Array radix_v1(const Array& scores, int past, int context) {
                   {{"W", words_for(scores.shape(1))}}, std::nullopt, false, {})[0];
 }
 
-inline Array radix_wide(const Array& scores, int past, int context) {
+inline Array radix_wide(const Array& scores, int past, int context,
+                        std::optional<bool> force_refine_bin = std::nullopt) {
     static const auto kernel = vf::metal_kernel(
         "vf_glm_prefill_pool_indices", {"scores", "bounds"}, {"ids"}, R"metal(
         constexpr uint TG = 1024u;
         constexpr uint HI_BITS = 11u;
         constexpr uint HI_BINS = 1u << HI_BITS;
         constexpr uint LO_BITS = 16u - HI_BITS;
-        constexpr uint LO_BINS = 1u << LO_BITS;
-        constexpr uint LO_MASK = LO_BINS - 1u;
-        constexpr uint CODE_SHIFT = LO_BITS + 1u;
+        constexpr uint LO_BINS_UNIFORM = 1u << LO_BITS;
+        constexpr uint LO_MASK_UNIFORM = LO_BINS_UNIFORM - 1u;
+        constexpr uint CODE_SHIFT = REFINE_BIN ? 8u : (LO_BITS + 1u);
         constexpr uint CODE_MASK = (1u << CODE_SHIFT) - 1u;
         constexpr uint HI_SHARDS = 2u;
         constexpr uint LO_SHARDS = 4u;
@@ -464,7 +514,8 @@ inline Array radix_wide(const Array& scores, int past, int context) {
             uint keys[8];
             read_keys8(i, keys);
             for (uint j = 0u; j < 8u; ++j) {
-                add_bin(keys[j] >> LO_BITS, HI_BINS, hi_shard_off);
+                const uint bin = REFINE_BIN ? glm_prefill_hi_bin(keys[j]) : (keys[j] >> LO_BITS);
+                add_bin(bin, HI_BINS, hi_shard_off);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -494,7 +545,7 @@ inline Array radix_wide(const Array& scores, int past, int context) {
             for (uint j = 0u; j < BPT; ++j) {
                 const uint c = counts[j];
                 if (before < top && top <= before + c) {
-                    cutoff = (b0 + j) << LO_BITS;
+                    cutoff = b0 + j;
                     remaining = top - before;
                     bucket_count = c;
                 }
@@ -503,28 +554,38 @@ inline Array radix_wide(const Array& scores, int past, int context) {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint hi = cutoff;
+        const uint cutoff_bin = cutoff;
+        uint hi_base = cutoff_bin << LO_BITS;
+        uint lo_mask = LO_MASK_UNIFORM;
+        uint lo_bins = LO_BINS_UNIFORM;
+        if (REFINE_BIN) {
+            glm_prefill_bin_range(cutoff_bin, hi_base, lo_mask, lo_bins);
+        }
+        const uint hi_end = hi_base + lo_mask;
         uint need = remaining;
         const uint candidates = bucket_count + top - need;
         const bool capture = candidates <= CAPTURE_CAP;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tid < LO_SHARDS * LO_BINS) {
+        if (tid < LO_SHARDS * lo_bins) {
             atomic_store_explicit(&scratch[tid], 0u, memory_order_relaxed);
         }
         if (tid == 0u) atomic_store_explicit(&captured_count, 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint lo_shard_off = (group % LO_SHARDS) * LO_BINS;
+        const uint lo_shard_off = (group % LO_SHARDS) * lo_bins;
         for (uint i = tid * 8u; i < loop_len; i += TG * 8u) {
             uint keys[8];
             read_keys8(i, keys);
             uint cap_mask = 0u;
             for (uint j = 0u; j < 8u; ++j) {
                 const uint key = keys[j];
-                const bool in_bucket = (key & ~LO_MASK) == hi;
-                add_bin(in_bucket ? (key & LO_MASK) : LO_BINS, LO_BINS, lo_shard_off);
-                if (capture && key < hi + LO_BINS) {
+                const bool in_bucket = REFINE_BIN
+                    ? (key >= hi_base && key <= hi_end)
+                    : ((key & ~LO_MASK_UNIFORM) == hi_base);
+                const uint sub = REFINE_BIN ? (key - hi_base) : (key & LO_MASK_UNIFORM);
+                add_bin(in_bucket ? sub : lo_bins, lo_bins, lo_shard_off);
+                if (capture && key <= hi_end) {
                     cap_mask |= 1u << j;
                 }
             }
@@ -543,7 +604,7 @@ inline Array radix_wide(const Array& scores, int past, int context) {
                         const uint j = ctz(m);
                         m &= m - 1u;
                         const uint key = keys[j];
-                        const uint code = ((key & ~LO_MASK) == hi) ? ((key & LO_MASK) + 1u) : 0u;
+                        const uint code = (key >= hi_base) ? ((key - hi_base) + 1u) : 0u;
                         atomic_store_explicit(&scratch[CAND_OFFSET + slot],
                                               ((i + j) << CODE_SHIFT) | code,
                                               memory_order_relaxed);
@@ -555,23 +616,27 @@ inline Array radix_wide(const Array& scores, int past, int context) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (group == 0u) {
-            constexpr uint LBPL = LO_BINS / 32u;
-            uint lcounts[LBPL];
+            const uint lbpl = max(1u, lo_bins / 32u);
+            uint lcounts[4];
             uint total = 0u;
-            for (uint k = 0u; k < LBPL; ++k) {
+            for (uint k = 0u; k < lbpl; ++k) {
+                const uint idx = lane * lbpl + k;
                 uint sum = 0u;
-                for (uint s = 0u; s < LO_SHARDS; ++s) {
-                    sum += atomic_load_explicit(&scratch[s * LO_BINS + lane * LBPL + k],
-                                                memory_order_relaxed);
+                if (idx < lo_bins) {
+                    for (uint s = 0u; s < LO_SHARDS; ++s) {
+                        sum += atomic_load_explicit(&scratch[s * lo_bins + idx],
+                                                    memory_order_relaxed);
+                    }
                 }
                 lcounts[k] = sum;
                 total += sum;
             }
             uint before = simd_prefix_exclusive_sum(total);
             if (before < need && need <= before + total) {
-                for (uint k = 0u; k < LBPL; ++k) {
-                    if (need <= before + lcounts[k]) {
-                        cutoff = hi + lane * LBPL + k;
+                for (uint k = 0u; k < lbpl; ++k) {
+                    const uint idx = lane * lbpl + k;
+                    if (idx < lo_bins && need <= before + lcounts[k]) {
+                        cutoff = hi_base + idx;
                         remaining = need - before;
                         bucket_count = lcounts[k];
                         break;
@@ -585,7 +650,7 @@ inline Array radix_wide(const Array& scores, int past, int context) {
         need = remaining;
 
         if (capture) {
-            const uint tie_code = (prefix & LO_MASK) + 1u;
+            const uint tie_code = (prefix - hi_base) + 1u;
             uint max_tie_pool = pools;
             if (need < bucket_count) {
                 uint id_prefix = 0u;
@@ -764,17 +829,20 @@ inline Array radix_wide(const Array& scores, int past, int context) {
                 ++slot;
             }
         }
-        )metal");
+        )metal",
+        prefill_bin_header());
     const int rows = scores.shape(0);
+    const bool refine_bin = force_refine_bin.value_or(radix_refine_bin_enabled());
     const std::array<int32_t, 8> bounds_host{past, context, 0, 0, 0, 0, 0, 0};
     return kernel({scores, Array(bounds_host.data(), {8}, mx::int32)}, {{rows, output_width}},
                   {mx::int32}, {1024, rows, 1}, {1024, 1, 1},
-                  {{"W", words_for(scores.shape(1))}},
+                  {{"W", words_for(scores.shape(1))}, {"REFINE_BIN", refine_bin}},
                   std::nullopt, false, {})[0];
 }
 
 inline Array radix_segmented(const Array& scores, int past, int context, int segs,
-                             std::optional<mx::Dtype> force_hist_dtype = std::nullopt) {
+                             std::optional<mx::Dtype> force_hist_dtype = std::nullopt,
+                             std::optional<bool> force_refine_bin = std::nullopt) {
     static const auto seg_hist_kernel = vf::metal_kernel(
         "vf_glm_prefill_radix_seg_hist",
         {"scores", "params"}, {"part_hist"},
@@ -848,7 +916,7 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
                 }
             }
             for (uint j = 0u; j < 8u; ++j) {
-                add_bin(keys[j] >> LO_BITS);
+                add_bin(REFINE_BIN ? glm_prefill_hi_bin(keys[j]) : (keys[j] >> LO_BITS));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -860,7 +928,8 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
             }
             dst[b] = H(sum);
         }
-        )metal");
+        )metal",
+        prefill_bin_header());
 
     static const auto seg_capture_kernel = vf::metal_kernel(
         "vf_glm_prefill_radix_seg_capture",
@@ -869,9 +938,10 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
         constexpr uint TG = TG2;
         constexpr uint HI_BINS = 1u << HI_BITS;
         constexpr uint LO_BITS = 16u - HI_BITS;
-        constexpr uint LO_BINS = 1u << LO_BITS;
-        constexpr uint LO_MASK = LO_BINS - 1u;
-        constexpr uint CODE_SHIFT = LO_BITS + 1u;
+        constexpr uint LO_BINS_UNIFORM = 1u << LO_BITS;
+        constexpr uint LO_MASK_UNIFORM = LO_BINS_UNIFORM - 1u;
+        constexpr uint MAX_LO_BINS = REFINE_BIN ? 128u : LO_BINS_UNIFORM;
+        constexpr uint CODE_SHIFT = REFINE_BIN ? 8u : (LO_BITS + 1u);
         constexpr uint BPT = HI_BINS / TG;
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
@@ -895,7 +965,7 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
         threadgroup uint sg_vals[32];
         threadgroup uint tg_cutoff_bin, tg_need, tg_bucket_cnt, tg_strict_tot;
         threadgroup atomic_uint local_cnt;
-        threadgroup atomic_uint lo_hist[LO_BINS * 4u];
+        threadgroup atomic_uint lo_hist[MAX_LO_BINS * 4u];
         static_assert(sizeof(sg_vals) + 4 * sizeof(uint) + sizeof(local_cnt) + sizeof(lo_hist) <= 32 * 1024,
                       "seg capture exceeds 32 KiB TG SRAM");
 
@@ -968,17 +1038,23 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
         const uint strict_tot = tg_strict_tot;
         const uint total_cands = strict_tot + bucket_cnt;
         const bool overflow = total_cands > cap_slots;
-        const uint hi = cutoff_bin << LO_BITS;
+        uint hi_base = cutoff_bin << LO_BITS;
+        uint lo_mask = LO_MASK_UNIFORM;
+        uint lo_bins = LO_BINS_UNIFORM;
+        if (REFINE_BIN) {
+            glm_prefill_bin_range(cutoff_bin, hi_base, lo_mask, lo_bins);
+        }
+        const uint hi_end = hi_base + lo_mask;
 
         if (seg == 0u && tid == 0u) {
             device uint* meta = seg_meta + size_t(row) * 8u;
             meta[0] = overflow ? 1u : 0u;
-            meta[1] = hi;
+            meta[1] = hi_base;
             meta[2] = need;
             meta[3] = strict_tot;
             meta[4] = bucket_cnt;
             meta[5] = total_cands;
-            meta[6] = visible;
+            meta[6] = lo_bins;
             meta[7] = top;
         }
 
@@ -996,22 +1072,22 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
         };
 
         if (overflow) {
-            // Compute per-segment low-bit histogram in place into seg_cands[row, seg * LO_BINS..].
+            // Compute per-segment low-bit histogram in place into seg_cands[row, seg * lo_bins..].
             uint my_cut = 0u;
             for (uint j = 0u; j < BPT; ++j) {
                 if (b0 + j == cutoff_bin) my_cut = my_b[j];
             }
             const uint seg_cut_cnt = tg_sum(my_cut);
-            device uint* lo_dst = dst_cands + size_t(seg) * LO_BINS;
+            device uint* lo_dst = dst_cands + size_t(seg) * lo_bins;
             if (seg_cut_cnt == 0u || seg_start >= seg_stop) {
-                for (uint b = tid; b < LO_BINS; b += TG) lo_dst[b] = 0u;
+                for (uint b = tid; b < lo_bins; b += TG) lo_dst[b] = 0u;
                 return;
             }
-            for (uint i = tid; i < LO_BINS * 4u; i += TG) {
+            for (uint i = tid; i < lo_bins * 4u; i += TG) {
                 atomic_store_explicit(&lo_hist[i], 0u, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint shard_off = (group % 4u) * LO_BINS;
+            const uint shard_off = (group % 4u) * lo_bins;
             const uint seg_len = seg_stop - seg_start;
             const uint loop_len = (seg_len + 255u) & ~255u;
             for (uint off = tid * 8u; off < loop_len; off += TG * 8u) {
@@ -1029,20 +1105,24 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
                 }
                 for (uint j = 0u; j < 8u; ++j) {
                     const uint k = keys[j];
-                    const uint bin = ((k & ~LO_MASK) == hi) ? (k & LO_MASK) : LO_BINS;
+                    const bool in_bucket = REFINE_BIN
+                        ? (k >= hi_base && k <= hi_end)
+                        : ((k & ~LO_MASK_UNIFORM) == hi_base);
+                    const uint sub = REFINE_BIN ? (k - hi_base) : (k & LO_MASK_UNIFORM);
+                    const uint bin = in_bucket ? sub : lo_bins;
                     const uint first = simd_broadcast_first(bin);
                     const bool uniform = simd_all(first == bin);
-                    if (bin < LO_BINS && (!uniform || lane == 0u)) {
+                    if (bin < lo_bins && (!uniform || lane == 0u)) {
                         atomic_fetch_add_explicit(&lo_hist[shard_off + bin],
                                                   uniform ? 32u : 1u, memory_order_relaxed);
                     }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint b = tid; b < LO_BINS; b += TG) {
+            for (uint b = tid; b < lo_bins; b += TG) {
                 uint sum = 0u;
                 for (uint s = 0u; s < 4u; ++s) {
-                    sum += atomic_load_explicit(&lo_hist[s * LO_BINS + b], memory_order_relaxed);
+                    sum += atomic_load_explicit(&lo_hist[s * lo_bins + b], memory_order_relaxed);
                 }
                 lo_dst[b] = sum;
             }
@@ -1080,7 +1160,7 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
             }
             uint cap_mask = 0u;
             for (uint j = 0u; j < 8u; ++j) {
-                if (keys[j] < hi + LO_BINS) {
+                if (keys[j] <= hi_end) {
                     cap_mask |= 1u << j;
                 }
             }
@@ -1098,12 +1178,13 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
                     const uint j = ctz(m);
                     m &= m - 1u;
                     const uint k = keys[j];
-                    const uint code = ((k & ~LO_MASK) == hi) ? ((k & LO_MASK) + 1u) : 0u;
+                    const uint code = (k >= hi_base) ? ((k - hi_base) + 1u) : 0u;
                     dst_cands[slot++] = ((i + j) << CODE_SHIFT) | code;
                 }
             }
         }
-        )metal");
+        )metal",
+        prefill_bin_header());
 
     static const auto seg_finish_kernel = vf::metal_kernel(
         "vf_glm_prefill_radix_seg_finish",
@@ -1111,9 +1192,8 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
         R"metal(
         constexpr uint TG = 1024u;
         constexpr uint LO_BITS = 16u - HI_BITS;
-        constexpr uint LO_BINS = 1u << LO_BITS;
-        constexpr uint LO_MASK = LO_BINS - 1u;
-        constexpr uint CODE_SHIFT = LO_BITS + 1u;
+        constexpr uint LO_BINS_UNIFORM = 1u << LO_BITS;
+        constexpr uint CODE_SHIFT = REFINE_BIN ? 8u : (LO_BITS + 1u);
         constexpr uint CODE_MASK = (1u << CODE_SHIFT) - 1u;
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
@@ -1163,13 +1243,14 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
 
         const device uint* meta = seg_meta + size_t(row) * 8u;
         const uint overflow = meta[0];
-        const uint hi = meta[1];
+        const uint hi_base = meta[1];
         uint need = meta[2];
         const uint total_cands = meta[5];
+        const uint lo_bins = REFINE_BIN ? meta[6] : LO_BINS_UNIFORM;
         const device uint* src_cands = seg_cands + size_t(row) * size_t(cap_slots);
 
         if (overflow == 0u) {
-            if (tid < LO_BINS) {
+            if (tid < lo_bins) {
                 atomic_store_explicit(&scratch[tid], 0u, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1181,28 +1262,32 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (group == 0u) {
-                constexpr uint BPL = LO_BINS / 32u;
-                uint counts[BPL];
+                const uint lbpl = max(1u, lo_bins / 32u);
+                uint lcounts[4];
                 uint total = 0u;
-                for (uint k = 0u; k < BPL; ++k) {
-                    counts[k] = atomic_load_explicit(&scratch[lane * BPL + k], memory_order_relaxed);
-                    total += counts[k];
+                for (uint k = 0u; k < lbpl; ++k) {
+                    const uint idx = lane * lbpl + k;
+                    lcounts[k] = (idx < lo_bins)
+                        ? atomic_load_explicit(&scratch[idx], memory_order_relaxed)
+                        : 0u;
+                    total += lcounts[k];
                 }
                 uint before = simd_prefix_exclusive_sum(total);
                 if (before < need && need <= before + total) {
-                    for (uint k = 0u; k < BPL; ++k) {
-                        if (need <= before + counts[k]) {
-                            cutoff = hi + lane * BPL + k;
+                    for (uint k = 0u; k < lbpl; ++k) {
+                        const uint idx = lane * lbpl + k;
+                        if (idx < lo_bins && need <= before + lcounts[k]) {
+                            cutoff = hi_base + idx;
                             remaining = need - before;
-                            bucket_count = counts[k];
+                            bucket_count = lcounts[k];
                             break;
                         }
-                        before += counts[k];
+                        before += lcounts[k];
                     }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint tie_code = (cutoff & LO_MASK) + 1u;
+            const uint tie_code = (cutoff - hi_base) + 1u;
             need = remaining;
             uint max_tie_pool = visible;
             if (need < bucket_count) {
@@ -1322,31 +1407,35 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
 
         // Overflow fallback: reduce per-segment low-bit histograms written into seg_cands,
         // then emit ascending pool IDs from contiguous per-thread spans.
-        if (tid < LO_BINS) {
+        if (tid < lo_bins) {
             uint sum = 0u;
             for (uint s = 0u; s < num_segs; ++s) {
-                sum += src_cands[size_t(s) * LO_BINS + tid];
+                sum += src_cands[size_t(s) * lo_bins + tid];
             }
             atomic_store_explicit(&scratch[tid], sum, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (group == 0u) {
-            constexpr uint BPL = LO_BINS / 32u;
-            uint counts[BPL];
+            const uint lbpl = max(1u, lo_bins / 32u);
+            uint lcounts[4];
             uint total = 0u;
-            for (uint k = 0u; k < BPL; ++k) {
-                counts[k] = atomic_load_explicit(&scratch[lane * BPL + k], memory_order_relaxed);
-                total += counts[k];
+            for (uint k = 0u; k < lbpl; ++k) {
+                const uint idx = lane * lbpl + k;
+                lcounts[k] = (idx < lo_bins)
+                    ? atomic_load_explicit(&scratch[idx], memory_order_relaxed)
+                    : 0u;
+                total += lcounts[k];
             }
             uint before = simd_prefix_exclusive_sum(total);
             if (before < need && need <= before + total) {
-                for (uint k = 0u; k < BPL; ++k) {
-                    if (need <= before + counts[k]) {
-                        cutoff = hi + lane * BPL + k;
+                for (uint k = 0u; k < lbpl; ++k) {
+                    const uint idx = lane * lbpl + k;
+                    if (idx < lo_bins && need <= before + lcounts[k]) {
+                        cutoff = hi_base + idx;
                         remaining = need - before;
                         break;
                     }
-                    before += counts[k];
+                    before += lcounts[k];
                 }
             }
         }
@@ -1402,6 +1491,7 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
     constexpr int cap_slots = 3584;
     const int rows = scores.shape(0);
     const int pools = scores.shape(1);
+    const bool refine_bin = force_refine_bin.value_or(radix_refine_bin_enabled());
     const int seg_span_max = (((pools + segs - 1) / segs) + 7) & ~7;
     const mx::Dtype hist_dtype =
         force_hist_dtype.value_or(seg_span_max <= 65535 ? mx::uint16 : mx::uint32);
@@ -1410,19 +1500,19 @@ inline Array radix_segmented(const Array& scores, int past, int context, int seg
     auto part_hist = seg_hist_kernel(
         {scores, params}, {{rows, segs, hi_bins}}, {hist_dtype},
         {tg1 * segs, rows, 1}, {tg1, 1, 1},
-        {{"H", hist_dtype}, {"HI_BITS", hi_bits}, {"TG1", tg1}},
+        {{"H", hist_dtype}, {"HI_BITS", hi_bits}, {"TG1", tg1}, {"REFINE_BIN", refine_bin}},
         std::nullopt, false, {})[0];
     auto cap = seg_capture_kernel(
         {scores, params, part_hist},
         {{rows, 8}, {rows, cap_slots}}, {mx::uint32, mx::uint32},
         {tg2 * segs, rows, 1}, {tg2, 1, 1},
-        {{"H", hist_dtype}, {"HI_BITS", hi_bits}, {"TG2", tg2}},
+        {{"H", hist_dtype}, {"HI_BITS", hi_bits}, {"TG2", tg2}, {"REFINE_BIN", refine_bin}},
         std::nullopt, false, {});
     return seg_finish_kernel(
         {scores, params, cap[0], cap[1]},
         {{rows, output_width}}, {mx::int32},
         {1024, 1, rows}, {1024, 1, 1},
-        {{"HI_BITS", hi_bits}},
+        {{"HI_BITS", hi_bits}, {"REFINE_BIN", refine_bin}},
         std::nullopt, false, {})[0];
 }
 
@@ -1448,10 +1538,11 @@ inline void prewarm() {
     const auto stream = vf::new_stream(mx::default_device());
     const mx::StreamContext scope(stream);
     const auto dummy = mx::zeros({1, 8}, mx::bfloat16);
+    const bool refine = radix_refine_bin_enabled();
     std::vector<Array> out;
-    out.push_back(radix_wide(dummy, 0, 8));
-    out.push_back(radix_segmented(dummy, 0, 8, 2, mx::uint16));
-    out.push_back(radix_segmented(dummy, 0, 8, 2, mx::uint32));
+    out.push_back(radix_wide(dummy, 0, 8, refine));
+    out.push_back(radix_segmented(dummy, 0, 8, 2, mx::uint16, refine));
+    out.push_back(radix_segmented(dummy, 0, 8, 2, mx::uint32, refine));
     mx::eval(out);
 }
 
