@@ -133,6 +133,21 @@ impl FileLock {
     }
 }
 
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `flock` takes an open descriptor and a flag set. Unlocking before
+            // `File::drop` closes the descriptor releases the lock even if a spawned child
+            // temporarily holds a duplicated descriptor to the same open file description.
+            unsafe {
+                let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 /// `<path>.part`, the name a file has until it is complete.
 pub(crate) fn part_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -483,6 +498,21 @@ mod tests {
         let link = dir.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(FileLock::try_acquire_existing(&link).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn file_lock_drop_unlocks_even_with_cloned_descriptor() {
+        let dir = std::env::temp_dir().join(format!("vf-quantize-lock-clone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("lock");
+        let first = FileLock::try_acquire(&lock_path).unwrap();
+        let cloned_fd = first.file().try_clone().unwrap();
+        drop(first);
+        let second = FileLock::try_acquire(&lock_path).expect("drop must release flock while a cloned fd stays open");
+        drop(second);
+        drop(cloned_fd);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
