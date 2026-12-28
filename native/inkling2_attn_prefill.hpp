@@ -74,6 +74,13 @@ inline int global_prefill_pipe_stride(
     return static_cast<int>(std::clamp<uint64_t>(raw_stride, 1ULL, 32ULL));
 }
 
+// Set VESPERFORGE_INKLING2_PREFILL_FAST_RESCALE=0 to disable alpha==1 accumulator
+// rescale skip and full-page unmasked specialization in NAX prefill kernels.
+inline bool prefill_fast_rescale_enabled() {
+    const char* setting = std::getenv("VESPERFORGE_INKLING2_PREFILL_FAST_RESCALE");
+    return !setting || std::string_view(setting) != "0";
+}
+
 inline constexpr auto kPrefillHeaderNax = R"metal(
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -336,13 +343,15 @@ inline constexpr auto kPrefillNaxSource = R"metal(
                 l_row[s] += lt;
             }
 
-            #pragma clang loop unroll(full)
-            for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
-                const auto idx = o0.get_multidimensional_index(i);
-                const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                const float a = alpha[slot];
-                o0[i] *= a;
-                o1[i] *= a;
+            if (!ALPHA_SKIP || alpha[0] != 1.0f || alpha[1] != 1.0f) {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                    const auto idx = o0.get_multidimensional_index(i);
+                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                    const float a = alpha[slot];
+                    o0[i] *= a;
+                    o1[i] *= a;
+                }
             }
 
             threadgroup_barrier(mem_flags::mem_none);
@@ -673,7 +682,7 @@ inline std::vector<Array> prefill_flash_step_metal(
             {32 * q_blocks, gqa_ratio * num_kv_heads, 1}, {32, gqa_ratio, 1},
             {{"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio}, {"IS_RING", is_ring},
              {"FIRST_PAGE", first_page}, {"HAS_REL_BIAS", has_rel_bias}, {"FINALIZE", finalize},
-             {"HAS_WINDOW", window_size > 0}},
+             {"HAS_WINDOW", window_size > 0}, {"ALPHA_SKIP", prefill_fast_rescale_enabled()}},
             std::nullopt, false, {});
     }
 
@@ -738,16 +747,6 @@ inline constexpr auto kPrefillNaxRemote2pSource = R"metal(
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<pv64_desc, metal::execution_simdgroup> pv64_op;
 
-    constexpr auto qk32_desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 64, false, true, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<qk32_desc, metal::execution_simdgroup> qk32_op;
-
-    constexpr auto pv32_desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 64, 32, false, false, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<pv32_desc, metal::execution_simdgroup> pv32_op;
-
     const int q_row_stride = num_q_heads * HD;
     const int kv_row_stride = num_kv_heads * HD;
     const device bfloat* q_ptr =
@@ -760,7 +759,6 @@ inline constexpr auto kPrefillNaxRemote2pSource = R"metal(
     using KSlice = DevBf;
 
     auto p64_reg = pv64_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto p32_reg = pv32_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     using PReg = metal::remove_addrspace_t<decltype(p64_reg)>;
     auto o0 = pv64_op.template get_destination_cooperative_tensor<PReg, KSlice, float>();
     auto o1 = pv64_op.template get_destination_cooperative_tensor<PReg, KSlice, float>();
@@ -803,8 +801,8 @@ inline constexpr auto kPrefillNaxRemote2pSource = R"metal(
     const float scale_log2 = rsqrt(float(HD)) * LOG2E;
 
     for (int pg = 0; pg < 2; ++pg) {
-        const int pg_valid = min(page_rows, max(0, batch_valid_rows - pg * page_rows));
-        if (pg_valid <= 0) continue;
+        const int pg_valid = FULL_PAGES ? page_rows : min(page_rows, max(0, batch_valid_rows - pg * page_rows));
+        if (!FULL_PAGES && pg_valid <= 0) continue;
         const device bfloat* k_base =
             reinterpret_cast<const device bfloat*>(pg == 0 ? k0 : k1) + size_t(kv_h) * HD;
         const device bfloat* v_base =
@@ -813,7 +811,7 @@ inline constexpr auto kPrefillNaxRemote2pSource = R"metal(
         int phys_start = 0;
         while (phys_start < pg_valid) {
             threadgroup_barrier(mem_flags::mem_none);
-            const int step = min(BK, pg_valid - phys_start);
+            const int step = FULL_PAGES ? BK : min(BK, pg_valid - phys_start);
             const device bfloat* kt_ptr = k_base + size_t(phys_start) * kv_row_stride;
             const device bfloat* vt_ptr = v_base + size_t(phys_start) * kv_row_stride;
 
@@ -892,13 +890,15 @@ inline constexpr auto kPrefillNaxRemote2pSource = R"metal(
                     l_row[s] += lt;
                 }
 
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
-                    const auto idx = o0.get_multidimensional_index(i);
-                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                    const float a = alpha[slot];
-                    o0[i] *= a;
-                    o1[i] *= a;
+                if (!ALPHA_SKIP || alpha[0] != 1.0f || alpha[1] != 1.0f) {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                        const auto idx = o0.get_multidimensional_index(i);
+                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                        const float a = alpha[slot];
+                        o0[i] *= a;
+                        o1[i] *= a;
+                    }
                 }
 
                 threadgroup_barrier(mem_flags::mem_none);
@@ -908,10 +908,23 @@ inline constexpr auto kPrefillNaxRemote2pSource = R"metal(
                 pv_op.run(p_reg, v_hi, o1);
             };
 
-            if (step <= 32) {
-                run_kv_tile(qk32_op, pv32_op, p32_reg, false);
-            } else {
+            if constexpr (FULL_PAGES) {
                 run_kv_tile(qk64_op, pv64_op, p64_reg, true);
+            } else {
+                if (step <= 32) {
+                    constexpr auto qk32_desc = mpp::tensor_ops::matmul2d_descriptor(
+                        16, 32, 64, false, true, true,
+                        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+                    mpp::tensor_ops::matmul2d<qk32_desc, metal::execution_simdgroup> qk32_op;
+                    constexpr auto pv32_desc = mpp::tensor_ops::matmul2d_descriptor(
+                        16, 64, 32, false, false, true,
+                        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+                    mpp::tensor_ops::matmul2d<pv32_desc, metal::execution_simdgroup> pv32_op;
+                    auto p32_reg = pv32_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+                    run_kv_tile(qk32_op, pv32_op, p32_reg, false);
+                } else {
+                    run_kv_tile(qk64_op, pv64_op, p64_reg, true);
+                }
             }
 
             phys_start += step;
@@ -1185,6 +1198,9 @@ inline std::vector<Array> prefill_flash_remote_pair_metal(
     const mx::Shape out_sh = finalize ? mx::Shape{seq_q, num_q_heads, 128} : mx::Shape{1};
 
     if (use_nax) {
+        const bool fast_rescale = prefill_fast_rescale_enabled();
+        const bool full_pages = fast_rescale && (page_rows > 0) &&
+                                ((page_rows & 63) == 0) && (batch_valid_rows == 2 * page_rows);
         static const auto kernel = vf::metal_kernel(
             "vf_inkling2_prefill_nax_remote_2p",
             {"q", "sink", "k0", "v0", "k1", "v1", "m_in", "l_in", "acc_in", "params"},
@@ -1195,7 +1211,8 @@ inline std::vector<Array> prefill_flash_remote_pair_metal(
             {ml_sh, ml_sh, acc_sh, out_sh},
             {mx::float32, mx::float32, mx::float32, mx::bfloat16},
             {32 * q_blocks, gqa_ratio * num_kv_heads, 1}, {32, gqa_ratio, 1},
-            {{"GQA_RATIO", gqa_ratio}, {"FIRST_PAGE", first_page}, {"FINALIZE", finalize}},
+            {{"GQA_RATIO", gqa_ratio}, {"FIRST_PAGE", first_page}, {"FINALIZE", finalize},
+             {"FULL_PAGES", full_pages}, {"ALPHA_SKIP", fast_rescale}},
             std::nullopt, false, {});
     }
 
