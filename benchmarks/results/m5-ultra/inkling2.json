@@ -141,13 +141,13 @@
           },
           "200K": {
             "metrics": {
-              "prefill": 3014.126732896671,
-              "decode": 22.9369004457756,
-              "memory": 49.17394977807999,
-              "tg_active": 23.33431967625095,
-              "e2e": 287.513799291,
-              "ttft_min": 265.366081416,
-              "ttft_max": 265.366081416
+              "prefill": 3717.2942603995593,
+              "decode": 79.55663671444879,
+              "memory": 49.281157962977886,
+              "tg_active": 80.1403113229731,
+              "e2e": 221.554525625,
+              "ttft_min": 215.16913754200002,
+              "ttft_max": 215.16913754200002
             },
             "status": "ok",
             "engineVersion": "0.0.74",
@@ -159,9 +159,9 @@
               "binarySha256": "9e373006c9131a9aabfb768e68783994b8c062a6274e58614fc67d283a74a225",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 292.96084645800147,
-              "measuredAt": "2026-12-28T01:30:55.983380Z",
-              "cellDigest": "387c816eebd7848ee11a4fb5eafacdf37069ebfa05327ae91e97409e28e1c031",
+              "wallSeconds": 235.5284513339975,
+              "measuredAt": "2026-12-28T02:20:09.055515Z",
+              "cellDigest": "7203c4e673422f0dc43b696c5dfda2ed5dd855851b95de786a0f747d09db3862",
               "inputTokens": [
                 199873,
                 199469,
