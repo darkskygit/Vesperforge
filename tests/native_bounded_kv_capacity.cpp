@@ -60,8 +60,30 @@ Array stock_grow(const Array& old, const Array& block, int past, int capacity) {
                             {block.shape(0), past + block.shape(1), block.shape(2)});
 }
 
+struct ScopedKvFusedGrowEnv {
+    std::optional<std::string> prior;
+    explicit ScopedKvFusedGrowEnv(const char* value) {
+        if (const char* cur = std::getenv("VESPERFORGE_KV_FUSED_GROW")) {
+            prior = cur;
+        }
+        if (value) {
+            setenv("VESPERFORGE_KV_FUSED_GROW", value, 1);
+        } else {
+            unsetenv("VESPERFORGE_KV_FUSED_GROW");
+        }
+    }
+    ~ScopedKvFusedGrowEnv() {
+        if (prior) {
+            setenv("VESPERFORGE_KV_FUSED_GROW", prior->c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_KV_FUSED_GROW");
+        }
+    }
+};
+
 void check_grow_append(mx::Device device) {
     mx::set_default_device(device);
+    ScopedKvFusedGrowEnv env("1");
     constexpr int heads = 2, rows = 8, dim = 6, past = 5, capacity = 12;
     std::vector<uint16_t> bits(heads * rows * dim, 0x3f80);
     bits[2] = 0x7fc7;
@@ -75,7 +97,10 @@ void check_grow_append(mx::Device device) {
     auto block = mx::transpose(mx::slice(base, {0, 0, 2}, {3, heads, dim}), {1, 0, 2});
     mx::eval(old, block);
     assert(old.offset() == 4 && block.offset() == 4);
+    attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
     const auto actual = attention_detail::kv_grow_append(old, block, past, capacity);
+    const uint64_t hits = attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed);
+    assert(hits == (device == mx::Device::gpu ? 1u : 0u));
     const auto expected = stock_grow(old, block, past, capacity);
     assert(actual.nbytes() == expected.nbytes());
     assert(glm_g6::same_bits(actual, expected));
@@ -95,13 +120,16 @@ size_t layered_growth_peak(bool immediate) {
     mx::synchronize();
     mx::reset_peak_memory();
     const auto block = mx::zeros({2, 1, 32}, mx::bfloat16);
-    for (auto& bank : banks) {
-        if (immediate) {
-            attention_detail::append_kv(bank, block, past, true);
-        } else {
-            bank = stock_grow(*bank, block, past, capacity);
+    {
+        ScopedKvFusedGrowEnv env(immediate ? "1" : "0");
+        for (auto& bank : banks) {
+            if (immediate) {
+                attention_detail::append_kv(bank, block, past, true);
+            } else {
+                bank = stock_grow(*bank, block, past, capacity);
+            }
+            roots.push_back(*bank);
         }
-        roots.push_back(*bank);
     }
     mx::eval(roots);
     mx::synchronize();
@@ -564,12 +592,128 @@ void check_exact_first_chunk_zero_copy() {
         assert(glm_g6::same_bits(from_trans, owned));
     }
 }
+
+void check_kv_fused_grow_three_state() {
+    mx::set_default_device(mx::Device::gpu);
+
+    // 1. Mode parsing and capacity gating boundaries.
+    {
+        ScopedKvFusedGrowEnv unset_env(nullptr);
+        assert(attention_detail::kv_fused_grow_mode() == -1);
+        assert(!attention_detail::kv_fused_grow_active(256));
+        assert(!attention_detail::kv_fused_grow_active(65536));
+        assert(!attention_detail::kv_fused_grow_active(131072));
+        assert(!attention_detail::kv_fused_grow_active(196608));
+        assert(!attention_detail::kv_fused_grow_active(200000));
+        assert(!attention_detail::kv_fused_grow_active(262143));
+        assert(attention_detail::kv_fused_grow_active(262144));
+        assert(attention_detail::kv_fused_grow_active(327680));
+    }
+    {
+        ScopedKvFusedGrowEnv off_env("0");
+        assert(attention_detail::kv_fused_grow_mode() == 0);
+        assert(!attention_detail::kv_fused_grow_active(65536));
+        assert(!attention_detail::kv_fused_grow_active(131072));
+        assert(!attention_detail::kv_fused_grow_active(262144));
+        assert(!attention_detail::kv_fused_grow_active(327680));
+    }
+    {
+        ScopedKvFusedGrowEnv on_env("1");
+        assert(attention_detail::kv_fused_grow_mode() == 1);
+        assert(attention_detail::kv_fused_grow_active(256));
+        assert(attention_detail::kv_fused_grow_active(65536));
+        assert(attention_detail::kv_fused_grow_active(131072));
+        assert(attention_detail::kv_fused_grow_active(262144));
+    }
+
+    // 2. Cold first-chunk zero-copy remains active across all three modes.
+    {
+        constexpr int heads = 1, rows = 256, dim = 16;
+        auto owned = mx::contiguous(mx::full({heads, rows, dim}, Array(1.5f), mx::bfloat16));
+        mx::eval(owned);
+        ScopedKvZeroCopyEnv zc_env("1");
+        for (const char* env_val : {static_cast<const char*>(nullptr), "0", "1"}) {
+            ScopedKvFusedGrowEnv env(env_val);
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            auto actual = attention_detail::kv_grow_append(std::nullopt, owned, 0, rows);
+            assert(actual.id() == owned.id());
+            assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 0u);
+        }
+    }
+
+    // 3. Three-state large_replacement, fused hit count, eager eval, and 0-ULP parity
+    // across capacity in {65536, 131072, 262144}.
+    struct GrowCase {
+        int past;
+        int expected_cap;
+        bool expect_auto;
+    };
+    constexpr int heads = 1, dim = 8, max_cap = 1048576;
+    const std::array<GrowCase, 3> cases{{
+        {32768, 65536, false},
+        {65536, 131072, false},
+        {196608, 262144, true},
+    }};
+
+    std::vector<uint16_t> block_bits{0x7fc7, 0x7f80, 0xff80, 0x8000,
+                                     0x3f80, 0xbf80, 0x4020, 0x7fe1};
+    auto block = mx::contiguous(
+        mx::view(Array(block_bits.begin(), {heads, 1, dim}, mx::uint16), mx::bfloat16));
+    mx::eval(block);
+
+    for (const auto& c : cases) {
+        auto seed = mx::contiguous(mx::full({heads, c.past, dim}, Array(1.25f), mx::bfloat16));
+        // Embed special IEEE bits in the first row of the existing prefix.
+        seed = mx::slice_update(seed, block, {0, 0, 0}, {heads, 1, dim});
+        mx::eval(seed);
+
+        auto run_mode = [&](const char* env_val, bool expect_active) {
+            ScopedKvFusedGrowEnv env(env_val);
+
+            // Out-param large_replacement path.
+            std::optional<Array> buf_flag = seed;
+            bool large_replacement = false;
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            auto prefix = attention_detail::append_kv(buf_flag, block, c.past, true, max_cap,
+                                                      &large_replacement);
+            const uint64_t hits_flag =
+                attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed);
+            assert(buf_flag->shape(1) == c.expected_cap);
+            assert(prefix.shape(1) == c.past + 1);
+            assert(hits_flag == (expect_active ? 1u : 0u));
+            assert(large_replacement == expect_active);
+
+            // Direct mx::eval path (large_replacement == nullptr).
+            std::optional<Array> buf_direct = seed;
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            attention_detail::append_kv(buf_direct, block, c.past, true, max_cap, nullptr);
+            const uint64_t hits_direct =
+                attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed);
+            const bool eager = buf_direct->is_available() && !buf_direct->has_primitive();
+            assert(buf_direct->shape(1) == c.expected_cap);
+            assert(hits_direct == (expect_active ? 1u : 0u));
+            assert(eager == expect_active);
+
+            Array out = *buf_flag;
+            mx::eval(out, *buf_direct);
+            assert(glm_g6::same_bits(out, *buf_direct));
+            return out;
+        };
+
+        auto out_0 = run_mode("0", false);
+        auto out_1 = run_mode("1", true);
+        auto out_auto = run_mode(nullptr, c.expect_auto);
+        assert(glm_g6::same_bits(out_1, out_0));
+        assert(glm_g6::same_bits(out_auto, out_0));
+    }
+}
 }  // namespace
 
 int main() {
     check_grow_append(mx::Device::cpu);
     check_grow_append(mx::Device::gpu);
     check_exact_first_chunk_zero_copy();
+    check_kv_fused_grow_three_state();
     const auto lazy_peak = layered_growth_peak(false);
     const auto immediate_peak = layered_growth_peak(true);
     assert(immediate_peak < lazy_peak);

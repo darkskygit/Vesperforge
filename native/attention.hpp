@@ -2698,6 +2698,38 @@ inline bool is_exclusive_contiguous_block(const Array& block) {
            cur->buffer_size() == block.nbytes();
 }
 
+// Set VESPERFORGE_KV_FUSED_GROW=0 to disable fused KV cache growth and per-layer release.
+// Set VESPERFORGE_KV_FUSED_GROW=1 to force fused growth on every resize and per-layer
+// release at capacity >= 65536. Unset (-1, auto) enables fused growth and per-layer
+// release only when target capacity reaches >= 262144 rows, keeping <= 200K contexts
+// on the lazy stock growth path without per-layer mx::eval drains.
+inline std::atomic<uint64_t> kv_grow_fused_hits{0};
+
+inline int kv_fused_grow_mode() {
+    const char* flag = std::getenv("VESPERFORGE_KV_FUSED_GROW");
+    if (!flag || flag[0] == '\0') {
+        return -1;
+    }
+    if (flag[0] == '0' && flag[1] == '\0') {
+        return 0;
+    }
+    if (flag[0] == '1' && flag[1] == '\0') {
+        return 1;
+    }
+    return -1;
+}
+
+inline bool kv_fused_grow_active(int capacity) {
+    const int mode = kv_fused_grow_mode();
+    if (mode == 0) {
+        return false;
+    }
+    if (mode == 1) {
+        return true;
+    }
+    return capacity >= 262144;
+}
+
 // Copy the active prefix and new block, and initialize the unused tail in one pass.
 inline Array kv_grow_append(const std::optional<Array>& old, const Array& block, int past,
                             int capacity) {
@@ -2708,9 +2740,10 @@ inline Array kv_grow_append(const std::optional<Array>& old, const Array& block,
     }
     const mx::Shape shape{heads, capacity, dim};
     const auto dtype = block.dtype();
-    if (mx::default_device() == mx::Device::gpu && block.size() >= 8 &&
-        (!old || (old->size() >= 8 && old->dtype() == dtype)) &&
+    if (kv_fused_grow_active(capacity) && mx::default_device() == mx::Device::gpu &&
+        block.size() >= 8 && (!old || (old->size() >= 8 && old->dtype() == dtype)) &&
         (block.itemsize() == 2 || block.itemsize() == 4)) {
+        kv_grow_fused_hits.fetch_add(1, std::memory_order_relaxed);
         // Keep the grid axes separate and use wide offsets for the tensor addresses.
         // Use integer loads and stores to preserve NaN payloads and signed zero.
         static const auto kernel = vf::metal_kernel(
@@ -2755,6 +2788,10 @@ inline Array kv_grow_append(const std::optional<Array>& old, const Array& block,
                       std::nullopt, false, {})[0];
     }
 
+    if (!old && past == 0 && rows == capacity) {
+        auto dense = mx::contiguous(block);
+        return dense.id() == block.id() ? mx::copy(dense) : dense;
+    }
     auto grown = mx::zeros(shape, dtype);
     if (old) {
         auto prefix = kv_prefix(*old, past);
@@ -2776,7 +2813,8 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
         const bool replacing = buffer.has_value();
         buffer = kv_grow_append(buffer, block, past, capacity);
         // Retire the old allocation before advancing to the next layer.
-        if (replacing && capacity >= 65536) {
+        if (replacing && capacity >= 65536 && mx::default_device() == mx::Device::gpu &&
+            kv_fused_grow_active(capacity)) {
             if (large_replacement) *large_replacement = true;
             else mx::eval(*buffer);
         }
