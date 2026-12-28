@@ -832,6 +832,185 @@ void test_global_prefill_remote_batch_0ulp() {
               << (backends.size() == 2 ? "simd+nax" : "simd") << ")\n";
 }
 
+void test_global_prefill_pipe_gate_and_0ulp() {
+    using namespace attn_prefill_detail;
+    constexpr const char* kPipeEnv = "VESPERFORGE_INKLING2_GLOBAL_PREFILL_PIPE";
+    constexpr uint64_t kGiB = 1ULL << 30;
+    constexpr uint64_t kMiB = 1ULL << 20;
+    constexpr int num_q = 24;
+    constexpr int num_kv = 8;
+    constexpr int hd = 128;
+    constexpr int d_rel = 16;
+    constexpr int rel_extent = 1024;
+
+    // 1. Tri-state env switch x working-set tier x t_len stride boundary matrix.
+    const std::array<std::pair<const char*, int>, 5> env_modes{{
+        {"0", 0}, {"1", 1}, {nullptr, -1}, {"auto", -1}, {"other", -1},
+    }};
+    for (const auto& [env_val, expected_mode] : env_modes) {
+        EnvGuard guard(kPipeEnv, env_val);
+        check(global_prefill_pipe_mode() == expected_mode, "global_prefill_pipe_mode mismatch");
+    }
+
+    const std::array<uint64_t, 8> working_sets{
+        0ULL,
+        16ULL * kGiB,
+        static_cast<uint64_t>(35.9 * static_cast<double>(kGiB)),
+        36ULL * kGiB,
+        48ULL * kGiB,
+        static_cast<uint64_t>(63.9 * static_cast<double>(kGiB)),
+        64ULL * kGiB,
+        256ULL * kGiB,
+    };
+    const std::array<int, 6> t_lens{128, 256, 512, 1024, 2048, 4096};
+    const std::array<int, 3> modes{-1, 0, 1};
+
+    for (uint64_t ws : working_sets) {
+        const uint64_t expected_budget =
+            ws < (36ULL * kGiB) ? (48ULL * kMiB)
+            : (ws < (64ULL * kGiB) ? (128ULL * kMiB) : (256ULL * kMiB));
+        check(global_prefill_pipe_budget_bytes(ws) == expected_budget,
+              "global_prefill_pipe_budget_bytes mismatch for ws=" + std::to_string(ws));
+        for (int t_len : t_lens) {
+            for (int mode : modes) {
+                // active_pages <= 2 always returns 0.
+                check(global_prefill_pipe_stride(t_len, num_q, 1, mode, ws) == 0,
+                      "active_pages=1 must return stride 0");
+                check(global_prefill_pipe_stride(t_len, num_q, 2, mode, ws) == 0,
+                      "active_pages=2 must return stride 0");
+
+                const int got = global_prefill_pipe_stride(t_len, num_q, 16, mode, ws);
+                int expected = 0;
+                if (mode == 0 || t_len < 256) {
+                    expected = 0;
+                } else if (mode == 1) {
+                    expected = 1;
+                } else {
+                    const uint64_t state_bytes =
+                        static_cast<uint64_t>(t_len) * static_cast<uint64_t>(num_q) *
+                        130ULL * sizeof(float);
+                    expected = static_cast<int>(
+                        std::clamp<uint64_t>(expected_budget / state_bytes, 1ULL, 32ULL));
+                }
+                check(got == expected,
+                      "global_prefill_pipe_stride mismatch ws=" + std::to_string(ws) +
+                          " t_len=" + std::to_string(t_len) + " mode=" + std::to_string(mode) +
+                          " got=" + std::to_string(got) + " expected=" + std::to_string(expected));
+            }
+        }
+    }
+
+    // 2. Dynamic in-process switching (=1 / auto / =0) with submission/fence counts,
+    //    NaN-poisoned tail page, max_remote_batch in {1, 2}, and simd/nax backends.
+    std::mt19937 rng(6580);
+    constexpr int page_rows = 256;
+    constexpr int active_pages = 16;
+    constexpr int valid_tail_rows = 173;
+    constexpr int total_len = (active_pages - 1) * page_rows + valid_tail_rows;
+    constexpr int t_len = 512;
+    constexpr int start_pos = total_len - t_len;
+
+    const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.2f);
+    PagedKvPool pool(num_kv, hd, page_rows, active_pages * page_rows);
+    for (int p = 0; p < active_pages; ++p) {
+        const int rows = (p + 1 == active_pages) ? valid_tail_rows : page_rows;
+        pool.append(rand_bf16({rows, num_kv, hd}, rng, 0.25f),
+                    rand_bf16({rows, num_kv, hd}, rng, 0.25f));
+    }
+    const int poison_rows = page_rows - valid_tail_rows;
+    const Array nan_tail = mx::full(
+        {poison_rows, num_kv, hd}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+    pool.append(nan_tail, nan_tail);
+
+    const Array q = rand_bf16({t_len, num_q, hd}, rng, 0.25f);
+    const Array r = rand_bf16({t_len, num_q, d_rel}, rng, 0.2f);
+    const Array sink = rand_bf16({t_len, num_q}, rng, 0.3f);
+    mx::eval({q, r, sink, rel_proj_t});
+
+    std::vector<bool> backends{false};
+    if (mx::metal::is_nax_available()) {
+        backends.push_back(true);
+    }
+
+    const uint64_t host_ws = global_prefill_pipe_working_set_bytes();
+    const int auto_stride = global_prefill_pipe_stride(t_len, num_q, active_pages, -1, host_ws);
+
+    auto count_non_last_steps = [&](int max_remote_batch) -> int {
+        int steps = 0;
+        int p = 0;
+        const int clamped_len = std::min(total_len, start_pos + t_len);
+        while (p < active_pages) {
+            const int page_start = p * page_rows;
+            const int valid_rows = pool.page_valid_rows(static_cast<size_t>(p), clamped_len);
+            const int page_end = page_start + valid_rows - 1;
+            const bool is_remote = (page_end <= start_pos - rel_extent);
+            if (is_remote && max_remote_batch >= 2 && p + 1 < active_pages) {
+                const int np = p + 1;
+                const int np_valid = pool.page_valid_rows(static_cast<size_t>(np), clamped_len);
+                const int np_end = np * page_rows + np_valid - 1;
+                if (np_end <= start_pos - rel_extent) {
+                    if (p + 2 < active_pages) ++steps;
+                    p += 2;
+                    continue;
+                }
+            }
+            if (p + 1 < active_pages) ++steps;
+            ++p;
+        }
+        return steps;
+    };
+
+    for (bool use_nax : backends) {
+        for (int max_remote_batch : {1, 2}) {
+            const int non_last_steps = count_non_last_steps(max_remote_batch);
+            const std::string tag =
+                std::string(use_nax ? "nax " : "simd ") + "batch=" + std::to_string(max_remote_batch);
+
+            auto run_mode = [&](const char* env_val, uint64_t& subs_out, uint64_t& fences_out) {
+                EnvGuard guard(kPipeEnv, env_val);
+                const uint64_t s0 = global_prefill_pipe_submissions;
+                const uint64_t f0 = global_prefill_pipe_fences;
+                Array out = inkling2_global_attention_prefill(
+                    q, r, sink, rel_proj_t, pool, start_pos, total_len,
+                    rel_extent, d_rel, max_remote_batch, use_nax);
+                mx::eval(out);
+                subs_out = global_prefill_pipe_submissions - s0;
+                fences_out = global_prefill_pipe_fences - f0;
+                return out;
+            };
+
+            uint64_t subs_1 = 0, fences_1 = 0;
+            uint64_t subs_auto = 0, fences_auto = 0;
+            uint64_t subs_0 = 0, fences_0 = 0;
+
+            const Array out_1 = run_mode("1", subs_1, fences_1);
+            const Array out_auto = run_mode(nullptr, subs_auto, fences_auto);
+            const Array out_0 = run_mode("0", subs_0, fences_0);
+
+            const uint64_t exp_subs_1 = static_cast<uint64_t>(non_last_steps);
+            const uint64_t exp_subs_auto =
+                auto_stride > 0 ? static_cast<uint64_t>(non_last_steps / auto_stride) : 0ULL;
+
+            check(subs_1 == exp_subs_1 && fences_1 == exp_subs_1,
+                  "PIPE=1 submission/fence count mismatch " + tag);
+            check(subs_auto == exp_subs_auto && fences_auto == exp_subs_auto,
+                  "PIPE=auto submission/fence count mismatch " + tag);
+            check(subs_0 == 0 && fences_0 == 0,
+                  "PIPE=0 must emit 0 submissions and 0 fences " + tag);
+
+            check(mx::all(mx::isfinite(out_1)).item<bool>(), "PIPE=1 NaN " + tag);
+            check(mx::all(mx::isfinite(out_auto)).item<bool>(), "PIPE=auto NaN " + tag);
+            check(mx::all(mx::isfinite(out_0)).item<bool>(), "PIPE=0 NaN " + tag);
+            check(bits_equal(out_auto, out_1), "PIPE=auto vs PIPE=1 broke 0-ULP " + tag);
+            check(bits_equal(out_0, out_1), "PIPE=0 vs PIPE=1 broke 0-ULP " + tag);
+        }
+    }
+
+    std::cout << "PASS: global_prefill_pipe_gate_and_0ulp (max_ulp=0, host_ws=" << host_ws
+              << ", auto_stride_t512=" << auto_stride << ", backends="
+              << (backends.size() == 2 ? "simd+nax" : "simd") << ")\n";
+}
+
 void run_prefill_remote_probe() {
     std::mt19937 rng(777);
     constexpr int num_q = 24;
@@ -3183,10 +3362,205 @@ void run_global_decode_pipe_bench() {
     }
 }
 
+void run_prefill_pipe_gate_bench(const std::string& cell_filter) {
+    using namespace attn_prefill_detail;
+    constexpr int num_q = 24;
+    constexpr int num_kv = 8;
+    constexpr int hd = 128;
+    constexpr int d_rel = 16;
+    constexpr int rel_extent = 1024;
+    constexpr int page_rows = kDefaultKvPageRows;
+    constexpr const char* kPipeEnv = "VESPERFORGE_INKLING2_GLOBAL_PREFILL_PIPE";
+    constexpr int kAbbaRounds = 8;
+    constexpr int kWarmupSteps = 2;
+
+    struct Cell {
+        const char* name;
+        int pages;
+        int t_len;
+        int layers;
+    };
+    const std::array<Cell, 10> cells{{
+        {"200K_t512_8L", 49, 512, 8},
+        {"200K_t1024_8L", 49, 1024, 8},
+        {"200K_t2048_1L", 49, 2048, 1},
+        {"200K_t4096_1L", 49, 4096, 1},
+        {"512K_t1024_1L", 128, 1024, 1},
+        {"512K_t2048_1L", 128, 2048, 1},
+        {"1M_t512_1L", 256, 512, 1},
+        {"1M_t1024_1L", 256, 1024, 1},
+        {"1M_t2048_1L", 256, 2048, 1},
+        {"1M_t4096_1L", 256, 4096, 1},
+    }};
+
+    const uint64_t host_ws = global_prefill_pipe_working_set_bytes();
+    const uint64_t budget_bytes = global_prefill_pipe_budget_bytes(host_ws);
+    mx::random::seed(6581);
+    const auto random_bf16 = [](const mx::Shape& shape) {
+        return mx::random::uniform(-0.2f, 0.2f, shape, mx::bfloat16);
+    };
+    const Array rel = random_bf16({rel_extent, d_rel});
+    mx::eval(rel);
+
+    std::printf("# working_set_bytes=%llu budget_bytes=%llu nax=%d\n",
+                static_cast<unsigned long long>(host_ws),
+                static_cast<unsigned long long>(budget_bytes),
+                mx::metal::is_nax_available() ? 1 : 0);
+    std::printf("cell,pages,context,t_len,layers,stride_auto,"
+                "fences_p1,fences_auto,fences_p0,zero_ulp_auto,zero_ulp_p0,"
+                "p1_med_ms,auto_med_ms,auto_delta_pct,p0_med_ms,p0_delta_pct,"
+                "peak_p1_bytes,peak_auto_bytes,delta_peak_auto_mib,"
+                "peak_p0_bytes,delta_peak_p0_mib,temp_p1_mib,temp_auto_mib,temp_p0_mib\n");
+    std::fflush(stdout);
+
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        return (n % 2 == 0) ? 0.5 * (v[n / 2 - 1] + v[n / 2]) : v[n / 2];
+    };
+
+    for (const auto& cell : cells) {
+        if (!cell_filter.empty() && std::string(cell.name).find(cell_filter) == std::string::npos) {
+            continue;
+        }
+        const int context = cell.pages * page_rows;
+        const int start_pos = context - cell.t_len;
+        const int stride_auto = global_prefill_pipe_stride(
+            cell.t_len, num_q, cell.pages, -1, host_ws);
+
+        std::vector<PagedKvPool> pools;
+        pools.reserve(static_cast<size_t>(cell.layers));
+        for (int l = 0; l < cell.layers; ++l) {
+            pools.emplace_back(num_kv, hd, page_rows, context);
+            for (int pos = 0; pos < context; pos += page_rows) {
+                const int rows = std::min(page_rows, context - pos);
+                pools.back().append(random_bf16({rows, num_kv, hd}),
+                                    random_bf16({rows, num_kv, hd}));
+                const auto& page = pools.back().raw_page(static_cast<size_t>(pos / page_rows));
+                mx::eval({page.k, page.v});
+            }
+        }
+        const Array q = random_bf16({cell.t_len, num_q, hd});
+        const Array r = random_bf16({cell.t_len, num_q, d_rel});
+        const Array sink = random_bf16({cell.t_len, num_q});
+        mx::eval({q, r, sink});
+        mx::synchronize();
+
+        const auto run_step = [&](const char* env_val, uint64_t* fence_delta) -> std::vector<Array> {
+            EnvGuard guard(kPipeEnv, env_val);
+            const uint64_t f0 = global_prefill_pipe_fences;
+            std::vector<Array> outs;
+            outs.reserve(static_cast<size_t>(cell.layers));
+            for (int l = 0; l < cell.layers; ++l) {
+                const Array q_in = outs.empty() ? q : mx::depends({q}, {outs.back()})[0];
+                outs.push_back(inkling2_global_attention_prefill(
+                    q_in, r, sink, rel, pools[static_cast<size_t>(l)],
+                    start_pos, context, rel_extent, d_rel));
+            }
+            mx::eval(outs.back());
+            mx::synchronize();
+            if (fence_delta) *fence_delta = global_prefill_pipe_fences - f0;
+            return outs;
+        };
+
+        // Warmup + 0-ULP + fence count verification.
+        for (int w = 0; w < kWarmupSteps; ++w) {
+            (void)run_step("1", nullptr);
+            (void)run_step(nullptr, nullptr);
+            (void)run_step("0", nullptr);
+        }
+        uint64_t fences_p1 = 0, fences_auto = 0, fences_p0 = 0;
+        const auto outs_p1 = run_step("1", &fences_p1);
+        const auto outs_auto = run_step(nullptr, &fences_auto);
+        const auto outs_p0 = run_step("0", &fences_p0);
+        bool exact_auto = outs_p1.size() == outs_auto.size();
+        bool exact_p0 = outs_p1.size() == outs_p0.size();
+        for (size_t i = 0; i < outs_p1.size(); ++i) {
+            if (exact_auto) exact_auto = bits_equal(outs_p1[i], outs_auto[i]);
+            if (exact_p0) exact_p0 = bits_equal(outs_p1[i], outs_p0[i]);
+        }
+        check(exact_auto, std::string("bench-prefill-pipe-gate auto 0-ULP mismatch on ") + cell.name);
+        check(exact_p0, std::string("bench-prefill-pipe-gate p0 0-ULP mismatch on ") + cell.name);
+
+        // Peak memory measurement for =1, auto, and =0.
+        const auto measure_peak = [&](const char* env_val, size_t& peak_out, double& temp_mib_out) {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const size_t base = mx::get_active_memory();
+            {
+                auto outs = run_step(env_val, nullptr);
+                (void)outs;
+            }
+            mx::synchronize();
+            peak_out = mx::get_peak_memory();
+            const size_t temp = peak_out > base ? peak_out - base : 0;
+            temp_mib_out = static_cast<double>(temp) / (1024.0 * 1024.0);
+            mx::clear_cache();
+        };
+        size_t peak_p1 = 0, peak_auto = 0, peak_p0 = 0;
+        double temp_p1_mib = 0.0, temp_auto_mib = 0.0, temp_p0_mib = 0.0;
+        measure_peak("1", peak_p1, temp_p1_mib);
+        measure_peak(nullptr, peak_auto, temp_auto_mib);
+        measure_peak("0", peak_p0, temp_p0_mib);
+
+        // 8 x symmetric ABCCBA timing (=1, auto, =0, =0, auto, =1).
+        const auto time_step = [&](const char* env_val) -> double {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)run_step(env_val, nullptr);
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                .count();
+        };
+        std::vector<double> samples_p1, samples_auto, samples_p0;
+        samples_p1.reserve(static_cast<size_t>(kAbbaRounds * 2));
+        samples_auto.reserve(static_cast<size_t>(kAbbaRounds * 2));
+        samples_p0.reserve(static_cast<size_t>(kAbbaRounds * 2));
+        for (int round = 0; round < kAbbaRounds; ++round) {
+            samples_p1.push_back(time_step("1"));
+            samples_auto.push_back(time_step(nullptr));
+            samples_p0.push_back(time_step("0"));
+            samples_p0.push_back(time_step("0"));
+            samples_auto.push_back(time_step(nullptr));
+            samples_p1.push_back(time_step("1"));
+        }
+
+        const double p1_med = median(samples_p1);
+        const double auto_med = median(samples_auto);
+        const double p0_med = median(samples_p0);
+        const double auto_delta_pct = (p1_med / std::max(auto_med, 1e-9) - 1.0) * 100.0;
+        const double p0_delta_pct = (p1_med / std::max(p0_med, 1e-9) - 1.0) * 100.0;
+        const double delta_peak_auto_mib =
+            (static_cast<double>(peak_auto) - static_cast<double>(peak_p1)) / (1024.0 * 1024.0);
+        const double delta_peak_p0_mib =
+            (static_cast<double>(peak_p0) - static_cast<double>(peak_p1)) / (1024.0 * 1024.0);
+
+        std::printf("%s,%d,%d,%d,%d,%d,%llu,%llu,%llu,%d,%d,"
+                    "%.3f,%.3f,%+.2f,%.3f,%+.2f,"
+                    "%zu,%zu,%+.2f,%zu,%+.2f,%.2f,%.2f,%.2f\n",
+                    cell.name, cell.pages, context, cell.t_len, cell.layers, stride_auto,
+                    static_cast<unsigned long long>(fences_p1),
+                    static_cast<unsigned long long>(fences_auto),
+                    static_cast<unsigned long long>(fences_p0),
+                    exact_auto ? 1 : 0, exact_p0 ? 1 : 0,
+                    p1_med, auto_med, auto_delta_pct, p0_med, p0_delta_pct,
+                    peak_p1, peak_auto, delta_peak_auto_mib,
+                    peak_p0, delta_peak_p0_mib,
+                    temp_p1_mib, temp_auto_mib, temp_p0_mib);
+        std::fflush(stdout);
+
+        pools.clear();
+        mx::synchronize();
+        mx::clear_cache();
+    }
+}
+
 int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     bool global_probe = false;
     bool bench_global_decode_pipe = false;
+    bool bench_prefill_pipe_gate = false;
+    std::string cell_filter;
     bool prefill_remote_probe = false;
     bool nax_remote_probe = false;
     bool mtp_probe = false;
@@ -3197,6 +3571,8 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--mtp-probe") == 0) mtp_probe = true;
         if (std::strcmp(argv[i], "--global-probe") == 0) global_probe = true;
         if (std::strcmp(argv[i], "--bench-global-decode-pipe") == 0) bench_global_decode_pipe = true;
+        if (std::strcmp(argv[i], "--bench-prefill-pipe-gate") == 0) bench_prefill_pipe_gate = true;
+        if (std::strcmp(argv[i], "--cell") == 0 && i + 1 < argc) cell_filter = argv[++i];
         if (std::strcmp(argv[i], "--prefill-remote-probe") == 0) prefill_remote_probe = true;
         if (std::strcmp(argv[i], "--nax-remote-probe") == 0) nax_remote_probe = true;
         if (std::strcmp(argv[i], "--1m") == 0) long_context = true;
@@ -3205,6 +3581,10 @@ int main(int argc, char** argv) {
     }
     if (bench_global_decode_pipe) {
         run_global_decode_pipe_bench();
+        return 0;
+    }
+    if (bench_prefill_pipe_gate) {
+        run_prefill_pipe_gate_bench(cell_filter);
         return 0;
     }
     if (mtp_probe) {
@@ -3228,6 +3608,7 @@ int main(int argc, char** argv) {
     test_global_prefill_relative_tile_boundary();
     test_prefill_window_specialization();
     test_global_prefill_remote_batch_0ulp();
+    test_global_prefill_pipe_gate_and_0ulp();
     test_split_merge_prefetch();
     test_bound_merge_prefetch();
     test_global_4096_real_geometry();

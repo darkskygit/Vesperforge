@@ -19,8 +19,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace vf::inkling2 {
@@ -32,6 +35,55 @@ inline bool inkling2_prefill_flash_supported(int head_dim, int d_rel) {
 }
 
 namespace attn_prefill_detail {
+
+inline thread_local uint64_t global_prefill_pipe_submissions = 0;
+inline thread_local uint64_t global_prefill_pipe_fences = 0;
+
+// Set VESPERFORGE_INKLING2_GLOBAL_PREFILL_PIPE=0 to disable per-layer prefill
+// eval fences or =1 to force stride-1 pipelined fences. Unset or "auto" selects
+// the fence stride from the GPU working set budget.
+inline int global_prefill_pipe_mode() {
+    const char* setting = std::getenv("VESPERFORGE_INKLING2_GLOBAL_PREFILL_PIPE");
+    if (!setting || setting[0] == '\0') return -1;
+    const std::string_view view(setting);
+    if (view == "0") return 0;
+    if (view == "1") return 1;
+    return -1;
+}
+
+inline uint64_t global_prefill_pipe_working_set_bytes() {
+    static const uint64_t cached = []() -> uint64_t {
+        try {
+            if (!mx::metal::is_available()) return 0;
+            const auto& info = mx::device_info(mx::Device::gpu);
+            const auto it = info.find("max_recommended_working_set_size");
+            if (it == info.end() || !std::holds_alternative<size_t>(it->second)) return 0;
+            return static_cast<uint64_t>(std::get<size_t>(it->second));
+        } catch (...) {
+            return 0;
+        }
+    }();
+    return cached;
+}
+
+inline constexpr uint64_t global_prefill_pipe_budget_bytes(uint64_t ws_bytes) {
+    constexpr uint64_t kLowWorkingSetBytes = 36ULL << 30;
+    constexpr uint64_t kHighWorkingSetBytes = 64ULL << 30;
+    if (ws_bytes < kLowWorkingSetBytes) return 48ULL << 20;
+    if (ws_bytes < kHighWorkingSetBytes) return 128ULL << 20;
+    return 256ULL << 20;
+}
+
+inline int global_prefill_pipe_stride(
+    int t_len, int num_q_heads, int active_pages, int mode, uint64_t ws_bytes) {
+    if (mode == 0 || t_len < 256 || num_q_heads <= 0 || active_pages <= 2) return 0;
+    if (mode == 1) return 1;
+    const uint64_t state_bytes =
+        static_cast<uint64_t>(t_len) * static_cast<uint64_t>(num_q_heads) * 130ULL * sizeof(float);
+    const uint64_t budget = global_prefill_pipe_budget_bytes(ws_bytes);
+    const uint64_t raw_stride = budget / std::max<uint64_t>(state_bytes, 1ULL);
+    return static_cast<int>(std::clamp<uint64_t>(raw_stride, 1ULL, 32ULL));
+}
 
 inline constexpr auto kPrefillHeaderNax = R"metal(
 #include <metal_stdlib>
@@ -1234,6 +1286,25 @@ inline Array inkling2_global_attention_prefill(
     Array acc_cur = dummy_f32;
     std::vector<Array> prev_eval;
 
+    const int pipe_stride = attn_prefill_detail::global_prefill_pipe_stride(
+        t_len, num_q_heads, active_pages,
+        attn_prefill_detail::global_prefill_pipe_mode(),
+        attn_prefill_detail::global_prefill_pipe_working_set_bytes());
+    int steps_since_eval = 0;
+    auto maybe_fence = [&]() {
+        if (pipe_stride <= 0) return;
+        if (++steps_since_eval < pipe_stride) return;
+        steps_since_eval = 0;
+        std::vector<Array> cur_eval = {m_cur, l_cur, acc_cur};
+        vf::async_eval(cur_eval);
+        ++attn_prefill_detail::global_prefill_pipe_submissions;
+        if (!prev_eval.empty()) {
+            mx::eval(prev_eval);
+            ++attn_prefill_detail::global_prefill_pipe_fences;
+        }
+        prev_eval = std::move(cur_eval);
+    };
+
     int p = 0;
     while (p < active_pages) {
         const int page_start = p * page_rows;
@@ -1258,20 +1329,14 @@ inline Array inkling2_global_attention_prefill(
                     if (!prev_eval.empty()) {
                         vf::async_eval(outs[3]);
                         mx::eval(prev_eval);
+                        ++attn_prefill_detail::global_prefill_pipe_fences;
                     }
                     return outs[3];
                 }
                 m_cur = outs[0];
                 l_cur = outs[1];
                 acc_cur = outs[2];
-                if (t_len >= 256 && active_pages > 2) {
-                    std::vector<Array> cur_eval = {m_cur, l_cur, acc_cur};
-                    vf::async_eval(cur_eval);
-                    if (!prev_eval.empty()) {
-                        mx::eval(prev_eval);
-                    }
-                    prev_eval = std::move(cur_eval);
-                }
+                maybe_fence();
                 p += 2;
                 continue;
             }
@@ -1291,20 +1356,14 @@ inline Array inkling2_global_attention_prefill(
             if (!prev_eval.empty()) {
                 vf::async_eval(outs[3]);
                 mx::eval(prev_eval);
+                ++attn_prefill_detail::global_prefill_pipe_fences;
             }
             return outs[3];
         }
         m_cur = outs[0];
         l_cur = outs[1];
         acc_cur = outs[2];
-        if (t_len >= 256 && active_pages > 1) {
-            std::vector<Array> cur_eval = {m_cur, l_cur, acc_cur};
-            vf::async_eval(cur_eval);
-            if (!prev_eval.empty()) {
-                mx::eval(prev_eval);
-            }
-            prev_eval = std::move(cur_eval);
-        }
+        maybe_fence();
         ++p;
     }
     return mx::zeros({t_len, num_q_heads, 128}, mx::bfloat16);
