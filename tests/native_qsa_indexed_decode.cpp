@@ -1,6 +1,7 @@
 #include "flash_batch_qsa.hpp"
 #include "qsa_indexed_decode.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -306,6 +307,290 @@ bool single_pass_check() {
     return true;
 }
 
+struct ScopedTwoPassFastEnv {
+    std::string saved;
+    bool had = false;
+    explicit ScopedTwoPassFastEnv(const char* value) {
+        if (const char* prev = std::getenv("VESPERFORGE_QSA_INDEXED_DECODE_2PASS_FAST")) {
+            had = true;
+            saved = prev;
+        }
+        if (value) {
+            setenv("VESPERFORGE_QSA_INDEXED_DECODE_2PASS_FAST", value, 1);
+        } else {
+            unsetenv("VESPERFORGE_QSA_INDEXED_DECODE_2PASS_FAST");
+        }
+    }
+    ~ScopedTwoPassFastEnv() {
+        if (had) {
+            setenv("VESPERFORGE_QSA_INDEXED_DECODE_2PASS_FAST", saved.c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_QSA_INDEXED_DECODE_2PASS_FAST");
+        }
+    }
+};
+
+bool two_pass_check() {
+    auto run_pair = [](const array& q, const array& k, const array& v, const array& ids) {
+        array fast_out(0), ref_out(0);
+        {
+            ScopedTwoPassFastEnv env("1");
+            if (!indexed::two_pass_fast_enabled()) {
+                return false;
+            }
+            fast_out = indexed::launch_two_pass(q, k, v, ids);
+            mx::eval(fast_out);
+        }
+        {
+            ScopedTwoPassFastEnv env("0");
+            if (indexed::two_pass_fast_enabled()) {
+                return false;
+            }
+            ref_out = indexed::launch_two_pass(q, k, v, ids);
+            mx::eval(ref_out);
+        }
+        return indexed::same_bits(fast_out, ref_out);
+    };
+
+    // Default toggle (unset) must enable the fast two-pass path.
+    {
+        ScopedTwoPassFastEnv env(nullptr);
+        if (!indexed::two_pass_fast_enabled()) {
+            std::fprintf(stderr, "two_pass_check default toggle expected true\n");
+            return false;
+        }
+    }
+
+    // 1. heads in {16, 24} x count in {2048..2051} x indices_strides[1] in {0, 1, 2}.
+    constexpr int ctx = 4096;
+    const auto k_base = bank(ctx, false);
+    const auto v_base = bank(ctx, false);
+    mx::eval(k_base, v_base);
+    for (int heads : {16, 24}) {
+        const auto q = mx::random::normal({1, heads, 256}, mx::bfloat16);
+        mx::eval(q);
+        for (int tail = 0; tail < 4; ++tail) {
+            const int count = 2048 + tail;
+            const auto ids_s1 = selected(ctx, tail);
+            mx::eval(ids_s1);
+            if (ids_s1.shape(1) != count || ids_s1.strides(1) != 1 ||
+                !run_pair(q, k_base, v_base, ids_s1)) {
+                std::fprintf(stderr, "two_pass_check failed heads=%d count=%d stride=1\n",
+                             heads, count);
+                return false;
+            }
+
+            // Stride 0 (broadcast).
+            const int32_t single_idx = 37;
+            auto ids_s0 = mx::broadcast_to(array(&single_idx, {1, 1}, mx::int32), {1, count});
+            mx::eval(ids_s0);
+            if (ids_s0.strides(1) != 0 || !run_pair(q, k_base, v_base, ids_s0)) {
+                std::fprintf(stderr, "two_pass_check failed heads=%d count=%d stride=0\n",
+                             heads, count);
+                return false;
+            }
+
+            // Stride 2 (strided slice with distinct odd slots).
+            std::vector<int32_t> wide(static_cast<size_t>(count) * 2);
+            const int32_t* s1_ptr = ids_s1.data<int32_t>();
+            for (int i = 0; i < count; ++i) {
+                wide[static_cast<size_t>(i) * 2] = s1_ptr[i];
+                wide[static_cast<size_t>(i) * 2 + 1] = 0;
+            }
+            auto wide_arr = array(wide.data(), {1, count * 2}, mx::int32);
+            auto ids_s2 = mx::slice(wide_arr, {0, 0}, {1, count * 2}, {1, 2});
+            mx::eval(ids_s2);
+            if (ids_s2.strides(1) != 2 || !run_pair(q, k_base, v_base, ids_s2)) {
+                std::fprintf(stderr, "two_pass_check failed heads=%d count=%d stride=2\n",
+                             heads, count);
+                return false;
+            }
+        }
+    }
+
+    // 2. +4B unaligned slices across heads in {16, 24} and count in {2048, 2051}.
+    for (int heads : {16, 24}) {
+        const auto q_u = unaligned_bf16_slice({1, heads, 256}, 2);
+        const auto k_u = unaligned_bf16_slice({2, 2100, 256}, 2);
+        const auto v_u = unaligned_bf16_slice({2, 2100, 256}, 2);
+        if (!q_u.flags().row_contiguous || q_u.offset() != 4 ||
+            !k_u.flags().row_contiguous || k_u.offset() != 4 ||
+            !v_u.flags().row_contiguous || v_u.offset() != 4) {
+            std::fprintf(stderr, "two_pass_check unaligned slice invariant failed\n");
+            return false;
+        }
+        for (int tail : {0, 3}) {
+            const auto ids = selected(2048 + tail, tail);
+            mx::eval(ids);
+            if (!run_pair(q_u, k_u, v_u, ids)) {
+                std::fprintf(stderr, "two_pass_check unaligned failed heads=%d count=%d\n",
+                             heads, 2048 + tail);
+                return false;
+            }
+        }
+    }
+
+    // 3. NaN / +Inf / -Inf poison on unselected rows.
+    for (int heads : {16, 24}) {
+        constexpr int rows = 2060;
+        std::vector<uint16_t> q_bits(static_cast<size_t>(heads) * 256, 0x3c00u);
+        std::vector<uint16_t> k_bits(static_cast<size_t>(2) * rows * 256, 0x3b80u);
+        std::vector<uint16_t> v_bits(static_cast<size_t>(2) * rows * 256, 0x3b80u);
+        auto set_row = [&](std::vector<uint16_t>& buf, int kv, int row, uint16_t val) {
+            for (int d = 0; d < 256; ++d) {
+                buf[(static_cast<size_t>(kv) * rows + row) * 256 + d] = val;
+            }
+        };
+        for (int kv = 0; kv < 2; ++kv) {
+            set_row(k_bits, kv, 0, 0x7fc0u);
+            set_row(v_bits, kv, 0, 0x7fc0u);
+            set_row(k_bits, kv, 1, 0x7f80u);
+            set_row(v_bits, kv, 1, 0x7f80u);
+            set_row(k_bits, kv, 2, 0xff80u);
+            set_row(v_bits, kv, 2, 0xff80u);
+        }
+        auto q_p = mx::view(array(q_bits.data(), {1, heads, 256}, mx::uint16), mx::bfloat16);
+        auto k_p = mx::view(array(k_bits.data(), {2, rows, 256}, mx::uint16), mx::bfloat16);
+        auto v_p = mx::view(array(v_bits.data(), {2, rows, 256}, mx::uint16), mx::bfloat16);
+        mx::eval(q_p, k_p, v_p);
+        for (int count : {2048, 2051}) {
+            std::vector<int32_t> sel(count);
+            for (int i = 0; i < count; ++i) {
+                sel[i] = 3 + i;
+            }
+            auto ids_p = array(sel.data(), {1, count}, mx::int32);
+            mx::eval(ids_p);
+            if (!run_pair(q_p, k_p, v_p, ids_p)) {
+                std::fprintf(stderr, "two_pass_check poison parity failed heads=%d count=%d\n",
+                             heads, count);
+                return false;
+            }
+            ScopedTwoPassFastEnv env("1");
+            auto out = mx::astype(indexed::launch_two_pass(q_p, k_p, v_p, ids_p), mx::float32);
+            mx::eval(out);
+            const float* ptr = out.data<float>();
+            for (int i = 0; i < heads * 256; ++i) {
+                if (!std::isfinite(ptr[i])) {
+                    std::fprintf(stderr, "two_pass_check poison leaked heads=%d count=%d idx=%d\n",
+                                 heads, count, i);
+                    return false;
+                }
+            }
+        }
+    }
+
+    std::printf("{\"two_pass_check\":true}\n");
+    return true;
+}
+
+int bench_two_pass() {
+    mx::set_default_device(mx::Device::gpu);
+    mx::set_cache_limit(0);
+    mx::random::seed(42);
+    using clock = std::chrono::steady_clock;
+
+    auto median = [](std::vector<double> vals) {
+        std::sort(vals.begin(), vals.end());
+        const size_t n = vals.size();
+        return (n & 1) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+    };
+
+    std::printf("heads,context,count,med_a_us,med_b_us,speedup_pct,delta_peak_bytes,zero_ulp\n");
+    std::fflush(stdout);
+
+    bool all_exact = true;
+    for (int context : {204800, 1048576}) {
+        auto k = mx::random::normal({2, context, 256}, mx::bfloat16);
+        auto v = mx::random::normal({2, context, 256}, mx::bfloat16);
+        mx::eval(k, v);
+        mx::synchronize();
+
+        for (int heads : {16, 24}) {
+            auto q = mx::random::normal({1, heads, 256}, mx::bfloat16);
+            mx::eval(q);
+            for (int tail : {0, 3}) {
+                const int count = 2048 + tail;
+                auto ids = selected(context, tail);
+                mx::eval(ids);
+                mx::synchronize();
+
+                auto run_a = [&] {
+                    ScopedTwoPassFastEnv env("0");
+                    return indexed::launch_two_pass(q, k, v, ids);
+                };
+                auto run_b = [&] {
+                    ScopedTwoPassFastEnv env("1");
+                    return indexed::launch_two_pass(q, k, v, ids);
+                };
+
+                // Warmup + exactness check.
+                auto out_a = run_a();
+                auto out_b = run_b();
+                mx::eval(out_a, out_b);
+                mx::synchronize();
+                const bool zero_ulp = indexed::same_bits(out_a, out_b);
+                all_exact = all_exact && zero_ulp;
+
+                // Measure peak memory delta.
+                mx::synchronize();
+                mx::reset_peak_memory();
+                {
+                    auto tmp = run_a();
+                    mx::eval(tmp);
+                    mx::synchronize();
+                }
+                const size_t peak_a = mx::get_peak_memory();
+
+                mx::synchronize();
+                mx::reset_peak_memory();
+                {
+                    auto tmp = run_b();
+                    mx::eval(tmp);
+                    mx::synchronize();
+                }
+                const size_t peak_b = mx::get_peak_memory();
+                const int64_t delta_peak =
+                    static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_a);
+
+                constexpr int iters = 32;
+                auto sample_us = [&](bool fast) {
+                    ScopedTwoPassFastEnv env(fast ? "1" : "0");
+                    mx::synchronize();
+                    const auto t0 = clock::now();
+                    for (int i = 0; i < iters; ++i) {
+                        auto out = indexed::launch_two_pass(q, k, v, ids);
+                        mx::eval(out);
+                    }
+                    mx::synchronize();
+                    return std::chrono::duration<double, std::micro>(clock::now() - t0).count() /
+                           iters;
+                };
+
+                // 8x ABBA paired timing.
+                std::vector<double> samples_a, samples_b;
+                samples_a.reserve(16);
+                samples_b.reserve(16);
+                for (int r = 0; r < 8; ++r) {
+                    samples_a.push_back(sample_us(false));
+                    samples_b.push_back(sample_us(true));
+                    samples_b.push_back(sample_us(true));
+                    samples_a.push_back(sample_us(false));
+                }
+                const double med_a = median(samples_a);
+                const double med_b = median(samples_b);
+                const double speedup_pct = (med_a - med_b) / med_a * 100.0;
+                std::printf("%d,%d,%d,%.3f,%.3f,%.2f,%lld,%s\n",
+                            heads, context, count, med_a, med_b, speedup_pct,
+                            static_cast<long long>(delta_peak), zero_ulp ? "true" : "false");
+                std::fflush(stdout);
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    return all_exact ? 0 : 1;
+}
+
 int gpu_check() {
     mx::set_default_device(mx::Device::gpu);
     mx::set_cache_limit(0);
@@ -362,7 +647,7 @@ int gpu_check() {
         }
     }
     const bool passed = total_different == 0 && calls == static_cast<uint64_t>(cases) * 97 &&
-                        single_pass_check() && batch_check(16) && batch_check(24);
+                        single_pass_check() && two_pass_check() && batch_check(16) && batch_check(24);
     std::printf("{\"mode\":\"gpu\",\"cases\":%d,\"different\":%d,\"singleton_calls\":%llu,\"passed\":%s}\n",
                 cases, total_different, static_cast<unsigned long long>(calls), passed ? "true" : "false");
     return passed ? 0 : 1;
@@ -376,6 +661,9 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--gpu") {
             return gpu_check();
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-2pass") {
+            return bench_two_pass();
         }
         return 2;
     } catch (const std::exception& error) {
