@@ -739,13 +739,283 @@ void check_kv_fused_grow_three_state() {
 
         auto out_0 = run_mode("0", false, false);
         auto out_1 = run_mode("1", true, true);
-        auto out_auto = run_mode(nullptr, c.expect_fused_auto, c.expect_eager_auto);
         assert(glm_g6::same_bits(out_1, out_0));
-        assert(glm_g6::same_bits(out_auto, out_0));
+
+        // Auto mode (-1): below eager_min behaves like stock; at >= eager_min decouples prefix
+        // slab release from the incoming block without draining lazy inputs.
+        {
+            ScopedKvFusedGrowEnv env(nullptr);
+            std::optional<Array> buf_bits = seed;
+            bool large_replacement = false;
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            auto prefix = attention_detail::append_kv(buf_bits, block, c.past, true, max_cap,
+                                                      &large_replacement);
+            assert(buf_bits->shape(1) == c.expected_cap);
+            assert(prefix.shape(1) == c.past + 1);
+            assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) ==
+                   (c.expect_fused_auto ? 1u : 0u));
+            assert(!large_replacement);
+            mx::eval(*buf_bits);
+            assert(glm_g6::same_bits(*buf_bits, out_0));
+            assert(glm_g6::same_bits(*buf_bits, out_1));
+
+            if (c.expect_eager_auto) {
+                auto lazy_block = mx::add(block, mx::zeros_like(block));
+                assert(lazy_block.status() == Array::Status::unscheduled);
+
+                std::optional<Array> buf_lazy = seed;
+                bool flag_lazy = false;
+                attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+                auto lazy_prefix = attention_detail::append_kv(buf_lazy, lazy_block, c.past, true,
+                                                               max_cap, &flag_lazy);
+                assert(buf_lazy->shape(1) == c.expected_cap);
+                assert(lazy_prefix.shape(1) == c.past + 1);
+                assert(!flag_lazy);
+                assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 1u);
+                assert(lazy_block.status() == Array::Status::unscheduled);
+                assert(buf_lazy->status() == Array::Status::unscheduled &&
+                       buf_lazy->has_primitive());
+                assert(!buf_lazy->inputs().empty() &&
+                       buf_lazy->inputs()[0].status() != Array::Status::unscheduled);
+
+                std::optional<Array> buf_ref0 = seed;
+                {
+                    ScopedKvFusedGrowEnv e0("0");
+                    attention_detail::append_kv(buf_ref0, lazy_block, c.past, true, max_cap);
+                }
+                std::optional<Array> buf_ref1 = seed;
+                {
+                    ScopedKvFusedGrowEnv e1("1");
+                    attention_detail::append_kv(buf_ref1, lazy_block, c.past, true, max_cap);
+                }
+                mx::eval(*buf_lazy, *buf_ref0, *buf_ref1);
+                assert(glm_g6::same_bits(*buf_lazy, *buf_ref0));
+                assert(glm_g6::same_bits(*buf_lazy, *buf_ref1));
+            }
+        }
     }
 
-    // 4. Pooled index growth activates the fused single-pass kernel at 16384 blocks (64K tokens)
-    // in auto mode and preserves exact IEEE bit patterns.
+    // 3b. Decoupled append_attention_kv with non-contiguous transposed lazy K/V inputs.
+    {
+        constexpr int kv_h = 2, kv_d = 16, past = 196608, rows = 4;
+        auto make_seed = [&](float v) {
+            auto s = mx::contiguous(mx::full({kv_h, past, kv_d}, Array(v), mx::bfloat16));
+            auto row = mx::contiguous(mx::view(
+                Array(std::vector<uint16_t>{0x7fc7, 0x7fe1, 0x8000, 0x7f80, 0xff80, 0x3f80, 0xbf80,
+                                            0x4020, 0x7fc7, 0x7fe1, 0x8000, 0x7f80, 0xff80, 0x3f80,
+                                            0xbf80, 0x4020}
+                          .begin(),
+                      {1, 1, kv_d}, mx::uint16),
+                mx::bfloat16));
+            s = mx::slice_update(s, row, {0, 0, 0}, {1, 1, kv_d});
+            mx::eval(s);
+            return s;
+        };
+        auto k_seed = make_seed(1.25f);
+        auto v_seed = make_seed(-0.5f);
+        auto k_rhd = mx::contiguous(mx::full({rows, kv_h, kv_d}, Array(0.75f), mx::bfloat16));
+        auto v_rhd = mx::contiguous(mx::full({rows, kv_h, kv_d}, Array(-1.25f), mx::bfloat16));
+        mx::eval(k_rhd, v_rhd);
+
+        auto k_lazy = mx::transpose(mx::add(k_rhd, mx::zeros_like(k_rhd)), {1, 0, 2});
+        auto v_lazy = mx::transpose(mx::add(v_rhd, mx::zeros_like(v_rhd)), {1, 0, 2});
+        assert(k_lazy.status() == Array::Status::unscheduled);
+        assert(v_lazy.status() == Array::Status::unscheduled);
+
+        AttentionCache auto_cache;
+        auto_cache.max_capacity = max_cap;
+        auto_cache.keys = k_seed;
+        auto_cache.values = v_seed;
+        auto_cache.kv_length = past;
+        {
+            ScopedKvFusedGrowEnv env(nullptr);
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            Array k_in = k_lazy, v_in = v_lazy;
+            attention_detail::append_attention_kv(auto_cache, k_in, v_in, past, true);
+            assert(auto_cache.keys->shape(1) == 262144);
+            assert(auto_cache.values->shape(1) == 262144);
+            assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 2u);
+            assert(k_lazy.status() == Array::Status::unscheduled);
+            assert(v_lazy.status() == Array::Status::unscheduled);
+            assert(auto_cache.keys->status() == Array::Status::unscheduled &&
+                   auto_cache.keys->has_primitive());
+            assert(auto_cache.values->status() == Array::Status::unscheduled &&
+                   auto_cache.values->has_primitive());
+            assert(!auto_cache.keys->inputs().empty() &&
+                   auto_cache.keys->inputs()[0].status() != Array::Status::unscheduled);
+            assert(!auto_cache.values->inputs().empty() &&
+                   auto_cache.values->inputs()[0].status() != Array::Status::unscheduled);
+        }
+
+        auto run_ref = [&](const char* env_val) {
+            ScopedKvFusedGrowEnv env(env_val);
+            AttentionCache c;
+            c.max_capacity = max_cap;
+            c.keys = k_seed;
+            c.values = v_seed;
+            c.kv_length = past;
+            Array k_in = k_lazy, v_in = v_lazy;
+            attention_detail::append_attention_kv(c, k_in, v_in, past, true);
+            mx::eval(*c.keys, *c.values);
+            return c;
+        };
+        auto ref0 = run_ref("0");
+        auto ref1 = run_ref("1");
+        mx::eval(*auto_cache.keys, *auto_cache.values);
+        assert(glm_g6::same_bits(*auto_cache.keys, *ref0.keys));
+        assert(glm_g6::same_bits(*auto_cache.values, *ref0.values));
+        assert(glm_g6::same_bits(*auto_cache.keys, *ref1.keys));
+        assert(glm_g6::same_bits(*auto_cache.values, *ref1.values));
+    }
+
+    // 3c. Non-256-divisible capacity (262147) and past == 0 replacement under auto mode.
+    {
+        constexpr int odd_cap = 262147;
+        // past > 0 with odd capacity exercises threadgroup bounds guards.
+        constexpr int odd_past = 196608;
+        auto odd_seed = mx::contiguous(mx::full({heads, odd_past, dim}, Array(0.5f), mx::bfloat16));
+        odd_seed = mx::slice_update(odd_seed, block, {0, 0, 0}, {heads, 1, dim});
+        mx::eval(odd_seed);
+
+        auto odd_lazy = mx::add(block, mx::zeros_like(block));
+        assert(odd_lazy.status() == Array::Status::unscheduled);
+        std::optional<Array> odd_auto = odd_seed;
+        {
+            ScopedKvFusedGrowEnv env(nullptr);
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            attention_detail::append_kv(odd_auto, odd_lazy, odd_past, true, odd_cap);
+            assert(odd_auto->shape(1) == odd_cap);
+            assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 1u);
+            assert(odd_lazy.status() == Array::Status::unscheduled);
+            assert(odd_auto->status() == Array::Status::unscheduled && odd_auto->has_primitive());
+            assert(!odd_auto->inputs().empty() &&
+                   odd_auto->inputs()[0].status() != Array::Status::unscheduled);
+        }
+        std::optional<Array> odd_ref0 = odd_seed, odd_ref1 = odd_seed;
+        {
+            ScopedKvFusedGrowEnv env("0");
+            attention_detail::append_kv(odd_ref0, odd_lazy, odd_past, true, odd_cap);
+        }
+        {
+            ScopedKvFusedGrowEnv env("1");
+            attention_detail::append_kv(odd_ref1, odd_lazy, odd_past, true, odd_cap);
+        }
+        mx::eval(*odd_auto, *odd_ref0, *odd_ref1);
+        assert(glm_g6::same_bits(*odd_auto, *odd_ref0));
+        assert(glm_g6::same_bits(*odd_auto, *odd_ref1));
+
+        // past == 0 replacement into odd_cap with existing buffer.
+        constexpr int replace_rows = 131074;
+        auto small_old = mx::contiguous(mx::full({heads, 256, dim}, Array(-2.0f), mx::bfloat16));
+        auto big_block =
+            mx::contiguous(mx::full({heads, replace_rows, dim}, Array(0.25f), mx::bfloat16));
+        big_block = mx::slice_update(big_block, block, {0, 0, 0}, {heads, 1, dim});
+        mx::eval(small_old, big_block);
+
+        auto big_lazy = mx::add(big_block, mx::zeros_like(big_block));
+        assert(big_lazy.status() == Array::Status::unscheduled);
+        std::optional<Array> rep_auto = small_old;
+        {
+            ScopedKvFusedGrowEnv env(nullptr);
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            attention_detail::append_kv(rep_auto, big_lazy, 0, true, odd_cap);
+            assert(rep_auto->shape(1) == odd_cap);
+            assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 1u);
+            assert(big_lazy.status() == Array::Status::unscheduled);
+            assert(rep_auto->status() == Array::Status::unscheduled && rep_auto->has_primitive());
+        }
+        std::optional<Array> rep_ref0 = small_old, rep_ref1 = small_old;
+        {
+            ScopedKvFusedGrowEnv env("0");
+            attention_detail::append_kv(rep_ref0, big_lazy, 0, true, odd_cap);
+        }
+        {
+            ScopedKvFusedGrowEnv env("1");
+            attention_detail::append_kv(rep_ref1, big_lazy, 0, true, odd_cap);
+        }
+        mx::eval(*rep_auto, *rep_ref0, *rep_ref1);
+        assert(glm_g6::same_bits(*rep_auto, *rep_ref0));
+        assert(glm_g6::same_bits(*rep_auto, *rep_ref1));
+    }
+
+    // 3d. In-place buffer donation check for decoupled auto growth on a large slab.
+    {
+        constexpr int d_heads = 2, d_past = 196608, d_cap = 262144, d_dim = 128;
+        const size_t new_slab_bytes =
+            size_t(d_heads) * size_t(d_cap) * size_t(d_dim) * sizeof(uint16_t);
+        auto d_seed = mx::contiguous(mx::full({d_heads, d_past, d_dim}, Array(1.0f), mx::bfloat16));
+        auto d_block = mx::contiguous(mx::full({d_heads, 1, d_dim}, Array(-1.0f), mx::bfloat16));
+        mx::eval(d_seed, d_block);
+        mx::synchronize();
+        mx::clear_cache();
+
+        auto d_lazy = mx::add(d_block, mx::zeros_like(d_block));
+        assert(d_lazy.status() == Array::Status::unscheduled);
+        std::optional<Array> d_buf = std::move(d_seed);
+        d_seed = Array(0.0f);
+        {
+            ScopedKvFusedGrowEnv env(nullptr);
+            attention_detail::append_kv(d_buf, d_lazy, d_past, true, max_cap);
+            assert(d_buf->shape(1) == d_cap);
+            assert(d_lazy.status() == Array::Status::unscheduled);
+            assert(d_buf->status() == Array::Status::unscheduled && d_buf->has_primitive());
+            assert(!d_buf->inputs().empty() &&
+                   d_buf->inputs()[0].status() != Array::Status::unscheduled);
+            const void* pre_ptr = d_buf->inputs()[0].data<void>();
+            mx::reset_peak_memory();
+            mx::eval(*d_buf);
+            mx::synchronize();
+            const void* post_ptr = d_buf->data<void>();
+            const size_t peak_bytes = mx::get_peak_memory();
+            std::cout << "decoupled slab donate pre_ptr=" << pre_ptr << " post_ptr=" << post_ptr
+                      << " peak_bytes=" << peak_bytes << " new_slab_bytes=" << new_slab_bytes
+                      << "\n";
+            assert(pre_ptr != nullptr && post_ptr == pre_ptr);
+            assert(peak_bytes <= (new_slab_bytes * 11) / 10 + (16ull << 20));
+        }
+        d_buf.reset();
+        mx::synchronize();
+        mx::clear_cache();
+
+        // Batched K+V release in append_attention_kv must also donate both slabs in place.
+        {
+            auto k_seed = mx::contiguous(mx::full({d_heads, d_past, d_dim}, Array(1.0f), mx::bfloat16));
+            auto v_seed = mx::contiguous(mx::full({d_heads, d_past, d_dim}, Array(-0.5f), mx::bfloat16));
+            mx::eval(k_seed, v_seed);
+            mx::synchronize();
+            mx::clear_cache();
+
+            auto k_lazy = mx::add(d_block, mx::zeros_like(d_block));
+            auto v_lazy = mx::add(d_block, mx::zeros_like(d_block));
+            AttentionCache kv_cache;
+            kv_cache.max_capacity = max_cap;
+            kv_cache.keys = std::move(k_seed);
+            kv_cache.values = std::move(v_seed);
+            kv_cache.kv_length = d_past;
+            k_seed = Array(0.0f);
+            v_seed = Array(0.0f);
+
+            ScopedKvFusedGrowEnv env(nullptr);
+            Array k_in = k_lazy, v_in = v_lazy;
+            attention_detail::append_attention_kv(kv_cache, k_in, v_in, d_past, true);
+            assert(k_lazy.status() == Array::Status::unscheduled);
+            assert(v_lazy.status() == Array::Status::unscheduled);
+            const void* k_pre = kv_cache.keys->inputs()[0].data<void>();
+            const void* v_pre = kv_cache.values->inputs()[0].data<void>();
+            mx::reset_peak_memory();
+            mx::eval(*kv_cache.keys, *kv_cache.values);
+            mx::synchronize();
+            const void* k_post = kv_cache.keys->data<void>();
+            const void* v_post = kv_cache.values->data<void>();
+            const size_t kv_peak = mx::get_peak_memory();
+            assert(k_pre != nullptr && k_post == k_pre);
+            assert(v_pre != nullptr && v_post == v_pre);
+            assert(kv_peak <= (2 * new_slab_bytes * 11) / 10 + (16ull << 20));
+        }
+    }
+
+    // 4. Pooled index growth activates the decoupled prefix path at 16384 blocks (64K tokens)
+    // in auto mode without draining lazy inputs and preserves exact IEEE bit patterns.
     {
         constexpr int D = attention_detail::index_head_dim;
         constexpr int start_blocks = 8192;
@@ -764,23 +1034,23 @@ void check_kv_fused_grow_three_state() {
         add = mx::slice_update(add, special, {0, 0}, {1, D});
         mx::eval(seed, add);
 
-        const int idx_eager_min = attention_detail::index_eager_release_min_blocks(
-            -1, attention_detail::kv_grow_working_set_bytes());
-        AttentionCache auto_cache;
-        auto_cache.max_capacity = max_cap;
-        auto_cache.index_keys = seed;
-        auto_cache.index_bank_rows = start_blocks;
+        // Special IEEE bits parity across auto, stock, and forced modes.
+        AttentionCache auto_bits_cache;
+        auto_bits_cache.max_capacity = max_cap;
+        auto_bits_cache.index_keys = seed;
+        auto_bits_cache.index_bank_rows = start_blocks;
         {
             ScopedIndexGrowEnv env(nullptr);
             ScopedKvFusedGrowEnv kv_env(nullptr);
             attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
-            attention_detail::append_pooled_index(auto_cache, add, true);
-            assert(auto_cache.index_keys->shape(0) == 16384);
-            assert(auto_cache.index_bank_rows == 16384);
+            attention_detail::append_pooled_index(auto_bits_cache, add, true);
+            assert(auto_bits_cache.index_keys->shape(0) == 16384);
+            assert(auto_bits_cache.index_bank_rows == 16384);
             assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 1u);
-            const bool eager =
-                auto_cache.index_keys->is_available() && !auto_cache.index_keys->has_primitive();
-            assert(eager == (16384 >= idx_eager_min));
+            assert(auto_bits_cache.index_keys->status() == Array::Status::unscheduled &&
+                   auto_bits_cache.index_keys->has_primitive());
+            assert(!auto_bits_cache.index_keys->inputs().empty() &&
+                   auto_bits_cache.index_keys->inputs()[0].status() != Array::Status::unscheduled);
         }
 
         AttentionCache stock_cache;
@@ -791,8 +1061,88 @@ void check_kv_fused_grow_three_state() {
             ScopedIndexGrowEnv env("0");
             attention_detail::append_pooled_index(stock_cache, add, true);
         }
-        assert(glm_g6::same_bits(attention_detail::index_prefix(auto_cache),
+        AttentionCache forced_cache;
+        forced_cache.max_capacity = max_cap;
+        forced_cache.index_keys = seed;
+        forced_cache.index_bank_rows = start_blocks;
+        {
+            ScopedIndexGrowEnv env("1");
+            attention_detail::append_pooled_index(forced_cache, add, true);
+            assert(forced_cache.index_keys->is_available() &&
+                   !forced_cache.index_keys->has_primitive());
+        }
+        mx::eval(*auto_bits_cache.index_keys, *stock_cache.index_keys);
+        assert(glm_g6::same_bits(attention_detail::index_prefix(auto_bits_cache),
                                  attention_detail::index_prefix(stock_cache)));
+        assert(glm_g6::same_bits(attention_detail::index_prefix(auto_bits_cache),
+                                 attention_detail::index_prefix(forced_cache)));
+
+        // Lazy input must stay unscheduled after auto append_pooled_index.
+        auto lazy_add = mx::add(add, mx::zeros_like(add));
+        assert(lazy_add.status() == Array::Status::unscheduled);
+        AttentionCache auto_lazy_cache;
+        auto_lazy_cache.max_capacity = max_cap;
+        auto_lazy_cache.index_keys = seed;
+        auto_lazy_cache.index_bank_rows = start_blocks;
+        {
+            ScopedIndexGrowEnv env(nullptr);
+            ScopedKvFusedGrowEnv kv_env(nullptr);
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            attention_detail::append_pooled_index(auto_lazy_cache, lazy_add, true);
+            assert(auto_lazy_cache.index_keys->shape(0) == 16384);
+            assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 1u);
+            assert(lazy_add.status() == Array::Status::unscheduled);
+            assert(auto_lazy_cache.index_keys->status() == Array::Status::unscheduled &&
+                   auto_lazy_cache.index_keys->has_primitive());
+            assert(!auto_lazy_cache.index_keys->inputs().empty() &&
+                   auto_lazy_cache.index_keys->inputs()[0].status() != Array::Status::unscheduled);
+        }
+        AttentionCache stock_lazy_cache;
+        stock_lazy_cache.max_capacity = max_cap;
+        stock_lazy_cache.index_keys = seed;
+        stock_lazy_cache.index_bank_rows = start_blocks;
+        {
+            ScopedIndexGrowEnv env("0");
+            attention_detail::append_pooled_index(stock_lazy_cache, lazy_add, true);
+        }
+        mx::eval(*auto_lazy_cache.index_keys, *stock_lazy_cache.index_keys);
+        assert(glm_g6::same_bits(attention_detail::index_prefix(auto_lazy_cache),
+                                 attention_detail::index_prefix(stock_lazy_cache)));
+
+        // start == 0 replacement into non-256-divisible block capacity (16385).
+        constexpr int odd_idx_blocks = 16385;
+        constexpr int odd_idx_max_cap = odd_idx_blocks * attention_detail::block_size;
+        auto rep_add = mx::contiguous(mx::full({8193, D}, Array(0.5f), mx::bfloat16));
+        rep_add = mx::slice_update(rep_add, special, {0, 0}, {1, D});
+        auto old_idx = mx::zeros({0, D}, mx::bfloat16);
+        mx::eval(rep_add, old_idx);
+        auto rep_lazy = mx::add(rep_add, mx::zeros_like(rep_add));
+        assert(rep_lazy.status() == Array::Status::unscheduled);
+
+        AttentionCache rep_auto_idx;
+        rep_auto_idx.max_capacity = odd_idx_max_cap;
+        rep_auto_idx.index_keys = old_idx;
+        rep_auto_idx.index_bank_rows = 0;
+        {
+            ScopedIndexGrowEnv env(nullptr);
+            ScopedKvFusedGrowEnv kv_env(nullptr);
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            attention_detail::append_pooled_index(rep_auto_idx, rep_lazy, true);
+            assert(rep_auto_idx.index_keys->shape(0) == odd_idx_blocks);
+            assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 1u);
+            assert(rep_lazy.status() == Array::Status::unscheduled);
+        }
+        AttentionCache rep_stock_idx;
+        rep_stock_idx.max_capacity = odd_idx_max_cap;
+        rep_stock_idx.index_keys = old_idx;
+        rep_stock_idx.index_bank_rows = 0;
+        {
+            ScopedIndexGrowEnv env("0");
+            attention_detail::append_pooled_index(rep_stock_idx, rep_lazy, true);
+        }
+        mx::eval(*rep_auto_idx.index_keys, *rep_stock_idx.index_keys);
+        assert(glm_g6::same_bits(attention_detail::index_prefix(rep_auto_idx),
+                                 attention_detail::index_prefix(rep_stock_idx)));
     }
 
     // 5. Multi-layer flash_prefill_pipeline 0-ULP parity across KV and index growth.

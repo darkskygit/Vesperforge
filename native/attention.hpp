@@ -1712,8 +1712,12 @@ inline Array kv_grow_append(const std::optional<Array>& old, const Array& block,
                             int capacity, int min_auto_capacity = 262144,
                             int mode_override = -2);
 
+inline Array kv_grow_prefix(const Array& old, int past, int capacity,
+                            int min_auto_capacity = 262144, int mode_override = -2);
+
 // Set VESPERFORGE_QSA_FUSED_INDEX_GROW=0 to fall back to stock index bank allocation,
 // or =1 to force fused growth and eager per-layer release at >= 16384 blocks.
+// Unset (-1, auto) decouples prefix growth and release from the incoming block at >= 16384 blocks.
 inline int fused_index_grow_mode() {
     const auto* value = std::getenv("VESPERFORGE_QSA_FUSED_INDEX_GROW");
     if (!value || value[0] == '\0') {
@@ -1783,17 +1787,38 @@ inline void append_pooled_index(AttentionCache& cache, const Array& pooled, bool
         if (idx_mode != 0) {
             const int capacity = index_bank_capacity(end, cache.max_capacity);
             const bool replacing = cache.index_keys.has_value();
-            std::optional<Array> old;
-            if (start > 0) {
-                old = mx::expand_dims(*cache.index_keys, 0);
-            }
-            auto grown = kv_grow_append(old, mx::expand_dims(block, 0), start, capacity,
-                                        16384, idx_mode);
-            cache.index_keys = mx::squeeze(std::move(grown), 0);
-            // Retire the old bank before advancing to the next layer when memory is tight.
-            if (replacing && mx::default_device() == mx::Device::gpu &&
-                capacity >= index_eager_release_min_blocks(idx_mode, kv_grow_working_set_bytes())) {
-                mx::eval(*cache.index_keys);
+            const uint64_t ws = kv_grow_working_set_bytes();
+            const int eager_min = index_eager_release_min_blocks(idx_mode, ws);
+            if (idx_mode == -1 && replacing && mx::default_device() == mx::Device::gpu &&
+                capacity >= eager_min) {
+                if (start == 0) {
+                    cache.index_keys.reset();
+                    auto grown = kv_grow_append(std::nullopt, mx::expand_dims(block, 0), 0,
+                                                capacity, 16384, idx_mode);
+                    cache.index_keys = mx::squeeze(std::move(grown), 0);
+                } else {
+                    Array old3d = mx::expand_dims(*cache.index_keys, 0);
+                    Array grown3d = kv_grow_prefix(old3d, start, capacity, 16384, idx_mode);
+                    Array bank2d = mx::squeeze(std::move(grown3d), 0);
+                    old3d = Array(0.0f);
+                    cache.index_keys.reset();
+                    mx::eval(bank2d);
+                    cache.index_keys = mx::slice_update(std::move(bank2d), block, {start, 0},
+                                                        {end, index_head_dim});
+                }
+            } else {
+                std::optional<Array> old;
+                if (start > 0) {
+                    old = mx::expand_dims(*cache.index_keys, 0);
+                }
+                auto grown = kv_grow_append(old, mx::expand_dims(block, 0), start, capacity,
+                                            16384, idx_mode);
+                cache.index_keys = mx::squeeze(std::move(grown), 0);
+                // Retire the old bank before advancing to the next layer when memory is tight.
+                if (replacing && mx::default_device() == mx::Device::gpu &&
+                    capacity >= eager_min) {
+                    mx::eval(*cache.index_keys);
+                }
             }
             ++qsa_singleton::bank_grows;
         } else {
@@ -2729,9 +2754,9 @@ inline bool is_exclusive_contiguous_block(const Array& block) {
 }
 
 // Set VESPERFORGE_KV_FUSED_GROW=0 to disable fused KV cache growth and per-layer release.
-// Set VESPERFORGE_KV_FUSED_GROW=1 to force fused growth on every resize and per-layer
-// release at capacity >= 65536. Unset (-1, auto) enables fused growth and per-layer
-// release at >= 262144 rows.
+// Set VESPERFORGE_KV_FUSED_GROW=1 to force fused growth on every resize and eager per-layer
+// release at capacity >= 65536. Unset (-1, auto) decouples prefix growth and release from
+// the incoming block at >= 262144 rows.
 inline std::atomic<uint64_t> kv_grow_fused_hits{0};
 
 inline uint64_t kv_grow_working_set_bytes() {
@@ -2770,6 +2795,45 @@ inline constexpr int kv_eager_release_min_capacity(int mode, uint64_t /*working_
     return 262144;
 }
 
+inline const auto& kv_grow_append_kernel() {
+    // Keep the grid axes separate and use wide offsets for the tensor addresses.
+    // Use integer loads and stores to preserve NaN payloads and signed zero.
+    static const auto kernel = vf::metal_kernel(
+        "vf_kv_grow_append", {"old_kv", "block", "params"}, {"out"}, R"(
+        const uint3 p = thread_position_in_grid;
+        const uint col = p.x * (Wide ? 4 : 1), row = p.y, head = p.z;
+        if (row >= uint(params[2]) || col >= uint(params[3])) return;
+        const uint past = params[0], end = params[1];
+        const device Bits* src = nullptr;
+        long stride = 1;
+        if (row < past && params[4]) {
+            stride = old_kv_strides[2];
+            const long i = long(head) * old_kv_strides[0] +
+                           long(row) * old_kv_strides[1] + long(col) * stride;
+            src = reinterpret_cast<device const Bits*>(old_kv) + i;
+        } else if (row >= past && row < end) {
+            stride = block_strides[2];
+            const long i = long(head) * block_strides[0] +
+                           long(row - past) * block_strides[1] + long(col) * stride;
+            src = reinterpret_cast<device const Bits*>(block) + i;
+        }
+        const size_t i = (size_t(head) * params[2] + row) * params[3] + col;
+        device Bits* dst = reinterpret_cast<device Bits*>(out) + i;
+        if constexpr (Wide) {
+            using Pack = packed_vec<Bits, 4>;
+            Pack bits = Pack(vec<Bits, 4>(0));
+            if (src) {
+                if (stride == 1) bits = *reinterpret_cast<device const Pack*>(src);
+                else for (int j = 0; j < 4; ++j) bits[j] = src[j * stride];
+            }
+            *reinterpret_cast<device Pack*>(dst) = bits;
+        } else {
+            *dst = src ? *src : Bits(0);
+        }
+    )", "", false);
+    return kernel;
+}
+
 // Copy the active prefix and new block, and initialize the unused tail in one pass.
 inline Array kv_grow_append(const std::optional<Array>& old, const Array& block, int past,
                             int capacity, int min_auto_capacity, int mode_override) {
@@ -2785,48 +2849,17 @@ inline Array kv_grow_append(const std::optional<Array>& old, const Array& block,
         block.size() >= 8 && (!old || (old->size() >= 8 && old->dtype() == dtype)) &&
         (block.itemsize() == 2 || block.itemsize() == 4)) {
         kv_grow_fused_hits.fetch_add(1, std::memory_order_relaxed);
-        // Keep the grid axes separate and use wide offsets for the tensor addresses.
-        // Use integer loads and stores to preserve NaN payloads and signed zero.
-        static const auto kernel = vf::metal_kernel(
-            "vf_kv_grow_append", {"old_kv", "block", "params"}, {"out"}, R"(
-            const uint3 p = thread_position_in_grid;
-            const uint col = p.x * (Wide ? 4 : 1), row = p.y, head = p.z;
-            const uint past = params[0], end = params[1];
-            const device Bits* src = nullptr;
-            long stride = 1;
-            if (row < past && params[4]) {
-                stride = old_kv_strides[2];
-                const long i = long(head) * old_kv_strides[0] +
-                               long(row) * old_kv_strides[1] + long(col) * stride;
-                src = reinterpret_cast<device const Bits*>(old_kv) + i;
-            } else if (row >= past && row < end) {
-                stride = block_strides[2];
-                const long i = long(head) * block_strides[0] +
-                               long(row - past) * block_strides[1] + long(col) * stride;
-                src = reinterpret_cast<device const Bits*>(block) + i;
-            }
-            const size_t i = (size_t(head) * params[2] + row) * params[3] + col;
-            device Bits* dst = reinterpret_cast<device Bits*>(out) + i;
-            if constexpr (Wide) {
-                using Pack = packed_vec<Bits, 4>;
-                Pack bits = Pack(vec<Bits, 4>(0));
-                if (src) {
-                    if (stride == 1) bits = *reinterpret_cast<device const Pack*>(src);
-                    else for (int j = 0; j < 4; ++j) bits[j] = src[j * stride];
-                }
-                *reinterpret_cast<device Pack*>(dst) = bits;
-            } else {
-                *dst = src ? *src : Bits(0);
-            }
-        )", "", false);
         const bool wide = dim % 4 == 0;
         const int columns = wide ? dim / 4 : dim;
+        const int tg_x = std::min(columns, 128);
+        const int tg_y = std::max(1, std::min(capacity, 256 / tg_x));
         const std::array<int, 8> meta{past, past + rows, capacity, dim, old.has_value()};
         const auto params = Array(meta.data(), {8}, mx::int32);
-        return kernel({old ? *old : block, block, params}, {shape}, {dtype}, {columns, capacity, heads},
-                      {std::min(columns, 128), 2, 1},
-                      {{"Bits", block.itemsize() == 2 ? mx::uint16 : mx::uint32}, {"Wide", wide}},
-                      std::nullopt, false, {})[0];
+        return kv_grow_append_kernel()(
+            {old ? *old : block, block, params}, {shape}, {dtype}, {columns, capacity, heads},
+            {tg_x, tg_y, 1},
+            {{"Bits", block.itemsize() == 2 ? mx::uint16 : mx::uint32}, {"Wide", wide}},
+            std::nullopt, false, {})[0];
     }
 
     if (!old && past == 0 && rows == capacity) {
@@ -2841,9 +2874,39 @@ inline Array kv_grow_append(const std::optional<Array>& old, const Array& block,
     return mx::slice_update(grown, block, {0, past, 0}, {heads, past + rows, dim});
 }
 
+// Copy the active prefix into a larger zero-initialized slab without depending on the new block.
+inline Array kv_grow_prefix(const Array& old, int past, int capacity,
+                            int min_auto_capacity, int mode_override) {
+    const int heads = old.shape(0), dim = old.shape(2);
+    const mx::Shape shape{heads, capacity, dim};
+    const auto dtype = old.dtype();
+    if (kv_fused_grow_active(capacity, min_auto_capacity, mode_override) &&
+        mx::default_device() == mx::Device::gpu &&
+        old.size() >= 8 && (old.itemsize() == 2 || old.itemsize() == 4)) {
+        kv_grow_fused_hits.fetch_add(1, std::memory_order_relaxed);
+        const bool wide = dim % 4 == 0;
+        const int columns = wide ? dim / 4 : dim;
+        const int tg_x = std::min(columns, 128);
+        const int tg_y = std::max(1, std::min(capacity, 256 / tg_x));
+        const std::array<int, 8> meta{past, past, capacity, dim, 1};
+        const auto params = Array(meta.data(), {8}, mx::int32);
+        return kv_grow_append_kernel()(
+            {old, old, params}, {shape}, {dtype}, {columns, capacity, heads},
+            {tg_x, tg_y, 1},
+            {{"Bits", old.itemsize() == 2 ? mx::uint16 : mx::uint32}, {"Wide", wide}},
+            std::nullopt, false, {})[0];
+    }
+    auto grown = mx::zeros(shape, dtype);
+    if (past > 0) {
+        grown = mx::slice_update(grown, kv_prefix(old, past), {0, 0, 0}, {heads, past, dim});
+    }
+    return grown;
+}
+
 // Keep head-major storage and give attention only the initialized prefix.
 inline Array append_kv(std::optional<Array>& buffer, const Array& block, int past, bool reuse,
-                       int max_capacity = 0, bool* large_replacement = nullptr) {
+                       int max_capacity = 0, bool* large_replacement = nullptr,
+                       std::vector<Array>* async_release = nullptr) {
     if (!reuse) {
         buffer = buffer ? mx::concatenate({kv_prefix(*buffer, past), block}, 1) : block;
         return *buffer;
@@ -2852,13 +2915,32 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
     if (!buffer || buffer->shape(1) < end) {
         const int capacity = kv_capacity(end, max_capacity);
         const bool replacing = buffer.has_value();
-        buffer = kv_grow_append(buffer, block, past, capacity);
-        // Retire the old allocation before advancing to the next layer when memory is tight.
-        if (replacing && mx::default_device() == mx::Device::gpu &&
-            capacity >= kv_eager_release_min_capacity(kv_fused_grow_mode(),
-                                                      kv_grow_working_set_bytes())) {
-            if (large_replacement) *large_replacement = true;
-            else mx::eval(*buffer);
+        const int mode = kv_fused_grow_mode();
+        const uint64_t ws = kv_grow_working_set_bytes();
+        const int eager_min = kv_eager_release_min_capacity(mode, ws);
+        if (mode == -1 && replacing && mx::default_device() == mx::Device::gpu &&
+            capacity >= eager_min) {
+            if (past == 0) {
+                buffer.reset();
+                buffer = kv_grow_append(std::nullopt, block, 0, capacity);
+            } else {
+                Array grown = kv_grow_prefix(*buffer, past, capacity);
+                buffer.reset();
+                if (async_release != nullptr) {
+                    async_release->push_back(grown);
+                } else {
+                    mx::eval(grown);
+                }
+                buffer = mx::slice_update(std::move(grown), block, {0, past, 0},
+                                          {block.shape(0), end, block.shape(2)});
+            }
+        } else {
+            buffer = kv_grow_append(buffer, block, past, capacity);
+            // Retire the old allocation before advancing to the next layer when memory is tight.
+            if (replacing && mx::default_device() == mx::Device::gpu && capacity >= eager_min) {
+                if (large_replacement) *large_replacement = true;
+                else mx::eval(*buffer);
+            }
         }
     } else {
         buffer = mx::slice_update(*buffer, block, {0, past, 0}, {block.shape(0), end, block.shape(2)});
@@ -2878,8 +2960,13 @@ inline void append_attention_kv(AttentionCache& cache, Array& k, Array& v, int p
     const bool reuse = reuse_kv && can_reuse_kv(cache, k, v);
     if (reuse) ++flash_kv_reuse_calls;
     bool grew = false;
-    k = append_kv(cache.keys, k, past, reuse, cache.max_capacity, &grew);
-    v = append_kv(cache.values, v, past, reuse, cache.max_capacity, &grew);
+    std::vector<Array> release_slabs;
+    k = append_kv(cache.keys, k, past, reuse, cache.max_capacity, &grew, &release_slabs);
+    v = append_kv(cache.values, v, past, reuse, cache.max_capacity, &grew, &release_slabs);
+    if (!release_slabs.empty()) {
+        mx::eval(release_slabs);
+        release_slabs.clear();
+    }
     if (grew) mx::eval(*cache.keys, *cache.values);
 }
 
