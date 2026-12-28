@@ -2498,14 +2498,14 @@ template<class Eval>
 void read_batch_scores(const Array& scores, std::span<uint32_t> next,
                        std::span<float> margins, Eval&& eval, int vocab = vocabulary,
                        const char* family = "batch", const BatchSampling* sample = nullptr) {
-    if (scores.shape() != mx::Shape{static_cast<int>(next.size()), vocab}) {
-        throw std::runtime_error(std::string("invalid ") + family + " logits shape");
-    }
-    const auto& context = precision::current();
-    if (context.scores) {
-        *context.scores = scores;
-    }
     if (sample) {
+        if (scores.shape() != mx::Shape{static_cast<int>(next.size()), vocab}) {
+            throw std::runtime_error(std::string("invalid ") + family + " logits shape");
+        }
+        const auto& context = precision::current();
+        if (context.scores) {
+            *context.scores = scores;
+        }
         const size_t words = (static_cast<size_t>(vocab) + 31) / 32;
         std::vector<uint32_t> masks;
         std::vector<uint32_t> seen;
@@ -2534,43 +2534,7 @@ void read_batch_scores(const Array& scores, std::span<uint32_t> next,
         }
         return;
     }
-    // A health buffer reports each lane's finite flag and argmax in one reduction pass.
-    const bool observe = context.health != nullptr;
-    std::optional<Array> selected;
-    std::optional<Array> finite;
-    std::optional<HealthArrays> health;
-    if (observe) {
-        health = health_arrays(scores);
-    } else {
-        selected = mx::argmax(scores, -1);
-        finite = mx::all(mx::isfinite(scores));
-    }
-    const auto evaluate = [&](const auto&... outputs) {
-        if (health) {
-            eval(outputs..., health->argmax, health->top1, health->margin, health->lse, health->finite);
-        } else {
-            eval(outputs..., *selected, *finite);
-        }
-    };
-    if (margins.empty()) {
-        evaluate();
-    } else {
-        auto host_scores = mx::astype(scores, mx::float32);
-        evaluate(host_scores);
-        const auto* scores_at = host_scores.data<float>();
-        for (size_t lane = 0; lane < margins.size(); ++lane) {
-            margins[lane] = top_two_margin({scores_at + lane * vocab, static_cast<size_t>(vocab)});
-        }
-    }
-    if (health) {
-        store_health(*health, context.health, context.health_lanes);
-        std::copy_n(health->argmax.data<uint32_t>(), next.size(), next.data());
-    } else {
-        if (!finite->item<bool>()) {
-            throw std::runtime_error(std::string("non-finite ") + family + " logits");
-        }
-        std::copy_n(selected->data<uint32_t>(), next.size(), next.data());
-    }
+    read_batch_text_scores(scores, next, margins, std::forward<Eval>(eval), vocab, family);
 }
 
 struct CohortView {

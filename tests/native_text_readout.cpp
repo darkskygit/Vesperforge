@@ -1,6 +1,7 @@
 #include "sampling_readout.hpp"
 #include "text_readout.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -606,9 +607,311 @@ void test_lazy_constrained_readout_and_mechanical_checks() {
     }
 }
 
+void test_batch_text_scores() {
+    auto eval_fn = [](const auto&... outputs) { mx::eval(outputs...); };
+
+    // 1. Parity across W=1..4, BF16/FP16/FP32, V=151936/248320/256000,
+    //    lowest-index tie-breaking, +0.0/-0.0 ties, margins, and counter increment.
+    {
+        ScopedDevice gpu(mx::Device::gpu);
+        for (int vocab : {151936, 248320, 256000}) {
+            for (auto dtype : {mx::bfloat16, mx::float16, mx::float32}) {
+                for (int width = 1; width <= 4; ++width) {
+                    std::vector<float> host(static_cast<size_t>(width) * static_cast<size_t>(vocab), -7.0F);
+                    std::vector<uint32_t> expected(static_cast<size_t>(width), 0u);
+                    for (int lane = 0; lane < width; ++lane) {
+                        const size_t base = static_cast<size_t>(lane) * static_cast<size_t>(vocab);
+                        if (lane == 0) {
+                            // Lowest-index tie between interior and tail.
+                            host[base + 17] = 3.5F;
+                            host[base + static_cast<size_t>(vocab - 1)] = 3.5F;
+                            expected[static_cast<size_t>(lane)] = 17u;
+                        } else if (lane == 1) {
+                            // Tail peak with distinct second-best for margin check.
+                            host[base + 42] = 4.0F;
+                            host[base + static_cast<size_t>(vocab - 1)] = 6.5F;
+                            expected[static_cast<size_t>(lane)] = static_cast<uint32_t>(vocab - 1);
+                        } else if (lane == 2) {
+                            // -0.0 and +0.0 tie picks lower index.
+                            host[base + 1023] = -0.0F;
+                            host[base + 4099] = 0.0F;
+                            expected[static_cast<size_t>(lane)] = 1023u;
+                        } else {
+                            // Interior peak near chunk boundary.
+                            host[base + 65537] = 5.0F;
+                            host[base + 65536] = 2.0F;
+                            expected[static_cast<size_t>(lane)] = 65537u;
+                        }
+                    }
+                    auto scores = mx::astype(mx::array(host.data(), {width, vocab}), dtype);
+                    mx::eval(scores);
+
+                    std::vector<uint32_t> got_fused(static_cast<size_t>(width), 0u);
+                    std::vector<uint32_t> got_stock(static_cast<size_t>(width), 0u);
+                    {
+                        ScopedEnv env("VESPERFORGE_BATCH_VERIFY_READOUT", nullptr);
+                        const uint64_t before = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+                        vf::read_batch_text_scores(scores, got_fused, {}, eval_fn, vocab, "test");
+                        const uint64_t after = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+                        assert(after == before + 1u);
+                    }
+                    {
+                        ScopedEnv env("VESPERFORGE_BATCH_VERIFY_READOUT", "0");
+                        const uint64_t before = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+                        vf::read_batch_text_scores(scores, got_stock, {}, eval_fn, vocab, "test");
+                        const uint64_t after = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+                        assert(after == before);
+                    }
+                    assert(got_fused == expected);
+                    assert(got_fused == got_stock);
+
+                    // Non-empty margins must match stock bit-for-bit on both next and margins.
+                    if (width == 4 && vocab == 248320) {
+                        std::vector<uint32_t> m_fused_next(static_cast<size_t>(width), 0u);
+                        std::vector<uint32_t> m_stock_next(static_cast<size_t>(width), 0u);
+                        std::vector<float> m_fused(static_cast<size_t>(width), -1.0F);
+                        std::vector<float> m_stock(static_cast<size_t>(width), -1.0F);
+                        {
+                            ScopedEnv env("VESPERFORGE_BATCH_VERIFY_READOUT", nullptr);
+                            const uint64_t before = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+                            vf::read_batch_text_scores(scores, m_fused_next, m_fused, eval_fn, vocab, "test");
+                            assert(vf::verify_readout_v2_calls.load(std::memory_order_relaxed) == before + 1u);
+                        }
+                        {
+                            ScopedEnv env("VESPERFORGE_BATCH_VERIFY_READOUT", "0");
+                            vf::read_batch_text_scores(scores, m_stock_next, m_stock, eval_fn, vocab, "test");
+                        }
+                        assert(m_fused_next == expected);
+                        assert(m_fused_next == m_stock_next);
+                        assert(m_fused == m_stock);
+                        assert(std::abs(m_fused[0] - 0.0F) < 1e-6F);
+                        assert(std::abs(m_fused[1] - 2.5F) < 1e-6F);
+                        assert(std::abs(m_fused[2] - 0.0F) < 1e-6F);
+                        assert(std::abs(m_fused[3] - 3.0F) < 1e-6F);
+                    }
+                }
+            }
+        }
+
+        // 2. Non-finite injection in lane 0 and lane 2 across +Inf/-Inf/qNaN:
+        //    must throw and leave `next` completely untouched (exception safety).
+        constexpr int width = 4;
+        constexpr int vocab = 4098;
+        for (auto dtype : {mx::bfloat16, mx::float16, mx::float32}) {
+            for (int bad_lane : {0, 2}) {
+                for (float invalid : {std::numeric_limits<float>::infinity(),
+                                      -std::numeric_limits<float>::infinity(),
+                                      std::numeric_limits<float>::quiet_NaN()}) {
+                    std::vector<float> host(static_cast<size_t>(width) * vocab, -3.0F);
+                    for (int lane = 0; lane < width; ++lane) {
+                        host[static_cast<size_t>(lane) * vocab + static_cast<size_t>(10 + lane)] = 5.0F;
+                    }
+                    host[static_cast<size_t>(bad_lane) * vocab + 2049] = invalid;
+                    auto scores = mx::astype(mx::array(host.data(), {width, vocab}), dtype);
+                    mx::eval(scores);
+
+                    for (const char* env_val : {static_cast<const char*>(nullptr), "0"}) {
+                        ScopedEnv env("VESPERFORGE_BATCH_VERIFY_READOUT", env_val);
+                        const std::vector<uint32_t> sentinel = {0xdead0001u, 0xdead0002u, 0xdead0003u, 0xdead0004u};
+                        std::vector<uint32_t> next = sentinel;
+                        bool threw = false;
+                        try {
+                            vf::read_batch_text_scores(scores, next, {}, eval_fn, vocab, "batch");
+                        } catch (const std::runtime_error& err) {
+                            threw = std::string_view(err.what()) == "non-finite batch logits";
+                        }
+                        assert(threw);
+                        assert(next == sentinel);
+                    }
+                }
+            }
+        }
+
+        // 3. Invalid shape check.
+        {
+            auto bad_shape = mx::zeros({2, 64}, mx::bfloat16);
+            std::vector<uint32_t> next(3, 0u);
+            bool threw = false;
+            try {
+                vf::read_batch_text_scores(bad_shape, next, {}, eval_fn, 64, "shape");
+            } catch (const std::runtime_error& err) {
+                threw = std::string_view(err.what()) == "invalid shape logits shape";
+            }
+            assert(threw);
+        }
+
+        // 4. Observe path (context.health != nullptr) stays on health_arrays and captures context.scores.
+        {
+            constexpr int w = 2;
+            constexpr int v = 1024;
+            std::vector<float> host(static_cast<size_t>(w) * v, -4.0F);
+            host[0 * v + 9] = 6.0F;
+            host[0 * v + 100] = 5.0F;
+            host[1 * v + 77] = std::numeric_limits<float>::quiet_NaN();
+            auto scores = mx::astype(mx::array(host.data(), {w, v}), mx::bfloat16);
+            mx::eval(scores);
+
+            vf::precision::Health health[w]{};
+            std::optional<mx::array> captured;
+            vf::precision::Context ctx;
+            ctx.health = health;
+            ctx.health_lanes = w;
+            ctx.scores = &captured;
+            vf::precision::Scope scope(ctx);
+
+            std::vector<uint32_t> next(w, 0u);
+            const uint64_t before = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+            vf::read_batch_text_scores(scores, next, {}, eval_fn, v, "obs");
+            assert(vf::verify_readout_v2_calls.load(std::memory_order_relaxed) == before);
+            assert(captured && captured->shape() == (mx::Shape{w, v}));
+            assert(next[0] == 9u);
+            assert(health[0].finite == 1 && std::abs(health[0].margin - 1.0F) < 1e-6F);
+            assert(health[1].finite == 0);
+        }
+    }
+
+    // 5. CPU fallback does not invoke GPU verify_readout_v2 and matches stock 0-ULP.
+    {
+        ScopedDevice cpu(mx::Device::cpu);
+        constexpr int w = 3;
+        constexpr int v = 256;
+        std::vector<float> host(static_cast<size_t>(w) * v, -2.0F);
+        host[0 * v + 5] = 4.0F;
+        host[0 * v + 200] = 4.0F;
+        host[1 * v + 255] = 7.0F;
+        host[2 * v + 11] = -0.0F;
+        host[2 * v + 99] = 0.0F;
+        auto scores = mx::array(host.data(), {w, v});
+        mx::eval(scores);
+
+        std::vector<uint32_t> next(w, 0u);
+        const uint64_t before = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+        vf::read_batch_text_scores(scores, next, {}, eval_fn, v, "cpu");
+        assert(vf::verify_readout_v2_calls.load(std::memory_order_relaxed) == before);
+        assert(next == (std::vector<uint32_t>{5u, 255u, 11u}));
+    }
+
+    std::printf("PASS test_batch_text_scores\n");
+}
+
+void bench_batch_readout() {
+    ScopedDevice gpu(mx::Device::gpu);
+    auto eval_fn = [](const auto&... outputs) { mx::eval(outputs...); };
+
+    struct GridCell {
+        const char* name;
+        int width;
+        int vocab;
+        mx::Dtype dtype;
+        const char* dtype_name;
+    };
+    const GridCell cells[] = {
+        {"G1", 4, 248320, mx::bfloat16, "BF16"},
+        {"G2", 4, 256000, mx::float32, "FP32"},
+        {"G3", 4, 163840, mx::bfloat16, "BF16"},
+        {"G4", 4, 151936, mx::bfloat16, "BF16"},
+        {"G5", 2, 248320, mx::bfloat16, "BF16"},
+        {"G6", 1, 248320, mx::bfloat16, "BF16"},
+    };
+
+    auto median_of = [](std::vector<double> xs) {
+        std::sort(xs.begin(), xs.end());
+        const size_t n = xs.size();
+        return (n % 2 == 1) ? xs[n / 2] : 0.5 * (xs[n / 2 - 1] + xs[n / 2]);
+    };
+
+    std::printf("cell,W,V,dtype,a_median_us,b_median_us,speedup_pct,a_peak_bytes,b_peak_bytes,delta_peak_bytes,zero_ulp\n");
+    constexpr int abba_rounds = 8;
+    constexpr int warmup_iters = 20;
+    constexpr int measure_iters = 80;
+
+    for (const auto& cell : cells) {
+        std::vector<float> host(static_cast<size_t>(cell.width) * static_cast<size_t>(cell.vocab), -4.0F);
+        for (int lane = 0; lane < cell.width; ++lane) {
+            const size_t base = static_cast<size_t>(lane) * static_cast<size_t>(cell.vocab);
+            const size_t peak = static_cast<size_t>((lane * 37991 + 12345) % cell.vocab);
+            host[base + peak] = 8.5F;
+            host[base + static_cast<size_t>(cell.vocab - 1)] = 3.0F;
+        }
+        auto scores = mx::astype(mx::array(host.data(), {cell.width, cell.vocab}), cell.dtype);
+        mx::eval(scores);
+        mx::synchronize();
+
+        std::vector<uint32_t> ref_a(static_cast<size_t>(cell.width), 0u);
+        std::vector<uint32_t> ref_b(static_cast<size_t>(cell.width), 0u);
+        {
+            ScopedEnv env("VESPERFORGE_BATCH_VERIFY_READOUT", "0");
+            for (int i = 0; i < warmup_iters; ++i) {
+                vf::read_batch_text_scores(scores, ref_a, {}, eval_fn, cell.vocab, "bench");
+            }
+        }
+        {
+            ScopedEnv env("VESPERFORGE_BATCH_VERIFY_READOUT", nullptr);
+            for (int i = 0; i < warmup_iters; ++i) {
+                vf::read_batch_text_scores(scores, ref_b, {}, eval_fn, cell.vocab, "bench");
+            }
+        }
+        const bool zero_ulp = (ref_a == ref_b);
+        assert(zero_ulp);
+
+        std::vector<double> samples_a;
+        std::vector<double> samples_b;
+        samples_a.reserve(abba_rounds * 2);
+        samples_b.reserve(abba_rounds * 2);
+        size_t peak_a = 0;
+        size_t peak_b = 0;
+
+        auto run_slot = [&](bool use_fused) -> std::pair<double, size_t> {
+            ScopedEnv env("VESPERFORGE_BATCH_VERIFY_READOUT", use_fused ? nullptr : "0");
+            std::vector<uint32_t> out(static_cast<size_t>(cell.width), 0u);
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < measure_iters; ++i) {
+                vf::read_batch_text_scores(scores, out, {}, eval_fn, cell.vocab, "bench");
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const size_t peak = mx::get_peak_memory();
+            assert(out == ref_a);
+            const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / measure_iters;
+            return {us, peak};
+        };
+
+        for (int r = 0; r < abba_rounds; ++r) {
+            const auto [a1, pa1] = run_slot(false);
+            const auto [b1, pb1] = run_slot(true);
+            const auto [b2, pb2] = run_slot(true);
+            const auto [a2, pa2] = run_slot(false);
+            samples_a.push_back(a1);
+            samples_a.push_back(a2);
+            samples_b.push_back(b1);
+            samples_b.push_back(b2);
+            peak_a = std::max(peak_a, std::max(pa1, pa2));
+            peak_b = std::max(peak_b, std::max(pb1, pb2));
+        }
+
+        const double med_a = median_of(samples_a);
+        const double med_b = median_of(samples_b);
+        const double speedup_pct = (med_a / med_b - 1.0) * 100.0;
+        const int64_t delta_peak = static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_a);
+        std::printf("%s,%d,%d,%s,%.2f,%.2f,%.2f,%zu,%zu,%lld,%s\n",
+                    cell.name, cell.width, cell.vocab, cell.dtype_name,
+                    med_a, med_b, speedup_pct, peak_a, peak_b,
+                    static_cast<long long>(delta_peak), zero_ulp ? "true" : "false");
+        std::fflush(stdout);
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--bench-batch-readout") {
+            bench_batch_readout();
+            return 0;
+        }
+    }
     mx::set_default_device(mx::Device::cpu);
 
     // Match the Flash Next vocabulary. Put tied maxima far apart and test the tail.
@@ -703,4 +1006,5 @@ int main() {
 
     test_verify_readout_edge_cases();
     test_lazy_constrained_readout_and_mechanical_checks();
+    test_batch_text_scores();
 }

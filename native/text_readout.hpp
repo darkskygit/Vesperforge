@@ -9,8 +9,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -614,6 +616,86 @@ inline uint32_t read_text_scores(const mlx::core::array& scores, std::span<float
     return read_text_scores(scores, logits, [](const auto&... outputs) {
         mlx::core::eval(outputs...);
     });
+}
+
+// VESPERFORGE_BATCH_VERIFY_READOUT=0 falls back to mx::argmax and mx::all(mx::isfinite).
+inline bool batch_verify_readout_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_BATCH_VERIFY_READOUT");
+    return !(value && std::string_view(value) == "0");
+}
+
+template <class Eval>
+inline void read_batch_text_scores(const mlx::core::array& scores, std::span<uint32_t> next,
+                                   std::span<float> margins, Eval&& eval, int vocab,
+                                   const char* family = "batch") {
+    namespace mx = mlx::core;
+    if (scores.shape() != mx::Shape{static_cast<int>(next.size()), vocab}) {
+        throw std::runtime_error(std::string("invalid ") + family + " logits shape");
+    }
+    const auto& context = precision::current();
+    if (context.scores) {
+        *context.scores = scores;
+    }
+    // A health buffer reports each lane's finite flag and argmax in one reduction pass.
+    const bool observe = context.health != nullptr;
+    if (observe) {
+        auto health = health_arrays(scores);
+        if (margins.empty()) {
+            eval(health.argmax, health.top1, health.margin, health.lse, health.finite);
+        } else {
+            auto host_scores = mx::astype(scores, mx::float32);
+            eval(host_scores, health.argmax, health.top1, health.margin, health.lse, health.finite);
+            const auto* scores_at = host_scores.data<float>();
+            for (size_t lane = 0; lane < margins.size(); ++lane) {
+                margins[lane] = top_two_margin({scores_at + lane * vocab, static_cast<size_t>(vocab)});
+            }
+        }
+        store_health(health, context.health, context.health_lanes);
+        std::copy_n(health.argmax.data<uint32_t>(), next.size(), next.data());
+        return;
+    }
+    if (batch_verify_readout_enabled() && !next.empty() &&
+        mx::default_device() == mx::Device::gpu && vocab >= 1 &&
+        (scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 ||
+         scores.dtype() == mx::float16)) {
+        auto readout = verify_readout(scores);
+        if (margins.empty()) {
+            eval(readout);
+        } else {
+            auto host_scores = mx::astype(scores, mx::float32);
+            eval(host_scores, readout);
+            const auto* scores_at = host_scores.data<float>();
+            for (size_t lane = 0; lane < margins.size(); ++lane) {
+                margins[lane] = top_two_margin({scores_at + lane * vocab, static_cast<size_t>(vocab)});
+            }
+        }
+        const auto* rows = readout.data<uint32_t>();
+        for (size_t i = 0; i < next.size(); ++i) {
+            if (rows[2 * i] == 0u) {
+                throw std::runtime_error(std::string("non-finite ") + family + " logits");
+            }
+        }
+        for (size_t i = 0; i < next.size(); ++i) {
+            next[i] = rows[2 * i + 1];
+        }
+        return;
+    }
+    auto selected = mx::argmax(scores, -1);
+    auto finite = mx::all(mx::isfinite(scores));
+    if (margins.empty()) {
+        eval(selected, finite);
+    } else {
+        auto host_scores = mx::astype(scores, mx::float32);
+        eval(host_scores, selected, finite);
+        const auto* scores_at = host_scores.data<float>();
+        for (size_t lane = 0; lane < margins.size(); ++lane) {
+            margins[lane] = top_two_margin({scores_at + lane * vocab, static_cast<size_t>(vocab)});
+        }
+    }
+    if (!finite.item<bool>()) {
+        throw std::runtime_error(std::string("non-finite ") + family + " logits");
+    }
+    std::copy_n(selected.data<uint32_t>(), next.size(), next.data());
 }
 
 // Grammar oracle for lazy greedy speculative verification.
