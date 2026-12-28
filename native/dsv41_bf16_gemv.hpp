@@ -32,6 +32,23 @@ inline bool enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Set VESPERFORGE_DSV41_WOA_STAGED_WIDE=0 to fall back to the unstaged
+// 16-lane tiled grouped WOA8 and BF16 GEMV path.
+inline bool woa_staged_wide_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline constexpr const char* kGroupedBf16Header = R"metal(
+inline bfloat4 woa_load_bf16x4(const device bfloat* base, size_t idx4) {
+    if ((uintptr_t(base) & 7u) == 0u) {
+        return ((const device bfloat4*)base)[idx4];
+    }
+    const size_t i = idx4 * 4;
+    return bfloat4(base[i], base[i + 1], base[i + 2], base[i + 3]);
+}
+)metal";
+
 inline bool supports_2d(const Array& x, const Array& w) {
     if (!enabled() || mx::default_device() != mx::Device::gpu) {
         return false;
@@ -314,8 +331,8 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
 
         const int k4 = K_IN / 4;
         const size_t x_lane_stride4 = size_t(GROUPS) * k4;
-        const device bfloat4* x_g = (const device bfloat4*)x + size_t(g) * k4;
-        const device bfloat4* w_base = (const device bfloat4*)(w + (size_t(g) * N_OUT + size_t(base_row)) * K_IN);
+        const device bfloat* x_g = x + size_t(g) * size_t(K_IN);
+        const device bfloat* w_base = w + (size_t(g) * N_OUT + size_t(base_row)) * size_t(K_IN);
 
         float acc[RPS][W_LANES];
         #pragma unroll
@@ -329,14 +346,15 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
         const int valid_rows = min(RPS, N_OUT - base_row);
         if (RPS == 1 && W_LANES > 4) {
             for (int k = lid; k < k4; k += 32) {
-                const bfloat4 wv = w_base[k];
+                const bfloat4 wv = woa_load_bf16x4(w_base, size_t(k));
                 #pragma unroll
                 for (int l = 0; l < W_LANES; ++l) {
-                    const float4 xv = float4(x_g[size_t(l) * x_lane_stride4 + k]);
-                    acc[0][l] += wv.x * xv.x;
-                    acc[0][l] += wv.y * xv.y;
-                    acc[0][l] += wv.z * xv.z;
-                    acc[0][l] += wv.w * xv.w;
+                    #pragma clang fp contract(off) reassociate(off)
+                    const float4 xv = float4(woa_load_bf16x4(x_g, size_t(l) * x_lane_stride4 + size_t(k)));
+                    acc[0][l] += float(wv.x) * xv.x;
+                    acc[0][l] += float(wv.y) * xv.y;
+                    acc[0][l] += float(wv.z) * xv.z;
+                    acc[0][l] += float(wv.w) * xv.w;
                 }
             }
         } else if (valid_rows == RPS) {
@@ -344,17 +362,18 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
                 float4 xv[W_LANES];
                 #pragma unroll
                 for (int l = 0; l < W_LANES; ++l) {
-                    xv[l] = float4(x_g[size_t(l) * x_lane_stride4 + k]);
+                    xv[l] = float4(woa_load_bf16x4(x_g, size_t(l) * x_lane_stride4 + size_t(k)));
                 }
                 #pragma unroll
                 for (int r = 0; r < RPS; ++r) {
-                    const bfloat4 wv = w_base[size_t(r) * k4 + k];
+                    const bfloat4 wv = woa_load_bf16x4(w_base, size_t(r) * size_t(k4) + size_t(k));
                     #pragma unroll
                     for (int l = 0; l < W_LANES; ++l) {
-                        acc[r][l] += wv.x * xv[l].x;
-                        acc[r][l] += wv.y * xv[l].y;
-                        acc[r][l] += wv.z * xv[l].z;
-                        acc[r][l] += wv.w * xv[l].w;
+                        #pragma clang fp contract(off) reassociate(off)
+                        acc[r][l] += float(wv.x) * xv[l].x;
+                        acc[r][l] += float(wv.y) * xv[l].y;
+                        acc[r][l] += float(wv.z) * xv[l].z;
+                        acc[r][l] += float(wv.w) * xv[l].w;
                     }
                 }
             }
@@ -363,16 +382,17 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
                 float4 xv[W_LANES];
                 #pragma unroll
                 for (int l = 0; l < W_LANES; ++l) {
-                    xv[l] = float4(x_g[size_t(l) * x_lane_stride4 + k]);
+                    xv[l] = float4(woa_load_bf16x4(x_g, size_t(l) * x_lane_stride4 + size_t(k)));
                 }
                 for (int r = 0; r < valid_rows; ++r) {
-                    const bfloat4 wv = w_base[size_t(r) * k4 + k];
+                    const bfloat4 wv = woa_load_bf16x4(w_base, size_t(r) * size_t(k4) + size_t(k));
                     #pragma unroll
                     for (int l = 0; l < W_LANES; ++l) {
-                        acc[r][l] += wv.x * xv[l].x;
-                        acc[r][l] += wv.y * xv[l].y;
-                        acc[r][l] += wv.z * xv[l].z;
-                        acc[r][l] += wv.w * xv[l].w;
+                        #pragma clang fp contract(off) reassociate(off)
+                        acc[r][l] += float(wv.x) * xv[l].x;
+                        acc[r][l] += float(wv.y) * xv[l].y;
+                        acc[r][l] += float(wv.z) * xv[l].z;
+                        acc[r][l] += float(wv.w) * xv[l].w;
                     }
                 }
             }
@@ -400,7 +420,129 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
             }
         }
         )metal",
-        "",
+        kGroupedBf16Header,
+        true);
+
+    static const auto staged_kernel = vf::metal_kernel(
+        "vf_dsv41_bf16_gemv_grouped_wgn_staged",
+        {"x", "w"},
+        {"y"},
+        R"metal(
+        constexpr int BK4 = (W_LANES <= 24) ? 64 : 32;
+        threadgroup bfloat4 x_stage[W_LANES][BK4 + 2];
+
+        const int g = int(threadgroup_position_in_grid.z);
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lid = int(thread_index_in_simdgroup);
+        const int tid = int(thread_index_in_threadgroup);
+        const int nthreads = SG * 32;
+        const int base_row = int(threadgroup_position_in_grid.x) * (SG * RPS) + sg * RPS;
+        const int valid_rows = max(0, min(RPS, N_OUT - base_row));
+
+        const int k4 = K_IN / 4;
+        const size_t x_lane_stride4 = size_t(GROUPS) * size_t(k4);
+        const device bfloat* x_g = x + size_t(g) * size_t(K_IN);
+        const device bfloat* w_base = w + (size_t(g) * size_t(N_OUT) + size_t(min(base_row, N_OUT))) * size_t(K_IN);
+
+        float acc[RPS][W_LANES];
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                acc[r][l] = 0.0f;
+            }
+        }
+
+        for (int k_tile = 0; k_tile < k4; k_tile += BK4) {
+            const int tile_k4 = min(BK4, k4 - k_tile);
+            const int total_stage = W_LANES * tile_k4;
+            const int shift = (tile_k4 == 64) ? 6 : 5;
+            const int mask = tile_k4 - 1;
+            for (int idx = tid; idx < total_stage; idx += nthreads) {
+                const int l = idx >> shift;
+                const int col = idx & mask;
+                x_stage[l][col] = woa_load_bf16x4(x_g, size_t(l) * x_lane_stride4 + size_t(k_tile + col));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (valid_rows == RPS) {
+                for (int step = 0; step < (tile_k4 >> 5); ++step) {
+                    const int col = step * 32 + lid;
+                    const int k = k_tile + col;
+                    bfloat4 wv[RPS];
+                    #pragma unroll
+                    for (int r = 0; r < RPS; ++r) {
+                        wv[r] = woa_load_bf16x4(w_base, size_t(r) * size_t(k4) + size_t(k));
+                    }
+                    #pragma unroll
+                    for (int l = 0; l < W_LANES; ++l) {
+                        const float4 xv = float4(x_stage[l][col]);
+                        #pragma unroll
+                        for (int r = 0; r < RPS; ++r) {
+                            #pragma clang fp contract(off) reassociate(off)
+                            acc[r][l] += float(wv[r].x) * xv.x;
+                            acc[r][l] += float(wv[r].y) * xv.y;
+                            acc[r][l] += float(wv[r].z) * xv.z;
+                            acc[r][l] += float(wv[r].w) * xv.w;
+                        }
+                    }
+                }
+            } else if (valid_rows > 0) {
+                for (int step = 0; step < (tile_k4 >> 5); ++step) {
+                    const int col = step * 32 + lid;
+                    const int k = k_tile + col;
+                    bfloat4 wv[RPS];
+                    #pragma unroll
+                    for (int r = 0; r < RPS; ++r) {
+                        if (r < valid_rows) {
+                            wv[r] = woa_load_bf16x4(w_base, size_t(r) * size_t(k4) + size_t(k));
+                        }
+                    }
+                    #pragma unroll
+                    for (int l = 0; l < W_LANES; ++l) {
+                        const float4 xv = float4(x_stage[l][col]);
+                        #pragma unroll
+                        for (int r = 0; r < RPS; ++r) {
+                            #pragma clang fp contract(off) reassociate(off)
+                            if (r < valid_rows) {
+                                acc[r][l] += float(wv[r].x) * xv.x;
+                                acc[r][l] += float(wv[r].y) * xv.y;
+                                acc[r][l] += float(wv[r].z) * xv.z;
+                                acc[r][l] += float(wv[r].w) * xv.w;
+                            }
+                        }
+                    }
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (valid_rows <= 0) return;
+
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                #pragma unroll
+                for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                    acc[r][l] += simd_shuffle_down(acc[r][l], sn);
+                }
+            }
+        }
+
+        if (lid == 0) {
+            const size_t y_lane_stride = size_t(GROUPS) * size_t(N_OUT);
+            const size_t g_col = size_t(g) * size_t(N_OUT) + size_t(base_row);
+            for (int r = 0; r < valid_rows; ++r) {
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    y[size_t(l) * y_lane_stride + g_col + size_t(r)] = static_cast<bfloat16_t>(acc[r][l]);
+                }
+            }
+        }
+        )metal",
+        kGroupedBf16Header,
         true);
 
     const Array x_contig = x_wgn.flags().row_contiguous ? x_wgn : mx::contiguous(x_wgn);
@@ -408,7 +550,9 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
     const int groups = x_contig.shape(1);
     const int k = x_contig.shape(2);
     const int n = (w.ndim() == 2) ? (w.shape(0) / groups) : w.shape(1);
-    if (lanes > 16) {
+    const bool staged_wide = woa_staged_wide_enabled();
+    const int single_pass_max = staged_wide ? 32 : 16;
+    if (lanes > single_pass_max) {
         static const auto tiled_kernel = vf::metal_kernel(
             "vf_dsv41_bf16_gemv_grouped_wgn_tiled",
             {"x", "w"},
@@ -426,10 +570,10 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
 
             const int k4 = K_IN / 4;
             const size_t x_lane_stride4 = size_t(GROUPS) * k4;
-            const device bfloat4* x_tile =
-                (const device bfloat4*)x + size_t(first_l) * x_lane_stride4 + size_t(g) * k4;
-            const device bfloat4* w_base =
-                (const device bfloat4*)(w + (size_t(g) * N_OUT + size_t(base_row)) * K_IN);
+            const device bfloat* x_tile =
+                x + (size_t(first_l) * size_t(GROUPS) + size_t(g)) * size_t(K_IN);
+            const device bfloat* w_base =
+                w + (size_t(g) * N_OUT + size_t(base_row)) * size_t(K_IN);
 
             float acc[TILE_R];
             #pragma unroll
@@ -439,25 +583,27 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
 
             if (active_l == TILE_R) {
                 for (int k = lid; k < k4; k += 32) {
-                    const bfloat4 wv = w_base[k];
+                    const bfloat4 wv = woa_load_bf16x4(w_base, size_t(k));
                     #pragma unroll
                     for (int l = 0; l < TILE_R; ++l) {
-                        const float4 xv = float4(x_tile[size_t(l) * x_lane_stride4 + k]);
-                        acc[l] += wv.x * xv.x;
-                        acc[l] += wv.y * xv.y;
-                        acc[l] += wv.z * xv.z;
-                        acc[l] += wv.w * xv.w;
+                        #pragma clang fp contract(off) reassociate(off)
+                        const float4 xv = float4(woa_load_bf16x4(x_tile, size_t(l) * x_lane_stride4 + size_t(k)));
+                        acc[l] += float(wv.x) * xv.x;
+                        acc[l] += float(wv.y) * xv.y;
+                        acc[l] += float(wv.z) * xv.z;
+                        acc[l] += float(wv.w) * xv.w;
                     }
                 }
             } else {
                 for (int k = lid; k < k4; k += 32) {
-                    const bfloat4 wv = w_base[k];
+                    const bfloat4 wv = woa_load_bf16x4(w_base, size_t(k));
                     for (int l = 0; l < active_l; ++l) {
-                        const float4 xv = float4(x_tile[size_t(l) * x_lane_stride4 + k]);
-                        acc[l] += wv.x * xv.x;
-                        acc[l] += wv.y * xv.y;
-                        acc[l] += wv.z * xv.z;
-                        acc[l] += wv.w * xv.w;
+                        #pragma clang fp contract(off) reassociate(off)
+                        const float4 xv = float4(woa_load_bf16x4(x_tile, size_t(l) * x_lane_stride4 + size_t(k)));
+                        acc[l] += float(wv.x) * xv.x;
+                        acc[l] += float(wv.y) * xv.y;
+                        acc[l] += float(wv.z) * xv.z;
+                        acc[l] += float(wv.w) * xv.w;
                     }
                 }
             }
@@ -478,15 +624,118 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
                 }
             }
             )metal",
-            "",
+            kGroupedBf16Header,
             true);
 
-        constexpr int sg = 2;
-        constexpr int tile_r = 16;
+        static const auto tiled_staged_kernel = vf::metal_kernel(
+            "vf_dsv41_bf16_gemv_grouped_wgn_tiled_staged",
+            {"x", "w"},
+            {"y"},
+            R"metal(
+            constexpr int BK4 = (TILE_R <= 24) ? 64 : 32;
+            threadgroup bfloat4 x_stage[TILE_R][BK4 + 2];
+
+            const int gz = int(threadgroup_position_in_grid.z);
+            const int g = gz / N_TILES;
+            const int tile_idx = gz - g * N_TILES;
+            const int first_l = tile_idx * TILE_R;
+            const int active_l = min(TILE_R, W_LANES - first_l);
+            const int sg = int(simdgroup_index_in_threadgroup);
+            const int lid = int(thread_index_in_simdgroup);
+            const int tid = int(thread_index_in_threadgroup);
+            const int nthreads = SG * 32;
+            const int base_row = int(threadgroup_position_in_grid.x) * SG + sg;
+            const bool valid_row = base_row < N_OUT;
+
+            const int k4 = K_IN / 4;
+            const size_t x_lane_stride4 = size_t(GROUPS) * size_t(k4);
+            const device bfloat* x_tile =
+                x + (size_t(first_l) * size_t(GROUPS) + size_t(g)) * size_t(K_IN);
+            const device bfloat* w_base =
+                w + (size_t(g) * size_t(N_OUT) + size_t(min(base_row, N_OUT))) * size_t(K_IN);
+
+            float acc[TILE_R];
+            #pragma unroll
+            for (int l = 0; l < TILE_R; ++l) {
+                acc[l] = 0.0f;
+            }
+
+            for (int k_tile = 0; k_tile < k4; k_tile += BK4) {
+                const int tile_k4 = min(BK4, k4 - k_tile);
+                const int total_stage = active_l * tile_k4;
+                const int shift = (tile_k4 == 64) ? 6 : 5;
+                const int mask = tile_k4 - 1;
+                for (int idx = tid; idx < total_stage; idx += nthreads) {
+                    const int l = idx >> shift;
+                    const int col = idx & mask;
+                    x_stage[l][col] = woa_load_bf16x4(x_tile, size_t(l) * x_lane_stride4 + size_t(k_tile + col));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (valid_row) {
+                    if (active_l == TILE_R) {
+                        for (int step = 0; step < (tile_k4 >> 5); ++step) {
+                            const int col = step * 32 + lid;
+                            const int k = k_tile + col;
+                            const bfloat4 wv = woa_load_bf16x4(w_base, size_t(k));
+                            #pragma unroll
+                            for (int l = 0; l < TILE_R; ++l) {
+                                #pragma clang fp contract(off) reassociate(off)
+                                const float4 xv = float4(x_stage[l][col]);
+                                acc[l] += float(wv.x) * xv.x;
+                                acc[l] += float(wv.y) * xv.y;
+                                acc[l] += float(wv.z) * xv.z;
+                                acc[l] += float(wv.w) * xv.w;
+                            }
+                        }
+                    } else {
+                        for (int step = 0; step < (tile_k4 >> 5); ++step) {
+                            const int col = step * 32 + lid;
+                            const int k = k_tile + col;
+                            const bfloat4 wv = woa_load_bf16x4(w_base, size_t(k));
+                            for (int l = 0; l < active_l; ++l) {
+                                #pragma clang fp contract(off) reassociate(off)
+                                const float4 xv = float4(x_stage[l][col]);
+                                acc[l] += float(wv.x) * xv.x;
+                                acc[l] += float(wv.y) * xv.y;
+                                acc[l] += float(wv.z) * xv.z;
+                                acc[l] += float(wv.w) * xv.w;
+                            }
+                        }
+                    }
+                }
+
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (!valid_row) return;
+
+            #pragma unroll
+            for (int l = 0; l < TILE_R; ++l) {
+                #pragma unroll
+                for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                    acc[l] += simd_shuffle_down(acc[l], sn);
+                }
+            }
+
+            if (lid == 0) {
+                const size_t y_lane_stride = size_t(GROUPS) * size_t(N_OUT);
+                const size_t g_col = size_t(g) * size_t(N_OUT) + size_t(base_row);
+                for (int l = 0; l < active_l; ++l) {
+                    y[size_t(first_l + l) * y_lane_stride + g_col] = static_cast<bfloat16_t>(acc[l]);
+                }
+            }
+            )metal",
+            kGroupedBf16Header,
+            true);
+
+        const int sg = staged_wide ? 8 : 2;
+        const int tile_r = staged_wide ? 32 : 16;
         const int tg_x = (n + sg - 1) / sg;
         const int n_tiles = (lanes + tile_r - 1) / tile_r;
         ++calls;
-        return tiled_kernel(
+        const auto& active_tiled = staged_wide ? tiled_staged_kernel : tiled_kernel;
+        return active_tiled(
             {x_contig, w},
             {{lanes, groups * n}},
             {mx::bfloat16},
@@ -494,6 +743,23 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
             {static_cast<uint32_t>(32 * sg), 1u, 1u},
             {{"SG", sg}, {"TILE_R", tile_r}, {"N_TILES", n_tiles}, {"W_LANES", lanes},
              {"GROUPS", groups}, {"K_IN", k}, {"N_OUT", n}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    if (staged_wide && lanes >= 5) {
+        constexpr int sg = 8;
+        const int rps = (lanes <= 24) ? 2 : 1;
+        const int rows_per_tg = sg * rps;
+        const int tg_x = (n + rows_per_tg - 1) / rows_per_tg;
+        ++calls;
+        return staged_kernel(
+            {x_contig, w},
+            {{lanes, groups * n}},
+            {mx::bfloat16},
+            {static_cast<uint32_t>(tg_x * 32 * sg), 1u, static_cast<uint32_t>(groups)},
+            {static_cast<uint32_t>(32 * sg), 1u, 1u},
+            {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}, {"GROUPS", groups}, {"K_IN", k}, {"N_OUT", n}},
             std::nullopt,
             false,
             {})[0];
@@ -517,6 +783,14 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
 
 // Metal 3.1 and 3.2 portable E4M3 and E8M0 register dequantization helpers.
 inline constexpr const char* kWoa8GemvHeader = R"metal(
+inline bfloat4 woa_load_bf16x4(const device bfloat* base, size_t idx4) {
+    if ((uintptr_t(base) & 7u) == 0u) {
+        return ((const device bfloat4*)base)[idx4];
+    }
+    const size_t i = idx4 * 4;
+    return bfloat4(base[i], base[i + 1], base[i + 2], base[i + 3]);
+}
+
 inline float4 woa_decode_e4m3x4_f(uint32_t word) {
     const uchar4 b = as_type<uchar4>(word);
     const ushort4 v = ushort4(b & uchar4(0x7Fu));
@@ -543,7 +817,7 @@ if (base_row >= N_OUT) return;
 const int k4 = K_IN / 4;
 const int k32 = K_IN / 32;
 const size_t x_lane_stride4 = size_t(GROUPS) * size_t(k4);
-const device bfloat4* x_g = (const device bfloat4*)x + size_t(g) * size_t(k4);
+const device bfloat* x_g = x + size_t(g) * size_t(K_IN);
 const size_t row0 = size_t(g) * size_t(N_OUT) + size_t(base_row);
 const device uint32_t* w_base = (const device uint32_t*)w + row0 * size_t(k4);
 const device uint8_t* sc_base = (const device uint8_t*)sc + row0 * size_t(k32);
@@ -570,9 +844,10 @@ if (valid_rows == RPS) {
         }
         #pragma unroll
         for (int l = 0; l < W_LANES; ++l) {
-            const float4 xv = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
+            const float4 xv = float4(woa_load_bf16x4(x_g, size_t(l) * x_lane_stride4 + size_t(k)));
             #pragma unroll
             for (int r = 0; r < RPS; ++r) {
+                #pragma clang fp contract(off) reassociate(off)
                 acc[r][l] += float(wv[r].x) * xv.x;
                 acc[r][l] += float(wv[r].y) * xv.y;
                 acc[r][l] += float(wv[r].z) * xv.z;
@@ -594,9 +869,10 @@ if (valid_rows == RPS) {
         }
         #pragma unroll
         for (int l = 0; l < W_LANES; ++l) {
-            const float4 xv = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
+            const float4 xv = float4(woa_load_bf16x4(x_g, size_t(l) * x_lane_stride4 + size_t(k)));
             #pragma unroll
             for (int r = 0; r < RPS; ++r) {
+                #pragma clang fp contract(off) reassociate(off)
                 if (r < valid_rows) {
                     acc[r][l] += float(wv[r].x) * xv.x;
                     acc[r][l] += float(wv[r].y) * xv.y;
@@ -607,6 +883,134 @@ if (valid_rows == RPS) {
         }
     }
 }
+
+#pragma unroll
+for (int r = 0; r < RPS; ++r) {
+    #pragma unroll
+    for (int l = 0; l < W_LANES; ++l) {
+        #pragma unroll
+        for (ushort sn = 16; sn >= 1; sn >>= 1) {
+            acc[r][l] += simd_shuffle_down(acc[r][l], sn);
+        }
+    }
+}
+
+if (lid == 0) {
+    const size_t y_lane_stride = size_t(GROUPS) * size_t(N_OUT);
+    const size_t g_col = size_t(g) * size_t(N_OUT) + size_t(base_row);
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        if (r < valid_rows) {
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                y[size_t(l) * y_lane_stride + g_col + size_t(r)] = bfloat(acc[r][l]);
+            }
+        }
+    }
+}
+)metal";
+
+inline constexpr const char* kWoa8GemvStagedBody = R"metal(
+constexpr int BK4 = (W_LANES <= 24) ? 64 : 32;
+threadgroup bfloat4 x_stage[W_LANES][BK4 + 2];
+
+const int g = int(threadgroup_position_in_grid.z);
+const int sg_id = int(simdgroup_index_in_threadgroup);
+const int lid = int(thread_index_in_simdgroup);
+const int tid = int(thread_index_in_threadgroup);
+const int nthreads = SG * 32;
+const int base_row = int(threadgroup_position_in_grid.x) * (SG * RPS) + sg_id * RPS;
+const int valid_rows = max(0, min(RPS, N_OUT - base_row));
+
+const int k4 = K_IN / 4;
+const int k32 = K_IN / 32;
+const size_t x_lane_stride4 = size_t(GROUPS) * size_t(k4);
+const device bfloat* x_g = x + size_t(g) * size_t(K_IN);
+const size_t row0 = size_t(g) * size_t(N_OUT) + size_t(min(base_row, N_OUT));
+const device uint32_t* w_base = (const device uint32_t*)w + row0 * size_t(k4);
+const device uint8_t* sc_base = (const device uint8_t*)sc + row0 * size_t(k32);
+
+float acc[RPS][W_LANES];
+#pragma unroll
+for (int r = 0; r < RPS; ++r) {
+    #pragma unroll
+    for (int l = 0; l < W_LANES; ++l) {
+        acc[r][l] = 0.0f;
+    }
+}
+
+for (int k_tile = 0; k_tile < k4; k_tile += BK4) {
+    const int tile_k4 = min(BK4, k4 - k_tile);
+    const int total_stage = W_LANES * tile_k4;
+    const int shift = (tile_k4 == 64) ? 6 : 5;
+    const int mask = tile_k4 - 1;
+    for (int idx = tid; idx < total_stage; idx += nthreads) {
+        const int l = idx >> shift;
+        const int col = idx & mask;
+        x_stage[l][col] = woa_load_bf16x4(x_g, size_t(l) * x_lane_stride4 + size_t(k_tile + col));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_rows == RPS) {
+        for (int step = 0; step < (tile_k4 >> 5); ++step) {
+            const int col = step * 32 + lid;
+            const int k = k_tile + col;
+            const int gcol = k >> 3;
+            bfloat4 wv[RPS];
+            #pragma unroll
+            for (int r = 0; r < RPS; ++r) {
+                const uint32_t word = w_base[size_t(r) * size_t(k4) + size_t(k)];
+                const float s = woa_decode_e8m0_f(sc_base[size_t(r) * size_t(k32) + size_t(gcol)]);
+                wv[r] = bfloat4(woa_decode_e4m3x4_f(word) * s);
+            }
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                const float4 xv = float4(x_stage[l][col]);
+                #pragma unroll
+                for (int r = 0; r < RPS; ++r) {
+                    #pragma clang fp contract(off) reassociate(off)
+                    acc[r][l] += float(wv[r].x) * xv.x;
+                    acc[r][l] += float(wv[r].y) * xv.y;
+                    acc[r][l] += float(wv[r].z) * xv.z;
+                    acc[r][l] += float(wv[r].w) * xv.w;
+                }
+            }
+        }
+    } else if (valid_rows > 0) {
+        for (int step = 0; step < (tile_k4 >> 5); ++step) {
+            const int col = step * 32 + lid;
+            const int k = k_tile + col;
+            const int gcol = k >> 3;
+            bfloat4 wv[RPS];
+            #pragma unroll
+            for (int r = 0; r < RPS; ++r) {
+                if (r < valid_rows) {
+                    const uint32_t word = w_base[size_t(r) * size_t(k4) + size_t(k)];
+                    const float s = woa_decode_e8m0_f(sc_base[size_t(r) * size_t(k32) + size_t(gcol)]);
+                    wv[r] = bfloat4(woa_decode_e4m3x4_f(word) * s);
+                }
+            }
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                const float4 xv = float4(x_stage[l][col]);
+                #pragma unroll
+                for (int r = 0; r < RPS; ++r) {
+                    #pragma clang fp contract(off) reassociate(off)
+                    if (r < valid_rows) {
+                        acc[r][l] += float(wv[r].x) * xv.x;
+                        acc[r][l] += float(wv[r].y) * xv.y;
+                        acc[r][l] += float(wv[r].z) * xv.z;
+                        acc[r][l] += float(wv[r].w) * xv.w;
+                    }
+                }
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+if (valid_rows <= 0) return;
 
 #pragma unroll
 for (int r = 0; r < RPS; ++r) {
@@ -648,8 +1052,8 @@ if (base_row >= N_OUT) return;
 const int k4 = K_IN / 4;
 const int k32 = K_IN / 32;
 const size_t x_lane_stride4 = size_t(GROUPS) * size_t(k4);
-const device bfloat4* x_tile =
-    (const device bfloat4*)x + size_t(first_l) * x_lane_stride4 + size_t(g) * size_t(k4);
+const device bfloat* x_tile =
+    x + (size_t(first_l) * size_t(GROUPS) + size_t(g)) * size_t(K_IN);
 const size_t row0 = size_t(g) * size_t(N_OUT) + size_t(base_row);
 const device uint32_t* w_base = (const device uint32_t*)w + row0 * size_t(k4);
 const device uint8_t* sc_base = (const device uint8_t*)sc + row0 * size_t(k32);
@@ -668,7 +1072,8 @@ if (active_l == TILE_R) {
         const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
         #pragma unroll
         for (int l = 0; l < TILE_R; ++l) {
-            const float4 xv = float4(x_tile[size_t(l) * x_lane_stride4 + size_t(k)]);
+            #pragma clang fp contract(off) reassociate(off)
+            const float4 xv = float4(woa_load_bf16x4(x_tile, size_t(l) * x_lane_stride4 + size_t(k)));
             acc[l] += float(wv.x) * xv.x;
             acc[l] += float(wv.y) * xv.y;
             acc[l] += float(wv.z) * xv.z;
@@ -682,7 +1087,8 @@ if (active_l == TILE_R) {
         const float s = woa_decode_e8m0_f(sc_base[size_t(gcol)]);
         const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
         for (int l = 0; l < active_l; ++l) {
-            const float4 xv = float4(x_tile[size_t(l) * x_lane_stride4 + size_t(k)]);
+            #pragma clang fp contract(off) reassociate(off)
+            const float4 xv = float4(woa_load_bf16x4(x_tile, size_t(l) * x_lane_stride4 + size_t(k)));
             acc[l] += float(wv.x) * xv.x;
             acc[l] += float(wv.y) * xv.y;
             acc[l] += float(wv.z) * xv.z;
@@ -690,6 +1096,110 @@ if (active_l == TILE_R) {
         }
     }
 }
+
+#pragma unroll
+for (int l = 0; l < TILE_R; ++l) {
+    #pragma unroll
+    for (ushort sn = 16; sn >= 1; sn >>= 1) {
+        acc[l] += simd_shuffle_down(acc[l], sn);
+    }
+}
+
+if (lid == 0) {
+    const size_t y_lane_stride = size_t(GROUPS) * size_t(N_OUT);
+    const size_t g_col = size_t(g) * size_t(N_OUT) + size_t(base_row);
+    for (int l = 0; l < active_l; ++l) {
+        y[size_t(first_l + l) * y_lane_stride + g_col] = bfloat(acc[l]);
+    }
+}
+)metal";
+
+inline constexpr const char* kWoa8GemvTiledStagedBody = R"metal(
+constexpr int BK4 = (TILE_R <= 24) ? 64 : 32;
+threadgroup bfloat4 x_stage[TILE_R][BK4 + 2];
+
+const int gz = int(threadgroup_position_in_grid.z);
+const int g = gz / N_TILES;
+const int tile_idx = gz - g * N_TILES;
+const int first_l = tile_idx * TILE_R;
+const int active_l = min(TILE_R, W_LANES - first_l);
+const int sg_id = int(simdgroup_index_in_threadgroup);
+const int lid = int(thread_index_in_simdgroup);
+const int tid = int(thread_index_in_threadgroup);
+const int nthreads = SG * 32;
+const int base_row = int(threadgroup_position_in_grid.x) * SG + sg_id;
+const bool valid_row = base_row < N_OUT;
+
+const int k4 = K_IN / 4;
+const int k32 = K_IN / 32;
+const size_t x_lane_stride4 = size_t(GROUPS) * size_t(k4);
+const device bfloat* x_tile =
+    x + (size_t(first_l) * size_t(GROUPS) + size_t(g)) * size_t(K_IN);
+const size_t row0 = size_t(g) * size_t(N_OUT) + size_t(min(base_row, N_OUT));
+const device uint32_t* w_base = (const device uint32_t*)w + row0 * size_t(k4);
+const device uint8_t* sc_base = (const device uint8_t*)sc + row0 * size_t(k32);
+
+float acc[TILE_R];
+#pragma unroll
+for (int l = 0; l < TILE_R; ++l) {
+    acc[l] = 0.0f;
+}
+
+for (int k_tile = 0; k_tile < k4; k_tile += BK4) {
+    const int tile_k4 = min(BK4, k4 - k_tile);
+    const int total_stage = active_l * tile_k4;
+    const int shift = (tile_k4 == 64) ? 6 : 5;
+    const int mask = tile_k4 - 1;
+    for (int idx = tid; idx < total_stage; idx += nthreads) {
+        const int l = idx >> shift;
+        const int col = idx & mask;
+        x_stage[l][col] = woa_load_bf16x4(x_tile, size_t(l) * x_lane_stride4 + size_t(k_tile + col));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_row) {
+        if (active_l == TILE_R) {
+            for (int step = 0; step < (tile_k4 >> 5); ++step) {
+                const int col = step * 32 + lid;
+                const int k = k_tile + col;
+                const int gcol = k >> 3;
+                const uint32_t word = w_base[size_t(k)];
+                const float s = woa_decode_e8m0_f(sc_base[size_t(gcol)]);
+                const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
+                #pragma unroll
+                for (int l = 0; l < TILE_R; ++l) {
+                    #pragma clang fp contract(off) reassociate(off)
+                    const float4 xv = float4(x_stage[l][col]);
+                    acc[l] += float(wv.x) * xv.x;
+                    acc[l] += float(wv.y) * xv.y;
+                    acc[l] += float(wv.z) * xv.z;
+                    acc[l] += float(wv.w) * xv.w;
+                }
+            }
+        } else {
+            for (int step = 0; step < (tile_k4 >> 5); ++step) {
+                const int col = step * 32 + lid;
+                const int k = k_tile + col;
+                const int gcol = k >> 3;
+                const uint32_t word = w_base[size_t(k)];
+                const float s = woa_decode_e8m0_f(sc_base[size_t(gcol)]);
+                const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
+                for (int l = 0; l < active_l; ++l) {
+                    #pragma clang fp contract(off) reassociate(off)
+                    const float4 xv = float4(x_stage[l][col]);
+                    acc[l] += float(wv.x) * xv.x;
+                    acc[l] += float(wv.y) * xv.y;
+                    acc[l] += float(wv.z) * xv.z;
+                    acc[l] += float(wv.w) * xv.w;
+                }
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+if (!valid_row) return;
 
 #pragma unroll
 for (int l = 0; l < TILE_R; ++l) {
@@ -755,12 +1265,22 @@ inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
         kWoa8GemvHeader,
         true);
 
+    static const auto staged_kernel = vf::metal_kernel(
+        "vf_dsv41_woa_q8_to_bf16_gemv_staged",
+        {"x", "w", "sc"},
+        {"y"},
+        kWoa8GemvStagedBody,
+        kWoa8GemvHeader,
+        true);
+
     const Array x_contig = x_wgn.flags().row_contiguous ? x_wgn : mx::contiguous(x_wgn);
     const int lanes = x_contig.shape(0);
     const int groups = x_contig.shape(1);
     const int k = x_contig.shape(2);
     const int n = (w_u32.ndim() == 2) ? (w_u32.shape(0) / groups) : w_u32.shape(1);
-    if (lanes > 16) {
+    const bool staged_wide = woa_staged_wide_enabled();
+    const int single_pass_max = staged_wide ? 32 : 16;
+    if (lanes > single_pass_max) {
         static const auto tiled_kernel = vf::metal_kernel(
             "vf_dsv41_woa_q8_to_bf16_gemv_tiled",
             {"x", "w", "sc"},
@@ -769,12 +1289,21 @@ inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
             kWoa8GemvHeader,
             true);
 
-        constexpr int sg = 2;
-        constexpr int tile_r = 16;
+        static const auto tiled_staged_kernel = vf::metal_kernel(
+            "vf_dsv41_woa_q8_to_bf16_gemv_tiled_staged",
+            {"x", "w", "sc"},
+            {"y"},
+            kWoa8GemvTiledStagedBody,
+            kWoa8GemvHeader,
+            true);
+
+        const int sg = staged_wide ? 8 : 2;
+        const int tile_r = staged_wide ? 32 : 16;
         const int tg_x = (n + sg - 1) / sg;
         const int n_tiles = (lanes + tile_r - 1) / tile_r;
         ++woa8_calls;
-        return tiled_kernel(
+        const auto& active_tiled = staged_wide ? tiled_staged_kernel : tiled_kernel;
+        return active_tiled(
             {x_contig, w_u32, sc_u8},
             {{lanes, groups * n}},
             {mx::bfloat16},
@@ -782,6 +1311,23 @@ inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
             {static_cast<uint32_t>(32 * sg), 1u, 1u},
             {{"SG", sg}, {"TILE_R", tile_r}, {"N_TILES", n_tiles}, {"W_LANES", lanes},
              {"GROUPS", groups}, {"K_IN", k}, {"N_OUT", n}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    if (staged_wide && lanes >= 17) {
+        constexpr int sg = 8;
+        const int rps = (lanes <= 24) ? 2 : 1;
+        const int rows_per_tg = sg * rps;
+        const int tg_x = (n + rows_per_tg - 1) / rows_per_tg;
+        ++woa8_calls;
+        return staged_kernel(
+            {x_contig, w_u32, sc_u8},
+            {{lanes, groups * n}},
+            {mx::bfloat16},
+            {static_cast<uint32_t>(tg_x * 32 * sg), 1u, static_cast<uint32_t>(groups)},
+            {static_cast<uint32_t>(32 * sg), 1u, 1u},
+            {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}, {"GROUPS", groups}, {"K_IN", k}, {"N_OUT", n}},
             std::nullopt,
             false,
             {})[0];

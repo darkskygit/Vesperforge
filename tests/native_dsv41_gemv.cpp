@@ -13,6 +13,8 @@
 //   /tmp/native_dsv41_gemv --bench-w128
 //   /tmp/native_dsv41_gemv --bench-act-quant
 //   /tmp/native_dsv41_gemv --bench-engram-indexer
+//   /tmp/native_dsv41_gemv --bench-woa-staged [csv_path]
+//   /tmp/native_dsv41_gemv --woa-staged-parity
 //   /tmp/native_dsv41_gemv --woa8-diag
 
 #include "deepseek41.hpp"
@@ -2326,6 +2328,423 @@ void run_bench_engram_indexer() {
     }
 }
 
+void test_woa_staged_wide_parity() {
+    const auto check_bf16_bits_or_nan = [](const array& ref_in, const array& got_in, const std::string& label) {
+        auto a = mx::contiguous(mx::astype(ref_in, mx::bfloat16));
+        auto b = mx::contiguous(mx::astype(got_in, mx::bfloat16));
+        mx::eval(a, b);
+        if (a.shape() != b.shape()) {
+            throw std::runtime_error(label + ": shape mismatch");
+        }
+        const auto* pa = reinterpret_cast<const uint16_t*>(a.data<mx::bfloat16_t>());
+        const auto* pb = reinterpret_cast<const uint16_t*>(b.data<mx::bfloat16_t>());
+        for (size_t i = 0; i < a.size(); ++i) {
+            const bool a_nan = ((pa[i] & 0x7F80u) == 0x7F80u) && ((pa[i] & 0x007Fu) != 0);
+            const bool b_nan = ((pb[i] & 0x7F80u) == 0x7F80u) && ((pb[i] & 0x007Fu) != 0);
+            if (a_nan && b_nan) continue;
+            if (pa[i] != pb[i]) {
+                std::fprintf(stderr, "FAIL [%s idx=%zu]: ref=0x%04x got=0x%04x\n",
+                             label.c_str(), i, pa[i], pb[i]);
+                throw std::runtime_error("0-ULP mismatch in " + label);
+            }
+        }
+    };
+
+    const auto make_offset_slice = [](const array& x, int elem_offset) {
+        auto pad = mx::zeros({elem_offset}, mx::bfloat16);
+        auto flat = mx::concatenate({pad, mx::flatten(x)}, 0);
+        auto out = mx::reshape(mx::slice(flat, {elem_offset}, {elem_offset + static_cast<int>(x.size())}), x.shape());
+        mx::eval(out);
+        if (!out.flags().row_contiguous ||
+            reinterpret_cast<uintptr_t>(out.data<mx::bfloat16_t>()) % 8 != static_cast<uintptr_t>((elem_offset * 2) % 8)) {
+            throw std::runtime_error("expected contiguous BF16 slice at requested offset");
+        }
+        return out;
+    };
+
+    // 1. Full width 1..32 plus 33, 48, 64, 127, 128 parity for WOA8 and BF16 (transposed view).
+    {
+        constexpr int groups = 2;
+        constexpr int n = 1031;
+        constexpr int k = 1152;  // k4 = 288, k4 % 64 == 32 tail block
+        auto raw = make_rand_bf16({groups * n, k}, 93101u);
+        auto q = mx::quantize(raw, 32, 8, "mxfp8");
+        auto w_u32 = mx::contiguous(q[0]);
+        auto sc_u8 = mx::contiguous(q[1]);
+        auto w_bf16 = mx::contiguous(
+            mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+        mx::eval(w_u32, sc_u8, w_bf16);
+
+        // Poison allocator cache with qNaN buffers.
+        {
+            std::vector<array> poison;
+            for (int i = 0; i < 6; ++i) {
+                poison.push_back(mx::full({4096, 1024}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+            }
+            mx::eval(poison);
+            mx::synchronize();
+        }
+
+        std::vector<int> widths;
+        for (int w = 1; w <= 32; ++w) widths.push_back(w);
+        for (int w : {33, 48, 64, 127, 128}) widths.push_back(w);
+
+        for (int width : widths) {
+            auto x_gmk = make_rand_bf16({groups, width, k}, 93200u + static_cast<uint64_t>(width));
+            auto x_trans = mx::transpose(x_gmk, {1, 0, 2});
+            mx::eval(x_gmk);
+
+            auto ref = vf::dsv41::woa8_stock_bf16_reference(x_trans, w_bf16, groups, n, k, true);
+            auto got_woa8 = vf::dsv41::bf16_gemv::project_grouped_woa8_wgn(x_trans, w_u32, sc_u8);
+            if (!got_woa8) {
+                throw std::runtime_error("project_grouped_woa8_wgn declined width " + std::to_string(width));
+            }
+            require_zero_diff(compare_bf16(ref, *got_woa8), "woa8_staged_wide_w" + std::to_string(width));
+
+            if (width >= 2) {
+                auto got_bf16 = vf::dsv41::bf16_gemv::project_grouped_wgn(x_trans, w_bf16);
+                if (!got_bf16) {
+                    throw std::runtime_error("project_grouped_wgn declined width " + std::to_string(width));
+                }
+                require_zero_diff(compare_bf16(ref, *got_bf16), "bf16_staged_wide_w" + std::to_string(width));
+            }
+            if (width >= 48) {
+                mx::clear_cache();
+            }
+        }
+    }
+
+    // 2. Tail N_OUT = 1025, 1031, 1039 with K_IN = 1152 across staged single-pass and tiled widths.
+    {
+        for (int tail_n : {1025, 1031, 1039}) {
+            constexpr int groups = 2;
+            constexpr int k = 1152;
+            auto raw = make_rand_bf16({groups * tail_n, k}, 93500u + static_cast<uint64_t>(tail_n));
+            auto q = mx::quantize(raw, 32, 8, "mxfp8");
+            auto w_u32 = mx::contiguous(q[0]);
+            auto sc_u8 = mx::contiguous(q[1]);
+            auto w_bf16 = mx::contiguous(
+                mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+            mx::eval(w_u32, sc_u8, w_bf16);
+            for (int width : {5, 6, 8, 9, 12, 18, 24, 25, 32, 33, 64}) {
+                auto x = mx::reshape(
+                    make_distinct_lanes_bf16(width, groups * k, 93600u + static_cast<uint64_t>(tail_n + width)),
+                    {width, groups, k});
+                mx::eval(x);
+                auto ref = vf::dsv41::woa8_stock_bf16_reference(x, w_bf16, groups, tail_n, k, true);
+                auto got_woa8 = vf::dsv41::bf16_gemv::project_grouped_woa8_wgn(x, w_u32, sc_u8);
+                auto got_bf16 = vf::dsv41::bf16_gemv::project_grouped_wgn(x, w_bf16);
+                if (!got_woa8 || !got_bf16) {
+                    throw std::runtime_error("staged grouped gemv declined tail shape");
+                }
+                require_zero_diff(compare_bf16(ref, *got_woa8),
+                                  "woa8_tail_n" + std::to_string(tail_n) + "_w" + std::to_string(width));
+                require_zero_diff(compare_bf16(ref, *got_bf16),
+                                  "bf16_tail_n" + std::to_string(tail_n) + "_w" + std::to_string(width));
+            }
+        }
+        mx::clear_cache();
+    }
+
+    // 3. 2B (offset=1) and 4B (offset=2) unaligned BF16 slices for both WOA8 and BF16.
+    {
+        constexpr int groups = 2;
+        constexpr int n = 1025;
+        constexpr int k = 1152;
+        auto raw = make_rand_bf16({groups * n, k}, 93701u);
+        auto q = mx::quantize(raw, 32, 8, "mxfp8");
+        auto w_u32 = mx::contiguous(q[0]);
+        auto sc_u8 = mx::contiguous(q[1]);
+        auto w_bf16 = mx::contiguous(
+            mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+        auto w_bf16_off1 = make_offset_slice(w_bf16, 1);
+        auto w_bf16_off2 = make_offset_slice(w_bf16, 2);
+        mx::eval(w_u32, sc_u8, w_bf16);
+
+        for (int width : {4, 6, 12, 24, 32, 33}) {
+            auto x = mx::reshape(make_distinct_lanes_bf16(width, groups * k, 93750u + static_cast<uint64_t>(width)),
+                                 {width, groups, k});
+            mx::eval(x);
+            auto ref = vf::dsv41::woa8_stock_bf16_reference(x, w_bf16, groups, n, k, true);
+            for (int off : {1, 2}) {
+                auto x_off = make_offset_slice(x, off);
+                auto got_woa8 = vf::dsv41::bf16_gemv::project_grouped_woa8_wgn(x_off, w_u32, sc_u8);
+                auto got_bf16 = vf::dsv41::bf16_gemv::project_grouped_wgn(
+                    x_off, off == 1 ? w_bf16_off1 : w_bf16_off2);
+                if (!got_woa8 || !got_bf16) {
+                    throw std::runtime_error("grouped gemv declined unaligned BF16 slice");
+                }
+                require_zero_diff(compare_bf16(ref, *got_woa8),
+                                  "woa8_off" + std::to_string(off) + "_w" + std::to_string(width));
+                require_zero_diff(compare_bf16(ref, *got_bf16),
+                                  "bf16_off" + std::to_string(off) + "_w" + std::to_string(width));
+            }
+        }
+        mx::clear_cache();
+    }
+
+    // 4. Single-lane injection of qNaN, +Inf, -Inf, -0.0f, and BF16 subnormal: zero cross-lane contamination.
+    {
+        constexpr int groups = 2;
+        constexpr int n = 1024;
+        constexpr int k = 1024;
+        auto raw = make_rand_bf16({groups * n, k}, 93801u);
+        auto q = mx::quantize(raw, 32, 8, "mxfp8");
+        auto w_u32 = mx::contiguous(q[0]);
+        auto sc_u8 = mx::contiguous(q[1]);
+        auto w_bf16 = mx::contiguous(
+            mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+        mx::eval(w_u32, sc_u8, w_bf16);
+
+        const uint16_t special_bits[] = {0x7FC0u, 0x7F80u, 0xFF80u, 0x8000u, 0x0001u};
+        for (int width : {6, 24, 32, 33}) {
+            auto x = mx::reshape(make_distinct_lanes_bf16(width, groups * k, 93850u + static_cast<uint64_t>(width)),
+                                 {width, groups, k});
+            mx::eval(x);
+            std::vector<uint16_t> x_bits(x.size());
+            std::memcpy(x_bits.data(), x.data<mx::bfloat16_t>(), x.nbytes());
+            const int poison_lane = width / 2;
+            const size_t lane_elems = static_cast<size_t>(groups) * k;
+            for (size_t s = 0; s < 5; ++s) {
+                x_bits[static_cast<size_t>(poison_lane) * lane_elems + s * 37u] = special_bits[s];
+            }
+            auto buf = mx::allocator::malloc(x_bits.size() * sizeof(uint16_t));
+            std::memcpy(buf.buffer().raw_ptr(), x_bits.data(), x_bits.size() * sizeof(uint16_t));
+            array x_poison(std::move(buf), {width, groups, k}, mx::bfloat16);
+
+            auto ref = vf::dsv41::woa8_stock_bf16_reference(x_poison, w_bf16, groups, n, k, true);
+            auto got_woa8 = vf::dsv41::bf16_gemv::project_grouped_woa8_wgn(x_poison, w_u32, sc_u8);
+            auto got_bf16 = vf::dsv41::bf16_gemv::project_grouped_wgn(x_poison, w_bf16);
+            if (!got_woa8 || !got_bf16) {
+                throw std::runtime_error("grouped gemv declined special-value lane test");
+            }
+            check_bf16_bits_or_nan(ref, *got_woa8, "woa8_special_lane_w" + std::to_string(width));
+            check_bf16_bits_or_nan(ref, *got_bf16, "bf16_special_lane_w" + std::to_string(width));
+            // Verify every non-injected lane matches reference bit-for-bit with zero NaN leakage.
+            for (int l = 0; l < width; ++l) {
+                if (l == poison_lane) continue;
+                auto ref_l = mx::slice(ref, {l, 0}, {l + 1, groups * n});
+                auto woa8_l = mx::slice(*got_woa8, {l, 0}, {l + 1, groups * n});
+                auto bf16_l = mx::slice(*got_bf16, {l, 0}, {l + 1, groups * n});
+                require_zero_diff(compare_bf16(ref_l, woa8_l),
+                                  "woa8_clean_lane_w" + std::to_string(width) + "_l" + std::to_string(l));
+                require_zero_diff(compare_bf16(ref_l, bf16_l),
+                                  "bf16_clean_lane_w" + std::to_string(width) + "_l" + std::to_string(l));
+            }
+        }
+        mx::clear_cache();
+    }
+
+    // 5. VESPERFORGE_DSV41_WOA_STAGED_WIDE=0 fallback toggle 0-ULP parity.
+    {
+        constexpr int groups = 2;
+        constexpr int n = 1025;
+        constexpr int k = 1152;
+        auto raw = make_rand_bf16({groups * n, k}, 93901u);
+        auto q = mx::quantize(raw, 32, 8, "mxfp8");
+        auto w_u32 = mx::contiguous(q[0]);
+        auto sc_u8 = mx::contiguous(q[1]);
+        auto w_bf16 = mx::contiguous(
+            mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+        mx::eval(w_u32, sc_u8, w_bf16);
+
+        for (int width : {4, 6, 12, 18, 24, 32, 33}) {
+            auto x = mx::reshape(make_distinct_lanes_bf16(width, groups * k, 93950u + static_cast<uint64_t>(width)),
+                                 {width, groups, k});
+            mx::eval(x);
+            auto ref = vf::dsv41::woa8_stock_bf16_reference(x, w_bf16, groups, n, k, true);
+
+            setenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE", "0", 1);
+            if (vf::dsv41::bf16_gemv::woa_staged_wide_enabled()) {
+                unsetenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE");
+                throw std::runtime_error("VESPERFORGE_DSV41_WOA_STAGED_WIDE=0 did not disable staged path");
+            }
+            auto got_woa8_off = vf::dsv41::bf16_gemv::project_grouped_woa8_wgn(x, w_u32, sc_u8);
+            auto got_bf16_off = vf::dsv41::bf16_gemv::project_grouped_wgn(x, w_bf16);
+            unsetenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE");
+            if (!got_woa8_off || !got_bf16_off) {
+                throw std::runtime_error("fallback grouped gemv declined valid shape");
+            }
+            require_zero_diff(compare_bf16(ref, *got_woa8_off), "woa8_fallback_w" + std::to_string(width));
+            require_zero_diff(compare_bf16(ref, *got_bf16_off), "bf16_fallback_w" + std::to_string(width));
+        }
+        mx::clear_cache();
+    }
+
+    std::puts("PASS [woa_staged_wide_parity]: W=1..32,33,48,64,127,128 + tail + 2B/4B slices + special lanes + env fallback 0-ULP");
+}
+
+void run_bench_woa_staged(const std::string& csv_path) {
+    constexpr int g = 8;
+    constexpr int n = 1024;
+    constexpr int k = 4096;
+    constexpr int layers = 40;
+    constexpr int abba_rounds = 8;
+
+    FILE* csv = nullptr;
+    if (!csv_path.empty()) {
+        csv = std::fopen(csv_path.c_str(), "w");
+        if (!csv) {
+            throw std::runtime_error("failed to open CSV output path: " + csv_path);
+        }
+        std::fprintf(csv, "kind,lanes,a_40l_ms,b_40l_ms,speedup_pct,time_delta_pct,max_ulp,peak_a_bytes,peak_b_bytes,delta_peak_bytes\n");
+    }
+
+    const auto median_of = [](std::vector<double> vals) {
+        std::sort(vals.begin(), vals.end());
+        const size_t m = vals.size();
+        return (m % 2 == 1) ? vals[m / 2] : 0.5 * (vals[m / 2 - 1] + vals[m / 2]);
+    };
+
+    std::printf("\n=== Grouped WOA8/BF16 40-layer ring 8xABBA benchmark (G=%d, N=%d, K=%d) ===\n", g, n, k);
+    std::printf("%-6s %5s %10s %10s %10s %10s %7s %12s\n",
+                "kind", "lanes", "A_40L_ms", "B_40L_ms", "speedup%", "delta%", "max_ulp", "dPeak_B");
+    std::fflush(stdout);
+
+    auto measure_cell = [&](const char* kind, int lanes, const std::function<array(int)>& run_layer) {
+        // Warmup A and B pipelines and verify 0-ULP parity on layer 0.
+        setenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE", "0", 1);
+        auto out_a0 = run_layer(0);
+        mx::eval(out_a0);
+        (void)bench_gpu_us(run_layer, layers, 1, 1);
+
+        setenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE", "1", 1);
+        auto out_b0 = run_layer(0);
+        mx::eval(out_b0);
+        (void)bench_gpu_us(run_layer, layers, 1, 1);
+
+        const auto diff = compare_bf16(out_a0, out_b0);
+        mx::synchronize();
+        mx::clear_cache();
+
+        // Measure peak memory for A and B cleanly.
+        setenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE", "0", 1);
+        mx::reset_peak_memory();
+        {
+            std::vector<array> outs;
+            outs.reserve(layers);
+            for (int r = 0; r < layers; ++r) outs.push_back(run_layer(r));
+            mx::eval(outs);
+        }
+        mx::synchronize();
+        const size_t peak_a = mx::get_peak_memory();
+        mx::clear_cache();
+
+        setenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE", "1", 1);
+        mx::reset_peak_memory();
+        {
+            std::vector<array> outs;
+            outs.reserve(layers);
+            for (int r = 0; r < layers; ++r) outs.push_back(run_layer(r));
+            mx::eval(outs);
+        }
+        mx::synchronize();
+        const size_t peak_b = mx::get_peak_memory();
+        mx::clear_cache();
+
+        // 8xABBA interleaved timing (16 samples each).
+        std::vector<double> samples_a;
+        std::vector<double> samples_b;
+        samples_a.reserve(abba_rounds * 2);
+        samples_b.reserve(abba_rounds * 2);
+        const int order[4] = {0, 1, 1, 0};
+        for (int round = 0; round < abba_rounds; ++round) {
+            for (int slot = 0; slot < 4; ++slot) {
+                const bool is_b = (order[slot] == 1);
+                setenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE", is_b ? "1" : "0", 1);
+                const double us_per_layer = bench_gpu_us(run_layer, layers, 0, 1);
+                const double ms_40l = us_per_layer * static_cast<double>(layers) / 1000.0;
+                if (is_b) {
+                    samples_b.push_back(ms_40l);
+                } else {
+                    samples_a.push_back(ms_40l);
+                }
+            }
+        }
+        unsetenv("VESPERFORGE_DSV41_WOA_STAGED_WIDE");
+
+        const double a_ms = median_of(samples_a);
+        const double b_ms = median_of(samples_b);
+        const double speedup_pct = (a_ms / b_ms - 1.0) * 100.0;
+        const double time_delta_pct = (b_ms - a_ms) / a_ms * 100.0;
+        const int64_t delta_peak = static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_a);
+
+        std::printf("%-6s %5d %10.3f %10.3f %+9.2f%% %+9.2f%% %7d %+12lld\n",
+                    kind, lanes, a_ms, b_ms, speedup_pct, time_delta_pct,
+                    diff.max_ulp, static_cast<long long>(delta_peak));
+        std::fflush(stdout);
+        if (csv) {
+            std::fprintf(csv, "%s,%d,%.6f,%.6f,%.4f,%.4f,%d,%zu,%zu,%lld\n",
+                         kind, lanes, a_ms, b_ms, speedup_pct, time_delta_pct,
+                         diff.max_ulp, peak_a, peak_b, static_cast<long long>(delta_peak));
+            std::fflush(csv);
+        }
+    };
+
+    // 1. WOA8 40-layer non-repeating ring (1.384 GB total).
+    {
+        std::vector<array> ws;
+        std::vector<array> scs;
+        ws.reserve(layers);
+        scs.reserve(layers);
+        for (int r = 0; r < layers; ++r) {
+            auto raw = make_rand_bf16({g * n, k}, 94000u + static_cast<uint64_t>(r));
+            auto q = mx::quantize(raw, 32, 8, "mxfp8");
+            auto w = mx::contiguous(q[0]);
+            auto sc = mx::contiguous(q[1]);
+            mx::eval(w, sc);
+            ws.push_back(std::move(w));
+            scs.push_back(std::move(sc));
+        }
+        mx::synchronize();
+        mx::clear_cache();
+
+        for (int lanes : {1, 4, 6, 12, 18, 24, 32}) {
+            auto x = mx::reshape(make_distinct_lanes_bf16(lanes, g * k, 94100u + static_cast<uint64_t>(lanes)),
+                                 {lanes, g, k});
+            mx::eval(x);
+            measure_cell("WOA8", lanes, [&](int i) {
+                const int idx = i % layers;
+                return *vf::dsv41::bf16_gemv::project_grouped_woa8_wgn(x, ws[idx], scs[idx]);
+            });
+        }
+        ws.clear();
+        scs.clear();
+        mx::synchronize();
+        mx::clear_cache();
+    }
+
+    // 2. BF16 40-layer non-repeating ring (2.684 GB total).
+    {
+        std::vector<array> ws;
+        ws.reserve(layers);
+        for (int r = 0; r < layers; ++r) {
+            auto w = make_rand_bf16({g * n, k}, 94200u + static_cast<uint64_t>(r));
+            mx::eval(w);
+            ws.push_back(std::move(w));
+        }
+        mx::synchronize();
+        mx::clear_cache();
+
+        for (int lanes : {6, 24}) {
+            auto x = mx::reshape(make_distinct_lanes_bf16(lanes, g * k, 94300u + static_cast<uint64_t>(lanes)),
+                                 {lanes, g, k});
+            mx::eval(x);
+            measure_cell("BF16", lanes, [&](int i) {
+                const int idx = i % layers;
+                return *vf::dsv41::bf16_gemv::project_grouped_wgn(x, ws[idx]);
+            });
+        }
+        ws.clear();
+        mx::synchronize();
+        mx::clear_cache();
+    }
+
+    if (csv) {
+        std::fclose(csv);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2343,6 +2762,20 @@ int main(int argc, char** argv) {
             const std::string_view arg(argv[i]);
             if (arg == "--bench-engram-indexer") {
                 run_bench_engram_indexer();
+                return 0;
+            } else if (arg == "--bench-woa-staged") {
+                std::string csv_path;
+                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                    csv_path = argv[++i];
+                }
+                run_bench_woa_staged(csv_path);
+                return 0;
+            } else if (arg == "--woa-staged-parity") {
+                test_bf16_woa_grouped_parity();
+                test_woa8_special_codes_parity();
+                test_woa8_tail_and_nan_pool_parity();
+                test_woa8_dispatch_full_range_parity();
+                test_woa_staged_wide_parity();
                 return 0;
             } else if (arg == "--bench-bf16") {
                 bench_bf16 = true;
@@ -2376,6 +2809,7 @@ int main(int argc, char** argv) {
         test_woa8_special_codes_parity();
         test_woa8_tail_and_nan_pool_parity();
         test_woa8_dispatch_full_range_parity();
+        test_woa_staged_wide_parity();
         test_act_quant_simd_parity();
         if (bench_bf16) {
             run_bench_bf16();
