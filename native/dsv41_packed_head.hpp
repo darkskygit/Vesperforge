@@ -23,6 +23,13 @@ inline bool enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Use direct narrow loads, multi-tile staging, and 256-thread groups up to 16 lanes in SIMT by default.
+// Keep 512-thread single-row groups above 16 lanes. Set VESPERFORGE_PACKED_HEAD_SIMT_FAST=0 for stock SIMT.
+inline bool simt_fast_enabled() {
+    const char* env = std::getenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 struct PackedHead {
     Array blocks;
     Array rare_at;
@@ -212,57 +219,108 @@ inline Array simt(const PackedHead& packed, const Array& x, mx::Dtype out_dtype 
             rare_mask |= uint(at[row + r] != at[row + r + 1]) << r;
         }
         float acc[RPS][W_LANES] = {};
-        threadgroup bfloat4 x_smem[W_LANES * 32];
         const uint local_row = row % 32;
         const device uchar* tile = blocks + size_t(row / 32) * (k / 128) * 6144;
-        for (uint kb = 0; kb < k; kb += 128, tile += 6144) {
-            // A contiguous BF16 view may start at any two-byte offset.
-            #pragma unroll
-            for (uint i = thread_position_in_threadgroup.x; i < W_LANES * 32; i += SG * 32) {
-                const uint m = i / 32;
-                x_smem[i] = !TILED || m < active
-                    ? bfloat4(x_tile[size_t(m) * k4 + kb / 4 + i % 32])
-                    : bfloat4(0);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            bfloat4 wv[RPS];
-            if (rare_mask == 0) {
-                #pragma unroll
-                for (uint r = 0; r < RPS; ++r) {
-                    wv[r] = as_type<bfloat4>(packed_head_bits(packed_head_codes(tile, local_row + r, 4 * lane), base));
-                }
-            } else {
-                #pragma unroll
-                for (uint r = 0; r < RPS; ++r) {
-                    const ushort4 code = packed_head_codes(tile, local_row + r, 4 * lane);
-                    ushort4 bits = packed_head_bits(code, base);
-                    if ((rare_mask & (1u << r)) && any(code == 0)) {
-                        bits = packed_head_restore(bits, code, kb + 4 * lane, at[row + r],
-                                                   at[row + r + 1], cols, rare);
+        if constexpr (STAGE_TILES == 0) {
+            for (uint kb = 0; kb < k; kb += 128, tile += 6144) {
+                bfloat4 wv[RPS];
+                if (rare_mask == 0) {
+                    #pragma unroll
+                    for (uint r = 0; r < RPS; ++r) {
+                        wv[r] = as_type<bfloat4>(packed_head_bits(packed_head_codes(tile, local_row + r, 4 * lane), base));
                     }
-                    wv[r] = as_type<bfloat4>(bits);
+                } else {
+                    #pragma unroll
+                    for (uint r = 0; r < RPS; ++r) {
+                        const ushort4 code = packed_head_codes(tile, local_row + r, 4 * lane);
+                        ushort4 bits = packed_head_bits(code, base);
+                        if ((rare_mask & (1u << r)) && any(code == 0)) {
+                            bits = packed_head_restore(bits, code, kb + 4 * lane, at[row + r],
+                                                       at[row + r + 1], cols, rare);
+                        }
+                        wv[r] = as_type<bfloat4>(bits);
+                    }
+                }
+                // A contiguous BF16 view may start at any two-byte offset.
+                #pragma unroll
+                for (uint m = 0; m < W_LANES; ++m) {
+                    const float4 xv = (!TILED || m < active)
+                        ? float4(bfloat4(x_tile[size_t(m) * k4 + kb / 4 + lane]))
+                        : float4(0.0f);
+                    #pragma unroll
+                    for (uint r = 0; r < RPS; ++r) {
+                        if constexpr (FP32) {
+                            const float4 w = float4(wv[r]);
+                            acc[r][m] += xv.x * w.x;
+                            acc[r][m] += xv.y * w.y;
+                            acc[r][m] += xv.z * w.z;
+                            acc[r][m] += xv.w * w.w;
+                        } else {
+                            acc[r][m] += wv[r].x * xv.x;
+                            acc[r][m] += wv[r].y * xv.y;
+                            acc[r][m] += wv[r].z * xv.z;
+                            acc[r][m] += wv[r].w * xv.w;
+                        }
+                    }
                 }
             }
-            #pragma unroll
-            for (uint m = 0; m < W_LANES; ++m) {
-                const float4 xv = float4(x_smem[m * 32 + lane]);
+        } else {
+            constexpr uint stage_vec4 = STAGE_TILES * 32;
+            threadgroup bfloat4 x_smem[W_LANES * stage_vec4];
+            for (uint kb0 = 0; kb0 < k; kb0 += STAGE_TILES * 128) {
+                const uint valid_vec4 = min(stage_vec4, k4 - kb0 / 4);
+                // A contiguous BF16 view may start at any two-byte offset.
                 #pragma unroll
-                for (uint r = 0; r < RPS; ++r) {
-                    if constexpr (FP32) {
-                        const float4 w = float4(wv[r]);
-                        acc[r][m] += xv.x * w.x;
-                        acc[r][m] += xv.y * w.y;
-                        acc[r][m] += xv.z * w.z;
-                        acc[r][m] += xv.w * w.w;
+                for (uint i = thread_position_in_threadgroup.x; i < W_LANES * stage_vec4; i += SG * 32) {
+                    const uint m = i / stage_vec4;
+                    const uint c4 = i % stage_vec4;
+                    x_smem[i] = ((!TILED || m < active) && c4 < valid_vec4)
+                        ? bfloat4(x_tile[size_t(m) * k4 + kb0 / 4 + c4])
+                        : bfloat4(0);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint s = 0; s < STAGE_TILES && kb0 + s * 128 < k; ++s, tile += 6144) {
+                    const uint kb = kb0 + s * 128;
+                    bfloat4 wv[RPS];
+                    if (rare_mask == 0) {
+                        #pragma unroll
+                        for (uint r = 0; r < RPS; ++r) {
+                            wv[r] = as_type<bfloat4>(packed_head_bits(packed_head_codes(tile, local_row + r, 4 * lane), base));
+                        }
                     } else {
-                        acc[r][m] += wv[r].x * xv.x;
-                        acc[r][m] += wv[r].y * xv.y;
-                        acc[r][m] += wv[r].z * xv.z;
-                        acc[r][m] += wv[r].w * xv.w;
+                        #pragma unroll
+                        for (uint r = 0; r < RPS; ++r) {
+                            const ushort4 code = packed_head_codes(tile, local_row + r, 4 * lane);
+                            ushort4 bits = packed_head_bits(code, base);
+                            if ((rare_mask & (1u << r)) && any(code == 0)) {
+                                bits = packed_head_restore(bits, code, kb + 4 * lane, at[row + r],
+                                                           at[row + r + 1], cols, rare);
+                            }
+                            wv[r] = as_type<bfloat4>(bits);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint m = 0; m < W_LANES; ++m) {
+                        const float4 xv = float4(x_smem[m * stage_vec4 + s * 32 + lane]);
+                        #pragma unroll
+                        for (uint r = 0; r < RPS; ++r) {
+                            if constexpr (FP32) {
+                                const float4 w = float4(wv[r]);
+                                acc[r][m] += xv.x * w.x;
+                                acc[r][m] += xv.y * w.y;
+                                acc[r][m] += xv.z * w.z;
+                                acc[r][m] += xv.w * w.w;
+                            } else {
+                                acc[r][m] += wv[r].x * xv.x;
+                                acc[r][m] += wv[r].y * xv.y;
+                                acc[r][m] += wv[r].z * xv.z;
+                                acc[r][m] += wv[r].w * xv.w;
+                            }
+                        }
                     }
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         #pragma unroll
         for (uint r = 0; r < RPS; ++r) {
@@ -285,16 +343,20 @@ inline Array simt(const PackedHead& packed, const Array& x, mx::Dtype out_dtype 
         )metal", decode_header, true);
     const int rows = x.shape(0);
     const int lanes = std::min(rows, 32);
-    const int sg = lanes <= 8 ? 8 : 16;
     const bool fp32 = out_dtype == mx::float32;
-    const int pair_limit = fp32 ? 15 : 16;
-    const int rps = lanes <= 8 ? 4 : lanes <= pair_limit ? 2 : 1;
+    const bool fast = simt_fast_enabled();
+    const int sg = fast ? (lanes <= 16 ? 8 : 16) : (lanes <= 8 ? 8 : 16);
+    const int rps = fast
+        ? (lanes <= 8 ? 4 : (lanes <= 16 ? 2 : 1))
+        : (lanes <= 8 ? 4 : (lanes <= (fp32 ? 15 : 16) ? 2 : 1));
+    const int stage_tiles = !fast ? 1 : (lanes <= 4 ? 0 : (lanes <= 12 ? 4 : (lanes <= 24 ? 2 : 1)));
     return kernel({x, packed.blocks, packed.rare_at, packed.rare_col, packed.rare_bits,
                    packed.params}, {{rows, packed.n}}, {out_dtype},
                   {uint32_t(packed.n / (sg * rps) * sg * 32), 1u,
                    uint32_t((rows + lanes - 1) / lanes)}, {uint32_t(sg * 32), 1u, 1u},
                   {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}, {"TILED", rows > lanes},
-                   {"FP32", fp32}, {"Out", out_dtype}}, std::nullopt, false, {})[0];
+                   {"FP32", fp32}, {"STAGE_TILES", stage_tiles}, {"Out", out_dtype}},
+                  std::nullopt, false, {})[0];
 }
 
 inline Array nax(const PackedHead& packed, const Array& x, mx::Dtype out_dtype = mx::float32) {

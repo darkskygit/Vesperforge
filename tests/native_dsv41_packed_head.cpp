@@ -409,6 +409,40 @@ void parity() {
             }
         }
     }
+    for (const int tail_k : {128, 256, 384}) {
+        constexpr int tail_n = 256;
+        const auto tail_w = fixture(tail_n, tail_k, true);
+        const auto tail_in = fixture(33, tail_k, false);
+        const auto tail_packed = head::pack(tail_w).value();
+        for (int rows = 1; rows <= 33; ++rows) {
+            const auto tx = mx::slice(tail_in, {0, 0}, {rows, tail_k});
+            const auto ref_fp32 = vf::bailing::dense_linear_exact_metal(tx, tail_w, mx::float32);
+            setenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST", "0", 1);
+            const auto base_bf16 = head::simt(tail_packed, tx, mx::bfloat16);
+            const auto base_fp32 = head::simt(tail_packed, tx, mx::float32);
+            setenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST", "1", 1);
+            const auto fast_bf16 = head::simt(tail_packed, tx, mx::bfloat16);
+            const auto fast_fp32 = head::simt(tail_packed, tx, mx::float32);
+            unsetenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST");
+            same_bits(base_bf16, fast_bf16, "staged SIMT changed BF16 tail bits");
+            same_bits(ref_fp32, base_fp32, "stock SIMT changed FP32 tail bits");
+            same_bits(ref_fp32, fast_fp32, "staged SIMT changed FP32 tail bits");
+        }
+    }
+    for (const int tail_k : {1152, 1280, 1408}) {
+        constexpr int tail_n = 1024;
+        const auto tail_w = fixture(tail_n, tail_k, true);
+        const auto tail_in = fixture(24, tail_k, false);
+        const auto tail_packed = head::pack(tail_w).value();
+        for (const int rows : {1, 4, 6, 12, 16, 18, 24}) {
+            const auto tx = mx::slice(tail_in, {0, 0}, {rows, tail_k});
+            const auto ref_bf16 = stock_project(tx, tail_w);
+            setenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST", "1", 1);
+            const auto fast_bf16 = head::simt(tail_packed, tx, mx::bfloat16);
+            unsetenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST");
+            same_bits(ref_bf16, fast_bf16, "staged SIMT changed BF16 stock_project tail bits");
+        }
+    }
     std::puts("PackedHead parity passed");
 }
 
@@ -465,12 +499,86 @@ void bench() {
     }
 }
 
+void bench_simt() {
+    struct BenchGroup {
+        const char* tag;
+        int n;
+        int k;
+        mx::Dtype dtype;
+        std::vector<int> rows;
+    };
+    const std::vector<BenchGroup> groups{
+        {"vocab129k_k5120_bf16", 129280, 5120, mx::bfloat16, {1, 4, 6, 12, 18, 24}},
+        {"vocab248k_k2048_bf16", 248320, 2048, mx::bfloat16, {1, 4, 16}},
+        {"vocab157k_k5120_fp32", 157184, 5120, mx::float32, {16}},
+    };
+    setenv("VESPERFORGE_DSV41_PACKED_HEAD", "1", 1);
+    std::puts("cell,n,k,dtype,rows,arm_a_ms,arm_b_ms,speedup,change_pct,delta_peak_bytes");
+    for (const auto& g : groups) {
+        const auto weight = fixture(g.n, g.k, true);
+        const auto packed = head::pack(weight).value();
+        for (const int rows : g.rows) {
+            const auto x = fixture(rows, g.k, false);
+            mx::eval(x);
+            setenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST", "0", 1);
+            const auto ref = head::simt(packed, x, g.dtype);
+            mx::eval(ref);
+            setenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST", "1", 1);
+            const auto cand = head::simt(packed, x, g.dtype);
+            mx::eval(cand);
+            same_bits(ref, cand, "SIMT A/B output mismatch");
+
+            mx::synchronize();
+            setenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST", "0", 1);
+            mx::reset_peak_memory();
+            {
+                auto out = head::simt(packed, x, g.dtype);
+                mx::eval(out);
+            }
+            mx::synchronize();
+            const size_t peak_a = mx::get_peak_memory();
+
+            setenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST", "1", 1);
+            mx::reset_peak_memory();
+            {
+                auto out = head::simt(packed, x, g.dtype);
+                mx::eval(out);
+            }
+            mx::synchronize();
+            const size_t peak_b = mx::get_peak_memory();
+            const int64_t delta_peak = int64_t(peak_b) - int64_t(peak_a);
+
+            std::array<std::vector<double>, 2> samples;
+            for (int cycle = 0; cycle < 8; ++cycle) {
+                for (const int lane : {0, 1, 1, 0}) {
+                    setenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST", lane == 0 ? "0" : "1", 1);
+                    const auto start = std::chrono::steady_clock::now();
+                    auto out = head::simt(packed, x, g.dtype);
+                    mx::eval(out);
+                    const auto end = std::chrono::steady_clock::now();
+                    samples[lane].push_back(
+                        std::chrono::duration<double, std::milli>(end - start).count());
+                }
+            }
+            const double a = median(samples[0]);
+            const double b = median(samples[1]);
+            const char* dtype_name = g.dtype == mx::float32 ? "fp32" : "bf16";
+            std::printf("%s_r%d,%d,%d,%s,%d,%.4f,%.4f,%.4f,%+.2f,%lld\n",
+                        g.tag, rows, g.n, g.k, dtype_name, rows, a, b, a / b,
+                        (a / b - 1.0) * 100.0, static_cast<long long>(delta_peak));
+            std::fflush(stdout);
+        }
+    }
+    unsetenv("VESPERFORGE_PACKED_HEAD_SIMT_FAST");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::gpu);
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--bench") bench();
+        else if (argc == 2 && std::string_view(argv[1]) == "--bench-simt") bench_simt();
         else {
             parity();
             non_trellis();
