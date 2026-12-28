@@ -3323,6 +3323,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_prefill_int8;
     uint64_t saved_trellis_prefill_int8_preunpack;
     uint64_t saved_trellis_rms_norm_rot512;
+    uint64_t saved_trellis_grouped_rotate_8x1024;
     uint64_t saved_moe_w2_union;
     uint64_t saved_moe_w2_compact;
     decltype(moe_gate_four_row_calls) saved_gate_four_row;
@@ -3355,6 +3356,7 @@ struct RestorePrewarmCalls {
           saved_trellis_prefill_int8(trellis::prefill_int8_calls),
           saved_trellis_prefill_int8_preunpack(trellis::prefill_int8_preunpack_calls),
           saved_trellis_rms_norm_rot512(trellis::rms_norm_rot512_hits.load(std::memory_order_relaxed)),
+          saved_trellis_grouped_rotate_8x1024(trellis::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed)),
           saved_moe_w2_union(moe_fused::w2_union_calls),
           saved_moe_w2_compact(moe_fused::w2_compact_calls),
           saved_gate_four_row(moe_gate_four_row_calls),
@@ -3389,6 +3391,7 @@ struct RestorePrewarmCalls {
         trellis::prefill_int8_calls = saved_trellis_prefill_int8;
         trellis::prefill_int8_preunpack_calls = saved_trellis_prefill_int8_preunpack;
         trellis::rms_norm_rot512_hits.store(saved_trellis_rms_norm_rot512, std::memory_order_relaxed);
+        trellis::grouped_rotate_8x1024_hits.store(saved_trellis_grouped_rotate_8x1024, std::memory_order_relaxed);
         moe_gate_four_row_calls = saved_gate_four_row;
         moe_gate_single_pass_calls = saved_gate_single_pass;
         ragged_ratio0_batch_calls().store(saved_ragged_ratio0, std::memory_order_relaxed);
@@ -4219,6 +4222,17 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                             roots.push_back(trellis::dense_prefill_nax(*proj, rotated, rows, true));
                         }
                     }
+                    if (proj->k == 8192 && trellis::grouped_rotate_enabled()) {
+                        const Array grouped_x = mx::reshape(
+                            mx::transpose(mx::reshape(zeros_for(32, 8192), {8, 32, 1024}), {1, 0, 2}),
+                            {32, 8192});
+                        auto rotated_g = trellis::rotate(*proj, grouped_x);
+                        for (auto& out : rotated_g) roots.push_back(std::move(out));
+                        if (trellis::prefill_int8_should_run(*proj)) {
+                            auto quant_g = trellis::rotate_quant_g128(*proj, grouped_x);
+                            for (auto& out : quant_g) roots.push_back(std::move(out));
+                        }
+                    }
                 } else {
                     roots.push_back(trellis::dense_prefill_exact(*proj, zeros_for(25, proj->k)));
                 }
@@ -4313,9 +4327,9 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 }
             }
         }
-        if (has_nax && cfg.q_lora_rank == 1536) {
-            std::set<std::pair<mx::Dtype, bool>> warmed_q_norm_rot512;
-            std::set<std::tuple<mx::Dtype, TrellisCode, int, int>> warmed_narrow_q_norm_rot512;
+        if (has_nax && (cfg.q_lora_rank == 1536 || cfg.q_lora_rank == 1280)) {
+            std::set<std::tuple<mx::Dtype, bool, int, int>> warmed_q_norm_rot512;
+            std::set<std::tuple<mx::Dtype, TrellisCode, int, int, int, int>> warmed_narrow_q_norm_rot512;
             for (int layer = 0; layer < cfg.num_layers; ++layer) {
                 const std::string ap = model.layer_key(layer) + ".attn";
                 const auto* wq_b_tr = weights.trellis_linear(ap + ".wq_b");
@@ -4327,22 +4341,30 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 const Array& q_norm_w = weights.get(ap + ".q_norm.weight");
                 auto warm_q_norm_rot512 = [&](int rows) {
                     if (auto fused = trellis::try_rms_norm_project_512(
-                            wq_b_tr, idx_wq_b_tr, zeros_for(rows, 1536), q_norm_w, cfg.norm_eps,
+                            wq_b_tr, idx_wq_b_tr, zeros_for(rows, wq_b_tr->k), q_norm_w, cfg.norm_eps,
                             is_idx && idx_wq_b_tr == nullptr)) {
                         if (fused->normed) roots.push_back(std::move(*fused->normed));
                         roots.push_back(std::move(fused->primary));
                         if (fused->sibling) roots.push_back(std::move(*fused->sibling));
                     }
                 };
-                if (idx_wq_b_tr && wq_b_tr->rot_in == 512 && q_norm_w.size() >= 8 &&
+                const bool supported_rot = (wq_b_tr->rot_in == 512 || wq_b_tr->rot_in == 256);
+                if (idx_wq_b_tr && supported_rot && q_norm_w.size() >= 8 &&
                     wq_b_tr->code == idx_wq_b_tr->code &&
                     trellis::same_input_signs(*wq_b_tr, *idx_wq_b_tr) &&
                     warmed_narrow_q_norm_rot512.emplace(q_norm_w.dtype(), wq_b_tr->code,
+                                                       wq_b_tr->k, wq_b_tr->rot_in,
                                                        wq_b_tr->n, idx_wq_b_tr->n).second) {
-                    for (int rows : {1, 3, 6, 16}) warm_q_norm_rot512(rows);
+                    if (wq_b_tr->rot_in == 256) {
+                        for (int rows : {6, 16}) warm_q_norm_rot512(rows);
+                    } else {
+                        for (int rows : {1, 3, 6, 16}) warm_q_norm_rot512(rows);
+                    }
                 }
-                if (warmed_q_norm_rot512.emplace(q_norm_w.dtype(), need_normed_fallback).second) {
-                    warm_q_norm_rot512(24);
+                if (supported_rot &&
+                    warmed_q_norm_rot512.emplace(q_norm_w.dtype(), need_normed_fallback,
+                                                 wq_b_tr->k, wq_b_tr->rot_in).second) {
+                    for (int rows : {16, 24, 33}) warm_q_norm_rot512(rows);
                 }
             }
         }

@@ -90,6 +90,30 @@ template <typename Signs>
 inline float with_sign(float v, Signs signs, int i) {
     return as_type<float>(as_type<uint>(v) ^ (((signs[i / 32] >> (i % 32)) & 1u) << 31));
 }
+
+template <typename X>
+inline vec<X, 4> trellis_load_in4(const device X* x, size_t m, size_t col, size_t k, size_t rows_n) {
+#ifdef VF_TRELLIS_GROUPED_8X1024
+    (void)k;
+    const size_t off = (((col >> 10) * rows_n + m) << 10) + (col & 1023u);
+#else
+    (void)rows_n;
+    const size_t off = m * k + col;
+#endif
+    return vec<X, 4>(*(const device packed_vec<X, 4>*)(x + off));
+}
+
+template <typename X>
+inline float trellis_load_in1(const device X* x, size_t m, size_t col, size_t k, size_t rows_n) {
+#ifdef VF_TRELLIS_GROUPED_8X1024
+    (void)k;
+    const size_t off = (((col >> 10) * rows_n + m) << 10) + (col & 1023u);
+#else
+    (void)rows_n;
+    const size_t off = m * k + col;
+#endif
+    return float(x[off]);
+}
 )metal";
 
 inline constexpr auto rotate_source = R"metal(
@@ -116,7 +140,6 @@ inline constexpr auto rotate_source = R"metal(
         const device X* in = x + source * (DN ? 2 * K : K) + first;
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
-        const device X* in = x + m * K + first;
         const auto mask = signs;
         #endif
 
@@ -126,10 +149,12 @@ inline constexpr auto rotate_source = R"metal(
         float u[VPL];
         #pragma unroll
         for (int r = 0; r < VPL; r += 4) {
-            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             #ifdef VF_TRELLIS_MOE
+            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             vec<X, 4> u4 = vec<X, 4>(0);
             if constexpr (DN) u4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + K + base + r));
+            #else
+            const vec<X, 4> g4 = trellis_load_in4(x, m, size_t(first + base + r), size_t(K), size_t(rows));
             #endif
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -181,7 +206,6 @@ inline constexpr auto rotate_source = R"metal(
         const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
-        const device X* in = x + size_t(m) * K + first;
         const auto mask = signs;
         #endif
 
@@ -193,10 +217,12 @@ inline constexpr auto rotate_source = R"metal(
         float u[VPL];
         #pragma unroll
         for (int r = 0; r < VPL; r += 4) {
-            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             #ifdef VF_TRELLIS_MOE
+            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             vec<X, 4> u4 = vec<X, 4>(0);
             if constexpr (DN) u4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + K + base + r));
+            #else
+            const vec<X, 4> g4 = trellis_load_in4(x, size_t(m), size_t(first + base + r), size_t(K), size_t(rows));
             #endif
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -216,8 +242,8 @@ inline constexpr auto rotate_source = R"metal(
                 const float x0 = with_sign(DN ? trellis_swiglu(float(in[0]), float(in[K]), limit) : float(in[0]), mask, first);
                 const float x1 = with_sign(DN ? trellis_swiglu(float(in[512]), float(in[K + 512]), limit) : float(in[512]), mask, first + 512);
                 #else
-                const float x0 = with_sign(float(in[0]), mask, first);
-                const float x1 = with_sign(float(in[512]), mask, first + 512);
+                const float x0 = with_sign(trellis_load_in1(x, size_t(m), size_t(first), size_t(K), size_t(rows)), mask, first);
+                const float x1 = with_sign(trellis_load_in1(x, size_t(m), size_t(first + 512), size_t(K), size_t(rows)), mask, first + 512);
                 #endif
                 sums[tid] = 512.0f * (tid == 0 ? (x0 + x1) : (x0 - x1));
             }
@@ -276,7 +302,6 @@ inline constexpr auto rotate_source = R"metal(
         const device X* in = x + size_t(source) * size_t(DN ? 2 * K : K) + size_t(first);
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
-        const device X* in = x + size_t(m) * size_t(K) + size_t(first);
         const auto mask = signs;
         #endif
 
@@ -286,10 +311,12 @@ inline constexpr auto rotate_source = R"metal(
         float u[VPL];
         #pragma unroll
         for (int r = 0; r < VPL; r += 4) {
-            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             #ifdef VF_TRELLIS_MOE
+            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             vec<X, 4> u4 = vec<X, 4>(0);
             if constexpr (DN) u4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + K + base + r));
+            #else
+            const vec<X, 4> g4 = trellis_load_in4(x, size_t(m), size_t(first + base + r), size_t(K), size_t(rows));
             #endif
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -308,7 +335,7 @@ inline constexpr auto rotate_source = R"metal(
                 #ifdef VF_TRELLIS_MOE
                 const float raw = DN ? trellis_swiglu(float(in[idx]), float(in[K + idx]), limit) : float(in[idx]);
                 #else
-                const float raw = float(in[idx]);
+                const float raw = trellis_load_in1(x, size_t(m), size_t(first + idx), size_t(K), size_t(rows));
                 #endif
                 g = with_sign(raw, mask, first + idx);
             }
@@ -379,7 +406,6 @@ inline constexpr auto rotate_source = R"metal(
         const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
-        const device X* in = x + size_t(m) * K + first;
         const auto mask = signs;
         #endif
 
@@ -389,10 +415,12 @@ inline constexpr auto rotate_source = R"metal(
         float u[VPL];
         #pragma unroll
         for (int r = 0; r < VPL; r += 4) {
-            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             #ifdef VF_TRELLIS_MOE
+            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             vec<X, 4> u4 = vec<X, 4>(0);
             if constexpr (DN) u4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + K + base + r));
+            #else
+            const vec<X, 4> g4 = trellis_load_in4(x, size_t(m), size_t(first + base + r), size_t(K), size_t(rows));
             #endif
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -411,7 +439,7 @@ inline constexpr auto rotate_source = R"metal(
                 #ifdef VF_TRELLIS_MOE
                 const float raw = DN ? trellis_swiglu(float(in[idx]), float(in[K + idx]), limit) : float(in[idx]);
                 #else
-                const float raw = float(in[idx]);
+                const float raw = trellis_load_in1(x, size_t(m), size_t(first + idx), size_t(K), size_t(rows));
                 #endif
                 g = with_sign(raw, mask, first + idx);
             }
@@ -485,7 +513,6 @@ inline constexpr auto rotate_source = R"metal(
         const device X* in = x + size_t(source) * size_t(DN ? 2 * K : K) + size_t(first);
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
-        const device X* in = x + size_t(m) * size_t(K) + size_t(first);
         const auto mask = signs;
         #endif
 
@@ -494,10 +521,12 @@ inline constexpr auto rotate_source = R"metal(
         float u[VPL];
         #pragma unroll
         for (int r = 0; r < VPL; r += 4) {
-            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             #ifdef VF_TRELLIS_MOE
+            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             vec<X, 4> u4 = vec<X, 4>(0);
             if constexpr (DN) u4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + K + base + r));
+            #else
+            const vec<X, 4> g4 = trellis_load_in4(x, size_t(m), size_t(first + base + r), size_t(K), size_t(rows));
             #endif
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -516,7 +545,7 @@ inline constexpr auto rotate_source = R"metal(
                 #ifdef VF_TRELLIS_MOE
                 const float raw = DN ? trellis_swiglu(float(in[idx]), float(in[K + idx]), limit) : float(in[idx]);
                 #else
-                const float raw = float(in[idx]);
+                const float raw = trellis_load_in1(x, size_t(m), size_t(first + idx), size_t(K), size_t(rows));
                 #endif
                 g = with_sign(raw, mask, first + idx);
             }
@@ -591,9 +620,10 @@ inline constexpr auto rotate_source = R"metal(
             return float(in[i]);
         };
         #else
-        const device X* in = x + size_t(m) * K + first;
         const auto mask = signs;
-        auto read = [&](int i) { return float(in[i]); };
+        auto read = [&](int i) {
+            return trellis_load_in1(x, size_t(m), size_t(first + i), size_t(K), size_t(rows));
+        };
         #endif
         threadgroup float values[ROT];
         for (int i = tid; i < ROT; i += 128) values[i] = with_sign(read(i), mask, first + i);
@@ -849,6 +879,52 @@ inline std::tuple<int, int, int> rotate_tgroup(int rot, bool vec2048 = true, boo
     return {(rot <= 256 || rot == 4096 || (rot == 2048 && vec2048) || (rot == 8192 && vec8192)) ? 256 : threads, 1, 1};
 }
 
+inline std::atomic<uint64_t> grouped_rotate_8x1024_hits{0};
+
+inline bool grouped_rotate_enabled() {
+    // Set VESPERFORGE_TRELLIS_GROUPED_ROTATE=0 to materialize the [rows, 8192] transpose copy before rotation.
+    const char* value = std::getenv("VESPERFORGE_TRELLIS_GROUPED_ROTATE");
+    return !(value && std::string_view(value) == "0");
+}
+
+inline const array* peel_grouped_8x1024_input(const array& x, int rows, int k) {
+    if (!grouped_rotate_enabled() || mx::default_device() != mx::Device::gpu ||
+        k != 8192 || rows < 2 || x.ndim() != 2 || x.shape(0) != rows || x.shape(1) != 8192 ||
+        x.dtype() != mx::bfloat16) {
+        return nullptr;
+    }
+    const array* cur = &x;
+    for (int depth = 0; depth < 8 && cur->status() == array::Status::unscheduled &&
+                        cur->has_primitive() && cur->inputs().size() == 1; ++depth) {
+        const std::string_view op = cur->primitive().name();
+        if (op == "Reshape" || op == "Copy" || op == "Contiguous" ||
+            (op == "AsType" && cur->inputs()[0].dtype() == mx::bfloat16)) {
+            if (cur->size() != static_cast<size_t>(rows) * 8192u) return nullptr;
+            cur = &cur->inputs()[0];
+            continue;
+        }
+        if (op == "Transpose") {
+            if (cur->ndim() != 3 || cur->shape(0) != rows || cur->shape(1) != 8 ||
+                cur->shape(2) != 1024) {
+                return nullptr;
+            }
+            if (static_cast<const mx::Transpose&>(cur->primitive()).state() !=
+                std::vector<int>{1, 0, 2}) {
+                return nullptr;
+            }
+            const array& src = cur->inputs()[0];
+            if (src.ndim() == 3 && src.shape(0) == 8 && src.shape(1) == rows &&
+                src.shape(2) == 1024 && src.dtype() == mx::bfloat16 &&
+                is_known_row_contiguous(src)) {
+                return &src;
+            }
+            return nullptr;
+        }
+        break;
+    }
+    return nullptr;
+}
+
 inline std::vector<array> rotate(const TrellisLinearEntry& tr, const array& x) {
     const int rows = x.shape(0);
     if (rows == 0) {
@@ -863,6 +939,19 @@ inline std::vector<array> rotate(const TrellisLinearEntry& tr, const array& x) {
     static const auto scalar_8192_kernel = vf::metal_kernel(
         "trellis_rotate_scalar8192", {"x", "signs", "rows"}, {"xh", "xsum"}, rotate_source,
         std::string("#define VF_TRELLIS_ROT8192_SCALAR\n") + signs_header);
+    static const auto grouped_kernel = vf::metal_kernel(
+        "trellis_rotate_grouped_8x1024", {"x", "signs", "rows"}, {"xh", "xsum"}, rotate_source,
+        std::string("#define VF_TRELLIS_GROUPED_8X1024 1\n") + signs_header);
+    static const auto grouped_scalar_2048_kernel = vf::metal_kernel(
+        "trellis_rotate_scalar2048_grouped_8x1024", {"x", "signs", "rows"}, {"xh", "xsum"},
+        rotate_source,
+        std::string("#define VF_TRELLIS_GROUPED_8X1024 1\n#define VF_TRELLIS_ROT2048_SCALAR\n") +
+            signs_header);
+    static const auto grouped_scalar_8192_kernel = vf::metal_kernel(
+        "trellis_rotate_scalar8192_grouped_8x1024", {"x", "signs", "rows"}, {"xh", "xsum"},
+        rotate_source,
+        std::string("#define VF_TRELLIS_GROUPED_8X1024 1\n#define VF_TRELLIS_ROT8192_SCALAR\n") +
+            signs_header);
     const bool gpu_active = mx::default_device() == mx::Device::gpu;
     const bool use_vec2048 = tr.rot_in == 2048 && gpu_active && rotate_2048_vec_enabled();
     const bool use_vec8192 = tr.rot_in == 8192 && gpu_active && rotate_8192_vec_enabled();
@@ -872,15 +961,25 @@ inline std::vector<array> rotate(const TrellisLinearEntry& tr, const array& x) {
     if (use_vec8192) {
         rotate_8192_vec_hits.fetch_add(1, std::memory_order_relaxed);
     }
-    const auto& kfn = (tr.rot_in == 2048 && !use_vec2048)
-                          ? scalar_2048_kernel
-                          : ((tr.rot_in == 8192 && !use_vec8192) ? scalar_8192_kernel : kernel);
+    const array* grouped_src = peel_grouped_8x1024_input(x, rows, tr.k);
+    const bool grouped = grouped_src != nullptr;
+    if (grouped) {
+        grouped_rotate_8x1024_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto& kfn = grouped
+        ? ((tr.rot_in == 2048 && !use_vec2048)
+               ? grouped_scalar_2048_kernel
+               : ((tr.rot_in == 8192 && !use_vec8192) ? grouped_scalar_8192_kernel : grouped_kernel))
+        : ((tr.rot_in == 2048 && !use_vec2048)
+               ? scalar_2048_kernel
+               : ((tr.rot_in == 8192 && !use_vec8192) ? scalar_8192_kernel : kernel));
+    const array& input = grouped ? *grouped_src : x;
     return kfn(
-        {x, tr.signs_concat, array(rows)},
+        {input, tr.signs_concat, array(rows)},
         {{rows, tr.k}, {rows, tr.k / rotation_group(tr.rot_in)}},
         {mx::float16, mx::float32}, rotate_grid(rows, tr.k, tr.rot_in, use_vec2048, use_vec8192),
         rotate_tgroup(tr.rot_in, use_vec2048, use_vec8192),
-        {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}},
+        {{"X", input.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}},
         std::nullopt, false, mx::Device::gpu);
 }
 
@@ -3529,6 +3628,11 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
 #ifdef TRELLIS_DENSE_SWIGLU
     const float lim = limit_buf[0];
 #define TRELLIS_DENSE_LOAD4(offset) trellis_dense_swiglu4(x + (offset), up + (offset), lim)
+#elif defined(VF_TRELLIS_GROUPED_8X1024)
+#define TRELLIS_DENSE_LOAD4(offset) \
+    bfloat4(*(const device packed_bfloat4*)(x + \
+        (((((size_t(offset) & 8191u) >> 10) * size_t(rows) + (size_t(offset) >> 13)) << 10) + \
+         (size_t(offset) & 1023u))))
 #else
 #define TRELLIS_DENSE_LOAD4(offset) bfloat4(*(const device packed_bfloat4*)(x + (offset)))
 #endif
@@ -3808,10 +3912,11 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
         if (m >= size_t(rows)) return;
         const size_t b = size_t(threadgroup_position_in_grid.x);
         const size_t first = b * size_t(ROT);
-        const device bfloat* in = x + m * size_t(K) + first;
         alignas(16) threadgroup float tmp[ROT];
         for (int i = tid; i < ROT; i += 256) {
-            tmp[i] = with_sign(float(in[i]), signs, int(first) + i);
+            tmp[i] = with_sign(
+                trellis_load_in1(x, m, first + size_t(i), size_t(K), size_t(rows)),
+                signs, int(first) + i);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int h = 1; h < ROT; h <<= 1) {
@@ -3873,19 +3978,48 @@ inline std::vector<array> rotate_quant_g128_impl(
             (Swiglu ? std::string(nax_rows_header) + nax_swiglu_header + dense_swiglu_quant_g128_header
                     : std::string{}));
     const auto* active_kernel = &kernel;
+    const array* grouped_src = nullptr;
     if constexpr (!Swiglu) {
+        grouped_src = peel_grouped_8x1024_input(x, rows, tr.k);
+        const bool grouped = grouped_src != nullptr;
+        if (grouped) {
+            grouped_rotate_8x1024_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        bool use_scalar_wide = false;
         if (tr.rot_in == 2048 || tr.rot_in == 4096) {
             if (dense_quant_wide_rot_vec_enabled()) {
                 dense_quant_wide_rot_vec_hits.fetch_add(1, std::memory_order_relaxed);
             } else {
-                static const auto scalar_wide_kernel = vf::metal_kernel(
-                    "trellis_dense_rotate_quant_g128_scalar_wide",
+                use_scalar_wide = true;
+            }
+        }
+        if (grouped) {
+            if (use_scalar_wide) {
+                static const auto grouped_scalar_wide_kernel = vf::metal_kernel(
+                    "trellis_dense_rotate_quant_g128_grouped_8x1024_scalar_wide",
                     {"x", "signs", "rows"}, {"xq", "ascale", "gsum"},
                     dense_rotate_quant_g128_source,
-                    std::string("#define VF_TRELLIS_DENSE_QUANT_WIDE_ROT_SCALAR\n") +
+                    std::string("#define VF_TRELLIS_GROUPED_8X1024 1\n"
+                                "#define VF_TRELLIS_DENSE_QUANT_WIDE_ROT_SCALAR\n") +
                         signs_header + dense_rotate_quant_g128_header);
-                active_kernel = &scalar_wide_kernel;
+                active_kernel = &grouped_scalar_wide_kernel;
+            } else {
+                static const auto grouped_kernel = vf::metal_kernel(
+                    "trellis_dense_rotate_quant_g128_grouped_8x1024",
+                    {"x", "signs", "rows"}, {"xq", "ascale", "gsum"},
+                    dense_rotate_quant_g128_source,
+                    std::string("#define VF_TRELLIS_GROUPED_8X1024 1\n") +
+                        signs_header + dense_rotate_quant_g128_header);
+                active_kernel = &grouped_kernel;
             }
+        } else if (use_scalar_wide) {
+            static const auto scalar_wide_kernel = vf::metal_kernel(
+                "trellis_dense_rotate_quant_g128_scalar_wide",
+                {"x", "signs", "rows"}, {"xq", "ascale", "gsum"},
+                dense_rotate_quant_g128_source,
+                std::string("#define VF_TRELLIS_DENSE_QUANT_WIDE_ROT_SCALAR\n") +
+                    signs_header + dense_rotate_quant_g128_header);
+            active_kernel = &scalar_wide_kernel;
         }
     }
     std::tuple<int, int, int> grid;
@@ -3907,7 +4041,7 @@ inline std::vector<array> rotate_quant_g128_impl(
         grid = {tg * (tr.k / tr.rot_in), gy, gz};
         tgroup = {tg, 1, 1};
     }
-    std::vector<array> inputs{x, tr.signs_concat, array(rows)};
+    std::vector<array> inputs{grouped_src ? *grouped_src : x, tr.signs_concat, array(rows)};
     if constexpr (Swiglu) {
         const std::array<float, 4> lim_arr{limit, 0.0f, 0.0f, 0.0f};
         inputs.emplace_back(*up);
@@ -4378,18 +4512,22 @@ inline bool rms_norm_rotate_512_supported(const TrellisLinearEntry& tr, const ar
     if (!rms_norm_rot512_enabled() || mx::default_device() != mx::Device::gpu) {
         return false;
     }
-    if (tr.k != 1536 || tr.rot_in != 512 || rotation_group(tr.rot_in) != 512) {
+    const bool geom_1536 = (tr.k == 1536 && tr.rot_in == 512 && rotation_group(tr.rot_in) == 512);
+    const bool geom_1280 = (tr.k == 1280 && tr.rot_in == 256 && rotation_group(tr.rot_in) == 256);
+    if (!geom_1536 && !geom_1280) {
         return false;
     }
-    if (x.ndim() != 2 || x.dtype() != mx::bfloat16 || x.shape(1) != 1536 ||
+    if (x.ndim() != 2 || x.dtype() != mx::bfloat16 || x.shape(1) != tr.k ||
         x.size() < 8) {
         return false;
     }
-    if (norm_weight.ndim() != 1 || norm_weight.shape(0) != 1536 || norm_weight.size() < 8 ||
+    if (norm_weight.ndim() != 1 || norm_weight.shape(0) != tr.k || norm_weight.size() < 8 ||
         (norm_weight.dtype() != mx::bfloat16 && norm_weight.dtype() != mx::float32)) {
         return false;
     }
-    if (x.shape(0) > std::numeric_limits<int>::max() / 384 || tr.signs_concat.size() < 8) {
+    const int tg_threads = tr.k / 4;
+    if (x.shape(0) > std::numeric_limits<int>::max() / tg_threads ||
+        tr.signs_concat.size() < static_cast<size_t>(tr.k / 32)) {
         return false;
     }
     return is_rms_norm_rot512_row_contiguous(x) && is_known_row_contiguous(norm_weight);
@@ -4489,12 +4627,102 @@ inline std::string rms_norm_rotate_512_source(bool emit_normed) {
     return src;
 }
 
-// Fuses BF16 RMSNorm (K=1536) with Trellis ROT=512 FWHT rotation for rows >= 1.
+inline std::string rms_norm_rotate_256_source(bool emit_normed) {
+    std::string src = R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        constexpr int K = 1280;
+        constexpr int ROT = 256;
+        constexpr int XG = 256;
+        constexpr int VECTORS = K / 4;
+        constexpr int THREADS = 320;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const int m = int(threadgroup_position_in_grid.y);
+        const size_t row_vec_base = size_t(m) * VECTORS;
+        const auto input = (const device packed_bfloat4*)x + row_vec_base;
+
+        const float4 values = float4(input[tid]);
+        float sum = 0.0f;
+        for (uint i = 0; i < 4; ++i) sum += values[i] * values[i];
+        sum = simd_sum(sum);
+
+        threadgroup float partials[32];
+        threadgroup float shared_inv_rms;
+        if (lane == 0) partials[group] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0) {
+            const float row_sum = simd_sum(lane < THREADS / 32 ? partials[lane] : 0.0f);
+            if (lane == 0) {
+                shared_inv_rms = metal::precise::rsqrt(row_sum * (1.0f / float(K)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = shared_inv_rms;
+        const float4 scales = float4(weight[tid * 4], weight[tid * 4 + 1],
+                                     weight[tid * 4 + 2], weight[tid * 4 + 3]);
+        const bfloat4 bf_norm = bfloat4((values * inv_rms) * scales);
+)metal";
+    if (emit_normed) {
+        src += R"metal(
+        auto nout = (device bfloat4*)normed + row_vec_base;
+        nout[tid] = bf_norm;
+)metal";
+    }
+    src += R"metal(
+        const int blk = int(tid) / 64;
+        const int ltid = int(tid) % 64;
+        const uint half_id = uint(ltid >> 5);
+        const int first = blk * ROT;
+        const int base = ltid * 4;
+        const uint s_word = signs[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31);
+        float u[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float val = float(bf_norm[c]);
+            u[c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+        }
+        if (ltid == 0) {
+            xsum[size_t(m) * size_t(K / XG) + size_t(blk)] = 256.0f * u[0];
+        }
+        {
+            float a = u[0], b = u[1]; u[0] = a + b; u[1] = a - b;
+            a = u[2]; b = u[3]; u[2] = a + b; u[3] = a - b;
+            a = u[0]; b = u[2]; u[0] = a + b; u[2] = a - b;
+            a = u[1]; b = u[3]; u[1] = a + b; u[3] = a - b;
+        }
+        #pragma unroll
+        for (uint dl = 1u; dl < 32u; dl <<= 1) {
+            const bool up = (lane & dl) != 0u;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float peer = simd_shuffle_xor(u[r], dl);
+                u[r] = up ? (peer - u[r]) : (u[r] + peer);
+            }
+        }
+        alignas(16) threadgroup float rot_tmp[K];
+        threadgroup float* blk_tmp = rot_tmp + first;
+        *(threadgroup float4*)(blk_tmp + base) = float4(u[0], u[1], u[2], u[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float4 o0 = *(const threadgroup float4*)(blk_tmp + size_t(lane) * 4u);
+        const float4 o1 = *(const threadgroup float4*)(blk_tmp + 128u + size_t(lane) * 4u);
+        const float4 y4 = half_id ? (o0 - o1) : (o0 + o1);
+        *(device packed_half4*)(xh + size_t(m) * size_t(K) + size_t(first) +
+                                size_t(half_id) * 128u + size_t(lane) * 4u) = packed_half4(
+            half(y4[0] / 64.0f), half(y4[1] / 64.0f),
+            half(y4[2] / 64.0f), half(y4[3] / 64.0f));
+)metal";
+    return src;
+}
+
+// Fuses BF16 RMSNorm (K=1536/ROT=512 or K=1280/ROT=256) with Trellis FWHT rotation for rows >= 1.
 // Returns {xh, xsum, normed} when EmitNormed is true, or {xh, xsum} when false.
 template <bool EmitNormed = true>
 inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, const array& x,
                                               const array& norm_weight, float eps) {
-    static const auto kernel = vf::metal_kernel(
+    static const auto kernel_512 = vf::metal_kernel(
         EmitNormed ? "vf_trellis_rms_norm_rot512" : "vf_trellis_rms_norm_rot512_no_normed",
         {"x", "weight", "eps_buf", "signs"},
         EmitNormed ? std::vector<std::string>{"xh", "xsum", "normed"}
@@ -4502,23 +4730,34 @@ inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, cons
         rms_norm_rotate_512_source(EmitNormed),
         "",
         true);
+    static const auto kernel_256 = vf::metal_kernel(
+        EmitNormed ? "vf_trellis_rms_norm_rot256" : "vf_trellis_rms_norm_rot256_no_normed",
+        {"x", "weight", "eps_buf", "signs"},
+        EmitNormed ? std::vector<std::string>{"xh", "xsum", "normed"}
+                   : std::vector<std::string>{"xh", "xsum"},
+        rms_norm_rotate_256_source(EmitNormed),
+        "",
+        true);
 
+    const bool rot256 = tr.rot_in == 256;
+    const int tg_threads = rot256 ? 320 : 384;
     const int rows = x.shape(0);
     const std::array<float, 8> eps_arr{eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const array eps_buf(eps_arr.data(), {8}, mx::float32);
     rms_norm_rot512_hits.fetch_add(1, std::memory_order_relaxed);
-    std::vector<mx::Shape> out_shapes{{rows, tr.k}, {rows, tr.k / 512}};
+    std::vector<mx::Shape> out_shapes{{rows, tr.k}, {rows, tr.k / rotation_group(tr.rot_in)}};
     std::vector<mx::Dtype> out_dtypes{mx::float16, mx::float32};
     if constexpr (EmitNormed) {
         out_shapes.push_back({rows, tr.k});
         out_dtypes.push_back(mx::bfloat16);
     }
+    const auto& kernel = rot256 ? kernel_256 : kernel_512;
     return kernel(
         {x, norm_weight, eps_buf, tr.signs_concat},
         out_shapes,
         out_dtypes,
-        {384, rows, 1},
-        {384, 1, 1},
+        {tg_threads, rows, 1},
+        {tg_threads, 1, 1},
         {},
         std::nullopt,
         false,
@@ -4603,12 +4842,86 @@ inline std::string rms_norm_rotate_512_quant_g128_source(bool emit_normed) {
     return src;
 }
 
-// Fuses BF16 RMSNorm (K=1536) with Trellis ROT=512 FWHT rotation and G128 INT8 quantization.
+inline std::string rms_norm_rotate_256_quant_g128_source(bool emit_normed) {
+    std::string src = R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        constexpr int K = 1280;
+        constexpr int ROT = 256;
+        constexpr int NG = K / 128;
+        constexpr int VECTORS = K / 4;
+        constexpr int THREADS = 320;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const int m = int(threadgroup_position_in_grid.y);
+        const size_t row_vec_base = size_t(m) * VECTORS;
+        const auto input = (const device packed_bfloat4*)x + row_vec_base;
+
+        const float4 values = float4(input[tid]);
+        float sum = 0.0f;
+        for (uint i = 0; i < 4; ++i) sum += values[i] * values[i];
+        sum = simd_sum(sum);
+
+        threadgroup float partials[32];
+        threadgroup float shared_inv_rms;
+        if (lane == 0) partials[group] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0) {
+            const float row_sum = simd_sum(lane < THREADS / 32 ? partials[lane] : 0.0f);
+            if (lane == 0) {
+                shared_inv_rms = metal::precise::rsqrt(row_sum * (1.0f / float(K)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = shared_inv_rms;
+        const float4 scales = float4(weight[tid * 4], weight[tid * 4 + 1],
+                                     weight[tid * 4 + 2], weight[tid * 4 + 3]);
+        const bfloat4 bf_norm = bfloat4((values * inv_rms) * scales);
+)metal";
+    if (emit_normed) {
+        src += R"metal(
+        auto nout = (device bfloat4*)normed + row_vec_base;
+        nout[tid] = bf_norm;
+)metal";
+    }
+    src += R"metal(
+        const int blk = int(tid) / 64;
+        const int ltid = int(tid) % 64;
+        const uint half_id = uint(ltid >> 5);
+        const int first = blk * ROT;
+        const int base = ltid * 4;
+        const uint s_word = signs[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31);
+        float u[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float val = float(bf_norm[c]);
+            u[c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+        }
+        trellis_dense_fwht128_reg(u, lane);
+        alignas(16) threadgroup float rot_tmp[K];
+        threadgroup float* blk_tmp = rot_tmp + first;
+        *(threadgroup float4*)(blk_tmp + base) = float4(u[0], u[1], u[2], u[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float4 o0 = *(const threadgroup float4*)(blk_tmp + size_t(lane) * 4u);
+        const float4 o1 = *(const threadgroup float4*)(blk_tmp + 128u + size_t(lane) * 4u);
+        const float4 y4 = half_id ? (o0 - o1) : (o0 + o1);
+        trellis_dense_quant_g128_simd(
+            y4, lane,
+            xq + size_t(m) * size_t(K) + size_t(first) + size_t(half_id) * 128u,
+            ascale + size_t(m) * size_t(NG) + size_t(blk) * 2u + size_t(half_id),
+            gsum + size_t(m) * size_t(NG) + size_t(blk) * 2u + size_t(half_id));
+)metal";
+    return src;
+}
+
+// Fuses BF16 RMSNorm (K=1536/ROT=512 or K=1280/ROT=256) with Trellis FWHT rotation and G128 INT8 quantization.
 // Returns {xq, ascale, gsum, normed} when EmitNormed is true, or {xq, ascale, gsum} when false.
 template <bool EmitNormed = true>
 inline std::vector<array> rms_norm_rotate_512_quant_g128(const TrellisLinearEntry& tr, const array& x,
                                                          const array& norm_weight, float eps) {
-    static const auto kernel = vf::metal_kernel(
+    static const auto kernel_512 = vf::metal_kernel(
         EmitNormed ? "vf_trellis_rms_norm_rot512_quant_g128"
                    : "vf_trellis_rms_norm_rot512_quant_g128_no_normed",
         {"x", "weight", "eps_buf", "signs"},
@@ -4617,7 +4930,18 @@ inline std::vector<array> rms_norm_rotate_512_quant_g128(const TrellisLinearEntr
         rms_norm_rotate_512_quant_g128_source(EmitNormed),
         dense_rotate_quant_g128_header,
         true);
+    static const auto kernel_256 = vf::metal_kernel(
+        EmitNormed ? "vf_trellis_rms_norm_rot256_quant_g128"
+                   : "vf_trellis_rms_norm_rot256_quant_g128_no_normed",
+        {"x", "weight", "eps_buf", "signs"},
+        EmitNormed ? std::vector<std::string>{"xq", "ascale", "gsum", "normed"}
+                   : std::vector<std::string>{"xq", "ascale", "gsum"},
+        rms_norm_rotate_256_quant_g128_source(EmitNormed),
+        dense_rotate_quant_g128_header,
+        true);
 
+    const bool rot256 = tr.rot_in == 256;
+    const int tg_threads = rot256 ? 320 : 384;
     const int rows = x.shape(0);
     const std::array<float, 8> eps_arr{eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const array eps_buf(eps_arr.data(), {8}, mx::float32);
@@ -4628,12 +4952,13 @@ inline std::vector<array> rms_norm_rotate_512_quant_g128(const TrellisLinearEntr
         out_shapes.push_back({rows, tr.k});
         out_dtypes.push_back(mx::bfloat16);
     }
+    const auto& kernel = rot256 ? kernel_256 : kernel_512;
     return kernel(
         {x, norm_weight, eps_buf, tr.signs_concat},
         out_shapes,
         out_dtypes,
-        {384, rows, 1},
-        {384, 1, 1},
+        {tg_threads, rows, 1},
+        {tg_threads, 1, 1},
         {},
         std::nullopt,
         false,
@@ -5340,9 +5665,9 @@ struct RmsNormProject512Result {
     std::optional<array> sibling;
 };
 
-// Fuses K=1536 BF16 RMSNorm + ROT=512 FWHT rotation across primary (wq_b) and optional sibling
-// (indexer.wq_b). Narrow rows use grouped NAX for same-code siblings or reuse
-// the rotation when the primary projection needs a separate rotation pass.
+// Fuses BF16 RMSNorm with Trellis FWHT rotation (K=1536/ROT=512 or K=1280/ROT=256) across
+// primary (wq_b) and optional sibling (indexer.wq_b). Narrow rows use grouped NAX for same-code
+// siblings or reuse the rotation when projections need a separate rotation pass.
 // Skip writing the normalized tensor when no downstream reader needs it.
 inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
     const TrellisLinearEntry* primary, const TrellisLinearEntry* sibling,
@@ -5358,13 +5683,18 @@ inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
                                     prefill_tile_aligned(*sibling);
     const bool narrow = rows <= nax_tile_rows;
     const bool grouped_siblings = sibling_shares_rot && nax_sibling_stacking_enabled() &&
-                                  primary->code == sibling->code;
+                                  primary->code == sibling->code &&
+                                  !(primary->rot_in == 256 && rows < 4);
     const bool single_unfused_narrow = narrow && rows >= 4 && !grouped_siblings &&
         nax_rows_supported(*primary) && nax_t6_split_k(*primary, rows, false) == 0 &&
         !nax_can_fuse_rotation_nsplit(*primary, rows, nax_nsplit(*primary));
     if (narrow && !grouped_siblings && !single_unfused_narrow) return std::nullopt;
+    const bool narrow_shared_sibling = single_unfused_narrow && sibling_shares_rot &&
+        nax_rows_supported(*sibling) && nax_t6_split_k(*sibling, rows, false) == 0 &&
+        !nax_can_fuse_rotation_nsplit(*sibling, rows, nax_nsplit(*sibling));
     const bool emit_normed = need_normed_fallback ||
-                             (sibling != nullptr && (!sibling_shares_rot || single_unfused_narrow));
+                             (sibling != nullptr &&
+                              (!sibling_shares_rot || (single_unfused_narrow && !narrow_shared_sibling)));
 
     auto run_rot512 = [&]() {
         return emit_normed ? rms_norm_rotate_512<true>(*primary, x, norm_weight, eps)
@@ -5380,8 +5710,12 @@ inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
         std::optional<array> normed;
         if (emit_normed) normed.emplace(std::move(fused[2]));
         const std::vector<array> rotated{std::move(fused[0]), std::move(fused[1])};
+        std::optional<array> proj1;
+        if (narrow_shared_sibling) {
+            proj1.emplace(nax_rows(*sibling, x, &rotated));
+        }
         return RmsNormProject512Result{
-            std::move(normed), nax_rows(*primary, x, &rotated), std::nullopt};
+            std::move(normed), nax_rows(*primary, x, &rotated), std::move(proj1)};
     }
 
     if (rows <= nax_group_max_rows && sibling_shares_rot &&

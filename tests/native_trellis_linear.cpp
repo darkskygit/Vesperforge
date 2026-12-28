@@ -4162,6 +4162,504 @@ void test_prefill_paired_swiglu_0ulp() {
     std::cout << "Trellis prefill paired SwiGLU shared-rotation 0-ULP parity passed\n";
 }
 
+void test_rms_norm_rotate_256_dsv41_0ulp_and_guards() {
+    constexpr int K = 1280, ROT = 256;
+    const float eps = 1e-6f;
+    std::mt19937 rng(1280256);
+
+    auto memcmp_eq = [](const Array& a, const Array& b, const std::string& label) {
+        require(a.shape() == b.shape() && a.dtype() == b.dtype(), label + " shape/dtype mismatch");
+        const Array ac = mx::contiguous(a);
+        const Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        require(std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0,
+                label + " bitwise mismatch");
+    };
+
+    std::vector<float> w_host(K);
+    for (int i = 0; i < K; ++i) {
+        w_host[static_cast<size_t>(i)] = 0.55f + 0.0015f * static_cast<float>(i % 256);
+    }
+    const Array w_bf16 = mx::astype(Array(w_host.data(), {K}, mx::float32), mx::bfloat16);
+    const Array w_f32(w_host.data(), {K}, mx::float32);
+    mx::eval(w_bf16, w_f32);
+
+    // Large N primary (wq_b-like) and siblings: same-code same-isign, mixed-code same-isign, diff-isign.
+    constexpr int primary_n = 24576;
+    constexpr int sib_n = 256;
+    auto w_primary = make_weights(TrellisCode::T3, primary_n, K, ROT, rng);
+    auto w_sib_same = make_weights(TrellisCode::T3, sib_n, K, ROT, rng);
+    auto w_sib_t4 = make_weights(TrellisCode::T4, primary_n, K, ROT, rng);
+    auto w_sib_diff = make_weights(TrellisCode::T3, sib_n, K, ROT, rng);
+    const auto& tr_p = *w_primary.trellis_linear("proj");
+    vf::TrellisLinearEntry sib_same = *w_sib_same.trellis_linear("proj");
+    sib_same.isign = tr_p.isign;
+    sib_same.signs_concat = mx::concatenate({mx::flatten(tr_p.isign), mx::flatten(sib_same.osign)}, 0);
+    vf::TrellisLinearEntry sib_t4 = *w_sib_t4.trellis_linear("proj");
+    sib_t4.isign = tr_p.isign;
+    sib_t4.signs_concat = mx::concatenate({mx::flatten(tr_p.isign), mx::flatten(sib_t4.osign)}, 0);
+    const auto& sib_diff = *w_sib_diff.trellis_linear("proj");
+    mx::eval({sib_same.signs_concat, sib_t4.signs_concat, sib_diff.signs_concat});
+    require(gpu::same_input_signs(tr_p, sib_same) && gpu::same_input_signs(tr_p, sib_t4),
+            "rot256 sibling same_input_signs setup");
+    require(!gpu::same_input_signs(tr_p, sib_diff), "rot256 sibling diff_input_signs setup");
+
+    // 1. Direct kernel & try_rms_norm_project_512 across rows={1,3,6,7,12,16,17,24,31,32,64},
+    //    offset()==4u slice, -0.0, 0x0001 subnormal, and row-isolated qNaN/+-Inf.
+    {
+        ScopedEnv en("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", "1");
+        constexpr int row_cases[] = {1, 3, 6, 7, 12, 16, 17, 24, 31, 32, 64};
+        for (const int rows : row_cases) {
+            std::vector<uint16_t> flat_bits(static_cast<size_t>(rows) * K + 2u, 0u);
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < K; ++c) {
+                    const float v = static_cast<float>(((r * 31 + c * 17) % 41) - 20) * 0.0625f;
+                    flat_bits[2u + static_cast<size_t>(r) * K + static_cast<size_t>(c)] =
+                        std::bit_cast<uint16_t>(Bf(v));
+                }
+            }
+            flat_bits[2u + 0u] = 0x0001u; // bf16 min subnormal
+            flat_bits[2u + 1u] = 0x8000u; // -0.0
+            flat_bits[2u + 2u] = 0x0000u; // +0.0
+            if (rows > 1) flat_bits[2u + 1u * K + 3u] = 0x7fc0u; // qNaN
+            if (rows > 2) flat_bits[2u + 2u * K + 5u] = 0x7f80u; // +Inf
+            if (rows > 3) flat_bits[2u + 3u * K + 7u] = 0xff80u; // -Inf
+            const Array flat_buf(reinterpret_cast<const Bf*>(flat_bits.data()),
+                                 {static_cast<int>(flat_bits.size())}, mx::bfloat16);
+            const Array x = mx::reshape(
+                mx::slice(flat_buf, {2}, {static_cast<int>(flat_bits.size())}), {rows, K});
+            mx::eval(x);
+            require(x.offset() == 4u && x.flags().row_contiguous,
+                    "rot256 input must retain 4-byte slice offset");
+
+            const Array& norm_w = (rows % 2 == 0) ? w_f32 : w_bf16;
+            const Array ref_norm = vf::dsv41::rms_norm(x, norm_w, eps);
+            const auto ref_rot = gpu::rotate(tr_p, ref_norm);
+            for (const bool emit_normed : {false, true}) {
+                const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+                const auto fused = emit_normed
+                    ? gpu::rms_norm_rotate_512<true>(tr_p, x, norm_w, eps)
+                    : gpu::rms_norm_rotate_512<false>(tr_p, x, norm_w, eps);
+                require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h0 + 1u,
+                        "rot256 direct kernel hit increment");
+                require(fused.size() == (emit_normed ? 3u : 2u), "rot256 output count");
+                require(fused[1].shape() == mx::Shape{rows, K / ROT}, "rot256 xsum shape");
+                memcmp_eq(fused[0], ref_rot[0], "rot256 xh rows=" + std::to_string(rows));
+                memcmp_eq(fused[1], ref_rot[1], "rot256 xsum rows=" + std::to_string(rows));
+                if (emit_normed) {
+                    memcmp_eq(fused[2], ref_norm, "rot256 normed rows=" + std::to_string(rows));
+                }
+            }
+
+            if (mx::metal::is_nax_available()) {
+                // FP16 dispatch route across single, same-code sibling, mixed-code sibling, and diff-isign sibling.
+                {
+                    gpu::PrefillInt8Scope no_i8(false);
+                    const Array ref_single = gpu::project_linear(tr_p, ref_norm);
+                    const bool expect_single_hit =
+                        rows > gpu::nax_tile_rows ||
+                        (rows >= 4 && !gpu::nax_can_fuse_rotation_nsplit(tr_p, rows, gpu::nax_nsplit(tr_p)));
+                    const uint64_t hs0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+                    auto got_single = gpu::try_rms_norm_project_512(&tr_p, nullptr, x, norm_w, eps, false);
+                    require(got_single.has_value() == expect_single_hit,
+                            "rot256 single dispatch expectation rows=" + std::to_string(rows));
+                    if (got_single) {
+                        require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hs0 + 1u &&
+                                    !got_single->normed.has_value() && !got_single->sibling.has_value(),
+                                "rot256 single fused hit & omitted normed");
+                        memcmp_eq(got_single->primary, ref_single,
+                                  "rot256 single proj rows=" + std::to_string(rows));
+                    }
+
+                    // Same-code same-isign sibling (wq_b + indexer.wq_b): gated off for rot256 rows < 4.
+                    const std::array<const vf::TrellisLinearEntry*, 2> pair_same{&tr_p, &sib_same};
+                    const auto ref_same = gpu::project_siblings(pair_same, ref_norm);
+                    for (const bool emit_normed : {false, true}) {
+                        const uint64_t h1 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+                        auto got_same = gpu::try_rms_norm_project_512(&tr_p, &sib_same, x, norm_w, eps, emit_normed);
+                        if (rows < 4) {
+                            require(!got_same.has_value() &&
+                                        gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h1,
+                                    "rot256 same-code sibling must skip rows < 4 rows=" + std::to_string(rows));
+                            continue;
+                        }
+                        require(got_same && got_same->sibling && got_same->normed.has_value() == emit_normed &&
+                                    gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h1 + 1u,
+                                "rot256 same-code sibling dispatch rows=" + std::to_string(rows));
+                        memcmp_eq(got_same->primary, ref_same[0],
+                                  "rot256 same-code primary rows=" + std::to_string(rows));
+                        memcmp_eq(*got_same->sibling, ref_same[1],
+                                  "rot256 same-code sibling rows=" + std::to_string(rows));
+                        if (emit_normed) {
+                            memcmp_eq(*got_same->normed, ref_norm,
+                                      "rot256 same-code normed rows=" + std::to_string(rows));
+                        }
+                        // Clean rows must remain finite despite poisoned rows 1..3.
+                        const Array pc = mx::contiguous(got_same->primary);
+                        const Array sc = mx::contiguous(*got_same->sibling);
+                        mx::eval(pc, sc);
+                        for (int r = 0; r < rows; ++r) {
+                            if (r >= 1 && r <= 3) continue;
+                            for (int c = 0; c < sib_n; ++c) {
+                                require(std::isfinite(static_cast<float>(sc.data<Bf>()[static_cast<size_t>(r) * sib_n + c])),
+                                        "rot256 sibling clean row contaminated by poison");
+                            }
+                            require(std::isfinite(static_cast<float>(pc.data<Bf>()[static_cast<size_t>(r) * primary_n])),
+                                    "rot256 primary clean row contaminated by poison");
+                        }
+                    }
+
+                    // Mixed-code same-isign sibling (T3 + T4): exercises narrow_shared_sibling for rows=7..16.
+                    if (rows >= 7) {
+                        const std::array<const vf::TrellisLinearEntry*, 2> pair_mix{&tr_p, &sib_t4};
+                        const auto ref_mix = gpu::project_siblings(pair_mix, ref_norm);
+                        const uint64_t hm0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+                        auto got_mix = gpu::try_rms_norm_project_512(&tr_p, &sib_t4, x, norm_w, eps, false);
+                        require(got_mix && got_mix->sibling && !got_mix->normed.has_value() &&
+                                    gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hm0 + 1u,
+                                "rot256 mixed-code sibling must reuse rotation and omit normed rows=" +
+                                    std::to_string(rows));
+                        memcmp_eq(got_mix->primary, ref_mix[0],
+                                  "rot256 mixed-code primary rows=" + std::to_string(rows));
+                        memcmp_eq(*got_mix->sibling, ref_mix[1],
+                                  "rot256 mixed-code sibling rows=" + std::to_string(rows));
+                    }
+
+                    // Distinct-isign sibling: must emit normed and leave sibling empty.
+                    if (expect_single_hit) {
+                        auto got_diff = gpu::try_rms_norm_project_512(&tr_p, &sib_diff, x, norm_w, eps, false);
+                        require(got_diff && got_diff->normed.has_value() && !got_diff->sibling.has_value(),
+                                "rot256 distinct-isign sibling must emit normed");
+                        memcmp_eq(*got_diff->normed, ref_norm,
+                                  "rot256 distinct-isign normed rows=" + std::to_string(rows));
+                        memcmp_eq(got_diff->primary, ref_single,
+                                  "rot256 distinct-isign primary rows=" + std::to_string(rows));
+                    }
+                }
+
+                // INT8 prefill route (rows >= 17).
+                if (rows >= 17) {
+                    ScopedEnv i8_env("VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8", "1");
+                    gpu::PrefillInt8Scope i8_scope(true);
+                    const auto ref_q = gpu::rotate_quant_g128(tr_p, ref_norm);
+                    for (const bool emit_normed : {false, true}) {
+                        const auto fused_q = emit_normed
+                            ? gpu::rms_norm_rotate_512_quant_g128<true>(tr_p, x, norm_w, eps)
+                            : gpu::rms_norm_rotate_512_quant_g128<false>(tr_p, x, norm_w, eps);
+                        require(fused_q.size() == (emit_normed ? 4u : 3u), "rot256 int8 output count");
+                        memcmp_eq(fused_q[0], ref_q[0], "rot256 int8 xq rows=" + std::to_string(rows));
+                        memcmp_eq(fused_q[1], ref_q[1], "rot256 int8 ascale rows=" + std::to_string(rows));
+                        memcmp_eq(fused_q[2], ref_q[2], "rot256 int8 gsum rows=" + std::to_string(rows));
+                        if (emit_normed) {
+                            memcmp_eq(fused_q[3], ref_norm, "rot256 int8 normed rows=" + std::to_string(rows));
+                        }
+                    }
+                    if (rows >= 32) {
+                        const auto got_i8 = gpu::try_rms_norm_project_512(&tr_p, &sib_same, x, norm_w, eps, false);
+                        require(got_i8 && got_i8->sibling && !got_i8->normed.has_value(),
+                                "rot256 int8 try_rms_norm_project_512 dispatch");
+                        const Array ref_p0 = gpu::dense_prefill_int8_nax(tr_p, ref_q, rows);
+                        const Array ref_p1 = gpu::dense_prefill_int8_nax(sib_same, ref_q, rows);
+                        memcmp_eq(got_i8->primary, ref_p0, "rot256 int8 primary rows=" + std::to_string(rows));
+                        memcmp_eq(*got_i8->sibling, ref_p1, "rot256 int8 sibling rows=" + std::to_string(rows));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Mini DS-V4.1 model with real q_lora_rank == 1280 (ROT=256): prefill + decode ENV=0 vs ENV=1 0-ULP + prewarm.
+    if (mx::metal::is_nax_available()) {
+        namespace ds = vf::dsv41;
+        auto cfg = ds::Config::mini_4();
+        cfg.q_lora_rank = 1280;
+        auto model = vf::test::build_mini_model(cfg);
+        const auto ap0 = model.layer_key(0) + ".attn";
+        const auto ap1 = model.layer_key(1) + ".attn";
+        const Array signs = mx::zeros({5, 8}, mx::uint32);
+        mx::eval(signs);
+        for (const std::string& key : {ap0 + ".wq_b", ap1 + ".wq_b", ap1 + ".indexer.wq_b"}) {
+            const int n = model.weights.get(key + ".weight").shape(0);
+            model.weights.tensors.erase(key + ".weight");
+            add_trellis_weights(model.weights, key, TrellisCode::T3, n, 1280, 256, rng, &signs);
+        }
+
+        // Verify prewarm compiles cleanly for q_lora_rank=1280 without leaking dispatch counters.
+        {
+            const uint64_t h_before = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+            (void)ds::prewarm_decode(model);
+            require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h_before,
+                    "prewarm must restore rms_norm_rot512_hits");
+        }
+
+        auto run_e2e = [&](const char* enabled) {
+            ScopedEnv env("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", enabled);
+            ds::Session s(cfg, 64);
+            std::vector<ds::Session*> sessions{&s};
+            std::vector<int32_t> prompt(24);
+            std::iota(prompt.begin(), prompt.end(), 1);
+            const ds::PrefillSegment seg{.tokens = prompt, .is_image = {}, .full_logits = true};
+            std::vector<Array> prefill_logits;
+            const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+            ds::forward_prefill_cohort(model, sessions, {seg}, nullptr, vf::precision::exact, false, prefill_logits);
+            Array p_out = mx::contiguous(prefill_logits[0]);
+            mx::eval(p_out);
+            mx::synchronize();
+            const uint64_t h1 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+            require(h1 == h0 + (enabled[0] == '1' ? 2u : 0u),
+                    "DS-V4.1 q_lora_rank=1280 prefill must hit both trellis layers");
+
+            Array d_out(0.0f);
+            ds::forward_decode_batch(model, sessions, {25}, nullptr, nullptr, vf::precision::exact, d_out, false);
+            d_out = mx::contiguous(d_out);
+            mx::eval(d_out);
+            mx::synchronize();
+            const uint64_t h2 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+            require(h2 == h1,
+                    "DS-V4.1 q_lora_rank=1280 rows=1 decode must skip fused rot256 sibling path");
+            return std::pair<Array, Array>{std::move(p_out), std::move(d_out)};
+        };
+
+        const auto [p0, d0] = run_e2e("0");
+        const auto [p1, d1] = run_e2e("1");
+        memcmp_eq(p1, p0, "DS-V4.1 q_lora_rank=1280 prefill 0-ULP");
+        memcmp_eq(d1, d0, "DS-V4.1 q_lora_rank=1280 decode 0-ULP");
+    }
+
+    std::cout << "PASS: rms_norm_rotate_256_dsv41_0ulp_and_guards (K=1280 ROT=256 FP16+INT8, "
+                 "same/mixed/diff siblings, offset==4u poison, mini DS-V4.1 e2e + prewarm)\n";
+}
+
+void test_grouped_8x1024_rotate_0ulp_and_peak() {
+    constexpr int K = 8192;
+    std::mt19937 rng(81024);
+
+    auto memcmp_eq = [](const Array& a, const Array& b, const std::string& label) {
+        require(a.shape() == b.shape() && a.dtype() == b.dtype(), label + " shape/dtype mismatch");
+        const Array ac = mx::contiguous(a);
+        const Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        require(std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0,
+                label + " bitwise mismatch");
+    };
+
+    // 1. All ROT in {128, 256, 512, 1024, 2048, 4096, 8192} + scalar fallback toggles + rows={2,7,17,33,128},
+    //    both evaluated offset()==4u src and unscheduled lazy Matmul -> Transpose({1,0,2}) -> Reshape.
+    constexpr int rots[] = {128, 256, 512, 1024, 2048, 4096, 8192};
+    constexpr int row_cases[] = {2, 7, 17, 33, 128};
+    for (const int rot : rots) {
+        auto weights = make_weights(TrellisCode::T3, 256, K, rot, rng);
+        const auto& tr = *weights.trellis_linear("proj");
+
+        for (const int rows : row_cases) {
+            if (rows == 128 && rot != 4096 && rot != 8192) continue;
+            const size_t total = static_cast<size_t>(8) * static_cast<size_t>(rows) * 1024u;
+            std::vector<uint16_t> flat_bits(total + 2u, 0u);
+            for (size_t i = 0; i < total; ++i) {
+                const float v = static_cast<float>((static_cast<int>(i * 29u) % 41) - 20) * 0.0625f;
+                flat_bits[2u + i] = std::bit_cast<uint16_t>(Bf(v));
+            }
+            flat_bits[2u + 0u] = 0x8000u; // -0.0
+            flat_bits[2u + 1u] = 0x0001u; // subnormal
+            flat_bits[2u + 1024u + 3u] = 0x7fc0u; // qNaN in row 1
+            const Array flat_buf(reinterpret_cast<const Bf*>(flat_bits.data()),
+                                 {static_cast<int>(flat_bits.size())}, mx::bfloat16);
+            const Array src_eval = mx::reshape(
+                mx::slice(flat_buf, {2}, {static_cast<int>(flat_bits.size())}), {8, rows, 1024});
+            mx::eval(src_eval);
+            require(src_eval.offset() == 4u && src_eval.flags().row_contiguous,
+                    "grouped src_eval must retain offset()==4u");
+
+            auto check_rotate_pair = [&](auto make_src, const std::string& tag) {
+                std::vector<Array> ref, got;
+                {
+                    ScopedEnv off("VESPERFORGE_TRELLIS_GROUPED_ROTATE", "0");
+                    const Array x_lazy = mx::reshape(mx::transpose(make_src(), {1, 0, 2}), {rows, K});
+                    const uint64_t h0 = gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed);
+                    ref = gpu::rotate(tr, x_lazy);
+                    mx::eval(ref);
+                    require(gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed) == h0,
+                            tag + " ENV=0 must record 0 grouped hits");
+                }
+                {
+                    ScopedEnv on("VESPERFORGE_TRELLIS_GROUPED_ROTATE", "1");
+                    const Array x_lazy = mx::reshape(mx::transpose(make_src(), {1, 0, 2}), {rows, K});
+                    const uint64_t h0 = gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed);
+                    got = gpu::rotate(tr, x_lazy);
+                    mx::eval(got);
+                    require(gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed) == h0 + 1u,
+                            tag + " ENV=1 must record +1 grouped hit");
+                }
+                memcmp_eq(got[0], ref[0], tag + " xh");
+                memcmp_eq(got[1], ref[1], tag + " xsum");
+
+                if (rot <= 4096) {
+                    std::vector<Array> qref, qgot;
+                    {
+                        ScopedEnv off("VESPERFORGE_TRELLIS_GROUPED_ROTATE", "0");
+                        const Array x_lazy = mx::reshape(mx::transpose(make_src(), {1, 0, 2}), {rows, K});
+                        const uint64_t h0 = gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed);
+                        qref = gpu::rotate_quant_g128(tr, x_lazy);
+                        mx::eval(qref);
+                        require(gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed) == h0,
+                                tag + " quant ENV=0 must record 0 grouped hits");
+                    }
+                    {
+                        ScopedEnv on("VESPERFORGE_TRELLIS_GROUPED_ROTATE", "1");
+                        const Array x_lazy = mx::reshape(mx::transpose(make_src(), {1, 0, 2}), {rows, K});
+                        const uint64_t h0 = gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed);
+                        qgot = gpu::rotate_quant_g128(tr, x_lazy);
+                        mx::eval(qgot);
+                        require(gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed) == h0 + 1u,
+                                tag + " quant ENV=1 must record +1 grouped hit");
+                    }
+                    for (size_t i = 0; i < 3u; ++i) {
+                        memcmp_eq(qgot[i], qref[i], tag + " quant out=" + std::to_string(i));
+                    }
+                }
+            };
+
+            const std::string base_tag =
+                "grouped_rot ROT=" + std::to_string(rot) + " rows=" + std::to_string(rows);
+            check_rotate_pair([&]() { return src_eval; }, base_tag + " eval_off4");
+
+            // Unscheduled lazy Matmul -> Transpose({1,0,2}) -> Reshape.
+            if (rows == 17) {
+                const Array lhs = mx::astype(
+                    mx::random::normal({8, rows, 32}, mx::float32, mx::random::key(8100 + rot)), mx::bfloat16);
+                const Array rhs = mx::astype(
+                    mx::random::normal({8, 32, 1024}, mx::float32, mx::random::key(8200 + rot)), mx::bfloat16);
+                mx::eval(lhs, rhs);
+                check_rotate_pair([&]() { return mx::matmul(lhs, rhs); }, base_tag + " lazy_matmul");
+
+                // Scalar fallback toggles for ROT=2048/4096/8192.
+                if (rot == 2048) {
+                    ScopedEnv s2048("VESPERFORGE_TRELLIS_ROT2048_VEC", "0");
+                    ScopedEnv swide("VESPERFORGE_TRELLIS_DENSE_QUANT_WIDE_ROT_VEC", "0");
+                    check_rotate_pair([&]() { return src_eval; }, base_tag + " scalar_fallback");
+                } else if (rot == 4096) {
+                    ScopedEnv swide("VESPERFORGE_TRELLIS_DENSE_QUANT_WIDE_ROT_VEC", "0");
+                    check_rotate_pair([&]() { return src_eval; }, base_tag + " scalar_wide_quant");
+                } else if (rot == 8192) {
+                    ScopedEnv s8192("VESPERFORGE_TRELLIS_ROT8192_VEC", "0");
+                    check_rotate_pair([&]() { return src_eval; }, base_tag + " scalar_fallback");
+                }
+            }
+        }
+    }
+
+    // 2. Negative guards: rows==1, K!=8192, Transpose({0,2,1}), non-contiguous src, ENV=0 -> hits +0 & 0-ULP.
+    {
+        auto w8192 = make_weights(TrellisCode::T3, 256, 8192, 4096, rng);
+        auto w4096 = make_weights(TrellisCode::T3, 256, 4096, 4096, rng);
+        const auto& tr8192 = *w8192.trellis_linear("proj");
+        const auto& tr4096 = *w4096.trellis_linear("proj");
+        ScopedEnv on("VESPERFORGE_TRELLIS_GROUPED_ROTATE", "1");
+
+        // rows == 1
+        {
+            const Array src1 = mx::astype(mx::random::normal({8, 1, 1024}, mx::float32, mx::random::key(9001)), mx::bfloat16);
+            mx::eval(src1);
+            const Array x1 = mx::reshape(mx::transpose(src1, {1, 0, 2}), {1, 8192});
+            const uint64_t h0 = gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed);
+            const auto out = gpu::rotate(tr8192, x1);
+            mx::eval(out);
+            require(gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed) == h0,
+                    "grouped rotate must skip rows==1");
+        }
+        // K != 8192
+        {
+            const Array src4k = mx::astype(mx::random::normal({4, 4, 1024}, mx::float32, mx::random::key(9002)), mx::bfloat16);
+            mx::eval(src4k);
+            const Array x4k = mx::reshape(mx::transpose(src4k, {1, 0, 2}), {4, 4096});
+            const uint64_t h0 = gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed);
+            const auto out = gpu::rotate(tr4096, x4k);
+            mx::eval(out);
+            require(gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed) == h0,
+                    "grouped rotate must skip K!=8192");
+        }
+        // Wrong Transpose axes {0, 2, 1}
+        {
+            const Array src_bad_ax = mx::astype(mx::random::normal({4, 1024, 8}, mx::float32, mx::random::key(9003)), mx::bfloat16);
+            mx::eval(src_bad_ax);
+            const Array x_bad = mx::reshape(mx::transpose(src_bad_ax, {0, 2, 1}), {4, 8192});
+            const uint64_t h0 = gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed);
+            const auto out = gpu::rotate(tr8192, x_bad);
+            mx::eval(out);
+            require(gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed) == h0,
+                    "grouped rotate must reject Transpose({0,2,1})");
+        }
+        // Non-contiguous src (strided slice)
+        {
+            const Array wide = mx::astype(mx::random::normal({8, 8, 1024}, mx::float32, mx::random::key(9004)), mx::bfloat16);
+            mx::eval(wide);
+            const Array strided_src = mx::slice(wide, {0, 0, 0}, {8, 4, 1024});
+            const Array x_strided = mx::reshape(mx::transpose(strided_src, {1, 0, 2}), {4, 8192});
+            const uint64_t h0 = gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed);
+            const auto got = gpu::rotate(tr8192, x_strided);
+            const auto ref = gpu::rotate(tr8192, mx::contiguous(x_strided));
+            mx::eval(got);
+            mx::eval(ref);
+            require(gpu::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed) == h0,
+                    "grouped rotate must reject non-contiguous strided src");
+            memcmp_eq(got[0], ref[0], "grouped rotate strided fallback xh");
+            memcmp_eq(got[1], ref[1], "grouped rotate strided fallback xsum");
+        }
+    }
+
+    // 3. Real peak memory reduction assertion at rows=4096, K=8192, N=5120, ROT=4096 (>= 48 MiB drop).
+    if (mx::metal::is_nax_available()) {
+        constexpr int peak_rows = 4096;
+        auto w_wob = make_weights(TrellisCode::T3, 5120, K, 4096, rng);
+        const auto& tr_wob = *w_wob.trellis_linear("proj");
+        const Array src = mx::astype(
+            mx::random::normal({8, peak_rows, 1024}, mx::float32, mx::random::key(94096)), mx::bfloat16);
+        mx::eval(src);
+        mx::synchronize();
+
+        auto run_once = [&](const char* enabled) {
+            ScopedEnv env("VESPERFORGE_TRELLIS_GROUPED_ROTATE", enabled);
+            gpu::PrefillInt8Scope no_i8(false);
+            const Array x_lazy = mx::reshape(mx::transpose(src, {1, 0, 2}), {peak_rows, K});
+            const Array out = gpu::project_linear(tr_wob, x_lazy);
+            mx::eval(out);
+            mx::synchronize();
+            return out;
+        };
+        // Warm PSOs and verify 0-ULP parity before measuring peak memory.
+        {
+            const Array out_off = run_once("0");
+            const Array out_on = run_once("1");
+            memcmp_eq(out_on, out_off, "grouped_8x1024 wo_b rows=4096 0-ULP");
+        }
+        auto measure_peak = [&](const char* enabled) {
+            mx::clear_cache();
+            mx::synchronize();
+            mx::reset_peak_memory();
+            {
+                const Array out = run_once(enabled);
+                (void)out;
+            }
+            return mx::get_peak_memory();
+        };
+
+        const size_t peak_off = measure_peak("0");
+        const size_t peak_on = measure_peak("1");
+        constexpr size_t min_drop = 48u * 1024u * 1024u;
+        const double off_mib = static_cast<double>(peak_off) / (1024.0 * 1024.0);
+        const double on_mib = static_cast<double>(peak_on) / (1024.0 * 1024.0);
+        std::cout << "  grouped_8x1024 wo_b rows=4096 peak: off=" << off_mib
+                  << " MiB on=" << on_mib << " MiB delta=" << (on_mib - off_mib) << " MiB\n";
+        require(peak_on + min_drop <= peak_off,
+                "grouped_8x1024 wo_b rows=4096 peak must drop by at least 48 MiB");
+    }
+
+    std::cout << "PASS: grouped_8x1024_rotate_0ulp_and_peak (ROT 128..8192 FP16+INT8, scalar fallbacks, "
+                 "lazy+off4+poison, negative guards, >=48 MiB peak drop)\n";
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -4238,6 +4736,8 @@ int main(int argc, char** argv) {
         test_rotate_2048_vectorized_guards();
         test_rotate_8192_vectorized_guards();
         test_rms_norm_rotate_512_0ulp_and_guards();
+        test_rms_norm_rotate_256_dsv41_0ulp_and_guards();
+        test_grouped_8x1024_rotate_0ulp_and_peak();
         if (nax) {
             test_narrow_query_projection_decode(false);
             test_narrow_query_projection_decode(true);
