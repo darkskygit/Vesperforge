@@ -1727,12 +1727,9 @@ inline bool fused_index_grow_enabled() {
     return fused_index_grow_mode() != 0;
 }
 
-inline constexpr int index_eager_release_min_blocks(int mode, uint64_t working_set_bytes) {
-    constexpr uint64_t gib = 1ull << 30;
+inline constexpr int index_eager_release_min_blocks(int mode, uint64_t /*working_set_bytes*/) {
     if (mode == 0) return std::numeric_limits<int>::max();
-    if (mode > 0) return 16384;
-    if (working_set_bytes == 0 || working_set_bytes < 36ull * gib) return 16384;
-    return std::numeric_limits<int>::max();
+    return 16384;
 }
 
 // Grow pooled index banks by powers of two from 256 to 16384 blocks (64K tokens), then in
@@ -2728,8 +2725,8 @@ inline bool is_exclusive_contiguous_block(const Array& block) {
 
 // Set VESPERFORGE_KV_FUSED_GROW=0 to disable fused KV cache growth and per-layer release.
 // Set VESPERFORGE_KV_FUSED_GROW=1 to force fused growth on every resize and per-layer
-// release at capacity >= 65536. Unset (-1, auto) enables fused growth at >= 262144 rows
-// and gates per-layer release by GPU working set size.
+// release at capacity >= 65536. Unset (-1, auto) enables fused growth and per-layer
+// release at >= 262144 rows.
 inline std::atomic<uint64_t> kv_grow_fused_hits{0};
 
 inline uint64_t kv_grow_working_set_bytes() {
@@ -2762,13 +2759,10 @@ inline bool kv_fused_grow_active(int capacity, int min_auto_capacity = 262144,
     return capacity >= min_auto_capacity;
 }
 
-inline constexpr int kv_eager_release_min_capacity(int mode, uint64_t working_set_bytes) {
-    constexpr uint64_t gib = 1ull << 30;
+inline constexpr int kv_eager_release_min_capacity(int mode, uint64_t /*working_set_bytes*/) {
     if (mode == 0) return std::numeric_limits<int>::max();
     if (mode > 0) return 65536;
-    if (working_set_bytes == 0 || working_set_bytes < 36ull * gib) return 262144;
-    if (working_set_bytes < 128ull * gib) return 524288;
-    return std::numeric_limits<int>::max();
+    return 262144;
 }
 
 // Copy the active prefix and new block, and initialize the unused tail in one pass.
