@@ -741,6 +741,19 @@ inline constexpr auto reduce_source = R"metal(
     dest[q * 128 + col] = accum / l;
 )metal";
 
+inline std::vector<Array> launch_reduce_stage1(
+    const Array& part_o, const Array& part_m, const Array& part_l,
+    int heads, int lanes, int blocks) {
+    static const auto reduce_stage1 = vf::metal_kernel(
+        "vf_bailing_mla_reduce_stage1", {"part_o", "part_m", "part_l", "dims"},
+        {"out_o", "out_m", "out_l"}, reduce_stage1_source);
+    return reduce_stage1(
+        {part_o, part_m, part_l, Array({heads * lanes, blocks})},
+        {{1, heads, lanes, 512}, {1, heads, lanes}, {1, heads, lanes}},
+        {mx::float32, mx::float32, mx::float32},
+        {128, heads * lanes, 1}, {128, 1, 1}, {}, std::nullopt, false, {});
+}
+
 // Bind each round directly. Visit blocks in the same order as a concatenate
 // followed by the original reducer. The outer reduction needs the global max
 // before its first FMA, so a super-batch stores its numerator and two stats.
@@ -995,9 +1008,6 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
 
     static const auto reduce = vf::metal_kernel(
         "vf_bailing_mla_reduce", {"part_o", "part_m", "part_l", "dims"}, {"out"}, reduce_source);
-    static const auto reduce_stage1 = vf::metal_kernel(
-        "vf_bailing_mla_reduce_stage1", {"part_o", "part_m", "part_l", "dims"},
-        {"out_o", "out_m", "out_l"}, reduce_stage1_source);
 
     const auto& partial = [&]() -> const mx::fast::CustomKernelFunction& {
         if (use_nax) {
@@ -1053,11 +1063,8 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
         if (direct) {
             bound.push(bound_reduce({std::move(parts)}, q_abs.shape(), false));
         } else if (multi_batch) {
-            auto batch_red = reduce_stage1(
-                {parts[0], parts[1], parts[2], Array({heads * queries, blocks})},
-                {{1, heads, queries, 512}, {1, heads, queries}, {1, heads, queries}},
-                {mx::float32, mx::float32, mx::float32},
-                {128, heads * queries, 1}, {128, 1, 1}, {}, std::nullopt, false, {});
+            auto batch_red = launch_reduce_stage1(
+                parts[0], parts[1], parts[2], heads, queries, blocks);
             all_o.push_back(std::move(batch_red[0]));
             all_m.push_back(std::move(batch_red[1]));
             all_l.push_back(std::move(batch_red[2]));
@@ -1262,9 +1269,6 @@ inline Array run_batch(const Array& q_abs, const Array& q_pe,
 
     static const auto reduce = vf::metal_kernel(
         "vf_bailing_mla_reduce", {"part_o", "part_m", "part_l", "dims"}, {"out"}, reduce_source);
-    static const auto reduce_stage1 = vf::metal_kernel(
-        "vf_bailing_mla_reduce_stage1", {"part_o", "part_m", "part_l", "dims"},
-        {"out_o", "out_m", "out_l"}, reduce_stage1_source);
 
     const auto& partial = [&]() -> const mx::fast::CustomKernelFunction& {
         if (use_nax) {
@@ -1377,11 +1381,8 @@ inline Array run_batch(const Array& q_abs, const Array& q_pe,
         Array rm = join(round_m);
         Array rl = join(round_l);
         if (multi_super) {
-            auto batch_red = reduce_stage1(
-                {ro, rm, rl, Array({heads * width, ro.shape(0)})},
-                {{1, heads, width, 512}, {1, heads, width}, {1, heads, width}},
-                {mx::float32, mx::float32, mx::float32},
-                {128, heads * width, 1}, {128, 1, 1}, {}, std::nullopt, false, {});
+            auto batch_red = launch_reduce_stage1(
+                ro, rm, rl, heads, width, ro.shape(0));
             super_o.push_back(std::move(batch_red[0]));
             super_m.push_back(std::move(batch_red[1]));
             super_l.push_back(std::move(batch_red[2]));

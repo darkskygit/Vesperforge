@@ -1132,6 +1132,8 @@ void prewarm_decode(const BailingModel& model) {
             red.push(mla_decode_detail::bound_reduce({{red_o, red_stats, red_stats}},
                                                     {cfg.num_heads, 2, 512}, false));
             mx::eval(red.finish({cfg.num_heads, 2, 512}));
+            mx::eval(mla_decode_detail::launch_reduce_stage1(
+                red_o, red_stats, red_stats, cfg.num_heads, 2, 1));
             // Prewarm R = 2..8 single-read FP32 w_uk / w_uv_t absorption pipelines so
             // batched decode (W = 2..4) and MTP verify cohorts (R = 2..8) incur zero cold compiles.
             for (const int r : {2, 3, 4, 5, 6, 7, 8}) {
