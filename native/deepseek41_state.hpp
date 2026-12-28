@@ -332,10 +332,12 @@ struct Config {
     }
 };
 
-// Set VESPERFORGE_DSV41_FUSED_POOL_GROW=0 to fall back to stock zeros and slice_update growth,
-// or =1 to force synchronous mx::eval on every replacement grow. Unset (-1, auto) enables the
-// fused kernel, eagerly drains on < 36 GiB working sets, and drains at capacity >= 65536 on
-// >= 36 GiB working sets.
+// Set VESPERFORGE_DSV41_FUSED_POOL_GROW=0 to disable the fused Metal grow kernel and use stock
+// zeros and slice_update under the same working-set and concurrency release schedule, or =1 to
+// force decoupled synchronous prefix materialization on every replacement grow. Unset (-1, auto)
+// enables the fused kernel, eagerly releases old slabs on < 36 GiB working sets, at >= 65536
+// rows on multi-lane cohorts, at >= 262144 rows on 36..128 GiB single-lane runs, and at
+// >= 327680 rows (> 200K) on >= 128 GiB single-lane runs.
 inline int dsv41_fused_pool_grow_mode() {
     const char* flag = std::getenv("VESPERFORGE_DSV41_FUSED_POOL_GROW");
     if (flag == nullptr || flag[0] == '\0') {
@@ -366,18 +368,140 @@ inline size_t dsv41_pool_working_set_bytes() {
     return static_cast<size_t>(vf::gpu_working_set_bytes());
 }
 
-inline constexpr int dsv41_pool_eager_release_min_capacity(int mode, size_t working_set_bytes) {
+inline constexpr int dsv41_pool_eager_release_min_capacity(int mode,
+                                                           size_t working_set_bytes,
+                                                           bool multi_lane = false) {
     constexpr size_t kMediumWorkingSetBytes = 36ull * 1024 * 1024 * 1024;
-    if (mode != -1 || working_set_bytes < kMediumWorkingSetBytes) {
+    constexpr size_t kHighWorkingSetBytes = 128ull * 1024 * 1024 * 1024;
+    if (mode == 1 || working_set_bytes < kMediumWorkingSetBytes) {
         return 0;
     }
-    return 65536;
+    if (multi_lane) {
+        return 65536;
+    }
+    if (working_set_bytes < kHighWorkingSetBytes) {
+        return 262144;
+    }
+    return 327680;
 }
 
-inline bool dsv41_pool_should_eager_eval(int new_cap, bool unsubmitted_old) {
+inline bool dsv41_pool_should_eager_eval(int new_cap,
+                                         bool unsubmitted_old,
+                                         bool multi_lane = false) {
     return unsubmitted_old ||
            new_cap >= dsv41_pool_eager_release_min_capacity(
-                          dsv41_fused_pool_grow_mode(), dsv41_pool_working_set_bytes());
+                          dsv41_fused_pool_grow_mode(),
+                          dsv41_pool_working_set_bytes(),
+                          multi_lane);
+}
+
+// Detect multi-lane cohort appends (`mx::slice(packed->main, {row, 0}, {row + len, stride})`
+// where `packed->main` holds >= 2 active lanes).
+inline bool dsv41_is_multi_lane_pool_src(const Array& src) {
+    if (src.status() != mx::array::Status::unscheduled || !src.has_primitive()) {
+        return false;
+    }
+    if (std::string_view(src.primitive().name()) != "Slice" || src.inputs().empty()) {
+        return false;
+    }
+    const auto& parent = src.inputs()[0];
+    return parent.ndim() == src.ndim() && src.ndim() >= 1 && parent.shape(0) > src.shape(0);
+}
+
+inline Array launch_pool_bytes_grow_kernel(const std::optional<Array>& old,
+                                           const Array& src_or_old,
+                                           int past,
+                                           int add,
+                                           int capacity) {
+    const int dim = src_or_old.shape(1);
+    const mx::Shape shape{capacity, dim};
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_pool_grow_append", {"old_bytes", "src_bytes", "params"}, {"out"}, R"(
+        const uint2 p = thread_position_in_grid.xy;
+        const uint col = p.x * VecBytes;
+        const uint row = p.y;
+        const uint past = uint(params[0]);
+        const uint end = uint(params[1]);
+        const uint capacity = uint(params[2]);
+        const uint dim = uint(params[3]);
+        if (row >= capacity || col >= dim) return;
+        const device uchar* src = nullptr;
+        long stride = 1;
+        if (row < past && params[4] != 0) {
+            stride = old_bytes_strides[1];
+            const long i = long(row) * old_bytes_strides[0] + long(col) * stride;
+            src = old_bytes + i;
+        } else if (row >= past && row < end) {
+            stride = src_bytes_strides[1];
+            const long i = long(row - past) * src_bytes_strides[0] + long(col) * stride;
+            src = src_bytes + i;
+        }
+        const size_t dst_off = size_t(row) * size_t(dim) + size_t(col);
+        device uchar* dst = out + dst_off;
+        if constexpr (VecBytes == 16) {
+            using Pack = packed_vec<uint, 4>;
+            Pack bits = Pack(vec<uint, 4>(0));
+            if (src) {
+                if (stride == 1 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+                    bits = *reinterpret_cast<device const Pack*>(src);
+                } else {
+                    for (int w = 0; w < 4; ++w) {
+                        const long b = long(w * 4) * stride;
+                        bits[w] = uint(src[b]) |
+                                  (uint(src[b + stride]) << 8) |
+                                  (uint(src[b + 2 * stride]) << 16) |
+                                  (uint(src[b + 3 * stride]) << 24);
+                    }
+                }
+            }
+            *reinterpret_cast<device Pack*>(dst) = bits;
+        } else if constexpr (VecBytes == 4) {
+            uint bits = 0u;
+            if (src) {
+                if (stride == 1 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+                    bits = *reinterpret_cast<device const uint*>(src);
+                } else {
+                    bits = uint(src[0]) |
+                           (uint(src[stride]) << 8) |
+                           (uint(src[2 * stride]) << 16) |
+                           (uint(src[3 * stride]) << 24);
+                }
+            }
+            *reinterpret_cast<device uint*>(dst) = bits;
+        } else {
+            *dst = src ? *src : uchar(0);
+        }
+    )", "", false);
+    const int vec_bytes = (dim % 16 == 0) ? 16 : ((dim % 4 == 0) ? 4 : 1);
+    const int columns = dim / vec_bytes;
+    const int tg_x = std::min(columns, 128);
+    const int tg_y = std::min(capacity, std::max(1, 256 / tg_x));
+    const std::array<int32_t, 8> meta{
+        past, past + add, capacity, dim, old.has_value() ? 1 : 0, 0, 0, 0};
+    const auto params = Array(meta.data(), {8}, mx::int32);
+    return kernel({old ? *old : src_or_old, src_or_old, params}, {shape}, {mx::uint8},
+                  {columns, capacity, 1}, {tg_x, tg_y, 1},
+                  {{"VecBytes", vec_bytes}}, std::nullopt, false, {})[0];
+}
+
+// Copy active prefix rows and zero the unused tail in a single 2D GPU pass without depending
+// on the current layer's appended source tensor.
+inline Array pool_bytes_grow_prefix(const Array& old, int past, int capacity) {
+    const int dim = old.shape(1);
+    const mx::Shape shape{capacity, dim};
+    if (dsv41_fused_pool_grow_enabled() && mx::default_device() == mx::Device::gpu &&
+        old.dtype() == mx::uint8 && old.ndim() == 2 && old.size() >= 8 &&
+        past > 0 && old.shape(0) >= past && past <= capacity) {
+        return launch_pool_bytes_grow_kernel(
+            std::optional<Array>(old), old, past, /*add=*/0, capacity);
+    }
+
+    auto next = mx::zeros(shape, old.dtype());
+    if (past > 0) {
+        auto prefix = mx::slice(old, {0, 0}, {past, dim});
+        next = mx::slice_update(next, prefix, {0, 0}, {past, dim});
+    }
+    return next;
 }
 
 // Copy active prefix rows, append new rows, and zero the unused tail in a single 2D GPU pass.
@@ -393,73 +517,7 @@ inline Array pool_bytes_grow_append(const std::optional<Array>& old,
         (!old || (old->dtype() == mx::uint8 && old->ndim() == 2 && old->size() >= 8 &&
                   old->shape(0) >= past && old->shape(1) == dim)) &&
         past >= 0 && add > 0 && past + add <= capacity) {
-        static const auto kernel = vf::metal_kernel(
-            "vf_dsv41_pool_grow_append", {"old_bytes", "src_bytes", "params"}, {"out"}, R"(
-            const uint2 p = thread_position_in_grid.xy;
-            const uint col = p.x * VecBytes;
-            const uint row = p.y;
-            const uint past = uint(params[0]);
-            const uint end = uint(params[1]);
-            const uint capacity = uint(params[2]);
-            const uint dim = uint(params[3]);
-            if (row >= capacity || col >= dim) return;
-            const device uchar* src = nullptr;
-            long stride = 1;
-            if (row < past && params[4] != 0) {
-                stride = old_bytes_strides[1];
-                const long i = long(row) * old_bytes_strides[0] + long(col) * stride;
-                src = old_bytes + i;
-            } else if (row >= past && row < end) {
-                stride = src_bytes_strides[1];
-                const long i = long(row - past) * src_bytes_strides[0] + long(col) * stride;
-                src = src_bytes + i;
-            }
-            const size_t dst_off = size_t(row) * size_t(dim) + size_t(col);
-            device uchar* dst = out + dst_off;
-            if constexpr (VecBytes == 16) {
-                using Pack = packed_vec<uint, 4>;
-                Pack bits = Pack(vec<uint, 4>(0));
-                if (src) {
-                    if (stride == 1 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
-                        bits = *reinterpret_cast<device const Pack*>(src);
-                    } else {
-                        for (int w = 0; w < 4; ++w) {
-                            const long b = long(w * 4) * stride;
-                            bits[w] = uint(src[b]) |
-                                      (uint(src[b + stride]) << 8) |
-                                      (uint(src[b + 2 * stride]) << 16) |
-                                      (uint(src[b + 3 * stride]) << 24);
-                        }
-                    }
-                }
-                *reinterpret_cast<device Pack*>(dst) = bits;
-            } else if constexpr (VecBytes == 4) {
-                uint bits = 0u;
-                if (src) {
-                    if (stride == 1 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
-                        bits = *reinterpret_cast<device const uint*>(src);
-                    } else {
-                        bits = uint(src[0]) |
-                               (uint(src[stride]) << 8) |
-                               (uint(src[2 * stride]) << 16) |
-                               (uint(src[3 * stride]) << 24);
-                    }
-                }
-                *reinterpret_cast<device uint*>(dst) = bits;
-            } else {
-                *dst = src ? *src : uchar(0);
-            }
-        )", "", false);
-        const int vec_bytes = (dim % 16 == 0) ? 16 : ((dim % 4 == 0) ? 4 : 1);
-        const int columns = dim / vec_bytes;
-        const int tg_x = std::min(columns, 128);
-        const int tg_y = std::min(capacity, std::max(1, 256 / tg_x));
-        const std::array<int32_t, 8> meta{
-            past, past + add, capacity, dim, old.has_value() ? 1 : 0, 0, 0, 0};
-        const auto params = Array(meta.data(), {8}, mx::int32);
-        return kernel({old ? *old : src, src, params}, {shape}, {mx::uint8},
-                      {columns, capacity, 1}, {tg_x, tg_y, 1},
-                      {{"VecBytes", vec_bytes}}, std::nullopt, false, {})[0];
+        return launch_pool_bytes_grow_kernel(old, src, past, add, capacity);
     }
 
     auto next = mx::zeros(shape, src.dtype());
@@ -547,7 +605,7 @@ public:
         return cap;
     }
 
-    void ensure_capacity(int needed) {
+    void ensure_capacity(int needed, bool multi_lane = false) {
         if (max_rows_ > 0 && needed > max_rows_) {
             throw std::length_error("CSA2 global pool resize exceeds session context limit");
         }
@@ -557,29 +615,27 @@ public:
         ProfileTimer resize(active_profile ? &active_profile->totals.phase(ProfilePhase::pool_resize) : nullptr);
         const int new_cap = next_capacity(needed);
         const bool has_old = slab_ && length_ > 0;
+        if (!has_old) {
+            auto next = std::make_shared<GlobalKvSlab>(new_cap, main_stride_, index_stride_);
+            profile_materialize(next->main_bytes, next->index_bytes);
+            slab_ = std::move(next);
+            return;
+        }
         const bool unsubmitted_old =
-            has_old &&
             ((slab_->main_bytes.status() == mx::array::Status::unscheduled &&
               slab_->main_bytes.has_primitive()) ||
              (slab_->index_bytes.status() == mx::array::Status::unscheduled &&
               slab_->index_bytes.has_primitive()));
-        auto next = std::make_shared<GlobalKvSlab>(new_cap, main_stride_, index_stride_);
-        if (has_old) {
-            next->main_bytes = mx::slice_update(
-                next->main_bytes, mx::slice(slab_->main_bytes, {0, 0}, {length_, main_stride_}),
-                {0, 0}, {length_, main_stride_});
-            next->index_bytes = mx::slice_update(
-                next->index_bytes, mx::slice(slab_->index_bytes, {0, 0}, {length_, index_stride_}),
-                {0, 0}, {length_, index_stride_});
-            if (dsv41_pool_should_eager_eval(new_cap, unsubmitted_old)) {
-                mx::eval({next->main_bytes, next->index_bytes});
-            } else {
-                profile_materialize(next->main_bytes, next->index_bytes);
-            }
+        const bool eager = dsv41_pool_should_eager_eval(new_cap, unsubmitted_old, multi_lane);
+        Array next_main = pool_bytes_grow_prefix(slab_->main_bytes, length_, new_cap);
+        Array next_index = pool_bytes_grow_prefix(slab_->index_bytes, length_, new_cap);
+        slab_ = std::make_shared<GlobalKvSlab>(new_cap, std::move(next_main), std::move(next_index));
+        if (eager) {
+            mx::eval({slab_->main_bytes, slab_->index_bytes});
+            mx::synchronize();
         } else {
-            profile_materialize(next->main_bytes, next->index_bytes);
+            profile_materialize(slab_->main_bytes, slab_->index_bytes);
         }
-        slab_ = std::move(next);
     }
 
     // Lazy GPU append: writes [count, main_stride] and [count, index_stride] uint8 arrays
@@ -594,12 +650,12 @@ public:
             throw std::length_error("CSA2 global pool append exceeds session context limit");
         }
         const int end_rows = static_cast<int>(end);
+        const bool multi_lane = dsv41_is_multi_lane_pool_src(main_src);
         if (end_rows > capacity_rows() && dsv41_fused_pool_grow_enabled() &&
             mx::default_device() == mx::Device::gpu &&
             main_src.ndim() == 2 && index_src.ndim() == 2 &&
             main_src.shape(1) == main_stride_ && index_src.shape(1) == index_stride_ &&
             index_src.shape(0) == count) {
-            ProfileTimer resize(active_profile ? &active_profile->totals.phase(ProfilePhase::pool_resize) : nullptr);
             const int new_cap = next_capacity(end_rows);
             const bool has_old = slab_ && length_ > 0;
             const bool unsubmitted_old =
@@ -608,22 +664,21 @@ public:
                   slab_->main_bytes.has_primitive()) ||
                  (slab_->index_bytes.status() == mx::array::Status::unscheduled &&
                   slab_->index_bytes.has_primitive()));
-            const std::optional<Array> old_main =
-                has_old ? std::optional<Array>(slab_->main_bytes) : std::nullopt;
-            const std::optional<Array> old_index =
-                has_old ? std::optional<Array>(slab_->index_bytes) : std::nullopt;
-            Array next_main = pool_bytes_grow_append(old_main, main_src, length_, new_cap);
-            Array next_index = pool_bytes_grow_append(old_index, index_src, length_, new_cap);
-            if (has_old && dsv41_pool_should_eager_eval(new_cap, unsubmitted_old)) {
-                mx::eval({next_main, next_index});
-            } else {
+            if (!has_old || !dsv41_pool_should_eager_eval(new_cap, unsubmitted_old, multi_lane)) {
+                ProfileTimer resize(active_profile ? &active_profile->totals.phase(ProfilePhase::pool_resize) : nullptr);
+                const std::optional<Array> old_main =
+                    has_old ? std::optional<Array>(slab_->main_bytes) : std::nullopt;
+                const std::optional<Array> old_index =
+                    has_old ? std::optional<Array>(slab_->index_bytes) : std::nullopt;
+                Array next_main = pool_bytes_grow_append(old_main, main_src, length_, new_cap);
+                Array next_index = pool_bytes_grow_append(old_index, index_src, length_, new_cap);
                 profile_materialize(next_main, next_index);
+                slab_ = std::make_shared<GlobalKvSlab>(new_cap, std::move(next_main), std::move(next_index));
+                length_ = end_rows;
+                return;
             }
-            slab_ = std::make_shared<GlobalKvSlab>(new_cap, std::move(next_main), std::move(next_index));
-            length_ = end_rows;
-            return;
         }
-        ensure_capacity(end_rows);
+        ensure_capacity(end_rows, multi_lane);
         slab_->main_bytes = mx::slice_update(slab_->main_bytes, main_src,
                                              {length_, 0}, {end_rows, main_stride_});
         slab_->index_bytes = mx::slice_update(slab_->index_bytes, index_src,

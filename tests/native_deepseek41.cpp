@@ -12988,9 +12988,15 @@ void test_paged_global_pool_fused_grow() {
             pool.append_gpu(make_u8(10, 288, 1u), make_u8(10, 68, 2u));  // 0 -> 16
             pool.append_gpu(make_u8(12, 288, 3u), make_u8(12, 68, 4u));  // 10+12=22 -> 32
             if (std::string_view(env_val) == "1") {
-                require_true(pool.page_ptr(0)->main_bytes.is_available() &&
-                                 pool.page_ptr(0)->index_bytes.is_available(),
-                             "pool replacement grow must materialize before releasing old slab");
+                const auto& mb = pool.page_ptr(0)->main_bytes;
+                const auto& ib = pool.page_ptr(0)->index_bytes;
+                require_true(mb.status() == mx::array::Status::unscheduled && mb.has_primitive() &&
+                                 std::string_view(mb.primitive().name()) == "SliceUpdate" &&
+                                 !mb.inputs().empty() && mb.inputs()[0].is_available() &&
+                                 ib.status() == mx::array::Status::unscheduled && ib.has_primitive() &&
+                                 std::string_view(ib.primitive().name()) == "SliceUpdate" &&
+                                 !ib.inputs().empty() && ib.inputs()[0].is_available(),
+                             "pool replacement grow must materialize prefix slab before lazy slice_update");
             }
             pool.truncate(14);
             pool.append_gpu(make_u8(25, 288, 5u), make_u8(25, 68, 6u));  // 14+25=39 -> 64
@@ -13091,35 +13097,50 @@ void test_paged_global_pool_growth_policy() {
         return Array(buf.data(), {rows, cols}, mx::uint8);
     };
 
-    // 1. Working-set threshold pure function across all tiers and override modes.
+    // 1. Working-set and concurrency threshold pure function across all tiers and override modes.
     {
         constexpr size_t kGiB = 1024ull * 1024 * 1024;
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, 0) == 0);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, 48 * kGiB) == 0);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, 256 * kGiB) == 0);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(1, 0) == 0);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(1, 48 * kGiB) == 0);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(1, 256 * kGiB) == 0);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 0) == 0);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 16 * kGiB) == 0);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 35 * kGiB) == 0);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 36 * kGiB) == 65536);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 48 * kGiB) == 65536);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 128 * kGiB) == 65536);
-        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 256 * kGiB) == 65536);
-        for (int mode : {0, 1}) {
-            for (size_t ws : {size_t{0}, 16 * kGiB, 36 * kGiB, 48 * kGiB, 128 * kGiB, 256 * kGiB}) {
-                require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(mode, ws) == 0,
-                             "explicit pool grow mode must return 0");
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(1, 0, false) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(1, 48 * kGiB, false) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(1, 256 * kGiB, true) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 0, false) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 16 * kGiB, false) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 35 * kGiB, true) == 0);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 36 * kGiB, true) == 65536);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 256 * kGiB, true) == 65536);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 36 * kGiB, false) == 262144);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 48 * kGiB, false) == 262144);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 128 * kGiB, false) == 327680);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, 256 * kGiB, false) == 327680);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, 36 * kGiB, true) == 65536);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, 48 * kGiB, false) == 262144);
+        static_assert(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, 256 * kGiB, false) == 327680);
+
+        const std::array<size_t, 7> ws_grid{
+            0, 16 * kGiB, 35 * kGiB, 36 * kGiB, 48 * kGiB, 128 * kGiB, 256 * kGiB};
+        for (int mode : {-1, 0, 1}) {
+            for (size_t ws : ws_grid) {
+                for (bool multi_lane : {false, true}) {
+                    const int got =
+                        vf::dsv41::dsv41_pool_eager_release_min_capacity(mode, ws, multi_lane);
+                    int expected = 327680;
+                    if (mode == 1 || ws < 36 * kGiB) {
+                        expected = 0;
+                    } else if (multi_lane) {
+                        expected = 65536;
+                    } else if (ws < 128 * kGiB) {
+                        expected = 262144;
+                    }
+                    require_true(got == expected, "pool eager release threshold table mismatch");
+                }
             }
         }
-        for (size_t ws : {size_t{0}, 16 * kGiB, 35 * kGiB}) {
-            require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws) == 0,
-                         "working set below 36 GiB must eagerly drain");
-        }
-        for (size_t ws : {36 * kGiB, 48 * kGiB, 128 * kGiB, 256 * kGiB}) {
-            require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws) == 65536,
-                         "working set at or above 36 GiB must drain at 65536 rows and above");
+        for (size_t ws : ws_grid) {
+            for (bool multi_lane : {false, true}) {
+                require_true(vf::dsv41::dsv41_pool_eager_release_min_capacity(0, ws, multi_lane) ==
+                                 vf::dsv41::dsv41_pool_eager_release_min_capacity(-1, ws, multi_lane),
+                             "mode=0 must share the auto release threshold schedule");
+            }
         }
     }
 
@@ -13244,21 +13265,149 @@ void test_paged_global_pool_growth_policy() {
                          "deferred replacement grow byte parity mismatch");
         }
 
-        // Tight un-evaled loop -> unsubmitted_old guard eagerly materializes replacement grow.
+        // Tight un-evaled loop -> unsubmitted_old guard eagerly materializes replacement prefix.
         {
             ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", nullptr);
             ScopedEnvOpt e2("VESPERFORGE_DSV41_POOL_FINAL_JUMP", nullptr);
             PagedGlobalPool p(1, 4096, 288, 68, 32768);
             p.append_gpu(m0, i0);  // unsubmitted lazy slab
-            p.append_gpu(m1, i1);  // unsubmitted_old == true -> eager mx::eval
-            require_true(p.page_ptr(0)->main_bytes.is_available() &&
-                             p.page_ptr(0)->index_bytes.is_available(),
-                         "unsubmitted_old guard must materialize replacement grow");
+            p.append_gpu(m1, i1);  // unsubmitted_old == true -> decoupled prefix mx::eval
+            const auto& mb = p.page_ptr(0)->main_bytes;
+            const auto& ib = p.page_ptr(0)->index_bytes;
+            require_true(mb.status() == mx::array::Status::unscheduled && mb.has_primitive() &&
+                             std::string_view(mb.primitive().name()) == "SliceUpdate" &&
+                             !mb.inputs().empty() && mb.inputs()[0].is_available() &&
+                             ib.status() == mx::array::Status::unscheduled && ib.has_primitive() &&
+                             std::string_view(ib.primitive().name()) == "SliceUpdate" &&
+                             !ib.inputs().empty() && ib.inputs()[0].is_available(),
+                         "unsubmitted_old guard must materialize replacement prefix before slice_update");
             p.append_gpu(m2, i2);
             mx::eval({p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes});
             require_true(bytes_eq(p.page_ptr(0)->main_bytes, ref0_m3) &&
                              bytes_eq(p.page_ptr(0)->index_bytes, ref0_i3),
                          "unsubmitted_old tight loop byte parity mismatch");
+        }
+
+        // Decoupled multi-lane cohort grow invariants, mode=0 threshold parity, and prefix parity.
+        {
+            auto a_m = make_u8(4 * 4096, 288, 51u);
+            auto b_m = make_u8(4 * 4096, 288, 52u);
+            auto a_i = make_u8(4 * 4096, 68, 53u);
+            auto b_i = make_u8(4 * 4096, 68, 54u);
+            mx::eval({a_m, b_m, a_i, b_i});
+
+            Array packed_main = mx::bitwise_xor(a_m, b_m);
+            Array packed_idx = mx::bitwise_xor(a_i, b_i);
+            Array lane0_main = mx::slice(packed_main, {0, 0}, {4096, 288});
+            Array lane0_idx = mx::slice(packed_idx, {0, 0}, {4096, 68});
+            Array full_slice = mx::slice(packed_main, {0, 0}, {4 * 4096, 288});
+
+            require_true(vf::dsv41::dsv41_is_multi_lane_pool_src(lane0_main),
+                         "multi-lane sub-slice must be detected");
+            require_true(!vf::dsv41::dsv41_is_multi_lane_pool_src(full_slice) &&
+                             !vf::dsv41::dsv41_is_multi_lane_pool_src(packed_main) &&
+                             !vf::dsv41::dsv41_is_multi_lane_pool_src(a_m),
+                         "full slice and direct tensors must not be detected as multi-lane");
+
+            auto init_m = make_u8(32768, 288, 55u);
+            auto init_i = make_u8(32768, 68, 56u);
+            mx::eval({init_m, init_i});
+
+            auto run_multi_lane = [&](const char* grow_val, bool check_invariants) {
+                ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", grow_val);
+                ScopedEnvOpt e2("VESPERFORGE_DSV41_POOL_FINAL_JUMP", nullptr);
+                Array pm = mx::bitwise_xor(a_m, b_m);
+                Array pi = mx::bitwise_xor(a_i, b_i);
+                Array lm = mx::slice(pm, {0, 0}, {4096, 288});
+                Array li = mx::slice(pi, {0, 0}, {4096, 68});
+
+                PagedGlobalPool p(1, 4096, 288, 68, 131072);
+                p.append_gpu(init_m, init_i);
+                mx::eval({p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes});
+                mx::synchronize();
+                std::weak_ptr<mx::array::Data> old_main_weak(
+                    p.page_ptr(0)->main_bytes.data_shared_ptr());
+                std::weak_ptr<mx::array::Data> old_idx_weak(
+                    p.page_ptr(0)->index_bytes.data_shared_ptr());
+
+                p.append_gpu(lm, li);  // 32768 -> 65536
+                if (check_invariants && vf::dsv41::dsv41_pool_working_set_bytes() >= kMediumWs) {
+                    require_true(pm.status() == mx::array::Status::unscheduled &&
+                                     pi.status() == mx::array::Status::unscheduled,
+                                 "decoupled prefix grow must not flush current-layer producers");
+                    require_true(old_main_weak.expired() && old_idx_weak.expired(),
+                                 "decoupled prefix grow must release old slab before return");
+                    const auto& mb = p.page_ptr(0)->main_bytes;
+                    const auto& ib = p.page_ptr(0)->index_bytes;
+                    require_true(mb.status() == mx::array::Status::unscheduled &&
+                                     mb.has_primitive() &&
+                                     std::string_view(mb.primitive().name()) == "SliceUpdate" &&
+                                     !mb.inputs().empty() &&
+                                     ib.status() == mx::array::Status::unscheduled &&
+                                     ib.has_primitive() &&
+                                     std::string_view(ib.primitive().name()) == "SliceUpdate" &&
+                                     !ib.inputs().empty(),
+                                 "decoupled multi-lane append must keep lazy SliceUpdate");
+                    const auto& grown_m = mb.inputs()[0];
+                    const auto& grown_i = ib.inputs()[0];
+                    require_true(grown_m.is_available() &&
+                                     grown_m.data_shared_ptr().use_count() == 1 &&
+                                     grown_i.is_available() &&
+                                     grown_i.data_shared_ptr().use_count() == 1,
+                                 "grown prefix slab must be exclusively donatable to SliceUpdate");
+                }
+                mx::eval({p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes});
+                return std::pair<Array, Array>{
+                    p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes};
+            };
+
+            const auto [auto_m, auto_i] = run_multi_lane(nullptr, true);
+            const auto [stock_m, stock_i] = run_multi_lane("0", false);
+            const auto [force_m, force_i] = run_multi_lane("1", false);
+            require_true(bytes_eq(auto_m, stock_m) && bytes_eq(auto_i, stock_i) &&
+                             bytes_eq(auto_m, force_m) && bytes_eq(auto_i, force_i),
+                         "multi-lane decoupled grow byte parity mismatch across modes");
+
+            // mode=0 on >= 36 GiB single-lane must keep submitted 4096 -> 8192 grow lazy.
+            {
+                ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", "0");
+                ScopedEnvOpt e2("VESPERFORGE_DSV41_POOL_FINAL_JUMP", nullptr);
+                PagedGlobalPool p(1, 4096, 288, 68, 32768);
+                p.append_gpu(m0, i0);
+                vf::async_eval({p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes});
+                p.append_gpu(m1, i1);
+                if (vf::dsv41::dsv41_pool_working_set_bytes() >= kMediumWs) {
+                    require_true(p.page_ptr(0)->main_bytes.status() ==
+                                         mx::array::Status::unscheduled &&
+                                     p.page_ptr(0)->index_bytes.status() ==
+                                         mx::array::Status::unscheduled,
+                                 "mode=0 single-lane below threshold must stay lazy");
+                }
+                mx::eval({p.page_ptr(0)->main_bytes, p.page_ptr(0)->index_bytes});
+                require_true(bytes_eq(p.page_ptr(0)->main_bytes, ref0_m2) &&
+                                 bytes_eq(p.page_ptr(0)->index_bytes, ref0_i2),
+                             "mode=0 deferred single-lane grow byte parity mismatch");
+            }
+
+            // pool_bytes_grow_prefix parity including a non-4B-aligned column slice input.
+            {
+                auto parent = make_u8(20, 71, 57u);
+                mx::eval(parent);
+                Array unaligned_old = mx::slice(parent, {1, 1}, {17, 69});  // [16, 68], +1B offset
+                Array pf(0), ps(0);
+                {
+                    ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", nullptr);
+                    pf = vf::dsv41::pool_bytes_grow_prefix(unaligned_old, 13, 32);
+                    mx::eval(pf);
+                }
+                {
+                    ScopedEnvOpt e1("VESPERFORGE_DSV41_FUSED_POOL_GROW", "0");
+                    ps = vf::dsv41::pool_bytes_grow_prefix(unaligned_old, 13, 32);
+                    mx::eval(ps);
+                }
+                require_true(bytes_eq(pf, ps),
+                             "pool_bytes_grow_prefix unaligned slice parity mismatch");
+            }
         }
     }
 
@@ -13469,6 +13618,23 @@ void bench_dsv41_pool_grow() {
         }
 
         const int num_chunks = cell.context_limit / cell.chunk_rows;
+        const bool multi_lane = cell.width > 1;
+        std::array<Array, 4> packed_main_base{Array(0), Array(0), Array(0), Array(0)};
+        std::array<Array, 4> packed_index_base{Array(0), Array(0), Array(0), Array(0)};
+        std::array<Array, 4> packed_main_zero{Array(0), Array(0), Array(0), Array(0)};
+        std::array<Array, 4> packed_index_zero{Array(0), Array(0), Array(0), Array(0)};
+        if (multi_lane) {
+            for (int o = 0; o < 4; ++o) {
+                std::vector<Array> m_rep(static_cast<size_t>(cell.width), main_src[o]);
+                std::vector<Array> i_rep(static_cast<size_t>(cell.width), index_src[o]);
+                packed_main_base[o] = mx::concatenate(m_rep, 0);
+                packed_index_base[o] = mx::concatenate(i_rep, 0);
+                packed_main_zero[o] = mx::zeros(packed_main_base[o].shape(), mx::uint8);
+                packed_index_zero[o] = mx::zeros(packed_index_base[o].shape(), mx::uint8);
+                mx::eval({packed_main_base[o], packed_index_base[o],
+                          packed_main_zero[o], packed_index_zero[o]});
+            }
+        }
         RunStats st;
         mx::synchronize();
         const auto t0 = std::chrono::steady_clock::now();
@@ -13478,6 +13644,13 @@ void bench_dsv41_pool_grow() {
             for (int o = 0; o < 4; ++o) {
                 // Simulate preceding trunk layer compute before owner projection append.
                 h = mx::matmul(h, w_layer);
+                Array cohort_main =
+                    multi_lane ? mx::bitwise_xor(packed_main_base[o], packed_main_zero[o])
+                               : main_src[o];
+                Array cohort_index =
+                    multi_lane ? mx::bitwise_xor(packed_index_base[o], packed_index_zero[o])
+                               : index_src[o];
+                const int lane_rows = main_src[o].shape(0);
                 std::vector<Array> step_roots;
                 step_roots.reserve(static_cast<size_t>(cell.width) * 2u + 1u);
                 step_roots.push_back(h);
@@ -13485,19 +13658,26 @@ void bench_dsv41_pool_grow() {
                     auto& pool = pools[w][o];
                     const int old_cap = pool.capacity_rows();
                     const int old_len = pool.length();
-                    const int add = main_src[o].shape(0);
+                    const int add = lane_rows;
                     const bool will_grow = (old_len + add > old_cap);
                     const bool has_old = (old_cap > 0 && old_len > 0);
                     int next_cap = old_cap;
                     if (will_grow) {
                         next_cap = pool.next_capacity(old_len + add);
                     }
-                    pool.append_gpu(main_src[o], index_src[o]);
+                    if (multi_lane) {
+                        const int row0 = w * lane_rows;
+                        pool.append_gpu(
+                            mx::slice(cohort_main, {row0, 0}, {row0 + lane_rows, kMainStride}),
+                            mx::slice(cohort_index, {row0, 0}, {row0 + lane_rows, kIndexStride}));
+                    } else {
+                        pool.append_gpu(main_src[o], index_src[o]);
+                    }
                     if (will_grow && has_old) {
                         st.resizes += 1;
                         st.copied_rw_bytes +=
                             2ull * static_cast<uint64_t>(old_len) * static_cast<uint64_t>(kRowBytes);
-                        if (vf::dsv41::dsv41_pool_should_eager_eval(next_cap, false)) {
+                        if (vf::dsv41::dsv41_pool_should_eager_eval(next_cap, false, multi_lane)) {
                             st.sync_evals += 1;
                         }
                     }
