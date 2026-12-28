@@ -1,5 +1,6 @@
 #include "stream_sync.hpp"
 #include "inkling2.hpp"
+#include "text_readout.hpp"
 
 #include <mlx/config.h>
 
@@ -317,6 +318,13 @@ inline bool mtp_prune_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Set VESPERFORGE_INKLING2_VERIFY_PIPE=0 to disable fused verify readout,
+// async post-verify commits, and mid-trunk async_eval pipelining in A/B runs.
+inline bool verify_pipe_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_VERIFY_PIPE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 // Cache pre-sliced [4, D] cross-pass query tensors per model to avoid per-step slice+concat.
 // Retaining q and kv pins their ArrayDesc addresses so a destroyed model's id() cannot alias a new one.
 inline std::vector<Array> get_cross_pass_q_loops(const Inkling2Model& model) {
@@ -388,6 +396,7 @@ struct VerifySconvInputs {
 struct TrunkResult {
     Array h_out;                           // [total_rows, D] BF16
     Array logits;                          // [rows_out, unpadded_vocab_size] F32
+    Array verify_readout{0.0f};            // [rows_out, 2] U32 (finite, argmax)
     std::vector<Array> target_hiddens;     // 4 tensors of [total_rows, D] BF16
     std::vector<Array> external_taps;      // N tensors of [total_rows, D] BF16
     std::vector<std::optional<VerifySconvInputs>> verify_sconv_inputs;
@@ -435,7 +444,8 @@ inline void run_logical_visit(const Inkling2Model& model,
                               std::span<std::optional<VerifySconvInputs>> verify_sconv_inputs,
                               bool single_stream_decode,
                               bool nax_sdpa,
-                              const std::vector<int>* mtp_capture_starts = nullptr) {
+                              const std::vector<int>* mtp_capture_starts = nullptr,
+                              bool* flushed_mid_trunk = nullptr) {
     const auto& cfg = model.config;
     const auto& lw = model.layers[static_cast<size_t>(phys_layer)];
     const int cid = cfg.cache_id(phys_layer, pass_idx);
@@ -896,12 +906,21 @@ inline void run_logical_visit(const Inkling2Model& model,
             moe_raw, states, lane_ends, lw.mlp_sconv, attn_residual);
     });
     for (const auto& lane : lanes) lane.session->sconv_state(cid).collect_roots(pending_roots);
-    // Pipeline every 6-visit block during large prefills so CPU graph building overlaps
-    // GPU execution and transient MoE buffers recycle cleanly across the 48 visits.
-    if (total_rows >= 256 && is_global && visit_idx + 1 < cfg.num_visits()) {
-        std::vector<Array> stage = pending_roots;
-        stage.push_back(partial);
-        vf::async_eval(stage);
+    // Pipeline every 6-visit block so CPU graph building overlaps GPU execution and
+    // transient buffers recycle cleanly across the 48 visits.
+    const bool verify_pipe = verify_pipe_enabled();
+    if (is_global && visit_idx + 1 < cfg.num_visits() && (verify_pipe || total_rows >= 256)) {
+        if (verify_pipe) {
+            std::vector<Array> stage = std::move(pending_roots);
+            pending_roots.clear();
+            stage.push_back(partial);
+            vf::async_eval(std::move(stage));
+            if (flushed_mid_trunk) *flushed_mid_trunk = true;
+        } else {
+            std::vector<Array> stage = pending_roots;
+            stage.push_back(partial);
+            vf::async_eval(stage);
+        }
     }
 }
 
@@ -1183,7 +1202,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                                     bool capture_sconv_inputs = false,
                                     bool single_stream_decode = false,
                                     const std::optional<Array>& pre_embedded = std::nullopt,
-                                    bool nax_sdpa = false) {
+                                    bool nax_sdpa = false,
+                                    bool verify_readout_only = false) {
     const auto& cfg = model.config;
     std::vector<int32_t> flat_tokens;
     std::vector<int> ends;
@@ -1303,6 +1323,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     std::vector<Array> captured_external(
         external_tap_spec ? external_tap_spec->layer_ids.size() : 0, Array(0.0f));
     std::vector<Array> pending_roots;
+    bool flushed_mid_trunk = false;
     std::vector<std::optional<VerifySconvInputs>> verify_sconv_inputs(
         capture_sconv_inputs ? cfg.num_visits() : 0);
 
@@ -1313,7 +1334,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
                           blocks, partial, captured_targets, external_tap_spec, captured_external,
                           exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa,
-                          capture_starts_ptr);
+                          capture_starts_ptr, &flushed_mid_trunk);
     }
 
     // Save prelude snapshot for loop passes 1..num_passes-1.
@@ -1325,7 +1346,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
                           blocks, partial, captured_targets, external_tap_spec, captured_external,
                           exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa,
-                          capture_starts_ptr);
+                          capture_starts_ptr, &flushed_mid_trunk);
     }
 
     // 3. Core Passes 1 .. num_passes - 1.
@@ -1361,7 +1382,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, p, cpm,
                               blocks, partial, captured_targets, external_tap_spec, captured_external,
                               exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa,
-                              capture_starts_ptr);
+                              capture_starts_ptr, &flushed_mid_trunk);
         }
     }
 
@@ -1374,7 +1395,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
                               blocks, partial, captured_targets, external_tap_spec, captured_external,
                               exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa,
-                              capture_starts_ptr);
+                              capture_starts_ptr, &flushed_mid_trunk);
         }
 
         // Check Visit 47 (final global visit) double-FIR-4 light-cone pruning.
@@ -1489,7 +1510,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, last_layer, 0, std::nullopt,
                               blocks, partial, captured_targets, external_tap_spec, captured_external,
                               exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa,
-                              capture_starts_ptr);
+                              capture_starts_ptr, &flushed_mid_trunk);
             // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
             h_out = block_attn_res_rms_norm_bf16(
                 blocks, partial, model.attn_res_output_query, model.norm, cfg.rms_norm_eps);
@@ -1833,16 +1854,34 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                     lane_ext.push_back(std::move(seg));
                 }
                 const int valid_tail_start = pruned_final.has_value() ? pruned_final->out_starts[i] : 0;
+                if (flushed_mid_trunk) {
+                    for (const auto& h : lane_ext) pending_roots.push_back(h);
+                }
                 sess.set_last_external_taps(std::move(lane_ext), valid_tail_start);
             }
-            sess.collect_state_roots(pending_roots);
+            if (flushed_mid_trunk) {
+                for (const auto& h : sess.last_target_hiddens()) {
+                    pending_roots.push_back(h);
+                }
+            } else {
+                sess.collect_state_roots(pending_roots);
+            }
             sess.set_position(start_pos + (s1 - s0));
         }
     }
 
-    pending_roots.push_back(logits);
-    mx::eval(pending_roots);
-    return {h_out, logits, std::move(captured_targets), std::move(captured_external), std::move(verify_sconv_inputs)};
+    Array verify_readout(0.0f);
+    if (verify_readout_only && verify_pipe_enabled()) {
+        verify_readout = vf::verify_readout(logits);
+        pending_roots.push_back(verify_readout);
+        mx::eval(pending_roots);
+        logits = Array(0.0f);
+    } else {
+        pending_roots.push_back(logits);
+        mx::eval(pending_roots);
+    }
+    return {h_out, logits, std::move(verify_readout), std::move(captured_targets),
+            std::move(captured_external), std::move(verify_sconv_inputs)};
 }
 
 // Decode and verify take the NAX remote attention only under the candidate bit on a GPU
@@ -2205,6 +2244,7 @@ void prewarm_decode(const Inkling2Model& model) {
             const auto batch = detail::global_batch_partials(q, r, rel, pools, start, length, extent, hd, dr);
             roots.push_back(detail::merge_bound_partials({paged, batch[0]}, sink, 1, heads, hd));
         }
+        roots.push_back(vf::verify_readout(mx::zeros({2, cfg.unpadded_vocab_size}, mx::float32)));
         mx::eval(roots);
 
         // An append copies the whole page or ring when a snapshot or an unfinished step holds it.
@@ -2357,15 +2397,28 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
     const StepMark saved = session.capture_step_mark();
     const int saved_pos = saved.position;
 
+    const bool verify_pipe = verify_pipe_enabled();
     PrefillLane lane{&session, tokens};
     const auto run = [&](bool nax) {
         const uint64_t launches = attn_decode_detail::nax_remote_launches;
         TrunkResult out = run_trunk_cohort(
-            model, std::span<const PrefillLane>(&lane, 1), true, true, false, true, false, std::nullopt, nax);
+            model, std::span<const PrefillLane>(&lane, 1), true, true, false, true, false, std::nullopt, nax,
+            verify_pipe);
         if (nax) record_nax_step(launches, seq_len);
         return out;
     };
-    const auto check = [](const TrunkResult& result) {
+    const auto check = [&](const TrunkResult& result) {
+        if (verify_pipe) {
+            const uint32_t* words = result.verify_readout.data<uint32_t>();
+            bool all_finite = true;
+            for (int r = 0; r < seq_len; ++r) {
+                if (words[2 * r] == 0u) {
+                    all_finite = false;
+                    break;
+                }
+            }
+            return std::pair{result.verify_readout, all_finite};
+        }
         Array argmax = mx::argmax(result.logits, -1);
         Array finite = mx::all(mx::isfinite(result.logits));
         mx::eval({argmax, finite});
@@ -2388,8 +2441,14 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
     MtpVerifyResult res;
     res.argmax.resize(static_cast<size_t>(seq_len));
     const uint32_t* arg_ptr = argmax_arr.data<uint32_t>();
-    for (int i = 0; i < seq_len; ++i) {
-        res.argmax[static_cast<size_t>(i)] = static_cast<int32_t>(arg_ptr[i]);
+    if (verify_pipe) {
+        for (int i = 0; i < seq_len; ++i) {
+            res.argmax[static_cast<size_t>(i)] = static_cast<int32_t>(arg_ptr[2 * i + 1]);
+        }
+    } else {
+        for (int i = 0; i < seq_len; ++i) {
+            res.argmax[static_cast<size_t>(i)] = static_cast<int32_t>(arg_ptr[i]);
+        }
     }
 
     int accepted = 0;
@@ -2410,6 +2469,7 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
         res.emitted.push_back(res.argmax[static_cast<size_t>(i)]);
     }
 
+    std::vector<Array> pending;
     const auto prefix = [kept](const Array& input) {
         return mx::slice(input, {0, 0}, {kept, input.shape(1)});
     };
@@ -2425,10 +2485,12 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
             conv.v_conv = next_sconv_state(before.v_conv, prefix(inputs.v_in));
             conv.attn_conv = next_sconv_state(before.attn_conv, prefix(inputs.attn_in));
             conv.mlp_conv = next_sconv_state(before.mlp_conv, prefix(inputs.mlp_in));
+            if (verify_pipe) {
+                conv.collect_roots(pending);
+            }
         }
     }
 
-    std::vector<Array> pending;
     if (!tr.target_hiddens.empty()) {
         if (kept < seq_len) {
             for (auto& target : tr.target_hiddens) {
@@ -2444,18 +2506,35 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
         for (const auto& target : tr.target_hiddens) {
             last_h.push_back(mx::slice(target, {kept - 1, 0}, {kept, cfg.hidden_size}));
         }
+        if (verify_pipe) {
+            for (const auto& h : last_h) pending.push_back(h);
+        }
         session.set_last_target_hiddens(std::move(last_h));
     }
-    if (!tr.external_taps.empty()) {
+    const bool any_external_taps = !tr.external_taps.empty();
+    if (any_external_taps) {
         if (kept < seq_len) {
             for (auto& target : tr.external_taps) {
                 target = prefix(target);
             }
         }
+        if (verify_pipe) {
+            for (const auto& h : tr.external_taps) pending.push_back(h);
+        }
         session.set_last_external_taps(std::move(tr.external_taps));
     }
-    session.collect_state_roots(pending);
-    mx::eval(pending);
+    if (verify_pipe) {
+        if (!pending.empty()) {
+            if (any_external_taps) {
+                mx::eval(pending);
+            } else {
+                vf::async_eval(std::move(pending));
+            }
+        }
+    } else {
+        session.collect_state_roots(pending);
+        mx::eval(pending);
+    }
     session.set_position(saved_pos + kept);
     return res;
 }
@@ -2516,16 +2595,29 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         }
     } guard{lanes, saved, false};
 
+    const bool verify_pipe = verify_pipe_enabled();
+    const int total_rows = ends.back();
     const auto run = [&](bool nax) {
         const uint64_t launches = attn_decode_detail::nax_remote_launches;
         TrunkResult out = run_trunk_cohort(
             model, lanes, /*exact_lanes=*/true, /*full_logits=*/true,
             /*update_positions_and_mtp=*/false, /*capture_sconv_inputs=*/true,
-            /*single_stream_decode=*/false, std::nullopt, nax);
-        if (nax) record_nax_step(launches, ends.back());
+            /*single_stream_decode=*/false, std::nullopt, nax, verify_pipe);
+        if (nax) record_nax_step(launches, total_rows);
         return out;
     };
-    const auto check = [](const TrunkResult& result) {
+    const auto check = [&](const TrunkResult& result) {
+        if (verify_pipe) {
+            const uint32_t* words = result.verify_readout.data<uint32_t>();
+            bool all_finite = true;
+            for (int r = 0; r < total_rows; ++r) {
+                if (words[2 * r] == 0u) {
+                    all_finite = false;
+                    break;
+                }
+            }
+            return std::pair{result.verify_readout, all_finite};
+        }
         Array argmax = mx::argmax(result.logits, -1);
         Array finite = mx::all(mx::isfinite(result.logits));
         mx::eval({argmax, finite});
@@ -2550,6 +2642,7 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
     std::vector<MtpVerifyResult> results(lanes.size());
     std::vector<int> kept_counts(lanes.size(), 0);
     std::vector<Array> pending;
+    bool any_external_taps = false;
 
     std::vector<Inkling2Session*> mtp_sessions;
     std::vector<int> mtp_offsets;
@@ -2570,8 +2663,14 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
 
         auto& res = results[i];
         res.argmax.resize(static_cast<size_t>(seq_len));
-        for (int k = 0; k < seq_len; ++k) {
-            res.argmax[static_cast<size_t>(k)] = static_cast<int32_t>(arg_ptr[s0 + k]);
+        if (verify_pipe) {
+            for (int k = 0; k < seq_len; ++k) {
+                res.argmax[static_cast<size_t>(k)] = static_cast<int32_t>(arg_ptr[2 * (s0 + k) + 1]);
+            }
+        } else {
+            for (int k = 0; k < seq_len; ++k) {
+                res.argmax[static_cast<size_t>(k)] = static_cast<int32_t>(arg_ptr[s0 + k]);
+            }
         }
 
         int accepted = 0;
@@ -2607,6 +2706,9 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
                 conv.v_conv = next_sconv_state(before.v_conv, lane_prefix(inputs.v_in));
                 conv.attn_conv = next_sconv_state(before.attn_conv, lane_prefix(inputs.attn_in));
                 conv.mlp_conv = next_sconv_state(before.mlp_conv, lane_prefix(inputs.mlp_in));
+                if (verify_pipe) {
+                    conv.collect_roots(pending);
+                }
             }
         }
 
@@ -2621,10 +2723,14 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
             mtp_sessions.push_back(&sess);
             mtp_offsets.push_back(mtp_offsets.back() + kept);
             mtp_lane_indices.push_back(i);
+            if (verify_pipe) {
+                for (const auto& h : last_h) pending.push_back(h);
+            }
             sess.set_last_target_hiddens(std::move(last_h));
         }
 
         if (!tr.external_taps.empty() && sess.has_external_taps()) {
+            any_external_taps = true;
             std::vector<Array> lane_ext;
             lane_ext.reserve(tr.external_taps.size());
             for (const auto& target : tr.external_taps) {
@@ -2632,6 +2738,9 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
                     throw std::logic_error("missing captured external tap hidden state");
                 }
                 lane_ext.push_back(lane_prefix(target));
+            }
+            if (verify_pipe) {
+                for (const auto& h : lane_ext) pending.push_back(h);
             }
             sess.set_last_external_taps(std::move(lane_ext));
         }
@@ -2653,11 +2762,20 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
             }
         }
     }
-    for (size_t i = 0; i < lanes.size(); ++i) {
-        lanes[i].session->collect_state_roots(pending);
+    if (verify_pipe) {
+        if (!pending.empty()) {
+            if (any_external_taps) {
+                mx::eval(pending);
+            } else {
+                vf::async_eval(std::move(pending));
+            }
+        }
+    } else {
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            lanes[i].session->collect_state_roots(pending);
+        }
+        mx::eval(pending);
     }
-
-    mx::eval(pending);
     for (size_t i = 0; i < lanes.size(); ++i) {
         lanes[i].session->set_position(saved[i].position + kept_counts[i]);
     }

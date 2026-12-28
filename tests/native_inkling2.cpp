@@ -19,14 +19,18 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -7462,6 +7466,844 @@ void test_paged_kv_single_pass_page_init() {
     std::cout << "PASS: paged_kv_single_pass_page_init\n";
 }
 
+struct ScopedVerifyPipeEnv {
+    std::optional<std::string> saved;
+    explicit ScopedVerifyPipeEnv(const char* value) {
+        const char* prior = std::getenv("VESPERFORGE_INKLING2_VERIFY_PIPE");
+        if (prior) saved = prior;
+        if (value) {
+            setenv("VESPERFORGE_INKLING2_VERIFY_PIPE", value, 1);
+        } else {
+            unsetenv("VESPERFORGE_INKLING2_VERIFY_PIPE");
+        }
+    }
+    ~ScopedVerifyPipeEnv() {
+        if (saved) {
+            setenv("VESPERFORGE_INKLING2_VERIFY_PIPE", saved->c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_INKLING2_VERIFY_PIPE");
+        }
+    }
+};
+
+void check_full_session_zero_ulp(const Inkling2Config& cfg,
+                                 const Inkling2Session& a,
+                                 const Inkling2Session& b,
+                                 const std::string& tag) {
+    check(a.position() == b.position(), tag + " position mismatch");
+    for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+        const auto& sa = a.sconv_state(cid);
+        const auto& sb = b.sconv_state(cid);
+        check(bits_equal(sa.k_conv, sb.k_conv) && bits_equal(sa.v_conv, sb.v_conv) &&
+                  bits_equal(sa.attn_conv, sb.attn_conv) && bits_equal(sa.mlp_conv, sb.mlp_conv),
+              tag + " sconv_state mismatch at visit " + std::to_string(cid));
+        const auto& ka = a.kv_slot(cid);
+        const auto& kb = b.kv_slot(cid);
+        check(ka.length() == kb.length(), tag + " kv_slot length mismatch at visit " + std::to_string(cid));
+        if (ka.is_global) {
+            auto [k_a, v_a] = ka.global_pool.read_all(ka.length());
+            auto [k_b, v_b] = kb.global_pool.read_all(kb.length());
+            check(bits_equal(k_a, k_b) && bits_equal(v_a, v_b),
+                  tag + " global KV mismatch at visit " + std::to_string(cid));
+        } else {
+            auto [k_a, v_a] = ka.swa_ring.read_window(ka.length());
+            auto [k_b, v_b] = kb.swa_ring.read_window(kb.length());
+            check(bits_equal(k_a, k_b) && bits_equal(v_a, v_b),
+                  tag + " SWA KV mismatch at visit " + std::to_string(cid));
+        }
+    }
+    check(a.has_last_target_hiddens() == b.has_last_target_hiddens(),
+          tag + " has_last_target_hiddens mismatch");
+    if (a.has_last_target_hiddens()) {
+        const auto& ha = a.last_target_hiddens();
+        const auto& hb = b.last_target_hiddens();
+        check(ha.size() == hb.size(), tag + " last_target_hiddens size mismatch");
+        for (size_t t = 0; t < ha.size(); ++t) {
+            check(bits_equal(ha[t], hb[t]), tag + " last_target_hiddens mismatch");
+        }
+        for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+            const auto& ma = a.mtp_kv(ml);
+            const auto& mb = b.mtp_kv(ml);
+            check(ma.length() == mb.length(), tag + " mtp_kv length mismatch");
+            if (ma.is_global) {
+                auto [k_a, v_a] = ma.global_pool.read_all(ma.length());
+                auto [k_b, v_b] = mb.global_pool.read_all(mb.length());
+                check(bits_equal(k_a, k_b) && bits_equal(v_a, v_b),
+                      tag + " mtp global KV mismatch");
+            } else {
+                auto [k_a, v_a] = ma.swa_ring.read_window(ma.length());
+                auto [k_b, v_b] = mb.swa_ring.read_window(mb.length());
+                check(bits_equal(k_a, k_b) && bits_equal(v_a, v_b),
+                      tag + " mtp SWA KV mismatch");
+            }
+        }
+    }
+}
+
+void test_verify_pipe_zero_ulp_and_gates() {
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.has_mtp = true;
+    const Inkling2Model model = build_synthetic_model(cfg, 6631);
+    const int vocab = cfg.unpadded_vocab_size;
+
+    const auto make_prompt = [vocab](int seed, int len) {
+        std::vector<int32_t> out(static_cast<size_t>(len));
+        for (int i = 0; i < len; ++i) {
+            out[static_cast<size_t>(i)] = (seed + i * 7) % vocab;
+        }
+        return out;
+    };
+
+    const auto truth_chain = [&](const std::vector<int32_t>& prompt, int32_t first_tok, int steps) {
+        ScopedVerifyPipeEnv off("0");
+        std::vector<int32_t> seq{first_tok};
+        Inkling2Session probe(cfg);
+        (void)forward_prefill(model, probe, prompt);
+        int32_t cur = first_tok;
+        for (int s = 0; s < steps; ++s) {
+            std::vector<Inkling2Session*> one{&probe};
+            Array logits = forward_decode_batch(model, one, {&cur, 1});
+            Array arg = mx::argmax(logits, -1);
+            mx::eval(arg);
+            cur = static_cast<int32_t>(arg.data<uint32_t>()[0]);
+            seq.push_back(cur);
+        }
+        return seq;
+    };
+
+    // 1. W=1 full accept, partial reject (kept=2 and kept=3), and stop_ids hit: =1 vs =0.
+    {
+        const auto prompt = make_prompt(11, 25);
+        Inkling2Session base_on(cfg), base_off(cfg);
+        Array l_on(0.0f), l_off(0.0f);
+        {
+            ScopedVerifyPipeEnv on("1");
+            l_on = forward_prefill(model, base_on, prompt);
+        }
+        {
+            ScopedVerifyPipeEnv off("0");
+            l_off = forward_prefill(model, base_off, prompt);
+        }
+        check(bits_equal(l_on, l_off), "verify_pipe W=1 prefill logits mismatch");
+        check_full_session_zero_ulp(cfg, base_on, base_off, "verify_pipe W=1 prefill");
+
+        Array arg = mx::argmax(l_off, -1);
+        mx::eval(arg);
+        const int32_t first_tok = static_cast<int32_t>(arg.data<uint32_t>()[0]);
+        const auto truth = truth_chain(prompt, first_tok, 3);
+
+        struct Case {
+            const char* name;
+            std::vector<int32_t> tokens;
+            std::vector<uint32_t> stops;
+            int expected_kept;
+        };
+        std::vector<int32_t> reject_k2 = truth;
+        reject_k2[2] = (reject_k2[2] + 1) % vocab;
+        std::vector<int32_t> reject_k3 = truth;
+        reject_k3[3] = (reject_k3[3] + 1) % vocab;
+        const std::vector<Case> cases = {
+            {"w1_full_accept", truth, {}, 4},
+            {"w1_partial_k2", reject_k2, {}, 2},
+            {"w1_partial_k3", reject_k3, {}, 3},
+            {"w1_stop_hit", truth, {static_cast<uint32_t>(truth[1])}, 1},
+        };
+        for (const auto& c : cases) {
+            Inkling2Session s_on = base_on;
+            Inkling2Session s_off = base_off;
+            MtpVerifyResult r_on, r_off;
+            {
+                ScopedVerifyPipeEnv on("1");
+                r_on = forward_mtp_verify(model, s_on, c.tokens, vf::precision::exact, c.stops);
+            }
+            {
+                ScopedVerifyPipeEnv off("0");
+                r_off = forward_mtp_verify(model, s_off, c.tokens, vf::precision::exact, c.stops);
+            }
+            check(r_on.argmax == r_off.argmax && r_on.emitted == r_off.emitted &&
+                      r_on.accepted_drafts == r_off.accepted_drafts &&
+                      r_on.kept_inputs == r_off.kept_inputs &&
+                      r_on.kept_inputs == c.expected_kept,
+                  std::string(c.name) + " verify result mismatch");
+            check_full_session_zero_ulp(cfg, s_on, s_off, c.name);
+        }
+    }
+
+    // 2. W=4 mixed accept/partial/stop + continuous multi-step Verify->Propose async chain.
+    {
+        const std::array<std::vector<int32_t>, 4> prompts = {{
+            make_prompt(3, 19),
+            make_prompt(9, 23),
+            make_prompt(15, 29),
+            make_prompt(21, 31),
+        }};
+        std::vector<Inkling2Session> s_on, s_off;
+        std::array<int32_t, 4> cur_on{}, cur_off{};
+        for (int i = 0; i < 4; ++i) {
+            s_on.emplace_back(cfg);
+            s_off.emplace_back(cfg);
+            Array lo(0.0f), lf(0.0f);
+            {
+                ScopedVerifyPipeEnv on("1");
+                lo = forward_prefill(model, s_on.back(), prompts[static_cast<size_t>(i)]);
+            }
+            {
+                ScopedVerifyPipeEnv off("0");
+                lf = forward_prefill(model, s_off.back(), prompts[static_cast<size_t>(i)]);
+            }
+            check(bits_equal(lo, lf), "W=4 prefill logits mismatch");
+            Array a = mx::argmax(lf, -1);
+            mx::eval(a);
+            cur_on[static_cast<size_t>(i)] = static_cast<int32_t>(a.data<uint32_t>()[0]);
+            cur_off[static_cast<size_t>(i)] = cur_on[static_cast<size_t>(i)];
+        }
+
+        const auto t0 = truth_chain(prompts[0], cur_off[0], 3);
+        auto t1 = truth_chain(prompts[1], cur_off[1], 3);
+        t1[2] = (t1[2] + 1) % vocab;
+        auto t2 = truth_chain(prompts[2], cur_off[2], 3);
+        t2[3] = (t2[3] + 1) % vocab;
+        const auto t3 = truth_chain(prompts[3], cur_off[3], 2);
+        const std::vector<uint32_t> empty_stops;
+        const std::vector<uint32_t> lane3_stops{static_cast<uint32_t>(t3[1])};
+        const std::array<std::span<const uint32_t>, 4> stops = {
+            empty_stops, empty_stops, empty_stops, lane3_stops};
+        const std::array<PrefillLane, 4> lanes_on = {{
+            {&s_on[0], t0}, {&s_on[1], t1}, {&s_on[2], t2}, {&s_on[3], t3},
+        }};
+        const std::array<PrefillLane, 4> lanes_off = {{
+            {&s_off[0], t0}, {&s_off[1], t1}, {&s_off[2], t2}, {&s_off[3], t3},
+        }};
+        std::vector<MtpVerifyResult> r_on, r_off;
+        {
+            ScopedVerifyPipeEnv on("1");
+            r_on = forward_mtp_verify_batch(model, lanes_on, vf::precision::exact, {}, stops);
+        }
+        {
+            ScopedVerifyPipeEnv off("0");
+            r_off = forward_mtp_verify_batch(model, lanes_off, vf::precision::exact, {}, stops);
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            check(r_on[i].argmax == r_off[i].argmax && r_on[i].emitted == r_off[i].emitted &&
+                      r_on[i].kept_inputs == r_off[i].kept_inputs,
+                  "W=4 mixed verify result mismatch");
+            check_full_session_zero_ulp(cfg, s_on[i], s_off[i], "w4_mixed_lane_" + std::to_string(i));
+            cur_on[i] = r_on[i].emitted.back();
+            cur_off[i] = r_off[i].emitted.back();
+        }
+
+        // Continuous multi-step Propose -> Verify async chain (no manual sync between steps).
+        for (int step = 0; step < 5; ++step) {
+            std::vector<MtpProposeLane> p_on, p_off;
+            for (size_t i = 0; i < 4; ++i) {
+                p_on.push_back({&s_on[i], cur_on[i], 3});
+                p_off.push_back({&s_off[i], cur_off[i], 3});
+            }
+            std::vector<MtpDraftResult> prop_on, prop_off;
+            std::vector<std::vector<int32_t>> rows_on(4), rows_off(4);
+            std::vector<MtpVerifyResult> vr_on, vr_off;
+            {
+                ScopedVerifyPipeEnv on("1");
+                prop_on = forward_mtp_propose_batch(model, p_on);
+                for (size_t i = 0; i < 4; ++i) {
+                    rows_on[i].push_back(cur_on[i]);
+                    rows_on[i].insert(rows_on[i].end(), prop_on[i].draft_tokens.begin(),
+                                      prop_on[i].draft_tokens.end());
+                }
+                const std::array<PrefillLane, 4> vl = {{
+                    {&s_on[0], rows_on[0]}, {&s_on[1], rows_on[1]},
+                    {&s_on[2], rows_on[2]}, {&s_on[3], rows_on[3]},
+                }};
+                vr_on = forward_mtp_verify_batch(model, vl);
+            }
+            {
+                ScopedVerifyPipeEnv off("0");
+                prop_off = forward_mtp_propose_batch(model, p_off);
+                for (size_t i = 0; i < 4; ++i) {
+                    rows_off[i].push_back(cur_off[i]);
+                    rows_off[i].insert(rows_off[i].end(), prop_off[i].draft_tokens.begin(),
+                                       prop_off[i].draft_tokens.end());
+                }
+                const std::array<PrefillLane, 4> vl = {{
+                    {&s_off[0], rows_off[0]}, {&s_off[1], rows_off[1]},
+                    {&s_off[2], rows_off[2]}, {&s_off[3], rows_off[3]},
+                }};
+                vr_off = forward_mtp_verify_batch(model, vl);
+            }
+            for (size_t i = 0; i < 4; ++i) {
+                check(prop_on[i].draft_tokens == prop_off[i].draft_tokens,
+                      "async chain propose draft mismatch at step " + std::to_string(step));
+                check(vr_on[i].argmax == vr_off[i].argmax && vr_on[i].emitted == vr_off[i].emitted,
+                      "async chain verify mismatch at step " + std::to_string(step));
+                cur_on[i] = vr_on[i].emitted.back();
+                cur_off[i] = vr_off[i].emitted.back();
+            }
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            check_full_session_zero_ulp(cfg, s_on[i], s_off[i], "async_chain_final_" + std::to_string(i));
+        }
+
+        // Also test W=1 continuous async Propose -> Verify chain.
+        Inkling2Session w1_on = s_on[0];
+        Inkling2Session w1_off = s_off[0];
+        int32_t w1_cur_on = cur_on[0];
+        int32_t w1_cur_off = cur_off[0];
+        for (int step = 0; step < 4; ++step) {
+            MtpDraftResult po, pf;
+            MtpVerifyResult vo, vf_res;
+            {
+                ScopedVerifyPipeEnv on("1");
+                po = forward_mtp_propose(model, w1_on, w1_cur_on);
+                std::vector<int32_t> seq{w1_cur_on};
+                seq.insert(seq.end(), po.draft_tokens.begin(), po.draft_tokens.end());
+                vo = forward_mtp_verify(model, w1_on, seq);
+            }
+            {
+                ScopedVerifyPipeEnv off("0");
+                pf = forward_mtp_propose(model, w1_off, w1_cur_off);
+                std::vector<int32_t> seq{w1_cur_off};
+                seq.insert(seq.end(), pf.draft_tokens.begin(), pf.draft_tokens.end());
+                vf_res = forward_mtp_verify(model, w1_off, seq);
+            }
+            check(po.draft_tokens == pf.draft_tokens && vo.emitted == vf_res.emitted &&
+                      vo.argmax == vf_res.argmax,
+                  "W=1 async chain mismatch");
+            w1_cur_on = vo.emitted.back();
+            w1_cur_off = vf_res.emitted.back();
+        }
+        check_full_session_zero_ulp(cfg, w1_on, w1_off, "w1_async_chain_final");
+    }
+
+    // 3. NaN/Inf non-finite detection + rollback + NAX->exact replay path.
+    {
+        const auto prompt = make_prompt(5, 17);
+        Inkling2Session clean_s(cfg);
+        (void)forward_prefill(model, clean_s, prompt);
+        const std::vector<int32_t> block{1, 2, 3, 4};
+
+        for (const float bad_val : {std::numeric_limits<float>::quiet_NaN(),
+                                    std::numeric_limits<float>::infinity()}) {
+            Inkling2Model bad_model = model;
+            Array bad_row = mx::full({1, cfg.hidden_size}, bad_val, mx::bfloat16);
+            bad_model.unembed = mx::slice_update(bad_model.unembed, bad_row, {0, 0}, {1, cfg.hidden_size});
+            mx::eval(bad_model.unembed);
+
+            for (const char* flag : {"1", "0"}) {
+                ScopedVerifyPipeEnv env(flag);
+                for (const auto plan : {vf::precision::exact, vf::precision::c_verify_nax_sdpa}) {
+                    Inkling2Session s1 = clean_s;
+                    bool threw_w1 = false;
+                    try {
+                        (void)forward_mtp_verify(bad_model, s1, block, plan);
+                    } catch (const std::runtime_error&) {
+                        threw_w1 = true;
+                    }
+                    check(threw_w1, "non-finite W=1 verify must throw");
+                    check_full_session_zero_ulp(cfg, s1, clean_s, "non-finite W=1 rollback");
+
+                    Inkling2Session b0 = clean_s;
+                    Inkling2Session b1 = clean_s;
+                    const std::array<PrefillLane, 2> blanes = {{{&b0, block}, {&b1, block}}};
+                    bool threw_w2 = false;
+                    try {
+                        (void)forward_mtp_verify_batch(bad_model, blanes, plan);
+                    } catch (const std::runtime_error&) {
+                        threw_w2 = true;
+                    }
+                    check(threw_w2, "non-finite W=2 verify_batch must throw");
+                    check_full_session_zero_ulp(cfg, b0, clean_s, "non-finite W=2 rollback lane0");
+                    check_full_session_zero_ulp(cfg, b1, clean_s, "non-finite W=2 rollback lane1");
+                }
+            }
+        }
+    }
+
+    // 4. Prefill total_rows >= 256 (root dedup) and W=1/W=4 decode parity: =1 vs =0.
+    {
+        const auto p0 = make_prompt(13, 160);
+        const auto p1 = make_prompt(29, 140);
+        Inkling2Session on0(cfg), on1(cfg), off0(cfg), off1(cfg);
+        Array lo(0.0f), lf(0.0f);
+        {
+            ScopedVerifyPipeEnv on("1");
+            const std::array<PrefillLane, 2> lanes = {{{&on0, p0}, {&on1, p1}}};
+            lo = forward_prefill_cohort(model, lanes);
+        }
+        {
+            ScopedVerifyPipeEnv off("0");
+            const std::array<PrefillLane, 2> lanes = {{{&off0, p0}, {&off1, p1}}};
+            lf = forward_prefill_cohort(model, lanes);
+        }
+        check(bits_equal(lo, lf), "prefill >=256 root-dedup logits mismatch");
+        check_full_session_zero_ulp(cfg, on0, off0, "prefill >=256 lane0");
+        check_full_session_zero_ulp(cfg, on1, off1, "prefill >=256 lane1");
+
+        const int32_t dtoks[2] = {7, 13};
+        Array do_l(0.0f), df_l(0.0f);
+        {
+            ScopedVerifyPipeEnv on("1");
+            std::vector<Inkling2Session*> ds = {&on0, &on1};
+            do_l = forward_decode_batch(model, ds, dtoks);
+        }
+        {
+            ScopedVerifyPipeEnv off("0");
+            std::vector<Inkling2Session*> ds = {&off0, &off1};
+            df_l = forward_decode_batch(model, ds, dtoks);
+        }
+        check(bits_equal(do_l, df_l), "decode mid-trunk async_eval logits mismatch");
+        check_full_session_zero_ulp(cfg, on0, off0, "decode lane0");
+        check_full_session_zero_ulp(cfg, on1, off1, "decode lane1");
+    }
+
+    std::cout << "PASS: verify_pipe_zero_ulp_and_gates\n";
+}
+
+// Build a real-geometry Inkling-2-Mini model (V=151936, 48 visits, 3L DSpark MTP)
+// directly in quantized uint8 buffers for Stage 1 ABBA timing with zero swap.
+Inkling2Model build_stage1_real_geometry_model() {
+    Inkling2Config cfg = Inkling2Config::inkling2_mini();
+    cfg.vocab_size = 151936;
+    cfg.unpadded_vocab_size = 151936;
+    cfg.has_mtp = true;
+    const int d = cfg.hidden_size;
+
+    Inkling2Model m(cfg);
+    auto u_bf16 = [](const mx::Shape& shape, float val) {
+        return mx::full(shape, val, mx::bfloat16);
+    };
+    auto u_f32 = [](const mx::Shape& shape, float val) {
+        return mx::full(shape, val, mx::float32);
+    };
+
+    // Varied small BF16 rows for embed/unembed so argmax is deterministic and well-conditioned.
+    {
+        mx::random::seed(66301);
+        m.embed = mx::astype(mx::random::uniform(-0.08f, 0.08f, {cfg.vocab_size, d}, mx::float32),
+                             mx::bfloat16);
+        m.unembed = mx::astype(
+            mx::random::uniform(-0.08f, 0.08f, {cfg.unpadded_vocab_size, d}, mx::float32),
+            mx::bfloat16);
+        m.embed_norm = u_bf16({d}, 1.0f);
+        m.norm = u_bf16({d}, 1.0f);
+        mx::eval({m.embed, m.unembed, m.embed_norm, m.norm});
+    }
+
+    for (int l = 1; l < cfg.num_hidden_layers; ++l) {
+        const mx::Shape sh = cfg.is_global_physical_layer(l) ? mx::Shape{3, d} : mx::Shape{d};
+        m.attn_res_attn_queries[static_cast<size_t>(l - 1)] = u_f32(sh, 0.02f);
+    }
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        m.attn_res_mlp_queries[static_cast<size_t>(l)] = u_f32({d}, 0.02f);
+    }
+    m.attn_res_output_query = u_f32({d}, 0.02f);
+    m.middle_cycle_cross_pass_queries = u_f32({2 * cfg.core_len(), d}, 0.02f);
+    m.middle_cycle_cross_pass_kv_queries = u_f32({2 * cfg.core_len(), d}, 0.02f);
+
+    // Safe finite quantized expert banks (E2M1 0x11 = 0.5; E4M3 0x30 = 0.25; E8M0 124 = 0.125).
+    auto make_fast_nvfp4 = [](int e, int out_dim, int in_dim) {
+        Array w = mx::full({e, out_dim, in_dim / 2}, static_cast<uint8_t>(0x11), mx::uint8);
+        Array s = mx::full({e, out_dim, in_dim / 16}, static_cast<uint8_t>(0x30), mx::uint8);
+        Array amax = mx::full({e}, 672.0f, mx::float32);
+        mx::eval({w, s, amax});
+        return ExpertBank::make_nvfp4(w, s, amax, 2688.0f);
+    };
+    auto make_fast_mxfp8 = [](int e, int out_dim, int in_dim) {
+        Array w = mx::full({e, out_dim, in_dim}, static_cast<uint8_t>(0x30), mx::uint8);
+        Array s = mx::full({e, out_dim, in_dim / 32}, static_cast<uint8_t>(124), mx::uint8);
+        mx::eval({w, s});
+        return ExpertBank::make_mxfp8(w, s);
+    };
+
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        auto& lw = m.layers[static_cast<size_t>(l)];
+        const bool is_global = cfg.is_global_physical_layer(l);
+        if (is_global) {
+            lw.q_input_norm = u_bf16({d}, 1.0f);
+            lw.k_input_norm = u_bf16({d}, 1.0f);
+            lw.v_input_norm = u_bf16({d}, 1.0f);
+        } else {
+            lw.attn_norm = u_bf16({d}, 1.0f);
+        }
+        lw.mlp_norm = u_bf16({d}, 1.0f);
+        lw.attn_sconv.weight = u_bf16({d, 1, cfg.sconv_kernel_size}, 0.05f);
+        lw.mlp_sconv.weight = u_bf16({d, 1, cfg.sconv_kernel_size}, 0.05f);
+
+        lw.attn.wq_du = u_bf16({cfg.q_dim(), d}, 0.01f);
+        lw.attn.wk_dv = u_bf16({cfg.kv_dim(), d}, 0.01f);
+        lw.attn.wv_dv = u_bf16({cfg.kv_dim(), d}, 0.01f);
+        lw.attn.wr_du = u_bf16({cfg.rel_proj_in_dim(), d}, 0.01f);
+        lw.attn.gate_attn = u_bf16({cfg.q_dim(), d}, 0.01f);
+        lw.attn.attn_sink_proj = u_bf16({cfg.num_attention_heads, d}, 0.01f);
+        lw.attn.wo_ud = u_bf16({d, cfg.q_dim()}, 0.01f);
+        lw.attn.q_l2_clip_scale = u_bf16({cfg.num_attention_heads, cfg.head_dim}, 1.0f);
+        lw.attn.rel_l2_clip_scale = u_bf16({cfg.num_attention_heads, cfg.d_rel}, 1.0f);
+        lw.attn.rel_logits_proj = u_bf16({cfg.d_rel, cfg.rel_extent}, 0.01f);
+
+        if (is_global) {
+            lw.attn.k_sconv_dynamic->static_w = u_bf16({cfg.sconv_kernel_size, cfg.kv_dim()}, 0.05f);
+            lw.attn.k_sconv_dynamic->weight_proj =
+                u_bf16({cfg.num_key_value_heads * cfg.sconv_kernel_size, d}, 0.01f);
+            lw.attn.v_sconv_dynamic->static_w = u_bf16({cfg.sconv_kernel_size, cfg.kv_dim()}, 0.05f);
+            lw.attn.v_sconv_dynamic->weight_proj =
+                u_bf16({cfg.num_key_value_heads * cfg.sconv_kernel_size, d}, 0.01f);
+        } else {
+            lw.attn.k_sconv_static->weight = u_bf16({cfg.kv_dim(), 1, cfg.sconv_kernel_size}, 0.05f);
+            lw.attn.v_sconv_static->weight = u_bf16({cfg.kv_dim(), 1, cfg.sconv_kernel_size}, 0.05f);
+        }
+
+        if (lw.controllers) {
+            auto fill_mc = [&](MessageControllerWeights& mc) {
+                mc.down_weight = u_bf16({cfg.gate_rank, 2 * d}, 0.01f);
+                mc.gain_weight = u_bf16({d, cfg.gate_rank}, 0.01f);
+                mc.forget_weight = u_bf16({d, cfg.gate_rank}, 0.01f);
+            };
+            fill_mc(lw.controllers->attn);
+            fill_mc(lw.controllers->k);
+            fill_mc(lw.controllers->v);
+            fill_mc(lw.controllers->mlp);
+        }
+
+        lw.moe.gate_weight = mx::astype(
+            mx::random::uniform(-0.05f, 0.05f, {cfg.n_routed_experts, d}, mx::float32), mx::bfloat16);
+        lw.moe.gate_bias = u_f32({cfg.n_routed_experts}, 0.0f);
+        if (cfg.is_nvfp4_layer(l)) {
+            lw.moe.w13 = make_fast_nvfp4(cfg.n_routed_experts, 2 * cfg.intermediate_size, d);
+            lw.moe.w2 = make_fast_nvfp4(cfg.n_routed_experts, d, cfg.intermediate_size);
+        } else {
+            lw.moe.w13 = make_fast_mxfp8(cfg.n_routed_experts, 2 * cfg.intermediate_size, d);
+            lw.moe.w2 = make_fast_mxfp8(cfg.n_routed_experts, d, cfg.intermediate_size);
+        }
+    }
+
+    auto& mtp = *m.mtp;
+    mtp.fuse_weight = u_bf16({4, 4}, 0.25f);
+    mtp.mask_embed = u_bf16({d}, 0.02f);
+    mtp.norm = u_bf16({d}, 1.0f);
+    for (int i = 0; i < cfg.mtp_num_layers; ++i) {
+        auto& ml = mtp.layers[static_cast<size_t>(i)];
+        ml.dflare_norm = u_bf16({d}, 1.0f);
+        ml.input_layernorm = u_bf16({d}, 1.0f);
+        ml.post_attention_layernorm = u_bf16({d}, 1.0f);
+        ml.q_proj = u_bf16({cfg.q_dim(), d}, 0.01f);
+        ml.k_proj = u_bf16({cfg.kv_dim(), d}, 0.01f);
+        ml.v_proj = u_bf16({cfg.kv_dim(), d}, 0.01f);
+        ml.k_proj_ctx = u_bf16({cfg.kv_dim(), d}, 0.01f);
+        ml.v_proj_ctx = u_bf16({cfg.kv_dim(), d}, 0.01f);
+        ml.o_proj = u_bf16({d, cfg.q_dim()}, 0.01f);
+        ml.q_norm = u_bf16({cfg.head_dim}, 1.0f);
+        ml.k_norm = u_bf16({cfg.head_dim}, 1.0f);
+        ml.k_norm_ctx = u_bf16({cfg.head_dim}, 1.0f);
+        ml.gate_proj = u_bf16({cfg.mtp_intermediate_size, d}, 0.01f);
+        ml.up_proj = u_bf16({cfg.mtp_intermediate_size, d}, 0.01f);
+        ml.down_proj = u_bf16({d, cfg.mtp_intermediate_size}, 0.01f);
+    }
+    mtp.markov_dflare_norm = u_bf16({d}, 1.0f);
+    mtp.markov_w1 = u_bf16({cfg.vocab_size, cfg.mtp_markov_rank}, 0.01f);
+    mtp.markov_rnn_proj_weight = u_bf16({3 * cfg.mtp_markov_rank, 2 * cfg.mtp_markov_rank + 2 * d}, 0.01f);
+    mtp.markov_rnn_proj_bias = u_bf16({3 * cfg.mtp_markov_rank}, 0.0f);
+    mtp.markov_hidden_out_weight = u_bf16({d, cfg.mtp_markov_rank}, 0.01f);
+    mtp.markov_hidden_out_bias = u_bf16({d}, 0.0f);
+
+    m.prepare_derived_weights();
+    m.validate();
+    mx::synchronize();
+    return m;
+}
+
+Inkling2Session make_populated_session(const Inkling2Model& model, int target_ctx,
+                                       const Array& shared_page_k, const Array& shared_page_v) {
+    const auto& cfg = model.config;
+    Inkling2Session sess(cfg);
+    std::vector<int32_t> seed_prompt(16);
+    for (int i = 0; i < 16; ++i) seed_prompt[static_cast<size_t>(i)] = (i * 17 + 3) % cfg.unpadded_vocab_size;
+    (void)forward_prefill(model, sess, seed_prompt);
+    mx::synchronize();
+
+    const int full_pages = target_ctx / cfg.kv_page_rows;
+    const int rem_rows = target_ctx % cfg.kv_page_rows;
+    const auto shared_page = std::make_shared<KvPage>(cfg.kv_page_rows, shared_page_k, shared_page_v);
+    for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+        if (cfg.is_global_cache_slot(cid)) {
+            auto& pool = sess.kv_slot(cid).global_pool;
+            pool.reset();
+            for (int p = 0; p < full_pages; ++p) {
+                pool.install_page(static_cast<size_t>(p), shared_page);
+            }
+            if (rem_rows > 0 || (target_ctx + 32) > full_pages * cfg.kv_page_rows) {
+                Array lk = mx::full({cfg.kv_page_rows, cfg.num_key_value_heads, cfg.head_dim}, 0.01f, mx::bfloat16);
+                Array lv = mx::full({cfg.kv_page_rows, cfg.num_key_value_heads, cfg.head_dim}, 0.01f, mx::bfloat16);
+                mx::eval({lk, lv});
+                pool.install_page(static_cast<size_t>(full_pages),
+                                  std::make_shared<KvPage>(cfg.kv_page_rows, std::move(lk), std::move(lv)));
+            }
+            pool.set_length(target_ctx);
+        } else {
+            auto& ring = sess.kv_slot(cid).swa_ring;
+            ring.restore_raw(target_ctx, ring.raw_k(), ring.raw_v());
+        }
+    }
+    for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+        auto& ring = sess.mtp_kv(ml).swa_ring;
+        ring.restore_raw(target_ctx, ring.raw_k(), ring.raw_v());
+    }
+    sess.set_position(target_ctx);
+    mx::synchronize();
+    return sess;
+}
+
+void run_verify_pipe_stage1_bench(const std::string& csv_path) {
+    const Inkling2Model model = build_stage1_real_geometry_model();
+    const auto& cfg = model.config;
+    prewarm_decode(model);
+    mx::synchronize();
+
+    Array shared_page_k = mx::full({cfg.kv_page_rows, cfg.num_key_value_heads, cfg.head_dim},
+                                   0.01f, mx::bfloat16);
+    Array shared_page_v = mx::full({cfg.kv_page_rows, cfg.num_key_value_heads, cfg.head_dim},
+                                   0.01f, mx::bfloat16);
+    mx::eval({shared_page_k, shared_page_v});
+
+    std::ofstream csv;
+    if (!csv_path.empty()) {
+        csv.open(csv_path, std::ios::out | std::ios::trunc);
+        check(csv.is_open(), "failed to open csv_path: " + csv_path);
+        csv << "cell,baseline_ms,candidate_ms,speedup_pct,peak_a_bytes,peak_b_bytes,delta_peak_bytes,zero_ulp\n";
+    }
+    std::cout << "cell,baseline_ms,candidate_ms,speedup_pct,peak_a_bytes,peak_b_bytes,delta_peak_bytes,zero_ulp\n";
+
+    auto median_of = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        return (n % 2 == 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    };
+
+    auto record_cell = [&](const std::string& name, auto&& run_one, int sub_steps) {
+        // Warmup both A and B and verify 0-ULP equivalence.
+        std::vector<int32_t> out_a, out_b;
+        {
+            ScopedVerifyPipeEnv off("0");
+            out_a = run_one();
+            mx::synchronize();
+        }
+        {
+            ScopedVerifyPipeEnv on("1");
+            out_b = run_one();
+            mx::synchronize();
+        }
+        const bool zero_ulp = (out_a == out_b);
+        check(zero_ulp, "Stage 1 cell " + name + " failed 0-ULP token check");
+
+        // Measure peak memory on A and B.
+        mx::clear_cache();
+        mx::synchronize();
+        mx::reset_peak_memory();
+        {
+            ScopedVerifyPipeEnv off("0");
+            (void)run_one();
+            mx::synchronize();
+        }
+        const size_t peak_a = mx::get_peak_memory();
+
+        mx::clear_cache();
+        mx::synchronize();
+        mx::reset_peak_memory();
+        {
+            ScopedVerifyPipeEnv on("1");
+            (void)run_one();
+            mx::synchronize();
+        }
+        const size_t peak_b = mx::get_peak_memory();
+
+        // 8 x ABBA timing (16 samples per variant).
+        std::vector<double> samples_a, samples_b;
+        samples_a.reserve(16);
+        samples_b.reserve(16);
+        for (int round = 0; round < 8; ++round) {
+            const char order[4] = {'0', '1', '1', '0'};
+            for (const char flag : order) {
+                const char flag_str[2] = {flag, '\0'};
+                ScopedVerifyPipeEnv env(flag_str);
+                mx::synchronize();
+                const auto t0 = std::chrono::steady_clock::now();
+                (void)run_one();
+                mx::synchronize();
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() /
+                                  static_cast<double>(sub_steps);
+                if (flag == '0') samples_a.push_back(ms);
+                else samples_b.push_back(ms);
+            }
+        }
+        const double med_a = median_of(samples_a);
+        const double med_b = median_of(samples_b);
+        const double speedup = (med_a - med_b) / med_a * 100.0;
+        const int64_t delta_peak = static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_a);
+
+        std::ostringstream line;
+        line << name << "," << std::fixed << std::setprecision(4) << med_a << "," << med_b << ","
+             << std::setprecision(2) << speedup << "," << peak_a << "," << peak_b << ","
+             << delta_peak << "," << (zero_ulp ? "true" : "false");
+        std::cout << line.str() << "\n" << std::flush;
+        if (csv.is_open()) {
+            csv << line.str() << "\n" << std::flush;
+        }
+    };
+
+    auto run_w1_verify_propose = [&](const std::string& cell_name, int ctx, bool accept_all) {
+        Inkling2Session base = make_populated_session(model, ctx, shared_page_k, shared_page_v);
+        const StepMark mark = base.capture_step_mark(/*retain_rings=*/true);
+        // Compute exact 4-token verify inputs for accept vs reject.
+        std::vector<int32_t> tokens(4, 1);
+        {
+            Inkling2Session probe = base;
+            int32_t cur = 1;
+            tokens[0] = cur;
+            for (int k = 1; k < 4; ++k) {
+                std::vector<Inkling2Session*> one{&probe};
+                Array l = forward_decode_batch(model, one, {&cur, 1});
+                Array a = mx::argmax(l, -1);
+                mx::eval(a);
+                cur = static_cast<int32_t>(a.data<uint32_t>()[0]);
+                tokens[static_cast<size_t>(k)] = accept_all ? cur : ((cur + 17) % cfg.unpadded_vocab_size);
+            }
+            mx::synchronize();
+        }
+        constexpr int kSteps = 4;
+        record_cell(cell_name, [&]() {
+            base.restore_step_mark(mark);
+            std::vector<int32_t> emitted;
+            int32_t cur = tokens[0];
+            for (int s = 0; s < kSteps; ++s) {
+                std::vector<int32_t> step_toks = (s == 0) ? tokens : std::vector<int32_t>{cur, (cur + 3) % cfg.unpadded_vocab_size, (cur + 7) % cfg.unpadded_vocab_size, (cur + 11) % cfg.unpadded_vocab_size};
+                if (accept_all && s > 0) {
+                    base.restore_step_mark(mark);
+                    step_toks = tokens;
+                }
+                const auto vr = forward_mtp_verify(model, base, step_toks);
+                cur = vr.emitted.back();
+                const auto pr = forward_mtp_propose(model, base, cur);
+                emitted.push_back(cur);
+                emitted.push_back(pr.draft_tokens.front());
+            }
+            return emitted;
+        }, kSteps);
+    };
+
+    auto run_w4_verify_propose_mixed = [&](const std::string& cell_name, int ctx) {
+        Inkling2Session base = make_populated_session(model, ctx, shared_page_k, shared_page_v);
+        std::vector<Inkling2Session> lanes;
+        std::vector<StepMark> marks;
+        for (int i = 0; i < 4; ++i) {
+            lanes.push_back(base);
+            marks.push_back(lanes.back().capture_step_mark(/*retain_rings=*/true));
+        }
+        std::array<std::vector<int32_t>, 4> lane_toks;
+        {
+            Inkling2Session probe = base;
+            std::vector<int32_t> truth(4, 1);
+            int32_t cur = 1;
+            for (int k = 1; k < 4; ++k) {
+                std::vector<Inkling2Session*> one{&probe};
+                Array l = forward_decode_batch(model, one, {&cur, 1});
+                Array a = mx::argmax(l, -1);
+                mx::eval(a);
+                cur = static_cast<int32_t>(a.data<uint32_t>()[0]);
+                truth[static_cast<size_t>(k)] = cur;
+            }
+            lane_toks[0] = truth;  // full accept (kept=4)
+            lane_toks[1] = truth;
+            lane_toks[1][2] = (lane_toks[1][2] + 1) % cfg.unpadded_vocab_size;  // kept=2
+            lane_toks[2] = truth;
+            lane_toks[2][3] = (lane_toks[2][3] + 1) % cfg.unpadded_vocab_size;  // kept=3
+            lane_toks[3] = truth;
+            lane_toks[3][1] = (lane_toks[3][1] + 1) % cfg.unpadded_vocab_size;  // kept=1
+            mx::synchronize();
+        }
+        constexpr int kSteps = 4;
+        record_cell(cell_name, [&]() {
+            std::vector<int32_t> emitted;
+            for (int s = 0; s < kSteps; ++s) {
+                for (size_t i = 0; i < 4; ++i) lanes[i].restore_step_mark(marks[i]);
+                const std::array<PrefillLane, 4> batch = {{
+                    {&lanes[0], lane_toks[0]}, {&lanes[1], lane_toks[1]},
+                    {&lanes[2], lane_toks[2]}, {&lanes[3], lane_toks[3]},
+                }};
+                const auto vr = forward_mtp_verify_batch(model, batch);
+                std::vector<MtpProposeLane> pl;
+                for (size_t i = 0; i < 4; ++i) pl.push_back({&lanes[i], vr[i].emitted.back(), 3});
+                const auto pr = forward_mtp_propose_batch(model, pl);
+                for (size_t i = 0; i < 4; ++i) {
+                    emitted.push_back(vr[i].emitted.back());
+                    emitted.push_back(pr[i].draft_tokens.front());
+                }
+            }
+            return emitted;
+        }, kSteps);
+    };
+
+    auto run_decode_1row = [&](const std::string& cell_name, int ctx, int width) {
+        Inkling2Session base = make_populated_session(model, ctx, shared_page_k, shared_page_v);
+        std::vector<Inkling2Session> lanes;
+        std::vector<StepMark> marks;
+        for (int i = 0; i < width; ++i) {
+            lanes.push_back(base);
+            marks.push_back(lanes.back().capture_step_mark(/*retain_rings=*/true));
+        }
+        std::vector<int32_t> toks(static_cast<size_t>(width), 5);
+        constexpr int kSteps = 4;
+        record_cell(cell_name, [&]() {
+            for (int i = 0; i < width; ++i) lanes[static_cast<size_t>(i)].restore_step_mark(marks[static_cast<size_t>(i)]);
+            std::vector<int32_t> emitted;
+            std::vector<Inkling2Session*> ptrs(static_cast<size_t>(width));
+            for (int i = 0; i < width; ++i) ptrs[static_cast<size_t>(i)] = &lanes[static_cast<size_t>(i)];
+            for (int s = 0; s < kSteps; ++s) {
+                Array l = forward_decode_batch(model, ptrs, toks);
+                Array a = mx::argmax(l, -1);
+                mx::eval(a);
+                emitted.push_back(static_cast<int32_t>(a.data<uint32_t>()[0]));
+            }
+            return emitted;
+        }, kSteps);
+    };
+
+    // 32K cells first, then 200K cells, then W=4 prefill 2048 root dedup.
+    run_w1_verify_propose("W1_32K_verify_propose_accept", 32768, true);
+    run_w1_verify_propose("W1_32K_verify_propose_reject", 32768, false);
+    run_w4_verify_propose_mixed("W4_32K_verify_propose_mixed", 32768);
+    run_w1_verify_propose("W1_200K_verify_propose_accept", 200000, true);
+    run_w1_verify_propose("W1_200K_verify_propose_reject", 200000, false);
+    run_w4_verify_propose_mixed("W4_200K_verify_propose_mixed", 200000);
+    run_decode_1row("W1_200K_decode_1row", 200000, 1);
+    run_decode_1row("W4_200K_decode_1row", 200000, 4);
+
+    // W4_prefill_2048_root_dedup: 4 lanes x 512 tokens = 2048 total rows.
+    {
+        std::array<std::vector<int32_t>, 4> prompts;
+        for (int i = 0; i < 4; ++i) {
+            prompts[static_cast<size_t>(i)].resize(512);
+            for (int j = 0; j < 512; ++j) {
+                prompts[static_cast<size_t>(i)][static_cast<size_t>(j)] =
+                    (i * 131 + j * 17 + 5) % cfg.unpadded_vocab_size;
+            }
+        }
+        record_cell("W4_prefill_2048_root_dedup", [&]() {
+            std::vector<Inkling2Session> lanes;
+            lanes.reserve(4);
+            for (int i = 0; i < 4; ++i) lanes.emplace_back(cfg);
+            const std::array<PrefillLane, 4> batch = {{
+                {&lanes[0], prompts[0]}, {&lanes[1], prompts[1]},
+                {&lanes[2], prompts[2]}, {&lanes[3], prompts[3]},
+            }};
+            Array l = forward_prefill_cohort(model, batch);
+            Array a = mx::argmax(l, -1);
+            mx::eval(a);
+            std::vector<int32_t> out(4);
+            for (int i = 0; i < 4; ++i) out[static_cast<size_t>(i)] = static_cast<int32_t>(a.data<uint32_t>()[i]);
+            return out;
+        }, 1);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -7471,6 +8313,12 @@ int main(int argc, char** argv) {
         test_narrowing_batch_builds_no_pipeline(mode == "narrow-draft");
         return 0;
     }
+    if (mode == "--bench-verify-pipe") {
+        const std::string csv_path = argc > 2 ? argv[2] : "";
+        run_verify_pipe_stage1_bench(csv_path);
+        return 0;
+    }
+    test_verify_pipe_zero_ulp_and_gates();
     test_paged_kv_single_pass_page_init();
     test_packed_unembed_projection_and_snapshot_identity();
     test_mxfp8_decode_union_mechanical_gates();
