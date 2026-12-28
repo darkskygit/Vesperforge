@@ -1064,6 +1064,13 @@ inline Array mla_attention_decode_fused(const Array& q_nope, const Array& q_pe,
     return mx::astype(mx::reshape(y, {seq_q, num_heads * y.shape(2)}), mx::bfloat16);
 }
 
+// Set VESPERFORGE_BAILING_MLA_DECODE_BATCH_LONG=0 to restrict multi-lane paged
+// MLA decode to single-round page counts (<= 6 pages per lane).
+inline bool bailing_mla_decode_batch_long_enabled() {
+    const char* value = std::getenv("VESPERFORGE_BAILING_MLA_DECODE_BATCH_LONG");
+    return !(value && std::string_view(value) == "0");
+}
+
 // Multi-lane (W = 2..4) paged MLA decode hoisting w_uk and w_uv_t across lanes,
 // using z-grid mla_decode_paged_2pass_batch for homogeneous KV pools and falling
 // back to per-lane paged decode for heterogeneous pools while keeping projections hoisted.
@@ -1082,14 +1089,24 @@ inline Array mla_attention_decode_batch_fused(const Array& q_nope, const Array& 
         return mx::zeros({0, num_heads * w_uv_t.shape(2)}, mx::bfloat16);
     }
     int max_pages = 0;
+    int single_partials = 0;
     for (int lane = 0; lane < width; ++lane) {
         if (!kv_pools[lane]) {
             throw std::invalid_argument("mla_attention_decode_batch_fused lane has null KV pool");
         }
         const int pr = kv_pools[lane]->page_rows();
         if (pr > 0 && start_positions[lane] >= 0) {
-            max_pages = std::max(max_pages, start_positions[lane] / pr + 1);
+            const int lp = start_positions[lane] / pr + 1;
+            max_pages = std::max(max_pages, lp);
+            single_partials += (lp + mla_decode_detail::batch_pages - 1) /
+                               mla_decode_detail::batch_pages;
         }
+    }
+    int batch_partials = 0;
+    for (int super = 0; super < max_pages; super += mla_decode_detail::batch_pages) {
+        const int span = std::min(mla_decode_detail::batch_pages, max_pages - super);
+        batch_partials += (span + mla_decode_detail::multi_lane_pages_per_lane - 1) /
+                          mla_decode_detail::multi_lane_pages_per_lane;
     }
     const bool exact_rows = exact_lanes && width > 1 && width <= 8;
 
@@ -1097,10 +1114,18 @@ inline Array mla_attention_decode_batch_fused(const Array& q_nope, const Array& 
     Array qp_h = mx::transpose(mx::astype(q_pe, mx::float32), {1, 0, 2});
     Array q_abs = row_exact_matmul(qn_h, w_uk, exact_rows);
 
-    // Keep the multi-lane z-grid kernel to single-round page counts (<= 6 pages/lane)
-    // so long contexts avoid multi-round partial concatenation while keeping w_uk/w_uv_t hoisted.
+    // Use the multi-lane z-grid kernel for single-round contexts (<= 6 pages per lane)
+    // and for multi-super-batch contexts (> 22 pages) within BoundDecode capacity when
+    // batched partial launches do not exceed per-lane launches.
+    const bool page_count_ok =
+        max_pages <= mla_decode_detail::multi_lane_pages_per_lane ||
+        (bailing_mla_decode_batch_long_enabled() &&
+         max_pages > mla_decode_detail::batch_pages &&
+         num_heads * width >= 8 &&
+         max_pages <= mla_decode_detail::bound_supers * mla_decode_detail::batch_pages &&
+         batch_partials <= single_partials);
     bool homogeneous_paged = width >= 2 && width <= 4 &&
-                             max_pages <= mla_decode_detail::multi_lane_pages_per_lane &&
+                             page_count_ok &&
                              bailing_mla_decode_batch_enabled() &&
                              mla_decode_paged_supported(kv_pools[0]->kv_lora_rank(),
                                                         kv_pools[0]->qk_rope_dim(),

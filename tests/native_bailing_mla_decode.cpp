@@ -852,16 +852,32 @@ void test_mla_decode_batch_0ulp_and_guards(std::mt19937& rng) {
                 const Array g_w = mx::slice(g_gate, {0, 0}, {width, heads});
                 const auto starts_w = std::span<const int>(hetero_starts.data(), static_cast<size_t>(width));
                 int max_pages_w = 0;
+                int single_partials_w = 0;
                 for (int w = 0; w < width; ++w) {
-                    max_pages_w = std::max(max_pages_w, hetero_starts[w] / cap + 1);
+                    const int lp = hetero_starts[w] / cap + 1;
+                    max_pages_w = std::max(max_pages_w, lp);
+                    single_partials_w += (lp + mla_decode_detail::batch_pages - 1) /
+                                         mla_decode_detail::batch_pages;
+                }
+                int batch_partials_w = 0;
+                for (int super = 0; super < max_pages_w; super += mla_decode_detail::batch_pages) {
+                    const int span = std::min(mla_decode_detail::batch_pages, max_pages_w - super);
+                    batch_partials_w += (span + mla_decode_detail::multi_lane_pages_per_lane - 1) /
+                                        mla_decode_detail::multi_lane_pages_per_lane;
                 }
 
                 const uint64_t c0 = bailing_mla_decode_batch_dispatch_count();
                 const Array actual = mla_attention_decode_batch_fused(
                     qn_w, qp_w, ptrs, starts_w, g_w, w_uk, w_uv_t, scale, true);
                 mx::eval(actual);
-                const uint64_t expected_hits =
-                    max_pages_w <= mla_decode_detail::multi_lane_pages_per_lane ? 1u : 0u;
+                const bool page_gate_ok =
+                    max_pages_w <= mla_decode_detail::multi_lane_pages_per_lane ||
+                    (bailing_mla_decode_batch_long_enabled() &&
+                     max_pages_w > mla_decode_detail::batch_pages &&
+                     heads * width >= 8 &&
+                     max_pages_w <= mla_decode_detail::bound_supers * mla_decode_detail::batch_pages &&
+                     batch_partials_w <= single_partials_w);
+                const uint64_t expected_hits = page_gate_ok ? 1u : 0u;
                 check(bailing_mla_decode_batch_dispatch_count() == c0 + expected_hits,
                       "mla_attention_decode_batch_fused dispatch count mismatch for page gate");
                 check(bits_equal(actual, mx::slice(expected_all, {0, 0}, {width, heads * nope})),
@@ -1848,8 +1864,12 @@ void test_bound_decode_pipe_gate(std::mt19937& rng) {
                       "1M q=1 (128 MiB) must stay unchained under 384 MiB threshold" + tag);
                 check(pipe_group_size(q_1m_q2, k1MPages, k1MTotal, kBlockRows, 1, ws) == 0,
                       "1M q=2 (256 MiB) must stay unchained under 384 MiB threshold" + tag);
-                check(pipe_group_size(q_1m_w4, k1MPages, k1MTotal, kBlockRows, 4, ws) == 0,
-                      "1M W=4 (128 MiB/lane) must stay unchained under 384 MiB threshold" + tag);
+                check(pipe_group_size(q_1m_w4, k1MPages, k1MTotal, kBlockRows, 4, ws) == 2,
+                      "1M W=4 (512 MiB total) must chain with group=2 under 256 MiB multi-lane threshold" + tag);
+                check(pipe_group_size(q_1m_w4, k1MPages, 384 * kBlockRows, kBlockRows, 4, ws) == 0,
+                      "W=4 at 192 MiB total must stay unchained under 256 MiB multi-lane threshold" + tag);
+                check(pipe_group_size(q_1m_w4, k1MPages, 512 * kBlockRows, kBlockRows, 4, ws) == 2,
+                      "W=4 at 256 MiB total must chain with group=2 under 256 MiB multi-lane threshold" + tag);
                 check(pipe_group_size(q_1m_q3, k1MPages, 1023 * kBlockRows, kBlockRows, 1, ws) == 0,
                       "below 384 MiB must stay unchained" + tag);
                 check(pipe_group_size(q_1m_q3, k1MPages, k1MTotal, kBlockRows, 1, ws) == 3,
@@ -2008,6 +2028,324 @@ void test_bound_decode_pipe_gate(std::mt19937& rng) {
                 double(host_ws) / double(kGiB));
 }
 
+void test_mla_decode_batch_long_context_0ulp_and_guards(std::mt19937& rng) {
+    constexpr int heads = 32;
+    constexpr int nope = 128;
+    constexpr int cap = 256;
+    const Array w_uk = random_array({heads, nope, latent}, rng, 0.08f);
+    const Array w_uv_t = random_array({heads, latent, nope}, rng, 0.08f);
+    mx::eval(w_uk, w_uv_t);
+
+    auto run_case = [&](LatentKvMode mode, const std::vector<int>& lane_pages,
+                        uint64_t expected_long_hits, const std::string& label) {
+        const int width = static_cast<int>(lane_pages.size());
+        std::vector<PagedLatentKvPool> pools;
+        std::vector<const PagedLatentKvPool*> ptrs;
+        std::vector<int> starts;
+        pools.reserve(static_cast<size_t>(width));
+        ptrs.reserve(static_cast<size_t>(width));
+        starts.reserve(static_cast<size_t>(width));
+        for (int w = 0; w < width; ++w) {
+            const int rows = lane_pages[static_cast<size_t>(w)] * cap;
+            pools.push_back(make_pool(rows, cap, mode, rng));
+            starts.push_back(rows - 1);
+        }
+        for (int w = 0; w < width; ++w) {
+            ptrs.push_back(&pools[static_cast<size_t>(w)]);
+        }
+        const Array qn = mx::astype(random_array({width, heads, nope}, rng, 0.5f), mx::bfloat16);
+        const Array qp = mx::astype(random_array({width, heads, rope}, rng, 0.5f), mx::bfloat16);
+        const Array g_gate = mx::sigmoid(random_array({width, heads}, rng, 0.5f));
+        mx::eval(qn, qp, g_gate);
+
+        Array out_off(0.0f);
+        {
+            const ScopedVar long_off("VESPERFORGE_BAILING_MLA_DECODE_BATCH_LONG", "0");
+            const uint64_t c0 = bailing_mla_decode_batch_dispatch_count();
+            out_off = mla_attention_decode_batch_fused(
+                qn, qp, ptrs, starts, g_gate, w_uk, w_uv_t, scale, true);
+            mx::eval(out_off);
+            check(bailing_mla_decode_batch_dispatch_count() == c0,
+                  label + " LONG=0 must not dispatch batch kernel");
+        }
+        Array out_on(0.0f);
+        {
+            const ScopedVar long_on("VESPERFORGE_BAILING_MLA_DECODE_BATCH_LONG", "1");
+            const uint64_t c0 = bailing_mla_decode_batch_dispatch_count();
+            out_on = mla_attention_decode_batch_fused(
+                qn, qp, ptrs, starts, g_gate, w_uk, w_uv_t, scale, true);
+            mx::eval(out_on);
+            check(bailing_mla_decode_batch_dispatch_count() == c0 + expected_long_hits,
+                  label + " LONG=1 dispatch count mismatch");
+        }
+        check(bits_equal(out_on, out_off), label + " LONG=1 vs LONG=0 0-ULP mismatch");
+    };
+
+    // 1. W=4 28 pages (crosses batch_pages=22 -> multi_super + BoundDecode): +1 dispatch, 0-ULP.
+    for (auto mode : {LatentKvMode::q8_0, LatentKvMode::bf16}) {
+        run_case(mode, {28, 28, 28, 28}, 1u,
+                 std::string("W4 28-page ") + mode_name(mode));
+    }
+
+    // 2. Mid-range (7..22 pages), skewed lanes, and W=2 long context:
+    //    (16, 16, 16, 16) has max_pages <= batch_pages (22) -> falls back (+0);
+    //    (28, 1, 1, 1) has batch_partials=5 == single_partials=5 -> dispatches +1;
+    //    (29, 1, 1, 1) has batch_partials=6 > single_partials=5 -> falls back (+0);
+    //    (50, 1, 1, 1) has batch_partials=9 > single_partials=6 -> falls back (+0);
+    //    W=2 (28, 28) has batch_partials=5 > single_partials=4 -> falls back (+0).
+    run_case(LatentKvMode::q8_0, {16, 16, 16, 16}, 0u, "W4 16-page mid-range fallback");
+    run_case(LatentKvMode::q8_0, {28, 1, 1, 1}, 1u, "W4 skew 28/1/1/1 tie boundary");
+    run_case(LatentKvMode::q8_0, {29, 1, 1, 1}, 0u, "W4 skew 29/1/1/1 fallback");
+    run_case(LatentKvMode::q8_0, {50, 1, 1, 1}, 0u, "W4 skew 50/1/1/1 fallback");
+    run_case(LatentKvMode::q8_0, {28, 28}, 0u, "W2 28-page fallback");
+
+    // 3. qNaN/Inf dirty lane isolation at W=4 28 pages under LONG=1,
+    //    plus VESPERFORGE_BAILING_MLA_DECODE_BATCH=0 override over LONG=1.
+    {
+        constexpr int W = 4;
+        constexpr int pages = 28;
+        constexpr int rows = pages * cap;
+        std::vector<PagedLatentKvPool> pools;
+        std::array<const PagedLatentKvPool*, W> ptrs{};
+        std::array<int, W> starts{};
+        for (int w = 0; w < W; ++w) {
+            pools.push_back(make_pool(rows, cap, LatentKvMode::q8_0, rng));
+            starts[static_cast<size_t>(w)] = rows - 1;
+        }
+        for (int w = 0; w < W; ++w) {
+            ptrs[static_cast<size_t>(w)] = &pools[static_cast<size_t>(w)];
+        }
+
+        std::vector<float> qn_host(static_cast<size_t>(W * heads * nope));
+        std::vector<float> qp_host(static_cast<size_t>(W * heads * rope));
+        for (size_t i = 0; i < qn_host.size(); ++i) {
+            qn_host[i] = static_cast<float>(static_cast<int>(i % 23) - 11) * 0.05f;
+        }
+        for (size_t i = 0; i < qp_host.size(); ++i) {
+            qp_host[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.05f;
+        }
+        for (int h = 0; h < heads; ++h) {
+            qn_host[static_cast<size_t>((1 * heads + h) * nope)] =
+                std::numeric_limits<float>::quiet_NaN();
+            qn_host[static_cast<size_t>((2 * heads + h) * nope)] =
+                std::numeric_limits<float>::infinity();
+            qn_host[static_cast<size_t>((2 * heads + h) * nope + 1)] =
+                -std::numeric_limits<float>::infinity();
+        }
+        const Array qn = mx::astype(Array(qn_host.data(), {W, heads, nope}, mx::float32), mx::bfloat16);
+        const Array qp = mx::astype(Array(qp_host.data(), {W, heads, rope}, mx::float32), mx::bfloat16);
+        const Array g_gate = mx::sigmoid(random_array({W, heads}, rng, 0.5f));
+        mx::eval(qn, qp, g_gate);
+
+        Array out_on(0.0f);
+        {
+            const ScopedVar long_on("VESPERFORGE_BAILING_MLA_DECODE_BATCH_LONG", "1");
+            const uint64_t c0 = bailing_mla_decode_batch_dispatch_count();
+            out_on = mla_attention_decode_batch_fused(
+                qn, qp, ptrs, starts, g_gate, w_uk, w_uv_t, scale, true);
+            mx::eval(out_on);
+            check(bailing_mla_decode_batch_dispatch_count() == c0 + 1u,
+                  "W4 28-page qNaN/Inf test must dispatch +1 under LONG=1");
+        }
+        Array out_off(0.0f);
+        {
+            const ScopedVar long_off("VESPERFORGE_BAILING_MLA_DECODE_BATCH_LONG", "0");
+            out_off = mla_attention_decode_batch_fused(
+                qn, qp, ptrs, starts, g_gate, w_uk, w_uv_t, scale, true);
+            mx::eval(out_off);
+        }
+        for (int clean_lane : {0, 3}) {
+            const Array got = mx::slice(out_on, {clean_lane, 0}, {clean_lane + 1, heads * nope});
+            const Array ref = mx::slice(out_off, {clean_lane, 0}, {clean_lane + 1, heads * nope});
+            mx::eval(got, ref);
+            check(mx::all(mx::isfinite(got)).item<bool>(),
+                  "clean lane must stay finite under qNaN/Inf siblings at 28 pages");
+            check(bits_equal(got, ref),
+                  "clean lane must match LONG=0 at 0-ULP at 28 pages");
+        }
+
+        // Master switch BATCH=0 must override LONG=1.
+        {
+            const ScopedVar batch_off("VESPERFORGE_BAILING_MLA_DECODE_BATCH", "0");
+            const ScopedVar long_on("VESPERFORGE_BAILING_MLA_DECODE_BATCH_LONG", "1");
+            const uint64_t c0 = bailing_mla_decode_batch_dispatch_count();
+            const Array out_disabled = mla_attention_decode_batch_fused(
+                qn, qp, ptrs, starts, g_gate, w_uk, w_uv_t, scale, true);
+            mx::eval(out_disabled);
+            check(bailing_mla_decode_batch_dispatch_count() == c0,
+                  "BATCH=0 must override LONG=1 with +0 dispatches");
+            for (int clean_lane : {0, 3}) {
+                const Array got = mx::slice(out_disabled, {clean_lane, 0}, {clean_lane + 1, heads * nope});
+                const Array ref = mx::slice(out_off, {clean_lane, 0}, {clean_lane + 1, heads * nope});
+                mx::eval(got, ref);
+                check(bits_equal(got, ref), "BATCH=0 override 0-ULP mismatch");
+            }
+        }
+    }
+
+    std::puts("PASS long-context batched paged MLA decode: 28-page 0-ULP, skew/W2 fallback, qNaN/Inf isolation, BATCH=0 override");
+}
+
+void benchmark_batch_long(std::mt19937& rng) {
+    struct Cell {
+        const char* name;
+        LatentKvMode mode;
+        std::vector<int> lane_pages;
+        uint64_t expected_b_hits;
+    };
+    const std::vector<Cell> cells{
+        {"W4_32K_q8", LatentKvMode::q8_0, {8, 8, 8, 8}, 0u},
+        {"W4_64K_q8", LatentKvMode::q8_0, {16, 16, 16, 16}, 0u},
+        {"W4_200K_q8", LatentKvMode::q8_0, {50, 50, 50, 50}, 1u},
+        {"W4_200K_bf16", LatentKvMode::bf16, {50, 50, 50, 50}, 1u},
+        {"W4_1M_q8", LatentKvMode::q8_0, {256, 256, 256, 256}, 1u},
+        {"W3_200K_q8", LatentKvMode::q8_0, {50, 50, 50}, 1u},
+        {"W4_skew_200K_4K_q8", LatentKvMode::q8_0, {50, 1, 1, 1}, 0u},
+    };
+
+    constexpr int heads = 32;
+    constexpr int nope = 128;
+    const Array w_uk = random_array({heads, nope, latent}, rng, 0.08f);
+    const Array w_uv_t = random_array({heads, latent, nope}, rng, 0.08f);
+    mx::eval(w_uk, w_uv_t);
+
+    auto make_fast_pool = [&](int num_pages, LatentKvMode mode) {
+        const int rows = num_pages * page_rows;
+        PagedLatentKvPool pool(latent, rope, page_rows, rows, mode);
+        const Array c_page = mx::astype(random_array({page_rows, latent}, rng, 0.25f), mx::bfloat16);
+        const Array pe_page = mx::astype(random_array({page_rows, rope}, rng, 0.25f), mx::bfloat16);
+        mx::eval(c_page, pe_page);
+        for (int p = 0; p < num_pages; ++p) {
+            pool.append(c_page, pe_page);
+            std::vector<Array> roots;
+            pool.retain_append_roots(p * page_rows, roots);
+            mx::eval(roots);
+        }
+        return pool;
+    };
+
+    std::puts("cell,mode,width,max_pages,a_ms,b_ms,speedup_pct,lat_red_pct,ulp_ok,a_peak_bytes,b_peak_bytes,delta_peak_bytes,a_dispatches,b_dispatches,swap_delta_bytes");
+
+    for (const auto& cell : cells) {
+        const auto swap_start = swap_bytes();
+        const int width = static_cast<int>(cell.lane_pages.size());
+        int max_pages = 0;
+        std::vector<PagedLatentKvPool> pools;
+        std::vector<const PagedLatentKvPool*> ptrs;
+        std::vector<int> starts;
+        pools.reserve(static_cast<size_t>(width));
+        ptrs.reserve(static_cast<size_t>(width));
+        starts.reserve(static_cast<size_t>(width));
+        for (int w = 0; w < width; ++w) {
+            const int np = cell.lane_pages[static_cast<size_t>(w)];
+            max_pages = std::max(max_pages, np);
+            pools.push_back(make_fast_pool(np, cell.mode));
+            starts.push_back(np * page_rows - 1);
+        }
+        for (int w = 0; w < width; ++w) {
+            ptrs.push_back(&pools[static_cast<size_t>(w)]);
+        }
+
+        const Array qn = mx::astype(random_array({width, heads, nope}, rng, 0.5f), mx::bfloat16);
+        const Array qp = mx::astype(random_array({width, heads, rope}, rng, 0.5f), mx::bfloat16);
+        const Array g_gate = mx::sigmoid(random_array({width, heads}, rng, 0.5f));
+        mx::eval(qn, qp, g_gate);
+        mx::synchronize();
+        mx::clear_cache();
+
+        auto run_once = [&](bool long_on) {
+            const ScopedVar env("VESPERFORGE_BAILING_MLA_DECODE_BATCH_LONG", long_on ? "1" : "0");
+            return mla_attention_decode_batch_fused(
+                qn, qp, ptrs, starts, g_gate, w_uk, w_uv_t, scale, true);
+        };
+
+        // 0-ULP parity, dispatch counts, and peak memory comparison (isolated scopes).
+        uint64_t a_hits = 0;
+        size_t a_peak = 0;
+        {
+            mx::clear_cache();
+            mx::synchronize();
+            mx::reset_peak_memory();
+            const uint64_t a_c0 = bailing_mla_decode_batch_dispatch_count();
+            const Array out_a = run_once(false);
+            mx::eval(out_a);
+            mx::synchronize();
+            a_hits = bailing_mla_decode_batch_dispatch_count() - a_c0;
+            a_peak = mx::get_peak_memory();
+        }
+
+        uint64_t b_hits = 0;
+        size_t b_peak = 0;
+        {
+            mx::clear_cache();
+            mx::synchronize();
+            mx::reset_peak_memory();
+            const uint64_t b_c0 = bailing_mla_decode_batch_dispatch_count();
+            const Array out_b = run_once(true);
+            mx::eval(out_b);
+            mx::synchronize();
+            b_hits = bailing_mla_decode_batch_dispatch_count() - b_c0;
+            b_peak = mx::get_peak_memory();
+        }
+
+        const bool ulp_ok = bits_equal(run_once(false), run_once(true));
+        mx::synchronize();
+        check(ulp_ok, std::string(cell.name) + " failed 0-ULP check");
+        check(a_hits == 0u, std::string(cell.name) + " A (LONG=0) must have 0 batch dispatches");
+        check(b_hits == cell.expected_b_hits,
+              std::string(cell.name) + " B (LONG=1) unexpected batch dispatch count");
+
+        // Warmup and repeat selection.
+        const auto warm = [&](bool long_on) {
+            const double initial = time_ms([&] { return run_once(long_on); }, 4);
+            const int reps = std::clamp(static_cast<int>(120.0 / std::max(0.1, initial)), 4, 400);
+            return time_ms([&] { return run_once(long_on); }, reps);
+        };
+        const double est_a = warm(false);
+        const double est_b = warm(true);
+        const int reps = std::clamp(static_cast<int>(150.0 / std::max(0.1, std::min(est_a, est_b))), 4, 400);
+
+        auto sample = [&](bool long_on) {
+            time_ms([&] { return run_once(long_on); }, 2);
+            return time_ms([&] { return run_once(long_on); }, reps);
+        };
+
+        // 8xABBA interleaved sampling (16 samples each).
+        std::vector<double> a_samples, b_samples;
+        a_samples.reserve(16);
+        b_samples.reserve(16);
+        for (int blk = 0; blk < 8; ++blk) {
+            a_samples.push_back(sample(false));
+            b_samples.push_back(sample(true));
+            b_samples.push_back(sample(true));
+            a_samples.push_back(sample(false));
+        }
+        auto median = [](std::vector<double>& v) {
+            std::sort(v.begin(), v.end());
+            const size_t n = v.size();
+            return (v[n / 2 - 1] + v[n / 2]) * 0.5;
+        };
+        const double a_med = median(a_samples);
+        const double b_med = median(b_samples);
+        const double speedup_pct = (a_med / b_med - 1.0) * 100.0;
+        const double lat_red_pct = (a_med - b_med) / a_med * 100.0;
+        const int64_t delta_peak = static_cast<int64_t>(b_peak) - static_cast<int64_t>(a_peak);
+        const int64_t swap_delta = static_cast<int64_t>(swap_bytes()) - static_cast<int64_t>(swap_start);
+
+        std::printf("%s,%s,%d,%d,%.4f,%.4f,%+.2f,%+.2f,%s,%zu,%zu,%lld,%llu,%llu,%lld\n",
+                    cell.name, mode_name(cell.mode), width, max_pages,
+                    a_med, b_med, speedup_pct, lat_red_pct,
+                    ulp_ok ? "PASS" : "FAIL",
+                    a_peak, b_peak, static_cast<long long>(delta_peak),
+                    static_cast<unsigned long long>(a_hits),
+                    static_cast<unsigned long long>(b_hits),
+                    static_cast<long long>(swap_delta));
+        std::fflush(stdout);
+        mx::clear_cache();
+        mx::synchronize();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2023,13 +2361,18 @@ int main(int argc, char** argv) {
             benchmark(mode == "bf16" ? LatentKvMode::bf16 : LatentKvMode::q8_0, rows, width, rng);
             return 0;
         }
-        check(argc == 1, "usage: native_bailing_mla_decode [--bench bf16|q8_0 rows seq_q]");
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-batch-long") {
+            benchmark_batch_long(rng);
+            return 0;
+        }
+        check(argc == 1, "usage: native_bailing_mla_decode [--bench bf16|q8_0 rows seq_q | --bench-batch-long]");
         const auto swap_start = swap_bytes();
         test_q8_single_buffer_dequant(rng);
         test_mla_kv_prep_fused_0ulp_and_guards();
         test_mla_packed_qkv_0ulp_and_vram_parity();
         test_mla_kv_prep_and_rope_spans_0ulp_and_guards();
         test_mla_decode_batch_0ulp_and_guards(rng);
+        test_mla_decode_batch_long_context_0ulp_and_guards(rng);
         test_bound_decode_reduction(rng);
         test_bound_decode_pipe_gate(rng);
         test_mla_absorb_rows_0ulp_and_guards(rng);

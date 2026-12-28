@@ -905,7 +905,12 @@ inline size_t pipe_group_size(
         return group;
     }
     const size_t min_bytes = bailing_mla_decode_pipe_min_bytes(mode, working_set_bytes);
-    if (bytes < min_bytes) return 0;
+    const bool wide_multi_lane = lanes > 1 && min_bytes > (48ull * 1024 * 1024);
+    const size_t effective_bytes = wide_multi_lane
+        ? size_t(blocks) * query.size() * sizeof(float)
+        : bytes;
+    const size_t effective_min = wide_multi_lane ? (256ull * 1024 * 1024) : min_bytes;
+    if (effective_bytes < effective_min) return 0;
     return group;
 }
 
