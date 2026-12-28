@@ -3024,6 +3024,405 @@ void bench_select_topk() {
     }
 }
 
+void test_cone_m32_and_mask_skip_parity() {
+    constexpr int count = 2048;
+    uint32_t seed = 8101u;
+    int cases = 0;
+
+    // 1. Multi-row compact cone M32_BK128 + SGS=3 parity across q_len and visible lengths.
+    for (const int visible : {32768, 65536, 65539, 131072, 204800}) {
+        const int num_blocks = (visible + kBlock - 1) / kBlock;
+        const int words = (num_blocks + 31) / 32;
+        auto packed = quant::pack_fp4_ue8m0_gpu(synth_array({visible, kDim}, mx::bfloat16, seed, 0.7f), kGroup);
+        mx::eval(packed);
+        for (const int q_len : {1, 2, 3, 4, 16, 17, 64}) {
+            const int start = visible - q_len;
+            auto blocks = synth_cone_blocks(q_len, num_blocks, count, seed + 1u);
+            auto mask = synth_mask(q_len, words, seed + 2u);
+            auto iq = synth_array({q_len, kHeads, kDim}, mx::bfloat16, seed + 3u, 0.7f);
+            auto iw = synth_array({q_len, kHeads}, mx::bfloat16, seed + 4u, 0.7f);
+            mx::eval(blocks, mask, iq, iw);
+            const uint64_t calls_before = cone_m32_calls();
+            auto got = select_cone(false, iq, iw, packed, blocks, mask, start, 1, 2048);
+            const uint64_t calls_after = cone_m32_calls();
+            if (q_len >= 2) {
+                require_true(calls_after > calls_before,
+                             "expected CONE_M32 path for q_len=" + std::to_string(q_len));
+            } else {
+                require_true(calls_after == calls_before, "did not expect CONE_M32 path for q_len=1");
+            }
+            if (visible <= 65539 || q_len == 16) {
+                auto want_stock = select_cone(true, iq, iw, packed, blocks, mask, start, 1, 2048);
+                require_same(got, want_stock,
+                             "cone m32 vs stock q=" + std::to_string(q_len) + " vis=" + std::to_string(visible));
+            }
+            {
+                const EnvGuard g_m32("VESPERFORGE_DSV41_CONE_M32", "0");
+                auto want_old = select_cone(false, iq, iw, packed, blocks, mask, start, 1, 2048);
+                require_same(got, want_old,
+                             "cone m32 vs 16x32x16 q=" + std::to_string(q_len) + " vis=" + std::to_string(visible));
+            }
+            seed += 13u;
+            ++cases;
+        }
+    }
+
+    // 2. Catastrophic cancellation cancel_block under CONE_M32 (serial-K order).
+    {
+        constexpr int visible = 32768;
+        constexpr int topk = 512;
+        constexpr int cancel_block = 100;
+        constexpr int first_competitor = 200;
+        std::vector<float> cancel(kDim, 0.0f), competitor(kDim, 0.0f);
+        cancel[0] = 1.0f;
+        cancel[64] = -1.0f;
+        cancel[96] = 0x1p-27f;
+        competitor[96] = 0x1p-28f;
+        std::vector<float> raw(static_cast<size_t>(visible) * kDim, 0.0f);
+        std::copy(cancel.begin(), cancel.end(), raw.begin() + static_cast<size_t>(cancel_block) * kBlock * kDim);
+        for (int i = 0; i < topk; ++i) {
+            const int token = (first_competitor + 2 * (i / kBlock)) * kBlock + i % kBlock;
+            std::copy(competitor.begin(), competitor.end(), raw.begin() + static_cast<size_t>(token) * kDim);
+        }
+        auto packed = quant::pack_fp4_ue8m0_gpu(
+            mx::astype(Array(raw.begin(), {visible, kDim}, mx::float32), mx::bfloat16), kGroup);
+        const int words = visible / kBlock / 32;
+        for (const int q_len : {3, 16}) {
+            std::vector<int32_t> ids;
+            ids.reserve(static_cast<size_t>(q_len) * count);
+            for (int r = 0; r < q_len; ++r) {
+                for (int j = 0; j < count; ++j) ids.push_back(2 * j);
+            }
+            auto blocks = Array(ids.begin(), {q_len, count}, mx::int32);
+            auto mask = mx::full({q_len, words}, 0x55555555u, mx::uint32);
+            auto iq = mx::ones({q_len, kHeads, kDim}, mx::bfloat16);
+            auto iw = mx::broadcast_to(mx::astype(mx::arange(kHeads) == 0, mx::bfloat16), {q_len, kHeads});
+            const int start = visible - q_len;
+            const uint64_t calls_before = cone_m32_calls();
+            auto got = select_cone(false, iq, iw, packed, blocks, mask, start, 1, topk);
+            require_true(cone_m32_calls() > calls_before, "cancel_block must hit CONE_M32");
+            require_same(got, select_cone(true, iq, iw, packed, blocks, mask, start, 1, topk),
+                         "cone m32 cancellation q_len=" + std::to_string(q_len));
+            const auto row = mx::slice(got, {0, 0}, {1, topk});
+            require_true(mx::any(mx::equal(row, Array(cancel_block * kBlock))).item<bool>(),
+                         "cone m32 cancellation must keep cancel_block under serial-K");
+            ++cases;
+        }
+    }
+
+    // 3. Adversarial edge cases: qNaN/+Inf/-Inf/-0.0 in iw, negative fill blocks (-1 with valid_count < topk),
+    //    partial causal diagonal block, and +2B/+4B unaligned sliced inputs.
+    {
+        constexpr int q_len = 16;
+        constexpr int visible = 16395;
+        constexpr int num_blocks = (visible + kBlock - 1) / kBlock;
+        constexpr int words = (num_blocks + 31) / 32;
+        constexpr int bcols = 64;
+        constexpr int topk = 128;
+        auto packed = quant::pack_fp4_ue8m0_gpu(synth_array({visible, kDim}, mx::bfloat16, 8501u, 0.7f), kGroup);
+        auto iq = synth_array({q_len, kHeads, kDim}, mx::bfloat16, 8502u, 0.7f);
+        auto iw = synth_array({q_len, kHeads}, mx::bfloat16, 8503u, 0.7f);
+        {
+            std::vector<uint16_t> sp(static_cast<size_t>(4 * kHeads), 0x3c00u);
+            std::fill_n(sp.data() + 0 * kHeads, kHeads, uint16_t{0x7fc0u});  // qNaN
+            std::fill_n(sp.data() + 1 * kHeads, kHeads, uint16_t{0x7f80u});  // +Inf
+            std::fill_n(sp.data() + 2 * kHeads, kHeads, uint16_t{0xff80u});  // -Inf
+            std::fill_n(sp.data() + 3 * kHeads, kHeads, uint16_t{0x8000u});  // -0.0
+            Array sp_arr(sp.data(), {4, kHeads}, mx::uint16);
+            iw = mx::slice_update(iw, mx::view(sp_arr, mx::bfloat16), {0, 0}, {4, kHeads});
+        }
+        std::vector<int32_t> blk_host(static_cast<size_t>(q_len * bcols), -1);
+        std::vector<uint32_t> mask_host(static_cast<size_t>(q_len * words), 0u);
+        for (int r = 0; r < q_len; ++r) {
+            int j = 0;
+            for (int b = 4; b <= 7; ++b) blk_host[static_cast<size_t>(r * bcols + j++)] = b;
+            mask_host[static_cast<size_t>(r * words + 0)] |= (1u << 4) | (1u << 7);
+            const int comp_len = visible - q_len + r + 1;
+            const int diag_b = (comp_len - 1) / kBlock;
+            blk_host[static_cast<size_t>(r * bcols + j++)] = diag_b;
+            mask_host[static_cast<size_t>(r * words + (diag_b >> 5))] |= (1u << (diag_b & 31));
+        }
+        auto blocks = Array(blk_host.begin(), {q_len, bcols}, mx::int32);
+        auto mask = Array(mask_host.begin(), {q_len, words}, mx::uint32);
+        mx::eval(packed, iq, iw, blocks, mask);
+
+        const int start = visible - q_len;
+        auto got = select_cone(false, iq, iw, packed, blocks, mask, start, 1, topk);
+        auto want = select_cone(true, iq, iw, packed, blocks, mask, start, 1, topk);
+        require_same(got, want, "cone m32 adversarial diag, -1, special iw");
+
+        auto iq_pad = mx::concatenate({mx::zeros({1}, mx::bfloat16), mx::reshape(iq, {-1})}, 0);
+        auto iq_u = mx::reshape(mx::slice(iq_pad, {1}, {1 + q_len * kHeads * kDim}), {q_len, kHeads, kDim});
+        auto iw_pad = mx::concatenate({mx::zeros({1}, mx::bfloat16), mx::reshape(iw, {-1})}, 0);
+        auto iw_u = mx::reshape(mx::slice(iw_pad, {1}, {1 + q_len * kHeads}), {q_len, kHeads});
+        auto blk_pad = mx::concatenate({mx::zeros({1}, mx::int32), mx::reshape(blocks, {-1})}, 0);
+        auto blk_u = mx::reshape(mx::slice(blk_pad, {1}, {1 + q_len * bcols}), {q_len, bcols});
+        auto msk_pad = mx::concatenate({mx::zeros({1}, mx::uint32), mx::reshape(mask, {-1})}, 0);
+        auto msk_u = mx::reshape(mx::slice(msk_pad, {1}, {1 + q_len * words}), {q_len, words});
+        mx::eval(iq_u, iw_u, blk_u, msk_u);
+        require_same(select_cone(false, iq_u, iw_u, packed, blk_u, msk_u, start, 1, topk),
+                     want, "cone m32 +2B/+4B unaligned slices");
+        cases += 2;
+    }
+
+    // 4. Orthogonal 2x2 switch matrix {CONE_M32=0/1} x {INDEXER_MASK_SKIP=0/1} on attention_select_globals.
+    for (const auto& [vis, rows] : std::array<std::pair<int, int>, 2>{{{32768, 128}, {131072, 130}}}) {
+        auto cfg = Config::production_40();
+        Session session(cfg);
+        const int ratio = cfg.compress_ratio(24);
+        const int start = vis * ratio - rows;
+        auto raw_k = synth_array({vis, kDim}, mx::bfloat16, 8601u + vis, 0.7f);
+        auto packed = quant::pack_fp4_ue8m0_gpu(raw_k, kGroup);
+        auto& pool = session.global_pools[static_cast<size_t>(cfg.kv_source_index(24))];
+        pool.append_gpu(mx::zeros({vis, cfg.packed_global_kv_bytes_per_row()}, mx::uint8), packed);
+        auto iq20 = synth_array({rows, kHeads, kDim}, mx::bfloat16, 8602u + vis, 0.7f);
+        auto iw20 = synth_array({rows, kHeads}, mx::bfloat16, 8603u + vis, 0.7f);
+        auto iq24 = synth_array({rows, kHeads, kDim}, mx::bfloat16, 8604u + vis, 0.7f);
+        auto iw24 = synth_array({rows, kHeads}, mx::bfloat16, 8605u + vis, 0.7f);
+        mx::eval(iq20, iw20, iq24, iw24, pool.index_view(vis));
+
+        LaneSharedAttn src_shared;
+        auto [g20, t20, ok20] = attention_select_globals(&iq20, &iw20, start, rows, 20, session, src_shared, true);
+        require_true(ok20 && src_shared.cand_mask.has_value(), "L20 must produce cand_mask");
+        if (src_shared.cand_blocks) mx::eval(t20, *src_shared.cand_mask, *src_shared.cand_blocks);
+        else mx::eval(t20, *src_shared.cand_mask);
+
+        const auto run_combo = [&](const char* m32_v, const char* skip_v) {
+            const EnvGuard g1("VESPERFORGE_DSV41_CONE_M32", m32_v);
+            const EnvGuard g2("VESPERFORGE_DSV41_INDEXER_MASK_SKIP", skip_v);
+            LaneSharedAttn sh;
+            sh.cand_mask = src_shared.cand_mask;
+            sh.cand_blocks = src_shared.cand_blocks;
+            auto [g24, t24, ok24] = attention_select_globals(&iq24, &iw24, start, rows, 24, session, sh, true);
+            require_true(ok24, "L24 must produce global selection");
+            mx::eval(t24);
+            return t24;
+        };
+
+        const auto baseline = run_combo("0", "0");
+        for (int mask_bits = 1; mask_bits < 4; ++mask_bits) {
+            const char* m_v = (mask_bits & 1) ? nullptr : "0";
+            const char* k_v = (mask_bits & 2) ? nullptr : "0";
+            const uint64_t calls_before = cone_m32_calls();
+            const auto got = run_combo(m_v, k_v);
+            const uint64_t calls_after = cone_m32_calls();
+            if (vis >= indexer_long_visible) {
+                require_true(((mask_bits & 1) != 0) == (calls_after > calls_before),
+                             "CONE_M32 call count mismatch for switch combo");
+            }
+            require_same(got, baseline,
+                         "switch matrix vis=" + std::to_string(vis) + " bits=" + std::to_string(mask_bits));
+            ++cases;
+        }
+    }
+
+    std::printf("[indexer nax] %d cone M32 and mask-skip parity cases exact\n", cases);
+}
+
+void bench_cone_m32_and_mask_skip() {
+    constexpr int pairs = 8;
+    std::puts("cell,pair,order,baseline_ms,candidate_ms,baseline_peak_mib,candidate_peak_mib,delta_peak_bytes");
+    std::fflush(stdout);
+
+    const auto run_8x_abba = [&](const std::string& cell, auto&& run_fn) {
+        const auto once = [&](bool cand) {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const auto t0 = std::chrono::steady_clock::now();
+            run_fn(cand);
+            mx::synchronize();
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            const size_t peak = mx::get_peak_memory();
+            return std::pair{ms, peak};
+        };
+        once(false);
+        once(true);
+        once(false);
+        once(true);
+
+        std::vector<double> base_ms, cand_ms;
+        std::vector<size_t> base_pk, cand_pk;
+        for (int p = 0; p < pairs; ++p) {
+            const bool ab = (p % 4 == 0 || p % 4 == 3);
+            const auto first = once(!ab);
+            const auto second = once(ab);
+            const auto b = ab ? first : second;
+            const auto c = ab ? second : first;
+            base_ms.push_back(b.first);
+            cand_ms.push_back(c.first);
+            base_pk.push_back(b.second);
+            cand_pk.push_back(c.second);
+            const int64_t dp = static_cast<int64_t>(c.second) - static_cast<int64_t>(b.second);
+            std::printf("%s,%d,%s,%.4f,%.4f,%.2f,%.2f,%lld\n",
+                        cell.c_str(), p, ab ? "AB" : "BA",
+                        b.first, c.first,
+                        b.second / 1048576.0, c.second / 1048576.0,
+                        static_cast<long long>(dp));
+            std::fflush(stdout);
+        }
+        std::sort(base_ms.begin(), base_ms.end());
+        std::sort(cand_ms.begin(), cand_ms.end());
+        std::sort(base_pk.begin(), base_pk.end());
+        std::sort(cand_pk.begin(), cand_pk.end());
+        const double mb = (base_ms[3] + base_ms[4]) * 0.5;
+        const double mc = (cand_ms[3] + cand_ms[4]) * 0.5;
+        const size_t pb = base_pk[pairs / 2];
+        const size_t pc = cand_pk[pairs / 2];
+        const int64_t dp = static_cast<int64_t>(pc) - static_cast<int64_t>(pb);
+        std::printf("%s,median,%.3fx,%.4f,%.4f,%.2f,%.2f,%lld\n",
+                    cell.c_str(), mb / mc, mb, mc,
+                    pb / 1048576.0, pc / 1048576.0,
+                    static_cast<long long>(dp));
+        std::fflush(stdout);
+    };
+
+    struct L24Fixture {
+        Config cfg;
+        Session session;
+        int vis;
+        int rows;
+        int start;
+        Array iq24;
+        Array iw24;
+        LaneSharedAttn src_shared;
+
+        L24Fixture(int visible, int seqlen, uint32_t seed)
+            : cfg(Config::production_40()), session(cfg), vis(visible), rows(seqlen),
+              start(visible - seqlen),
+              iq24(synth_array({seqlen, kHeads, kDim}, mx::bfloat16, seed + 4u, 0.7f)),
+              iw24(synth_array({seqlen, kHeads}, mx::bfloat16, seed + 5u, 0.7f)) {
+            auto raw_k = synth_array({visible, kDim}, mx::bfloat16, seed + 1u, 0.7f);
+            auto packed = quant::pack_fp4_ue8m0_gpu(raw_k, kGroup);
+            auto& pool = session.global_pools[static_cast<size_t>(cfg.kv_source_index(24))];
+            pool.append_gpu(mx::zeros({visible, cfg.packed_global_kv_bytes_per_row()}, mx::uint8), packed);
+            auto iq20 = synth_array({seqlen, kHeads, kDim}, mx::bfloat16, seed + 2u, 0.7f);
+            auto iw20 = synth_array({seqlen, kHeads}, mx::bfloat16, seed + 3u, 0.7f);
+            mx::eval(iq20, iw20, iq24, iw24, pool.index_view(visible));
+            auto [g20, t20, ok20] = attention_select_globals(&iq20, &iw20, start, seqlen, 20, session, src_shared, true);
+            require_true(ok20 && src_shared.cand_mask.has_value(), "L20 must produce cand_mask");
+            if (src_shared.cand_blocks) mx::eval(t20, *src_shared.cand_mask, *src_shared.cand_blocks);
+            else mx::eval(t20, *src_shared.cand_mask);
+        }
+
+        Array run_l24() {
+            LaneSharedAttn sh;
+            sh.cand_mask = src_shared.cand_mask;
+            sh.cand_blocks = src_shared.cand_blocks;
+            auto [g24, t24, ok24] = attention_select_globals(&iq24, &iw24, start, rows, 24, session, sh, true);
+            require_true(ok24, "L24 must produce global selection");
+            mx::eval(t24);
+            return t24;
+        }
+    };
+
+    // C1: 32K L24 e2e (INDEXER_MASK_SKIP=0 vs default)
+    {
+        L24Fixture fx(32768, 4096, 9100u);
+        auto run_c1 = [&](bool cand) {
+            const EnvGuard g("VESPERFORGE_DSV41_INDEXER_MASK_SKIP", cand ? nullptr : "0");
+            return fx.run_l24();
+        };
+        require_same(run_c1(true), run_c1(false), "C1_32K_L24_e2e 0-ULP");
+        run_8x_abba("C1_32K_L24_e2e", [&](bool cand) { (void)run_c1(cand); });
+    }
+
+    // C2: 128K L24 e2e (CONE_M32=0 vs default)
+    {
+        L24Fixture fx(131072, 4096, 9200u);
+        auto run_c2 = [&](bool cand) {
+            const EnvGuard g("VESPERFORGE_DSV41_CONE_M32", cand ? nullptr : "0");
+            return fx.run_l24();
+        };
+        require_same(run_c2(true), run_c2(false), "C2_128K_L24_e2e 0-ULP");
+        run_8x_abba("C2_128K_L24_e2e", [&](bool cand) { (void)run_c2(cand); });
+    }
+
+    // C3: 200K L24 e2e (CONE_M32=0 vs default)
+    {
+        L24Fixture fx(204800, 4096, 9300u);
+        auto run_c3 = [&](bool cand) {
+            const EnvGuard g("VESPERFORGE_DSV41_CONE_M32", cand ? nullptr : "0");
+            return fx.run_l24();
+        };
+        require_same(run_c3(true), run_c3(false), "C3_200K_L24_e2e 0-ULP");
+        run_8x_abba("C3_200K_L24_e2e", [&](bool cand) { (void)run_c3(cand); });
+    }
+
+    // C4 & C5: 128K / 200K replay_cone_decoder 4 layers (L=24/28/32/36, rows=2048/1536/1024/512)
+    for (const auto& [cell, vis, seed] : std::array<std::tuple<const char*, int, uint32_t>, 2>{{
+             {"C4_128K_cone_replay", 131072, 9400u},
+             {"C5_200K_cone_replay", 204800, 9500u},
+         }}) {
+        L24Fixture fx(vis, 2048, seed);
+        constexpr std::array<int, 4> layers{24, 28, 32, 36};
+        constexpr std::array<int, 4> lens{2048, 1536, 1024, 512};
+        auto run_replay = [&](bool cand) {
+            const EnvGuard g("VESPERFORGE_DSV41_CONE_M32", cand ? nullptr : "0");
+            std::vector<Array> outs;
+            outs.reserve(4);
+            for (size_t i = 0; i < 4; ++i) {
+                const int r = lens[i];
+                const int off = 2048 - r;
+                LaneSharedAttn sh;
+                sh.cand_mask = mx::slice(*fx.src_shared.cand_mask, {off, 0}, {2048, fx.src_shared.cand_mask->shape(1)});
+                sh.cand_blocks = mx::slice(*fx.src_shared.cand_blocks, {off, 0},
+                                           {2048, fx.src_shared.cand_blocks->shape(1)});
+                auto iq_sub = mx::slice(fx.iq24, {off, 0, 0}, {2048, kHeads, kDim});
+                auto iw_sub = mx::slice(fx.iw24, {off, 0}, {2048, kHeads});
+                auto [g2, t, ok] = attention_select_globals(&iq_sub, &iw_sub, fx.start + off, r,
+                                                            layers[i], fx.session, sh, true);
+                require_true(ok, "cone replay layer must produce global selection");
+                mx::eval(t);
+                outs.push_back(std::move(t));
+            }
+            return outs;
+        };
+        auto a = run_replay(false);
+        auto b = run_replay(true);
+        for (size_t i = 0; i < 4; ++i) {
+            require_same(b[i], a[i], std::string(cell) + " layer=" + std::to_string(layers[i]));
+        }
+        run_8x_abba(cell, [&](bool cand) { (void)run_replay(cand); });
+    }
+
+    // C7: adversarial uniform random cone blocks (q_len=1024, vis=131072, qn=16)
+    {
+        constexpr int vis = 131072;
+        constexpr int q_len = 1024;
+        const auto cfg = Config::production_40();
+        const int num_blocks = vis / kBlock;
+        const int words = num_blocks / 32;
+        auto packed = quant::pack_fp4_ue8m0_gpu(synth_array({vis, kDim}, mx::bfloat16, 9701u, 0.7f), kGroup);
+        auto iq = synth_array({q_len, kHeads, kDim}, mx::bfloat16, 9702u, 0.7f);
+        auto iw = synth_array({q_len, kHeads}, mx::bfloat16, 9703u, 0.7f);
+        auto blocks = synth_cone_blocks(q_len, num_blocks, cfg.candidate_topk_blocks, 9704u);
+        auto mask = synth_mask(q_len, words, 9705u);
+        mx::eval(packed, iq, iw, blocks, mask);
+        const int start = vis - q_len;
+        auto run_c7 = [&](bool cand) {
+            const EnvGuard g("VESPERFORGE_DSV41_CONE_M32", cand ? nullptr : "0");
+            const int tile = indexer_long_query_tile;
+            std::vector<Array> out;
+            for (int q0 = 0; q0 < q_len; q0 += tile) {
+                const int end = std::min(q0 + tile, q_len);
+                auto t = select_cone_index_gpu(
+                    mx::slice(iq, {q0, 0, 0}, {end, kHeads, kDim}),
+                    mx::slice(iw, {q0, 0}, {end, kHeads}), packed,
+                    mx::slice(blocks, {q0, 0}, {end, blocks.shape(1)}),
+                    mx::slice(mask, {q0, 0}, {end, words}),
+                    start + q0, 1, kGroup, cfg.index_topk);
+                mx::eval(t);
+                out.push_back(std::move(t));
+            }
+            return mx::concatenate(out, 0);
+        };
+        require_same(run_c7(true), run_c7(false), "C7_rand_cone_q1024 0-ULP");
+        run_8x_abba("C7_rand_cone_q1024", [&](bool cand) { (void)run_c7(cand); });
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3058,17 +3457,18 @@ int main(int argc, char** argv) {
     const bool run_bench_shortlist = argc == 2 && std::string_view(argv[1]) == "--bench-shortlist";
     const bool run_bench_shard_merge = argc == 2 && std::string_view(argv[1]) == "--bench-shard-merge";
     const bool run_bench_select_topk = argc == 2 && std::string_view(argv[1]) == "--bench-select-topk";
+    const bool run_bench_cone_m32 = argc == 2 && std::string_view(argv[1]) == "--bench-cone-m32";
     if (argc != 1 && !ranks_only && !select_topk_only && !run_bench && !run_bench_cohort &&
         !run_bench_cohort_mixed && !run_bench_cone && !run_bench_shortlist &&
-        !run_bench_shard_merge && !run_bench_select_topk) {
+        !run_bench_shard_merge && !run_bench_select_topk && !run_bench_cone_m32) {
         std::fprintf(stderr,
-                     "usage: %s [--bench|--bench-cohort|--bench-cohort-mixed|--bench-cone|--bench-shortlist|--bench-shard-merge|--bench-select-topk|--test-select-topk]\n",
+                     "usage: %s [--bench|--bench-cohort|--bench-cohort-mixed|--bench-cone|--bench-cone-m32|--bench-shortlist|--bench-shard-merge|--bench-select-topk|--test-select-topk]\n",
                      argv[0]);
         return 2;
     }
     if (!mx::metal::is_available() || !mx::metal::is_nax_available()) {
         if (!run_bench && !run_bench_cohort && !run_bench_cohort_mixed && !run_bench_cone &&
-            !run_bench_shortlist && !run_bench_shard_merge && !run_bench_select_topk) {
+            !run_bench_shortlist && !run_bench_shard_merge && !run_bench_select_topk && !run_bench_cone_m32) {
             std::puts("skip: this GPU does not support NAX");
             return 0;
         }
@@ -3091,6 +3491,10 @@ int main(int argc, char** argv) {
         }
         if (run_bench_cone) {
             bench_cone();
+            return 0;
+        }
+        if (run_bench_cone_m32) {
+            bench_cone_m32_and_mask_skip();
             return 0;
         }
         if (run_bench_shortlist) {
@@ -3116,6 +3520,7 @@ int main(int argc, char** argv) {
         test_shortlist_capture();
         test_ordered_shard_merge_and_fused_ranked_ids();
         if (ranks_only) return 0;
+        test_cone_m32_and_mask_skip_parity();
         test_split_order();
         test_fused_candidate_block_selection();
         test_shared_rows();

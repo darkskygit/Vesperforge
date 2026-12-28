@@ -2156,6 +2156,13 @@ inline bool indexer_nax_m32_prefill() {
     return !(value && std::string_view(value) == "0");
 }
 
+// Skip fully masked 32-key tiles per SIMD group when computing non-block scores.
+// VESPERFORGE_DSV41_INDEXER_MASK_SKIP=0 disables the skip for an A/B run.
+inline bool indexer_mask_skip_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_DSV41_INDEXER_MASK_SKIP");
+    return !(value && std::string_view(value) == "0");
+}
+
 
 // Bind one cache, block list or mask per lane without materializing a padded input.
 inline void add_indexer_cohort_bindings(std::vector<std::string>& inputs, std::string& source,
@@ -2325,7 +2332,7 @@ inline std::vector<Array> indexer_score_nax_gpu(
                     keep = ((cand_mask[size_t(row) * mask_words + (b >> 5)] >> (b & 31)) & 1u) != 0u;
                 }
                 float sum = 0.0f;
-                if (live) {
+                if (live && (!MASK_SKIP || masked == 0 || simd_any(keep))) {
                     if constexpr (SPLIT_K) {
                         DeviceTile query((device bfloat*)iq + size_t(cohort_row + q_row) * heads * dim, Extents(dim, heads), Strides{1, dim});
                         SharedTile key_tile(bank, Extents(dim, tile), Strides{1, bank_stride});
@@ -2548,7 +2555,8 @@ inline std::vector<Array> indexer_score_nax_gpu(
     if (key_u32) dtypes.back() = mx::uint32;
     return kernel(inputs, shapes, dtypes, {spans * rows * 32, groups, Cohort ? width : 1}, {rows * 32, 1, 1},
                   {{"ROWS", rows}, {"ROW_GROUPS", row_groups}, {"TILES", indexer_nax_tiles}, {"GS", gs}, {"IDX_STRIDE", idx_stride},
-                   {"SPLIT_K", split_k}, {"KEY_U32", key_u32}, {"STORE_RANKS", StoreRanks}, {"USE_M32", use_m32}},
+                   {"SPLIT_K", split_k}, {"KEY_U32", key_u32}, {"STORE_RANKS", StoreRanks}, {"USE_M32", use_m32},
+                   {"MASK_SKIP", !StoreBlocks && indexer_mask_skip_enabled()}},
                   std::nullopt, false, {});
 }
 
@@ -5604,6 +5612,19 @@ inline Array select_indexer_tile(const Array& iq, const Array& iw, const Array& 
 inline constexpr int indexer_cone_tiles = 8;
 inline constexpr int indexer_cone_split_tiles = 2;
 
+// Use a single 32x32x128 MPP matmul and 3 SIMD groups for multi-row compact cone scoring.
+// VESPERFORGE_DSV41_CONE_M32=0 selects the 2-SG 16x32x16 cone kernel for an A/B run.
+inline bool cone_m32_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_DSV41_CONE_M32");
+    return !(value && std::string_view(value) == "0");
+}
+
+inline std::atomic<uint64_t> g_cone_m32_calls{0};
+
+inline uint64_t cone_m32_calls() {
+    return g_cone_m32_calls.load(std::memory_order_relaxed);
+}
+
 // Score the compact columns of each row's candidate blocks straight from the FP4 index cache.
 // Column `c` holds token `blocks[row][c / 8] * 8 + c % 8`. Each simdgroup owns one row, its
 // own key bank and its own head reduction buffer, so rows never share keys. The dots follow the
@@ -5616,7 +5637,6 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
                                         int ratio, int gs, std::span<const Array> slabs = {},
                                         std::span<const Array> lane_blocks = {}, std::span<const Array> masks = {},
                                         std::span<const int> starts = {}) {
-    constexpr int sgs = 2;
     const int q_len = iq.shape(0);
     const int block_cols = blocks.shape(1);
     const int cols = block_cols * 8;
@@ -5625,6 +5645,11 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
         return mx::zeros({q_len, cols}, Rank16 ? mx::uint16 : mx::uint32);
     }
     const bool split_k = Cohort || q_len == 1;
+    const bool use_m32 = !split_k && cone_m32_enabled();
+    const int sgs = use_m32 ? 3 : 2;
+    if (use_m32 && !process_counters_paused) {
+        g_cone_m32_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     static const auto kernel = [] {
         std::vector<std::string> inputs{"iq", "iw", "params"};
         std::string source = "#pragma clang fp contract(off)\n";
@@ -5670,7 +5695,7 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
         };
         constexpr int reduce_rows = heads;
         threadgroup bfloat banks[SGS][tile * bank_stride];
-        threadgroup bfloat head_terms[SGS][reduce_rows][dot_stride];
+        threadgroup bfloat head_terms[CONE_M32 ? 1 : SGS][CONE_M32 ? 1 : reduce_rows][CONE_M32 ? 1 : dot_stride];
         static_assert(sizeof(banks) + sizeof(head_terms) <= 32512);
         threadgroup bfloat* bank = banks[sg];
 
@@ -5682,9 +5707,9 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
         const int qid = lane >> 2;
         const int fm = (qid & 4) | ((lane >> 1) & 3);
         const int fn = ((qid & 2) | (lane & 1)) * 4;
-        bfloat4 aq[2][8][2];
-        float cached_weights[2][2];
-        if constexpr (!SPLIT_K) {
+        bfloat4 aq[(!SPLIT_K && !CONE_M32) ? 2 : 1][(!SPLIT_K && !CONE_M32) ? 8 : 1][(!SPLIT_K && !CONE_M32) ? 2 : 1];
+        float cached_weights[(!SPLIT_K && !CONE_M32) ? 2 : 1][(!SPLIT_K && !CONE_M32) ? 2 : 1];
+        if constexpr (!SPLIT_K && !CONE_M32) {
             for (int m = 0; m < 2; ++m) {
                 for (int i = 0; i < 2; ++i) {
                     cached_weights[m][i] = float(iw[query_row * heads + m * 16 + fm + i * 8]);
@@ -5720,7 +5745,8 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
                     bfloat4 hi = bfloat4(0);
                     if (key_keep) {
                         const device uchar* k_row = index_k + size_t(key_g) * IDX_STRIDE;
-                        const uint packed = *reinterpret_cast<const device uint*>(k_row + word * 4);
+                        const uint packed = as_type<uint>(uchar4(
+                            *reinterpret_cast<const device packed_uchar4*>(k_row + word * 4)));
                         const float sc = dsv41_ue8m0_to_f32(k_row[dim / 2 + (word * 8) / GS]);
                         for (int j = 0; j < 4; ++j) {
                             const uint pk = (packed >> (8 * j)) & 0xFFu;
@@ -5775,6 +5801,40 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
+                } else if constexpr (CONE_M32) {
+                    DeviceTile query((device bfloat*)iq + size_t(query_row) * heads * dim, Extents(dim, heads), Strides{1, dim});
+                    SharedTile key_tile(bank, Extents(dim, tile), Strides{1, bank_stride});
+                    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+                        heads, tile, dim, false, true, true,
+                        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+                    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+                    auto c = op.template get_destination_cooperative_tensor<
+                        decltype(query.template slice<dim, heads>(0, 0)),
+                        decltype(key_tile.template slice<dim, tile>(0, 0)), float>();
+                    for (uint16_t e = 0; e < c.get_capacity(); ++e) c[e] = 0.0f;
+                    auto qa = query.template slice<dim, heads>(0, 0);
+                    auto kb = key_tile.template slice<dim, tile>(0, 0);
+                    op.run(qa, kb, c);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (int m = 0; m < 2; ++m) {
+                        for (int h0 = 0; h0 < 16; h0 += 8) {
+                            const int i = h0 / 8;
+                            const float weight = float(iw[query_row * heads + m * 16 + fm + h0]);
+                            for (int tn = 0; tn < 2; ++tn) {
+                                for (int j = 0; j < 4; ++j) {
+                                    const int e = (m * 2 + tn) * 8 + i * 4 + j;
+                                    const float dot = float(bfloat(c[e]));
+                                    const float relu = dot > 0.0f ? dot : 0.0f;
+                                    bank[fm * dot_stride + tn * 16 + fn + j] = bfloat(relu * weight);
+                                }
+                            }
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+                            if (keep) {
+                                for (int h = 0; h < 8; ++h) sum += float(bank[h * dot_stride + lane]);
+                            }
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+                    }
                 } else {
                     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
                         16, 32, 16, false, true, true,
@@ -5870,7 +5930,7 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
     return kernel(inputs, {{q_len, cols}}, {Rank16 ? mx::uint16 : mx::uint32},
                   {gx, Cohort ? 1u : gy, Cohort ? uint32_t(q_len) : 1u}, {sgs * 32, 1, 1},
                   {{"SGS", sgs}, {"TILES", tiles}, {"GS", gs}, {"IDX_STRIDE", index_k_packed.shape(1)},
-                   {"SPLIT_K", split_k}, {"RANK16", Rank16}},
+                   {"SPLIT_K", split_k}, {"RANK16", Rank16}, {"CONE_M32", use_m32}},
                   std::nullopt, false, {})[0];
 }
 
