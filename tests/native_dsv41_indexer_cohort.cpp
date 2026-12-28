@@ -3170,6 +3170,156 @@ bool bench_rank16_refined_bins_abba() {
     return all_ok;
 }
 
+void test_short_wide_and_shared_scratch_boundaries() {
+    const auto float_to_rank16 = [](float v) -> uint16_t {
+        return static_cast<uint16_t>(score_to_sort_key_cpu(v, 0u) >> 48);
+    };
+    const std::vector<uint16_t> edge_keys{
+        0x38FFu, 0x3900u, 0x3AFFu, 0x3B00u, 0x40FFu, 0x4100u, 0x42FFu, 0x4300u,
+        0x0000u, 0x007Eu, 0x007Fu, 0x0080u, 0xFF7Fu, 0xFF80u, 0xFFFFu,
+        float_to_rank16(std::numeric_limits<float>::infinity()),
+        float_to_rank16(-std::numeric_limits<float>::infinity()),
+        float_to_rank16(std::numeric_limits<float>::quiet_NaN()),
+        float_to_rank16(-0.0f),
+        float_to_rank16(+0.0f),
+    };
+
+    auto make_mixed_rows = [&](int rows, int cols, uint32_t seed) {
+        std::vector<uint16_t> h(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+        uint32_t rng = seed;
+        for (int r = 0; r < rows; ++r) {
+            uint16_t* row = h.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+            if (r == 0) {
+                // Clustered with edge keys & NaNs at head and non-4-multiple tail.
+                fill_clustered_rank16_row(row, cols, 0x3E00u, 0x00F0u, rng);
+                for (size_t e = 0; e < edge_keys.size() && static_cast<int>(e) < cols; ++e) {
+                    row[e] = edge_keys[e];
+                    row[cols - 1 - static_cast<int>(e)] = edge_keys[e];
+                }
+            } else if (r == 1) {
+                // All-equal tie row (forces >4096 capture overflow fallback).
+                std::fill(row, row + cols, uint16_t(0x3E40u));
+            } else if (r == 2) {
+                // All-NaN row (must emit -1).
+                std::fill(row, row + cols, float_to_rank16(std::numeric_limits<float>::quiet_NaN()));
+            } else {
+                // Uniform random with NaN tail.
+                for (int i = 0; i < cols; ++i) {
+                    row[i] = static_cast<uint16_t>(xorshift32(rng) & 0xFFFFu);
+                }
+                row[cols - 1] = float_to_rank16(std::numeric_limits<float>::quiet_NaN());
+            }
+        }
+        return h;
+    };
+
+    // 1. Boundary lengths (4096, 4097, 16384, 16387, 32768, 32769, 32771, 65536) x
+    //    HAS_COMPACT in {false, true} x all 8 combinations of (SHORT_WIDE, TOPK_CAPTURE, REFINE_BIN).
+    constexpr int kRows = 4;
+    constexpr int kBlockSize = 8;
+    for (int len : {4096, 4097, 16384, 16387, 32768, 32769, 32771, 65536}) {
+        const int padded_cols = ((len + kBlockSize - 1) / kBlockSize) * kBlockSize;
+        const int nblocks = padded_cols / kBlockSize;
+        auto h = make_mixed_rows(kRows, padded_cols, 0x9A114100u + static_cast<uint32_t>(len));
+        Array keys16(h.data(), {kRows, padded_cols}, mx::uint16);
+        std::vector<int32_t> blk_host(static_cast<size_t>(kRows) * static_cast<size_t>(nblocks));
+        for (int r = 0; r < kRows; ++r) {
+            for (int b = 0; b < nblocks; ++b) {
+                blk_host[static_cast<size_t>(r) * static_cast<size_t>(nblocks) + static_cast<size_t>(b)] =
+                    b * 3 + r;
+            }
+        }
+        Array blocks(blk_host.data(), {kRows, nblocks}, mx::int32);
+        mx::eval(keys16, blocks);
+        const std::vector<int32_t> vis(static_cast<size_t>(kRows), len);
+
+        for (bool use_compact : {false, true}) {
+            const Array* blk_ptr = use_compact ? &blocks : nullptr;
+            for (int topk : {512, 2048}) {
+                Array want = [&]() {
+                    ScopedEnvVar e_sw("VESPERFORGE_DSV41_COHORT_SHORT_WIDE", "0");
+                    ScopedEnvVar e_cap("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE", "0");
+                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+                    Array out = indexer_topk_ragged_hist_gpu(keys16, vis, topk, blk_ptr, kBlockSize);
+                    mx::eval(out);
+                    return out;
+                }();
+                for (const char* sw : {"0", "1"}) {
+                    for (const char* cap : {"0", "1"}) {
+                        for (const char* ref : {"0", "1"}) {
+                            ScopedEnvVar e_sw("VESPERFORGE_DSV41_COHORT_SHORT_WIDE", sw);
+                            ScopedEnvVar e_cap("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE", cap);
+                            ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", ref);
+                            Array got = indexer_topk_ragged_hist_gpu(keys16, vis, topk, blk_ptr, kBlockSize);
+                            mx::eval(got);
+                            require_equal_i32(
+                                want, got,
+                                "short_wide_boundary len=" + std::to_string(len) +
+                                    " cmp=" + std::to_string(use_compact ? 1 : 0) +
+                                    " k=" + std::to_string(topk) +
+                                    " sw=" + sw + " cap=" + cap + " ref=" + ref);
+                        }
+                    }
+                }
+            }
+        }
+        mx::synchronize();
+    }
+
+    // 2. topk_k >= size guard above 4096 (4097 and 8192).
+    for (int len : {4097, 8192}) {
+        auto h = make_mixed_rows(2, len, 0x9A114200u + static_cast<uint32_t>(len));
+        Array keys16(h.data(), {2, len}, mx::uint16);
+        mx::eval(keys16);
+        const std::vector<int32_t> vis{len, len};
+        Array want = [&]() {
+            ScopedEnvVar e_sw("VESPERFORGE_DSV41_COHORT_SHORT_WIDE", "0");
+            Array out = indexer_topk_ragged_hist_gpu(keys16, vis, len);
+            mx::eval(out);
+            return out;
+        }();
+        Array got = [&]() {
+            ScopedEnvVar e_sw("VESPERFORGE_DSV41_COHORT_SHORT_WIDE", "1");
+            Array out = indexer_topk_ragged_hist_gpu(keys16, vis, len);
+            mx::eval(out);
+            return out;
+        }();
+        require_equal_i32(want, got, "short_wide_topk_ge_size len=" + std::to_string(len));
+        mx::synchronize();
+    }
+
+    // 3. Shared TG SRAM in cohort_cand_mask_topk_gpu: clustered capture + all-equal >4096 overflow
+    //    across CAPTURE x REFINE_BIN combinations.
+    {
+        constexpr int kNBlocks = 16387;
+        constexpr int kTopkBlocks = 2048;
+        auto h = make_mixed_rows(kRows, kNBlocks, 0x9A114300u);
+        Array bkeys(h.data(), {kRows, kNBlocks}, mx::uint16);
+        mx::eval(bkeys);
+        const std::vector<int32_t> vis(static_cast<size_t>(kRows), kNBlocks * kBlockSize);
+        auto want = [&]() {
+            ScopedEnvVar e_cap("VESPERFORGE_DSV41_COHORT_CAND_CAPTURE", "0");
+            ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
+            auto out = cohort_cand_mask_topk_gpu(bkeys, vis, kBlockSize, kTopkBlocks);
+            mx::eval(out.first, out.second);
+            return out;
+        }();
+        for (const char* cap : {"0", "1"}) {
+            for (const char* ref : {"0", "1"}) {
+                ScopedEnvVar e_cap("VESPERFORGE_DSV41_COHORT_CAND_CAPTURE", cap);
+                ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", ref);
+                auto got = cohort_cand_mask_topk_gpu(bkeys, vis, kBlockSize, kTopkBlocks);
+                mx::eval(got.first, got.second);
+                require_equal_bits(want.first, got.first, std::string("shared_scratch_cand_mask cap=") + cap + " ref=" + ref);
+                require_equal_i32(want.second, got.second, std::string("shared_scratch_cand_blocks cap=") + cap + " ref=" + ref);
+            }
+        }
+        mx::synchronize();
+    }
+
+    std::puts("[dsv41 short-wide & shared TG scratch] 4096..65536 boundaries, compact, NaN, ties, overflow & 8-way toggle parity exact at 0 ULP");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3219,5 +3369,6 @@ int main(int argc, char** argv) {
     test_cand_mask_pass2_capture_boundaries();
     test_segmented_multi_tg_4096_capture();
     test_rank16_refined_bins_adversarial_parity();
+    test_short_wide_and_shared_scratch_boundaries();
     return 0;
 }

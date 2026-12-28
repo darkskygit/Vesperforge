@@ -42,6 +42,12 @@ inline bool indexer_cohort_refine_bin_enabled() {
     return v == nullptr || std::strcmp(v, "0") != 0;
 }
 
+// VESPERFORGE_DSV41_COHORT_SHORT_WIDE=0 reverts 4097..32768 rows to the 256-thread scalar short kernel.
+inline bool indexer_cohort_short_wide_enabled() {
+    const auto* v = std::getenv("VESPERFORGE_DSV41_COHORT_SHORT_WIDE");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+}
+
 // VESPERFORGE_DSV41_COHORT_SEG_MODE controls target threadgroups for segmented cohort Top-K:
 // 0 forces 64, 1 forces 128, and unset selects 128 when device_gpu_cores() > 32.
 inline bool indexer_cohort_wide_gpu_seg_enabled(int gpu_cores = vf::device_gpu_cores()) {
@@ -54,12 +60,32 @@ inline bool indexer_cohort_wide_gpu_seg_enabled(int gpu_cores = vf::device_gpu_c
 }
 
 inline constexpr const char* kIndexerRank16BinMetalHeader = R"metal(
+constant ushort kRank16HiLut[256] = {
+    4096u, 4097u, 4098u, 4099u, 4100u, 4101u, 4102u, 4103u, 4104u, 4105u, 4106u, 4107u, 4108u, 4109u, 4110u, 4111u,
+    4112u, 4113u, 4114u, 4115u, 4116u, 4117u, 4118u, 4119u, 4120u, 4121u, 4122u, 4123u, 4124u, 4125u, 4126u, 4127u,
+    4128u, 4129u, 4130u, 4131u, 4132u, 4133u, 4134u, 4135u, 4136u, 4137u, 4138u, 4139u, 4140u, 4141u, 4142u, 4143u,
+    4144u, 4145u, 4146u, 4147u, 4148u, 4149u, 4150u, 4151u, 4152u, 2105u, 2121u, 1625u, 1657u, 1689u, 1721u, 1753u,
+    1785u, 2329u, 2345u, 4409u, 4410u, 4411u, 4412u, 4413u, 4414u, 4415u, 4416u, 4417u, 4418u, 4419u, 4420u, 4421u,
+    4422u, 4423u, 4424u, 4425u, 4426u, 4427u, 4428u, 4429u, 4430u, 4431u, 4432u, 4433u, 4434u, 4435u, 4436u, 4437u,
+    4438u, 4439u, 4440u, 4441u, 4442u, 4443u, 4444u, 4445u, 4446u, 4447u, 4448u, 4449u, 4450u, 4451u, 4452u, 4453u,
+    4454u, 4455u, 4456u, 4457u, 4458u, 4459u, 4460u, 4461u, 4462u, 4463u, 4464u, 4465u, 4466u, 4467u, 4468u, 4469u,
+    4470u, 4471u, 4472u, 4473u, 4474u, 4475u, 4476u, 4477u, 4478u, 4479u, 4480u, 4481u, 4482u, 4483u, 4484u, 4485u,
+    4486u, 4487u, 4488u, 4489u, 4490u, 4491u, 4492u, 4493u, 4494u, 4495u, 4496u, 4497u, 4498u, 4499u, 4500u, 4501u,
+    4502u, 4503u, 4504u, 4505u, 4506u, 4507u, 4508u, 4509u, 4510u, 4511u, 4512u, 4513u, 4514u, 4515u, 4516u, 4517u,
+    4518u, 4519u, 4520u, 4521u, 4522u, 4523u, 4524u, 4525u, 4526u, 4527u, 4528u, 4529u, 4530u, 4531u, 4532u, 4533u,
+    4534u, 4535u, 4536u, 4537u, 4538u, 4539u, 4540u, 4541u, 4542u, 4543u, 4544u, 4545u, 4546u, 4547u, 4548u, 4549u,
+    4550u, 4551u, 4552u, 4553u, 4554u, 4555u, 4556u, 4557u, 4558u, 4559u, 4560u, 4561u, 4562u, 4563u, 4564u, 4565u,
+    4566u, 4567u, 4568u, 4569u, 4570u, 4571u, 4572u, 4573u, 4574u, 4575u, 4576u, 4577u, 4578u, 4579u, 4580u, 4581u,
+    4582u, 4583u, 4584u, 4585u, 4586u, 4587u, 4588u, 4589u, 4590u, 4591u, 4592u, 4593u, 4594u, 4595u, 4596u, 4597u
+};
 inline uint dsv41_rank16_hi_bin(uint rk) {
-    if (rk < 0x3900u) return rk >> 8u;                                  // [0..56]    rem=8 (> +32768)
-    if (rk < 0x3B00u) return 57u  + ((rk - 0x3900u) >> 4u);             // [57..88]   rem=4 (+2048..+32768]
-    if (rk < 0x4100u) return 89u  + ((rk - 0x3B00u) >> 3u);             // [89..280]  rem=3 (+0.5..+2048], 8 bf16/bin
-    if (rk < 0x4300u) return 281u + ((rk - 0x4100u) >> 4u);             // [281..312] rem=4 (+0.015625..+0.5]
-    return 313u + ((rk - 0x4300u) >> 8u);                               // [313..501] rem=8 (<= +0.015625, neg, NaN)
+    const uint e = uint(kRank16HiLut[rk >> 8u]);
+    return (e & 0x1FFu) + ((rk & 0xFFu) >> (e >> 9u));
+}
+inline uint4 dsv41_rank16_hi_bin4(uint4 rk) {
+    const uint4 h = rk >> 8u;
+    const uint4 e = uint4(kRank16HiLut[h.x], kRank16HiLut[h.y], kRank16HiLut[h.z], kRank16HiLut[h.w]);
+    return (e & 0x1FFu) + ((rk & 0xFFu) >> (e >> 9u));
 }
 inline void dsv41_rank16_bin_range(uint bin, thread uint& base, thread uint& rem_mask) {
     if (bin < 57u)       { base = bin << 8u;                           rem_mask = 0xFFu; }
@@ -1299,18 +1325,35 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
             return;
         }
 
-        constexpr uint copies = (CAPTURE && !REFINE_BIN) ? 8u : 4u;
-        threadgroup atomic_uint histogram[copies][hi_bins];
-        threadgroup uint captured[capture_capacity];
+        constexpr uint copies = 4u;
+        constexpr uint lo_hist_words = copies * lo_bins;
+        constexpr uint scratch_words = CAPTURE ? (lo_hist_words + capture_capacity) : (copies * hi_bins);
+        threadgroup atomic_uint scratch[scratch_words];
         threadgroup uint by_group[TG / simd_width];
         threadgroup atomic_uint captured_count;
         threadgroup uint cutoff_byte, remaining, high_count, tg_tile_total;
-        static_assert(sizeof(histogram) + sizeof(captured) + sizeof(by_group) +
-                      sizeof(captured_count) + 4u * sizeof(uint) <= 32768u);
+        static_assert(copies * hi_bins <= scratch_words);
+        static_assert(!CAPTURE || (copies * lo_bins == lo_hist_words &&
+                                   lo_hist_words + capture_capacity <= scratch_words));
+        static_assert(sizeof(scratch) + sizeof(by_group) +
+                      sizeof(captured_count) + 4u * sizeof(uint) <= 20992u);
+        threadgroup uint* const captured = CAPTURE
+            ? reinterpret_cast<threadgroup uint*>(&scratch[lo_hist_words])
+            : reinterpret_cast<threadgroup uint*>(&scratch[0]);
+        const auto hist_at = [&](uint bank, uint bin, uint stride) -> threadgroup atomic_uint* {
+            return &scratch[bank * stride + bin];
+        };
 
         const auto hi_bin = [](uint rk) -> uint {
             if constexpr (REFINE_BIN) {
                 return dsv41_rank16_hi_bin(rk);
+            } else {
+                return rk >> 8u;
+            }
+        };
+        const auto hi_bin4 = [](uint4 rk) -> uint4 {
+            if constexpr (REFINE_BIN) {
+                return dsv41_rank16_hi_bin4(rk);
             } else {
                 return rk >> 8u;
             }
@@ -1331,13 +1374,15 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
 
         for (int pass = 0; pass < 2; ++pass) {
             const uint active_bins = (pass == 0) ? hi_bins : lo_bins;
+            const uint hist_stride = active_bins;
             for (uint b = tid; b < active_bins; b += TG) {
                 for (uint bank = 0u; bank < copies; ++bank) {
-                    atomic_store_explicit(&histogram[bank][b], 0u, memory_order_relaxed);
+                    atomic_store_explicit(hist_at(bank, b, hist_stride), 0u, memory_order_relaxed);
                 }
             }
             const bool do_capture = CAPTURE && (pass == 1) &&
-                                    (candidates <= capture_capacity) && (size <= max_capture_size);
+                                    (candidates <= capture_capacity) && (size <= max_capture_size) &&
+                                    (size > 32768u);
             if constexpr (CAPTURE) {
                 if (do_capture && tid == 0u) {
                     atomic_store_explicit(&captured_count, 0u, memory_order_relaxed);
@@ -1351,29 +1396,27 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                         const uint vidx = base + tid;
                         const bool in_bounds = vidx < vec_count;
                         const ushort4 v = in_bounds ? ushort4(keys4[vidx]) : ushort4(0);
-                        const uint b0 = in_bounds ? hi_bin(uint(v.x)) : hi_bins;
-                        const uint b1 = in_bounds ? hi_bin(uint(v.y)) : hi_bins;
-                        const uint b2 = in_bounds ? hi_bin(uint(v.z)) : hi_bins;
-                        const uint b3 = in_bounds ? hi_bin(uint(v.w)) : hi_bins;
+                        const uint4 b4 = in_bounds ? hi_bin4(uint4(v)) : uint4(hi_bins);
+                        const uint b0 = b4.x, b1 = b4.y, b2 = b4.z, b3 = b4.w;
                         const bool quad_same = in_bounds && (b0 == b1) && (b0 == b2) && (b0 == b3);
                         const bool sg_same = simd_all(quad_same && (simd_broadcast_first(b0) == b0));
                         if (sg_same) {
                             if (lane == 0u) {
-                                atomic_fetch_add_explicit(&histogram[sg % copies][b0],
+                                atomic_fetch_add_explicit(hist_at(sg % copies, b0, hi_bins),
                                                           simd_width * 4u, memory_order_relaxed);
                             }
                         } else if (quad_same) {
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b0], 4u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b0, hi_bins), 4u, memory_order_relaxed);
                         } else if (in_bounds) {
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b0], 1u, memory_order_relaxed);
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b1], 1u, memory_order_relaxed);
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b2], 1u, memory_order_relaxed);
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b3], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b0, hi_bins), 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b1, hi_bins), 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b2, hi_bins), 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b3, hi_bins), 1u, memory_order_relaxed);
                         }
                     }
                     if (tid < (size & 3u)) {
                         const uint bin = hi_bin(uint(row_keys[vec_end + tid]));
-                        atomic_fetch_add_explicit(&histogram[sg % copies][bin], 1u, memory_order_relaxed);
+                        atomic_fetch_add_explicit(hist_at(sg % copies, bin, hi_bins), 1u, memory_order_relaxed);
                     }
                 } else {
                     for (uint base = 0u; base < vec_count; base += TG) {
@@ -1411,14 +1454,14 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                             if (simd_all(my_same && (m == 0u || my_lo == common_lo))) {
                                 const uint sg_tot = simd_sum(m);
                                 if (lane == 0u && common_lo < lo_bins) {
-                                    atomic_fetch_add_explicit(&histogram[sg % copies][common_lo],
+                                    atomic_fetch_add_explicit(hist_at(sg % copies, common_lo, lo_bins),
                                                               sg_tot, memory_order_relaxed);
                                 }
                             } else {
-                                if (eq_hi.x) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.x], 1u, memory_order_relaxed);
-                                if (eq_hi.y) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.y], 1u, memory_order_relaxed);
-                                if (eq_hi.z) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.z], 1u, memory_order_relaxed);
-                                if (eq_hi.w) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.w], 1u, memory_order_relaxed);
+                                if (eq_hi.x) atomic_fetch_add_explicit(hist_at(sg % copies, lo4.x, lo_bins), 1u, memory_order_relaxed);
+                                if (eq_hi.y) atomic_fetch_add_explicit(hist_at(sg % copies, lo4.y, lo_bins), 1u, memory_order_relaxed);
+                                if (eq_hi.z) atomic_fetch_add_explicit(hist_at(sg % copies, lo4.z, lo_bins), 1u, memory_order_relaxed);
+                                if (eq_hi.w) atomic_fetch_add_explicit(hist_at(sg % copies, lo4.w, lo_bins), 1u, memory_order_relaxed);
                             }
                         }
                     }
@@ -1430,7 +1473,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                             captured[slot] = pack_cand(pos, key16, chi_base);
                         }
                         if (key16 >= chi_base && key16 <= chi_end) {
-                            atomic_fetch_add_explicit(&histogram[sg % copies][key16 - chi_base], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, key16 - chi_base, lo_bins), 1u, memory_order_relaxed);
                         }
                     }
                 }
@@ -1448,7 +1491,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                     }
                     const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
                     if (bin < active_bins && (!uniform || lane == 0u)) {
-                        atomic_fetch_add_explicit(&histogram[sg % copies][bin],
+                        atomic_fetch_add_explicit(hist_at(sg % copies, bin, hist_stride),
                                                   uniform ? simd_width : 1u,
                                                   memory_order_relaxed);
                     }
@@ -1462,7 +1505,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                     for (uint j = 0u; j < hi_per_lane; ++j) {
                         uint bin_count = 0u;
                         for (uint bank = 0u; bank < copies; ++bank) {
-                            bin_count += atomic_load_explicit(&histogram[bank][lane * hi_per_lane + j],
+                            bin_count += atomic_load_explicit(hist_at(bank, lane * hi_per_lane + j, hi_bins),
                                                               memory_order_relaxed);
                         }
                         counts[j] = bin_count;
@@ -1488,7 +1531,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                     for (uint j = 0u; j < lo_per_lane; ++j) {
                         uint bin_count = 0u;
                         for (uint bank = 0u; bank < copies; ++bank) {
-                            bin_count += atomic_load_explicit(&histogram[bank][lane * lo_per_lane + j],
+                            bin_count += atomic_load_explicit(hist_at(bank, lane * lo_per_lane + j, lo_bins),
                                                               memory_order_relaxed);
                         }
                         counts[j] = bin_count;
@@ -1531,7 +1574,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         }
 
         if constexpr (CAPTURE) {
-            if (candidates <= capture_capacity && size <= max_capture_size) {
+            if (candidates <= capture_capacity && size <= max_capture_size && size > 32768u) {
                 const uint padded = candidates <= 1u ? 1u : (1u << (32u - clz(candidates - 1u)));
                 for (uint i = tid + candidates; i < padded; i += TG) {
                     captured[i] = ~0u;
@@ -1742,6 +1785,13 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                 return rk >> 8u;
             }
         };
+        const auto hi_bin4 = [](uint4 rk) -> uint4 {
+            if constexpr (REFINE_BIN) {
+                return dsv41_rank16_hi_bin4(rk);
+            } else {
+                return rk >> 8u;
+            }
+        };
 
         if constexpr (CAPTURE) {
             const uint seg_count = seg_end - seg_begin;
@@ -1753,10 +1803,8 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                 const uint vidx = base + tid;
                 const bool in_bounds = vidx < vec_count;
                 const ushort4 v = in_bounds ? ushort4(seg_keys4[vidx]) : ushort4(0);
-                const uint b0 = in_bounds ? hi_bin(uint(v.x)) : hi_bins;
-                const uint b1 = in_bounds ? hi_bin(uint(v.y)) : hi_bins;
-                const uint b2 = in_bounds ? hi_bin(uint(v.z)) : hi_bins;
-                const uint b3 = in_bounds ? hi_bin(uint(v.w)) : hi_bins;
+                const uint4 b4 = in_bounds ? hi_bin4(uint4(v)) : uint4(hi_bins);
+                const uint b0 = b4.x, b1 = b4.y, b2 = b4.z, b3 = b4.w;
                 const bool quad_same = in_bounds && (b0 == b1) && (b0 == b2) && (b0 == b3);
                 const bool sg_same = simd_all(quad_same && (simd_broadcast_first(b0) == b0));
                 if (sg_same) {
@@ -2452,6 +2500,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
     const bool capture_enabled = indexer_cohort_topk_capture_enabled();
     const bool seg_extended = indexer_cohort_seg_extended_enabled();
     const bool refine_bin = indexer_cohort_refine_bin_enabled();
+    const bool short_wide_enabled = indexer_cohort_short_wide_enabled();
     const bool wide_gpu = indexer_cohort_wide_gpu_seg_enabled();
     std::optional<Array> dummy_blocks;
     auto dummy_blocks_buf = [&]() -> const Array& {
@@ -2532,7 +2581,9 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
             for (auto& b : blk_inputs) inputs.push_back(std::move(b));
             inputs.push_back(std::move(row_meta));
             inputs.push_back(std::move(params));
-            if (max_row_vis <= kIndexerTopkShortThreshold) {
+            const int short_threshold =
+                (capture_enabled && short_wide_enabled) ? 4096 : kIndexerTopkShortThreshold;
+            if (max_row_vis <= short_threshold || max_row_vis <= topk_k) {
                 return kernel(inputs, {{g_rows, topk_k}}, {mx::int32},
                               {g_rows * indexer_select_threads, 1, 1}, {indexer_select_threads, 1, 1},
                               {{"TG", indexer_select_threads}, {"HAS_COMPACT", group_has_compact}},
@@ -2779,16 +2830,33 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
         }
 
         constexpr uint copies = 4u;
-        threadgroup atomic_uint histogram[copies][hi_bins];
-        threadgroup uint captured[capture_capacity];
+        constexpr uint lo_hist_words = copies * lo_bins;
+        constexpr uint scratch_words = CAPTURE ? (lo_hist_words + capture_capacity) : (copies * hi_bins);
+        threadgroup atomic_uint scratch[scratch_words];
         threadgroup uint by_group[2][TG / simd_width];
         threadgroup uint cutoff_byte, remaining, high_count, tg_tile_total;
-        static_assert(sizeof(histogram) + sizeof(captured) + sizeof(by_group) +
-                      4u * sizeof(uint) <= 32768u);
+        static_assert(copies * hi_bins <= scratch_words);
+        static_assert(!CAPTURE || (copies * lo_bins == lo_hist_words &&
+                                   lo_hist_words + capture_capacity <= scratch_words));
+        static_assert(sizeof(scratch) + sizeof(by_group) +
+                      4u * sizeof(uint) <= 20992u);
+        threadgroup uint* const captured = CAPTURE
+            ? reinterpret_cast<threadgroup uint*>(&scratch[lo_hist_words])
+            : reinterpret_cast<threadgroup uint*>(&scratch[0]);
+        const auto hist_at = [&](uint bank, uint bin, uint stride) -> threadgroup atomic_uint* {
+            return &scratch[bank * stride + bin];
+        };
 
         const auto hi_bin = [](uint rk) -> uint {
             if constexpr (REFINE_BIN) {
                 return dsv41_rank16_hi_bin(rk);
+            } else {
+                return rk >> 8u;
+            }
+        };
+        const auto hi_bin4 = [](uint4 rk) -> uint4 {
+            if constexpr (REFINE_BIN) {
+                return dsv41_rank16_hi_bin4(rk);
             } else {
                 return rk >> 8u;
             }
@@ -2809,9 +2877,10 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
 
         for (int pass = 0; pass < 2; ++pass) {
             const uint active_bins = (pass == 0) ? hi_bins : lo_bins;
+            const uint hist_stride = active_bins;
             for (uint b = tid; b < active_bins; b += TG) {
                 for (uint bank = 0u; bank < copies; ++bank) {
-                    atomic_store_explicit(&histogram[bank][b], 0u, memory_order_relaxed);
+                    atomic_store_explicit(hist_at(bank, b, hist_stride), 0u, memory_order_relaxed);
                 }
             }
             const bool do_capture = CAPTURE && (pass == 1) &&
@@ -2824,29 +2893,27 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
                         const uint vidx = base + tid;
                         const bool in_bounds = vidx < vec_count;
                         const ushort4 v = in_bounds ? ushort4(keys4[vidx]) : ushort4(0);
-                        const uint b0 = in_bounds ? hi_bin(uint(v.x)) : hi_bins;
-                        const uint b1 = in_bounds ? hi_bin(uint(v.y)) : hi_bins;
-                        const uint b2 = in_bounds ? hi_bin(uint(v.z)) : hi_bins;
-                        const uint b3 = in_bounds ? hi_bin(uint(v.w)) : hi_bins;
+                        const uint4 b4 = in_bounds ? hi_bin4(uint4(v)) : uint4(hi_bins);
+                        const uint b0 = b4.x, b1 = b4.y, b2 = b4.z, b3 = b4.w;
                         const bool quad_same = in_bounds && (b0 == b1) && (b0 == b2) && (b0 == b3);
                         const bool sg_same = simd_all(quad_same && (simd_broadcast_first(b0) == b0));
                         if (sg_same) {
                             if (lane == 0u) {
-                                atomic_fetch_add_explicit(&histogram[sg % copies][b0],
+                                atomic_fetch_add_explicit(hist_at(sg % copies, b0, hi_bins),
                                                           simd_width * 4u, memory_order_relaxed);
                             }
                         } else if (quad_same) {
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b0], 4u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b0, hi_bins), 4u, memory_order_relaxed);
                         } else if (in_bounds) {
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b0], 1u, memory_order_relaxed);
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b1], 1u, memory_order_relaxed);
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b2], 1u, memory_order_relaxed);
-                            atomic_fetch_add_explicit(&histogram[sg % copies][b3], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b0, hi_bins), 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b1, hi_bins), 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b2, hi_bins), 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, b3, hi_bins), 1u, memory_order_relaxed);
                         }
                     }
                     if (tid < (num_blocks & 3u)) {
                         const uint bin = hi_bin(uint(row_keys[vec_end + tid]));
-                        atomic_fetch_add_explicit(&histogram[sg % copies][bin], 1u, memory_order_relaxed);
+                        atomic_fetch_add_explicit(hist_at(sg % copies, bin, hi_bins), 1u, memory_order_relaxed);
                     }
                 } else {
                     uint cap_write = 0u;
@@ -2895,14 +2962,14 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
                             if (simd_all(my_same && (m == 0u || my_lo == common_lo))) {
                                 const uint sg_tot = simd_sum(m);
                                 if (lane == 0u && common_lo < lo_bins) {
-                                    atomic_fetch_add_explicit(&histogram[sg % copies][common_lo],
+                                    atomic_fetch_add_explicit(hist_at(sg % copies, common_lo, lo_bins),
                                                               sg_tot, memory_order_relaxed);
                                 }
                             } else {
-                                if (eq_hi.x) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.x], 1u, memory_order_relaxed);
-                                if (eq_hi.y) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.y], 1u, memory_order_relaxed);
-                                if (eq_hi.z) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.z], 1u, memory_order_relaxed);
-                                if (eq_hi.w) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.w], 1u, memory_order_relaxed);
+                                if (eq_hi.x) atomic_fetch_add_explicit(hist_at(sg % copies, lo4.x, lo_bins), 1u, memory_order_relaxed);
+                                if (eq_hi.y) atomic_fetch_add_explicit(hist_at(sg % copies, lo4.y, lo_bins), 1u, memory_order_relaxed);
+                                if (eq_hi.z) atomic_fetch_add_explicit(hist_at(sg % copies, lo4.z, lo_bins), 1u, memory_order_relaxed);
+                                if (eq_hi.w) atomic_fetch_add_explicit(hist_at(sg % copies, lo4.w, lo_bins), 1u, memory_order_relaxed);
                             }
                         }
                     }
@@ -2914,7 +2981,7 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
                                     captured[cap_write++] = pack_cand(pos, key16, chi_base);
                                 }
                                 if (key16 >= chi_base && key16 <= chi_end) {
-                                    atomic_fetch_add_explicit(&histogram[sg % copies][key16 - chi_base], 1u, memory_order_relaxed);
+                                    atomic_fetch_add_explicit(hist_at(sg % copies, key16 - chi_base, lo_bins), 1u, memory_order_relaxed);
                                 }
                             }
                         }
@@ -2922,7 +2989,7 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
                         const uint pos = vec_end + tid;
                         const uint key16 = uint(row_keys[pos]);
                         if (key16 >= chi_base && key16 <= chi_end) {
-                            atomic_fetch_add_explicit(&histogram[sg % copies][key16 - chi_base], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(hist_at(sg % copies, key16 - chi_base, lo_bins), 1u, memory_order_relaxed);
                         }
                     }
                 }
@@ -2940,7 +3007,7 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
                     }
                     const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
                     if (bin < active_bins && (!uniform || lane == 0u)) {
-                        atomic_fetch_add_explicit(&histogram[sg % copies][bin],
+                        atomic_fetch_add_explicit(hist_at(sg % copies, bin, hist_stride),
                                                   uniform ? simd_width : 1u,
                                                   memory_order_relaxed);
                     }
@@ -2954,7 +3021,7 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
                     for (uint j = 0u; j < hi_per_lane; ++j) {
                         uint bin_count = 0u;
                         for (uint bank = 0u; bank < copies; ++bank) {
-                            bin_count += atomic_load_explicit(&histogram[bank][lane * hi_per_lane + j],
+                            bin_count += atomic_load_explicit(hist_at(bank, lane * hi_per_lane + j, hi_bins),
                                                               memory_order_relaxed);
                         }
                         counts[j] = bin_count;
@@ -2980,7 +3047,7 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
                     for (uint j = 0u; j < lo_per_lane; ++j) {
                         uint bin_count = 0u;
                         for (uint bank = 0u; bank < copies; ++bank) {
-                            bin_count += atomic_load_explicit(&histogram[bank][lane * lo_per_lane + j],
+                            bin_count += atomic_load_explicit(hist_at(bank, lane * lo_per_lane + j, lo_bins),
                                                               memory_order_relaxed);
                         }
                         counts[j] = bin_count;
@@ -3290,6 +3357,13 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
                 return rk >> 8u;
             }
         };
+        const auto hi_bin4 = [](uint4 rk) -> uint4 {
+            if constexpr (REFINE_BIN) {
+                return dsv41_rank16_hi_bin4(rk);
+            } else {
+                return rk >> 8u;
+            }
+        };
 
         if constexpr (CAPTURE) {
             const uint seg_count = seg_end - seg_begin;
@@ -3301,10 +3375,8 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& block_keys
                 const uint vidx = base + tid;
                 const bool in_bounds = vidx < vec_count;
                 const ushort4 v = in_bounds ? ushort4(seg_keys4[vidx]) : ushort4(0);
-                const uint b0 = in_bounds ? hi_bin(uint(v.x)) : hi_bins;
-                const uint b1 = in_bounds ? hi_bin(uint(v.y)) : hi_bins;
-                const uint b2 = in_bounds ? hi_bin(uint(v.z)) : hi_bins;
-                const uint b3 = in_bounds ? hi_bin(uint(v.w)) : hi_bins;
+                const uint4 b4 = in_bounds ? hi_bin4(uint4(v)) : uint4(hi_bins);
+                const uint b0 = b4.x, b1 = b4.y, b2 = b4.z, b3 = b4.w;
                 const bool quad_same = in_bounds && (b0 == b1) && (b0 == b2) && (b0 == b3);
                 const bool sg_same = simd_all(quad_same && (simd_broadcast_first(b0) == b0));
                 if (sg_same) {
