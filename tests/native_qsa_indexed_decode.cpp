@@ -408,29 +408,34 @@ bool two_pass_check() {
         }
     }
 
-    // 2. +4B unaligned slices across heads in {16, 24} and count in {2048, 2051}.
-    for (int heads : {16, 24}) {
-        const auto q_u = unaligned_bf16_slice({1, heads, 256}, 2);
-        const auto k_u = unaligned_bf16_slice({2, 2100, 256}, 2);
-        const auto v_u = unaligned_bf16_slice({2, 2100, 256}, 2);
-        if (!q_u.flags().row_contiguous || q_u.offset() != 4 ||
-            !k_u.flags().row_contiguous || k_u.offset() != 4 ||
-            !v_u.flags().row_contiguous || v_u.offset() != 4) {
-            std::fprintf(stderr, "two_pass_check unaligned slice invariant failed\n");
-            return false;
-        }
-        for (int tail : {0, 3}) {
-            const auto ids = selected(2048 + tail, tail);
-            mx::eval(ids);
-            if (!run_pair(q_u, k_u, v_u, ids)) {
-                std::fprintf(stderr, "two_pass_check unaligned failed heads=%d count=%d\n",
-                             heads, 2048 + tail);
+    // 2. +2B and +4B unaligned slices across heads in {16, 24} and count in {2048, 2051}.
+    for (int elem_shift : {1, 2}) {
+        const int64_t expected_offset = static_cast<int64_t>(elem_shift) * 2;
+        for (int heads : {16, 24}) {
+            const auto q_u = unaligned_bf16_slice({1, heads, 256}, elem_shift);
+            const auto k_u = unaligned_bf16_slice({2, 2100, 256}, elem_shift);
+            const auto v_u = unaligned_bf16_slice({2, 2100, 256}, elem_shift);
+            if (!q_u.flags().row_contiguous || q_u.offset() != expected_offset ||
+                !k_u.flags().row_contiguous || k_u.offset() != expected_offset ||
+                !v_u.flags().row_contiguous || v_u.offset() != expected_offset) {
+                std::fprintf(stderr, "two_pass_check unaligned slice invariant failed shift=%d\n",
+                             elem_shift);
                 return false;
+            }
+            for (int tail : {0, 3}) {
+                const auto ids = selected(2048 + tail, tail);
+                mx::eval(ids);
+                if (!run_pair(q_u, k_u, v_u, ids)) {
+                    std::fprintf(stderr,
+                                 "two_pass_check unaligned failed shift=%d heads=%d count=%d\n",
+                                 elem_shift, heads, 2048 + tail);
+                    return false;
+                }
             }
         }
     }
 
-    // 3. NaN / +Inf / -Inf poison on unselected rows.
+    // 3. NaN / +/-Inf poison on unselected rows and -0.0 / subnormals on selected rows.
     for (int heads : {16, 24}) {
         constexpr int rows = 2060;
         std::vector<uint16_t> q_bits(static_cast<size_t>(heads) * 256, 0x3c00u);
@@ -448,6 +453,10 @@ bool two_pass_check() {
             set_row(v_bits, kv, 1, 0x7f80u);
             set_row(k_bits, kv, 2, 0xff80u);
             set_row(v_bits, kv, 2, 0xff80u);
+            set_row(k_bits, kv, 3, 0x8000u);
+            set_row(v_bits, kv, 3, 0x8000u);
+            set_row(k_bits, kv, 4, kv == 0 ? 0x0001u : 0x8001u);
+            set_row(v_bits, kv, 4, kv == 0 ? 0x0002u : 0x0001u);
         }
         auto q_p = mx::view(array(q_bits.data(), {1, heads, 256}, mx::uint16), mx::bfloat16);
         auto k_p = mx::view(array(k_bits.data(), {2, rows, 256}, mx::uint16), mx::bfloat16);
@@ -479,6 +488,25 @@ bool two_pass_check() {
         }
     }
 
+    // 4. 1M (1,048,576) 64-bit KV offset parity check.
+    {
+        constexpr int ctx_1m = 1048576;
+        auto k_1m = mx::random::uniform(-1.0f, 1.0f, {2, ctx_1m, 256}, mx::bfloat16);
+        auto v_1m = mx::random::uniform(-1.0f, 1.0f, {2, ctx_1m, 256}, mx::bfloat16);
+        mx::eval(k_1m, v_1m);
+        for (int heads : {16, 24}) {
+            const auto q_1m = mx::random::normal({1, heads, 256}, mx::bfloat16);
+            const auto ids_1m = selected(ctx_1m, 3);
+            mx::eval(q_1m, ids_1m);
+            if (!run_pair(q_1m, k_1m, v_1m, ids_1m)) {
+                std::fprintf(stderr, "two_pass_check 1M failed heads=%d\n", heads);
+                return false;
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+
     std::printf("{\"two_pass_check\":true}\n");
     return true;
 }
@@ -499,7 +527,7 @@ int bench_two_pass() {
     std::fflush(stdout);
 
     bool all_exact = true;
-    for (int context : {204800, 1048576}) {
+    for (int context : {131072, 204800, 262144, 1048576}) {
         auto k = mx::random::normal({2, context, 256}, mx::bfloat16);
         auto v = mx::random::normal({2, context, 256}, mx::bfloat16);
         mx::eval(k, v);

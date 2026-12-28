@@ -1032,105 +1032,6 @@ inline constexpr auto batch_two_pass_shared_partials_source = R"metal(
         packed_bfloat4(T(out[4]), T(out[5]), T(out[6]), T(out[7]));
 )metal";
 
-// Vectorized second pass for batched two-pass QSA decode: 16B partial loads,
-// bank-conflict-free 4-way transpose (3 barriers instead of 16), and packed 8B stores.
-inline constexpr auto batch_two_pass_fast_reduce_source = R"metal(
-    constexpr int BN = 32;
-    constexpr int BD = 32;
-    constexpr int elem_per_thread = D / BD;
-    typedef float U;
-
-    thread U o[elem_per_thread] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    threadgroup U outputs[4][BD][BN + 1];
-    static_assert(sizeof(outputs) <= 32 * 1024, "reduce threadgroup memory exceeds 32 KiB");
-
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint simd_lid = thread_index_in_simdgroup;
-    const size_t q_offset = size_t(threadgroup_position_in_grid.x);
-    const device T* pp = partials + q_offset * uint(BLOCKS) * uint(D) + size_t(simd_gid) * uint(D)
-        + size_t(simd_lid) * uint(elem_per_thread);
-    const device float* sp = sums + q_offset * uint(BLOCKS);
-    const device float* mp = maxs + q_offset * uint(BLOCKS);
-
-    U sum_exp_score = 0.0f;
-    U max_score = Limits<U>::finite_min;
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        max_score = max(max_score, mp[simd_lid + uint(BN * b)]);
-    }
-    max_score = simd_max(max_score);
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        const U factor = fast::exp(mp[simd_lid + uint(BN * b)] - max_score);
-        sum_exp_score += factor * sp[simd_lid + uint(BN * b)];
-    }
-    sum_exp_score = simd_sum(sum_exp_score);
-
-    const bool pp_aligned16 = (uintptr_t(pp) & 15ul) == 0ul;
-    if (pp_aligned16) {
-        for (int b = 0; b < BLOCKS / BN; ++b) {
-            const U factor = fast::exp(mp[simd_gid] - max_score);
-            const uint4 pw = *reinterpret_cast<const device uint4*>(pp);
-            const bfloat2 p01 = as_type<bfloat2>(pw.x);
-            const bfloat2 p23 = as_type<bfloat2>(pw.y);
-            const bfloat2 p45 = as_type<bfloat2>(pw.z);
-            const bfloat2 p67 = as_type<bfloat2>(pw.w);
-            o[0] += factor * static_cast<U>(p01.x);
-            o[1] += factor * static_cast<U>(p01.y);
-            o[2] += factor * static_cast<U>(p23.x);
-            o[3] += factor * static_cast<U>(p23.y);
-            o[4] += factor * static_cast<U>(p45.x);
-            o[5] += factor * static_cast<U>(p45.y);
-            o[6] += factor * static_cast<U>(p67.x);
-            o[7] += factor * static_cast<U>(p67.y);
-            mp += BN;
-            sp += BN;
-            pp += BN * D;
-        }
-    } else {
-        for (int b = 0; b < BLOCKS / BN; ++b) {
-            const U factor = fast::exp(mp[simd_gid] - max_score);
-            const packed_bfloat4 p0 = *reinterpret_cast<const device packed_bfloat4*>(pp);
-            const packed_bfloat4 p1 = *reinterpret_cast<const device packed_bfloat4*>(pp + 4);
-            o[0] += factor * static_cast<U>(p0[0]);
-            o[1] += factor * static_cast<U>(p0[1]);
-            o[2] += factor * static_cast<U>(p0[2]);
-            o[3] += factor * static_cast<U>(p0[3]);
-            o[4] += factor * static_cast<U>(p1[0]);
-            o[5] += factor * static_cast<U>(p1[1]);
-            o[6] += factor * static_cast<U>(p1[2]);
-            o[7] += factor * static_cast<U>(p1[3]);
-            mp += BN;
-            sp += BN;
-            pp += BN * D;
-        }
-    }
-
-    for (int base = 0; base < elem_per_thread; base += 4) {
-        for (int k = 0; k < 4; ++k) {
-            outputs[k][simd_lid][simd_gid] = o[base + k];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int k = 0; k < 4; ++k) {
-            const U merged = simd_sum(outputs[k][simd_gid][simd_lid]);
-            o[base + k] = sum_exp_score == 0.0f ? merged : (merged / sum_exp_score);
-        }
-        if (base + 4 < elem_per_thread) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-
-    if (simd_lid == 0u) {
-        device T* dst = out + q_offset * uint(D) + size_t(simd_gid) * uint(elem_per_thread);
-        *reinterpret_cast<device packed_bfloat4*>(dst) =
-            packed_bfloat4(static_cast<T>(o[0]), static_cast<T>(o[1]),
-                           static_cast<T>(o[2]), static_cast<T>(o[3]));
-        *reinterpret_cast<device packed_bfloat4*>(dst + 4) =
-            packed_bfloat4(static_cast<T>(o[4]), static_cast<T>(o[5]),
-                           static_cast<T>(o[6]), static_cast<T>(o[7]));
-    }
-)metal";
-
 inline array launch_two_pass(std::span<const array> q, std::span<const array> k,
                              std::span<const array> v, std::span<const array> indices,
                              int rpl = 1, const array* packed = nullptr,
@@ -1142,40 +1043,36 @@ inline array launch_two_pass(std::span<const array> q, std::span<const array> k,
     const mx::Shape q_shape{lanes, heads, qid::head_dim};
     auto inputs = pack_attention_inputs(q, k, v, indices, rpl, packed, q_packed);
     const mx::Shape sums_shape{lanes * heads, qid::blocks};
-    if (two_pass_fast_enabled() && gqa >= 8) {
-        static const auto first = vf::metal_kernel(
-            "vf_flash_batch_qsa_indexed_1_shared",
-            {"queries_all", "indices_all", "counts", "keys0", "keys1", "keys2", "keys3",
-             "values0", "values1", "values2", "values3", "rpl"},
-            {"partials", "sums", "maxs"}, batch_two_pass_shared_partials_source,
-            batch_two_pass_shared_partials_header, false);
-        static const auto second = vf::metal_kernel(
-            "vf_flash_batch_qsa_indexed_2_fast", {"partials", "sums", "maxs"}, {"out"},
-            batch_two_pass_fast_reduce_source, "", true);
-        const auto partial = first(
-            inputs, {{lanes * heads, qid::blocks, qid::head_dim}, sums_shape, sums_shape},
-            {q[0].dtype(), mx::float32, mx::float32}, {32 * qid::kv_heads, gqa, qid::blocks * lanes},
-            {32, gqa, 1}, {{"BLOCKS", qid::blocks}, {"T", q[0].dtype()}, {"GQA", gqa}, {"SLOTS", token_slots}},
-            std::nullopt, false, {});
-        auto out = second(partial, {{1, lanes * heads, qid::head_dim}}, {q[0].dtype()},
-                          {1024 * lanes * heads, 1, 1}, {1024, 1, 1},
-                          {{"BLOCKS", qid::blocks}, {"D", qid::head_dim}, {"T", q[0].dtype()}},
-                          std::nullopt, false, {})[0];
-        return mx::reshape(out, q_shape);
-    }
-    static const auto first = vf::metal_kernel(
-        "vf_flash_batch_qsa_indexed_1",
-        {"queries_all", "indices_all", "counts", "keys0", "keys1", "keys2", "keys3",
-         "values0", "values1", "values2", "values3", "rpl"},
-        {"partials", "sums", "maxs"}, partials_source(), "", false);
     static const auto second = vf::metal_kernel(
         "vf_flash_batch_qsa_indexed_2", {"partials", "sums", "maxs"}, {"out"},
         omlx_qsa::indexed_decode_reduce, "", true);
-    const auto partial = first(
-        inputs, {{lanes * heads, qid::blocks, qid::head_dim}, sums_shape, sums_shape},
-        {q[0].dtype(), mx::float32, mx::float32}, {32 * qid::kv_heads, gqa, qid::blocks * lanes},
-        {32, gqa, 1}, {{"BLOCKS", qid::blocks}, {"T", q[0].dtype()}, {"GQA", gqa}, {"SLOTS", token_slots}},
-        std::nullopt, false, {});
+    const auto partial = [&] {
+        if (two_pass_fast_enabled() && gqa >= 8) {
+            static const auto first_shared = vf::metal_kernel(
+                "vf_flash_batch_qsa_indexed_1_shared",
+                {"queries_all", "indices_all", "counts", "keys0", "keys1", "keys2", "keys3",
+                 "values0", "values1", "values2", "values3", "rpl"},
+                {"partials", "sums", "maxs"}, batch_two_pass_shared_partials_source,
+                batch_two_pass_shared_partials_header, false);
+            return first_shared(
+                inputs, {{lanes * heads, qid::blocks, qid::head_dim}, sums_shape, sums_shape},
+                {q[0].dtype(), mx::float32, mx::float32},
+                {32 * qid::kv_heads, gqa, qid::blocks * lanes}, {32, gqa, 1},
+                {{"BLOCKS", qid::blocks}, {"T", q[0].dtype()}, {"GQA", gqa}, {"SLOTS", token_slots}},
+                std::nullopt, false, {});
+        }
+        static const auto first = vf::metal_kernel(
+            "vf_flash_batch_qsa_indexed_1",
+            {"queries_all", "indices_all", "counts", "keys0", "keys1", "keys2", "keys3",
+             "values0", "values1", "values2", "values3", "rpl"},
+            {"partials", "sums", "maxs"}, partials_source(), "", false);
+        return first(
+            inputs, {{lanes * heads, qid::blocks, qid::head_dim}, sums_shape, sums_shape},
+            {q[0].dtype(), mx::float32, mx::float32},
+            {32 * qid::kv_heads, gqa, qid::blocks * lanes}, {32, gqa, 1},
+            {{"BLOCKS", qid::blocks}, {"T", q[0].dtype()}, {"GQA", gqa}, {"SLOTS", token_slots}},
+            std::nullopt, false, {});
+    }();
     auto out = second(partial, {{1, lanes * heads, qid::head_dim}}, {q[0].dtype()},
                       {1024 * lanes * heads, 1, 1}, {1024, 1, 1},
                       {{"BLOCKS", qid::blocks}, {"D", qid::head_dim}, {"T", q[0].dtype()}},

@@ -1844,15 +1844,40 @@ void check_flash_batch_qsa_two_pass() {
         CHECK(!fb::two_pass_fast_enabled(), "VESPERFORGE_FLASH_BATCH_QSA_2PASS_FAST=0 must disable fast path");
     }
 
-    auto run_pair = [](std::span<const Array> q, std::span<const Array> k, std::span<const Array> v,
-                       std::span<const Array> idx, int rpl, const Array* packed = nullptr,
-                       const Array* q_packed = nullptr) {
+    pipeline_counter::install();
+    (void)pipeline_counter::take();
+    bool checked_fast_pso = false;
+
+    auto run_pair = [&](std::span<const Array> q, std::span<const Array> k, std::span<const Array> v,
+                        std::span<const Array> idx, int rpl, const Array* packed = nullptr,
+                        const Array* q_packed = nullptr) {
         Array fast_out(0), ref_out(0);
         {
             ScopedTwoPassFastEnv env("1");
             CHECK(fb::two_pass_fast_enabled(), "FAST=1 must enable shared two-pass path");
+            (void)pipeline_counter::take();
             fast_out = fb::launch_two_pass(q, k, v, idx, rpl, packed, q_packed);
             mx::eval(fast_out);
+            const auto built = pipeline_counter::take();
+            for (const auto& name : built) {
+                const auto pos = name.find("vf_flash_batch_qsa_indexed_");
+                if (pos != std::string::npos) {
+                    const std::string_view suffix = std::string_view(name).substr(pos);
+                    const bool is_shared_p1 =
+                        suffix.starts_with("vf_flash_batch_qsa_indexed_1_shared");
+                    const bool is_vendored_p2 =
+                        suffix == "vf_flash_batch_qsa_indexed_2" ||
+                        suffix.starts_with("vf_flash_batch_qsa_indexed_2_BLOCKS_") ||
+                        suffix.starts_with("vf_flash_batch_qsa_indexed_2_D_") ||
+                        suffix.starts_with("vf_flash_batch_qsa_indexed_2_T_");
+                    CHECK(is_shared_p1 || is_vendored_p2,
+                          "unexpected batched two-pass PSO compiled under FAST=1: %s",
+                          name.c_str());
+                    if (is_shared_p1) {
+                        checked_fast_pso = true;
+                    }
+                }
+            }
         }
         {
             ScopedTwoPassFastEnv env("0");
@@ -1866,68 +1891,102 @@ void check_flash_batch_qsa_two_pass() {
         return fast_out;
     };
 
-    // 1. heads in {16 (GQA=8), 24 (GQA=12)} x W in {1, 2, 4} x rpl in {1, 2}
-    //    with ragged counts in {2048, 2049, 2050, 2051} and distinct strided cache lengths.
+    // 1. heads in {16 (GQA=8), 24 (GQA=12)} x (kv_lanes, rpl) covering multi-lane {1,2,4}x{1,2}
+    //    and single-stream CopyHistory {1}x{4,6,8} with ragged counts in {2048..2051}.
+    constexpr std::pair<int, int> geometries[] = {
+        {1, 1}, {1, 2}, {1, 4}, {1, 6}, {1, 8},
+        {2, 1}, {2, 2}, {4, 1}, {4, 2},
+    };
     for (const int heads : {16, 24}) {
-        for (const int kv_lanes : {1, 2, 4}) {
-            for (const int rpl : {1, 2}) {
-                const int rows = kv_lanes * rpl;
-                std::vector<Array> q, k, v, idx, pad;
-                std::vector<int> cache_lens;
-                for (int lane = 0; lane < kv_lanes; ++lane) {
-                    const int keys = 3000 + 517 * lane;
-                    cache_lens.push_back(keys);
-                    auto kc = normal({2, keys + 64, 256}, 2100 + heads * 13 + kv_lanes * 7 + lane, 1.0f);
-                    auto vc = normal({2, keys + 64, 256}, 2200 + heads * 13 + kv_lanes * 7 + lane, 1.0f);
-                    k.push_back(mx::slice(kc, {0, 0, 0}, {2, keys, 256}));
-                    v.push_back(mx::slice(vc, {0, 0, 0}, {2, keys, 256}));
+        for (const auto [kv_lanes, rpl] : geometries) {
+            const int rows = kv_lanes * rpl;
+            std::vector<Array> q, k, v, idx, pad;
+            std::vector<int> cache_lens;
+            for (int lane = 0; lane < kv_lanes; ++lane) {
+                const int keys = 3000 + 517 * lane;
+                cache_lens.push_back(keys);
+                auto kc = normal({2, keys + 64, 256}, 2100 + heads * 13 + kv_lanes * 7 + lane, 1.0f);
+                auto vc = normal({2, keys + 64, 256}, 2200 + heads * 13 + kv_lanes * 7 + lane, 1.0f);
+                k.push_back(mx::slice(kc, {0, 0, 0}, {2, keys, 256}));
+                v.push_back(mx::slice(vc, {0, 0, 0}, {2, keys, 256}));
+            }
+            for (int r = 0; r < rows; ++r) {
+                const int count = 2048 + ((r + kv_lanes + rpl) % 4);
+                const int keys = cache_lens[r / rpl];
+                q.push_back(normal({1, heads, 256}, 2300 + heads * 19 + rpl * 11 + r, 1.0f));
+                auto ids = mx::sort(mx::slice(
+                    mx::random::permutation(keys, mx::random::key(2400 + heads * 17 + r)), {0}, {count}));
+                auto row_ids = mx::reshape(mx::astype(ids, mx::int32), {1, count});
+                idx.push_back(row_ids);
+                pad.push_back(count == fb::token_slots
+                    ? row_ids
+                    : mx::concatenate({row_ids, mx::full({1, fb::token_slots - count}, -7, mx::int32)}, 1));
+            }
+            auto packed = mx::contiguous(mx::concatenate(pad, 0));
+            auto q_packed = mx::contiguous(mx::concatenate(q, 0));
+            mx::eval(packed, q_packed);
+            (void)run_pair(q, k, v, idx, rpl, nullptr, nullptr);
+            (void)run_pair(q, k, v, idx, rpl, &packed, &q_packed);
+            if (kv_lanes == 1 && (rpl == 4 || rpl == 6 || rpl == 8)) {
+                Array attn_fast(0), attn_ref(0);
+                {
+                    ScopedTwoPassFastEnv env("1");
+                    auto out = fb::attention_contiguous(q, k, v, idx, rpl, &packed, &q_packed);
+                    CHECK(out.has_value(),
+                          "attention_contiguous declined CopyHistory kv_lanes=1 rpl=%d heads=%d under FAST=1",
+                          rpl, heads);
+                    if (out) {
+                        attn_fast = *out;
+                        mx::eval(attn_fast);
+                    }
                 }
-                for (int r = 0; r < rows; ++r) {
-                    const int count = 2048 + ((r + kv_lanes + rpl) % 4);
-                    const int keys = cache_lens[r / rpl];
-                    q.push_back(normal({1, heads, 256}, 2300 + heads * 19 + rpl * 11 + r, 1.0f));
-                    auto ids = mx::sort(mx::slice(
-                        mx::random::permutation(keys, mx::random::key(2400 + heads * 17 + r)), {0}, {count}));
-                    auto row_ids = mx::reshape(mx::astype(ids, mx::int32), {1, count});
-                    idx.push_back(row_ids);
-                    pad.push_back(count == fb::token_slots
-                        ? row_ids
-                        : mx::concatenate({row_ids, mx::full({1, fb::token_slots - count}, -7, mx::int32)}, 1));
+                {
+                    ScopedTwoPassFastEnv env("0");
+                    auto out = fb::attention_contiguous(q, k, v, idx, rpl, &packed, &q_packed);
+                    CHECK(out.has_value(),
+                          "attention_contiguous declined CopyHistory kv_lanes=1 rpl=%d heads=%d under FAST=0",
+                          rpl, heads);
+                    if (out) {
+                        attn_ref = *out;
+                        mx::eval(attn_ref);
+                    }
                 }
-                auto packed = mx::contiguous(mx::concatenate(pad, 0));
-                auto q_packed = mx::contiguous(mx::concatenate(q, 0));
-                mx::eval(packed, q_packed);
-                (void)run_pair(q, k, v, idx, rpl, nullptr, nullptr);
-                (void)run_pair(q, k, v, idx, rpl, &packed, &q_packed);
+                CHECK(qid::same_bits(attn_fast, attn_ref),
+                      "attention_contiguous CopyHistory FAST=1 differs from FAST=0 (rpl=%d, heads=%d)",
+                      rpl, heads);
             }
         }
     }
+    CHECK(checked_fast_pso, "expected shared two-pass Pass 1 PSO compilation under FAST=1");
 
-    // 2. +4B non-16B-aligned slices across q_packed, k, and v for heads in {16, 24}.
-    for (const int heads : {16, 24}) {
-        constexpr int kv_lanes = 2, rpl = 2, rows = kv_lanes * rpl, keys = 2200, elem_shift = 2;
+    // 2. +2B and +4B non-16B-aligned slices across q_packed, k, and v for heads in {16, 24}.
+    for (const int elem_shift : {1, 2}) {
         const int64_t expected_offset = static_cast<int64_t>(elem_shift) * 2;
-        auto q_packed = unaligned_bf16_slice({rows, heads, 256}, elem_shift, 2500 + heads);
-        CHECK(q_packed.flags().row_contiguous && q_packed.offset() == expected_offset,
-              "two-pass q_packed +4B offset invariant failed off=%lld",
-              static_cast<long long>(q_packed.offset()));
-        std::vector<Array> q, k, v, idx;
-        for (int lane = 0; lane < kv_lanes; ++lane) {
-            auto ku = unaligned_bf16_slice({2, keys + 17 * lane, 256}, elem_shift, 2600 + heads + lane);
-            auto vu = unaligned_bf16_slice({2, keys + 17 * lane, 256}, elem_shift, 2700 + heads + lane);
-            CHECK(ku.flags().row_contiguous && ku.offset() == expected_offset &&
-                  vu.flags().row_contiguous && vu.offset() == expected_offset,
-                  "two-pass k/v +4B offset invariant failed off=%lld/%lld",
-                  static_cast<long long>(ku.offset()), static_cast<long long>(vu.offset()));
-            k.push_back(std::move(ku));
-            v.push_back(std::move(vu));
+        for (const int heads : {16, 24}) {
+            constexpr int kv_lanes = 2, rpl = 2, rows = kv_lanes * rpl, keys = 2200;
+            auto q_packed = unaligned_bf16_slice({rows, heads, 256}, elem_shift, 2500 + heads + elem_shift);
+            CHECK(q_packed.flags().row_contiguous && q_packed.offset() == expected_offset,
+                  "two-pass q_packed +%dB offset invariant failed off=%lld",
+                  elem_shift * 2, static_cast<long long>(q_packed.offset()));
+            std::vector<Array> q, k, v, idx;
+            for (int lane = 0; lane < kv_lanes; ++lane) {
+                auto ku = unaligned_bf16_slice({2, keys + 17 * lane, 256}, elem_shift, 2600 + heads + lane);
+                auto vu = unaligned_bf16_slice({2, keys + 17 * lane, 256}, elem_shift, 2700 + heads + lane);
+                CHECK(ku.flags().row_contiguous && ku.offset() == expected_offset &&
+                      vu.flags().row_contiguous && vu.offset() == expected_offset,
+                      "two-pass k/v +%dB offset invariant failed off=%lld/%lld",
+                      elem_shift * 2, static_cast<long long>(ku.offset()),
+                      static_cast<long long>(vu.offset()));
+                k.push_back(std::move(ku));
+                v.push_back(std::move(vu));
+            }
+            for (int r = 0; r < rows; ++r) {
+                const int count = 2048 + (r % 4);
+                q.push_back(mx::contiguous(mx::slice(q_packed, {r, 0, 0}, {r + 1, heads, 256})));
+                idx.push_back(mx::reshape(mx::arange(r, r + count, 1, mx::int32), {1, count}));
+            }
+            (void)run_pair(q, k, v, idx, rpl, nullptr, &q_packed);
         }
-        for (int r = 0; r < rows; ++r) {
-            const int count = 2048 + (r % 4);
-            q.push_back(mx::contiguous(mx::slice(q_packed, {r, 0, 0}, {r + 1, heads, 256})));
-            idx.push_back(mx::reshape(mx::arange(r, r + count, 1, mx::int32), {1, count}));
-        }
-        (void)run_pair(q, k, v, idx, rpl, nullptr, &q_packed);
     }
 
     // 3. NaN / +/-Inf poisoned unselected KV rows with ragged counts in {2048..2051}.
@@ -1977,7 +2036,36 @@ void check_flash_batch_qsa_two_pass() {
             CHECK(std::isfinite(ptr[i]), "two-pass output polluted by NaN-poisoned unselected row at %d", i);
         }
     }
-    std::printf("   two-pass shared-KV attention: heads 16/24, W 1/2/4, rpl 1/2, +4B, NaN-poisoned unselected PASS\n");
+
+    // 4. 1M (1,000,000) 64-bit KV offset parity check.
+    {
+        constexpr int ctx_1m = 1000000;
+        std::vector<Array> k_1m, v_1m;
+        k_1m.push_back(mx::random::uniform(-1.0f, 1.0f, {2, ctx_1m, 256}, mx::bfloat16, mx::random::key(2901)));
+        v_1m.push_back(mx::random::uniform(-1.0f, 1.0f, {2, ctx_1m, 256}, mx::bfloat16, mx::random::key(2902)));
+        mx::eval(k_1m[0], v_1m[0]);
+        for (const int heads : {16, 24}) {
+            constexpr int rpl = 4;
+            std::vector<Array> q_1m, idx_1m;
+            for (int r = 0; r < rpl; ++r) {
+                const int count = 2048 + (r % 4);
+                q_1m.push_back(normal({1, heads, 256}, 2950 + heads * 7 + r, 1.0f));
+                const int step = (ctx_1m - 16) / count;
+                std::vector<int32_t> sel(count);
+                for (int i = 0; i < count; ++i) {
+                    sel[i] = i * step + ((r * 5 + i) % step);
+                }
+                std::sort(sel.begin(), sel.end());
+                idx_1m.push_back(Array(sel.data(), {1, count}, mx::int32));
+            }
+            (void)run_pair(q_1m, k_1m, v_1m, idx_1m, rpl);
+        }
+        k_1m.clear();
+        v_1m.clear();
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    std::printf("   two-pass shared-KV attention: heads 16/24, W 1/2/4, rpl 1/2/4/6/8, +2B/+4B, 1M, NaN-poisoned unselected, vendored reduce PSO PASS\n");
 }
 
 int run_bench_qsa_2pass() {
@@ -1985,27 +2073,33 @@ int run_bench_qsa_2pass() {
     namespace qid = vf::qsa_indexed_decode;
     mx::set_default_device(mx::Device::gpu);
     mx::set_cache_limit(size_t{256} << 20);
-    constexpr int kv_lanes = 4;
+    constexpr int max_kv_lanes = 4;
     constexpr int abba_rounds = 8;
     constexpr int reps = 20;
+    constexpr std::pair<int, int> lane_rpl_grid[] = {
+        {1, 2}, {1, 4}, {1, 6}, {1, 8},
+        {2, 1}, {2, 2}, {4, 1}, {4, 2},
+    };
     std::printf("heads,W,rpl,context,a_median_ms,b_median_ms,a_mean_ms,b_mean_ms,speedup_x,delta_pct,peak_a_bytes,peak_b_bytes,delta_peak_bytes,zero_ulp\n");
-    for (const int context : {200000, 1000000}) {
-        std::vector<Array> k, v;
-        k.reserve(kv_lanes);
-        v.reserve(kv_lanes);
-        for (int lane = 0; lane < kv_lanes; ++lane) {
+    for (const int context : {131072, 204800, 262144, 1000000}) {
+        std::vector<Array> k_all, v_all;
+        k_all.reserve(max_kv_lanes);
+        v_all.reserve(max_kv_lanes);
+        for (int lane = 0; lane < max_kv_lanes; ++lane) {
             auto kl = mx::random::uniform(-1.0f, 1.0f, {qid::kv_heads, context, qid::head_dim},
                                           mx::bfloat16, mx::random::key(7000 + context / 1000 + lane * 2));
             auto vl = mx::random::uniform(-1.0f, 1.0f, {qid::kv_heads, context, qid::head_dim},
                                           mx::bfloat16, mx::random::key(7001 + context / 1000 + lane * 2));
             mx::eval(kl, vl);
-            k.push_back(std::move(kl));
-            v.push_back(std::move(vl));
+            k_all.push_back(std::move(kl));
+            v_all.push_back(std::move(vl));
         }
         mx::synchronize();
         for (const int heads : {16, 24}) {
-            for (const int rpl : {1, 2}) {
+            for (const auto [kv_lanes, rpl] : lane_rpl_grid) {
                 const int rows = kv_lanes * rpl;
+                const std::span<const Array> k(k_all.data(), static_cast<size_t>(kv_lanes));
+                const std::span<const Array> v(v_all.data(), static_cast<size_t>(kv_lanes));
                 std::vector<Array> q, idx, pad;
                 for (int r = 0; r < rows; ++r) {
                     const int count = 2048 + (r % 4);
@@ -2110,8 +2204,8 @@ int run_bench_qsa_2pass() {
                             speedup, delta_pct, peak_a, peak_b, delta_peak, zero_ulp);
             }
         }
-        k.clear();
-        v.clear();
+        k_all.clear();
+        v_all.clear();
         mx::synchronize();
         mx::clear_cache();
     }
