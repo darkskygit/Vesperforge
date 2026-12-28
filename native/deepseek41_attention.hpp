@@ -2987,6 +2987,81 @@ inline bool fast_select_topk_enabled() {
     return !(value && std::string_view(value) == "0");
 }
 
+// VESPERFORGE_DSV41_SELECT_TOPK_REFINE_BIN=0 selects the stock 11-bit MSB histogram (>> 53) for an A/B run.
+inline bool select_topk_refine_bin_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_DSV41_SELECT_TOPK_REFINE_BIN");
+    return !(value && std::string_view(value) == "0");
+}
+
+// VESPERFORGE_DSV41_SELECT_TOPK_SEG_MODE selects segmented routing for an A/B run:
+// 0 = legacy narrow-GPU schedule, 1 = force wide-GPU schedule, unset = auto (device_gpu_cores() > 32).
+inline int select_topk_seg_mode() {
+    const auto* value = std::getenv("VESPERFORGE_DSV41_SELECT_TOPK_SEG_MODE");
+    if (!value) {
+        return -1;
+    }
+    if (std::string_view(value) == "0") {
+        return 0;
+    }
+    if (std::string_view(value) == "1") {
+        return 1;
+    }
+    return -1;
+}
+
+inline int select_topk_num_segs(int q_len, int width, int gpu_cores = vf::device_gpu_cores()) {
+    if (width <= 65536) {
+        return 1;
+    }
+    const int mode = select_topk_seg_mode();
+    const bool wide_gpu = (mode == 1) || (mode < 0 && gpu_cores > 32);
+    if (!wide_gpu) {
+        return (q_len <= 4) ? ((q_len <= 2) ? 16 : 8) : 1;
+    }
+    int num_segs = (q_len <= 2) ? (width >= 200000 ? 32 : 16)
+                 : (q_len <= 4) ? 16
+                 : (q_len <= 8 && width > 131072 ? 8 : 1);
+    if (num_segs > 1 && num_segs < 16) {
+        const uint32_t span =
+            (((static_cast<uint32_t>(width) + static_cast<uint32_t>(num_segs) - 1u) /
+              static_cast<uint32_t>(num_segs)) +
+             3u) &
+            ~3u;
+        if (span > 65535u) {
+            num_segs = 16;
+        }
+    }
+    return num_segs;
+}
+
+inline const std::string& select_topk_metal_header() {
+    static const std::string header = R"metal(
+inline uint dsv41_topk_hi_bin(uint hi) {
+    if (hi < 0x37000000u) return hi >> 23u;                                    // [0..109]     (9-bit prefix)
+    if (hi < 0x45000000u) return 110u + ((hi - 0x37000000u) >> 17u);           // [110..1901]  (15-bit prefix, 6-bit mantissa)
+    if (hi < 0x80000000u) return 1902u + ((hi - 0x45000000u) >> 24u);          // [1902..1960] (8-bit prefix)
+    return 1961u + ((hi - 0x80000000u) >> 25u);                                // [1961..2024] (7-bit prefix)
+}
+
+inline void dsv41_topk_bin_to_prefix(uint bin, thread ulong& prefix, thread uint& bits_done) {
+    if (bin < 110u) {
+        prefix = ulong(bin) << 55u;
+        bits_done = 9u;
+    } else if (bin < 1902u) {
+        prefix = ulong(0x37000000u + ((bin - 110u) << 17u)) << 32u;
+        bits_done = 15u;
+    } else if (bin < 1961u) {
+        prefix = ulong(0x45000000u + ((bin - 1902u) << 24u)) << 32u;
+        bits_done = 8u;
+    } else {
+        prefix = ulong(0x80000000u + ((bin - 1961u) << 25u)) << 32u;
+        bits_done = 7u;
+    }
+}
+)metal";
+    return header;
+}
+
 inline Array select_topk_single_tg_gpu(const Array& scores, const Array& keys, int q_len, int width, int k) {
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_select_topk_single_tg",
@@ -3051,28 +3126,22 @@ inline Array select_topk_single_tg_gpu(const Array& scores, const Array& keys, i
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Phase 1: MSB radix over full row (11, 11, 11, 11, 11, 9 = 64 bits) until bucket_cnt <= CAP_TIE.
+        // Phase 1: Pass 0 uses refined 6-bit mantissa bins (or stock 11-bit MSB), then dynamic radix
+        // passes of up to 11 bits until bucket_cnt <= CAP_TIE or bits_done == 64.
         ulong prefix = 0ull;
         uint bits_done = 0u;
         uint need = k;
         uint bucket_cnt = width;
         const uint loop_len = ((width + TG * 4u - 1u) / (TG * 4u)) * (TG * 4u);
 
-        constexpr uint shifts[6] = {53u, 42u, 31u, 20u, 9u, 0u};
-        constexpr uint nbits_arr[6] = {11u, 11u, 11u, 11u, 11u, 9u};
-        for (uint pass = 0u; pass < 6u; ++pass) {
-            const uint shift = shifts[pass];
-            const uint nbits = nbits_arr[pass];
-            const uint nbins = 1u << nbits;
-            const uint bin_mask = nbins - 1u;
+        {
+            constexpr uint nbins = 2048u;
             const uint shard_off = (group & 1u) * nbins;
-
             for (uint i = tid; i < 2u * nbins; i += TG) {
                 atomic_store_explicit(&shared[i], 0u, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            const uint top_shift = (bits_done == 0u) ? 0u : (64u - bits_done);
             for (uint off = tid * 4u; off < loop_len; off += TG * 4u) {
                 uint bins[4] = {nbins, nbins, nbins, nbins};
                 if (off + 4u <= width) {
@@ -3080,20 +3149,14 @@ inline Array select_topk_single_tg_gpu(const Array& scores, const Array& keys, i
                     const ulong k1 = row_keys[off + 1u];
                     const ulong k2 = row_keys[off + 2u];
                     const ulong k3 = row_keys[off + 3u];
-                    if (bits_done == 0u || ((k0 ^ prefix) >> top_shift) == 0ull)
-                        bins[0] = uint((k0 >> shift) & ulong(bin_mask));
-                    if (bits_done == 0u || ((k1 ^ prefix) >> top_shift) == 0ull)
-                        bins[1] = uint((k1 >> shift) & ulong(bin_mask));
-                    if (bits_done == 0u || ((k2 ^ prefix) >> top_shift) == 0ull)
-                        bins[2] = uint((k2 >> shift) & ulong(bin_mask));
-                    if (bits_done == 0u || ((k3 ^ prefix) >> top_shift) == 0ull)
-                        bins[3] = uint((k3 >> shift) & ulong(bin_mask));
+                    bins[0] = REFINE_BIN ? dsv41_topk_hi_bin(uint(k0 >> 32)) : uint(k0 >> 53);
+                    bins[1] = REFINE_BIN ? dsv41_topk_hi_bin(uint(k1 >> 32)) : uint(k1 >> 53);
+                    bins[2] = REFINE_BIN ? dsv41_topk_hi_bin(uint(k2 >> 32)) : uint(k2 >> 53);
+                    bins[3] = REFINE_BIN ? dsv41_topk_hi_bin(uint(k3 >> 32)) : uint(k3 >> 53);
                 } else {
                     for (uint j = 0u; j < 4u && off + j < width; ++j) {
                         const ulong kv = row_keys[off + j];
-                        if (bits_done == 0u || ((kv ^ prefix) >> top_shift) == 0ull) {
-                            bins[j] = uint((kv >> shift) & ulong(bin_mask));
-                        }
+                        bins[j] = REFINE_BIN ? dsv41_topk_hi_bin(uint(kv >> 32)) : uint(kv >> 53);
                     }
                 }
                 for (uint j = 0u; j < 4u; ++j) {
@@ -3108,7 +3171,7 @@ inline Array select_topk_single_tg_gpu(const Array& scores, const Array& keys, i
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            const uint bpt = nbins / TG;
+            constexpr uint bpt = nbins / TG;
             uint c[4] = {0u, 0u, 0u, 0u};
             uint tsum = 0u;
             const uint b0 = tid * bpt;
@@ -3128,11 +3191,103 @@ inline Array select_topk_single_tg_gpu(const Array& scores, const Array& keys, i
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
+            if (REFINE_BIN) {
+                dsv41_topk_bin_to_prefix(tg_cutoff_bin, prefix, bits_done);
+            } else {
+                prefix = ulong(tg_cutoff_bin) << 53u;
+                bits_done = 11u;
+            }
+            need -= tg_strict;
+            bucket_cnt = tg_bucket;
+        }
+
+        while (bits_done < 64u && bucket_cnt > CAP_TIE) {
+            const uint rem = 64u - bits_done;
+            const uint nbits = (rem >= 11u) ? 11u : rem;
+            const uint shift = rem - nbits;
+            const uint nbins = 1u << nbits;
+            const uint bin_mask = nbins - 1u;
+            const uint shard_off = (group & 1u) * nbins;
+
+            for (uint i = tid; i < 2u * nbins; i += TG) {
+                atomic_store_explicit(&shared[i], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint top_shift = 64u - bits_done;
+            for (uint off = tid * 4u; off < loop_len; off += TG * 4u) {
+                uint bins[4] = {nbins, nbins, nbins, nbins};
+                if (off + 4u <= width) {
+                    const ulong k0 = row_keys[off + 0u];
+                    const ulong k1 = row_keys[off + 1u];
+                    const ulong k2 = row_keys[off + 2u];
+                    const ulong k3 = row_keys[off + 3u];
+                    if (((k0 ^ prefix) >> top_shift) == 0ull)
+                        bins[0] = uint((k0 >> shift) & ulong(bin_mask));
+                    if (((k1 ^ prefix) >> top_shift) == 0ull)
+                        bins[1] = uint((k1 >> shift) & ulong(bin_mask));
+                    if (((k2 ^ prefix) >> top_shift) == 0ull)
+                        bins[2] = uint((k2 >> shift) & ulong(bin_mask));
+                    if (((k3 ^ prefix) >> top_shift) == 0ull)
+                        bins[3] = uint((k3 >> shift) & ulong(bin_mask));
+                } else {
+                    for (uint j = 0u; j < 4u && off + j < width; ++j) {
+                        const ulong kv = row_keys[off + j];
+                        if (((kv ^ prefix) >> top_shift) == 0ull) {
+                            bins[j] = uint((kv >> shift) & ulong(bin_mask));
+                        }
+                    }
+                }
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint b = bins[j];
+                    const uint first = simd_broadcast_first(b);
+                    const bool uniform = simd_all(first == b);
+                    if (b < nbins && (!uniform || lane == 0u)) {
+                        atomic_fetch_add_explicit(&shared[shard_off + b],
+                                                  uniform ? 32u : 1u, memory_order_relaxed);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (nbins >= TG) {
+                const uint bpt = nbins / TG;
+                uint c[4] = {0u, 0u, 0u, 0u};
+                uint tsum = 0u;
+                const uint b0 = tid * bpt;
+                for (uint j = 0u; j < bpt; ++j) {
+                    c[j] = atomic_load_explicit(&shared[b0 + j], memory_order_relaxed) +
+                           atomic_load_explicit(&shared[nbins + b0 + j], memory_order_relaxed);
+                    tsum += c[j];
+                }
+                uint bef = tg_excl_scan(tsum);
+                for (uint j = 0u; j < bpt; ++j) {
+                    if (bef < need && need <= bef + c[j]) {
+                        tg_cutoff_bin = b0 + j;
+                        tg_strict = bef;
+                        tg_bucket = c[j];
+                    }
+                    bef += c[j];
+                }
+            } else {
+                uint c = 0u;
+                if (tid < nbins) {
+                    c = atomic_load_explicit(&shared[tid], memory_order_relaxed) +
+                        atomic_load_explicit(&shared[nbins + tid], memory_order_relaxed);
+                }
+                const uint bef = tg_excl_scan(c);
+                if (tid < nbins && bef < need && need <= bef + c) {
+                    tg_cutoff_bin = tid;
+                    tg_strict = bef;
+                    tg_bucket = c;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
             prefix |= (ulong(tg_cutoff_bin) << shift);
             need -= tg_strict;
             bucket_cnt = tg_bucket;
             bits_done += nbits;
-            if (bucket_cnt <= CAP_TIE) break;
         }
 
         if (bucket_cnt <= CAP_TIE) {
@@ -3337,17 +3492,20 @@ inline Array select_topk_single_tg_gpu(const Array& scores, const Array& keys, i
             const float s = row_scores[col];
             row_out[i] = (s > -INFINITY) ? int(col) : -1;
         }
-        )metal");
+        )metal",
+        select_topk_metal_header());
 
+    const bool refine_bin = select_topk_refine_bin_enabled();
     const std::array<int32_t, 8> pvals{q_len, width, k, 1, 0, 0, 0, 0};
     Array params(pvals.data(), {8}, mx::int32);
     return kernel({mx::contiguous(keys), mx::contiguous(scores), params},
                   {{q_len, k}}, {mx::int32},
                   {512u, static_cast<uint32_t>(q_len), 1u}, {512u, 1u, 1u},
-                  {}, std::nullopt, false, {})[0];
+                  {{"REFINE_BIN", refine_bin}}, std::nullopt, false, {})[0];
 }
 
-inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, int q_len, int width, int k) {
+inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, int q_len, int width, int k,
+                                       int num_segs) {
     static const auto seg_hist_kernel = vf::metal_kernel(
         "vf_dsv41_select_topk_seg_hist",
         {"keys", "params"}, {"part_hist"},
@@ -3390,13 +3548,18 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
             const uint i = seg_start + off;
             uint bins[4] = {HI_BINS, HI_BINS, HI_BINS, HI_BINS};
             if (i + 4u <= seg_stop) {
-                bins[0] = uint(row_keys[i + 0u] >> 53);
-                bins[1] = uint(row_keys[i + 1u] >> 53);
-                bins[2] = uint(row_keys[i + 2u] >> 53);
-                bins[3] = uint(row_keys[i + 3u] >> 53);
+                const ulong k0 = row_keys[i + 0u];
+                const ulong k1 = row_keys[i + 1u];
+                const ulong k2 = row_keys[i + 2u];
+                const ulong k3 = row_keys[i + 3u];
+                bins[0] = REFINE_BIN ? dsv41_topk_hi_bin(uint(k0 >> 32)) : uint(k0 >> 53);
+                bins[1] = REFINE_BIN ? dsv41_topk_hi_bin(uint(k1 >> 32)) : uint(k1 >> 53);
+                bins[2] = REFINE_BIN ? dsv41_topk_hi_bin(uint(k2 >> 32)) : uint(k2 >> 53);
+                bins[3] = REFINE_BIN ? dsv41_topk_hi_bin(uint(k3 >> 32)) : uint(k3 >> 53);
             } else {
                 for (uint j = 0u; j < 4u && i + j < seg_stop; ++j) {
-                    bins[j] = uint(row_keys[i + j] >> 53);
+                    const ulong kv = row_keys[i + j];
+                    bins[j] = REFINE_BIN ? dsv41_topk_hi_bin(uint(kv >> 32)) : uint(kv >> 53);
                 }
             }
             for (uint j = 0u; j < 4u; ++j) {
@@ -3416,7 +3579,8 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
                              atomic_load_explicit(&local_hist[HI_BINS + b], memory_order_relaxed);
             dst[b] = H(sum);
         }
-        )metal");
+        )metal",
+        select_topk_metal_header());
 
     static const auto seg_capture_kernel = vf::metal_kernel(
         "vf_dsv41_select_topk_seg_capture",
@@ -3424,7 +3588,7 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
         R"metal(
         constexpr uint TG = 256u;
         constexpr uint HI_BINS = 2048u;
-        constexpr uint MID_BINS = 1024u;
+        constexpr uint MID_BINS = 256u;
         constexpr uint BPT = HI_BINS / TG;
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
@@ -3538,8 +3702,8 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
         device uint* dst_cands = seg_cands + size_t(row) * size_t(cap_slots);
 
         if (overflow) {
-            // Write per-segment 10-bit next-level histogram (bits [52:43]) into seg_cands[row, seg*1024..]
-            // and per-segment key AND/OR masks into seg_cands[row, num_segs*1024 + seg*4..].
+            // Write per-segment 8-bit next-level histogram into seg_cands[row, seg*256..]
+            // and per-segment key AND/OR masks into seg_cands[row, num_segs*256 + seg*4..].
             uint my_cut = 0u;
             for (uint j = 0u; j < BPT; ++j) {
                 if (b0 + j == cutoff_bin) my_cut = my_b[j];
@@ -3568,6 +3732,16 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
+            ulong base_prefix = 0ull;
+            uint base_bits = 11u;
+            if (REFINE_BIN) {
+                dsv41_topk_bin_to_prefix(cutoff_bin, base_prefix, base_bits);
+            } else {
+                base_prefix = ulong(cutoff_bin) << 53u;
+            }
+            const uint top_shift = 64u - base_bits;
+            const uint mid_shift = 56u - base_bits;
+
             ulong local_and = ~0ull;
             ulong local_or = 0ull;
             bool local_hit = false;
@@ -3580,8 +3754,8 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
                 if (i + 4u <= seg_stop) {
                     for (uint j = 0u; j < 4u; ++j) {
                         const ulong kv = row_keys[i + j];
-                        if (uint(kv >> 53) == cutoff_bin) {
-                            bins[j] = uint((kv >> 43) & 1023ull);
+                        if (((kv ^ base_prefix) >> top_shift) == 0ull) {
+                            bins[j] = uint((kv >> mid_shift) & 255ull);
                             local_and &= kv;
                             local_or |= kv;
                             local_hit = true;
@@ -3590,8 +3764,8 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
                 } else {
                     for (uint j = 0u; j < 4u && i + j < seg_stop; ++j) {
                         const ulong kv = row_keys[i + j];
-                        if (uint(kv >> 53) == cutoff_bin) {
-                            bins[j] = uint((kv >> 43) & 1023ull);
+                        if (((kv ^ base_prefix) >> top_shift) == 0ull) {
+                            bins[j] = uint((kv >> mid_shift) & 255ull);
                             local_and &= kv;
                             local_or |= kv;
                             local_hit = true;
@@ -3658,13 +3832,23 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
             const uint i = seg_start + off;
             uint cap_mask = 0u;
             if (i + 4u <= seg_stop) {
-                cap_mask |= uint(uint(row_keys[i + 0u] >> 53) <= cutoff_bin) << 0u;
-                cap_mask |= uint(uint(row_keys[i + 1u] >> 53) <= cutoff_bin) << 1u;
-                cap_mask |= uint(uint(row_keys[i + 2u] >> 53) <= cutoff_bin) << 2u;
-                cap_mask |= uint(uint(row_keys[i + 3u] >> 53) <= cutoff_bin) << 3u;
+                const ulong k0 = row_keys[i + 0u];
+                const ulong k1 = row_keys[i + 1u];
+                const ulong k2 = row_keys[i + 2u];
+                const ulong k3 = row_keys[i + 3u];
+                const uint b0 = REFINE_BIN ? dsv41_topk_hi_bin(uint(k0 >> 32)) : uint(k0 >> 53);
+                const uint b1 = REFINE_BIN ? dsv41_topk_hi_bin(uint(k1 >> 32)) : uint(k1 >> 53);
+                const uint b2 = REFINE_BIN ? dsv41_topk_hi_bin(uint(k2 >> 32)) : uint(k2 >> 53);
+                const uint b3 = REFINE_BIN ? dsv41_topk_hi_bin(uint(k3 >> 32)) : uint(k3 >> 53);
+                cap_mask |= uint(b0 <= cutoff_bin) << 0u;
+                cap_mask |= uint(b1 <= cutoff_bin) << 1u;
+                cap_mask |= uint(b2 <= cutoff_bin) << 2u;
+                cap_mask |= uint(b3 <= cutoff_bin) << 3u;
             } else {
                 for (uint j = 0u; j < 4u && i + j < seg_stop; ++j) {
-                    cap_mask |= uint(uint(row_keys[i + j] >> 53) <= cutoff_bin) << j;
+                    const ulong kv = row_keys[i + j];
+                    const uint b = REFINE_BIN ? dsv41_topk_hi_bin(uint(kv >> 32)) : uint(kv >> 53);
+                    cap_mask |= uint(b <= cutoff_bin) << j;
                 }
             }
             uint slot = seg_pre_cands + reserve_slots(popcount(cap_mask));
@@ -3672,7 +3856,8 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
                 if ((cap_mask & (1u << j)) != 0u) dst_cands[slot++] = i + j;
             }
         }
-        )metal");
+        )metal",
+        select_topk_metal_header());
 
     static const auto seg_finish_kernel = vf::metal_kernel(
         "vf_dsv41_select_topk_seg_finish",
@@ -3680,7 +3865,7 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
         R"metal(
         constexpr uint TG = 512u;
         constexpr uint CAP_TIE = 4096u;
-        constexpr uint MID_BINS = 1024u;
+        constexpr uint MID_BINS = 256u;
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
         const uint group = simdgroup_index_in_threadgroup;
@@ -3748,13 +3933,21 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
         uint bucket_cnt = meta[4];
         const uint total_cands = meta[5];
 
+        ulong base_prefix = 0ull;
+        uint base_bits = 11u;
+        if (REFINE_BIN) {
+            dsv41_topk_bin_to_prefix(cutoff_hi, base_prefix, base_bits);
+        } else {
+            base_prefix = ulong(cutoff_hi) << 53u;
+        }
+
         if (overflow == 0u) {
             if (need == bucket_cnt) {
                 for (uint i = tid; i < k; i += TG) selected[i] = src_cands[i];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             } else {
-                ulong prefix = ulong(cutoff_hi) << 53;
-                uint bits_done = 11u;
+                ulong prefix = base_prefix;
+                uint bits_done = base_bits;
                 while (bits_done < 64u && need < bucket_cnt) {
                     const uint nbits = min(8u, 64u - bits_done);
                     const uint shift = 64u - bits_done - nbits;
@@ -3864,7 +4057,7 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
             }
         } else {
             // Overflow path: check common prefix bits across cutoff_bin from per-segment AND/OR masks
-            // to skip zero-entropy tie bits (e.g. tied high-32 score bits), otherwise reduce 10-bit mid-hist.
+            // to skip zero-entropy tie bits (e.g. tied high-32 score bits), otherwise reduce 8-bit mid-hist.
             const device uint* mask_src = src_cands + size_t(num_segs) * MID_BINS;
             uint all_and_hi = ~0u, all_and_lo = ~0u, all_or_hi = 0u, all_or_lo = 0u;
             for (uint s = 0u; s < num_segs; ++s) {
@@ -3876,35 +4069,32 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
             const ulong all_and = (ulong(all_and_hi) << 32) | ulong(all_and_lo);
             const ulong all_or = (ulong(all_or_hi) << 32) | ulong(all_or_lo);
             const uint common_bits = uint(clz(all_and ^ all_or));
+            const uint mid_bits_done = base_bits + 8u;
 
             ulong prefix = 0ull;
             uint bits_done = 0u;
-            if (common_bits > 21u) {
+            if (common_bits > mid_bits_done) {
                 prefix = (common_bits == 64u) ? all_and : (all_and & (~0ull << (64u - common_bits)));
                 bits_done = common_bits;
             } else {
-                uint c0 = 0u, c1 = 0u;
-                const uint b0 = tid * 2u;
-                for (uint s = 0u; s < num_segs; ++s) {
-                    c0 += src_cands[size_t(s) * MID_BINS + b0];
-                    c1 += src_cands[size_t(s) * MID_BINS + b0 + 1u];
+                uint c = 0u;
+                if (tid < MID_BINS) {
+                    for (uint s = 0u; s < num_segs; ++s) {
+                        c += src_cands[size_t(s) * MID_BINS + tid];
+                    }
                 }
-                uint bef = tg_excl_scan(c0 + c1);
-                if (bef < need && need <= bef + c0) {
-                    tg_cutoff_bin = b0;
+                const uint bef = tg_excl_scan(c);
+                if (tid < MID_BINS && bef < need && need <= bef + c) {
+                    tg_cutoff_bin = tid;
                     tg_strict = bef;
-                    tg_bucket = c0;
-                } else if (bef + c0 < need && need <= bef + c0 + c1) {
-                    tg_cutoff_bin = b0 + 1u;
-                    tg_strict = bef + c0;
-                    tg_bucket = c1;
+                    tg_bucket = c;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                prefix = (ulong(cutoff_hi) << 53) | (ulong(tg_cutoff_bin) << 43);
+                prefix = base_prefix | (ulong(tg_cutoff_bin) << (56u - base_bits));
                 need -= tg_strict;
                 bucket_cnt = tg_bucket;
-                bits_done = 21u;
+                bits_done = mid_bits_done;
             }
             const uint loop_len = ((width + TG * 4u - 1u) / (TG * 4u)) * (TG * 4u);
 
@@ -4190,9 +4380,10 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
             const float s = row_scores[col];
             row_out[i] = (s > -INFINITY) ? int(col) : -1;
         }
-        )metal");
+        )metal",
+        select_topk_metal_header());
 
-    const int num_segs = (q_len <= 2) ? 16 : 8;
+    const bool refine_bin = select_topk_refine_bin_enabled();
     const int cap_slots = 16448;
     const int seg_span = (((width + num_segs - 1) / num_segs) + 3) & ~3;
     const mx::Dtype hist_dtype = (seg_span > 65535) ? mx::uint32 : mx::uint16;
@@ -4204,17 +4395,17 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
     Array part_hist = seg_hist_kernel(
         {keys_c, params}, {{q_len, num_segs, 2048}}, {hist_dtype},
         {256u * static_cast<uint32_t>(num_segs), static_cast<uint32_t>(q_len), 1u}, {256u, 1u, 1u},
-        {{"H", hist_dtype}}, std::nullopt, false, {})[0];
+        {{"H", hist_dtype}, {"REFINE_BIN", refine_bin}}, std::nullopt, false, {})[0];
 
     auto cap_outs = seg_capture_kernel(
         {keys_c, params, part_hist}, {{q_len, 8}, {q_len, cap_slots}}, {mx::uint32, mx::uint32},
         {256u * static_cast<uint32_t>(num_segs), static_cast<uint32_t>(q_len), 1u}, {256u, 1u, 1u},
-        {{"H", hist_dtype}}, std::nullopt, false, {});
+        {{"H", hist_dtype}, {"REFINE_BIN", refine_bin}}, std::nullopt, false, {});
 
     return seg_finish_kernel(
         {keys_c, scores_c, params, cap_outs[0], cap_outs[1]}, {{q_len, k}}, {mx::int32},
         {512u, static_cast<uint32_t>(q_len), 1u}, {512u, 1u, 1u},
-        {}, std::nullopt, false, {})[0];
+        {{"REFINE_BIN", refine_bin}}, std::nullopt, false, {})[0];
 }
 
 // GPU deterministic Top-K selection using unique uint64 sortable keys -> radix select -> sort ascending.
@@ -4239,8 +4430,9 @@ inline Array select_topk_gpu(const Array& scores, const Array& keys, int k_limit
         keys.dtype() == mx::uint64 && scores.dtype() == mx::float32 &&
         q_len > 0 && k > 0 && k < width && k <= 2048 &&
         keys.size() >= 8 && scores.size() >= 8) {
-        if (q_len <= 4 && width > 65536) {
-            return select_topk_segmented_gpu(scores, keys, q_len, width, k);
+        const int num_segs = select_topk_num_segs(q_len, width);
+        if (num_segs > 1) {
+            return select_topk_segmented_gpu(scores, keys, q_len, width, k, num_segs);
         }
         return select_topk_single_tg_gpu(scores, keys, q_len, width, k);
     }

@@ -2659,6 +2659,8 @@ void bench_shard_merge() {
 
 void test_select_topk_fused_parity() {
     const char* env_fast = "VESPERFORGE_DSV41_FAST_SELECT_TOPK";
+    const char* env_refine = "VESPERFORGE_DSV41_SELECT_TOPK_REFINE_BIN";
+    const char* env_seg = "VESPERFORGE_DSV41_SELECT_TOPK_SEG_MODE";
     const float pos_inf = std::numeric_limits<float>::infinity();
     const float neg_inf = -std::numeric_limits<float>::infinity();
     float pos_qnan = 0.0f;
@@ -2668,17 +2670,60 @@ void test_select_topk_fused_parity() {
     std::memcpy(&pos_qnan, &pos_qnan_bits, sizeof(float));
     std::memcpy(&neg_qnan, &neg_qnan_bits, sizeof(float));
 
-    auto run_select = [&](const Array& scores, const Array& keys, int k, bool fast) -> Array {
-        const EnvGuard g(env_fast, fast ? "1" : "0");
+    // 0. Core-count segmented routing unit test (gpu_cores in {20, 80} x mode in {0, 1, -1}).
+    {
+        for (const int cores : {20, 80}) {
+            for (const char* mode_str : {"0", "1", static_cast<const char*>(nullptr)}) {
+                const EnvGuard g_seg(env_seg, mode_str);
+                const bool wide = (mode_str && std::string_view(mode_str) == "1") ||
+                                  (!mode_str && cores > 32);
+                require_true(select_topk_num_segs(1, 65536, cores) == 1, "num_segs w<=65536");
+                require_true(select_topk_num_segs(2, 65536, cores) == 1, "num_segs q=2 w<=65536");
+                if (!wide) {
+                    require_true(select_topk_num_segs(1, 200000, cores) == 16, "narrow q=1 w=200k");
+                    require_true(select_topk_num_segs(2, 1000000, cores) == 16, "narrow q=2 w=1M");
+                    require_true(select_topk_num_segs(4, 200000, cores) == 8, "narrow q=4 w=200k");
+                    require_true(select_topk_num_segs(4, 1000000, cores) == 8, "narrow q=4 w=1M");
+                    require_true(select_topk_num_segs(8, 200000, cores) == 1, "narrow q=8 w=200k");
+                    require_true(select_topk_num_segs(8, 1000000, cores) == 1, "narrow q=8 w=1M");
+                    require_true(select_topk_num_segs(16, 1000000, cores) == 1, "narrow q=16 w=1M");
+                } else {
+                    require_true(select_topk_num_segs(1, 100000, cores) == 16, "wide q=1 w=100k");
+                    require_true(select_topk_num_segs(1, 200000, cores) == 32, "wide q=1 w=200k");
+                    require_true(select_topk_num_segs(2, 1000000, cores) == 32, "wide q=2 w=1M");
+                    require_true(select_topk_num_segs(4, 100000, cores) == 16, "wide q=4 w=100k");
+                    require_true(select_topk_num_segs(4, 1000000, cores) == 16, "wide q=4 w=1M");
+                    require_true(select_topk_num_segs(8, 131072, cores) == 1, "wide q=8 w=131072");
+                    require_true(select_topk_num_segs(8, 200000, cores) == 8, "wide q=8 w=200k");
+                    require_true(select_topk_num_segs(8, 1000000, cores) == 16, "wide q=8 w=1M span promote");
+                    require_true(select_topk_num_segs(16, 1000000, cores) == 1, "wide q=16 w=1M");
+                }
+            }
+        }
+    }
+
+    auto run_select = [&](const Array& scores, const Array& keys, int k, bool fast,
+                          const char* refine_val = nullptr, const char* seg_val = nullptr) -> Array {
+        const EnvGuard g_fast(env_fast, fast ? "1" : "0");
+        const EnvGuard g_refine(env_refine, refine_val);
+        const EnvGuard g_seg(env_seg, seg_val);
         auto out = select_topk_gpu(scores, keys, k);
         mx::eval(out);
         return out;
     };
 
-    auto check_pair = [&](const Array& scores, const Array& keys, int k, const std::string& label) {
+    auto check_pair = [&](const Array& scores, const Array& keys, int k, const std::string& label,
+                          const char* refine_val = nullptr, const char* seg_val = nullptr) {
         const auto want = run_select(scores, keys, k, false);
-        const auto got = run_select(scores, keys, k, true);
+        const auto got = run_select(scores, keys, k, true, refine_val, seg_val);
         require_same(got, want, label);
+    };
+
+    auto check_three_modes = [&](const Array& scores, const Array& keys, int k, const std::string& label) {
+        const auto want = run_select(scores, keys, k, false);
+        require_same(run_select(scores, keys, k, true, "1", "0"), want, label + " seg0");
+        require_same(run_select(scores, keys, k, true, "1", "1"), want, label + " seg1");
+        require_same(run_select(scores, keys, k, true, "0", "0"), want, label + " ref0");
     };
 
     int cases = 0;
@@ -2766,10 +2811,12 @@ void test_select_topk_fused_parity() {
         }
     }
 
-    // 2. Non-contiguous slices for both single-TG and segmented paths.
-    for (const auto& [q_len, full_w, off, sub_w] : std::array<std::tuple<int, int, int, int>, 2>{{
+    // 2. Non-contiguous slices (including non-16B-aligned offsets and non-multiple-of-4 widths).
+    for (const auto& [q_len, full_w, off, sub_w] : std::array<std::tuple<int, int, int, int>, 4>{{
              {4, 16500, 17, 16384},
              {2, 70000, 31, 66000},
+             {2, 200100, 3, 200003},
+             {1, 65600, 1, 65535},
          }}) {
         auto sc_full = synth_array({q_len, full_w}, mx::float32, 0xD60700A1u + sub_w, 1.0f);
         std::vector<uint64_t> k_host(static_cast<size_t>(q_len) * static_cast<size_t>(full_w));
@@ -2782,8 +2829,151 @@ void test_select_topk_fused_parity() {
         mx::eval(sc_full, ky_full);
         Array sc_slice = mx::slice(sc_full, {0, off}, {q_len, off + sub_w});
         Array ky_slice = mx::slice(ky_full, {0, off}, {q_len, off + sub_w});
-        check_pair(sc_slice, ky_slice, 2048, "select_topk non_contig w=" + std::to_string(sub_w));
-        ++cases;
+        check_three_modes(sc_slice, ky_slice, 2048,
+                          "select_topk non_contig off=" + std::to_string(off) + " w=" + std::to_string(sub_w));
+        cases += 3;
+    }
+
+    // 2b. Clustered score distributions [4.0, 4.99] and [2.0, 32.0] mixed with negatives/-Inf/+-0.0/+-qNaN
+    //     across q_len in {1, 2, 4, 8} x width in {65536, 200000, 1000000} in SEG_MODE=0, SEG_MODE=1, REFINE_BIN=0.
+    for (const int dist_id : {0, 1}) {
+        for (const int q_len : {1, 2, 4, 8}) {
+            for (const int width : {65536, 200000, 1000000}) {
+                const size_t total = static_cast<size_t>(q_len) * static_cast<size_t>(width);
+                std::vector<float> s_host(total);
+                std::vector<uint64_t> k_host(total);
+                uint32_t x = 0xD6300100u ^ static_cast<uint32_t>(dist_id * 997 + q_len * 37 + width);
+                for (int r = 0; r < q_len; ++r) {
+                    for (int c = 0; c < width; ++c) {
+                        x = x * 1664525u + 1013904223u;
+                        const float u = static_cast<float>(x >> 8) * (1.0f / 16777216.0f);
+                        float s = (dist_id == 0) ? (4.0f + 0.99f * u) : (2.0f + 30.0f * u);
+                        if ((c & 127) == 5) s = -s;
+                        else if (c == 0) s = neg_inf;
+                        else if (c == 1) s = pos_qnan;
+                        else if (c == 2) s = neg_qnan;
+                        else if (c == 3) s = -0.0f;
+                        else if (c == 4) s = 0.0f;
+                        else if ((c & 2047) == 19) s = neg_inf;
+                        const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(width) + static_cast<size_t>(c);
+                        s_host[idx] = s;
+                        k_host[idx] = score_to_sort_key_cpu(s, static_cast<uint32_t>(c));
+                    }
+                }
+                Array sc(s_host.data(), {q_len, width}, mx::float32);
+                Array ky(k_host.data(), {q_len, width}, mx::uint64);
+                mx::eval(sc, ky);
+                check_three_modes(sc, ky, 2048,
+                                  "select_topk clustered_" + std::to_string(dist_id) +
+                                      " q=" + std::to_string(q_len) + " w=" + std::to_string(width));
+                cases += 3;
+            }
+        }
+    }
+
+    // 2c. Coarse/dense region boundary values (+-1 neighborhood) and forced overflow paths under SEG_MODE=1 (num_segs=32).
+    {
+        constexpr std::array<uint32_t, 8> kBoundaries{
+            0x00000000u, 0x36FFFFFFu, 0x37000000u, 0x44FFFFFFu,
+            0x45000000u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu,
+        };
+        for (const int width : {16384, 200000}) {
+            const int q_len = 2;
+            const size_t total = static_cast<size_t>(q_len) * static_cast<size_t>(width);
+            std::vector<float> s_host(total, 1.0f);
+            std::vector<uint64_t> k_host(total);
+            uint32_t x = 0xD6300200u + static_cast<uint32_t>(width);
+            for (int r = 0; r < q_len; ++r) {
+                for (int c = 0; c < width; ++c) {
+                    x = x * 1664525u + 1013904223u;
+                    const uint32_t b = kBoundaries[static_cast<size_t>(c) % kBoundaries.size()];
+                    uint32_t hi = b;
+                    const int delta = (c / static_cast<int>(kBoundaries.size())) % 3 - 1;
+                    if (delta < 0 && b > 0u) hi = b - 1u;
+                    else if (delta > 0 && b < 0xFFFFFFFFu) hi = b + 1u;
+                    const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(width) + static_cast<size_t>(c);
+                    k_host[idx] = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(x);
+                    if ((c & 255) == 7) s_host[idx] = neg_inf;
+                }
+            }
+            Array sc(s_host.data(), {q_len, width}, mx::float32);
+            Array ky(k_host.data(), {q_len, width}, mx::uint64);
+            mx::eval(sc, ky);
+            check_pair(sc, ky, 2048, "select_topk hi_boundaries w=" + std::to_string(width), "1", "1");
+            ++cases;
+        }
+
+        // Forced overflows under SEG_MODE=1 (num_segs=32 at q=2, width=200000) and single-TG (q=1, width=65536).
+        for (const auto& [q_len, width] : std::array<std::pair<int, int>, 2>{{{2, 200000}, {1, 65536}}}) {
+            const size_t total = static_cast<size_t>(q_len) * static_cast<size_t>(width);
+            // (a) >16448 same high-32-bit (common_bits > mid_bits_done fast skip).
+            {
+                std::vector<float> s_host(total, 2.0f);
+                std::vector<uint64_t> k_host(total);
+                uint32_t x = 0xD6300301u + static_cast<uint32_t>(width);
+                for (int r = 0; r < q_len; ++r) {
+                    for (int c = 0; c < width; ++c) {
+                        x = x * 1664525u + 1013904223u;
+                        const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(width) + static_cast<size_t>(c);
+                        if (c < 25000) {
+                            k_host[idx] = (0x3F800000ull << 32) | static_cast<uint64_t>(x);
+                        } else {
+                            k_host[idx] = (0x41000000ull << 32) | static_cast<uint64_t>(x);
+                        }
+                    }
+                }
+                Array sc(s_host.data(), {q_len, width}, mx::float32);
+                Array ky(k_host.data(), {q_len, width}, mx::uint64);
+                mx::eval(sc, ky);
+                check_pair(sc, ky, 2048, "select_topk ovf_hi32 w=" + std::to_string(width), "1", "1");
+                ++cases;
+            }
+            // (b) >16448 same high-15-bit in dense region [0x37000000..0x45000000) exercising MID_BINS=256.
+            {
+                std::vector<float> s_host(total, 2.0f);
+                std::vector<uint64_t> k_host(total);
+                uint32_t x = 0xD6300302u + static_cast<uint32_t>(width);
+                for (int r = 0; r < q_len; ++r) {
+                    for (int c = 0; c < width; ++c) {
+                        x = x * 1664525u + 1013904223u;
+                        const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(width) + static_cast<size_t>(c);
+                        if (c < 25000) {
+                            const uint32_t hi = 0x3E000000u | (x & 0x0001FFFFu);
+                            k_host[idx] = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(x ^ 0x5A5A5A5Au);
+                        } else {
+                            k_host[idx] = (0x41000000ull << 32) | static_cast<uint64_t>(x);
+                        }
+                    }
+                }
+                Array sc(s_host.data(), {q_len, width}, mx::float32);
+                Array ky(k_host.data(), {q_len, width}, mx::uint64);
+                mx::eval(sc, ky);
+                check_pair(sc, ky, 2048, "select_topk ovf_hi15_mid256 w=" + std::to_string(width), "1", "1");
+                ++cases;
+            }
+            // (c) >4096 identical 64-bit keys (exact 64-bit tie overflow, also hits nbins < TG in single-TG).
+            {
+                std::vector<float> s_host(total, 2.0f);
+                std::vector<uint64_t> k_host(total);
+                uint32_t x = 0xD6300303u + static_cast<uint32_t>(width);
+                for (int r = 0; r < q_len; ++r) {
+                    for (int c = 0; c < width; ++c) {
+                        x = x * 1664525u + 1013904223u;
+                        const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(width) + static_cast<size_t>(c);
+                        if (c < 25000) {
+                            k_host[idx] = 0x3F80000012345678ull;
+                        } else {
+                            k_host[idx] = (0x41000000ull << 32) | static_cast<uint64_t>(x);
+                        }
+                    }
+                }
+                Array sc(s_host.data(), {q_len, width}, mx::float32);
+                Array ky(k_host.data(), {q_len, width}, mx::uint64);
+                mx::eval(sc, ky);
+                check_pair(sc, ky, 2048, "select_topk ovf_eq64 w=" + std::to_string(width), "1", "1");
+                ++cases;
+            }
+        }
     }
 
     // 3. Peak memory verification at q_len=4, width=1000000, k=2048: fused path must reduce peak memory.
@@ -2834,9 +3024,11 @@ void test_select_topk_fused_parity() {
 
 void bench_select_topk() {
     const char* env_fast = "VESPERFORGE_DSV41_FAST_SELECT_TOPK";
+    const char* env_refine = "VESPERFORGE_DSV41_SELECT_TOPK_REFINE_BIN";
+    const char* env_seg = "VESPERFORGE_DSV41_SELECT_TOPK_SEG_MODE";
     constexpr int abba_blocks = 8;
     constexpr int k = 2048;
-    std::puts("mode,dist,q_len,width,k,med_off_ms,med_on_ms,speedup_pct,peak_off_b,peak_on_b,delta_peak_b");
+    std::puts("pair,dist,q_len,width,k,med_a_ms,med_b_ms,speedup_pct,peak_stock_b,peak_a_b,peak_b_b,delta_peak_vs_stock_b,delta_peak_vs_a_b");
     std::fflush(stdout);
 
     auto make_dist = [](const std::string& dist, int q_len, int width, uint32_t seed) -> std::pair<Array, Array> {
@@ -2848,14 +3040,16 @@ void bench_select_topk() {
             for (int c = 0; c < width; ++c) {
                 x = x * 1664525u + 1013904223u;
                 float s = 0.0f;
-                if (dist == "uniform") {
+                if (dist == "clustered_4_5") {
+                    const float u = static_cast<float>(x >> 8) * (1.0f / 16777216.0f);
+                    s = 4.0f + 0.99f * u;
+                } else if (dist == "clustered_2_32") {
+                    const float u = static_cast<float>(x >> 8) * (1.0f / 16777216.0f);
+                    s = 2.0f + 30.0f * u;
+                } else if (dist == "uniform") {
                     s = static_cast<float>(static_cast<int32_t>(x)) * (1.0f / 2147483648.0f);
-                } else if (dist == "peaked") {
-                    // Exponential-like peaked attention scores: top ~0.5% much higher than bulk.
-                    const float u = static_cast<float>((x >> 8) + 1u) * (1.0f / 16777216.0f);
-                    s = -std::log(u);
                 } else {
-                    // Heavy tie: quantize to 16 coarse levels so cutoff bin has tens of thousands of ties.
+                    // heavy_tie: quantize to 16 coarse levels so cutoff bin has tens of thousands of ties.
                     s = static_cast<float>(static_cast<int>((x >> 28) & 15u) - 8) * 0.5f;
                 }
                 const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(width) + static_cast<size_t>(c);
@@ -2869,157 +3063,98 @@ void bench_select_topk() {
         return {std::move(sc), std::move(ky)};
     };
 
-    for (const std::string& dist : {std::string("uniform"), std::string("peaked"), std::string("heavy_tie")}) {
-        for (const int q_len : {1, 2, 4, 16}) {
-            for (const int width : {65536, 200000, 262144, 1000000}) {
-                auto [sc, ky] = make_dist(dist, q_len, width, 0xD6071000u + static_cast<uint32_t>(q_len * 131 + width));
-                mx::synchronize();
+    struct ModeCfg {
+        const char* fast;
+        const char* refine;
+        const char* seg;
+    };
 
-                // 0-ULP parity check before timing.
-                {
-                    Array want(0), got(0);
-                    {
-                        const EnvGuard g(env_fast, "0");
-                        want = select_topk_gpu(sc, ky, k);
-                        mx::eval(want);
-                    }
-                    {
-                        const EnvGuard g(env_fast, "1");
-                        got = select_topk_gpu(sc, ky, k);
-                        mx::eval(got);
-                    }
-                    require_same(got, want, "bench_select_topk " + dist + " q=" + std::to_string(q_len) + " w=" + std::to_string(width));
-                }
+    auto run_pair = [&](const char* pair_name, const std::string& dist, int q_len, int width,
+                        ModeCfg cfg_a, ModeCfg cfg_b) {
+        auto [sc, ky] = make_dist(dist, q_len, width, 0xD6301000u + static_cast<uint32_t>(q_len * 131 + width));
+        mx::synchronize();
 
-                auto measure_peak = [&](bool on) -> size_t {
-                    mx::synchronize();
-                    mx::clear_cache();
-                    mx::reset_peak_memory();
-                    {
-                        const EnvGuard g(env_fast, on ? "1" : "0");
-                        auto out = select_topk_gpu(sc, ky, k);
-                        mx::eval(out);
-                        mx::synchronize();
-                    }
-                    return mx::get_peak_memory();
-                };
-                const size_t peak_off = measure_peak(false);
-                const size_t peak_on = measure_peak(true);
-                const int64_t delta_peak = static_cast<int64_t>(peak_on) - static_cast<int64_t>(peak_off);
+        auto eval_cfg = [&](ModeCfg c) -> Array {
+            const EnvGuard g1(env_fast, c.fast);
+            const EnvGuard g2(env_refine, c.refine);
+            const EnvGuard g3(env_seg, c.seg);
+            auto out = select_topk_gpu(sc, ky, k);
+            mx::eval(out);
+            return out;
+        };
 
-                const int inner = (width <= 65536 && q_len <= 4) ? 16 : 6;
-                auto time_one = [&](bool on) -> double {
-                    const EnvGuard g(env_fast, on ? "1" : "0");
-                    mx::synchronize();
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int it = 0; it < inner; ++it) {
-                        auto out = select_topk_gpu(sc, ky, k);
-                        mx::eval(out);
-                    }
-                    mx::synchronize();
-                    const auto t1 = std::chrono::steady_clock::now();
-                    return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(inner);
-                };
-                time_one(false);
-                time_one(true);
-                std::vector<double> off_ms, on_ms;
-                off_ms.reserve(abba_blocks * 2);
-                on_ms.reserve(abba_blocks * 2);
-                for (int b = 0; b < abba_blocks; ++b) {
-                    off_ms.push_back(time_one(false));
-                    on_ms.push_back(time_one(true));
-                    on_ms.push_back(time_one(true));
-                    off_ms.push_back(time_one(false));
-                }
-                std::sort(off_ms.begin(), off_ms.end());
-                std::sort(on_ms.begin(), on_ms.end());
-                const double med_off = 0.5 * (off_ms[off_ms.size() / 2 - 1] + off_ms[off_ms.size() / 2]);
-                const double med_on = 0.5 * (on_ms[on_ms.size() / 2 - 1] + on_ms[on_ms.size() / 2]);
-                const double speedup_pct = ((med_off - med_on) / med_off) * 100.0;
-                std::printf("isolated,%s,%d,%d,%d,%.4f,%.4f,%+.2f%%,%zu,%zu,%lld\n",
-                            dist.c_str(), q_len, width, k, med_off, med_on, speedup_pct,
-                            peak_off, peak_on, static_cast<long long>(delta_peak));
-                std::fflush(stdout);
+        // 0-ULP parity against stock before timing.
+        const Array want = eval_cfg({"0", nullptr, nullptr});
+        require_same(eval_cfg(cfg_a), want, std::string(pair_name) + "_a " + dist);
+        require_same(eval_cfg(cfg_b), want, std::string(pair_name) + "_b " + dist);
+
+        auto measure_peak = [&](ModeCfg c) -> size_t {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            (void)eval_cfg(c);
+            mx::synchronize();
+            return mx::get_peak_memory();
+        };
+        const size_t peak_stock = measure_peak({"0", nullptr, nullptr});
+        const size_t peak_a = measure_peak(cfg_a);
+        const size_t peak_b = measure_peak(cfg_b);
+        const int64_t delta_vs_stock = static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_stock);
+        const int64_t delta_vs_a = static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_a);
+
+        const int inner = (width <= 65536 && q_len <= 4) ? 16 : 6;
+        auto time_one = [&](ModeCfg c) -> double {
+            const EnvGuard g1(env_fast, c.fast);
+            const EnvGuard g2(env_refine, c.refine);
+            const EnvGuard g3(env_seg, c.seg);
+            mx::synchronize();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < inner; ++it) {
+                auto out = select_topk_gpu(sc, ky, k);
+                mx::eval(out);
+            }
+            mx::synchronize();
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(inner);
+        };
+        time_one(cfg_a);
+        time_one(cfg_b);
+        std::vector<double> a_ms, b_ms;
+        a_ms.reserve(abba_blocks * 2);
+        b_ms.reserve(abba_blocks * 2);
+        for (int b = 0; b < abba_blocks; ++b) {
+            a_ms.push_back(time_one(cfg_a));
+            b_ms.push_back(time_one(cfg_b));
+            b_ms.push_back(time_one(cfg_b));
+            a_ms.push_back(time_one(cfg_a));
+        }
+        std::sort(a_ms.begin(), a_ms.end());
+        std::sort(b_ms.begin(), b_ms.end());
+        const double med_a = 0.5 * (a_ms[a_ms.size() / 2 - 1] + a_ms[a_ms.size() / 2]);
+        const double med_b = 0.5 * (b_ms[b_ms.size() / 2 - 1] + b_ms[b_ms.size() / 2]);
+        const double speedup_pct = ((med_a - med_b) / med_a) * 100.0;
+        std::printf("%s,%s,%d,%d,%d,%.4f,%.4f,%+.2f%%,%zu,%zu,%zu,%lld,%lld\n",
+                    pair_name, dist.c_str(), q_len, width, k, med_a, med_b, speedup_pct,
+                    peak_stock, peak_a, peak_b,
+                    static_cast<long long>(delta_vs_stock), static_cast<long long>(delta_vs_a));
+        std::fflush(stdout);
+    };
+
+    const std::array<std::string, 4> dists{"clustered_4_5", "clustered_2_32", "uniform", "heavy_tie"};
+    // Pair A: baseline (REFINE_BIN=0, SEG_MODE=0) vs default (REFINE_BIN=1, SEG_MODE=auto).
+    for (const auto& dist : dists) {
+        for (const int q_len : {1, 2, 4, 8, 16}) {
+            for (const int width : {65536, 200000, 1000000}) {
+                run_pair("pair_a", dist, q_len, width, {"1", "0", "0"}, {"1", "1", nullptr});
             }
         }
     }
-
-    // L20 cohort end-to-end: indexer_score_single_row_cohort_gpu + select_topk_gpu for W in {2, 4}.
-    const std::array<uint32_t, 8> zeros{};
-    const Array dummy_mask(zeros.data(), {1, 8}, mx::uint32);
-    for (const int width : {65536, 200000, 262144, 1000000}) {
-        auto packed = quant::pack_fp4_ue8m0_gpu(
-            synth_array({width, kDim}, mx::bfloat16, 0xD6072000u + static_cast<uint32_t>(width), 0.7f), kGroup);
-        mx::eval(packed);
-        for (const int w_lanes : {2, 4}) {
-            auto iq = quant::fp4_ue8m0_bf16_gpu(
-                synth_array({w_lanes, kHeads, kDim}, mx::bfloat16, 0xD6072100u + w_lanes, 0.7f), kGroup);
-            auto iw = synth_array({w_lanes, kHeads}, mx::bfloat16, 0xD6072200u + w_lanes, 0.7f);
-            std::vector<Array> slabs(static_cast<size_t>(w_lanes), packed);
-            std::vector<Array> masks(static_cast<size_t>(w_lanes), dummy_mask);
-            std::vector<int> starts(static_cast<size_t>(w_lanes), width * 2 - 1);
-            mx::eval(iq, iw, dummy_mask);
-            mx::synchronize();
-
-            auto run_e2e = [&](bool on) -> Array {
-                const EnvGuard g(env_fast, on ? "1" : "0");
-                auto scored = indexer_score_single_row_cohort_gpu(
-                    iq, iw, slabs, masks, starts, 2, kBlock, false, kGroup, k);
-                require_true(scored.has_value(), "L20 cohort scorer must fire");
-                auto topk = select_topk_gpu((*scored)[0], (*scored)[1], k);
-                mx::eval(topk);
-                return topk;
-            };
-            require_same(run_e2e(true), run_e2e(false),
-                         "bench_l20_cohort w_lanes=" + std::to_string(w_lanes) + " width=" + std::to_string(width));
-
-            auto measure_peak = [&](bool on) -> size_t {
-                mx::synchronize();
-                mx::clear_cache();
-                mx::reset_peak_memory();
-                (void)run_e2e(on);
-                mx::synchronize();
-                return mx::get_peak_memory();
-            };
-            const size_t peak_off = measure_peak(false);
-            const size_t peak_on = measure_peak(true);
-            const int64_t delta_peak = static_cast<int64_t>(peak_on) - static_cast<int64_t>(peak_off);
-
-            const int inner = (width <= 65536) ? 10 : 4;
-            auto time_one = [&](bool on) -> double {
-                const EnvGuard g(env_fast, on ? "1" : "0");
-                mx::synchronize();
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int it = 0; it < inner; ++it) {
-                    auto scored = indexer_score_single_row_cohort_gpu(
-                        iq, iw, slabs, masks, starts, 2, kBlock, false, kGroup, k);
-                    auto topk = select_topk_gpu((*scored)[0], (*scored)[1], k);
-                    mx::eval(topk);
-                }
-                mx::synchronize();
-                const auto t1 = std::chrono::steady_clock::now();
-                return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(inner);
-            };
-            time_one(false);
-            time_one(true);
-            std::vector<double> off_ms, on_ms;
-            off_ms.reserve(abba_blocks * 2);
-            on_ms.reserve(abba_blocks * 2);
-            for (int b = 0; b < abba_blocks; ++b) {
-                off_ms.push_back(time_one(false));
-                on_ms.push_back(time_one(true));
-                on_ms.push_back(time_one(true));
-                off_ms.push_back(time_one(false));
+    // Pair B: narrow schedule (REFINE_BIN=1, SEG_MODE=0) vs wide schedule (REFINE_BIN=1, SEG_MODE=1).
+    for (const auto& dist : dists) {
+        for (const int q_len : {1, 2, 4, 8}) {
+            for (const int width : {200000, 1000000}) {
+                run_pair("pair_b", dist, q_len, width, {"1", "1", "0"}, {"1", "1", "1"});
             }
-            std::sort(off_ms.begin(), off_ms.end());
-            std::sort(on_ms.begin(), on_ms.end());
-            const double med_off = 0.5 * (off_ms[off_ms.size() / 2 - 1] + off_ms[off_ms.size() / 2]);
-            const double med_on = 0.5 * (on_ms[on_ms.size() / 2 - 1] + on_ms[on_ms.size() / 2]);
-            const double speedup_pct = ((med_off - med_on) / med_off) * 100.0;
-            std::printf("l20_cohort_e2e,synth,%d,%d,%d,%.4f,%.4f,%+.2f%%,%zu,%zu,%lld\n",
-                        w_lanes, width, k, med_off, med_on, speedup_pct,
-                        peak_off, peak_on, static_cast<long long>(delta_peak));
-            std::fflush(stdout);
         }
     }
 }
