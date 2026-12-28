@@ -6666,6 +6666,263 @@ static void test_radix_seg_multi_tg_0ulp_and_boundaries() {
     std::cout << "[PASS] test_radix_seg_multi_tg_0ulp_and_boundaries\n";
 }
 
+static void test_radix_seg_refine_bin_and_core_aware_0ulp() {
+    struct ScopedEnvVar {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnvVar(const char* k, const char* v) : key(k) {
+            if (const char* p = std::getenv(k)) prev = std::string(p);
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnvVar() {
+            if (prev) setenv(key.c_str(), prev->c_str(), 1);
+            else unsetenv(key.c_str());
+        }
+    };
+
+    auto bytes_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    auto score_to_key = [](float s) -> uint32_t {
+        if (std::isnan(s)) return 0xFFFFFFFFu;
+        if (s == 0.0f) s = 0.0f;
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &s, sizeof(bits));
+        return ~((bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u));
+    };
+
+    auto host_hi_bin = [](uint32_t hi) -> uint32_t {
+        if (hi < 0x37000000u) return hi >> 23u;
+        if (hi < 0x45000000u) return 110u + ((hi - 0x37000000u) >> 17u);
+        if (hi < 0x80000000u) return 1902u + ((hi - 0x45000000u) >> 24u);
+        return 1961u + ((hi - 0x80000000u) >> 25u);
+    };
+
+    constexpr int topk = 2048;
+    constexpr int near_w = 128;
+
+    auto verify_modes = [&](const std::vector<Array>& chunks, const Array& old_a, const Array& pos_a,
+                            int stride, int tk, const std::string& label) {
+        Array ref(0);
+        {
+            ScopedEnvVar dis("VESPERFORGE_ERNIE55_RADIX_SEG", "0");
+            ref = indexer_detail::radix_select_chunks(chunks, old_a, pos_a, stride, tk, topk, near_w);
+            mx::eval(ref);
+            mx::synchronize();
+        }
+        for (const char* seg_mode : {"0", "1"}) {
+            for (const char* refine : {"1", "0"}) {
+                ScopedEnvVar en("VESPERFORGE_ERNIE55_RADIX_SEG", "1");
+                ScopedEnvVar sm("VESPERFORGE_ERNIE55_RADIX_SEG_MODE", seg_mode);
+                ScopedEnvVar rb("VESPERFORGE_ERNIE55_RADIX_REFINE_BIN", refine);
+                const uint64_t h0 = indexer_detail::indexer_radix_seg_hit_count();
+                Array got = indexer_detail::radix_select_chunks(chunks, old_a, pos_a, stride, tk, topk, near_w);
+                mx::eval(got);
+                mx::synchronize();
+                const uint64_t hits = indexer_detail::indexer_radix_seg_hit_count() - h0;
+                check(hits == 1, label + " mode=" + seg_mode + " refine=" + refine + " must hit seg path");
+                check(bytes_eq(got, ref),
+                      label + " mode=" + seg_mode + " refine=" + refine + " must match RADIX_SEG=0 at 0-ULP");
+            }
+        }
+    };
+
+    // 1. Clustered LLM scores at 200K and 1M: verify old >>21 overflows (>2560) while refined stays <=2560.
+    {
+        auto make_clustered = [&](int qn, int total_cols, int stride, uint32_t seed,
+                                  uint32_t& old_cutoff_cnt, uint32_t& ref_cutoff_cnt) {
+            std::mt19937 rng(seed);
+            std::normal_distribution<float> bulk(10.0f, 1.5f);
+            std::uniform_real_distribution<float> spike(14.0f, 18.0f);
+            std::uniform_int_distribution<int> coin(0, 999);
+            const int n_chunks = (total_cols + stride - 1) / stride;
+            std::vector<Array> chunks;
+            chunks.reserve(static_cast<size_t>(n_chunks));
+            std::array<uint32_t, 2048> old_hist{}, ref_hist{};
+            for (int c = 0; c < n_chunks; ++c) {
+                const int clen = std::min(stride, total_cols - c * stride);
+                std::vector<uint32_t> buf(static_cast<size_t>(qn) * clen);
+                for (int r = 0; r < qn; ++r) {
+                    for (int j = 0; j < clen; ++j) {
+                        const float s = (coin(rng) < 1) ? spike(rng) : bulk(rng);
+                        const uint32_t k = score_to_key(s);
+                        buf[static_cast<size_t>(r) * clen + j] = k;
+                        if (r == 0) {
+                            ++old_hist[k >> 21u];
+                            ++ref_hist[host_hi_bin(k)];
+                        }
+                    }
+                }
+                Array ch(buf.data(), {qn, clen}, mx::uint32);
+                mx::eval(ch);
+                chunks.push_back(std::move(ch));
+            }
+            auto cutoff_count = [&](const std::array<uint32_t, 2048>& h) -> uint32_t {
+                uint32_t acc = 0u;
+                for (uint32_t b = 0u; b < 2048u; ++b) {
+                    if (acc < static_cast<uint32_t>(topk) && static_cast<uint32_t>(topk) <= acc + h[b]) {
+                        return h[b];
+                    }
+                    acc += h[b];
+                }
+                return 0u;
+            };
+            old_cutoff_cnt = cutoff_count(old_hist);
+            ref_cutoff_cnt = cutoff_count(ref_hist);
+            return chunks;
+        };
+
+        constexpr int stride = 65536;
+        for (int total_cols : {204800, 1048576}) {
+            const std::vector<int> qns = (total_cols >= 524288) ? std::vector<int>{1, 2, 4, 8}
+                                                                : std::vector<int>{1, 2, 4};
+            for (int qn : qns) {
+                uint32_t old_cnt = 0u, ref_cnt = 0u;
+                auto chunks = make_clustered(qn, total_cols, stride, 20261228u + total_cols + qn, old_cnt, ref_cnt);
+                if (total_cols == 1048576 && qn == 1) {
+                    check(old_cnt > 2560u, "clustered 1M old >>21 cutoff bin should overflow (>2560), got " +
+                                               std::to_string(old_cnt));
+                    check(ref_cnt <= 2560u, "clustered 1M refined cutoff bin should stay fast (<=2560), got " +
+                                                std::to_string(ref_cnt));
+                }
+                std::vector<int32_t> oc(qn, total_cols), qp(qn, total_cols + 32);
+                Array oc_a(oc.data(), {qn}, mx::int32), qp_a(qp.data(), {qn}, mx::int32);
+                mx::eval(oc_a, qp_a);
+                verify_modes(chunks, oc_a, qp_a, stride, topk,
+                             "clustered total=" + std::to_string(total_cols) + " qn=" + std::to_string(qn));
+            }
+        }
+    }
+
+    // 2. Heavy ties & all-equal extremes at 1,048,576 (seg_span=65,536 u32 guard) and 1,048,560 (exact 65,535 u16 max).
+    {
+        constexpr int stride = 65536;
+        const std::vector<uint32_t> band_keys{
+            0x20000000u,  // band 0 (bits_done=9)
+            0x3E800000u,  // band 1 (bits_done=15)
+            0x60000000u,  // band 2 (bits_done=8)
+            0xA0000000u,  // band 3 (bits_done=7)
+            0xFFFFFFFFu,  // last refined bin 2024
+        };
+        for (uint32_t fill_key : band_keys) {
+            constexpr int total_1m = 1048576;
+            Array c_fill = mx::full({2, stride}, fill_key, mx::uint32);
+            mx::eval(c_fill);
+            std::vector<Array> chunks(16, c_fill);
+            std::vector<int32_t> oc{total_1m, total_1m}, qp{total_1m + 16, total_1m + 16};
+            Array oc_a(oc.data(), {2}, mx::int32), qp_a(qp.data(), {2}, mx::int32);
+            mx::eval(oc_a, qp_a);
+            verify_modes(chunks, oc_a, qp_a, stride, topk,
+                         "1M all-equal key=0x" + std::to_string(fill_key));
+        }
+
+        // Exact uint16 max boundary: total_cols = 16 * 65535 = 1,048,560 -> S=16 gives seg_span == 65,535.
+        {
+            constexpr int total_u16_max = 16 * 65535;
+            constexpr int last_len = total_u16_max - 15 * stride;
+            Array c_full = mx::full({1, stride}, uint32_t{0x3E800000u}, mx::uint32);
+            Array c_last = mx::full({1, last_len}, uint32_t{0x3E800000u}, mx::uint32);
+            mx::eval(c_full, c_last);
+            std::vector<Array> chunks(15, c_full);
+            chunks.push_back(c_last);
+            int32_t oc1[1] = {total_u16_max}, qp1[1] = {total_u16_max + 8};
+            Array oc_a(oc1, {1}, mx::int32), qp_a(qp1, {1}, mx::int32);
+            mx::eval(oc_a, qp_a);
+            verify_modes(chunks, oc_a, qp_a, stride, topk, "exact_u16_max_65535 all-equal");
+        }
+
+        // Partial heavy ties across all 4 bands exercising dynamic bits_done overflow loop (bits_done in {7,8,9,15}).
+        {
+            constexpr int s2 = 32768;
+            constexpr int total_cols = 2 * s2;
+            for (uint32_t tie_key : {0x24001234u, 0x3C025678u, 0x52009ABCu, 0xB400DEF0u}) {
+                std::vector<uint32_t> d0(s2, tie_key), d1(s2, tie_key);
+                for (int i = 0; i < 1500; ++i) {
+                    d0[static_cast<size_t>(i * 19)] = tie_key - 0x04000000u + static_cast<uint32_t>(i);
+                }
+                for (int i = 0; i < 4000; ++i) {
+                    d1[static_cast<size_t>(i * 7)] = (tie_key & 0xFE000000u) | static_cast<uint32_t>(i * 3);
+                }
+                Array c0(d0.data(), {1, s2}, mx::uint32), c1(d1.data(), {1, s2}, mx::uint32);
+                int32_t oc1[1] = {total_cols}, qp1[1] = {total_cols + 4};
+                Array oc_a(oc1, {1}, mx::int32), qp_a(qp1, {1}, mx::int32);
+                mx::eval(c0, c1, oc_a, qp_a);
+                verify_modes({c0, c1}, oc_a, qp_a, s2, topk,
+                             "partial_heavy_tie key=" + std::to_string(tie_key));
+            }
+        }
+    }
+
+    // 3. Four-segment float extremes (+-inf, NaN, +-0.0, subnormal) and exact_done at 0x37000000/0x45000000/0x80000000/bin2024.
+    {
+        constexpr int stride = 32768;
+        constexpr int total_cols = 2 * stride;
+        int32_t oc1[1] = {total_cols}, qp1[1] = {total_cols + 12};
+        Array oc_a(oc1, {1}, mx::int32), qp_a(qp1, {1}, mx::int32);
+        mx::eval(oc_a, qp_a);
+
+        // 3a. Mixed float extremes + keys straddling all 3 segment boundaries.
+        {
+            const std::vector<uint32_t> specials{
+                score_to_key(std::numeric_limits<float>::infinity()),
+                score_to_key(-std::numeric_limits<float>::infinity()),
+                score_to_key(std::numeric_limits<float>::quiet_NaN()),
+                score_to_key(-0.0f),
+                score_to_key(0.0f),
+                score_to_key(std::numeric_limits<float>::denorm_min()),
+                score_to_key(-std::numeric_limits<float>::denorm_min()),
+                score_to_key(std::numeric_limits<float>::max()),
+                score_to_key(-std::numeric_limits<float>::max()),
+                0x36FFFFFFu, 0x37000000u, 0x37000001u,
+                0x44FFFFFFu, 0x45000000u, 0x45000001u,
+                0x7FFFFFFFu, 0x80000000u, 0x80000001u,
+                0xFDFFFFFFu, 0xFE000000u, 0xFFFFFFFEu, 0xFFFFFFFFu,
+            };
+            std::vector<uint32_t> d0(stride), d1(stride);
+            std::mt19937 rng(9777);
+            for (int i = 0; i < stride; ++i) {
+                d0[static_cast<size_t>(i)] = specials[rng() % specials.size()];
+                d1[static_cast<size_t>(i)] = specials[rng() % specials.size()];
+            }
+            Array c0(d0.data(), {1, stride}, mx::uint32), c1(d1.data(), {1, stride}, mx::uint32);
+            mx::eval(c0, c1);
+            verify_modes({c0, c1}, oc_a, qp_a, stride, topk, "float_extremes_and_4seg_boundaries");
+        }
+
+        // 3b. Exact_done (need==0) right at each segment transition (109->110, 1901->1902, 1960->1961) and bin 2024.
+        struct BoundaryCase {
+            const char* name;
+            uint32_t below_key;
+            uint32_t above_key;
+        };
+        const std::vector<BoundaryCase> bcases{
+            {"exact_done_0x37000000", 0x36800000u, 0x37000000u},
+            {"exact_done_0x45000000", 0x44FE0000u, 0x45000000u},
+            {"exact_done_0x80000000", 0x7F000000u, 0x80000000u},
+            {"cutoff_last_bin_2024",  0xFE000000u, 0xFFFFFFFFu},
+        };
+        for (const auto& bc : bcases) {
+            std::vector<uint32_t> d0(stride, bc.above_key), d1(stride, bc.above_key);
+            for (int i = 0; i < 1024; ++i) {
+                d0[static_cast<size_t>(i * 23)] = bc.below_key + static_cast<uint32_t>(i);
+                d1[static_cast<size_t>(i * 29)] = bc.below_key + static_cast<uint32_t>(1024 + i);
+            }
+            Array c0(d0.data(), {1, stride}, mx::uint32), c1(d1.data(), {1, stride}, mx::uint32);
+            mx::eval(c0, c1);
+            verify_modes({c0, c1}, oc_a, qp_a, stride, topk, bc.name);
+        }
+    }
+
+    std::cout << "[PASS] test_radix_seg_refine_bin_and_core_aware_0ulp\n";
+}
+
 // ---------------------------------------------------------------------------
 // Test: PagedBf16Pool single-pass page initialization & zero-tail invariant
 // ---------------------------------------------------------------------------
@@ -7247,6 +7504,7 @@ int main() {
     test_radix_capture_boundaries_0ulp();
     test_radix_chunk_loop_0ulp_and_guards();
     test_radix_seg_multi_tg_0ulp_and_boundaries();
+    test_radix_seg_refine_bin_and_core_aware_0ulp();
     test_fused_kv_latent_hca_and_indexer_k_prep();
     test_fused_indexer_q_and_strided_rope_0ulp();
     test_packed_hca_compressor_and_mla_indexer_0ulp();
