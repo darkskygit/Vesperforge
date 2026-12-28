@@ -1822,6 +1822,297 @@ void test_prefill_rank_capture() {
     std::puts("[indexer nax] rank capture capacity, split tails, offsets and equal-key fallback match at 0 ULP");
 }
 
+void test_prefill_rank16_refine_bin() {
+    const auto compare_all = [&](const Array& ranks, const Array* tail, int k, const std::string& label) {
+        for (bool block_mask : {false, true}) {
+            const auto run_cfg = [&](const char* vec4_env, const char* refine_env) {
+                const EnvGuard g_vec4("VESPERFORGE_DSV41_INDEXER_TOPK_VEC4", vec4_env);
+                const EnvGuard g_ref("VESPERFORGE_DSV41_RANK_TOPK_REFINE", refine_env);
+                const EnvGuard g_cap("VESPERFORGE_DSV41_INDEXER_TOPK_CAPTURE", nullptr);
+                auto out = select_indexer_ranks(ranks, tail, k, block_mask);
+                mx::eval(out);
+                return out;
+            };
+            const auto want_scalar = run_cfg("0", "0");
+            const auto want_legacy = run_cfg(nullptr, "0");
+            const auto got_refine = run_cfg(nullptr, nullptr);
+            const std::string suffix = block_mask ? " block_mask=1" : " block_mask=0";
+            require_same(got_refine[0], want_scalar[0], label + suffix + " ids vs scalar");
+            require_same(got_refine[0], want_legacy[0], label + suffix + " ids vs legacy");
+            if (block_mask) {
+                require_same(got_refine[1], want_scalar[1], label + suffix + " bits vs scalar");
+                require_same(got_refine[1], want_legacy[1], label + suffix + " bits vs legacy");
+            }
+        }
+    };
+
+    // 1. All 5 piecewise bin boundaries, tested both below and above the 32K capture gate.
+    for (int first : {16384, 32768}) {
+        constexpr int k = 512;
+        constexpr int tail_size = 29;
+        for (uint16_t boundary : {uint16_t{0x38FFu}, uint16_t{0x3AFFu}, uint16_t{0x40FFu}, uint16_t{0x42FFu}}) {
+            for (bool split : {false, true}) {
+                std::vector<uint16_t> keys(static_cast<size_t>(first), static_cast<uint16_t>(boundary + 0x0200u));
+                for (int i = 0; i < k + 64; ++i) {
+                    const int col = (i * 53 + 17) % first;
+                    keys[static_cast<size_t>(col)] = (i < k - 32) ? boundary : static_cast<uint16_t>(boundary + 1u);
+                }
+                const Array ranks(keys.begin(), {1, first}, mx::uint16);
+                std::vector<uint16_t> tail_keys(tail_size, static_cast<uint16_t>(boundary + 0x0200u));
+                tail_keys[3] = boundary;
+                tail_keys[19] = static_cast<uint16_t>(boundary + 1u);
+                const Array tail(tail_keys.begin(), {1, tail_size}, mx::uint16);
+                compare_all(ranks, split ? &tail : nullptr, k,
+                            "refine_boundary first=" + std::to_string(first) +
+                            " b=" + std::to_string(boundary) + " tail=" + std::to_string(split));
+            }
+        }
+    }
+
+    // 2. Hot-zone single 8-ULP bin [0x3D10..0x3D17] at exact capacity 4096 vs overflow 4097
+    // with +2 B unaligned slice (offset=1).
+    {
+        constexpr int first = 32768;
+        constexpr int k = 512;
+        constexpr int tail_size = 37;
+        for (int candidates : {4096, 4097}) {
+            for (bool split : {false, true}) {
+                constexpr int offset = 1;
+                std::vector<uint16_t> keys(static_cast<size_t>(first + offset), 0x4500u);
+                for (int i = 0; i < candidates - int(split); ++i) {
+                    const int col = (i * 37 + 509) % first;
+                    keys[static_cast<size_t>(offset + col)] =
+                        static_cast<uint16_t>(0x3D10u + (i < k - 10 ? (i & 3) : 4 + (i & 3)));
+                }
+                const Array flat(keys.begin(), {first + offset}, mx::uint16);
+                const Array ranks = mx::reshape(mx::slice(flat, {offset}, {offset + first}), {1, first});
+                std::vector<uint16_t> tail_keys(tail_size, 0x4500u);
+                tail_keys.back() = 0x3D14u;
+                const Array tail(tail_keys.begin(), {1, tail_size}, mx::uint16);
+                compare_all(ranks, split ? &tail : nullptr, k,
+                            "refine_hot8 cand=" + std::to_string(candidates) + " offset=1 tail=" + std::to_string(split));
+            }
+        }
+    }
+
+    // 3. Special values (+Inf, -Inf, +/-qNaN), all-0xFFFF sentinel check, and exact high_count == topk.
+    {
+        constexpr int first = 16384;
+        constexpr int k = 512;
+        constexpr int tail_size = 19;
+        for (uint16_t fill : {uint16_t{0x007Fu}, uint16_t{0xFF80u}, uint16_t{0x0001u}, uint16_t{0xFFFFu}}) {
+            const Array ranks = mx::full({1, first}, fill, mx::uint16);
+            const Array tail = mx::full({1, tail_size}, fill, mx::uint16);
+            compare_all(ranks, &tail, k, "refine_special_all key=" + std::to_string(fill));
+        }
+        // Mixed special values and exact high_count == topk boundary.
+        std::vector<uint16_t> keys(first, 0x4400u);
+        for (int i = 0; i < k; ++i) {
+            const int col = (i * 29 + 11) % first;
+            if (i < 8) keys[static_cast<size_t>(col)] = 0x0001u;       // +qNaN (invalid, smallest rank)
+            else if (i < 16) keys[static_cast<size_t>(col)] = 0x007Fu; // +Inf (valid)
+            else keys[static_cast<size_t>(col)] = 0x3C00u;             // exact bin [0x3C00..0x3C07]
+        }
+        keys[first - 1] = 0xFF80u;
+        keys[first - 2] = 0xFFFFu;
+        const Array ranks(keys.begin(), {1, first}, mx::uint16);
+        compare_all(ranks, nullptr, k, "refine_exact_high_count_eq_topk");
+    }
+
+    // 4. True 1M columns (first = 1,048,576) with winners at col >= 1,048,000 for 22-bit col packing.
+    {
+        constexpr int first = 1048576;
+        for (int k : {512, 2048}) {
+            std::vector<uint16_t> keys(static_cast<size_t>(first), 0x4500u);
+            for (int i = 0; i < k; ++i) {
+                const int col = first - 1 - i;
+                keys[static_cast<size_t>(col)] = static_cast<uint16_t>(0x3C20u + (i & 7));
+            }
+            // Add extra cutoff ties below 1,048,000 to verify tie-break order across 1M span.
+            for (int i = 0; i < 64; ++i) {
+                keys[static_cast<size_t>(1048000 + i)] = 0x3C23u;
+            }
+            const Array ranks(keys.begin(), {1, first}, mx::uint16);
+            compare_all(ranks, nullptr, k, "refine_1M_high_col k=" + std::to_string(k));
+        }
+    }
+
+    std::puts("[indexer nax] rank16 502-bin refine, single-u32 capture, 1M col packing and vectorized pass4 exact at 0 ULP");
+}
+
+Array synth_clustered_ranks(int rows, int cols, uint32_t seed) {
+    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    std::vector<uint16_t> vals(n);
+    uint32_t x = seed;
+    for (size_t i = 0; i < n; ++i) {
+        x = x * 1664525u + 1013904223u;
+        const uint32_t s = (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + ((x >> 24) & 255u);
+        vals[i] = static_cast<uint16_t>(0x3B00u + s);
+    }
+    return Array(vals.begin(), {rows, cols}, mx::uint16);
+}
+
+Array synth_uniform_ranks(int rows, int cols, uint32_t seed) {
+    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    std::vector<uint16_t> vals(n);
+    uint32_t x = seed;
+    for (size_t i = 0; i < n; ++i) {
+        x = x * 1664525u + 1013904223u;
+        vals[i] = static_cast<uint16_t>(x >> 16);
+    }
+    return Array(vals.begin(), {rows, cols}, mx::uint16);
+}
+
+void bench_prefill_ranks_refine() {
+    constexpr int pairs = 8;
+    std::puts("cell,pair,order,baseline_ms,candidate_ms,delta_pct,baseline_peak_mib,candidate_peak_mib,delta_peak_bytes");
+    std::fflush(stdout);
+
+    const auto run_cell = [&](const std::string& name, auto&& fn, auto&& verify_fn) {
+        verify_fn();
+        const auto once = [&](bool cand) {
+            const EnvGuard g("VESPERFORGE_DSV41_RANK_TOPK_REFINE", cand ? nullptr : "0");
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const auto t0 = std::chrono::steady_clock::now();
+            fn();
+            mx::synchronize();
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            const size_t peak = mx::get_peak_memory();
+            return std::pair{ms, peak};
+        };
+        once(false);
+        once(true);
+        once(false);
+        once(true);
+
+        std::vector<double> base_ms, cand_ms;
+        std::vector<size_t> base_pk, cand_pk;
+        for (int p = 0; p < pairs; ++p) {
+            const bool ab = (p % 4 == 0 || p % 4 == 3);
+            const auto first = once(!ab);
+            const auto second = once(ab);
+            const auto b = ab ? first : second;
+            const auto c = ab ? second : first;
+            base_ms.push_back(b.first);
+            cand_ms.push_back(c.first);
+            base_pk.push_back(b.second);
+            cand_pk.push_back(c.second);
+            const double delta_pct = (b.first - c.first) / b.first * 100.0;
+            const int64_t dp = static_cast<int64_t>(c.second) - static_cast<int64_t>(b.second);
+            std::printf("%s,%d,%s,%.4f,%.4f,%+.2f%%,%.2f,%.2f,%lld\n",
+                        name.c_str(), p, ab ? "AB" : "BA",
+                        b.first, c.first, delta_pct,
+                        b.second / 1048576.0, c.second / 1048576.0,
+                        static_cast<long long>(dp));
+            std::fflush(stdout);
+        }
+        std::sort(base_ms.begin(), base_ms.end());
+        std::sort(cand_ms.begin(), cand_ms.end());
+        std::sort(base_pk.begin(), base_pk.end());
+        std::sort(cand_pk.begin(), cand_pk.end());
+        const double mb = (base_ms[3] + base_ms[4]) * 0.5;
+        const double mc = (cand_ms[3] + cand_ms[4]) * 0.5;
+        const double delta_pct = (mb - mc) / mb * 100.0;
+        const size_t pb = base_pk[pairs / 2];
+        const size_t pc = cand_pk[pairs / 2];
+        const int64_t dp = static_cast<int64_t>(pc) - static_cast<int64_t>(pb);
+        std::printf("%s,median,%.3fx,%.4f,%.4f,%+.2f%%,%.2f,%.2f,%lld\n",
+                    name.c_str(), mb / mc, mb, mc, delta_pct,
+                    pb / 1048576.0, pc / 1048576.0,
+                    static_cast<long long>(dp));
+        std::fflush(stdout);
+    };
+
+    enum class Dist { Clustered, HeavyTie, Uniform };
+    struct RankCell {
+        const char* name;
+        int rows;
+        int size;
+        int k;
+        bool mask;
+        Dist dist;
+        uint32_t seed;
+    };
+    const std::array<RankCell, 9> rank_cells{{
+        {"G1_200K_L2_r512_vis100000_k512",      512,  100000,  512, false, Dist::Clustered, 7001u},
+        {"G2_200K_L20_tok_r128_vis200000_k512", 128,  200000,  512, false, Dist::Clustered, 7002u},
+        {"G3_200K_L20_blk_r128_vis25000_k2048", 128,   25000, 2048, true,  Dist::Clustered, 7003u},
+        {"G5_1M_L2_r64_vis500000_k512",          64,  500000,  512, false, Dist::Clustered, 7005u},
+        {"G6_1M_L20_tok_r32_vis1000000_k512",    32, 1000000,  512, false, Dist::Clustered, 7006u},
+        {"G7_1M_L20_blk_r32_vis125000_k2048",    32,  125000, 2048, true,  Dist::Clustered, 7007u},
+        {"G8_200K_heavy_tie_r128_vis200000_k512",128, 200000,  512, false, Dist::HeavyTie,  7008u},
+        {"G9_200K_uniform_r128_vis200000_k512", 128,  200000,  512, false, Dist::Uniform,   7009u},
+        {"G10_short_8K_r512_vis8192_k512",      512,    8192,  512, false, Dist::Clustered, 7010u},
+    }};
+
+    const auto run_rank_cell = [&](const RankCell& c) {
+        Array ranks = c.dist == Dist::Clustered
+            ? synth_clustered_ranks(c.rows, c.size, c.seed)
+            : (c.dist == Dist::HeavyTie
+                   ? mx::full({c.rows, c.size}, uint16_t{0x3D14u}, mx::uint16)
+                   : synth_uniform_ranks(c.rows, c.size, c.seed));
+        mx::eval(ranks);
+        run_cell(
+            c.name,
+            [&]() {
+                auto out = select_indexer_ranks(ranks, nullptr, c.k, c.mask);
+                mx::eval(out);
+            },
+            [&]() {
+                const auto eval_mode = [&](const char* env) {
+                    const EnvGuard g("VESPERFORGE_DSV41_RANK_TOPK_REFINE", env);
+                    auto out = select_indexer_ranks(ranks, nullptr, c.k, c.mask);
+                    mx::eval(out);
+                    return out;
+                };
+                const auto b0 = eval_mode("0");
+                const auto b1 = eval_mode(nullptr);
+                require_same(b1[0], b0[0], std::string(c.name) + " ids 0-ULP");
+                if (c.mask) require_same(b1[1], b0[1], std::string(c.name) + " bits 0-ULP");
+            });
+    };
+
+    for (size_t i = 0; i < 3; ++i) run_rank_cell(rank_cells[i]);
+
+    // G4_200K_L20_e2e_r128_vis200000: full select_indexer_rank_tile<true> NAX scoring + dual select_indexer_ranks.
+    {
+        const auto cfg = Config::production_40();
+        constexpr int rows = 128;
+        constexpr int visible = 200000;
+        const int start = visible - rows;
+        const int sw = indexer_shard_width(rows);
+        auto iq = synth_array({rows, kHeads, kDim}, mx::bfloat16, 7041u, 0.7f);
+        auto iw = synth_array({rows, kHeads}, mx::bfloat16, 7042u, 0.7f);
+        auto packed = quant::pack_fp4_ue8m0_gpu(synth_array({visible, kDim}, mx::bfloat16, 7043u, 0.7f), kGroup);
+        auto mask = mx::zeros({1, 1}, mx::uint32);
+        mx::eval(iq, iw, packed, mask);
+        run_cell(
+            "G4_200K_L20_e2e_r128_vis200000",
+            [&]() {
+                auto sel = select_indexer_rank_tile<true>(iq, iw, packed, mask, start, 1, cfg, false, sw);
+                mx::eval(sel.topk, sel.mask, *sel.blocks);
+            },
+            [&]() {
+                const auto eval_mode = [&](const char* env) {
+                    const EnvGuard g("VESPERFORGE_DSV41_RANK_TOPK_REFINE", env);
+                    auto sel = select_indexer_rank_tile<true>(iq, iw, packed, mask, start, 1, cfg, false, sw);
+                    mx::eval(sel.topk, sel.mask, *sel.blocks);
+                    return sel;
+                };
+                const auto b0 = eval_mode("0");
+                const auto b1 = eval_mode(nullptr);
+                require_same(b1.topk, b0.topk, "G4_200K_L20_e2e_r128_vis200000 topk 0-ULP");
+                require_same(b1.mask, b0.mask, "G4_200K_L20_e2e_r128_vis200000 mask 0-ULP");
+                require_same(*b1.blocks, *b0.blocks, "G4_200K_L20_e2e_r128_vis200000 blocks 0-ULP");
+            });
+    }
+
+    for (size_t i = 3; i < rank_cells.size(); ++i) run_rank_cell(rank_cells[i]);
+}
+
 // Strict 0-ULP regression for wide M32_BK128 NAX scoring and packed_ushort4 rank histogram selection.
 void test_prefill_m32_and_vec4_parity() {
     auto cfg = Config::production_40();
@@ -3771,6 +4062,17 @@ void bench_compact_cone_tile() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--bench-prefill-ranks") {
+        try {
+            require_true(mx::metal::is_nax_available(), "benchmark needs a NAX GPU");
+            mx::set_default_device(mx::Device::gpu);
+            bench_prefill_ranks_refine();
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "prefill rank refine benchmark FAILED: %s\n", e.what());
+            return 1;
+        }
+    }
     if (argc == 4 && std::string_view(argv[1]) == "--bench-prefill-ranks") {
         try {
             require_true(mx::metal::is_nax_available(), "benchmark needs a NAX GPU");
@@ -3869,6 +4171,7 @@ int main(int argc, char** argv) {
         test_prefill_rank_selection();
         test_prefill_m32_and_vec4_parity();
         test_prefill_rank_capture();
+        test_prefill_rank16_refine_bin();
         test_shortlist_capture();
         test_ordered_shard_merge_and_fused_ranked_ids();
         if (ranks_only) return 0;
