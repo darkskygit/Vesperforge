@@ -1,3 +1,4 @@
+#include "flash_prefill_pipeline.hpp"
 #include "glm53.hpp"
 #include "qwen35.hpp"
 #include "session_transaction.hpp"
@@ -43,7 +44,9 @@ static_assert(attention_detail::index_bank_capacity(16384, 1048576) == 16384);
 static_assert(attention_detail::index_bank_capacity(16385, 1048576) == 32768);
 static_assert(attention_detail::index_bank_capacity(49152, 1048576) == 49152);
 static_assert(attention_detail::index_bank_capacity(50000, 1048576) == 65536);
-static_assert(attention_detail::index_bank_capacity(245760, 1048576) == 245760);
+static_assert(attention_detail::index_bank_capacity(131071, 1048576) == 131072);
+static_assert(attention_detail::index_bank_capacity(131072, 1048576) == 262144);
+static_assert(attention_detail::index_bank_capacity(245760, 1048576) == 262144);
 static_assert(attention_detail::index_bank_capacity(245761, 1048576) == 262144);
 static_assert(attention_detail::index_bank_capacity(262144, 1048576) == 262144);
 static_assert(attention_detail::index_bank_capacity(16385, limit) == 16416);
@@ -51,6 +54,38 @@ static_assert(attention_detail::index_bank_capacity(1, 100) == 25);
 static_assert(attention_detail::index_bank_capacity(30, 100) == 30);
 static_assert(attention_detail::index_bank_capacity(16385, 0) == 32768);
 static_assert(attention_detail::index_bank_capacity(245761, 0) == 262144);
+
+constexpr uint64_t kGiB = 1ull << 30;
+constexpr int kMaxInt = std::numeric_limits<int>::max();
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 0) == 262144);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 24 * kGiB) == 262144);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 35 * kGiB) == 262144);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 36 * kGiB) == 524288);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 48 * kGiB) == 524288);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 127 * kGiB) == 524288);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 128 * kGiB) == kMaxInt);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 192 * kGiB) == kMaxInt);
+static_assert(attention_detail::kv_eager_release_min_capacity(0, 24 * kGiB) == kMaxInt);
+static_assert(attention_detail::kv_eager_release_min_capacity(0, 48 * kGiB) == kMaxInt);
+static_assert(attention_detail::kv_eager_release_min_capacity(0, 192 * kGiB) == kMaxInt);
+static_assert(attention_detail::kv_eager_release_min_capacity(1, 24 * kGiB) == 65536);
+static_assert(attention_detail::kv_eager_release_min_capacity(1, 48 * kGiB) == 65536);
+static_assert(attention_detail::kv_eager_release_min_capacity(1, 192 * kGiB) == 65536);
+
+static_assert(attention_detail::index_eager_release_min_blocks(-1, 0) == 16384);
+static_assert(attention_detail::index_eager_release_min_blocks(-1, 24 * kGiB) == 16384);
+static_assert(attention_detail::index_eager_release_min_blocks(-1, 35 * kGiB) == 16384);
+static_assert(attention_detail::index_eager_release_min_blocks(-1, 36 * kGiB) == kMaxInt);
+static_assert(attention_detail::index_eager_release_min_blocks(-1, 48 * kGiB) == kMaxInt);
+static_assert(attention_detail::index_eager_release_min_blocks(-1, 127 * kGiB) == kMaxInt);
+static_assert(attention_detail::index_eager_release_min_blocks(-1, 128 * kGiB) == kMaxInt);
+static_assert(attention_detail::index_eager_release_min_blocks(-1, 192 * kGiB) == kMaxInt);
+static_assert(attention_detail::index_eager_release_min_blocks(0, 24 * kGiB) == kMaxInt);
+static_assert(attention_detail::index_eager_release_min_blocks(0, 48 * kGiB) == kMaxInt);
+static_assert(attention_detail::index_eager_release_min_blocks(0, 192 * kGiB) == kMaxInt);
+static_assert(attention_detail::index_eager_release_min_blocks(1, 24 * kGiB) == 16384);
+static_assert(attention_detail::index_eager_release_min_blocks(1, 48 * kGiB) == 16384);
+static_assert(attention_detail::index_eager_release_min_blocks(1, 192 * kGiB) == 16384);
 
 Array stock_grow(const Array& old, const Array& block, int past, int capacity) {
     auto prefix = attention_detail::kv_prefix(old, past);
@@ -248,7 +283,11 @@ struct ScopedIndexGrowEnv {
         if (const char* cur = std::getenv("VESPERFORGE_QSA_FUSED_INDEX_GROW")) {
             prior = cur;
         }
-        setenv("VESPERFORGE_QSA_FUSED_INDEX_GROW", value, 1);
+        if (value) {
+            setenv("VESPERFORGE_QSA_FUSED_INDEX_GROW", value, 1);
+        } else {
+            unsetenv("VESPERFORGE_QSA_FUSED_INDEX_GROW");
+        }
     }
     ~ScopedIndexGrowEnv() {
         if (prior) {
@@ -642,17 +681,21 @@ void check_kv_fused_grow_three_state() {
     }
 
     // 3. Three-state large_replacement, fused hit count, eager eval, and 0-ULP parity
-    // across capacity in {65536, 131072, 262144}.
+    // across capacity in {65536, 131072, 262144, 524288}.
     struct GrowCase {
         int past;
         int expected_cap;
-        bool expect_auto;
+        bool expect_fused_auto;
+        bool expect_eager_auto;
     };
+    const int eager_min = attention_detail::kv_eager_release_min_capacity(
+        -1, attention_detail::kv_grow_working_set_bytes());
     constexpr int heads = 1, dim = 8, max_cap = 1048576;
-    const std::array<GrowCase, 3> cases{{
-        {32768, 65536, false},
-        {65536, 131072, false},
-        {196608, 262144, true},
+    const std::array<GrowCase, 4> cases{{
+        {32768, 65536, false, 65536 >= eager_min},
+        {65536, 131072, false, 131072 >= eager_min},
+        {196608, 262144, true, 262144 >= eager_min},
+        {458752, 524288, true, 524288 >= eager_min},
     }};
 
     std::vector<uint16_t> block_bits{0x7fc7, 0x7f80, 0xff80, 0x8000,
@@ -667,7 +710,7 @@ void check_kv_fused_grow_three_state() {
         seed = mx::slice_update(seed, block, {0, 0, 0}, {heads, 1, dim});
         mx::eval(seed);
 
-        auto run_mode = [&](const char* env_val, bool expect_active) {
+        auto run_mode = [&](const char* env_val, bool expect_fused, bool expect_eager) {
             ScopedKvFusedGrowEnv env(env_val);
 
             // Out-param large_replacement path.
@@ -680,8 +723,8 @@ void check_kv_fused_grow_three_state() {
                 attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed);
             assert(buf_flag->shape(1) == c.expected_cap);
             assert(prefix.shape(1) == c.past + 1);
-            assert(hits_flag == (expect_active ? 1u : 0u));
-            assert(large_replacement == expect_active);
+            assert(hits_flag == (expect_fused ? 1u : 0u));
+            assert(large_replacement == expect_eager);
 
             // Direct mx::eval path (large_replacement == nullptr).
             std::optional<Array> buf_direct = seed;
@@ -691,8 +734,8 @@ void check_kv_fused_grow_three_state() {
                 attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed);
             const bool eager = buf_direct->is_available() && !buf_direct->has_primitive();
             assert(buf_direct->shape(1) == c.expected_cap);
-            assert(hits_direct == (expect_active ? 1u : 0u));
-            assert(eager == expect_active);
+            assert(hits_direct == (expect_fused ? 1u : 0u));
+            assert(eager == expect_eager);
 
             Array out = *buf_flag;
             mx::eval(out, *buf_direct);
@@ -700,11 +743,129 @@ void check_kv_fused_grow_three_state() {
             return out;
         };
 
-        auto out_0 = run_mode("0", false);
-        auto out_1 = run_mode("1", true);
-        auto out_auto = run_mode(nullptr, c.expect_auto);
+        auto out_0 = run_mode("0", false, false);
+        auto out_1 = run_mode("1", true, true);
+        auto out_auto = run_mode(nullptr, c.expect_fused_auto, c.expect_eager_auto);
         assert(glm_g6::same_bits(out_1, out_0));
         assert(glm_g6::same_bits(out_auto, out_0));
+    }
+
+    // 4. Pooled index growth activates the fused single-pass kernel at 16384 blocks (64K tokens)
+    // in auto mode and preserves exact IEEE bit patterns.
+    {
+        constexpr int D = attention_detail::index_head_dim;
+        constexpr int start_blocks = 8192;
+        constexpr int add_blocks = 8192;
+        std::vector<uint16_t> special_row(D, 0x3f80);
+        special_row[0] = 0x7fc7;
+        special_row[1] = 0x7fe1;
+        special_row[2] = 0x8000;
+        special_row[3] = 0x7f80;
+        special_row[4] = 0xff80;
+        auto special = mx::contiguous(
+            mx::view(Array(special_row.begin(), {1, D}, mx::uint16), mx::bfloat16));
+        auto seed = mx::contiguous(mx::full({start_blocks, D}, Array(1.25f), mx::bfloat16));
+        seed = mx::slice_update(seed, special, {0, 0}, {1, D});
+        auto add = mx::contiguous(mx::full({add_blocks, D}, Array(-0.75f), mx::bfloat16));
+        add = mx::slice_update(add, special, {0, 0}, {1, D});
+        mx::eval(seed, add);
+
+        const int idx_eager_min = attention_detail::index_eager_release_min_blocks(
+            -1, attention_detail::kv_grow_working_set_bytes());
+        AttentionCache auto_cache;
+        auto_cache.max_capacity = max_cap;
+        auto_cache.index_keys = seed;
+        auto_cache.index_bank_rows = start_blocks;
+        {
+            ScopedIndexGrowEnv env(nullptr);
+            ScopedKvFusedGrowEnv kv_env(nullptr);
+            attention_detail::kv_grow_fused_hits.store(0, std::memory_order_relaxed);
+            attention_detail::append_pooled_index(auto_cache, add, true);
+            assert(auto_cache.index_keys->shape(0) == 16384);
+            assert(auto_cache.index_bank_rows == 16384);
+            assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 1u);
+            const bool eager =
+                auto_cache.index_keys->is_available() && !auto_cache.index_keys->has_primitive();
+            assert(eager == (16384 >= idx_eager_min));
+        }
+
+        AttentionCache stock_cache;
+        stock_cache.max_capacity = max_cap;
+        stock_cache.index_keys = seed;
+        stock_cache.index_bank_rows = start_blocks;
+        {
+            ScopedIndexGrowEnv env("0");
+            attention_detail::append_pooled_index(stock_cache, add, true);
+        }
+        assert(glm_g6::same_bits(attention_detail::index_prefix(auto_cache),
+                                 attention_detail::index_prefix(stock_cache)));
+    }
+
+    // 5. Multi-layer flash_prefill_pipeline 0-ULP parity across KV and index growth.
+    {
+        constexpr int num_layers = 4;
+        constexpr int kv_h = 2, kv_d = 16, idx_d = attention_detail::index_head_dim;
+        constexpr int past_tok = 65536, chunk_tok = 64;
+        constexpr int past_blk = past_tok / attention_detail::block_size;
+        constexpr int chunk_blk = chunk_tok / attention_detail::block_size;
+
+        auto make_kv_seed = [&](int layer) {
+            return mx::contiguous(
+                mx::full({kv_h, past_tok, kv_d}, Array(float(layer + 1) * 0.25f), mx::bfloat16));
+        };
+        auto make_idx_seed = [&](int layer) {
+            return mx::contiguous(
+                mx::full({past_blk, idx_d}, Array(float(layer + 1) * 0.5f), mx::bfloat16));
+        };
+        auto k_add = mx::contiguous(mx::full({kv_h, chunk_tok, kv_d}, Array(-1.5f), mx::bfloat16));
+        auto v_add = mx::contiguous(mx::full({kv_h, chunk_tok, kv_d}, Array(2.25f), mx::bfloat16));
+        auto idx_add = mx::contiguous(mx::full({chunk_blk, idx_d}, Array(0.75f), mx::bfloat16));
+        mx::eval(k_add, v_add, idx_add);
+
+        auto run_pipeline = [&](const char* kv_env, const char* idx_env) {
+            ScopedKvFusedGrowEnv e1(kv_env);
+            ScopedIndexGrowEnv e2(idx_env);
+            std::vector<AttentionCache> caches(num_layers);
+            for (int l = 0; l < num_layers; ++l) {
+                caches[l].max_capacity = max_cap;
+                caches[l].keys = make_kv_seed(l);
+                caches[l].values = make_kv_seed(l);
+                caches[l].kv_length = past_tok;
+                caches[l].index_keys = make_idx_seed(l);
+                caches[l].index_bank_rows = past_blk;
+                mx::eval(*caches[l].keys, *caches[l].values, *caches[l].index_keys);
+            }
+            flash_prefill_pipeline::Pipeline pipe;
+            Array hidden = mx::zeros({chunk_tok, kv_d}, mx::bfloat16);
+            for (int l = 0; l < num_layers; ++l) {
+                Array k = k_add, v = v_add;
+                attention_detail::append_attention_kv(caches[l], k, v, past_tok, true);
+                caches[l].kv_length = past_tok + chunk_tok;
+                attention_detail::append_pooled_index(caches[l], idx_add, true);
+                pipe.keep(caches[l].keys);
+                pipe.keep(caches[l].values);
+                pipe.keep(caches[l].index_keys);
+                hidden = hidden + mx::sum(mx::slice(k, {0, past_tok, 0},
+                                                    {kv_h, past_tok + chunk_tok, kv_d}),
+                                          0);
+            }
+            pipe.submit(hidden);
+            pipe.fence();
+            return caches;
+        };
+
+        auto auto_caches = run_pipeline(nullptr, nullptr);
+        auto stock_caches = run_pipeline("0", "0");
+        for (int l = 0; l < num_layers; ++l) {
+            assert(glm_g6::same_bits(
+                attention_detail::kv_prefix(*auto_caches[l].keys, past_tok + chunk_tok),
+                attention_detail::kv_prefix(*stock_caches[l].keys, past_tok + chunk_tok)));
+            assert(glm_g6::same_bits(
+                attention_detail::kv_prefix(*auto_caches[l].values, past_tok + chunk_tok),
+                attention_detail::kv_prefix(*stock_caches[l].values, past_tok + chunk_tok)));
+            assert(glm_g6::same_bits(attention_detail::index_prefix(auto_caches[l]),
+                                     attention_detail::index_prefix(stock_caches[l])));
+        }
     }
 }
 }  // namespace

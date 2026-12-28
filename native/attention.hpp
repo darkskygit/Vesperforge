@@ -1701,17 +1701,42 @@ inline Array gated_delta(const Weights& weights, const std::string& prefix,
         ? mx::depends({projected}, {*cache.conv_tail})[0] : projected;
 }
 
-inline Array kv_grow_append(const std::optional<Array>& old, const Array& block, int past,
-                            int capacity);
+inline uint64_t kv_grow_working_set_bytes();
 
-// Set VESPERFORGE_QSA_FUSED_INDEX_GROW=0 to fall back to stock index bank allocation.
-inline bool fused_index_grow_enabled() {
+inline Array kv_grow_append(const std::optional<Array>& old, const Array& block, int past,
+                            int capacity, int min_auto_capacity = 262144,
+                            int mode_override = -2);
+
+// Set VESPERFORGE_QSA_FUSED_INDEX_GROW=0 to fall back to stock index bank allocation,
+// or =1 to force fused growth and eager per-layer release at >= 16384 blocks.
+inline int fused_index_grow_mode() {
     const auto* value = std::getenv("VESPERFORGE_QSA_FUSED_INDEX_GROW");
-    return !value || std::string_view(value) != "0";
+    if (!value || value[0] == '\0') {
+        return -1;
+    }
+    if (value[0] == '0' && value[1] == '\0') {
+        return 0;
+    }
+    if (value[0] == '1' && value[1] == '\0') {
+        return 1;
+    }
+    return -1;
+}
+
+inline bool fused_index_grow_enabled() {
+    return fused_index_grow_mode() != 0;
+}
+
+inline constexpr int index_eager_release_min_blocks(int mode, uint64_t working_set_bytes) {
+    constexpr uint64_t gib = 1ull << 30;
+    if (mode == 0) return std::numeric_limits<int>::max();
+    if (mode > 0) return 16384;
+    if (working_set_bytes == 0 || working_set_bytes < 36ull * gib) return 16384;
+    return std::numeric_limits<int>::max();
 }
 
 // Grow pooled index banks by powers of two from 256 to 16384 blocks (64K tokens), then in
-// fixed 16384-block slabs clamped to max_capacity blocks when bounded.
+// fixed 16384-block slabs, jumping directly to max_capacity blocks when within one doubling.
 inline constexpr int index_bank_capacity(int end, int max_capacity) {
     constexpr int min_blocks = 256;
     constexpr uint64_t slab_blocks = 16384;
@@ -1722,7 +1747,7 @@ inline constexpr int index_bank_capacity(int end, int max_capacity) {
     if (max_capacity > 0) {
         const uint64_t limit_blocks =
             static_cast<uint64_t>(std::max(end, (max_capacity - 1) / block_size + 1));
-        if (growth > limit_blocks) {
+        if (growth >= limit_blocks || limit_blocks <= 2ull * safe_end) {
             return static_cast<int>(limit_blocks);
         }
     }
@@ -1752,17 +1777,20 @@ inline void append_pooled_index(AttentionCache& cache, const Array& pooled, bool
     }
     const int end = start + pooled.shape(0);
     if (!cache.index_keys || !cache.index_bank_rows || cache.index_keys->shape(0) < end) {
-        if (fused_index_grow_enabled()) {
+        const int idx_mode = fused_index_grow_mode();
+        if (idx_mode != 0) {
             const int capacity = index_bank_capacity(end, cache.max_capacity);
             const bool replacing = cache.index_keys.has_value();
             std::optional<Array> old;
             if (start > 0) {
                 old = mx::expand_dims(*cache.index_keys, 0);
             }
-            auto grown = kv_grow_append(old, mx::expand_dims(block, 0), start, capacity);
+            auto grown = kv_grow_append(old, mx::expand_dims(block, 0), start, capacity,
+                                        16384, idx_mode);
             cache.index_keys = mx::squeeze(std::move(grown), 0);
-            // Retire the old bank before advancing to the next layer.
-            if (replacing && capacity >= 16384 && mx::default_device() == mx::Device::gpu) {
+            // Retire the old bank before advancing to the next layer when memory is tight.
+            if (replacing && mx::default_device() == mx::Device::gpu &&
+                capacity >= index_eager_release_min_blocks(idx_mode, kv_grow_working_set_bytes())) {
                 mx::eval(*cache.index_keys);
             }
             ++qsa_singleton::bank_grows;
@@ -2700,10 +2728,36 @@ inline bool is_exclusive_contiguous_block(const Array& block) {
 
 // Set VESPERFORGE_KV_FUSED_GROW=0 to disable fused KV cache growth and per-layer release.
 // Set VESPERFORGE_KV_FUSED_GROW=1 to force fused growth on every resize and per-layer
-// release at capacity >= 65536. Unset (-1, auto) enables fused growth and per-layer
-// release only when target capacity reaches >= 262144 rows, keeping <= 200K contexts
-// on the lazy stock growth path without per-layer mx::eval drains.
+// release at capacity >= 65536. Unset (-1, auto) enables fused growth at >= 262144 rows
+// and gates per-layer release by GPU working set size.
 inline std::atomic<uint64_t> kv_grow_fused_hits{0};
+
+inline uint64_t kv_grow_working_set_bytes() {
+    static const uint64_t bytes = []() -> uint64_t {
+        try {
+            if (!mx::metal::is_available()) {
+                return 0;
+            }
+            const auto& info = mx::device_info(mx::Device::gpu);
+            const auto it = info.find("max_recommended_working_set_size");
+            if (it == info.end()) {
+                return 0;
+            }
+            return std::visit(
+                [](const auto& value) -> uint64_t {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+                        return static_cast<uint64_t>(value);
+                    }
+                    return 0;
+                },
+                it->second);
+        } catch (...) {
+            return 0;
+        }
+    }();
+    return bytes;
+}
 
 inline int kv_fused_grow_mode() {
     const char* flag = std::getenv("VESPERFORGE_KV_FUSED_GROW");
@@ -2719,20 +2773,30 @@ inline int kv_fused_grow_mode() {
     return -1;
 }
 
-inline bool kv_fused_grow_active(int capacity) {
-    const int mode = kv_fused_grow_mode();
+inline bool kv_fused_grow_active(int capacity, int min_auto_capacity = 262144,
+                                 int mode_override = -2) {
+    const int mode = (mode_override == -2) ? kv_fused_grow_mode() : mode_override;
     if (mode == 0) {
         return false;
     }
     if (mode == 1) {
         return true;
     }
-    return capacity >= 262144;
+    return capacity >= min_auto_capacity;
+}
+
+inline constexpr int kv_eager_release_min_capacity(int mode, uint64_t working_set_bytes) {
+    constexpr uint64_t gib = 1ull << 30;
+    if (mode == 0) return std::numeric_limits<int>::max();
+    if (mode > 0) return 65536;
+    if (working_set_bytes == 0 || working_set_bytes < 36ull * gib) return 262144;
+    if (working_set_bytes < 128ull * gib) return 524288;
+    return std::numeric_limits<int>::max();
 }
 
 // Copy the active prefix and new block, and initialize the unused tail in one pass.
 inline Array kv_grow_append(const std::optional<Array>& old, const Array& block, int past,
-                            int capacity) {
+                            int capacity, int min_auto_capacity, int mode_override) {
     const int heads = block.shape(0), rows = block.shape(1), dim = block.shape(2);
     if (kv_zero_copy_first_chunk_enabled() && !old && past == 0 && rows == capacity &&
         is_exclusive_contiguous_block(block)) {
@@ -2740,7 +2804,8 @@ inline Array kv_grow_append(const std::optional<Array>& old, const Array& block,
     }
     const mx::Shape shape{heads, capacity, dim};
     const auto dtype = block.dtype();
-    if (kv_fused_grow_active(capacity) && mx::default_device() == mx::Device::gpu &&
+    if (kv_fused_grow_active(capacity, min_auto_capacity, mode_override) &&
+        mx::default_device() == mx::Device::gpu &&
         block.size() >= 8 && (!old || (old->size() >= 8 && old->dtype() == dtype)) &&
         (block.itemsize() == 2 || block.itemsize() == 4)) {
         kv_grow_fused_hits.fetch_add(1, std::memory_order_relaxed);
@@ -2812,9 +2877,10 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
         const int capacity = kv_capacity(end, max_capacity);
         const bool replacing = buffer.has_value();
         buffer = kv_grow_append(buffer, block, past, capacity);
-        // Retire the old allocation before advancing to the next layer.
-        if (replacing && capacity >= 65536 && mx::default_device() == mx::Device::gpu &&
-            kv_fused_grow_active(capacity)) {
+        // Retire the old allocation before advancing to the next layer when memory is tight.
+        if (replacing && mx::default_device() == mx::Device::gpu &&
+            capacity >= kv_eager_release_min_capacity(kv_fused_grow_mode(),
+                                                      kv_grow_working_set_bytes())) {
             if (large_replacement) *large_replacement = true;
             else mx::eval(*buffer);
         }
