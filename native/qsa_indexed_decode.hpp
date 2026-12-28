@@ -571,10 +571,10 @@ inline array launch_single_pass(const array& q, const array& k, const array& v, 
                    std::nullopt, false, {})[0];
 }
 
-// Read VESPERFORGE_QSA_INDEXED_DECODE_2PASS_FAST=0 to fall back to the vendored two-pass kernels.
+// Set VESPERFORGE_QSA_INDEXED_DECODE_2PASS_FAST=1 to opt into the shared-KV two-pass kernels.
 inline bool two_pass_fast_enabled() {
     const auto* flag = std::getenv("VESPERFORGE_QSA_INDEXED_DECODE_2PASS_FAST");
-    return !flag || std::string_view(flag) != "0";
+    return flag && std::string_view(flag) == "1";
 }
 
 inline constexpr auto two_pass_shared_partials_header = R"metal(

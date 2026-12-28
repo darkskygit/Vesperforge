@@ -1837,7 +1837,7 @@ void check_flash_batch_qsa_two_pass() {
     namespace qid = vf::qsa_indexed_decode;
     {
         ScopedTwoPassFastEnv env_default(nullptr);
-        CHECK(fb::two_pass_fast_enabled(), "two-pass fast path should be enabled by default");
+        CHECK(!fb::two_pass_fast_enabled(), "two-pass fast path should be disabled by default");
         ScopedTwoPassFastEnv env_on("1");
         CHECK(fb::two_pass_fast_enabled(), "VESPERFORGE_FLASH_BATCH_QSA_2PASS_FAST=1 must enable fast path");
         ScopedTwoPassFastEnv env_off("0");
