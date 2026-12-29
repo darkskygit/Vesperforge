@@ -3,14 +3,17 @@
 
 use std::error::Error;
 use std::ffi::{CString, OsStr, c_char, c_void};
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 
 use serde::Deserialize;
 
 use crate::h3_cond::TOKEN_TAG_TEXT;
+use crate::weight_digest::{CHUNK_BYTES, StreamHasher};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -247,6 +250,18 @@ pub struct H3ImageReceipt {
 }
 
 #[repr(C)]
+struct NativeH3ShardIdentity {
+    name: *const c_char,
+    device: u64,
+    inode: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[repr(C)]
 struct NativeH3RunRequest {
     text_encoder: *const c_char,
     transformer: *const c_char,
@@ -263,6 +278,204 @@ struct NativeH3RunRequest {
     width: i32,
     height: i32,
     seed: u64,
+    adaln_cache_dir: *const c_char,
+    adaln_weight_digest: *const u8,
+    adaln_shards: *const NativeH3ShardIdentity,
+    adaln_shard_count: usize,
+}
+
+const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct H3ShardSnapshot {
+    pub(crate) name: CString,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: i64,
+    pub(crate) ctime_sec: i64,
+    pub(crate) ctime_nsec: i64,
+}
+
+impl H3ShardSnapshot {
+    fn from_metadata(name: CString, meta: &fs::Metadata) -> Self {
+        Self {
+            name,
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+/// Set `VESPERFORGE_H3_ADALN_CACHE=0` to disable in-memory and on-disk H3 AdaLN
+/// table caching for A/B runs.
+fn h3_adaln_cache_enabled() -> bool {
+    parse_adaln_cache_flag(std::env::var_os("VESPERFORGE_H3_ADALN_CACHE").as_deref())
+}
+
+fn parse_adaln_cache_flag(value: Option<&OsStr>) -> bool {
+    !matches!(value, Some(raw) if raw == OsStr::new("0"))
+}
+
+fn collect_safetensors_shards(path: &Path) -> io::Result<Vec<PathBuf>> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("H3 DiT path does not exist: {}", path.display()),
+        ));
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let candidate = entry.path();
+        if candidate.is_file() && candidate.extension() == Some(OsStr::new("safetensors")) {
+            files.push(candidate);
+        }
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    if files.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("No .safetensors files found in {}", path.display()),
+        ));
+    }
+    Ok(files)
+}
+
+/// Computes a content digest over the H3 DiT `.safetensors` shard headers and
+/// tensor payloads, returning both the 32-byte digest and the exact POSIX
+/// identity snapshot of each hashed shard.
+pub(crate) fn h3_transformer_weight_digest_with_shards(
+    transformer: &Path,
+    cache_dir: Option<&Path>,
+) -> io::Result<([u8; 32], Vec<H3ShardSnapshot>)> {
+    let shards = collect_safetensors_shards(transformer)?;
+    let mut opened = Vec::with_capacity(shards.len());
+    let mut snapshots = Vec::with_capacity(shards.len());
+    let mut header_blobs = Vec::with_capacity(shards.len());
+    let mut sizes = Vec::with_capacity(shards.len());
+    let mut data_starts = Vec::with_capacity(shards.len());
+
+    for shard_path in &shards {
+        let file = File::open(shard_path)?;
+        let meta = file.metadata()?;
+        let size = meta.len();
+        if size < 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Truncated safetensors shard {}", shard_path.display()),
+            ));
+        }
+        let file_name = shard_path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Missing file name for {}", shard_path.display()),
+            )
+        })?;
+        let c_name = CString::new(file_name.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("NUL byte in shard name {}", shard_path.display()),
+            )
+        })?;
+        let mut header_len_buf = [0u8; 8];
+        file.read_exact_at(&mut header_len_buf, 0)?;
+        let header_len = u64::from_le_bytes(header_len_buf);
+        if header_len == 0
+            || header_len > MAX_SAFETENSORS_HEADER_BYTES
+            || header_len > size.saturating_sub(8)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid safetensors header in {}", shard_path.display()),
+            ));
+        }
+        let header_len_usize = usize::try_from(header_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Safetensors header too large in {}", shard_path.display()),
+            )
+        })?;
+        let mut json = Vec::new();
+        json.try_reserve_exact(header_len_usize).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("Cannot allocate safetensors header buffer for {}", shard_path.display()),
+            )
+        })?;
+        json.resize(header_len_usize, 0);
+        let mut offset = 8u64;
+        for chunk in json.chunks_mut(CHUNK_BYTES) {
+            file.read_exact_at(chunk, offset)?;
+            offset += chunk.len() as u64;
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&json)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        if !parsed.is_object() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid safetensors header JSON in {}", shard_path.display()),
+            ));
+        }
+        let data_start = 8u64.saturating_add(header_len);
+        snapshots.push(H3ShardSnapshot::from_metadata(c_name, &meta));
+        opened.push(file);
+        header_blobs.push(json);
+        sizes.push(size);
+        data_starts.push(data_start);
+    }
+
+    let spans: Vec<(&File, u64, u64)> = opened
+        .iter()
+        .zip(data_starts.iter().zip(sizes.iter()))
+        .map(|(file, (&start, &end))| (file, start, end))
+        .collect();
+    let payload_digests = crate::weight_digest::digest_files_cancellable(&spans, cache_dir, None)?;
+
+    // Confirm no shard changed while hashing.
+    for (file, snap) in opened.iter().zip(snapshots.iter()) {
+        let after = H3ShardSnapshot::from_metadata(snap.name.clone(), &file.metadata()?);
+        if &after != snap {
+            return Err(io::Error::other("H3 DiT shard changed during weight digest"));
+        }
+    }
+
+    let mut hasher = StreamHasher::new();
+    hasher.update(b"vesperforge/h3-adaln-weights/v1\0");
+    for (((shard_path, header_json), (&size, &data_start)), payload_sha256) in shards
+        .iter()
+        .zip(header_blobs.iter())
+        .zip(sizes.iter().zip(data_starts.iter()))
+        .zip(payload_digests.iter())
+    {
+        let name = shard_path.file_name().unwrap_or_default();
+        hasher.update(name.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&size.to_le_bytes());
+        hasher.update(&(header_json.len() as u64).to_le_bytes());
+        hasher.update(header_json);
+        hasher.update(&data_start.to_le_bytes());
+        hasher.update(&size.to_le_bytes());
+        hasher.update(payload_sha256);
+    }
+    Ok((hasher.finalize(), snapshots))
+}
+
+#[cfg(test)]
+pub(crate) fn h3_transformer_weight_digest(
+    transformer: &Path,
+    cache_dir: Option<&Path>,
+) -> io::Result<[u8; 32]> {
+    h3_transformer_weight_digest_with_shards(transformer, cache_dir).map(|(digest, _)| digest)
 }
 
 unsafe extern "C" {
@@ -354,6 +567,41 @@ impl H3Run {
         let noise_file = request.noise_file.map(c_path).transpose()?;
         let dump_dir = request.dump_stages_dir.map(c_path).transpose()?;
 
+        let (adaln_cache_dir, adaln_weight_digest, adaln_shard_snapshots) = if h3_adaln_cache_enabled() {
+            let root_cache = crate::paths::default_cache_dir()
+                .ok()
+                .filter(|dir| crate::paths::prepare_cache_dir(dir).is_ok());
+            let digest_and_shards =
+                h3_transformer_weight_digest_with_shards(request.transformer, root_cache.as_deref())
+                    .ok();
+            let (digest, shards) = match digest_and_shards {
+                Some((d, s)) => (Some(d), s),
+                None => (None, Vec::new()),
+            };
+            let adaln_dir = root_cache.and_then(|dir| {
+                let sub = dir.join("h3-adaln");
+                crate::paths::prepare_cache_dir(&sub).ok()?;
+                c_path(&sub).ok()
+            });
+            (adaln_dir, digest, shards)
+        } else {
+            (None, None, Vec::new())
+        };
+
+        let native_shards: Vec<NativeH3ShardIdentity> = adaln_shard_snapshots
+            .iter()
+            .map(|s| NativeH3ShardIdentity {
+                name: s.name.as_ptr(),
+                device: s.device,
+                inode: s.inode,
+                size: s.size,
+                mtime_sec: s.mtime_sec,
+                mtime_nsec: s.mtime_nsec,
+                ctime_sec: s.ctime_sec,
+                ctime_nsec: s.ctime_nsec,
+            })
+            .collect();
+
         let native_req = NativeH3RunRequest {
             text_encoder: text_encoder.as_ptr(),
             transformer: transformer.as_ptr(),
@@ -370,6 +618,14 @@ impl H3Run {
             width: request.width,
             height: request.height,
             seed: request.seed,
+            adaln_cache_dir: adaln_cache_dir.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            adaln_weight_digest: adaln_weight_digest.as_ref().map_or(ptr::null(), |d| d.as_ptr()),
+            adaln_shards: if native_shards.is_empty() {
+                ptr::null()
+            } else {
+                native_shards.as_ptr()
+            },
+            adaln_shard_count: native_shards.len(),
         };
 
         let mut raw_run = ptr::null_mut();
@@ -651,5 +907,72 @@ mod tests {
             ..base
         };
         assert!(H3Run::new(&bad_sigmas).is_err());
+    }
+
+    #[test]
+    fn adaln_cache_env_flag_disables_only_on_zero() {
+        assert!(parse_adaln_cache_flag(None));
+        assert!(parse_adaln_cache_flag(Some(OsStr::new(""))));
+        assert!(parse_adaln_cache_flag(Some(OsStr::new("1"))));
+        assert!(!parse_adaln_cache_flag(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn transformer_weight_digest_detects_edit_and_populates_sidecar() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("vf_test_h3_adaln_digest_{pid}"));
+        let _ = fs::remove_dir_all(&root);
+        let shards_dir = root.join("transformer_diffusers");
+        let cache_dir = root.join("cache");
+        fs::create_dir_all(&shards_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let write_shard = |path: &Path, payload: &[u8]| {
+            let header = serde_json::json!({
+                "w": {
+                    "dtype": "U8",
+                    "shape": [payload.len()],
+                    "data_offsets": [0, payload.len()]
+                }
+            })
+            .to_string();
+            let mut bytes = Vec::with_capacity(8 + header.len() + payload.len());
+            bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(payload);
+            fs::write(path, bytes).unwrap();
+        };
+
+        let shard0 = shards_dir.join("model-00001-of-00002.safetensors");
+        let shard1 = shards_dir.join("model-00002-of-00002.safetensors");
+        write_shard(&shard0, &[0x11u8; 64]);
+        write_shard(&shard1, &[0x22u8; 64]);
+
+        let d1 = h3_transformer_weight_digest(&shards_dir, Some(&cache_dir)).unwrap();
+        let d2 = h3_transformer_weight_digest(&shards_dir, Some(&cache_dir)).unwrap();
+        assert_eq!(d1, d2);
+        assert!(cache_dir.join(".vf-weight-digests-v1").is_file());
+
+        // Single-file path also works and differs from the 2-shard directory digest.
+        let single = h3_transformer_weight_digest(&shard0, Some(&cache_dir)).unwrap();
+        assert_ne!(single, d1);
+
+        // Editing one payload byte changes the digest.
+        let mut modified = [0x22u8; 64];
+        modified[31] ^= 0x01;
+        write_shard(&shard1, &modified);
+        let d3 = h3_transformer_weight_digest(&shards_dir, Some(&cache_dir)).unwrap();
+        assert_ne!(d3, d1);
+
+        // Oversized safetensors header_len is rejected before allocation.
+        let bad_header = root.join("oversized.safetensors");
+        let mut bogus = Vec::with_capacity(16);
+        bogus.extend_from_slice(&(MAX_SAFETENSORS_HEADER_BYTES + 1).to_le_bytes());
+        bogus.extend_from_slice(&[0u8; 8]);
+        fs::write(&bad_header, bogus).unwrap();
+        let err = h3_transformer_weight_digest(&bad_header, Some(&cache_dir)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

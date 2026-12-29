@@ -616,11 +616,264 @@ void test_mid_run_cancel_zero_memory() {
     check(true, "free_null_handles_no_crash");
 }
 
+void test_stepped_run_adaln_cache_hit_skips_weights_zero_pixel_diff() {
+    const auto fx = make_fixture("adaln_cache");
+    const std::vector<uint32_t> tokens = {1, 5, 12, 23, 7};
+    const std::vector<int32_t> tags(tokens.size(), 1);
+    const int width = 64;
+    const int height = 64;
+    const uint64_t seed = 42;
+    const auto cache_dir = fx.dir / "adaln_cache";
+    std::array<uint8_t, 32> digest{};
+    for (size_t i = 0; i < digest.size(); ++i) {
+        digest[i] = static_cast<uint8_t>(0x71u + i);
+    }
+
+    auto run_once = [&](const char* cache_dir_cstr,
+                        const uint8_t* digest_ptr,
+                        const H3ShardIdentity* shards_ptr = nullptr,
+                        size_t shard_count = 0) {
+        const H3RunRequest req{
+            .text_encoder = fx.enc_file.c_str(),
+            .transformer = fx.dit_file.c_str(),
+            .vae = fx.vae_file.c_str(),
+            .noise_file = nullptr,
+            .dump_stages_dir = nullptr,
+            .token_ids = tokens.data(),
+            .token_count = tokens.size(),
+            .token_tags = tags.data(),
+            .sigmas = kPddSigmas.data(),
+            .sigma_count = kPddSigmas.size(),
+            .latents_mean = fx.vae_cfg.latents_mean.data(),
+            .latents_std = fx.vae_cfg.latents_std.data(),
+            .width = width,
+            .height = height,
+            .seed = seed,
+            .adaln_cache_dir = cache_dir_cstr,
+            .adaln_weight_digest = digest_ptr,
+            .adaln_shards = shards_ptr,
+            .adaln_shard_count = shard_count,
+        };
+        void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+        char err[256] = {};
+        H3RunStep step{};
+        bool step_ok = true;
+        while (true) {
+            if (vf_h3_run_step(run, &step, err, sizeof(err)) != 0) {
+                step_ok = false;
+                break;
+            }
+            if (step.done) break;
+        }
+        check(step_ok, "adaln_cached_run_step_ok");
+        std::vector<uint8_t> out;
+        if (step_ok) {
+            uint8_t* raw = nullptr;
+            size_t len = 0;
+            const bool took = vf_h3_run_take_rgb8(
+                run, &raw, &len, nullptr, nullptr, nullptr, err, sizeof(err)) == 0;
+            check(took, "adaln_cached_run_take_rgb8_ok");
+            if (took && raw && len > 0) {
+                out.assign(raw, raw + len);
+            }
+            vf_h3_free_u8_buf(raw);
+        }
+        vf_h3_run_free(run);
+        return out;
+    };
+
+    struct LiveShards {
+        std::vector<std::string> names;
+        std::vector<H3ShardIdentity> ids;
+    };
+    auto capture_live_shards = [&]() {
+        LiveShards out;
+        const auto files = vf::StagedCheckpointFiles(fx.dit_file).safetensors_files();
+        out.names.reserve(files.size());
+        out.ids.reserve(files.size());
+        for (const auto& f : files) {
+            out.names.push_back(f.name.string());
+        }
+        for (size_t i = 0; i < files.size(); ++i) {
+            const auto& f = files[i];
+            out.ids.push_back(H3ShardIdentity{
+                .name = out.names[i].c_str(),
+                .device = static_cast<uint64_t>(f.device),
+                .inode = static_cast<uint64_t>(f.inode),
+                .size = static_cast<uint64_t>(f.size),
+                .mtime_sec = static_cast<int64_t>(f.modified.tv_sec),
+                .mtime_nsec = static_cast<int64_t>(f.modified.tv_nsec),
+                .ctime_sec = static_cast<int64_t>(f.changed.tv_sec),
+                .ctime_nsec = static_cast<int64_t>(f.changed.tv_nsec),
+            });
+        }
+        return out;
+    };
+    const auto live_shards = capture_live_shards();
+
+    clear_h3_adaln_memory_cache();
+    reset_h3_adaln_cache_stats();
+    const auto rgb_cold = run_once(
+        cache_dir.c_str(), digest.data(), live_shards.ids.data(), live_shards.ids.size());
+    const auto s_cold = h3_adaln_cache_stats();
+    check(s_cold.misses == 1 && s_cold.disk_writes == 1 &&
+          s_cold.adaln_bytes_loaded > 0 && s_cold.adaln_bytes_skipped == 0,
+          "h3_run_adaln_cold_miss_writes_cache");
+    // Host-only memory cache holds zero live MLX arrays: idle GPU memory must be 0 without clearing cache.
+    check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+          "h3_run_adaln_idle_zero_gpu_memory_after_cold_run");
+
+    reset_h3_adaln_cache_stats();
+    const auto rgb_mem = run_once(
+        cache_dir.c_str(), digest.data(), live_shards.ids.data(), live_shards.ids.size());
+    const auto s_mem = h3_adaln_cache_stats();
+    check(s_mem.memory_hits == 1 && s_mem.disk_hits == 0 &&
+          s_mem.adaln_bytes_loaded == 0 && s_mem.adaln_bytes_skipped == s_cold.adaln_bytes_loaded,
+          "h3_run_adaln_memory_hit_skips_weights");
+    check(rgb_cold == rgb_mem, "h3_run_adaln_memory_hit_zero_pixel_diff");
+    check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+          "h3_run_adaln_idle_zero_gpu_memory_after_mem_hit");
+
+    // Mid-run cancel with active cache entry also leaves zero GPU memory without clearing cache.
+    {
+        const H3RunRequest cancel_req{
+            .text_encoder = fx.enc_file.c_str(),
+            .transformer = fx.dit_file.c_str(),
+            .vae = fx.vae_file.c_str(),
+            .noise_file = nullptr,
+            .dump_stages_dir = nullptr,
+            .token_ids = tokens.data(),
+            .token_count = tokens.size(),
+            .token_tags = tags.data(),
+            .sigmas = kPddSigmas.data(),
+            .sigma_count = kPddSigmas.size(),
+            .latents_mean = fx.vae_cfg.latents_mean.data(),
+            .latents_std = fx.vae_cfg.latents_std.data(),
+            .width = width,
+            .height = height,
+            .seed = seed,
+            .adaln_cache_dir = cache_dir.c_str(),
+            .adaln_weight_digest = digest.data(),
+            .adaln_shards = live_shards.ids.data(),
+            .adaln_shard_count = live_shards.ids.size(),
+        };
+        void* run = create_h3_run_with_configs(cancel_req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+        char err[256] = {};
+        H3RunStep step{};
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0 &&
+              vf_h3_run_step(run, &step, err, sizeof(err)) == 0,
+              "h3_run_adaln_cancel_steps_through_prepare_dit");
+        vf_h3_run_free(run);
+        check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+              "h3_run_adaln_cancel_zero_gpu_memory_without_cache_clear");
+    }
+
+    clear_h3_adaln_memory_cache();
+    reset_h3_adaln_cache_stats();
+    const auto rgb_disk = run_once(
+        cache_dir.c_str(), digest.data(), live_shards.ids.data(), live_shards.ids.size());
+    const auto s_disk = h3_adaln_cache_stats();
+    check(s_disk.memory_hits == 0 && s_disk.disk_hits == 1 &&
+          s_disk.adaln_bytes_loaded == 0 && s_disk.adaln_bytes_skipped == s_cold.adaln_bytes_loaded,
+          "h3_run_adaln_disk_hit_skips_weights");
+    check(rgb_cold == rgb_disk, "h3_run_adaln_disk_hit_zero_pixel_diff");
+    check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+          "h3_run_adaln_idle_zero_gpu_memory_after_disk_hit");
+
+    // Missing shard identity snapshot (nullptr / 0) unconditionally bypasses cache read and write.
+    {
+        reset_h3_adaln_cache_stats();
+        const auto rgb_no_snap = run_once(cache_dir.c_str(), digest.data(), nullptr, 0);
+        const auto s_no_snap = h3_adaln_cache_stats();
+        check(s_no_snap.memory_hits == 0 && s_no_snap.disk_hits == 0 &&
+              s_no_snap.disk_writes == 0 && s_no_snap.adaln_bytes_skipped == 0 &&
+              s_no_snap.adaln_bytes_loaded == s_cold.adaln_bytes_loaded,
+              "h3_run_adaln_missing_shard_snapshot_bypasses_cache");
+        check(rgb_cold == rgb_no_snap, "h3_run_adaln_missing_shard_snapshot_zero_pixel_diff");
+    }
+
+    // Stale shard identity snapshot disables both cache read and cache write.
+    {
+        const std::string shard_name = fx.dit_file.filename().string();
+        const H3ShardIdentity stale_shard{
+            .name = shard_name.c_str(),
+            .device = 0,
+            .inode = 0,
+            .size = 1,
+            .mtime_sec = 0,
+            .mtime_nsec = 0,
+            .ctime_sec = 0,
+            .ctime_nsec = 0,
+        };
+        reset_h3_adaln_cache_stats();
+        const auto rgb_stale = run_once(cache_dir.c_str(), digest.data(), &stale_shard, 1);
+        const auto s_stale = h3_adaln_cache_stats();
+        check(s_stale.memory_hits == 0 && s_stale.disk_hits == 0 &&
+              s_stale.disk_writes == 0 && s_stale.adaln_bytes_skipped == 0 &&
+              s_stale.adaln_bytes_loaded == s_cold.adaln_bytes_loaded,
+              "h3_run_adaln_stale_shard_snapshot_bypasses_cache");
+        check(rgb_cold == rgb_stale, "h3_run_adaln_stale_shard_snapshot_zero_pixel_diff");
+    }
+
+    // Shard replacement before PrepareDit fails without polluting memory or disk cache.
+    {
+        const auto swap_cache_dir = fx.dir / "adaln_swap_cache";
+        std::array<uint8_t, 32> swap_digest{};
+        swap_digest.fill(0x9au);
+        clear_h3_adaln_memory_cache();
+        reset_h3_adaln_cache_stats();
+
+        const H3RunRequest swap_req{
+            .text_encoder = fx.enc_file.c_str(),
+            .transformer = fx.dit_file.c_str(),
+            .vae = fx.vae_file.c_str(),
+            .noise_file = nullptr,
+            .dump_stages_dir = nullptr,
+            .token_ids = tokens.data(),
+            .token_count = tokens.size(),
+            .token_tags = tags.data(),
+            .sigmas = kPddSigmas.data(),
+            .sigma_count = kPddSigmas.size(),
+            .latents_mean = fx.vae_cfg.latents_mean.data(),
+            .latents_std = fx.vae_cfg.latents_std.data(),
+            .width = width,
+            .height = height,
+            .seed = seed,
+            .adaln_cache_dir = swap_cache_dir.c_str(),
+            .adaln_weight_digest = swap_digest.data(),
+            .adaln_shards = live_shards.ids.data(),
+            .adaln_shard_count = live_shards.ids.size(),
+        };
+        void* run = create_h3_run_with_configs(swap_req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+        char err[256] = {};
+        H3RunStep step{};
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "h3_run_adaln_swap_encode_ok");
+        const auto replacement = fx.dir / "dit_replacement.safetensors";
+        std::filesystem::copy_file(fx.dit_file, replacement);
+        std::filesystem::rename(replacement, fx.dit_file);
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) != 0,
+              "h3_run_adaln_swap_prepare_dit_fails");
+        vf_h3_run_free(run);
+
+        const auto s_swap = h3_adaln_cache_stats();
+        std::vector<float> unique_ts;
+        for (size_t k = 0; k + 1 < kPddSigmas.size(); ++k) {
+            unique_ts.push_back(1.0f - kPddSigmas[k]);
+        }
+        const auto swap_key = make_h3_adaln_cache_key(swap_digest, unique_ts, fx.dit_cfg);
+        check(s_swap.disk_writes == 0 &&
+              !try_load_h3_adaln_cached(swap_key, swap_cache_dir).has_value(),
+              "h3_run_adaln_swap_failure_does_not_pollute_cache");
+    }
+    clear_h3_adaln_memory_cache();
+}
+
 } // namespace
 
 int main() {
     test_stepped_run_matches_sync_zero_pixel_diff();
     test_diffusers_truncation_boundary();
     test_mid_run_cancel_zero_memory();
+    test_stepped_run_adaln_cache_hit_skips_weights_zero_pixel_diff();
     return failures == 0 ? 0 : 1;
 }

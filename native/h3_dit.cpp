@@ -6,15 +6,21 @@
 #include "metal_kernel.hpp"
 #include "row_contiguous.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace vf::h3 {
@@ -26,6 +32,250 @@ std::atomic<uint64_t> g_h3_gated_residual_rms_adaln_hits{0};
 std::atomic<uint64_t> g_h3_qk_norm_partial_rope_pair_hits{0};
 std::atomic<uint64_t> g_h3_packed_swiglu_hits{0};
 thread_local std::optional<bool> g_h3_rms_adaln_wide_qualified_override;
+
+std::atomic<uint64_t> g_adaln_memory_hits{0};
+std::atomic<uint64_t> g_adaln_disk_hits{0};
+std::atomic<uint64_t> g_adaln_misses{0};
+std::atomic<uint64_t> g_adaln_disk_writes{0};
+std::atomic<uint64_t> g_adaln_disk_rejects{0};
+std::atomic<uint64_t> g_adaln_tensors_loaded{0};
+std::atomic<uint64_t> g_adaln_tensors_skipped{0};
+std::atomic<uint64_t> g_adaln_bytes_loaded{0};
+std::atomic<uint64_t> g_adaln_bytes_skipped{0};
+std::atomic<uint64_t> g_adaln_tmp_seq{0};
+
+struct H3AdalnHostPayload {
+    std::vector<uint16_t> data;
+};
+
+std::mutex g_adaln_cache_mutex;
+std::vector<std::pair<H3AdalnCacheKey, H3AdalnHostPayload>> g_adaln_memory_cache;
+
+constexpr char kH3AdalnCacheMagic[8] = {'V', 'F', 'A', 'D', 'A', 'L', 'N', '1'};
+constexpr uint32_t kH3AdalnCacheVersion = 1;
+constexpr size_t kH3AdalnMemoryCacheMaxEntries = 2;
+
+bool is_h3_adaln_weight_name(std::string_view name, int num_layers) noexcept {
+    if (name == "time_embedder.linear_1.weight" ||
+        name == "time_embedder.linear_1.bias" ||
+        name == "time_embedder.linear_2.weight" ||
+        name == "time_embedder.linear_2.bias" ||
+        name == "norm_out.linear.weight" ||
+        name == "norm_out.linear.bias") {
+        return true;
+    }
+    constexpr std::string_view kPrefix = "transformer_blocks.";
+    if (num_layers <= 0 || name.size() <= kPrefix.size() ||
+        name.compare(0, kPrefix.size(), kPrefix) != 0) {
+        return false;
+    }
+    std::string_view rest = name.substr(kPrefix.size());
+    const size_t dot = rest.find('.');
+    if (dot == std::string_view::npos || dot == 0) {
+        return false;
+    }
+    const std::string_view idx_str = rest.substr(0, dot);
+    if (idx_str.size() > 1 && idx_str[0] == '0') {
+        return false;
+    }
+    int idx = 0;
+    for (char ch : idx_str) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const int digit = ch - '0';
+        if (idx > (num_layers - 1 - digit) / 10) {
+            return false;
+        }
+        idx = idx * 10 + digit;
+    }
+    if (idx < 0 || idx >= num_layers) {
+        return false;
+    }
+    const std::string_view suffix = rest.substr(dot);
+    return suffix == ".adaln_proj.linear.weight" || suffix == ".adaln_proj.linear.bias";
+}
+
+void sha256_update_bytes(CC_SHA256_CTX* ctx, const void* data, size_t len) noexcept {
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    while (len > 0) {
+        const size_t chunk = std::min(len, static_cast<size_t>(std::numeric_limits<CC_LONG>::max()));
+        CC_SHA256_Update(ctx, ptr, static_cast<CC_LONG>(chunk));
+        ptr += chunk;
+        len -= chunk;
+    }
+}
+
+void append_le_u32(std::vector<uint8_t>& dst, uint32_t v) {
+    dst.push_back(static_cast<uint8_t>(v & 0xffu));
+    dst.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+    dst.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+    dst.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+}
+
+uint32_t read_le_u32(const uint8_t* src) noexcept {
+    return static_cast<uint32_t>(src[0]) |
+           (static_cast<uint32_t>(src[1]) << 8) |
+           (static_cast<uint32_t>(src[2]) << 16) |
+           (static_cast<uint32_t>(src[3]) << 24);
+}
+
+bool encode_adaln_cache_header(const H3AdalnCacheKey& key, std::vector<uint8_t>& out) {
+    if (key.num_layers < 0 || key.hidden_size <= 0 || key.time_freq_dim <= 0 ||
+        key.time_hidden_dim <= 0 || key.time_embed_dim <= 0 || key.timestep_bits.empty() ||
+        key.timestep_bits.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+    out.clear();
+    out.reserve(68 + key.timestep_bits.size() * 4);
+    out.insert(out.end(), std::begin(kH3AdalnCacheMagic), std::end(kH3AdalnCacheMagic));
+    append_le_u32(out, kH3AdalnCacheVersion);
+    append_le_u32(out, static_cast<uint32_t>(key.num_layers));
+    append_le_u32(out, static_cast<uint32_t>(key.hidden_size));
+    append_le_u32(out, static_cast<uint32_t>(key.time_freq_dim));
+    append_le_u32(out, static_cast<uint32_t>(key.time_hidden_dim));
+    append_le_u32(out, static_cast<uint32_t>(key.time_embed_dim));
+    append_le_u32(out, static_cast<uint32_t>(key.timestep_bits.size()));
+    out.insert(out.end(), key.weight_digest.begin(), key.weight_digest.end());
+    for (uint32_t bits : key.timestep_bits) {
+        append_le_u32(out, bits);
+    }
+    return true;
+}
+
+bool compute_adaln_payload_sizes(
+    const H3AdalnCacheKey& key,
+    size_t& block_elems_out,
+    size_t& norm_elems_out,
+    size_t& total_payload_bytes_out) noexcept {
+    if (key.num_layers < 0 || key.hidden_size <= 0 || key.timestep_bits.empty()) {
+        return false;
+    }
+    const uint64_t u = static_cast<uint64_t>(key.timestep_bits.size());
+    const uint64_t d = static_cast<uint64_t>(key.hidden_size);
+    const uint64_t layers = static_cast<uint64_t>(key.num_layers);
+    if (u > (std::numeric_limits<uint64_t>::max() / 18ull) ||
+        (u * 18ull) > (std::numeric_limits<uint64_t>::max() / d)) {
+        return false;
+    }
+    const uint64_t block_elems = u * 18ull * d;
+    const uint64_t norm_elems = u * 2ull * d;
+    if (layers > 0 && block_elems > (std::numeric_limits<uint64_t>::max() / layers)) {
+        return false;
+    }
+    const uint64_t total_blocks_elems = layers * block_elems;
+    if (total_blocks_elems > std::numeric_limits<uint64_t>::max() - norm_elems) {
+        return false;
+    }
+    const uint64_t total_elems = total_blocks_elems + norm_elems;
+    if (total_elems > (std::numeric_limits<size_t>::max() / sizeof(uint16_t))) {
+        return false;
+    }
+    block_elems_out = static_cast<size_t>(block_elems);
+    norm_elems_out = static_cast<size_t>(norm_elems);
+    total_payload_bytes_out = static_cast<size_t>(total_elems * sizeof(uint16_t));
+    return true;
+}
+
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ~ScopedFd() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    int release() noexcept {
+        int out = fd;
+        fd = -1;
+        return out;
+    }
+};
+
+bool write_all_fd(int fd, const uint8_t* data, size_t len) noexcept {
+    while (len > 0) {
+        const ssize_t n = ::write(fd, data, len);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        data += static_cast<size_t>(n);
+        len -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool read_all_fd(int fd, uint8_t* data, size_t len) noexcept {
+    while (len > 0) {
+        const ssize_t n = ::read(fd, data, len);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        data += static_cast<size_t>(n);
+        len -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+H3AdalnTable materialize_adaln_table_from_host(
+    const H3AdalnCacheKey& key,
+    const std::vector<uint16_t>& payload_buf,
+    size_t block_elems) {
+    H3AdalnTable table;
+    table.timesteps.reserve(key.timestep_bits.size());
+    for (uint32_t bits : key.timestep_bits) {
+        table.timesteps.push_back(std::bit_cast<float>(bits));
+    }
+    const int u = static_cast<int>(key.timestep_bits.size());
+    const uint16_t* cursor = payload_buf.data();
+    table.blocks.reserve(static_cast<size_t>(key.num_layers));
+    std::vector<Array> to_eval;
+    to_eval.reserve(static_cast<size_t>(key.num_layers) + 1);
+    for (int i = 0; i < key.num_layers; ++i) {
+        Array raw(cursor, {u, 3, 6, key.hidden_size}, mx::uint16);
+        Array bf = mx::view(raw, mx::bfloat16);
+        to_eval.push_back(bf);
+        table.blocks.push_back(std::move(bf));
+        cursor += block_elems;
+    }
+    Array raw_norm(cursor, {u, 2, key.hidden_size}, mx::uint16);
+    table.norm_out = mx::view(raw_norm, mx::bfloat16);
+    to_eval.push_back(table.norm_out);
+    mx::eval(to_eval);
+    mx::synchronize();
+    return table;
+}
+
+void insert_adaln_memory_cache_locked(const H3AdalnCacheKey& key, H3AdalnHostPayload payload) {
+    for (auto it = g_adaln_memory_cache.begin(); it != g_adaln_memory_cache.end(); ++it) {
+        if (it->first == key) {
+            it->second = std::move(payload);
+            if (std::next(it) != g_adaln_memory_cache.end()) {
+                auto entry = std::move(*it);
+                g_adaln_memory_cache.erase(it);
+                g_adaln_memory_cache.push_back(std::move(entry));
+            }
+            return;
+        }
+    }
+    if (g_adaln_memory_cache.size() >= kH3AdalnMemoryCacheMaxEntries) {
+        g_adaln_memory_cache.erase(g_adaln_memory_cache.begin());
+    }
+    g_adaln_memory_cache.emplace_back(key, std::move(payload));
+}
 
 // Set VESPERFORGE_H3_DIT_FUSED=0 to disable fused H3 DiT Metal kernels and
 // compiled SwiGLU for A/B runs.
@@ -883,12 +1133,338 @@ int H3AdalnTable::find_timestep(float t) const {
     throw std::runtime_error("Timestep not found in precomputed H3AdalnTable");
 }
 
-Weights load_h3_dit_weights(const std::filesystem::path& path) {
+bool h3_adaln_cache_enabled() noexcept {
+    // Set VESPERFORGE_H3_ADALN_CACHE=0 to disable in-memory and on-disk AdaLN
+    // table caching for A/B runs.
+    const char* v = std::getenv("VESPERFORGE_H3_ADALN_CACHE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+H3AdalnCacheStats h3_adaln_cache_stats() noexcept {
+    return H3AdalnCacheStats{
+        .memory_hits = g_adaln_memory_hits.load(std::memory_order_relaxed),
+        .disk_hits = g_adaln_disk_hits.load(std::memory_order_relaxed),
+        .misses = g_adaln_misses.load(std::memory_order_relaxed),
+        .disk_writes = g_adaln_disk_writes.load(std::memory_order_relaxed),
+        .disk_rejects = g_adaln_disk_rejects.load(std::memory_order_relaxed),
+        .adaln_tensors_loaded = g_adaln_tensors_loaded.load(std::memory_order_relaxed),
+        .adaln_tensors_skipped = g_adaln_tensors_skipped.load(std::memory_order_relaxed),
+        .adaln_bytes_loaded = g_adaln_bytes_loaded.load(std::memory_order_relaxed),
+        .adaln_bytes_skipped = g_adaln_bytes_skipped.load(std::memory_order_relaxed),
+    };
+}
+
+void reset_h3_adaln_cache_stats() noexcept {
+    g_adaln_memory_hits.store(0, std::memory_order_relaxed);
+    g_adaln_disk_hits.store(0, std::memory_order_relaxed);
+    g_adaln_misses.store(0, std::memory_order_relaxed);
+    g_adaln_disk_writes.store(0, std::memory_order_relaxed);
+    g_adaln_disk_rejects.store(0, std::memory_order_relaxed);
+    g_adaln_tensors_loaded.store(0, std::memory_order_relaxed);
+    g_adaln_tensors_skipped.store(0, std::memory_order_relaxed);
+    g_adaln_bytes_loaded.store(0, std::memory_order_relaxed);
+    g_adaln_bytes_skipped.store(0, std::memory_order_relaxed);
+}
+
+void clear_h3_adaln_memory_cache() noexcept {
+    std::lock_guard<std::mutex> lock(g_adaln_cache_mutex);
+    g_adaln_memory_cache.clear();
+}
+
+H3AdalnCacheKey make_h3_adaln_cache_key(
+    const std::array<uint8_t, 32>& weight_digest,
+    const std::vector<float>& unique_timesteps,
+    const H3DitConfig& cfg) {
+    H3AdalnCacheKey key;
+    key.weight_digest = weight_digest;
+    key.timestep_bits.reserve(unique_timesteps.size());
+    for (float t : unique_timesteps) {
+        key.timestep_bits.push_back(std::bit_cast<uint32_t>(t));
+    }
+    key.num_layers = cfg.num_layers;
+    key.hidden_size = cfg.hidden_size;
+    key.time_freq_dim = cfg.time_freq_dim;
+    key.time_hidden_dim = cfg.time_hidden_dim;
+    key.time_embed_dim = cfg.time_embed_dim;
+    return key;
+}
+
+std::filesystem::path h3_adaln_cache_file_path(
+    const std::filesystem::path& cache_dir,
+    const H3AdalnCacheKey& key) {
+    std::vector<uint8_t> header;
+    if (!encode_adaln_cache_header(key, header)) {
+        return {};
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH]{};
+    CC_SHA256_CTX ctx{};
+    CC_SHA256_Init(&ctx);
+    sha256_update_bytes(&ctx, header.data(), header.size());
+    CC_SHA256_Final(digest, &ctx);
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string name = "adaln-v1-";
+    name.reserve(name.size() + CC_SHA256_DIGEST_LENGTH * 2 + 4);
+    for (uint8_t b : digest) {
+        name.push_back(kHex[b >> 4]);
+        name.push_back(kHex[b & 0x0fu]);
+    }
+    name += ".bin";
+    return cache_dir / name;
+}
+
+std::optional<H3AdalnTable> try_load_h3_adaln_cached(
+    const H3AdalnCacheKey& key,
+    const std::filesystem::path& cache_dir) {
+    if (!h3_adaln_cache_enabled()) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> expected_header;
+    size_t block_elems = 0;
+    size_t norm_elems = 0;
+    size_t payload_bytes = 0;
+    if (!encode_adaln_cache_header(key, expected_header) ||
+        !compute_adaln_payload_sizes(key, block_elems, norm_elems, payload_bytes)) {
+        return std::nullopt;
+    }
+
+    {
+        std::vector<uint16_t> host_copy;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(g_adaln_cache_mutex);
+            for (auto it = g_adaln_memory_cache.begin(); it != g_adaln_memory_cache.end(); ++it) {
+                if (it->first == key &&
+                    it->second.data.size() == payload_bytes / sizeof(uint16_t)) {
+                    host_copy = it->second.data;
+                    if (std::next(it) != g_adaln_memory_cache.end()) {
+                        auto entry = std::move(*it);
+                        g_adaln_memory_cache.erase(it);
+                        g_adaln_memory_cache.push_back(std::move(entry));
+                    }
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (found) {
+            H3AdalnTable table = materialize_adaln_table_from_host(key, host_copy, block_elems);
+            g_adaln_memory_hits.fetch_add(1, std::memory_order_relaxed);
+            return table;
+        }
+    }
+
+    if (!cache_dir.empty()) {
+        const auto path = h3_adaln_cache_file_path(cache_dir, key);
+        if (!path.empty()) {
+            const uint64_t overhead =
+                static_cast<uint64_t>(expected_header.size()) +
+                static_cast<uint64_t>(CC_SHA256_DIGEST_LENGTH);
+            if (static_cast<uint64_t>(payload_bytes) >
+                std::numeric_limits<uint64_t>::max() - overhead) {
+                return std::nullopt;
+            }
+            const uint64_t expected_size = overhead + static_cast<uint64_t>(payload_bytes);
+
+            ScopedFd file(::open(path.c_str(), O_RDONLY | O_NOFOLLOW));
+            if (file.fd < 0) {
+                if (errno == ENOENT) {
+                    g_adaln_misses.fetch_add(1, std::memory_order_relaxed);
+                    return std::nullopt;
+                }
+                g_adaln_disk_rejects.fetch_add(1, std::memory_order_relaxed);
+                return std::nullopt;
+            }
+
+            struct stat st{};
+            if (::fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+                static_cast<uint64_t>(st.st_size) != expected_size) {
+                g_adaln_disk_rejects.fetch_add(1, std::memory_order_relaxed);
+                return std::nullopt;
+            }
+
+            std::vector<uint8_t> header_buf(expected_header.size());
+            if (!read_all_fd(file.fd, header_buf.data(), header_buf.size()) ||
+                std::memcmp(header_buf.data(), expected_header.data(), header_buf.size()) != 0 ||
+                read_le_u32(header_buf.data() + 8) != kH3AdalnCacheVersion ||
+                read_le_u32(header_buf.data() + 12) != static_cast<uint32_t>(key.num_layers) ||
+                read_le_u32(header_buf.data() + 16) != static_cast<uint32_t>(key.hidden_size)) {
+                g_adaln_disk_rejects.fetch_add(1, std::memory_order_relaxed);
+                return std::nullopt;
+            }
+
+            std::vector<uint16_t> payload_buf(payload_bytes / sizeof(uint16_t));
+            if (!read_all_fd(file.fd, reinterpret_cast<uint8_t*>(payload_buf.data()), payload_bytes)) {
+                g_adaln_disk_rejects.fetch_add(1, std::memory_order_relaxed);
+                return std::nullopt;
+            }
+
+            uint8_t stored_digest[CC_SHA256_DIGEST_LENGTH]{};
+            if (!read_all_fd(file.fd, stored_digest, CC_SHA256_DIGEST_LENGTH)) {
+                g_adaln_disk_rejects.fetch_add(1, std::memory_order_relaxed);
+                return std::nullopt;
+            }
+
+            uint8_t actual_digest[CC_SHA256_DIGEST_LENGTH]{};
+            CC_SHA256_CTX ctx{};
+            CC_SHA256_Init(&ctx);
+            sha256_update_bytes(&ctx, header_buf.data(), header_buf.size());
+            sha256_update_bytes(&ctx, payload_buf.data(), payload_bytes);
+            CC_SHA256_Final(actual_digest, &ctx);
+            if (std::memcmp(actual_digest, stored_digest, CC_SHA256_DIGEST_LENGTH) != 0) {
+                g_adaln_disk_rejects.fetch_add(1, std::memory_order_relaxed);
+                return std::nullopt;
+            }
+
+            H3AdalnTable table = materialize_adaln_table_from_host(key, payload_buf, block_elems);
+            {
+                std::lock_guard<std::mutex> lock(g_adaln_cache_mutex);
+                insert_adaln_memory_cache_locked(key, H3AdalnHostPayload{std::move(payload_buf)});
+            }
+            g_adaln_disk_hits.fetch_add(1, std::memory_order_relaxed);
+            return table;
+        }
+    }
+
+    g_adaln_misses.fetch_add(1, std::memory_order_relaxed);
+    return std::nullopt;
+}
+
+bool store_h3_adaln_cached(
+    const H3AdalnCacheKey& key,
+    const H3AdalnTable& table,
+    const std::filesystem::path& cache_dir) {
+    if (!h3_adaln_cache_enabled()) {
+        return false;
+    }
+    std::vector<uint8_t> header;
+    size_t block_elems = 0;
+    size_t norm_elems = 0;
+    size_t payload_bytes = 0;
+    if (!encode_adaln_cache_header(key, header) ||
+        !compute_adaln_payload_sizes(key, block_elems, norm_elems, payload_bytes)) {
+        return false;
+    }
+    const int u = static_cast<int>(key.timestep_bits.size());
+    if (table.timesteps.size() != key.timestep_bits.size() ||
+        table.blocks.size() != static_cast<size_t>(key.num_layers)) {
+        return false;
+    }
+    for (size_t i = 0; i < key.timestep_bits.size(); ++i) {
+        if (std::bit_cast<uint32_t>(table.timesteps[i]) != key.timestep_bits[i]) {
+            return false;
+        }
+    }
+    const mx::Shape expected_block{u, 3, 6, key.hidden_size};
+    const mx::Shape expected_norm{u, 2, key.hidden_size};
+    for (const auto& b : table.blocks) {
+        if (b.dtype() != mx::bfloat16 || b.shape() != expected_block) {
+            return false;
+        }
+    }
+    if (table.norm_out.dtype() != mx::bfloat16 || table.norm_out.shape() != expected_norm) {
+        return false;
+    }
+
+    std::vector<uint16_t> host_payload(payload_bytes / sizeof(uint16_t));
+    {
+        std::vector<Array> raw_blocks;
+        raw_blocks.reserve(table.blocks.size());
+        std::vector<Array> to_eval;
+        to_eval.reserve(table.blocks.size() + 1);
+        for (const auto& b : table.blocks) {
+            Array c = mx::contiguous(mx::view(b, mx::uint16));
+            to_eval.push_back(c);
+            raw_blocks.push_back(std::move(c));
+        }
+        Array raw_norm = mx::contiguous(mx::view(table.norm_out, mx::uint16));
+        to_eval.push_back(raw_norm);
+        mx::eval(to_eval);
+        mx::synchronize();
+
+        uint16_t* dst = host_payload.data();
+        for (const auto& rb : raw_blocks) {
+            std::memcpy(dst, rb.data<uint16_t>(), block_elems * sizeof(uint16_t));
+            dst += block_elems;
+        }
+        std::memcpy(dst, raw_norm.data<uint16_t>(), norm_elems * sizeof(uint16_t));
+    }
+
+    bool disk_ok = true;
+    if (!cache_dir.empty()) {
+        disk_ok = false;
+        const auto final_path = h3_adaln_cache_file_path(cache_dir, key);
+        std::error_code ec;
+        if (!final_path.empty()) {
+            std::filesystem::create_directories(cache_dir, ec);
+            if (!ec) {
+                const pid_t pid = ::getpid();
+                std::filesystem::path tmp_path;
+                int fd = -1;
+                for (int attempt = 0; attempt < 8; ++attempt) {
+                    const uint64_t seq = g_adaln_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+                    tmp_path = cache_dir / (".adaln-v1-" + std::to_string(pid) + "-" + std::to_string(seq) + ".tmp");
+                    fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+                    if (fd >= 0) {
+                        break;
+                    }
+                    if (errno != EEXIST) {
+                        break;
+                    }
+                }
+                if (fd >= 0) {
+                    CC_SHA256_CTX ctx{};
+                    CC_SHA256_Init(&ctx);
+                    sha256_update_bytes(&ctx, header.data(), header.size());
+                    sha256_update_bytes(&ctx, host_payload.data(), payload_bytes);
+                    uint8_t digest[CC_SHA256_DIGEST_LENGTH]{};
+                    CC_SHA256_Final(digest, &ctx);
+
+                    bool ok = write_all_fd(fd, header.data(), header.size()) &&
+                              write_all_fd(fd, reinterpret_cast<const uint8_t*>(host_payload.data()), payload_bytes) &&
+                              write_all_fd(fd, digest, CC_SHA256_DIGEST_LENGTH);
+                    if (::close(fd) != 0) {
+                        ok = false;
+                    }
+                    if (ok) {
+                        std::filesystem::rename(tmp_path, final_path, ec);
+                        if (!ec) {
+                            g_adaln_disk_writes.fetch_add(1, std::memory_order_relaxed);
+                            disk_ok = true;
+                        } else {
+                            ::unlink(tmp_path.c_str());
+                        }
+                    } else {
+                        ::unlink(tmp_path.c_str());
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_adaln_cache_mutex);
+        insert_adaln_memory_cache_locked(key, H3AdalnHostPayload{std::move(host_payload)});
+    }
+    return disk_ok;
+}
+
+Weights load_h3_dit_weights(const std::filesystem::path& path, bool include_adaln, int num_layers) {
     Weights weights;
     for (const auto& shard : collect_shards(path)) {
         auto [tensors, metadata] = mx::load_safetensors(shard.string());
         (void)metadata;
         for (auto& [name, tensor] : tensors) {
+            if (is_h3_adaln_weight_name(name, num_layers)) {
+                const uint64_t nbytes = static_cast<uint64_t>(tensor.nbytes());
+                if (!include_adaln) {
+                    g_adaln_tensors_skipped.fetch_add(1, std::memory_order_relaxed);
+                    g_adaln_bytes_skipped.fetch_add(nbytes, std::memory_order_relaxed);
+                    continue;
+                }
+                g_adaln_tensors_loaded.fetch_add(1, std::memory_order_relaxed);
+                g_adaln_bytes_loaded.fetch_add(nbytes, std::memory_order_relaxed);
+            }
             // Keep BF16 and FP32 weights verbatim without FP32 precasting.
             weights.tensors.emplace(name, std::move(tensor));
         }

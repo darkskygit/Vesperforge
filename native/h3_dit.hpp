@@ -6,6 +6,7 @@
 
 #include "text_weights.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -83,9 +84,63 @@ struct H3AdalnTable {
     int find_timestep(float t) const;
 };
 
+struct H3AdalnCacheKey {
+    std::array<uint8_t, 32> weight_digest{};
+    std::vector<uint32_t> timestep_bits;
+    int num_layers = 0;
+    int hidden_size = 0;
+    int time_freq_dim = 0;
+    int time_hidden_dim = 0;
+    int time_embed_dim = 0;
+
+    bool operator==(const H3AdalnCacheKey&) const = default;
+};
+
+struct H3AdalnCacheStats {
+    uint64_t memory_hits = 0;
+    uint64_t disk_hits = 0;
+    uint64_t misses = 0;
+    uint64_t disk_writes = 0;
+    uint64_t disk_rejects = 0;
+    uint64_t adaln_tensors_loaded = 0;
+    uint64_t adaln_tensors_skipped = 0;
+    uint64_t adaln_bytes_loaded = 0;
+    uint64_t adaln_bytes_skipped = 0;
+};
+
+// Set VESPERFORGE_H3_ADALN_CACHE=0 to disable in-memory and on-disk AdaLN table
+// caching for A/B runs.
+bool h3_adaln_cache_enabled() noexcept;
+H3AdalnCacheStats h3_adaln_cache_stats() noexcept;
+void reset_h3_adaln_cache_stats() noexcept;
+void clear_h3_adaln_memory_cache() noexcept;
+
+H3AdalnCacheKey make_h3_adaln_cache_key(
+    const std::array<uint8_t, 32>& weight_digest,
+    const std::vector<float>& unique_timesteps,
+    const H3DitConfig& cfg = {});
+
+std::filesystem::path h3_adaln_cache_file_path(
+    const std::filesystem::path& cache_dir,
+    const H3AdalnCacheKey& key);
+
+std::optional<H3AdalnTable> try_load_h3_adaln_cached(
+    const H3AdalnCacheKey& key,
+    const std::filesystem::path& cache_dir = {});
+
+bool store_h3_adaln_cached(
+    const H3AdalnCacheKey& key,
+    const H3AdalnTable& table,
+    const std::filesystem::path& cache_dir = {});
+
 // Loads DiT weights from a single .safetensors file or a directory of shards.
-// Keeps BF16 weights in BF16 without FP32 upcasting.
-Weights load_h3_dit_weights(const std::filesystem::path& path);
+// Keeps BF16 weights in BF16 without FP32 upcasting. When include_adaln is
+// false, skips time_embedder, blocks.<0..num_layers>.adaln_proj.linear, and
+// norm_out.linear so cached AdaLN runs avoid loading those weights.
+Weights load_h3_dit_weights(
+    const std::filesystem::path& path,
+    bool include_adaln = true,
+    int num_layers = H3DitConfig{}.num_layers);
 
 // Computes sinusoidal timestep embeddings [U, time_freq_dim] in FP32 with
 // cos first and sin second, without multiplying t by 1000.

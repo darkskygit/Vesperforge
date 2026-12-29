@@ -18,14 +18,19 @@
 #include "h3_dit.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -1134,11 +1139,260 @@ void test_fused_extremes_qnan_strided_and_guards() {
     }
 }
 
+void test_adaln_cache_parity_invalidation_and_benchmark() {
+    const H3DitConfig cfg{
+        .num_layers = 50,
+        .num_refiner_layers = 1,
+        .hidden_size = 128,
+        .num_heads = 2,
+        .head_dim = 128,
+        .ffn_size = 256,
+        .text_dim = 64,
+        .latent_channels = 24,
+        .patch_size = 2,
+        .time_freq_dim = 32,
+        .time_hidden_dim = 64,
+        .time_embed_dim = 64,
+        .num_pdd_heads = 6,
+        .rms_eps = 1e-5f,
+        .rope_theta = 10000.0,
+        .rope_axes_freqs = 16,
+    };
+
+    const auto tmp_root = std::filesystem::temp_directory_path() /
+        ("vf_h3_adaln_cache_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    std::filesystem::create_directories(tmp_root);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{tmp_root};
+
+    const auto dit_path = tmp_root / "dit.safetensors";
+    const auto cache_dir = tmp_root / "adaln_cache";
+    {
+        Weights synth = build_tiny_dit_weights(cfg);
+        std::vector<Array> to_eval;
+        to_eval.reserve(synth.tensors.size());
+        for (const auto& [name, arr] : synth.tensors) {
+            (void)name;
+            to_eval.push_back(arr);
+        }
+        mx::eval(to_eval);
+        mx::synchronize();
+        mx::save_safetensors(dit_path.string(), synth.tensors);
+    }
+
+    const std::vector<float> unique_ts = {
+        0.0f, 0.032476306f, 0.112451494f, 0.25f, 0.467226088f, 0.767991126f
+    };
+    const auto prompt = synth_bf16({4, cfg.text_dim}, 9401, 0.2f);
+    const auto latent = synth_f32({1, cfg.latent_channels, 4, 4}, 9402, 1.0f);
+    const auto rope = build_h3_mm_rope(4, 4, 4, cfg);
+    mx::eval(prompt, latent, rope.cos, rope.sin);
+
+    std::array<uint8_t, 32> digest{};
+    for (size_t i = 0; i < digest.size(); ++i) {
+        digest[i] = static_cast<uint8_t>(0x30u + i);
+    }
+    const auto key = make_h3_adaln_cache_key(digest, unique_ts, cfg);
+
+    auto tables_memcmp_equal = [](const H3AdalnTable& a, const H3AdalnTable& b) {
+        if (a.timesteps.size() != b.timesteps.size() || a.blocks.size() != b.blocks.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.timesteps.size(); ++i) {
+            uint32_t ba = 0, bb = 0;
+            std::memcpy(&ba, &a.timesteps[i], sizeof(uint32_t));
+            std::memcpy(&bb, &b.timesteps[i], sizeof(uint32_t));
+            if (ba != bb) return false;
+        }
+        for (size_t i = 0; i < a.blocks.size(); ++i) {
+            if (!memcmp_equal(a.blocks[i], b.blocks[i])) return false;
+        }
+        return memcmp_equal(a.norm_out, b.norm_out);
+    };
+
+    ScopedEnv cache_on("VESPERFORGE_H3_ADALN_CACHE", "1");
+    clear_h3_adaln_memory_cache();
+    reset_h3_adaln_cache_stats();
+
+    // 1. Cold miss: compute table, store to disk + memory cache, record reference output.
+    using Clock = std::chrono::steady_clock;
+    const auto t_cold0 = Clock::now();
+    check(!try_load_h3_adaln_cached(key, cache_dir).has_value(), "adaln_cache_cold_miss");
+    Weights w_cold = load_h3_dit_weights(dit_path, true, cfg.num_layers);
+    const H3AdalnTable ref_table = precompute_h3_adaln(w_cold, unique_ts, cfg, true);
+    check(store_h3_adaln_cached(key, ref_table, cache_dir), "adaln_cache_store_ok");
+    const double cold_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_cold0).count();
+    const auto cold_stats = h3_adaln_cache_stats();
+    // 50 blocks * (weight + bias) + norm_out.linear (weight + bias) + time_embedder (4 tensors) = 106.
+    check(cold_stats.misses == 1 && cold_stats.disk_writes == 1 &&
+          cold_stats.adaln_tensors_loaded == 106 && cold_stats.adaln_tensors_skipped == 0 &&
+          cold_stats.adaln_bytes_loaded > 0 && cold_stats.adaln_bytes_skipped == 0,
+          "adaln_cache_cold_stats");
+    const auto refined_cold = run_h3_token_refiner(w_cold, prompt, cfg);
+    const auto v_ref = h3_dit_forward_step(w_cold, latent, refined_cold, rope, unique_ts[3], unique_ts[3], 3, &ref_table, cfg);
+    mx::eval(v_ref);
+
+    // 2. In-process memory cache hit: skips all 51 adaln projection layers (106 tensors), 0-ULP parity.
+    reset_h3_adaln_cache_stats();
+    const auto t_mem0 = Clock::now();
+    auto mem_hit = try_load_h3_adaln_cached(key, cache_dir);
+    check(mem_hit.has_value(), "adaln_cache_memory_hit");
+    Weights w_mem = load_h3_dit_weights(dit_path, false, cfg.num_layers);
+    const double mem_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_mem0).count();
+    const auto mem_stats = h3_adaln_cache_stats();
+    check(mem_stats.memory_hits == 1 && mem_stats.disk_hits == 0 &&
+          mem_stats.adaln_tensors_loaded == 0 && mem_stats.adaln_tensors_skipped == 106 &&
+          mem_stats.adaln_bytes_loaded == 0 && mem_stats.adaln_bytes_skipped == cold_stats.adaln_bytes_loaded,
+          "adaln_cache_memory_hit_skips_all_adaln_weights");
+    check(!w_mem.has("transformer_blocks.0.adaln_proj.linear.weight") &&
+          !w_mem.has("transformer_blocks.49.adaln_proj.linear.weight") &&
+          !w_mem.has("norm_out.linear.weight") &&
+          !w_mem.has("time_embedder.linear_1.weight") &&
+          w_mem.has("norm_out.norm.weight"),
+          "adaln_cache_skipped_weight_keys_verified");
+    if (mem_hit.has_value()) {
+        check(tables_memcmp_equal(ref_table, *mem_hit), "adaln_cache_memory_table_memcmp_zero");
+        const auto refined_mem = run_h3_token_refiner(w_mem, prompt, cfg);
+        const auto v_mem = h3_dit_forward_step(w_mem, latent, refined_mem, rope, unique_ts[3], unique_ts[3], 3, &*mem_hit, cfg);
+        mx::eval(v_mem);
+        check(memcmp_equal(v_ref, v_mem), "adaln_cache_memory_forward_memcmp_zero");
+    }
+
+    // 3. Cross-process disk cache hit (after clearing memory cache): skips all 51 layers, 0-ULP parity.
+    clear_h3_adaln_memory_cache();
+    reset_h3_adaln_cache_stats();
+    const auto t_disk0 = Clock::now();
+    auto disk_hit = try_load_h3_adaln_cached(key, cache_dir);
+    check(disk_hit.has_value(), "adaln_cache_disk_hit");
+    Weights w_disk = load_h3_dit_weights(dit_path, false, cfg.num_layers);
+    const double disk_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_disk0).count();
+    const auto disk_stats = h3_adaln_cache_stats();
+    check(disk_stats.memory_hits == 0 && disk_stats.disk_hits == 1 &&
+          disk_stats.adaln_tensors_loaded == 0 && disk_stats.adaln_tensors_skipped == 106 &&
+          disk_stats.adaln_bytes_loaded == 0 && disk_stats.adaln_bytes_skipped == cold_stats.adaln_bytes_loaded,
+          "adaln_cache_disk_hit_skips_all_adaln_weights");
+    if (disk_hit.has_value()) {
+        check(tables_memcmp_equal(ref_table, *disk_hit), "adaln_cache_disk_table_memcmp_zero");
+        const auto refined_disk = run_h3_token_refiner(w_disk, prompt, cfg);
+        const auto v_disk = h3_dit_forward_step(w_disk, latent, refined_disk, rope, unique_ts[3], unique_ts[3], 3, &*disk_hit, cfg);
+        mx::eval(v_disk);
+        check(memcmp_equal(v_ref, v_disk), "adaln_cache_disk_forward_memcmp_zero");
+    }
+
+    // 4. Timestep 1-ULP perturbation misses both memory and disk cache, and store rejects mismatched table.
+    {
+        auto perturbed_ts = unique_ts;
+        perturbed_ts[1] = std::nextafter(perturbed_ts[1], 1.0f);
+        const auto bad_ts_key = make_h3_adaln_cache_key(digest, perturbed_ts, cfg);
+        reset_h3_adaln_cache_stats();
+        check(!try_load_h3_adaln_cached(bad_ts_key, cache_dir).has_value() &&
+              h3_adaln_cache_stats().misses == 1,
+              "adaln_cache_1ulp_timestep_change_misses");
+        check(!store_h3_adaln_cached(bad_ts_key, ref_table, cache_dir),
+              "adaln_cache_store_rejects_mismatched_timestep_bits");
+    }
+
+    // 5. Weight digest 1-bit change misses both memory and disk cache.
+    {
+        auto other_digest = digest;
+        other_digest[0] ^= 0x01u;
+        const auto bad_digest_key = make_h3_adaln_cache_key(other_digest, unique_ts, cfg);
+        reset_h3_adaln_cache_stats();
+        check(!try_load_h3_adaln_cached(bad_digest_key, cache_dir).has_value() &&
+              h3_adaln_cache_stats().misses == 1,
+              "adaln_cache_weight_digest_change_misses");
+    }
+
+    // 6. Corrupt / truncated / version-mismatched disk file safely rejects, falls back, and overwrites.
+    const auto cache_file = h3_adaln_cache_file_path(cache_dir, key);
+    {
+        // 6a. Truncate file by 17 bytes.
+        const auto orig_size = std::filesystem::file_size(cache_file);
+        std::filesystem::resize_file(cache_file, orig_size - 17);
+        clear_h3_adaln_memory_cache();
+        reset_h3_adaln_cache_stats();
+        check(!try_load_h3_adaln_cached(key, cache_dir).has_value() &&
+              h3_adaln_cache_stats().disk_rejects == 1,
+              "adaln_cache_truncated_file_rejected");
+        // Re-store atomically overwrites the truncated file.
+        check(store_h3_adaln_cached(key, ref_table, cache_dir), "adaln_cache_overwrite_after_truncate");
+        clear_h3_adaln_memory_cache();
+        auto repaired = try_load_h3_adaln_cached(key, cache_dir);
+        check(repaired.has_value(), "adaln_cache_repaired_after_truncate_loaded");
+        if (repaired.has_value()) {
+            check(tables_memcmp_equal(ref_table, *repaired),
+                  "adaln_cache_repaired_after_truncate_memcmp_zero");
+        }
+
+        // 6b. Flip 1 bit inside payload.
+        {
+            std::fstream f(cache_file, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekg(128);
+            char b = 0;
+            f.read(&b, 1);
+            b ^= 0x04;
+            f.seekp(128);
+            f.write(&b, 1);
+        }
+        clear_h3_adaln_memory_cache();
+        reset_h3_adaln_cache_stats();
+        check(!try_load_h3_adaln_cached(key, cache_dir).has_value() &&
+              h3_adaln_cache_stats().disk_rejects == 1,
+              "adaln_cache_corrupt_payload_rejected");
+
+        // 6c. Bump format version in header.
+        check(store_h3_adaln_cached(key, ref_table, cache_dir), "adaln_cache_restore_before_version_test");
+        {
+            std::fstream f(cache_file, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(8);
+            const char bad_ver[4] = {99, 0, 0, 0};
+            f.write(bad_ver, 4);
+        }
+        clear_h3_adaln_memory_cache();
+        reset_h3_adaln_cache_stats();
+        check(!try_load_h3_adaln_cached(key, cache_dir).has_value() &&
+              h3_adaln_cache_stats().disk_rejects == 1,
+              "adaln_cache_bad_version_rejected");
+        check(store_h3_adaln_cached(key, ref_table, cache_dir), "adaln_cache_restore_after_version_test");
+    }
+
+    // 7. VESPERFORGE_H3_ADALN_CACHE=0 disables both memory and disk cache.
+    {
+        ScopedEnv cache_off("VESPERFORGE_H3_ADALN_CACHE", "0");
+        reset_h3_adaln_cache_stats();
+        check(!h3_adaln_cache_enabled(), "adaln_cache_env_zero_disabled");
+        check(!try_load_h3_adaln_cached(key, cache_dir).has_value(), "adaln_cache_env_zero_skips_lookup");
+        check(!store_h3_adaln_cached(key, ref_table, cache_dir), "adaln_cache_env_zero_skips_store");
+        const auto off_stats = h3_adaln_cache_stats();
+        check(off_stats.memory_hits == 0 && off_stats.disk_hits == 0 &&
+              off_stats.misses == 0 && off_stats.disk_writes == 0,
+              "adaln_cache_env_zero_no_cache_activity");
+    }
+
+    clear_h3_adaln_memory_cache();
+    std::printf("BENCH h3_adaln_cache_synthetic(50L,D=128,U=6): cold=%.2fms (loaded=%llu B) "
+                "disk_hit=%.2fms (skipped=%llu B) mem_hit=%.2fms (skipped=%llu B)\n",
+                cold_ms,
+                static_cast<unsigned long long>(cold_stats.adaln_bytes_loaded),
+                disk_ms,
+                static_cast<unsigned long long>(disk_stats.adaln_bytes_skipped),
+                mem_ms,
+                static_cast<unsigned long long>(mem_stats.adaln_bytes_skipped));
+}
+
 } // namespace
 
 int main() {
     test_adaln_precompute_and_pdd_heads();
     test_partial_96_rope();
     test_fused_extremes_qnan_strided_and_guards();
+    test_adaln_cache_parity_invalidation_and_benchmark();
     return failures == 0 ? 0 : 1;
 }

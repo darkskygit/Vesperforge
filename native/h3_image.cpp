@@ -9,6 +9,7 @@
 #include <ImageIO/ImageIO.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -176,6 +177,7 @@ public:
           vae_path_(req.vae),
           noise_file_path_(req.noise_file ? req.noise_file : ""),
           dump_stages_dir_(req.dump_stages_dir ? req.dump_stages_dir : ""),
+          adaln_cache_dir_(req.adaln_cache_dir ? req.adaln_cache_dir : ""),
           dump_(!dump_stages_dir_.empty()),
           token_ids_(req.token_ids, req.token_ids + req.token_count),
           sigmas_(req.sigmas, req.sigmas + req.sigma_count),
@@ -188,6 +190,29 @@ public:
           vae_cfg_(std::move(vae_cfg)) {
         std::copy_n(req.latents_mean, 24, vae_cfg_.latents_mean.begin());
         std::copy_n(req.latents_std, 24, vae_cfg_.latents_std.begin());
+        if (req.adaln_weight_digest && req.adaln_shards != nullptr && req.adaln_shard_count > 0) {
+            const auto captured = transformer_path_.safetensors_files();
+            bool shards_match = (captured.size() == req.adaln_shard_count);
+            for (size_t i = 0; shards_match && i < captured.size(); ++i) {
+                const auto& f = captured[i];
+                const auto& s = req.adaln_shards[i];
+                if (!s.name || f.name.string() != s.name ||
+                    static_cast<uint64_t>(f.device) != s.device ||
+                    static_cast<uint64_t>(f.inode) != s.inode ||
+                    static_cast<uint64_t>(f.size) != s.size ||
+                    static_cast<int64_t>(f.modified.tv_sec) != s.mtime_sec ||
+                    static_cast<int64_t>(f.modified.tv_nsec) != s.mtime_nsec ||
+                    static_cast<int64_t>(f.changed.tv_sec) != s.ctime_sec ||
+                    static_cast<int64_t>(f.changed.tv_nsec) != s.ctime_nsec) {
+                    shards_match = false;
+                }
+            }
+            if (shards_match) {
+                std::array<uint8_t, 32> digest{};
+                std::memcpy(digest.data(), req.adaln_weight_digest, digest.size());
+                adaln_weight_digest_ = digest;
+            }
+        }
         if (dump_) {
             vf::set_default_device(mx::Device::gpu);
             std::vector<int32_t> ids_i32(token_ids_.size());
@@ -364,12 +389,6 @@ private:
             stage_dump_.emplace("initial_noise", *latents_);
         }
 
-        dit_weights_.emplace(load_h3_dit_weights(transformer_path_.check()));
-        refined_text_.emplace(run_h3_token_refiner(*dit_weights_, *hidden_50_, dit_cfg_));
-        hidden_50_.reset();
-        rope_.emplace(build_h3_mm_rope(static_cast<int>(token_ids_.size()), lat_h, lat_w, dit_cfg_));
-        mx::eval(*refined_text_, rope_->cos, rope_->sin);
-
         // FP32 round-trip timesteps: t_k = f32(1 - f32(sigma_k)), sigma_eff_k = 1 - t_k.
         t_steps_.resize(sigmas_.size());
         sigma_eff_.resize(sigmas_.size());
@@ -384,8 +403,35 @@ private:
         for (size_t k = 0; k < total_steps_; ++k) {
             push_unique_timestep(unique_ts, t_steps_[k]);
         }
-        adaln_.emplace(precompute_h3_adaln(*dit_weights_, unique_ts, dit_cfg_, true));
+
+        std::optional<H3AdalnCacheKey> cache_key;
+        std::optional<H3AdalnTable> cached_adaln;
+        if (adaln_weight_digest_.has_value() && h3_adaln_cache_enabled()) {
+            cache_key.emplace(make_h3_adaln_cache_key(*adaln_weight_digest_, unique_ts, dit_cfg_));
+            cached_adaln = try_load_h3_adaln_cached(*cache_key, adaln_cache_dir_);
+        }
+
+        bool should_store_adaln = false;
+        if (cached_adaln.has_value()) {
+            dit_weights_.emplace(load_h3_dit_weights(
+                transformer_path_.check(), false, dit_cfg_.num_layers));
+            adaln_.emplace(std::move(*cached_adaln));
+        } else {
+            dit_weights_.emplace(load_h3_dit_weights(
+                transformer_path_.check(), true, dit_cfg_.num_layers));
+            adaln_.emplace(precompute_h3_adaln(*dit_weights_, unique_ts, dit_cfg_, true));
+            should_store_adaln = cache_key.has_value();
+        }
+
+        refined_text_.emplace(run_h3_token_refiner(*dit_weights_, *hidden_50_, dit_cfg_));
+        hidden_50_.reset();
+        rope_.emplace(build_h3_mm_rope(static_cast<int>(token_ids_.size()), lat_h, lat_w, dit_cfg_));
+        mx::eval(*refined_text_, rope_->cos, rope_->sin);
+
         transformer_path_.check();
+        if (should_store_adaln) {
+            store_h3_adaln_cached(*cache_key, *adaln_, adaln_cache_dir_);
+        }
         vf::sync_current_thread_streams();
         mx::clear_cache();
 
@@ -479,6 +525,8 @@ private:
     StagedCheckpointFiles vae_path_;
     std::string noise_file_path_;
     std::string dump_stages_dir_;
+    std::string adaln_cache_dir_;
+    std::optional<std::array<uint8_t, 32>> adaln_weight_digest_;
     bool dump_ = false;
     std::vector<uint32_t> token_ids_;
     std::vector<float> sigmas_;

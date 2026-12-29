@@ -35,7 +35,6 @@ public:
         throw std::runtime_error("Staged checkpoint changed: " + path_.string());
     }
 
-private:
     struct File {
         std::filesystem::path name;
         dev_t device;
@@ -51,6 +50,18 @@ private:
                 changed.tv_nsec == rhs.changed.tv_nsec;
         }
     };
+
+    std::vector<File> safetensors_files() const {
+        std::vector<File> out;
+        for (const auto& f : files_) {
+            if (f.name.extension() == ".safetensors") {
+                out.push_back(f);
+            }
+        }
+        return out;
+    }
+
+private:
 
     static File identify(const std::filesystem::path& path) {
         struct stat info{};
@@ -98,6 +109,17 @@ enum class H3RunStage : int32_t {
     Done = 4,
 };
 
+struct H3ShardIdentity {
+    const char* name;
+    uint64_t device;
+    uint64_t inode;
+    uint64_t size;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    int64_t ctime_sec;
+    int64_t ctime_nsec;
+};
+
 struct H3RunRequest {
     const char* text_encoder;
     const char* transformer;
@@ -114,6 +136,10 @@ struct H3RunRequest {
     int32_t width;
     int32_t height;
     uint64_t seed;
+    const char* adaln_cache_dir;
+    const uint8_t* adaln_weight_digest;
+    const H3ShardIdentity* adaln_shards;
+    size_t adaln_shard_count;
 };
 
 struct H3RunStep {
