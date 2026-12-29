@@ -3385,6 +3385,211 @@ void test_nax_remote_decode() {
     std::cout << "PASS: nax_remote_decode (nax_available=" << nax_sdpa_available() << ")\n";
 }
 
+constexpr int q8_test_rows = kDefaultKvPageRows;
+constexpr int q8_test_heads = 24;
+constexpr int q8_test_gqa = 3;
+constexpr int q8_test_splits = q8_test_rows / kDecodeSplitBlockK;
+
+template <bool Packed>
+std::vector<Array> q8_test_pass1(const Array& q, std::span<const Array> k, std::span<const Array> v,
+                                int splits) {
+    return attn_decode_detail::nax_remote_pass1<Packed>(
+        q, k, v, q8_test_rows, splits, kGlobalQ8HeadDim, q8_test_gqa);
+}
+
+Array q8_test_merge(const std::vector<Array>& parts, const Array& sink) {
+    return attn_decode_detail::merge_partials_fp32(parts[0], parts[1], parts[2], sink);
+}
+
+Array q8_test_fp32(const Array& q, const std::vector<Array>& k, const std::vector<Array>& v,
+                   const Array& sink) {
+    const int t = q.shape(0);
+    constexpr int h = kGlobalQ8Heads, d = kGlobalQ8HeadDim;
+    const auto queries = mx::reshape(mx::transpose(
+        mx::reshape(mx::astype(q, mx::float32), {t, h, q8_test_gqa, d}), {1, 0, 2, 3}),
+        {h, t * q8_test_gqa, d});
+    const auto keys = mx::transpose(mx::astype(mx::concatenate(k, 0), mx::float32), {1, 2, 0});
+    const auto values = mx::transpose(mx::astype(mx::concatenate(v, 0), mx::float32), {1, 0, 2});
+    const auto s = mx::reshape(mx::transpose(mx::reshape(mx::astype(sink, mx::float32),
+        {t, h, q8_test_gqa}), {1, 0, 2}), {h, t * q8_test_gqa, 1});
+    const auto logits = mx::matmul(queries, keys) * (1.0f / std::sqrt(float(d)));
+    const auto top = mx::maximum(mx::max(logits, -1, true), s);
+    const auto weights = mx::exp(logits - top);
+    const auto out = mx::matmul(weights, values) / (mx::sum(weights, -1, true) + mx::exp(s - top));
+    return mx::reshape(mx::transpose(mx::reshape(out, {h, t, q8_test_gqa, d}), {1, 0, 2, 3}),
+                       {t, q8_test_heads, d});
+}
+
+// Unpack with array ops independently of the Metal tile loads. Attention still
+// uses FP32 accumulation after the BF16 rounding of Q8 values fed to NAX.
+Array q8_test_unpack(const Array& page) {
+    constexpr int h = kGlobalQ8Heads, d = kGlobalQ8HeadDim;
+    const auto q = mx::slice(page, {0, 0, 0}, {q8_test_rows, h, d});
+    const auto s = mx::slice(page, {0, 0, d}, {q8_test_rows, h, kGlobalQ8HeadBytes});
+    const auto quants = mx::reshape(mx::astype(mx::view(mx::contiguous(q), mx::int8), mx::float32),
+                                    {q8_test_rows, h, 4, 32});
+    const auto scales = mx::astype(mx::view(mx::contiguous(s), mx::bfloat16), mx::float32);
+    return mx::astype(mx::reshape(quants * mx::expand_dims(scales, -1), {q8_test_rows, h, d}), mx::bfloat16);
+}
+
+float q8_test_rel_l2(const Array& got, const Array& ref) {
+    return mx::sqrt(mx::sum(mx::square(got - ref)) / mx::sum(mx::square(ref))).item<float>();
+}
+
+void test_nax_remote_q8() {
+    if (!mx::metal::is_nax_available()) return;
+    std::mt19937 rng(9731);
+    const mx::Shape shape{q8_test_rows, kGlobalQ8Heads, kGlobalQ8HeadDim};
+    const std::vector<Array> k{rand_bf16(shape, rng, 1.0f)}, v{rand_bf16(shape, rng, 1.0f)};
+    const auto pk = pack_global_q8_page(k.front());
+    const auto pv = pack_global_q8_page(v.front());
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    const auto poison = pack_global_q8_page(mx::full(shape, nan, mx::bfloat16));
+    mx::eval({pk, pv, poison});
+    const std::array<Array, 2> keys{pk, poison}, values{pv, poison};
+    const std::vector<Array> unpacked_k{q8_test_unpack(pk)}, unpacked_v{q8_test_unpack(pv)};
+    mx::eval({unpacked_k.front(), unpacked_v.front()});
+    for (int t : {1, 4, 5, 8}) {
+        const auto q = rand_bf16({t, q8_test_heads, kGlobalQ8HeadDim}, rng, 1.0f);
+        const auto sink = rand_bf16({t, q8_test_heads}, rng);
+        const auto run = [&](int pages) {
+            return q8_test_merge(q8_test_pass1<true>(
+                q, std::span(keys).first(pages), std::span(values).first(pages), q8_test_splits), sink);
+        };
+        const auto clean = run(1);
+        mx::eval(clean);
+        {
+            const mx::Shape ml{q8_test_splits, t, q8_test_heads};
+            auto acc_shape = ml;
+            acc_shape.push_back(kGlobalQ8HeadDim);
+            auto m = mx::full(ml, nan, mx::float32);
+            auto l = mx::full(ml, nan, mx::float32);
+            auto acc = mx::full(acc_shape, nan, mx::float32);
+            mx::eval({m, l, acc});
+            mx::synchronize();
+        }
+        const auto got = run(2);
+        const float drift = q8_test_rel_l2(got, q8_test_fp32(q, k, v, sink));
+        const float kernel_drift = q8_test_rel_l2(got, q8_test_fp32(q, unpacked_k, unpacked_v, sink));
+        const bool poison_equal = bits_equal(got, clean);
+        std::printf("Q8 correctness T=%d rel_l2_unquantized=%.9g rel_l2_dequantized=%.9g poison_equal=%d\n",
+                    t, drift, kernel_drift, poison_equal);
+        check(poison_equal, "Q8 NAX read the poisoned page or recycled output");
+        check(kernel_drift <= 1e-3f, "Q8 NAX dequantized FP32 relative L2 exceeded 1e-3");
+        check(drift <= 1e-2f, "Q8 NAX unquantized FP32 relative L2 exceeded 1e-2");
+    }
+    std::cout << "PASS: nax_remote_q8\n";
+}
+
+void test_nax_remote_q8_dispatch() {
+    if (!nax_sdpa_available()) return;
+    constexpr int h = kGlobalQ8Heads, d = kGlobalQ8HeadDim, extent = 32;
+    constexpr int start = q8_test_rows + extent, total = start + 5;
+    std::mt19937 rng(733);
+    PagedKvPool pool(h, d, q8_test_rows, 2 * q8_test_rows);
+    const auto keys = rand_bf16({total, h, d}, rng);
+    const auto values = rand_bf16({total, h, d}, rng);
+    pool.append(keys, values);
+    const auto rel = mx::zeros({extent, 16}, mx::bfloat16);
+    const size_t before = pool.allocated_bytes();
+    for (int t : {1, 4, 5, 8}) {
+        const auto q = rand_bf16({t, q8_test_heads, d}, rng);
+        const auto r = mx::zeros({t, q8_test_heads, 16}, mx::bfloat16);
+        const auto sink = mx::zeros({t, q8_test_heads}, mx::bfloat16);
+        const auto out = inkling2_global_attention_decode(q, r, sink, rel, pool, start, total, extent, d, 16,
+                                                          true, true);
+        check(mx::all(mx::isfinite(out)).item<bool>(), "packed global attention dispatch is non-finite");
+        const auto exact = inkling2_global_attention_decode(q, r, sink, rel, pool, start, total, extent, d, 16);
+        check(max_abs_diff(out, exact) <= 1e-4f, "exact replay must attend to dequantized remote KV");
+        check(pool.allocated_bytes() == before - 2u * q8_test_rows * h * (2 * d - kGlobalQ8HeadBytes),
+              "Q8 global attention must release one remote page and retain the live tail");
+    }
+    std::cout << "PASS: nax_remote_q8_dispatch\n";
+}
+
+void run_nax_remote_q8_bench() {
+    check(mx::metal::is_nax_available(), "Q8 remote benchmark requires NAX");
+    using attn_decode_detail::kGlobalBatchPages;
+    constexpr int pages = 64, rounds = 8, iters = 8;
+    constexpr double mib = 1024.0 * 1024.0;
+    std::mt19937 rng(9732);
+    std::vector<Array> k, v, pk, pv;
+    const mx::Shape shape{q8_test_rows, kGlobalQ8Heads, kGlobalQ8HeadDim};
+    for (int i = 0; i < pages; ++i) {
+        k.push_back(rand_bf16(shape, rng, 1.0f));
+        v.push_back(rand_bf16(shape, rng, 1.0f));
+        pk.push_back(pack_global_q8_page(k.back()));
+        pv.push_back(pack_global_q8_page(v.back()));
+        mx::eval({k.back(), v.back(), pk.back(), pv.back()});
+    }
+    const size_t a_bytes = 2 * pages * k.front().nbytes();
+    const size_t b_bytes = 2 * pages * pk.front().nbytes();
+    std::printf("Q8 resident pages=%d BF16=%.3f MiB Q8=%.3f MiB\n", pages, a_bytes / mib, b_bytes / mib);
+    for (int t : {5, 4}) {
+        const auto q = rand_bf16({t, q8_test_heads, kGlobalQ8HeadDim}, rng, 1.0f);
+        const auto sink = rand_bf16({t, q8_test_heads}, rng);
+        const auto pass = [&]<bool Packed>() {
+            std::vector<Array> parts;
+            const auto& keys = Packed ? pk : k;
+            const auto& values = Packed ? pv : v;
+            for (int i = 0; i < pages; i += kGlobalBatchPages) {
+                auto batch = q8_test_pass1<Packed>(q, std::span(keys).subspan(i, kGlobalBatchPages),
+                    std::span(values).subspan(i, kGlobalBatchPages), kGlobalBatchPages * q8_test_splits);
+                parts.insert(parts.end(), batch.begin(), batch.end());
+            }
+            return parts;
+        };
+        const auto measure = [&]<bool Packed>() {
+            mx::synchronize();
+            mx::reset_peak_memory();
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) mx::eval(pass.template operator()<Packed>());
+            mx::synchronize();
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count() / iters;
+            // Both formats stay resident for interleaved timing. Exclude the inactive format.
+            const double peak = (mx::get_peak_memory() - (Packed ? a_bytes : b_bytes)) / mib;
+            return std::pair{ms, peak};
+        };
+        {
+            const auto parts = pass.template operator()<true>();
+            std::vector<Array> m, l, acc;
+            for (size_t i = 0; i < parts.size(); i += 3) {
+                m.push_back(parts[i]);
+                l.push_back(parts[i + 1]);
+                acc.push_back(parts[i + 2]);
+            }
+            const float drift = q8_test_rel_l2(q8_test_merge(
+                {mx::concatenate(m, 0), mx::concatenate(l, 0), mx::concatenate(acc, 0)}, sink),
+                q8_test_fp32(q, k, v, sink));
+            std::printf("Q8 64-page T=%d rel_l2=%.9g\n", t, drift);
+            check(drift <= 1e-2f, "Q8 64-page unquantized FP32 relative L2 exceeded 1e-2");
+            mx::eval(pass.template operator()<false>());
+        }
+        const auto a0 = measure.template operator()<false>();
+        const auto a1 = measure.template operator()<false>();
+        std::printf("Q8 64-page T=%d A/A %.6f %.6f ms\n", t, a0.first, a1.first);
+        double a_ms = 0.0, b_ms = 0.0, a_peak = 0.0, b_peak = 0.0;
+        for (int round = 0; round < rounds; ++round) {
+            const auto aa = measure.template operator()<false>();
+            const auto bb = measure.template operator()<true>();
+            const auto bc = measure.template operator()<true>();
+            const auto ad = measure.template operator()<false>();
+            a_ms += aa.first + ad.first;
+            b_ms += bb.first + bc.first;
+            a_peak = std::max({a_peak, aa.second, ad.second});
+            b_peak = std::max({b_peak, bb.second, bc.second});
+            std::printf("Q8 64-page T=%d ABBA %d %.6f %.6f %.6f %.6f ms\n",
+                        t, round + 1, aa.first, bb.first, bc.first, ad.first);
+        }
+        const double speedup = 100.0 * (a_ms / b_ms - 1.0);
+        std::printf("Q8 64-page T=%d BF16=%.6f ms Q8=%.6f ms speedup=%+.6f%% "
+                    "peak_a=%.6f MiB peak_b=%.6f MiB delta_peak=%+.6f MiB\n",
+                    t, a_ms / (2 * rounds), b_ms / (2 * rounds), speedup, a_peak, b_peak, b_peak - a_peak);
+        std::printf("Q8 64-page T=%d +28%% gate=%s\n", t, speedup >= 28.0 ? "PASS" : "FAIL");
+    }
+}
+
 void run_nax_remote_probe() {
     constexpr int heads = 24, kv_heads = 8, dim = 128, d_rel = 16, extent = 1024;
     constexpr int page_rows = kDefaultKvPageRows;
@@ -4002,6 +4207,10 @@ int main(int argc, char** argv) {
     bool bench = false;
     bool include_200k = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench-nax-remote-q8") == 0) {
+            run_nax_remote_q8_bench();
+            return 0;
+        }
         if (std::strcmp(argv[i], "--mtp-probe") == 0) mtp_probe = true;
         if (std::strcmp(argv[i], "--global-probe") == 0) global_probe = true;
         if (std::strcmp(argv[i], "--bench-global-decode-pipe") == 0) bench_global_decode_pipe = true;
@@ -4060,6 +4269,8 @@ int main(int argc, char** argv) {
     test_global_decode_pipe();
     test_global_pipe_special_rows();
     test_nax_remote_decode();
+    test_nax_remote_q8();
+    test_nax_remote_q8_dispatch();
     test_mtp_ring_wrap_and_rope();
     test_mtp_noncausal_and_fused_markov_argmax();
     test_markov_shortlist_and_fused_rnn();

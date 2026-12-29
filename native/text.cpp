@@ -1744,12 +1744,18 @@ void inkling2_validate(const Session& state, std::span<const uint32_t> tokens,
     }
 }
 
+bool inkling2_decode_plan_supported(precision::Plan plan) {
+    auto allowed = precision::c_verify_nax_sdpa;
+    if (plan & precision::c_verify_nax_sdpa) allowed |= precision::k_inkling2_kv_q8;
+    return (plan & ~allowed) == precision::exact;
+}
+
 void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
                      std::span<const VisionSpan> vision, std::span<float> logits, uint32_t* seed,
                      bool decoding) {
     inkling2_validate(state, ids, positions, 3);
     const auto plan = precision::current().effective();
-    if ((plan & ~precision::c_verify_nax_sdpa) != precision::exact || (decoding && ids.size() != 1)) {
+    if (!inkling2_decode_plan_supported(plan) || (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid Inkling 2 decode length or precision plan");
     }
     if (decoding && !vision.empty()) {
@@ -3346,7 +3352,7 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
                           std::span<float> margins, const Model& model,
                           const BatchSampling* sample = nullptr) {
     const auto plan = precision::current().effective();
-    if ((plan & ~precision::c_verify_nax_sdpa) != precision::exact || lanes.empty() || lanes.size() > 4 ||
+    if (!inkling2_decode_plan_supported(plan) || lanes.empty() || lanes.size() > 4 ||
         !next.data()) {
         throw std::invalid_argument("invalid Inkling 2 decode plan or width");
     }
@@ -10636,7 +10642,7 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
                                        char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!vf_inkling2_dspark_ready(handle) || max_emit < 1 || !out || !count ||
-            (plan & ~vf::precision::c_verify_nax_sdpa) != vf::precision::exact) {
+            !vf::inkling2_decode_plan_supported(plan)) {
             throw std::invalid_argument("invalid Inkling 2 DSpark step");
         }
         const bool nax_sdpa =
@@ -10685,7 +10691,7 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
         constexpr size_t max_lanes = 4;
         using vf::dsv41::MAX_COPY_BATCH_EMIT;
         if (!lanes || !out || count < 2 || count > max_lanes || !lanes[0].session ||
-            (plan & ~vf::precision::c_verify_nax_sdpa) != vf::precision::exact) {
+            !vf::inkling2_decode_plan_supported(plan)) {
             throw std::invalid_argument("invalid Inkling 2 DSpark batch arguments");
         }
         const bool nax_sdpa =

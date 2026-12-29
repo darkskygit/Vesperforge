@@ -92,6 +92,7 @@ Array forward_prefill_multimodal(const Inkling2Model& model,
 
 // Compile the decode kernels whose choice depends on the lane, row or page count, and the copies of
 // held KV buffers, so a batch that narrows after load builds no Metal pipeline.
+void prewarm_global_q8_decode(const Inkling2Config& cfg);
 void prewarm_decode(const Inkling2Model& model);
 
 // Share embedding, norms, BlockAttnRes, MessageController, MoE and readout across ragged lanes.

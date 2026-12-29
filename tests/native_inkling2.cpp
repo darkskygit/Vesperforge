@@ -2528,6 +2528,145 @@ void test_multimodal_prefill_chunked_zero_ulp() {
     std::cout << "PASS: multimodal_prefill_chunked_zero_ulp\n";
 }
 
+void test_q8_global_page_snapshot_and_rewrite() {
+    if (!nax_sdpa_available()) return;
+    const Inkling2Config cfg;
+    constexpr int rows = kDefaultKvPageRows;
+    constexpr int heads = kGlobalQ8Heads;
+    constexpr int dim = kGlobalQ8HeadDim;
+    prewarm_global_q8_decode(cfg);
+    pipeline_counter::install();
+    PagedKvPool pool(heads, dim, rows, 2 * rows);
+    std::mt19937 rng(731);
+    const auto data = rand_bf16({rows + 2, heads, dim}, rng, 1.0f);
+    pool.append(data, data);
+    std::vector<Array> roots;
+    pool.retain_append_roots(0, roots);
+    mx::eval(roots);
+    roots.clear();
+    const auto fork = pool;
+    const size_t original_bytes = pool.allocated_bytes();
+    (void)pipeline_counter::take();
+    pool.pack_remote_pages(0, 2);
+    const auto* packed = pool.packed_page(0);
+    check(packed && packed->packed(), "Q8 global pool must pack a sealed page");
+    pool.pack_remote_pages(0, 2);
+    check(pool.packed_page(0) == packed && !pool.packed_page(1),
+          "Q8 global pool must reuse packed pages and keep the tail BF16");
+    const auto q = mx::zeros({8, cfg.num_attention_heads, dim}, mx::bfloat16);
+    const Array packed_keys[] = {packed->k}, packed_values[] = {packed->v};
+    mx::eval(attn_decode_detail::nax_remote_pass1<true>(
+        q, packed_keys, packed_values, rows, rows / kDecodeSplitBlockK, dim, cfg.gqa_ratio()));
+    check(original_bytes - pool.allocated_bytes() == 2u * rows * heads * (2 * dim - kGlobalQ8HeadBytes),
+          "sealed page must release its BF16 storage");
+    check(bits_equal(fork.raw_page(0).k, mx::slice(data, {0, 0, 0}, {rows, heads, dim})),
+          "Q8 compression changed a fork's original BF16 page");
+
+    const auto [k, v] = pool.read_page(0, rows);
+    const auto tail = pool.read_page(1, 2);
+    PagedKvPool restored(heads, dim, rows, 2 * rows);
+    restored.append(k, v);
+    restored.append(tail.first, tail.second);
+    snap_detail::Writer packed_writer, bf16_writer;
+    pool.copy_raw_rows_into(rows - 3, 5, packed_writer);
+    restored.copy_raw_rows_into(rows - 3, 5, bf16_writer);
+    check(packed_writer.finish() == bf16_writer.finish(), "Q8 snapshot must serialize decoded BF16 rows");
+
+    const auto compact_fork = pool;
+    pool.truncate(rows - 2);
+    const auto replacement = mx::full({3, heads, dim}, 0.5f, mx::bfloat16);
+    pool.append(replacement, replacement);
+    const auto rewritten = pool.read_all(rows + 1);
+    const auto expected = mx::concatenate({mx::slice(k, {0, 0, 0}, {rows - 2, heads, dim}), replacement}, 0);
+    check(bits_equal(rewritten.first, expected) && bits_equal(rewritten.second, expected),
+          "rollback and reappend must preserve decoded prefixes and replace rejected rows");
+    check(compact_fork.packed_page(0) == packed, "rollback changed the shared packed page");
+    for (const auto& name : pipeline_counter::take()) {
+        check(name.find("vf_inkling2_pack_global_q8") == std::string::npos &&
+              name.find("vf_inkling2_unpack_global_q8") == std::string::npos &&
+              name.find("vf_inkling2_nax_remote_q8_p1") == std::string::npos,
+              "Q8 global cache built a pipeline after prewarm: " + name);
+    }
+    std::cout << "PASS: q8_global_page_snapshot_and_rewrite\n";
+}
+
+void test_q8_verify_mark_leaves_tail_unshared() {
+    if (!nax_sdpa_available()) return;
+    const Inkling2Config cfg;
+    constexpr int rows = kDefaultKvPageRows;
+    constexpr int pos = rows + 1024 + 5;
+    Inkling2Session session(cfg);
+    int global = 0;
+    while (!session.kv_slot(global).is_global) ++global;
+    auto& pool = session.kv_slot(global).global_pool;
+    std::mt19937 rng(8733);
+    const auto k = rand_bf16({pos, kGlobalQ8Heads, kGlobalQ8HeadDim}, rng, 0.2f);
+    const auto v = rand_bf16({pos, kGlobalQ8Heads, kGlobalQ8HeadDim}, rng, 0.2f);
+    pool.append(k, v);
+    session.set_position(pos);
+    const auto original = pool.raw_page(0);
+    const auto* tail = &pool.page_storage(1);
+    const auto saved = session.capture_step_mark(false, GlobalKvRetention::sealed_only);
+    const auto next = mx::zeros({1, kGlobalQ8Heads, kGlobalQ8HeadDim}, mx::bfloat16);
+    pool.append(next, next);
+    check(&pool.page_storage(1) == tail, "verify mark must not force copy-on-write of the active tail");
+    pool.pack_remote_pages(0, 1);
+    check(pool.packed_page(0), "verify did not pack the sealed history page");
+    session.restore_step_mark(saved);
+    const auto restored = pool.raw_page(0);
+    check(pool.length() == pos && &pool.page_storage(1) == tail &&
+          bits_equal(restored.k, original.k) && bits_equal(restored.v, original.v),
+          "verify rollback must restore BF16 history at 0 ULP and keep the active tail");
+    std::cout << "PASS: q8_verify_mark_leaves_tail_unshared\n";
+}
+
+void test_q8_global_savepoint_exact_replay() {
+    if (!nax_sdpa_available()) return;
+    auto cfg = Inkling2Config::mini_synthetic();
+    cfg.has_mtp = false;
+    cfg.kv_page_rows = kDefaultKvPageRows;
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = kGlobalQ8Heads;
+    cfg.head_dim = kGlobalQ8HeadDim;
+    cfg.d_rel = 16;
+    cfg.rel_extent = 32;
+    const auto model = build_synthetic_model(cfg, 8731);
+    Inkling2Session session(cfg);
+    const int pos = cfg.kv_page_rows + cfg.rel_extent;
+    std::mt19937 rng(8732);
+    const mx::Shape shape{pos, cfg.num_key_value_heads, cfg.head_dim};
+    const auto k = rand_bf16(shape, rng, 0.2f);
+    const auto v = rand_bf16(shape, rng, 0.2f);
+    for (int i = 0; i < cfg.num_visits(); ++i) session.kv_slot(i).append(k, v);
+    session.set_position(pos);
+    auto exact = session;
+
+    constexpr auto q8 = vf::precision::c_verify_nax_sdpa | vf::precision::k_inkling2_kv_q8;
+    const int32_t token[] = {13};
+    std::vector<Inkling2Session*> candidate_lanes{&session}, exact_lanes{&exact};
+    const auto id = session.savepoint();
+    mx::eval(forward_decode_batch(model, candidate_lanes, token, q8));
+    for (int i = 0; i < cfg.num_visits(); ++i) {
+        const auto& slot = session.kv_slot(i);
+        if (slot.is_global) check(slot.global_pool.packed_page(0), "Q8 decode did not seal the remote page");
+    }
+    session.rollback(id);
+    for (int i = 0; i < cfg.num_visits(); ++i) {
+        const auto& slot = session.kv_slot(i);
+        if (slot.is_global) {
+            check(!slot.global_pool.packed_page(0) &&
+                bits_equal(slot.global_pool.raw_page(0).k, exact.kv_slot(i).global_pool.raw_page(0).k) &&
+                bits_equal(slot.global_pool.raw_page(0).v, exact.kv_slot(i).global_pool.raw_page(0).v),
+                "rollback must restore both original BF16 pages");
+        }
+    }
+    const auto replay = forward_decode_batch(model, candidate_lanes, token, vf::precision::exact);
+    const auto clean = forward_decode_batch(model, exact_lanes, token, vf::precision::exact);
+    check(bits_equal(replay, clean), "exact decode after Q8 rollback must match a clean session at 0 ULP");
+    session.commit(id);
+    std::cout << "PASS: q8_global_savepoint_exact_replay\n";
+}
+
 void test_snapshot_zerocopy_and_want_readout() {
     // 1. Unevaluated page fallback + cross-page (kv_page_rows = 16) raw copy parity.
     {
@@ -8351,6 +8490,9 @@ int main(int argc, char** argv) {
     test_mtp_propose_batch_zero_ulp();
     test_multimodal_prefill_chunked_zero_ulp();
     test_snapshot_zerocopy_and_want_readout();
+    test_q8_global_page_snapshot_and_rewrite();
+    test_q8_global_savepoint_exact_replay();
+    test_q8_verify_mark_leaves_tail_unshared();
     test_fused_mixing_norm_sconv_zero_ulp();
     test_mc_rms_scale_concat_bf16_zero_ulp();
     test_mc_rms_scale_concat_and_moe_wsum_decode_zero_ulp();
