@@ -312,7 +312,7 @@ bool verify_b4_m3_and_b8_m4_register_tiled() {
             return false;
         }
         // Negative guards: small N, FP16, and CPU must not increment register_tile_calls.
-        auto small_pack = mx::quantize(values(512, k, mx::bfloat16, 653), 32, 4);
+        auto small_pack = mx::quantize(values(64, k, mx::bfloat16, 653), 32, 4);
         auto x_bf = values(rows, k, mx::bfloat16, 659);
         auto fp16_pack = mx::quantize(values(n, k, mx::float16, 661), 32, 4);
         auto x_fp16 = values(rows, k, mx::float16, 673);
@@ -844,16 +844,19 @@ bool is_offset4(const Array& a) {
     return a.flags().row_contiguous && a.offset() == 4u && (addr % 16u) == 4u;
 }
 
-bool verify_short_q5_and_q6_tiles() {
-    constexpr int k = 512;
-    for (const auto& [bits, n] : {std::pair{5, 1536}, std::pair{6, 32768}}) {
+bool verify_short_affine_tiles() {
+    struct Shape { int bits, n, k; };
+    for (const auto& [bits, n, k] : {Shape{4, 128, 512}, Shape{4, 1024, 5120},
+                                    Shape{5, 1536, 512}, Shape{6, 32768, 512}}) {
+        const bool large_vocab = n == 32768;
         for (const int group : {32, 64, 128}) {
             auto pack = mx::quantize(values(n, k, mx::bfloat16, 1301 + bits + group), group, bits);
             mx::eval(pack);
             const auto route_calls = [&]() {
-                return bits == 5 ? row_exact_qmv::register_tile_calls : row_exact_qmv::large_vocab_calls;
+                return large_vocab ? row_exact_qmv::large_vocab_calls : row_exact_qmv::register_tile_calls;
             };
-            for (int rows = 1; rows <= 8; ++rows) {
+            for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 12, 15, 16}) {
+                if (large_vocab && rows > 8) continue;
                 auto x = values(rows, k, mx::bfloat16, 1321 + rows);
                 const uint64_t before = route_calls();
                 auto result = row_exact_qmv::project(x, pack[0], pack[1], pack[2], group, bits);
@@ -863,15 +866,15 @@ bool verify_short_q5_and_q6_tiles() {
                     }
                     continue;
                 }
-                const bool expect_hit = group == 32 && (bits == 5 || rows >= 3);
-                if (!result || route_calls() != before + (expect_hit ? 1 : 0) ||
+                const bool blocked = bits == 4 ? rows >= 3 : (large_vocab || (group == 32 && rows <= 8));
+                if (!result || route_calls() != before + (blocked ? 1 : 0) ||
                     !memcmp_equal(*result, single_row_ref(x, pack[0], pack[1], pack[2], group, bits))) {
                     return false;
                 }
             }
         }
 
-        // Put a quiet NaN at the end of the last row of a partial tile.
+        // Exercise non-aligned and strided inputs with a partial tile.
         constexpr int rows = 5;
         auto pack = mx::quantize(values(n, k, mx::bfloat16, 1361 + bits), 32, bits);
         auto base = mx::view(values(rows, k, mx::bfloat16, 1373), mx::uint16);
@@ -881,18 +884,28 @@ bool verify_short_q5_and_q6_tiles() {
         raw[0] = 0x7000u;
         raw[1] = 0x8000u;
         raw[2] = 0x0001u;
+        raw[2 * k] = 0x7f80u;
+        raw[3 * k] = 0xff80u;
         raw.back() = 0x7fc0u;
         auto x = offset4_2d(mx::view(Array(raw.data(), {rows, k}, mx::uint16), mx::bfloat16));
         auto w = offset4_2d(pack[0]);
         auto scales = offset4_2d(pack[1]);
         auto biases = offset4_2d(pack[2]);
+        const auto route_before = large_vocab ? row_exact_qmv::large_vocab_calls : row_exact_qmv::register_tile_calls;
         auto result = row_exact_qmv::project(x, w, scales, biases, 32, bits);
-        if (!result || !is_offset4(x) || !is_offset4(w) || !is_offset4(scales) || !is_offset4(biases) ||
+        const auto route_after = large_vocab ? row_exact_qmv::large_vocab_calls : row_exact_qmv::register_tile_calls;
+        const bool blocked = bits == 4 || n >= 1536;
+        if (!result || route_after != route_before + (blocked ? 1 : 0) || !is_offset4(x) || !is_offset4(w) || !is_offset4(scales) || !is_offset4(biases) ||
             !memcmp_equal(*result, single_row_ref(x, w, scales, biases, 32, bits)) ||
-            !mx::all(mx::isfinite(mx::slice(*result, {0, 0}, {rows - 1, n}))).item<bool>() ||
+            !mx::all(mx::isfinite(mx::slice(*result, {0, 0}, {2, n}))).item<bool>() ||
             !mx::all(mx::isnan(mx::slice(*result, {rows - 1, 0}, {rows, n}))).item<bool>()) {
             return false;
         }
+        auto wide = values(rows, k * 2, mx::bfloat16, 1399);
+        auto strided = mx::slice(wide, {0, 0}, {rows, k * 2}, {1, 2});
+        auto ref = single_row_ref(mx::contiguous(strided), w, scales, biases, 32, bits);
+        auto out = row_exact_qmv::project(strided, w, scales, biases, 32, bits);
+        if (!out || !memcmp_equal(*out, ref) || strided.strides()[1] != 2) return false;
     }
     return true;
 }
@@ -1325,7 +1338,7 @@ int main() {
             std::printf("{\"status\":\"fail\",\"stage\":\"large_vocab\"}\n");
             return 1;
         }
-        if (!verify_short_q5_and_q6_tiles()) {
+        if (!verify_short_affine_tiles()) {
             std::printf("{\"status\":\"fail\",\"stage\":\"short_q5_and_q6_tiles\"}\n");
             return 1;
         }

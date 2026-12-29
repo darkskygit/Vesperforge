@@ -41,7 +41,7 @@ inline bool is_wide_ffn_shape(int n, int k) {
     return (n == 17408 && k == 5120) || (n == 5120 && k == 17408);
 }
 
-inline bool use_large_vocab(int rows, int n, int k, int group, int bits, mx::Dtype dtype) {
+inline bool use_large_vocab(int rows, int n, int k, int /*group*/, int bits, mx::Dtype dtype) {
     if (!large_vocab_enabled() || (n % 8) != 0 || rows > 32) {
         return false;
     }
@@ -51,7 +51,7 @@ inline bool use_large_vocab(int rows, int n, int k, int group, int bits, mx::Dty
         }
         if (bits == 6) {
             if (rows < 9) {
-                return rows >= 3 && group == 32 && dtype == mx::bfloat16;
+                return rows >= 2 && dtype == mx::bfloat16;
             }
             return rows != 13 &&
                    (dtype != mx::bfloat16 || (rows != 12 && rows != 16));
@@ -294,7 +294,7 @@ inline float dot_pack(float4 x, float4 w) {
 
 inline constexpr auto q4_blocked_source = R"metal(
     #pragma clang fp contract(off)
-    constexpr int outputs = 4;
+    constexpr int outputs = OUTS;
     constexpr int values = 16;
     constexpr int block = 32 * values;
     constexpr int packs = values / 4;
@@ -317,8 +317,6 @@ inline constexpr auto q4_blocked_source = R"metal(
         }
         float sum[TILE_R] = {};
         float dot[outputs][TILE_R] = {};
-        // Keep one pack of decoded weights and inputs live at a time. The pack sums
-        // and the affine FMA follow the same order as the stock QMV.
         #pragma unroll
         for (int i = 0; i < packs; ++i) {
             float4 decoded[outputs];
@@ -329,12 +327,14 @@ inline constexpr auto q4_blocked_source = R"metal(
             }
             #pragma unroll
             for (int r = 0; r < TILE_R; ++r) {
-                float4 in = float4(bfloat4(xp[size_t(r) * input_stride + k / 4 + i]));
-                sum[r] += in.x + in.y + in.z + in.w;
-                in *= float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
-                #pragma unroll
-                for (int n = 0; n < outputs; ++n) {
-                    dot[n][r] += dot_pack(in, decoded[n]);
+                if (FULL_TILE || first_r + r < ROWS) {
+                    float4 in = float4(bfloat4(xp[size_t(r) * input_stride + k / 4 + i]));
+                    sum[r] += in.x + in.y + in.z + in.w;
+                    in *= float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+                    #pragma unroll
+                    for (int n = 0; n < outputs; ++n) {
+                        dot[n][r] += dot_pack(in, decoded[n]);
+                    }
                 }
             }
         }
@@ -344,7 +344,9 @@ inline constexpr auto q4_blocked_source = R"metal(
             const float b = bs[size_t(n) * affine_stride + k / GS];
             #pragma unroll
             for (int r = 0; r < TILE_R; ++r) {
-                output[n][r] += fma(s, dot[n][r], sum[r] * b);
+                if (FULL_TILE || first_r + r < ROWS) {
+                    output[n][r] += fma(s, dot[n][r], sum[r] * b);
+                }
             }
         }
     }
@@ -352,8 +354,12 @@ inline constexpr auto q4_blocked_source = R"metal(
     for (int n = 0; n < outputs; ++n) {
         #pragma unroll
         for (int r = 0; r < TILE_R; ++r) {
-            const float value = simd_sum(output[n][r]);
-            if (lane == 0) y[size_t(first_r + r) * N_SIZE + first_n + n] = bfloat16_t(value);
+            if (FULL_TILE || first_r + r < ROWS) {
+                const float value = simd_sum(output[n][r]);
+                if (lane == 0) {
+                    y[size_t(first_r + r) * N_SIZE + first_n + n] = bfloat16_t(value);
+                }
+            }
         }
     }
 )metal";
@@ -364,9 +370,11 @@ array launch_q4_blocked(const array& x, const array& w, const array& scales, con
     static const auto kernel = vf::metal_kernel("vf_row_exact_qmv_q4_blocked",
         {"x", "w", "scales", "biases"}, {"y"}, q4_blocked_source, q4_blocked_header, true);
     const int rows = x.shape(0), n = w.shape(0);
+    const int outs = n >= 2048 && n % 8 == 0 ? 4 : (n >= 1024 ? 2 : 1);
     return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
-        {32, n / 4, rows / rows_per_tile}, {32, 2, 1},
-        {{"K_SIZE", x.shape(1)}, {"N_SIZE", n}, {"TILE_R", rows_per_tile}, {"GS", Group}},
+        {32, n / outs, (rows + rows_per_tile - 1) / rows_per_tile}, {32, 2, 1},
+        {{"K_SIZE", x.shape(1)}, {"N_SIZE", n}, {"TILE_R", rows_per_tile}, {"GS", Group},
+         {"OUTS", outs}, {"ROWS", rows}, {"FULL_TILE", rows % rows_per_tile == 0}},
         std::nullopt, false, {})[0];
 }
 
@@ -463,6 +471,93 @@ inline array launch_q5_blocked(const array& x, const array& w, const array& scal
     return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
         {32, n / 4, (rows + tile - 1) / tile}, {32, groups, 1},
         {{"T", x.dtype()}, {"K_SIZE", x.shape(1)}, {"N_SIZE", n}, {"TILE_R", tile}, {"ROWS", rows}},
+        std::nullopt, false, {})[0];
+}
+
+inline constexpr auto q6_large_vocab_source = R"metal(
+    constexpr int packs = 2;
+    constexpr int pack_values = 4;
+    constexpr int pack_bytes = 3;
+    constexpr int values = packs * pack_values;
+    constexpr int block = 32 * values;
+    constexpr int weight_stride = K_SIZE / pack_values * pack_bytes;
+    constexpr int affine_stride = K_SIZE / GS;
+    const int lane = int(thread_index_in_simdgroup);
+    const int first_n = int(threadgroup_position_in_grid.z) * OUTS;
+    const int first_r = int(simdgroup_index_in_threadgroup) * TILE_R;
+    const auto ws = (const device uchar*)w + size_t(first_n) * weight_stride + lane * packs * pack_bytes;
+    const auto xs = (const device packed_bfloat4*)x + size_t(first_r) * (K_SIZE / 4) + lane * (values / 4);
+    const auto sc = scales + size_t(first_n) * affine_stride + lane / (GS / values);
+    const auto bs = biases + size_t(first_n) * affine_stride + lane / (GS / values);
+    float accum[OUTS][TILE_R] = {};
+    for (int k = 0; k < K_SIZE; k += block) {
+        float sum[TILE_R] = {};
+        float dot[OUTS][TILE_R] = {};
+        #pragma unroll
+        for (int pack = 0; pack < packs; ++pack) {
+            uchar4 lo[OUTS];
+            #pragma unroll
+            for (int n = 0; n < OUTS; ++n) {
+                const auto p = ws + size_t(n) * weight_stride + (k / pack_values + pack) * pack_bytes;
+                lo[n] = uchar4(p[0], p[1], p[2], 0);
+            }
+            #pragma unroll
+            for (int r = 0; r < TILE_R; ++r) {
+                if (FULL_TILE || first_r + r < ROWS) {
+                    const auto xp = xs + (size_t(r) * K_SIZE + k + pack * pack_values) / 4;
+                    const float4 u = float4(bfloat4(xp[0]));
+                    sum[r] += u.x + u.y + u.z + u.w;
+                    const float a1 = u.y / 64.0f, a2 = u.z / 16.0f, a3 = u.w / 4.0f;
+                    const float a1_hi = a1 * 256.0f, a2_hi = a2 * 256.0f;
+                    #pragma unroll
+                    for (int n = 0; n < OUTS; ++n) {
+                        const uchar4 q = lo[n];
+                        auto& d = dot[n][r];
+                        d += float(q.x & 0x3f) * u.x;
+                        d += float(q.x & 0xc0) * a1;
+                        d += float(q.y & 0x0f) * a1_hi;
+                        d += float(q.y & 0xf0) * a2;
+                        d += float(q.z & 0x03) * a2_hi;
+                        d += float(q.z & 0xfc) * a3;
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < OUTS; ++n) {
+            const float s = sc[size_t(n) * affine_stride + k / GS];
+            const float b = bs[size_t(n) * affine_stride + k / GS];
+            #pragma unroll
+            for (int r = 0; r < TILE_R; ++r) {
+                if (FULL_TILE || first_r + r < ROWS) accum[n][r] += s * dot[n][r] + sum[r] * b;
+            }
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < OUTS; ++n) {
+        #pragma unroll
+        for (int r = 0; r < TILE_R; ++r) {
+            if (FULL_TILE || first_r + r < ROWS) {
+                const float value = simd_sum(accum[n][r]);
+                if (lane == 0) y[size_t(first_r + r) * N_SIZE + first_n + n] = bfloat16_t(value);
+            }
+        }
+    }
+)metal";
+
+template<int Group>
+array launch_q6_large_vocab(const array& x, const array& w, const array& scales, const array& biases,
+                       int tile) {
+    static const auto kernel = vf::metal_kernel("vf_row_exact_qmv_q6_large_vocab_streaming",
+        {"x", "w", "scales", "biases"}, {"y"}, q6_large_vocab_source, "", true);
+    const int rows = x.shape(0), n = w.shape(0);
+    const int tiles = (rows + tile - 1) / tile;
+    constexpr int outs = 4;
+    return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
+        {32, tiles, n / outs}, {32, tiles, 1},
+        {{"K_SIZE", x.shape(1)}, {"N_SIZE", n}, {"TILE_R", tile}, {"ROWS", rows},
+         {"GS", Group}, {"OUTS", outs},
+         {"FULL_TILE", rows % tile == 0}},
         std::nullopt, false, {})[0];
 }
 
@@ -625,8 +720,12 @@ array launch_q_large_vocab(const array& x, const array& w, const array& scales,
             {"x", "w", "scales", "biases"}, {"y"}, q8_large_vocab_source, code, true);
     }();
     const int rows = x.shape(0), n = w.shape(0), k = x.shape(1);
-    // Two rows per SIMD group keep the short Q6 tile within its register budget.
-    const int tile_r = Bits == 6 && rows >= 4 && rows <= 8 ? 2 : large_vocab_tile_r(rows);
+    const int tile_r = large_vocab_tile_r(rows);
+    if constexpr (Bits == 6) {
+        if (x.dtype() == mx::bfloat16) {
+            return launch_q6_large_vocab<Group>(x, w, scales, biases, tile_r);
+        }
+    }
     const int sg = (rows + tile_r - 1) / tile_r;
     const bool full_tile = (rows % tile_r == 0);
     return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
@@ -663,23 +762,23 @@ array launch(const array& x, const array& w, const array& scales, const array& b
             return out;
         }
     }
+    if constexpr (Bits == 4) {
+        if (rows <= 16 && x.dtype() == mx::bfloat16 && n >= 128 && n % 4 == 0 &&
+            (n >= 1536 || rows >= 3)) {
+            const int tile = rows == 2 ? 2 : (rows % 3 == 0 ? 3 : 4);
+            auto out = launch_q4_blocked<Group>(x, w, scales, biases, tile);
+            ++register_tile_calls;
+            return out;
+        }
+    }
     int rps = n % 8 == 0 ? 4 : (n % 4 == 0 ? 2 : 1);
     bool use_register_tile = false;
-    if constexpr (Bits == 4 || Bits == 6 || Bits == 8) {
-        use_register_tile = ((Bits == 4 && (rows == 2 || rows == 3)) || rows == 4 || rows == 6 ||
-                             rows == 8 || rows == 12 || rows == 16) &&
+    if constexpr (Bits == 6 || Bits == 8) {
+        use_register_tile = (rows == 4 || rows == 6 || rows == 8 || rows == 12 || rows == 16) &&
             x.dtype() == mx::bfloat16 && rps == 4 && n >= 1536;
         if (use_register_tile) {
-            // Tile output columns and input rows while keeping the full K reduction in one SIMD group.
-            // Two rows at width two and three rows at widths three, six, and twelve keep the grid full without padding.
-            rows_per_tile = rows == 2 ? 2 : (rows == 3 || rows == 6 || rows == 12) ? 3 : 4;
-            if constexpr (Bits == 4) {
-                auto out = launch_q4_blocked<Group>(x, w, scales, biases, rows_per_tile);
-                ++register_tile_calls;
-                return out;
-            } else {
-                rps = rows == 4 ? 2 : 4;
-            }
+            rows_per_tile = (rows == 6 || rows == 12) ? 3 : 4;
+            rps = rows == 4 ? 2 : 4;
         }
     }
     if (!use_register_tile) {
