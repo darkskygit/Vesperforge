@@ -130,8 +130,7 @@ def moss_run(**fields):
     """Fields that every official MOSS receipt reports for the run and for each image."""
     return {
         "precision": {"requested": "auto", "used": "auto"}, "full_steps": 50, "cached_steps": 0,
-        "probe_fallbacks": 0, "nonfinite_fallbacks": 0, "fp16_proj_steps": 0, "fp16_sdpa_steps": 0,
-        "fp16_proj_fallbacks": 0, "fp16_sdpa_fallbacks": 0,
+        "probe_fallbacks": 0, "nonfinite_fallbacks": 0,
     } | fields
 
 

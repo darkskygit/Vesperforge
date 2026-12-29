@@ -60,11 +60,10 @@ MOSS_QUEUE_SEEDS = (42, 43, 44, 45)
 # correctly reports `exact`. Every other panel runs dense BF16 weights.
 MOSS_USED_PRECISION = {"m6": "exact"}
 MOSS_APPROXIMATION_COUNTERS = (
-    "cached_steps", "probe_fallbacks", "nonfinite_fallbacks", "fp16_proj_steps", "fp16_sdpa_steps",
-    "fp16_proj_fallbacks", "fp16_sdpa_fallbacks",
+    "cached_steps", "probe_fallbacks", "nonfinite_fallbacks",
 )
 # Raise this when check_moss_run changes, so a resumed receipt never keeps cells that passed other rules.
-MOSS_ADMISSION_VERSION = 1
+MOSS_ADMISSION_VERSION = 2
 
 
 def cell_plan(panel, series):

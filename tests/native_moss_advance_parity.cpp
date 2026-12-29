@@ -509,7 +509,7 @@ bool test_pipe_stage_parity_and_chunking(const char* label, ProjectionMode mode)
         step_ok = true;
         auto cursor = begin_dit_step(
             dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, opts, latent,
-            0.8f, 0.4f, 3.0f, -1, mode, false, true, false, false);
+            0.8f, 0.4f, 3.0f, -1, mode, true, false, false);
         int total_executed = 0;
         int safety = 0;
         while (true) {
@@ -618,7 +618,7 @@ bool test_pipe_stage_peak_memory_drop(const char* label, ProjectionMode mode) {
         Array next_latent = [&]() {
             auto cursor = begin_dit_step(
                 dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, opts, latent,
-                0.8f, 0.4f, 3.0f, -1, mode, false, true, false, false);
+                0.8f, 0.4f, 3.0f, -1, mode, true, false, false);
             int executed = 0;
             const bool done = advance_dit_blocks(
                 dit, cfg, pos_ctx.cos, pos_ctx.sin, &neg_ctx.cos, &neg_ctx.sin,
@@ -716,7 +716,7 @@ bool test_pipe_stage_cpu_fallback() {
         stats = DenoiseStats{};
         auto cursor = begin_dit_step(
             dit, cfg, pos_ctx.text, nullptr, pixels, opts, latent,
-            0.8f, 0.4f, 1.0f, -1, ProjectionMode::fp32, false, false, false, false);
+            0.8f, 0.4f, 1.0f, -1, ProjectionMode::fp32, false, false, false);
         int executed = 0;
         const bool done = advance_dit_blocks(
             dit, cfg, pos_ctx.cos, pos_ctx.sin, nullptr, nullptr,
@@ -771,7 +771,7 @@ bool test_advance_exception_invalidates_cursor() {
 
     auto cursor = begin_dit_step(
         dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, opts, latent,
-        0.8f, 0.4f, 3.0f, -1, ProjectionMode::bf16_fused, false, true, false, false);
+        0.8f, 0.4f, 3.0f, -1, ProjectionMode::bf16_fused, true, false, false);
 
     bool threw_initial = false;
     try {
@@ -997,6 +997,66 @@ bool test_queued_decode_replays_nonfinite_image() {
             || model.active_exact_replays() != 0
             || !assert_bitwise_equal("queued replay latent", run->latent(), expected)) {
             std::fprintf(stderr, "queued replay: restores=%zu fallbacks=%zu\n", restores, run->nonfinite_fallbacks());
+            return false;
+        }
+    }
+    mx::clear_cache();
+    return true;
+}
+
+// A model without VAE weights or a VAE path throws when its run reaches the decode. The DiT weights must be
+// gone and MLX's buffer cache drained by then. A model with a VAE finishes the same run without DiT weights.
+bool test_release_before_vae_decode() {
+    constexpr int lat = 4;
+    constexpr int text_in = 64;
+    constexpr int latent_ch = 128;
+    const std::vector<float> sigmas = {1.0f, 0.72f, 0.31f, 0.0f};
+    const auto pos = mx::random::normal({4, text_in}, mx::float32, mx::random::key(7101)) * 0.25f;
+    const auto neg = mx::random::normal({4, text_in}, mx::float32, mx::random::key(7102)) * 0.25f;
+    const auto noise = mx::random::normal({1, latent_ch, lat, lat}, mx::float32, mx::random::key(7103));
+    mx::eval(pos, neg, noise);
+    auto make_dit = [&] {
+        return make_synthetic_dit_weights(2, 256, 128, 512, text_in, latent_ch, false, false);
+    };
+    DenoiseOptions opts{true, true, true, false, true};
+    constexpr size_t all = std::numeric_limits<size_t>::max();
+
+    {
+        MossModel model(make_dit(), std::nullopt, "", opts, false, true);
+        MossRun run(model, pos, &neg, noise, sigmas, lat, lat, 3.0f, -1, true, false, false,
+                    0, -1.0f, false, true, false, Sampler::euler);
+        bool decode_failed = false;
+        try {
+            run.advance(all);
+        } catch (const std::runtime_error&) {
+            decode_failed = true;
+        }
+        if (!decode_failed) {
+            std::fprintf(stderr, "release_before_vae: expected missing VAE decode to throw\n");
+            return false;
+        }
+        if (!model.dit_weights().tensors.empty() || model.has_exact_dit_weights()) {
+            std::fprintf(stderr, "release_before_vae: DiT weights were not released before decode\n");
+            return false;
+        }
+        // Synchronize after release_dit_weights(): if it missed its GPU fence, completion callbacks
+        // drain here and spill freed weight buffers into MLX's cache.
+        mx::synchronize();
+        if (mx::get_cache_memory() != 0) {
+            std::fprintf(stderr, "release_before_vae: MLX cache not empty after sync (%zu bytes)\n",
+                         mx::get_cache_memory());
+            return false;
+        }
+    }
+
+    {
+        MossModel complete(make_dit(), make_synthetic_vae_weights(), "", opts, false, true);
+        MossRun run(complete, pos, &neg, noise, sigmas, lat, lat, 3.0f, -1, true, false, false,
+                    0, -1.0f, false, true, false, Sampler::euler);
+        while (!run.advance(3).done) {}
+        if (run.nonfinite_fallbacks() != 0 || !complete.dit_weights().tensors.empty()
+            || complete.has_exact_dit_weights()) {
+            std::fprintf(stderr, "release_before_vae: completed run kept DiT weights or replayed\n");
             return false;
         }
     }
@@ -1266,6 +1326,7 @@ int main() {
     ok = ok && test_queued_decode_matches_immediate_and_drops_dit("queued_decode_auto_bf16", true, false);
     ok = ok && test_queued_decode_matches_immediate_and_drops_dit("queued_decode_exact_fp32", false, true);
     ok = ok && test_queued_decode_replays_nonfinite_image();
+    ok = ok && test_release_before_vae_decode();
     ok = ok && test_generate_queue_matches_single_images("generate_queue_auto", Precision::auto_);
     ok = ok && test_generate_queue_matches_single_images("generate_queue_exact", Precision::exact);
     ok = ok && test_generate_queue_reads_earlier_dump();

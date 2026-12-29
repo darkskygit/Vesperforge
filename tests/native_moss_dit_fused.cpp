@@ -640,9 +640,8 @@ bool test_convrot_w8a8_parity() {
             return false;
         }
 
-        // 4. Staged begin_exact_restore + restore_pristine_tensor + finish_exact_restore
+        // 4. Staged restore_pristine_tensor + finish_exact_restore
         //    must re-populate validated_convrot_prefixes and keep 0-ULP parity.
-        staged_model.begin_exact_restore();
         for (const auto& [name, tensor] : raw.tensors) {
             auto contig = mx::contiguous(tensor);
             mx::eval(contig);
@@ -704,11 +703,9 @@ bool test_convrot_w8a8_parity() {
         constexpr int odd_latent_ch = 100;
         Weights raw_bf16 = make_synthetic_convrot_dit_weights(
             num_layers, hidden, head_dim, ffn, text_in, odd_latent_ch, mx::bfloat16);
-        DenoiseOptions opts_fp16_req = opts;
-        opts_fp16_req.fp16_proj = true;
-        MossModel bf16_cond_model(clone_weights(raw_bf16), std::nullopt, "", opts_fp16_req, false, false);
-        if (bf16_cond_model.supports_bf16() || bf16_cond_model.options().fp16_proj) {
-            std::fprintf(stderr, "FAIL convrot_bf16_cond: expected supports_bf16=false and fp16_proj=false\n");
+        MossModel bf16_cond_model(clone_weights(raw_bf16), std::nullopt, "", opts, false, false);
+        if (bf16_cond_model.supports_bf16()) {
+            std::fprintf(stderr, "FAIL convrot_bf16_cond: expected supports_bf16=false\n");
             return false;
         }
 
@@ -830,7 +827,6 @@ bool test_convrot_w8a8_parity() {
         MossModel fresh_precast(clone_weights(dense_bf16), std::nullopt, "", opts_precast, true, true);
         MossModel restored_precast(clone_weights(dense_bf16), std::nullopt, "", opts_precast, true, true);
 
-        restored_precast.begin_exact_restore();
         for (const auto& [name, tensor] : dense_bf16.tensors) {
             auto contig = mx::contiguous(tensor);
             mx::eval(contig);
@@ -1287,10 +1283,9 @@ bool test_packed_situ_w8a8() {
     const DitConfig cfg{};
     DenoiseOptions options{};
     options.compiled_situ = true;
-    constexpr auto mode = ProjectionMode::fp32;
     const int cols = cfg.ffn * 2;
     const auto check = [&](const Array& packed) {
-        const auto got = dit_situ_w8a8(packed, cfg, options, mode);
+        const auto got = dit_situ_w8a8(packed, cfg, options);
         if (!got || got->x_q.inputs().size() != 2 || got->x_q.inputs()[1].size() < 8 ||
             got->x_q.primitive().stream().device != mx::Device::gpu) {
             return fail("packed SiTU W8A8 dispatch or parameter buffer");
@@ -1315,16 +1310,13 @@ bool test_packed_situ_w8a8() {
     }
     {
         ScopedEnv disabled("VESPERFORGE_MOSS_FUSED_W8A8", "0");
-        if (dit_situ_w8a8(packed, cfg, options, mode)) return fail("W8A8 disable switch");
-    }
-    if (dit_situ_w8a8(packed, cfg, options, ProjectionMode::fp16_nax)) {
-        return fail("W8A8 excludes FP16 NAX");
+        if (dit_situ_w8a8(packed, cfg, options)) return fail("W8A8 disable switch");
     }
     options.bf16_trunk = true;
-    if (dit_situ_w8a8(packed, cfg, options, mode)) return fail("W8A8 excludes BF16 trunk");
+    if (dit_situ_w8a8(packed, cfg, options)) return fail("W8A8 excludes BF16 trunk");
     options.bf16_trunk = false;
     mx::set_default_device(mx::Device::cpu);
-    const bool fell_back = !dit_situ_w8a8(packed, cfg, options, mode);
+    const bool fell_back = !dit_situ_w8a8(packed, cfg, options);
     mx::set_default_device(mx::Device::gpu);
     return fell_back || fail("W8A8 excludes CPU");
 }
@@ -1427,7 +1419,7 @@ bool test_norm_residual_w8a8() {
     const auto z = mx::zeros({1, width});
     const auto w = mx::ones({width}, mx::bfloat16);
     for (const int fma : {0, 1}) {
-        const auto ref = norm_residual::dispatch_variant(x, g, p, w, z, z, fma, {}, nullptr, mx::bfloat16);
+        const auto ref = norm_residual::dispatch_variant(x, g, p, w, z, z, fma, {}, mx::bfloat16);
         const auto q = image_proj::rotate_quantize_h256(ref.b);
         const auto [residual, quant] = norm_residual::apply_w8a8(x, g, p, w, z, z, fma, mx::bfloat16);
         if (!assert_bitwise_equal("norm_residual_w8a8_y", residual, ref.y)
@@ -1539,11 +1531,11 @@ bool test_batched_bf16_attention() {
     const auto& qw = w.get("attn.q_norm.weight");
     const auto& kw = w.get("attn.k_norm.weight");
 
-    for (const auto& [pos, neg, bf16, fp16, cpu, expected] : {
-             std::tuple{1, 1, true, false, false, true}, {9, 9, true, false, false, true},
-             {33, 33, true, false, false, true}, {7, 7, true, false, false, false},
-             {9, 11, true, false, false, false}, {9, 11, false, false, false, false},
-             {9, 9, false, true, false, false}, {9, 9, true, false, true, false}}) {
+    for (const auto& [pos, neg, bf16, cpu, expected] : {
+             std::tuple{1, 1, true, false, true}, {9, 9, true, false, true},
+             {33, 33, true, false, true}, {7, 7, true, false, false},
+             {9, 11, true, false, false}, {9, 11, false, false, false},
+             {9, 9, true, true, false}}) {
         const auto qkv = offset_view({pos + neg, 3 * cfg.hidden},
                                      bf16 ? mx::bfloat16 : mx::float32, 154);
         const auto cp = offset_view({pos, 1, 64}, mx::float32, 155);
@@ -1560,7 +1552,7 @@ bool test_batched_bf16_attention() {
         const ScopedDevice device(cpu ? mx::Device::cpu : mx::Device::gpu);
         const auto run = [&](const Array& input, const char* control) {
             const ScopedEnv env("VESPERFORGE_MOSS_PAIRED_ATTENTION", control);
-            return paired_self_attention(w, input, "attn", cp, sp, cn, sn, cfg, fp16, nullptr, bf16);
+            return paired_self_attention(w, input, "attn", cp, sp, cn, sn, cfg, bf16);
         };
         const auto [p_ref, n_ref] = run(qkv, "0");
         const uint64_t before = moss_qk_norm_rope_vec4_dispatch_count();

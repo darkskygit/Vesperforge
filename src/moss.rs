@@ -187,12 +187,6 @@ pub struct ImageReceipt {
     pub cached_steps: usize,
     pub probe_fallbacks: usize,
     pub bf16_steps: usize,
-    pub fp16_proj_steps: usize,
-    pub fp16_sdpa_steps: usize,
-    pub fp16_proj_calls: usize,
-    pub fp16_proj_fallbacks: usize,
-    pub fp16_sdpa_calls: usize,
-    pub fp16_sdpa_fallbacks: usize,
     pub nonfinite_fallbacks: usize,
     pub precision_used: DenoisePrecision,
 }
@@ -210,12 +204,6 @@ impl Default for ImageReceipt {
             cached_steps: 0,
             probe_fallbacks: 0,
             bf16_steps: 0,
-            fp16_proj_steps: 0,
-            fp16_sdpa_steps: 0,
-            fp16_proj_calls: 0,
-            fp16_proj_fallbacks: 0,
-            fp16_sdpa_calls: 0,
-            fp16_sdpa_fallbacks: 0,
             nonfinite_fallbacks: 0,
             precision_used: DenoisePrecision::Exact,
         }
@@ -480,7 +468,6 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_moss_model_destroy(model: *mut c_void);
     fn vf_moss_model_gpu_fence(model: *mut c_void);
-    fn vf_moss_model_begin_exact_restore(model: *mut c_void);
     fn vf_moss_model_finish_exact_restore(
         model: *mut c_void,
         error: *mut c_char,
@@ -949,12 +936,11 @@ impl MossModel {
     }
 
     /// Restore every DiT tensor in its exact form from the `F_NOCACHE` `PristineSource`, with the active
-    /// LoRA plan fused again. An exact run or a stock replay needs this after the model kept only the FP16
-    /// block weights or released the DiT before the VAE decode.
+    /// LoRA plan fused again. An exact run or a stock replay needs this after the model released the DiT
+    /// before the VAE decode.
     fn restore_exact_weights(&self) -> Result<()> {
         unsafe {
             vf_moss_model_gpu_fence(self.ptr.as_ptr());
-            vf_moss_model_begin_exact_restore(self.ptr.as_ptr());
         }
         let ops_by_target = group_ops_by_target(&self.active_plan);
         let lora_sources = open_lora_sources(&self.active_plan)?;
@@ -1302,7 +1288,7 @@ impl MossModel {
                 blocks_executed_in_call: 0,
             },
         };
-        // An exact run cannot start on a model that holds only the FP16 block weights.
+        // An exact run cannot start on a model that released its DiT weights before a prior decode.
         if unsafe { vf_moss_run_awaits_exact_weights(run.ptr.as_ptr()) } {
             run._model.restore_exact_weights()?;
         }

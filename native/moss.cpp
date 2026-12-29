@@ -56,12 +56,6 @@ struct Receipt {
     size_t cached_steps;
     size_t probe_fallbacks;
     size_t bf16_steps;
-    size_t fp16_proj_steps;
-    size_t fp16_sdpa_steps;
-    size_t fp16_proj_calls;
-    size_t fp16_proj_fallbacks;
-    size_t fp16_sdpa_calls;
-    size_t fp16_sdpa_fallbacks;
     size_t nonfinite_fallbacks;
     Precision precision_used;
 };
@@ -286,9 +280,6 @@ ResolvedRouteConfig resolve_route_config(
         enabled("VESPERFORGE_MOSS_ASYNC_BLOCKS", true),
         env_bf16_trunk,
         enabled("VESPERFORGE_MOSS_NAX_KEEP_O_FP32", true),
-        false,
-        false,
-        enabled("VESPERFORGE_MOSS_FP16_KEEP_O_FP32", false),
         host_memory_bytes() <= 64 * gib,
     };
     const bool enough_mem_for_precast = host_memory_bytes() >= 64 * gib;
@@ -313,20 +304,15 @@ ResolvedRouteConfig resolve_route_config(
     const bool explicit_precast = route == DenoiseRoute::paired_precast;
     const size_t max_edge = steps > 0 ? (steps - 1) / 2 : 0;
     const bool edge_ok = steps == 0 || fp32_edge_steps <= max_edge;
-    const bool allow_fp16 = precision != Precision::exact && !res.options.bf16_trunk && edge_ok;
+    const bool allow_mixed = precision != Precision::exact && !res.options.bf16_trunk && edge_ok;
     res.use_d1c = experimental_d1c && precision != Precision::exact && !explicit_precast
         && !res.options.bf16_trunk && edge_ok;
     const bool explicit_nax_f32 = enabled("VESPERFORGE_MOSS_NAX_F32_OUT", false);
-    // The prescaled FP16 paths remain independent A/B controls for the stock BF16 block path.
-    const bool explicit_fp16_proj = enabled("VESPERFORGE_MOSS_FP16_PROJ");
-    const bool explicit_fp16_sdpa = enabled("VESPERFORGE_MOSS_FP16_SDPA");
-    res.options.fp16_proj = allow_fp16 && explicit_fp16_proj && !res.use_d1c;
-    res.options.fp16_sdpa = allow_fp16 && explicit_fp16_sdpa;
-    res.use_nax_f32_out = allow_fp16 && explicit_nax_f32 && !res.use_d1c && !res.options.fp16_proj;
+    res.use_nax_f32_out = allow_mixed && explicit_nax_f32 && !res.use_d1c;
     // Force the stock FP32 block path for A/B with VESPERFORGE_MOSS_BF16_FUSED=0.
     const auto* bf16_fused = std::getenv("VESPERFORGE_MOSS_BF16_FUSED");
-    res.options.bf16_fused = allow_fp16 && !res.use_d1c && fp32_edge_steps == 0
-        && !explicit_nax_f32 && !explicit_fp16_proj && !explicit_fp16_sdpa
+    res.options.bf16_fused = allow_mixed && !res.use_d1c && fp32_edge_steps == 0
+        && !explicit_nax_f32
         && (!bf16_fused || std::string_view(bf16_fused) != "0");
     return res;
 }
@@ -343,18 +329,11 @@ Receipt build_receipt(const MossRun& run, bool use_nax_f32_out, Precision reques
     receipt.cached_steps = run.cached_steps();
     receipt.probe_fallbacks = run.probe_fallbacks();
     receipt.bf16_steps = run.bf16_steps();
-    receipt.fp16_proj_steps = run.fp16_proj_steps();
-    receipt.fp16_sdpa_steps = run.fp16_sdpa_steps();
-    receipt.fp16_proj_calls = run.stats().fp16_proj_calls;
-    receipt.fp16_proj_fallbacks = run.stats().fp16_proj_fallbacks;
-    receipt.fp16_sdpa_calls = run.stats().fp16_sdpa_calls;
-    receipt.fp16_sdpa_fallbacks = run.stats().fp16_sdpa_fallbacks;
     receipt.nonfinite_fallbacks = run.nonfinite_fallbacks();
-    const bool fp16_active = receipt.fp16_proj_steps > 0 || receipt.fp16_sdpa_steps > 0;
     const bool used_fast = receipt.cached_steps > 0
         || (use_nax_f32_out && receipt.bf16_steps > 0)
-        || (requested_precision == Precision::fast && (fp16_active || receipt.bf16_steps > 0));
-    const bool used_auto = receipt.bf16_steps > 0 || fp16_active;
+        || (requested_precision == Precision::fast && receipt.bf16_steps > 0);
+    const bool used_auto = receipt.bf16_steps > 0;
     receipt.precision_used = used_fast ? Precision::fast
         : used_auto ? Precision::auto_ : Precision::exact;
     return receipt;
@@ -450,14 +429,8 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
                          "block_syncs=%zu async_evals=%zu flow_syncs=%zu\n",
                          stats.shared_steps, stats.shared_blocks, stats.isolated_attentions,
                          stats.block_syncs, stats.async_evals, stats.flow_syncs);
-            std::fprintf(stderr, "moss_mixed_projection_counts bf16_projections=%zu nax_f32_projections=%zu\n",
-                         stats.bf16_projections, stats.nax_f32_projections);
-            std::fprintf(stderr, "moss_fp16_counts fp16_proj_steps=%zu fp16_sdpa_steps=%zu "
-                         "fp16_proj_calls=%zu fp16_proj_fallbacks=%zu "
-                         "fp16_sdpa_calls=%zu fp16_sdpa_fallbacks=%zu nonfinite_fallbacks=%zu\n",
-                         run.fp16_proj_steps(), run.fp16_sdpa_steps(),
-                         stats.fp16_proj_calls, stats.fp16_proj_fallbacks,
-                         stats.fp16_sdpa_calls, stats.fp16_sdpa_fallbacks,
+            std::fprintf(stderr, "moss_mixed_projection_counts bf16_projections=%zu nax_f32_projections=%zu nonfinite_fallbacks=%zu\n",
+                         stats.bf16_projections, stats.nax_f32_projections,
                          run.nonfinite_fallbacks());
         }
 
@@ -508,16 +481,12 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
             cfg.use_d1c = cfg.use_d1c && supports_bf16;
             cfg.use_nax_f32_out = cfg.use_nax_f32_out && supports_bf16
                 && nax_proj::available(mx::default_device());
-            cfg.options.fp16_proj = cfg.options.fp16_proj && supports_bf16
-                && fp16_nax::available(mx::default_device());
-            cfg.options.fp16_sdpa = cfg.options.fp16_sdpa && fp16_nax::sdpa_available(mx::default_device());
             if (cfg.timing) {
-                std::fprintf(stderr, "moss_nax_f32_out active=%d keep_o_fp32=%d fp16_proj=%d fp16_sdpa=%d bf16_fused=%d\n",
-                             cfg.use_nax_f32_out, cfg.options.nax_keep_o_fp32,
-                             cfg.options.fp16_proj, cfg.options.fp16_sdpa, cfg.options.bf16_fused);
+                std::fprintf(stderr, "moss_nax_f32_out active=%d keep_o_fp32=%d bf16_fused=%d\n",
+                             cfg.use_nax_f32_out, cfg.options.nax_keep_o_fp32, cfg.options.bf16_fused);
             }
             if (cfg.precast_f32 && !cfg.options.bf16_fused && !cfg.use_d1c && !cfg.use_nax_f32_out
-                && !cfg.options.fp16_proj && supports_bf16) {
+                && supports_bf16) {
                 const auto started = Clock::now();
                 materialize_dit_weights_for_config(dit_weights, dit_cfg, cfg.timing);
                 report_seconds("dit_weight_materialization", started);
@@ -614,8 +583,6 @@ extern "C" int vf_moss_model_create_empty(
         const auto route = static_cast<DenoiseRoute>(route_raw);
         const auto precision = static_cast<Precision>(precision_raw);
         auto cfg = resolve_route_config(route, precision, experimental_d1c, fp32_edge_steps, 50);
-        cfg.options.fp16_proj = cfg.options.fp16_proj && fp16_nax::available(mx::default_device());
-        cfg.options.fp16_sdpa = cfg.options.fp16_sdpa && fp16_nax::sdpa_available(mx::default_device());
         std::optional<vf::Weights> vae_weights;
         std::string vae_str = vae_path ? std::string(vae_path) : std::string{};
         auto* handle = new NativeMossModelHandle{
@@ -693,12 +660,6 @@ extern "C" void vf_moss_model_destroy(void* model) noexcept {
     delete static_cast<vf::moss::NativeMossModelHandle*>(model);
 }
 
-extern "C" void vf_moss_model_begin_exact_restore(void* model) noexcept {
-    if (model) {
-        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.begin_exact_restore();
-    }
-}
-
 extern "C" int vf_moss_model_finish_exact_restore(
     void* model,
     char* error,
@@ -773,12 +734,6 @@ extern "C" int vf_moss_model_weight_dtype(
         using namespace vf;
         using namespace vf::moss;
         auto* h = static_cast<NativeMossModelHandle*>(model);
-        if (h->model.prescaled_weight(name)) {
-            if (out_dtype) {
-                *out_dtype = static_cast<int32_t>(NativeDType::f16);
-            }
-            return 0;
-        }
         const auto& w = h->model.dit_weights().get(name);
         if (out_dtype) {
             if (w.dtype() == mx::float32) {
@@ -815,10 +770,6 @@ extern "C" float* vf_moss_model_read_weight_f32(
     size_t capacity) noexcept {
     try {
         auto* h = static_cast<vf::moss::NativeMossModelHandle*>(model);
-        if (h->model.prescaled_weight(name)) {
-            throw std::runtime_error(
-                std::string("MOSS tensor ") + name + " is resident only as its prescaled FP16 copy");
-        }
         const auto& w = h->model.dit_weights().get(name);
         auto f32 = vf::mx::contiguous(vf::mx::astype(w, vf::mx::float32));
         vf::mx::eval(f32);

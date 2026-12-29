@@ -2,7 +2,6 @@
 
 #include "moss.hpp"
 #include "image_projection.hpp"
-#include "moss_fp16.hpp"
 #include "moss_sampler.hpp"
 
 #include <cstddef>
@@ -55,7 +54,6 @@ struct Modulation {
 
 struct DitNormInput {
     Array original;
-    std::optional<fp16_nax::PrescaledTensor> prescaled;
     std::optional<image_proj::RotatedQuantActivation> w8a8;
 };
 
@@ -69,7 +67,6 @@ struct DitStepCursor {
     int skip_layer = -1;
     int pending_async = 0;
     ProjectionMode projection_mode = ProjectionMode::fp32;
-    bool fp16_sdpa = false;
     Array latent;
     Array image;
     Array x;
@@ -106,7 +103,6 @@ DitStepCursor begin_dit_step(
     float guidance,
     int skip_layer,
     ProjectionMode proj_mode,
-    bool fp16_sdpa,
     bool paired,
     bool record_residual,
     bool dump_step0);
@@ -123,15 +119,12 @@ bool advance_dit_blocks(
     DenoiseStats* stats,
     DitStepCursor& cursor,
     int max_blocks,
-    int& executed_blocks,
-    const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache = nullptr,
-    std::vector<Array>* proj_status_flags = nullptr,
-    std::vector<Array>* sdpa_ok_flags = nullptr);
+    int& executed_blocks);
 
 Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, DenoiseStats* stats);
 
 std::optional<image_proj::RotatedQuantActivation> dit_situ_w8a8(
-    const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, ProjectionMode mode);
+    const Array& packed, const DitConfig& cfg, const DenoiseOptions& options);
 
 // SiTU over the separate up and gate projections of a text projection block.
 Array text_situ(const Array& up, const Array& gate);
@@ -156,7 +149,7 @@ std::pair<Array, Array> qk_norm_rope_fused(
 std::pair<Array, std::optional<Array>> paired_self_attention(
     const Weights& w, const Array& qkv, const std::string& name,
     const Array& cos_pos, const Array& sin_pos, const Array& cos_neg, const Array& sin_neg,
-    const DitConfig& cfg, bool fp16_sdpa, std::vector<Array>* sdpa_ok_flags, bool bf16_fused);
+    const DitConfig& cfg, bool bf16_fused);
 
 uint64_t moss_dit_situ_vec4_dispatch_count();
 uint64_t moss_text_situ_count();
@@ -272,16 +265,10 @@ public:
     void insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes);
     void compute_config();
     void finalize_dit_weights(bool use_d1c, bool use_nax_f32_out, bool timing);
-    const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_weight_cache(bool enabled);
-    const fp16_nax::PrescaledTensor* prescaled_weight(const std::string& name) const;
 
     // True when every block weight is resident in its exact form, which a stock replay reads.
     bool has_exact_dit_weights() const;
-    // Keep the block weights restored after this call in their exact form until the next FP16 step prescales
-    // them again. The owner then restores every DiT tensor from disk. Each restored tensor replaces its FP16
-    // copy, so a restore that fails halfway leaves one usable form of every weight. Block weights return in the
-    // checkpoint dtype unless the model keeps them resident in FP32.
-    void begin_exact_restore();
+    // Validate DiT tensors after a staged restore from disk.
     void finish_exact_restore();
     void restore_exact_weights(Weights loaded);
     void acquire_exact_replay() { ++active_exact_replays_; }
@@ -302,12 +289,8 @@ public:
         bool is_block);
 
 private:
-    void prescale_block_weight(const std::string& name);
-    void prescale_block_weights();
-
     Weights dit_weights_;
     mutable std::optional<Weights> vae_weights_;
-    std::unordered_map<std::string, fp16_nax::PrescaledTensor> fp16_weight_cache_;
     std::string vae_path_;
     DitConfig cfg_;
     DenoiseOptions options_;
@@ -315,8 +298,6 @@ private:
     bool exact_block_fp32_;
     bool resident_block_fp32_;
     bool supports_bf16_;
-    bool exact_blocks_pinned_ = false;
-    bool blocks_prescaled_ = false;
     size_t active_exact_replays_ = 0;
 };
 
@@ -373,8 +354,6 @@ public:
     size_t cached_steps() const { return cached_steps_; }
     size_t probe_fallbacks() const { return probe_fallbacks_; }
     size_t bf16_steps() const { return bf16_steps_; }
-    size_t fp16_proj_steps() const { return fp16_proj_steps_; }
-    size_t fp16_sdpa_steps() const { return fp16_sdpa_steps_; }
     size_t nonfinite_fallbacks() const { return nonfinite_fallbacks_; }
     const DenoiseStats& stats() const { return stats_; }
     const std::optional<Array>& flow_cond_0() const { return flow_cond_0_; }
@@ -390,10 +369,7 @@ private:
     bool paired_cfg_;
     bool use_d1c_;
     bool use_nax_f32_out_;
-    bool use_fp16_proj_;
-    bool use_fp16_sdpa_;
     bool use_bf16_fused_;
-    bool step_disable_fp16_sdpa_ = false;
     bool mixed_ever_used_ = false;
     bool stock_replayed_ = false;
     bool holding_exact_replay_ = false;
@@ -412,7 +388,6 @@ private:
 
     Array initial_noise_nchw_;
     Array latent_;
-    Array prev_latent_;
     std::optional<Array> image_;
     DitStepCursor cursor_;
     std::optional<DitStepCursor> neg_cursor_;
@@ -425,16 +400,10 @@ private:
     size_t cached_steps_ = 0;
     size_t probe_fallbacks_ = 0;
     size_t bf16_steps_ = 0;
-    size_t fp16_proj_steps_ = 0;
-    size_t fp16_sdpa_steps_ = 0;
     size_t nonfinite_fallbacks_ = 0;
     DenoiseStats stats_;
-    std::vector<Array> step_proj_status_flags_;
-    std::vector<Array> step_sdpa_ok_flags_;
     std::optional<Array> flow_cond_0_;
     std::optional<Array> flow_uncond_0_;
-    std::optional<Array> prev_flow_cond_0_;
-    std::optional<Array> prev_flow_uncond_0_;
 
     struct ResidualSample {
         size_t step;

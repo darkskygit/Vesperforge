@@ -2,7 +2,6 @@
 
 #include "stream_sync.hpp"
 #include "metal_kernel.hpp"
-#include "moss_fp16.hpp"
 #include "image_projection.hpp"
 #include "row_contiguous.hpp"
 #include "text_weights.hpp"
@@ -121,44 +120,6 @@ bv = metal::fma(yv * inv, gain, shv);
 bv = (yv * inv) * gain + shv;
 #endif
 *(device vec<B, 4>*)(b + row_off) = vec<B, 4>(bv);
-#ifdef VF_MOSS_PRESCALE_STATS
-float amax = 0.0f;
-uint nf = 0u;
-int64_t exponent_sum = 0;
-int64_t count = 0;
-vf_moss_accum_val(bv.x, amax, nf, exponent_sum, count);
-vf_moss_accum_val(bv.y, amax, nf, exponent_sum, count);
-vf_moss_accum_val(bv.z, amax, nf, exponent_sum, count);
-vf_moss_accum_val(bv.w, amax, nf, exponent_sum, count);
-const float sg_max = simd_max(amax);
-const uint sg_nf = simd_max(nf);
-const int sg_exponents = simd_sum(int(exponent_sum));
-const int sg_count = simd_sum(int(count));
-threadgroup float maxima[NUM_SG];
-threadgroup uint invalid[NUM_SG];
-threadgroup int exponents[NUM_SG];
-threadgroup int counts[NUM_SG];
-if (lane == 0) {
-    maxima[sg] = sg_max;
-    invalid[sg] = sg_nf;
-    exponents[sg] = sg_exponents;
-    counts[sg] = sg_count;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (sg == 0) {
-    const uint row_max = as_type<uint>(simd_max(lane < NUM_SG ? maxima[lane] : 0.0f));
-    const uint row_nf = simd_max(lane < NUM_SG ? invalid[lane] : 0u);
-    const int row_exponents = simd_sum(lane < NUM_SG ? exponents[lane] : 0);
-    const int row_count = simd_sum(lane < NUM_SG ? counts[lane] : 0);
-    if (lane == 0) {
-        partial_scalars[row * 3 + 0] = row_max;
-        partial_scalars[row * 3 + 1] = row_max;
-        partial_scalars[row * 3 + 2] = row_nf;
-        partial_i64[row * 2 + 0] = int64_t(row_exponents);
-        partial_i64[row * 2 + 1] = int64_t(row_count);
-    }
-}
-#endif
 )metal";
 
 inline constexpr auto moss_h256_header = R"metal(
@@ -259,12 +220,8 @@ inline int validate_inputs(const Array& x, const Array& gate, const Array& proj,
 inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& proj,
                              const Array& norm_weight, const Array& shift, const Array& scale,
                              int use_fma, mx::StreamOrDevice stream = {},
-                             std::optional<fp16_nax::PrescaledTensor>* prescaled = nullptr,
                              mx::Dtype b_dtype = mx::float32) {
     const int rows = validate_inputs(x, gate, proj, norm_weight, shift, scale, b_dtype);
-    if (prescaled && b_dtype != mx::float32) {
-        throw std::invalid_argument("moss_norm_residual requires FP32 output for prescaling");
-    }
     if (rows == 0) {
         return {x, mx::astype(x, b_dtype, stream)};
     }
@@ -275,37 +232,6 @@ inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& pro
     const auto nw_rc = ensure_row_contiguous(norm_weight, stream);
     const auto sh_rc = ensure_row_contiguous(mx::reshape(shift, {hidden}, stream), stream);
     const auto sc_rc = ensure_row_contiguous(mx::reshape(scale, {hidden}, stream), stream);
-
-    if (prescaled) {
-        static const auto kernels = [] {
-            const auto make = [](const char* name, const char* fma) {
-                return vf::metal_kernel(
-                    name,
-                    {"x", "gate", "proj", "norm_weight", "shift", "scale"},
-                    {"y", "b", "partial_scalars", "partial_i64"},
-                    kernel_source,
-                    std::string(fp16_nax::scalar_kernel_header) + fma + "\n#define VF_MOSS_PRESCALE_STATS 1\n",
-                    true);
-            };
-            return std::array{
-                make("vf_moss_gated_residual_norm_stats_nofma", "\n#define VF_MOSS_FMA 0"),
-                make("vf_moss_gated_residual_norm_stats_fma", "\n#define VF_MOSS_FMA 1")};
-        }();
-        auto out = kernels[use_fma != 0](
-            {x_rc, g_rc, p_rc, nw_rc, sh_rc, sc_rc},
-            {{rows, hidden}, {rows, hidden}, {rows, 3}, {rows, 2}},
-            {mx::float32, mx::float32, mx::uint32, mx::int64},
-            {threads, rows, 1},
-            {threads, 1, 1},
-            {{"W", nw_rc.dtype()}, {"P", p_rc.dtype()}, {"B", b_dtype}},
-            std::nullopt,
-            false,
-            stream);
-        auto meta = fp16_nax::finalize_prescale_meta(out[2], out[3], rows, stream);
-        auto scaled = fp16_nax::apply_prescale_with_meta(out[1], meta, stream);
-        prescaled->emplace(fp16_nax::PrescaledTensor{std::move(scaled), std::move(meta)});
-        return {std::move(out[0]), std::move(out[1])};
-    }
 
     const auto& kernel = use_fma
         ? []() -> const auto& {
@@ -740,10 +666,9 @@ inline bool enabled(bool compiled_residual, bool bf16_trunk,
 
 inline Pair apply(const Array& x, const Array& gate, const Array& proj,
                   const Array& norm_weight, const Array& shift, const Array& scale,
-                  std::optional<fp16_nax::PrescaledTensor>* prescaled = nullptr,
                   mx::Dtype b_dtype = mx::float32) {
     return dispatch_variant(
-        x, gate, proj, norm_weight, shift, scale, probe_result().selected_fma, {}, prescaled, b_dtype);
+        x, gate, proj, norm_weight, shift, scale, probe_result().selected_fma, {}, b_dtype);
 }
 
 } // namespace vf::moss::norm_residual
