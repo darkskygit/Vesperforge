@@ -1425,19 +1425,17 @@ void check_folded_t6_shared() {
 
             for (const int m : row_cases) {
                 if (expected_gu_parts > 0 && m <= fold_max) {
-                    const gpu::FoldedSplitPlan high_plan =
-                        (m <= gpu::union_split_max_rows)
+                    const gpu::FoldedSplitPlan expected_plan =
+                        (m <= 8)
                             ? gpu::FoldedSplitPlan{expected_gu_parts, expected_dn_parts, false}
-                            : gpu::FoldedSplitPlan{1, 1, false};
-                    const gpu::FoldedSplitPlan low_plan =
-                        (m <= 8) ? high_plan : gpu::FoldedSplitPlan{1, 1, true};
-                    const gpu::FoldedSplitPlan dev_plan =
-                        (vf::device_gpu_cores() > 32) ? high_plan : low_plan;
-                    require(gpu::folded_split_plan(bank, m, 64) == high_plan,
-                            "64-core folded split plan mismatch at m=" + std::to_string(m));
-                    require(gpu::folded_split_plan(bank, m, 20) == low_plan,
+                            : gpu::FoldedSplitPlan{1, 1, true};
+                    require(gpu::folded_split_plan(bank, m, 20) == expected_plan,
                             "20-core folded split plan mismatch at m=" + std::to_string(m));
-                    require(gpu::folded_split_plan(bank, m) == dev_plan,
+                    require(gpu::folded_split_plan(bank, m, 64) == expected_plan,
+                            "64-core folded split plan mismatch at m=" + std::to_string(m));
+                    require(gpu::folded_split_plan(bank, m, 80) == expected_plan,
+                            "80-core folded split plan mismatch at m=" + std::to_string(m));
+                    require(gpu::folded_split_plan(bank, m) == expected_plan,
                             "device folded split plan mismatch at m=" + std::to_string(m));
                 }
 
@@ -1862,6 +1860,312 @@ struct ScopedDevice {
     }
     ~ScopedDevice() { mx::set_default_device(prev); }
 };
+
+void check_folded_split_plan_env_guards() {
+    std::mt19937 rng(4817);
+    vf::Weights weights;
+    add_projection(weights, "env.experts.gate_up_proj", TrellisCode::T3,
+                   4608, 5120, 256, 8, true, rng);
+    add_projection(weights, "env.experts.down_proj", TrellisCode::T2,
+                   5120, 2304, 128, 8, false, rng);
+    weights.finalize_trellis();
+    const auto& bank = *weights.trellis_experts("env.experts");
+
+    const gpu::FoldedSplitPlan split_plan{4, 3, false};
+    const gpu::FoldedSplitPlan unsplit_two_wave{1, 1, false};
+    const gpu::FoldedSplitPlan unified_plan{1, 1, true};
+
+    {
+        ScopedEnvVar env("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", nullptr);
+        require(gpu::fold_split_max_rows() == 8, "default fold_split_max_rows must be 8");
+        for (const int cores : {20, 64, 80}) {
+            for (const int m : {1, 6, 8}) {
+                require(gpu::folded_split_plan(bank, m, cores) == split_plan,
+                        "default folded_split_plan mismatch for m<=8");
+            }
+            for (const int m : {9, 12, 16, 20, 24, 32}) {
+                require(gpu::folded_split_plan(bank, m, cores) == unified_plan,
+                        "default folded_split_plan mismatch for m>8");
+            }
+        }
+    }
+
+    {
+        ScopedEnvVar env("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", "16");
+        require(gpu::fold_split_max_rows() == 16, "env fold_split_max_rows=16 mismatch");
+        for (const int cores : {20, 64, 80}) {
+            for (const int m : {9, 12, 16}) {
+                require(gpu::folded_split_plan(bank, m, cores) == split_plan,
+                        "override=16 folded_split_plan mismatch for m<=16");
+            }
+            for (const int m : {17, 20, 24, 32}) {
+                require(gpu::folded_split_plan(bank, m, cores) == unified_plan,
+                        "override=16 folded_split_plan mismatch for m>16");
+            }
+        }
+    }
+
+    {
+        ScopedEnvVar env("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", "32");
+        require(gpu::fold_split_max_rows() == 32, "env fold_split_max_rows=32 mismatch");
+        require(gpu::folded_split_plan(bank, 16, 80) == split_plan,
+                "override=32 folded_split_plan mismatch at m=16");
+        require(gpu::folded_split_plan(bank, 20, 80) == unsplit_two_wave,
+                "override=32 folded_split_plan mismatch at m=20");
+        require(gpu::folded_split_plan(bank, 24, 80) == unsplit_two_wave,
+                "override=32 folded_split_plan mismatch at m=24");
+    }
+
+    {
+        ScopedEnvVar env("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", "0");
+        require(gpu::fold_split_max_rows() == 0, "env fold_split_max_rows=0 mismatch");
+        require(gpu::folded_split_plan(bank, 1, 80) == unified_plan,
+                "override=0 folded_split_plan mismatch at m=1");
+    }
+
+    for (const char* bad : {"-1", "99", "abc", "12x"}) {
+        ScopedEnvVar env("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", bad);
+        require(gpu::fold_split_max_rows() == 8,
+                std::string("invalid fold_split_max_rows must fall back to 8: ") + bad);
+        require(gpu::folded_split_plan(bank, 8, 80) == split_plan,
+                std::string("invalid fold_split_max_rows m=8 mismatch: ") + bad);
+        require(gpu::folded_split_plan(bank, 9, 80) == unified_plan,
+                std::string("invalid fold_split_max_rows m=9 mismatch: ") + bad);
+    }
+
+    std::cout << "PASS folded_split_plan env guards (20C/64C/80C, cutoff=0|8|16|32, invalid fallback)\n";
+}
+
+void bench_dsv41_folded_split() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "SKIP bench_dsv41_folded_split (NAX unavailable)\n";
+        return;
+    }
+    constexpr int hidden = 5120;
+    constexpr int inter_routed = 2304;
+    constexpr int inter_shared = 2304;
+    constexpr int k_experts = 384;
+    constexpr int k_topk = 6;
+    constexpr int rot_gu = 256;
+    constexpr int rot_dn = 128;
+    constexpr int rot_sh13 = 512;
+    constexpr int rot_sh2 = 128;
+    constexpr int rounds = 8;
+    constexpr int iters_per_block = 8;
+
+    std::mt19937 rng(70201);
+    vf::Weights weights;
+    add_projection(weights, "ffn.experts.gate_up_proj", TrellisCode::T3,
+                   2 * inter_routed, hidden, rot_gu, k_experts, true, rng);
+    add_projection(weights, "ffn.experts.down_proj", TrellisCode::T2,
+                   hidden, inter_routed, rot_dn, k_experts, false, rng);
+    add_projection(weights, "ffn.shared_experts.w1", TrellisCode::T6,
+                   inter_shared, hidden, rot_sh13, 0, true, rng);
+    add_projection(weights, "ffn.shared_experts.w3", TrellisCode::T6,
+                   inter_shared, hidden, rot_sh13, 0, true, rng);
+    weights.tensors.insert_or_assign("ffn.shared_experts.w3.tq_isign",
+                                     weights.get("ffn.shared_experts.w1.tq_isign"));
+    add_projection(weights, "ffn.shared_experts.w2", TrellisCode::T6,
+                   hidden, inter_shared, rot_sh2, 0, true, rng);
+    weights.finalize_trellis();
+
+    const auto& bank = *weights.trellis_experts("ffn.experts");
+    const auto& sh1 = *weights.trellis_linear("ffn.shared_experts.w1");
+    const auto& sh3 = *weights.trellis_linear("ffn.shared_experts.w3");
+    const auto& sh2 = *weights.trellis_linear("ffn.shared_experts.w2");
+
+    auto format_plan = [](const gpu::FoldedSplitPlan& p) {
+        return std::to_string(p.parts_gu) + ":" + std::to_string(p.parts_dn) + ":" +
+               (p.unified_wave24 ? "true" : "false");
+    };
+    auto median_val = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        return (n % 2 == 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    };
+
+    struct Cell {
+        const char* name;
+        int rows;
+    };
+    const Cell cells[] = {
+        {"G1", 1},
+        {"G2", 6},
+        {"G3", 8},
+        {"G4", 9},
+        {"G5", 12},
+        {"G6", 16},
+        {"G7", 20},
+        {"G8", 24},
+    };
+
+    std::cout << "cell,rows,routes,a_plan,b_plan,a_median_ms,b_median_ms,speedup_pct,"
+                 "peak_a_mb,peak_b_mb,delta_peak_mb,peak_a_mib,peak_b_mib,delta_peak_mib,zero_ulp\n";
+
+    for (const auto& cell : cells) {
+        const int rows = cell.rows;
+        const int total_routes = rows * k_topk;
+        std::vector<Bf> xs(size_t(rows) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+        std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+        std::vector<float> ws(static_cast<size_t>(total_routes));
+        for (int r = 0; r < rows; ++r) {
+            int chosen = 0;
+            float sum = 0.0f;
+            while (chosen < k_topk) {
+                const uint32_t e = uint32_t(rng() % k_experts);
+                bool dup = false;
+                for (int j = 0; j < chosen; ++j) {
+                    if (ids[size_t(r) * k_topk + j] == e) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    ids[size_t(r) * k_topk + chosen] = e;
+                    const float w = float(100 + rng() % 900);
+                    ws[size_t(r) * k_topk + chosen] = w;
+                    sum += w;
+                    ++chosen;
+                }
+            }
+            for (int j = 0; j < k_topk; ++j) ws[size_t(r) * k_topk + j] /= sum;
+        }
+        std::vector<Bf> res_vals(size_t(rows) * 4 * hidden);
+        for (auto& v : res_vals) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+        std::vector<float> post_vals(size_t(rows) * 4);
+        for (auto& v : post_vals) v = float(int(rng() % 1023) - 511) / 1024.0f;
+        std::vector<float> comb_vals(size_t(rows) * 16);
+        for (auto& v : comb_vals) v = float(int(rng() % 1023) - 511) / 1024.0f;
+
+        const Array x(xs.data(), {rows, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {rows, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {rows, k_topk}, mx::float32);
+        const Array residual(res_vals.data(), {rows, 4, hidden}, mx::bfloat16);
+        const Array post(post_vals.data(), {rows, 4}, mx::float32);
+        const Array comb(comb_vals.data(), {rows, 4, 4}, mx::float32);
+        const gpu::FoldedHcInput hc{&residual, &post, &comb};
+        mx::eval({x, ix, rw, residual, post, comb});
+        mx::synchronize();
+
+        gpu::FoldedSplitPlan plan_a{};
+        gpu::FoldedSplitPlan plan_b{};
+        bool zero_ulp = true;
+        {
+            std::vector<uint16_t> bits_a;
+            std::vector<uint16_t> bits_b;
+            {
+                ScopedEnvVar env_a("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", "32");
+                plan_a = gpu::folded_split_plan(bank, rows, 80);
+                auto out_a = mx::contiguous(*gpu::try_forward_folded_t6(
+                    bank, sh1, sh3, sh2, x, ix, rw, limit, &hc, 80));
+                mx::eval(out_a);
+                mx::synchronize();
+                bits_a.resize(out_a.size());
+                std::memcpy(bits_a.data(), out_a.data<Bf>(), out_a.size() * sizeof(uint16_t));
+            }
+            {
+                ScopedEnvVar env_b("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", nullptr);
+                plan_b = gpu::folded_split_plan(bank, rows, 80);
+                auto out_b = mx::contiguous(*gpu::try_forward_folded_t6(
+                    bank, sh1, sh3, sh2, x, ix, rw, limit, &hc, 80));
+                mx::eval(out_b);
+                mx::synchronize();
+                bits_b.resize(out_b.size());
+                std::memcpy(bits_b.data(), out_b.data<Bf>(), out_b.size() * sizeof(uint16_t));
+            }
+            zero_ulp = (bits_a == bits_b);
+        }
+
+        // Measure peak VRAM in isolated scopes so arm A and arm B never stack allocations.
+        size_t peak_a_bytes = 0;
+        {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            {
+                ScopedEnvVar env_a("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", "32");
+                auto out_a = *gpu::try_forward_folded_t6(
+                    bank, sh1, sh3, sh2, x, ix, rw, limit, &hc, 80);
+                mx::eval(out_a);
+                mx::synchronize();
+            }
+            peak_a_bytes = mx::get_peak_memory();
+            mx::clear_cache();
+        }
+        size_t peak_b_bytes = 0;
+        {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            {
+                ScopedEnvVar env_b("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", nullptr);
+                auto out_b = *gpu::try_forward_folded_t6(
+                    bank, sh1, sh3, sh2, x, ix, rw, limit, &hc, 80);
+                mx::eval(out_b);
+                mx::synchronize();
+            }
+            peak_b_bytes = mx::get_peak_memory();
+            mx::clear_cache();
+        }
+
+        auto time_arm = [&](const char* env_val) {
+            ScopedEnvVar env("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", env_val);
+            mx::synchronize();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters_per_block; ++it) {
+                auto out = *gpu::try_forward_folded_t6(
+                    bank, sh1, sh3, sh2, x, ix, rw, limit, &hc, 80);
+                mx::eval(out);
+            }
+            mx::synchronize();
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return ms / double(iters_per_block);
+        };
+
+        // Steady-state GPU clock warmup before ABBA timing.
+        const auto warm_start = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - warm_start)
+                   .count() < 300.0) {
+            (void)time_arm("32");
+            (void)time_arm(nullptr);
+        }
+
+        std::vector<double> a_samples;
+        std::vector<double> b_samples;
+        a_samples.reserve(rounds * 2);
+        b_samples.reserve(rounds * 2);
+        for (int r = 0; r < rounds; ++r) {
+            a_samples.push_back(time_arm("32"));
+            b_samples.push_back(time_arm(nullptr));
+            b_samples.push_back(time_arm(nullptr));
+            a_samples.push_back(time_arm("32"));
+        }
+
+        const double a_med = median_val(std::move(a_samples));
+        const double b_med = median_val(std::move(b_samples));
+        const double speedup_pct = (a_med / b_med - 1.0) * 100.0;
+        const double peak_a_mb = double(peak_a_bytes) / 1e6;
+        const double peak_b_mb = double(peak_b_bytes) / 1e6;
+        const double delta_peak_mb = peak_b_mb - peak_a_mb;
+        const double peak_a_mib = double(peak_a_bytes) / (1024.0 * 1024.0);
+        const double peak_b_mib = double(peak_b_bytes) / (1024.0 * 1024.0);
+        const double delta_peak_mib = peak_b_mib - peak_a_mib;
+
+        std::printf("%s,%d,%d,%s,%s,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%s\n",
+                    cell.name, rows, total_routes,
+                    format_plan(plan_a).c_str(), format_plan(plan_b).c_str(),
+                    a_med, b_med, speedup_pct,
+                    peak_a_mb, peak_b_mb, delta_peak_mb,
+                    peak_a_mib, peak_b_mib, delta_peak_mib,
+                    zero_ulp ? "true" : "false");
+        std::fflush(stdout);
+        mx::synchronize();
+        mx::clear_cache();
+    }
+}
 
 void check_moe_rotate_2048_guards() {
     constexpr int rot = 2048;
@@ -3502,10 +3806,14 @@ int main(int argc, char** argv) {
         bool run_bench = false;
         bool bench_decode_only = false;
         bool bench_int8_only = false;
+        bool bench_dsv41_folded_split_only = false;
         for (int i = 1; i < argc; ++i) {
             if (std::string_view(argv[i]) == "--bench") run_bench = true;
             if (std::string_view(argv[i]) == "--bench-decode") bench_decode_only = true;
             if (std::string_view(argv[i]) == "--bench-int8") bench_int8_only = true;
+            if (std::string_view(argv[i]) == "--bench-dsv41-folded-split") {
+                bench_dsv41_folded_split_only = true;
+            }
         }
         mx::set_default_device(mx::Device::gpu);
         if (bench_decode_only) {
@@ -3515,6 +3823,11 @@ int main(int argc, char** argv) {
         }
         if (bench_int8_only) {
             bench_prefill_int8_abba();
+            mx::synchronize();
+            return 0;
+        }
+        if (bench_dsv41_folded_split_only) {
+            bench_dsv41_folded_split();
             mx::synchronize();
             return 0;
         }
@@ -3541,6 +3854,7 @@ int main(int argc, char** argv) {
         check_prefill_model();
         check_folded_t6_shared();
         check_folded_t6_wide_guards();
+        check_folded_split_plan_env_guards();
         check_moe_rotate_2048_guards();
         check_moe_rotate_8192_guards();
         if (run_bench) {

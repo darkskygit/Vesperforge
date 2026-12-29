@@ -11330,6 +11330,21 @@ static bool deepseek_copy_batch_borrows_rows(size_t count, vf::precision::Plan p
     return count <= vf::dsv41::MAX_PREFILL_LANES && plan == vf::precision::exact && (trellis || dspark);
 }
 
+// Set VESPERFORGE_DSV41_TRELLIS_BATCH_ROWS to tune the verify row budget for Trellis copy batches.
+static int deepseek_trellis_copy_batch_rows() {
+    constexpr int kDefaultTrellisBatchRows = 24;
+    constexpr int kMaxTrellisBatchRows = 31;
+    if (const char* env = std::getenv("VESPERFORGE_DSV41_TRELLIS_BATCH_ROWS"); env && *env) {
+        char* end = nullptr;
+        const long value = std::strtol(env, &end, 10);
+        if (*end == '\0') {
+            return static_cast<int>(std::clamp<long>(
+                value, vf::dsv41::COPY_BATCH_ROWS, kMaxTrellisBatchRows));
+        }
+    }
+    return kDefaultTrellisBatchRows;
+}
+
 extern "C" int vf_dsv41_copy_batch_max_rows(const void* handle, size_t count, uint32_t plan) noexcept {
     const auto& model = *static_cast<const vf::Model*>(handle);
     const bool trellis = model.deepseek->weights.has_trellis_weights();
@@ -11389,7 +11404,9 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
         const auto copy_budget = vf::dsv41::copy_batch_budget(static_cast<int>(count),
                                                             wide || dspark_enabled, effective_plan);
         const int row_budget = wide ? MAX_COHORT_VERIFY_ROWS
-            : (borrow_rows || dspark_enabled ? vf::dsv41::COPY_BATCH_ROWS : copy_budget.rows);
+            : (borrow_rows && trellis ? deepseek_trellis_copy_batch_rows()
+                                      : (borrow_rows || dspark_enabled ? vf::dsv41::COPY_BATCH_ROWS
+                                                                       : copy_budget.rows));
 
         std::array<int, MAX_DECODE_LANES> proposed{};
         std::array<bool, MAX_DECODE_LANES> lane_dspark_available{};
