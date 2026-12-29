@@ -386,18 +386,13 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
     };
 
     // 1. Clean baseline (exact, no env vars).
-    let (base_exact, base_rcpt, _) = {
-        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_NAX_F32_OUT", None)]);
-        run_case(DenoiseRoute::Paired, DenoisePrecision::Exact, &[], usize::MAX, &tmp.path("base.png"))
-    };
+    let (base_exact, base_rcpt, _) =
+        run_case(DenoiseRoute::Paired, DenoisePrecision::Exact, &[], usize::MAX, &tmp.path("base.png"));
     assert_eq!(base_rcpt.precision_used, DenoisePrecision::Exact);
 
     // 2. Auto uses native BF16 by default. Disabling it matches Exact bitwise.
     let (auto_default, auto_rcpt, auto_model) = {
-        let _env = EnvGuard::set(&[
-            ("VESPERFORGE_MOSS_BF16_FUSED", None),
-            ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
-        ]);
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
         run_case(DenoiseRoute::Paired, DenoisePrecision::Auto, &[], usize::MAX, &tmp.path("auto_def.png"))
     };
     assert_eq!(auto_rcpt.precision_used, DenoisePrecision::Auto);
@@ -411,10 +406,7 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
     assert!(rel_l2(&auto_default.rgb_f32, &base_exact.rgb_f32) < 5e-3);
 
     let (auto_off, auto_off_rcpt, _) = {
-        let _env = EnvGuard::set(&[
-            ("VESPERFORGE_MOSS_BF16_FUSED", Some("0")),
-            ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
-        ]);
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", Some("0"))]);
         run_case(DenoiseRoute::Paired, DenoisePrecision::Auto, &[], usize::MAX, &tmp.path("auto_off.png"))
     };
     assert_eq!(auto_off_rcpt.precision_used, DenoisePrecision::Exact);
@@ -425,11 +417,7 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
     );
 
     {
-        let _env = EnvGuard::set(&[
-            ("VESPERFORGE_MOSS_BF16_FUSED", None),
-            ("VESPERFORGE_MOSS_BF16_TRUNK", Some("1")),
-            ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
-        ]);
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
         let bf16_cond = MossConditioning::from_synthetic_bf16(
             &pos_cond, 4, text_in as i32, Some((&neg_cond, 4, text_in as i32)),
         ).unwrap();
@@ -451,10 +439,7 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
 
     // 3. Exact mode ignores mixed-precision env vars (paired and chunked).
     let (exact_env_chunked, exact_env_rcpt, _) = {
-        let _env = EnvGuard::set(&[
-            ("VESPERFORGE_MOSS_BF16_FUSED", Some("1")),
-            ("VESPERFORGE_MOSS_NAX_F32_OUT", Some("1")),
-        ]);
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", Some("1"))]);
         run_case(DenoiseRoute::Paired, DenoisePrecision::Exact, &[], DEFAULT_MOSS_MAX_BLOCKS, &tmp.path("exact_env.png"))
     };
     assert_eq!(exact_env_rcpt.precision_used, DenoisePrecision::Exact);
@@ -467,10 +452,7 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
 
     // 4. Auto with LoRA: chunked advance(6) matches full advance(usize::MAX) bitwise.
     {
-        let _env = EnvGuard::set(&[
-            ("VESPERFORGE_MOSS_BF16_FUSED", None),
-            ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
-        ]);
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
         let (chunked_bf16, chunk_rcpt, mut model) = run_case(
             DenoiseRoute::Paired,
             DenoisePrecision::Auto,
@@ -582,7 +564,6 @@ fn bf16_replay_matches_exact_lora_fusion() {
     let sigmas = [1.0f32, 0.72, 0.31, 0.0];
     let clean_env = [
         ("VESPERFORGE_MOSS_BF16_FUSED", None),
-        ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
     ];
 
     struct Case {
@@ -755,10 +736,7 @@ fn resident_and_single_image_replay_match_exact() {
         {
             let what = format!("{sampler_name} lora={}", !loras.is_empty());
             let render = |precision: DenoisePrecision, single: bool, label: &str| {
-                let _env = EnvGuard::set(&[
-                    ("VESPERFORGE_MOSS_BF16_FUSED", None),
-                    ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
-                ]);
+                let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
                 let opts = DenoiseOptions {
                     route: DenoiseRoute::Paired,
                     precision,
@@ -920,10 +898,7 @@ fn resident_model_isolates_the_plan_of_each_request() {
     let mut exact_images = Vec::new();
     for (route_name, route) in [("paired", DenoiseRoute::Paired), ("precast", DenoiseRoute::PairedPrecast)] {
         let exact = render(&mut open(route, DenoisePrecision::Exact), exact_plan, &[]);
-        let _env = EnvGuard::set(&[
-            ("VESPERFORGE_MOSS_BF16_FUSED", None),
-            ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
-        ]);
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
         let mut resident = open(route, DenoisePrecision::Auto);
         let opened_dtypes = block_dtypes(&resident);
         let auto = render(&mut open(route, DenoisePrecision::Auto), auto_plan, &[]);
@@ -949,10 +924,7 @@ fn resident_model_isolates_the_plan_of_each_request() {
     }
     assert!(exact_images[0] == exact_images[1], "exact pixels depend on the route");
 
-    let _env = EnvGuard::set(&[
-        ("VESPERFORGE_MOSS_BF16_FUSED", None),
-        ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
-    ]);
+    let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
 
     // Adapters fuse at the precision the model was opened with, also for an exact request.
     let mut auto_model = open(DenoiseRoute::PairedPrecast, DenoisePrecision::Auto);

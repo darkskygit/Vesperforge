@@ -266,7 +266,7 @@ bool test_advance_parity_case(
     auto dit = make_synthetic_dit_weights(
         num_layers, hidden, head_dim, ffn, text_in, latent_ch, true, include_text_blocks);
     auto vae = make_synthetic_vae_weights();
-    const DenoiseOptions opts{true, true, true, false, true};
+    const DenoiseOptions opts{true, true, true};
 
     const int h_lat = 2;
     const int w_lat = 2;
@@ -302,7 +302,7 @@ bool test_advance_parity_case(
     // 2. Chunked MossRun::advance(max_blocks)
     MossModel model(std::move(dit), std::move(vae), "", opts, true, true);
     MossRun chunked_run(
-        model, pos, &neg, noise, sigmas, h_lat, w_lat, guidance, -1, paired, false, false, 0, -1.0f, false, false, false);
+        model, pos, &neg, noise, sigmas, h_lat, w_lat, guidance, -1, paired, false, 0, -1.0f, false, false, false);
     size_t yields = 0;
     while (true) {
         const auto prog = chunked_run.advance(max_blocks);
@@ -319,7 +319,7 @@ bool test_advance_parity_case(
 
     // 3. Full advance(SIZE_MAX) compatibility wrapper
     MossRun full_run(
-        model, pos, &neg, noise, sigmas, h_lat, w_lat, guidance, -1, paired, false, false, 0, -1.0f, false, false, false);
+        model, pos, &neg, noise, sigmas, h_lat, w_lat, guidance, -1, paired, false, 0, -1.0f, false, false, false);
     const auto full_prog = full_run.advance(std::numeric_limits<size_t>::max());
     if (!full_prog.done || !full_prog.vae_decoded) {
         std::fprintf(stderr, "%s full advance(SIZE_MAX) did not complete\n", name);
@@ -492,7 +492,7 @@ bool test_pipe_stage_parity_and_chunking(const char* label, ProjectionMode mode)
     auto dit = make_synthetic_dit_weights(
         num_layers, hidden, head_dim, ffn, text_in, latent_ch, precast_f32, false);
     const auto cfg = DitConfig::from_weights(dit);
-    const DenoiseOptions opts{true, true, true, false, true};
+    const DenoiseOptions opts{true, true, true};
 
     const auto pos = mx::random::normal({4, text_in}, mx::float32, mx::random::key(401)) * 0.2f;
     const auto neg = mx::random::normal({3, text_in}, mx::float32, mx::random::key(402)) * 0.2f;
@@ -508,7 +508,7 @@ bool test_pipe_stage_parity_and_chunking(const char* label, ProjectionMode mode)
         stats = DenoiseStats{};
         step_ok = true;
         auto cursor = begin_dit_step(
-            dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, opts, latent,
+            dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, latent,
             0.8f, 0.4f, 3.0f, -1, mode, true, false, false);
         int total_executed = 0;
         int safety = 0;
@@ -596,7 +596,7 @@ bool test_pipe_stage_peak_memory_drop(const char* label, ProjectionMode mode) {
     auto dit = make_synthetic_dit_weights(
         num_layers, hidden, head_dim, ffn, text_in, latent_ch, precast_f32, false);
     const auto cfg = DitConfig::from_weights(dit);
-    const DenoiseOptions opts{true, true, true, false, true};
+    const DenoiseOptions opts{true, true, true};
 
     const auto pos = mx::random::normal({32, text_in}, mx::float32, mx::random::key(501)) * 0.2f;
     const auto neg = mx::random::normal({32, text_in}, mx::float32, mx::random::key(502)) * 0.2f;
@@ -617,7 +617,7 @@ bool test_pipe_stage_peak_memory_drop(const char* label, ProjectionMode mode) {
         const size_t base_active = mx::get_active_memory();
         Array next_latent = [&]() {
             auto cursor = begin_dit_step(
-                dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, opts, latent,
+                dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, latent,
                 0.8f, 0.4f, 3.0f, -1, mode, true, false, false);
             int executed = 0;
             const bool done = advance_dit_blocks(
@@ -703,7 +703,7 @@ bool test_pipe_stage_cpu_fallback() {
     auto dit = make_synthetic_dit_weights(
         num_layers, hidden, head_dim, ffn, text_in, latent_ch, true, false);
     const auto cfg = DitConfig::from_weights(dit);
-    const DenoiseOptions opts{true, true, true, false, true};
+    const DenoiseOptions opts{true, true, true};
 
     const auto pos = mx::random::normal({3, text_in}, mx::float32, mx::random::key(601)) * 0.2f;
     const auto latent = mx::random::normal({1, h_lat, w_lat, latent_ch}, mx::float32, mx::random::key(602));
@@ -715,7 +715,7 @@ bool test_pipe_stage_cpu_fallback() {
         ScopedEnv env("VESPERFORGE_MOSS_PIPE_STAGE", env_val);
         stats = DenoiseStats{};
         auto cursor = begin_dit_step(
-            dit, cfg, pos_ctx.text, nullptr, pixels, opts, latent,
+            dit, cfg, pos_ctx.text, nullptr, pixels, latent,
             0.8f, 0.4f, 1.0f, -1, ProjectionMode::fp32, false, false, false);
         int executed = 0;
         const bool done = advance_dit_blocks(
@@ -756,7 +756,7 @@ bool test_advance_exception_invalidates_cursor() {
     auto dit = make_synthetic_dit_weights(
         num_layers, hidden, head_dim, ffn, text_in, latent_ch, false, false);
     const auto cfg = DitConfig::from_weights(dit);
-    const DenoiseOptions opts{true, true, true, false, true};
+    const DenoiseOptions opts{true, true, true};
 
     const auto pos = mx::random::normal({3, text_in}, mx::float32, mx::random::key(701)) * 0.2f;
     const auto neg = mx::random::normal({3, text_in}, mx::float32, mx::random::key(702)) * 0.2f;
@@ -770,7 +770,7 @@ bool test_advance_exception_invalidates_cursor() {
     dit.tensors.erase("layers.2.proj.qkv.weight");
 
     auto cursor = begin_dit_step(
-        dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, opts, latent,
+        dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, latent,
         0.8f, 0.4f, 3.0f, -1, ProjectionMode::bf16_fused, true, false, false);
 
     bool threw_initial = false;
@@ -834,7 +834,7 @@ bool test_queued_decode_matches_immediate_and_drops_dit(const char* label, bool 
     constexpr int lat = 8;
     constexpr size_t width = 4;
     const std::vector<float> sigmas = {1.0f, 0.7f, 0.3f, 0.0f};
-    DenoiseOptions opts{true, true, true, false, true};
+    DenoiseOptions opts{true, true, true};
     opts.bf16_fused = bf16_fused;
     const auto pos = mx::random::normal({64, text_in}, mx::float32, mx::random::key(811)) * 0.2f;
     const auto neg = mx::random::normal({48, text_in}, mx::float32, mx::random::key(812)) * 0.2f;
@@ -853,7 +853,7 @@ bool test_queued_decode_matches_immediate_and_drops_dit(const char* label, bool 
     };
     auto make_run = [&](MossModel& model, size_t i) {
         return std::make_unique<MossRun>(
-            model, pos, &neg, noises[i], sigmas, lat, lat, 3.0f, -1, true, false, false, 0, -1.0f, dump,
+            model, pos, &neg, noises[i], sigmas, lat, lat, 3.0f, -1, true, false, 0, -1.0f, dump,
             false, false);
     };
     constexpr size_t all = std::numeric_limits<size_t>::max();
@@ -941,7 +941,7 @@ bool test_queued_decode_replays_nonfinite_image() {
     constexpr int latent_ch = 128;
     constexpr int lat = 2;
     const std::vector<float> sigmas = {1.0f, 0.5f, 0.0f};
-    DenoiseOptions mixed{true, true, true, false, true};
+    DenoiseOptions mixed{true, true, true};
     mixed.bf16_fused = true;
     const auto pos = mx::random::normal({4, text_in}, mx::float32, mx::random::key(831)) * 0.2f;
     const auto noise = mx::random::normal({1, latent_ch, lat, lat}, mx::float32, mx::random::key(832));
@@ -951,7 +951,7 @@ bool test_queued_decode_replays_nonfinite_image() {
     };
     auto make_run = [&](MossModel& model) {
         return std::make_unique<MossRun>(
-            model, pos, nullptr, noise, sigmas, lat, lat, 1.0f, -1, false, false, false, 0, -1.0f, false,
+            model, pos, nullptr, noise, sigmas, lat, lat, 1.0f, -1, false, false, 0, -1.0f, false,
             true, false);
     };
     auto bad_vae = make_synthetic_vae_weights();
@@ -1018,12 +1018,12 @@ bool test_release_before_vae_decode() {
     auto make_dit = [&] {
         return make_synthetic_dit_weights(2, 256, 128, 512, text_in, latent_ch, false, false);
     };
-    DenoiseOptions opts{true, true, true, false, true};
+    DenoiseOptions opts{true, true, true};
     constexpr size_t all = std::numeric_limits<size_t>::max();
 
     {
         MossModel model(make_dit(), std::nullopt, "", opts, false, true);
-        MossRun run(model, pos, &neg, noise, sigmas, lat, lat, 3.0f, -1, true, false, false,
+        MossRun run(model, pos, &neg, noise, sigmas, lat, lat, 3.0f, -1, true, false,
                     0, -1.0f, false, true, false, Sampler::euler);
         bool decode_failed = false;
         try {
@@ -1051,7 +1051,7 @@ bool test_release_before_vae_decode() {
 
     {
         MossModel complete(make_dit(), make_synthetic_vae_weights(), "", opts, false, true);
-        MossRun run(complete, pos, &neg, noise, sigmas, lat, lat, 3.0f, -1, true, false, false,
+        MossRun run(complete, pos, &neg, noise, sigmas, lat, lat, 3.0f, -1, true, false,
                     0, -1.0f, false, true, false, Sampler::euler);
         while (!run.advance(3).done) {}
         if (run.nonfinite_fallbacks() != 0 || !complete.dit_weights().tensors.empty()
@@ -1255,11 +1255,11 @@ bool test_generate_queue_respects_paused_budget() {
     size_t paused = 0;
     {
         const auto dump = mx::load_safetensors(reference.dump).first;
-        DenoiseOptions options{true, true, true, false, true};
+        DenoiseOptions options{true, true, true};
         options.bf16_fused = true;
         MossModel model(load(fixture.dit), std::nullopt, fixture.vae, options, false, true);
         MossRun run(model, dump.at("positive"), &dump.at("negative"), dump.at("noise"), fixture.sigmas, 4, 4, 3.0f, -1,
-                    true, false, false, 0, -1.0f, false, false, false);
+                    true, false, 0, -1.0f, false, false, false);
         paused = run.paused_bytes(false);
     }
 

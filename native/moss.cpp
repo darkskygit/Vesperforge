@@ -2,7 +2,6 @@
 #include "moss.hpp"
 #include "moss_cache.hpp"
 #include "moss_dit.hpp"
-#include "moss_nax_proj.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -96,7 +95,6 @@ struct NativeMossModelHandle {
     MossModel model;
     bool paired;
     bool use_d1c;
-    bool use_nax_f32_out;
     size_t fp32_edge_steps;
     float cache_delta;
     bool timing;
@@ -109,7 +107,6 @@ struct NativeMossRunHandle {
     std::optional<Array> negative_encoded;
     std::chrono::steady_clock::time_point started;
     Precision requested_precision;
-    bool use_nax_f32_out;
 };
 
 Weights load(const char* path) {
@@ -259,7 +256,6 @@ struct ResolvedRouteConfig {
     bool paired = false;
     bool precast_f32 = false;
     bool use_d1c = false;
-    bool use_nax_f32_out = false;
     bool timing = false;
 };
 
@@ -272,19 +268,15 @@ ResolvedRouteConfig resolve_route_config(
     ResolvedRouteConfig res;
     res.timing = enabled("VESPERFORGE_MOSS_TIMING");
     const bool env_sequential = enabled("VESPERFORGE_MOSS_SEQUENTIAL", false);
-    const bool env_bf16_trunk = route == DenoiseRoute::environment
-        && enabled("VESPERFORGE_MOSS_BF16_TRUNK");
     res.options = DenoiseOptions{
         enabled("VESPERFORGE_MOSS_COMPILED_SITU", true),
         enabled("VESPERFORGE_MOSS_COMPILED_RESIDUAL", true),
         enabled("VESPERFORGE_MOSS_ASYNC_BLOCKS", true),
-        env_bf16_trunk,
-        enabled("VESPERFORGE_MOSS_NAX_KEEP_O_FP32", true),
         host_memory_bytes() <= 64 * gib,
     };
     const bool enough_mem_for_precast = host_memory_bytes() >= 64 * gib;
     if (route == DenoiseRoute::environment) {
-        if (env_sequential || env_bf16_trunk) {
+        if (env_sequential) {
             res.paired = false;
             res.precast_f32 = false;
         } else {
@@ -298,26 +290,19 @@ ResolvedRouteConfig resolve_route_config(
         res.paired = route != DenoiseRoute::sequential;
         res.precast_f32 = route == DenoiseRoute::paired_precast;
     }
-    if ((res.paired || res.precast_f32) && res.options.bf16_trunk) {
-        throw std::runtime_error("MOSS bf16_trunk cannot be combined with paired or precast routes");
-    }
     const bool explicit_precast = route == DenoiseRoute::paired_precast;
     const size_t max_edge = steps > 0 ? (steps - 1) / 2 : 0;
     const bool edge_ok = steps == 0 || fp32_edge_steps <= max_edge;
-    const bool allow_mixed = precision != Precision::exact && !res.options.bf16_trunk && edge_ok;
-    res.use_d1c = experimental_d1c && precision != Precision::exact && !explicit_precast
-        && !res.options.bf16_trunk && edge_ok;
-    const bool explicit_nax_f32 = enabled("VESPERFORGE_MOSS_NAX_F32_OUT", false);
-    res.use_nax_f32_out = allow_mixed && explicit_nax_f32 && !res.use_d1c;
+    const bool allow_mixed = precision != Precision::exact && edge_ok;
+    res.use_d1c = experimental_d1c && precision != Precision::exact && !explicit_precast && edge_ok;
     // Force the stock FP32 block path for A/B with VESPERFORGE_MOSS_BF16_FUSED=0.
     const auto* bf16_fused = std::getenv("VESPERFORGE_MOSS_BF16_FUSED");
     res.options.bf16_fused = allow_mixed && !res.use_d1c && fp32_edge_steps == 0
-        && !explicit_nax_f32
         && (!bf16_fused || std::string_view(bf16_fused) != "0");
     return res;
 }
 
-Receipt build_receipt(const MossRun& run, bool use_nax_f32_out, Precision requested_precision, double total_seconds) {
+Receipt build_receipt(const MossRun& run, Precision requested_precision, double total_seconds) {
     Receipt receipt{};
     receipt.seconds = total_seconds;
     receipt.first_step_seconds = run.first_step_seconds();
@@ -331,7 +316,6 @@ Receipt build_receipt(const MossRun& run, bool use_nax_f32_out, Precision reques
     receipt.bf16_steps = run.bf16_steps();
     receipt.nonfinite_fallbacks = run.nonfinite_fallbacks();
     const bool used_fast = receipt.cached_steps > 0
-        || (use_nax_f32_out && receipt.bf16_steps > 0)
         || (requested_precision == Precision::fast && receipt.bf16_steps > 0);
     const bool used_auto = receipt.bf16_steps > 0;
     receipt.precision_used = used_fast ? Precision::fast
@@ -364,9 +348,8 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
     if (cfg.timing) {
         std::fprintf(stderr, "moss_config compiled_situ=%d compiled_residual=%d\n",
                      cfg.options.compiled_situ, cfg.options.compiled_residual);
-        std::fprintf(stderr, "moss_routes paired_cfg=%d precast_f32=%d async_blocks=%d bf16_trunk=%d nax_keep_o_fp32=%d\n",
-                     cfg.paired && !bounded, cfg.precast_f32, cfg.options.async_blocks && !bounded,
-                     cfg.options.bf16_trunk, cfg.options.nax_keep_o_fp32);
+        std::fprintf(stderr, "moss_routes paired_cfg=%d precast_f32=%d async_blocks=%d\n",
+                     cfg.paired && !bounded, cfg.precast_f32, cfg.options.async_blocks && !bounded);
     }
 
     const auto text_start = Clock::now();
@@ -429,8 +412,8 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
                          "block_syncs=%zu async_evals=%zu flow_syncs=%zu\n",
                          stats.shared_steps, stats.shared_blocks, stats.isolated_attentions,
                          stats.block_syncs, stats.async_evals, stats.flow_syncs);
-            std::fprintf(stderr, "moss_mixed_projection_counts bf16_projections=%zu nax_f32_projections=%zu nonfinite_fallbacks=%zu\n",
-                         stats.bf16_projections, stats.nax_f32_projections,
+            std::fprintf(stderr, "moss_mixed_projection_counts bf16_projections=%zu nonfinite_fallbacks=%zu\n",
+                         stats.bf16_projections,
                          run.nonfinite_fallbacks());
         }
 
@@ -464,7 +447,7 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
             report_seconds("write_dump", dump_start);
         }
         r.receipts[index] = build_receipt(
-            run, cfg.use_nax_f32_out, r.precision, image.seconds + seconds_since(decode_start));
+            run, r.precision, image.seconds + seconds_since(decode_start));
     };
 
     std::vector<PendingImage> pending;
@@ -479,13 +462,7 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
             const bool supports_bf16 = supports_bf16_projections_for_config(dit_weights, dit_cfg);
             cfg.options.bf16_fused = cfg.options.bf16_fused && supports_bf16;
             cfg.use_d1c = cfg.use_d1c && supports_bf16;
-            cfg.use_nax_f32_out = cfg.use_nax_f32_out && supports_bf16
-                && nax_proj::available(mx::default_device());
-            if (cfg.timing) {
-                std::fprintf(stderr, "moss_nax_f32_out active=%d keep_o_fp32=%d bf16_fused=%d\n",
-                             cfg.use_nax_f32_out, cfg.options.nax_keep_o_fp32, cfg.options.bf16_fused);
-            }
-            if (cfg.precast_f32 && !cfg.options.bf16_fused && !cfg.use_d1c && !cfg.use_nax_f32_out
+            if (cfg.precast_f32 && !cfg.options.bf16_fused && !cfg.use_d1c
                 && supports_bf16) {
                 const auto started = Clock::now();
                 materialize_dit_weights_for_config(dit_weights, dit_cfg, cfg.timing);
@@ -516,7 +493,6 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
             r.skip_unconditional,
             cfg.paired,
             cfg.use_d1c,
-            cfg.use_nax_f32_out,
             r.fp32_edge_steps,
             r.cache_delta,
             output.dump != nullptr,
@@ -589,7 +565,6 @@ extern "C" int vf_moss_model_create_empty(
             MossModel(std::move(vae_weights), std::move(vae_str), cfg.options, cfg.precast_f32),
             cfg.paired,
             cfg.use_d1c,
-            cfg.use_nax_f32_out,
             fp32_edge_steps,
             cache_delta,
             cfg.timing,
@@ -627,7 +602,6 @@ extern "C" int vf_moss_model_finalize(
     bool* out_precast_f32,
     bool* out_supports_bf16,
     bool* out_use_d1c,
-    bool* out_use_nax,
     bool* out_paired,
     char* error,
     size_t capacity) noexcept {
@@ -638,14 +612,11 @@ extern "C" int vf_moss_model_finalize(
         h->model.compute_config();
         const bool supports_bf16 = h->model.supports_bf16();
         h->use_d1c = h->use_d1c && supports_bf16;
-        h->use_nax_f32_out = h->use_nax_f32_out && supports_bf16
-            && nax_proj::available(mx::default_device());
-        h->model.finalize_dit_weights(h->use_d1c, h->use_nax_f32_out, h->timing);
+        h->model.finalize_dit_weights(h->use_d1c, h->timing);
         mx::clear_cache();
         if (out_precast_f32) *out_precast_f32 = h->model.resident_block_fp32();
         if (out_supports_bf16) *out_supports_bf16 = supports_bf16;
         if (out_use_d1c) *out_use_d1c = h->use_d1c;
-        if (out_use_nax) *out_use_nax = h->use_nax_f32_out;
         if (out_paired) *out_paired = h->paired;
         return 0;
     } catch (const std::exception& e) {
@@ -962,7 +933,6 @@ extern "C" int vf_moss_run_create(
                 skip_unconditional,
                 mh->paired,
                 mh->use_d1c,
-                mh->use_nax_f32_out,
                 fp32_edge_steps,
                 cache_delta,
                 record_dump,
@@ -975,7 +945,6 @@ extern "C" int vf_moss_run_create(
             ch->negative,
             std::chrono::steady_clock::now(),
             precision,
-            mh->use_nax_f32_out && !exact,
         };
         *out_run = rh;
         return 0;
@@ -1104,7 +1073,7 @@ extern "C" int vf_moss_run_write_outputs(
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - rh->started;
         if (out_receipt) {
             *out_receipt = vf::moss::build_receipt(
-                rh->run, rh->use_nax_f32_out, rh->requested_precision, elapsed.count());
+                rh->run, rh->requested_precision, elapsed.count());
         }
         return 0;
     } catch (const std::exception& e) {

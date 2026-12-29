@@ -1900,32 +1900,30 @@ void test_rotated_shared_moe() {
             auto sel = glm_router::select(sc[0], sc[1]);
             mx::eval(sc[0], sc[1], sel.ids, sel.weights);
 
-            const auto ref_act = gmoe::activate_rows(plan, x, &sel.ids, false, 2).out;
+            const auto ref_act = gmoe::activate_rows(plan, x, &sel.ids, false).out;
             const auto ref_routed = gmoe::combine_rows(plan, ref_act, sel.ids, sel.weights, false, 2);
             const auto ref_shared = lanes == 1 ? glm::mlp(w, name + ".shared_experts", x)
                                                : glm::batch_shared_expert(w, name, x);
             const auto ref = ref_routed + ref_shared;
             mx::eval(ref);
 
-            for (int gr : {2, 4}) {
-                for (int dr : {2, 4, gmoe::zero_barrier | gmoe::zero_barrier_rows}) {
-                    const uint64_t before = gmoe::counts.rotated_shared_layers;
-                    const auto act = gmoe::activate_rows(plan, x, &sel.ids, true, gr).out;
-                    const auto out = gmoe::combine_rows(plan, act, sel.ids, sel.weights, true, dr);
-                    mx::eval(out);
-                    compare_bits(out, ref,
-                                 std::string(c.tag) + " W=" + std::to_string(lanes) +
-                                 " gr=" + std::to_string(gr) + " dr=" + std::to_string(dr));
-                    check(gmoe::counts.rotated_shared_layers == before + (rotated ? 1u : 0u),
-                          std::string(c.tag) + ": rotated_shared_layers counter mismatch");
-                }
-                auto picked = gmoe::activate_rows(plan, x, nullptr, true, gr, &sc[0], &sc[1]);
-                const auto out = gmoe::combine_rows(plan, picked.out, *picked.ids, *picked.weights, true, 2);
+            for (int dr : {2, 4}) {
+                const uint64_t before = gmoe::counts.rotated_shared_layers;
+                const auto act = gmoe::activate_rows(plan, x, &sel.ids, true).out;
+                const auto out = gmoe::combine_rows(plan, act, sel.ids, sel.weights, true, dr);
                 mx::eval(out);
                 compare_bits(out, ref,
                              std::string(c.tag) + " W=" + std::to_string(lanes) +
-                             " select gr=" + std::to_string(gr));
+                             " dr=" + std::to_string(dr));
+                check(gmoe::counts.rotated_shared_layers == before + (rotated ? 1u : 0u),
+                      std::string(c.tag) + ": rotated_shared_layers counter mismatch");
             }
+            auto picked = gmoe::activate_rows(plan, x, nullptr, true, &sc[0], &sc[1]);
+            const auto out = gmoe::combine_rows(plan, picked.out, *picked.ids, *picked.weights, true, 2);
+            mx::eval(out);
+            compare_bits(out, ref,
+                         std::string(c.tag) + " W=" + std::to_string(lanes) +
+                         " selected routes");
         }
 
         // Production entry points: glm::moe (W=1) and batch_moe_rows (W=2) with ENV=0 vs default.
@@ -2051,24 +2049,20 @@ void test_rotated_shared_moe() {
             }
         }
 
-        // Edge cases on the primary rotated b4/b5 g128 bank: lanes=0 (plain, select, zero_barrier),
+        // Edge cases on the primary rotated b4/b5 g128 bank: lanes=0 (plain and select),
         // strided inputs to activate_rows and combine_rows, and isolated special values
-        // (qNaN / +/-Inf / subnormal / +/-0.0) across both slot and zero_barrier combine kernels.
+        // (qNaN / +/-Inf / subnormal / +/-0.0) in the slot combine kernel.
         if (ci == 0) {
             const auto x0 = mx::zeros({0, gmoe::width}, mx::bfloat16);
             const auto ids0 = mx::zeros({0, gmoe::top_k}, mx::uint32);
             const auto sc0 = mx::zeros({0, gmoe::top_k}, mx::float32);
             const auto sg0 = mx::zeros({0, gmoe::experts}, mx::float32);
             const auto bi0 = mx::zeros({0, gmoe::experts}, mx::float32);
-            const auto a0 = gmoe::activate_rows(plan, x0, &ids0, true, 2);
-            const auto a0_sel = gmoe::activate_rows(plan, x0, nullptr, true, 2, &sg0, &bi0);
+            const auto a0 = gmoe::activate_rows(plan, x0, &ids0, true);
+            const auto a0_sel = gmoe::activate_rows(plan, x0, nullptr, true, &sg0, &bi0);
             const auto c0 = gmoe::combine_rows(plan, a0.out, ids0, sc0, true, 2);
-            const auto c0_zb = gmoe::combine_rows(plan, a0.out, ids0, sc0, true,
-                                                  gmoe::zero_barrier | gmoe::zero_barrier_rows);
-            mx::eval(a0.out, a0_sel.out, *a0_sel.ids, *a0_sel.weights, c0, c0_zb);
+            mx::eval(a0.out, a0_sel.out, *a0_sel.ids, *a0_sel.weights, c0);
             check(c0.shape(0) == 0 && c0.shape(1) == gmoe::width, "lanes=0 output shape mismatch");
-            check(c0_zb.shape(0) == 0 && c0_zb.shape(1) == gmoe::width,
-                  "lanes=0 zero_barrier output shape mismatch");
             check(a0_sel.out.shape(0) == 0 && a0_sel.ids->shape(0) == 0 &&
                   a0_sel.weights->shape(0) == 0,
                   "lanes=0 select output shape mismatch");
@@ -2081,20 +2075,21 @@ void test_rotated_shared_moe() {
             auto s_str = glm_router::score(x_contig, gw, bw, false);
             auto sel_str = glm_router::select(s_str[0], s_str[1]);
             mx::eval(sel4.ids, sel4.weights, sel_str.ids, sel_str.weights);
-            const auto act_from_strided = gmoe::activate_rows(plan, x_strided, &sel_str.ids, true, 2).out;
-            const auto act_from_contig = gmoe::activate_rows(plan, x_contig, &sel_str.ids, true, 2).out;
+            const auto act_from_strided = gmoe::activate_rows(plan, x_strided, &sel_str.ids, true).out;
+            const auto act_from_contig = gmoe::activate_rows(plan, x_contig, &sel_str.ids, true).out;
             const auto out_str = gmoe::combine_rows(plan, act_from_strided, sel_str.ids, sel_str.weights, true, 2);
             const auto out_ctg = gmoe::combine_rows(plan, act_from_contig, sel_str.ids, sel_str.weights, true, 2);
             mx::eval(out_str, out_ctg);
             compare_bits(out_str, out_ctg, "rotated shared strided x vs contiguous");
 
-            // Non-contiguous activated tensor passed directly to combine_rows (slot and zero_barrier).
-            const auto act4 = gmoe::activate_rows(plan, x4, &sel4.ids, true, 2).out;
+            // Non-contiguous activated tensor passed directly to combine_rows.
+            const auto act4 = gmoe::activate_rows(plan, x4, &sel4.ids, true).out;
             const auto act_strided = mx::slice(act4, {0, 0, 0}, {4, gmoe::top_k + 1, gmoe::intermediate}, {2, 1, 1});
             const auto act_strided_ctg = mx::contiguous(act_strided);
             const auto ids_even = mx::contiguous(mx::slice(sel4.ids, {0, 0}, {4, gmoe::top_k}, {2, 1}));
             const auto wts_even = mx::contiguous(mx::slice(sel4.weights, {0, 0}, {4, gmoe::top_k}, {2, 1}));
-            for (int dr : {2, gmoe::zero_barrier | gmoe::zero_barrier_rows}) {
+            {
+                constexpr int dr = 2;
                 const auto c_str = gmoe::combine_rows(plan, act_strided, ids_even, wts_even, true, dr);
                 const auto c_ctg = gmoe::combine_rows(plan, act_strided_ctg, ids_even, wts_even, true, dr);
                 mx::eval(c_str, c_ctg);
@@ -2122,11 +2117,12 @@ void test_rotated_shared_moe() {
             mx::eval(x_sp, ids_sp, wts_sp);
 
             const auto ref_sp = gmoe::combine_rows(
-                                    plan, gmoe::activate_rows(plan, x_sp, &ids_sp, false, 2).out,
+                                    plan, gmoe::activate_rows(plan, x_sp, &ids_sp, false).out,
                                     ids_sp, wts_sp, false, 2) +
                                 glm::batch_shared_expert(w, name, x_sp);
-            const auto act_sp = gmoe::activate_rows(plan, x_sp, &ids_sp, true, 2).out;
-            for (int dr : {2, gmoe::zero_barrier | gmoe::zero_barrier_rows}) {
+            const auto act_sp = gmoe::activate_rows(plan, x_sp, &ids_sp, true).out;
+            {
+                constexpr int dr = 2;
                 const auto fused_sp = gmoe::combine_rows(plan, act_sp, ids_sp, wts_sp, true, dr);
                 mx::eval(ref_sp, fused_sp);
                 compare_bits(fused_sp, ref_sp,

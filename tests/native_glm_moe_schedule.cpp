@@ -1,18 +1,5 @@
-// GLM decode MoE zero-barrier down kernel and front-loaded decode
-// submission.
-//
-//   A1  combine_zero_barrier (two simdgroups of R rows, no threadgroup barrier) against
-//       the baseline slot kernel combine_rows(..., 2), and activate_rows R=4 against R=2
-//   A2  glm_schedule::Decode front-loaded submission points and their final group
-//   router  glm_router::score and select with BF16 or FP32 gate weights and bias against
-//       glm_router::stock at widths 1, 2, 3, 4, 6 and 8
-//
-// Every MoE comparison is bitwise (raw BF16 bits) at widths 1, 2, 3 and 4, with and
-// without the shared expert, on synthetic Q4/Q8 weights, including tied and NaN router
-// scores and NaN activations. With --bench the test times the down kernels and the
-// gate/up rows on a 288-expert plan whose routes visit every expert once per 36 layers
-// (no cache reuse) and reports ms per launch and effective GB/s.
-//
+// GLM decode MoE route parity, router dtypes, and front-loaded decode submission.
+// The optional benchmark times the down projection and chained MoE.
 // c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
 //   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_glm_moe_schedule.cpp \
 //   -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o target/native_glm_moe_schedule
@@ -150,46 +137,14 @@ void moe_exact() {
         const auto x = normal({lanes, moe::width}, 400 + lanes);
         for (bool shared : {false, true}) {
             const auto tag = " lanes=" + std::to_string(lanes) + (shared ? " +shared" : "");
-            const auto ref_act = moe::activate_rows(plan, x, &ids, shared, 2).out;
-            const auto ref = moe::combine_rows(plan, ref_act, ids, weights, shared, 2);
-            mx::eval(ref_act, ref);
-            check(same(moe::activate_rows(plan, x, &ids, shared, 4).out, ref_act),
-                  "A1 gate/up R=4 bitwise vs R=2" + tag);
+            const auto ref_act = moe::activate_rows(plan, x, &ids, shared).out;
+            mx::eval(ref_act);
             if (lanes == 1 || lanes == 2 || lanes == 4) {
                 // In-kernel routes on the NaN/tie scores.
-                for (int rows : {2, 4}) {
-                    auto fused = moe::activate_rows(plan, x, nullptr, shared, rows, &sigmoid, &biased);
-                    check(same(fused.out, ref_act) && same(*fused.ids, ids) &&
-                              same(*fused.weights, weights),
-                          "A1 in-kernel NaN/tie routes R=" + std::to_string(rows) + tag);
-                }
-            }
-            for (int rows : {2, 4}) {
-                const auto got = moe::combine_rows(plan, ref_act, ids, weights, shared,
-                                                   moe::zero_barrier | rows);
-                const auto bad = mismatches(got, ref);
-                check(bad == 0, "A1 down zero-barrier NSG=2 RPS=" + std::to_string(rows) +
-                                    " bitwise vs slot kernel" + tag + " (" +
-                                    std::to_string(bad) + " diff)");
-            }
-            {
-                // NaN activations and a non-finite route weight propagate the same bits.
-                auto act = ref_act;
-                const int slots = moe::top_k + shared;
-                auto flat = mx::reshape(act, {lanes * slots * moe::intermediate});
-                auto index = Array({7, moe::intermediate + 3, moe::intermediate * (slots - 1) + 11},
-                                   {3}, mx::int32);
-                flat = mx::scatter(flat, index,
-                                   mx::astype(mx::full({3, 1}, NAN), mx::bfloat16), 0);
-                act = mx::reshape(flat, ref_act.shape());
-                // Lane 0 route 0 weight +inf.
-                auto wflat = mx::reshape(weights, {lanes * 8});
-                wflat = mx::scatter(wflat, Array({0}, {1}, mx::int32), mx::full({1, 1}, INFINITY), 0);
-                const auto w_inf = mx::reshape(wflat, {lanes, 8});
-                const auto r1 = moe::combine_rows(plan, act, ids, w_inf, shared, 2);
-                const auto r2 = moe::combine_rows(plan, act, ids, w_inf, shared,
-                                                  moe::zero_barrier | moe::zero_barrier_rows);
-                check(same(r1, r2), "A1 down zero-barrier NaN/inf propagation bitwise" + tag);
+                auto fused = moe::activate_rows(plan, x, nullptr, shared, &sigmoid, &biased);
+                check(same(fused.out, ref_act) && same(*fused.ids, ids) &&
+                          same(*fused.weights, weights),
+                      "A1 in-kernel NaN/tie routes" + tag);
             }
         }
     }
@@ -211,12 +166,7 @@ void moe_probe() {
         return std::pair{r.ids, r.weights};
     };
     const auto& on = moe::v2_status(plan, score, select);
-    check(on.down_zero_barrier_exact, "A1 v2 probe: zero-barrier down bitwise at lanes 1,2,4 " + on.failure);
-    check(on.gate_rows4_exact, "A1 v2 probe: gate/up R=4 bitwise");
-    check(on.select_exact, "A1 v2 probe: in-kernel routes bitwise");
-    std::printf("INFO A1 active gate_rows=%d down=%s rows=%d select=%d\n", on.gate_rows,
-                (on.down_rows & moe::zero_barrier) ? "nsg2" : "slots",
-                on.down_rows & ~moe::zero_barrier, on.select);
+    check(on.select_exact, "A1 v2 probe: in-kernel routes bitwise " + on.failure);
 }
 
 // Router kernel with BF16 or FP32 gate weights and bias against the stock FP32 graph.
@@ -380,14 +330,8 @@ void moe_bench() {
         // Exactness on the full-size plan before timing.
         for (int l : {0, 17}) {
             const auto ref = moe::combine_rows(plan, acts[l], ids[l], weights[l], true, 2);
-            bool ok = true;
-            for (int rows : {2, 4}) {
-                ok = ok && same(moe::combine_rows(plan, acts[l], ids[l], weights[l], true,
-                                                  moe::zero_barrier | rows), ref);
-            }
-            ok = ok && same(moe::activate_rows(plan, x, &ids[l], true, 4).out,
-                            moe::activate_rows(plan, x, &ids[l], true, 2).out);
-            check(ok, "BENCH 288-expert bitwise lanes=" + std::to_string(lanes) +
+            check(same(moe::combine_rows(plan, acts[l], ids[l], weights[l], true, 4), ref),
+                  "BENCH 288-expert bitwise lanes=" + std::to_string(lanes) +
                           " layer=" + std::to_string(l));
         }
         const auto down = [&](int rows) {
@@ -400,8 +344,7 @@ void moe_bench() {
             };
         };
         const std::vector<std::pair<std::string, int>> downs{
-            {"slots R=2 (default)", 2}, {"slots R=4", 4},
-            {"nsg2 R=2", moe::zero_barrier | 2}, {"nsg2 R=4", moe::zero_barrier | 4}};
+            {"slots R=2 (default)", 2}, {"slots R=4", 4}};
         std::vector<std::function<std::vector<Array>()>> arms;
         for (const auto& d : downs) {
             arms.push_back(down(d.second));
@@ -412,46 +355,25 @@ void moe_bench() {
             std::printf("TABLE down | %d | %s | %.4f | %.1f | %+.1f%%\n", lanes, downs[i].first.c_str(),
                         ms, down_bytes / (ms * 1e6), 100.0 * (td[i] - td[0]) / td[0]);
         }
-        const auto gate = [&](int rows) {
-            return [&, rows] {
-                std::vector<Array> out;
-                for (int l = 0; l < layers; ++l) {
-                    out.push_back(moe::activate_rows(plan, x, &ids[l], true, rows).out);
-                }
-                return out;
-            };
-        };
-        const auto tg = interleaved({gate(2), gate(4)});
-        for (int i = 0; i < 2; ++i) {
-            const double ms = tg[i] / layers;
-            std::printf("TABLE gate_up | %d | R=%d | %.4f | %.1f | %+.1f%%\n", lanes, 2 + 2 * i, ms,
-                        gate_bytes / (ms * 1e6), 100.0 * (tg[i] - tg[0]) / tg[0]);
-        }
         // Chained routed MoE: activate -> combine -> next layer input.
-        const auto chain = [&](int gate_rows, int down_rows) {
-            return [&, gate_rows, down_rows] {
+        const auto chain = [&](int down_rows) {
+            return [&, down_rows] {
                 Array h = x;
                 for (int l = 0; l < layers; ++l) {
-                    auto a = moe::activate_rows(plan, h, &ids[l], true, gate_rows).out;
+                    auto a = moe::activate_rows(plan, h, &ids[l], true).out;
                     h = moe::combine_rows(plan, a, ids[l], weights[l], true, down_rows);
                 }
                 return std::vector<Array>{h};
             };
         };
-        const std::vector<std::pair<std::string, std::pair<int, int>>> chains{
-            {"gate R=2 + slots R=2 (default)", {2, 2}},
-            {"gate R=2 + slots R=4", {2, 4}},
-            {"gate R=2 + nsg2 R=4", {2, moe::zero_barrier | 4}},
-            {"gate R=4 + nsg2 R=4", {4, moe::zero_barrier | 4}},
-            {"gate R=2 + nsg2 R=2", {2, moe::zero_barrier | 2}}};
         std::vector<std::function<std::vector<Array>()>> carms;
-        for (const auto& c : chains) {
-            carms.push_back(chain(c.second.first, c.second.second));
+        for (const auto& [label, rows] : downs) {
+            carms.push_back(chain(rows));
         }
         const auto tc = interleaved(carms);
-        for (size_t i = 0; i < chains.size(); ++i) {
+        for (size_t i = 0; i < downs.size(); ++i) {
             const double ms = tc[i] / layers;
-            std::printf("TABLE chain | %d | %s | %.4f | %.1f | %+.1f%%\n", lanes, chains[i].first.c_str(),
+            std::printf("TABLE chain | %d | %s | %.4f | %.1f | %+.1f%%\n", lanes, downs[i].first.c_str(),
                         ms, (down_bytes + gate_bytes) / (ms * 1e6), 100.0 * (tc[i] - tc[0]) / tc[0]);
         }
     }

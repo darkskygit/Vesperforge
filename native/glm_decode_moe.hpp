@@ -711,10 +711,9 @@ struct Activated {
     std::optional<Array> weights;
 };
 
-// rows: gate/up rows per simdgroup (2 is the baseline kernel). With sigmoid/biased the
-// kernel selects the routes itself and also returns ids [lanes, 8] and weights.
+// With sigmoid and biased scores, the kernel selects routes and returns ids [lanes, 8] and weights.
 inline Activated activate_rows(const Plan& plan, const Array& x, const Array* ids, bool shared,
-                               int rows, const Array* sigmoid = nullptr,
+                               const Array* sigmoid = nullptr,
                                const Array* biased = nullptr) {
     static const auto plain = vf::metal_kernel(
         "vf_glm_decode_expert_gate_up_r",
@@ -766,7 +765,8 @@ inline Activated activate_rows(const Plan& plan, const Array& x, const Array* id
     for (const auto* p : {&plan.gate, &plan.up, &plan.shared_gate, &plan.shared_up}) {
         p->append(inputs);
     }
-    const int tile = 2 * rows;
+    constexpr int rows = 2;
+    constexpr int tile = 2 * rows;
     const auto shape = lanes == 1 ? mx::Shape{slots * intermediate}
                                  : mx::Shape{lanes, slots, intermediate};
     const auto grid = lanes == 1 ? mx::Shape{32, 2 * slots * intermediate / tile, 1}
@@ -790,123 +790,8 @@ inline Activated activate_rows(const Plan& plan, const Array& x, const Array* id
 }
 
 inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool shared = true) {
-    return activate_rows(plan, x, &ids, shared, 2).out;
+    return activate_rows(plan, x, &ids, shared).out;
 }
-
-inline std::string zero_barrier_source(bool dual_input) {
-    std::string body = R"metal(
-        const uint lane = thread_index_in_simdgroup;
-        const uint simd = simdgroup_index_in_threadgroup;
-        const uint token = W == 1 ? 0 : threadgroup_position_in_grid.y;
-        const uint tile = W == 1 ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.z;
-        const uint row = tile * (2 * R) + simd * R;
-        const device float* weight = scores + size_t(token) * K;
-        float sum[R];
-        float values[R];
-)metal";
-    if (dual_input) {
-        body += R"metal(
-        const device T* routed_act = xr + size_t(token) * K * I;
-        const device T* shared_act = x + (size_t(token) * SLOTS + K) * I;
-        for (int j = 0; j < K; ++j) {
-            const uint expert_row = ids[size_t(token) * K + j] * H + row;
-            flash_qmv<DB, DG, I, R, 0>(dw, ds, db, dw, ds, db, routed_act + size_t(j) * I, expert_row,
-                                       lane, values);
-)metal";
-    } else {
-        body += R"metal(
-        const device T* activation = x + size_t(token) * SLOTS * I;
-        for (int j = 0; j < K; ++j) {
-            const uint expert_row = ids[size_t(token) * K + j] * H + row;
-            flash_qmv<DB, DG, I, R, 0>(dw, ds, db, dw, ds, db, activation + size_t(j) * I, expert_row,
-                                       lane, values);
-)metal";
-    }
-    body += R"metal(
-            {
-                #pragma clang fp contract(off)
-                // Stock MLX rounds down projection to BF16, then multiplies and sums in FP32.
-                for (uint r = 0; r < R; ++r) {
-                    const float product = float(T(values[r])) * weight[j] + 0.0f;
-                    sum[r] = j == 0 ? product : product + sum[r];
-                }
-            }
-        }
-        if constexpr (SHARED) {
-)metal";
-    if (dual_input) {
-        body += R"metal(
-            flash_qmv<SDB, SDG, I, R, 0>(sw, ss, sb, sw, ss, sb, shared_act, row, lane, values);
-)metal";
-    } else {
-        body += R"metal(
-            flash_qmv<SDB, SDG, I, R, 0>(sw, ss, sb, sw, ss, sb, activation + size_t(K) * I, row, lane, values);
-)metal";
-    }
-    body += R"metal(
-        }
-        if (lane == 0) {
-            for (uint r = 0; r < R; ++r) {
-                if constexpr (SHARED) {
-                    out[size_t(token) * H + row + r] = T(float(T(sum[r])) + float(T(values[r])));
-                } else {
-                    out[size_t(token) * H + row + r] = T(sum[r]);
-                }
-            }
-        }
-)metal";
-    return body;
-}
-
-// Down + routed reduction without a threadgroup barrier: two simdgroups per
-// threadgroup (64 threads), each owning R consecutive output rows and walking the K
-// routed experts (then the shared expert) itself. Per row it keeps the slot kernel's
-// arithmetic: each expert's down projection rounds to T, then FP32 multiply by its
-// weight (+0.0f) and sum = product + sum in route order; the shared expert adds after
-// the routed sum rounds to T.
-inline Array combine_zero_barrier(const Plan& plan, const Array& activated, const Array& ids,
-                                  const Array& scores, bool shared, int rows,
-                                  const Array* routed_activated = nullptr) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm_decode_expert_down_reduce_nsg2",
-        {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
-        zero_barrier_source(false), flash_decode_moe::metal_header);
-    static const auto rot_kernel = vf::metal_kernel(
-        "vf_glm_decode_expert_down_reduce_nsg2_rot",
-        {"x", "xr", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
-        zero_barrier_source(true), flash_decode_moe::metal_header);
-    const int lanes = ids.shape(0);
-    if (lanes == 0) {
-        return mx::zeros({0, width}, activated.dtype());
-    }
-    std::vector<Array> inputs;
-    inputs.reserve(routed_activated ? 10 : 9);
-    inputs.push_back(activated);
-    if (routed_activated) {
-        inputs.push_back(*routed_activated);
-    }
-    inputs.push_back(ids);
-    inputs.push_back(scores);
-    plan.down.append(inputs);
-    plan.shared_down.append(inputs);
-    const int slots = top_k + static_cast<int>(shared);
-    const int tiles = width / (2 * rows);
-    const int grid_y = 2 * (lanes == 1 ? tiles : lanes);
-    const int grid_z = lanes == 1 ? 1 : tiles;
-    const auto& selected_kernel = routed_activated ? rot_kernel : kernel;
-    return selected_kernel(
-        inputs, {{lanes, width}}, {activated.dtype()},
-        {32, grid_y, grid_z}, {32, 2, 1},
-        {{"T", activated.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
-         {"W", lanes}, {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
-         {"R", rows}, {"DB", plan.down_bits}, {"DG", plan.down_group},
-         {"SDB", plan.shared_down_bits}, {"SDG", plan.shared_down_group}},
-        std::nullopt, false, {})[0];
-}
-
-// `rows` of combine_rows: 2 or 4 rows per simdgroup on the baseline slot kernel, or
-// zero_barrier | R for combine_zero_barrier with R rows per simdgroup.
-inline constexpr int zero_barrier = 0x100;
 
 inline std::string down_reduce_source(bool dual_input) {
     std::string body = R"metal(
@@ -984,15 +869,6 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
     }
     const Array ids_contig = is_known_row_contiguous(ids) ? ids : mx::contiguous(ids);
     const Array scores_contig = is_known_row_contiguous(scores) ? scores : mx::contiguous(scores);
-    if (rows & zero_barrier) {
-        auto out = combine_zero_barrier(plan, act_contig, ids_contig, scores_contig, shared,
-                                        rows & ~zero_barrier,
-                                        routed_rotated ? &*routed_rotated : nullptr);
-        if (shared && plan.rotated()) {
-            ++counts.rotated_shared_layers;
-        }
-        return out;
-    }
     static const auto kernel = vf::metal_kernel(
         "vf_glm_decode_expert_down_reduce_r",
         {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
@@ -1034,44 +910,14 @@ inline Array combine(const Plan& plan, const Array& activated, const Array& ids,
     return combine_rows(plan, activated, ids, scores, shared, 2);
 }
 
-// Decode expert routes: rows per simdgroup and the in-kernel route selection,
-// each enabled by a one-time bitwise probe against the baseline kernels above. The
-// preferences record the M5 Max microbenchmark (tests/native_glm_decode.cpp --bench,
-// 42 chained layers): four rows per simdgroup measured -0.3%..+2.4% (gate/up) and
-// -0.8%..+0.5% (down), so both stay at two rows; in-kernel routes measured -0.9% at
-// width 1, -0.2% at width 2 and +11.8% at width 4 (every gate/up simdgroup replays the
-// top-k), so they run at width 1 only. A variant runs only when preferred and bitwise.
-//
-// Adds combine_zero_barrier (two simdgroups of R rows, each walking every route
-// itself, no threadgroup barrier). It is bitwise with the slot kernel but not faster:
-// on M5 Max (tests/native_glm_moe_schedule.cpp --bench, 288 experts, no cache
-// reuse, three runs) the slot kernel already streams 610-626 / 693-709 / 668-675 GB/s
-// at widths 1 / 2 / 4 (rated 614 GB/s), and the zero-barrier kernel measured
-// -0.8%..+1.0% at width 1 and +15%..+28% at widths 2 and 4 (one simdgroup per row tile
-// keeps fewer loads in flight). Gate/up R=4 measured +1.9%..+4.4%, and slot R=4 in the
-// chained MoE +0.4%..+1.8%. So the baseline kernels stay the default;
-// VESPERFORGE_GLM_DECODE_MOE_DOWN=nsg2 and VESPERFORGE_GLM_DECODE_MOE_GATE_ROWS=4 opt
-// in for ablation (each still behind its bitwise probe).
-inline constexpr bool prefer_gate_rows4 = false;
-inline constexpr bool prefer_down_rows4 = false;
-inline constexpr bool prefer_down_zero_barrier = false;
-inline constexpr int zero_barrier_rows = 4;
-inline constexpr bool prefer_select = true;
+// The in-kernel router runs at width one after a bitwise probe against stock routing.
 inline constexpr int select_max_lanes = 1;
-
-inline std::string_view v2_setting(const char* name) {
-    const char* value = std::getenv(name);
-    return value ? std::string_view(value) : std::string_view();
-}
 
 struct V2Status {
     bool probed = false;
-    int gate_rows = 2;
     int down_rows = 2;
     bool select = false;
-    bool gate_rows4_exact = false;
     bool down_rows4_exact = false;
-    bool down_zero_barrier_exact = false;
     bool select_exact = false;
     std::string failure;
 };
@@ -1142,7 +988,7 @@ const V2Status& v2_status(const Plan& bound, Score&& score, Select&& select) {
     const auto probe_stream = vf::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
     ++v2_counts.probes;
-    bool gate_ok = true, down_ok = true, select_ok = true, select4_ok = true, zero_ok = true;
+    bool down_ok = true, select_ok = true;
     try {
         for (int lanes : {1, 2, 3, 4}) {
             const auto x = mx::astype(mx::random::normal({lanes, width}, mx::float32, 0.f, 1.f,
@@ -1153,56 +999,31 @@ const V2Status& v2_status(const Plan& bound, Score&& score, Select&& select) {
             auto [ids, weights] = select(sigmoid, biased);
             mx::eval(sigmoid, biased, ids, weights);
             for (bool shared : {false, true}) {
-                const auto ref_act = activate_rows(plan, x, &ids, shared, 2).out;
+                const auto ref_act = activate_rows(plan, x, &ids, shared).out;
                 const auto ref_out = combine_rows(plan, ref_act, ids, weights, shared, 2);
                 mx::eval(ref_act, ref_out);
-                if (gate_ok) {
-                    gate_ok = v2_same(activate_rows(plan, x, &ids, shared, 4).out, ref_act);
-                }
                 if (down_ok) {
                     down_ok = v2_same(combine_rows(plan, ref_act, ids, weights, shared, 4), ref_out);
                 }
-                if (zero_ok) {
-                    zero_ok = v2_same(combine_rows(plan, ref_act, ids, weights, shared,
-                                                   zero_barrier | zero_barrier_rows),
-                                      ref_out);
-                }
-                for (int rows : {2, 4}) {
-                    bool& ok = rows == 2 ? select_ok : select4_ok;
-                    if (!ok) {
-                        continue;
-                    }
-                    auto fused = activate_rows(plan, x, nullptr, shared, rows, &sigmoid, &biased);
+                if (select_ok) {
+                    auto fused = activate_rows(plan, x, nullptr, shared, &sigmoid, &biased);
                     mx::eval(fused.out, *fused.ids, *fused.weights);
-                    ok = v2_same(fused.out, ref_act) && v2_same(*fused.ids, ids) &&
+                    select_ok = v2_same(fused.out, ref_act) && v2_same(*fused.ids, ids) &&
                         v2_same(*fused.weights, weights);
                 }
             }
         }
     } catch (const std::exception& error) {
         status.failure = error.what();
-        gate_ok = down_ok = select_ok = select4_ok = zero_ok = false;
+        down_ok = select_ok = false;
     }
-    const auto gate_setting = v2_setting("VESPERFORGE_GLM_DECODE_MOE_GATE_ROWS");
-    const bool want_gate4 = gate_setting == "4" || (gate_setting != "2" && prefer_gate_rows4);
-    const auto down_setting = v2_setting("VESPERFORGE_GLM_DECODE_MOE_DOWN");
-    const bool want_zero = down_setting == "nsg2" ||
-                           (down_setting != "slots" && prefer_down_zero_barrier);
-    status.gate_rows = gate_ok && want_gate4 ? 4 : 2;
-    status.down_rows = zero_ok && want_zero ? zero_barrier | zero_barrier_rows
-                       : down_ok && prefer_down_rows4 ? 4 : 2;
-    status.select = prefer_select && (status.gate_rows == 4 ? select4_ok : select_ok);
-    status.gate_rows4_exact = gate_ok;
+    status.select = select_ok;
     status.down_rows4_exact = down_ok;
-    status.down_zero_barrier_exact = zero_ok;
-    status.select_exact = select_ok && select4_ok;
-    if (!gate_ok || !down_ok || !select_ok || !select4_ok || !zero_ok) {
+    status.select_exact = select_ok;
+    if (!down_ok || !select_ok) {
         std::fprintf(stderr,
-                     "vesperforge: GLM decode MoE v2 probe gate_rows4=%d down_rows4=%d "
-                     "down_zero_barrier=%d select=%d%s%s; failed parts keep the baseline kernels.\n",
-                     gate_ok, down_ok, zero_ok, select_ok && select4_ok,
-                     status.failure.empty() ? "" : ": ",
-                     status.failure.c_str());
+                     "vesperforge: GLM decode MoE probe down_rows4=%d select=%d%s%s\n",
+                     down_ok, select_ok, status.failure.empty() ? "" : ": ", status.failure.c_str());
     }
     return status;
 }

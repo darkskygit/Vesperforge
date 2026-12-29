@@ -3,7 +3,6 @@
 #include "image_projection.hpp"
 #include "metal_kernel.hpp"
 #include "moss_cache.hpp"
-#include "moss_nax_proj.hpp"
 #include "moss_norm_residual.hpp"
 #include "row_contiguous.hpp"
 #include <mlx/primitives.h>
@@ -38,10 +37,6 @@ Array interval(const Array& matrix, int first, int last) {
 
 Array rows(const Array& matrix, int begin, int end) {
     return mx::slice(matrix, {begin, 0}, {end, matrix.shape(1)});
-}
-
-Array trunk(const Array& x, bool bf16) {
-    return bf16 ? mx::astype(x, mx::bfloat16) : x;
 }
 
 // Set VESPERFORGE_MOSS_PIPE_STAGE=0 to disable 4-stage pipelined DiT evaluation and fall back to
@@ -483,15 +478,15 @@ bool packed_situ_kernel_enabled(const Array& packed, const DitConfig& cfg, const
         && is_known_row_contiguous(packed);
 }
 
-bool moss_w8a8_enabled(const DenoiseOptions& options) {
+bool moss_w8a8_enabled() {
     const auto* env = std::getenv("VESPERFORGE_MOSS_FUSED_W8A8");
-    return !options.bf16_trunk && (!env || std::string_view(env) != "0");
+    return !env || std::string_view(env) != "0";
 }
 
 std::optional<image_proj::RotatedQuantActivation> dit_situ_w8a8(
     const Array& packed, const DitConfig& cfg, const DenoiseOptions& options) {
     // Set VESPERFORGE_MOSS_FUSED_W8A8=0 to materialize activations before rotation.
-    if (!moss_w8a8_enabled(options) || !packed_situ_kernel_enabled(packed, cfg, options)) {
+    if (!moss_w8a8_enabled() || !packed_situ_kernel_enabled(packed, cfg, options)) {
         return std::nullopt;
     }
     static const auto kernel = vf::metal_kernel(
@@ -662,11 +657,11 @@ Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& 
         }
         return output;
     }
-    const Array x32 = (options.bf16_trunk || dtype != mx::float32)
+    const Array x32 = dtype != mx::float32
         ? mx::astype(packed, mx::float32)
         : packed;
     const Array activated = packed_situ_width(x32, cfg.ffn);
-    return options.bf16_trunk ? mx::astype(activated, mx::bfloat16) : mx::astype(activated, dtype);
+    return mx::astype(activated, dtype);
 }
 
 namespace {
@@ -731,11 +726,6 @@ Array dit_linear(const Weights& w, const Array& x, const std::string& prefix) {
     return linear(w, x, prefix);
 }
 
-// The denoiser takes its dtype from the text conditioning. Only the BF16 trunk keeps the encoder's BF16 output.
-Array denoiser_conditioning(const Array& encoded, const DenoiseOptions& options) {
-    return options.bf16_trunk ? encoded : mx::astype(encoded, mx::float32);
-}
-
 bool is_moss_u8_metadata_key(std::string_view name) {
     return name.ends_with(".comfy_quant") || name.ends_with(".comfy_attention.config");
 }
@@ -793,21 +783,18 @@ Modulation compute_modulation(const Weights& w, float sigma, mx::Dtype dtype, co
     return {std::move(time), part(0), part(1), part(2), part(3), part(4), part(5)};
 }
 
-Array image_projection(const Weights& w, const Array& latent, int pixels, mx::Dtype dtype,
-                       bool bf16, const DitConfig& cfg) {
-    const auto x0 = trunk(mx::astype(latent, dtype), bf16);
-    return trunk(dit_linear(w, mx::reshape(x0, {pixels, cfg.latent_channels}), "video_embedder"), bf16);
+Array image_projection(const Weights& w, const Array& latent, int pixels, mx::Dtype dtype, const DitConfig& cfg) {
+    const auto x0 = mx::astype(latent, dtype);
+    return dit_linear(w, mx::reshape(x0, {pixels, cfg.latent_channels}), "video_embedder");
 }
 
 Array block_projection(const Weights& w, const Array& x, const std::string& name,
-                       ProjectionMode mode, bool is_o_proj, const DenoiseOptions& options,
-                       DenoiseStats* stats,
+                       ProjectionMode mode, DenoiseStats* stats,
                        const image_proj::RotatedQuantActivation* w8a8 = nullptr) {
     if (vf::image_proj::is_int8_convrot_layer(w, name)) {
         return vf::image_proj::linear_auto_shared(x, w8a8, w, name);
     }
-    if (mode == ProjectionMode::fp32
-        || (mode == ProjectionMode::nax_f32 && options.nax_keep_o_fp32 && is_o_proj)) {
+    if (mode == ProjectionMode::fp32) {
         return linear(w, x, name);
     }
     if (mode == ProjectionMode::bf16_fused) {
@@ -820,14 +807,6 @@ Array block_projection(const Weights& w, const Array& x, const std::string& name
     }
     if (x.dtype() != mx::float32) {
         throw std::runtime_error("Mixed-precision MOSS expects an FP32 projection boundary");
-    }
-    if (mode == ProjectionMode::nax_f32) {
-        const auto output = nax_proj::project(x, w.get(name + ".weight"));
-        if (stats) {
-            ++stats->nax_f32_projections;
-        }
-        const auto bias = name + ".bias";
-        return w.has(bias) ? output + mx::astype(w.get(bias), mx::float32) : output;
     }
     const auto projected = w.linear(mx::astype(x, mx::bfloat16), name);
     if (projected.dtype() != mx::bfloat16) {
@@ -858,29 +837,27 @@ std::pair<Array, std::optional<DitNormInput>> block(
     const std::string* next_norm1 = nullptr,
     std::vector<Array>* pipe_prev = nullptr) {
     const auto name = "layers." + std::to_string(layer);
-    const bool bf16 = options.bf16_trunk;
     const auto norm_dtype = projection_mode == ProjectionMode::bf16_fused ? mx::bfloat16 : mx::float32;
-    const auto project = [&](const Array& input, const char* suffix, bool is_o_proj = false,
+    const auto project = [&](const Array& input, const char* suffix,
                              const image_proj::RotatedQuantActivation* w8a8 = nullptr) {
-        return block_projection(w, input, name + suffix, projection_mode, is_o_proj,
-                                options, stats, w8a8);
+        return block_projection(w, input, name + suffix, projection_mode, stats, w8a8);
     };
 
-    const bool fuse_w8a8 = moss_w8a8_enabled(options);
+    const bool fuse_w8a8 = moss_w8a8_enabled();
 
     // Stage 0: norm1, QKV projection, and self-attention.
     std::optional<image_proj::RotatedQuantActivation> o_w8a8;
     Array attn_out = [&] {
         const auto a = pre_norm1
             ? std::move(pre_norm1->original)
-            : trunk(detach_gain(w, x, name + ".norm1", m.shift1, m.scale1, options), bf16);
+            : detach_gain(w, x, name + ".norm1", m.shift1, m.scale1, options);
         const auto* a_w8a8 = pre_norm1 && pre_norm1->w8a8 ? &*pre_norm1->w8a8 : nullptr;
-        const auto qkv = project(a, ".proj.qkv", false, a_w8a8);
+        const auto qkv = project(a, ".proj.qkv", a_w8a8);
         auto attention = attend(qkv, name);
         if constexpr (std::is_same_v<decltype(attention), std::pair<Array, std::optional<Array>>>) {
             auto& [pos, neg] = attention;
             if (!neg) {
-                return trunk(pos, bf16);
+                return pos;
             }
             // Set VESPERFORGE_MOSS_FUSED_PAIR_H256=0 to materialize the paired attention output.
             const auto* pair_env = std::getenv("VESPERFORGE_MOSS_FUSED_PAIR_H256");
@@ -894,9 +871,9 @@ std::pair<Array, std::optional<DitNormInput>> block(
                     return Array(0.0f, pos.dtype());
                 }
             }
-            return trunk(mx::concatenate({pos, *neg}, 0), bf16);
+            return mx::concatenate({pos, *neg}, 0);
         } else {
-            return trunk(attention, bf16);
+            return attention;
         }
     }();
     pre_norm1.reset();
@@ -912,12 +889,12 @@ std::pair<Array, std::optional<DitNormInput>> block(
     Array y(0.0f), b(0.0f);
     std::optional<image_proj::RotatedQuantActivation> b_w8a8;
     {
-        const auto attn_proj = project(attn_out, ".proj.o", true,
+        const auto attn_proj = project(attn_out, ".proj.o",
                                        o_w8a8 ? &*o_w8a8 : nullptr);
         o_w8a8.reset();
         attn_out = Array(0.0f);
         const auto& norm2_w = w.get(name + ".norm2.weight");
-        if (norm_residual::enabled(options.compiled_residual, bf16, x, m.gate1, attn_proj,
+        if (norm_residual::enabled(options.compiled_residual, x, m.gate1, attn_proj,
                                    norm2_w, m.shift2, m.scale2)) {
             if (fuse_w8a8 && image_proj::is_int8_convrot_layer(w, name + ".proj.ffn_up_gate")) {
                 auto [residual, quantized] = norm_residual::apply_w8a8(x, m.gate1, attn_proj,
@@ -932,8 +909,8 @@ std::pair<Array, std::optional<DitNormInput>> block(
                 b = std::move(fused.b);
             }
         } else {
-            y = trunk(gated_residual(x, m.gate1, attn_proj, options), bf16);
-            b = trunk(detach_gain(w, y, name + ".norm2", m.shift2, m.scale2, options), bf16);
+            y = gated_residual(x, m.gate1, attn_proj, options);
+            b = detach_gain(w, y, name + ".norm2", m.shift2, m.scale2, options);
         }
         x = Array(0.0f);
     }
@@ -953,8 +930,7 @@ std::pair<Array, std::optional<DitNormInput>> block(
     std::optional<image_proj::RotatedQuantActivation> s_w8a8;
     Array s_out(0.0f);
     {
-        const auto h = trunk(project(b, ".proj.ffn_up_gate", false,
-                                     b_w8a8 ? &*b_w8a8 : nullptr), bf16);
+        const auto h = project(b, ".proj.ffn_up_gate", b_w8a8 ? &*b_w8a8 : nullptr);
         b = Array(0.0f);
         b_w8a8.reset();
         if (fuse_w8a8 && image_proj::is_int8_convrot_layer(w, down)) {
@@ -985,13 +961,13 @@ std::pair<Array, std::optional<DitNormInput>> block(
     std::optional<DitNormInput> next_a;
     {
         const auto ffn_proj = s_w8a8 ? image_proj::linear_w8a8(*s_w8a8, w, down, s_out.dtype())
-            : project(s_out, ".proj.ffn_down", false);
+            : project(s_out, ".proj.ffn_down");
         s_out = Array(0.0f);
         s_w8a8.reset();
         bool fused_next = false;
         if (next_norm1) {
             const auto& next_w = w.get(*next_norm1);
-            if (norm_residual::enabled(options.compiled_residual, bf16, y, m.gate2, ffn_proj,
+            if (norm_residual::enabled(options.compiled_residual, y, m.gate2, ffn_proj,
                                        next_w, m.shift1, m.scale1)) {
                 if (fuse_w8a8 && image_proj::is_int8_convrot_layer(
                         w, "layers." + std::to_string(layer + 1) + ".proj.qkv")) {
@@ -1009,7 +985,7 @@ std::pair<Array, std::optional<DitNormInput>> block(
             }
         }
         if (!fused_next) {
-            x_next = trunk(gated_residual(y, m.gate2, ffn_proj, options), bf16);
+            x_next = gated_residual(y, m.gate2, ffn_proj, options);
         }
         y = Array(0.0f);
     }
@@ -1024,12 +1000,12 @@ std::pair<Array, std::optional<DitNormInput>> block(
 }
 
 Array output_projection(const Weights& w, const DitConfig& cfg, const Array& image, const Modulation& m,
-                        const DenoiseOptions& options, bool bf16) {
+                        const DenoiseOptions& options) {
     const auto out_mod = dit_linear(w, m.time, "video_head_modulation");
     const auto out = detach_gain(w, image, "final_norm_video",
                                  interval(out_mod, 0, cfg.hidden), interval(out_mod, cfg.hidden, 2 * cfg.hidden),
                                  options);
-    return dit_linear(w, trunk(out, bf16), "final_linear_video");
+    return dit_linear(w, out, "final_linear_video");
 }
 
 double percentile_sorted(std::span<const double> sorted, double fraction) {
@@ -1168,7 +1144,6 @@ DitStepCursor begin_dit_step(
     const Array& text_pos,
     const Array* text_neg,
     int pixels,
-    const DenoiseOptions& options,
     const Array& latent,
     float sigma,
     float next_sigma,
@@ -1178,9 +1153,8 @@ DitStepCursor begin_dit_step(
     bool paired,
     bool record_residual,
     bool dump_step0) {
-    const bool bf16 = !paired && options.bf16_trunk;
     auto m = compute_modulation(w, sigma, text_pos.dtype(), cfg);
-    auto image = image_projection(w, latent, pixels, text_pos.dtype(), bf16, cfg);
+    auto image = image_projection(w, latent, pixels, text_pos.dtype(), cfg);
     DitStepCursor cursor;
     cursor.active = true;
     cursor.paired = paired;
@@ -1206,7 +1180,7 @@ DitStepCursor begin_dit_step(
         cursor.total = cursor.x.shape(0);
     } else {
         cursor.split = pixels + text_pos.shape(0);
-        cursor.x = mx::concatenate({cursor.image, trunk(text_pos, bf16)}, 0);
+        cursor.x = mx::concatenate({cursor.image, text_pos}, 0);
         cursor.total = cursor.x.shape(0);
     }
     return cursor;
@@ -1539,7 +1513,7 @@ DitStepOutput finish_dit_step(
             out.measured_residual.emplace(output - cursor.image);
         }
         const auto flow_raw = mx::reshape(
-            output_projection(w, cfg, output, *cursor.mod, options, options.bf16_trunk),
+            output_projection(w, cfg, output, *cursor.mod, options),
             cursor.latent.shape());
         const auto flow_f32 = mx::astype(flow_raw, mx::float32);
         if (!options.async_blocks) {
@@ -1564,7 +1538,7 @@ DitStepOutput finish_dit_step(
     if (cursor.record_residual) {
         out.measured_residual.emplace(images - mx::concatenate({cursor.image, cursor.image}, 0));
     }
-    const auto flow_both = output_projection(w, cfg, images, *cursor.mod, options, false);
+    const auto flow_both = output_projection(w, cfg, images, *cursor.mod, options);
     const auto flow_cond = mx::astype(
         mx::reshape(rows(flow_both, 0, pixels), cursor.latent.shape()),
         mx::float32);
@@ -1597,15 +1571,15 @@ Array run_predicted_residual_step(
     std::optional<Array>* flow_uncond_0) {
     const auto dtype = predicted_pos.dtype();
     const auto m = compute_modulation(w, sigma, dtype, cfg);
-    const auto image = image_projection(w, latent, pixels, dtype, false, cfg);
+    const auto image = image_projection(w, latent, pixels, dtype, cfg);
     if (!paired) {
         const auto flow_cond = mx::astype(
-            mx::reshape(output_projection(w, cfg, image + predicted_pos, m, options, false), latent.shape()),
+            mx::reshape(output_projection(w, cfg, image + predicted_pos, m, options), latent.shape()),
             mx::float32);
         Array flow = flow_cond;
         if (predicted_neg) {
             const auto flow_uncond = mx::astype(
-                mx::reshape(output_projection(w, cfg, image + *predicted_neg, m, options, false), latent.shape()),
+                mx::reshape(output_projection(w, cfg, image + *predicted_neg, m, options), latent.shape()),
                 mx::float32);
             flow = flow_uncond + guidance * (flow_cond - flow_uncond);
             if (dump_step0 && flow_uncond_0) {
@@ -1618,7 +1592,7 @@ Array run_predicted_residual_step(
         return latent + (next_sigma - sigma) * flow;
     }
     const auto images = mx::concatenate({image, image}, 0) + predicted_pos;
-    const auto flow_both = output_projection(w, cfg, images, m, options, false);
+    const auto flow_both = output_projection(w, cfg, images, m, options);
     const auto flow_cond = mx::astype(mx::reshape(rows(flow_both, 0, pixels), latent.shape()), mx::float32);
     const auto flow_uncond = mx::astype(
         mx::reshape(rows(flow_both, pixels, 2 * pixels), latent.shape()),
@@ -1638,7 +1612,7 @@ Array run_predicted_residual_step(
 Denoiser::Denoiser(const Weights& weights, const Array& encoded, int height, int width, DenoiseOptions options)
     : w_(weights), pixels_(height * width), options_(options), cos_(0.0f), sin_(0.0f), text_(0.0f) {
     const auto cfg = DitConfig::from_weights(w_);
-    auto ctx = build_denoiser_context(w_, cfg, denoiser_conditioning(encoded, options_), height, width);
+    auto ctx = build_denoiser_context(w_, cfg, mx::astype(encoded, mx::float32), height, width);
     cos_ = std::move(ctx.cos);
     sin_ = std::move(ctx.sin);
     text_ = std::move(ctx.text);
@@ -1647,14 +1621,13 @@ Denoiser::Denoiser(const Weights& weights, const Array& encoded, int height, int
 Array Denoiser::forward(const Array& latent, float sigma, int skip_layer, DenoiseStats* stats,
                         ProjectionMode projection_mode, StackResidual residual) const {
     const auto cfg = DitConfig::from_weights(w_);
-    const bool bf16 = options_.bf16_trunk;
     const auto m = compute_modulation(w_, sigma, text_.dtype(), cfg);
-    const auto image = image_projection(w_, latent, pixels_, text_.dtype(), bf16, cfg);
+    const auto image = image_projection(w_, latent, pixels_, text_.dtype(), cfg);
     if (residual.predicted) {
-        return mx::reshape(output_projection(w_, cfg, image + *residual.predicted, m, options_, false),
+        return mx::reshape(output_projection(w_, cfg, image + *residual.predicted, m, options_),
                            latent.shape());
     }
-    auto x = mx::concatenate({image, trunk(text_, bf16)}, 0);
+    auto x = mx::concatenate({image, text_}, 0);
     std::optional<DitNormInput> pre_norm1;
     const bool pipe_stage = dit_pipe_stage_enabled(options_.async_blocks);
     std::vector<Array> prev_async_roots;
@@ -1702,7 +1675,7 @@ Array Denoiser::forward(const Array& latent, float sigma, int skip_layer, Denois
     if (residual.measured) {
         residual.measured->emplace(output - image);
     }
-    return mx::reshape(output_projection(w_, cfg, output, m, options_, bf16), latent.shape());
+    return mx::reshape(output_projection(w_, cfg, output, m, options_), latent.shape());
 }
 
 std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const Array& latent,
@@ -1710,9 +1683,9 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
                                               ProjectionMode projection_mode, StackResidual residual) const {
     const auto cfg = DitConfig::from_weights(w_);
     const auto m = compute_modulation(w_, sigma, text_.dtype(), cfg);
-    const auto image = image_projection(w_, latent, pixels_, text_.dtype(), false, cfg);
+    const auto image = image_projection(w_, latent, pixels_, text_.dtype(), cfg);
     const auto finish = [&](const Array& images) {
-        const auto flow = output_projection(w_, cfg, images, m, options_, false);
+        const auto flow = output_projection(w_, cfg, images, m, options_);
         return std::pair{mx::reshape(rows(flow, 0, pixels_), latent.shape()),
                          mx::reshape(rows(flow, pixels_, 2 * pixels_), latent.shape())};
     };
@@ -1959,11 +1932,11 @@ void MossModel::compute_config() {
     supports_bf16_ = supports_bf16_projections_for_config(dit_weights_, cfg_);
 }
 
-void MossModel::finalize_dit_weights(bool use_d1c, bool use_nax_f32_out, bool timing) {
+void MossModel::finalize_dit_weights(bool use_d1c, bool timing) {
     validate_and_prepare_dit_weights(dit_weights_);
     compute_config();
     options_.bf16_fused = options_.bf16_fused && supports_bf16_;
-    exact_block_fp32_ = precast_f32_ && !options_.bf16_fused && !use_d1c && !use_nax_f32_out && supports_bf16_;
+    exact_block_fp32_ = precast_f32_ && !options_.bf16_fused && !use_d1c && supports_bf16_;
     resident_block_fp32_ = exact_block_fp32_;
     if (resident_block_fp32_) {
         materialize_dit_weights_for_config(dit_weights_, cfg_, timing);
@@ -2070,7 +2043,6 @@ MossRun::MossRun(
     int skip_unconditional,
     bool paired,
     bool use_d1c,
-    bool use_nax_f32_out,
     size_t fp32_edge_steps,
     float cache_delta,
     bool record_dump,
@@ -2086,7 +2058,6 @@ MossRun::MossRun(
       skip_unconditional_(skip_unconditional),
       paired_cfg_(paired && negative_encoded != nullptr && !model.options().bound_high_resolution(pixels_)),
       use_d1c_(use_d1c && !exact),
-      use_nax_f32_out_(use_nax_f32_out && !exact),
       use_bf16_fused_(model.options().bf16_fused && !exact),
       fp32_edge_steps_(fp32_edge_steps),
       cache_delta_(cache_delta),
@@ -2097,7 +2068,7 @@ MossRun::MossRun(
       timing_(timing),
       pos_ctx_(build_denoiser_context(
           model.dit_weights(), model.config(),
-          denoiser_conditioning(positive_encoded, model.options()),
+          mx::astype(positive_encoded, mx::float32),
           height_lat, width_lat)),
       initial_noise_nchw_(initial_noise_nchw),
       latent_(mx::transpose(initial_noise_nchw, {0, 2, 3, 1})),
@@ -2108,7 +2079,7 @@ MossRun::MossRun(
     if (negative_encoded != nullptr) {
         neg_ctx_.emplace(build_denoiser_context(
             model.dit_weights(), model.config(),
-            denoiser_conditioning(*negative_encoded, model.options()),
+            mx::astype(*negative_encoded, mx::float32),
             height_lat, width_lat));
     }
     step_seconds_.reserve(total_steps_);
@@ -2239,9 +2210,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
         const bool edge_ok = i >= fp32_edge_steps_ && total_steps_ - i > fp32_edge_steps_;
         const bool d1c = use_d1c_ && edge_ok;
         const bool bf16_fused_step = use_bf16_fused_ && edge_ok;
-        const bool nax_step = use_nax_f32_out_ && edge_ok;
         const ProjectionMode proj_mode = bf16_fused_step ? ProjectionMode::bf16_fused
-            : nax_step ? ProjectionMode::nax_f32
             : d1c ? ProjectionMode::bf16_d1c : ProjectionMode::fp32;
         const bool collect = cache_enabled_ && d1c && i >= cache_warmup_steps - cache_samples
             && total_steps_ - i > cache_cooldown_steps;
@@ -2250,7 +2219,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             stock_replayed_ = true;
             use_bf16_fused_ = false;
             use_d1c_ = false;
-            use_nax_f32_out_ = false;
             step_index_ = 0;
             full_steps_ = 0;
             cached_steps_ = 0;
@@ -2349,14 +2317,14 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                         const auto dtype = pred_pos.dtype();
                         const auto m = compute_modulation(model_.dit_weights(), sigma, dtype, model_.config());
                         const auto image = image_projection(
-                            model_.dit_weights(), latent_, pixels_, dtype, false, model_.config());
+                            model_.dit_weights(), latent_, pixels_, dtype, model_.config());
                         Array flow(0.0f);
                         if (!paired_cfg_) {
                             const auto flow_cond = mx::astype(
                                 mx::reshape(
                                     output_projection(
                                         model_.dit_weights(), model_.config(), image + pred_pos, m,
-                                        model_.options(), false),
+                                        model_.options()),
                                     latent_.shape()),
                                 mx::float32);
                             flow = flow_cond;
@@ -2365,7 +2333,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                                     mx::reshape(
                                         output_projection(
                                             model_.dit_weights(), model_.config(), image + *pred_neg, m,
-                                            model_.options(), false),
+                                            model_.options()),
                                         latent_.shape()),
                                     mx::float32);
                                 flow = flow_uncond + guidance_ * (flow_cond - flow_uncond);
@@ -2379,7 +2347,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                         } else {
                             const auto images = mx::concatenate({image, image}, 0) + pred_pos;
                             const auto flow_both = output_projection(
-                                model_.dit_weights(), model_.config(), images, m, model_.options(), false);
+                                model_.dit_weights(), model_.config(), images, m, model_.options());
                             const auto flow_cond = mx::astype(
                                 mx::reshape(rows(flow_both, 0, pixels_), latent_.shape()), mx::float32);
                             const auto flow_uncond = mx::astype(
@@ -2432,7 +2400,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     pos_ctx_.text,
                     &neg_ctx_->text,
                     pixels_,
-                    model_.options(),
                     latent_,
                     sigma,
                     next_sigma,
@@ -2449,7 +2416,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     pos_ctx_.text,
                     nullptr,
                     pixels_,
-                    model_.options(),
                     latent_,
                     sigma,
                     next_sigma,
@@ -2496,7 +2462,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     neg_ctx_->text,
                     nullptr,
                     pixels_,
-                    model_.options(),
                     latent_,
                     sigmas_[i],
                     sigmas_[i + 1],
@@ -2547,8 +2512,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     model_.config(),
                     pos_output_rows,
                     *cursor_.mod,
-                    model_.options(),
-                    model_.options().bf16_trunk),
+                    model_.options()),
                 latent_.shape());
             const auto flow_cond = mx::astype(flow_cond_raw, mx::float32);
             const auto flow_uncond_raw = mx::reshape(
@@ -2557,8 +2521,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     model_.config(),
                     neg_output_rows,
                     *neg_cursor_->mod,
-                    model_.options(),
-                    model_.options().bf16_trunk),
+                    model_.options()),
                 latent_.shape());
             const auto flow_uncond = mx::astype(flow_uncond_raw, mx::float32);
             if (record_dump_ && i == 0) {
@@ -2603,7 +2566,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 const auto flow_raw = mx::reshape(
                     output_projection(
                         model_.dit_weights(), model_.config(), output, *cursor_.mod,
-                        model_.options(), model_.options().bf16_trunk),
+                        model_.options()),
                     cursor_.latent.shape());
                 flow = mx::astype(flow_raw, mx::float32);
                 if (!model_.options().async_blocks || model_.options().bound_high_resolution(pixels_)) {
@@ -2626,7 +2589,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     measured_residual.emplace(images - mx::concatenate({cursor_.image, cursor_.image}, 0));
                 }
                 const auto flow_both = output_projection(
-                    model_.dit_weights(), model_.config(), images, *cursor_.mod, model_.options(), false);
+                    model_.dit_weights(), model_.config(), images, *cursor_.mod, model_.options());
                 const auto flow_cond = mx::astype(
                     mx::reshape(rows(flow_both, 0, pixels_), cursor_.latent.shape()), mx::float32);
                 const auto flow_uncond = mx::astype(
@@ -2666,7 +2629,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
         }
 
         ++full_steps_;
-        bf16_steps_ += (bf16_fused_step || d1c || nax_step);
+        bf16_steps_ += (bf16_fused_step || d1c);
         current_step_accum_seconds_ += std::chrono::duration<double>(Clock::now() - finish_start).count();
         step_seconds_.push_back(current_step_accum_seconds_);
         if (timing_) {

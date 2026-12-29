@@ -437,8 +437,6 @@ bool test_convrot_w8a8_parity() {
     opts.compiled_situ = true;
     opts.compiled_residual = true;
     opts.async_blocks = false;
-    opts.bf16_trunk = false;
-    opts.nax_keep_o_fp32 = true;
 
     // Stock channel widths exercise both fused activation producers across two blocks.
     {
@@ -606,7 +604,7 @@ bool test_convrot_w8a8_parity() {
             }
             staged_model.insert_pristine_tensor(name, bytes);
         }
-        staged_model.finalize_dit_weights(false, false, false);
+        staged_model.finalize_dit_weights(false, false);
         if (direct_model.supports_bf16() || staged_model.supports_bf16()) {
             std::fprintf(stderr, "FAIL convrot_models: expected supports_bf16 == false\n");
             return false;
@@ -621,7 +619,7 @@ bool test_convrot_w8a8_parity() {
         auto run_one_step = [&](MossModel& m, bool ref_mode) {
             ScopedW8A8Ref guard(ref_mode);
             MossRun run(m, enc_pos, &enc_neg, noise, sigmas, 8, 7, 4.0f, -1, true,
-                        false, false, 0, -1.0f, false, false, false, Sampler::euler);
+                        false, 0, -1.0f, false, false, false, Sampler::euler);
             // Advance all blocks of step 0 (2 layers) and stop before VAE decode.
             const auto prog = run.advance(num_layers);
             if (prog.current_step != 1 || prog.done) {
@@ -744,7 +742,7 @@ bool test_convrot_w8a8_parity() {
         auto run_bf16_cond_step = [&](bool ref_mode) {
             ScopedW8A8Ref guard(ref_mode);
             MossRun run(bf16_cond_model, enc_pos, &enc_neg, noise, sigmas, 5, 5, 4.0f, -1, true,
-                        false, false, 0, -1.0f, false, false, false, Sampler::euler);
+                        false, 0, -1.0f, false, false, false, Sampler::euler);
             const auto prog = run.advance(num_layers);
             if (prog.current_step != 1 || prog.done) {
                 throw std::runtime_error("unexpected BF16-cond MossRun step progress");
@@ -856,7 +854,7 @@ bool test_convrot_w8a8_parity() {
 
         auto run_precast_step = [&](MossModel& m) {
             MossRun run(m, enc_pos, &enc_neg, noise, sigmas, 5, 5, 4.0f, -1, true,
-                        false, false, 0, -1.0f, false, false, false, Sampler::euler);
+                        false, 0, -1.0f, false, false, false, Sampler::euler);
             const auto prog = run.advance(num_layers);
             if (prog.current_step != 1 || prog.done) {
                 throw std::runtime_error("unexpected precast MossRun step progress");
@@ -1312,9 +1310,6 @@ bool test_packed_situ_w8a8() {
         ScopedEnv disabled("VESPERFORGE_MOSS_FUSED_W8A8", "0");
         if (dit_situ_w8a8(packed, cfg, options)) return fail("W8A8 disable switch");
     }
-    options.bf16_trunk = true;
-    if (dit_situ_w8a8(packed, cfg, options)) return fail("W8A8 excludes BF16 trunk");
-    options.bf16_trunk = false;
     mx::set_default_device(mx::Device::cpu);
     const bool fell_back = !dit_situ_w8a8(packed, cfg, options);
     mx::set_default_device(mx::Device::gpu);

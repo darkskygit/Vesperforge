@@ -98,15 +98,12 @@ struct DenoiseStats {
     size_t async_evals = 0;
     size_t flow_syncs = 0;
     size_t bf16_projections = 0;
-    size_t nax_f32_projections = 0;
 };
 
 struct DenoiseOptions {
     bool compiled_situ;
     bool compiled_residual;
     bool async_blocks;
-    bool bf16_trunk;
-    bool nax_keep_o_fp32;
     bool limited_memory = false;
     bool bf16_fused = false;
 
@@ -118,7 +115,6 @@ struct DenoiseOptions {
 enum class ProjectionMode {
     fp32,
     bf16_d1c,
-    nax_f32,
     bf16_fused,
 };
 

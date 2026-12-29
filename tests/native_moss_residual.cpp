@@ -46,13 +46,12 @@ int main() {
         const auto cand = dispatch_variant(x, gate, proj, nw, shift, scale, report.selected_fma);
         mx::eval(ref.y, ref.b, cand.y, cand.b);
 
-        if (!enabled(true, false, x, gate, proj, nw, shift, scale)) {
+        if (!enabled(true, x, gate, proj, nw, shift, scale)) {
             std::fprintf(stderr, "expected norm_residual::enabled to be true by default at rows=%d\n", rows);
             return 1;
         }
-        if (enabled(false, false, x, gate, proj, nw, shift, scale)
-            || enabled(true, true, x, gate, proj, nw, shift, scale)) {
-            std::fprintf(stderr, "expected norm_residual::enabled guard to block disabled/bf16\n");
+        if (enabled(false, x, gate, proj, nw, shift, scale)) {
+            std::fprintf(stderr, "expected norm_residual::enabled guard to block disabled\n");
             return 1;
         }
 
@@ -106,7 +105,7 @@ int main() {
         const auto expected = reference_pair(x, gate, mx::astype(proj, mx::float32), weight, shift, scale);
         const auto actual = apply(x, gate, proj, weight, shift, scale, mx::bfloat16);
         const auto expected_b = mx::astype(expected.b, mx::bfloat16);
-        if (!enabled(true, false, x, gate, proj, weight, shift, scale)
+        if (!enabled(true, x, gate, proj, weight, shift, scale)
             || actual.y.dtype() != mx::float32 || actual.b.dtype() != mx::bfloat16
             || !mx::array_equal(mx::view(actual.y, mx::uint32), mx::view(expected.y, mx::uint32)).item<bool>()
             || !mx::array_equal(mx::view(actual.b, mx::uint16), mx::view(expected_b, mx::uint16)).item<bool>()) {

@@ -578,7 +578,7 @@ inline Array batch_moe_rows(const Weights& w, const std::string& name, const Arr
     if (v2) {
         ensure_selection();
         auto active = glm_decode_moe::activate_rows(
-            *bound, x, &selection->ids, fuse_shared, v2->gate_rows);
+            *bound, x, &selection->ids, fuse_shared);
         auto result = glm_decode_moe::combine_rows(
             *bound, active.out, selection->ids, selection->weights, fuse_shared, v2->down_rows);
         if (rows <= 4) {
@@ -1423,7 +1423,7 @@ inline void prewarm_batch_shapes(Weights& w) {
                     (r == 2 && glm_decode_moe::batch_shared_enabled(2)) ||
                     (r == 4 && glm_decode_moe::batch_shared_enabled(4)));
                 auto act = glm_decode_moe::activate_rows(
-                    *plan, x, &sel.ids, fuse_shared, v2.gate_rows);
+                    *plan, x, &sel.ids, fuse_shared);
                 out.push_back(glm_decode_moe::combine_rows(
                     *plan, act.out, sel.ids, sel.weights, fuse_shared, v2.down_rows));
             }

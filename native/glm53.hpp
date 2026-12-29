@@ -943,7 +943,7 @@ inline Array moe_decode_v2_apply(const Weights& w, const std::string& name, cons
         glm_router::enabled(lanes) && glm_router::supports(x, gate, bias) &&
         !glm_router::verify_enabled()) {
         auto scores = glm_router::score(x, gate, bias, false);
-        active = glm_decode_moe::activate_rows(plan, x, nullptr, fuse_shared, on.gate_rows,
+        active = glm_decode_moe::activate_rows(plan, x, nullptr, fuse_shared,
                                                &scores[0], &scores[1]);
         routes.emplace(glm_router::Selection{*active.ids, *active.weights});
         auto& row = glm_router::counters[lanes];
@@ -963,7 +963,7 @@ inline Array moe_decode_v2_apply(const Weights& w, const std::string& name, cons
             }
             routes.emplace(glm_router::Selection{mx::concatenate(ids, 0), mx::concatenate(weights, 0)});
         }
-        active = glm_decode_moe::activate_rows(plan, x, &routes->ids, fuse_shared, on.gate_rows);
+        active = glm_decode_moe::activate_rows(plan, x, &routes->ids, fuse_shared);
     }
     ++glm_decode_moe::v2_counts.layers[lanes];
     return glm_decode_moe::combine_rows(plan, active.out, routes->ids, routes->weights, fuse_shared,

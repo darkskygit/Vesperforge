@@ -633,10 +633,10 @@ inline const ProbeReport& probe_result() {
     return cached;
 }
 
-inline bool enabled(bool compiled_residual, bool bf16_trunk,
+inline bool enabled(bool compiled_residual,
                     const Array& x, const Array& gate, const Array& proj,
                     const Array& norm_weight, const Array& shift, const Array& scale) {
-    if (!compiled_residual || bf16_trunk || mx::default_device() != mx::Device::gpu) {
+    if (!compiled_residual || mx::default_device() != mx::Device::gpu) {
         return false;
     }
     if (x.ndim() != 2 || x.shape(1) != hidden || x.shape(0) == 0 || proj.shape() != x.shape()) {

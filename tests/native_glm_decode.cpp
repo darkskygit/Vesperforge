@@ -663,11 +663,9 @@ void moe() {
         return std::pair{r.ids, r.weights};
     };
     const auto& on = moe::v2_status(plan, score, select);
-    check(on.gate_rows4_exact, "A3 MoE gate/up 4 rows per simdgroup probe");
     check(on.down_rows4_exact, "A3 MoE down 4 rows per simdgroup probe");
     check(on.select_exact, "A3 MoE in-kernel route selection probe " + on.failure);
-    std::printf("INFO A3 MoE active gate_rows=%d down_rows=%d select=%d\n", on.gate_rows,
-                on.down_rows, on.select);
+    std::printf("INFO A3 MoE active down_rows=%d select=%d\n", on.down_rows, on.select);
     // Verify width-3 fused router is enabled by default and matches stock 0-ULP.
     {
         const auto x3 = normal({3, 4096}, 803);
@@ -691,9 +689,9 @@ void moe() {
         auto [sig, biased] = score(x);
         auto [ids, weights] = select(sig, biased);
         for (bool shared : {false, true}) {
-            const auto ref = moe::combine_rows(plan, moe::activate_rows(plan, x, &ids, shared, 2).out,
+            const auto ref = moe::combine_rows(plan, moe::activate_rows(plan, x, &ids, shared).out,
                                                ids, weights, shared, 2);
-            auto fused = moe::activate_rows(plan, x, nullptr, shared, 4, &sig, &biased);
+            auto fused = moe::activate_rows(plan, x, nullptr, shared, &sig, &biased);
             const auto out = moe::combine_rows(plan, fused.out, *fused.ids, *fused.weights, shared, 4);
             const auto tag = " lanes=" + std::to_string(lanes) + (shared ? " +shared" : "");
             check(same(*fused.ids, ids) && same(*fused.weights, weights),
@@ -737,11 +735,11 @@ void moe() {
                 for (int layer = 0; layer < 42; ++layer) {
                     auto [sig, biased] = score(h);
                     if (v2) {
-                        auto a = moe::activate_rows(plan, h, nullptr, true, on.gate_rows, &sig, &biased);
+                        auto a = moe::activate_rows(plan, h, nullptr, true, &sig, &biased);
                         h = moe::combine_rows(plan, a.out, *a.ids, *a.weights, true, on.down_rows);
                     } else {
                         auto [ids, weights] = select(sig, biased);
-                        h = moe::combine_rows(plan, moe::activate_rows(plan, h, &ids, true, 2).out,
+                        h = moe::combine_rows(plan, moe::activate_rows(plan, h, &ids, true).out,
                                               ids, weights, true, 2);
                     }
                 }
@@ -749,25 +747,24 @@ void moe() {
             };
             report("A3 MoE 42 layers (probe pick)", lanes,
                    ab_ms([&] { return chain(false); }, [&] { return chain(true); }));
-            const auto variant = [&](int gate_rows, int down_rows, bool in_kernel) {
+            const auto variant = [&](int down_rows, bool in_kernel) {
                 Array h = x;
                 for (int layer = 0; layer < 42; ++layer) {
                     auto [sig, biased] = score(h);
                     if (in_kernel) {
-                        auto a = moe::activate_rows(plan, h, nullptr, true, gate_rows, &sig, &biased);
+                        auto a = moe::activate_rows(plan, h, nullptr, true, &sig, &biased);
                         h = moe::combine_rows(plan, a.out, *a.ids, *a.weights, true, down_rows);
                     } else {
                         auto [ids, weights] = select(sig, biased);
-                        h = moe::combine_rows(plan, moe::activate_rows(plan, h, &ids, true, gate_rows).out,
+                        h = moe::combine_rows(plan, moe::activate_rows(plan, h, &ids, true).out,
                                               ids, weights, true, down_rows);
                     }
                 }
                 return std::vector<Array>{h};
             };
-            const auto base = [&] { return variant(2, 2, false); };
-            report("A3 MoE gate rows 4", lanes, ab_ms(base, [&] { return variant(4, 2, false); }));
-            report("A3 MoE down rows 4", lanes, ab_ms(base, [&] { return variant(2, 4, false); }));
-            report("A3 MoE in-kernel routes", lanes, ab_ms(base, [&] { return variant(2, 2, true); }));
+            const auto base = [&] { return variant(2, false); };
+            report("A3 MoE down rows 4", lanes, ab_ms(base, [&] { return variant(4, false); }));
+            report("A3 MoE in-kernel routes", lanes, ab_ms(base, [&] { return variant(2, true); }));
         }
     }
 }
@@ -1584,7 +1581,7 @@ void moe_quant_matrix() {
             c.rg, c.sg, nullptr, nullptr, c.rb, c.db, c.dg, c.sb, c.sdb, c.sdg,
         };
 
-        // 1. Standard W=1,2,3,4 memcmp==0 0-ULP parity across combine and combine_zero_barrier
+        // 1. Bitwise parity against stock at widths 1 through 4.
         for (int W : {1, 2, 3, 4}) {
             auto x = normal({W, moe::width}, base_seed + 20 + W, 0.5f);
             std::vector<uint32_t> idv(W * moe::top_k);
@@ -1601,13 +1598,8 @@ void moe_quant_matrix() {
             auto ref = stock_ref(plan, x, ids, scores);
             auto act = moe::activate(plan, x, ids, true);
             auto fused = moe::combine(plan, act, ids, scores, true);
-            auto fused_zb = moe::combine_rows(plan, act, ids, scores, true,
-                                              moe::zero_barrier | moe::zero_barrier_rows);
             check(memcmp_equal(fused, ref),
                   std::string("A3b decode MoE 0-ULP memcmp ") + c.label + " W=" + std::to_string(W));
-            check(memcmp_equal(fused_zb, ref),
-                  std::string("A3b decode MoE combine_zero_barrier 0-ULP ") + c.label +
-                  " W=" + std::to_string(W));
         }
 
         // 1b. v2_status probe on 5-bit mixed-group, 6-bit gate/up, and Q4_K_M configs
@@ -1632,8 +1624,7 @@ void moe_quant_matrix() {
                 return std::pair{r.ids, r.weights};
             };
             const auto& st = moe::v2_status(plan, score_in_range, select_fn);
-            check(st.probed && st.gate_rows4_exact && st.down_rows4_exact &&
-                  st.down_zero_barrier_exact && st.select_exact,
+            check(st.probed && st.down_rows4_exact && st.select_exact,
                   std::string("A3b decode MoE v2_status exact ") + c.label + " " + st.failure);
         }
 

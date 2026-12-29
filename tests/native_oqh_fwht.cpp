@@ -833,30 +833,26 @@ void glm_fused_case(const GlmBank& b, uint64_t seed) {
         return std::pair{r.ids, r.weights};
     };
     const auto& v2 = gmoe::v2_status(*plan, score, select);
-    std::printf("   %s fused decode: gate_rows=%d down_rows=%d select=%d\n", b.tag, v2.gate_rows,
-                v2.down_rows & ~gmoe::zero_barrier, v2.select);
+    std::printf("   %s fused decode: down_rows=%d select=%d\n", b.tag, v2.down_rows, v2.select);
     // The kernels on their own, at every width and variant, with routes given and selected.
     for (int lanes : {1, 2, 4}) {
         const auto x = activations(lanes, glm_hidden, seed + 200 + lanes);
         const auto [ids, weights] = glm_routes(w, name, x, true);
         const auto expected = glm_reference(w, name, x, true, 0, true);
-        for (int gate_rows : {2, 4}) {
-            for (int down_rows : {2, 4, gmoe::zero_barrier | gmoe::zero_barrier_rows}) {
-                const auto act = gmoe::activate_rows(*plan, x, &ids, false, gate_rows).out;
-                const auto out = gmoe::combine_rows(*plan, act, ids, weights, false, down_rows);
-                const auto miss = mismatches(out, expected);
-                CHECK(miss == 0, "%s lanes %d gate %d down %d: %" PRIu64 " elements differ", b.tag, lanes,
-                      gate_rows, down_rows, miss);
-            }
-            auto [sg, bi] = score(x);
-            auto picked = gmoe::activate_rows(*plan, x, nullptr, false, gate_rows, &sg, &bi);
-            const auto out = gmoe::combine_rows(*plan, picked.out, *picked.ids, *picked.weights, false, 2);
+        for (int down_rows : {2, 4}) {
+            const auto act = gmoe::activate_rows(*plan, x, &ids, false).out;
+            const auto out = gmoe::combine_rows(*plan, act, ids, weights, false, down_rows);
             const auto miss = mismatches(out, expected);
-            CHECK(miss == 0, "%s lanes %d in-kernel routes gate %d: %" PRIu64 " elements differ", b.tag, lanes,
-                  gate_rows, miss);
+            CHECK(miss == 0, "%s lanes %d down %d: %" PRIu64 " elements differ", b.tag, lanes,
+                  down_rows, miss);
         }
+        auto [sg, bi] = score(x);
+        auto picked = gmoe::activate_rows(*plan, x, nullptr, false, &sg, &bi);
+        const auto out = gmoe::combine_rows(*plan, picked.out, *picked.ids, *picked.weights, false, 2);
+        const auto miss = mismatches(out, expected);
+        CHECK(miss == 0, "%s lanes %d in-kernel routes: %" PRIu64 " elements differ", b.tag, lanes, miss);
         {
-            const auto act = gmoe::activate_rows(*plan, x, &ids, true, 2).out;
+            const auto act = gmoe::activate_rows(*plan, x, &ids, true).out;
             const auto out = gmoe::combine_rows(*plan, act, ids, weights, true, 2);
             const auto miss = mismatches(out, glm_reference(w, name, x, false, 0, true));
             CHECK(miss == 0, "%s lanes %d fused shared expert: %" PRIu64 " elements differ", b.tag, lanes, miss);

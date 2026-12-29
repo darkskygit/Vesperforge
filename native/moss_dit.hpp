@@ -96,7 +96,6 @@ DitStepCursor begin_dit_step(
     const Array& text_pos,
     const Array* text_neg,
     int pixels,
-    const DenoiseOptions& options,
     const Array& latent,
     float sigma,
     float next_sigma,
@@ -264,7 +263,7 @@ public:
     void release_dit_weights();
     void insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes);
     void compute_config();
-    void finalize_dit_weights(bool use_d1c, bool use_nax_f32_out, bool timing);
+    void finalize_dit_weights(bool use_d1c, bool timing);
 
     // True when every block weight is resident in its exact form, which a stock replay reads.
     bool has_exact_dit_weights() const;
@@ -315,7 +314,6 @@ public:
         int skip_unconditional,
         bool paired,
         bool use_d1c,
-        bool use_nax_f32_out,
         size_t fp32_edge_steps,
         float cache_delta,
         bool record_dump,
@@ -368,7 +366,6 @@ private:
     int skip_unconditional_;
     bool paired_cfg_;
     bool use_d1c_;
-    bool use_nax_f32_out_;
     bool use_bf16_fused_;
     bool mixed_ever_used_ = false;
     bool stock_replayed_ = false;

@@ -461,7 +461,6 @@ unsafe extern "C" {
         out_precast_f32: *mut bool,
         out_supports_bf16: *mut bool,
         out_use_d1c: *mut bool,
-        out_use_nax: *mut bool,
         out_paired: *mut bool,
         error: *mut c_char,
         capacity: usize,
@@ -785,7 +784,6 @@ impl MossModel {
         let mut precast_f32 = false;
         let mut supports_bf16 = false;
         let mut use_d1c = false;
-        let mut use_nax_f32_out = false;
         let mut paired = false;
         let mut error = [0u8; 2048];
         let rc = unsafe {
@@ -848,7 +846,6 @@ impl MossModel {
                 &mut precast_f32,
                 &mut supports_bf16,
                 &mut use_d1c,
-                &mut use_nax_f32_out,
                 &mut paired,
                 error.as_mut_ptr().cast(),
                 error.len(),
@@ -857,7 +854,6 @@ impl MossModel {
         if fin_rc != 0 {
             return Err(c_error_string(&error).into());
         }
-        let _ = (use_d1c, use_nax_f32_out);
         model.precast_f32 = precast_f32;
         model.supports_bf16 = supports_bf16;
         model.paired = paired;
