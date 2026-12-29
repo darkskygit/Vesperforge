@@ -480,92 +480,6 @@ int deepseek_copy_ngram() {
         std::clamp<long>(val, flash_mtp::CopyHistory::min_ngram, flash_mtp::CopyHistory::max_ngram));
 }
 
-// VESPERFORGE_DSV41_BATCH_ALLOC=priority enables marginal expected-acceptance
-// batch draft allocation within the fixed row budget.
-dsv41::BatchAllocMode deepseek_batch_alloc_mode() {
-    static const dsv41::BatchAllocMode mode =
-        dsv41::resolve_batch_alloc_mode(std::getenv("VESPERFORGE_DSV41_BATCH_ALLOC"));
-    return mode;
-}
-
-// Set VESPERFORGE_DSV41_BATCH_ALLOC_STATS=1 to print batch allocator summary
-// counters to stderr on process exit.
-bool deepseek_batch_alloc_stats_enabled() {
-    static const bool enabled =
-        dsv41::batch_alloc_stats_enabled(std::getenv("VESPERFORGE_DSV41_BATCH_ALLOC_STATS"));
-    return enabled;
-}
-
-bool deepseek_dspark_explicit_batch_k() {
-    static const bool explicit_k = []() {
-        const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_BATCH_K");
-        if (!env || !*env) return false;
-        return dsv41::resolve_dspark_batch_k(env, 4, true, 0, 0, 0) > 0;
-    }();
-    return explicit_k;
-}
-
-struct DeepSeekBatchAllocStatsState {
-    std::mutex mu;
-    bool closed = false;
-    dsv41::BatchAllocMode last_mode = dsv41::BatchAllocMode::stock;
-    dsv41::BatchAllocStats stats{};
-};
-
-DeepSeekBatchAllocStatsState* g_deepseek_batch_alloc_stats = nullptr;
-
-void flush_deepseek_batch_alloc_stats_on_exit() {
-    auto* state = g_deepseek_batch_alloc_stats;
-    if (!state) return;
-    dsv41::BatchAllocMode mode = dsv41::BatchAllocMode::stock;
-    dsv41::BatchAllocStats snap{};
-    {
-        std::lock_guard<std::mutex> lock(state->mu);
-        state->closed = true;
-        mode = state->last_mode;
-        snap = state->stats;
-    }
-    if (snap.steps == 0) return;
-    const char* mode_name = mode == dsv41::BatchAllocMode::priority ? "priority" : "stock";
-    std::fprintf(
-        stderr,
-        "[dsv41-batch-alloc] mode=%s steps=%llu proposed_sum=%llu kept_sum=%llu "
-        "copy_chopped_rows=%llu splice_chopped_rows=%llu neural_chopped_rows=%llu "
-        "unused_budget_rows=%llu sum_rows_le_16_violations=%llu\n",
-        mode_name,
-        static_cast<unsigned long long>(snap.steps),
-        static_cast<unsigned long long>(snap.proposed_sum),
-        static_cast<unsigned long long>(snap.kept_sum),
-        static_cast<unsigned long long>(snap.copy_chopped_rows),
-        static_cast<unsigned long long>(snap.splice_chopped_rows),
-        static_cast<unsigned long long>(snap.neural_chopped_rows),
-        static_cast<unsigned long long>(snap.unused_budget_rows),
-        static_cast<unsigned long long>(snap.sum_rows_le_16_violations));
-}
-
-DeepSeekBatchAllocStatsState* deepseek_batch_alloc_stats_state() {
-    static DeepSeekBatchAllocStatsState* state = []() {
-        auto* s = new DeepSeekBatchAllocStatsState();
-        g_deepseek_batch_alloc_stats = s;
-        std::atexit(flush_deepseek_batch_alloc_stats_on_exit);
-        return s;
-    }();
-    return state;
-}
-
-void record_deepseek_batch_alloc_stats(dsv41::BatchAllocMode mode,
-                                       std::span<const int> proposed,
-                                       std::span<const int> kept,
-                                       std::span<const int> neural_drafts,
-                                       int row_budget,
-                                       bool check_le_16) {
-    auto* state = deepseek_batch_alloc_stats_state();
-    std::lock_guard<std::mutex> lock(state->mu);
-    if (state->closed) return;
-    state->last_mode = mode;
-    state->stats.record(proposed, kept, neural_drafts, row_budget, check_le_16);
-}
-
 bool copy_draft_enabled();
 
 struct Session {
@@ -11469,11 +11383,6 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
                                     vf::deepseek_dspark_enabled() && dspark_batch_k > 0;
         const bool wide = count > vf::dsv41::MAX_PREFILL_LANES;
         const bool borrow_rows = deepseek_copy_batch_borrows_rows(count, effective_plan, trellis, dspark_enabled);
-        const auto alloc_mode = vf::deepseek_batch_alloc_mode();
-        const bool priority_alloc = alloc_mode == vf::dsv41::BatchAllocMode::priority;
-        const bool stats_enabled = vf::deepseek_batch_alloc_stats_enabled();
-        const bool explicit_batch_k = vf::deepseek_dspark_explicit_batch_k();
-        const bool relax_neural_cap = borrow_rows && priority_alloc && !explicit_batch_k;
         const int lane_row_cap = borrow_rows ? MAX_VERIFY_ROWS_PER_LANE : vf::dsv41::MAX_WIDE_VERIFY_ROWS_PER_LANE;
         const int dspark_per_lane_row_cap = wide ? lane_row_cap
             : std::min(lane_row_cap, vf::dsv41::COPY_BATCH_ROWS / static_cast<int>(count));
@@ -11535,14 +11444,10 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
                         lane_draft_cap = static_cast<int>(std::clamp<int64_t>(
                             last_end - ds.cursor - 1, 0, lane_draft_cap));
                     }
-                    const int dspark_lane_cap = relax_neural_cap
-                        ? std::min({5, state.deepseek_dspark_budget.limit(),
-                                    ds.config.dspark_block_size, lane_draft_cap})
-                        : std::min({dspark_batch_k, ds.config.dspark_block_size, lane_draft_cap});
                     extension_configs[i] = {
                         .single_draft_cap = lane_draft_cap,
                         .draft_limit = std::min(lane_draft_cap, fixed_copy_k.value_or(state.deepseek_copy_window.drafts())),
-                        .dspark_limit = dspark_lane_cap,
+                        .dspark_limit = std::min({dspark_batch_k, ds.config.dspark_block_size, lane_draft_cap}),
                         .fixed_copy_k = fixed_copy_k.has_value(),
                         .ext_max = extension_max,
                     };
@@ -11601,7 +11506,7 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
                     }
                 }
             }
-            if (borrow_rows && !priority_alloc && !propose_lanes.empty()) {
+            if (borrow_rows && !propose_lanes.empty()) {
                 auto caps = proposed;
                 for (size_t p = 0; p < propose_lanes.size(); ++p) {
                     caps[propose_indices[p]] = propose_lanes[p].max_drafts;
@@ -11660,11 +11565,7 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
                         }
                         neural_drafts[i] = splice.kept;
                         confidence[i] = std::move(proposals[p].confidence_probs);
-                        if (priority_alloc && splice.copied == 0 && !explicit_batch_k) {
-                            neural_drafts[i] = state.deepseek_dspark_budget.verify_drafts(
-                                confidence[i], neural_drafts[i]);
-                        }
-                        proposed[i] = neural_drafts[i] + splice.copied;
+                        proposed[i] = splice.kept + splice.copied;
                     }
                 }
             }
@@ -11674,39 +11575,9 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
             for (size_t i = 0; i < count; ++i) {
                 kept_drafts[i] = proposed[i];
             }
-        } else if (priority_alloc) {
-            std::array<vf::dsv41::BatchDraftLane, MAX_DECODE_LANES> alloc_lanes{};
-            for (size_t i = 0; i < count; ++i) {
-                alloc_lanes[i] = {
-                    .proposed = proposed[i],
-                    .neural_drafts = neural_drafts[i],
-                    .confidence = confidence[i],
-                    .budget = &lanes[i].session->deepseek_dspark_budget,
-                };
-            }
-            vf::dsv41::distribute_priority_batch_drafts(
-                {alloc_lanes.data(), count}, {kept_drafts.data(), count}, extra_budget, first);
         } else {
             vf::dsv41::distribute_copy_batch_drafts(
                 {proposed.data(), count}, {kept_drafts.data(), count}, extra_budget, first, distribution_rounds);
-        }
-        if (stats_enabled) {
-            vf::record_deepseek_batch_alloc_stats(
-                alloc_mode,
-                {proposed.data(), count},
-                {kept_drafts.data(), count},
-                {neural_drafts.data(), count},
-                row_budget,
-                !wide);
-        }
-        if (priority_alloc || stats_enabled) {
-            int total_verify_rows = 0;
-            for (size_t i = 0; i < count; ++i) {
-                total_verify_rows += 1 + kept_drafts[i];
-            }
-            if (total_verify_rows > row_budget || (!wide && total_verify_rows > vf::dsv41::COPY_BATCH_ROWS)) {
-                throw std::logic_error("DeepSeek copy batch verify rows exceeded row budget");
-            }
         }
 
         std::array<std::array<int32_t, MAX_VERIFY_ROWS_PER_LANE>, MAX_DECODE_LANES> ids{};
