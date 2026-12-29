@@ -5913,9 +5913,7 @@ impl TextSession<'_> {
             plan = plan.without(Plan::C_VERIFY_NAX_QMV);
             guard = false;
         }
-        if plan.contains(Plan::C_VERIFY_NAX_SDPA) && !self.model.has_nax_sdpa() {
-            plan = plan.without(Plan::C_VERIFY_NAX_SDPA);
-        }
+        plan = plan.admit_nax_sdpa(|| self.model.has_nax_sdpa());
         plan = plan.admit_dsv41_verify_nax(self.model.kind, self.model.has_dsv41_verify_nax());
         self.prewarm_decode_plan(plan)?;
         self.plan = plan;

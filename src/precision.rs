@@ -321,6 +321,15 @@ impl Plan {
         }
     }
 
+    /// Keep NAX decode attention only when the model and device support it.
+    pub(crate) fn admit_nax_sdpa(self, supported: impl FnOnce() -> bool) -> Self {
+        if self.contains(Self::C_VERIFY_NAX_SDPA) && !supported() {
+            self.without(Self::C_VERIFY_NAX_SDPA)
+        } else {
+            self
+        }
+    }
+
     /// Strip width-4-only decode knobs when fewer than four lanes decode together.
     pub const fn for_decode_width(self, active: usize) -> Self {
         if active < 4 {
@@ -411,7 +420,7 @@ pub struct Certification {
 }
 
 /// Version of the certification table. Bump it when certification changes.
-pub const CERTIFICATION_VERSION: u32 = 9;
+pub const CERTIFICATION_VERSION: u32 = 10;
 
 const QWEN27_DFLASH2_QMV_RECEIPT_SHA256: &str =
     "f2c931701804f8e97a00ecd501f47383e8c008f397143582d9c7a9c11fcf8281";
@@ -427,6 +436,8 @@ const QWEN27_DFLASH2_QMV_RECEIPT_SHA256: &str =
 /// an exception for one to four greedy lanes on Qwen3.8-27B at every context length on NAX GPUs,
 /// including external DFlash2 verification. One eligible external Qwen27 lane also uses
 /// `C_VERIFY_NAX_QMV` for eight-row verification.
+/// Inkling-2 uses `C_VERIFY_NAX_SDPA` within FP32 reference tolerance for one to four
+/// greedy lanes at every context length on NAX GPUs, including native DSpark verification.
 /// DeepSeek-V4.1 uses `C_DS41_PREFILL` for compatible sparse attention in prefill chunks
 /// of at least 16 rows on NAX GPUs. Its decode plan stays exact.
 /// `--precision exact` and GPUs without NAX keep exact kernels. Sampled and constrained
@@ -471,6 +482,14 @@ pub const AUTO_CERTIFIED: &[Certification] = &[
         external_draft: true,
         plan: Plan::C_VERIFY_NAX_QMV,
         receipt_sha256: QWEN27_DFLASH2_QMV_RECEIPT_SHA256,
+    },
+    Certification {
+        model: ModelKind::Inkling2,
+        buckets: (0, CONTEXT_BUCKETS.len() - 1),
+        widths: (1, 4),
+        external_draft: false,
+        plan: Plan::C_VERIFY_NAX_SDPA,
+        receipt_sha256: "857f938d7f0ed9f347bd9d3265b33841bbe40d1f3dc9893598794867b93ee372",
     },
     Certification {
         model: ModelKind::DeepSeek41,
@@ -823,12 +842,12 @@ mod tests {
             1, 8192, 8193, 16_384, 16_385, 32_768, 32_769, 65_536, 65_537, 204_800, 262_144, 262_145,
             1_000_000, 1_048_576, usize::MAX,
         ];
-        for model in [Qwen27, Qwen4Moe35B, FlashNext] {
+        for model in [Qwen27, Qwen4Moe35B, FlashNext, Inkling2] {
             for context in contexts {
                 for width in 1..=5 {
                     for external_draft in [false, true] {
                         let auto = match (model, external_draft, width) {
-                            (Qwen27, false, 1) | (Qwen27, true, 2..=4) => Plan::C_VERIFY_NAX_SDPA,
+                            (Qwen27, false, 1) | (Qwen27, true, 2..=4) | (Inkling2, false, 1..=4) => Plan::C_VERIFY_NAX_SDPA,
                             (Qwen27, false, 2..=4) | (Qwen27, true, 1) => Plan::DFLASH2_NAX_VERIFY,
                             (Qwen4Moe35B, false, 2..=4) => Plan::C_VERIFY_NAX_QMV,
                             _ => Plan::EXACT,
@@ -847,17 +866,21 @@ mod tests {
     }
 
     #[test]
-    fn inkling2_nax_sdpa_is_an_explicit_candidate_only() {
+    fn inkling2_nax_sdpa_is_certified_for_native_greedy_decode() {
         let sdpa = Plan::C_VERIFY_NAX_SDPA;
         for context in [1, 8192, 262_143, 262_144, 1_048_576] {
-            for width in 1..=4 {
+            for width in 1..=5 {
                 for draft in [false, true] {
-                    // `auto` keeps Inkling-2 exact. Only VESPERFORGE_CANDIDATE_PLAN selects NAX.
                     let resolve = |mode, candidate| {
                         resolve_with_candidate(mode, ModelKind::Inkling2, context, width, draft, candidate)
                     };
-                    assert_eq!(resolve(PrecisionMode::Auto, None), Plan::EXACT);
-                    assert_eq!(resolve(PrecisionMode::Fast, None), Plan::EXACT);
+                    let expected = if width <= 4 && !draft { sdpa } else { Plan::EXACT };
+                    let auto = resolve(PrecisionMode::Auto, None);
+                    assert_eq!(auto.admit_nax_sdpa(|| true), expected);
+                    assert_eq!(auto.admit_nax_sdpa(|| false), Plan::EXACT);
+                    assert_eq!(auto.for_sampled_decode(), Plan::EXACT);
+                    assert_eq!(resolve(PrecisionMode::Fast, None), expected);
+                    assert_eq!(resolve(PrecisionMode::Exact, None), Plan::EXACT);
                     assert_eq!(resolve(PrecisionMode::Auto, Some(sdpa)), sdpa);
                     assert_eq!(resolve(PrecisionMode::Exact, Some(sdpa)), Plan::EXACT);
                 }
@@ -868,7 +891,6 @@ mod tests {
         assert!(!(sdpa | Plan::C_FLASH_WIDE_QMV).allows_mtp(ModelKind::Inkling2));
         assert_eq!(sdpa.for_prefill(), Plan::EXACT);
         assert_eq!(sdpa.for_sampled_decode(), Plan::EXACT);
-        assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.model == ModelKind::Inkling2));
     }
 
     #[test]
@@ -1044,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn nax_sdpa_plan_is_decode_only_qwen27_mtp_and_sampled_stripped() {
+    fn nax_sdpa_plan_is_decode_only_and_sampled_stripped() {
         use ModelKind::*;
         let sdpa = Plan::C_VERIFY_NAX_SDPA;
         let combined = Plan::C_VERIFY_NAX_QMV | sdpa;
@@ -1061,11 +1083,12 @@ mod tests {
         assert_eq!(parse_candidate_plan_override(Some("0x200000")), Ok(Some(sdpa)));
         assert_eq!(parse_candidate_plan_override(Some("0x300000")), Ok(Some(combined)));
         let certified: Vec<_> = AUTO_CERTIFIED.iter().filter(|entry| entry.plan.contains(sdpa)).collect();
-        assert_eq!(certified.len(), 2);
-        for (entry, external_draft) in certified.into_iter().zip([false, true]) {
+        let routes = [(Qwen27, false), (Qwen27, true), (Inkling2, false)];
+        assert_eq!(certified.len(), routes.len());
+        for (entry, (model, external_draft)) in certified.into_iter().zip(routes) {
             assert_eq!(
                 (entry.model, entry.buckets, entry.widths, entry.external_draft, entry.plan),
-                (Qwen27, (0, CONTEXT_BUCKETS.len() - 1), (1, 4), external_draft, sdpa)
+                (model, (0, CONTEXT_BUCKETS.len() - 1), (1, 4), external_draft, sdpa)
             );
         }
         for context in [1, 8192, 65_536, 1_048_576] {
@@ -1327,13 +1350,14 @@ mod tests {
     #[test]
     fn certified_tables_match_gate_receipts() {
         use ModelKind::*;
-        assert_eq!(CERTIFICATION_VERSION, 9);
+        assert_eq!(CERTIFICATION_VERSION, 10);
         let receipts = [
             (Qwen27, false, Plan::C_VERIFY_NAX_QMV, "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e"),
             (Qwen4Moe35B, false, Plan::C_VERIFY_NAX_QMV, "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c"),
             (Qwen27, false, Plan::C_VERIFY_NAX_SDPA, "96edf7e2453839233ff1f3dafd80608eac935f27f2481e960a7e55a30c9b7ac8"),
             (Qwen27, true, Plan::C_VERIFY_NAX_SDPA, "1f4acc9fa28d2704fb7cebfb22e76b64e5a0d9a1977d515ad8fbebe62579acfa"),
             (Qwen27, true, Plan::C_VERIFY_NAX_QMV, "f2c931701804f8e97a00ecd501f47383e8c008f397143582d9c7a9c11fcf8281"),
+            (Inkling2, false, Plan::C_VERIFY_NAX_SDPA, "857f938d7f0ed9f347bd9d3265b33841bbe40d1f3dc9893598794867b93ee372"),
             (DeepSeek41, false, Plan::C_DS41_PREFILL, "935e42ed7669082dfc9da1c18910422a9d865b002965f2c54fb0d0b6ef032f61"),
         ];
         assert_eq!(AUTO_CERTIFIED.len(), receipts.len());

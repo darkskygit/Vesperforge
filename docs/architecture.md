@@ -124,10 +124,10 @@ approved scope.
 | ERNIE-5.5 prefill (`C_ERNIE55_PREFILL`) | Metal 4 NAX 4-SG Split-D prefill attention and absorbed BF16 MLA matmul in `auto` and `fast`. | Prefill matches FP32 within tolerance. The `exact` plan, decode and DSpark verification use FP32/reference paths. |
 | DeepSeek-V4.1 sparse prefill (`C_DS41_PREFILL`) | Compatible sparse attention with at least 16 prefill rows on NAX. | Matches FP32 within tolerance. Shorter chunks, decode and `exact` keep exact kernels. |
 | Affine NAX decode projections (`C_VERIFY_NAX_QMV`) | Split-K BF16 projections on Qwen3.8-27B and Qwen4-35B-A3B for two to four greedy lanes at any context on NAX. Also applies to eight-row verification in one greedy Qwen3.8-27B lane with a Q4 DFlash2 draft and supported affine projections. | Matches FP32 within tolerance. The certified path covers eligible group-64 and group-128 weights. Qwen4 at width one and shorter external verify blocks omit the projection bit. |
-| NAX BF16 decode SDPA (`C_VERIFY_NAX_SDPA`) | Metal 4 4-SG Split-D attention on Qwen3.8-27B at any context for one to four greedy lanes on NAX. It covers plain decode, native MTP and external DFlash2 verification. | Matches FP32 within tolerance. Where both bits qualify, the scheduler can combine NAX attention and projections. |
+| NAX BF16 decode SDPA (`C_VERIFY_NAX_SDPA`) | Metal 4 4-SG Split-D attention on Qwen3.8-27B and Inkling-2 at any context for one to four greedy lanes on NAX. It covers plain decode and native speculative verification on both models. Qwen3.8-27B also uses it for external DFlash2 verification. | Matches FP32 within tolerance. Where both bits qualify, the scheduler can combine NAX attention and projections. |
 
-Sampled and constrained Qwen decode lanes, GPUs without NAX and the
-`exact` plan keep the exact decode routes. External draft proposals remain
+Sampled and constrained decode lanes on these models, GPUs without NAX and
+the `exact` plan keep the exact decode routes. External draft proposals remain
 exact. A non-finite lossy step restores the affected lane to its previous
 frontier and replays it on the exact plan.
 
@@ -215,7 +215,8 @@ The looped MoE trunk visits 24 physical layers twice with BlockAttnRes,
 MessageController and per-visit convolution state. Relative attention uses
 sliding-window rings and paged global KV, without RoPE. The optional
 three-layer DSpark head keeps a separate sliding-window KV ring and can
-combine neural and history drafts under exact target verification.
+combine neural and history drafts. Target verification follows the lane's
+decode precision plan.
 
 ## 6. Image Generation Subsystems
 

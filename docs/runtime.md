@@ -88,8 +88,13 @@ advance that request.
   on `Plan::EXACT` for 0-ULP greedy parity. Media lanes never activate external
   DFlash2 drafting.
 - At `W = 1` a scheduler-selected native plan drops `C_VERIFY_NAX_QMV` and
-  retains any certified SDPA bit. Qualified external verification, explicit
-  overrides and direct session plans keep their own eligibility rules.
+  retains any certified SDPA bit. In `auto`, Qwen3.8-27B and Inkling-2 can use
+  NAX BF16 decode attention (`C_VERIFY_NAX_SDPA`) within FP32 reference
+  tolerance for one to four greedy lanes at any context length on NAX GPUs.
+  The `exact` plan, sampled or constrained lanes and GPUs without NAX keep
+  bit-exact decode attention. Inkling-2 lanes with an external draft also keep
+  exact verification. Qualified external verification, explicit overrides
+  and direct session plans keep their own eligibility rules.
   See [precision plans](architecture.md#4-transactional-state-precision-plans-and-memory-residency).
   Plain batched decode samples with each row's own parameters and mask.
 - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged

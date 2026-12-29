@@ -5721,24 +5721,24 @@ mod tests {
             (
                 precision::ModelKind::FlashNext,
                 load_policy::Checkpoint { flash_next: true, ..load_policy::Checkpoint::default() },
-                false,
+                Plan::EXACT,
             ),
             (
                 precision::ModelKind::Qwen4Moe35B,
                 load_policy::Checkpoint { qwen4_moe: true, ..load_policy::Checkpoint::default() },
-                true,
+                Plan::C_VERIFY_NAX_QMV,
             ),
             (
                 precision::ModelKind::Inkling2,
                 load_policy::Checkpoint { inkling2: true, ..load_policy::Checkpoint::default() },
-                false,
+                Plan::C_VERIFY_NAX_SDPA,
             ),
         ];
         let env_force_flash_mtp = EnvKnobs {
             flash_mtp: Some(std::ffi::OsString::from("1")),
             ..EnvKnobs::default()
         };
-        for (kind, checkpoint, qwen4_certified_wide) in cases {
+        for (kind, checkpoint, certified_wide) in cases {
             assert!(Plan::EXACT.allows_dflash2(kind));
             assert!(Plan::EXACT.allows_single_dflash2(kind));
             for streams in 1..=4 {
@@ -5785,8 +5785,8 @@ mod tests {
                     );
 
                     // Certified multi-lane decode displaces external draft only when native MTP is loaded.
-                    let expected_if_mtp = if qwen4_certified_wide && streams >= 2 && mode == PrecisionMode::Auto {
-                        (Plan::C_VERIFY_NAX_QMV, false)
+                    let expected_if_mtp = if !certified_wide.is_exact() && streams >= 2 && mode == PrecisionMode::Auto {
+                        (certified_wide, false)
                     } else {
                         (Plan::EXACT, true)
                     };
