@@ -844,6 +844,59 @@ bool is_offset4(const Array& a) {
     return a.flags().row_contiguous && a.offset() == 4u && (addr % 16u) == 4u;
 }
 
+bool verify_short_q5_and_q6_tiles() {
+    constexpr int k = 512;
+    for (const auto& [bits, n] : {std::pair{5, 1536}, std::pair{6, 32768}}) {
+        for (const int group : {32, 64, 128}) {
+            auto pack = mx::quantize(values(n, k, mx::bfloat16, 1301 + bits + group), group, bits);
+            mx::eval(pack);
+            const auto route_calls = [&]() {
+                return bits == 5 ? row_exact_qmv::register_tile_calls : row_exact_qmv::large_vocab_calls;
+            };
+            for (int rows = 1; rows <= 8; ++rows) {
+                auto x = values(rows, k, mx::bfloat16, 1321 + rows);
+                const uint64_t before = route_calls();
+                auto result = row_exact_qmv::project(x, pack[0], pack[1], pack[2], group, bits);
+                if (rows == 1) {
+                    if (result || route_calls() != before) {
+                        return false;
+                    }
+                    continue;
+                }
+                const bool expect_hit = group == 32 && (bits == 5 || rows >= 3);
+                if (!result || route_calls() != before + (expect_hit ? 1 : 0) ||
+                    !memcmp_equal(*result, single_row_ref(x, pack[0], pack[1], pack[2], group, bits))) {
+                    return false;
+                }
+            }
+        }
+
+        // Put a quiet NaN at the end of the last row of a partial tile.
+        constexpr int rows = 5;
+        auto pack = mx::quantize(values(n, k, mx::bfloat16, 1361 + bits), 32, bits);
+        auto base = mx::view(values(rows, k, mx::bfloat16, 1373), mx::uint16);
+        mx::eval(base);
+        mx::synchronize();
+        std::vector<uint16_t> raw(base.data<uint16_t>(), base.data<uint16_t>() + base.size());
+        raw[0] = 0x7000u;
+        raw[1] = 0x8000u;
+        raw[2] = 0x0001u;
+        raw.back() = 0x7fc0u;
+        auto x = offset4_2d(mx::view(Array(raw.data(), {rows, k}, mx::uint16), mx::bfloat16));
+        auto w = offset4_2d(pack[0]);
+        auto scales = offset4_2d(pack[1]);
+        auto biases = offset4_2d(pack[2]);
+        auto result = row_exact_qmv::project(x, w, scales, biases, 32, bits);
+        if (!result || !is_offset4(x) || !is_offset4(w) || !is_offset4(scales) || !is_offset4(biases) ||
+            !memcmp_equal(*result, single_row_ref(x, w, scales, biases, 32, bits)) ||
+            !mx::all(mx::isfinite(mx::slice(*result, {0, 0}, {rows - 1, n}))).item<bool>() ||
+            !mx::all(mx::isnan(mx::slice(*result, {rows - 1, 0}, {rows, n}))).item<bool>()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool verify_q6_large_vocab() {
     constexpr int n = 32768;
     constexpr int k = 512;
@@ -1270,6 +1323,10 @@ int main() {
         }
         if (!verify_large_vocab()) {
             std::printf("{\"status\":\"fail\",\"stage\":\"large_vocab\"}\n");
+            return 1;
+        }
+        if (!verify_short_q5_and_q6_tiles()) {
+            std::printf("{\"status\":\"fail\",\"stage\":\"short_q5_and_q6_tiles\"}\n");
             return 1;
         }
         if (!verify_q6_large_vocab()) {
