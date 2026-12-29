@@ -5051,6 +5051,266 @@ void test_copy_batch_budget_bounds() {
     }
 }
 
+void test_priority_batch_draft_allocator() {
+    // Env mode and stats switch parsing.
+    require_true(resolve_batch_alloc_mode(nullptr) == BatchAllocMode::stock,
+                 "unset batch alloc mode must default to stock");
+    require_true(resolve_batch_alloc_mode("stock") == BatchAllocMode::stock,
+                 "stock batch alloc mode must select stock");
+    require_true(resolve_batch_alloc_mode("priority") == BatchAllocMode::priority,
+                 "priority batch alloc mode must select priority");
+    require_true(!batch_alloc_stats_enabled(nullptr) && !batch_alloc_stats_enabled("0"),
+                 "batch alloc stats must default to disabled");
+    require_true(batch_alloc_stats_enabled("1"),
+                 "batch alloc stats must enable when set to 1");
+
+    // 1. Long CopyHistory vs three moderate neural lanes in W=4 (extra_budget = 12, rows <= 16).
+    {
+        const std::array<int, 4> proposed{8, 3, 3, 3};
+        const std::array<int, 4> neural{0, 3, 3, 3};
+        const std::array<float, 3> mod_conf{0.80f, 0.60f, 0.40f};
+        DsparkDraftBudget fresh{};
+        std::array<int, 4> stock_grants{};
+        distribute_copy_batch_drafts(proposed, stock_grants, 12, 0, 15);
+        require_true(stock_grants == std::array<int, 4>{3, 3, 3, 3},
+                     "stock round-robin chops long copy down to three rows");
+
+        const std::array<BatchDraftLane, 4> lanes{{
+            {8, 0, {}, &fresh},
+            {3, 3, mod_conf, &fresh},
+            {3, 3, mod_conf, &fresh},
+            {3, 3, mod_conf, &fresh},
+        }};
+        std::array<int, 4> prio_grants{};
+        distribute_priority_batch_drafts(lanes, prio_grants, 12, 0);
+        const int prio_sum = std::accumulate(prio_grants.begin(), prio_grants.end(), 0);
+        require_true(prio_grants[0] > 3 && prio_grants[0] <= 8,
+                     "priority allocator must protect long copy over moderate neural tails");
+        require_true(prio_sum == 12 && (4 + prio_sum) <= COPY_BATCH_ROWS,
+                     "priority allocator must stay within the sixteen-row budget");
+
+        BatchAllocStats stock_stats{};
+        stock_stats.record(proposed, stock_grants, neural, COPY_BATCH_ROWS, true);
+        require_true(stock_stats.steps == 1 && stock_stats.proposed_sum == 17 &&
+                     stock_stats.kept_sum == 12 && stock_stats.copy_chopped_rows == 5 &&
+                     stock_stats.splice_chopped_rows == 0 && stock_stats.neural_chopped_rows == 0 &&
+                     stock_stats.unused_budget_rows == 0 &&
+                     stock_stats.sum_rows_le_16_violations == 0,
+                     "stock stats probe must record five chopped copy rows and zero violations");
+
+        BatchAllocStats prio_stats{};
+        prio_stats.record(proposed, prio_grants, neural, COPY_BATCH_ROWS, true);
+        require_true(prio_stats.copy_chopped_rows < stock_stats.copy_chopped_rows &&
+                     prio_stats.copy_chopped_rows + prio_stats.splice_chopped_rows +
+                         prio_stats.neural_chopped_rows ==
+                         prio_stats.proposed_sum - prio_stats.kept_sum &&
+                     prio_stats.sum_rows_le_16_violations == 0,
+                     "priority stats probe must reduce chopped copy rows with exact accounting");
+    }
+
+    // 2. Sparse lane (0..1 drafts) lends spare verify rows to high-confidence neural lanes (up to 5).
+    {
+        const std::array<float, 5> high_conf{0.96f, 0.94f, 0.92f, 0.90f, 0.88f};
+        const std::array<float, 1> short_conf{0.90f};
+        DsparkDraftBudget fresh{};
+        const std::array<BatchDraftLane, 4> lanes{{
+            {0, 0, {}, &fresh},
+            {1, 1, short_conf, &fresh},
+            {5, 5, high_conf, &fresh},
+            {5, 5, high_conf, &fresh},
+        }};
+        std::array<int, 4> grants{};
+        distribute_priority_batch_drafts(lanes, grants, 12, 0);
+        require_true(grants == std::array<int, 4>{0, 1, 5, 5},
+                     "sparse lanes must lend spare slots so high-confidence neural lanes reach five");
+        const int total_rows = 4 + std::accumulate(grants.begin(), grants.end(), 0);
+        require_true(total_rows <= COPY_BATCH_ROWS,
+                     "borrowed neural drafts must never exceed sixteen total rows");
+
+        const std::array<int, 4> proposed{0, 1, 5, 5};
+        const std::array<int, 4> neural{0, 1, 5, 5};
+        BatchAllocStats stats{};
+        stats.record(proposed, grants, neural, COPY_BATCH_ROWS, true);
+        require_true(stats.unused_budget_rows == 1 && stats.sum_rows_le_16_violations == 0,
+                     "stats probe must record unused budget row when proposals sum below twelve");
+    }
+
+    // 3. Low-confidence neural tail (0.15) is trimmed or yields to high-confidence neural / CopySplice.
+    {
+        DsparkDraftBudget fresh{};
+        const std::array<float, 3> trim_conf{0.60f, 0.50f, 0.15f};
+        require_true(fresh.verify_drafts(trim_conf, 3) == 2,
+                     "verify_drafts must trim a low-confidence neural tail");
+
+        const std::array<float, 3> weak_tail{0.85f, 0.80f, 0.15f};
+        const std::array<float, 5> strong_neural{0.95f, 0.92f, 0.90f, 0.88f, 0.85f};
+        const std::array<float, 2> splice_conf{0.75f, 0.70f};
+        const std::array<BatchDraftLane, 4> lanes{{
+            {3, 3, weak_tail, &fresh},
+            {5, 5, strong_neural, &fresh},
+            {6, 2, splice_conf, &fresh},
+            {3, 3, weak_tail, &fresh},
+        }};
+        std::array<int, 4> grants{};
+        distribute_priority_batch_drafts(lanes, grants, 12, 0);
+        require_true(grants[0] == 2 && grants[3] == 2,
+                     "low-confidence neural tails must yield to higher-gain lanes");
+        require_true(grants[1] >= 4 && grants[2] >= 4,
+                     "high-confidence neural and CopySplice lanes must absorb yielded slots");
+        require_true(4 + std::accumulate(grants.begin(), grants.end(), 0) == COPY_BATCH_ROWS,
+                     "allocated verify rows must stay within sixteen");
+
+        // Calibrated pass rate lowers an overconfident lane in favor of a calibrated peer.
+        DsparkDraftBudget overconfident{};
+        const std::array<float, 3> high_raw{0.95f, 0.95f, 0.95f};
+        for (int step = 0; step < 6; ++step) {
+            overconfident.observe(high_raw, 3, 0);
+        }
+        const std::array<BatchDraftLane, 2> cal_lanes{{
+            {3, 3, high_raw, &overconfident},
+            {3, 3, high_raw, &fresh},
+        }};
+        std::array<int, 2> cal_grants{};
+        distribute_priority_batch_drafts(cal_lanes, cal_grants, 4, 0);
+        require_true(cal_grants == std::array<int, 2>{1, 3},
+                     "calibrated pass rate must shift extra slots away from an overconfident lane");
+    }
+
+    // 4. Anti-starvation and zero-overflow invariants across widths, cursors and edge inputs.
+    {
+        const std::array<float, 1> tiny_conf{0.05f};
+        DsparkDraftBudget fresh{};
+        const std::array<BatchDraftLane, 4> starve_lanes{{
+            {12, 0, {}, &fresh},
+            {1, 1, tiny_conf, &fresh},
+            {1, 1, tiny_conf, &fresh},
+            {1, 1, tiny_conf, &fresh},
+        }};
+        std::array<int, 4> starve_grants{};
+        distribute_priority_batch_drafts(starve_lanes, starve_grants, 12, 0);
+        require_true(starve_grants == std::array<int, 4>{9, 1, 1, 1},
+                     "every lane with a legal proposal must keep at least one slot");
+
+        const float nan_val = std::numeric_limits<float>::quiet_NaN();
+        const std::array<std::vector<float>, 4> edge_confs{{
+            {},
+            {0.0f, 0.0f, 0.0f},
+            {nan_val, 1.0f, 0.5f, 0.25f, 0.1f},
+            {1.0f, 0.9f, 0.8f, 0.7f, 0.6f},
+        }};
+        uint32_t rng = 0x5A17C0DEu;
+        auto next_u32 = [&]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+        BatchAllocStats fuzz_stats{};
+        for (size_t width : {2u, 3u, 4u}) {
+            const int extra = COPY_BATCH_ROWS - static_cast<int>(width);
+            for (int trial = 0; trial < 200; ++trial) {
+                std::array<int, 4> prop{};
+                std::array<int, 4> neu{};
+                std::array<BatchDraftLane, 4> lanes{};
+                for (size_t i = 0; i < width; ++i) {
+                    prop[i] = static_cast<int>(next_u32() % 16);
+                    neu[i] = prop[i] > 0 ? static_cast<int>(next_u32() % static_cast<uint32_t>(std::min(prop[i], 5) + 1)) : 0;
+                    const auto& c = edge_confs[next_u32() % edge_confs.size()];
+                    lanes[i] = {prop[i], neu[i], c, (next_u32() & 1u) ? &fresh : nullptr};
+                }
+                std::array<int, 4> grants{};
+                const size_t first = static_cast<size_t>(trial) % width;
+                distribute_priority_batch_drafts({lanes.data(), width}, {grants.data(), width}, extra, first);
+                int sum_grants = 0;
+                for (size_t i = 0; i < width; ++i) {
+                    require_true(grants[i] >= 0 && grants[i] <= prop[i],
+                                 "priority grant must stay within [0, proposed]");
+                    if (prop[i] > 0 && extra >= static_cast<int>(width)) {
+                        require_true(grants[i] >= 1,
+                                     "anti-starvation must grant at least one draft to each active lane");
+                    }
+                    sum_grants += grants[i];
+                }
+                require_true(static_cast<int>(width) + sum_grants <= COPY_BATCH_ROWS,
+                             "sum(1 + kept_drafts) must never exceed sixteen");
+                fuzz_stats.record({prop.data(), width}, {grants.data(), width},
+                                  {neu.data(), width}, COPY_BATCH_ROWS, true);
+            }
+        }
+        require_true(fuzz_stats.sum_rows_le_16_violations == 0,
+                     "zero-overflow invariant must hold across all randomized trials");
+    }
+
+    // 5. Edge budgets (0 and < active_lanes), wide batches (W=5, W=32), mixed CopySplice
+    //    dual chopping, and W=4 all-5-draft capping at sixteen total rows.
+    {
+        DsparkDraftBudget fresh{};
+        const std::array<float, 5> high_conf{0.95f, 0.92f, 0.90f, 0.88f, 0.85f};
+        const std::array<BatchDraftLane, 4> four_full{{
+            {5, 5, high_conf, &fresh},
+            {5, 5, high_conf, &fresh},
+            {5, 5, high_conf, &fresh},
+            {5, 5, high_conf, &fresh},
+        }};
+
+        // extra_budget == 0 must grant zero drafts.
+        std::array<int, 4> zero_grants{9, 9, 9, 9};
+        distribute_priority_batch_drafts(four_full, zero_grants, 0, 0);
+        require_true(zero_grants == std::array<int, 4>{0, 0, 0, 0},
+                     "zero extra budget must grant zero drafts");
+
+        // extra_budget < active_lanes must honor rotating cursor in round one.
+        std::array<int, 4> tight_grants{};
+        distribute_priority_batch_drafts(four_full, tight_grants, 2, 2);
+        require_true(tight_grants == std::array<int, 4>{0, 0, 1, 1},
+                     "sub-width extra budget must grant one draft per lane in rotating order");
+
+        // W=4 with 5 proposals per lane (20 drafts total) must cap verify rows at 16.
+        std::array<int, 4> cap_grants{};
+        distribute_priority_batch_drafts(four_full, cap_grants, COPY_BATCH_ROWS - 4, 0);
+        const int cap_sum = std::accumulate(cap_grants.begin(), cap_grants.end(), 0);
+        require_true(cap_sum == 12 && (4 + cap_sum) <= COPY_BATCH_ROWS,
+                     "W=4 five-draft proposals must stay within sixteen verify rows");
+
+        // Mixed CopySplice chopped below its neural prefix triggers both splice and neural chops.
+        const std::array<int, 4> splice_prop{6, 5, 5, 5};
+        const std::array<int, 4> splice_kept{1, 4, 4, 3};
+        const std::array<int, 4> splice_neu{3, 5, 5, 5};
+        BatchAllocStats splice_stats{};
+        splice_stats.record(splice_prop, splice_kept, splice_neu, COPY_BATCH_ROWS, true);
+        require_true(splice_stats.splice_chopped_rows == 3 &&
+                     splice_stats.neural_chopped_rows == 6 &&
+                     splice_stats.copy_chopped_rows == 0 &&
+                     splice_stats.copy_chopped_rows + splice_stats.splice_chopped_rows +
+                         splice_stats.neural_chopped_rows ==
+                         splice_stats.proposed_sum - splice_stats.kept_sum &&
+                     splice_stats.sum_rows_le_16_violations == 0,
+                     "mixed CopySplice chop must split splice and neural counts with exact conservation");
+
+        // Wide cohorts (W=5 and W=32) stay within MAX_COHORT_VERIFY_ROWS.
+        for (size_t width : {5u, 32u}) {
+            std::vector<BatchDraftLane> wide_lanes(width, BatchDraftLane{5, 5, high_conf, &fresh});
+            std::vector<int> wide_grants(width, 0);
+            std::vector<int> wide_prop(width, 5);
+            std::vector<int> wide_neu(width, 5);
+            const int extra = MAX_COHORT_VERIFY_ROWS - static_cast<int>(width);
+            distribute_priority_batch_drafts(wide_lanes, wide_grants, extra, width - 1);
+            const int granted = std::accumulate(wide_grants.begin(), wide_grants.end(), 0);
+            require_true(static_cast<int>(width) + granted <= MAX_COHORT_VERIFY_ROWS,
+                         "wide cohort allocation must stay within MAX_COHORT_VERIFY_ROWS");
+            for (size_t i = 0; i < width; ++i) {
+                require_true(wide_grants[i] >= 1 && wide_grants[i] <= 5,
+                             "wide cohort must preserve anti-starvation and per-lane caps");
+            }
+            BatchAllocStats wide_stats{};
+            wide_stats.record(wide_prop, wide_grants, wide_neu, MAX_COHORT_VERIFY_ROWS, false);
+            require_true(wide_stats.sum_rows_le_16_violations == 0,
+                         "wide cohort stats must record zero budget violations");
+        }
+    }
+    std::puts("[DSpark batch allocator] priority marginal gain, trimming, borrowing and invariants PASS");
+}
+
 void test_dspark_copy_priority() {
     const std::array<uint32_t, 12> prefix{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     const auto never_stop = [](uint32_t) { return false; };
@@ -13881,6 +14141,7 @@ int main(int argc, char** argv) {
             test_copy_history_unanchored();
             test_copy_history_chain_and_splice();
             test_copy_batch_budget_bounds();
+            test_priority_batch_draft_allocator();
             test_dspark_copy_priority();
             test_speculative_verify_zero_ulp();
             test_sampled_copy_residual_distribution();
@@ -13975,6 +14236,7 @@ int main(int argc, char** argv) {
         test_copy_history_unanchored();
         test_copy_history_chain_and_splice();
         test_copy_batch_budget_bounds();
+        test_priority_batch_draft_allocator();
         test_dspark_copy_priority();
         test_decode_engram_prefetch_order_and_zero_ulp();
         test_prefill_cone_width_transition_and_engram_async_eval();

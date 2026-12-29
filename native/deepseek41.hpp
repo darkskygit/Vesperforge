@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -306,6 +308,77 @@ inline void distribute_copy_batch_drafts(std::span<const int> caps, std::span<in
     }
 }
 
+enum class BatchAllocMode {
+    stock,
+    priority,
+};
+
+// VESPERFORGE_DSV41_BATCH_ALLOC=priority enables marginal expected-acceptance
+// draft allocation within the fixed row budget. Default stock keeps round-robin.
+inline BatchAllocMode resolve_batch_alloc_mode(const char* env) {
+    if (env && std::strcmp(env, "priority") == 0) {
+        return BatchAllocMode::priority;
+    }
+    return BatchAllocMode::stock;
+}
+
+// Set VESPERFORGE_DSV41_BATCH_ALLOC_STATS=1 to collect batch draft truncation
+// and unused budget counters and print a summary line to stderr on exit.
+inline bool batch_alloc_stats_enabled(const char* env) {
+    return env && std::strcmp(env, "1") == 0;
+}
+
+struct BatchAllocStats {
+    uint64_t steps = 0;
+    uint64_t proposed_sum = 0;
+    uint64_t kept_sum = 0;
+    uint64_t copy_chopped_rows = 0;
+    uint64_t splice_chopped_rows = 0;
+    uint64_t neural_chopped_rows = 0;
+    uint64_t unused_budget_rows = 0;
+    uint64_t sum_rows_le_16_violations = 0;
+
+    void record(std::span<const int> proposed,
+                std::span<const int> kept,
+                std::span<const int> neural_drafts,
+                int row_budget,
+                bool check_le_16) {
+        const size_t n = proposed.size();
+        const int extra_budget = std::max(0, row_budget - static_cast<int>(n));
+        int step_proposed = 0;
+        int step_kept = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const int p = std::max(0, proposed[i]);
+            const int k = std::clamp(kept[i], 0, p);
+            const int neu = std::clamp(neural_drafts[i], 0, p);
+            step_proposed += p;
+            step_kept += k;
+            const int chopped = p - k;
+            if (chopped > 0) {
+                if (neu == 0) {
+                    copy_chopped_rows += static_cast<uint64_t>(chopped);
+                } else if (p > neu) {
+                    const int splice_part = std::min(p - neu, chopped);
+                    splice_chopped_rows += static_cast<uint64_t>(splice_part);
+                    neural_chopped_rows += static_cast<uint64_t>(chopped - splice_part);
+                } else {
+                    neural_chopped_rows += static_cast<uint64_t>(chopped);
+                }
+            }
+        }
+        ++steps;
+        proposed_sum += static_cast<uint64_t>(step_proposed);
+        kept_sum += static_cast<uint64_t>(step_kept);
+        if (extra_budget > step_kept) {
+            unused_budget_rows += static_cast<uint64_t>(extra_budget - step_kept);
+        }
+        const int total_rows = static_cast<int>(n) + step_kept;
+        if (total_rows > row_budget || (check_le_16 && total_rows > COPY_BATCH_ROWS)) {
+            ++sum_rows_le_16_violations;
+        }
+    }
+};
+
 class CopyDraftWindow {
 public:
     int drafts() const { return drafts_; }
@@ -361,6 +434,16 @@ public:
         if (acceptance_ < 0.15f) return 2;
         if (acceptance_ < 0.30f) return 3;
         return 5;
+    }
+
+    float acceptance() const { return acceptance_; }
+
+    // Calibrated conditional pass probability for neural draft position `pos`.
+    float calibrated_pass_prob(int pos, float conf) const {
+        if (!std::isfinite(conf) || conf <= 0.0f) return 0.0f;
+        const float clamped = std::clamp(conf, 0.0f, 1.0f);
+        if (pos < 0 || pos >= MAX_TRIM_DRAFTS) return clamped;
+        return std::clamp(clamped * pass_scale(pos), 0.0f, 1.0f);
     }
 
     // Drafts to verify from a proposal of `drafts` tokens with per-draft confidence `confidence`.
@@ -428,6 +511,85 @@ private:
     std::array<float, MAX_TRIM_DRAFTS> pass_{1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     std::array<float, MAX_TRIM_DRAFTS> mean_confidence_{1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 };
+
+struct BatchDraftLane {
+    int proposed = 0;
+    int neural_drafts = 0;
+    std::span<const float> confidence{};
+    const DsparkDraftBudget* budget = nullptr;
+};
+
+// Monotone marginal decay for copy and splice continuation slots. Copy tokens
+// do not inherit neural tail confidence.
+inline float copy_batch_marginal_score(int pos) {
+    return 0.90f * std::pow(0.88f, static_cast<float>(std::max(0, pos)));
+}
+
+// Prefix-monotone marginal expected acceptance gain for slot `pos` of `lane`.
+inline float batch_draft_marginal_score(const BatchDraftLane& lane, int pos) {
+    const int neural = std::clamp(lane.neural_drafts, 0, std::max(0, lane.proposed));
+    const bool has_copy = lane.proposed > neural;
+    if (pos >= neural) {
+        return copy_batch_marginal_score(pos);
+    }
+    float survival = 1.0f;
+    for (int k = 0; k <= pos; ++k) {
+        float prob = 0.5f;
+        if (static_cast<size_t>(k) < lane.confidence.size()) {
+            const float raw = lane.confidence[static_cast<size_t>(k)];
+            prob = lane.budget ? lane.budget->calibrated_pass_prob(k, raw)
+                               : (std::isfinite(raw) ? std::clamp(raw, 0.0f, 1.0f) : 0.0f);
+        } else if (lane.budget) {
+            prob = std::clamp(lane.budget->acceptance(), 0.1f, 0.85f);
+        }
+        survival *= prob;
+    }
+    if (has_copy) {
+        return std::max(survival, copy_batch_marginal_score(pos));
+    }
+    return survival;
+}
+
+// Allocate `remaining` draft slots across `lanes` within a fixed row budget.
+// Round one grants one slot per lane with a legal proposal in rotating order to
+// prevent starvation. Remaining slots greedily pick the highest marginal gain.
+inline void distribute_priority_batch_drafts(std::span<const BatchDraftLane> lanes,
+                                             std::span<int> grants,
+                                             int remaining,
+                                             size_t first) {
+    const size_t n = std::min(lanes.size(), grants.size());
+    std::fill(grants.begin(), grants.begin() + static_cast<std::ptrdiff_t>(n), 0);
+    if (n == 0 || remaining <= 0) {
+        return;
+    }
+    for (size_t j = 0; j < n && remaining > 0; ++j) {
+        const size_t i = (first + j) % n;
+        if (lanes[i].proposed > 0) {
+            grants[i] = 1;
+            --remaining;
+        }
+    }
+    while (remaining > 0) {
+        size_t best_lane = n;
+        float best_score = -1.0f;
+        for (size_t j = 0; j < n; ++j) {
+            const size_t i = (first + j) % n;
+            if (grants[i] >= lanes[i].proposed) {
+                continue;
+            }
+            const float score = batch_draft_marginal_score(lanes[i], grants[i]);
+            if (score > best_score) {
+                best_score = score;
+                best_lane = i;
+            }
+        }
+        if (best_lane == n) {
+            break;
+        }
+        ++grants[best_lane];
+        --remaining;
+    }
+}
 
 struct DsparkCopyExtConfig {
     int single_draft_cap = 0;   // min(MAX_SINGLE_VERIFY_ROWS - 1, max_emit - 1, cap_left - 1, ring_slack - 1)
