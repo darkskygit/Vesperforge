@@ -38,7 +38,6 @@ inline constexpr Plan c_ds41_verify_nax = 1u << 25;
 inline constexpr Plan c_ds41_sparse_decode_nax = 1u << 26;
 inline constexpr Plan ds41_decode_nax = c_ds41_verify_nax | c_ds41_sparse_decode_nax;
 // K class: cache shadows and prefill activation quantization.
-inline constexpr Plan k_inkling2_kv_q8 = 1u << 9;
 inline constexpr Plan k_ds41_prefill_int8 = 1u << 10;
 inline constexpr Plan ds41_prefill_nax = c_ds41_prefill | k_ds41_prefill_int8;
 // W class: hot weight overlays. Decode only.
@@ -51,15 +50,14 @@ inline constexpr Plan k_mask = 0x0000'0f00u;
 inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan fast_mask = 0x7100'0000u;
 inline constexpr Plan decode_only = w_mask | c_qwen_wide_m4 | c_flash_wide_qmv |
-    c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_verify_nax_qmv_g32 |
-    ds41_decode_nax | k_inkling2_kv_q8;
+    c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_verify_nax_qmv_g32 | ds41_decode_nax;
 inline constexpr Plan prefill_only = c_tf32_prefill | c_bailing_prefill |
     c_ernie55_prefill | c_ds41_prefill | k_ds41_prefill_int8;
 inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv |
     c_bailing_prefill | c_ernie55_prefill |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
     c_verify_nax_qmv_g32 | ds41_decode_nax |
-    k_inkling2_kv_q8 | k_ds41_prefill_int8 |
+    k_ds41_prefill_int8 |
     w_hot_hi6 | w_hot_hi5 | w_hot_hi4;
 
 inline void check(Plan plan) {

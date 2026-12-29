@@ -4316,9 +4316,9 @@ impl TextModel {
         }
         let plan = resolve_decode_batch_plan(&plans[..width], |i| lanes[i].0.guard_nax_width)?;
         let plan = if self.kind == ModelKind::Inkling2 { plan.for_decode() } else { plan };
-        if self.kind == ModelKind::Inkling2 && !plan.allows_mtp(self.kind) {
+        if self.kind == ModelKind::Inkling2 && !plan.without(Plan::C_VERIFY_NAX_SDPA).is_exact() {
             return Err(TextError::other(
-                "Inkling 2 DSpark batch requires an exact or supported NAX attention plan".into(),
+                "Inkling 2 DSpark batch accepts only the exact plan or C_VERIFY_NAX_SDPA".into(),
             ));
         }
         let max_rows = match self.kind {
@@ -5896,11 +5896,6 @@ impl TextSession<'_> {
     /// Select the precision plan for later calls. Prefill calls drop decode-only knobs.
     pub fn set_plan(&mut self, plan: Plan) -> Result<(), TextError> {
         let plan = plan.validate().map_err(TextError::other)?;
-        let plan = if plan.contains(Plan::K_INKLING2_KV_Q8) {
-            plan.admit_nax_sdpa(self.model.kind, || self.model.has_nax_sdpa())
-        } else {
-            plan
-        };
         self.prewarm_decode_plan(plan)?;
         self.plan = plan;
         self.guard_nax_width = false;
@@ -5918,7 +5913,7 @@ impl TextSession<'_> {
             plan = plan.without(Plan::C_VERIFY_NAX_QMV);
             guard = false;
         }
-        plan = plan.admit_nax_sdpa(self.model.kind, || self.model.has_nax_sdpa());
+        plan = plan.admit_nax_sdpa(|| self.model.has_nax_sdpa());
         plan = plan.admit_dsv41_verify_nax(self.model.kind, self.model.has_dsv41_verify_nax());
         self.prewarm_decode_plan(plan)?;
         self.plan = plan;
@@ -17812,33 +17807,6 @@ mod tests {
             unfinished.zip(committed).for_each(|(tokens, step)| tokens.extend(step));
         }
         run
-    }
-
-    #[test]
-    fn inkling2_q8_precision_plan_reaches_native_decode_and_dspark() {
-        let model = TextModel::synthetic_inkling2_for_test(true);
-        let q8 = Plan::K_INKLING2_KV_Q8;
-        let paired = Plan::C_VERIFY_NAX_SDPA | q8;
-        let mut single = model.session(128).unwrap();
-        let mut a = model.session(128).unwrap();
-        let mut b = model.session(128).unwrap();
-        let token = single.prefill(&[1, 2, 3, 4]).unwrap().token_id;
-        let a_token = a.prefill(&[5, 6, 7, 8]).unwrap().token_id;
-        let b_token = b.prefill(&[9, 10, 11, 12]).unwrap().token_id;
-
-        // Send the raw candidate through the ABI on both NAX and non-NAX hosts.
-        single.plan = paired;
-        a.plan = paired;
-        b.plan = paired;
-        let next = single.decode(token).unwrap().token_id;
-        assert_eq!(single.copy_step(next, 1).unwrap().count, 1);
-        let next = model.decode_batch_greedy(&mut [(&mut a, a_token), (&mut b, b_token)]).unwrap();
-        assert_eq!(model.decode_copy_batch(&mut [(&mut a, next[0], 1), (&mut b, next[1], 1)])
-            .unwrap().len(), 2);
-
-        single.plan = q8;
-        let err = single.decode(token).unwrap_err();
-        assert!(err.to_string().contains("precision plan"), "{err}");
     }
 
     #[test]

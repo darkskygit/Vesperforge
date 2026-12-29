@@ -149,8 +149,6 @@ impl Plan {
     const DS41_PREFILL_NAX: Self = Self::C_DS41_PREFILL.union(Self::K_DS41_PREFILL_INT8);
     const DS41_NAX_ALL: Self = Self::DS41_PREFILL_NAX.union(Self::DS41_DECODE_NAX);
     // K class.
-    /// Opt-in Q8 storage for sealed Inkling 2 global KV pages on NAX.
-    pub const K_INKLING2_KV_Q8: Self = Self(1 << 9);
     /// Opt-in INT8 G128 Metal 4 NAX prefill kernel for DeepSeek-V4.1 Trellis MoE.
     pub const K_DS41_PREFILL_INT8: Self = Self(1 << 10);
     // W class.
@@ -170,7 +168,6 @@ impl Plan {
             | Self::C_QWEN_DFLASH_QMM.0
             | Self::C_VERIFY_NAX_QMV.0
             | Self::C_VERIFY_NAX_SDPA.0
-            | Self::K_INKLING2_KV_Q8.0
             | Self::C_VERIFY_NAX_QMV_G32.0
             | Self::DS41_DECODE_NAX.0,
     );
@@ -189,13 +186,12 @@ impl Plan {
         Self::C_QWEN_WIDE_M4.0
             | Self::C_VERIFY_NAX_QMV.0
             | Self::C_VERIFY_NAX_SDPA.0
-            | Self::K_INKLING2_KV_Q8.0
             | Self::C_VERIFY_NAX_QMV_G32.0
             | Self::DS41_DECODE_NAX.0,
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 17] = [
+    pub const KNOWN: [(Self, &'static str); 16] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
@@ -208,7 +204,6 @@ impl Plan {
         (Self::C_VERIFY_NAX_QMV_G32, "C_VERIFY_NAX_QMV_G32"),
         (Self::C_DS41_VERIFY_NAX, "C_DS41_VERIFY_NAX"),
         (Self::C_DS41_SPARSE_DECODE_NAX, "C_DS41_SPARSE_DECODE_NAX"),
-        (Self::K_INKLING2_KV_Q8, "K_INKLING2_KV_Q8"),
         (Self::K_DS41_PREFILL_INT8, "K_DS41_PREFILL_INT8"),
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
@@ -233,9 +228,7 @@ impl Plan {
                 decode.without(Self::NAX_VERIFY_PROJECTIONS).is_exact()
             }
             // The explicit NAX remote attention candidate keeps DSpark verification.
-            ModelKind::Inkling2 => decode
-                .without(Self::C_VERIFY_NAX_SDPA.union(Self::K_INKLING2_KV_Q8))
-                .is_exact(),
+            ModelKind::Inkling2 => decode.without(Self::C_VERIFY_NAX_SDPA).is_exact(),
             ModelKind::DeepSeek41 => decode.without(Self::DS41_DECODE_NAX).is_exact(),
             _ => decode.is_exact(),
         }
@@ -329,15 +322,9 @@ impl Plan {
     }
 
     /// Keep NAX decode attention only when the model and device support it.
-    pub(crate) fn admit_nax_sdpa(self, model: ModelKind, supported: impl FnOnce() -> bool) -> Self {
-        let sdpa = Self::C_VERIFY_NAX_SDPA;
-        let q8 = Self::K_INKLING2_KV_Q8;
-        if !self.contains(sdpa) {
-            self.without(q8)
-        } else if !supported() {
-            self.without(sdpa.union(q8))
-        } else if !matches!(model, ModelKind::Inkling2) {
-            self.without(q8)
+    pub(crate) fn admit_nax_sdpa(self, supported: impl FnOnce() -> bool) -> Self {
+        if self.contains(Self::C_VERIFY_NAX_SDPA) && !supported() {
+            self.without(Self::C_VERIFY_NAX_SDPA)
         } else {
             self
         }
@@ -676,18 +663,14 @@ fn resolve_with_candidate(
     if mode == PrecisionMode::Exact {
         return Plan::EXACT;
     }
-    if let Some(plan) = candidate {
-        if model != ModelKind::Inkling2 || max_width > 4 || external_draft {
-            return plan.without(Plan::K_INKLING2_KV_Q8);
+    candidate.unwrap_or_else(|| {
+        let auto = auto_plan_for_draft(model, context_len, max_width, external_draft);
+        if mode == PrecisionMode::Fast {
+            auto | lookup(FAST_CERTIFIED, model, context_len, max_width, external_draft)
+        } else {
+            auto
         }
-        return plan;
-    }
-    let auto = auto_plan_for_draft(model, context_len, max_width, external_draft);
-    if mode == PrecisionMode::Fast {
-        auto | lookup(FAST_CERTIFIED, model, context_len, max_width, external_draft)
-    } else {
-        auto
-    }
+    })
 }
 
 /// Resolve a request's mode to a plan.
@@ -893,8 +876,8 @@ mod tests {
                     };
                     let expected = if width <= 4 && !draft { sdpa } else { Plan::EXACT };
                     let auto = resolve(PrecisionMode::Auto, None);
-                    assert_eq!(auto.admit_nax_sdpa(ModelKind::Inkling2, || true), expected);
-                    assert_eq!(auto.admit_nax_sdpa(ModelKind::Inkling2, || false), Plan::EXACT);
+                    assert_eq!(auto.admit_nax_sdpa(|| true), expected);
+                    assert_eq!(auto.admit_nax_sdpa(|| false), Plan::EXACT);
                     assert_eq!(auto.for_sampled_decode(), Plan::EXACT);
                     assert_eq!(resolve(PrecisionMode::Fast, None), expected);
                     assert_eq!(resolve(PrecisionMode::Exact, None), Plan::EXACT);
@@ -908,27 +891,6 @@ mod tests {
         assert!(!(sdpa | Plan::C_FLASH_WIDE_QMV).allows_mtp(ModelKind::Inkling2));
         assert_eq!(sdpa.for_prefill(), Plan::EXACT);
         assert_eq!(sdpa.for_sampled_decode(), Plan::EXACT);
-    }
-
-    #[test]
-    fn inkling2_global_kv_q8_is_greedy_and_opt_in() {
-        let q8 = Plan::K_INKLING2_KV_Q8;
-        let sdpa = Plan::C_VERIFY_NAX_SDPA;
-        let plan = sdpa | q8;
-        let model = ModelKind::Inkling2;
-        assert!(Plan::K_MASK.contains(q8));
-        assert_eq!(plan.for_prefill(), Plan::EXACT);
-        assert_eq!(plan.for_sampled_decode(), Plan::EXACT);
-        assert!(plan.allows_mtp(model));
-        assert!(!plan.allows_mtp(ModelKind::Qwen27));
-        assert_eq!(plan.admit_nax_sdpa(model, || false), Plan::EXACT);
-        assert_eq!(q8.admit_nax_sdpa(model, || true), Plan::EXACT);
-        assert_eq!(plan.admit_nax_sdpa(model, || true), plan);
-        assert_eq!(plan.admit_nax_sdpa(ModelKind::Qwen27, || true), sdpa);
-        assert_eq!(resolve_with_candidate(PrecisionMode::Auto, model, 8192, 4, false, Some(plan)), plan);
-        assert_eq!(resolve_with_candidate(PrecisionMode::Auto, model, 8192, 5, false, Some(plan)), sdpa);
-        assert_eq!(resolve_with_candidate(PrecisionMode::Auto, model, 8192, 1, true, Some(plan)), sdpa);
-        assert!(!AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED).any(|entry| entry.plan.intersects(q8)));
     }
 
     #[test]
@@ -960,7 +922,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 17);
+        assert_eq!(Plan::KNOWN.len(), 16);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -1305,7 +1267,6 @@ mod tests {
             | Plan::C_QWEN_DFLASH_QMM
             | Plan::C_VERIFY_NAX_QMV
             | Plan::C_VERIFY_NAX_SDPA
-            | Plan::K_INKLING2_KV_Q8
             | Plan::C_VERIFY_NAX_QMV_G32
             | Plan::C_DS41_VERIFY_NAX
             | Plan::C_DS41_SPARSE_DECODE_NAX
@@ -1319,7 +1280,6 @@ mod tests {
                 | Plan::C_QWEN_DFLASH_QMM
                 | Plan::C_VERIFY_NAX_QMV
                 | Plan::C_VERIFY_NAX_SDPA
-                | Plan::K_INKLING2_KV_Q8
                 | Plan::C_VERIFY_NAX_QMV_G32
                 | Plan::C_DS41_VERIFY_NAX
                 | Plan::C_DS41_SPARSE_DECODE_NAX

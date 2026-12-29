@@ -36,55 +36,6 @@ inline constexpr int kDefaultMtpBlockSize = 8;
 inline constexpr int kMtpLongWindow = 16384;
 inline constexpr size_t kMaxSavepointDepth = 2;
 
-// A sealed global page stores four signed groups and four BF16 scales per head.
-inline constexpr int kGlobalQ8Heads = 8;
-inline constexpr int kGlobalQ8HeadDim = 128;
-inline constexpr int kGlobalQ8HeadBytes = 136;
-
-inline Array pack_global_q8_page(const Array& page) {
-    if (page.dtype() != mx::bfloat16 ||
-        page.shape() != mx::Shape{kDefaultKvPageRows, kGlobalQ8Heads, kGlobalQ8HeadDim}) {
-        throw std::invalid_argument("Inkling2 Q8 packing requires a full BF16 global page");
-    }
-    static const auto kernel = vf::metal_kernel(
-        "vf_inkling2_pack_global_q8", {"page"}, {"packed"}, R"metal(
-        const uint group = thread_position_in_grid.x / 32;
-        const uint lane = thread_index_in_simdgroup;
-        const uint head = group / 4;
-        const uint g = group % 4;
-        const float x = float(page[group * 32 + lane]);
-        const bool finite = isfinite(x);
-        const bool valid = !simd_any(!finite);
-        const float scale = simd_max(finite ? abs(x) : 0.0f) / 127.0f;
-        const float qscale = float(bfloat(scale));
-        const float quant = valid && qscale > 0.0f ? rint(clamp(x / qscale, -127.0f, 127.0f)) : 0.0f;
-        device uchar* dst = packed + head * HEAD_BYTES;
-        dst[g * 32 + lane] = as_type<uchar>(char(quant));
-        if (lane == 0) {
-            ((device bfloat*)(dst + 128))[g] = valid ? bfloat(qscale) : bfloat(NAN);
-        }
-        )metal", "using namespace metal;", true);
-    return kernel(
-        {page}, {{kDefaultKvPageRows, kGlobalQ8Heads, kGlobalQ8HeadBytes}}, {mx::uint8},
-        {kDefaultKvPageRows * kGlobalQ8Heads * kGlobalQ8HeadDim, 1, 1}, {128, 1, 1},
-        {{"HEAD_BYTES", kGlobalQ8HeadBytes}}, std::nullopt, false, {})[0];
-}
-
-inline Array unpack_global_q8_page(const Array& packed) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_inkling2_unpack_global_q8", {"packed"}, {"page"}, R"metal(
-        const uint i = thread_position_in_grid.x;
-        const uint d = i % 128;
-        const device uchar* src = packed + (i / 128) * HEAD_BYTES;
-        const float scale = float(((const device bfloat*)(src + 128))[d / 32]);
-        page[i] = bfloat(float(as_type<char>(src[d])) * scale);
-        )metal", "using namespace metal;", true);
-    const int rows = packed.shape(0);
-    return kernel({packed}, {{rows, kGlobalQ8Heads, kGlobalQ8HeadDim}}, {mx::bfloat16},
-                  {rows * kGlobalQ8Heads * kGlobalQ8HeadDim, 1, 1}, {128, 1, 1},
-                  {{"HEAD_BYTES", kGlobalQ8HeadBytes}}, std::nullopt, false, {})[0];
-}
-
 struct Inkling2Config {
     int vocab_size = 201024;
     int unpadded_vocab_size = 200058;
@@ -413,13 +364,11 @@ inline std::pair<Array, Array> init_kv_page_bf16(const Array& k_in, const Array&
     return {std::move(k_page), std::move(v_page)};
 }
 
-// One fixed-size K/V page. Sealed global pages can store uint8 packed heads instead of BF16.
+// One fixed-size page of BF16 [page_rows, num_kv_heads, head_dim] K and V.
 struct KvPage {
     Array k;
     Array v;
     int capacity_rows = 0;
-
-    bool packed() const { return k.dtype() == mx::uint8; }
 
     KvPage(int rows, int num_kv_heads, int head_dim)
         : k(mx::zeros({rows, num_kv_heads, head_dim}, mx::bfloat16)),
@@ -449,22 +398,6 @@ public:
     int max_rows() const { return max_rows_; }
     int length() const { return length_; }
     size_t page_count() const { return pages_.size(); }
-    const KvPage& page_storage(size_t page_idx) const { return *pages_.at(page_idx); }
-
-    PagedKvPool sealed_prefix() const {
-        const size_t full_pages = std::min(page_count(), static_cast<size_t>(length_ / page_rows_));
-        PagedKvPool prefix(num_kv_heads_, head_dim_, page_rows_, max_rows_);
-        prefix.pages_.assign(pages_.begin(), pages_.begin() + full_pages);
-        prefix.length_ = static_cast<int>(full_pages) * page_rows_;
-        return prefix;
-    }
-
-    void restore_sealed_prefix(const PagedKvPool& prefix) {
-        if (prefix.page_count() > page_count()) {
-            throw std::logic_error("global KV rollback lost sealed pages");
-        }
-        std::copy(prefix.pages_.begin(), prefix.pages_.end(), pages_.begin());
-    }
 
     int capacity_rows() const {
         int cap = 0;
@@ -475,9 +408,9 @@ public:
     }
 
     size_t allocated_bytes() const {
-        size_t bytes = 0;
-        for (const auto& page : pages_) bytes += page->k.nbytes() + page->v.nbytes();
-        return bytes;
+        return static_cast<size_t>(capacity_rows()) *
+               static_cast<size_t>(num_kv_heads_) *
+               static_cast<size_t>(head_dim_) * 4u;
     }
 
     void ensure_capacity(int needed) {
@@ -549,9 +482,7 @@ public:
                 ensure_capacity(dst_pos + 1);
             }
             auto& owner = pages_[static_cast<size_t>(page_idx)];
-            if (owner->packed()) {
-                owner = std::make_shared<KvPage>(raw_page(static_cast<size_t>(page_idx)));
-            } else if (owner.use_count() > 1) {
+            if (owner.use_count() > 1) {
                 owner = std::make_shared<KvPage>(*owner);
             }
             auto& page = *owner;
@@ -603,50 +534,12 @@ public:
             return {mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16),
                     mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16)};
         }
-        if (page.packed()) {
-            const auto unpack = [&](const Array& a) {
-                return unpack_global_q8_page(mx::slice(a, {0, 0, 0}, {rows, kGlobalQ8Heads, kGlobalQ8HeadBytes}));
-            };
-            return {unpack(page.k), unpack(page.v)};
-        }
         return {mx::slice(page.k, {0, 0, 0}, {rows, num_kv_heads_, head_dim_}),
                 mx::slice(page.v, {0, 0, 0}, {rows, num_kv_heads_, head_dim_})};
     }
 
-    KvPage raw_page(size_t page_idx) const {
-        const auto& page = page_storage(page_idx);
-        if (!page.packed()) return page;
-        return {page.capacity_rows, unpack_global_q8_page(page.k), unpack_global_q8_page(page.v)};
-    }
-
-    // The caller selects pages behind the relative attention window. Evaluate a
-    // batch before replacing any handles so savepoints and forks keep their pages.
-    void pack_remote_pages(size_t first, size_t count) const {
-        if (page_rows_ != kDefaultKvPageRows || num_kv_heads_ != kGlobalQ8Heads ||
-            head_dim_ != kGlobalQ8HeadDim || length_ == 0) {
-            return;
-        }
-        const size_t sealed = static_cast<size_t>((length_ - 1) / page_rows_);
-        const size_t end = std::min({first + count, sealed, pages_.size()});
-        std::vector<std::pair<size_t, std::shared_ptr<KvPage>>> pending;
-        std::vector<Array> roots;
-        for (size_t i = first; i < end; ++i) {
-            const auto& page = *pages_[i];
-            if (page.packed() || page.capacity_rows != page_rows_) continue;
-            auto k = pack_global_q8_page(page.k);
-            auto v = pack_global_q8_page(page.v);
-            roots.push_back(k);
-            roots.push_back(v);
-            pending.emplace_back(i, std::make_shared<KvPage>(page_rows_, std::move(k), std::move(v)));
-        }
-        if (roots.empty()) return;
-        mx::eval(roots);
-        for (auto& [i, page] : pending) pages_[i] = std::move(page);
-    }
-
-    const KvPage* packed_page(size_t page_idx) const {
-        const auto& page = page_storage(page_idx);
-        return page.packed() ? &page : nullptr;
+    const KvPage& raw_page(size_t page_idx) const {
+        return *pages_.at(page_idx);
     }
 
     std::pair<Array, Array> read_all(int count) const {
@@ -698,7 +591,7 @@ public:
             return;
         }
         struct SliceSpan {
-            KvPage page;
+            const KvPage* page;
             int page_off;
             int take;
         };
@@ -709,7 +602,7 @@ public:
         while (remaining > 0) {
             const size_t page_idx = static_cast<size_t>(pos / page_rows_);
             const int page_off = pos % page_rows_;
-            const auto page = raw_page(page_idx);
+            const KvPage& page = *pages_.at(page_idx);
             const int take = std::min(remaining, page.capacity_rows - page_off);
             if (!page.k.is_available()) {
                 pending_eval.push_back(page.k);
@@ -717,7 +610,7 @@ public:
             if (!page.v.is_available()) {
                 pending_eval.push_back(page.v);
             }
-            spans.push_back({page, page_off, take});
+            spans.push_back({&page, page_off, take});
             pos += take;
             remaining -= take;
         }
@@ -728,7 +621,7 @@ public:
         const size_t row_bytes =
             static_cast<size_t>(num_kv_heads_) * static_cast<size_t>(head_dim_) * 2u;
         for (const auto& s : spans) {
-            const KvPage& page = s.page;
+            const KvPage& page = *s.page;
             const size_t expected_bytes = static_cast<size_t>(page.capacity_rows) * row_bytes;
             auto validate = [&](const Array& arr, const char* which) {
                 if (!arr.is_available()) {
@@ -754,12 +647,12 @@ public:
         }
 
         for (const auto& s : spans) {
-            const auto* base = static_cast<const uint8_t*>(s.page.k.template data<void>());
+            const auto* base = static_cast<const uint8_t*>(s.page->k.template data<void>());
             writer.bytes(base + static_cast<size_t>(s.page_off) * row_bytes,
                          static_cast<size_t>(s.take) * row_bytes);
         }
         for (const auto& s : spans) {
-            const auto* base = static_cast<const uint8_t*>(s.page.v.template data<void>());
+            const auto* base = static_cast<const uint8_t*>(s.page->v.template data<void>());
             writer.bytes(base + static_cast<size_t>(s.page_off) * row_bytes,
                          static_cast<size_t>(s.take) * row_bytes);
         }
@@ -785,7 +678,7 @@ private:
     int page_rows_ = kDefaultKvPageRows;
     int max_rows_ = 1048576;
     int length_ = 0;
-    mutable std::vector<std::shared_ptr<KvPage>> pages_;
+    std::vector<std::shared_ptr<KvPage>> pages_;
 };
 
 // Sliding-window KV ring buffer with physical capacity = window_size + slack
@@ -1051,19 +944,14 @@ struct ExternalTapSpec {
     bool operator==(const ExternalTapSpec& other) const = default;
 };
 
-enum class GlobalKvRetention { none, all, sealed_only };
-
 // Zero-copy rollback snapshot for Inkling2Session.
-// Turn savepoints retain KV handles. Speculation retains global handles when packing can replace them.
+// Speculation records lengths. Turn savepoints also retain the sliding-window arrays.
 // SConv states store functional Array handles (0 bytes copied).
 struct StepMark {
     int position = 0;
     std::vector<int> kv_lengths;
     std::vector<SconvLayerState> sconv_states;
     std::vector<int> mtp_kv_lengths;
-    GlobalKvRetention global_retention = GlobalKvRetention::none;
-    std::vector<PagedKvPool> global_pools;
-    std::vector<PagedKvPool> mtp_global_pools;
     std::vector<SwaRingKvCache> swa_rings;
     std::vector<SwaRingKvCache> mtp_swa_rings;
     std::vector<Array> last_target_hiddens;
@@ -1179,28 +1067,19 @@ public:
         }
     }
 
-    StepMark capture_step_mark(bool retain_rings = false,
-                               GlobalKvRetention global_retention = GlobalKvRetention::none) const {
+    StepMark capture_step_mark(bool retain_rings = false) const {
         StepMark mark;
         mark.position = position_;
-        mark.global_retention = global_retention;
-        const auto retain = [global_retention](const HybridKvSlot& kv, auto& pools) {
-            if (!kv.is_global || global_retention == GlobalKvRetention::none) return;
-            pools.push_back(global_retention == GlobalKvRetention::sealed_only
-                ? kv.global_pool.sealed_prefix() : kv.global_pool);
-        };
         mark.kv_lengths.reserve(kv_slots_.size());
         for (const auto& kv : kv_slots_) {
             mark.kv_lengths.push_back(kv.length());
             if (retain_rings && !kv.is_global) mark.swa_rings.push_back(kv.swa_ring);
-            retain(kv, mark.global_pools);
         }
         mark.sconv_states = sconv_states_;
         mark.mtp_kv_lengths.reserve(mtp_kv_slots_.size());
         for (const auto& mkv : mtp_kv_slots_) {
             mark.mtp_kv_lengths.push_back(mkv.length());
             if (retain_rings && !mkv.is_global) mark.mtp_swa_rings.push_back(mkv.swa_ring);
-            retain(mkv, mark.mtp_global_pools);
         }
         mark.last_target_hiddens = last_target_hiddens_;
         mark.has_last_target_hiddens = has_last_target_hiddens_;
@@ -1218,29 +1097,19 @@ public:
             throw std::logic_error("StepMark shape mismatch with Inkling2Session");
         }
         position_ = mark.position;
-        const auto restore = [&mark](auto& slots, const auto& lengths, const auto& rings, const auto& globals) {
+        const auto restore = [](auto& slots, const auto& lengths, const auto& rings) {
             size_t ring = 0;
-            size_t global = 0;
             for (size_t i = 0; i < slots.size(); ++i) {
                 if (!slots[i].is_global && !rings.empty()) {
                     slots[i].swa_ring = rings.at(ring++);
-                } else if (slots[i].is_global && !globals.empty()) {
-                    auto& pool = slots[i].global_pool;
-                    const auto& saved = globals.at(global++);
-                    if (mark.global_retention == GlobalKvRetention::sealed_only) {
-                        pool.restore_sealed_prefix(saved);
-                        pool.truncate(lengths[i]);
-                    } else {
-                        pool = saved;
-                    }
                 } else {
                     slots[i].truncate(lengths[i]);
                 }
             }
         };
-        restore(kv_slots_, mark.kv_lengths, mark.swa_rings, mark.global_pools);
+        restore(kv_slots_, mark.kv_lengths, mark.swa_rings);
         sconv_states_ = mark.sconv_states;
-        restore(mtp_kv_slots_, mark.mtp_kv_lengths, mark.mtp_swa_rings, mark.mtp_global_pools);
+        restore(mtp_kv_slots_, mark.mtp_kv_lengths, mark.mtp_swa_rings);
         last_target_hiddens_ = mark.last_target_hiddens;
         has_last_target_hiddens_ = mark.has_last_target_hiddens;
         last_external_taps_ = mark.last_external_taps;
@@ -1255,7 +1124,7 @@ public:
             throw std::logic_error("Inkling2Session transactions nest at most two levels");
         }
         const uint64_t id = ++next_savepoint_id_;
-        savepoints_.push_back({id, capture_step_mark(true, GlobalKvRetention::all)});
+        savepoints_.push_back({id, capture_step_mark(true)});
         return id;
     }
 

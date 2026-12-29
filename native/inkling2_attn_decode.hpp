@@ -938,12 +938,11 @@ inline int global_gpu_cores() {
 
 // Select buffers once per threadgroup. Each launch binds at most eight independent K/V pairs.
 inline std::string select_page_buffers(std::vector<std::string>& inputs, int pages,
-                                       std::string_view key_name, std::string_view value_name,
-                                       std::string_view element_type = "bfloat16_t") {
+                                       std::string_view key_name, std::string_view value_name) {
     const std::string key(key_name);
     const std::string value(value_name);
-    const std::string ptr = "const device " + std::string(element_type) + "* ";
-    std::string select = ptr + key + " = k0;\n" + ptr + value + " = v0;\nswitch (page) {\n";
+    std::string select = "const device bfloat16_t* " + key + " = k0;\n"
+                         "const device bfloat16_t* " + value + " = v0;\nswitch (page) {\n";
     for (int i = 0; i < pages; ++i) {
         const auto suffix = std::to_string(i);
         inputs.push_back("k" + suffix);
@@ -1578,7 +1577,7 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
         return (size_t(split_id) * t_len + row / GQA_RATIO) * num_q_heads + kv_head * GQA_RATIO + row % GQA_RATIO;
     };
 
-    alignas(16) threadgroup float partial_scores[4][H][PAD_BK];
+    threadgroup float partial_scores[4][H][PAD_BK];
     alignas(16) threadgroup bfloat prob[H][BK];
     alignas(16) threadgroup bfloat prob_lo[H][BK];
     threadgroup float alpha_sh[H];
@@ -1598,35 +1597,13 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
         }
     }
 
-#ifdef VF_PACKED_Q8
-    using KvTile = ShBf;
-    const int32_t row_stride = num_kv_heads * Q8_HEAD_BYTES;
-    const size_t head_off = size_t(kv_head) * Q8_HEAD_BYTES;
-    const device uchar* k_base = k_buf + size_t(page_row) * row_stride + head_off;
-    const device uchar* v_base = v_buf + size_t(page_row) * row_stride + head_off;
-    // Score storage is private to this group before score publication and after
-    // the probability barrier. Each lane unpacks a row of the group's 32x32 tile.
-    threadgroup bfloat* unpacked = (threadgroup bfloat*)&partial_scores[sg][0][0];
-    const auto unpack = [&](const device uchar* base, int tile) {
-        const device uchar* row = base + size_t(tile + lane) * row_stride;
-        const device char4* src = (const device char4*)(row + d_base);
-        const float scale = float(((const device bfloat*)(row + HEAD_DIM))[sg]);
-        threadgroup bfloat4* dst = (threadgroup bfloat4*)(unpacked + lane * BD);
-        #pragma unroll
-        for (int i = 0; i < BD / 4; ++i) dst[i] = bfloat4(float4(src[i]) * scale);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-    };
-#else
-    using KvTile = DevBf;
     const int32_t row_stride = int32_t(num_kv_heads * HEAD_DIM);
     const size_t head_off = size_t(kv_head) * HEAD_DIM + d_base;
     const device bfloat* k_base = (const device bfloat*)k_buf + size_t(page_row) * row_stride + head_off;
     const device bfloat* v_base = (const device bfloat*)v_buf + size_t(page_row) * row_stride + head_off;
 
-#endif
-
-    auto s_acc = qk_op.template get_destination_cooperative_tensor<DevBf, KvTile, float>();
-    auto o_acc = pv_op.template get_destination_cooperative_tensor<ShBf, KvTile, float>();
+    auto s_acc = qk_op.template get_destination_cooperative_tensor<DevBf, DevBf, float>();
+    auto o_acc = pv_op.template get_destination_cooperative_tensor<ShBf, DevBf, float>();
     #pragma clang loop unroll(full)
     for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) o_acc[e] = 0.0f;
 
@@ -1646,16 +1623,8 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
     for (int tile = 0; tile < SPLIT; tile += BK) {
         #pragma clang loop unroll(full)
         for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) s_acc[e] = 0.0f;
-#ifdef VF_PACKED_Q8
-        unpack(k_base, tile);
-        ShBf k_view(unpacked, Extents(BD, BK), Strides{1, BD});
-#else
         DevBf k_view((device bfloat*)(k_base + size_t(tile) * row_stride), Extents(BD, BK), Strides{1, row_stride});
-#endif
         qk_op.run(q_ct, k_view, s_acc);
-#ifdef VF_PACKED_Q8
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-#endif
         s_acc.store(own_scores);
         // Publish the scores and finish reading the previous tile's probabilities.
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1708,17 +1677,9 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
                 o_acc[e] *= alpha_sh[o_acc.get_multidimensional_index(e)[1]];
             }
         }
-#ifdef VF_PACKED_Q8
-        unpack(v_base, tile);
-        ShBf v_view(unpacked, Extents(BD, BK), Strides{1, BD});
-#else
         DevBf v_view((device bfloat*)(v_base + size_t(tile) * row_stride), Extents(BD, BK), Strides{1, row_stride});
-#endif
         pv_op.run(p_view, v_view, o_acc);
         pv_op.run(p_lo_view, v_view, o_acc);
-#ifdef VF_PACKED_Q8
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-#endif
     }
 
     if ((lane & 7u) == 0u && row_active) {
@@ -1738,16 +1699,13 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
 #endif
 )metal";
 
-inline mx::fast::CustomKernelFunction make_nax_remote_pass1(bool packed_q8 = false) {
+inline mx::fast::CustomKernelFunction make_nax_remote_pass1() {
     std::vector<std::string> inputs{"q"};
-    const auto select = select_page_buffers(inputs, kGlobalBatchPages, "k_buf", "v_buf",
-                                             packed_q8 ? "uchar" : "bfloat16_t");
+    const auto select = select_page_buffers(inputs, kGlobalBatchPages, "k_buf", "v_buf");
     inputs.push_back("params");
     return vf::metal_kernel(
-        packed_q8 ? "vf_inkling2_nax_remote_q8_p1" : "vf_inkling2_nax_remote_p1",
-        inputs, {"m_part", "l_part", "acc_part"},
-        std::string(kNaxRemoteBody) + select + kNaxRemoteTail,
-        packed_q8 ? std::string("#define VF_PACKED_Q8\n") + kNaxRemoteHeader : kNaxRemoteHeader, true);
+        "vf_inkling2_nax_remote_p1", inputs, {"m_part", "l_part", "acc_part"},
+        std::string(kNaxRemoteBody) + select + kNaxRemoteTail, kNaxRemoteHeader, true);
 }
 
 // NAX remote launches on this thread, for the per-step width counters.
@@ -1755,34 +1713,17 @@ inline thread_local uint64_t nax_remote_launches = 0;
 
 // Pass 1 over `splits` full 256-row remote splits of up to eight consecutive pages, each
 // starting at its page's first row. All page and 16-row tile counts share one pipeline.
-template <bool PackedQ8 = false>
 inline std::vector<Array> nax_remote_pass1(const Array& q, std::span<const Array> keys,
                                            std::span<const Array> values, int page_rows, int splits,
                                            int head_dim, int gqa_ratio) {
-    static const auto kernel = make_nax_remote_pass1(PackedQ8);
+    static const auto kernel = make_nax_remote_pass1();
     const int pages = static_cast<int>(keys.size());
     const int t_len = q.shape(0);
     const int num_q_heads = q.shape(1);
-    if (head_dim != 128 || pages < 1 || pages > kGlobalBatchPages || keys.size() != values.size() || t_len < 1 || t_len > 8 ||
+    const int num_kv_heads = keys[0].shape(1);
+    if (head_dim != 128 || pages < 1 || pages > kGlobalBatchPages || t_len < 1 || t_len > 8 ||
         page_rows % kDecodeSplitBlockK != 0 || splits < 1 || splits > pages * (page_rows / kDecodeSplitBlockK)) {
         throw std::invalid_argument("invalid Inkling2 NAX remote decode launch");
-    }
-    const int num_kv_heads = keys[0].shape(1);
-    std::vector<std::pair<std::string, mx::fast::TemplateArg>> templates{
-        {"HEAD_DIM", head_dim}, {"GQA_RATIO", gqa_ratio}};
-    if constexpr (PackedQ8) {
-        if (page_rows != kDefaultKvPageRows || num_kv_heads != kGlobalQ8Heads ||
-            gqa_ratio != 3 || num_q_heads != num_kv_heads * gqa_ratio) {
-            throw std::invalid_argument("invalid Inkling2 Q8 remote decode geometry");
-        }
-        const mx::Shape packed_shape{page_rows, num_kv_heads, kGlobalQ8HeadBytes};
-        for (int i = 0; i < pages; ++i) {
-            if (keys[i].dtype() != mx::uint8 || values[i].dtype() != mx::uint8 ||
-                keys[i].shape() != packed_shape || values[i].shape() != packed_shape) {
-                throw std::invalid_argument("Inkling2 Q8 remote decode requires packed full pages");
-            }
-        }
-        templates.emplace_back("Q8_HEAD_BYTES", kGlobalQ8HeadBytes);
     }
     const int m_tiles = (t_len * gqa_ratio + 15) / 16;
     const int32_t params[] = {t_len, num_q_heads, num_kv_heads, page_rows, splits, m_tiles};
@@ -1799,7 +1740,7 @@ inline std::vector<Array> nax_remote_pass1(const Array& q, std::span<const Array
         args, {ml_sh, ml_sh, {splits, t_len, num_q_heads, head_dim}},
         {mx::float32, mx::float32, mx::float32},
         {128 * splits, 1, num_kv_heads * m_tiles}, {128, 1, 1},
-        templates,
+        {{"HEAD_DIM", head_dim}, {"GQA_RATIO", gqa_ratio}},
         std::nullopt, false, {});
 }
 
@@ -1937,17 +1878,15 @@ inline std::vector<Array> decode_split_pass2_step_metal(
 // SIMT path). The page that crosses `start_pos - rel_extent` sends its leading full remote
 // splits through NAX and keeps the rest, with relative bias, causal clip and a partial tail,
 // on the SIMT pass 1. Every split keeps its absolute 256-row boundary and its position in the
-// pass 2 merge order. Narrow decode uses NAX only with eligible Q8 pages.
+// pass 2 merge order. Returns nothing when no full remote split exists or when `t_len < 4`, so
+// short contexts and narrow decode keep the SIMT path unchanged.
 inline std::optional<Array> nax_remote_global_decode(
     const Array& q, const Array& r, const Array& sink, const Array& rel_proj_t, const PagedKvPool& pool,
-    int start_pos, int end_pos, int active_pages, int rel_extent, int head_dim, int d_rel, int gqa_ratio,
-    bool use_q8) {
+    int start_pos, int end_pos, int active_pages, int rel_extent, int head_dim, int d_rel, int gqa_ratio) {
     const int t_len = q.shape(0);
     const int page_rows = pool.page_rows();
     const int remote_end = start_pos - rel_extent;
-    use_q8 = use_q8 && page_rows == kDefaultKvPageRows && pool.num_kv_heads() == kGlobalQ8Heads &&
-             gqa_ratio == 3 && end_pos > page_rows && remote_end >= page_rows - 1;
-    if (head_dim != 128 || t_len < (use_q8 ? 1 : 4) || t_len > 8 || page_rows % kDecodeSplitBlockK != 0 ||
+    if (head_dim != 128 || t_len < 4 || t_len > 8 || page_rows % kDecodeSplitBlockK != 0 ||
         remote_end < kDecodeSplitBlockK - 1 || active_pages <= 0 ||
         pool.page_valid_rows(0, end_pos) < kDecodeSplitBlockK) {
         return std::nullopt;
@@ -1984,17 +1923,11 @@ inline std::optional<Array> nax_remote_global_decode(
     };
     std::vector<Array> keys;
     std::vector<Array> values;
-    bool packed_batch = false;
-    int packed_until = 0;
-    const int full_remote_pages = std::min(end_pos, remote_end + 1) / page_rows;
     const auto flush = [&] {
         if (keys.empty()) return;
         fold_pending(false);
         const int splits = static_cast<int>(keys.size()) * splits_per_page;
-        auto parts = packed_batch
-            ? nax_remote_pass1<true>(q, keys, values, page_rows, splits, head_dim, gqa_ratio)
-            : nax_remote_pass1(q, keys, values, page_rows, splits, head_dim, gqa_ratio);
-        push(std::move(parts), splits);
+        push(nax_remote_pass1(q, keys, values, page_rows, splits, head_dim, gqa_ratio), splits);
         keys.clear();
         values.clear();
     };
@@ -2002,22 +1935,14 @@ inline std::optional<Array> nax_remote_global_decode(
         const int page_start = p * page_rows;
         const int rows = pool.page_valid_rows(static_cast<size_t>(p), end_pos);
         if (rows <= 0) break;
+        const auto& raw = pool.raw_page(static_cast<size_t>(p));
         const bool is_remote = page_start + rows - 1 <= remote_end;
-        if (is_remote && rows == page_rows) {
-            if (use_q8 && p >= packed_until) {
-                packed_until = std::min(p + kGlobalBatchPages, full_remote_pages);
-                pool.pack_remote_pages(static_cast<size_t>(p), static_cast<size_t>(packed_until - p));
-            }
-            const auto* packed = use_q8 ? pool.packed_page(static_cast<size_t>(p)) : nullptr;
-            if (!keys.empty() && packed_batch != (packed != nullptr)) flush();
-            packed_batch = packed != nullptr;
-            const auto page = packed ? *packed : pool.raw_page(static_cast<size_t>(p));
-            keys.push_back(page.k);
-            values.push_back(page.v);
+        if (is_remote && rows == page_rows && raw.k.shape(0) == page_rows) {
+            keys.push_back(raw.k);
+            values.push_back(raw.v);
             if (static_cast<int>(keys.size()) == kGlobalBatchPages) flush();
             continue;
         }
-        const auto raw = pool.raw_page(static_cast<size_t>(p));
         flush();
         const int remote_splits =
             std::clamp((remote_end + 1 - page_start) / kDecodeSplitBlockK, 0, rows / kDecodeSplitBlockK);
@@ -2134,8 +2059,7 @@ template <bool BindPages = true>
 inline Array inkling2_global_attention_decode(const Array& q, const Array& r, const Array& sink,
                                               const Array& rel_proj_t, const PagedKvPool& pool,
                                               int start_pos, int total_len, int rel_extent,
-                                              int head_dim, int d_rel, bool nax_sdpa = false,
-                                              bool use_q8 = false) {
+                                              int head_dim, int d_rel, bool nax_sdpa = false) {
     const int t_len = q.shape(0);
     const int num_q_heads = q.shape(1);
     const int num_kv_heads = pool.num_kv_heads();
@@ -2153,7 +2077,7 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
                 mx::slice(q, {off, 0, 0}, {off + take, num_q_heads, head_dim}),
                 mx::slice(r, {off, 0, 0}, {off + take, num_q_heads, d_rel}),
                 mx::slice(sink, {off, 0}, {off + take, num_q_heads}),
-                rel_proj_t, pool, start_pos + off, total_len, rel_extent, head_dim, d_rel, nax_sdpa, use_q8));
+                rel_proj_t, pool, start_pos + off, total_len, rel_extent, head_dim, d_rel, nax_sdpa));
         }
         return mx::concatenate(chunks, 0);
     }
@@ -2164,7 +2088,7 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
     if (nax_sdpa) {
         if (auto out = attn_decode_detail::nax_remote_global_decode(
                 q, r, sink, rel_proj_t, pool, start_pos, end_pos, active_pages, rel_extent, head_dim, d_rel,
-                gqa_ratio, use_q8)) {
+                gqa_ratio)) {
             return *std::move(out);
         }
     }
@@ -2430,7 +2354,7 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
                                              std::span<const int> start_positions,
                                              std::span<const int> total_lens,
                                              int rel_extent, int head_dim, int d_rel,
-                                             bool nax_sdpa = false, bool use_q8 = false) {
+                                             bool nax_sdpa = false) {
     const int b = static_cast<int>(pools.size());
     if (b <= 0 || static_cast<int>(start_positions.size()) != b ||
         static_cast<int>(total_lens.size()) != b) {
@@ -2439,7 +2363,7 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
     if (b == 1) {
         return inkling2_global_attention_decode(
             q_all, r_all, sink_all, rel_proj_t, *pools[0],
-            start_positions[0], total_lens[0], rel_extent, head_dim, d_rel, nax_sdpa, use_q8);
+            start_positions[0], total_lens[0], rel_extent, head_dim, d_rel, nax_sdpa);
     }
     const int t_len = q_all.shape(0) / b;
     if (t_len < 1 || t_len * b != q_all.shape(0)) {
@@ -2450,8 +2374,8 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
     const bool matching_pages = std::all_of(pools.begin(), pools.end(), [&](const auto* pool) {
         return pool->page_rows() == page_rows && pool->num_kv_heads() == kv_heads;
     });
-    // Narrow BF16 lanes keep batched SIMT. Q8 can use per-lane NAX on sealed pages.
-    if (!use_q8 && b <= 4 && t_len == 1 && matching_pages && page_rows % kDecodeSplitBlockK == 0 &&
+    // Narrow `t_len == 1` lanes stay on the batched SIMT path (NAX requires `t_len >= 4`).
+    if (b <= 4 && t_len == 1 && matching_pages && page_rows % kDecodeSplitBlockK == 0 &&
         (head_dim == 32 || head_dim == 128)) {
         std::vector<int> end;
         for (int lane = 0; lane < b; ++lane) {
@@ -2474,7 +2398,7 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
             mx::slice(r_all, {i * t_len, 0, 0}, {(i + 1) * t_len, num_q, d_rel}),
             mx::slice(sink_all, {i * t_len, 0}, {(i + 1) * t_len, num_q}),
             rel_proj_t, *pools[idx], start_positions[idx], total_lens[idx],
-            rel_extent, head_dim, d_rel, nax_sdpa, use_q8));
+            rel_extent, head_dim, d_rel, nax_sdpa));
     }
     return mx::concatenate(out_lanes, 0);
 }
