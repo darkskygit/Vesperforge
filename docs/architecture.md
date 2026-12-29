@@ -176,7 +176,8 @@ present. A lone lane can extend its pair with a history match.
 The MoE trunk uses hyper-connections, Kimi Delta Attention recurrence and
 sparse MLA. The session keeps recurrent state and a latent KV bank with
 sparse index pools. Its checkpoint NextN head uses paired or batched
-verification on the target trunk.
+verification on the target trunk. A lone greedy lane can extend its pair
+with an anchored six-token history match.
 
 ### Ling-3.2
 

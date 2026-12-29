@@ -17,6 +17,7 @@
 namespace vf::glm_mtp {
 
 inline constexpr int layer = glm53::layers;
+inline constexpr int max_verify_rows = 8;
 inline constexpr uint32_t no_draft = std::numeric_limits<uint32_t>::max();
 inline const std::string prefix = glm53::layer_name(layer) + ".";
 inline const std::string attention = prefix + "self_attn.";
@@ -1053,6 +1054,45 @@ inline std::optional<Array> advance_pair_kda(Weights& w, glm53::Parameters& para
     return std::move(out.mixed);
 }
 
+inline int verify_kda_tile(int rows) {
+    return rows == 6 ? 2 : rows == 8 ? 4 : rows;
+}
+
+// Project the block together and advance the qualified one-token recurrence in order.
+inline std::optional<Array> advance_copy_kda(Weights& w, glm53::Parameters& params, int layer,
+                                             const std::string& prefix, const Array& x,
+                                             glm53::Cache& cache, std::span<TrunkMark> prefixes,
+                                             const glm_schedule::Decode& schedule) {
+    namespace kda = glm_kda_decode;
+    const int rows = x.shape(0);
+    if (!glm53::kda_decode_v2_enabled(glm53::row_slice(x, 0, 1), &schedule) ||
+        !cache.conv || !cache.recurrent ||
+        !kda::lane_supported({*cache.conv, *cache.recurrent}, x.dtype())) {
+        return std::nullopt;
+    }
+    const auto bound = glm53::bind_kda_decode(w, params, layer, prefix);
+    if (!bound) {
+        return std::nullopt;
+    }
+    const auto input = kda::project(x, bound->inputs, verify_kda_tile(rows));
+    std::vector<Array> values;
+    values.reserve(rows);
+    for (int row = 0; row < rows; ++row) {
+        const auto take = [&](const Array& a) { return glm53::row_slice(a, row, row + 1); };
+        const kda::Inputs in{take(input.combined), take(input.fa), take(input.ga), take(input.beta)};
+        const kda::Lane lane{*cache.conv, *cache.recurrent};
+        auto out = kda::step(in, {&lane, 1}, bound->layer, bound->fb_mode);
+        cache.conv = std::move(out.conv.front());
+        cache.recurrent = std::move(out.state.front());
+        if (row + 1 < rows) {
+            prefixes[row][layer] = transaction::capture(cache);
+        }
+        values.push_back(std::move(out.mixed));
+    }
+    glm_g6::counts[glm_g6::kda_calls] += rows;
+    return mx::concatenate(std::move(values), 0);
+}
+
 // Bind only projections with a common affine layout. Every output must
 // match the same row-exact projection used by batch_linear.
 inline std::array<std::optional<Array>, 4> mla_pair_projections(
@@ -1162,6 +1202,13 @@ inline void prewarm_pair(Weights& w) {
         // tokens pays no synchronous qualification probe or Metal JIT stall.
         if (mx::default_device() == mx::Device::gpu) {
             prewarm_observe_and_readout(w);
+            // A copy block can straddle the dense MLA limit. Warm the dense
+            // score and value contractions at aligned and unaligned lengths.
+            const auto dense_q = glm_proj::random_rows({1, heads, 1, rank}, 0x6d747028u);
+            for (const int end : {2047, 2048}) {
+                const auto kv = glm_proj::random_rows({1, 1, end, rank}, 0x6d747029u);
+                mx::eval(mx::fast::scaled_dot_product_attention(dense_q, kv, kv, 0.0625f, -1, ""));
+            }
             constexpr int prewarm_pools = pool_budget + 1;
             constexpr int prewarm_past = pool_budget * pool_width;
             constexpr int prewarm_context = prewarm_pools * pool_width;
@@ -1264,23 +1311,120 @@ inline void prewarm_pair(Weights& w) {
     glm_hc_prefill::counts = saved_hc_prefill;
 }
 
-inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm53::Cache> cache,
-                            const Array& embedded, glm_schedule::Decode& schedule,
-                            TrunkMark& first) {
-    using namespace glm53;
-    Hidden hidden_state{mx::broadcast_to(mx::expand_dims(embedded, 1), {2, streams, hidden})};
-    const auto site = [&](const std::string& prefix, const Array& norm_weight, auto&& branch) {
-        if (hc_decode_v2(w, prefix, hidden_state, norm_weight, &schedule)) {
-            hyper_decode(w, prefix, hidden_state, norm_weight, &schedule, branch);
+namespace detail {
+
+inline Array hc_mix_rows(const Array& residual, const Array& weight, float eps) {
+    return glm_hc_mix::project_rows(residual, weight, eps, residual.shape(0) <= 4);
+}
+
+inline const glm_hc_decode::Status* batch_hc_v2_status(
+    const Weights& w, const std::string& prefix, const glm53::Hidden& carry,
+    const Array& norm_weight, const glm_schedule::Decode& decode) {
+    const auto& residual = carry.pending ? carry.pending->residual : carry.x;
+    const int rows = residual.ndim() == 3 ? residual.shape(0) : 0;
+    if (rows <= 4) {
+        return glm53::hc_decode_v2(w, prefix, carry, norm_weight, &decode);
+    }
+    if (!decode.fused_hc() || decode.verify_g6() ||
+        mx::default_device() != mx::Device::gpu || glm_decode_profile::hc_v2_widths() == 0) {
+        return nullptr;
+    }
+    const auto& fn = w.get(prefix + "fn");
+    const auto& scale = w.get(prefix + "scale");
+    const auto& base = w.get(prefix + "base");
+    if (!glm_hc_mix::supports_residual(residual) || !glm_hc_mix::supports_weight(fn) ||
+        scale.size() != 3 || base.size() != glm_hc_decode::mixes ||
+        norm_weight.dtype() != residual.dtype() ||
+        norm_weight.shape() != mx::Shape{glm53::hidden}) {
+        return nullptr;
+    }
+    const glm_hc_decode::Weights4 weights{
+        fn, glm53::fp32_weight(scale), glm53::fp32_weight(base), norm_weight};
+    const uint64_t gen = precision::current().model_generation
+        ? precision::current().model_generation
+        : w.generation;
+    const auto& on = glm_hc_decode::status(
+        weights, glm53::eps,
+        [&](const Array& row) {
+            glm_schedule::Decode stock(32, 1);
+            --glm_schedule::counts.decode_steps;
+            return glm53::prepare_hyper(w, prefix, row, norm_weight, &stock);
+        },
+        [&](const glm53::HyperInput& input, const Array& out) {
+            glm_schedule::Decode stock(32, 1);
+            --glm_schedule::counts.decode_steps;
+            return glm53::finish_hyper(input, out, norm_weight, &stock);
+        },
+        gen);
+    return on.enabled ? &on : nullptr;
+}
+
+template<class Branch>
+inline void batch_hc_site(const Weights& w, const std::string& prefix, glm53::Hidden& carry,
+                          const Array& norm_weight, const glm_schedule::Decode& schedule,
+                          Branch&& branch) {
+    const auto& residual = carry.pending ? carry.pending->residual : carry.x;
+    const int rows = residual.shape(0);
+    if (rows <= 4) {
+        if (glm53::hc_decode_v2(w, prefix, carry, norm_weight, &schedule)) {
+            glm53::hyper_decode(w, prefix, carry, norm_weight, &schedule, branch);
         } else {
-            hidden_state.x = batch_hyper(w, prefix, hidden_state.value(), norm_weight, schedule, branch);
+            carry.x = glm53::batch_hyper(w, prefix, carry.value(), norm_weight, schedule, branch);
         }
+        return;
+    }
+    if (const auto* on = batch_hc_v2_status(w, prefix, carry, norm_weight, schedule)) {
+        const auto& fn = w.get(prefix + "fn");
+        const auto scale = glm53::fp32_weight(w.get(prefix + "scale"));
+        const auto base = glm53::fp32_weight(w.get(prefix + "base"));
+        std::optional<Array> scores;
+        std::optional<Array> h;
+        if (carry.pending) {
+            Array next = carry.pending->residual;
+            scores = glm_hc_decode::fold_mix(
+                *carry.pending, fn, glm53::eps, on->expand_mode, on->expand_fused,
+                glm_hc_decode::default_columns, &next);
+            h = std::move(next);
+            ++glm_hc_decode::counts.deferred;
+            glm_hc_mix::calls += rows;
+        } else {
+            h = mx::contiguous(carry.x);
+            scores = hc_mix_rows(*h, fn, glm53::eps);
+        }
+        auto collapsed = glm_hc_prefill::collapse(
+            *scores, *h, scale, base, norm_weight, glm53::eps, on->collapse_order);
+        --glm_hc_prefill::counts.collapse;
+        ++glm_hc_decode::counts.sites;
+        glm_hc_decode::counts.rows += rows;
+        auto out = branch(collapsed.branch);
+        if (out.dtype() != h->dtype() || out.shape() != mx::Shape{rows, glm53::hidden}) {
+            throw std::logic_error("GLM batch MTP branch returned an unexpected shape");
+        }
+        carry.pending = glm_hc_decode::Pending{
+            std::move(out), std::move(*h), std::move(collapsed.post), std::move(collapsed.comb)};
+        carry.status = on;
+        return;
+    }
+    carry.x = glm53::batch_hyper(w, prefix, carry.value(), norm_weight, schedule, branch);
+}
+
+}  // namespace detail
+
+inline TrunkRows trunk_verify_rows(Weights& w, glm53::Parameters& params, std::span<glm53::Cache> cache,
+                            const Array& embedded, glm_schedule::Decode& schedule,
+                            std::span<TrunkMark> prefixes) {
+    using namespace glm53;
+    const int rows = embedded.shape(0);
+    Hidden hidden_state{mx::broadcast_to(mx::expand_dims(embedded, 1), {rows, streams, hidden})};
+    const auto site = [&](const std::string& prefix, const Array& norm_weight, auto&& branch) {
+        detail::batch_hc_site(w, prefix, hidden_state, norm_weight, schedule,
+                              std::forward<decltype(branch)>(branch));
     };
     auto& roots = schedule.roots();
     roots.reserve(layers * 6 + 1);
-    // Both MoE rows share the same weight-derived bindings. These views carry
-    // no array handles; temporal advancement is confined to attention below.
-    const std::array lanes{cache, cache};
+    // Verification rows share the same weight-derived MoE bindings.
+    std::array<std::span<Cache>, max_batch_lanes> lanes;
+    lanes.fill(cache);
     for (int i = 0; i < layers; ++i) {
         const auto name = layer_name(i);
         const auto p = name + ".self_attn.";
@@ -1292,7 +1436,11 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
                         sparse(i) ? ProjectionFamily::mla : ProjectionFamily::kda);
                 };
                 if (!sparse(i)) {
-                    if (auto out = advance_pair_kda(w, params, i, p, input, state, first[i], schedule)) {
+                    if (rows == 2) {
+                        if (auto out = advance_pair_kda(w, params, i, p, input, state, prefixes[0][i], schedule)) {
+                            return linear(*out, p + "o_proj");
+                        }
+                    } else if (auto out = advance_copy_kda(w, params, i, p, input, state, prefixes, schedule)) {
                         return linear(*out, p + "o_proj");
                     }
                     const auto flat = project_kda(p, input, linear);
@@ -1302,10 +1450,15 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
                             row_slice(flat.gate, row, row + 1)};
                         return advance_kda(w, params, i, p, step, input.dtype(), state, &schedule);
                     };
-                    auto first_value = advance(0);
-                    first[i] = transaction::capture(state);
-                    auto second_value = advance(1);
-                    return linear(mx::concatenate({first_value, second_value}, 0), p + "o_proj");
+                    std::vector<Array> values;
+                    values.reserve(rows);
+                    for (int row = 0; row < rows; ++row) {
+                        values.push_back(advance(row));
+                        if (row + 1 < rows) {
+                            prefixes[row][i] = transaction::capture(state);
+                        }
+                    }
+                    return linear(mx::concatenate(std::move(values), 0), p + "o_proj");
                 }
 
                 const auto indexer = p + "indexer";
@@ -1325,7 +1478,7 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
                     return hoist ? norm(x) : map_rows(x, [&](int, const Array& row) { return norm(row); });
                 };
                 const int past = state.latent.size();
-                const bool sparse_step = past + 2 > 2048;
+                const bool sparse_step = past + rows > 2048;
                 const std::array input_names{p + "q_a_proj", p + "kv_a_proj_with_mqa",
                                              indexer + ".wk", indexer + ".weights_proj"};
                 const auto projected = mla_pair_projections(
@@ -1347,32 +1500,31 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
                 auto gate_pair = hoist ? lane_matmul(input, gate_weight)
                     : map_rows(input, [&](int, const Array& row) { return mx::matmul(row, gate_weight); });
 
-                // Single in-place append of both latent rows; at most one of (past+1, past+2)
-                // completes a 4-token pool block, so both banks donate in place without mid-step eval.
                 state.latent.append(kv_pair);
                 auto latent_all = state.latent.active();
-                append_pools(w, indexer, row_slice(keys, 0, 1), row_slice(gate_pair, 0, 1), state);
-                first[i] = transaction::capture(state);
-                first[i].latent.length = past + 1;
-                append_pools(w, indexer, row_slice(keys, 1, 2), row_slice(gate_pair, 1, 2), state);
+                const auto append_pool_row = [&](int row) {
+                    append_pools(w, indexer, row_slice(keys, row, row + 1),
+                                 row_slice(gate_pair, row, row + 1), state);
+                    if (row + 1 < rows) {
+                        prefixes[row][i] = transaction::capture(state);
+                        prefixes[row][i].latent.length = past + row + 1;
+                    }
+                };
 
                 // Preserve singleton head contractions and their accumulation order.
-                const auto project = [&](const Array& rows, bool unembed) -> Array {
+                const auto project = [&](const Array& values, bool unembed) -> Array {
                     if (absorb_rows) {
-                        if (auto fast = mla_absorb_bf16_rows(rows, unembed ? *value : *key, unembed)) {
+                        if (auto fast = mla_absorb_bf16_rows(values, unembed ? *value : *key, unembed)) {
                             return std::move(*fast);
                         }
                     }
                     const int width = unembed ? rank : q_dim;
-                    auto parts = mx::split(rows, 2, 0);
-                    auto part0 = mx::reshape(parts[0], {heads, 1, width});
-                    auto part1 = mx::reshape(parts[1], {heads, 1, width});
-                    auto out0 = mla_head_projection(packed, key, value, part0, unembed);
-                    auto out1 = mla_head_projection(packed, key, value, part1, unembed);
-                    return mx::concatenate({mx::transpose(out0, {1, 0, 2}),
-                                            mx::transpose(out1, {1, 0, 2})}, 0);
+                    return map_rows(values, [&](int, const Array& part) {
+                        auto head = mx::reshape(part, {heads, 1, width});
+                        return mx::transpose(mla_head_projection(packed, key, value, head, unembed), {1, 0, 2});
+                    });
                 };
-                auto queries = project(mx::reshape(q, {2, heads, q_dim}), false);
+                auto queries = project(mx::reshape(q, {rows, heads, q_dim}), false);
                 const auto query_row = [&](int row) {
                     return mx::slice(queries, {row, 0, 0}, {row + 1, heads, rank});
                 };
@@ -1385,6 +1537,39 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
                 };
 
                 auto attended = [&] {
+                    if (rows > 2) {
+                        const auto index_q = sparse_step
+                            ? std::optional(mx::reshape(query(1), {rows, index_heads, index_dim}))
+                            : std::nullopt;
+                        const auto idx_w = sparse_step
+                            ? std::optional(mla_index_weights(projection(3))) : std::nullopt;
+                        // Finish appending before taking views into the pool bank.
+                        // A held view would block subsequent in-place pool writes.
+                        for (int row = 0; row < rows; ++row) {
+                            append_pool_row(row);
+                        }
+                        if (sparse_step && persist_decode_pool_scores() && !decode_bf16_bank()) {
+                            (void)state.pools.float32_active(true);
+                        }
+                        std::vector<Array> output;
+                        output.reserve(rows);
+                        for (int row = 0; row < rows; ++row) {
+                            const int end = past + row + 1;
+                            if (end <= 2048) {
+                                output.push_back(dense_row(row));
+                            } else {
+                                auto prefix_pools = state.pools;
+                                prefix_pools.truncate(end / pool_width);
+                                output.push_back(attend_sparse(query_row(row), row_slice(latent_all, 0, end),
+                                    mx::slice(*index_q, {row, 0, 0}, {row + 1, index_heads, index_dim}),
+                                    row_slice(*idx_w, row, row + 1), prefix_pools, end - 1,
+                                    schedule.defer_sparse(), 1, true));
+                            }
+                        }
+                        return mx::concatenate(std::move(output), 0);
+                    }
+                    append_pool_row(0);
+                    append_pool_row(1);
                     if (past + 2 <= 2048) {
                         return mx::concatenate({dense_row(0), dense_row(1)}, 0);
                     }
@@ -1400,7 +1585,7 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
                         schedule.defer_sparse(), 1, true);
                     return mx::concatenate({dense_row(0), out1}, 0);
                 }();
-                auto values = mx::reshape(project(attended, true), {2, heads * q_dim});
+                auto values = mx::reshape(project(attended, true), {rows, heads * q_dim});
                 return linear(values, p + "o_proj");
             });
         site(name + ".hc_ffn_", w.get(name + ".post_attention_layernorm.weight"),
@@ -1412,13 +1597,21 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
                     return linear(swiglu(linear(input, "gate_proj"), linear(input, "up_proj")),
                                   "down_proj");
                 }
-                return batch_moe(w, name + ".mlp", input, lanes, i, schedule);
+                const auto moe = [&](int begin, int end) {
+                    return batch_moe(w, name + ".mlp", row_slice(input, begin, end),
+                                     std::span(lanes).first(end - begin), i, schedule);
+                };
+                if (rows <= static_cast<int>(max_batch_lanes)) {
+                    return batch_moe(w, name + ".mlp", input, std::span(lanes).first(rows), i, schedule);
+                }
+                const int split = rows / 2;
+                return mx::concatenate({moe(0, split), moe(split, rows)}, 0);
             });
 
         schedule.start_layer(i, layers);
         retain_cache(state, roots, &schedule);
-        // A stock/recurrent mark may still be lazy even if S2 uses a fused route.
-        // S1's conv and state are read by S2, so readout also materializes them.
+        // Later rows depend on the intermediate recurrent states, so readout
+        // also materializes the prefix marks.
         if (schedule.grouped()) {
             schedule.submit(i + 1, layers, hidden_state.handle());
         } else {
@@ -1434,25 +1627,32 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
     return {std::move(*raw_opt), batch_linear(w, "lm_head", normed, ProjectionFamily::head)};
 }
 
+inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm53::Cache> cache,
+                            const Array& embedded, glm_schedule::Decode& schedule, TrunkMark& first) {
+    return trunk_verify_rows(w, params, cache, embedded, schedule, {&first, 1});
+}
+
 struct Step {
-    std::array<uint32_t, 2> tokens;
+    std::array<uint32_t, max_verify_rows> tokens;
     uint32_t count;
     uint32_t next_draft;
 };
 
 // embed(ids) uses the trunk's lookup, including its mmap embedding option.
 template<class Embed>
-Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
+Step verify_rows(Weights& w, glm53::Parameters& trunk, Parameters& params,
                  std::span<glm53::Cache> cache, State& state,
-                 uint32_t tok0, uint32_t draft1, int position, int context,
+                 std::span<const uint32_t> ids, int position, int context,
                  std::span<const uint32_t> eos, glm_schedule::Decode& schedule, Embed&& embed,
                  std::span<float> logits = {}) {
     using namespace glm53;
-    if (cache.size() != layers || !state.valid || !state.pending ||
-        state.drafted_input != tok0 || state.cache.latent.size() != position ||
-        position < 1 || (context > 0 && position >= context - 1) || tok0 >= vocabulary || draft1 >= vocabulary ||
+    const int count = static_cast<int>(ids.size());
+    if (count < 2 || count > max_verify_rows || cache.size() != layers || !state.valid || !state.pending ||
+        state.drafted_input != ids.front() || state.cache.latent.size() != position ||
+        position < 1 || (context > 0 && position > context - count) ||
+        std::any_of(ids.begin(), ids.end(), [](uint32_t id) { return id >= vocabulary; }) ||
         mx::default_device() != mx::Device::gpu ||
-        (!logits.empty() && logits.size() != 2 * vocabulary)) {
+        (!logits.empty() && logits.size() != static_cast<size_t>(count) * vocabulary)) {
         throw std::invalid_argument("invalid GLM NextN verification frontier");
     }
     if (std::any_of(trunk.experts_ready.begin() + 3, trunk.experts_ready.end(),
@@ -1465,10 +1665,9 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
             throw std::logic_error("GLM NextN and trunk MLA positions disagree");
         }
     }
-    const std::array ids{tok0, draft1};
-    auto input = embed(std::span<const uint32_t>(ids));
-    if (input.shape() != mx::Shape{2, hidden} || input.dtype() != mx::bfloat16) {
-        throw std::runtime_error("GLM NextN verification requires 2 BF16 embedding rows");
+    auto input = embed(ids);
+    if (input.shape() != mx::Shape{count, hidden} || input.dtype() != mx::bfloat16) {
+        throw std::runtime_error("GLM NextN verification requires BF16 embedding rows");
     }
     const bool verify_donation =
         glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_MTP_VERIFY_DONATION", false);
@@ -1480,7 +1679,8 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
         mx::Dtype pools_dtype = mx::bfloat16;
     };
     std::array<BankProbe, layers> probes{};
-    TrunkMark before, first;
+    TrunkMark before;
+    std::vector<TrunkMark> prefixes(count - 1);
     for (int i = 0; i < layers; ++i) {
         before[i] = transaction::capture(cache[i]);
         if (verify_donation && sparse(i)) {
@@ -1497,8 +1697,8 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
     }
     const auto head_before = capture(state);
     try {
-        auto rows = trunk_pair(w, trunk, cache, input, schedule, first);
-        if (rows.scores.shape() != mx::Shape{2, vocabulary}) {
+        auto rows = trunk_verify_rows(w, trunk, cache, input, schedule, prefixes);
+        if (rows.scores.shape() != mx::Shape{count, vocabulary}) {
             throw std::runtime_error("invalid GLM NextN verification logits shape");
         }
         const bool use_device_readout = logits.empty() && !host_verify_readout();
@@ -1520,7 +1720,7 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
                     continue;
                 }
                 const auto& lb = cache[i].latent.storage();
-                if (probes[i].latent_ptr && probes[i].latent_cap >= position + 2 &&
+                if (probes[i].latent_ptr && probes[i].latent_cap >= position + count &&
                     (!lb || lb->buffer().raw_ptr() != probes[i].latent_ptr)) {
                     throw std::runtime_error("GLM NextN verify copied a fixed-capacity MLA latent bank");
                 }
@@ -1532,60 +1732,62 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
                 }
             }
         }
-        uint32_t next = 0;
-        uint32_t row1_pick = 0;
-        if (use_device_readout) {
-            const auto* words = readout.data<uint32_t>();
-            if (!words[0] || !words[2]) {
-                throw NonFiniteLogits();
-            }
-            next = words[1];
-            row1_pick = words[3];
-        } else {
-            const auto* values = host_scores->data<float>();
-            if (!std::all_of(values, values + 2 * vocabulary, [](float v) { return std::isfinite(v); })) {
-                throw NonFiniteLogits();
-            }
-            const auto pick = [&](int row) {
-                const auto* start = values + row * vocabulary;
-                return static_cast<uint32_t>(std::max_element(start, start + vocabulary) - start);
-            };
-            next = pick(0);
-            row1_pick = pick(1);
-        }
+        Step step{{}, 1, no_draft};
         const auto terminal = [&](uint32_t token) {
             return std::find(eos.begin(), eos.end(), token) != eos.end();
         };
-        const bool accepted = next == draft1 && !terminal(next);
-        const int committed = accepted ? 2 : 1;
-        const auto current = accepted ? row1_pick : next;
-
-        const bool draft_next = !terminal(current) && (context <= 0 || position + committed < context);
-        if (accepted) {
-            prime(w, state, row_slice(rows.raw, 0, 1), row_slice(input, 1, 2));
-            if (!draft_next) {
-                evaluate(state.cache);
+        for (int row = 0; row < count; ++row) {
+            if (use_device_readout) {
+                const auto* words = readout.data<uint32_t>() + 2 * row;
+                if (!words[0]) {
+                    throw NonFiniteLogits();
+                }
+                step.tokens[row] = words[1];
+            } else {
+                const auto* start = host_scores->data<float>() + row * vocabulary;
+                if (!std::all_of(start, start + vocabulary, [](float v) { return std::isfinite(v); })) {
+                    throw NonFiniteLogits();
+                }
+                step.tokens[row] = static_cast<uint32_t>(std::max_element(start, start + vocabulary) - start);
             }
-        } else {
+        }
+        int committed = 1;
+        while (committed < count && step.tokens[committed - 1] == ids[committed] &&
+               !terminal(step.tokens[committed - 1])) {
+            ++committed;
+        }
+        if (committed < count) {
             for (int i = 0; i < layers; ++i) {
-                transaction::restore(cache[i], first[i]);
+                transaction::restore(cache[i], prefixes[committed - 1][i]);
             }
+        }
+
+        const auto current = step.tokens[committed - 1];
+        const bool draft_next = !terminal(current) && (context <= 0 || position + committed < context);
+        for (int row = 1; row < committed; ++row) {
+            prime(w, state, row_slice(rows.raw, row - 1, row), row_slice(input, row, row + 1));
+        }
+        if (committed > 1 && !draft_next) {
+            evaluate(state.cache);
         }
 
         state.pending = glm53::row_slice(rows.raw, committed - 1, committed);
         state.drafted_input.reset();
-        uint32_t proposal = no_draft;
         if (draft_next) {
-            proposal = draft(w, params, state, current,
+            step.next_draft = draft(w, params, state, current,
                 embed(std::span<const uint32_t>(&current, 1)), schedule);
         }
         ++state.stats.verify_steps;
-        state.stats.accepted += accepted;
+        state.stats.accepted += committed > 1;
         state.stats.committed += committed;
         if (!logits.empty() && host_scores) {
             std::copy_n(host_scores->data<float>(), logits.size(), logits.data());
         }
-        return {{next, current}, static_cast<uint32_t>(committed), proposal};
+        step.count = static_cast<uint32_t>(committed);
+        if (committed == 1) {
+            step.tokens[1] = current;
+        }
+        return step;
     } catch (...) {
         schedule.roots().clear();
         for (int i = 0; i < layers; ++i) {
@@ -1594,6 +1796,17 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
         restore(state, head_before);
         throw;
     }
+}
+
+template<class Embed>
+Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
+                 std::span<glm53::Cache> cache, State& state,
+                 uint32_t tok0, uint32_t draft1, int position, int context,
+                 std::span<const uint32_t> eos, glm_schedule::Decode& schedule, Embed&& embed,
+                 std::span<float> logits = {}) {
+    const std::array ids{tok0, draft1};
+    return verify_rows(w, trunk, params, cache, state, ids, position, context, eos, schedule,
+                       std::forward<Embed>(embed), logits);
 }
 
 }  // namespace vf::glm_mtp

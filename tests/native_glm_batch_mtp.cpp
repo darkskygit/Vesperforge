@@ -1,4 +1,5 @@
 #include "glm_batch_mtp.hpp"
+#include "flash_mtp.hpp"
 #include "metal_pipeline_counter.hpp"
 #include "mlx/config.h"
 
@@ -655,6 +656,97 @@ void test_readout_rows() {
         }
     }
     std::printf("PASS readout_rows rows=1..8 (0 ULP)\n");
+}
+
+void test_anchored_verify_rows(SyntheticModel& model) {
+    const auto embed = [&](std::span<const uint32_t> ids) {
+        return mx::take(*model.embed_table, Array(ids.data(), {static_cast<int>(ids.size())}, mx::uint32), 0);
+    };
+    constexpr int context = 4096;
+    constexpr uint32_t anchor = 13;
+    constexpr uint64_t seed = 4200;
+    constexpr std::array<uint32_t, 5> prefix{31, 37, 41, 43, 47};
+    // Mix dense, sparse and dense-to-sparse steps. Test every retained prefix length.
+    for (int count = 2; count <= glm_mtp::max_verify_rows; ++count) {
+        const int position = count % 2 ? 2046 : 2051;
+        LaneBundle greedy(position, context, seed, anchor);
+        glm_schedule::Decode plain(schedule_flags, 8);
+        std::array<uint32_t, glm_mtp::max_verify_rows + 1> ids{anchor};
+        std::vector<Array> logits;
+        std::vector<glm_mtp::TrunkMark> marks(count);
+        std::vector<glm_mtp::Mark> heads;
+        for (int row = 0; row < count; ++row) {
+            auto x = embed(std::span(ids).subspan(row, 1));
+            std::optional<Array> raw;
+            auto y = glm::forward(model.weights, model.trunk, greedy.trunk, x, &plain, true, &raw);
+            auto scores = mx::astype(model.weights.linear(y, "lm_head"), mx::float32);
+            auto pick = mx::argmax(scores, -1);
+            plain.readout(scores, pick, *raw);
+            ids[row + 1] = static_cast<uint32_t>(pick.item<uint32_t>());
+            logits.push_back(scores);
+            glm_mtp::observe(model.weights, greedy.state, *raw, x, ids[row]);
+            glm_mtp::sync(greedy.state);
+            heads.push_back(glm_mtp::capture(greedy.state));
+            for (int layer = 0; layer < glm::layers; ++layer) {
+                marks[row][layer] = transaction::capture(greedy.trunk[layer]);
+            }
+        }
+
+        flash_mtp::CopyHistory history;
+        history.append(prefix);
+        history.append(std::span(ids).first(count));
+        history.append(prefix);
+        auto proposal = ids;
+        check(history.propose(anchor, ids[1], count - 2, std::span(proposal).subspan(2),
+                              [](uint32_t) { return false; }) == count - 2,
+              "anchored copy hit");
+        const auto different = (ids[1] + 1) % glm::vocabulary;
+        check(history.propose(anchor, different, glm_mtp::max_verify_rows - 2,
+                              std::span(proposal).subspan(2), [](uint32_t) { return false; }) == 0,
+              "anchored copy miss on different NextN draft");
+
+        for (int kept = count; kept >= 1; --kept) {
+            const std::string tag = "anchored verify rows=" + std::to_string(count) +
+                                    " kept=" + std::to_string(kept);
+            auto verify_ids = proposal;
+            if (kept < count) {
+                verify_ids[kept] = (verify_ids[kept] + 1) % glm::vocabulary;
+            }
+            LaneBundle actual(position, context, seed, anchor);
+            std::vector<float> observed(count * glm::vocabulary);
+            glm_schedule::Decode verify(schedule_flags, 8);
+            const auto sites_before = glm_hc_decode::counts.sites;
+            const auto step = glm_mtp::verify_rows(model.weights, model.trunk, model.nextn,
+                actual.trunk, actual.state, std::span(verify_ids).first(count), position, context,
+                {}, verify, embed, observed);
+            check(glm_hc_decode::counts.sites - sites_before == 2 * glm::layers,
+                  tag + " fused HC sites");
+            check(step.count == static_cast<uint32_t>(kept), tag + " kept inputs");
+            check(std::equal(step.tokens.begin(), step.tokens.begin() + kept, ids.begin() + 1),
+                  tag + " greedy output");
+            for (int row = 0; row < kept; ++row) {
+                compare_bits(Array(observed.data() + row * glm::vocabulary, {1, glm::vocabulary}, mx::float32),
+                             logits[row], tag + " logits");
+            }
+            for (int layer = 0; layer < glm::layers; ++layer) {
+                transaction::restore(greedy.trunk[layer], marks[kept - 1][layer]);
+            }
+            // Drafting the next token mutates NextN state. Use a separate copy so
+            // the reference can still roll back to each earlier greedy prefix.
+            auto head = greedy.state;
+            glm_mtp::restore(head, heads[kept - 1]);
+            const uint32_t next = ids[kept];
+            const auto expected_draft = glm_mtp::draft(model.weights, model.nextn, head,
+                next, embed({&next, 1}), plain);
+            check(step.next_draft == expected_draft, tag + " next draft");
+            check(actual.state.stats.verify_steps == 1 &&
+                  actual.state.stats.accepted == static_cast<uint64_t>(kept > 1) &&
+                  actual.state.stats.committed == static_cast<uint64_t>(kept), tag + " stats");
+            head.stats = actual.state.stats;
+            compare_lane_state(actual.trunk, actual.state, greedy.trunk, head, tag);
+        }
+    }
+    std::printf("PASS anchored verify rows 2..8 and every retained prefix (0 ULP, 90 fused HC sites per step)\n");
 }
 
 void test_batch_mtp_nonfinite(SyntheticModel& model) {
@@ -1476,7 +1568,7 @@ void test_narrowing_batch_builds_no_pipeline() {
         }
     };
 
-    // 0. Cover 6-bit and non-batched N=512 shapes at r=6 and r=8 in row_exact_qmv prewarm.
+    // Cover 6-bit and non-batched N=512 shapes at every verification width.
     {
         Weights w6;
         w6.defaults = {64, 4};
@@ -1495,7 +1587,7 @@ void test_narrowing_batch_builds_no_pipeline() {
             {p3 + ".mlp.shared_experts.gate_proj", glm::hidden, 64, 6},
             {p3 + ".mlp.shared_experts.down_proj", glm_decode_moe::intermediate, 64, 6},
         }};
-        for (int r : {2, 3, 4, 6, 8}) {
+        for (int r = 2; r <= glm_mtp::max_verify_rows; ++r) {
             for (const auto& [name, k, group, bits] : extra_shapes) {
                 const auto x = glm_proj::random_rows({r, k}, 0x71000000u + r);
                 mx::eval(x);
@@ -1750,6 +1842,21 @@ void test_narrowing_batch_builds_no_pipeline() {
         }
         for (const size_t width : {4u, 3u, 2u, 1u}) {
             run_plain_decode(width);
+        }
+    }
+
+    for (int rows = 3; rows <= glm_mtp::max_verify_rows; ++rows) {
+        for (const int position : {128, 2046, 2052}) {
+            std::array<uint32_t, glm_mtp::max_verify_rows> ids{11, 12, 13, 14, 15, 16, 17, 18};
+            LaneBundle lane(position, context, 30000 + position, ids.front());
+            mx::synchronize();
+            (void)pipeline_counter::take();
+            glm_schedule::Decode schedule(schedule_flags, 8);
+            const auto step = glm_mtp::verify_rows(model.weights, model.trunk, model.nextn,
+                lane.trunk, lane.state, std::span(ids).first(rows), position, context, {}, schedule, embed);
+            mx::synchronize();
+            check(step.count > 0, "copy verify returned zero tokens");
+            collect("anchored rows=" + std::to_string(rows) + " position=" + std::to_string(position));
         }
     }
 
@@ -3872,6 +3979,11 @@ int main(int argc, char** argv) {
             std::printf("ALL PASSED\n");
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "anchored-verify") {
+            auto model = build_synthetic_model();
+            test_anchored_verify_rows(model);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "inflight-draft") {
             auto model = build_synthetic_model();
             test_inflight_draft(model);
@@ -3900,6 +4012,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         auto model = build_synthetic_model();
+        if (argc == 1) {
+            test_anchored_verify_rows(model);
+        }
         test_batch_mtp_nonfinite(model);
         if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
             return 0;
