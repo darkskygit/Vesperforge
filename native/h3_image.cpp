@@ -2,11 +2,8 @@
 // Numerical reference: huggingface/diffusers@9e047a04 (Apache-2.0).
 
 #include "h3_image.hpp"
+#include "image_io.hpp"
 #include "stream_sync.hpp"
-
-#include <CoreFoundation/CoreFoundation.h>
-#include <CoreGraphics/CoreGraphics.h>
-#include <ImageIO/ImageIO.h>
 
 #include <algorithm>
 #include <array>
@@ -22,7 +19,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -32,49 +28,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-template <class T>
-using CFObject = std::unique_ptr<std::remove_pointer_t<T>, decltype(&CFRelease)>;
-
 void write_error(char* error, size_t capacity, const char* msg) {
     if (error && capacity > 0) {
         std::snprintf(error, capacity, "%s", msg ? msg : "Unknown MiniMax-H3-Image error");
-    }
-}
-
-void write_png_rgb8(const std::string& path, const uint8_t* src, int w, int h) {
-    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
-    std::vector<uint8_t> rgba(pixels * 4, 255);
-    for (size_t i = 0; i < pixels; ++i) {
-        std::memcpy(rgba.data() + 4 * i, src + 3 * i, 3);
-    }
-
-    CFObject<CFDataRef> bytes(CFDataCreate(nullptr, rgba.data(), rgba.size()), CFRelease);
-    if (!bytes) {
-        throw std::runtime_error("Failed to allocate PNG image bytes");
-    }
-    CFObject<CGDataProviderRef> provider(CGDataProviderCreateWithCFData(bytes.get()), CFRelease);
-    CFObject<CGColorSpaceRef> colors(CGColorSpaceCreateWithName(kCGColorSpaceSRGB), CFRelease);
-    if (!provider || !colors) {
-        throw std::runtime_error("Failed to initialize PNG color space");
-    }
-    CFObject<CGImageRef> cg(
-        CGImageCreate(w, h, 8, 32, static_cast<size_t>(w) * 4, colors.get(),
-                      static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast), provider.get(), nullptr,
-                      false, kCGRenderingIntentDefault),
-        CFRelease);
-    CFObject<CFURLRef> url(CFURLCreateFromFileSystemRepresentation(
-        nullptr, reinterpret_cast<const UInt8*>(path.c_str()), path.size(), false), CFRelease);
-    if (!cg || !url) {
-        throw std::runtime_error("Failed to create PNG image destination");
-    }
-    CFObject<CGImageDestinationRef> dest(
-        CGImageDestinationCreateWithURL(url.get(), CFSTR("public.png"), 1, nullptr), CFRelease);
-    if (!dest) {
-        throw std::runtime_error("Failed to open PNG output file");
-    }
-    CGImageDestinationAddImage(dest.get(), cg.get(), nullptr);
-    if (!CGImageDestinationFinalize(dest.get())) {
-        throw std::runtime_error("Failed to finalize PNG output");
     }
 }
 
@@ -328,7 +284,8 @@ public:
             throw std::runtime_error("H3Run RGB8 frame was already taken");
         }
         const auto t0 = Clock::now();
-        write_png_rgb8(output_path, rgb8_.data(), static_cast<int>(width_), static_cast<int>(height_));
+        vf::write_png_rgb8(output_path, vf::Rgb8ImageView{
+            rgb8_.data(), static_cast<int>(width_), static_cast<int>(height_)});
         const double write_secs = std::chrono::duration<double>(Clock::now() - t0).count();
         decode_seconds_ += write_secs;
         total_seconds_ = encode_seconds_ + denoise_seconds_ + decode_seconds_;

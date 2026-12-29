@@ -341,7 +341,7 @@ inline constexpr auto kH3GatedResidualDualSrc = R"metal(
     #pragma clang fp contract(off)
     const size_t col0 = size_t(thread_position_in_grid.x) * 4ul;
     const size_t row = size_t(thread_position_in_grid.y);
-    if (col0 >= size_t(D) || row >= size_t(N)) return;
+    if (col0 >= size_t(D)) return;
     const size_t base = row * size_t(D) + col0;
     const device bfloat* a_ptr = (row >= size_t(n_txt)) ? a_img : a_txt;
     #pragma clang loop unroll(full)
@@ -984,7 +984,7 @@ Array h3_gated_residual_dual(const Array& x, const Array& delta,
             {mx::bfloat16},
             {cols4, n, 1},
             {64, 1, 1},
-            {{"N", n}, {"D", d}},
+            {{"D", d}},
             std::nullopt,
             false,
             {})[0];

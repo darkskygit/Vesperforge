@@ -18,6 +18,16 @@ use vesperforge::{
 #[path = "../../../tests/support/ernie55.rs"]
 mod fixture;
 
+fn assert_child_passed(output: &std::process::Output, context: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{context}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+}
+
 #[test]
 fn dspark_lane_reserves_copy_history_only_when_copying_is_on() {
     const CHILD: &str = "VESPERFORGE_TEST_ERNIE55_LANE";
@@ -33,8 +43,8 @@ fn dspark_lane_reserves_copy_history_only_when_copying_is_on() {
             .env("VESPERFORGE_COPY_DRAFT", copy)
             .output()
             .unwrap();
+        assert_child_passed(&output, &format!("VESPERFORGE_COPY_DRAFT={copy}"));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stderr}");
         let bytes = stderr.lines().find_map(|line| line.strip_prefix("lane bytes ")).expect("child result");
         assert_eq!(bytes.parse::<u64>().unwrap(), expected, "VESPERFORGE_COPY_DRAFT={copy}");
     }

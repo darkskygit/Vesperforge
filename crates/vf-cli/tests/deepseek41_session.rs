@@ -200,8 +200,8 @@ fn profile_preserves_stock_cone_and_woa8_outputs() {
             command.env("VESPERFORGE_DSV41_PROFILE", "1");
         }
         let result = command.output().unwrap();
+        assert_child_passed(&result, variant);
         let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(result.status.success(), "{}{stderr}", String::from_utf8_lossy(&result.stdout));
         let reports: Vec<Value> = stderr
             .lines()
             .filter_map(|line| line.strip_prefix("[dsv41-profile] "))
@@ -1021,8 +1021,7 @@ fn dspark_multishard_fingerprint_and_live_admission_degradation() {
             .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", batch_k)
             .output()
             .unwrap();
-        assert!(result.status.success(), "batch_k={batch_k}: {}{}",
-            String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert_child_passed(&result, &format!("batch_k={batch_k}"));
     }
     assert!(!load_policy::deepseek41_dspark_can_admit(
         &with_cfg,
@@ -1088,12 +1087,7 @@ fn dspark_policy_selects_the_same_weights_for_estimation_and_loading() {
             None => command.env_remove("VESPERFORGE_DSV41_DSPARK_BATCH_K"),
         };
         let result = command.output().unwrap();
-        assert!(
-            result.status.success(),
-            "batch_k={batch_k:?}: {}{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert_child_passed(&result, &format!("batch_k={batch_k:?}"));
     }
 }
 
@@ -1176,12 +1170,7 @@ fn dspark_single_lane_adapts_after_rejected_drafts_and_honors_fixed_k() {
             command.env_remove(K);
         }
         let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "draft budget {fixed_k:?}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_child_passed(&output, &format!("draft budget {fixed_k:?}"));
     }
 }
 
@@ -1195,12 +1184,7 @@ fn dspark_batch_matches_serial_and_mixes_copy_short_circuit() {
                 .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", batch_k)
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "batch_k={batch_k} width={width}: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_child_passed(&output, &format!("batch_k={batch_k} width={width}"));
         }
         return;
     };
@@ -1293,12 +1277,7 @@ fn copy_batch_shares_row_budget_and_matches_single_stream() {
             .env_remove("VESPERFORGE_DSV41_DSPARK_BATCH_K")
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_child_passed(&output, "copy_batch_shares_row_budget_and_matches_single_stream");
         return;
     }
     // The first step verifies one draft per matched lane. The second fills the sixteen-row budget.
