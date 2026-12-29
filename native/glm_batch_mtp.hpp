@@ -30,10 +30,105 @@ struct BatchVerifyLane {
 
 namespace detail {
 
+inline Array hc_mix_rows(const Array& residual, const Array& weight, float eps) {
+    return glm_hc_mix::project_rows(residual, weight, eps, residual.shape(0) <= 4);
+}
+
+inline const glm_hc_decode::Status* batch_hc_v2_status(
+    const Weights& w, const std::string& prefix, const glm53::Hidden& carry,
+    const Array& norm_weight, const glm_schedule::Decode& decode) {
+    const auto& residual = carry.pending ? carry.pending->residual : carry.x;
+    const int rows = residual.ndim() == 3 ? residual.shape(0) : 0;
+    if (rows <= 4) {
+        return glm53::hc_decode_v2(w, prefix, carry, norm_weight, &decode);
+    }
+    if (!decode.fused_hc() || decode.verify_g6() ||
+        mx::default_device() != mx::Device::gpu || glm_decode_profile::hc_v2_widths() == 0) {
+        return nullptr;
+    }
+    const auto& fn = w.get(prefix + "fn");
+    const auto& scale = w.get(prefix + "scale");
+    const auto& base = w.get(prefix + "base");
+    if (!glm_hc_mix::supports_residual(residual) || !glm_hc_mix::supports_weight(fn) ||
+        scale.size() != 3 || base.size() != glm_hc_decode::mixes ||
+        norm_weight.dtype() != residual.dtype() ||
+        norm_weight.shape() != mx::Shape{glm53::hidden}) {
+        return nullptr;
+    }
+    const glm_hc_decode::Weights4 weights{
+        fn, glm53::fp32_weight(scale), glm53::fp32_weight(base), norm_weight};
+    const uint64_t gen = precision::current().model_generation
+        ? precision::current().model_generation
+        : w.generation;
+    const auto& on = glm_hc_decode::status(
+        weights, glm53::eps,
+        [&](const Array& row) {
+            glm_schedule::Decode stock(32, 1);
+            --glm_schedule::counts.decode_steps;
+            return glm53::prepare_hyper(w, prefix, row, norm_weight, &stock);
+        },
+        [&](const glm53::HyperInput& input, const Array& out) {
+            glm_schedule::Decode stock(32, 1);
+            --glm_schedule::counts.decode_steps;
+            return glm53::finish_hyper(input, out, norm_weight, &stock);
+        },
+        gen);
+    return on.enabled ? &on : nullptr;
+}
+
+template<class Branch>
+inline void batch_hc_site(const Weights& w, const std::string& prefix, glm53::Hidden& carry,
+                          const Array& norm_weight, const glm_schedule::Decode& schedule,
+                          Branch&& branch) {
+    const auto& residual = carry.pending ? carry.pending->residual : carry.x;
+    const int rows = residual.shape(0);
+    if (rows <= 4) {
+        if (glm53::hc_decode_v2(w, prefix, carry, norm_weight, &schedule)) {
+            glm53::hyper_decode(w, prefix, carry, norm_weight, &schedule, branch);
+        } else {
+            carry.x = glm53::batch_hyper(w, prefix, carry.value(), norm_weight, schedule, branch);
+        }
+        return;
+    }
+    if (const auto* on = batch_hc_v2_status(w, prefix, carry, norm_weight, schedule)) {
+        const auto& fn = w.get(prefix + "fn");
+        const auto scale = glm53::fp32_weight(w.get(prefix + "scale"));
+        const auto base = glm53::fp32_weight(w.get(prefix + "base"));
+        std::optional<Array> scores;
+        std::optional<Array> h;
+        if (carry.pending) {
+            Array next = carry.pending->residual;
+            scores = glm_hc_decode::fold_mix(
+                *carry.pending, fn, glm53::eps, on->expand_mode, on->expand_fused,
+                glm_hc_decode::default_columns, &next);
+            h = std::move(next);
+            ++glm_hc_decode::counts.deferred;
+            glm_hc_mix::calls += rows;
+        } else {
+            h = mx::contiguous(carry.x);
+            scores = hc_mix_rows(*h, fn, glm53::eps);
+        }
+        auto collapsed = glm_hc_prefill::collapse(
+            *scores, *h, scale, base, norm_weight, glm53::eps, on->collapse_order);
+        --glm_hc_prefill::counts.collapse;
+        ++glm_hc_decode::counts.sites;
+        glm_hc_decode::counts.rows += rows;
+        auto out = branch(collapsed.branch);
+        if (out.dtype() != h->dtype() || out.shape() != mx::Shape{rows, glm53::hidden}) {
+            throw std::logic_error("GLM batch MTP branch returned an unexpected shape");
+        }
+        carry.pending = glm_hc_decode::Pending{
+            std::move(out), std::move(*h), std::move(collapsed.post), std::move(collapsed.comb)};
+        carry.status = on;
+        return;
+    }
+    carry.x = glm53::batch_hyper(w, prefix, carry.value(), norm_weight, schedule, branch);
+}
+
 inline glm_kda_decode::Inputs batch_kda_project(
     const Array& x, const std::array<glm_kda_decode::Projection, 6>& p) {
     const int rows = x.shape(0);
-    return glm_kda_decode::project(x, p, verify_kda_tile(rows));
+    return glm_kda_decode::project(x, p, rows > 4 ? (rows == 6 ? 2 : 4) : rows);
 }
 
 inline const Array& kda_pair_constants(glm53::Parameters& params, int layer,
@@ -1014,12 +1109,12 @@ inline void prewarm_batch_shapes(Weights& w) {
     // Compile single-row decode pipelines and held-buffer append copies at load instead of
     // lazily during the first single-lane decode step.
     prewarm_decode(w);
-    // Prewarm multi-row BF16 MLA key/value absorption for every verification width.
+    // Prewarm multi-row BF16 MLA key/value absorption pipelines for R in {2, 3, 4, 6, 8}.
     try {
         const auto dummy_w = glm_proj::random_rows({heads, q_dim, rank}, 0x6d7470c0u);
         mx::eval(dummy_w);
         std::vector<Array> absorb_out;
-        for (int r = 2; r <= max_verify_rows; ++r) {
+        for (int r : {2, 3, 4, 6, 8}) {
             const auto q_in = glm_proj::random_rows({r, heads, q_dim}, 0x6d7470c1u + r);
             const auto v_in = glm_proj::random_rows({r, heads, rank}, 0x6d7470d1u + r);
             mx::eval(q_in, v_in);
@@ -1143,7 +1238,9 @@ inline void prewarm_batch_shapes(Weights& w) {
     }
 
     // Deduplicate (K, N, bits, group) linear shapes across layers 0, 3, 45, and lm_head.
-    // Warm row-exact projections for the pair, copy and cohort widths.
+    // Prewarm rows = 2, 3, 4 for every shape, plus rows = 6 and 8 when row_exact_qmv builds
+    // distinct pipelines at those widths (N >= 512, N % 8 == 0, excluding 4-bit N >= 1536
+    // where 3-row and 4-row blocked tiles already cover rows = 6 and 8).
     struct LinearShape {
         std::string name;
         int k;
@@ -1193,8 +1290,11 @@ inline void prewarm_batch_shapes(Weights& w) {
 
     if (!shapes.empty()) {
         std::vector<Array> out;
-        for (int r = 2; r <= max_verify_rows; ++r) {
+        for (int r : {2, 3, 4, 6, 8}) {
             for (const auto& s : shapes) {
+                if (r >= 6 && !(s.n >= 512 && s.n % 8 == 0 && !(s.bits == 4 && s.n >= 1536))) {
+                    continue;
+                }
                 const auto x = glm_proj::random_rows({r, s.k}, 0x6d747041u + r);
                 mx::eval(x);
                 if (auto y = row_exact_qmv::project(
@@ -1210,7 +1310,7 @@ inline void prewarm_batch_shapes(Weights& w) {
     }
 
     // Prewarm and probe the shared MLA projections for the NextN draft (2..4 rows) and the
-    // trunk (2..8 rows). Layers with the same shapes and quantization share a verdict.
+    // trunk (4, 6 and 8 rows). Layers with the same shapes and quantization share a verdict.
     for (int i = 0; i <= layers; ++i) {
         const auto p = layer_name(i) + ".self_attn.";
         if ((i < layers && !sparse(i)) || !w.has(p + "q_a_proj.weight") ||
@@ -1221,7 +1321,7 @@ inline void prewarm_batch_shapes(Weights& w) {
                                      p + "indexer.wk", p + "indexer.weights_proj"};
         const std::array query_names{p + "q_b_proj", p + "indexer.wq_b"};
         const int qa_k = w.get(p + "q_a_layernorm.weight").shape(0);
-        for (int r = 2; r <= max_verify_rows; ++r) {
+        for (int r : {2, 3, 4, 6, 8}) {
             const auto x = glm_proj::random_rows({r, hidden}, 0x6d747080u + r);
             mla_pair_projections(w, x, input_names);
             mla_pair_projections(w, x, std::span(input_names).first(3));
@@ -1233,7 +1333,8 @@ inline void prewarm_batch_shapes(Weights& w) {
                      w.get(std::string(trunk) + "norm.weight"));
     }
 
-    // Prewarm KDA projections and pair steps for every unique bit-width signature.
+    // Prewarm KDA project for rows = 3, 4, 6, 8 and step_pairs for 2..4 lanes (its probe runs
+    // every width) across every unique KDA bit-width signature.
     glm53::Parameters scratch;
     scratch.generation = w.generation;
     std::vector<int> seen_kda_bits;
@@ -1258,7 +1359,13 @@ inline void prewarm_batch_shapes(Weights& w) {
                 continue;
             }
             seen_kda_bits.push_back(sig);
-            for (int r = 3; r <= max_verify_rows; ++r) {
+            for (int r : {3, 4}) {
+                const auto x = glm_proj::random_rows({r, hidden}, 0x6d747050u + r);
+                mx::eval(x);
+                auto proj = glm_kda_decode::project(x, bound->inputs);
+                mx::eval(proj.combined, proj.fa, proj.ga, proj.beta);
+            }
+            for (int r : {6, 8}) {
                 const auto x = glm_proj::random_rows({r, hidden}, 0x6d747050u + r);
                 mx::eval(x);
                 auto proj = batch_kda_project(x, bound->inputs);

@@ -77,7 +77,7 @@ Snapshot capture(void* session, uint64_t length) {
     return out;
 }
 
-int restore(void* session, const Snapshot& snapshot, const uint32_t* tokens = nullptr) {
+int restore(void* session, const Snapshot& snapshot) {
     void* importer = nullptr;
     int rc = vf_text_session_snapshot_begin(session, snapshot.length, snapshot.anchor.data(),
                                             snapshot.anchor.size(), 0, nullptr, nullptr, nullptr,
@@ -91,7 +91,7 @@ int restore(void* session, const Snapshot& snapshot, const uint32_t* tokens = nu
             return rc;
         }
     }
-    return vf_text_session_snapshot_finish(importer, tokens, error, sizeof error);
+    return vf_text_session_snapshot_finish(importer, nullptr, error, sizeof error);
 }
 
 struct ColdSnapshot {
@@ -248,12 +248,7 @@ void test(const Graph& g, const Graph* other) {
 
         void* restored = g.session();
         enable_mtp(restored, mtp);
-        auto& restored_session = *static_cast<vf::Session*>(restored);
-        check(restore(restored, snapshot, g.name == "glm" ? g.prompt.data() : nullptr), label + " import");
-        if (restored_session.glm_copy) {
-            require(restored_session.glm_copy_ready(anchor) &&
-                    restored_session.glm_copy->length() == anchor, label + ": restored copy history");
-        }
+        check(restore(restored, snapshot), label + " import");
         require(capture(restored, anchor) == snapshot, label + ": the re-exported snapshot differs");
         const auto actual = run(g, restored, anchor, -1, nullptr, mtp);
         same(actual, expected, label);
@@ -460,14 +455,7 @@ std::vector<uint32_t> glm_speculate(void* session, uint32_t token, int position,
     uint32_t draft = 0;
     check(vf_glm_mtp_draft_p(session, token, &draft, 0, 1, error, sizeof error), "GLM draft");
     vf::MtpStep step{};
-    auto& state = *static_cast<vf::Session*>(session);
-    if (state.glm_copy) {
-        require(state.glm_copy_ready(position), "GLM copy history before verify");
-    }
-    check(vf_glm_verify_mtp2_p(session, token, draft, position, 2, &step, 0, 1, error, sizeof error), "GLM verify");
-    if (state.glm_copy) {
-        require(state.glm_copy_ready(position + step.count), "GLM copy history after verify");
-    }
+    check(vf_glm_verify_mtp2_p(session, token, draft, position, &step, 0, 1, error, sizeof error), "GLM verify");
     return {draft, step.tokens[0], step.tokens[1], step.count, step.draft};
 }
 

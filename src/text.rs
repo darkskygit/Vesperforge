@@ -7143,7 +7143,7 @@ impl TextSession<'_> {
 
     /// Verify `[token, draft]` in one trunk step. `max_rows` counts the tokens the caller can
     /// still take and must be at least two (use `decode` when fewer than two tokens remain).
-    /// A Flash, Ling-3.2 or GLM-5.3 session can add copy rows within it. Returns the committed greedy tokens, which
+    /// A Flash or Ling-3.2 session adds copy rows within it. Returns the committed greedy tokens, which
     /// equal those of as many plain decode steps, and the head's next proposal.
     pub fn mtp_verify(&mut self, token: u32, draft: u32, max_rows: usize) -> Result<MtpStep, TextError> {
         self.mtp_verify_observed(token, draft, max_rows, None)
@@ -7241,7 +7241,6 @@ impl TextSession<'_> {
                     token,
                     draft,
                     self.consumed as i32,
-                    rows as u32,
                     &mut step,
                     flags,
                     crate::glm53::decode_async_interval(),
@@ -9696,7 +9695,6 @@ unsafe extern "C" {
         token: u32,
         draft: u32,
         consumed: i32,
-        max_rows: u32,
         step: *mut NativeMtpStep,
         flags: u32,
         interval: u32,
