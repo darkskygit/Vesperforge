@@ -997,13 +997,8 @@ void BailingModel::validate() const {
     }
 }
 
-void prewarm_decode(const BailingModel& model) {
+void prewarm_decode(const BailingModel& model, bool geometry_prewarmed) {
     if (mx::default_device() != mx::Device::gpu || skip_bailing_decode_prewarm()) return;
-    // Several lanes normalize the latent and rotate the key as two kernels. One lane fuses them.
-    const PauseMlaKvPrepDispatchCounter pause_dispatches;
-    const PauseMlaDecodeBatchDispatchCounter pause_mla_batch;
-    const PauseMlaAbsorbRowsDispatchCounter pause_mla_absorb;
-    const PauseKvPackDispatchCounter pause_kv_pack;
     try {
         const auto& cfg = model.config;
         if (bailing_fused_ops_enabled()) {
@@ -1084,194 +1079,203 @@ void prewarm_decode(const BailingModel& model) {
                 }
                 if (model.mtp) warm_affine(model.mtp->moe);
             }
-
-            if (bailing_moe_wsum_norm_fused_enabled() &&
-                bailing_moe_wsum_norm_dim_supported(cfg.hidden_size) &&
-                cfg.top_k > 1 && cfg.top_k <= 8) {
-                const int tg = bailing_rms_norm_metal_tg(cfg.hidden_size);
-                const int rows = (cfg.top_k >= 8) ? 1 : (8 + cfg.top_k - 1) / cfg.top_k;
-                const Array h_z = mx::zeros({rows, cfg.hidden_size}, mx::bfloat16);
-                const Array r_z = mx::zeros({rows, cfg.top_k, cfg.hidden_size}, mx::bfloat16);
-                const Array w_z = mx::zeros({rows, cfg.top_k}, mx::float32);
-                const Array nw_z = mx::ones({cfg.hidden_size}, mx::bfloat16);
-                if (tg <= 512 || moe_wsum_add_residual_rms_norm_metal_1024_launches(false)) {
-                    const Array s_f32 = mx::zeros({rows, cfg.hidden_size}, mx::float32);
-                    auto [ho, no] = moe_wsum_add_residual_rms_norm_metal_kernel(
-                        h_z, r_z, w_z, s_f32, nw_z, cfg.rms_norm_eps);
-                    mx::eval({ho, no});
-                    if (model.mtp) {
-                        mx::eval(moe_weighted_sum_add_scalar_metal_kernel(r_z, w_z, s_f32));
-                    }
-                }
-                if (bailing_moe_fast_epilogue_enabled() &&
-                    (tg <= 512 || moe_wsum_add_residual_rms_norm_metal_1024_launches(true))) {
-                    auto [ho, no] = moe_wsum_add_residual_rms_norm_metal_kernel(
-                        h_z, r_z, w_z, h_z, nw_z, cfg.rms_norm_eps);
-                    mx::eval({ho, no});
-                    if (model.mtp) {
-                        mx::eval(moe_weighted_sum_add_scalar_metal_kernel(r_z, w_z, h_z));
-                    }
-                }
-            }
         }
-
-        Array kv_a = mx::zeros({1, cfg.latent_dim()}, mx::bfloat16);
-        Array norm = mx::zeros({cfg.kv_lora_rank}, mx::bfloat16);
-        mx::eval(kv_a, norm);
-        auto [c_kv, k_pe] = mla_kv_prep_fused(kv_a, norm, 0, cfg);
-        mx::eval(c_kv, k_pe);
-
-        // Prewarm W = 1 single-lane and W = 2..4 batched paged MLA decode pipelines
-        // for both BF16 and Q8_0 pools so narrowing a batch to W = 1 builds no pipelines.
-        if (mla_decode_paged_supported(cfg.kv_lora_rank, cfg.qk_rope_dim, cfg.kv_page_rows)) {
-            const float scale = mla_softmax_scale(cfg);
-            const Array zero_c = mx::zeros({1, cfg.kv_lora_rank}, mx::bfloat16);
-            const Array zero_pe = mx::zeros({1, cfg.qk_rope_dim}, mx::bfloat16);
-            const Array q_nope_1 = mx::zeros({1, cfg.num_heads, cfg.qk_nope_dim}, mx::bfloat16);
-            const Array q_pe_1 = mx::zeros({1, cfg.num_heads, cfg.qk_rope_dim}, mx::bfloat16);
-            const Array g_1 = mx::ones({1, cfg.num_heads}, mx::float32);
-            const Array w_uk = mx::zeros({cfg.num_heads, cfg.qk_nope_dim, cfg.kv_lora_rank}, mx::float32);
-            const Array w_uv_t = mx::zeros({cfg.num_heads, cfg.kv_lora_rank, cfg.v_head_dim}, mx::float32);
-            mx::eval(zero_c, zero_pe, q_nope_1, q_pe_1, g_1, w_uk, w_uv_t);
-            for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
-                PagedLatentKvPool pool(cfg.kv_lora_rank, cfg.qk_rope_dim, 4, 4, mode);
-                pool.append(zero_c, zero_pe);
-                std::vector<Array> roots;
-                pool.retain_append_roots(0, roots);
-                mx::eval(roots);
-                mx::eval(mla_attention_decode_fused(
-                    q_nope_1, q_pe_1, pool, g_1, w_uk, w_uv_t, 0, scale, true));
-                for (const int w : {2, 3, 4}) {
-                    Array q_abs = mx::zeros({cfg.num_heads, w, cfg.kv_lora_rank}, mx::float32);
-                    Array q_pe = mx::zeros({cfg.num_heads, w, cfg.qk_rope_dim}, mx::float32);
-                    std::array<const PagedLatentKvPool*, 4> pools{&pool, &pool, &pool, &pool};
-                    std::array<int, 4> starts{0, 0, 0, 0};
-                    Array out = mla_decode_paged_2pass_batch(
-                        q_abs, q_pe,
-                        std::span<const PagedLatentKvPool* const>(pools.data(), static_cast<size_t>(w)),
-                        std::span<const int>(starts.data(), static_cast<size_t>(w)), scale);
-                    mx::eval(out);
-                }
-            }
-            const Array red_o = mx::zeros({1, cfg.num_heads, 2, 512}, mx::float32);
-            const Array red_stats = mx::ones({1, cfg.num_heads, 2}, mx::float32);
-            mla_decode_detail::BoundDecode red(mx::reshape(red_o, {cfg.num_heads, 2, 512}), 1, 1, 1, 1);
-            red.push(mla_decode_detail::bound_reduce({{red_o, red_stats, red_stats}},
-                                                    {cfg.num_heads, 2, 512}, false));
-            mx::eval(red.finish({cfg.num_heads, 2, 512}));
-            mx::eval(mla_decode_detail::launch_reduce_stage1(
-                red_o, red_stats, red_stats, cfg.num_heads, 2, 1));
-            // Prewarm R = 2..8 single-read FP32 w_uk / w_uv_t absorption pipelines so
-            // batched decode (W = 2..4) and MTP verify cohorts (R = 2..8) incur zero cold compiles.
-            for (const int r : {2, 3, 4, 5, 6, 7, 8}) {
-                Array qn_r = mx::zeros({cfg.num_heads, r, cfg.qk_nope_dim}, mx::float32);
-                Array ol_r = mx::zeros({cfg.num_heads, r, cfg.kv_lora_rank}, mx::float32);
-                mx::eval(qn_r, ol_r);
-                if (auto ok = mla_absorb_uk_rows(qn_r, w_uk)) {
-                    mx::eval(*ok);
-                }
-                if (auto ov = mla_absorb_uv_rows(ol_r, w_uv_t)) {
-                    mx::eval(*ov);
-                }
-            }
-            // Cohorts of any length tile by 2..8 rows, with one pipeline per tile size.
-            for (const int r : {2, 3, 4, 5, 6, 7, 8}) {
-                const std::array<int, 3> lane_ends{0, r / 2, r};
-                const Array q_r = mx::zeros({r, cfg.num_heads, cfg.qk_head_dim()}, mx::bfloat16);
-                const Array pe_r = mx::zeros({r, cfg.num_heads, cfg.qk_rope_dim}, mx::bfloat16);
-                const Array g_r = mx::ones({r, cfg.num_heads}, mx::float32);
-                if (!mla_absorb_lanes_supported(q_r, pe_r, g_r, w_uk, w_uv_t, lane_ends)) continue;
-                std::vector<Array> latents;
-                for (const auto& lane : mla_absorb_uk_rows_lanes(q_r, pe_r, w_uk, lane_ends)) {
-                    latents.push_back(lane.first);
-                }
-                mx::eval(mla_absorb_uv_rows_lanes(latents, g_r, w_uv_t, lane_ends));
-            }
-        }
-
-        prewarm_mla_flash_post_lanes(cfg.num_heads, cfg.qk_nope_dim, cfg.qk_rope_dim, cfg.v_head_dim);
-
-        // An append copies the whole latent page when a snapshot or an unfinished step holds it.
-        // MLX picks the copy pipeline by type and element count, so copy the full page and the
-        // shorter last page of both KV modes. `held` must outlive the evaluation, or the update
-        // runs in place.
-        const int limit = cfg.max_position_embeddings;
-        for (const int rows : {std::min(cfg.kv_page_rows, limit), limit % cfg.kv_page_rows}) {
-            if (rows < 2) continue;
-            for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
-                const LatentKvPage page(rows, cfg.kv_lora_rank, cfg.qk_rope_dim, mode);
-                const Array& held = mode == LatentKvMode::bf16 ? page.bf16_latent : page.q8_packed;
-                const int width = held.shape(1);
-                mx::eval(mx::slice_update(held, mx::zeros({1, width}, held.dtype()), {0, 0}, {1, width}));
-            }
-        }
-        // Prewarm the single W=2..4 KDA cohort rs_replay commit pipeline so narrowing W=4->3->2
-        // triggers zero new pipeline builds, keeping dispatch counters untouched.
-        if (cfg.short_conv_kernel_size == 4 && cfg.head_dim == 128 &&
-            cfg.num_kda_slots() > 0 && kda_cohort_commit_eligible(2, 2, cfg.head_dim)) {
-            const uint64_t saved_commit = kda_cohort_commit_dispatch_counter();
-            struct CommitCounterRestore {
-                uint64_t saved;
-                ~CommitCounterRestore() { kda_cohort_commit_dispatch_counter() = saved; }
-            } commit_restore{saved_commit};
-
-            const int p = cfg.kda_proj_dim();
-            KdaCohortReplayRecord crec;
-            crec.q_raw = mx::zeros({4, p}, mx::bfloat16);
-            crec.k_raw = mx::zeros({4, p}, mx::bfloat16);
-            crec.v_raw = mx::zeros({4, p}, mx::bfloat16);
-            crec.f_raw = mx::zeros({4, p}, mx::bfloat16);
-            crec.b_raw = mx::zeros({4, cfg.num_heads}, mx::bfloat16);
-            crec.width = 2;
-            crec.t0 = 2;
-            KdaLayerWeights kw;
-            kw.k_conv1d = mx::zeros({p, 4}, mx::bfloat16);
-            kw.v_conv1d = mx::zeros({p, 4}, mx::bfloat16);
-            kw.a_log = mx::zeros({cfg.num_heads}, mx::float32);
-            kw.dt_bias = mx::zeros({p}, mx::float32);
-            KdaLayerState st0(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
-            KdaLayerState st1(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
-            std::array<KdaLayerState*, 4> st_ptrs = {&st0, &st1, nullptr, nullptr};
-            std::array<int, 4> kept_arr = {2, 1, 0, 0};
-            std::vector<Array> roots;
-            vf_bailing_kda_cohort_commit_lanes(crec, kw, st_ptrs, kept_arr, cfg, &roots);
-            mx::eval(roots);
-        }
-        // Prewarm the W=1 single-lane KDA fused-gated pipeline so narrowing W=4->3->2->1
-        // after ragged short-chunk cohort prefill triggers zero new pipeline builds.
-        if (cfg.short_conv_kernel_size == 4 && cfg.num_kda_slots() > 0 &&
-            kda_metal_dim_supported(cfg.head_dim)) {
-            const uint64_t saved_stock = kda_stock_fused_dispatch_counter();
-            struct StockCounterRestore {
-                uint64_t saved;
-                ~StockCounterRestore() { kda_stock_fused_dispatch_counter() = saved; }
-            } stock_restore{saved_stock};
-
-            const int p = cfg.kda_proj_dim();
-            const int prewarm_t = std::max(1, (8 + cfg.num_heads - 1) / cfg.num_heads);
-            const float q_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
-            Array q_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
-            Array k_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
-            Array v_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
-            Array f_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
-            Array g_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
-            Array b_raw = mx::zeros({prewarm_t, cfg.num_heads}, mx::bfloat16);
-            Array w_conv = mx::zeros({p, 4}, mx::bfloat16);
-            Array a_log = mx::zeros({cfg.num_heads}, mx::float32);
-            Array dt_bias = mx::zeros({p}, mx::float32);
-            Array o_norm = mx::ones({cfg.head_dim}, mx::bfloat16);
-            KdaLayerState st(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
-            KdaFusedGatedResult fus = vf_bailing_kda_fused_gated_metal(
-                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
-                st.conv_q, st.conv_k, st.conv_v,
-                w_conv, w_conv, w_conv,
-                a_log, dt_bias, o_norm, st.recurrent,
-                cfg.num_heads, cfg.head_dim, q_scale, cfg.rms_norm_eps, cfg.kda_lower_bound,
-                true, true, true);
-            mx::eval(fus.gated, fus.state_out, fus.next_cq, fus.next_ck, fus.next_cv);
-        }
+        if (!geometry_prewarmed) prewarm_decode_geometry(cfg);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Bailing decode prewarm failed: %s\n", error.what());
+    }
+}
+
+void prewarm_decode_geometry(const BailingV3Config& cfg) {
+    if (mx::default_device() != mx::Device::gpu || skip_bailing_decode_prewarm()) return;
+    // Several lanes normalize the latent and rotate the key as two kernels. One lane fuses them.
+    const PauseMlaKvPrepDispatchCounter pause_dispatches;
+    const PauseMlaDecodeBatchDispatchCounter pause_mla_batch;
+    const PauseMlaAbsorbRowsDispatchCounter pause_mla_absorb;
+    const PauseKvPackDispatchCounter pause_kv_pack;
+    if (bailing_fused_ops_enabled() && bailing_moe_wsum_norm_fused_enabled() &&
+        bailing_moe_wsum_norm_dim_supported(cfg.hidden_size) &&
+        cfg.top_k > 1 && cfg.top_k <= 8) {
+        const int tg = bailing_rms_norm_metal_tg(cfg.hidden_size);
+        const int rows = (cfg.top_k >= 8) ? 1 : (8 + cfg.top_k - 1) / cfg.top_k;
+        const Array h_z = mx::zeros({rows, cfg.hidden_size}, mx::bfloat16);
+        const Array r_z = mx::zeros({rows, cfg.top_k, cfg.hidden_size}, mx::bfloat16);
+        const Array w_z = mx::zeros({rows, cfg.top_k}, mx::float32);
+        const Array nw_z = mx::ones({cfg.hidden_size}, mx::bfloat16);
+        if (tg <= 512 || moe_wsum_add_residual_rms_norm_metal_1024_launches(false)) {
+            const Array s_f32 = mx::zeros({rows, cfg.hidden_size}, mx::float32);
+            auto [ho, no] = moe_wsum_add_residual_rms_norm_metal_kernel(
+                h_z, r_z, w_z, s_f32, nw_z, cfg.rms_norm_eps);
+            mx::eval({ho, no});
+            if (cfg.num_nextn_layers > 0) {
+                mx::eval(moe_weighted_sum_add_scalar_metal_kernel(r_z, w_z, s_f32));
+            }
+        }
+        if (bailing_moe_fast_epilogue_enabled() &&
+            (tg <= 512 || moe_wsum_add_residual_rms_norm_metal_1024_launches(true))) {
+            auto [ho, no] = moe_wsum_add_residual_rms_norm_metal_kernel(
+                h_z, r_z, w_z, h_z, nw_z, cfg.rms_norm_eps);
+            mx::eval({ho, no});
+            if (cfg.num_nextn_layers > 0) {
+                mx::eval(moe_weighted_sum_add_scalar_metal_kernel(r_z, w_z, h_z));
+            }
+        }
+    }
+
+    Array kv_a = mx::zeros({1, cfg.latent_dim()}, mx::bfloat16);
+    Array norm = mx::zeros({cfg.kv_lora_rank}, mx::bfloat16);
+    mx::eval(kv_a, norm);
+    auto [c_kv, k_pe] = mla_kv_prep_fused(kv_a, norm, 0, cfg);
+    mx::eval(c_kv, k_pe);
+
+    // Prewarm W = 1 single-lane and W = 2..4 batched paged MLA decode pipelines
+    // for both BF16 and Q8_0 pools so narrowing a batch to W = 1 builds no pipelines.
+    if (mla_decode_paged_supported(cfg.kv_lora_rank, cfg.qk_rope_dim, cfg.kv_page_rows)) {
+        const float scale = mla_softmax_scale(cfg);
+        const Array zero_c = mx::zeros({1, cfg.kv_lora_rank}, mx::bfloat16);
+        const Array zero_pe = mx::zeros({1, cfg.qk_rope_dim}, mx::bfloat16);
+        const Array q_nope_1 = mx::zeros({1, cfg.num_heads, cfg.qk_nope_dim}, mx::bfloat16);
+        const Array q_pe_1 = mx::zeros({1, cfg.num_heads, cfg.qk_rope_dim}, mx::bfloat16);
+        const Array g_1 = mx::ones({1, cfg.num_heads}, mx::float32);
+        const Array w_uk = mx::zeros({cfg.num_heads, cfg.qk_nope_dim, cfg.kv_lora_rank}, mx::float32);
+        const Array w_uv_t = mx::zeros({cfg.num_heads, cfg.kv_lora_rank, cfg.v_head_dim}, mx::float32);
+        mx::eval(zero_c, zero_pe, q_nope_1, q_pe_1, g_1, w_uk, w_uv_t);
+        for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            PagedLatentKvPool pool(cfg.kv_lora_rank, cfg.qk_rope_dim, 4, 4, mode);
+            pool.append(zero_c, zero_pe);
+            std::vector<Array> roots;
+            pool.retain_append_roots(0, roots);
+            mx::eval(roots);
+            mx::eval(mla_attention_decode_fused(
+                q_nope_1, q_pe_1, pool, g_1, w_uk, w_uv_t, 0, scale, true));
+            for (const int w : {2, 3, 4}) {
+                Array q_abs = mx::zeros({cfg.num_heads, w, cfg.kv_lora_rank}, mx::float32);
+                Array q_pe = mx::zeros({cfg.num_heads, w, cfg.qk_rope_dim}, mx::float32);
+                std::array<const PagedLatentKvPool*, 4> pools{&pool, &pool, &pool, &pool};
+                std::array<int, 4> starts{0, 0, 0, 0};
+                Array out = mla_decode_paged_2pass_batch(
+                    q_abs, q_pe,
+                    std::span<const PagedLatentKvPool* const>(pools.data(), static_cast<size_t>(w)),
+                    std::span<const int>(starts.data(), static_cast<size_t>(w)), scale);
+                mx::eval(out);
+            }
+        }
+        const Array red_o = mx::zeros({1, cfg.num_heads, 2, 512}, mx::float32);
+        const Array red_stats = mx::ones({1, cfg.num_heads, 2}, mx::float32);
+        mla_decode_detail::BoundDecode red(mx::reshape(red_o, {cfg.num_heads, 2, 512}), 1, 1, 1, 1);
+        red.push(mla_decode_detail::bound_reduce({{red_o, red_stats, red_stats}},
+                                                {cfg.num_heads, 2, 512}, false));
+        mx::eval(red.finish({cfg.num_heads, 2, 512}));
+        mx::eval(mla_decode_detail::launch_reduce_stage1(
+            red_o, red_stats, red_stats, cfg.num_heads, 2, 1));
+        // Prewarm R = 2..8 single-read FP32 w_uk / w_uv_t absorption pipelines so
+        // batched decode (W = 2..4) and MTP verify cohorts (R = 2..8) incur zero cold compiles.
+        for (const int r : {2, 3, 4, 5, 6, 7, 8}) {
+            Array qn_r = mx::zeros({cfg.num_heads, r, cfg.qk_nope_dim}, mx::float32);
+            Array ol_r = mx::zeros({cfg.num_heads, r, cfg.kv_lora_rank}, mx::float32);
+            mx::eval(qn_r, ol_r);
+            if (auto ok = mla_absorb_uk_rows(qn_r, w_uk)) {
+                mx::eval(*ok);
+            }
+            if (auto ov = mla_absorb_uv_rows(ol_r, w_uv_t)) {
+                mx::eval(*ov);
+            }
+        }
+        // Cohorts of any length tile by 2..8 rows, with one pipeline per tile size.
+        for (const int r : {2, 3, 4, 5, 6, 7, 8}) {
+            const std::array<int, 3> lane_ends{0, r / 2, r};
+            const Array q_r = mx::zeros({r, cfg.num_heads, cfg.qk_head_dim()}, mx::bfloat16);
+            const Array pe_r = mx::zeros({r, cfg.num_heads, cfg.qk_rope_dim}, mx::bfloat16);
+            const Array g_r = mx::ones({r, cfg.num_heads}, mx::float32);
+            if (!mla_absorb_lanes_supported(q_r, pe_r, g_r, w_uk, w_uv_t, lane_ends)) continue;
+            std::vector<Array> latents;
+            for (const auto& lane : mla_absorb_uk_rows_lanes(q_r, pe_r, w_uk, lane_ends)) {
+                latents.push_back(lane.first);
+            }
+            mx::eval(mla_absorb_uv_rows_lanes(latents, g_r, w_uv_t, lane_ends));
+        }
+    }
+
+    prewarm_mla_flash_post_lanes(cfg.num_heads, cfg.qk_nope_dim, cfg.qk_rope_dim, cfg.v_head_dim);
+
+    // An append copies the whole latent page when a snapshot or an unfinished step holds it.
+    // MLX picks the copy pipeline by type and element count, so copy the full page and the
+    // shorter last page of both KV modes. `held` must outlive the evaluation, or the update
+    // runs in place.
+    const int limit = cfg.max_position_embeddings;
+    for (const int rows : {std::min(cfg.kv_page_rows, limit), limit % cfg.kv_page_rows}) {
+        if (rows < 2) continue;
+        for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            const LatentKvPage page(rows, cfg.kv_lora_rank, cfg.qk_rope_dim, mode);
+            const Array& held = mode == LatentKvMode::bf16 ? page.bf16_latent : page.q8_packed;
+            const int width = held.shape(1);
+            mx::eval(mx::slice_update(held, mx::zeros({1, width}, held.dtype()), {0, 0}, {1, width}));
+        }
+    }
+    // Prewarm the single W=2..4 KDA cohort rs_replay commit pipeline so narrowing W=4->3->2
+    // triggers zero new pipeline builds, keeping dispatch counters untouched.
+    if (cfg.short_conv_kernel_size == 4 && cfg.head_dim == 128 &&
+        cfg.num_kda_slots() > 0 && kda_cohort_commit_eligible(2, 2, cfg.head_dim)) {
+        const uint64_t saved_commit = kda_cohort_commit_dispatch_counter();
+        struct CommitCounterRestore {
+            uint64_t saved;
+            ~CommitCounterRestore() { kda_cohort_commit_dispatch_counter() = saved; }
+        } commit_restore{saved_commit};
+
+        const int p = cfg.kda_proj_dim();
+        KdaCohortReplayRecord crec;
+        crec.q_raw = mx::zeros({4, p}, mx::bfloat16);
+        crec.k_raw = mx::zeros({4, p}, mx::bfloat16);
+        crec.v_raw = mx::zeros({4, p}, mx::bfloat16);
+        crec.f_raw = mx::zeros({4, p}, mx::bfloat16);
+        crec.b_raw = mx::zeros({4, cfg.num_heads}, mx::bfloat16);
+        crec.width = 2;
+        crec.t0 = 2;
+        KdaLayerWeights kw;
+        kw.k_conv1d = mx::zeros({p, 4}, mx::bfloat16);
+        kw.v_conv1d = mx::zeros({p, 4}, mx::bfloat16);
+        kw.a_log = mx::zeros({cfg.num_heads}, mx::float32);
+        kw.dt_bias = mx::zeros({p}, mx::float32);
+        KdaLayerState st0(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
+        KdaLayerState st1(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
+        std::array<KdaLayerState*, 4> st_ptrs = {&st0, &st1, nullptr, nullptr};
+        std::array<int, 4> kept_arr = {2, 1, 0, 0};
+        std::vector<Array> roots;
+        vf_bailing_kda_cohort_commit_lanes(crec, kw, st_ptrs, kept_arr, cfg, &roots);
+        mx::eval(roots);
+    }
+    // Prewarm the W=1 single-lane KDA fused-gated pipeline so narrowing W=4->3->2->1
+    // after ragged short-chunk cohort prefill triggers zero new pipeline builds.
+    if (cfg.short_conv_kernel_size == 4 && cfg.num_kda_slots() > 0 &&
+        kda_metal_dim_supported(cfg.head_dim)) {
+        const uint64_t saved_stock = kda_stock_fused_dispatch_counter();
+        struct StockCounterRestore {
+            uint64_t saved;
+            ~StockCounterRestore() { kda_stock_fused_dispatch_counter() = saved; }
+        } stock_restore{saved_stock};
+
+        const int p = cfg.kda_proj_dim();
+        const int prewarm_t = std::max(1, (8 + cfg.num_heads - 1) / cfg.num_heads);
+        const float q_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+        Array q_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+        Array k_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+        Array v_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+        Array f_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+        Array g_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+        Array b_raw = mx::zeros({prewarm_t, cfg.num_heads}, mx::bfloat16);
+        Array w_conv = mx::zeros({p, 4}, mx::bfloat16);
+        Array a_log = mx::zeros({cfg.num_heads}, mx::float32);
+        Array dt_bias = mx::zeros({p}, mx::float32);
+        Array o_norm = mx::ones({cfg.head_dim}, mx::bfloat16);
+        KdaLayerState st(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
+        KdaFusedGatedResult fus = vf_bailing_kda_fused_gated_metal(
+            q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+            st.conv_q, st.conv_k, st.conv_v,
+            w_conv, w_conv, w_conv,
+            a_log, dt_bias, o_norm, st.recurrent,
+            cfg.num_heads, cfg.head_dim, q_scale, cfg.rms_norm_eps, cfg.kda_lower_bound,
+            true, true, true);
+        mx::eval(fus.gated, fus.state_out, fus.next_cq, fus.next_ck, fus.next_cv);
     }
 }
 

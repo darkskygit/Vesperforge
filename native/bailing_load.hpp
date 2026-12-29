@@ -403,7 +403,7 @@ inline void finish_weights(BailingModel& model, int shared_size) {
         stock_head->weight.dtype() == mx::bfloat16 && stock_head->in_dim % 64 == 0) {
         model.draft_lm_head = make_q3_draft_head(*stock_head);
     }
-    // The overlapping decode prewarm uses a model without checkpoint weights.
+    // The packed head is available only after loading checkpoint weights.
     if (!stock_head && mx::default_device() == mx::Device::gpu && !skip_bailing_decode_prewarm()) {
         try {
             for (int rows : {1, 2, 4, 5, 8, 12, 16, 24, 32}) {

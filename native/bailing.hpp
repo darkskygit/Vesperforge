@@ -80,7 +80,9 @@ struct BailingModel {
 
 // Compile at load the decode pipeline that only a single lane needs and the copies of held KV
 // pages, so a batch that narrows to one lane builds none.
-void prewarm_decode(const BailingModel& model);
+void prewarm_decode_geometry(const BailingV3Config& cfg);
+// Prewarm kernels selected by the loaded weights and any remaining geometry kernels.
+void prewarm_decode(const BailingModel& model, bool geometry_prewarmed = false);
 
 // Prefill a single session over tokens[0..S-1].
 // Returns [1, vocab_size] FP32 logits (or [S, vocab_size] when full_logits is true).

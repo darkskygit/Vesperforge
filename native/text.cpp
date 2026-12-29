@@ -9041,13 +9041,11 @@ int vf_bailing_model_new(const vf::bailing::NativeConfig* config, uint32_t kv_mo
         model->max_context = config->max_position_embeddings;
         model->bailing_kv_mode = static_cast<vf::bailing::LatentKvMode>(kv_mode);
         model->bailing_shared_size = config->shared_inter_size;
-        auto cfg = config->config();
-        model->bailing.emplace(cfg);
+        model->bailing.emplace(config->config());
         vf::bailing::initialize_weights(*model->bailing);
         if (vf::overlap_decode_prewarm_enabled()) {
-            model->load_prewarm.start([cfg = std::move(cfg)]() {
-                const vf::bailing::BailingModel scratch(cfg);
-                vf::bailing::prewarm_decode(scratch);
+            model->load_prewarm.start([cfg = model->bailing->config]() {
+                vf::bailing::prewarm_decode_geometry(cfg);
             });
         }
         *output = model.release();
@@ -9085,10 +9083,8 @@ int vf_bailing_finish(void* handle, char* error, size_t capacity) noexcept {
         model.load_prewarm.join();
         vf::bailing::finish_weights(model.bailing.value(), model.bailing_shared_size);
         model.bailing_identity = vf::bailing::compute_identity(model.bailing.value(), model.bailing_kv_mode);
-        if (!model.load_prewarm.completed.load(std::memory_order_acquire) &&
-            !vf::skip_decode_prewarm()) {
-            vf::bailing::prewarm_decode(*model.bailing);
-        }
+        vf::bailing::prewarm_decode(*model.bailing,
+            model.load_prewarm.completed.load(std::memory_order_acquire));
         model.bailing_finished = true;
     });
 }
