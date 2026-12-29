@@ -1425,17 +1425,17 @@ void check_folded_t6_shared() {
 
             for (const int m : row_cases) {
                 if (expected_gu_parts > 0 && m <= fold_max) {
-                    const gpu::FoldedSplitPlan expected_plan =
-                        (m <= 8)
+                    for (const int cores : {20, 64, 80}) {
+                        const int cutoff = (cores > 32) ? 16 : 8;
+                        const auto expected_plan = (m <= cutoff)
                             ? gpu::FoldedSplitPlan{expected_gu_parts, expected_dn_parts, false}
                             : gpu::FoldedSplitPlan{1, 1, true};
-                    require(gpu::folded_split_plan(bank, m, 20) == expected_plan,
-                            "20-core folded split plan mismatch at m=" + std::to_string(m));
-                    require(gpu::folded_split_plan(bank, m, 64) == expected_plan,
-                            "64-core folded split plan mismatch at m=" + std::to_string(m));
-                    require(gpu::folded_split_plan(bank, m, 80) == expected_plan,
-                            "80-core folded split plan mismatch at m=" + std::to_string(m));
-                    require(gpu::folded_split_plan(bank, m) == expected_plan,
+                        require(gpu::folded_split_plan(bank, m, cores) == expected_plan,
+                                "folded split plan mismatch at cores=" + std::to_string(cores) +
+                                    " m=" + std::to_string(m));
+                    }
+                    require(gpu::folded_split_plan(bank, m) ==
+                                gpu::folded_split_plan(bank, m, vf::device_gpu_cores()),
                             "device folded split plan mismatch at m=" + std::to_string(m));
                 }
 
@@ -1877,15 +1877,15 @@ void check_folded_split_plan_env_guards() {
 
     {
         ScopedEnvVar env("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", nullptr);
-        require(gpu::fold_split_max_rows() == 8, "default fold_split_max_rows must be 8");
-        for (const int cores : {20, 64, 80}) {
-            for (const int m : {1, 6, 8}) {
-                require(gpu::folded_split_plan(bank, m, cores) == split_plan,
-                        "default folded_split_plan mismatch for m<=8");
-            }
-            for (const int m : {9, 12, 16, 20, 24, 32}) {
-                require(gpu::folded_split_plan(bank, m, cores) == unified_plan,
-                        "default folded_split_plan mismatch for m>8");
+        for (const int cores : {20, 32, 33, 64, 80}) {
+            const int cutoff = (cores > 32) ? 16 : 8;
+            require(gpu::fold_split_max_rows(cores) == cutoff,
+                    "default fold split cutoff mismatch at cores=" + std::to_string(cores));
+            for (int m = 1; m <= gpu::folded_max_rows; ++m) {
+                const auto expected_plan = (m <= cutoff) ? split_plan : unified_plan;
+                require(gpu::folded_split_plan(bank, m, cores) == expected_plan,
+                        "default folded split plan mismatch at cores=" + std::to_string(cores) +
+                            " m=" + std::to_string(m));
             }
         }
     }
@@ -1925,15 +1925,15 @@ void check_folded_split_plan_env_guards() {
 
     for (const char* bad : {"-1", "99", "abc", "12x"}) {
         ScopedEnvVar env("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS", bad);
-        require(gpu::fold_split_max_rows() == 8,
-                std::string("invalid fold_split_max_rows must fall back to 8: ") + bad);
-        require(gpu::folded_split_plan(bank, 8, 80) == split_plan,
-                std::string("invalid fold_split_max_rows m=8 mismatch: ") + bad);
-        require(gpu::folded_split_plan(bank, 9, 80) == unified_plan,
-                std::string("invalid fold_split_max_rows m=9 mismatch: ") + bad);
+        require(gpu::fold_split_max_rows(20) == 8 && gpu::fold_split_max_rows(80) == 16,
+                std::string("invalid fold split cutoff must use the GPU default: ") + bad);
+        require(gpu::folded_split_plan(bank, 9, 20) == unified_plan &&
+                    gpu::folded_split_plan(bank, 16, 80) == split_plan &&
+                    gpu::folded_split_plan(bank, 17, 80) == unified_plan,
+                std::string("invalid fold split cutoff plan mismatch: ") + bad);
     }
 
-    std::cout << "PASS folded_split_plan env guards (20C/64C/80C, cutoff=0|8|16|32, invalid fallback)\n";
+    std::cout << "PASS folded_split_plan env guards (20C/32C/33C/64C/80C, cutoff=0|8|16|32, invalid fallback)\n";
 }
 
 void bench_dsv41_folded_split() {

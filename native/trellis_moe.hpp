@@ -4634,8 +4634,9 @@ struct FoldedSplitPlan {
 };
 
 // Set VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS to control the row cutoff for split-K folded MoE.
-// Rows above this cutoff run single-part unified waves across all GPU core counts.
-inline int fold_split_max_rows() {
+// The default cutoff is 16 rows above 32 GPU cores and 8 rows otherwise.
+// Rows above the cutoff run single-part unified waves.
+inline int fold_split_max_rows(int gpu_cores = vf::device_gpu_cores()) {
     if (const char* env = std::getenv("VESPERFORGE_TRELLIS_FOLD_SPLIT_MAX_ROWS"); env && *env) {
         char* end = nullptr;
         const long value = std::strtol(env, &end, 10);
@@ -4643,14 +4644,13 @@ inline int fold_split_max_rows() {
             return static_cast<int>(value);
         }
     }
-    return 8;
+    return (gpu_cores > 32) ? union_split_max_rows : 8;
 }
 
 inline FoldedSplitPlan folded_split_plan(const TrellisExpertBank& bank,
                                          int rows,
                                          int gpu_cores = vf::device_gpu_cores()) {
-    (void)gpu_cores;
-    const bool use_high_split = rows <= fold_split_max_rows();
+    const bool use_high_split = rows <= fold_split_max_rows(gpu_cores);
     return {
         use_high_split ? decode_union_parts(bank.gu, rows) : 1,
         use_high_split ? decode_union_parts(bank.dn, rows) : 1,
