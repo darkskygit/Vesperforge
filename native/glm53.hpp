@@ -491,8 +491,8 @@ inline HyperInput hyper_prefill_input(const Weights& w, const std::string& prefi
     ++glm_hc_prefill::counts.calls;
     glm_hc_prefill::counts.rows += rows;
     std::optional<Array> scores;
-    if (on.invariant) {
-        scores = glm_hc_prefill::invariant_scores(residual, fn, eps);
+    if (on.stock_tree) {
+        scores = glm_hc_prefill::prefill_scores(residual, fn, eps);
     } else if (on.normalize) {
         scores = mx::matmul(glm_hc_prefill::normalize(residual, eps), mx::transpose(fp32(fn)));
     } else if (on.collapse) {
@@ -615,15 +615,15 @@ void hyper_prefill_carry(const Weights& w, const std::string& prefix, PrefillHid
         const auto& fn = w.get(prefix + "fn");
         const auto& scale = w.get(prefix + "scale");
         const auto& base = w.get(prefix + "base");
-        const auto mode = glm_hc_prefill::chain_scores(rows);
-        if (mode && glm_hc_prefill::eligible(p.residual, norm_weight) &&
+        const auto partitions = glm_hc_prefill::chain_partitions(rows);
+        if (partitions && glm_hc_prefill::eligible(p.residual, norm_weight) &&
             glm_hc_prefill::weights_supported(fn, scale, base)) {
             const auto& on = glm_hc_prefill::status_slot();
             ++glm_hc_prefill::counts.calls;
             glm_hc_prefill::counts.rows += rows;
             auto site = glm_hc_prefill::chain(p.residual, p.out, p.post, p.comb, fn, fp32(scale),
-                                              fp32(base), norm_weight, eps, mode->partitions,
-                                              mode->stock_tree, on.expand_mode, on.collapse_order);
+                                              fp32(base), norm_weight, eps, *partitions,
+                                              on.expand_mode, on.collapse_order);
             auto out = branch(site.pre.branch);
             if (hyper_prefill_expands(on, site.residual, out)) {
                 carry.pending = PrefillHidden::Pending{std::move(site.residual), std::move(out),
@@ -644,7 +644,7 @@ void hyper_prefill_carry(const Weights& w, const std::string& prefix, PrefillHid
         auto input = hyper_prefill_input(w, prefix, residual, norm_weight, *on);
         auto out = branch(input.branch);
         if (hyper_prefill_expands(*on, residual, out)) {
-            if (glm_hc_prefill::chain_scores(residual.shape(0))) {
+            if (glm_hc_prefill::chain_partitions(residual.shape(0))) {
                 carry.pending = PrefillHidden::Pending{residual, std::move(out),
                                                        std::move(input.post),
                                                        std::move(input.comb)};
@@ -5067,12 +5067,11 @@ Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::stri
         return out;
     }
     auto [index_q, weights] = indices();
-    const bool plan_nax_long = !decode && precision::current().has(precision::c_glm_indexed_nax_long);
-    if ((indexed || plan_nax_long) && glm_sparse_nax::supported(embedded,latent)) {
+    if (indexed && glm_sparse_nax::supported(embedded,latent)) {
         if (cache.pools.size() <= glm_sparse_nax::max_pools) {
             return indexed_prefill(embedded,latent,index_q,weights,cache.pools.active(),past,false);
         }
-        if ((long_indexed_prefill || plan_nax_long) && cache.pools.size() <= glm_sparse_nax::max_long_pools) {
+        if (long_indexed_prefill && cache.pools.size() <= glm_sparse_nax::max_long_pools) {
             auto bank = cache.pools.active();
             if (glm_sparse_nax::supports_long_selector(index_q,weights,bank)) {
                 return indexed_prefill(embedded, latent, index_q, weights, bank, past, true,
@@ -5133,9 +5132,9 @@ Array advance_mla(const Weights& w, Parameters& params, int layer, const std::st
 // probe cannot certify for every input.
 inline std::optional<std::vector<Array>> mla_projections_fused(const Weights& w, const Array& x,
                                                              std::vector<std::string> names,
-                                                             int active, bool input_side) {
+                                                             int active) {
     const int k = x.ndim() == 2 ? x.shape(1) : 0;
-    if (!glm_proj::multi_enabled(input_side) || !glm_proj::input_ok(x, k) || x.shape(0) != 1) {
+    if (!glm_proj::multi_enabled() || !glm_proj::input_ok(x, k) || x.shape(0) != 1) {
         return std::nullopt;
     }
     std::vector<glm_proj::Projection> ps;
@@ -5161,29 +5160,23 @@ inline Array mla_with_weights(const Weights& w, std::optional<Array>& key_weight
                  bool defer_sync, int prefill_tiles, bool indexed, bool decode) {
     const auto name = p + "indexer";
     const int rows = x.shape(0);
-    // Decode binds the projections that share an input in one dispatch.
-    // The indexer outputs join the grid only when this step attends sparsely.
     const bool sparse_step = cache.latent.size() + rows > 2048;
-    const auto inputs = decode ? mla_projections_fused(w, x,
-        {p + "q_a_proj", p + "kv_a_proj_with_mqa", name + ".wk", name + ".weights_proj"},
-        sparse_step ? 4 : 3, true) : std::nullopt;
-    auto q_resid = mx::fast::rms_norm(inputs ? (*inputs)[0] : w.linear(x,p+"q_a_proj"),
+    auto q_resid = mx::fast::rms_norm(w.linear(x, p + "q_a_proj"),
                                       w.get(p+"q_a_layernorm.weight"),eps);
     const auto resid = decode ? mla_projections_fused(w, q_resid,
-        {p + "q_b_proj", name + ".wq_b"}, sparse_step ? 2 : 1, false) : std::nullopt;
+        {p + "q_b_proj", name + ".wq_b"}, sparse_step ? 2 : 1) : std::nullopt;
     auto q = mx::transpose(mx::reshape(resid ? (*resid)[0] : w.linear(q_resid,p+"q_b_proj"),
                                        {rows,heads,q_dim}),{1,0,2});
-    auto latent_rows = mx::fast::rms_norm(inputs ? (*inputs)[1] : w.linear(x,p+"kv_a_proj_with_mqa"),
+    auto latent_rows = mx::fast::rms_norm(w.linear(x, p + "kv_a_proj_with_mqa"),
                                          w.get(p+"kv_a_layernorm.weight"),eps);
-    auto pool_keys = inputs ? (*inputs)[2] : w.linear(x, name + ".wk");
+    auto pool_keys = w.linear(x, name + ".wk");
     auto pool_gate = mx::matmul(x, mx::transpose(w.get(name + ".index_kpool_compress_gate")));
     auto out = advance_mla_with_weights(w, key_weight, value_weight, long_indexed_prefill,
         p, q, latent_rows, pool_keys, pool_gate, cache, defer_sync, prefill_tiles, indexed, decode, [&] {
             auto index_q = mx::reshape(sparse_step && resid ? (*resid)[1]
                                                             : w.linear(q_resid,name+".wq_b"),
                                        {rows,index_heads,index_dim});
-            return std::pair{index_q, mla_index_weights(sparse_step && inputs ? (*inputs)[3]
-                                                              : w.linear(x,name+".weights_proj"))};
+            return std::pair{index_q, mla_index_weights(w.linear(x, name + ".weights_proj"))};
         });
     return w.linear(out,p+"o_proj");
 }
@@ -5351,15 +5344,10 @@ inline void prewarm_decode(const Weights& w) {
         const auto p = layer_name(3) + ".self_attn.";
         if (w.has(p + "q_a_proj.weight")) {
             const auto name = p + "indexer";
-            if (auto out = mla_projections_fused(w, x, {p + "q_a_proj", p + "kv_a_proj_with_mqa",
-                                                      name + ".wk", name + ".weights_proj"}, 4, true)) {
-                outputs.insert(outputs.end(), out->begin(), out->end());
-            }
             const auto q_resid = glm_proj::random_rows({1, 1536}, 0x70726539u);
             if (w.has(p + "q_b_proj.weight") && w.get(p + "q_b_proj.scales").ndim() == 2 &&
                 w.get(p + "q_b_proj.scales").shape(1) * w.quant(p + "q_b_proj").group_size == 1536) {
-                if (auto resid = mla_projections_fused(w, q_resid, {p + "q_b_proj", name + ".wq_b"}, 2,
-                                                     false)) {
+                if (auto resid = mla_projections_fused(w, q_resid, {p + "q_b_proj", name + ".wq_b"}, 2)) {
                     outputs.insert(outputs.end(), resid->begin(), resid->end());
                 }
             }

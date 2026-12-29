@@ -257,10 +257,7 @@ void mla() {
     const auto m = mla_weights(0x77320000u);
     Weights w;
     const auto p = glm::layer_name(3) + ".self_attn.";
-    const std::vector<std::string> in_names{p + "q_a_proj", p + "kv_a_proj_with_mqa",
-                                            p + "indexer.wk", p + "indexer.weights_proj"};
     const std::vector<std::string> resid_names{p + "q_b_proj", p + "indexer.wq_b"};
-    for (int i = 0; i < 4; ++i) insert(w, in_names[i], m.in[i]);
     for (int i = 0; i < 2; ++i) insert(w, resid_names[i], m.resid[i]);
     for (int rows = 1; rows <= proj::max_rows; ++rows) {
         const auto x = normal({rows, glm::hidden}, 0x77321000u + rows);
@@ -302,17 +299,12 @@ void mla() {
                             label.c_str(), (unsigned long long)stock_diffs);
             }
         }
-        // glm53 route: probe + bind on the Weights names.
-        // glm53 route: fused at one row, stock above it.
-        auto fused = glm::mla_projections_fused(w, x, in_names, 4, true);
+        // The singleton q_resid route uses the fused kernel only for one row.
+        auto fused = glm::mla_projections_fused(w, r, resid_names, 2);
         bool ok = true;
-        for (int i = 0; fused && i < 4; ++i) ok = ok && same((*fused)[i], w.linear(x, in_names[i]));
-        auto fused_r = glm::mla_projections_fused(w, r, resid_names, 2, false);
-        for (int i = 0; fused_r && i < 2; ++i) ok = ok && same((*fused_r)[i], w.linear(r, resid_names[i]));
-        check(ok && fused.has_value() == (rows == 1 && proj::multi_enabled(true)) &&
-                  fused_r.has_value() == (rows == 1 && proj::multi_enabled(false)),
-              "C2 glm53::mla_projections_fused" + at(rows) + " (in: " + (fused ? "fused" : "stock") +
-                  ", resid: " + (fused_r ? "fused" : "stock") + ")");
+        for (int i = 0; fused && i < 2; ++i) ok = ok && same((*fused)[i], w.linear(r, resid_names[i]));
+        check(ok && fused.has_value() == (rows == 1 && proj::multi_enabled()),
+              "C2 glm53::mla_projections_fused" + at(rows));
     }
 }
 
@@ -602,7 +594,7 @@ void bench_chain() {
                                                             chain(true, false, false, false, true)));
     record("chain C1+C2+C3 per token rows=1", ab_ms(chain(false, true, true, true, true),
                                                     chain(true, true, true, true, true)));
-    // The default profile: x projections stay stock (multi_default).
+    // The default profile keeps the singleton input projections on stock MLX.
     const auto profile = [&] {
         Array x = x0, r = r0, q = q0, o = o0;
         for (int l = 0; l < 3; ++l) x = depend(x, proj::gate_up(x, gates[l], ups[l]));
@@ -650,9 +642,9 @@ void quant_guard_and_edge_cases() {
         insert(w, p + "indexer.wq_b", wqb);
         const std::vector<std::string> resid_names{p + "q_b_proj", p + "indexer.wq_b"};
         const auto before_mq = proj::counts.multi[1];
-        const auto fused = glm::mla_projections_fused(w, r1, resid_names, 2, false);
-        const uint64_t expected_mq = proj::multi_enabled(false) ? 1u : 0u;
-        bool ok_mq = fused.has_value() == proj::multi_enabled(false) &&
+        const auto fused = glm::mla_projections_fused(w, r1, resid_names, 2);
+        const uint64_t expected_mq = proj::multi_enabled() ? 1u : 0u;
+        bool ok_mq = fused.has_value() == proj::multi_enabled() &&
             (proj::counts.multi[1] - before_mq) == expected_mq;
         if (fused) {
             ok_mq = ok_mq && memcmp_equal((*fused)[0], stock(r1, qb)) &&

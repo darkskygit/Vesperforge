@@ -58,7 +58,7 @@ void test_hc_sinkhorn_and_router_parity() {
 
         const int partitions = hc::stock_tree_partitions(rows);
         const auto written_ref = hc::expand(residual, out, post_in, comb_in, 0);
-        const auto scores_ref = hc::mix_scores(written_ref, fn, eps, partitions, true);
+        const auto scores_ref = hc::stock_tree_scores(written_ref, fn, eps);
         const auto col_scalar =
             hc::collapse(scores_ref, written_ref, scale, base, norm_weight, eps, 0, false);
         const auto col_fast =
@@ -73,9 +73,9 @@ void test_hc_sinkhorn_and_router_parity() {
               "collapse fast Sinkhorn differs from scalar reference");
 
         const auto chain_scalar = hc::chain(residual, out, post_in, comb_in, fn, scale, base,
-                                            norm_weight, eps, partitions, true, 0, 0, false);
+                                            norm_weight, eps, partitions, 0, 0, false);
         const auto chain_fast = hc::chain(residual, out, post_in, comb_in, fn, scale, base,
-                                          norm_weight, eps, partitions, true, 0, 0, true);
+                                          norm_weight, eps, partitions, 0, 0, true);
         mx::eval(chain_scalar.residual, chain_scalar.pre.branch, chain_scalar.pre.pre,
                  chain_scalar.pre.post, chain_scalar.pre.comb, chain_fast.residual,
                  chain_fast.pre.branch, chain_fast.pre.pre, chain_fast.pre.post,

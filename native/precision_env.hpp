@@ -35,7 +35,6 @@ inline Routing routing_from_env() {
     routing.gdn_decode_fused = on_if_one("VESPERFORGE_GDN_DECODE_FUSED");
     routing.gdn_prefill_prework = off_if_zero("VESPERFORGE_FLASH_GDN_PREFILL_PREWORK");
     routing.gdn_tb12 = off_if_zero("VESPERFORGE_FLASH_GDN_TB12");
-    routing.gdn_tb12_verify = on_if_one("VESPERFORGE_FLASH_GDN_TB12_VERIFY");
     routing.glm_decode_router = tristate("VESPERFORGE_GLM_DECODE_ROUTER");
     routing.glm_batch_routed_moe = tristate("VESPERFORGE_GLM_DECODE_BATCH_ROUTED_MOE");
     routing.glm_batch_shared_moe = tristate("VESPERFORGE_GLM_DECODE_BATCH_SHARED_MOE");

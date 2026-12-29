@@ -1059,7 +1059,7 @@ inline std::array<std::optional<Array>, 4> mla_pair_projections(
     const Weights& w, const Array& x, std::span<const std::string> names) {
     std::array<std::optional<Array>, 4> outputs;
     const int k = x.shape(-1);
-    if (!glm_proj::env_flag("VESPERFORGE_GLM_MLA_MULTI_QMV") ||
+    if (!glm_proj::multi_enabled() ||
         !glm_decode_profile::exact_fp32() || !glm_proj::input_ok(x, k)) {
         return outputs;
     }

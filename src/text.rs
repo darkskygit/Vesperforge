@@ -3192,8 +3192,6 @@ impl TextModel {
         let verify_conv_tail = crate::glm53::verify_conv_tail();
         let sparse_prefill_tiles = crate::glm53::sparse_prefill_tiles(width);
         let indexed_prefill = sparse_nax || crate::glm53::indexed_prefill(width);
-        let long_indexed_prefill =
-            sparse_nax || (indexed_prefill && crate::glm53::long_indexed_prefill());
         let kda_prefill_prework = crate::glm53::kda_prefill_prework(width);
         let pair_prefill_layers = crate::glm53::pair_prefill_layers(width);
         if sort_prefill || own_conv_tail || sparse_prefill_tiles > 1
@@ -3203,7 +3201,7 @@ impl TextModel {
                 vf_glm_model_prefill_options(
                     model.native.as_ptr(), sort_prefill, own_conv_tail, verify_conv_tail,
                     sparse_prefill_tiles, indexed_prefill, kda_prefill_prework, pair_prefill_layers,
-                    long_indexed_prefill, err, cap,
+                    sparse_nax, err, cap,
                 )
             })?;
         }

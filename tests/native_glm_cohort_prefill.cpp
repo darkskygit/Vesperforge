@@ -211,8 +211,8 @@ void test_hc() {
         // Probe (first eligible call) and the per-kernel identity.
         auto first = glm53::hyper_prefill_status(f.w, "hc0_", residual, f.norm);
         check(first && first->chain, "C2 chain probe failed");
-        const auto mode = chain_scores(rows);
-        check(mode.has_value(), "C2 chain route unavailable");
+        const auto partitions = chain_partitions(rows);
+        check(partitions.has_value(), "C2 chain route unavailable");
         const auto& on = status_slot();
         auto input = glm53::hyper_prefill_input(f.w, "hc0_", residual, f.norm, *first);
         auto out = branch(input.branch);
@@ -222,13 +222,13 @@ void test_hc() {
         const auto base = f.w.get("hc1_base");
         auto separate = [&] {
             auto y = expand(residual, out, input.post, input.comb, on.expand_mode);
-            auto s = invariant_scores(y, fn, glm53::eps);
+            auto s = prefill_scores(y, fn, glm53::eps);
             auto pre = collapse(s, y, scale, base, f.norm, glm53::eps, on.collapse_order);
             return std::pair{y, pre};
         };
         auto fused = [&] {
             return chain(residual, out, input.post, input.comb, fn, scale, base, f.norm,
-                         glm53::eps, mode->partitions, mode->stock_tree, on.expand_mode,
+                         glm53::eps, *partitions, on.expand_mode,
                          on.collapse_order);
         };
         auto [y, pre] = separate();
@@ -244,31 +244,10 @@ void test_hc() {
             auto r = fused();
             mx::eval(r.residual, r.pre.branch, r.pre.post, r.pre.comb);
         });
-        glm_hc_prefill::chain_threads = 512;
-        auto c512 = fused();
-        const int differences512 = count_differences(c512.residual, y) +
-            count_differences(c512.pre.branch, pre.branch) + count_differences(c512.pre.post, pre.post) +
-            count_differences(c512.pre.comb, pre.comb) + count_differences(c512.pre.pre, pre.pre);
-        const double chain512_ms = median_ms([&] {
-            auto r = fused();
-            mx::eval(r.residual, r.pre.branch, r.pre.post, r.pre.comb);
-        });
-        glm_hc_prefill::chain_threads = 256;
-        check(differences512 == 0, "C2 512-thread chain changed");
-        glm_hc_prefill::chain_tile_rows = 8;
-        auto c8 = fused();
-        const int differences8 = count_differences(c8.residual, y) +
-            count_differences(c8.pre.branch, pre.branch) + count_differences(c8.pre.post, pre.post) +
-            count_differences(c8.pre.comb, pre.comb) + count_differences(c8.pre.pre, pre.pre);
-        const double chain8_ms = median_ms([&] {
-            auto r = fused();
-            mx::eval(r.residual, r.pre.branch, r.pre.post, r.pre.comb);
-        });
-        glm_hc_prefill::chain_tile_rows = 16;
-        check(differences8 == 0, "C2 8-row chain changed");
-        std::cout << "C2 rows=" << rows << " partitions=" << mode->partitions
+        std::cout << "C2 rows=" << rows << " partitions=" << *partitions
                   << " differences=" << differences << " separate_ms=" << separate_ms
-                  << " chain_ms=" << chain_ms << " chain512_ms=" << chain512_ms << " chain_rows8_ms=" << chain8_ms << " saved_x89_ms=" << (separate_ms - chain_ms) * 89
+                  << " chain_ms=" << chain_ms
+                  << " saved_x89_ms=" << (separate_ms - chain_ms) * 89
                   << std::endl;
         check(differences == 0, "C2 chained site changed");
 

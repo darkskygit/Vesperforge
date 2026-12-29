@@ -397,18 +397,14 @@ void test_hc() {
         };
         const auto stock = [&] { return mx::matmul(normalize(residual, glm53::eps), mx::transpose(fn)); };
         const auto tree = [&] { return stock_tree_scores(residual, fn, glm53::eps); };
-        const auto invariant = [&] { return fixed_tree_scores(residual, fn, glm53::eps); };
         auto expected = baseline();
         mx::eval(expected);
         const int tree_diff = count_differences(tree(), expected);
-        const int invariant_diff = count_differences(invariant(), expected);
         const double stock_ms = median_ms([&] { mx::eval(stock()); });
         const double tree_ms = median_ms([&] { mx::eval(tree()); });
-        const double invariant_ms = median_ms([&] { mx::eval(invariant()); });
         std::cout << "B4 rows=" << rows << " partitions=" << stock_tree_partitions(rows)
-                  << " tree_differences=" << tree_diff << " invariant_differences=" << invariant_diff
-                  << " stock_ms=" << stock_ms << " tree_ms=" << tree_ms
-                  << " invariant_ms=" << invariant_ms << std::endl;
+                  << " tree_differences=" << tree_diff
+                  << " stock_ms=" << stock_ms << " tree_ms=" << tree_ms << std::endl;
         check(tree_diff == 0, "B4 exact FP32 mix scores changed");
         // Check the normal HC entry, including collapse and expansion.
         if (rows == 67) {

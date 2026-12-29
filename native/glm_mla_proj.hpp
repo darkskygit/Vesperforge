@@ -28,8 +28,7 @@
 //
 // Switches (unset = on unless noted):
 //   VESPERFORGE_GLM_DENSE_FUSED=0      stock gate/up QMVs and MLX clamped SwiGLU
-//   VESPERFORGE_GLM_MLA_MULTI_QMV=0|1  0 stock MLA input and q_resid QMVs, 1 both fused;
-//                                      unset: q_resid fused, inputs stock (multi_default)
+//   VESPERFORGE_GLM_MLA_MULTI_QMV=0  stock singleton q_resid and batched MLA QMVs
 //   VESPERFORGE_GLM_MLA_HEAD_QMV=0|1   0 stock both head contractions, 1 both fused;
 //                                      unset: the directions measured faster (head_default)
 
@@ -97,19 +96,8 @@ inline bool gate_up_enabled() {
     static const bool on = env_flag("VESPERFORGE_GLM_DENSE_FUSED");
     return on;
 }
-// C2 sides: {x projections (q_a | kv_a | wk | weights_proj), q_resid projections
-// (q_b | wq_b)}. Unset runs the sides measured no slower than stock in a dependent
-// 11-layer decode chain on M5 Max (multi_default); 1 runs both, 0 neither.
-inline constexpr std::array<bool, 2> multi_default{false, true};
-inline bool multi_enabled(bool input_side) {
-    const auto* setting = std::getenv("VESPERFORGE_GLM_MLA_MULTI_QMV");
-    if (setting && std::string_view(setting) == "0") {
-        return false;
-    }
-    if (setting && std::string_view(setting) == "1") {
-        return true;
-    }
-    return multi_default[input_side ? 0 : 1];
+inline bool multi_enabled() {
+    return env_flag("VESPERFORGE_GLM_MLA_MULTI_QMV");
 }
 
 // Directions of the head contraction that run fused when the switch is unset:

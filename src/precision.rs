@@ -129,7 +129,6 @@ impl Plan {
     pub const C_TF32_PREFILL: Self = Self(1 << 0);
     pub const C_QWEN_WIDE_M4: Self = Self(1 << 1);
     pub const C_FLASH_WIDE_QMV: Self = Self(1 << 2);
-    pub const C_GLM_INDEXED_NAX_LONG: Self = Self(1 << 3);
     pub const C_BAILING_PREFILL: Self = Self(1 << 5);
     pub const C_ERNIE55_PREFILL: Self = Self(1 << 6);
     pub const C_QWEN_DFLASH_QMM: Self = Self(1 << 7);
@@ -176,7 +175,6 @@ impl Plan {
     /// Knobs that act only in prefill. Decode ignores them, so they never block MTP.
     pub const PREFILL_ONLY: Self = Self(
         Self::C_TF32_PREFILL.0
-            | Self::C_GLM_INDEXED_NAX_LONG.0
             | Self::C_BAILING_PREFILL.0
             | Self::C_ERNIE55_PREFILL.0
             | Self::C_DS41_PREFILL.0
@@ -193,11 +191,10 @@ impl Plan {
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 17] = [
+    pub const KNOWN: [(Self, &'static str); 16] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
-        (Self::C_GLM_INDEXED_NAX_LONG, "C_GLM_INDEXED_NAX_LONG"),
         (Self::C_BAILING_PREFILL, "C_BAILING_PREFILL"),
         (Self::C_ERNIE55_PREFILL, "C_ERNIE55_PREFILL"),
         (Self::C_QWEN_DFLASH_QMM, "C_QWEN_DFLASH_QMM"),
@@ -697,8 +694,6 @@ pub struct KernelRouting {
     pub gdn_prefill_prework: Override,
     /// `VESPERFORGE_FLASH_GDN_TB12`: off only for "0".
     pub gdn_tb12: Override,
-    /// `VESPERFORGE_FLASH_GDN_TB12_VERIFY`: on only for "1".
-    pub gdn_tb12_verify: Override,
     /// `VESPERFORGE_GLM_DECODE_ROUTER`: "0" disables, "1" enables every width.
     pub glm_decode_router: Override,
     /// `VESPERFORGE_GLM_DECODE_BATCH_ROUTED_MOE`.
@@ -730,12 +725,6 @@ impl KernelRouting {
     /// Parse variables through `lookup`, which returns a variable's value when it is set.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         use Override::{Automatic, Disabled, Enabled};
-        // Only "1" turns the route on. Unset keeps the default (off).
-        let on_if_one = |name: &str| match lookup(name).as_deref() {
-            None => Automatic,
-            Some("1") => Enabled,
-            Some(_) => Disabled,
-        };
         // Only "0" turns the route off. Unset keeps the default (on).
         let off_if_zero = |name: &str| match lookup(name).as_deref() {
             None => Automatic,
@@ -758,7 +747,6 @@ impl KernelRouting {
             },
             gdn_prefill_prework: off_if_zero("VESPERFORGE_FLASH_GDN_PREFILL_PREWORK"),
             gdn_tb12: off_if_zero("VESPERFORGE_FLASH_GDN_TB12"),
-            gdn_tb12_verify: on_if_one("VESPERFORGE_FLASH_GDN_TB12_VERIFY"),
             glm_decode_router: tristate("VESPERFORGE_GLM_DECODE_ROUTER"),
             glm_batch_routed_moe: tristate("VESPERFORGE_GLM_DECODE_BATCH_ROUTED_MOE"),
             glm_batch_shared_moe: tristate("VESPERFORGE_GLM_DECODE_BATCH_SHARED_MOE"),
@@ -912,7 +900,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 17);
+        assert_eq!(Plan::KNOWN.len(), 16);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -1295,8 +1283,8 @@ mod tests {
             }
         }
 
-        let glm = Plan::C_GLM_INDEXED_NAX_LONG | Plan::C_TF32_PREFILL;
-        for plan in [Plan::C_GLM_INDEXED_NAX_LONG, Plan::C_TF32_PREFILL, glm, Plan::PREFILL_ONLY] {
+        let glm = Plan::C_TF32_PREFILL;
+        for plan in [glm, Plan::PREFILL_ONLY] {
             assert!(plan.allows_mtp(ModelKind::Glm53), "{plan:?}");
             assert!(!plan.for_decode().intersects(Plan::PREFILL_ONLY), "{plan:?}");
             let lossy = plan | Plan::C_FLASH_WIDE_QMV;
@@ -1471,7 +1459,6 @@ mod tests {
         assert_eq!(env(&[("VESPERFORGE_FLASH_GDN_TB12", "0")]).gdn_tb12, Disabled);
         assert_eq!(env(&[("VESPERFORGE_FLASH_GDN_TB12", "2")]).gdn_tb12, Enabled);
         assert_eq!(env(&[("VESPERFORGE_FLASH_GDN_PREFILL_PREWORK", "0")]).gdn_prefill_prework, Disabled);
-        assert_eq!(env(&[("VESPERFORGE_FLASH_GDN_TB12_VERIFY", "1")]).gdn_tb12_verify, Enabled);
         assert_eq!(env(&[("VESPERFORGE_GLM_HC_MIX", "maybe")]).glm_hc_mix, Automatic);
         assert_eq!(env(&[("VESPERFORGE_GLM_DECODE_ROUTER", "0")]).glm_decode_router, Disabled);
         assert_eq!(env(&[("VESPERFORGE_GLM_HC_MIX_BATCH", "1")]).glm_hc_mix_batch, Enabled);
@@ -1485,7 +1472,7 @@ mod tests {
 
     #[test]
     fn ffi_layouts_match_the_native_headers() {
-        assert_eq!(std::mem::size_of::<KernelRouting>(), 16);
+        assert_eq!(std::mem::size_of::<KernelRouting>(), 15);
         assert_eq!(std::mem::align_of::<KernelRouting>(), 1);
         assert_eq!(std::mem::size_of::<VfHealth>(), 16);
         assert_eq!(std::mem::align_of::<VfHealth>(), 4);

@@ -1433,7 +1433,7 @@ unsafe extern "C" {
     fn vf_flash_kv_reuse_count() -> u64;
     fn vf_flash_prefill_layer_eval_count() -> u64;
     fn vf_flash_prefill_pipeline_counts(out: *mut u64);
-    fn vf_flash_gdn_tb12_counts(out: *mut u64);
+    fn vf_flash_gdn_tb12_count() -> u64;
     fn vf_flash_gdn_prefill_prework_count() -> u64;
     fn vf_flash_qsa_indexed_decode_count() -> u64;
     fn vf_flash_prefill_gate_up_usage(out: *mut u64);
@@ -4388,8 +4388,6 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     unsafe { vf_flash_qsa_counts(qsa.as_mut_ptr()) };
     let mut pipeline = [0u64; 3];
     unsafe { vf_flash_prefill_pipeline_counts(pipeline.as_mut_ptr()) };
-    let mut tb12 = [0u64; 6];
-    unsafe { vf_flash_gdn_tb12_counts(tb12.as_mut_ptr()) };
     let mut qwen_attention = [0u64; 2];
     unsafe { vf_qwen27_shared_attention_counts(qwen_attention.as_mut_ptr()) };
     let mut row_exact = [0u64; 5];
@@ -4461,7 +4459,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
         summary["m1_cache_restored_bytes"] = json!(limit);
     }
     summary["prefill_pipeline"] = json!(pipeline);
-    summary["gdn_tb12"] = json!(tb12);
+    summary["gdn_tb12_calls"] = json!(unsafe { vf_flash_gdn_tb12_count() });
     summary["gdn_prefill_prework_calls"] = json!(unsafe { vf_flash_gdn_prefill_prework_count() });
     summary["qsa_indexed_decode_calls"] = json!(unsafe { vf_flash_qsa_indexed_decode_count() });
     let mut flash_mtp = [0u64; 10];
@@ -4538,23 +4536,23 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
         }
         summary["retired_releases"] = Value::Object(releases);
     }
-    let mut batch_kernels = [0u64; 18];
+    let mut batch_kernels = [0u64; 17];
     unsafe { vf_batch_kernel_counts(batch_kernels.as_mut_ptr()) };
     summary["batch_kernels"] = json!({
         "glm_hc_prefill": {
             "calls": batch_kernels[0], "rows": batch_kernels[1], "normalize": batch_kernels[2],
-            "collapse": batch_kernels[3], "expand": batch_kernels[4], "invariant": batch_kernels[5],
+            "collapse": batch_kernels[3], "expand": batch_kernels[4],
         },
         "glm_kda_prefill": {
-            "launches": batch_kernels[6], "lanes": batch_kernels[7], "rows": batch_kernels[8],
-            "merged_segments": batch_kernels[9], "fallback_lanes": batch_kernels[10],
+            "launches": batch_kernels[5], "lanes": batch_kernels[6], "rows": batch_kernels[7],
+            "merged_segments": batch_kernels[8], "fallback_lanes": batch_kernels[9],
         },
         "glm_fast_select": {
-            "probes": batch_kernels[11], "disabled": batch_kernels[12], "calls": batch_kernels[13],
+            "probes": batch_kernels[10], "disabled": batch_kernels[11], "calls": batch_kernels[12],
         },
         "flash_moe_epilogue": {
-            "probe_passed": batch_kernels[14], "route_map_calls": batch_kernels[15],
-            "combine_calls": batch_kernels[16], "routed_rows": batch_kernels[17],
+            "probe_passed": batch_kernels[13], "route_map_calls": batch_kernels[14],
+            "combine_calls": batch_kernels[15], "routed_rows": batch_kernels[16],
         },
     });
     let mut fused_kernels = [0u64; 12];

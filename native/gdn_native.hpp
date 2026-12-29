@@ -10,7 +10,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <cstdlib>
 #include <mutex>
 #include <string_view>
@@ -46,16 +45,7 @@ inline bool decode_enabled() {
     return precision::current().gdn_decode_fused();
 }
 
-struct Tb12Counts {
-    uint64_t calls = 0;
-    uint64_t checked = 0;
-    uint64_t output_values = 0;
-    uint64_t state_values = 0;
-    uint64_t output_mismatches = 0;
-    uint64_t state_mismatches = 0;
-};
-
-inline thread_local Tb12Counts tb12_counts;
+inline thread_local uint64_t tb12_calls = 0;
 
 inline bool prefill_prework_enabled() {
     return precision::current().gdn_prefill_prework();
@@ -73,10 +63,6 @@ inline bool prefill_prework_vec_enabled() {
 
 inline bool tb12_enabled() {
     return precision::current().gdn_tb12();
-}
-
-inline bool tb12_verify() {
-    return precision::current().gdn_tb12_verify();
 }
 
 inline mx::Shape recurrent_shape(int hv = value_heads) {
@@ -105,7 +91,7 @@ inline std::vector<Array> tb12(const Array& q, const Array& k, const Array& v,
         "vesperforge_gdn_prefill_tb12",
         {"q", "k", "v", "decay", "beta", "initial", "steps_buf"}, {"output", "next"},
         std::string("const int steps = steps_buf[0];\n") + metal::tb12);
-    ++tb12_counts.calls;
+    ++tb12_calls;
     const int hv = v.shape(2);
     const std::array<int32_t, 8> steps{q.shape(1)};
     return kernel({q, k, v, decay, beta, initial, Array(steps.data(), {8}, mx::int32)},
@@ -113,32 +99,6 @@ inline std::vector<Array> tb12(const Array& q, const Array& k, const Array& v,
                   {128 * (dim / 16), hv, 1}, {128, 1, 1},
                   {{"T", q.dtype()}, {"KeyHeads", key_heads}, {"ValueHeads", hv}},
                   std::nullopt, false, {});
-}
-
-inline uint64_t tb12_mismatches(const Array& expected, const Array& actual) {
-    const auto* lhs = expected.data<uint8_t>();
-    const auto* rhs = actual.data<uint8_t>();
-    if (std::memcmp(lhs, rhs, expected.nbytes()) == 0) {
-        return 0;
-    }
-    uint64_t count = 0;
-    const auto item = expected.itemsize();
-    for (size_t offset = 0; offset < expected.nbytes(); offset += item) {
-        count += std::memcmp(lhs + offset, rhs + offset, item) != 0;
-    }
-    return count;
-}
-
-inline bool check_tb12(const std::vector<Array>& expected, const std::vector<Array>& actual) {
-    mx::eval(expected[0], expected[1], actual[0], actual[1]);
-    const auto output_mismatches = tb12_mismatches(expected[0], actual[0]);
-    const auto state_mismatches = tb12_mismatches(expected[1], actual[1]);
-    ++tb12_counts.checked;
-    tb12_counts.output_values += expected[0].size();
-    tb12_counts.state_values += expected[1].size();
-    tb12_counts.output_mismatches += output_mismatches;
-    tb12_counts.state_mismatches += state_mismatches;
-    return output_mismatches == 0 && state_mismatches == 0;
 }
 
 inline std::vector<std::pair<std::string, mx::fast::TemplateArg>> geometry(

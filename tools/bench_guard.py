@@ -343,7 +343,6 @@ KNOWN_PLAN_BITS: dict[str, int] = {
     "C_TF32_PREFILL": 1 << 0,
     "C_QWEN_WIDE_M4": 1 << 1,
     "C_FLASH_WIDE_QMV": 1 << 2,
-    "C_GLM_INDEXED_NAX_LONG": 1 << 3,
     "C_BAILING_PREFILL": 1 << 5,
     "C_ERNIE55_PREFILL": 1 << 6,
     "C_QWEN_DFLASH_QMM": 1 << 7,

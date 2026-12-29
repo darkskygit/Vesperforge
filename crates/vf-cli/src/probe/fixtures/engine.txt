@@ -429,7 +429,6 @@ impl Plan {
     pub const C_TF32_PREFILL: Self = Self(1 << 0);
     pub const C_QWEN_WIDE_M4: Self = Self(1 << 1);
     pub const C_FLASH_WIDE_QMV: Self = Self(1 << 2);
-    pub const C_GLM_INDEXED_NAX_LONG: Self = Self(1 << 3);
     pub const C_MOSS_D1C: Self = Self(1 << 4);
     pub const C_BAILING_PREFILL: Self = Self(1 << 5);
     pub const C_ERNIE55_PREFILL: Self = Self(1 << 6);
@@ -467,11 +466,10 @@ impl Plan {
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 16] = [
+    pub const KNOWN: [(Self, &'static str); 15] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
-        (Self::C_GLM_INDEXED_NAX_LONG, "C_GLM_INDEXED_NAX_LONG"),
         (Self::C_MOSS_D1C, "C_MOSS_D1C"),
         (Self::C_BAILING_PREFILL, "C_BAILING_PREFILL"),
         (Self::C_ERNIE55_PREFILL, "C_ERNIE55_PREFILL"),
@@ -920,8 +918,6 @@ pub struct KernelRouting {
     pub gdn_prefill_prework: Override,
     /// `VESPERFORGE_FLASH_GDN_TB12`: off only for "0".
     pub gdn_tb12: Override,
-    /// `VESPERFORGE_FLASH_GDN_TB12_VERIFY`: on only for "1".
-    pub gdn_tb12_verify: Override,
     /// `VESPERFORGE_GLM_DECODE_ROUTER`: "0" disables, "1" enables every width.
     pub glm_decode_router: Override,
     /// `VESPERFORGE_GLM_DECODE_BATCH_ROUTED_MOE`.
@@ -953,12 +949,6 @@ impl KernelRouting {
     /// Parse variables through `lookup`, which returns a variable's value when it is set.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         use Override::{Automatic, Disabled, Enabled};
-        // Only "1" turns the route on. Unset keeps the default (off).
-        let on_if_one = |name: &str| match lookup(name).as_deref() {
-            None => Automatic,
-            Some("1") => Enabled,
-            Some(_) => Disabled,
-        };
         // Only "0" turns the route off. Unset keeps the default (on).
         let off_if_zero = |name: &str| match lookup(name).as_deref() {
             None => Automatic,
@@ -981,7 +971,6 @@ impl KernelRouting {
             },
             gdn_prefill_prework: off_if_zero("VESPERFORGE_FLASH_GDN_PREFILL_PREWORK"),
             gdn_tb12: off_if_zero("VESPERFORGE_FLASH_GDN_TB12"),
-            gdn_tb12_verify: on_if_one("VESPERFORGE_FLASH_GDN_TB12_VERIFY"),
             glm_decode_router: tristate("VESPERFORGE_GLM_DECODE_ROUTER"),
             glm_batch_routed_moe: tristate("VESPERFORGE_GLM_DECODE_BATCH_ROUTED_MOE"),
             glm_batch_shared_moe: tristate("VESPERFORGE_GLM_DECODE_BATCH_SHARED_MOE"),

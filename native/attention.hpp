@@ -559,14 +559,7 @@ inline std::vector<Array> delta_scan(const Array& q, const Array& k, const Array
     if (!tb12 || !gdn::tb12_eligible(q, k, v, decay, beta, initial)) {
         return reference();
     }
-    auto candidate = gdn::tb12(q, k, v, decay, beta, initial);
-    if (gdn::tb12_verify()) {
-        auto stock = reference();
-        if (!gdn::check_tb12(stock, candidate)) {
-            return stock;
-        }
-    }
-    return candidate;
+    return gdn::tb12(q, k, v, decay, beta, initial);
 }
 
 inline bool own_prefill_tails() {

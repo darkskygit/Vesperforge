@@ -103,15 +103,7 @@ pub(crate) fn own_conv_tail(width: usize) -> bool {
 }
 
 pub(crate) fn indexed_prefill(width: usize) -> bool {
-    (width == 1024 || width == 2048)
-        && flag(
-            "VESPERFORGE_GLM_PREFILL_INDEXED_NAX",
-            long_indexed_prefill(),
-        )
-}
-
-pub(crate) fn long_indexed_prefill() -> bool {
-    flag("VESPERFORGE_GLM_PREFILL_INDEXED_NAX_LONG", false)
+    (width == 1024 || width == 2048) && flag("VESPERFORGE_GLM_PREFILL_INDEXED_NAX", false)
 }
 
 pub(crate) fn kda_prefill_prework(width: usize) -> bool {
@@ -146,7 +138,6 @@ fn sparse_tile_group_requires_screened_width_and_bound() {
         assert!(kda_prefill_prework(width));
         assert!(pair_prefill_layers(width));
     }
-    assert!(!long_indexed_prefill());
     assert_eq!(sparse_tile_group(256, Some("4")), 1);
     assert!(!kda_prefill_prework(256));
     assert!(!pair_prefill_layers(256));

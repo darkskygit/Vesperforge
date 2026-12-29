@@ -1487,13 +1487,13 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
                 ", NAX rows %" PRIu64 ", portable rows %" PRIu64 ", HC-v2 %" PRIu64 ", PLE packed %" PRIu64
                 ", gate/up %" PRIu64 ", epilogue %" PRIu64 ", HC bulk %" PRIu64 "\n",
                 moe[0], vf_flash_gdn_decode_count(), vf_flash_gdn_prefill_prework_count(),
-                vf::gdn::tb12_counts.calls, vf_flash_qk_prep_count(), vf_flash_qsa_indexed_decode_count(),
+                vf::gdn::tb12_calls, vf_flash_qk_prep_count(), vf_flash_qsa_indexed_decode_count(),
                 singleton[0], qsa[2], qsa[1], hc[0], vf_flash_ple_packed_count(),
                 vf::flash_prefill_moe::usage.calls, vf::flash_moe_epilogue::usage.combine_calls,
                 vf::flash_hc_bulk::norm_calls);
     if (fused) {
         CHECK(moe[0] > 0 && vf_flash_gdn_decode_count() > 0 && vf_flash_gdn_prefill_prework_count() > 0 &&
-              vf::gdn::tb12_counts.calls > 0 && vf_flash_qk_prep_count() > 0 && singleton[0] > 0 &&
+              vf::gdn::tb12_calls > 0 && vf_flash_qk_prep_count() > 0 && singleton[0] > 0 &&
               vf_flash_ple_packed_count() > 0 && vf::flash_moe_epilogue::usage.combine_calls > 0,
               "a fused route was not taken");
     } else {
@@ -1501,7 +1501,7 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
         // draft, one per verification for the predicted draft and one more when a rejected step
         // drafts again. Trunk MoE layers stay on the stock gathered QMM here.
         CHECK(moe[0] <= 2 * mtp_stats[1] - mtp_stats[2] + 1 && vf_flash_gdn_decode_count() == 0 && vf_flash_gdn_prefill_prework_count() == 0 &&
-              vf::gdn::tb12_counts.calls == 0 && vf_flash_qk_prep_count() == 0 && singleton[0] == 0 &&
+              vf::gdn::tb12_calls == 0 && vf_flash_qk_prep_count() == 0 && singleton[0] == 0 &&
               vf_flash_qsa_indexed_decode_count() == 0 && hc[0] == 0 && qsa[2] == 0 &&
               vf::flash_prefill_moe::usage.calls == 0 && vf::flash_prefill_seg::usage.calls == 0 &&
               vf::flash_moe_epilogue::usage.combine_calls == 0,

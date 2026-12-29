@@ -500,15 +500,14 @@ inline bool merged_mla_supported(const Parameters& params, const Cache& cache, m
         cache.pools.active().dtype() != dtype) {
         return false;
     }
-    const bool plan_nax_long = precision::current().has(precision::c_glm_indexed_nax_long);
-    if (!params.indexed_prefill && !plan_nax_long) {
+    if (!params.indexed_prefill) {
         return false;
     }
     const int tail = cache.keys_tail ? cache.keys_tail->shape(0) : 0;
     if (cache.pools.size() * pool_width + tail != cache.latent.size()) {
         return false;
     }
-    return merged_mla_rows(cache.latent.size(), run, params.long_indexed_prefill || plan_nax_long);
+    return merged_mla_rows(cache.latent.size(), run, params.long_indexed_prefill);
 }
 
 inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x,
@@ -947,8 +946,8 @@ inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state
             if (!hyper_prefill_status(w, prefix, residual, norm)) {
                 continue;
             }
-            const auto mode = glm_hc_prefill::chain_scores(rows);
-            if (!mode || !glm_hc_prefill::weights_supported(w.get(prefix + "fn"), w.get(prefix + "scale"),
+            const auto partitions = glm_hc_prefill::chain_partitions(rows);
+            if (!partitions || !glm_hc_prefill::weights_supported(w.get(prefix + "fn"), w.get(prefix + "scale"),
                                                            w.get(prefix + "base"))) {
                 continue;
             }
@@ -957,7 +956,7 @@ inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state
                 residual, normal({rows, hidden}, 2, 1.f, mx::bfloat16),
                 mx::full({rows, streams}, 0.5f), mx::full({rows, streams, streams}, 0.25f),
                 w.get(prefix + "fn"), fp32(w.get(prefix + "scale")), fp32(w.get(prefix + "base")),
-                norm, eps, mode->partitions, mode->stock_tree, on.expand_mode, on.collapse_order);
+                norm, eps, *partitions, on.expand_mode, on.collapse_order);
             mx::eval(site.residual, site.pre.branch, site.pre.post, site.pre.comb);
         }
         // Routed MoE (and its route maps) at a full cohort.

@@ -27,7 +27,6 @@ inline constexpr Plan exact = 0;
 inline constexpr Plan c_tf32_prefill = 1u << 0;
 inline constexpr Plan c_qwen_wide_m4 = 1u << 1;
 inline constexpr Plan c_flash_wide_qmv = 1u << 2;
-inline constexpr Plan c_glm_indexed_nax_long = 1u << 3;
 inline constexpr Plan c_bailing_prefill = 1u << 5;
 inline constexpr Plan c_ernie55_prefill = 1u << 6;
 inline constexpr Plan c_qwen_dflash_qmm = 1u << 7;
@@ -52,10 +51,10 @@ inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan fast_mask = 0x7100'0000u;
 inline constexpr Plan decode_only = w_mask | c_qwen_wide_m4 | c_flash_wide_qmv |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_verify_nax_qmv_g32 | ds41_decode_nax;
-inline constexpr Plan prefill_only = c_tf32_prefill | c_glm_indexed_nax_long | c_bailing_prefill |
+inline constexpr Plan prefill_only = c_tf32_prefill | c_bailing_prefill |
     c_ernie55_prefill | c_ds41_prefill | k_ds41_prefill_int8;
 inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv |
-    c_glm_indexed_nax_long | c_bailing_prefill | c_ernie55_prefill |
+    c_bailing_prefill | c_ernie55_prefill |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
     c_verify_nax_qmv_g32 | ds41_decode_nax |
     k_ds41_prefill_int8 |
@@ -86,10 +85,9 @@ inline constexpr Plan for_phase(Plan plan, Phase phase) {
     return phase == Phase::prefill ? plan & ~decode_only : plan & ~prefill_only;
 }
 static_assert((prefill_only & decode_only) == 0);
-static_assert(for_phase(c_tf32_prefill | c_glm_indexed_nax_long, Phase::prefill) ==
-              (c_tf32_prefill | c_glm_indexed_nax_long));
-static_assert(for_phase(c_tf32_prefill | c_glm_indexed_nax_long, Phase::decode) == exact);
-static_assert(for_phase(c_tf32_prefill | c_glm_indexed_nax_long | c_flash_wide_qmv, Phase::decode) == c_flash_wide_qmv);
+static_assert(for_phase(c_tf32_prefill, Phase::prefill) == c_tf32_prefill);
+static_assert(for_phase(c_tf32_prefill, Phase::decode) == exact);
+static_assert(for_phase(c_tf32_prefill | c_flash_wide_qmv, Phase::decode) == c_flash_wide_qmv);
 static_assert(for_phase(k_ds41_prefill_int8, Phase::prefill) == k_ds41_prefill_int8);
 static_assert(for_phase(k_ds41_prefill_int8, Phase::decode) == exact);
 static_assert(for_phase(ds41_prefill_nax, Phase::prefill) == ds41_prefill_nax);
@@ -104,7 +102,6 @@ struct Routing {
     Override gdn_decode_fused = Override::automatic;     // default on
     Override gdn_prefill_prework = Override::automatic;  // default on
     Override gdn_tb12 = Override::automatic;             // default on
-    Override gdn_tb12_verify = Override::automatic;      // default off
     Override glm_decode_router = Override::automatic;
     Override glm_batch_routed_moe = Override::automatic;
     Override glm_batch_shared_moe = Override::automatic;
@@ -116,7 +113,7 @@ struct Routing {
     Override glm_decode_moe_v2 = Override::automatic;  // default on after its live probe
     uint8_t reserved[2] = {};
 };
-static_assert(sizeof(Routing) == 16 && alignof(Routing) == 1);
+static_assert(sizeof(Routing) == 15 && alignof(Routing) == 1);
 
 inline constexpr bool on(Override value, bool fallback) {
     return value == Override::automatic ? fallback : value == Override::enabled;
@@ -156,7 +153,6 @@ struct Context {
     bool gdn_decode_fused() const { return on(routing.gdn_decode_fused, true); }
     bool gdn_prefill_prework() const { return on(routing.gdn_prefill_prework, true); }
     bool gdn_tb12() const { return on(routing.gdn_tb12, true); }
-    bool gdn_tb12_verify() const { return on(routing.gdn_tb12_verify, false); }
 
     // GLM keeps exact FP32 selector arithmetic unless MLX TF32 was requested explicitly or
     // a certified plan enables TF32 for prefill.

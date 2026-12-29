@@ -401,7 +401,7 @@ fn worker_document(path: PathBuf) -> Value {
             "scope":"run", "counts":projection(totals, &[
                 "qsa_rows","qsa_selector_calls","qsa_indexed_decode_calls","batch_kernels","fused_kernels",
                 "glm_prefill","glm_decode_route_policy","glm_batch","dsv41_indexer_shards",
-                "dsv41_nax_sparse_prefill_calls","flash_moe_routes","ple_stream","gdn_tb12",
+                "dsv41_nax_sparse_prefill_calls","flash_moe_routes","ple_stream","gdn_tb12_calls",
                 "qwen27_stock_m4_layers","precision","prefill_pipeline"
             ])
         },

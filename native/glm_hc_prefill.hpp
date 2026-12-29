@@ -21,10 +21,6 @@
 //   expand    : comb^T . residual as one zero-padded 8x8 FP32 simdgroup product
 //               (the steel GEMM operand placement for K = 4), then a separately
 //               rounded post * branch product, one add and one BF16 cast.
-// The invariant arm (VESPERFORGE_GLM_HC_PREFILL_INVARIANT=1) replaces the 24 mix
-// GEMM by an in-kernel sum over 32 fixed 512-wide K slices: results do not
-// depend on the chunk length or the cohort layout but differ from master by
-// a few ULP in the scores, so it needs the teacher-logit and answer gates.
 //
 // Each component passes a one-time bit-exact probe on its own GPU stream
 // against the stock operators on synthetic inputs with the real layer
@@ -61,7 +57,7 @@ inline constexpr int hidden = 4096;
 inline constexpr int width = streams * hidden;
 inline constexpr int mixes = streams * (streams + 2);
 inline constexpr int min_rows = 64;
-inline constexpr int invariant_rows = 8;
+inline constexpr int mix_tile_rows = 8;
 
 struct Pre {
     Array branch; // [rows, 4096] BF16
@@ -75,14 +71,12 @@ struct Status {
     bool normalize = false;
     bool collapse = false;
     bool expand = false;
-    bool invariant = false; // fused mix route used by glm53::hyper_prefill
     bool stock_tree = false;
-    bool fixed_tree = false;
     int collapse_order = 0; // 0: sequential four-stream sum, 1: pairwise (two y lanes)
     int expand_mode = 0;    // 0: 8x8 simdgroup product, 1: sequential scalar sum
     bool chain = false;     // expand + next site's scores + collapse in one kernel
     bool fast_sinkhorn = false; // 16-lane SIMD Sinkhorn verified bit-exact
-    bool any() const { return normalize || collapse || expand || invariant; }
+    bool any() const { return normalize || collapse || expand || stock_tree; }
 };
 
 inline Status& status_slot();
@@ -93,7 +87,6 @@ struct Counts {
     uint64_t normalize = 0;
     uint64_t collapse = 0;
     uint64_t expand = 0;
-    uint64_t invariant = 0;
     uint64_t stock_tree = 0;
     uint64_t chain = 0;
 };
@@ -116,7 +109,6 @@ inline bool env_flag(const char* name, bool default_value) {
 
 inline bool requested() { return env_flag("VESPERFORGE_GLM_HC_PREFILL", true); }
 inline bool chain_requested() { return env_flag("VESPERFORGE_GLM_HC_PREFILL_CHAIN", true); }
-inline bool invariant_requested() { return env_flag("VESPERFORGE_GLM_HC_PREFILL_INVARIANT", false); }
 inline bool fast_sinkhorn_requested() { return env_flag("VESPERFORGE_GLM_HC_FAST_SINKHORN", true); }
 
 inline bool eligible(const Array& residual, const Array& norm_weight) {
@@ -454,9 +446,9 @@ inline Array expand(const Array& residual, const Array& out, const Array& post,
 // accumulates one K partition for an 8-row tile, then folds the partials
 // in partition order.
 inline Array mix_scores(const Array& residual, const Array& fn, float eps,
-                        int partitions, bool stock_tree) {
+                        int partitions) {
     static const auto kernel = vf::metal_kernel(
-        "vf_glm53_hc_prefill_invariant_mix", {"x", "fn", "eps", "n_rows"}, {"scores"},
+        "vf_glm53_hc_prefill_stock_mix", {"x", "fn", "eps", "n_rows"}, {"scores"},
         R"metal(
         constexpr uint K = 16384;
         constexpr uint MIX = 24;
@@ -528,8 +520,8 @@ inline Array mix_scores(const Array& residual, const Array& fn, float eps,
             const uint m = tid / MIX;
             const uint j = tid % MIX;
             if (row0 + m < nrows) {
-                float total = STOCK ? 0.0f : part[0][m][j];
-                for (uint q = STOCK ? 0u : 1u; q < PARTS; ++q) total += part[q][m][j];
+                float total = 0.0f;
+                for (uint q = 0u; q < PARTS; ++q) total += part[q][m][j];
                 scores[size_t(row0 + m) * MIX + j] = total;
             }
         }
@@ -539,10 +531,10 @@ inline Array mix_scores(const Array& residual, const Array& fn, float eps,
         #include <metal_simdgroup_matrix>
         )metal");
     const int rows = residual.shape(0);
-    const int groups = (rows + invariant_rows - 1) / invariant_rows;
+    const int groups = (rows + mix_tile_rows - 1) / mix_tile_rows;
     return kernel({mx::reshape(residual, {rows, width}), fn, scalar(eps), Array(rows)},
                   {{rows, mixes}}, {mx::float32}, {1024 * groups, 1, 1}, {1024, 1, 1},
-                  {{"T", residual.dtype()}, {"PARTS", partitions}, {"STOCK", stock_tree}},
+                  {{"T", residual.dtype()}, {"PARTS", partitions}},
                   std::nullopt, false, {})[0];
 }
 
@@ -559,27 +551,12 @@ struct Chain {
     Pre pre;
 };
 
-inline int chain_tile_rows = [] {
-    const auto* value = std::getenv("VESPERFORGE_GLM_HC_PREFILL_CHAIN_ROWS");
-    return value && std::string_view(value) == "8" ? 8 : 16;
-}();
-
-inline int chain_threads = [] {
-    const auto* value = std::getenv("VESPERFORGE_GLM_HC_PREFILL_CHAIN_THREADS");
-    return value && std::string_view(value) == "512" ? 512 : 256;
-}();
-
-inline bool chain_fused_squares = [] {
-    const auto* value = std::getenv("VESPERFORGE_GLM_HC_PREFILL_CHAIN_FUSED_SQ");
-    return !(value && std::string_view(value) == "0");
-}();
-
 inline Chain chain(const Array& residual, const Array& out, const Array& post, const Array& comb,
                    const Array& fn, const Array& scale, const Array& base,
-                   const Array& norm_weight, float eps, int partitions, bool stock_tree,
+                   const Array& norm_weight, float eps, int partitions,
                    int expand_mode, int collapse_order,
                    std::optional<bool> fast_sinkhorn = std::nullopt) {
-    // 256 (or 512) threads per 8-row tile, so several tiles in different
+    // 256 threads per tile, so several tiles in different
     // phases share a GPU core. The reductions that ran over 1,024 lanes run
     // here over 1,024 / THREADS virtual lanes per thread (virtual lane
     // v = tid + THREADS * i, simdgroup sg + THREADS / 32 * i), feeding
@@ -606,7 +583,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
         // Use the same storage for the expand chunk and the score reductions.
         constexpr uint CHUNK = THREADS * 4;
         constexpr uint PART_FLOATS = PARTS * RM * MIX;
-        constexpr uint CHUNK_FLOATS = FUSED ? CHUNK * 4 * sizeof(T) / 4 : 0;
+        constexpr uint CHUNK_FLOATS = CHUNK * 4 * sizeof(T) / 4;
         threadgroup float scratch[PART_FLOATS > CHUNK_FLOATS ? PART_FLOATS : CHUNK_FLOATS];
         threadgroup float (*part)[RM][MIX] = reinterpret_cast<threadgroup float (*)[RM][MIX]>(scratch);
         threadgroup float (*lsum)[32] = reinterpret_cast<threadgroup float (*)[32]>(scratch);
@@ -614,7 +591,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
         threadgroup float mixes[RM * MIX];
         threadgroup float pre_s[RM][4];
         threadgroup float rinv;
-        // FUSED: the expand pass also keeps one THREADS * 4-column chunk of the
+        // The expand pass also keeps one THREADS * 4-column chunk of the
         // row (4 streams) in `ychunk` and sums its squares as rms_looped does,
         // so the separate sum-of-squares sweep over y is skipped.
 
@@ -630,7 +607,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
                 const device T* xr = x + size_t(row) * 4 * D;
                 const device T* br = out + size_t(row) * D;
                 device T* yr = y + size_t(row) * 4 * D;
-                if (MODE == 0 && FUSED) {
+                if (MODE == 0) {
                     float2 a_values = 0.0f;
                     if (fm < 4) {
                         for (uint e = 0; e < 2; ++e) {
@@ -746,7 +723,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
                     }
                 }
             }
-            if (MODE == 0 && FUSED && lane == 0) {
+            if (MODE == 0 && lane == 0) {
                 for (uint m = 0; m < rows_here; ++m) {
                     for (uint v = 0; v < V; ++v) lsum[m][sg + NSG * v] = square_sums[m][v];
                 }
@@ -755,7 +732,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
         // 2. FP32 mix scores of the new residual (mix_scores' arithmetic).
-        for (uint m = 0; m < (FUSED && MODE == 0 ? 0u : rows_here); ++m) {
+        for (uint m = 0; m < (MODE == 0 ? 0u : rows_here); ++m) {
             for (uint v = 0; v < V; ++v) {
                 const device T* xr = y + size_t(row0 + m) * K + (tid + THREADS * v) * 4;
                 float acc = 0;
@@ -834,8 +811,8 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
             const uint m = e / MIX;
             const uint j = e % MIX;
             if (m < rows_here) {
-                float total = STOCK ? 0.0f : part[0][m][j];
-                for (uint q = STOCK ? 0u : 1u; q < PARTS; ++q) total += part[q][m][j];
+                float total = 0.0f;
+                for (uint q = 0u; q < PARTS; ++q) total += part[q][m][j];
                 mixes[m * MIX + j] = total;
             }
         }
@@ -1002,7 +979,8 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
         )metal");
     const int rows = residual.shape(0);
     // Keep the stock split-K partials at or below 12 KiB per threadgroup.
-    const int tile_rows = partitions <= 8 ? chain_tile_rows : invariant_rows;
+    constexpr int threads = 256;
+    const int tile_rows = partitions <= 8 ? 16 : mix_tile_rows;
     const int groups = (rows + tile_rows - 1) / tile_rows;
     const bool use_fast_sinkhorn =
         fast_sinkhorn.value_or(status_slot().fast_sinkhorn && fast_sinkhorn_requested());
@@ -1011,16 +989,12 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
         {residual, out, post, comb, fn, scale, base, norm_weight, scalar(eps), Array(rows)},
         {residual.shape(), {rows, hidden}, {rows, streams}, {rows, streams}, {rows, streams, streams}},
         {residual.dtype(), residual.dtype(), mx::float32, mx::float32, mx::float32},
-        {chain_threads * groups, 1, 1}, {chain_threads, 1, 1},
-        {{"T", residual.dtype()}, {"PARTS", partitions}, {"STOCK", stock_tree},
-         {"MODE", expand_mode}, {"ORDER", collapse_order}, {"THREADS", chain_threads}, {"RM", tile_rows},
-         {"FUSED", chain_fused_squares}, {"FAST_SINKHORN", use_fast_sinkhorn ? 1 : 0}},
+        {threads * groups, 1, 1}, {threads, 1, 1},
+        {{"T", residual.dtype()}, {"PARTS", partitions},
+         {"MODE", expand_mode}, {"ORDER", collapse_order}, {"THREADS", threads}, {"RM", tile_rows},
+         {"FAST_SINKHORN", use_fast_sinkhorn ? 1 : 0}},
         std::nullopt, false, {});
     return {out_arrays[0], {out_arrays[1], out_arrays[2], out_arrays[3], out_arrays[4]}};
-}
-
-inline Array fixed_tree_scores(const Array& residual, const Array& fn, float eps) {
-    return mix_scores(residual, fn, eps, 32, false);
 }
 
 inline bool stock_tree_requested() {
@@ -1040,7 +1014,7 @@ inline int stock_tree_partitions(int rows) {
 }
 
 inline Array stock_tree_scores(const Array& residual, const Array& fn, float eps) {
-    return mix_scores(residual, fn, eps, stock_tree_partitions(residual.shape(0)), true);
+    return mix_scores(residual, fn, eps, stock_tree_partitions(residual.shape(0)));
 }
 
 inline bool same_bits(const Array& lhs, const Array& rhs) {
@@ -1102,14 +1076,8 @@ inline void purge_tls_state() {
     last_generation() = 0;
 }
 
-// The existing GLM caller uses this entry point for fused HC scores. The
-// invariant switch still selects the fixed tree when explicitly requested.
-inline Array invariant_scores(const Array& residual, const Array& fn, float eps) {
+inline Array prefill_scores(const Array& residual, const Array& fn, float eps) {
     const auto& status = status_slot();
-    if (status.fixed_tree && invariant_requested()) {
-        ++counts.invariant;
-        return fixed_tree_scores(residual, fn, eps);
-    }
     if (status.stock_tree && stock_tree_requested() && residual.shape(0) <= 4096 &&
         mx::config::get("MLX_ENABLE_TF32", 1) == 0) {
         ++counts.stock_tree;
@@ -1123,28 +1091,19 @@ inline Array invariant_scores(const Array& residual, const Array& fn, float eps)
     return mx::matmul(normalized, mx::transpose(mx::astype(fn, mx::float32)));
 }
 
-// The K partitions the chained scores must use to equal invariant_scores(),
-// or nullopt when that route is a stock matmul (nothing to chain).
-struct ChainScores {
-    int partitions;
-    bool stock_tree;
-};
-
 // Below this the 8-row tiles leave the GPU underfilled and the separate
 // kernels are faster (the chain pays off at full cohorts).
 inline constexpr int chain_min_rows = 2048;
 
-inline std::optional<ChainScores> chain_scores(int rows) {
+// Return the stock split-K partition count when the scores can run in the chain.
+inline std::optional<int> chain_partitions(int rows) {
     const auto& status = status_slot();
     if (!status.chain || !chain_requested() || rows < chain_min_rows) {
         return std::nullopt;
     }
-    if (status.fixed_tree && invariant_requested()) {
-        return ChainScores{32, false};
-    }
     if (status.stock_tree && stock_tree_requested() && rows <= 4096 &&
         mx::config::get("MLX_ENABLE_TF32", 1) == 0) {
-        return ChainScores{stock_tree_partitions(rows), true};
+        return stock_tree_partitions(rows);
     }
     return std::nullopt;
 }
@@ -1187,7 +1146,6 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
     }
     const uint32_t env_bits =
         (chain_requested() ? 1u : 0u) |
-        (invariant_requested() ? 2u : 0u) |
         (fast_sinkhorn_requested() ? 4u : 0u) |
         (stock_tree_requested() ? 8u : 0u) |
         (stock_tree_version() ? 16u : 0u);
@@ -1214,7 +1172,7 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
     mx::StreamContext context(probe_stream);
     std::string failed;
     try {
-        constexpr int rows = 67; // not a multiple of the 8-row invariant tile
+        constexpr int rows = 67; // not a multiple of the 8-row mix tile
         const auto [residual_key, out_key] = mx::random::split(mx::random::key(0x6c6d3533));
         const auto residual = mx::astype(
             mx::random::normal({rows, streams, hidden}, mx::float32, 0.f, 1.f, residual_key),
@@ -1279,7 +1237,7 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
                 bool ok = same_bits(stock_tree_scores(residual, fn, eps), exact);
                 const auto range = mx::max(mx::abs(exact)).item<float>();
                 for (int parts : {16, 8}) {
-                    auto alt = mix_scores(residual, fn, eps, parts, true);
+                    auto alt = mix_scores(residual, fn, eps, parts);
                     const auto err = mx::max(mx::abs(alt - exact)).item<float>();
                     ok = ok && std::isfinite(err) && err <= 1e-4f * std::max(range, 1.f);
                 }
@@ -1288,36 +1246,19 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
                 failed += std::string(" stock tree: ") + error.what();
             }
         }
-        if (invariant_requested()) {
-            try {
-                auto fused = fixed_tree_scores(residual, fn, eps);
-                auto error = mx::max(mx::abs(fused - scores)).item<float>();
-                auto range = mx::max(mx::abs(scores)).item<float>();
-                status.fixed_tree = std::isfinite(error) && error <= 1e-4f * std::max(range, 1.f);
-            } catch (const std::exception& error) {
-                failed += std::string(" invariant: ") + error.what();
-            }
-        }
-        status.invariant = status.stock_tree || status.fixed_tree;
-        if (chain_requested() && status.collapse && status.expand && status.invariant) {
+        if (chain_requested() && status.collapse && status.expand && status.stock_tree) {
             // The chained kernel against expand -> scores -> collapse, for each score
             // tree the caller may select, on the stock site's post/comb as the
             // previous site's write.
             auto probe_chain = [&](bool use_fast_sinkhorn) {
                 bool same = true;
-                for (const auto [partitions, stock_order] : {std::pair{stock_tree_partitions(rows), true},
-                                                       std::pair{16, true},
-                                                       std::pair{8, true},
-                                                       std::pair{32, false}}) {
-                    if ((stock_order && !status.stock_tree) || (!stock_order && !status.fixed_tree)) {
-                        continue;
-                    }
+                for (const int partitions : {stock_tree_partitions(rows), 16, 8}) {
                     auto written = expand(residual, out, stock.post, stock.comb, status.expand_mode);
-                    auto scores = mix_scores(written, fn, eps, partitions, stock_order);
+                    auto scores = mix_scores(written, fn, eps, partitions);
                     auto reference = collapse(scores, written, scale32, base32, norm_weight, eps,
                                               status.collapse_order, false);
                     auto fused = chain(residual, out, stock.post, stock.comb, fn, scale32, base32,
-                                       norm_weight, eps, partitions, stock_order, status.expand_mode,
+                                       norm_weight, eps, partitions, status.expand_mode,
                                        status.collapse_order, use_fast_sinkhorn);
                     same = same && same_bits(fused.residual, written) &&
                         same_bits(fused.pre.branch, reference.branch) &&
@@ -1347,14 +1288,13 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
     counts = {};
     if (!status.probed || !status.normalize || !status.collapse || !status.expand ||
         (stock_tree_requested() && stock_tree_version() && !status.stock_tree) ||
-        (invariant_requested() && !status.fixed_tree) ||
-        (chain_requested() && status.collapse && status.expand && status.invariant &&
+        (chain_requested() && status.collapse && status.expand && status.stock_tree &&
          !status.chain)) {
         std::fprintf(stderr,
                      "vesperforge: GLM HC prefill probe normalize=%d collapse=%d expand=%d "
-                     "stock_tree=%d invariant=%d chain=%d fast_sinkhorn=%d; failed components keep stock MLX.%s\n",
+                     "stock_tree=%d chain=%d fast_sinkhorn=%d; failed components keep stock MLX.%s\n",
                      status.normalize, status.collapse, status.expand, status.stock_tree,
-                     status.fixed_tree, status.chain, status.fast_sinkhorn,
+                     status.chain, status.fast_sinkhorn,
                      failed.c_str());
     }
     last_status() = status;

@@ -11849,14 +11849,8 @@ extern "C" uint64_t vf_flash_prefill_layer_eval_count() noexcept {
     return vf::flash_prefill_layer_evals;
 }
 
-extern "C" void vf_flash_gdn_tb12_counts(uint64_t* out) noexcept {
-    const auto& c = vf::gdn::tb12_counts;
-    out[0] = c.calls;
-    out[1] = c.checked;
-    out[2] = c.output_values;
-    out[3] = c.state_values;
-    out[4] = c.output_mismatches;
-    out[5] = c.state_mismatches;
+extern "C" uint64_t vf_flash_gdn_tb12_count() noexcept {
+    return vf::gdn::tb12_calls;
 }
 
 extern "C" uint64_t vf_flash_gdn_prefill_prework_count() noexcept {
@@ -13091,22 +13085,21 @@ extern "C" void vf_batch_kernel_counts(uint64_t* out) noexcept {
     out[2] = hc.normalize;
     out[3] = hc.collapse;
     out[4] = hc.expand;
-    out[5] = hc.invariant;
     const auto& kda = vf::glm_kda_prefill::counts;
-    out[6] = kda.launches;
-    out[7] = kda.lanes;
-    out[8] = kda.rows;
-    out[9] = kda.merged_segments;
-    out[10] = kda.fallback_lanes;
+    out[5] = kda.launches;
+    out[6] = kda.lanes;
+    out[7] = kda.rows;
+    out[8] = kda.merged_segments;
+    out[9] = kda.fallback_lanes;
     const auto& fs = vf::glm53::fast_select_counts;
-    out[11] = fs.probes;
-    out[12] = fs.disabled;
-    out[13] = fs.calls;
+    out[10] = fs.probes;
+    out[11] = fs.disabled;
+    out[12] = fs.calls;
     const auto& epi = vf::flash_moe_epilogue::usage;
-    out[14] = epi.probe_passed;
-    out[15] = epi.route_map_calls;
-    out[16] = epi.combine_calls;
-    out[17] = epi.routed_rows;
+    out[13] = epi.probe_passed;
+    out[14] = epi.route_map_calls;
+    out[15] = epi.combine_calls;
+    out[16] = epi.routed_rows;
 }
 
 extern "C" void vf_fused_kernel_counts(uint64_t* out) noexcept {
