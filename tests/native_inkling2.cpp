@@ -1696,11 +1696,10 @@ void test_dspark_long_context_cap_and_explicit_disable() {
         check(inkling2_dspark_pos_cap(0, width) == 7, "short context must keep full R=7");
         check(inkling2_dspark_pos_cap(kInkling2DsparkLongContextPos - 1, width) == 7,
               "position below 256K must keep full R=7");
-        const int expected_long = width <= 2 ? 2 : 1;
-        check(inkling2_dspark_pos_cap(kInkling2DsparkLongContextPos, width) == expected_long,
-              "256K threshold must bound draft length by active lanes");
-        check(inkling2_dspark_pos_cap(1000000, width) == expected_long,
-              "1M position must keep bounded draft length");
+        check(inkling2_dspark_pos_cap(kInkling2DsparkLongContextPos, width) == 2,
+              "256K threshold must cap SIMT drafts at R=2");
+        check(inkling2_dspark_pos_cap(1000000, width) == 2,
+              "1M position must cap SIMT drafts at R=2");
         // The NAX remote attention keeps T = R + 1 in one 16-row tile and the cohort in 16 rows.
         const int expected_nax = width == 4 ? 3 : 4;
         for (int position : {0, kInkling2DsparkLongContextPos - 1}) {
@@ -1710,8 +1709,8 @@ void test_dspark_long_context_cap_and_explicit_disable() {
         for (int position : {kInkling2DsparkLongContextPos, 1000000}) {
             check(inkling2_dspark_pos_cap(position, width, true) == expected_nax,
                   "NAX long-context draft cap must be 4 rows, or 3 at four lanes");
-            check(inkling2_dspark_pos_cap(position, width, false) == expected_long,
-                  "SIMT long-context draft cap must not change");
+            check(inkling2_dspark_pos_cap(position, width, false) == 2,
+                  "SIMT long-context draft cap must be R=2");
             check(width * (inkling2_dspark_pos_cap(position, width, true) + 1) <= 16,
                   "NAX verify cohort must stay within 16 rows");
         }

@@ -20,8 +20,8 @@ namespace vf::inkling2 {
 
 inline constexpr int kInkling2DsparkLongContextPos = 262144;
 
-// Above 256K context, bound DSpark draft length so verification stays inside the DRAM-hidden
-// regime (R = 2 for 1..2 lanes, R = 1 for 3..4 lanes) while keeping full R = 7 below 256K.
+// At 256K context and above, cap SIMT DSpark drafts at R = 2 for every cohort width.
+// Keep full R = 7 below 256K.
 // The NAX remote attention reads each remote row once for up to 16 query rows, so it keeps
 // every lane's T = R + 1 within one 16-row tile and the cohort within 16 rows (R = 4, or 3 at W = 4).
 inline constexpr int inkling2_dspark_pos_cap(int position, int active_lanes, bool nax_sdpa = false) noexcept {
@@ -31,7 +31,7 @@ inline constexpr int inkling2_dspark_pos_cap(int position, int active_lanes, boo
     if (nax_sdpa) {
         return std::min(4, 16 / std::max(1, active_lanes) - 1);
     }
-    return active_lanes <= 2 ? 2 : 1;
+    return 2;
 }
 
 // Drafts one lane can copy from its history. Attention reads the global pages once per eight
