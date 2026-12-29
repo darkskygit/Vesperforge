@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -2228,26 +2229,55 @@ void test_prefill_m32_and_vec4_parity() {
     std::puts("[indexer nax] wide M32_BK128 + packed_ushort4 rank histogram 0-ULP parity passed");
 }
 
-void test_shortlist_capture() {
-    constexpr auto env_name = "VESPERFORGE_DSV41_SHORTLIST_CAPTURE";
-    const auto compare = [&](std::span<const Array> shards, int topk, int first_id, bool cone,
-                             const std::string& label) {
-        Array want(0), got(0);
-        {
-            const EnvGuard g(env_name, "0");
-            want = indexer_local_shortlist(shards, topk, first_id, cone);
-            mx::eval(want);
+void check_shortlist(std::span<const Array> shards, int topk, int first_id, bool cone,
+                     const std::string& label) {
+    const int rows = shards.front().shape(0);
+    const int stride = static_cast<int>(shards.size()) * topk;
+    const bool u32 = shards.front().dtype() == mx::uint32;
+    std::vector<uint64_t> expected(static_cast<size_t>(rows) * stride, UINT64_MAX);
+    int shard_first_id = first_id;
+    for (size_t shard_idx = 0; shard_idx < shards.size(); ++shard_idx) {
+        const auto shard = mx::contiguous(shards[shard_idx]);
+        mx::eval(shard);
+        const int width = shard.shape(1);
+        for (int row = 0; row < rows; ++row) {
+            const auto key = [&](int col) -> uint64_t {
+                const size_t pos = static_cast<size_t>(row) * width + col;
+                return u32 ? shard.data<uint32_t>()[pos] : shard.data<uint64_t>()[pos];
+            };
+            const auto rank = [&](int col) { return key(col) >> (u32 ? 16 : 48); };
+            std::vector<int> cols(width);
+            std::iota(cols.begin(), cols.end(), 0);
+            const int count = std::min(width, topk);
+            std::partial_sort(cols.begin(), cols.begin() + count, cols.end(), [&](int a, int b) {
+                return std::pair(rank(a), a) < std::pair(rank(b), b);
+            });
+            std::sort(cols.begin(), cols.begin() + count);
+            auto* dst = expected.data() + static_cast<size_t>(row) * stride + shard_idx * topk;
+            for (int j = 0; j < count; ++j) {
+                const int col = cols[j];
+                const uint64_t rk = rank(col);
+                const uint64_t id = key(col) & 0xffffu;
+                if (cone) {
+                    dst[j] = (id << 1) | static_cast<uint64_t>(rk >= 0x007fu && rk < 0xff80u);
+                } else if (u32) {
+                    const uint64_t expanded = rk < 0x8000u ? (rk << 16) | 0xffffu : rk << 16;
+                    dst[j] = (expanded << 32) | (shard_first_id + id);
+                } else {
+                    dst[j] = key(col);
+                }
+            }
         }
-        {
-            const EnvGuard g(env_name, nullptr);
-            got = indexer_local_shortlist(shards, topk, first_id, cone);
-            mx::eval(got);
-        }
-        require_same(got, want, label);
-    };
+        shard_first_id += width;
+    }
+    const Array want = mx::astype(Array(expected.data(), {rows, stride}, mx::uint64),
+                                  cone ? mx::uint32 : mx::uint64);
+    require_same(indexer_local_shortlist(shards, topk, first_id, cone), want, label);
+}
 
+void test_shortlist_capture() {
     // Build u32 keys with controllable candidate count (4096 vs 4097), +4B unaligned offset,
-    // non-multiple-of-4 tail sizes (covering both low-SRAM FAST and CAPTURE thresholds), and special ranks.
+    // non-multiple-of-4 tail sizes (covering both vectorized shortlist variants), and special ranks.
     for (int offset : {0, 1}) {
         for (int candidates : {4096, 4097}) {
             for (int size : {8193, 32769, 32770, 32771, 65536}) {
@@ -2267,8 +2297,8 @@ void test_shortlist_capture() {
                 require_true(shard.flags().row_contiguous, "shortlist u32 view must be row_contiguous");
                 const std::string tag = "shortlist u32 size=" + std::to_string(size) +
                     " off=" + std::to_string(offset * 4) + "B cand=" + std::to_string(candidates);
-                compare(std::span(&shard, 1), topk, 12345, false, tag);
-                compare(std::span(&shard, 1), topk, 0, true, tag + " cone");
+                check_shortlist(std::span(&shard, 1), topk, 12345, false, tag);
+                check_shortlist(std::span(&shard, 1), topk, 0, true, tag + " cone");
             }
         }
     }
@@ -2299,7 +2329,7 @@ void test_shortlist_capture() {
             shards.push_back(mx::reshape(mx::slice(flat, {off}, {off + rows * n}), {rows, n}));
         }
         mx::eval(shards);
-        compare(shards, topk, 65536, false, "shortlist 16-shard mixed u32");
+        check_shortlist(shards, topk, 65536, false, "shortlist 16-shard mixed u32");
     }
 
     // Special ranks (-Inf, qNaN, +Inf, max rank 0xffff at pos=65535) and all-equal dense-tie fallback.
@@ -2318,16 +2348,16 @@ void test_shortlist_capture() {
         }
         const Array shard(buf.begin(), {1, size}, mx::uint32);
         mx::eval(shard);
-        compare(std::span(&shard, 1), topk, 0, false, "shortlist u32 special ranks + pos=65535");
-        compare(std::span(&shard, 1), topk, 0, true, "shortlist cone special ranks + -Inf/NaN");
+        check_shortlist(std::span(&shard, 1), topk, 0, false, "shortlist u32 special ranks + pos=65535");
+        check_shortlist(std::span(&shard, 1), topk, 0, true, "shortlist cone special ranks + -Inf/NaN");
 
         for (uint32_t rk : {0x0000u, 0x8000u, 0xffffu}) {
             std::vector<uint32_t> tie(4099);
             for (size_t i = 0; i < tie.size(); ++i) tie[i] = (rk << 16) | static_cast<uint32_t>(i);
             const Array tie_arr(tie.begin(), {1, static_cast<int>(tie.size())}, mx::uint32);
             mx::eval(tie_arr);
-            compare(std::span(&tie_arr, 1), topk, 0, false, "shortlist u32 dense tie rk=" + std::to_string(rk));
-            compare(std::span(&tie_arr, 1), topk, 0, true, "shortlist cone dense tie rk=" + std::to_string(rk));
+            check_shortlist(std::span(&tie_arr, 1), topk, 0, false, "shortlist u32 dense tie rk=" + std::to_string(rk));
+            check_shortlist(std::span(&tie_arr, 1), topk, 0, true, "shortlist cone dense tie rk=" + std::to_string(rk));
         }
     }
 
@@ -2345,7 +2375,7 @@ void test_shortlist_capture() {
             }
             const Array shard(vals.begin(), {1, size}, mx::uint64);
             mx::eval(shard);
-            compare(std::span(&shard, 1), topk, 0, false, "shortlist u64 size=" + std::to_string(size));
+            check_shortlist(std::span(&shard, 1), topk, 0, false, "shortlist u64 size=" + std::to_string(size));
         }
         for (int candidates : {4096, 4097}) {
             for (int size : {8192, 65536}) {
@@ -2360,7 +2390,7 @@ void test_shortlist_capture() {
                 }
                 const Array shard(vals.begin(), {1, size}, mx::uint64);
                 mx::eval(shard);
-                compare(std::span(&shard, 1), topk, 0, false,
+                check_shortlist(std::span(&shard, 1), topk, 0, false,
                         "shortlist u64 size=" + std::to_string(size) + " cand=" + std::to_string(candidates));
             }
         }
@@ -2371,165 +2401,17 @@ void test_shortlist_capture() {
             for (int i = 0; i < size; ++i) vals[static_cast<size_t>(i)] = (0x8000ull << 48) | static_cast<uint64_t>(i);
             const Array shard(vals.begin(), {1, size}, mx::uint64);
             mx::eval(shard);
-            compare(std::span(&shard, 1), topk, 0, false, "shortlist u64 dense tie");
+            check_shortlist(std::span(&shard, 1), topk, 0, false, "shortlist u64 dense tie");
         }
     }
 
     std::puts("[indexer nax] shortlist capture u32/u64/cone, +4B offset, 4096/4097 & >65536 fallback 0-ULP passed");
 }
 
-void bench_shortlist() {
-    constexpr auto env_name = "VESPERFORGE_DSV41_SHORTLIST_CAPTURE";
-    constexpr int topk = 2048;
-    constexpr int abba_blocks = 8;
-    constexpr int iters_per_sample = 6;
-
-    enum class Dist { uniform, peaked, dense_tie };
-    const auto dist_name = [](Dist d) -> const char* {
-        switch (d) {
-            case Dist::uniform: return "random-uniform";
-            case Dist::peaked: return "realistic-peaked";
-            case Dist::dense_tie: return "dense-tie";
-        }
-        return "";
-    };
-    const auto make_rank = [](Dist d, uint32_t& rng, int col) -> uint32_t {
-        rng = rng * 1664525u + 1013904223u;
-        if (d == Dist::dense_tie) return 0x4200u;
-        if (d == Dist::uniform) return (rng >> 16) & 0xffffu;
-        // Realistic peaked: ~3% strong tokens near 0x2000..0x3eff, bulk around 0x7800..0x87ff.
-        if (((rng >> 8) & 31u) == 0u) return 0x2000u + ((rng >> 16) & 0x1fffu);
-        return 0x7800u + (((rng >> 16) ^ static_cast<uint32_t>(col & 0xff)) & 0x0fffu);
-    };
-
-    struct BenchCase {
-        const char* name;
-        int shards;
-        int width;
-        bool u64;
-    };
-    const std::array<BenchCase, 5> cases{{
-        {"1M_16x65536_u32", 16, 65536, false},
-        {"200K_4x50000_u32", 4, 50000, false},
-        {"u64_merge_4096", 1, 4096, true},
-        {"u64_merge_8192", 1, 8192, true},
-        {"u64_merge_32768", 1, 32768, true},
-    }};
-
-    std::puts("case,q,dist,stock_ms,capture_ms,speedup_pct,delta_peak_bytes");
-    for (const auto& bc : cases) {
-        for (int q : {1, 4, 16}) {
-            for (Dist d : {Dist::uniform, Dist::peaked, Dist::dense_tie}) {
-                std::vector<Array> shards;
-                shards.reserve(static_cast<size_t>(bc.shards));
-                uint32_t rng = 0x9e3779b9u ^ static_cast<uint32_t>(q * 131 + bc.width);
-                for (int s = 0; s < bc.shards; ++s) {
-                    if (bc.u64) {
-                        std::vector<uint64_t> buf(static_cast<size_t>(q * bc.width));
-                        for (int r = 0; r < q; ++r) {
-                            for (int c = 0; c < bc.width; ++c) {
-                                const uint64_t rk = make_rank(d, rng, c);
-                                const uint64_t fill = (rk & 0x8000ull) == 0 ? 0xffffull : 0ull;
-                                buf[static_cast<size_t>(r * bc.width + c)] =
-                                    (rk << 48) | (fill << 32) | static_cast<uint64_t>(c);
-                            }
-                        }
-                        shards.emplace_back(buf.begin(), mx::Shape{q, bc.width}, mx::uint64);
-                    } else {
-                        std::vector<uint32_t> buf(static_cast<size_t>(q * bc.width));
-                        for (int r = 0; r < q; ++r) {
-                            for (int c = 0; c < bc.width; ++c) {
-                                const uint32_t rk = make_rank(d, rng, c);
-                                buf[static_cast<size_t>(r * bc.width + c)] =
-                                    (rk << 16) | static_cast<uint32_t>(c & 0xffff);
-                            }
-                        }
-                        shards.emplace_back(buf.begin(), mx::Shape{q, bc.width}, mx::uint32);
-                    }
-                }
-                mx::eval(shards);
-                mx::synchronize();
-
-                // Verify 0-ULP parity first.
-                {
-                    Array want(0), got(0);
-                    {
-                        const EnvGuard g(env_name, "0");
-                        want = indexer_local_shortlist(shards, topk, 0, false);
-                        mx::eval(want);
-                    }
-                    {
-                        const EnvGuard g(env_name, "1");
-                        got = indexer_local_shortlist(shards, topk, 0, false);
-                        mx::eval(got);
-                    }
-                    require_same(got, want, std::string(bc.name) + " q=" + std::to_string(q) + " " + dist_name(d));
-                }
-                mx::synchronize();
-
-                // Measure isolated peak memory for stock vs capture after releasing previous outputs.
-                auto measure_peak = [&](const char* val) -> size_t {
-                    mx::synchronize();
-                    mx::reset_peak_memory();
-                    {
-                        const EnvGuard g(env_name, val);
-                        Array out = indexer_local_shortlist(shards, topk, 0, false);
-                        mx::eval(out);
-                        mx::synchronize();
-                    }
-                    mx::synchronize();
-                    return mx::get_peak_memory();
-                };
-                const size_t peak_stock = measure_peak("0");
-                const size_t peak_capture = measure_peak("1");
-                const int64_t delta_peak = static_cast<int64_t>(peak_capture) - static_cast<int64_t>(peak_stock);
-
-                auto time_one = [&](bool capture) -> double {
-                    const EnvGuard g(env_name, capture ? "1" : "0");
-                    mx::synchronize();
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int it = 0; it < iters_per_sample; ++it) {
-                        Array out = indexer_local_shortlist(shards, topk, 0, false);
-                        mx::eval(out);
-                    }
-                    mx::synchronize();
-                    const auto t1 = std::chrono::steady_clock::now();
-                    return std::chrono::duration<double, std::milli>(t1 - t0).count() /
-                           static_cast<double>(iters_per_sample);
-                };
-
-                // Warmup both PSOs.
-                time_one(false);
-                time_one(true);
-
-                std::vector<double> stock_ms, cap_ms;
-                stock_ms.reserve(abba_blocks * 2);
-                cap_ms.reserve(abba_blocks * 2);
-                for (int b = 0; b < abba_blocks; ++b) {
-                    stock_ms.push_back(time_one(false));
-                    cap_ms.push_back(time_one(true));
-                    cap_ms.push_back(time_one(true));
-                    stock_ms.push_back(time_one(false));
-                }
-                std::sort(stock_ms.begin(), stock_ms.end());
-                std::sort(cap_ms.begin(), cap_ms.end());
-                const double med_s = 0.5 * (stock_ms[stock_ms.size() / 2 - 1] + stock_ms[stock_ms.size() / 2]);
-                const double med_c = 0.5 * (cap_ms[cap_ms.size() / 2 - 1] + cap_ms[cap_ms.size() / 2]);
-                const double speedup_pct = ((med_s - med_c) / med_s) * 100.0;
-                std::printf("%s,%d,%s,%.4f,%.4f,%+.2f%%,%lld\n",
-                            bc.name, q, dist_name(d), med_s, med_c, speedup_pct,
-                            static_cast<long long>(delta_peak));
-                std::fflush(stdout);
-            }
-        }
-    }
-}
-
 void test_ordered_shard_merge_and_fused_ranked_ids() {
     constexpr auto env_merge = "VESPERFORGE_DSV41_ORDERED_SHARD_MERGE";
     constexpr auto env_fused = "VESPERFORGE_DSV41_FUSED_RANKED_IDS";
     constexpr auto env_stock = "VESPERFORGE_DSV41_STOCK_INDEXER";
-    constexpr auto env_cap = "VESPERFORGE_DSV41_SHORTLIST_CAPTURE";
 
     const auto make_u32_shards = [](int rows, int visible, uint32_t seed, bool dense_tie, bool special) {
         const int chunk = indexer_shard_width(rows);
@@ -2637,19 +2519,9 @@ void test_ordered_shard_merge_and_fused_ranked_ids() {
                 const Array shard = mx::reshape(mx::slice(flat, {offset}, {offset + size}), {1, size});
                 mx::eval(shard);
                 require_true(shard.flags().row_contiguous, "u64 offset view must be row_contiguous");
-                Array want(0), got(0);
-                {
-                    const EnvGuard g(env_cap, "0");
-                    want = indexer_local_shortlist(std::span(&shard, 1), topk, 0, false);
-                    mx::eval(want);
-                }
-                {
-                    const EnvGuard g(env_cap, "1");
-                    got = indexer_local_shortlist(std::span(&shard, 1), topk, 0, false);
-                    mx::eval(got);
-                }
-                require_same(got, want, "u64_vec2 size=" + std::to_string(size) +
-                             " off=" + std::to_string(offset * 8) + "B");
+                check_shortlist(std::span(&shard, 1), topk, 0, false,
+                                "u64_vec2 size=" + std::to_string(size) +
+                                    " off=" + std::to_string(offset * 8) + "B");
             }
         }
     }
@@ -4101,23 +3973,22 @@ int main(int argc, char** argv) {
     const bool run_bench_cohort = argc == 2 && std::string_view(argv[1]) == "--bench-cohort";
     const bool run_bench_cohort_mixed = argc == 2 && std::string_view(argv[1]) == "--bench-cohort-mixed";
     const bool run_bench_cone = argc == 2 && std::string_view(argv[1]) == "--bench-cone";
-    const bool run_bench_shortlist = argc == 2 && std::string_view(argv[1]) == "--bench-shortlist";
     const bool run_bench_shard_merge = argc == 2 && std::string_view(argv[1]) == "--bench-shard-merge";
     const bool run_bench_select_topk = argc == 2 && std::string_view(argv[1]) == "--bench-select-topk";
     const bool run_bench_cone_m32 = argc == 2 && std::string_view(argv[1]) == "--bench-cone-m32";
     const bool run_bench_compact_cone_tile = argc == 2 && std::string_view(argv[1]) == "--bench-compact-cone-tile";
     if (argc != 1 && !ranks_only && !select_topk_only && !run_bench && !run_bench_cohort &&
-        !run_bench_cohort_mixed && !run_bench_cone && !run_bench_shortlist &&
+        !run_bench_cohort_mixed && !run_bench_cone &&
         !run_bench_shard_merge && !run_bench_select_topk && !run_bench_cone_m32 &&
         !run_bench_compact_cone_tile) {
         std::fprintf(stderr,
-                     "usage: %s [--bench|--bench-cohort|--bench-cohort-mixed|--bench-cone|--bench-cone-m32|--bench-compact-cone-tile|--bench-shortlist|--bench-shard-merge|--bench-select-topk|--test-select-topk]\n",
+                     "usage: %s [--bench|--bench-cohort|--bench-cohort-mixed|--bench-cone|--bench-cone-m32|--bench-compact-cone-tile|--bench-shard-merge|--bench-select-topk|--test-select-topk]\n",
                      argv[0]);
         return 2;
     }
     if (!mx::metal::is_available() || !mx::metal::is_nax_available()) {
         if (!run_bench && !run_bench_cohort && !run_bench_cohort_mixed && !run_bench_cone &&
-            !run_bench_shortlist && !run_bench_shard_merge && !run_bench_select_topk &&
+            !run_bench_shard_merge && !run_bench_select_topk &&
             !run_bench_cone_m32 && !run_bench_compact_cone_tile) {
             std::puts("skip: this GPU does not support NAX");
             return 0;
@@ -4149,10 +4020,6 @@ int main(int argc, char** argv) {
         }
         if (run_bench_compact_cone_tile) {
             bench_compact_cone_tile();
-            return 0;
-        }
-        if (run_bench_shortlist) {
-            bench_shortlist();
             return 0;
         }
         if (run_bench_shard_merge) {

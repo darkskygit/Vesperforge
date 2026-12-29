@@ -30,21 +30,9 @@ inline constexpr int kIndexerCandSegmentedThreshold = 4096;
 inline constexpr int kIndexerCandSegTarget = 1536;
 inline constexpr int kIndexerTargetTotalTgs = 64;
 
-// VESPERFORGE_DSV41_COHORT_SEG_EXTENDED=0 reverts to the legacy single-TG segment gating.
-inline bool indexer_cohort_seg_extended_enabled() {
-    const auto* v = std::getenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
-    return v == nullptr || std::strcmp(v, "0") != 0;
-}
-
 // VESPERFORGE_DSV41_COHORT_REFINE_BIN=0 reverts cohort Top-K histograms to legacy 256-bin >>8 bucketing.
 inline bool indexer_cohort_refine_bin_enabled() {
     const auto* v = std::getenv("VESPERFORGE_DSV41_COHORT_REFINE_BIN");
-    return v == nullptr || std::strcmp(v, "0") != 0;
-}
-
-// VESPERFORGE_DSV41_COHORT_SHORT_WIDE=0 reverts 4097..32768 rows to the 256-thread scalar short kernel.
-inline bool indexer_cohort_short_wide_enabled() {
-    const auto* v = std::getenv("VESPERFORGE_DSV41_COHORT_SHORT_WIDE");
     return v == nullptr || std::strcmp(v, "0") != 0;
 }
 
@@ -182,9 +170,7 @@ inline int indexer_choose_segments(int max_slots, int g_rows, int gpu_cores = vf
     if (g_rows <= 0) {
         return 1;
     }
-    const int threshold =
-        indexer_cohort_seg_extended_enabled() ? kIndexerTopkSegmentedThreshold : 65536;
-    if (max_slots <= threshold) {
+    if (max_slots <= kIndexerTopkSegmentedThreshold) {
         return 1;
     }
     const int target_tgs = indexer_cohort_wide_gpu_seg_enabled(gpu_cores) ? 128 : kIndexerTargetTotalTgs;
@@ -1102,7 +1088,7 @@ inline bool indexer_cohort_topk_capture_enabled() {
 // Multi-chunk ragged two-pass 256-bin histogram Top-K with native ascending index output.
 // Consumes uint16 rank16 sort keys (2 bytes/element). For compact-cone chunks, resolves
 // global token IDs from compact_blocks only for the emitted top-k slots.
-// Dispatches a 256-thread single-group kernel for short contexts (<= 32K), a wide
+// Dispatches a 256-thread single-group kernel for short contexts (<= 4096 with capture enabled), a wide
 // single-group kernel with Pass-2 TG SRAM candidate capture for medium contexts or wide
 // batches, and a segmented multi-group kernel that captures <= cap_slots candidates into
 // part_hist2 in ascending pos order so Pass-3 avoids re-reading row_keys, matching
@@ -2498,9 +2484,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         kIndexerRank16BinMetalHeader);
 
     const bool capture_enabled = indexer_cohort_topk_capture_enabled();
-    const bool seg_extended = indexer_cohort_seg_extended_enabled();
     const bool refine_bin = indexer_cohort_refine_bin_enabled();
-    const bool short_wide_enabled = indexer_cohort_short_wide_enabled();
     const bool wide_gpu = indexer_cohort_wide_gpu_seg_enabled();
     std::optional<Array> dummy_blocks;
     auto dummy_blocks_buf = [&]() -> const Array& {
@@ -2548,8 +2532,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         Array row_meta(std::move(mbuf), {meta_elems}, mx::int32);
 
         const int num_segs = indexer_choose_segments(max_row_vis, g_rows);
-        const bool single_tg_row_cap =
-            seg_extended ? (wide_gpu ? (g_rows > 32) : (g_rows > 16)) : (g_rows >= 8);
+        const bool single_tg_row_cap = g_rows > (wide_gpu ? 32 : 16);
         const bool use_wide_single_tg = (num_segs <= 1) ||
                                         (capture_enabled && single_tg_row_cap &&
                                          max_row_vis > kIndexerTopkShortThreshold);
@@ -2581,8 +2564,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
             for (auto& b : blk_inputs) inputs.push_back(std::move(b));
             inputs.push_back(std::move(row_meta));
             inputs.push_back(std::move(params));
-            const int short_threshold =
-                (capture_enabled && short_wide_enabled) ? 4096 : kIndexerTopkShortThreshold;
+            const int short_threshold = capture_enabled ? 4096 : kIndexerTopkShortThreshold;
             if (max_row_vis <= short_threshold || max_row_vis <= topk_k) {
                 return kernel(inputs, {{g_rows, topk_k}}, {mx::int32},
                               {g_rows * indexer_select_threads, 1, 1}, {indexer_select_threads, 1, 1},
@@ -2597,7 +2579,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                                std::nullopt, false, {})[0];
         }
 
-        const int h2_segs = (capture_enabled && seg_extended) ? std::max(num_segs, 16) : num_segs;
+        const int h2_segs = capture_enabled ? std::max(num_segs, 16) : num_segs;
         std::array<int32_t, 8> pvals{topk_k, num_segs, block_size, h2_segs, 0, 0, 0, 0};
         auto pbuf = mx::allocator::malloc(sizeof(pvals));
         std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));

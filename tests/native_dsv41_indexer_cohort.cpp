@@ -399,18 +399,6 @@ void test_dispatch_and_guards() {
         require_true(indexer_choose_segments(65536, 1) == 11, "64K must unlock segmented multi-TG");
         require_true(indexer_choose_segments(65536, 8) == 8, "W=8 64K must use 8 segments");
         require_true(indexer_choose_segments(65536, 16) == 4, "W=16 64K must use 4 segments");
-        {
-            const char* prev = std::getenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
-            std::string saved = prev ? std::string(prev) : std::string();
-            const bool had_prev = (prev != nullptr);
-            setenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED", "0", 1);
-            require_true(indexer_choose_segments(65536, 1) == 1, "ENV=0 must revert 64K to wide single-TG");
-            if (had_prev) {
-                setenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED", saved.c_str(), 1);
-            } else {
-                unsetenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
-            }
-        }
         require_true(indexer_choose_segments(200000, 32) == 1, "W=32 200K narrow must fall back to wide single-TG");
         require_true(indexer_choose_segments(200000, 24) == 3, "W=24 200K narrow must use 3 segments");
         require_true(indexer_choose_segments(200000, 16) == 4, "W=16 200K narrow must use 4 segments");
@@ -2555,22 +2543,38 @@ void test_cand_mask_pass2_capture_boundaries() {
     std::puts("[dsv41 cand pass2 capture] 4096/4097 boundary, +2B/+4B offsets, tail32, 1M ragged, NaN/-Inf & env fallback exact at 0 ULP");
 }
 
-void test_segmented_multi_tg_4096_capture() {
-    auto run_with_seg_env = [](bool extended, auto&& fn) -> Array {
-        const char* prev = std::getenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
-        std::string saved = prev ? std::string(prev) : std::string();
-        const bool had_prev = (prev != nullptr);
-        setenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED", extended ? "1" : "0", 1);
-        Array out = fn();
-        mx::eval(out);
-        if (had_prev) {
-            setenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED", saved.c_str(), 1);
-        } else {
-            unsetenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
+Array reference_ragged_rank16(const Array& keys, std::span<const int32_t> visible,
+                             int topk, const Array* blocks = nullptr, int block_size = 0) {
+    const auto flat = mx::contiguous(keys);
+    mx::eval(flat);
+    if (blocks) mx::eval(*blocks);
+    const int rows = keys.shape(0);
+    const int width = keys.shape(1);
+    const auto* ranks = flat.data<uint16_t>();
+    std::vector<int32_t> expected(static_cast<size_t>(rows) * topk, -1);
+    for (int row = 0; row < rows; ++row) {
+        const auto* ranks_row = ranks + static_cast<size_t>(row) * width;
+        std::vector<int> cols(visible[row]);
+        std::iota(cols.begin(), cols.end(), 0);
+        const int count = std::min(visible[row], topk);
+        std::partial_sort(cols.begin(), cols.begin() + count, cols.end(), [&](int a, int b) {
+            return std::pair(ranks_row[a], a) < std::pair(ranks_row[b], b);
+        });
+        std::sort(cols.begin(), cols.begin() + count);
+        for (int j = 0; j < count; ++j) {
+            const int col = cols[j];
+            if (ranks_row[col] >= 0x007f && ranks_row[col] < 0xff80) {
+                expected[static_cast<size_t>(row) * topk + j] = blocks
+                    ? blocks->data<int32_t>()[static_cast<size_t>(row) * blocks->shape(1) + col / block_size] *
+                          block_size + col % block_size
+                    : col;
+            }
         }
-        return out;
-    };
+    }
+    return Array(expected.data(), {rows, topk}, mx::int32);
+}
 
+void test_segmented_multi_tg_4096_capture() {
     // 1. Tight total_cap boundaries {2049, 3000, 4096, 4097} under num_segs = 4 (g_rows=16) and
     //    num_segs = 8 (g_rows=8) with dense and HAS_COMPACT mapping + sentinels (0x003F/0x007F/0xFF80/0xFFC0).
     for (int len : {65536, 131072}) {
@@ -2614,12 +2618,8 @@ void test_segmented_multi_tg_4096_capture() {
             for (bool compact : {false, true}) {
                 const Array* bp = compact ? &blocks : nullptr;
                 const int bs = compact ? kBlockSize : 0;
-                Array want = run_with_seg_env(false, [&]() {
-                    return indexer_topk_ragged_hist_gpu(keys16, vis, kTopk, bp, bs);
-                });
-                Array got = run_with_seg_env(true, [&]() {
-                    return indexer_topk_ragged_hist_gpu(keys16, vis, kTopk, bp, bs);
-                });
+                Array want = reference_ragged_rank16(keys16, vis, kTopk, bp, bs);
+                Array got = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk, bp, bs);
                 require_equal_i32(want, got,
                                   "seg4096 len=" + std::to_string(len) + " rows=" + std::to_string(g_rows) +
                                       " compact=" + std::to_string(compact ? 1 : 0));
@@ -2651,8 +2651,8 @@ void test_segmented_multi_tg_4096_capture() {
             require_true(sliced.offset() == static_cast<int64_t>(elem_off) * static_cast<int64_t>(sizeof(uint16_t)),
                          "seg4096 unaligned byte offset");
             std::vector<int32_t> vis(static_cast<size_t>(g_rows), kLen);
-            Array want = run_with_seg_env(false, [&]() { return indexer_topk_ragged_hist_gpu(sliced, vis, kTopk); });
-            Array got = run_with_seg_env(true, [&]() { return indexer_topk_ragged_hist_gpu(sliced, vis, kTopk); });
+            Array want = reference_ragged_rank16(sliced, vis, kTopk);
+            Array got = indexer_topk_ragged_hist_gpu(sliced, vis, kTopk);
             require_equal_i32(want, got,
                               "seg4096-unaligned off=" + std::to_string(elem_off * 2) +
                                   "B rows=" + std::to_string(g_rows));
@@ -2661,19 +2661,19 @@ void test_segmented_multi_tg_4096_capture() {
     }
 
     // 3. Prewarm threshold shapes (kIndexerTopkShortThreshold+1 wide and kIndexerTopkSegmentedThreshold+1 segmented)
-    //    across g_rows in {1, 2, 8, 16} verify 0-ULP parity with ENV=0 fallback.
+    //    across g_rows in {1, 2, 8, 16} verify 0-ULP parity with the reference.
     for (int width : {kIndexerTopkShortThreshold + 1, kIndexerTopkSegmentedThreshold + 1}) {
         for (int rows : {1, 2, 8, 16}) {
             const std::vector<int32_t> vis(static_cast<size_t>(rows), width);
             const auto ranks = mx::full({rows, width}, 0x7FFF, mx::uint16);
-            Array want = run_with_seg_env(false, [&]() { return indexer_topk_ragged_hist_gpu(ranks, vis, 2048); });
-            Array got = run_with_seg_env(true, [&]() { return indexer_topk_ragged_hist_gpu(ranks, vis, 2048); });
+            Array want = reference_ragged_rank16(ranks, vis, 2048);
+            Array got = indexer_topk_ragged_hist_gpu(ranks, vis, 2048);
             require_equal_i32(want, got,
                               "seg4096-prewarm width=" + std::to_string(width) + " rows=" + std::to_string(rows));
         }
     }
 
-    std::puts("[dsv41 segmented multi-tg 4096] cap={2049,3000,4096,4097}, +2B/+4B, sentinels, ENV=0 & prewarm exact at 0 ULP");
+    std::puts("[dsv41 segmented multi-tg 4096] cap={2049,3000,4096,4097}, +2B/+4B, sentinels & prewarm exact at 0 ULP");
 }
 
 struct ScopedEnvVar {
@@ -3214,7 +3214,7 @@ void test_short_wide_and_shared_scratch_boundaries() {
     };
 
     // 1. Boundary lengths (4096, 4097, 16384, 16387, 32768, 32769, 32771, 65536) x
-    //    HAS_COMPACT in {false, true} x all 8 combinations of (SHORT_WIDE, TOPK_CAPTURE, REFINE_BIN).
+    //    HAS_COMPACT in {false, true} x all combinations of (TOPK_CAPTURE, REFINE_BIN).
     constexpr int kRows = 4;
     constexpr int kBlockSize = 8;
     for (int len : {4096, 4097, 16384, 16387, 32768, 32769, 32771, 65536}) {
@@ -3236,29 +3236,17 @@ void test_short_wide_and_shared_scratch_boundaries() {
         for (bool use_compact : {false, true}) {
             const Array* blk_ptr = use_compact ? &blocks : nullptr;
             for (int topk : {512, 2048}) {
-                Array want = [&]() {
-                    ScopedEnvVar e_sw("VESPERFORGE_DSV41_COHORT_SHORT_WIDE", "0");
-                    ScopedEnvVar e_cap("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE", "0");
-                    ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", "0");
-                    Array out = indexer_topk_ragged_hist_gpu(keys16, vis, topk, blk_ptr, kBlockSize);
-                    mx::eval(out);
-                    return out;
-                }();
-                for (const char* sw : {"0", "1"}) {
-                    for (const char* cap : {"0", "1"}) {
-                        for (const char* ref : {"0", "1"}) {
-                            ScopedEnvVar e_sw("VESPERFORGE_DSV41_COHORT_SHORT_WIDE", sw);
-                            ScopedEnvVar e_cap("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE", cap);
-                            ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", ref);
-                            Array got = indexer_topk_ragged_hist_gpu(keys16, vis, topk, blk_ptr, kBlockSize);
-                            mx::eval(got);
-                            require_equal_i32(
-                                want, got,
-                                "short_wide_boundary len=" + std::to_string(len) +
-                                    " cmp=" + std::to_string(use_compact ? 1 : 0) +
-                                    " k=" + std::to_string(topk) +
-                                    " sw=" + sw + " cap=" + cap + " ref=" + ref);
-                        }
+                const Array want = reference_ragged_rank16(keys16, vis, topk, blk_ptr, kBlockSize);
+                for (const char* cap : {"0", "1"}) {
+                    for (const char* ref : {"0", "1"}) {
+                        ScopedEnvVar e_cap("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE", cap);
+                        ScopedEnvVar e_ref("VESPERFORGE_DSV41_COHORT_REFINE_BIN", ref);
+                        Array got = indexer_topk_ragged_hist_gpu(keys16, vis, topk, blk_ptr, kBlockSize);
+                        require_equal_i32(
+                            want, got,
+                            "short_wide_boundary len=" + std::to_string(len) +
+                                " cmp=" + std::to_string(use_compact ? 1 : 0) +
+                                " k=" + std::to_string(topk) + " cap=" + cap + " ref=" + ref);
                     }
                 }
             }
@@ -3272,18 +3260,8 @@ void test_short_wide_and_shared_scratch_boundaries() {
         Array keys16(h.data(), {2, len}, mx::uint16);
         mx::eval(keys16);
         const std::vector<int32_t> vis{len, len};
-        Array want = [&]() {
-            ScopedEnvVar e_sw("VESPERFORGE_DSV41_COHORT_SHORT_WIDE", "0");
-            Array out = indexer_topk_ragged_hist_gpu(keys16, vis, len);
-            mx::eval(out);
-            return out;
-        }();
-        Array got = [&]() {
-            ScopedEnvVar e_sw("VESPERFORGE_DSV41_COHORT_SHORT_WIDE", "1");
-            Array out = indexer_topk_ragged_hist_gpu(keys16, vis, len);
-            mx::eval(out);
-            return out;
-        }();
+        const Array want = reference_ragged_rank16(keys16, vis, len);
+        const Array got = indexer_topk_ragged_hist_gpu(keys16, vis, len);
         require_equal_i32(want, got, "short_wide_topk_ge_size len=" + std::to_string(len));
         mx::synchronize();
     }
@@ -3317,7 +3295,7 @@ void test_short_wide_and_shared_scratch_boundaries() {
         mx::synchronize();
     }
 
-    std::puts("[dsv41 short-wide & shared TG scratch] 4096..65536 boundaries, compact, NaN, ties, overflow & 8-way toggle parity exact at 0 ULP");
+    std::puts("[dsv41 short-wide & shared TG scratch] 4096..65536 boundaries, compact, NaN, ties, overflow & capture and bin parity exact at 0 ULP");
 }
 
 }  // namespace

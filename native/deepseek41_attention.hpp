@@ -4565,61 +4565,38 @@ inline constexpr auto kIndexerHistogramSelection = R"metal(
         return result;
     };
 
-    if constexpr (COALESCED_OUTPUT) {
-        // Each SIMD group scans a contiguous span with one rank per lane.
-        const uint span = ((size + TG - 1u) / TG) * simd_width;
-        const uint begin = sg * span, end = min(begin + span, size);
-        uint better_count = 0, equal_count = 0;
-        for (uint base = begin; base < end; base += simd_width) {
-            const uint pos = base + lane;
-            const uint key = pos < end ? rank(read(pos)) : 0x10000u;
-            better_count += uint(key < cutoff);
-            equal_count += uint(key == cutoff);
-        }
-        const uint equal_total = simd_sum(equal_count);
-        const uint better_total = simd_sum(better_count);
-        const uint equal_before = simd_broadcast_first(exclusive(lane == 0u ? equal_total : 0u));
-        const uint better_before = simd_broadcast_first(exclusive(lane == 0u ? better_total : 0u));
-        uint remaining_equal = need - min(need, equal_before);
-        uint slot = better_before + min(need, equal_before);
-        for (uint base = begin; base < end; base += simd_width) {
-            const uint pos = base + lane;
-            const auto key = pos < end ? read(pos) : decltype(read(pos))(0);
-            const uint score = pos < end ? rank(key) : 0x10000u;
-            const bool equal = score == cutoff && remaining_equal != 0u;
-            const bool better = score < cutoff;
-            if (!simd_any(equal || better)) continue;
-            bool take = better;
-            if (simd_any(equal)) {
-                const uint before = simd_prefix_exclusive_sum(uint(equal));
-                take = take || (equal && before < remaining_equal);
-                remaining_equal -= min(remaining_equal, simd_broadcast(before + uint(equal), 31));
-            }
-            const uint before = simd_prefix_exclusive_sum(uint(take));
-            if (take) emit(pos, key, slot + before);
-            slot += simd_broadcast(before + uint(take), 31);
-        }
-        return;
-    }
-
-    const uint span = (size + TG - 1u) / TG;
-    const uint begin = tid * span, end = min(begin + span, size);
-    uint first_count = 0, equal_count = 0;
-    for (uint i = begin; i < end; ++i) {
-        const uint key = rank(read(i));
-        first_count += uint(key < cutoff);
+    // Each SIMD group scans a contiguous span with one rank per lane.
+    const uint span = ((size + TG - 1u) / TG) * simd_width;
+    const uint begin = sg * span, end = min(begin + span, size);
+    uint better_count = 0, equal_count = 0;
+    for (uint base = begin; base < end; base += simd_width) {
+        const uint pos = base + lane;
+        const uint key = pos < end ? rank(read(pos)) : 0x10000u;
+        better_count += uint(key < cutoff);
         equal_count += uint(key == cutoff);
     }
-    const uint equal_before = exclusive(equal_count);
-    uint take = equal_before < need ? min(need - equal_before, equal_count) : 0u;
-    uint slot = exclusive(first_count + take);
-    for (uint i = begin; i < end; ++i) {
-        const auto key = read(i);
-        const uint score = rank(key);
-        if (score < cutoff || (score == cutoff && take != 0u)) {
-            if (score == cutoff) --take;
-            emit(i, key, slot++);
+    const uint equal_total = simd_sum(equal_count);
+    const uint better_total = simd_sum(better_count);
+    const uint equal_before = simd_broadcast_first(exclusive(lane == 0u ? equal_total : 0u));
+    const uint better_before = simd_broadcast_first(exclusive(lane == 0u ? better_total : 0u));
+    uint remaining_equal = need - min(need, equal_before);
+    uint slot = better_before + min(need, equal_before);
+    for (uint base = begin; base < end; base += simd_width) {
+        const uint pos = base + lane;
+        const auto key = pos < end ? read(pos) : decltype(read(pos))(0);
+        const uint score = pos < end ? rank(key) : 0x10000u;
+        const bool equal = score == cutoff && remaining_equal != 0u;
+        const bool better = score < cutoff;
+        if (!simd_any(equal || better)) continue;
+        bool take = better;
+        if (simd_any(equal)) {
+            const uint before = simd_prefix_exclusive_sum(uint(equal));
+            take = take || (equal && before < remaining_equal);
+            remaining_equal -= min(remaining_equal, simd_broadcast(before + uint(equal), 31));
         }
+        const uint before = simd_prefix_exclusive_sum(uint(take));
+        if (take) emit(pos, key, slot + before);
+        slot += simd_broadcast(before + uint(take), 31);
     }
 )metal";
 
@@ -4629,12 +4606,6 @@ inline constexpr auto kIndexerHistogramSelection = R"metal(
 // when negative. `Shortlist::cone` instead emits each compact column shifted left by one with
 // a valid bit in bit 0, so sorting the output orders the picks by column.
 enum class Shortlist { u64, u32, cone };
-
-// VESPERFORGE_DSV41_SHORTLIST_CAPTURE=0 selects the four-pass scalar shortlist kernel.
-inline bool indexer_shortlist_capture_enabled() {
-    const auto* value = std::getenv("VESPERFORGE_DSV41_SHORTLIST_CAPTURE");
-    return !(value && std::string_view(value) == "0");
-}
 
 inline const mx::fast::CustomKernelFunction& indexer_shortlist_kernel(Shortlist mode) {
     static const auto build = [](Shortlist mode) {
@@ -4690,18 +4661,17 @@ inline const constant packed_uint4* dsv41_as_packed_uint4(const constant ulong* 
             const auto dst = out + (size_t(row) * uint(params[2 * MAX_SHARDS]) + shard) * topk;
             const auto emit = [&](uint, ulong key, uint slot) { dst[slot] = encode(key); };
 
-            if constexpr (FAST) {
-                static_assert(TG == bins && TG / simd_width == 8 && bins / simd_width == 8);
-                constexpr uint copies = 4;
-                constexpr uint capture_capacity = CAPTURE ? 4096u : 1u;
-                static_assert(capture_capacity * sizeof(uint) +
-                              copies * bins * sizeof(atomic_uint) +
-                              (TG / simd_width + 3u) * sizeof(uint) + sizeof(atomic_uint) <= 32768u);
-                threadgroup atomic_uint histogram[copies][bins];
-                threadgroup uint captured[capture_capacity];
-                threadgroup uint cutoff_byte, remaining, high_count;
-                threadgroup atomic_uint captured_count;
-                threadgroup uint by_group[TG / simd_width];
+            static_assert(TG == bins && TG / simd_width == 8 && bins / simd_width == 8);
+            constexpr uint copies = 4;
+            constexpr uint capture_capacity = CAPTURE ? 4096u : 1u;
+            static_assert(capture_capacity * sizeof(uint) +
+                          copies * bins * sizeof(atomic_uint) +
+                          (TG / simd_width + 3u) * sizeof(uint) + sizeof(atomic_uint) <= 32768u);
+            threadgroup atomic_uint histogram[copies][bins];
+            threadgroup uint captured[capture_capacity];
+            threadgroup uint cutoff_byte, remaining, high_count;
+            threadgroup atomic_uint captured_count;
+            threadgroup uint by_group[TG / simd_width];
         )metal";
         body += mode == Shortlist::u64
             ? "const device ulong* dev_ptr = nullptr; const constant ulong* const_ptr = nullptr;\n"
@@ -4713,379 +4683,358 @@ inline const constant packed_uint4* dsv41_as_packed_uint4(const constant ulong* 
             body += "case " + id + "u: dsv41_bind_ptr(keys" + id + " + start_row, dev_ptr, const_ptr); break;\n";
         }
         body += R"metal(
+            }
+            const auto run_shard = [&](auto shard_ptr) {
+                if (size <= topk) {
+                    for (uint i = tid; i < topk; i += TG) {
+                        dst[i] = i < size ? encode(ulong(shard_ptr[i])) : ~0ul;
+                    }
+                    return;
                 }
-                const auto run_shard = [&](auto shard_ptr) {
-                    if (size <= topk) {
-                        for (uint i = tid; i < topk; i += TG) {
-                            dst[i] = i < size ? encode(ulong(shard_ptr[i])) : ~0ul;
-                        }
-                        return;
+
+                if constexpr (CAPTURE) {
+                    if (tid == 0u) {
+                        atomic_store_explicit(&captured_count, 0u, memory_order_relaxed);
                     }
-
-                    if constexpr (CAPTURE) {
-                        if (tid == 0u) {
-                            atomic_store_explicit(&captured_count, 0u, memory_order_relaxed);
-                        }
+                }
+                const auto reserve = [&](uint count) -> uint {
+                    const uint before = simd_prefix_exclusive_sum(count);
+                    const uint total = simd_sum(count);
+                    uint offset = 0u;
+                    if (lane == 0u) {
+                        offset = atomic_fetch_add_explicit(&captured_count, total, memory_order_relaxed);
                     }
-                    const auto reserve = [&](uint count) -> uint {
-                        const uint before = simd_prefix_exclusive_sum(count);
-                        const uint total = simd_sum(count);
-                        uint offset = 0u;
-                        if (lane == 0u) {
-                            offset = atomic_fetch_add_explicit(&captured_count, total, memory_order_relaxed);
-                        }
-                        return simd_broadcast_first(offset) + before;
-                    };
+                    return simd_broadcast_first(offset) + before;
+                };
 
-                    uint cutoff = 0u, need = topk, candidates = 0u;
-                    const uint vec_count = size >> 2;
-                    const uint vec_end = vec_count << 2;
-                    for (int shift = 8; shift >= 0; shift -= 8) {
-                        for (uint bank = 0u; bank < copies; ++bank) {
-                            atomic_store_explicit(&histogram[bank][tid], 0u, memory_order_relaxed);
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        const bool do_capture = CAPTURE && shift == 0 && candidates <= capture_capacity && size <= 65536u;
-                        if constexpr (KEY_U32) {
-                            const auto ptr4 = dsv41_as_packed_uint4(shard_ptr);
-                            for (uint base = 0u; base < vec_count; base += TG) {
-                                const uint vidx = base + tid;
-                                const bool in_bounds = vidx < vec_count;
-                                if (shift == 8) {
-                                    const uint4 v = in_bounds ? uint4(ptr4[vidx]) : uint4(0);
-                                    const uint b0 = v.x >> 24, b1 = v.y >> 24, b2 = v.z >> 24, b3 = v.w >> 24;
-                                    const uint same_bin = (in_bounds && b0 == b1 && b0 == b2 && b0 == b3) ? b0 : bins;
-                                    const bool uniform = simd_all(simd_broadcast_first(same_bin) == same_bin) && same_bin < bins;
-                                    if (uniform) {
-                                        if (lane == 0u) {
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][same_bin],
-                                                                      4u * simd_width, memory_order_relaxed);
-                                        }
-                                    } else if (in_bounds) {
-                                        if (same_bin < bins) {
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][same_bin], 4u, memory_order_relaxed);
-                                        } else {
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][b0], 1u, memory_order_relaxed);
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][b1], 1u, memory_order_relaxed);
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][b2], 1u, memory_order_relaxed);
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][b3], 1u, memory_order_relaxed);
-                                        }
-                                    }
-                                } else {
-                                    const uint4 r = in_bounds ? (uint4(ptr4[vidx]) >> 16) : uint4(0);
-                                    if (do_capture) {
-                                        const bool4 take = in_bounds ? (r & 0xff00u) <= cutoff : bool4(false);
-                                        if (simd_any(any(take))) {
-                                            uint slot = reserve(uint(take.x) + uint(take.y) + uint(take.z) + uint(take.w));
-                                            const uint col = vidx << 2;
-                                            if (take.x) captured[slot++] = (col << 16) | r.x;
-                                            if (take.y) captured[slot++] = ((col + 1u) << 16) | r.y;
-                                            if (take.z) captured[slot++] = ((col + 2u) << 16) | r.z;
-                                            if (take.w) captured[slot] = ((col + 3u) << 16) | r.w;
-                                        }
-                                    }
-                                    if (in_bounds) {
-                                        if ((r.x & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r.x & 255u], 1u, memory_order_relaxed);
-                                        if ((r.y & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r.y & 255u], 1u, memory_order_relaxed);
-                                        if ((r.z & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r.z & 255u], 1u, memory_order_relaxed);
-                                        if ((r.w & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r.w & 255u], 1u, memory_order_relaxed);
-                                    }
-                                }
-                            }
-                            const uint pos = vec_end + tid;
-                            const bool in_tail = pos < size;
-                            const uint r = in_tail ? (shard_ptr[pos] >> 16) : 0u;
-                            if (do_capture) {
-                                const bool take = in_tail && (r & 0xff00u) <= cutoff;
-                                if (simd_any(take)) {
-                                    const uint slot = reserve(uint(take));
-                                    if (take) captured[slot] = (pos << 16) | r;
-                                }
-                            }
-                            if (in_tail && (shift == 8 || (r & 0xff00u) == cutoff)) {
-                                atomic_fetch_add_explicit(&histogram[sg % copies][(r >> uint(shift)) & 255u], 1u,
-                                                          memory_order_relaxed);
-                            }
-                        } else {
-                            const auto ptr4 = dsv41_as_packed_uint4(shard_ptr);
-                            const uint vec2_count = size >> 1;
-                            const uint vec2_end = vec2_count << 1;
-                            for (uint base = 0u; base < vec2_count; base += TG) {
-                                const uint vidx = base + tid;
-                                const bool in_bounds = vidx < vec2_count;
-                                if (shift == 8) {
-                                    const uint4 v = in_bounds ? uint4(ptr4[vidx]) : uint4(0);
-                                    const uint b0 = v.y >> 24, b1 = v.w >> 24;
-                                    const uint same_bin = (in_bounds && b0 == b1) ? b0 : bins;
-                                    const bool uniform = simd_all(simd_broadcast_first(same_bin) == same_bin) && same_bin < bins;
-                                    if (uniform) {
-                                        if (lane == 0u) {
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][same_bin],
-                                                                      2u * simd_width, memory_order_relaxed);
-                                        }
-                                    } else if (in_bounds) {
-                                        if (same_bin < bins) {
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][same_bin], 2u, memory_order_relaxed);
-                                        } else {
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][b0], 1u, memory_order_relaxed);
-                                            atomic_fetch_add_explicit(&histogram[sg % copies][b1], 1u, memory_order_relaxed);
-                                        }
-                                    }
-                                } else {
-                                    const uint4 v = in_bounds ? uint4(ptr4[vidx]) : uint4(0);
-                                    const uint r0 = v.y >> 16, r1 = v.w >> 16;
-                                    if (do_capture) {
-                                        const bool take0 = in_bounds && (r0 & 0xff00u) <= cutoff;
-                                        const bool take1 = in_bounds && (r1 & 0xff00u) <= cutoff;
-                                        if (simd_any(take0 || take1)) {
-                                            uint slot = reserve(uint(take0) + uint(take1));
-                                            const uint col = vidx << 1;
-                                            if (take0) captured[slot++] = (col << 16) | r0;
-                                            if (take1) captured[slot] = ((col + 1u) << 16) | r1;
-                                        }
-                                    }
-                                    if (in_bounds) {
-                                        if ((r0 & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r0 & 255u], 1u, memory_order_relaxed);
-                                        if ((r1 & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r1 & 255u], 1u, memory_order_relaxed);
-                                    }
-                                }
-                            }
-                            if (vec2_end < size) {
-                                const uint pos = vec2_end;
-                                const bool is_tail = tid == 0u;
-                                const uint r = is_tail ? uint(shard_ptr[pos] >> 48) : 0u;
-                                if (do_capture) {
-                                    const bool take = is_tail && (r & 0xff00u) <= cutoff;
-                                    if (simd_any(take)) {
-                                        const uint slot = reserve(uint(take));
-                                        if (take) captured[slot] = (pos << 16) | r;
-                                    }
-                                }
-                                if (is_tail && (shift == 8 || (r & 0xff00u) == cutoff)) {
-                                    atomic_fetch_add_explicit(&histogram[sg % copies][(r >> uint(shift)) & 255u], 1u,
-                                                              memory_order_relaxed);
-                                }
-                            }
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (sg == 0u) {
-                            uint counts[8];
-                            uint total = 0u;
-                            for (uint j = 0u; j < 8u; ++j) {
-                                uint bin_count = 0u;
-                                for (uint bank = 0u; bank < copies; ++bank) {
-                                    bin_count += atomic_load_explicit(&histogram[bank][lane * 8u + j],
-                                                                      memory_order_relaxed);
-                                }
-                                counts[j] = bin_count;
-                                total += bin_count;
-                            }
-                            uint before = simd_prefix_exclusive_sum(total);
-                            if (before < need && need <= before + total) {
-                                for (uint j = 0u; j < 8u; ++j) {
-                                    if (need <= before + counts[j]) {
-                                        cutoff_byte = lane * 8u + j;
-                                        remaining = need - before;
-                                        if (shift == 8) high_count = before + counts[j];
-                                        break;
-                                    }
-                                    before += counts[j];
-                                }
-                            }
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        cutoff |= cutoff_byte << uint(shift);
-                        need = remaining;
-                        if (shift == 8) candidates = high_count;
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint cutoff = 0u, need = topk, candidates = 0u;
+                const uint vec_count = size >> 2;
+                const uint vec_end = vec_count << 2;
+                for (int shift = 8; shift >= 0; shift -= 8) {
+                    for (uint bank = 0u; bank < copies; ++bank) {
+                        atomic_store_explicit(&histogram[bank][tid], 0u, memory_order_relaxed);
                     }
-
-                    const auto exclusive = [&](uint value) -> uint {
-                        const uint local = simd_prefix_exclusive_sum(value);
-                        if (lane == simd_width - 1u) by_group[sg] = local + value;
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (sg == 0u) {
-                            const uint count = lane < TG / simd_width ? by_group[lane] : 0u;
-                            const uint before = simd_prefix_exclusive_sum(count);
-                            if (lane < TG / simd_width) by_group[lane] = before;
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        const uint result = by_group[sg] + local;
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        return result;
-                    };
-
-                    if constexpr (CAPTURE) {
-                        if (candidates <= capture_capacity && size <= 65536u) {
-                            const uint padded = candidates <= 1u ? 1u : 1u << (32u - clz(candidates - 1u));
-                            for (uint i = tid + candidates; i < padded; i += TG) {
-                                captured[i] = ~0u;
-                            }
-                            threadgroup_barrier(mem_flags::mem_threadgroup);
-                            for (uint width = 2u; width <= padded; width <<= 1) {
-                                for (uint gap = width >> 1; gap != 0u; gap >>= 1) {
-                                    for (uint pair = tid; pair < (padded >> 1); pair += TG) {
-                                        const uint left = 2u * pair - (pair & (gap - 1u));
-                                        const uint right = left + gap;
-                                        const uint a = captured[left], b = captured[right];
-                                        if ((a > b) == ((left & width) == 0u)) {
-                                            captured[left] = b;
-                                            captured[right] = a;
-                                        }
-                                    }
-                                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                                }
-                            }
-                            const uint span = (candidates + TG - 1u) / TG;
-                            const uint begin = tid * span, end = min(begin + span, candidates);
-                            uint counts = 0u;
-                            for (uint i = begin; i < end; ++i) {
-                                const uint r = captured[i] & 0xffffu;
-                                counts += uint(r < cutoff) + (uint(r == cutoff) << 16);
-                            }
-                            const uint prefix = exclusive(counts);
-                            uint equal = prefix >> 16;
-                            uint slot = (prefix & 0xffffu) + min(need, equal);
-                            for (uint i = begin; i < end; ++i) {
-                                const uint packed = captured[i];
-                                const uint r = packed & 0xffffu;
-                                if (r < cutoff || (r == cutoff && equal++ < need)) {
-                                    const uint pos = packed >> 16;
-                                    emit(pos, ulong(shard_ptr[pos]), slot++);
-                                }
-                            }
-                            return;
-                        }
-                    }
-
-                    constexpr uint num_sg = TG / simd_width;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const bool do_capture = CAPTURE && shift == 0 && candidates <= capture_capacity && size <= 65536u;
                     if constexpr (KEY_U32) {
                         const auto ptr4 = dsv41_as_packed_uint4(shard_ptr);
-                        const uint vec_span = (vec_count + num_sg - 1u) / num_sg;
-                        const uint v_begin = min(sg * vec_span, vec_count);
-                        const uint v_end = min(v_begin + vec_span, vec_count);
-                        uint better_count = 0u, equal_count = 0u;
-                        for (uint base = v_begin; base < v_end; base += simd_width) {
-                            const uint vidx = base + lane;
-                            if (vidx < v_end) {
-                                const uint4 r = uint4(ptr4[vidx]) >> 16;
-                                better_count += uint(r.x < cutoff) + uint(r.y < cutoff) +
-                                                uint(r.z < cutoff) + uint(r.w < cutoff);
-                                equal_count += uint(r.x == cutoff) + uint(r.y == cutoff) +
-                                               uint(r.z == cutoff) + uint(r.w == cutoff);
+                        for (uint base = 0u; base < vec_count; base += TG) {
+                            const uint vidx = base + tid;
+                            const bool in_bounds = vidx < vec_count;
+                            if (shift == 8) {
+                                const uint4 v = in_bounds ? uint4(ptr4[vidx]) : uint4(0);
+                                const uint b0 = v.x >> 24, b1 = v.y >> 24, b2 = v.z >> 24, b3 = v.w >> 24;
+                                const uint same_bin = (in_bounds && b0 == b1 && b0 == b2 && b0 == b3) ? b0 : bins;
+                                const bool uniform = simd_all(simd_broadcast_first(same_bin) == same_bin) && same_bin < bins;
+                                if (uniform) {
+                                    if (lane == 0u) {
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][same_bin],
+                                                                  4u * simd_width, memory_order_relaxed);
+                                    }
+                                } else if (in_bounds) {
+                                    if (same_bin < bins) {
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][same_bin], 4u, memory_order_relaxed);
+                                    } else {
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][b0], 1u, memory_order_relaxed);
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][b1], 1u, memory_order_relaxed);
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][b2], 1u, memory_order_relaxed);
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][b3], 1u, memory_order_relaxed);
+                                    }
+                                }
+                            } else {
+                                const uint4 r = in_bounds ? (uint4(ptr4[vidx]) >> 16) : uint4(0);
+                                if (do_capture) {
+                                    const bool4 take = in_bounds ? (r & 0xff00u) <= cutoff : bool4(false);
+                                    if (simd_any(any(take))) {
+                                        uint slot = reserve(uint(take.x) + uint(take.y) + uint(take.z) + uint(take.w));
+                                        const uint col = vidx << 2;
+                                        if (take.x) captured[slot++] = (col << 16) | r.x;
+                                        if (take.y) captured[slot++] = ((col + 1u) << 16) | r.y;
+                                        if (take.z) captured[slot++] = ((col + 2u) << 16) | r.z;
+                                        if (take.w) captured[slot] = ((col + 3u) << 16) | r.w;
+                                    }
+                                }
+                                if (in_bounds) {
+                                    if ((r.x & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r.x & 255u], 1u, memory_order_relaxed);
+                                    if ((r.y & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r.y & 255u], 1u, memory_order_relaxed);
+                                    if ((r.z & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r.z & 255u], 1u, memory_order_relaxed);
+                                    if ((r.w & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r.w & 255u], 1u, memory_order_relaxed);
+                                }
                             }
                         }
-                        if (sg == num_sg - 1u) {
-                            const uint pos = vec_end + lane;
-                            if (pos < size) {
-                                const uint r = shard_ptr[pos] >> 16;
-                                better_count += uint(r < cutoff);
-                                equal_count += uint(r == cutoff);
+                        const uint pos = vec_end + tid;
+                        const bool in_tail = pos < size;
+                        const uint r = in_tail ? (shard_ptr[pos] >> 16) : 0u;
+                        if (do_capture) {
+                            const bool take = in_tail && (r & 0xff00u) <= cutoff;
+                            if (simd_any(take)) {
+                                const uint slot = reserve(uint(take));
+                                if (take) captured[slot] = (pos << 16) | r;
                             }
                         }
-                        const uint equal_total = simd_sum(equal_count);
-                        const uint better_total = simd_sum(better_count);
-                        const uint equal_before = simd_broadcast_first(exclusive(lane == 0u ? equal_total : 0u));
-                        const uint better_before = simd_broadcast_first(exclusive(lane == 0u ? better_total : 0u));
-                        uint remaining_equal = need - min(need, equal_before);
-                        uint slot = better_before + min(need, equal_before);
-
-                        const uint begin = v_begin << 2;
-                        const uint end = (sg == num_sg - 1u) ? size : (v_end << 2);
-                        for (uint base = begin; base < end; base += simd_width) {
-                            const uint pos = base + lane;
-                            const ulong key = pos < end ? ulong(shard_ptr[pos]) : 0ul;
-                            const uint score = pos < end ? rank(key) : 0x10000u;
-                            const bool equal = score == cutoff && remaining_equal != 0u;
-                            const bool better = score < cutoff;
-                            if (!simd_any(equal || better)) continue;
-                            bool take = better;
-                            if (simd_any(equal)) {
-                                const uint before = simd_prefix_exclusive_sum(uint(equal));
-                                take = take || (equal && before < remaining_equal);
-                                remaining_equal -= min(remaining_equal, simd_broadcast(before + uint(equal), 31));
-                            }
-                            const uint before = simd_prefix_exclusive_sum(uint(take));
-                            if (take) emit(pos, key, slot + before);
-                            slot += simd_broadcast(before + uint(take), 31);
+                        if (in_tail && (shift == 8 || (r & 0xff00u) == cutoff)) {
+                            atomic_fetch_add_explicit(&histogram[sg % copies][(r >> uint(shift)) & 255u], 1u,
+                                                      memory_order_relaxed);
                         }
                     } else {
                         const auto ptr4 = dsv41_as_packed_uint4(shard_ptr);
                         const uint vec2_count = size >> 1;
                         const uint vec2_end = vec2_count << 1;
-                        const uint vec_span = (vec2_count + num_sg - 1u) / num_sg;
-                        const uint v_begin = min(sg * vec_span, vec2_count);
-                        const uint v_end = min(v_begin + vec_span, vec2_count);
-                        uint better_count = 0u, equal_count = 0u;
-                        for (uint base = v_begin; base < v_end; base += simd_width) {
-                            const uint vidx = base + lane;
-                            if (vidx < v_end) {
-                                const uint4 v = uint4(ptr4[vidx]);
+                        for (uint base = 0u; base < vec2_count; base += TG) {
+                            const uint vidx = base + tid;
+                            const bool in_bounds = vidx < vec2_count;
+                            if (shift == 8) {
+                                const uint4 v = in_bounds ? uint4(ptr4[vidx]) : uint4(0);
+                                const uint b0 = v.y >> 24, b1 = v.w >> 24;
+                                const uint same_bin = (in_bounds && b0 == b1) ? b0 : bins;
+                                const bool uniform = simd_all(simd_broadcast_first(same_bin) == same_bin) && same_bin < bins;
+                                if (uniform) {
+                                    if (lane == 0u) {
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][same_bin],
+                                                                  2u * simd_width, memory_order_relaxed);
+                                    }
+                                } else if (in_bounds) {
+                                    if (same_bin < bins) {
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][same_bin], 2u, memory_order_relaxed);
+                                    } else {
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][b0], 1u, memory_order_relaxed);
+                                        atomic_fetch_add_explicit(&histogram[sg % copies][b1], 1u, memory_order_relaxed);
+                                    }
+                                }
+                            } else {
+                                const uint4 v = in_bounds ? uint4(ptr4[vidx]) : uint4(0);
                                 const uint r0 = v.y >> 16, r1 = v.w >> 16;
-                                better_count += uint(r0 < cutoff) + uint(r1 < cutoff);
-                                equal_count += uint(r0 == cutoff) + uint(r1 == cutoff);
+                                if (do_capture) {
+                                    const bool take0 = in_bounds && (r0 & 0xff00u) <= cutoff;
+                                    const bool take1 = in_bounds && (r1 & 0xff00u) <= cutoff;
+                                    if (simd_any(take0 || take1)) {
+                                        uint slot = reserve(uint(take0) + uint(take1));
+                                        const uint col = vidx << 1;
+                                        if (take0) captured[slot++] = (col << 16) | r0;
+                                        if (take1) captured[slot] = ((col + 1u) << 16) | r1;
+                                    }
+                                }
+                                if (in_bounds) {
+                                    if ((r0 & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r0 & 255u], 1u, memory_order_relaxed);
+                                    if ((r1 & 0xff00u) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][r1 & 255u], 1u, memory_order_relaxed);
+                                }
                             }
                         }
-                        if (sg == num_sg - 1u && lane == 0u && vec2_end < size) {
-                            const uint r = uint(shard_ptr[vec2_end] >> 48);
+                        if (vec2_end < size) {
+                            const uint pos = vec2_end;
+                            const bool is_tail = tid == 0u;
+                            const uint r = is_tail ? uint(shard_ptr[pos] >> 48) : 0u;
+                            if (do_capture) {
+                                const bool take = is_tail && (r & 0xff00u) <= cutoff;
+                                if (simd_any(take)) {
+                                    const uint slot = reserve(uint(take));
+                                    if (take) captured[slot] = (pos << 16) | r;
+                                }
+                            }
+                            if (is_tail && (shift == 8 || (r & 0xff00u) == cutoff)) {
+                                atomic_fetch_add_explicit(&histogram[sg % copies][(r >> uint(shift)) & 255u], 1u,
+                                                          memory_order_relaxed);
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0u) {
+                        uint counts[8];
+                        uint total = 0u;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            uint bin_count = 0u;
+                            for (uint bank = 0u; bank < copies; ++bank) {
+                                bin_count += atomic_load_explicit(&histogram[bank][lane * 8u + j],
+                                                                  memory_order_relaxed);
+                            }
+                            counts[j] = bin_count;
+                            total += bin_count;
+                        }
+                        uint before = simd_prefix_exclusive_sum(total);
+                        if (before < need && need <= before + total) {
+                            for (uint j = 0u; j < 8u; ++j) {
+                                if (need <= before + counts[j]) {
+                                    cutoff_byte = lane * 8u + j;
+                                    remaining = need - before;
+                                    if (shift == 8) high_count = before + counts[j];
+                                    break;
+                                }
+                                before += counts[j];
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    cutoff |= cutoff_byte << uint(shift);
+                    need = remaining;
+                    if (shift == 8) candidates = high_count;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                const auto exclusive = [&](uint value) -> uint {
+                    const uint local = simd_prefix_exclusive_sum(value);
+                    if (lane == simd_width - 1u) by_group[sg] = local + value;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0u) {
+                        const uint count = lane < TG / simd_width ? by_group[lane] : 0u;
+                        const uint before = simd_prefix_exclusive_sum(count);
+                        if (lane < TG / simd_width) by_group[lane] = before;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const uint result = by_group[sg] + local;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    return result;
+                };
+
+                if constexpr (CAPTURE) {
+                    if (candidates <= capture_capacity && size <= 65536u) {
+                        const uint padded = candidates <= 1u ? 1u : 1u << (32u - clz(candidates - 1u));
+                        for (uint i = tid + candidates; i < padded; i += TG) {
+                            captured[i] = ~0u;
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        for (uint width = 2u; width <= padded; width <<= 1) {
+                            for (uint gap = width >> 1; gap != 0u; gap >>= 1) {
+                                for (uint pair = tid; pair < (padded >> 1); pair += TG) {
+                                    const uint left = 2u * pair - (pair & (gap - 1u));
+                                    const uint right = left + gap;
+                                    const uint a = captured[left], b = captured[right];
+                                    if ((a > b) == ((left & width) == 0u)) {
+                                        captured[left] = b;
+                                        captured[right] = a;
+                                    }
+                                }
+                                threadgroup_barrier(mem_flags::mem_threadgroup);
+                            }
+                        }
+                        const uint span = (candidates + TG - 1u) / TG;
+                        const uint begin = tid * span, end = min(begin + span, candidates);
+                        uint counts = 0u;
+                        for (uint i = begin; i < end; ++i) {
+                            const uint r = captured[i] & 0xffffu;
+                            counts += uint(r < cutoff) + (uint(r == cutoff) << 16);
+                        }
+                        const uint prefix = exclusive(counts);
+                        uint equal = prefix >> 16;
+                        uint slot = (prefix & 0xffffu) + min(need, equal);
+                        for (uint i = begin; i < end; ++i) {
+                            const uint packed = captured[i];
+                            const uint r = packed & 0xffffu;
+                            if (r < cutoff || (r == cutoff && equal++ < need)) {
+                                const uint pos = packed >> 16;
+                                emit(pos, ulong(shard_ptr[pos]), slot++);
+                            }
+                        }
+                        return;
+                    }
+                }
+
+                constexpr uint num_sg = TG / simd_width;
+                if constexpr (KEY_U32) {
+                    const auto ptr4 = dsv41_as_packed_uint4(shard_ptr);
+                    const uint vec_span = (vec_count + num_sg - 1u) / num_sg;
+                    const uint v_begin = min(sg * vec_span, vec_count);
+                    const uint v_end = min(v_begin + vec_span, vec_count);
+                    uint better_count = 0u, equal_count = 0u;
+                    for (uint base = v_begin; base < v_end; base += simd_width) {
+                        const uint vidx = base + lane;
+                        if (vidx < v_end) {
+                            const uint4 r = uint4(ptr4[vidx]) >> 16;
+                            better_count += uint(r.x < cutoff) + uint(r.y < cutoff) +
+                                            uint(r.z < cutoff) + uint(r.w < cutoff);
+                            equal_count += uint(r.x == cutoff) + uint(r.y == cutoff) +
+                                           uint(r.z == cutoff) + uint(r.w == cutoff);
+                        }
+                    }
+                    if (sg == num_sg - 1u) {
+                        const uint pos = vec_end + lane;
+                        if (pos < size) {
+                            const uint r = shard_ptr[pos] >> 16;
                             better_count += uint(r < cutoff);
                             equal_count += uint(r == cutoff);
                         }
-                        const uint equal_total = simd_sum(equal_count);
-                        const uint better_total = simd_sum(better_count);
-                        const uint equal_before = simd_broadcast_first(exclusive(lane == 0u ? equal_total : 0u));
-                        const uint better_before = simd_broadcast_first(exclusive(lane == 0u ? better_total : 0u));
-                        uint remaining_equal = need - min(need, equal_before);
-                        uint slot = better_before + min(need, equal_before);
+                    }
+                    const uint equal_total = simd_sum(equal_count);
+                    const uint better_total = simd_sum(better_count);
+                    const uint equal_before = simd_broadcast_first(exclusive(lane == 0u ? equal_total : 0u));
+                    const uint better_before = simd_broadcast_first(exclusive(lane == 0u ? better_total : 0u));
+                    uint remaining_equal = need - min(need, equal_before);
+                    uint slot = better_before + min(need, equal_before);
 
-                        const uint begin = v_begin << 1;
-                        const uint end = (sg == num_sg - 1u) ? size : (v_end << 1);
-                        for (uint base = begin; base < end; base += simd_width) {
-                            const uint pos = base + lane;
-                            const ulong key = pos < end ? shard_ptr[pos] : 0ul;
-                            const uint score = pos < end ? uint(key >> 48) : 0x10000u;
-                            const bool equal = score == cutoff && remaining_equal != 0u;
-                            const bool better = score < cutoff;
-                            if (!simd_any(equal || better)) continue;
-                            bool take = better;
-                            if (simd_any(equal)) {
-                                const uint before = simd_prefix_exclusive_sum(uint(equal));
-                                take = take || (equal && before < remaining_equal);
-                                remaining_equal -= min(remaining_equal, simd_broadcast(before + uint(equal), 31));
-                            }
-                            const uint before = simd_prefix_exclusive_sum(uint(take));
-                            if (take) emit(pos, key, slot + before);
-                            slot += simd_broadcast(before + uint(take), 31);
+                    const uint begin = v_begin << 2;
+                    const uint end = (sg == num_sg - 1u) ? size : (v_end << 2);
+                    for (uint base = begin; base < end; base += simd_width) {
+                        const uint pos = base + lane;
+                        const ulong key = pos < end ? ulong(shard_ptr[pos]) : 0ul;
+                        const uint score = pos < end ? rank(key) : 0x10000u;
+                        const bool equal = score == cutoff && remaining_equal != 0u;
+                        const bool better = score < cutoff;
+                        if (!simd_any(equal || better)) continue;
+                        bool take = better;
+                        if (simd_any(equal)) {
+                            const uint before = simd_prefix_exclusive_sum(uint(equal));
+                            take = take || (equal && before < remaining_equal);
+                            remaining_equal -= min(remaining_equal, simd_broadcast(before + uint(equal), 31));
+                        }
+                        const uint before = simd_prefix_exclusive_sum(uint(take));
+                        if (take) emit(pos, key, slot + before);
+                        slot += simd_broadcast(before + uint(take), 31);
+                    }
+                } else {
+                    const auto ptr4 = dsv41_as_packed_uint4(shard_ptr);
+                    const uint vec2_count = size >> 1;
+                    const uint vec2_end = vec2_count << 1;
+                    const uint vec_span = (vec2_count + num_sg - 1u) / num_sg;
+                    const uint v_begin = min(sg * vec_span, vec2_count);
+                    const uint v_end = min(v_begin + vec_span, vec2_count);
+                    uint better_count = 0u, equal_count = 0u;
+                    for (uint base = v_begin; base < v_end; base += simd_width) {
+                        const uint vidx = base + lane;
+                        if (vidx < v_end) {
+                            const uint4 v = uint4(ptr4[vidx]);
+                            const uint r0 = v.y >> 16, r1 = v.w >> 16;
+                            better_count += uint(r0 < cutoff) + uint(r1 < cutoff);
+                            equal_count += uint(r0 == cutoff) + uint(r1 == cutoff);
                         }
                     }
-                };
-                if (dev_ptr != nullptr) {
-                    run_shard(dev_ptr);
-                } else {
-                    run_shard(const_ptr);
-                }
-                return;
-            }
+                    if (sg == num_sg - 1u && lane == 0u && vec2_end < size) {
+                        const uint r = uint(shard_ptr[vec2_end] >> 48);
+                        better_count += uint(r < cutoff);
+                        equal_count += uint(r == cutoff);
+                    }
+                    const uint equal_total = simd_sum(equal_count);
+                    const uint better_total = simd_sum(better_count);
+                    const uint equal_before = simd_broadcast_first(exclusive(lane == 0u ? equal_total : 0u));
+                    const uint better_before = simd_broadcast_first(exclusive(lane == 0u ? better_total : 0u));
+                    uint remaining_equal = need - min(need, equal_before);
+                    uint slot = better_before + min(need, equal_before);
 
-            const auto read = [&](uint column) -> ulong {
-                switch (shard) {
-        )metal";
-        for (int i = 0; i < indexer_shards_per_dispatch; ++i) {
-            const auto id = std::to_string(i);
-            body += "case " + id + "u: return keys" + id + "[start_row + column];\n";
-        }
-        body += R"metal(
+                    const uint begin = v_begin << 1;
+                    const uint end = (sg == num_sg - 1u) ? size : (v_end << 1);
+                    for (uint base = begin; base < end; base += simd_width) {
+                        const uint pos = base + lane;
+                        const ulong key = pos < end ? shard_ptr[pos] : 0ul;
+                        const uint score = pos < end ? uint(key >> 48) : 0x10000u;
+                        const bool equal = score == cutoff && remaining_equal != 0u;
+                        const bool better = score < cutoff;
+                        if (!simd_any(equal || better)) continue;
+                        bool take = better;
+                        if (simd_any(equal)) {
+                            const uint before = simd_prefix_exclusive_sum(uint(equal));
+                            take = take || (equal && before < remaining_equal);
+                            remaining_equal -= min(remaining_equal, simd_broadcast(before + uint(equal), 31));
+                        }
+                        const uint before = simd_prefix_exclusive_sum(uint(take));
+                        if (take) emit(pos, key, slot + before);
+                        slot += simd_broadcast(before + uint(take), 31);
+                    }
                 }
-                return ~0ul;
             };
-            if (size <= topk) {
-                for (uint i = tid; i < topk; i += TG) {
-                    dst[i] = i < size ? encode(read(i)) : ~0ul;
-                }
-                return;
+            if (dev_ptr != nullptr) {
+                run_shard(dev_ptr);
+            } else {
+                run_shard(const_ptr);
             }
         )metal";
-        body += kIndexerHistogramSelection;
         const char* name = mode == Shortlist::u64 ? "vf_dsv41_indexer_local_shortlist"
             : mode == Shortlist::u32 ? "vf_dsv41_indexer_local_shortlist_u32" : "vf_dsv41_indexer_cone_shortlist";
         return vf::metal_kernel(name, inputs, {"out"}, body, kPtrHelpers);
@@ -5114,8 +5063,7 @@ inline Array indexer_local_shortlist(std::span<const Array> keys, int topk, int 
         id += keys[shard].shape(1);
     }
     const auto mode = cone ? Shortlist::cone : key_u32 ? Shortlist::u32 : Shortlist::u64;
-    const bool fast = indexer_shortlist_capture_enabled();
-    const bool capture = fast && (key_u32 ? max_width >= 32768 : max_width == 65536);
+    const bool capture = key_u32 ? max_width >= 32768 : max_width == 65536;
     std::vector<Array> inputs{Array(params.data(), {static_cast<int>(params.size())}, mx::int32)};
     inputs.insert(inputs.end(), keys.begin(), keys.end());
     inputs.resize(indexer_shards_per_dispatch + 1, keys.front());
@@ -5124,8 +5072,7 @@ inline Array indexer_local_shortlist(std::span<const Array> keys, int topk, int 
         inputs, {{rows, shards * topk}}, {cone ? mx::uint32 : mx::uint64},
         {shards * indexer_select_threads, rows, 1}, {indexer_select_threads, 1, 1},
         {{"TG", indexer_select_threads}, {"TOPK", topk}, {"MAX_SHARDS", indexer_shards_per_dispatch},
-         {"KEY_U32", key_u32}, {"CONE", cone}, {"COALESCED_OUTPUT", false},
-         {"FAST", fast}, {"CAPTURE", capture}},
+         {"KEY_U32", key_u32}, {"CONE", cone}, {"CAPTURE", capture}},
         std::nullopt, false, {})[0];
 }
 
@@ -5682,7 +5629,7 @@ inline void dsv41_rank16_bin_range(uint bin, thread uint& base, thread uint& rem
         {ranks, split_ranks ? *split_ranks : ranks, Array({ranks.shape(1), tail, words, k}, {4}, mx::int32)},
         shapes, types,
         {indexer_select_threads, rows, 1}, {indexer_select_threads, 1, 1},
-        {{"TG", indexer_select_threads}, {"HAS_TAIL", tail != 0}, {"COALESCED_OUTPUT", true}, {"VEC4", vec4},
+        {{"TG", indexer_select_threads}, {"HAS_TAIL", tail != 0}, {"VEC4", vec4},
          {"CAPTURE", capture_enabled}, {"REFINE_BIN", refine_bin}},
         block_mask ? std::optional<float>{0.0f} : std::nullopt, false, {});
 }
