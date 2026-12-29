@@ -3505,7 +3505,8 @@ inline Array select_topk_single_tg_gpu(const Array& scores, const Array& keys, i
     const bool refine_bin = select_topk_refine_bin_enabled();
     const std::array<int32_t, 8> pvals{q_len, width, k, 1, 0, 0, 0, 0};
     Array params(pvals.data(), {8}, mx::int32);
-    return kernel({mx::contiguous(keys), mx::contiguous(scores), params},
+    // The kernel packs strided inputs and can read packed inputs in oversized buffers directly.
+    return kernel({keys, scores, params},
                   {{q_len, k}}, {mx::int32},
                   {512u, static_cast<uint32_t>(q_len), 1u}, {512u, 1u, 1u},
                   {{"REFINE_BIN", refine_bin}}, std::nullopt, false, {})[0];
@@ -4396,8 +4397,8 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
     const mx::Dtype hist_dtype = (seg_span > 65535) ? mx::uint32 : mx::uint16;
     const std::array<int32_t, 8> pvals{q_len, width, k, num_segs, cap_slots, 0, 0, 0};
     Array params(pvals.data(), {8}, mx::int32);
-    Array keys_c = mx::contiguous(keys);
-    Array scores_c = mx::contiguous(scores);
+    // Share a single packing step across the three kernels when the keys need it.
+    const Array keys_c = vf::is_known_row_contiguous(keys) ? keys : mx::contiguous(keys);
 
     Array part_hist = seg_hist_kernel(
         {keys_c, params}, {{q_len, num_segs, 2048}}, {hist_dtype},
@@ -4410,7 +4411,7 @@ inline Array select_topk_segmented_gpu(const Array& scores, const Array& keys, i
         {{"H", hist_dtype}, {"REFINE_BIN", refine_bin}}, std::nullopt, false, {});
 
     return seg_finish_kernel(
-        {keys_c, scores_c, params, cap_outs[0], cap_outs[1]}, {{q_len, k}}, {mx::int32},
+        {keys_c, scores, params, cap_outs[0], cap_outs[1]}, {{q_len, k}}, {mx::int32},
         {512u, static_cast<uint32_t>(q_len), 1u}, {512u, 1u, 1u},
         {{"REFINE_BIN", refine_bin}}, std::nullopt, false, {})[0];
 }
