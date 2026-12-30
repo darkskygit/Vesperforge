@@ -4,6 +4,7 @@
 
 #include "anima.hpp"
 #include "metal_kernel.hpp"
+#include "pinned_fd_reader.hpp"
 #include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
@@ -599,7 +600,7 @@ std::vector<std::filesystem::path> collect_safetensors(const std::filesystem::pa
 std::unordered_map<std::string, Array> load_raw_safetensors(const std::filesystem::path& path) {
     std::unordered_map<std::string, Array> out;
     for (const auto& shard : collect_safetensors(path)) {
-        auto [tensors, metadata] = mx::load_safetensors(shard.string());
+        auto [tensors, metadata] = vf::load_safetensors_nocache(shard, "Anima weight shard");
         (void)metadata;
         for (auto& [k, v] : tensors) {
             out.emplace(k, std::move(v));
@@ -1565,11 +1566,24 @@ private:
         {
             const auto& path = text_encoder_.check();
             const auto qcfg = load_qwen3_text_config(path);
-            Weights qw = vf::image_text::load_qwen3_weights(
-                path, qcfg.num_layers, qcfg.apply_final_norm);
-            pos_qwen_.emplace(vf::image_text::encode_qwen3_text(qw, pos_qwen_ids_, qcfg));
+            std::vector<vf::image_text::Qwen3EncodeRequest> reqs;
+            reqs.reserve(use_cfg_ ? 2u : 1u);
+            reqs.push_back(vf::image_text::Qwen3EncodeRequest{
+                .token_ids = std::span<const uint32_t>(pos_qwen_ids_.data(), pos_qwen_ids_.size()),
+                .positions = std::nullopt,
+            });
             if (use_cfg_) {
-                neg_qwen_.emplace(vf::image_text::encode_qwen3_text(qw, neg_qwen_ids_, qcfg));
+                reqs.push_back(vf::image_text::Qwen3EncodeRequest{
+                    .token_ids = std::span<const uint32_t>(neg_qwen_ids_.data(), neg_qwen_ids_.size()),
+                    .positions = std::nullopt,
+                });
+            }
+            const std::array<int, 1> last_tap{qcfg.num_layers};
+            auto batch_taps = vf::image_text::encode_qwen3_taps_batch_from_path(
+                path, reqs, last_tap, qcfg);
+            pos_qwen_.emplace(std::move(batch_taps[0][0]));
+            if (use_cfg_) {
+                neg_qwen_.emplace(std::move(batch_taps[1][0]));
                 mx::eval(*pos_qwen_, *neg_qwen_);
             } else {
                 mx::eval(*pos_qwen_);
@@ -2119,7 +2133,7 @@ void apply_lora_tensors(Weights& weights,
 
 void apply_lora_file(Weights& weights, const std::filesystem::path& path, float scale,
                      LoraDomain domain, AnimaLoraBypasses* bypasses) {
-    auto [tensors, metadata] = mx::load_safetensors(path.string());
+    auto [tensors, metadata] = vf::load_safetensors_nocache(path, "Anima LoRA");
     (void)metadata;
     apply_lora_tensors(weights, tensors, scale, domain, bypasses);
 }

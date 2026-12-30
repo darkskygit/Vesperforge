@@ -3111,31 +3111,6 @@ void write_error(char* error, size_t capacity, const char* msg) {
     }
 }
 
-int count_quantized_text_layers(const Weights& w, int num_layers) {
-    std::string root;
-    for (const char* candidate :
-         {"model.language_model.", "language_model.model.", "language_model.", "model.", ""}) {
-        if (w.has(std::string(candidate) + "embed_tokens.weight")) {
-            root = candidate;
-            break;
-        }
-    }
-    int count = 0;
-    for (int i = 0; i < num_layers; ++i) {
-        const std::string l = root + "layers." + std::to_string(i);
-        if (vf::image_proj::is_int8_convrot_layer(w, l + ".self_attn.q_proj") ||
-            vf::image_proj::is_int8_convrot_layer(w, l + ".self_attn.k_proj") ||
-            vf::image_proj::is_int8_convrot_layer(w, l + ".self_attn.v_proj") ||
-            vf::image_proj::is_int8_convrot_layer(w, l + ".self_attn.o_proj") ||
-            vf::image_proj::is_int8_convrot_layer(w, l + ".mlp.gate_proj") ||
-            vf::image_proj::is_int8_convrot_layer(w, l + ".mlp.up_proj") ||
-            vf::image_proj::is_int8_convrot_layer(w, l + ".mlp.down_proj")) {
-            ++count;
-        }
-    }
-    return count;
-}
-
 // Picks the resident DiT block count for this device. VESPERFORGE_KREA2_RESIDENT_LAYERS
 // sets the count directly for an A/B run against the fully resident or streamed path.
 int resolve_resident_layers(const Weights& w, const DitConfig& cfg, size_t activation_bytes) {
@@ -3419,7 +3394,7 @@ void apply_lora_file(Weights& weights,
                      const std::filesystem::path& path,
                      float scale,
                      LoraBypassMap* bypass_out) {
-    auto [tensors, metadata] = mx::load_safetensors(path.string());
+    auto [tensors, metadata] = vf::load_safetensors_nocache(path, "Krea2 LoRA");
     (void)metadata;
     apply_lora_tensors(weights, tensors, scale, bypass_out);
 }
@@ -4422,19 +4397,28 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     const auto& path = run->text_encoder.check();
                     const auto qcfg = krea2_qwen3vl_config(path);
                     run->receipt.text_layers = qcfg.num_layers;
-                    const Weights qw = vf::image_text::load_qwen3_weights(
-                        path, qcfg.num_layers, qcfg.apply_final_norm);
-                    run->receipt.quantized_text_layers =
-                        count_quantized_text_layers(qw, qcfg.num_layers);
 
-                    auto encode_compact_taps = [&](const std::vector<uint32_t>& ids, size_t drop) {
-                        const int rows = static_cast<int>(ids.size());
+                    std::vector<vf::image_text::Qwen3EncodeRequest> reqs;
+                    reqs.reserve(run->use_cfg ? 2u : 1u);
+                    reqs.push_back(vf::image_text::Qwen3EncodeRequest{
+                        .token_ids = std::span<const uint32_t>(run->pos_ids.data(), run->pos_ids.size()),
+                        .positions = std::nullopt,
+                    });
+                    if (run->use_cfg) {
+                        reqs.push_back(vf::image_text::Qwen3EncodeRequest{
+                            .token_ids = std::span<const uint32_t>(run->neg_ids.data(), run->neg_ids.size()),
+                            .positions = std::nullopt,
+                        });
+                    }
+
+                    vf::image_text::Qwen3EncodeStats te_stats{};
+                    auto batch_taps = vf::image_text::encode_qwen3_taps_batch_from_path(
+                        path, reqs, kKrea2TapIndices, qcfg, /*resident_bytes=*/0, &te_stats);
+                    run->receipt.quantized_text_layers = te_stats.quantized_layers;
+
+                    auto compact_taps = [](std::vector<Array>& taps, size_t total_rows, size_t drop) {
+                        const int rows = static_cast<int>(total_rows);
                         const int d_drop = static_cast<int>(drop);
-                        const auto p = mx::arange(rows, mx::int32);
-                        const auto positions = mx::stack({p, p, p}, 1);
-                        auto taps = vf::image_text::encode_qwen3_taps(
-                            qw, std::span<const uint32_t>(ids.data(), ids.size()),
-                            positions, kKrea2TapIndices, qcfg);
                         for (auto& t : taps) {
                             t = mx::slice(t, {d_drop, 0}, {rows, t.shape(1)});
                         }
@@ -4442,10 +4426,10 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     };
 
                     run->pos_vlm_taps.emplace(
-                        encode_compact_taps(run->pos_ids, run->pos_prefix_drop));
+                        compact_taps(batch_taps[0], run->pos_ids.size(), run->pos_prefix_drop));
                     if (run->use_cfg) {
                         run->neg_vlm_taps.emplace(
-                            encode_compact_taps(run->neg_ids, run->neg_prefix_drop));
+                            compact_taps(batch_taps[1], run->neg_ids.size(), run->neg_prefix_drop));
                         mx::eval(*run->pos_vlm_taps, *run->neg_vlm_taps);
                     } else {
                         mx::eval(*run->pos_vlm_taps);

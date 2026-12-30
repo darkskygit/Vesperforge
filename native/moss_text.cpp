@@ -1182,10 +1182,17 @@ EncodedTextPair encode_text_file(const char* path,
             header.text_weight_bytes, query_working_set_bytes(), host_memory_bytes(), resident_bytes)) {
         return run_streaming_from_fd(fd, path, header.embed_meta, positive_ids, negative_ids);
     }
-    ::close(fd);
 
-    // Full-resident path on 32 GiB+ hosts: unchanged mx::load_safetensors(path).
-    auto [raw_tensors, metadata] = mx::load_safetensors(std::string(path));
+    // Full-resident path on 32 GiB+ hosts: reuse open descriptor with uncached PinnedFdReader.
+    std::shared_ptr<vf::PinnedFdReader> reader;
+    try {
+        reader = std::make_shared<vf::PinnedFdReader>(fd, std::string(path), /*force_nocache=*/true);
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+    ::close(fd);
+    auto [raw_tensors, metadata] = mx::load_safetensors(std::move(reader), mx::Device::cpu);
     (void)metadata;
     Weights w;
     for (auto& [name, tensor] : raw_tensors) {

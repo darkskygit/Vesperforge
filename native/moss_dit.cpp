@@ -4,6 +4,7 @@
 #include "metal_kernel.hpp"
 #include "moss_cache.hpp"
 #include "moss_norm_residual.hpp"
+#include "pinned_fd_reader.hpp"
 #include "row_contiguous.hpp"
 #include <mlx/primitives.h>
 
@@ -1026,7 +1027,7 @@ double percentile_sorted(std::span<const double> sorted, double fraction) {
 }
 
 Weights load_safetensors_filtered(const char* path, std::string_view prefix = {}) {
-    auto [tensors, metadata] = mx::load_safetensors(path);
+    auto [tensors, metadata] = vf::load_safetensors_nocache(std::filesystem::path(path), "MOSS safetensors");
     (void)metadata;
     Weights weights;
     for (auto& [name, tensor] : tensors) {

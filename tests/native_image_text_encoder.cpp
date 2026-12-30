@@ -9,6 +9,7 @@
 #include "image_text_encoder.hpp"
 #include "image_projection.hpp"
 #include "metal41_nax.hpp"
+#include "pinned_fd_reader.hpp"
 
 #include <mlx/primitives.h>
 
@@ -1848,6 +1849,207 @@ void test_streaming_0_ulp_and_budget_table() {
     }
 }
 
+void test_batch_cfg_streaming_and_nocache() {
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+        ("vf_test_image_text_batch_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    struct CleanupDir {
+        std::filesystem::path dir;
+        ~CleanupDir() { std::filesystem::remove_all(dir); }
+    } cleanup{tmp_dir};
+
+    auto bitwise_equal = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+            return false;
+        }
+        auto ac = mx::contiguous(a);
+        auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    // 1. CFG dual-prompt variable-length (len=7 & len=4), multi-tap {0, 1, 2}, STREAM=0/1.
+    // Also covers apply_final_norm=false and apply_final_norm=true with positions=nullopt.
+    {
+        const Qwen3TextConfig base_cfg{
+            .num_layers = 2,
+            .hidden_size = 64,
+            .num_heads = 4,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+            .ffn_size = 128,
+            .rms_eps = 1e-6f,
+            .rope_theta = 1000000.0f,
+            .mrope_section = {4, 2, 2},
+            .apply_final_norm = false,
+        };
+        std::unordered_map<std::string, Array> map;
+        build_sentinel_checkpoint("model.", 2, base_cfg, map);
+        const auto ckpt_path = tmp_dir / "cfg_varlen.safetensors";
+        mx::save_safetensors(ckpt_path.string(), map, {});
+
+        const std::vector<uint32_t> pos_tokens = {1, 5, 13, 9, 2, 17, 4};  // len=7
+        const std::vector<uint32_t> neg_tokens = {3, 8, 12, 6};            // len=4
+        const std::array<int, 3> taps = {0, 1, 2};
+
+        const auto p_pos = mx::arange(static_cast<int>(pos_tokens.size()), mx::int32);
+        const auto pos_3d = mx::stack({p_pos, p_pos, p_pos}, 1);
+        const auto p_neg = mx::arange(static_cast<int>(neg_tokens.size()), mx::int32);
+        const auto neg_3d = mx::stack({p_neg, p_neg, p_neg}, 1);
+
+        for (bool apply_final_norm : {false, true}) {
+            auto cfg = base_cfg;
+            cfg.apply_final_norm = apply_final_norm;
+            const Weights w = load_qwen3_weights(ckpt_path, cfg.num_layers, cfg.apply_final_norm);
+            const auto ref_pos = encode_qwen3_taps(w, pos_tokens, pos_3d, taps, cfg);
+            const auto ref_neg = encode_qwen3_taps(w, neg_tokens, neg_3d, taps, cfg);
+
+            // Explicit positions vs nullopt auto-constructed positions.
+            const std::array<Qwen3EncodeRequest, 2> reqs_nullopt{{
+                Qwen3EncodeRequest{.token_ids = pos_tokens, .positions = std::nullopt},
+                Qwen3EncodeRequest{.token_ids = neg_tokens, .positions = std::nullopt},
+            }};
+
+            for (int mode = 0; mode <= 1; ++mode) {
+                ScopedEnvVar env("VESPERFORGE_IMAGE_TEXT_STREAM", mode == 1 ? "1" : "0");
+                const uint64_t before_runs = image_text_stream_run_count();
+                Qwen3EncodeStats stats{};
+                const auto batch = encode_qwen3_taps_batch_from_path(
+                    ckpt_path, reqs_nullopt, taps, cfg, /*resident_bytes=*/0, &stats);
+                const uint64_t delta_runs = image_text_stream_run_count() - before_runs;
+
+                check(batch.size() == 2 && batch[0].size() == 3 && batch[1].size() == 3,
+                      "batch_cfg_output_counts");
+                check(stats.streamed == (mode == 1), "batch_cfg_stats_streamed");
+                check(stats.quantized_layers == 0, "batch_cfg_bf16_quantized_layers_0");
+                check(delta_runs == static_cast<uint64_t>(mode),
+                      mode == 1 ? "batch_cfg_stream_run_count_plus_1" : "batch_cfg_resident_run_count_0");
+                for (size_t t = 0; t < taps.size(); ++t) {
+                    check(bitwise_equal(batch[0][t], ref_pos[t]),
+                          "batch_cfg_pos_0_ulp_vs_single");
+                    check(bitwise_equal(batch[1][t], ref_neg[t]),
+                          "batch_cfg_neg_0_ulp_vs_single");
+                }
+            }
+        }
+    }
+
+    // 2. int8_convrot mixed-layer checkpoint: layer 0 quantized, layer 1 BF16 -> quantized_layers == 1.
+    {
+        const Qwen3TextConfig cfg{
+            .num_layers = 2,
+            .hidden_size = 256,
+            .num_heads = 4,
+            .num_kv_heads = 2,
+            .head_dim = 128,
+            .ffn_size = 512,
+            .rms_eps = 1e-6f,
+            .rope_theta = 5000000.0f,
+            .mrope_section = {24, 20, 20},
+            .apply_final_norm = false,
+        };
+        const int vocab = 24;
+        const std::string root = "language_model.";
+        uint32_t seed = 4200;
+        std::unordered_map<std::string, Array> mixed_map;
+        mixed_map.emplace(root + "embed_tokens.weight", synth_bf16({vocab, cfg.hidden_size}, seed++, 0.15f));
+        // Layer 0: int8_convrot.
+        {
+            const std::string l = root + "layers.0";
+            mixed_map.emplace(l + ".input_layernorm.weight", synth_norm(cfg.hidden_size, seed++));
+            add_int8_convrot(mixed_map, l + ".self_attn.q_proj", cfg.num_heads * cfg.head_dim, cfg.hidden_size, seed);
+            add_int8_convrot(mixed_map, l + ".self_attn.k_proj", cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, seed);
+            add_int8_convrot(mixed_map, l + ".self_attn.v_proj", cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, seed);
+            add_int8_convrot(mixed_map, l + ".self_attn.o_proj", cfg.hidden_size, cfg.num_heads * cfg.head_dim, seed);
+            mixed_map.emplace(l + ".self_attn.q_norm.weight", synth_norm(cfg.head_dim, seed++));
+            mixed_map.emplace(l + ".self_attn.k_norm.weight", synth_norm(cfg.head_dim, seed++));
+            mixed_map.emplace(l + ".post_attention_layernorm.weight", synth_norm(cfg.hidden_size, seed++));
+            add_int8_convrot(mixed_map, l + ".mlp.gate_proj", cfg.ffn_size, cfg.hidden_size, seed);
+            add_int8_convrot(mixed_map, l + ".mlp.up_proj", cfg.ffn_size, cfg.hidden_size, seed);
+            add_int8_convrot(mixed_map, l + ".mlp.down_proj", cfg.hidden_size, cfg.ffn_size, seed);
+        }
+        // Layer 1: BF16.
+        {
+            const std::string l = root + "layers.1";
+            mixed_map.emplace(l + ".input_layernorm.weight", synth_norm(cfg.hidden_size, seed++));
+            mixed_map.emplace(l + ".self_attn.q_proj.weight",
+                              synth_bf16({cfg.num_heads * cfg.head_dim, cfg.hidden_size}, seed++));
+            mixed_map.emplace(l + ".self_attn.k_proj.weight",
+                              synth_bf16({cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size}, seed++));
+            mixed_map.emplace(l + ".self_attn.v_proj.weight",
+                              synth_bf16({cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size}, seed++));
+            mixed_map.emplace(l + ".self_attn.o_proj.weight",
+                              synth_bf16({cfg.hidden_size, cfg.num_heads * cfg.head_dim}, seed++));
+            mixed_map.emplace(l + ".self_attn.q_norm.weight", synth_norm(cfg.head_dim, seed++));
+            mixed_map.emplace(l + ".self_attn.k_norm.weight", synth_norm(cfg.head_dim, seed++));
+            mixed_map.emplace(l + ".post_attention_layernorm.weight", synth_norm(cfg.hidden_size, seed++));
+            mixed_map.emplace(l + ".mlp.gate_proj.weight", synth_bf16({cfg.ffn_size, cfg.hidden_size}, seed++));
+            mixed_map.emplace(l + ".mlp.up_proj.weight", synth_bf16({cfg.ffn_size, cfg.hidden_size}, seed++));
+            mixed_map.emplace(l + ".mlp.down_proj.weight", synth_bf16({cfg.hidden_size, cfg.ffn_size}, seed++));
+        }
+
+        const auto mixed_path = tmp_dir / "mixed_convrot.safetensors";
+        mx::save_safetensors(mixed_path.string(), mixed_map, {});
+
+        const std::vector<uint32_t> pos_tokens = {2, 7, 15, 3, 9, 11, 1};
+        const std::vector<uint32_t> neg_tokens = {4, 10, 6, 12};
+        const std::array<int, 3> taps = {0, 1, 2};
+        const Weights w_ref = load_qwen3_weights(mixed_path, cfg.num_layers, cfg.apply_final_norm);
+        const auto p_pos = mx::arange(static_cast<int>(pos_tokens.size()), mx::int32);
+        const auto p_neg = mx::arange(static_cast<int>(neg_tokens.size()), mx::int32);
+        const auto ref_pos = encode_qwen3_taps(w_ref, pos_tokens, mx::stack({p_pos, p_pos, p_pos}, 1), taps, cfg);
+        const auto ref_neg = encode_qwen3_taps(w_ref, neg_tokens, mx::stack({p_neg, p_neg, p_neg}, 1), taps, cfg);
+
+        const std::array<Qwen3EncodeRequest, 2> reqs{{
+            Qwen3EncodeRequest{.token_ids = pos_tokens, .positions = std::nullopt},
+            Qwen3EncodeRequest{.token_ids = neg_tokens, .positions = std::nullopt},
+        }};
+
+        for (int mode = 0; mode <= 1; ++mode) {
+            ScopedEnvVar env("VESPERFORGE_IMAGE_TEXT_STREAM", mode == 1 ? "1" : "0");
+            Qwen3EncodeStats stats{};
+            const auto batch = encode_qwen3_taps_batch_from_path(
+                mixed_path, reqs, taps, cfg, /*resident_bytes=*/0, &stats);
+            check(stats.quantized_layers == 1, "mixed_convrot_quantized_layers_eq_1");
+            check(stats.streamed == (mode == 1), "mixed_convrot_streamed_flag");
+            for (size_t t = 0; t < taps.size(); ++t) {
+                check(bitwise_equal(batch[0][t], ref_pos[t]), "mixed_convrot_pos_0_ulp");
+                check(bitwise_equal(batch[1][t], ref_neg[t]), "mixed_convrot_neg_0_ulp");
+            }
+        }
+    }
+
+    // 3. load_safetensors_nocache negative (missing file with context label) and positive (bitwise parity).
+    {
+        const auto missing_path = tmp_dir / "does_not_exist.safetensors";
+        bool threw_with_label = false;
+        try {
+            (void)vf::load_safetensors_nocache(missing_path, "custom test shard");
+        } catch (const std::runtime_error& e) {
+            threw_with_label = std::string_view(e.what()).find("custom test shard") != std::string_view::npos;
+        }
+        check(threw_with_label, "load_safetensors_nocache_missing_file_contains_label");
+
+        std::unordered_map<std::string, Array> sample;
+        sample.emplace("a", synth_bf16({17, 33}, 5101));
+        sample.emplace("b", mx::random::normal({9, 13}, mx::float32, 0.0f, 1.0f, mx::random::key(5102)));
+        const auto sample_path = tmp_dir / "nocache_sample.safetensors";
+        mx::save_safetensors(sample_path.string(), sample, {});
+
+        auto [got_tensors, got_meta] = vf::load_safetensors_nocache(sample_path, "sample shard");
+        auto [ref_tensors, ref_meta] = mx::load_safetensors(sample_path.string());
+        (void)got_meta;
+        (void)ref_meta;
+        check(got_tensors.size() == ref_tensors.size(), "load_safetensors_nocache_count_match");
+        for (const auto& [k, ref_v] : ref_tensors) {
+            const auto it = got_tensors.find(k);
+            check(it != got_tensors.end() && bitwise_equal(it->second, ref_v),
+                  "load_safetensors_nocache_bitwise_match");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1864,5 +2066,6 @@ int main() {
     test_int8_convrot_embed_and_layers_parity();
     test_nvfp4_awq_and_int8_tensorwise_embed_safetensors();
     test_streaming_0_ulp_and_budget_table();
+    test_batch_cfg_streaming_and_nocache();
     return failures == 0 ? 0 : 1;
 }

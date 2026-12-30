@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -24,7 +25,7 @@ class PinnedFdReader final : public mlx::core::io::Reader {
 public:
     PinnedFdReader(int source_fd, std::string label, bool force_nocache = false)
         : label_(std::move(label)) {
-        fd_ = ::dup(source_fd);
+        fd_ = ::fcntl(source_fd, F_DUPFD_CLOEXEC, 0);
         if (fd_ < 0) {
             throw std::runtime_error("failed to duplicate shard descriptor for " + label_);
         }
@@ -68,6 +69,13 @@ public:
 
     bool is_open() const override { return fd_ >= 0; }
     bool good() const override { return fd_ >= 0; }
+    bool has_cloexec() const {
+        if (fd_ < 0) {
+            return false;
+        }
+        const int flags = ::fcntl(fd_, F_GETFD);
+        return flags >= 0 && (flags & FD_CLOEXEC) != 0;
+    }
     size_t tell() override { return pos_; }
 
     void seek(int64_t off, std::ios_base::seekdir way = std::ios_base::beg) override {
@@ -242,5 +250,22 @@ private:
     bool nocache_ = false;
     std::string label_;
 };
+
+inline mlx::core::SafetensorsLoad load_safetensors_nocache(
+    const std::filesystem::path& path, const char* context_label = "weight shard") {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::runtime_error(std::string("Cannot open ") + context_label + ": " + path.string());
+    }
+    std::shared_ptr<PinnedFdReader> reader;
+    try {
+        reader = std::make_shared<PinnedFdReader>(fd, path.string(), /*force_nocache=*/true);
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+    ::close(fd);
+    return mlx::core::load_safetensors(std::move(reader), mlx::core::Device::cpu);
+}
 
 }  // namespace vf

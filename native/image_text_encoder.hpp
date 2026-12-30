@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -83,8 +84,26 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
                                      const Array& positions, std::span<const int> tap_indices,
                                      const Qwen3TextConfig& cfg = {});
 
+struct Qwen3EncodeRequest {
+    std::span<const uint32_t> token_ids;
+    std::optional<Array> positions;
+};
+
+struct Qwen3EncodeStats {
+    int quantized_layers = 0;  // count of layers containing >=1 int8_convrot projection
+    bool streamed = false;
+};
+
 // Path-based entry points using uncached PinnedFdReader lazy loads and adaptive
 // per-layer streaming when kept weights exceed the device memory budget.
+std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
+    const std::filesystem::path& path,
+    std::span<const Qwen3EncodeRequest> requests,
+    std::span<const int> tap_indices,
+    const Qwen3TextConfig& cfg = {},
+    size_t resident_bytes = 0,
+    Qwen3EncodeStats* stats_out = nullptr);
+
 std::vector<Array> encode_qwen3_taps_from_path(const std::filesystem::path& path,
                                                std::span<const uint32_t> token_ids,
                                                const Array& positions,

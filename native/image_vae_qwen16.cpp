@@ -4,6 +4,7 @@
 
 #include "image_vae_qwen16.hpp"
 #include "metal_kernel.hpp"
+#include "pinned_fd_reader.hpp"
 #include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
@@ -855,7 +856,7 @@ Qwen16VaeWeights load_qwen16_vae(const std::filesystem::path& path, const Qwen16
     validate_config(cfg);
     Weights raw;
     for (const auto& shard : collect_safetensors(path)) {
-        auto [tensors, metadata] = mx::load_safetensors(shard.string());
+        auto [tensors, metadata] = vf::load_safetensors_nocache(shard, "Qwen16 VAE shard");
         (void)metadata;
         for (auto& [name, tensor] : tensors) {
             if (is_skipped_vae_key(name)) {

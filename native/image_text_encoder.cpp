@@ -495,7 +495,7 @@ Weights load_qwen3_weights(const std::filesystem::path& path, int keep_layers, b
     }
     Weights weights;
     for (const auto& shard : select_safetensors_shards(path, keep_layers, keep_final_norm)) {
-        auto [tensors, metadata] = mx::load_safetensors(shard.string());
+        auto [tensors, metadata] = vf::load_safetensors_nocache(shard, "Qwen3 text encoder shard");
         (void)metadata;
         for (auto& [name, tensor] : tensors) {
             if (should_keep_qwen3_tensor(name, keep_layers, keep_final_norm)) {
@@ -649,6 +649,17 @@ std::set<int> validate_qwen3_taps_and_positions(std::span<const uint32_t> token_
     return wanted_taps;
 }
 
+bool layer_has_int8_convrot(const Weights& w, const std::string& root, int layer_idx) {
+    const std::string l = root + "layers." + std::to_string(layer_idx);
+    return vf::image_proj::is_int8_convrot_layer(w, l + ".self_attn.q_proj") ||
+           vf::image_proj::is_int8_convrot_layer(w, l + ".self_attn.k_proj") ||
+           vf::image_proj::is_int8_convrot_layer(w, l + ".self_attn.v_proj") ||
+           vf::image_proj::is_int8_convrot_layer(w, l + ".self_attn.o_proj") ||
+           vf::image_proj::is_int8_convrot_layer(w, l + ".mlp.gate_proj") ||
+           vf::image_proj::is_int8_convrot_layer(w, l + ".mlp.up_proj") ||
+           vf::image_proj::is_int8_convrot_layer(w, l + ".mlp.down_proj");
+}
+
 } // namespace
 
 std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t> token_ids,
@@ -719,30 +730,38 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
     return out;
 }
 
-std::vector<Array> encode_qwen3_taps_from_path(const std::filesystem::path& path,
-                                               std::span<const uint32_t> token_ids,
-                                               const Array& positions,
-                                               std::span<const int> tap_indices,
-                                               const Qwen3TextConfig& cfg,
-                                               size_t resident_bytes) {
-    const auto wanted_taps = validate_qwen3_taps_and_positions(token_ids, positions, tap_indices, cfg);
+std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
+    const std::filesystem::path& path,
+    std::span<const Qwen3EncodeRequest> requests,
+    std::span<const int> tap_indices,
+    const Qwen3TextConfig& cfg,
+    size_t resident_bytes,
+    Qwen3EncodeStats* stats_out) {
+    if (requests.empty()) {
+        throw std::runtime_error("Qwen3 batch encoder requires at least one request");
+    }
+
+    const size_t num_reqs = requests.size();
+    std::vector<Array> resolved_positions;
+    resolved_positions.reserve(num_reqs);
+    std::set<int> wanted_taps;
+    for (size_t r = 0; r < num_reqs; ++r) {
+        const auto& req = requests[r];
+        if (req.positions.has_value()) {
+            resolved_positions.push_back(*req.positions);
+        } else {
+            const int rows_r = static_cast<int>(req.token_ids.size());
+            const auto p = mx::arange(rows_r, mx::int32);
+            resolved_positions.push_back(mx::stack({p, p, p}, 1));
+        }
+        wanted_taps = validate_qwen3_taps_and_positions(
+            req.token_ids, resolved_positions.back(), tap_indices, cfg);
+    }
 
     std::unordered_map<std::string, Array> kept;
     size_t kept_weight_bytes = 0;
     for (const auto& shard : select_safetensors_shards(path, cfg.num_layers, cfg.apply_final_norm)) {
-        const int fd = ::open(shard.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            throw std::runtime_error("Cannot open Qwen3 weight shard: " + shard.string());
-        }
-        std::shared_ptr<vf::PinnedFdReader> reader;
-        try {
-            reader = std::make_shared<vf::PinnedFdReader>(fd, shard.string(), /*force_nocache=*/true);
-        } catch (...) {
-            ::close(fd);
-            throw;
-        }
-        ::close(fd);
-        auto [tensors, metadata] = mx::load_safetensors(reader, mx::Device::cpu);
+        auto [tensors, metadata] = vf::load_safetensors_nocache(shard, "Qwen3 weight shard");
         (void)metadata;
         for (auto& [name, tensor] : tensors) {
             if (should_keep_qwen3_tensor(name, cfg.num_layers, cfg.apply_final_norm)) {
@@ -761,7 +780,24 @@ std::vector<Array> encode_qwen3_taps_from_path(const std::filesystem::path& path
         Weights w;
         w.tensors = std::move(kept);
         prepare_qwen3_bucket(w, /*finalize_nvfp4=*/true);
-        return encode_qwen3_taps(w, token_ids, positions, tap_indices, cfg);
+        const std::string root = detect_language_prefix(w);
+        int quantized_layers = 0;
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            if (layer_has_int8_convrot(w, root, i)) {
+                ++quantized_layers;
+            }
+        }
+        std::vector<std::vector<Array>> results;
+        results.reserve(num_reqs);
+        for (size_t r = 0; r < num_reqs; ++r) {
+            results.push_back(
+                encode_qwen3_taps(w, requests[r].token_ids, resolved_positions[r], tap_indices, cfg));
+        }
+        if (stats_out) {
+            stats_out->quantized_layers = quantized_layers;
+            stats_out->streamed = false;
+        }
+        return results;
     }
 
     g_image_text_stream_runs.fetch_add(1, std::memory_order_relaxed);
@@ -791,23 +827,33 @@ std::vector<Array> encode_qwen3_taps_from_path(const std::filesystem::path& path
     }
 
     prepare_qwen3_bucket(embed_w, /*finalize_nvfp4=*/false);
-    Array x = embed_qwen3_tokens(embed_w, root, token_ids, embed_dtype);
-    mx::eval(x);
-    std::unordered_map<int, Array> captured;
+    std::vector<Array> xs;
+    xs.reserve(num_reqs);
+    for (size_t r = 0; r < num_reqs; ++r) {
+        xs.push_back(embed_qwen3_tokens(embed_w, root, requests[r].token_ids, embed_dtype));
+    }
+    mx::eval(xs);
+    std::vector<std::unordered_map<int, Array>> captured(num_reqs);
     if (wanted_taps.contains(0)) {
-        captured.emplace(0, x);
+        for (size_t r = 0; r < num_reqs; ++r) {
+            captured[r].emplace(0, xs[r]);
+        }
     }
     embed_w.tensors.clear();
     mx::synchronize();
     mx::clear_cache();
 
-    const std::optional<MropeTrig> rope_trig =
-        cfg.num_layers > 0
-            ? std::optional<MropeTrig>(
-                  compute_interleaved_mrope_trig(positions, cfg.head_dim, cfg.mrope_section, cfg.rope_theta))
-            : std::nullopt;
+    std::vector<MropeTrig> trigs;
+    if (cfg.num_layers > 0) {
+        trigs.reserve(num_reqs);
+        for (size_t r = 0; r < num_reqs; ++r) {
+            trigs.push_back(compute_interleaved_mrope_trig(
+                resolved_positions[r], cfg.head_dim, cfg.mrope_section, cfg.rope_theta));
+        }
+    }
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
 
+    int quantized_layers = 0;
     if (cfg.num_layers > 0) {
         async_eval_layer(layers[0]);
     }
@@ -817,13 +863,20 @@ std::vector<Array> encode_qwen3_taps_from_path(const std::filesystem::path& path
             async_eval_layer(layers[static_cast<size_t>(i + 1)]);
         }
         prepare_qwen3_bucket(lw, /*finalize_nvfp4=*/true);
+        if (layer_has_int8_convrot(lw, root, i)) {
+            ++quantized_layers;
+        }
 
-        x = run_qwen3_layer(lw, x, i, root, *rope_trig, attn_scale, cfg);
-        mx::eval(x);
+        for (size_t r = 0; r < num_reqs; ++r) {
+            xs[r] = run_qwen3_layer(lw, xs[r], i, root, trigs[r], attn_scale, cfg);
+        }
+        mx::eval(xs);
 
         const int tap_idx = i + 1;
         if (wanted_taps.contains(tap_idx) && !(cfg.apply_final_norm && tap_idx == cfg.num_layers)) {
-            captured.emplace(tap_idx, x);
+            for (size_t r = 0; r < num_reqs; ++r) {
+                captured[r].emplace(tap_idx, xs[r]);
+            }
         }
         lw.tensors.clear();
         mx::synchronize();
@@ -832,22 +885,49 @@ std::vector<Array> encode_qwen3_taps_from_path(const std::filesystem::path& path
 
     if (cfg.apply_final_norm) {
         prepare_qwen3_bucket(final_norm_w, /*finalize_nvfp4=*/false);
-        x = mx::fast::rms_norm(x, final_norm_w.get(root + "norm.weight"), cfg.rms_eps);
-        mx::eval(x);
+        const auto& norm_w = final_norm_w.get(root + "norm.weight");
+        for (size_t r = 0; r < num_reqs; ++r) {
+            xs[r] = mx::fast::rms_norm(xs[r], norm_w, cfg.rms_eps);
+        }
+        mx::eval(xs);
         if (wanted_taps.contains(cfg.num_layers)) {
-            captured.emplace(cfg.num_layers, x);
+            for (size_t r = 0; r < num_reqs; ++r) {
+                captured[r].emplace(cfg.num_layers, xs[r]);
+            }
         }
         final_norm_w.tensors.clear();
         mx::synchronize();
         mx::clear_cache();
     }
 
-    std::vector<Array> out;
-    out.reserve(tap_indices.size());
-    for (int tap : tap_indices) {
-        out.push_back(captured.at(tap));
+    if (stats_out) {
+        stats_out->quantized_layers = quantized_layers;
+        stats_out->streamed = true;
     }
-    return out;
+
+    std::vector<std::vector<Array>> results;
+    results.reserve(num_reqs);
+    for (size_t r = 0; r < num_reqs; ++r) {
+        std::vector<Array> out;
+        out.reserve(tap_indices.size());
+        for (int tap : tap_indices) {
+            out.push_back(captured[r].at(tap));
+        }
+        results.push_back(std::move(out));
+    }
+    return results;
+}
+
+std::vector<Array> encode_qwen3_taps_from_path(const std::filesystem::path& path,
+                                               std::span<const uint32_t> token_ids,
+                                               const Array& positions,
+                                               std::span<const int> tap_indices,
+                                               const Qwen3TextConfig& cfg,
+                                               size_t resident_bytes) {
+    const std::array<Qwen3EncodeRequest, 1> reqs{{
+        Qwen3EncodeRequest{.token_ids = token_ids, .positions = positions},
+    }};
+    return encode_qwen3_taps_batch_from_path(path, reqs, tap_indices, cfg, resident_bytes).front();
 }
 
 Array encode_qwen3_with_positions_from_path(const std::filesystem::path& path,

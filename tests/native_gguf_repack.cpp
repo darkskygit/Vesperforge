@@ -699,6 +699,7 @@ void pinned_fd_aligned_nocache_parity() {
         throw std::runtime_error("could not write pinned reader temp file");
     }
     vf::PinnedFdReader reader(fileno(file.get()), "aligned-nocache-test", true);
+    require(reader.has_cloexec(), "PinnedFdReader sets FD_CLOEXEC via F_DUPFD_CLOEXEC");
     const std::array<std::pair<size_t, size_t>, 8> cases{{
         {0, 0},
         {0, 1},
@@ -903,9 +904,11 @@ void pinned_fd_aligned_nocache_parity() {
             threw = true;
         }
         vf::PinnedFdReader optional(pipe_fds[0], "pipe");
+        const bool optional_cloexec = optional.has_cloexec();
         ::close(pipe_fds[0]);
         ::close(pipe_fds[1]);
-        require(threw && optional.is_open(), "forced F_NOCACHE failure throws instead of reading through the cache");
+        require(threw && optional.is_open() && optional_cloexec,
+                "forced F_NOCACHE failure throws instead of reading through the cache and sets FD_CLOEXEC");
     }
     require(true, "PinnedFdReader aligned F_NOCACHE bounce parity");
 }

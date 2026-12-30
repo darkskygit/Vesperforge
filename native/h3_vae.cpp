@@ -5,6 +5,7 @@
 
 #include "h3_vae.hpp"
 #include "metal_kernel.hpp"
+#include "pinned_fd_reader.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -684,7 +685,7 @@ Array h3_vae_packed_swiglu(const Array& uv, int ffn_inner) {
 Weights load_h3_vae_weights(const std::filesystem::path& path) {
     Weights raw;
     for (const auto& shard : collect_vae_shards(path)) {
-        auto [tensors, metadata] = mx::load_safetensors(shard.string());
+        auto [tensors, metadata] = vf::load_safetensors_nocache(shard, "H3 VAE shard");
         (void)metadata;
         for (auto& [name, tensor] : tensors) {
             // Skip 3D encoder and quant_conv weights during text-to-image decoding.
