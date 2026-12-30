@@ -28,47 +28,83 @@
             }
           },
           "768×768": {
-            "status": "ok",
-            "engineVersion": "0.0.21",
             "metrics": {
-              "seconds": 4.8,
-              "memory": 5.5
+              "seconds": 9.259812333,
+              "memory": 4.107181221246719
             },
+            "status": "ok",
+            "engineVersion": "0.0.81",
+            "checkpoint": "circlestone-labs/Anima + circlestone-labs/Anima-Base-v1.0-Diffusers",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 9.751222666003741,
+              "measuredAt": "2026-12-30T16:45:50.856892Z",
+              "cellDigest": "2000b37e6d90fe98ee686473c0657aa265b6eedbf100960a2361535bb2b9599d"
             }
           },
           "1024×1024": {
-            "status": "ok",
-            "engineVersion": "0.0.22",
             "metrics": {
-              "seconds": 9.3,
-              "memory": 4.8
+              "seconds": 8.51650525,
+              "memory": 4.40059269964695
             },
+            "status": "ok",
+            "engineVersion": "0.0.81",
+            "checkpoint": "circlestone-labs/Anima + circlestone-labs/Anima-Base-v1.0-Diffusers",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 9.034020791994408,
+              "measuredAt": "2026-12-30T16:45:59.950444Z",
+              "cellDigest": "d266fa21d58d09180c48e2575f123031e293347fb663fa34c14339a6377bbcb2"
             }
           },
           "1536×1536": {
-            "status": "ok",
-            "engineVersion": "0.0.21",
             "metrics": {
-              "seconds": 26.5,
-              "memory": 5
+              "seconds": 24.954972792,
+              "memory": 4.893787078559399
             },
+            "status": "ok",
+            "engineVersion": "0.0.81",
+            "checkpoint": "circlestone-labs/Anima + circlestone-labs/Anima-Base-v1.0-Diffusers",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 25.355159958009608,
+              "measuredAt": "2026-12-30T16:46:25.353146Z",
+              "cellDigest": "8ce255f9acc4759ca125cec5c3972c6de8a926faf2c2948e8a5eb32f412827a5"
             }
           },
           "2048×2048": {
-            "status": "ok",
-            "engineVersion": "0.0.21",
             "metrics": {
-              "seconds": 62.1,
-              "memory": 5.7
+              "seconds": 71.03792575,
+              "memory": 5.284213602542877
             },
+            "status": "ok",
+            "engineVersion": "0.0.81",
+            "checkpoint": "circlestone-labs/Anima + circlestone-labs/Anima-Base-v1.0-Diffusers",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 71.81657654198352,
+              "measuredAt": "2026-12-30T16:47:37.221715Z",
+              "cellDigest": "8c43f04a22e48b5a23f4db4d82a589cdbf7d73f97ac4e502a2458855b28ecffd"
             }
           }
         }
