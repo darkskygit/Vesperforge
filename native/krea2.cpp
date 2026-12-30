@@ -4549,7 +4549,10 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     run->dit_stream.emplace(split_streamed_layers(*run->dit_weights, run->dcfg, resident));
                 }
                 hoist_resident_mod_norm_for_run(*run->dit_weights, run->dcfg, resident);
-                vf::image_proj::finalize_nvfp4_weights(*run->dit_weights);
+                if (vf::image_proj::finalize_nvfp4_weights(*run->dit_weights) > 0) {
+                    mx::synchronize();
+                    mx::clear_cache();
+                }
                 run->transformer.check();
                 for (const auto& [lora, scale] : run->loras) {
                     lora.check();

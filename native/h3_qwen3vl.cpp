@@ -49,4 +49,12 @@ Array encode_qwen3vl_text(const Weights& w, std::span<const uint32_t> token_ids,
     return vf::image_text::encode_qwen3_text(w, token_ids, to_text_config(cfg));
 }
 
+Array encode_qwen3vl_text_from_path(const std::filesystem::path& path,
+                                    std::span<const uint32_t> token_ids,
+                                    const Qwen3VlConfig& cfg,
+                                    size_t resident_bytes) {
+    return vf::image_text::encode_qwen3_text_from_path(
+        path, token_ids, to_text_config(cfg), resident_bytes);
+}
+
 } // namespace vf::h3

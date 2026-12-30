@@ -134,14 +134,35 @@ bool store_h3_adaln_cached(
     const H3AdalnTable& table,
     const std::filesystem::path& cache_dir = {});
 
-// Loads DiT weights from a single .safetensors file or a directory of shards.
-// Keeps BF16 weights in BF16 without FP32 upcasting. When include_adaln is
-// false, skips time_embedder, blocks.<0..num_layers>.adaln_proj.linear, and
-// norm_out.linear so cached AdaLN runs avoid loading those weights.
+// Loads DiT weights from a single .safetensors file or a directory of shards
+// using uncached PinnedFdReader lazy loads. Keeps BF16 weights in BF16 without
+// FP32 upcasting. When include_adaln is false, skips time_embedder,
+// blocks.<0..num_layers>.adaln_proj.linear, and norm_out.linear. When
+// finalize_nvfp4 is false, leaves 2D NVFP4 weights unevaluated so streamed
+// blocks can be split before finalizing remaining resident layers.
 Weights load_h3_dit_weights(
     const std::filesystem::path& path,
     bool include_adaln = true,
-    int num_layers = H3DitConfig{}.num_layers);
+    int num_layers = H3DitConfig{}.num_layers,
+    bool finalize_nvfp4 = true);
+
+struct H3DitLayerStream {
+    int resident_layers = 0;
+    bool comfy = false;
+    std::vector<std::vector<std::pair<std::string, Array>>> sources;
+};
+
+size_t h3_dit_activation_bytes(int seq_rows, const H3DitConfig& cfg = {});
+size_t h3_dit_resident_budget_bytes(size_t working_set_bytes);
+int h3_dit_resident_layers(const Weights& w, const H3DitConfig& cfg,
+                           size_t activation_bytes, size_t budget_bytes);
+// Set VESPERFORGE_H3_RESIDENT_LAYERS=0..num_layers to override resident block count.
+int resolve_h3_resident_layers(const Weights& w, const H3DitConfig& cfg,
+                               size_t activation_bytes);
+H3DitLayerStream split_h3_streamed_layers(Weights& w, const H3DitConfig& cfg,
+                                          int resident_layers);
+Weights materialize_h3_streamed_block(const Weights& w, const H3DitLayerStream& stream,
+                                      int layer);
 
 // Computes sinusoidal timestep embeddings [U, time_freq_dim] in FP32 with
 // cos first and sin second, without multiplying t by 1000.
@@ -176,6 +197,7 @@ void erase_h3_token_refiner_weights(Weights& w);
 // latent: [1, C, lat_h, lat_w] float32 -> returns velocity [1, C, lat_h, lat_w] float32.
 Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& refined_text,
                           const H3RopeTable& rope, float t_img, float t_text, int step_index,
-                          const H3AdalnTable* adaln_table, const H3DitConfig& cfg = {});
+                          const H3AdalnTable* adaln_table, const H3DitConfig& cfg = {},
+                          const H3DitLayerStream* stream = nullptr);
 
 } // namespace vf::h3

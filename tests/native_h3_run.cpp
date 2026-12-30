@@ -25,8 +25,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -976,6 +978,184 @@ void test_stepped_run_comfy_pruned_end_to_end() {
           "h3_run_comfy_pruned_zero_gpu_memory_after_free");
 }
 
+void test_stepped_run_streaming_0_ulp() {
+    struct ScopedEnv {
+        const char* name;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* cur = std::getenv(k)) {
+                prev = cur;
+            }
+            if (v) {
+                setenv(k, v, 1);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                setenv(name, prev->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    };
+
+    auto run_to_rgb8 = [](const SynthFixture& fx, const char* te_stream, const char* dit_res) {
+        ScopedEnv e1("VESPERFORGE_IMAGE_TEXT_STREAM", te_stream);
+        ScopedEnv e2("VESPERFORGE_H3_RESIDENT_LAYERS", dit_res);
+        const std::vector<uint32_t> tokens = {1, 5, 9, 13};
+        const std::vector<int32_t> tags(tokens.size(), 1);
+        const H3RunRequest req{
+            .text_encoder = fx.enc_file.c_str(),
+            .transformer = fx.dit_file.c_str(),
+            .vae = fx.vae_file.c_str(),
+            .noise_file = nullptr,
+            .dump_stages_dir = nullptr,
+            .token_ids = tokens.data(),
+            .token_count = tokens.size(),
+            .token_tags = tags.data(),
+            .sigmas = kPddSigmas.data(),
+            .sigma_count = kPddSigmas.size(),
+            .latents_mean = fx.vae_cfg.latents_mean.data(),
+            .latents_std = fx.vae_cfg.latents_std.data(),
+            .width = 64,
+            .height = 64,
+            .seed = 77,
+            .adaln_cache_dir = nullptr,
+            .adaln_weight_digest = nullptr,
+            .adaln_shards = nullptr,
+            .adaln_shard_count = 0,
+        };
+        void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+        char err[256] = {};
+        H3RunStep step{};
+        for (int i = 0; i < 12 && !step.done; ++i) {
+            if (vf_h3_run_step(run, &step, err, sizeof(err)) != 0) {
+                std::printf("streaming h3_run step failed: %s\n", err);
+                vf_h3_run_free(run);
+                return std::vector<uint8_t>{};
+            }
+        }
+        uint8_t* rgb = nullptr;
+        size_t len = 0;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        std::vector<uint8_t> out;
+        if (vf_h3_run_take_rgb8(run, &rgb, &len, &w, &h, &step, err, sizeof(err)) == 0 && rgb) {
+            out.assign(rgb, rgb + len);
+            vf_h3_free_u8_buf(rgb);
+        }
+        vf_h3_run_free(run);
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+        return out;
+    };
+
+    for (bool comfy : {false, true}) {
+        auto fx = make_fixture(comfy ? "stream_comfy" : "stream_diff");
+        if (comfy) {
+            mx::save_safetensors(fx.dit_file.string(), build_comfy_dit_tensors(fx.dit_cfg));
+        }
+        vf::image_text::reset_image_text_stream_run_count();
+        const auto rgb_default = run_to_rgb8(fx, "0", "2");
+        const uint64_t count_default = vf::image_text::image_text_stream_run_count();
+        const auto rgb_stream = run_to_rgb8(fx, "1", "1");
+        const uint64_t count_stream = vf::image_text::image_text_stream_run_count();
+        const bool eq = !rgb_default.empty() && rgb_default.size() == rgb_stream.size() &&
+                        std::memcmp(rgb_default.data(), rgb_stream.data(), rgb_default.size()) == 0;
+        check(eq && count_default == 0 && count_stream == 1 &&
+              mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+              comfy ? "h3_run_comfy_streaming_0_ulp_rgb8" : "h3_run_diffusers_streaming_0_ulp_rgb8");
+    }
+
+    // In-place same-size/same-inode overwrite of a streamed layer after DenoiseStep 0
+    // must be rejected on DenoiseStep 1 with "Staged checkpoint changed" and zero leaked GPU memory.
+    {
+        auto fx = make_fixture("stream_inplace_mutate");
+        ScopedEnv e1("VESPERFORGE_IMAGE_TEXT_STREAM", "0");
+        ScopedEnv e2("VESPERFORGE_H3_RESIDENT_LAYERS", "1");
+        const std::vector<uint32_t> tokens = {1, 5, 9, 13};
+        const std::vector<int32_t> tags(tokens.size(), 1);
+        const H3RunRequest req{
+            .text_encoder = fx.enc_file.c_str(),
+            .transformer = fx.dit_file.c_str(),
+            .vae = fx.vae_file.c_str(),
+            .noise_file = nullptr,
+            .dump_stages_dir = nullptr,
+            .token_ids = tokens.data(),
+            .token_count = tokens.size(),
+            .token_tags = tags.data(),
+            .sigmas = kPddSigmas.data(),
+            .sigma_count = kPddSigmas.size(),
+            .latents_mean = fx.vae_cfg.latents_mean.data(),
+            .latents_std = fx.vae_cfg.latents_std.data(),
+            .width = 64,
+            .height = 64,
+            .seed = 99,
+            .adaln_cache_dir = nullptr,
+            .adaln_weight_digest = nullptr,
+            .adaln_shards = nullptr,
+            .adaln_shard_count = 0,
+        };
+        void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+        char err[256] = {};
+        H3RunStep step{};
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0 && step.stage == H3RunStage::PrepareDit,
+              "h3_run_stream_mutate_encode_ok");
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0 && step.stage == H3RunStage::DenoiseStep,
+              "h3_run_stream_mutate_prepare_ok");
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0 && step.stage == H3RunStage::DenoiseStep &&
+                  step.step_index == 1,
+              "h3_run_stream_mutate_step0_ok");
+
+        // Locate transformer_blocks.1.attn.to_q.weight data offset and flip one byte in place.
+        struct stat st_before{};
+        check(::stat(fx.dit_file.c_str(), &st_before) == 0, "h3_run_stream_mutate_stat_before");
+        bool mutated = false;
+        const int fd = ::open(fx.dit_file.c_str(), O_RDWR);
+        if (fd >= 0) {
+            uint64_t hlen = 0;
+            if (::pread(fd, &hlen, sizeof(hlen), 0) == static_cast<ssize_t>(sizeof(hlen)) &&
+                hlen > 0 && hlen < (16u << 20)) {
+                std::string hdr(static_cast<size_t>(hlen), '\0');
+                if (::pread(fd, hdr.data(), static_cast<size_t>(hlen), 8) == static_cast<ssize_t>(hlen)) {
+                    const auto key_pos = hdr.find("\"transformer_blocks.1.attn.to_q.weight\"");
+                    const auto off_pos = key_pos != std::string::npos
+                        ? hdr.find("\"data_offsets\"", key_pos) : std::string::npos;
+                    const auto lb = off_pos != std::string::npos ? hdr.find('[', off_pos) : std::string::npos;
+                    if (lb != std::string::npos) {
+                        const uint64_t rel_off = std::strtoull(hdr.c_str() + lb + 1, nullptr, 10);
+                        const off_t abs_off = static_cast<off_t>(8 + hlen + rel_off);
+                        uint8_t b = 0;
+                        if (::pread(fd, &b, 1, abs_off) == 1) {
+                            b ^= 0xFFu;
+                            if (::pwrite(fd, &b, 1, abs_off) == 1) {
+                                mutated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            ::close(fd);
+        }
+        struct stat st_after{};
+        check(mutated && ::stat(fx.dit_file.c_str(), &st_after) == 0 &&
+                  st_after.st_ino == st_before.st_ino && st_after.st_size == st_before.st_size,
+              "h3_run_stream_mutate_inplace_same_inode_and_size");
+
+        std::memset(err, 0, sizeof(err));
+        const int rc = vf_h3_run_step(run, &step, err, sizeof(err));
+        check(rc != 0 && std::string_view(err).find("Staged checkpoint changed") != std::string_view::npos,
+              "h3_run_stream_mutate_step1_rejects_changed_checkpoint");
+        vf_h3_run_free(run);
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+        check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+              "h3_run_stream_mutate_zero_gpu_memory_after_failure");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -984,5 +1164,6 @@ int main() {
     test_mid_run_cancel_zero_memory();
     test_stepped_run_adaln_cache_hit_skips_weights_zero_pixel_diff();
     test_stepped_run_comfy_pruned_end_to_end();
+    test_stepped_run_streaming_0_ulp();
     return failures == 0 ? 0 : 1;
 }

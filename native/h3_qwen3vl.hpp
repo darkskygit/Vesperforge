@@ -40,4 +40,9 @@ Array encode_qwen3vl_text(const Weights& w, std::span<const uint32_t> token_ids,
 Array encode_qwen3vl_with_positions(const Weights& w, std::span<const uint32_t> token_ids,
                                     const Array& positions, const Qwen3VlConfig& cfg = {});
 
+Array encode_qwen3vl_text_from_path(const std::filesystem::path& path,
+                                    std::span<const uint32_t> token_ids,
+                                    const Qwen3VlConfig& cfg = {},
+                                    size_t resident_bytes = 0);
+
 } // namespace vf::h3

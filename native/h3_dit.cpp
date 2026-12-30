@@ -5,9 +5,13 @@
 #include "h3_dit.hpp"
 #include "image_projection.hpp"
 #include "metal_kernel.hpp"
+#include "pinned_fd_reader.hpp"
 #include "row_contiguous.hpp"
+#include "stream_sync.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <mlx/memory.h>
+#include <mlx/primitives.h>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -17,6 +21,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -1563,10 +1568,23 @@ bool store_h3_adaln_cached(
     return disk_ok;
 }
 
-Weights load_h3_dit_weights(const std::filesystem::path& path, bool include_adaln, int num_layers) {
+Weights load_h3_dit_weights(const std::filesystem::path& path, bool include_adaln,
+                            int num_layers, bool finalize_nvfp4) {
     Weights weights;
     for (const auto& shard : collect_shards(path)) {
-        auto [tensors, metadata] = mx::load_safetensors(shard.string());
+        const int fd = ::open(shard.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error("Cannot open H3 DiT weight shard: " + shard.string());
+        }
+        std::shared_ptr<vf::PinnedFdReader> reader;
+        try {
+            reader = std::make_shared<vf::PinnedFdReader>(fd, shard.string(), /*force_nocache=*/true);
+        } catch (...) {
+            ::close(fd);
+            throw;
+        }
+        ::close(fd);
+        auto [tensors, metadata] = mx::load_safetensors(reader, mx::Device::cpu);
         (void)metadata;
         for (auto& [name, tensor] : tensors) {
             if (name.ends_with(".input_scale") || name.ends_with(".comfy_attention.config")) {
@@ -1588,11 +1606,217 @@ Weights load_h3_dit_weights(const std::filesystem::path& path, bool include_adal
     }
     vf::image_proj::prepare_convrot_weights(weights);
     vf::image_proj::prepare_fp4_weights(weights);
-    if (vf::image_proj::finalize_nvfp4_weights(weights) > 0) {
+    if (finalize_nvfp4 && vf::image_proj::finalize_nvfp4_weights(weights) > 0) {
         mx::synchronize();
         mx::clear_cache();
     }
     return weights;
+}
+
+namespace {
+
+bool parse_nonneg_int(const char* text, int& out) {
+    if (!text || text[0] == '\0') {
+        return false;
+    }
+    int value = 0;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        const int digit = *p - '0';
+        if (value > (std::numeric_limits<int>::max() - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    out = value;
+    return true;
+}
+
+Array fresh_load(const Array& source) {
+    return Array(source.shape(), source.dtype(), source.primitive_ptr(), source.inputs());
+}
+
+bool is_unevaluated_load(const Array& a) {
+    return a.has_primitive() && !a.is_available() && a.inputs().empty() &&
+        std::string_view(a.primitive().name()) == "Load";
+}
+
+bool is_streamable_h3_block_weight(std::string_view key, const Array& tensor,
+                                   std::string_view prefix) {
+    return key.starts_with(prefix) && key.ends_with(".weight") &&
+           !key.ends_with(".adaln_proj.linear.weight") &&
+           tensor.ndim() == 2 && is_unevaluated_load(tensor);
+}
+
+void async_eval_weights(const Weights& w) {
+    std::vector<Array> pending;
+    pending.reserve(w.tensors.size());
+    for (const auto& [key, value] : w.tensors) {
+        if (!value.is_available()) {
+            pending.push_back(value);
+        }
+    }
+    if (!pending.empty()) {
+        vf::async_eval(std::move(pending));
+    }
+}
+
+} // namespace
+
+size_t h3_dit_activation_bytes(int seq_rows, const H3DitConfig& cfg) {
+    const size_t rows = static_cast<size_t>(std::max(seq_rows, 0));
+    const size_t hidden = static_cast<size_t>(cfg.hidden_size) * 10u * 2u;
+    const size_t ffn = static_cast<size_t>(cfg.ffn_size) * 3u * 2u;
+    return rows * (hidden + ffn) + (512ULL << 20);
+}
+
+size_t h3_dit_resident_budget_bytes(size_t working_set) {
+    if (working_set == 0) {
+        return 0;
+    }
+    constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    constexpr size_t kWs10 = 10ULL * kGiB;
+    constexpr size_t kWs12 = 12ULL * kGiB;
+    constexpr size_t kWs16 = 16ULL * kGiB;
+    constexpr size_t kWs21 = 21ULL * kGiB;
+
+    constexpr size_t kBudget10 = (kWs10 / 100u) * 75u;
+    constexpr size_t kBudget12 = (kWs12 / 10u) * 7u;
+    constexpr size_t kBudget16 = (kWs16 / 4u) * 3u;
+    constexpr size_t kBudget21 = (kWs21 / 100u) * 88u;
+
+    if (working_set <= kWs10) {
+        return (working_set / 100u) * 75u;
+    }
+    if (working_set <= kWs12) {
+        return kBudget10 + ((working_set - kWs10) * (kBudget12 - kBudget10)) / (kWs12 - kWs10);
+    }
+    if (working_set <= kWs16) {
+        return kBudget12 + ((working_set - kWs12) * (kBudget16 - kBudget12)) / (kWs16 - kWs12);
+    }
+    if (working_set < kWs21) {
+        const size_t dx = working_set - kWs16;
+        const size_t span = kWs21 - kWs16;
+        const size_t dy = kBudget21 - kBudget16;
+        return kBudget16 + static_cast<size_t>(
+            (static_cast<double>(dx) * static_cast<double>(dy)) / static_cast<double>(span));
+    }
+    return (working_set / 100u) * 88u;
+}
+
+int h3_dit_resident_layers(const Weights& w, const H3DitConfig& cfg,
+                           size_t activation_bytes, size_t budget_bytes) {
+    const bool comfy = is_comfy_h3_dit(w);
+    size_t total = 0;
+    for (const auto& [key, value] : w.tensors) {
+        total += value.nbytes();
+    }
+    std::vector<size_t> streamable(static_cast<size_t>(cfg.num_layers), 0);
+    bool any_streamable = false;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string prefix = block_prefix(i, comfy) + ".";
+        for (const auto& [key, value] : w.tensors) {
+            if (is_streamable_h3_block_weight(key, value, prefix)) {
+                streamable[static_cast<size_t>(i)] += value.nbytes();
+                any_streamable = true;
+            }
+        }
+    }
+    if (!any_streamable || total + activation_bytes <= budget_bytes) {
+        return cfg.num_layers;
+    }
+    size_t resident = total;
+    for (int r = cfg.num_layers - 1; r >= 0; --r) {
+        resident -= streamable[static_cast<size_t>(r)];
+        size_t window = streamable[static_cast<size_t>(r)];
+        for (int i = r; i + 1 < cfg.num_layers; ++i) {
+            window = std::max(window,
+                              streamable[static_cast<size_t>(i)] + streamable[static_cast<size_t>(i + 1)]);
+        }
+        if (resident + window + activation_bytes <= budget_bytes) {
+            return r;
+        }
+    }
+    return 0;
+}
+
+int resolve_h3_resident_layers(const Weights& w, const H3DitConfig& cfg,
+                               size_t activation_bytes) {
+    // Set VESPERFORGE_H3_RESIDENT_LAYERS=0..num_layers for A/B runs.
+    if (const char* forced = std::getenv("VESPERFORGE_H3_RESIDENT_LAYERS"); forced && forced[0] != '\0') {
+        int value = -1;
+        if (std::strlen(forced) > 6 || !parse_nonneg_int(forced, value) || value > cfg.num_layers) {
+            throw std::runtime_error("VESPERFORGE_H3_RESIDENT_LAYERS must be an integer from 0 to the block count");
+        }
+        return value;
+    }
+    const size_t working_set = static_cast<size_t>(vf::gpu_working_set_bytes());
+    if (working_set == 0) {
+        return cfg.num_layers;
+    }
+    const size_t budget = h3_dit_resident_budget_bytes(working_set);
+    return h3_dit_resident_layers(w, cfg, activation_bytes, budget);
+}
+
+H3DitLayerStream split_h3_streamed_layers(Weights& w, const H3DitConfig& cfg,
+                                          int resident_layers) {
+    if (resident_layers < 0 || resident_layers > cfg.num_layers) {
+        throw std::runtime_error("H3 resident DiT layer count out of range");
+    }
+    H3DitLayerStream stream;
+    stream.resident_layers = resident_layers;
+    stream.comfy = is_comfy_h3_dit(w);
+    stream.sources.resize(static_cast<size_t>(cfg.num_layers));
+    for (int i = resident_layers; i < cfg.num_layers; ++i) {
+        const std::string prefix = block_prefix(i, stream.comfy) + ".";
+        auto& sources = stream.sources[static_cast<size_t>(i)];
+        for (auto it = w.tensors.begin(); it != w.tensors.end();) {
+            if (is_streamable_h3_block_weight(it->first, it->second, prefix)) {
+                sources.emplace_back(it->first, std::move(it->second));
+                it = w.tensors.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    return stream;
+}
+
+Weights materialize_h3_streamed_block(const Weights& w, const H3DitLayerStream& stream,
+                                      int layer) {
+    const std::string prefix = block_prefix(layer, stream.comfy) + ".";
+    Weights lw;
+    auto copy_prefix = [&](auto& dst, const auto& src) {
+        for (const auto& [key, value] : src) {
+            if (key.starts_with(prefix)) {
+                dst.emplace(key, value);
+            }
+        }
+    };
+    copy_prefix(lw.tensors, w.tensors);
+    copy_prefix(lw.validated_convrot_prefixes, w.validated_convrot_prefixes);
+    copy_prefix(lw.validated_fp8_prefixes, w.validated_fp8_prefixes);
+    copy_prefix(lw.validated_fp8_scales, w.validated_fp8_scales);
+    copy_prefix(lw.validated_fp4_prefixes, w.validated_fp4_prefixes);
+    copy_prefix(lw.validated_fp4_scales, w.validated_fp4_scales);
+    copy_prefix(lw.unswizzled_nvfp4_scales, w.unswizzled_nvfp4_scales);
+    copy_prefix(lw.validated_nvfp4_scale2, w.validated_nvfp4_scale2);
+    copy_prefix(lw.validated_nvfp4_pre_quant_scales, w.validated_nvfp4_pre_quant_scales);
+    copy_prefix(lw.swapped_nvfp4_weights, w.swapped_nvfp4_weights);
+    for (const auto& [key, source] : stream.sources[static_cast<size_t>(layer)]) {
+        Array loaded = fresh_load(source);
+        if (key.ends_with(".weight")) {
+            const std::string stem = key.substr(0, key.size() - 7);
+            if (lw.has(stem + ".weight_scale_2")) {
+                loaded = vf::image_proj::swap_nvfp4_nibbles(loaded);
+                lw.swapped_nvfp4_weights.insert_or_assign(stem, loaded.id());
+            }
+        }
+        lw.tensors.emplace(key, std::move(loaded));
+    }
+    return lw;
 }
 
 Array h3_timestep_sinusoidal(const std::vector<float>& timesteps, int freq_dim) {
@@ -1787,8 +2011,14 @@ void erase_h3_token_refiner_weights(Weights& w) {
 
 Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& refined_text,
                           const H3RopeTable& rope, float t_img, float t_text, int step_index,
-                          const H3AdalnTable* adaln_table, const H3DitConfig& cfg) {
-    const bool comfy = is_comfy_h3_dit(w);
+                          const H3AdalnTable* adaln_table, const H3DitConfig& cfg,
+                          const H3DitLayerStream* stream) {
+    if (stream &&
+        (stream->resident_layers < 0 || stream->resident_layers > cfg.num_layers ||
+         stream->sources.size() != static_cast<size_t>(cfg.num_layers))) {
+        throw std::runtime_error("H3 DiT layer stream does not match the block count");
+    }
+    const bool comfy = stream ? stream->comfy : is_comfy_h3_dit(w);
     const int lat_c = latent.shape(1);
     const int lat_h = latent.shape(2);
     const int lat_w = latent.shape(3);
@@ -1876,16 +2106,44 @@ Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& re
 
     const std::string ff_suffix = comfy ? ".mlp" : ".ff";
     if (cfg.num_layers > 0) {
+        const bool has_streamed = stream != nullptr && stream->resident_layers < cfg.num_layers;
+        const auto is_streamed = [&](int layer) {
+            return has_streamed && layer >= stream->resident_layers && layer < cfg.num_layers;
+        };
+        std::optional<Weights> streamed_block;
+        std::optional<Weights> next_block;
+        if (is_streamed(0)) {
+            streamed_block.emplace(materialize_h3_streamed_block(w, *stream, 0));
+            async_eval_weights(*streamed_block);
+        }
+
         Array mod_u36d = load_block_mod(0);
         Array h1 = apply_rms_mod(x, block_prefix(0, comfy) + ".norm1", mod_u36d, 0, 1);
         for (int i = 0; i < cfg.num_layers; ++i) {
+            if (has_streamed) {
+                if (is_streamed(i)) {
+                    if (next_block) {
+                        streamed_block = std::move(next_block);
+                        next_block.reset();
+                    } else if (!streamed_block) {
+                        streamed_block.emplace(materialize_h3_streamed_block(w, *stream, i));
+                    }
+                } else {
+                    streamed_block.reset();
+                }
+                if (is_streamed(i + 1)) {
+                    next_block.emplace(materialize_h3_streamed_block(w, *stream, i + 1));
+                    async_eval_weights(*next_block);
+                }
+            }
+            const Weights& bw = streamed_block ? *streamed_block : w;
             const std::string blk = block_prefix(i, comfy);
-            const auto attn_out = block_attention(w, h1, blk + ".attn", &rope, cfg, comfy);
+            const auto attn_out = block_attention(bw, h1, blk + ".attn", &rope, cfg, comfy);
             auto [x_mid, h2] = apply_gated_residual_rms_mod(
                 x, attn_out, mod_u36d, 2, blk + ".norm2", mod_u36d, 3, 4);
             x = std::move(x_mid);
 
-            const auto ffn_out = swiglu_ffn(w, h2, blk + ff_suffix, cfg.ffn_size, comfy);
+            const auto ffn_out = swiglu_ffn(bw, h2, blk + ff_suffix, cfg.ffn_size, comfy);
             if (i + 1 < cfg.num_layers) {
                 Array next_mod = load_block_mod(i + 1);
                 auto [x_next, h1_next] = apply_gated_residual_rms_mod(
@@ -1897,6 +2155,13 @@ Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& re
             } else {
                 x = apply_gated_residual(x, ffn_out, mod_u36d, 5);
                 mx::eval(x);
+            }
+            if (streamed_block) {
+                streamed_block.reset();
+                if (mx::get_cache_memory() > (512ULL << 20)) {
+                    mx::synchronize();
+                    mx::clear_cache();
+                }
             }
         }
     }

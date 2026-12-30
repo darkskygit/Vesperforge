@@ -56,6 +56,17 @@ Array qk_norm_mrope_pack(const Array& x, const Array& norm_w,
 uint64_t qk_norm_mrope_pack_hit_count() noexcept;
 void reset_qk_norm_mrope_pack_hit_count() noexcept;
 
+uint64_t image_text_stream_run_count() noexcept;
+void reset_image_text_stream_run_count() noexcept;
+
+// Returns true when kept text-encoder weights plus resident weights and 1 GiB
+// of activation headroom exceed the device memory budget. Set
+// VESPERFORGE_IMAGE_TEXT_STREAM=1 or 0 to force streaming or resident loading.
+bool should_stream_qwen3_text_encoder(size_t kept_weight_bytes,
+                                      size_t working_set_bytes,
+                                      uint64_t host_memory_bytes,
+                                      size_t resident_bytes = 0);
+
 // Encodes bare token IDs [0..rows-1] through layers [0..cfg.num_layers-1],
 // optionally applying the final RMSNorm according to cfg.apply_final_norm.
 Array encode_qwen3_text(const Weights& w, std::span<const uint32_t> token_ids,
@@ -71,5 +82,25 @@ Array encode_qwen3_with_positions(const Weights& w, std::span<const uint32_t> to
 std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t> token_ids,
                                      const Array& positions, std::span<const int> tap_indices,
                                      const Qwen3TextConfig& cfg = {});
+
+// Path-based entry points using uncached PinnedFdReader lazy loads and adaptive
+// per-layer streaming when kept weights exceed the device memory budget.
+std::vector<Array> encode_qwen3_taps_from_path(const std::filesystem::path& path,
+                                               std::span<const uint32_t> token_ids,
+                                               const Array& positions,
+                                               std::span<const int> tap_indices,
+                                               const Qwen3TextConfig& cfg = {},
+                                               size_t resident_bytes = 0);
+
+Array encode_qwen3_with_positions_from_path(const std::filesystem::path& path,
+                                            std::span<const uint32_t> token_ids,
+                                            const Array& positions,
+                                            const Qwen3TextConfig& cfg = {},
+                                            size_t resident_bytes = 0);
+
+Array encode_qwen3_text_from_path(const std::filesystem::path& path,
+                                  std::span<const uint32_t> token_ids,
+                                  const Qwen3TextConfig& cfg = {},
+                                  size_t resident_bytes = 0);
 
 } // namespace vf::image_text

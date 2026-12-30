@@ -3,6 +3,7 @@
 
 #include "h3_image.hpp"
 #include "image_io.hpp"
+#include "image_projection.hpp"
 #include "stream_sync.hpp"
 
 #include <algorithm>
@@ -303,6 +304,7 @@ private:
         try {
             hidden_50_.reset();
             latents_.reset();
+            dit_stream_.reset();
             dit_weights_.reset();
             refined_text_.reset();
             rope_.reset();
@@ -318,9 +320,8 @@ private:
         vf::set_default_device(mx::Device::gpu);
         const auto t0 = Clock::now();
         {
-            Weights enc_weights = load_qwen3vl_weights(text_encoder_path_.check(), enc_cfg_.num_layers);
-            hidden_50_.emplace(encode_qwen3vl_text(
-                enc_weights, std::span<const uint32_t>(token_ids_), enc_cfg_));
+            hidden_50_.emplace(encode_qwen3vl_text_from_path(
+                text_encoder_path_.check(), std::span<const uint32_t>(token_ids_), enc_cfg_));
             mx::eval(*hidden_50_);
             text_encoder_path_.check();
         }
@@ -371,11 +372,11 @@ private:
         bool should_store_adaln = false;
         if (cached_adaln.has_value()) {
             dit_weights_.emplace(load_h3_dit_weights(
-                transformer_path_.check(), false, dit_cfg_.num_layers));
+                transformer_path_.check(), false, dit_cfg_.num_layers, /*finalize_nvfp4=*/false));
             adaln_.emplace(std::move(*cached_adaln));
         } else {
             dit_weights_.emplace(load_h3_dit_weights(
-                transformer_path_.check(), true, dit_cfg_.num_layers));
+                transformer_path_.check(), true, dit_cfg_.num_layers, /*finalize_nvfp4=*/false));
             adaln_.emplace(precompute_h3_adaln(*dit_weights_, unique_ts, dit_cfg_, true));
             should_store_adaln = cache_key.has_value();
         }
@@ -385,6 +386,19 @@ private:
         erase_h3_token_refiner_weights(*dit_weights_);
         rope_.emplace(build_h3_mm_rope(static_cast<int>(token_ids_.size()), lat_h, lat_w, dit_cfg_));
         mx::eval(*refined_text_, rope_->cos, rope_->sin);
+
+        const int seq_rows = static_cast<int>(token_ids_.size()) +
+            (lat_h / dit_cfg_.patch_size) * (lat_w / dit_cfg_.patch_size);
+        const int resident = resolve_h3_resident_layers(
+            *dit_weights_, dit_cfg_, h3_dit_activation_bytes(seq_rows, dit_cfg_));
+        dit_stream_.reset();
+        if (resident < dit_cfg_.num_layers) {
+            dit_stream_.emplace(split_h3_streamed_layers(*dit_weights_, dit_cfg_, resident));
+        }
+        if (vf::image_proj::finalize_nvfp4_weights(*dit_weights_) > 0) {
+            mx::synchronize();
+            mx::clear_cache();
+        }
 
         transformer_path_.check();
         if (should_store_adaln) {
@@ -409,15 +423,18 @@ private:
         const auto t0 = Clock::now();
         const uint32_t k = step_index_;
         {
+            if (dit_stream_.has_value()) {
+                transformer_path_.check();
+            }
             // In T2I, both text and image rows receive t_k (differing by modality tag).
             const auto vel = h3_dit_forward_step(
                 *dit_weights_, *latents_, *refined_text_, *rope_, t_steps_[k], t_steps_[k],
-                static_cast<int>(k), &*adaln_, dit_cfg_);
+                static_cast<int>(k), &*adaln_, dit_cfg_, dit_stream_ ? &*dit_stream_ : nullptr);
             // Positive '+' velocity Euler update: x_{k+1} = x_k + (sigma_eff_k - sigma_eff_{k+1}) * v_k.
             const float dt = sigma_eff_[k] - sigma_eff_[k + 1];
             *latents_ = *latents_ + Array(dt) * vel;
             mx::eval(vel, *latents_);
-            if (k == 0) {
+            if (dit_stream_.has_value() || k == 0) {
                 transformer_path_.check();
             }
             if (dump_) {
@@ -430,6 +447,7 @@ private:
             adaln_.reset();
             rope_.reset();
             refined_text_.reset();
+            dit_stream_.reset();
             dit_weights_.reset();
             vf::sync_current_thread_streams();
             mx::clear_cache();
@@ -504,6 +522,7 @@ private:
     std::optional<Array> hidden_50_;
     std::optional<Array> latents_;
     std::optional<Weights> dit_weights_;
+    std::optional<H3DitLayerStream> dit_stream_;
     std::optional<Array> refined_text_;
     std::optional<H3RopeTable> rope_;
     std::optional<H3AdalnTable> adaln_;

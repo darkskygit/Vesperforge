@@ -1846,6 +1846,294 @@ void test_comfy_pruned_bf16_zero_ulp_and_quantized() {
     }
 }
 
+void test_h3_dit_streaming_0_ulp_and_budget() {
+    struct ScopedEnv {
+        const char* name;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* cur = std::getenv(k)) {
+                prev = cur;
+            }
+            if (v) {
+                setenv(k, v, 1);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                setenv(name, prev->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    };
+
+    const H3DitConfig cfg{
+        .num_layers = 4,
+        .num_refiner_layers = 2,
+        .hidden_size = 256,
+        .num_heads = 2,
+        .head_dim = 128,
+        .ffn_size = 512,
+        .text_dim = 256,
+        .latent_channels = 24,
+        .patch_size = 2,
+        .time_freq_dim = 32,
+        .time_hidden_dim = 64,
+        .time_embed_dim = 64,
+        .num_pdd_heads = 6,
+        .rms_eps = 1e-5f,
+        .rope_theta = 10000.0,
+        .rope_axes_freqs = 16,
+    };
+
+    const int d = cfg.hidden_size;
+    const int inner = cfg.num_heads * cfg.head_dim;
+    const int patch_dim = cfg.latent_channels * cfg.patch_size * cfg.patch_size;
+    uint32_t seed = 61000;
+
+    std::unordered_map<std::string, Array> diff_map;
+    std::unordered_map<std::string, Array> comfy_bf16_map;
+    std::unordered_map<std::string, Array> comfy_i8_map;
+    std::unordered_map<std::string, Array> comfy_fp4_map;
+
+    auto put_common = [&](const std::string& ck, const std::string& dk, const Array& arr) {
+        diff_map.emplace(dk, arr);
+        comfy_bf16_map.emplace(ck, arr);
+        comfy_i8_map.emplace(ck, arr);
+        comfy_fp4_map.emplace(ck, arr);
+    };
+    auto put_linear = [&](const std::string& cp, const Array& wt, bool with_pqs) {
+        comfy_bf16_map.emplace(cp + ".weight", wt);
+        Array i8_deq(0.0f);
+        encode_convrot_layer(comfy_i8_map, cp, wt, i8_deq);
+        Array fp4_deq(0.0f);
+        encode_nvfp4_layer(comfy_fp4_map, cp, wt, fp4_deq);
+        if (with_pqs) {
+            const Array pqs = mx::astype(
+                0.5f + mx::abs(mx::random::normal({wt.shape(1)}, mx::float32, 0.0f, 0.25f, mx::random::key(seed++))),
+                mx::bfloat16);
+            comfy_fp4_map.emplace(cp + ".pre_quant_scale", pqs);
+        }
+    };
+
+    put_common("video_patch_proj.weight", "proj_in.weight", synth_f32({d, patch_dim}, seed++));
+    put_common("video_patch_proj.bias", "proj_in.bias", synth_f32({d}, seed++, 0.01f));
+    {
+        const Array cw = synth_bf16({d, cfg.text_dim}, seed++);
+        const Array cb = synth_bf16({d}, seed++, 0.01f);
+        diff_map.emplace("context_embedder.weight", cw);
+        put_linear("condition_proj", cw, false);
+        put_common("condition_proj.bias", "context_embedder.bias", cb);
+    }
+    diff_map.emplace("time_embedder.linear_1.weight", synth_f32({cfg.time_hidden_dim, cfg.time_freq_dim}, seed++));
+    diff_map.emplace("time_embedder.linear_1.bias", synth_f32({cfg.time_hidden_dim}, seed++, 0.01f));
+    diff_map.emplace("time_embedder.linear_2.weight", synth_f32({cfg.time_embed_dim, cfg.time_hidden_dim}, seed++));
+    diff_map.emplace("time_embedder.linear_2.bias", synth_f32({cfg.time_embed_dim}, seed++, 0.01f));
+    const Array t_table = synth_f32({5, 8}, seed++, 0.5f);
+    comfy_bf16_map.emplace("adaln_t_table", t_table);
+    comfy_i8_map.emplace("adaln_t_table", t_table);
+    comfy_fp4_map.emplace("adaln_t_table", t_table);
+
+    auto add_blk = [&](const std::string& cb, const std::string& db, bool with_pqs) {
+        put_common(cb + ".norm1.weight", db + ".norm1.weight", synth_norm_bf16(d, seed++));
+        const Array wq = synth_bf16({inner, d}, seed++);
+        const Array wk = synth_bf16({inner, d}, seed++);
+        const Array wv = synth_bf16({inner, d}, seed++);
+        diff_map.emplace(db + ".attn.to_q.weight", wq);
+        diff_map.emplace(db + ".attn.to_k.weight", wk);
+        diff_map.emplace(db + ".attn.to_v.weight", wv);
+        put_linear(cb + ".attn.qkv_proj", mx::concatenate({wq, wk, wv}, 0), false);
+        put_common(cb + ".attn.q_norm.weight", db + ".attn.norm_q.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        put_common(cb + ".attn.k_norm.weight", db + ".attn.norm_k.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        const Array wo = synth_bf16({d, inner}, seed++);
+        diff_map.emplace(db + ".attn.to_out.0.weight", wo);
+        put_linear(cb + ".attn.out_proj", wo, with_pqs);
+        put_common(cb + ".norm2.weight", db + ".norm2.weight", synth_norm_bf16(d, seed++));
+        const Array w_val = synth_bf16({cfg.ffn_size, d}, seed++);
+        const Array w_gate = synth_bf16({cfg.ffn_size, d}, seed++);
+        diff_map.emplace(db + ".ff.net.0.proj.weight", mx::concatenate({w_val, w_gate}, 0));
+        put_linear(cb + ".mlp.fc1", mx::concatenate({w_gate, w_val}, 0), false);
+        const Array w_fc2 = synth_bf16({d, cfg.ffn_size}, seed++);
+        diff_map.emplace(db + ".ff.net.2.weight", w_fc2);
+        put_linear(cb + ".mlp.fc2", w_fc2, with_pqs);
+    };
+
+    for (int i = 0; i < cfg.num_refiner_layers; ++i) {
+        add_blk("token_refiner.blocks." + std::to_string(i),
+                "token_refiner.refiner_blocks." + std::to_string(i), false);
+    }
+    put_common("token_refiner.final_norm.weight", "token_refiner.final_norm.weight", synth_norm_bf16(d, seed++));
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string cb = "blocks." + std::to_string(i);
+        const std::string db = "transformer_blocks." + std::to_string(i);
+        add_blk(cb, db, true);
+        diff_map.emplace(db + ".adaln_proj.linear.weight", synth_bf16({3 * 6 * d, cfg.time_embed_dim}, seed++));
+        diff_map.emplace(db + ".adaln_proj.linear.bias", synth_bf16({3 * 6 * d}, seed++, 0.01f));
+        const Array aw = mx::astype(synth_f32({3 * 6 * d, 8}, seed++), mx::float16);
+        const Array ab = synth_bf16({3 * 6 * d}, seed++, 0.01f);
+        comfy_bf16_map.emplace(cb + ".adaln_proj.linear.weight", aw);
+        comfy_bf16_map.emplace(cb + ".adaln_proj.linear.bias", ab);
+        comfy_i8_map.emplace(cb + ".adaln_proj.linear.weight", aw);
+        comfy_i8_map.emplace(cb + ".adaln_proj.linear.bias", ab);
+        comfy_fp4_map.emplace(cb + ".adaln_proj.linear.weight", aw);
+        comfy_fp4_map.emplace(cb + ".adaln_proj.linear.bias", ab);
+    }
+
+    put_common("final_layer.norm.weight", "norm_out.norm.weight", synth_norm_bf16(d, seed++));
+    diff_map.emplace("norm_out.linear.weight", synth_bf16({2 * d, cfg.time_embed_dim}, seed++));
+    diff_map.emplace("norm_out.linear.bias", synth_bf16({2 * d}, seed++, 0.01f));
+    const Array naw = mx::astype(synth_f32({2 * d, 8}, seed++), mx::float16);
+    const Array nab = synth_bf16({2 * d}, seed++, 0.01f);
+    comfy_bf16_map.emplace("final_layer.adaln_proj.linear.weight", naw);
+    comfy_bf16_map.emplace("final_layer.adaln_proj.linear.bias", nab);
+    comfy_i8_map.emplace("final_layer.adaln_proj.linear.weight", naw);
+    comfy_i8_map.emplace("final_layer.adaln_proj.linear.bias", nab);
+    comfy_fp4_map.emplace("final_layer.adaln_proj.linear.weight", naw);
+    comfy_fp4_map.emplace("final_layer.adaln_proj.linear.bias", nab);
+
+    std::vector<Array> pdd_ws;
+    std::vector<Array> pdd_bs;
+    for (int k = 0; k < cfg.num_pdd_heads; ++k) {
+        const Array hw = synth_f32({patch_dim, d}, seed++);
+        const Array hb = synth_f32({patch_dim}, seed++, 0.02f);
+        diff_map.emplace("pdd_proj_out." + std::to_string(k) + ".weight", hw);
+        diff_map.emplace("pdd_proj_out." + std::to_string(k) + ".bias", hb);
+        pdd_ws.push_back(hw);
+        pdd_bs.push_back(hb);
+    }
+    const Array vo_w = mx::concatenate(pdd_ws, 0);
+    const Array vo_b = mx::concatenate(pdd_bs, 0);
+    comfy_bf16_map.emplace("final_layer.video_out.weight", vo_w);
+    comfy_bf16_map.emplace("final_layer.video_out.bias", vo_b);
+    comfy_i8_map.emplace("final_layer.video_out.weight", vo_w);
+    comfy_i8_map.emplace("final_layer.video_out.bias", vo_b);
+    comfy_fp4_map.emplace("final_layer.video_out.weight", vo_w);
+    comfy_fp4_map.emplace("final_layer.video_out.bias", vo_b);
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+        ("vf_test_h3_stream_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    struct CleanupDir {
+        std::filesystem::path p;
+        ~CleanupDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } cleanup{tmp_dir};
+
+    const auto diff_path = tmp_dir / "diff_4l.safetensors";
+    const auto comfy_bf16_path = tmp_dir / "comfy_bf16_4l.safetensors";
+    const auto comfy_i8_path = tmp_dir / "comfy_i8_4l.safetensors";
+    const auto comfy_fp4_path = tmp_dir / "comfy_fp4_4l.safetensors";
+    mx::save_safetensors(diff_path.string(), diff_map);
+    mx::save_safetensors(comfy_bf16_path.string(), comfy_bf16_map);
+    mx::save_safetensors(comfy_i8_path.string(), comfy_i8_map);
+    mx::save_safetensors(comfy_fp4_path.string(), comfy_fp4_map);
+
+    const int text_len = 5;
+    const int lat_h = 4;
+    const int lat_w = 6;
+    const Array prompt_embeds = synth_bf16({text_len, cfg.text_dim}, 69001, 0.2f);
+    const Array latent = synth_f32({1, cfg.latent_channels, lat_h, lat_w}, 69002, 1.0f);
+    const auto rope = build_h3_mm_rope(text_len, lat_h, lat_w, cfg);
+    const std::vector<float> unique_ts = {0.0f, 0.375f, 1.0f};
+
+    auto verify_variant = [&](const char* tag, const std::filesystem::path& path, bool expect_comfy) {
+        Weights w_full = load_h3_dit_weights(path, true, cfg.num_layers, /*finalize_nvfp4=*/true);
+        const auto adaln_full = precompute_h3_adaln(w_full, unique_ts, cfg, true);
+        const Array txt_full = run_h3_token_refiner(w_full, prompt_embeds, cfg);
+        erase_h3_token_refiner_weights(w_full);
+        const Array v_full = h3_dit_forward_step(
+            w_full, latent, txt_full, rope, 0.375f, 0.375f, 2, &adaln_full, cfg, nullptr);
+        mx::eval(v_full);
+
+        for (int resident : {0, 1, 2}) {
+            Weights w_str = load_h3_dit_weights(path, true, cfg.num_layers, /*finalize_nvfp4=*/false);
+            const auto adaln_str = precompute_h3_adaln(w_str, unique_ts, cfg, true);
+            const Array txt_str = run_h3_token_refiner(w_str, prompt_embeds, cfg);
+            erase_h3_token_refiner_weights(w_str);
+
+            const std::string res_str = std::to_string(resident);
+            ScopedEnv env("VESPERFORGE_H3_RESIDENT_LAYERS", res_str.c_str());
+            const int resolved = resolve_h3_resident_layers(w_str, cfg, h3_dit_activation_bytes(text_len + 6, cfg));
+            const auto stream = split_h3_streamed_layers(w_str, cfg, resolved);
+            if (vf::image_proj::finalize_nvfp4_weights(w_str) > 0) {
+                mx::synchronize();
+                mx::clear_cache();
+            }
+
+            // Verify 2D weights stripped for streamed layers and 1D norms kept resident.
+            bool layout_ok = (resolved == resident) && (stream.comfy == expect_comfy);
+            for (int i = 0; i < cfg.num_layers; ++i) {
+                const std::string blk = expect_comfy
+                    ? ("blocks." + std::to_string(i))
+                    : ("transformer_blocks." + std::to_string(i));
+                const std::string w2d = expect_comfy
+                    ? (blk + ".attn.qkv_proj.weight")
+                    : (blk + ".attn.to_q.weight");
+                if (!w_str.has(blk + ".norm1.weight") || !w_str.has(blk + ".norm2.weight")) {
+                    layout_ok = false;
+                }
+                if (i >= resident) {
+                    if (w_str.has(w2d) || stream.sources[static_cast<size_t>(i)].empty()) {
+                        layout_ok = false;
+                    }
+                } else {
+                    if (!w_str.has(w2d) || !stream.sources[static_cast<size_t>(i)].empty()) {
+                        layout_ok = false;
+                    }
+                }
+            }
+            const Array v_str = h3_dit_forward_step(
+                w_str, latent, txt_str, rope, 0.375f, 0.375f, 2, &adaln_str, cfg, &stream);
+            mx::eval(v_str);
+            const std::string label = std::string("h3_stream_") + tag + "_res" + res_str + "_0_ulp";
+            check(layout_ok && memcmp_equal(v_full, v_str), label.c_str());
+        }
+    };
+
+    verify_variant("comfy_bf16", comfy_bf16_path, true);
+    verify_variant("comfy_i8", comfy_i8_path, true);
+    verify_variant("comfy_fp4", comfy_fp4_path, true);
+    verify_variant("diffusers_bf16", diff_path, false);
+
+    // Table-driven budget calculation checks across 16G / 32G / 64G tiers.
+    {
+        Weights w_budget = load_h3_dit_weights(comfy_bf16_path, true, cfg.num_layers, /*finalize_nvfp4=*/false);
+        (void)precompute_h3_adaln(w_budget, unique_ts, cfg, true);
+        erase_h3_token_refiner_weights(w_budget);
+
+        size_t total_bytes = 0;
+        for (const auto& [k, v] : w_budget.tensors) {
+            total_bytes += v.nbytes();
+        }
+        size_t layer_bytes = 0;
+        for (const auto& [k, v] : w_budget.tensors) {
+            if (k.starts_with("blocks.0.") && k.ends_with(".weight") && v.ndim() == 2) {
+                layer_bytes += v.nbytes();
+            }
+        }
+        const int r_full = h3_dit_resident_layers(w_budget, cfg, 0, total_bytes);
+        const int r_zero = h3_dit_resident_layers(w_budget, cfg, 0, 1024);
+        const int r_partial = h3_dit_resident_layers(w_budget, cfg, 0, total_bytes - layer_bytes / 2);
+        check(r_full == cfg.num_layers && r_zero == 0 && r_partial > 0 && r_partial < cfg.num_layers,
+              "h3_dit_resident_layers_full_partial_zero_tiers");
+
+        constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        const size_t b16 = h3_dit_resident_budget_bytes(10922ULL << 20);
+        const size_t b32 = h3_dit_resident_budget_bytes(21845ULL << 20);
+        const size_t b64 = h3_dit_resident_budget_bytes(48ULL * kGiB);
+        check(b16 >= (7ULL * kGiB) && b16 <= (8ULL * kGiB) &&
+              b32 >= (18ULL * kGiB) && b32 <= (19ULL * kGiB) &&
+              b64 >= (42ULL * kGiB) && b64 <= (43ULL * kGiB),
+              "h3_dit_resident_budget_16g_32g_64g_curve");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1854,5 +2142,6 @@ int main() {
     test_fused_extremes_qnan_strided_and_guards();
     test_adaln_cache_parity_invalidation_and_benchmark();
     test_comfy_pruned_bf16_zero_ulp_and_quantized();
+    test_h3_dit_streaming_0_ulp_and_budget();
     return failures == 0 ? 0 : 1;
 }

@@ -1483,6 +1483,371 @@ void test_nvfp4_awq_and_int8_tensorwise_embed_safetensors() {
     std::filesystem::remove_all(tmp_dir);
 }
 
+void test_streaming_0_ulp_and_budget_table() {
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        auto ac = mx::contiguous(a);
+        auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() &&
+               ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    // 1. Table-driven budget threshold checks across 16G / 32G / 64G device tiers.
+    {
+        ScopedEnvVar clear_override("VESPERFORGE_IMAGE_TEXT_STREAM", nullptr);
+        constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        struct BudgetCase {
+            const char* name;
+            size_t kept_bytes;
+            size_t ws_bytes;
+            uint64_t host_bytes;
+            size_t resident_bytes;
+            bool expected;
+        };
+        const BudgetCase cases[] = {
+            {"16g_small_resident", 5ULL * kGiB, 10922ULL << 20, 16ULL * kGiB, 0, false},
+            {"16g_nvfp4_stream", 13ULL * kGiB, 10922ULL << 20, 16ULL * kGiB, 0, true},
+            {"32g_nvfp4_resident", 14ULL * kGiB, 21845ULL << 20, 32ULL * kGiB, 0, false},
+            {"32g_i8_stream", 20ULL * kGiB, 21845ULL << 20, 32ULL * kGiB, 0, true},
+            {"64g_i8_resident", 21ULL * kGiB, 48ULL * kGiB, 64ULL * kGiB, 0, false},
+            {"64g_bf16_stream", 49ULL * kGiB, 48ULL * kGiB, 64ULL * kGiB, 0, true},
+            {"64g_with_resident_stream", 20ULL * kGiB, 48ULL * kGiB, 64ULL * kGiB, 25ULL * kGiB, true},
+        };
+        for (const auto& c : cases) {
+            const bool got = should_stream_qwen3_text_encoder(
+                c.kept_bytes, c.ws_bytes, c.host_bytes, c.resident_bytes);
+            check(got == c.expected, c.name);
+        }
+    }
+    {
+        ScopedEnvVar force_on("VESPERFORGE_IMAGE_TEXT_STREAM", "1");
+        check(should_stream_qwen3_text_encoder(1024, 64ULL << 30, 128ULL << 30, 0),
+              "stream_env_force_1");
+    }
+    {
+        ScopedEnvVar force_off("VESPERFORGE_IMAGE_TEXT_STREAM", "0");
+        check(!should_stream_qwen3_text_encoder(64ULL << 30, 8ULL << 30, 16ULL << 30, 0),
+              "stream_env_force_0");
+    }
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+        ("vf_qwen3_stream_0ulp_" + std::to_string(getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    struct CleanupDir {
+        std::filesystem::path p;
+        ~CleanupDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } cleanup{tmp_dir};
+
+    auto save_2shard_dir = [&](const std::filesystem::path& dir,
+                               const std::unordered_map<std::string, Array>& tensors) {
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        std::unordered_map<std::string, Array> s1;
+        std::unordered_map<std::string, Array> s2;
+        std::ostringstream idx;
+        idx << "{\"metadata\":{},\"weight_map\":{";
+        bool first = true;
+        for (const auto& [k, v] : tensors) {
+            const bool in_s2 = (k.find("layers.2.") != std::string::npos ||
+                                k.find("layers.3.") != std::string::npos ||
+                                k.ends_with("norm.weight"));
+            if (in_s2) {
+                s2.emplace(k, v);
+            } else {
+                s1.emplace(k, v);
+            }
+            if (!first) idx << ",";
+            first = false;
+            idx << "\"" << k << "\":\"" << (in_s2 ? "model-00002-of-00002.safetensors"
+                                                  : "model-00001-of-00002.safetensors")
+                << "\"";
+        }
+        idx << "}}";
+        mx::save_safetensors((dir / "model-00001-of-00002.safetensors").string(), s1, {});
+        mx::save_safetensors((dir / "model-00002-of-00002.safetensors").string(), s2, {});
+        std::ofstream out(dir / "model.safetensors.index.json");
+        out << idx.str();
+    };
+
+    const std::vector<uint32_t> tokens{1u, 7u, 13u, 4u, 20u};
+    const int rows = static_cast<int>(tokens.size());
+    const Array p = mx::arange(rows, mx::int32);
+    const Array pos = mx::stack({p, p, p}, 1);
+    const std::vector<int> tap_ids{0, 2, 4};
+
+    auto verify_stream_vs_resident = [&](const char* tag,
+                                         const std::filesystem::path& single_path,
+                                         const std::filesystem::path& shard_dir,
+                                         const Qwen3TextConfig& cfg) {
+        for (const auto& [layout, path] : std::vector<std::pair<const char*, std::filesystem::path>>{
+                 {"single", single_path}, {"2shard", shard_dir}}) {
+            reset_image_text_stream_run_count();
+            std::vector<Array> res_taps;
+            {
+                ScopedEnvVar off("VESPERFORGE_IMAGE_TEXT_STREAM", "0");
+                res_taps = encode_qwen3_taps_from_path(path, tokens, pos, tap_ids, cfg);
+            }
+            const uint64_t count_after_res = image_text_stream_run_count();
+            std::vector<Array> str_taps;
+            {
+                ScopedEnvVar on("VESPERFORGE_IMAGE_TEXT_STREAM", "1");
+                str_taps = encode_qwen3_taps_from_path(path, tokens, pos, tap_ids, cfg);
+            }
+            const uint64_t count_after_str = image_text_stream_run_count();
+            bool all_eq = (res_taps.size() == str_taps.size());
+            for (size_t i = 0; all_eq && i < res_taps.size(); ++i) {
+                if (!memcmp_eq(res_taps[i], str_taps[i])) {
+                    all_eq = false;
+                }
+            }
+            const std::string label = std::string("stream_0_ulp_") + tag + "_" + layout;
+            check(all_eq && count_after_res == 0 && count_after_str == 1, label.c_str());
+        }
+    };
+
+    // 2. 4-layer BF16 (both apply_final_norm=true and false).
+    {
+        const Qwen3TextConfig cfg{
+            .num_layers = 4,
+            .hidden_size = 64,
+            .num_heads = 4,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+            .ffn_size = 128,
+            .rms_eps = 1e-6f,
+            .rope_theta = 1000000.0f,
+            .mrope_section = {4, 2, 2},
+            .apply_final_norm = true,
+        };
+        std::unordered_map<std::string, Array> bf16_map;
+        build_sentinel_checkpoint("model.", 4, cfg, bf16_map);
+        const auto single_path = tmp_dir / "bf16_4l.safetensors";
+        const auto shard_dir = tmp_dir / "bf16_4l_shards";
+        mx::save_safetensors(single_path.string(), bf16_map, {});
+        save_2shard_dir(shard_dir, bf16_map);
+        verify_stream_vs_resident("bf16_4l_norm", single_path, shard_dir, cfg);
+        auto cfg_no_norm = cfg;
+        cfg_no_norm.apply_final_norm = false;
+        verify_stream_vs_resident("bf16_4l_nonorm", single_path, shard_dir, cfg_no_norm);
+    }
+
+    // 3. 4-layer int8_convrot (embed + all layers).
+    {
+        const Qwen3TextConfig cfg{
+            .num_layers = 4,
+            .hidden_size = 256,
+            .num_heads = 4,
+            .num_kv_heads = 2,
+            .head_dim = 64,
+            .ffn_size = 512,
+            .rms_eps = 1e-6f,
+            .rope_theta = 1000000.0f,
+            .mrope_section = {12, 10, 10},
+            .apply_final_norm = false,
+        };
+        std::unordered_map<std::string, Array> i8_map;
+        uint32_t seed = 7700;
+        const std::string root = "model.language_model.";
+        add_int8_convrot(i8_map, root + "embed_tokens", 24, cfg.hidden_size, seed);
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            const std::string l = root + "layers." + std::to_string(i);
+            i8_map.emplace(l + ".input_layernorm.weight", synth_norm(cfg.hidden_size, seed++));
+            add_int8_convrot(i8_map, l + ".self_attn.q_proj", cfg.num_heads * cfg.head_dim, cfg.hidden_size, seed);
+            add_int8_convrot(i8_map, l + ".self_attn.k_proj", cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, seed);
+            add_int8_convrot(i8_map, l + ".self_attn.v_proj", cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, seed);
+            add_int8_convrot(i8_map, l + ".self_attn.o_proj", cfg.hidden_size, cfg.num_heads * cfg.head_dim, seed);
+            i8_map.emplace(l + ".self_attn.q_norm.weight", synth_norm(cfg.head_dim, seed++));
+            i8_map.emplace(l + ".self_attn.k_norm.weight", synth_norm(cfg.head_dim, seed++));
+            i8_map.emplace(l + ".post_attention_layernorm.weight", synth_norm(cfg.hidden_size, seed++));
+            add_int8_convrot(i8_map, l + ".mlp.gate_proj", cfg.ffn_size, cfg.hidden_size, seed);
+            add_int8_convrot(i8_map, l + ".mlp.up_proj", cfg.ffn_size, cfg.hidden_size, seed);
+            add_int8_convrot(i8_map, l + ".mlp.down_proj", cfg.hidden_size, cfg.ffn_size, seed);
+        }
+        const auto single_path = tmp_dir / "i8_4l.safetensors";
+        const auto shard_dir = tmp_dir / "i8_4l_shards";
+        mx::save_safetensors(single_path.string(), i8_map, {});
+        save_2shard_dir(shard_dir, i8_map);
+        verify_stream_vs_resident("int8_convrot_4l", single_path, shard_dir, cfg);
+    }
+
+    // 4. 4-layer nvfp4_awq (with pre_quant_scale + int8_tensorwise embed).
+    {
+        const Qwen3TextConfig cfg{
+            .num_layers = 4,
+            .hidden_size = 64,
+            .num_heads = 2,
+            .num_kv_heads = 1,
+            .head_dim = 32,
+            .ffn_size = 128,
+            .rms_eps = 1e-6f,
+            .rope_theta = 1000000.0f,
+            .mrope_section = {6, 5, 5},
+            .apply_final_norm = true,
+        };
+        const int d = cfg.hidden_size;
+        const int ffn = cfg.ffn_size;
+        const std::string root = "model.";
+        auto make_cq = [](std::string_view json) {
+            std::vector<uint8_t> bytes(json.size());
+            std::memcpy(bytes.data(), json.data(), json.size());
+            return Array(bytes.data(), {static_cast<int>(bytes.size())}, mx::uint8);
+        };
+        auto to_blocked = [](const std::vector<uint8_t>& logical, int n, int k_blocks) {
+            const int n_pad = ((n + 127) / 128) * 128;
+            const int k_pad = ((k_blocks + 3) / 4) * 4;
+            std::vector<uint8_t> blocked(static_cast<size_t>(n_pad) * static_cast<size_t>(k_pad), 0u);
+            const int n_col_blocks = k_pad / 4;
+            for (int r = 0; r < n; ++r) {
+                const int rb = r / 128;
+                const int in_rb = r % 128;
+                const int d3 = in_rb / 32;
+                const int d2 = in_rb % 32;
+                for (int c = 0; c < k_blocks; ++c) {
+                    const int cb = c / 4;
+                    const int d4 = c % 4;
+                    const size_t dst = ((((static_cast<size_t>(rb) * static_cast<size_t>(n_col_blocks) +
+                                           static_cast<size_t>(cb)) * 32u + static_cast<size_t>(d2)) * 4u +
+                                         static_cast<size_t>(d3)) * 4u + static_cast<size_t>(d4));
+                    blocked[dst] = logical[static_cast<size_t>(r) * static_cast<size_t>(k_blocks) + static_cast<size_t>(c)];
+                }
+            }
+            return blocked;
+        };
+        uint32_t seed = 8800;
+        std::unordered_map<std::string, Array> fp4_map;
+        auto add_nvfp4 = [&](const std::string& prefix, int n, int k, bool with_pqs) {
+            const Array wf_arr = mx::random::normal({n, k}, mx::float32, 0.0f, 0.08f, mx::random::key(seed++));
+            mx::eval(wf_arr);
+            std::vector<float> wf(static_cast<size_t>(n) * static_cast<size_t>(k));
+            std::memcpy(wf.data(), wf_arr.data<float>(), wf.size() * sizeof(float));
+            const int k_blocks = k / 16;
+            const int n_pad = ((n + 127) / 128) * 128;
+            const int k_pad = ((k_blocks + 3) / 4) * 4;
+            const float s2 = 0.002f;
+            std::vector<uint8_t> packed(static_cast<size_t>(n) * static_cast<size_t>(k / 2), 0u);
+            std::vector<uint8_t> logical_s(static_cast<size_t>(n) * static_cast<size_t>(k_blocks), 0u);
+            for (int r = 0; r < n; ++r) {
+                for (int kb = 0; kb < k_blocks; ++kb) {
+                    float amax = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        amax = std::fmax(amax, std::fabs(wf[static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(kb * 16 + j)]));
+                    }
+                    uint8_t sb = 1u;
+                    float s_f32 = 0.0f;
+                    if (amax > 0.0f) {
+                        sb = vf::metal41::encode_fp8_e4m3fn(std::fmin(amax / (6.0f * s2), 448.0f));
+                        if (sb == 0u) sb = 1u;
+                        if (sb > 0x7Eu) sb = 0x7Eu;
+                        s_f32 = vf::metal41::decode_fp8_e4m3fn(sb);
+                    }
+                    logical_s[static_cast<size_t>(r) * static_cast<size_t>(k_blocks) + static_cast<size_t>(kb)] = sb;
+                    const float inv = (s_f32 > 0.0f) ? (1.0f / (s_f32 * s2)) : 0.0f;
+                    for (int j = 0; j < 16; j += 2) {
+                        const size_t i0 = static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(kb * 16 + j);
+                        const uint8_t n0 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0] * inv) : 0u;
+                        const uint8_t n1 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0 + 1] * inv) : 0u;
+                        packed[static_cast<size_t>(r) * static_cast<size_t>(k / 2) + static_cast<size_t>(kb * 8 + j / 2)] =
+                            static_cast<uint8_t>(((n0 & 0x0Fu) << 4) | (n1 & 0x0Fu));
+                    }
+                }
+            }
+            const auto blocked = to_blocked(logical_s, n, k_blocks);
+            fp4_map.emplace(prefix + ".weight", Array(packed.data(), {n, k / 2}, mx::uint8));
+            fp4_map.emplace(prefix + ".weight_scale", Array(blocked.data(), {n_pad, k_pad}, mx::uint8));
+            fp4_map.emplace(prefix + ".weight_scale_2", Array(s2, mx::float32));
+            fp4_map.emplace(prefix + ".comfy_quant", make_cq(R"({"format": "nvfp4", "group_size": 16})"));
+            if (with_pqs) {
+                fp4_map.emplace(prefix + ".pre_quant_scale",
+                                mx::astype(0.5f + mx::abs(mx::random::normal({k}, mx::float32, 0.0f, 0.4f, mx::random::key(seed++))), mx::bfloat16));
+            }
+        };
+        fp4_map.emplace(root + "embed_tokens.weight",
+                        mx::astype(mx::random::randint(-127, 128, {24, d}, mx::int32, mx::random::key(seed++)), mx::int8));
+        fp4_map.emplace(root + "embed_tokens.weight_scale",
+                        0.01f + mx::abs(mx::random::normal({24}, mx::float32, 0.0f, 0.01f, mx::random::key(seed++))));
+        fp4_map.emplace(root + "embed_tokens.comfy_quant", make_cq(R"({"format": "int8_tensorwise"})"));
+        fp4_map.emplace(root + "norm.weight", synth_norm(d, seed++, 1.2f));
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            const std::string l = root + "layers." + std::to_string(i);
+            fp4_map.emplace(l + ".input_layernorm.weight", synth_norm(d, seed++));
+            fp4_map.emplace(l + ".post_attention_layernorm.weight", synth_norm(d, seed++));
+            fp4_map.emplace(l + ".self_attn.q_norm.weight", synth_norm(cfg.head_dim, seed++));
+            fp4_map.emplace(l + ".self_attn.k_norm.weight", synth_norm(cfg.head_dim, seed++));
+            add_nvfp4(l + ".self_attn.q_proj", cfg.num_heads * cfg.head_dim, d, false);
+            add_nvfp4(l + ".self_attn.k_proj", cfg.num_kv_heads * cfg.head_dim, d, false);
+            add_nvfp4(l + ".self_attn.v_proj", cfg.num_kv_heads * cfg.head_dim, d, false);
+            add_nvfp4(l + ".self_attn.o_proj", d, cfg.num_heads * cfg.head_dim, true);
+            add_nvfp4(l + ".mlp.gate_proj", ffn, d, false);
+            add_nvfp4(l + ".mlp.up_proj", ffn, d, false);
+            add_nvfp4(l + ".mlp.down_proj", d, ffn, true);
+        }
+        const auto single_path = tmp_dir / "nvfp4_4l.safetensors";
+        const auto shard_dir = tmp_dir / "nvfp4_4l_shards";
+        mx::save_safetensors(single_path.string(), fp4_map, {});
+        save_2shard_dir(shard_dir, fp4_map);
+        verify_stream_vs_resident("nvfp4_awq_4l", single_path, shard_dir, cfg);
+    }
+
+    // 5. Reject malformed embed_tokens and final_norm identically on STREAM=0 and STREAM=1.
+    {
+        const Qwen3TextConfig cfg{
+            .num_layers = 2,
+            .hidden_size = 64,
+            .num_heads = 4,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+            .ffn_size = 128,
+            .rms_eps = 1e-6f,
+            .rope_theta = 1000000.0f,
+            .mrope_section = {4, 2, 2},
+            .apply_final_norm = true,
+        };
+        std::unordered_map<std::string, Array> base_map;
+        build_sentinel_checkpoint("model.", 2, cfg, base_map);
+
+        auto rejects_both_modes = [&](const std::string& fname,
+                                      std::unordered_map<std::string, Array> bad_map) {
+            const auto bad_path = tmp_dir / fname;
+            mx::save_safetensors(bad_path.string(), bad_map, {});
+            bool rej0 = false;
+            bool rej1 = false;
+            {
+                ScopedEnvVar off("VESPERFORGE_IMAGE_TEXT_STREAM", "0");
+                try {
+                    (void)encode_qwen3_text_from_path(bad_path, tokens, cfg);
+                } catch (const std::runtime_error&) {
+                    rej0 = true;
+                }
+            }
+            {
+                ScopedEnvVar on("VESPERFORGE_IMAGE_TEXT_STREAM", "1");
+                try {
+                    (void)encode_qwen3_text_from_path(bad_path, tokens, cfg);
+                } catch (const std::runtime_error&) {
+                    rej1 = true;
+                }
+            }
+            return rej0 && rej1;
+        };
+
+        auto bad_norm_i8 = base_map;
+        bad_norm_i8.insert_or_assign("model.norm.weight", mx::zeros({cfg.hidden_size}, mx::int8));
+        check(rejects_both_modes("bad_norm_i8.safetensors", std::move(bad_norm_i8)),
+              "stream_and_resident_reject_i8_final_norm");
+
+        auto bad_embed_u8 = base_map;
+        bad_embed_u8.insert_or_assign("model.embed_tokens.weight", mx::zeros({24, cfg.hidden_size}, mx::uint8));
+        check(rejects_both_modes("bad_embed_u8.safetensors", std::move(bad_embed_u8)),
+              "stream_and_resident_reject_unscaled_u8_embed");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1498,5 +1863,6 @@ int main() {
     test_multitap_and_expanded_q_0_ulp();
     test_int8_convrot_embed_and_layers_parity();
     test_nvfp4_awq_and_int8_tensorwise_embed_safetensors();
+    test_streaming_0_ulp_and_budget_table();
     return failures == 0 ? 0 : 1;
 }
