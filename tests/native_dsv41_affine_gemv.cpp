@@ -681,7 +681,7 @@ void test_decode_linear_wiring() {
         CHECK(bitwise_equal_bf16(got, ref), "env=0 fallback mismatch");
     }
 
-    // Explicit C_VERIFY_NAX_QMV / C_VERIFY_NAX_QMV_G32 candidate plans keep priority over affine_gemv.
+    // The C_VERIFY_NAX_QMV plan keeps priority over affine_gemv.
     {
         auto x4 = make_values(4, 1024, mx::bfloat16, 55);
         vf::precision::Context ctx{};
@@ -694,29 +694,6 @@ void test_decode_linear_wiring() {
         CHECK(vf::dsv41::affine_gemv::calls == before,
               "c_verify_nax_qmv decode must defer to Weights::linear");
         CHECK(bitwise_equal_bf16(got, ref), "c_verify_nax_qmv routing mismatch");
-    }
-    {
-        auto q32 = mx::quantize(wf, 32, 4);
-        mx::eval(q32);
-        std::unordered_map<std::string, array> t32;
-        t32.emplace("proj32.weight", q32[0]);
-        t32.emplace("proj32.scales", q32[1]);
-        t32.emplace("proj32.biases", q32[2]);
-        Weights w32{};
-        w32.tensors = std::move(t32);
-        w32.defaults = Quant{32, 4};
-
-        auto x4 = make_values(4, 1024, mx::bfloat16, 56);
-        vf::precision::Context ctx{};
-        ctx.phase = vf::precision::Phase::decode;
-        ctx.plan = vf::precision::c_verify_nax_qmv_g32;
-        vf::precision::Scope scope(ctx);
-        const uint64_t before = vf::dsv41::affine_gemv::calls;
-        auto got = vf::dsv41::decode_linear(w32, x4, "proj32", true);
-        auto ref = w32.linear(x4, "proj32", true);
-        CHECK(vf::dsv41::affine_gemv::calls == before,
-              "c_verify_nax_qmv_g32 decode must defer to Weights::linear");
-        CHECK(bitwise_equal_bf16(got, ref), "c_verify_nax_qmv_g32 routing mismatch");
     }
 
     std::printf("test_decode_linear_wiring: ok\n");

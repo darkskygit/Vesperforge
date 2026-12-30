@@ -610,8 +610,10 @@ fn row(groups: &mut Vec<Group>, g: u64, b: u64, gguf: bool) {
     let weights = affine_bytes(ROW_N * ROW_K, g, b);
     let op = if gguf { "row_gguf" } else { "row" };
     let mut cases = Vec::new();
-    // The NAX route runs groups of 32 as the explicit C_VERIFY_NAX_QMV_G32 candidate.
     for (code, route) in [(0_i64, "vf"), (1_i64, "mlx"), (2, "nax")] {
+        if route == "nax" && g == 32 {
+            continue;
+        }
         for m in [1, 2, 3, 4, 8] {
             if route == "vf" && m < 2 {
                 continue;
@@ -917,7 +919,7 @@ mod tests {
             }
         }
         // A new case is a deliberate change: update the count with it.
-        assert_eq!(seen.len(), 775);
+        assert_eq!(seen.len(), 750);
     }
 
     #[test]

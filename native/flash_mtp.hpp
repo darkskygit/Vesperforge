@@ -354,11 +354,11 @@ inline Array shortlist_logits(const Array& x, const AffineProjection& head, int 
     if (weights) {
         const auto& context = precision::current();
         if (context.phase == precision::Phase::decode &&
-            context.has(precision::nax_verify_qmv_bit(head.params.group_size)) &&
-            weights->ensure_nax_verify_qmv_ready(head.params.group_size == 32) &&
+            context.has(precision::c_verify_nax_qmv) && nax_verify_qmv::supported_group(head.params.group_size) &&
+            weights->ensure_nax_verify_qmv_ready() &&
             weights->nax_finite_affine_scales.contains(head.scales.id())) {
             if (auto output = nax_verify_qmv::project(x, w, s, b, head.params.group_size,
-                                                      head.params.bits, head.params.group_size == 32, true)) {
+                                                      head.params.bits, true)) {
                 return *output;
             }
         }
@@ -1174,7 +1174,7 @@ inline std::vector<Array> fuse_batch(const Weights& weights, const Layout& layou
     // Keep the selected NAX route within its eight-row limit.
     const bool widen = row_exact_qmv::enabled() &&
         !(context.phase == precision::Phase::decode &&
-          (context.has(precision::c_verify_nax_qmv) || context.has(precision::c_verify_nax_qmv_g32)));
+          context.has(precision::c_verify_nax_qmv));
     const auto project = [&](const Array& all, const std::string& proj) {
         const int total = all.shape(0);
         if (total <= 8 || (widen && total <= 16)) {

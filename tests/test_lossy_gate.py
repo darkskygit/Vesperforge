@@ -28,7 +28,6 @@ CATALOG = {
         "C": 0xff | C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA,
         "K": 0x400,
         "W": 0x1000,
-        "NAX_VERIFY_PROJECTIONS": C_VERIFY_NAX_QMV,
     },
 }
 
@@ -153,7 +152,7 @@ class PlanClassTest(unittest.TestCase):
         self.assertEqual(ds41_nax, 1 << 25)
         self.assertEqual(gate.plan_class(ds41_nax, catalog=offline), "C")
         self.assertEqual(offline["masks"]["FAST"] & ds41_nax, 0)
-        self.assertEqual(offline["masks"]["NAX_VERIFY_PROJECTIONS"] & ds41_nax, 0)
+        self.assertEqual(offline["plans"]["C_VERIFY_NAX_QMV"] & ds41_nax, 0)
 
     def test_dsv41_sparse_decode_nax_requires_hits_without_wide_projections(self):
         offline = gate.load_plans(None)

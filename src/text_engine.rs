@@ -6142,7 +6142,7 @@ mod tests {
     }
 
     #[test]
-    fn constrained_mtp_lossy_replay_preserves_nax_sdpa_and_g32_under_width_guard() {
+    fn constrained_mtp_lossy_replay_preserves_nax_sdpa_under_width_guard() {
         let vocab = byte_grammar_vocab();
         let gspec = crate::grammar::GrammarSpec::Json {
             schema: None,
@@ -6164,31 +6164,26 @@ mod tests {
             draft: u32::MAX,
         };
 
-        // Even with guards_nax_width == true, width-1 plans carrying C_VERIFY_NAX_SDPA or
-        // C_VERIFY_NAX_QMV_G32 remain lossy and must execute exact masked replay + advance.
-        for raw_plan in [
-            Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA,
-            Plan::C_VERIFY_NAX_QMV_G32,
-        ] {
-            let plan_w1 = raw_plan.for_active_decode_width(1, true);
-            assert!(!plan_w1.for_decode().is_exact());
-            let mut constraint = Constraint::new(grammar.clone());
-            let mut replayed = false;
-            let settled = settle_constrained_mtp_step(plan_w1, zero_step, &mut constraint, |words| {
-                replayed = true;
-                let mask = TokenMask { words: words.to_vec() };
-                assert!(mask.allows(b'{' as u32));
-                Ok(b'{' as u32)
-            })
-            .unwrap();
-            assert!(replayed);
-            assert_eq!(settled.count, 1);
-            assert_eq!(settled.tokens[0], b'{' as u32);
-            assert_eq!(settled.draft, u32::MAX);
-            // Constraint must have advanced past '{', so '}' or '"' is now allowed and '{' is not.
-            assert!(!constraint.mask().allows(b'{' as u32));
-            assert!(constraint.mask().allows(b'}' as u32));
-        }
+        // At width one the combined plan still requires exact masked replay.
+        let raw_plan = Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA;
+        let plan_w1 = raw_plan.for_active_decode_width(1, true);
+        assert!(!plan_w1.for_decode().is_exact());
+        let mut constraint = Constraint::new(grammar.clone());
+        let mut replayed = false;
+        let settled = settle_constrained_mtp_step(plan_w1, zero_step, &mut constraint, |words| {
+            replayed = true;
+            let mask = TokenMask { words: words.to_vec() };
+            assert!(mask.allows(b'{' as u32));
+            Ok(b'{' as u32)
+        })
+        .unwrap();
+        assert!(replayed);
+        assert_eq!(settled.count, 1);
+        assert_eq!(settled.tokens[0], b'{' as u32);
+        assert_eq!(settled.draft, u32::MAX);
+        // Constraint must have advanced past '{', so '}' or '"' is now allowed and '{' is not.
+        assert!(!constraint.mask().allows(b'{' as u32));
+        assert!(constraint.mask().allows(b'}' as u32));
 
         // Pure C_VERIFY_NAX_QMV with guards_nax_width == true normalizes to EXACT at width 1,
         // so lossy == false and zero_step returns without replay.

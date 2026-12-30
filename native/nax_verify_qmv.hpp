@@ -25,15 +25,13 @@ inline constexpr bool supported_bits(int bits) {
     return bits == 4 || bits == 5 || bits == 6 || bits == 8;
 }
 
-// Groups of 64 and 128 always qualify. Groups of 32 qualify only with `group32`, which the
-// explicit `c_verify_nax_qmv_g32` plan bit sets.
-inline constexpr bool supported_group(int group_size, bool group32) {
-    return group_size == 64 || group_size == 128 || (group32 && group_size == 32);
+inline constexpr bool supported_group(int group_size) {
+    return group_size == 64 || group_size == 128;
 }
 
 inline bool supported_weights(const mx::array& w, const mx::array& scales,
-                              const mx::array& biases, int group_size, int bits, bool group32) {
-    if (!supported_bits(bits) || !supported_group(group_size, group32) ||
+                              const mx::array& biases, int group_size, int bits) {
+    if (!supported_bits(bits) || !supported_group(group_size) ||
         w.ndim() != 2 || w.dtype() != mx::uint32 || w.shape(0) < 128 || w.shape(0) % 128 != 0 ||
         scales.ndim() != 2 || scales.dtype() != mx::bfloat16 ||
         scales.shape(0) != w.shape(0) || scales.shape(1) < 1 ||
@@ -47,10 +45,10 @@ inline bool supported_weights(const mx::array& w, const mx::array& scales,
 }
 
 inline bool supported(const mx::array& x, const mx::array& w, const mx::array& scales,
-                      const mx::array& biases, int group_size, int bits, bool group32) {
+                      const mx::array& biases, int group_size, int bits) {
     return available() && x.ndim() == 2 && x.dtype() == mx::bfloat16 &&
            x.shape(0) >= 1 && x.shape(0) <= 8 &&
-           supported_weights(w, scales, biases, group_size, bits, group32) &&
+           supported_weights(w, scales, biases, group_size, bits) &&
            x.shape(1) == scales.shape(1) * group_size;
 }
 
@@ -111,8 +109,8 @@ inline mx::array launch(const mx::array& x, const mx::array& w, const mx::array&
 
 inline std::optional<mx::array> project(const mx::array& x, const mx::array& w,
                                         const mx::array& scales, const mx::array& biases,
-                                        int group_size, int bits, bool group32, bool prevalidated = false) {
-    if (!supported(x, w, scales, biases, group_size, bits, group32) ||
+                                        int group_size, int bits, bool prevalidated = false) {
+    if (!supported(x, w, scales, biases, group_size, bits) ||
         (!prevalidated && !finite_affine(scales, biases, bits))) {
         return std::nullopt;
     }

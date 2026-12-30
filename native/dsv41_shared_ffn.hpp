@@ -721,7 +721,7 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
     }
     const auto& ctx = precision::current();
     if (ctx.phase == precision::Phase::decode &&
-        ctx.has(precision::nax_verify_qmv_bit(q1.group_size))) {
+        ctx.has(precision::c_verify_nax_qmv) && nax_verify_qmv::supported_group(q1.group_size)) {
         return std::nullopt;
     }
     const int rows = x.shape(0);

@@ -315,7 +315,7 @@ public:
 
     static bool has_affine_nax_projections(const Weights& weights, std::span<const Layer> layers,
                                            const std::string& head_name) {
-        if (layers.empty() || !weights.ensure_nax_verify_qmv_ready(false)) return false;
+        if (layers.empty() || !weights.ensure_nax_verify_qmv_ready()) return false;
         bool eligible = false;
         const auto accepts = [&](const std::string& prefix) {
             if (!weights.has(prefix + ".scales")) return true;
@@ -325,7 +325,7 @@ public:
             const auto& scales = weights.get(prefix + ".scales");
             eligible |= weights.has(prefix + ".biases") &&
                 nax_verify_qmv::supported_weights(weight, scales, weights.get(prefix + ".biases"),
-                                                  params.group_size, params.bits, false) &&
+                                                  params.group_size, params.bits) &&
                 weights.nax_finite_affine_scales.contains(scales.id());
             return true;
         };

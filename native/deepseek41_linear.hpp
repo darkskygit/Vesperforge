@@ -124,7 +124,7 @@ inline Array decode_linear(const Weights& weights, const Array& x, const std::st
             const auto& context = precision::current();
             const bool defer_verify_nax =
                 context.phase == precision::Phase::decode &&
-                context.has(precision::nax_verify_qmv_bit(params.group_size));
+                context.has(precision::c_verify_nax_qmv) && nax_verify_qmv::supported_group(params.group_size);
             if (!defer_verify_nax) {
                 const auto& w = weights.get(key + ".weight");
                 const auto& scales = weights.get(key + ".scales");

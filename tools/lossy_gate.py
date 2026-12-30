@@ -62,7 +62,7 @@ def load_plans(binary):
         catalog = json.loads(subprocess.check_output([str(binary), "--list-plans"], text=True))
     for field, required in (
         ("plans", ("C_QWEN_DFLASH_QMM", "C_VERIFY_NAX_QMV", "C_VERIFY_NAX_SDPA")),
-        ("masks", ("C", "K", "W", "NAX_VERIFY_PROJECTIONS")),
+        ("masks", ("C", "K", "W")),
     ):
         entries = catalog.get(field) if isinstance(catalog, dict) else None
         if (not isinstance(entries, dict) or set(required) - entries.keys()
@@ -559,7 +559,7 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
     summary = {"errors": errors}
     has_dflash = external_draft or any("dflash_verify_rows" in r for r in records)
     nax_sdpa = bool(plan & catalog["plans"]["C_VERIFY_NAX_SDPA"])
-    nax_projections = bool(plan & catalog["masks"]["NAX_VERIFY_PROJECTIONS"])
+    nax_projections = bool(plan & catalog["plans"]["C_VERIFY_NAX_QMV"])
     ds41_verify_nax = bool(plan & catalog["plans"].get("C_DS41_VERIFY_NAX", 0))
     ds41_sparse_decode = bool(plan & catalog["plans"].get("C_DS41_SPARSE_DECODE_NAX", 0))
     dflash_sdpa = nax_sdpa and has_dflash
@@ -735,7 +735,7 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
         checks.append(check("mtp_verify_exercised", mtp and mtp["unexercised"], [],
                             present and not mtp["invalid"] and not mtp["unexercised"]))
     sdpa_bit = catalog["plans"]["C_VERIFY_NAX_SDPA"]
-    nax_projections = bool(plan & catalog["masks"]["NAX_VERIFY_PROJECTIONS"])
+    nax_projections = bool(plan & catalog["plans"]["C_VERIFY_NAX_QMV"])
     if nax_projections or plan & sdpa_bit:
         for stage in ("width", "mtp"):
             if stage in required or stage in summary:

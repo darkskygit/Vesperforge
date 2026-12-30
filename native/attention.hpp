@@ -654,7 +654,7 @@ inline bool input_ok(const Array& x, bool exact_lanes, bool allow_row1 = false) 
 inline bool nax_verify_active(int group_size) {
     const auto& ctx = precision::current();
     return ctx.phase == precision::Phase::decode &&
-           ctx.has(precision::nax_verify_qmv_bit(group_size)) &&
+           ctx.has(precision::c_verify_nax_qmv) && nax_verify_qmv::supported_group(group_size) &&
            nax_verify_qmv::available();
 }
 
