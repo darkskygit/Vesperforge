@@ -3400,6 +3400,25 @@ impl Device for OwnedDevice {
     fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
         self.with_dependent_mut(|_, device| device.restart_snapshot_prefill(slot))
     }
+    fn can_suspend_slot(&self, slot: usize) -> bool {
+        self.with_dependent(|_, device| device.can_suspend_slot(slot))
+    }
+    fn suspend_slot(
+        &mut self,
+        slot: usize,
+        ragged: bool,
+        deadline: std::time::Instant,
+    ) -> std::result::Result<Option<vesperforge::text_engine::SuspendedDeviceState>, TextError> {
+        self.with_dependent_mut(|_, device| device.suspend_slot(slot, ragged, deadline))
+    }
+    fn resume_slot(
+        &mut self,
+        slot: usize,
+        state: vesperforge::text_engine::SuspendedDeviceState,
+        context: Option<usize>,
+    ) -> std::result::Result<Opened, TextError> {
+        self.with_dependent_mut(|_, device| device.resume_slot(slot, state, context))
+    }
     fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
         self.with_dependent_mut(|_, device| device.capture(slot, ragged))
     }
@@ -3435,8 +3454,8 @@ impl Drop for TextLoadSlot {
     }
 }
 
-struct ArbiterDevice {
-    inner: Option<OwnedDevice>,
+struct ArbiterDevice<D: Device = OwnedDevice> {
+    inner: Option<D>,
     slot: Option<vesperforge::governor::WiredSlotId>,
     loaded: Arc<RwLock<(u64, Option<LoadedMeta>)>>,
     generation: u64,
@@ -3444,17 +3463,17 @@ struct ArbiterDevice {
     extra_peak_bytes: u64,
 }
 
-impl ArbiterDevice {
-    fn inner(&self) -> &OwnedDevice {
+impl<D: Device> ArbiterDevice<D> {
+    fn inner(&self) -> &D {
         self.inner.as_ref().expect("active arbiter device")
     }
 
-    fn inner_mut(&mut self) -> &mut OwnedDevice {
+    fn inner_mut(&mut self) -> &mut D {
         self.inner.as_mut().expect("active arbiter device")
     }
 }
 
-impl Drop for ArbiterDevice {
+impl<D: Device> Drop for ArbiterDevice<D> {
     fn drop(&mut self) {
         if let Err(error) = self.unload() {
             if let Some(slot) = self.slot.take() {
@@ -3465,7 +3484,7 @@ impl Drop for ArbiterDevice {
     }
 }
 
-impl Device for ArbiterDevice {
+impl<D: Device> Device for ArbiterDevice<D> {
     fn decode_width(&self) -> usize {
         self.inner().decode_width()
     }
@@ -3605,6 +3624,25 @@ impl Device for ArbiterDevice {
     }
     fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
         self.inner_mut().restart_snapshot_prefill(slot)
+    }
+    fn can_suspend_slot(&self, slot: usize) -> bool {
+        self.inner().can_suspend_slot(slot)
+    }
+    fn suspend_slot(
+        &mut self,
+        slot: usize,
+        ragged: bool,
+        deadline: std::time::Instant,
+    ) -> std::result::Result<Option<vesperforge::text_engine::SuspendedDeviceState>, TextError> {
+        self.inner_mut().suspend_slot(slot, ragged, deadline)
+    }
+    fn resume_slot(
+        &mut self,
+        slot: usize,
+        state: vesperforge::text_engine::SuspendedDeviceState,
+        context: Option<usize>,
+    ) -> std::result::Result<Opened, TextError> {
+        self.inner_mut().resume_slot(slot, state, context)
     }
     fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
         self.inner_mut().capture(slot, ragged)
@@ -9867,5 +9905,183 @@ mod multimodal_tests {
         .unwrap();
         assert!(!mtp);
         assert!(!dflash2);
+    }
+
+    #[test]
+    fn arbiter_device_forwards_suspend_and_resume_methods() {
+        use vesperforge::context_store::memory::MemoryStore;
+        use vesperforge::session_cache::{CacheScope, Domain};
+        use vesperforge::text::{SnapshotRecord, SNAPSHOT_BLOCK};
+        use vesperforge::text_engine::SuspendedDeviceState;
+
+        struct SpyDevice {
+            suspend_calls: usize,
+            resume_calls: usize,
+        }
+
+        impl Device for SpyDevice {
+            fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+                Ok(Opened::default())
+            }
+            fn close(&mut self, _: usize) {}
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+                Ok(())
+            }
+            fn facts(&self, _: usize) -> Facts {
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 8,
+                    prefill_remaining: 1,
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool {
+                false
+            }
+            fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+                Ok(None)
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+                Vec::new()
+            }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+                Vec::new()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> {
+                Ok(0)
+            }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> {
+                Ok(0)
+            }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+                Vec::new()
+            }
+            fn mtp_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: u32,
+                _: usize,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<MtpStep, TextError> {
+                unreachable!()
+            }
+            fn dflash2_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: usize,
+                _: &Readout,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+                unreachable!()
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                unreachable!()
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+                Ok(None)
+            }
+            fn evict(&mut self) -> u64 {
+                0
+            }
+            fn now(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn can_suspend_slot(&self, slot: usize) -> bool {
+                slot == 7
+            }
+            fn suspend_slot(
+                &mut self,
+                slot: usize,
+                ragged: bool,
+                _deadline: std::time::Instant,
+            ) -> std::result::Result<Option<SuspendedDeviceState>, TextError> {
+                self.suspend_calls += 1;
+                if slot == 7 && !ragged {
+                    let scope = CacheScope::memory(MemoryStore::new(1 << 20));
+                    let domain = Domain::new([4; 32], b"arbiter-test".to_vec());
+                    let prompt: Vec<u32> = (0..(SNAPSHOT_BLOCK + 1) as u32).collect();
+                    scope
+                        .store(&domain, &prompt, SNAPSHOT_BLOCK, |ends, sink| {
+                            ends.iter().all(|&end| {
+                                sink(SnapshotRecord::Block {
+                                    end: end as usize,
+                                    bytes: b"b",
+                                    cells: 0,
+                                })
+                            }) && sink(SnapshotRecord::Anchor {
+                                end: SNAPSHOT_BLOCK,
+                                bytes: b"a",
+                            })
+                        })
+                        .unwrap();
+                    let plan = scope.probe(&domain, &prompt, &[SNAPSHOT_BLOCK]).unwrap();
+                    Ok(Some(SuspendedDeviceState {
+                        plan,
+                        prompt,
+                        mode: PrecisionMode::Exact,
+                        scheduled_plan: Plan::EXACT,
+                        stop_ids: Vec::new(),
+                        mtp: false,
+                        dflash2: false,
+                        scope,
+                        canonical: domain.clone(),
+                        ragged_domain: domain,
+                        anchor_at: Some(SNAPSHOT_BLOCK),
+                        from_ragged: false,
+                        live_qsa_paging_disabled: false,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn resume_slot(
+                &mut self,
+                slot: usize,
+                state: SuspendedDeviceState,
+                context: Option<usize>,
+            ) -> std::result::Result<Opened, TextError> {
+                self.resume_calls += 1;
+                assert_eq!(slot, 7);
+                assert_eq!(state.anchor_at, Some(SNAPSHOT_BLOCK));
+                assert_eq!(context, Some(512));
+                Ok(Opened {
+                    cached_tokens: SNAPSHOT_BLOCK,
+                    ..Opened::default()
+                })
+            }
+        }
+
+        let mut arbiter = ArbiterDevice {
+            inner: Some(SpyDevice {
+                suspend_calls: 0,
+                resume_calls: 0,
+            }),
+            slot: None,
+            loaded: Arc::new(RwLock::new((1, None))),
+            generation: 1,
+            extra_resident_bytes: 0,
+            extra_peak_bytes: 0,
+        };
+        assert!(arbiter.can_suspend_slot(7));
+        assert!(!arbiter.can_suspend_slot(2));
+        let state = arbiter
+            .suspend_slot(7, false, std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap()
+            .expect("forwarded suspend");
+        assert_eq!(state.anchor_at, Some(SNAPSHOT_BLOCK));
+        let opened = arbiter.resume_slot(7, state, Some(512)).unwrap();
+        assert_eq!(opened.cached_tokens, SNAPSHOT_BLOCK);
+        assert_eq!(arbiter.inner().suspend_calls, 1);
+        assert_eq!(arbiter.inner().resume_calls, 1);
     }
 }

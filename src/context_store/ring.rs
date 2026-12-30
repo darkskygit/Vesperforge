@@ -364,6 +364,73 @@ impl WriteBehindRing {
         }
     }
 
+    /// Block until a payload of `bytes` fits the ring or `deadline` elapses.
+    pub fn wait_for_space_until(&self, bytes: usize, deadline: Instant) -> bool {
+        let capacity = self.capacity_bytes();
+        let size = padded(bytes) as u64;
+        if size > capacity {
+            return false;
+        }
+        let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if queue.closed {
+                return false;
+            }
+            let used = self.shared.used.load(Ordering::Relaxed);
+            if span(queue.cursor, used, capacity, size).is_some() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = self
+                .shared
+                .drained
+                .wait_timeout(queue, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            queue = next;
+            if result.timed_out() {
+                let used = self.shared.used.load(Ordering::Relaxed);
+                return !queue.closed && span(queue.cursor, used, capacity, size).is_some();
+            }
+        }
+    }
+
+    /// Block until `ticket` becomes durable, or return false on failure, closure or timeout.
+    pub fn wait_durable(&self, ticket: &CaptureTicket, timeout: Duration) -> bool {
+        match ticket.status() {
+            CaptureStatus::Durable => return true,
+            CaptureStatus::Failed | CaptureStatus::Ready => return false,
+            CaptureStatus::Pending => {}
+        }
+        let deadline = Instant::now() + timeout;
+        let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match ticket.status() {
+                CaptureStatus::Durable => return true,
+                CaptureStatus::Failed | CaptureStatus::Ready => return false,
+                CaptureStatus::Pending => {}
+            }
+            if queue.closed {
+                return ticket.durable();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return ticket.durable();
+            }
+            let (next, result) = self
+                .shared
+                .drained
+                .wait_timeout(queue, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            queue = next;
+            if result.timed_out() {
+                return ticket.durable();
+            }
+        }
+    }
+
     fn skip_full(&self) -> Enqueue {
         self.shared.skipped_full.fetch_add(1, Ordering::Relaxed);
         Enqueue::SkippedRingFull
@@ -634,6 +701,91 @@ mod tests {
             let payload = store.restore(id.key).unwrap().unwrap();
             assert_eq!((*payload).as_ref(), bytes(id));
         }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wait_durable_tracks_success_timeout_and_failure() {
+        let nonce = super::super::crypto::random::<8>().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("context-ring-wait-{:016x}", u64::from_ne_bytes(nonce)));
+        let store = ContextStore::open(&root).unwrap();
+        let ring = WriteBehindRing::with_capacity(store.clone(), 4 * PAGE_BYTES as u64).unwrap();
+
+        // Unqueued ticket returns false immediately.
+        let unused = CaptureTicket::default();
+        assert!(!ring.wait_durable(&unused, Duration::from_millis(50)));
+
+        // Queued ticket blocks until durable while disk writer is paused, times out if held,
+        // and succeeds once released.
+        let gate = store.pause_next_write();
+        let id = RecordId {
+            key: BlockKey([9; 32]),
+            kind: PayloadKind::Anchor,
+            end: 256,
+        };
+        let ticket = CaptureTicket::default();
+        loop {
+            match ring.try_enqueue(id, &[42; PAGE_BYTES], &ticket) {
+                Enqueue::Queued => break,
+                Enqueue::SkippedBusy => thread::yield_now(),
+                other => panic!("{other:?}"),
+            }
+        }
+        gate.wait();
+        assert!(!ring.wait_durable(&ticket, Duration::from_millis(10)));
+        gate.wait();
+        assert!(ring.wait_durable(&ticket, Duration::from_secs(5)));
+        assert!(ticket.durable());
+
+        // Explicitly failed ticket returns false.
+        let failed = CaptureTicket::default();
+        failed.0.store(CaptureStatus::Failed as u8, Ordering::Release);
+        assert!(!ring.wait_durable(&failed, Duration::from_secs(1)));
+
+        ring.finish().unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wait_for_space_until_times_out_when_ring_is_full() {
+        let nonce = super::super::crypto::random::<8>().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("context-ring-space-{:016x}", u64::from_ne_bytes(nonce)));
+        let store = ContextStore::open(&root).unwrap();
+        let ring = WriteBehindRing::with_capacity(store.clone(), 2 * PAGE_BYTES as u64).unwrap();
+
+        let gate = store.pause_next_write();
+        let id = RecordId {
+            key: BlockKey([11; 32]),
+            kind: PayloadKind::Anchor,
+            end: 256,
+        };
+        let ticket = CaptureTicket::default();
+        let payload = vec![7u8; 2 * PAGE_BYTES];
+        loop {
+            match ring.try_enqueue(id, &payload, &ticket) {
+                Enqueue::Queued => break,
+                Enqueue::SkippedBusy => thread::yield_now(),
+                other => panic!("{other:?}"),
+            }
+        }
+        gate.wait();
+        // Ring is full while writer is paused, so waiting with a short deadline times out.
+        assert!(!ring.wait_for_space_until(
+            PAGE_BYTES,
+            Instant::now() + Duration::from_millis(15),
+        ));
+        // Unpause writer and confirm space becomes available before the deadline.
+        gate.wait();
+        assert!(ring.wait_for_space_until(
+            PAGE_BYTES,
+            Instant::now() + Duration::from_secs(5),
+        ));
+
+        ring.finish().unwrap();
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

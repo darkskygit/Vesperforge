@@ -213,6 +213,42 @@ pub struct MediaAttachment {
     pub rows: usize,
 }
 
+/// Bounded wait for a suspended prefill snapshot to reach disk durability.
+pub const SUSPEND_DURABLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Device-side state saved when a paused prefill lane is spilled to disk.
+pub struct SuspendedDeviceState {
+    pub plan: SnapshotPlan,
+    pub prompt: Vec<u32>,
+    pub mode: PrecisionMode,
+    pub scheduled_plan: Plan,
+    pub stop_ids: Vec<u32>,
+    pub mtp: bool,
+    pub dflash2: bool,
+    pub scope: CacheScope,
+    pub canonical: Domain,
+    pub ragged_domain: Domain,
+    pub anchor_at: Option<usize>,
+    pub from_ragged: bool,
+    pub live_qsa_paging_disabled: bool,
+}
+
+/// Scheduler-side state saved alongside [`SuspendedDeviceState`] while a lane is on disk.
+pub struct SuspendedLaneState {
+    pub readout: Readout,
+    pub constraint: Option<Constraint>,
+    pub prompt: u64,
+    pub limit: u64,
+    pub produced: u64,
+    pub prefilled: u64,
+    pub draft: Option<u32>,
+    pub dflash2_armed: bool,
+    pub ragged: bool,
+    pub long: bool,
+    pub snapshot_restarted: bool,
+    pub device: SuspendedDeviceState,
+}
+
 /// What a device needs to open a lane.
 pub struct SessionOpen {
     pub prompt: Vec<u32>,
@@ -408,6 +444,31 @@ pub trait Device {
         Err(TextError::other("this device cannot restart snapshot prefill".into()))
     }
 
+    /// Whether `slot` is eligible to be spilled to disk at its current prefill boundary.
+    fn can_suspend_slot(&self, _slot: usize) -> bool {
+        false
+    }
+    /// Durably capture `slot` to the disk context store, verify it, close the slot and
+    /// release device cache. Returns `Ok(None)` leaving the slot untouched if ineligible
+    /// or if capture or verification fails.
+    fn suspend_slot(
+        &mut self,
+        _slot: usize,
+        _ragged: bool,
+        _deadline: std::time::Instant,
+    ) -> Result<Option<SuspendedDeviceState>, TextError> {
+        Ok(None)
+    }
+    /// Restore a previously suspended slot from its disk snapshot, falling back to
+    /// recomputing the prompt if disk blocks were externally damaged.
+    fn resume_slot(
+        &mut self,
+        _slot: usize,
+        _state: SuspendedDeviceState,
+        _context: Option<usize>,
+    ) -> Result<Opened, TextError> {
+        Err(TextError::other("this device does not support resuming suspended slots".into()))
+    }
     /// Export the snapshot records due at the lane's prefill boundary, under the ragged keys
     /// when `ragged`. Returns the final anchor key once it is stored or queued. A
     /// full write ring skips the export. A lane whose model weights changed on disk fails.
@@ -795,6 +856,124 @@ impl TextEngine {
     pub fn evict(&mut self) -> u64 {
         self.release_retired("memory");
         self.device.evict()
+    }
+
+    /// Number of currently open lanes in the engine.
+    #[cfg(test)]
+    pub fn active_lane_count(&self) -> usize {
+        self.lanes.iter().filter(|lane| lane.is_some()).count()
+    }
+
+    /// Eligible paused prefill lanes with at least `min_tokens` prefilled, sorted by
+    /// prefilled token count descending.
+    pub fn suspend_candidates(&self, exclude: Option<LaneId>, min_tokens: u64) -> Vec<(LaneId, u64)> {
+        let mut candidates = Vec::new();
+        for (slot, entry) in self.lanes.iter().enumerate() {
+            let Some(lane) = entry else { continue };
+            let id = LaneId { slot: slot as u32, generation: lane.generation };
+            if exclude == Some(id) {
+                continue;
+            }
+            if !matches!(lane.phase, Phase::Prefill) || self.holds(slot) {
+                continue;
+            }
+            let facts = self.device.facts(slot);
+            if facts.has_media || facts.prefill_cohort.is_some() {
+                continue;
+            }
+            if !self.device.can_suspend_slot(slot) {
+                continue;
+            }
+            let prefilled = lane.prompt.saturating_sub(facts.prefill_remaining as u64);
+            if prefilled >= min_tokens {
+                candidates.push((id, prefilled));
+            }
+        }
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        candidates
+    }
+
+    /// Spill an eligible paused prefill lane to the disk context store before `deadline` and
+    /// remove it from active slots. Returns `Ok(None)` leaving the lane intact if ineligible,
+    /// timed out, or capture fails.
+    pub fn suspend_lane(
+        &mut self,
+        lane_id: LaneId,
+        deadline: std::time::Instant,
+    ) -> Result<Option<SuspendedLaneState>, TextError> {
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let slot = lane_id.slot as usize;
+        let Some(lane) = self.lane(lane_id) else {
+            return Ok(None);
+        };
+        if !matches!(lane.phase, Phase::Prefill) || self.holds(slot) {
+            return Ok(None);
+        }
+        let facts = self.device.facts(slot);
+        if facts.has_media || facts.prefill_cohort.is_some() {
+            return Ok(None);
+        }
+        let ragged = lane.ragged;
+        let Some(device) = self.device.suspend_slot(slot, ragged, deadline)? else {
+            return Ok(None);
+        };
+        let lane = self.lanes[slot].take().expect("open lane");
+        self.settled.retain(|event| event.lane() != lane_id);
+        Ok(Some(SuspendedLaneState {
+            readout: lane.readout,
+            constraint: lane.constraint,
+            prompt: lane.prompt,
+            limit: lane.limit,
+            produced: lane.produced,
+            prefilled: lane.prefilled,
+            draft: lane.draft,
+            dflash2_armed: lane.dflash2_armed,
+            ragged: lane.ragged,
+            long: lane.long,
+            snapshot_restarted: lane.snapshot_restarted,
+            device,
+        }))
+    }
+
+    /// Restore a previously suspended lane into a free slot with `reserved` context limit.
+    pub fn resume_lane(
+        &mut self,
+        suspended: SuspendedLaneState,
+        reserved: Option<usize>,
+    ) -> Result<(LaneId, Opened), TextError> {
+        let slot = self.lanes.iter().position(Option::is_none).unwrap_or(self.lanes.len());
+        let slot_id = u32::try_from(slot).map_err(|_| TextError::other("too many text lanes".into()))?;
+        self.release_retired("admission");
+        let opened = self.device.resume_slot(slot, suspended.device, reserved)?;
+        if opened.cached_tokens == 0 && suspended.snapshot_restarted {
+            self.device.close(slot);
+            return Err(TextError::other(
+                "repeated snapshot fault after disabling live QSA paging".into(),
+            ));
+        }
+        if slot == self.lanes.len() {
+            self.lanes.push(None);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.lanes[slot] = Some(Lane {
+            generation: self.generation,
+            phase: Phase::Prefill,
+            readout: suspended.readout,
+            constraint: suspended.constraint,
+            prompt: suspended.prompt,
+            limit: suspended.limit,
+            produced: suspended.produced,
+            prefilled: suspended.prefilled,
+            draft: suspended.draft,
+            dflash2_armed: suspended.dflash2_armed,
+            stalled: false,
+            ragged: opened.cached_tokens > 0 && opened.ragged,
+            long: suspended.long,
+            snapshot_restarted: suspended.snapshot_restarted || opened.cached_tokens == 0,
+        });
+        Ok((LaneId { slot: slot_id, generation: self.generation }, opened))
     }
 
     /// Some lane can decode now.
@@ -1685,6 +1864,11 @@ struct ModelLane<'m> {
     prompt: Vec<u32>,
     capture: Option<Capture>,
     live_qsa_paging_disabled: bool,
+    mode: PrecisionMode,
+    scheduled_plan: Plan,
+    stop_ids: Vec<u32>,
+    mtp: bool,
+    dflash2: bool,
 }
 
 impl ModelLane<'_> {
@@ -2130,6 +2314,11 @@ impl Device for ModelDevice<'_> {
             prompt: open.prompt,
             capture,
             live_qsa_paging_disabled: false,
+            mode: open.mode,
+            scheduled_plan: open.plan,
+            stop_ids: open.stop_ids,
+            mtp: open.mtp,
+            dflash2: open.dflash2,
         });
         Ok(opened)
     }
@@ -2409,6 +2598,199 @@ impl Device for ModelDevice<'_> {
         model
             .decode_copy_batch(&mut inputs)
             .map(|steps| steps[..lanes.len()].iter().map(|step| step.into_copy_step()).collect())
+    }
+
+    fn can_suspend_slot(&self, slot: usize) -> bool {
+        if self.paused.iter().any(|(slots, _)| slots.contains(&slot)) {
+            return false;
+        }
+        let Some(lane) = self.lanes.get(slot).and_then(Option::as_ref) else {
+            return false;
+        };
+        if lane.session.has_media_prefill() || lane.session.prefill_cohort_id().is_some() {
+            return false;
+        }
+        let Some(capture) = lane.capture.as_ref() else {
+            return false;
+        };
+        if !capture.scope.can_persist_cold_blocks() {
+            return false;
+        }
+        let Some((at, _)) = lane.session.snapshot_boundary() else {
+            return false;
+        };
+        at > 0 && lane.session.prefill_boundaries(lane.prompt.len()).contains(&at)
+    }
+
+    fn suspend_slot(
+        &mut self,
+        slot: usize,
+        ragged: bool,
+        deadline: std::time::Instant,
+    ) -> Result<Option<SuspendedDeviceState>, TextError> {
+        // Step 1: eligibility check (aligned prefill boundary, no media, no paused layer,
+        // no deferred cohort, disk-backed scope).
+        if std::time::Instant::now() >= deadline || !self.can_suspend_slot(slot) {
+            return Ok(None);
+        }
+        // Step 2: verify weights, durably capture blocks + anchor with bounded timeout,
+        // and verify the persisted plan on disk. Any failure keeps the slot intact.
+        let (plan, scope, canonical, ragged_domain, anchor_at, from_ragged) = {
+            let lane = self.lane_mut(slot);
+            if lane.session.model().verify_streaming_weights().is_err() {
+                return Ok(None);
+            }
+            let Some(capture) = lane.capture.as_mut() else {
+                return Ok(None);
+            };
+            let captured = if ragged {
+                capture.scope.capture_durable_at_with_chains(
+                    &capture.ragged,
+                    Some(&mut capture.ragged_chain),
+                    Some((
+                        &capture.canonical,
+                        Some(&mut capture.canonical_chain),
+                        capture.canonical_prefix,
+                    )),
+                    &mut lane.session,
+                    &lane.prompt,
+                    deadline,
+                )
+            } else {
+                capture.scope.capture_durable_at_with_chains(
+                    &capture.canonical,
+                    Some(&mut capture.canonical_chain),
+                    None,
+                    &mut lane.session,
+                    &lane.prompt,
+                    deadline,
+                )
+            };
+            let Ok(Some(plan)) = captured else {
+                return Ok(None);
+            };
+            if !capture.scope.verify_durable_plan_before(&plan, deadline) {
+                return Ok(None);
+            }
+            (
+                plan,
+                capture.scope.clone(),
+                capture.canonical.clone(),
+                capture.ragged.clone(),
+                capture.anchor_at,
+                ragged,
+            )
+        };
+        let (prompt, mode, scheduled_plan, stop_ids, mtp, dflash2, live_qsa_paging_disabled) = {
+            let lane = self.lane(slot);
+            (
+                lane.prompt.clone(),
+                lane.mode,
+                lane.scheduled_plan,
+                lane.stop_ids.clone(),
+                lane.mtp,
+                lane.dflash2,
+                lane.live_qsa_paging_disabled,
+            )
+        };
+        // Step 3: only after disk verification succeeds, close the slot (never retire) and
+        // release device allocator cache.
+        self.close(slot);
+        crate::text::mlx_synchronize_and_clear_cache();
+        Ok(Some(SuspendedDeviceState {
+            plan,
+            prompt,
+            mode,
+            scheduled_plan,
+            stop_ids,
+            mtp,
+            dflash2,
+            scope,
+            canonical,
+            ragged_domain,
+            anchor_at,
+            from_ragged,
+            live_qsa_paging_disabled,
+        }))
+    }
+
+    fn resume_slot(
+        &mut self,
+        slot: usize,
+        state: SuspendedDeviceState,
+        context: Option<usize>,
+    ) -> Result<Opened, TextError> {
+        self.model.verify_streaming_weights()?;
+        let mut session = match context {
+            Some(context) => {
+                let mut session = self.model.session(context)?;
+                session.set_context_limit(context)?;
+                session
+            }
+            None => self.model.session_unbounded()?,
+        };
+        session.set_precision_mode(state.mode);
+        session.set_scheduled_plan(state.scheduled_plan)?;
+        session.set_stop_ids(&state.stop_ids);
+        if state.dflash2 {
+            session.enable_dflash2()?;
+        } else if state.mtp {
+            session.enable_mtp()?;
+        }
+        let mut opened = Opened::default();
+        let mut canonical_prefix = 0;
+        let mut live_qsa_paging_disabled = state.live_qsa_paging_disabled;
+        if let Some(restored) = state.scope.load(&state.plan) {
+            let start_result = if live_qsa_paging_disabled {
+                restored.start(&mut session, state.prompt.clone())
+            } else {
+                restored.start_live_paged(&mut session, state.prompt.clone())
+            };
+            match start_result {
+                Ok(()) => {
+                    canonical_prefix = restored.canonical_prefix;
+                    opened = Opened {
+                        cached_tokens: restored.end,
+                        tip: Some(restored.tip.0),
+                        ragged: state.from_ragged,
+                    };
+                }
+                Err(_) => self.model.verify_streaming_weights()?,
+            }
+        }
+        if opened.cached_tokens == 0 {
+            if live_qsa_paging_disabled {
+                return Err(TextError::other(
+                    "repeated snapshot fault after disabling live QSA paging".into(),
+                ));
+            }
+            live_qsa_paging_disabled = true;
+            session.start_text_prefill(state.prompt.clone())?;
+        }
+        let capture = Some(Capture::from_opened(
+            state.scope,
+            state.canonical,
+            state.ragged_domain,
+            state.anchor_at,
+            opened.cached_tokens,
+            canonical_prefix,
+        ));
+        session.hold_snapshot_point();
+        if slot >= self.lanes.len() {
+            self.lanes.resize_with(slot + 1, || None);
+        }
+        self.lanes[slot] = Some(ModelLane {
+            session,
+            prompt: state.prompt,
+            capture,
+            live_qsa_paging_disabled,
+            mode: state.mode,
+            scheduled_plan: state.scheduled_plan,
+            stop_ids: state.stop_ids,
+            mtp: state.mtp,
+            dflash2: state.dflash2,
+        });
+        Ok(opened)
     }
 
     fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
@@ -6263,5 +6645,545 @@ mod tests {
         .unwrap();
         assert!(!replayed);
         assert_eq!(settled.count, 0);
+    }
+
+    #[test]
+    fn suspend_and_resume_lane_preserves_readout_constraint_ragged_and_prefilled_monotonicity() {
+        use crate::context_store::ContextStore;
+        use crate::session_cache::{BlockChain, CacheScope, Domain, SessionCache};
+        use crate::text::{SNAPSHOT_BLOCK, SnapshotRecord};
+
+        struct SuspendFakeDevice {
+            scope: CacheScope,
+            domain: Domain,
+            lanes: BTreeMap<usize, (Vec<u32>, usize, bool, Option<u64>, bool)>,
+            suspended_count: usize,
+            resumed_count: usize,
+        }
+
+        impl Device for SuspendFakeDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+                let has_media = !open.media.is_empty();
+                self.lanes.insert(slot, (open.prompt, 0, has_media, None, false));
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) {
+                self.lanes.remove(&slot);
+            }
+            fn set_context_limit(&mut self, _slot: usize, _context_len: usize) -> Result<(), TextError> {
+                Ok(())
+            }
+            fn facts(&self, slot: usize) -> Facts {
+                let (prompt, cursor, has_media, cohort, _) = &self.lanes[&slot];
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: prompt.len().saturating_sub(*cursor),
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: *cohort,
+                    has_media: *has_media,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _readout: &Readout) -> Result<Option<u32>, TextError> {
+                let (prompt, cursor, _, _, _) = self.lanes.get_mut(&slot).unwrap();
+                *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
+                Ok((*cursor == prompt.len()).then_some(b'{' as u32))
+            }
+            fn prefill_cohort(&mut self, _slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+                Vec::new()
+            }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+                lanes.iter().map(|_| Ok(43)).collect()
+            }
+            fn decode_one(&mut self, _slot: usize, _token: u32, _readout: &Readout) -> Result<u32, TextError> {
+                Ok(43)
+            }
+            fn mtp_draft(&mut self, _slot: usize, _token: u32) -> Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
+                Vec::new()
+            }
+            fn mtp_verify_constrained(
+                &mut self, _slot: usize, _token: u32, _draft: u32, _max_rows: usize, _constraint: &mut Constraint,
+            ) -> Result<MtpStep, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn dflash2_verify_constrained(
+                &mut self, _slot: usize, _token: u32, _max_rows: usize, _readout: &Readout, _constraint: &mut Constraint,
+            ) -> Result<DFlash2Step, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn copy_step(&mut self, _slot: usize, _token: u32, _max_rows: usize) -> Result<CopyStep, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn capture(&mut self, _slot: usize, _ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
+                Ok(None)
+            }
+            fn can_suspend_slot(&self, slot: usize) -> bool {
+                self.lanes.get(&slot).is_some_and(|(prompt, cursor, has_media, cohort, _)| {
+                    !*has_media
+                        && cohort.is_none()
+                        && *cursor > 0
+                        && *cursor < prompt.len()
+                        && cursor.is_multiple_of(SNAPSHOT_BLOCK)
+                        && self.scope.can_persist_cold_blocks()
+                })
+            }
+            fn suspend_slot(
+                &mut self,
+                slot: usize,
+                ragged: bool,
+                deadline: std::time::Instant,
+            ) -> Result<Option<SuspendedDeviceState>, TextError> {
+                if std::time::Instant::now() >= deadline || !self.can_suspend_slot(slot) {
+                    return Ok(None);
+                }
+                let (prompt, cursor, _, _, _) = self.lanes[&slot].clone();
+                let mut chain = BlockChain::default();
+                let Some(plan) = self.scope.store_durable_with_chains(
+                    &self.domain,
+                    Some(&mut chain),
+                    None,
+                    &prompt,
+                    cursor,
+                    Duration::from_secs(5),
+                    |ends, sink| {
+                        ends.iter().all(|&end| {
+                            sink(SnapshotRecord::Block { end: end as usize, bytes: b"kv-block", cells: 0 })
+                        }) && sink(SnapshotRecord::Anchor { end: cursor, bytes: b"anchor" })
+                    },
+                ) else {
+                    return Ok(None);
+                };
+                if !self.scope.verify_durable_plan(&plan) {
+                    return Ok(None);
+                }
+                self.lanes.remove(&slot);
+                self.suspended_count += 1;
+                Ok(Some(SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: vec![99],
+                    mtp: false,
+                    dflash2: false,
+                    scope: self.scope.clone(),
+                    canonical: self.domain.clone(),
+                    ragged_domain: self.domain.clone(),
+                    anchor_at: None,
+                    from_ragged: ragged,
+                    live_qsa_paging_disabled: false,
+                }))
+            }
+            fn resume_slot(
+                &mut self,
+                slot: usize,
+                state: SuspendedDeviceState,
+                _context: Option<usize>,
+            ) -> Result<Opened, TextError> {
+                let restored = state.scope.load(&state.plan).expect("disk snapshot present");
+                self.resumed_count += 1;
+                self.lanes.insert(slot, (state.prompt, restored.end, false, None, true));
+                Ok(Opened {
+                    cached_tokens: restored.end,
+                    tip: Some(restored.tip.0),
+                    ragged: state.from_ragged,
+                })
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "vf-text-engine-suspend-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(SessionCache::new(ContextStore::open(&dir).unwrap()).unwrap());
+        let scope = CacheScope::durable(cache);
+        let domain = Domain::new([3; 32], b"engine-suspend".to_vec());
+
+        let mut engine = TextEngine::new(Box::new(SuspendFakeDevice {
+            scope,
+            domain,
+            lanes: BTreeMap::new(),
+            suspended_count: 0,
+            resumed_count: 0,
+        }));
+
+        let prompt: Vec<u32> = (0..(SNAPSHOT_BLOCK * 3) as u32).collect();
+        let mut spec = SamplingSpec::default();
+        spec.temperature = 0.25;
+        spec.seed = 777;
+        let (lane, _) = engine
+            .admit(LaneSpec {
+                open: SessionOpen {
+                    prompt,
+                    context: Some(2048),
+                    stop_ids: vec![99],
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    dflash2: false,
+                    snapshots: None,
+                    media: Vec::new(),
+                },
+                readout: Readout { spec: spec.clone(), mask: None },
+                limit: 4,
+            })
+            .unwrap();
+
+        let vocab = byte_grammar_vocab();
+        let gspec = crate::grammar::GrammarSpec::Json {
+            schema: None,
+            strict: true,
+        };
+        let grammar = Arc::new(
+            crate::grammar::Grammar::compile_with_reasoning(
+                &gspec,
+                None,
+                vocab,
+                &[258],
+                crate::grammar::JsonReasoning::None,
+            )
+            .unwrap(),
+        );
+        engine.set_constraint(lane, Some(Constraint::new(grammar)));
+        engine.lane_mut(lane).unwrap().ragged = true;
+
+        // Advance one 256-token prefill chunk.
+        let events = engine.tick();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            Event::Prefilled { lane: id, completed, .. } if *id == lane && *completed == SNAPSHOT_BLOCK as u64
+        )));
+
+        // Candidate list reports the paused prefill lane.
+        let cands = engine.suspend_candidates(None, SNAPSHOT_BLOCK as u64);
+        assert_eq!(cands, vec![(lane, SNAPSHOT_BLOCK as u64)]);
+        assert!(engine.suspend_candidates(Some(lane), SNAPSHOT_BLOCK as u64).is_empty());
+
+        let suspended = engine
+            .suspend_lane(lane, std::time::Instant::now() + SUSPEND_DURABLE_TIMEOUT)
+            .unwrap()
+            .expect("lane must spill");
+        assert_eq!(engine.active_lane_count(), 0);
+        assert_eq!(suspended.readout.spec.temperature, 0.25);
+        assert_eq!(suspended.readout.spec.seed, 777);
+        assert!(suspended.constraint.is_some());
+        assert!(suspended.ragged);
+        assert_eq!(suspended.prefilled, SNAPSHOT_BLOCK as u64);
+
+        let (resumed_lane, opened) = engine.resume_lane(suspended, Some(2048)).unwrap();
+        assert_eq!(opened.cached_tokens, SNAPSHOT_BLOCK);
+        assert!(opened.ragged);
+        let restored_lane = engine.lane(resumed_lane).unwrap();
+        assert_eq!(restored_lane.readout.spec.temperature, 0.25);
+        assert_eq!(restored_lane.readout.spec.seed, 777);
+        assert!(restored_lane.constraint.is_some());
+        assert!(restored_lane.ragged);
+        assert_eq!(restored_lane.prefilled, SNAPSHOT_BLOCK as u64);
+
+        // Next prefill chunk must report monotonic progress past SNAPSHOT_BLOCK (512).
+        let events = engine.tick();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            Event::Prefilled { lane: id, completed, .. }
+                if *id == resumed_lane && *completed == (SNAPSHOT_BLOCK * 2) as u64
+        )));
+
+        // Finish prefill and enter Decode: Decode lanes must never be suspend candidates.
+        let events = engine.tick();
+        assert!(events.iter().any(|ev| matches!(ev, Event::Started { lane: id, .. } if *id == resumed_lane)));
+        assert!(engine.suspend_candidates(None, 0).is_empty());
+        assert!(
+            engine
+                .suspend_lane(resumed_lane, std::time::Instant::now() + SUSPEND_DURABLE_TIMEOUT)
+                .unwrap()
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suspend_resume_preserves_live_qsa_paging_disabled_and_snapshot_restarted_once() {
+        use crate::context_store::ContextStore;
+        use crate::session_cache::{BlockChain, CacheScope, Domain, SessionCache};
+        use crate::text::{SNAPSHOT_BLOCK, SnapshotRecord};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vf-text-engine-suspend-paging-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ContextStore::open(&dir).unwrap();
+        let cache = Arc::new(SessionCache::new(store).unwrap());
+        let scope = CacheScope::durable(cache);
+        let domain = Domain::new([29; 32], b"paging-suspend-test".to_vec());
+
+        struct PagingStateDevice {
+            scope: CacheScope,
+            domain: Domain,
+            lanes: BTreeMap<usize, (Vec<u32>, usize, bool)>,
+            corrupt_next_resume: bool,
+            last_resumed_paging_disabled: Option<bool>,
+        }
+
+        impl Device for PagingStateDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+                self.lanes.insert(slot, (open.prompt, 0, false));
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) {
+                self.lanes.remove(&slot);
+            }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> {
+                Ok(())
+            }
+            fn facts(&self, slot: usize) -> Facts {
+                let (prompt, cursor, _) = &self.lanes[&slot];
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: prompt.len().saturating_sub(*cursor),
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
+                let (prompt, cursor, _) = self.lanes.get_mut(&slot).unwrap();
+                *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
+                Ok((*cursor >= prompt.len()).then_some(77))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+                Vec::new()
+            }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+                lanes.iter().map(|_| Ok(78)).collect()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> Result<u32, TextError> {
+                Ok(78)
+            }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
+                Vec::new()
+            }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut Constraint) -> Result<MtpStep, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut Constraint) -> Result<DFlash2Step, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn dflash2_propose(&mut self, _: usize, _: u32, _: &Readout) -> Result<bool, TextError> { Ok(false) }
+            fn dflash2_verify(&mut self, _: usize, _: u32, _: usize, _: &Readout) -> Result<DFlash2Step, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> Result<CopyStep, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> Result<Option<[u8; 32]>, TextError> {
+                Ok(None)
+            }
+            fn can_suspend_slot(&self, slot: usize) -> bool {
+                self.lanes.get(&slot).is_some_and(|(p, c, _)| *c > 0 && *c < p.len())
+            }
+            fn suspend_slot(
+                &mut self,
+                slot: usize,
+                ragged: bool,
+                deadline: std::time::Instant,
+            ) -> Result<Option<SuspendedDeviceState>, TextError> {
+                let (prompt, cursor, paging_disabled) = self.lanes[&slot].clone();
+                let mut chain = BlockChain::default();
+                let Some(plan) = self.scope.store_durable_with_chains_before(
+                    &self.domain,
+                    Some(&mut chain),
+                    None,
+                    &prompt,
+                    cursor,
+                    deadline,
+                    |ends, sink| {
+                        ends.iter().all(|&end| {
+                            sink(SnapshotRecord::Block {
+                                end: end as usize,
+                                bytes: &[end as u8; 16],
+                                cells: 0,
+                            })
+                        }) && sink(SnapshotRecord::Anchor {
+                            end: cursor,
+                            bytes: b"anchor",
+                        })
+                    },
+                ) else {
+                    return Ok(None);
+                };
+                self.close(slot);
+                Ok(Some(SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: Vec::new(),
+                    mtp: false,
+                    dflash2: false,
+                    scope: self.scope.clone(),
+                    canonical: self.domain.clone(),
+                    ragged_domain: self.domain.clone(),
+                    anchor_at: None,
+                    from_ragged: ragged,
+                    live_qsa_paging_disabled: paging_disabled,
+                }))
+            }
+            fn resume_slot(
+                &mut self,
+                slot: usize,
+                state: SuspendedDeviceState,
+                _: Option<usize>,
+            ) -> Result<Opened, TextError> {
+                self.last_resumed_paging_disabled = Some(state.live_qsa_paging_disabled);
+                if self.corrupt_next_resume {
+                    self.corrupt_next_resume = false;
+                    if state.live_qsa_paging_disabled {
+                        return Err(TextError::other(
+                            "repeated snapshot fault after disabling live QSA paging".into(),
+                        ));
+                    }
+                    self.lanes.insert(slot, (state.prompt, 0, true));
+                    return Ok(Opened::default());
+                }
+                let restored = state.scope.load(&state.plan).unwrap();
+                self.lanes.insert(slot, (state.prompt, restored.end, state.live_qsa_paging_disabled));
+                Ok(Opened {
+                    cached_tokens: restored.end,
+                    tip: Some(restored.tip.0),
+                    ragged: state.from_ragged,
+                })
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        let dev = PagingStateDevice {
+            scope,
+            domain,
+            lanes: BTreeMap::new(),
+            corrupt_next_resume: true,
+            last_resumed_paging_disabled: None,
+        };
+        let mut engine = TextEngine::new(Box::new(dev));
+        let prompt: Vec<u32> = (0..(SNAPSHOT_BLOCK * 3) as u32).collect();
+        let (lane, _) = engine
+            .admit(LaneSpec {
+                open: SessionOpen {
+                    prompt,
+                    context: Some(2048),
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    dflash2: false,
+                    snapshots: None,
+                    media: Vec::new(),
+                },
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                limit: 2,
+            })
+            .unwrap();
+
+        let _ = engine.tick();
+        let suspended1 = engine
+            .suspend_lane(lane, std::time::Instant::now() + SUSPEND_DURABLE_TIMEOUT)
+            .unwrap()
+            .expect("first suspend");
+        assert!(!suspended1.snapshot_restarted);
+        assert!(!suspended1.device.live_qsa_paging_disabled);
+
+        // First bad-disk resume falls back cleanly from zero and latches both flags.
+        let (lane2, opened2) = engine.resume_lane(suspended1, Some(2048)).unwrap();
+        assert_eq!(opened2.cached_tokens, 0);
+        assert!(engine.lane(lane2).unwrap().snapshot_restarted);
+
+        // Advance one chunk and suspend again: both flags must round-trip.
+        let _ = engine.tick();
+        let suspended2 = engine
+            .suspend_lane(lane2, std::time::Instant::now() + SUSPEND_DURABLE_TIMEOUT)
+            .unwrap()
+            .expect("second suspend");
+        assert!(suspended2.snapshot_restarted);
+        assert!(suspended2.device.live_qsa_paging_disabled);
+
+        // Intact resume preserves both latched flags.
+        let (lane3, opened3) = engine.resume_lane(suspended2, Some(2048)).unwrap();
+        assert_eq!(opened3.cached_tokens, SNAPSHOT_BLOCK);
+        assert!(engine.lane(lane3).unwrap().snapshot_restarted);
+
+        // A second bad-disk fallback after already restarting once must fail.
+        let mut suspended3 = engine
+            .suspend_lane(lane3, std::time::Instant::now() + SUSPEND_DURABLE_TIMEOUT)
+            .unwrap()
+            .expect("third suspend");
+        suspended3.device.live_qsa_paging_disabled = false;
+        let _ = std::fs::remove_dir_all(&dir);
+        struct AlwaysMissDevice;
+        impl Device for AlwaysMissDevice {
+            fn open(&mut self, _: usize, _: SessionOpen) -> Result<Opened, TextError> { Ok(Opened::default()) }
+            fn close(&mut self, _: usize) {}
+            fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> { Ok(()) }
+            fn facts(&self, _: usize) -> Facts {
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: 0,
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, _: usize, _: &Readout) -> Result<Option<u32>, TextError> { Ok(None) }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<Result<u32, TextError>> { Vec::new() }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> Result<u32, TextError> { Ok(0) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut Constraint) -> Result<MtpStep, TextError> { Err(TextError::other("unused".into())) }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut Constraint) -> Result<DFlash2Step, TextError> { Err(TextError::other("unused".into())) }
+            fn dflash2_propose(&mut self, _: usize, _: u32, _: &Readout) -> Result<bool, TextError> { Ok(false) }
+            fn dflash2_verify(&mut self, _: usize, _: u32, _: usize, _: &Readout) -> Result<DFlash2Step, TextError> { Err(TextError::other("unused".into())) }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> Result<CopyStep, TextError> { Err(TextError::other("unused".into())) }
+            fn capture(&mut self, _: usize, _: bool) -> Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn resume_slot(&mut self, _: usize, _: SuspendedDeviceState, _: Option<usize>) -> Result<Opened, TextError> {
+                Ok(Opened::default())
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+        let mut miss_engine = TextEngine::new(Box::new(AlwaysMissDevice));
+        assert!(
+            miss_engine.resume_lane(suspended3, Some(2048)).is_err(),
+            "second restart from zero must be rejected when snapshot_restarted is already true"
+        );
     }
 }

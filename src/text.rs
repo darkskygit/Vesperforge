@@ -348,7 +348,7 @@ pub fn device_gpu_cores() -> usize {
     })
 }
 
-fn mlx_synchronize_and_clear_cache() {
+pub(crate) fn mlx_synchronize_and_clear_cache() {
     reclaim_telemetry::measure(|| unsafe { vf_mlx_synchronize_and_clear_cache() });
 }
 

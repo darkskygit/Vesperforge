@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -130,6 +130,16 @@ enum Submission {
         pressure_level: u64,
         reply: oneshot::Sender<()>,
     },
+    SetSuspendMinTokens {
+        min_tokens: u64,
+    },
+    SetResumeTimeout {
+        timeout: Duration,
+    },
+    SuspendAndReserve {
+        memory: Memory,
+        reply: oneshot::Sender<Result<Lease>>,
+    },
 }
 
 impl Submission {
@@ -210,6 +220,7 @@ struct Reserved {
     active_peak: u64,
     baseline_process_memory: Option<[u64; 2]>,
     lanes: usize,
+    suspended_lanes: usize,
     multi_wired: u64,
     multi_peak: u64,
     multi_lanes: usize,
@@ -237,6 +248,9 @@ impl Shared {
     /// Reserve `memory` on top of the current reservations and `lanes` more lanes.
     fn reserve(&self, memory: Memory, lanes: usize, active: bool) -> Result<()> {
         let mut reserved = self.reserved.lock().unwrap();
+        if !active && reserved.suspended_lanes > 0 {
+            return Err(memory_fault());
+        }
         if reserved.lanes + reserved.multi_lanes + lanes > self.budget.max_active_lanes {
             return Err(Fault::new("lane_limit", "All execution lanes are occupied"));
         }
@@ -291,9 +305,166 @@ impl Shared {
         reserved.wired = wired;
         reserved.peak = peak;
         if active {
+            if reserved.active_peak == 0 {
+                reserved.baseline_process_memory = (self.process_memory)();
+            }
             reserved.active_peak += memory.peak;
         }
         reserved.lanes += lanes;
+        Ok(())
+    }
+
+    fn has_suspended_lanes(&self) -> bool {
+        self.reserved.lock().unwrap().suspended_lanes > 0
+    }
+
+    fn dec_suspended_lanes(&self, count: usize) {
+        let mut reserved = self.reserved.lock().unwrap();
+        reserved.suspended_lanes = reserved.suspended_lanes.saturating_sub(count);
+    }
+
+    /// Atomically reserve memory for a resuming suspended single-model lane and decrement
+    /// `suspended_lanes` under one lock so new arrivals cannot steal freed headroom.
+    fn reserve_for_resume(&self, memory: Memory) -> Result<()> {
+        let mut reserved = self.reserved.lock().unwrap();
+        if reserved.lanes + reserved.multi_lanes + 1 > self.budget.max_active_lanes {
+            return Err(Fault::new("lane_limit", "All execution lanes are occupied"));
+        }
+        let wired = reserved
+            .wired
+            .checked_add(memory.wired)
+            .ok_or_else(memory_fault)?;
+        let peak = reserved
+            .peak
+            .checked_add(memory.peak)
+            .ok_or_else(memory_fault)?;
+        let materialized = reserved
+            .baseline_process_memory
+            .filter(|_| reserved.active_peak > 0)
+            .and_then(|baseline| (self.process_memory)().map(|now| (baseline, now)))
+            .map_or(0, |([footprint, active], [now_footprint, now_active])| {
+                now_footprint
+                    .saturating_sub(footprint)
+                    .min(now_active.saturating_sub(active))
+            })
+            .min(reserved.active_peak);
+        let pending_cache = reserved
+            .resident
+            .peak
+            .saturating_sub(reserved.resident.wired)
+            .saturating_sub(reserved.host_cache_allocated);
+        let total_wired = reserved
+            .resident
+            .wired
+            .checked_add(reserved.multi_wired)
+            .and_then(|n| n.checked_add(wired))
+            .ok_or_else(memory_fault)?;
+        let total_peak = reserved
+            .resident
+            .peak
+            .checked_add(reserved.multi_peak)
+            .and_then(|n| n.checked_add(peak))
+            .ok_or_else(memory_fault)?;
+        check_admission_reclaiming(
+            &self.budget,
+            total_wired,
+            total_peak,
+            peak.saturating_sub(materialized)
+                .checked_add(pending_cache)
+                .ok_or_else(memory_fault)?,
+            &*self.available,
+        )
+        .map_err(|_| memory_fault())?;
+        reserved.wired = wired;
+        reserved.peak = peak;
+        if reserved.active_peak == 0 {
+            reserved.baseline_process_memory = (self.process_memory)();
+        }
+        reserved.active_peak += memory.peak;
+        reserved.lanes += 1;
+        reserved.suspended_lanes = reserved.suspended_lanes.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Atomically release detached single-model lane reservation(s), record the newly suspended
+    /// lane(s), and attempt to reserve `needed` under one lock.
+    fn release_and_reserve(
+        &self,
+        released: &[(Memory, bool)],
+        needed: Memory,
+        needed_lanes: usize,
+        needed_active: bool,
+    ) -> Result<()> {
+        let mut reserved = self.reserved.lock().unwrap();
+        for &(mem, was_active) in released {
+            reserved.wired = reserved.wired.saturating_sub(mem.wired);
+            reserved.peak = reserved.peak.saturating_sub(mem.peak);
+            reserved.lanes = reserved.lanes.saturating_sub(1);
+            reserved.suspended_lanes += 1;
+            if was_active {
+                reserved.active_peak = reserved.active_peak.saturating_sub(mem.peak);
+            }
+        }
+        if reserved.lanes + reserved.multi_lanes + needed_lanes > self.budget.max_active_lanes {
+            return Err(Fault::new(
+                "lane_limit",
+                "The maximum number of active lanes has been reached",
+            ));
+        }
+        let wired = reserved
+            .wired
+            .checked_add(needed.wired)
+            .ok_or_else(memory_fault)?;
+        let peak = reserved
+            .peak
+            .checked_add(needed.peak)
+            .ok_or_else(memory_fault)?;
+        let materialized = reserved
+            .baseline_process_memory
+            .filter(|_| reserved.active_peak > 0)
+            .and_then(|baseline| (self.process_memory)().map(|now| (baseline, now)))
+            .map_or(0, |([footprint, active], [now_footprint, now_active])| {
+                now_footprint
+                    .saturating_sub(footprint)
+                    .min(now_active.saturating_sub(active))
+            })
+            .min(reserved.active_peak);
+        let pending_cache = reserved
+            .resident
+            .peak
+            .saturating_sub(reserved.resident.wired)
+            .saturating_sub(reserved.host_cache_allocated);
+        let total_wired = reserved
+            .resident
+            .wired
+            .checked_add(reserved.multi_wired)
+            .and_then(|n| n.checked_add(wired))
+            .ok_or_else(memory_fault)?;
+        let total_peak = reserved
+            .resident
+            .peak
+            .checked_add(reserved.multi_peak)
+            .and_then(|n| n.checked_add(peak))
+            .ok_or_else(memory_fault)?;
+        check_admission_reclaiming(
+            &self.budget,
+            total_wired,
+            total_peak,
+            peak.saturating_sub(materialized)
+                .checked_add(pending_cache)
+                .ok_or_else(memory_fault)?,
+            &*self.available,
+        )
+        .map_err(|_| memory_fault())?;
+        reserved.wired = wired;
+        reserved.peak = peak;
+        if needed_active {
+            if reserved.active_peak == 0 {
+                reserved.baseline_process_memory = (self.process_memory)();
+            }
+            reserved.active_peak += needed.peak;
+        }
+        reserved.lanes += needed_lanes;
         Ok(())
     }
 
@@ -450,6 +621,7 @@ impl PendingAdmission {
             memory: outcome.lane_memory,
             active: false,
             retired: false,
+            handed_off: false,
             is_multi: true,
             multi_grant: Some((outcome.grant_id, tx)),
         })
@@ -483,6 +655,8 @@ pub(crate) struct Lease {
     active: bool,
     /// The lane ended and gave back its reservation. The device still keeps its state.
     retired: bool,
+    /// True when a single-model lease's reservation was detached for atomic handoff.
+    handed_off: bool,
     /// True when this lease is governed by multi-model `AdmissionEngine` rather than `Shared`.
     is_multi: bool,
     /// Present while the multi-model grant has not yet been returned to `AdmissionEngine`.
@@ -536,6 +710,49 @@ impl Lease {
         self.multi_grant.as_ref().map(|(grant_id, _)| *grant_id)
     }
 
+    /// Reserved memory currently covered by this lease.
+    pub(crate) fn memory(&self) -> Memory {
+        self.memory
+    }
+
+    /// Detach the multi-model grant id so the caller can release it synchronously.
+    pub(crate) fn take_multi_grant(&mut self) -> Option<u64> {
+        self.multi_grant.take().map(|(grant_id, _)| grant_id)
+    }
+
+    /// Detach a single-model lease so the caller can release and re-reserve atomically.
+    pub(crate) fn detach_for_handoff(&mut self) -> Option<(Memory, bool)> {
+        if self.is_multi || self.retired || self.handed_off {
+            return None;
+        }
+        self.handed_off = true;
+        Some((self.memory, self.active))
+    }
+
+    fn from_single_resume(shared: Arc<Shared>, memory: Memory) -> Self {
+        Self {
+            shared,
+            memory,
+            active: true,
+            retired: false,
+            handed_off: false,
+            is_multi: false,
+            multi_grant: None,
+        }
+    }
+
+    fn from_multi_resume(shared: Arc<Shared>, grant: &AdmittedGrant, tx: Outbox) -> Self {
+        Self {
+            shared,
+            memory: grant.lane_memory,
+            active: true,
+            retired: false,
+            handed_off: false,
+            is_multi: true,
+            multi_grant: Some((grant.grant_id, tx)),
+        }
+    }
+
     /// Reserve `more` for a lane that grows (single-model path).
     pub(crate) fn grow(&mut self, more: Memory) -> Result<()> {
         self.shared.reserve(more, 0, self.active)?;
@@ -556,6 +773,20 @@ impl Lease {
         Ok(())
     }
 
+    /// Atomically release detached single-model victim reservation(s), record them as suspended,
+    /// and grow this single-model lease by `more` under one `Shared.reserved` lock.
+    pub(crate) fn grow_with_single_handoff(
+        &mut self,
+        more: Memory,
+        released: &[(Memory, bool)],
+    ) -> Result<()> {
+        self.shared
+            .release_and_reserve(released, more, 0, self.active)?;
+        self.memory.wired += more.wired;
+        self.memory.peak += more.peak;
+        Ok(())
+    }
+
     pub(crate) fn update_host_cache_memory(&self, memory: Option<(u64, u64)>) -> bool {
         memory.is_some_and(|memory| self.shared.set_host_cache_memory(memory))
     }
@@ -563,6 +794,9 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.handed_off {
+            return;
+        }
         if self.is_multi {
             if let Some((grant_id, tx)) = self.multi_grant.take() {
                 let _ = tx.send(Submission::ReleaseGrant { grant_id });
@@ -597,7 +831,7 @@ pub type MonotonicMsFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub struct Coordinator {
     preload_models: Vec<String>,
     shared: Arc<Shared>,
-    tx: Option<Outbox>,
+    tx: Option<Arc<Outbox>>,
     handle: Option<std::thread::JoinHandle<()>>,
     clock: MonotonicMsFn,
     /// Bounds the checkpoint and envelope checks sent to the device thread. A message keeps its
@@ -706,6 +940,8 @@ impl Coordinator {
             ticks: Default::default(),
         });
         let (tx, rx) = mailbox();
+        let tx = Arc::new(tx);
+        let resume_tx = Arc::downgrade(&tx);
         let health = shared.clone();
         let thread_clock = clock.clone();
         let handle = std::thread::Builder::new()
@@ -719,7 +955,7 @@ impl Coordinator {
                 }
                 let _clear_streams = ClearStreamsOnExit;
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_multi(rx, &health, max_wait, options, thread_clock, engine, loader);
+                    run_multi(rx, resume_tx, &health, max_wait, options, thread_clock, engine, loader);
                 }));
                 if outcome.is_err() {
                     health.device_failed.store(true, Ordering::Release);
@@ -842,7 +1078,7 @@ impl Coordinator {
                 Ok(Self {
                     preload_models: Vec::new(),
                     shared,
-                    tx: Some(tx),
+                    tx: Some(Arc::new(tx)),
                     handle: Some(handle),
                     clock: Arc::new(move || started_at.elapsed().as_millis() as u64),
                     // A single-model device takes no checks.
@@ -908,6 +1144,11 @@ impl Coordinator {
         reserved.lanes + reserved.multi_lanes
     }
 
+    pub fn reserved_lane_wired(&self) -> u64 {
+        let reserved = self.shared.reserved.lock().unwrap();
+        reserved.wired + reserved.multi_wired
+    }
+
     pub fn ready(&self) -> bool {
         !self.shared.device_failed.load(Ordering::Acquire)
     }
@@ -933,6 +1174,7 @@ impl Coordinator {
             memory,
             active: false,
             retired: false,
+            handed_off: false,
             is_multi: false,
             multi_grant: None,
         })
@@ -1018,8 +1260,43 @@ impl Coordinator {
         lease.grow_via(more, |_| Ok(()))
     }
 
+    /// Configure the minimum prefilled tokens required before a paused prefill may spill to disk.
+    pub fn set_suspend_min_tokens(&self, min_tokens: u64) {
+        let _ = self.send(Submission::SetSuspendMinTokens { min_tokens });
+    }
+
+    /// Configure the bounded timeout before a suspended lane fails with `memory_pressure`.
+    pub fn set_resume_timeout(&self, timeout: Duration) {
+        let _ = self.send(Submission::SetResumeTimeout { timeout });
+    }
+
     pub(crate) fn reserve_text(&self, memory: Memory) -> Result<Lease> {
         self.lease(memory)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_text_for_resume(&self, memory: Memory) -> Result<Lease> {
+        self.shared.reserve_for_resume(memory)?;
+        Ok(Lease::from_single_resume(self.shared.clone(), memory))
+    }
+
+    pub(crate) async fn reserve_text_async(&self, memory: Memory) -> Result<Lease> {
+        match self.lease(memory) {
+            Ok(lease) => Ok(lease),
+            Err(err) => {
+                if err.code == "memory_pressure" && !self.shared.multi_model {
+                    let (reply, rx) = oneshot::channel();
+                    if self
+                        .send(Submission::SuspendAndReserve { memory, reply })
+                        .is_ok()
+                        && let Ok(res) = rx.await
+                    {
+                        return res;
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Phase B atomic multi-model admission: waits in `AdmissionEngine` queue until the
@@ -1044,7 +1321,7 @@ impl Coordinator {
     ) -> Result<PendingAdmission> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let (grant_tx, grant_rx) = oneshot::channel();
-        let tx = self.tx.clone().ok_or_else(device_unavailable)?;
+        let tx = self.tx.as_deref().cloned().ok_or_else(device_unavailable)?;
         struct EnqueueReplyGuard {
             tx: Option<Outbox>,
             reply_rx: Option<oneshot::Receiver<Result<u64>>>,
@@ -1123,7 +1400,7 @@ impl Coordinator {
         cancel: CancellationToken,
     ) -> Result<Lease> {
         if !self.shared.multi_model {
-            return self.reserve_text(memory);
+            return self.reserve_text_async(memory).await;
         }
         self.enqueue_model(model_id, memory, payload_bytes, aging_at_ms, cancel)
             .await?
@@ -1364,7 +1641,7 @@ fn pick_round_robin_batch(
 
 fn run_single(
     rx: Inbox,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     max_wait: Duration,
     mut batches: BTreeMap<String, TextBatch>,
 ) {
@@ -1399,6 +1676,88 @@ fn run_single(
                 }
                 let _ = done.send(());
             }
+            Submission::SetSuspendMinTokens { min_tokens } => {
+                for batch in batches.values_mut() {
+                    batch.set_suspend_min_tokens(min_tokens);
+                }
+            }
+            Submission::SetResumeTimeout { timeout } => {
+                for batch in batches.values_mut() {
+                    batch.set_resume_timeout(timeout);
+                }
+            }
+            Submission::SuspendAndReserve { memory, reply } => {
+                let res = match shared.reserve(memory, 1, false) {
+                    Ok(()) => Ok(Lease {
+                        shared: shared.clone(),
+                        memory,
+                        active: false,
+                        retired: false,
+                        handed_off: false,
+                        is_multi: false,
+                        multi_grant: None,
+                    }),
+                    Err(err) => {
+                        if err.code == "memory_pressure" && !shared.has_suspended_lanes() {
+                            let deadline = Instant::now()
+                                + vesperforge::text_engine::SUSPEND_DURABLE_TIMEOUT;
+                            let mut last_err = err;
+                            let mut acquired = None;
+                            while Instant::now() < deadline {
+                                let mut handoffs = Vec::new();
+                                let mut spilled = 0;
+                                for batch in batches.values_mut() {
+                                    if batch.has_active_hosts() {
+                                        spilled = batch.suspend_paused_for_single_handoff(
+                                            deadline,
+                                            &mut |ev| {
+                                                if let BatchEvent::LaneSuspended {
+                                                    single_handoff: Some(pair),
+                                                    ..
+                                                } = ev
+                                                {
+                                                    handoffs.push(pair);
+                                                }
+                                                Ok(())
+                                            },
+                                        );
+                                        if spilled > 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if spilled == 0 {
+                                    break;
+                                }
+                                match shared.release_and_reserve(&handoffs, memory, 1, false) {
+                                    Ok(()) => {
+                                        acquired = Some(Lease {
+                                            shared: shared.clone(),
+                                            memory,
+                                            active: false,
+                                            retired: false,
+                                            handed_off: false,
+                                            is_multi: false,
+                                            multi_grant: None,
+                                        });
+                                        break;
+                                    }
+                                    Err(reserve_err) => {
+                                        last_err = reserve_err;
+                                        if last_err.code != "memory_pressure" {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            acquired.ok_or(last_err)
+                        } else {
+                            Err(err)
+                        }
+                    }
+                };
+                let _ = reply.send(res);
+            }
             _ => {}
         }
     };
@@ -1411,6 +1770,14 @@ fn run_single(
                     break;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if closed {
+            for batch in batches.values_mut() {
+                let dropped = batch.shutdown();
+                if !dropped.is_empty() {
+                    shared.dec_suspended_lanes(dropped.len());
+                }
             }
         }
         let text_idle = batches.values().all(TextBatch::idle);
@@ -1460,6 +1827,16 @@ fn run_single(
                     Ok(())
                 }
                 BatchEvent::TryGrow { .. } => Err(memory_fault()),
+                BatchEvent::LaneSuspended { .. } => Ok(()),
+                BatchEvent::SuspendedDropped { .. } => {
+                    shared.dec_suspended_lanes(1);
+                    Ok(())
+                }
+                BatchEvent::TryAcquireResume { memory, out, .. } => {
+                    shared.reserve_for_resume(memory)?;
+                    *out = Some(Lease::from_single_resume(shared.clone(), memory));
+                    Ok(())
+                }
             });
             if let Some(memory) = batch.host_cache_memory() {
                 shared.set_host_cache_memory(memory);
@@ -1549,7 +1926,11 @@ fn unload_text_batch(
         return Ok(false);
     };
     batch.release_retired("evict");
-    debug_assert!(batch.idle());
+    if !batch.idle() {
+        return Err(format!(
+            "text model `{model_id}` still has active or suspended lanes"
+        ));
+    }
     batch.unload()?;
     batches.remove(model_id);
     Ok(true)
@@ -1557,7 +1938,8 @@ fn unload_text_batch(
 
 fn run_multi(
     rx: Inbox,
-    shared: &Shared,
+    resume_tx: Weak<Outbox>,
+    shared: &Arc<Shared>,
     max_wait: Duration,
     options: TextOptions,
     clock: MonotonicMsFn,
@@ -1580,6 +1962,8 @@ fn run_multi(
         image_devices: BTreeMap<String, Box<dyn ImageDevice>>,
         loads: BTreeMap<String, ActiveLoadFlight>,
         waiters: HashMap<u64, Waiter>,
+        suspend_min_tokens: Option<u64>,
+        resume_timeout: Option<Duration>,
     }
 
     let mut entries: Vec<Entry> = Vec::new();
@@ -1587,10 +1971,13 @@ fn run_multi(
         image_devices: BTreeMap::new(),
         loads: BTreeMap::new(),
         waiters: HashMap::new(),
+        suspend_min_tokens: None,
+        resume_timeout: None,
     };
     let mut rr_cursor: Option<String> = None;
     let mut text_since = Instant::now();
     let mut last_pressure_poll = Instant::now();
+    let mut last_pressure_suspend_ms: Option<u64> = None;
     let mut closed = false;
 
     let refresh_shared = |engine: &AdmissionEngine| {
@@ -1800,12 +2187,24 @@ fn run_multi(
                     op_id,
                     ..
                 } => {
+                    let is_text = engine
+                        .slot(&model_id)
+                        .is_some_and(|slot| slot.spec.kind == crate::registry::ModelKind::Text);
                     let unload = MULTI_DEVICE_BATCHES
                         .with(|cell| unload_text_batch(&mut cell.borrow_mut(), &model_id))
                         .and_then(|text| {
-                            if !text && let Some(device) = state.image_devices.get_mut(&model_id) {
+                            if text {
+                                return Ok(());
+                            }
+                            if let Some(device) = state.image_devices.get_mut(&model_id) {
                                 device.unload()?;
                                 state.image_devices.remove(&model_id);
+                                return Ok(());
+                            }
+                            if is_text {
+                                return Err(format!(
+                                    "text model `{model_id}` batch missing during unload"
+                                ));
                             }
                             Ok(())
                         });
@@ -2077,8 +2476,29 @@ fn run_multi(
                 }
                 let _ = reply.send(());
             }
+            Submission::SetSuspendMinTokens { min_tokens } => {
+                state.suspend_min_tokens = Some(min_tokens);
+                MULTI_DEVICE_BATCHES.with(|cell| {
+                    for batch in cell.borrow_mut().values_mut() {
+                        batch.set_suspend_min_tokens(min_tokens);
+                    }
+                });
+            }
+            Submission::SetResumeTimeout { timeout } => {
+                state.resume_timeout = Some(timeout);
+                MULTI_DEVICE_BATCHES.with(|cell| {
+                    for batch in cell.borrow_mut().values_mut() {
+                        batch.set_resume_timeout(timeout);
+                    }
+                });
+            }
+            Submission::SuspendAndReserve { reply, .. } => {
+                let _ = reply.send(Err(memory_fault()));
+            }
         }
     };
+
+    const PRESSURE_SUSPEND_WAIT_MS: u64 = 50;
 
     loop {
         loop {
@@ -2111,13 +2531,185 @@ fn run_multi(
                 process_actions(actions, &mut engine, &mut state);
             }
         }
+        if !closed && engine.stats().queued_requests > 0 {
+            let now_ms = (clock)();
+            if last_pressure_suspend_ms != Some(now_ms) {
+                let pressured_ids: Vec<String> = MULTI_DEVICE_BATCHES.with(|cell| {
+                    cell.borrow()
+                        .iter()
+                        .filter_map(|(id, batch)| {
+                            (batch.has_active_hosts()
+                                && engine.has_same_model_pressured_waiter(
+                                    id,
+                                    now_ms,
+                                    PRESSURE_SUSPEND_WAIT_MS,
+                                ))
+                            .then_some(id.clone())
+                        })
+                        .collect()
+                });
+                if !pressured_ids.is_empty() {
+                    last_pressure_suspend_ms = Some(now_ms);
+                    let deadline =
+                        Instant::now() + vesperforge::text_engine::SUSPEND_DURABLE_TIMEOUT;
+                    for id in pressured_ids {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        let mut spilled_ids: Vec<u64> = Vec::new();
+                        let mut admitted_head = false;
+                        let mut pending_actions = Vec::new();
+                        loop {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            let Some(mut batch) =
+                                MULTI_DEVICE_BATCHES.with(|cell| cell.borrow_mut().remove(&id))
+                            else {
+                                break;
+                            };
+                            let mut spilled_this_round = false;
+                            let _ = batch.suspend_paused_for_pressure(None, deadline, &mut |event| {
+                                if let BatchEvent::LaneSuspended {
+                                    grant_id: Some(grant_id),
+                                    suspended_id,
+                                    ..
+                                } = event
+                                    && engine
+                                        .release_grant_for_suspend_deferred(
+                                            grant_id,
+                                            suspended_id,
+                                            (clock)(),
+                                            unix_ms_now(),
+                                        )
+                                        .is_some()
+                                {
+                                    spilled_this_round = true;
+                                    spilled_ids.push(suspended_id);
+                                    refresh_shared(&engine);
+                                }
+                                Ok(())
+                            });
+                            MULTI_DEVICE_BATCHES.with(|cell| {
+                                cell.borrow_mut().insert(id.clone(), batch);
+                            });
+                            if !spilled_this_round {
+                                break;
+                            }
+                            let (admitted, actions) = engine.schedule_after_same_model_suspend(
+                                &id,
+                                (clock)(),
+                                (shared.available)(),
+                            );
+                            pending_actions.extend(actions);
+                            if admitted {
+                                admitted_head = true;
+                                break;
+                            }
+                        }
+                        if !pending_actions.is_empty() {
+                            process_actions(pending_actions, &mut engine, &mut state);
+                        } else if !spilled_ids.is_empty() {
+                            refresh_shared(&engine);
+                        }
+                        if !spilled_ids.is_empty() && !admitted_head {
+                            let Some(mut batch) =
+                                MULTI_DEVICE_BATCHES.with(|cell| cell.borrow_mut().remove(&id))
+                            else {
+                                continue;
+                            };
+                            let mut dropped_suspended = Vec::new();
+                            batch.poll_suspended_ids_now(&spilled_ids, &mut |event| match event {
+                                BatchEvent::ReleaseResident {
+                                    wired,
+                                    added_host_cache,
+                                } => {
+                                    if wired > 0 || added_host_cache > 0 {
+                                        engine.record_internal_l1_eviction_with_host_cache(
+                                            &id,
+                                            wired,
+                                            added_host_cache,
+                                        );
+                                        refresh_shared(&engine);
+                                    }
+                                    Ok(())
+                                }
+                                BatchEvent::SuspendedDropped { suspended_id } => {
+                                    dropped_suspended.push(suspended_id);
+                                    Ok(())
+                                }
+                                BatchEvent::TryAcquireResume {
+                                    suspended_id,
+                                    memory,
+                                    out,
+                                } => {
+                                    let (el, ew, ep) = shared.external_usage();
+                                    engine.set_external_usage(el, ew, ep);
+                                    let Some(tx) = resume_tx.upgrade() else {
+                                        return Err(device_unavailable());
+                                    };
+                                    if let Some(grant) = engine.try_admit_resume_bypassing_pressure(
+                                        &id,
+                                        suspended_id,
+                                        memory,
+                                        (clock)(),
+                                        unix_ms_now(),
+                                        (shared.available)(),
+                                    ) {
+                                        refresh_shared(&engine);
+                                        *out = Some(Lease::from_multi_resume(
+                                            shared.clone(),
+                                            &grant,
+                                            (*tx).clone(),
+                                        ));
+                                        Ok(())
+                                    } else {
+                                        Err(memory_fault())
+                                    }
+                                }
+                                _ => Ok(()),
+                            });
+                            MULTI_DEVICE_BATCHES.with(|cell| {
+                                cell.borrow_mut().insert(id.clone(), batch);
+                            });
+                            engine.mark_unsatisfied_same_model_spill(&id);
+                            if !dropped_suspended.is_empty() {
+                                let actions = engine.drop_suspended_lanes(
+                                    &id,
+                                    &dropped_suspended,
+                                    (clock)(),
+                                    unix_ms_now(),
+                                    (shared.available)(),
+                                );
+                                if !actions.is_empty() {
+                                    process_actions(actions, &mut engine, &mut state);
+                                } else {
+                                    refresh_shared(&engine);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            last_pressure_suspend_ms = None;
+        }
         if closed {
             for (_, mut flight) in std::mem::take(&mut state.loads) {
                 flight.loader.abort();
             }
             MULTI_DEVICE_BATCHES.with(|cell| {
-                for batch in cell.borrow_mut().values_mut() {
-                    batch.release_retired("shutdown");
+                for (id, batch) in cell.borrow_mut().iter_mut() {
+                    let dropped = batch.shutdown();
+                    if !dropped.is_empty() {
+                        let _ = engine.drop_suspended_lanes(
+                            id,
+                            &dropped,
+                            (clock)(),
+                            unix_ms_now(),
+                            (shared.available)(),
+                        );
+                    }
                 }
             });
         }
@@ -2198,6 +2790,8 @@ fn run_multi(
                 shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
                 let (el, ew, ep) = shared.external_usage();
                 engine.set_external_usage(el, ew, ep);
+                let mut suspended_any = false;
+                let mut dropped_suspended = Vec::new();
                 batch.tick(|| rx.waiting(), |event| match event {
                     BatchEvent::ReleaseResident {
                         wired,
@@ -2239,10 +2833,89 @@ fn run_multi(
                         refresh_shared(&engine);
                         res
                     }
+                    BatchEvent::LaneSuspended {
+                        grant_id,
+                        suspended_id,
+                        ..
+                    } => {
+                        if let Some(grant_id) = grant_id
+                            && engine
+                                .release_grant_for_suspend_deferred(
+                                    grant_id,
+                                    suspended_id,
+                                    (clock)(),
+                                    unix_ms_now(),
+                                )
+                                .is_some()
+                        {
+                            suspended_any = true;
+                            refresh_shared(&engine);
+                        }
+                        Ok(())
+                    }
+                    BatchEvent::SuspendedDropped { suspended_id } => {
+                        dropped_suspended.push(suspended_id);
+                        Ok(())
+                    }
+                    BatchEvent::TryAcquireResume {
+                        suspended_id,
+                        memory,
+                        out,
+                    } => {
+                        let (el, ew, ep) = shared.external_usage();
+                        engine.set_external_usage(el, ew, ep);
+                        let Some(tx) = resume_tx.upgrade() else {
+                            return Err(device_unavailable());
+                        };
+                        if let Some(grant) = engine.try_admit_resume(
+                            &id,
+                            suspended_id,
+                            memory,
+                            (clock)(),
+                            unix_ms_now(),
+                            (shared.available)(),
+                        ) {
+                            refresh_shared(&engine);
+                            *out = Some(Lease::from_multi_resume(
+                                shared.clone(),
+                                &grant,
+                                (*tx).clone(),
+                            ));
+                            Ok(())
+                        } else {
+                            Err(memory_fault())
+                        }
+                    }
                 });
                 MULTI_DEVICE_BATCHES.with(|cell| {
                     cell.borrow_mut().insert(id.clone(), batch);
                 });
+                if !dropped_suspended.is_empty() {
+                    let actions = engine.drop_suspended_lanes(
+                        &id,
+                        &dropped_suspended,
+                        (clock)(),
+                        unix_ms_now(),
+                        (shared.available)(),
+                    );
+                    if !actions.is_empty() {
+                        process_actions(actions, &mut engine, &mut state);
+                    } else {
+                        refresh_shared(&engine);
+                    }
+                }
+                if suspended_any {
+                    let (_, actions) = engine.schedule_after_same_model_suspend(
+                        &id,
+                        (clock)(),
+                        (shared.available)(),
+                    );
+                    if !actions.is_empty() {
+                        process_actions(actions, &mut engine, &mut state);
+                    } else {
+                        refresh_shared(&engine);
+                    }
+                }
                 rr_cursor = Some(id);
                 text_since = Instant::now();
             }
@@ -2375,9 +3048,15 @@ fn run_multi(
                             (shared.available)(),
                         );
                         if accepted {
+                            let mut batch = TextBatch::new(device, options.stall_limit);
+                            if let Some(min_tokens) = state.suspend_min_tokens {
+                                batch.set_suspend_min_tokens(min_tokens);
+                            }
+                            if let Some(timeout) = state.resume_timeout {
+                                batch.set_resume_timeout(timeout);
+                            }
                             MULTI_DEVICE_BATCHES.with(|cell| {
-                                cell.borrow_mut()
-                                    .insert(id, TextBatch::new(device, options.stall_limit));
+                                cell.borrow_mut().insert(id, batch);
                             });
                         }
                         actions.extend(follow);
@@ -2864,6 +3543,7 @@ mod tests {
             memory,
             active: true,
             retired: false,
+            handed_off: false,
             is_multi: false,
             multi_grant: None,
         };

@@ -21,6 +21,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::context_store::key::PreparedKeyDomain;
 use crate::context_store::ring::{CaptureStatus, CaptureTicket, Enqueue, WriteBehindRing};
@@ -122,6 +123,8 @@ pub struct CacheScope {
     records: Records,
     /// Wait for ring space instead of skipping a record.
     wait_for_ring: bool,
+    /// Optional deadline bounding `wait_for_ring` space waits.
+    wait_deadline: Option<Instant>,
     /// Probe without touching, pinning or invalidating records.
     read_only: bool,
     /// Model-specific visual placeholder token IDs that must never enter pure-text snapshots.
@@ -689,7 +692,13 @@ pub(crate) unsafe extern "C" fn drop_snapshot_context(context: *mut c_void) {
 
 impl CacheScope {
     fn with_records(records: Records) -> Self {
-        Self { records, wait_for_ring: false, read_only: false, vision_pad_tokens: Vec::new() }
+        Self {
+            records,
+            wait_for_ring: false,
+            wait_deadline: None,
+            read_only: false,
+            vision_pad_tokens: Vec::new(),
+        }
     }
 
     pub fn durable(cache: Arc<SessionCache>) -> Self {
@@ -742,6 +751,73 @@ impl CacheScope {
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
+    }
+
+    /// Verify that every attention block, ragged metadata record, and anchor part of `plan`
+    /// is present in the disk store and passes a real disk read and integrity check.
+    pub fn verify_durable_plan(&self, plan: &SnapshotPlan) -> bool {
+        self.verify_durable_plan_inner(plan, None)
+    }
+
+    /// Like [`verify_durable_plan`](Self::verify_durable_plan), aborting if `deadline` elapses.
+    pub fn verify_durable_plan_before(&self, plan: &SnapshotPlan, deadline: Instant) -> bool {
+        self.verify_durable_plan_inner(plan, Some(deadline))
+    }
+
+    fn verify_durable_plan_inner(&self, plan: &SnapshotPlan, deadline: Option<Instant>) -> bool {
+        let Records::Disk { cache, ephemeral } = &self.records else {
+            return false;
+        };
+        if !self.can_persist_cold_blocks() || plan.blocks.is_empty() {
+            return false;
+        }
+        let read_verified = |key: BlockKey| -> Option<Arc<Payload>> {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return None;
+            }
+            if let Some(store) = ephemeral {
+                if let Ok(Some(payload)) = store.restore(key) {
+                    return Some(payload);
+                }
+            }
+            cache.store.restore(key).ok().flatten()
+        };
+        for &key in &plan.blocks {
+            if read_verified(key).is_none() {
+                return false;
+            }
+        }
+        if plan.domain != plan.canonical && plan.canonical_prefix > 0 {
+            let meta_key = plan.domain.anchor(plan.parent, plan.end, RAGGED_META_PART).key;
+            if read_verified(meta_key).is_none() {
+                return false;
+            }
+        }
+        let Some(first) = read_verified(plan.tip) else {
+            return false;
+        };
+        let bytes: &[u8] = (*first).as_ref();
+        let Some(parts) = bytes
+            .get(..ANCHOR_HEADER)
+            .and_then(|head| head.try_into().ok())
+            .map(u64::from_le_bytes)
+        else {
+            return false;
+        };
+        if parts == 0 {
+            return false;
+        }
+        for part in 1..parts {
+            let part_key = plan.domain.anchor(plan.parent, plan.end, part).key;
+            if read_verified(part_key).is_none() {
+                return false;
+            }
+        }
+        if deadline.is_some_and(|limit| Instant::now() > limit) {
+            return false;
+        }
+        self.refresh(&plan.keys());
+        true
     }
 
     fn target(&self) -> usize {
@@ -1408,6 +1484,114 @@ impl CacheScope {
         fault.map_or(Ok(tip), Err)
     }
 
+    /// Capture a complete snapshot (blocks and anchor) at the current boundary, wait for ring
+    /// space, and block up to `timeout` until every queued record reaches disk durability.
+    pub fn capture_durable_at_with_chains(
+        &self,
+        domain: &Domain,
+        domain_chain: Option<&mut BlockChain>,
+        canonical: Option<(&Domain, Option<&mut BlockChain>, usize)>,
+        session: &mut TextSession<'_>,
+        tokens: &[u32],
+        deadline: Instant,
+    ) -> Result<Option<SnapshotPlan>, TextError> {
+        if !self.can_persist_cold_blocks() || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let model = session.model();
+        let Some((end, _)) = session.snapshot_boundary() else { return Ok(None) };
+        model.verify_streaming_weights()?;
+        let mut fault = None;
+        let plan = self.store_durable_with_chains_before(
+            domain,
+            domain_chain,
+            canonical,
+            tokens,
+            end,
+            deadline,
+            |ends, sink| match session.export_snapshot(end, ends, true, sink) {
+                Ok(()) => true,
+                Err(error) => {
+                    if error.is_snapshot_fault() {
+                        fault = Some(error);
+                    }
+                    false
+                }
+            },
+        );
+        model.verify_streaming_weights()?;
+        fault.map_or(Ok(plan), Err)
+    }
+
+    /// Store a complete snapshot through the disk write-behind ring and block up to `timeout`
+    /// until every queued block and anchor record becomes durable.
+    pub fn store_durable_with_chains(
+        &self,
+        domain: &Domain,
+        domain_chain: Option<&mut BlockChain>,
+        canonical: Option<(&Domain, Option<&mut BlockChain>, usize)>,
+        tokens: &[u32],
+        end: usize,
+        timeout: Duration,
+        export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
+    ) -> Option<SnapshotPlan> {
+        self.store_durable_with_chains_before(
+            domain,
+            domain_chain,
+            canonical,
+            tokens,
+            end,
+            Instant::now() + timeout,
+            export,
+        )
+    }
+
+    /// Store a complete snapshot through the disk write-behind ring and block until `deadline`
+    /// for every queued block and anchor record to become durable.
+    pub fn store_durable_with_chains_before(
+        &self,
+        domain: &Domain,
+        domain_chain: Option<&mut BlockChain>,
+        canonical: Option<(&Domain, Option<&mut BlockChain>, usize)>,
+        tokens: &[u32],
+        end: usize,
+        deadline: Instant,
+        export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
+    ) -> Option<SnapshotPlan> {
+        if !self.can_persist_cold_blocks() || Instant::now() >= deadline {
+            return None;
+        }
+        let Records::Disk { cache, .. } = &self.records else {
+            return None;
+        };
+        let _capture = cache.store.try_capture()?;
+        let waiting_scope = Self {
+            wait_for_ring: true,
+            wait_deadline: Some(deadline),
+            ..self.clone()
+        };
+        let mut captured = None;
+        let tip = waiting_scope.store_parts_inner(
+            domain,
+            domain_chain,
+            canonical,
+            tokens,
+            end,
+            true,
+            Some(&mut captured),
+            export,
+        );
+        tip?;
+        let (plan, tickets) = captured?;
+        for ticket in &tickets {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !cache.ring.wait_durable(ticket, remaining) {
+                return None;
+            }
+        }
+        Some(plan)
+    }
+
     /// Queue any missing attention blocks of `tokens[..end]` without an anchor, allowing long
     /// prefills to drain blocks to disk across chunks before writing the final anchor.
     pub fn store_blocks(
@@ -1455,6 +1639,21 @@ impl CacheScope {
         tokens: &[u32],
         end: usize,
         anchor: bool,
+        export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
+    ) -> Option<BlockKey> {
+        self.store_parts_inner(domain, domain_chain, canonical, tokens, end, anchor, None, export)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_parts_inner(
+        &self,
+        domain: &Domain,
+        domain_chain: Option<&mut BlockChain>,
+        canonical: Option<(&Domain, Option<&mut BlockChain>, usize)>,
+        tokens: &[u32],
+        end: usize,
+        anchor: bool,
+        mut plan_out: Option<&mut Option<(SnapshotPlan, Vec<CaptureTicket>)>>,
         export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
     ) -> Option<BlockKey> {
         if self.has_vision_pad(tokens) {
@@ -1534,6 +1733,23 @@ impl CacheScope {
                             blocks: &blocks,
                             anchors: &state.anchors,
                         });
+                    }
+                    if let Some(slot) = plan_out.as_deref_mut() {
+                        let blocks: Vec<BlockKey> = state.blocks.iter().map(|block| block.key).collect();
+                        *slot = Some((
+                            SnapshotPlan {
+                                end,
+                                prompt_tokens: tokens.len().max(end),
+                                tip: tip.key,
+                                canonical_prefix: 0,
+                                canonical: canon_domain.clone(),
+                                domain: domain.clone(),
+                                parent,
+                                blocks,
+                                anchors: Vec::new(),
+                            },
+                            Vec::new(),
+                        ));
                     }
                     return Some(tip.key);
                 }
@@ -1653,6 +1869,40 @@ impl CacheScope {
         };
         if done {
             state.stored = chain_len;
+            if anchor
+                && let Some(slot) = plan_out.as_deref_mut()
+            {
+                let blocks: Vec<BlockKey> = chain.iter().map(|block| block.key).collect();
+                let mut tickets = Vec::new();
+                for &key in &blocks {
+                    if let Some(ticket) = queued.get(&(target, key)) {
+                        tickets.push(ticket.clone());
+                    }
+                }
+                if let Some(id) = meta_id
+                    && shared_prefix > 0
+                    && let Some(ticket) = queued.get(&(target, id.key))
+                {
+                    tickets.push(ticket.clone());
+                }
+                if let Some(ticket) = queued.get(&(target, tip.key)) {
+                    tickets.push(ticket.clone());
+                }
+                *slot = Some((
+                    SnapshotPlan {
+                        end,
+                        prompt_tokens: tokens.len().max(end),
+                        tip: tip.key,
+                        canonical_prefix: if canonical_domain.is_some() { shared_prefix } else { end },
+                        canonical: canonical_domain.unwrap_or(domain).clone(),
+                        domain: domain.clone(),
+                        parent,
+                        blocks,
+                        anchors: Vec::new(),
+                    },
+                    tickets,
+                ));
+            }
         } else if memory {
             state.abandoned = true;
         }
@@ -1688,8 +1938,14 @@ impl CacheScope {
                     .then(CaptureTicket::stored);
             }
         };
-        if self.wait_for_ring && !cache.ring.wait_for_space(bytes.len()) {
-            return None;
+        if self.wait_for_ring {
+            let has_space = match self.wait_deadline {
+                Some(deadline) => cache.ring.wait_for_space_until(bytes.len(), deadline),
+                None => cache.ring.wait_for_space(bytes.len()),
+            };
+            if !has_space {
+                return None;
+            }
         }
         let ticket = CaptureTicket::default();
         // A busy queue is the writer popping records, which holds the lock for a few
@@ -1697,6 +1953,9 @@ impl CacheScope {
         let outcome = loop {
             let outcome = self.try_enqueue_after(id, bytes, cells, &ticket, requires);
             if !matches!(outcome, Enqueue::SkippedBusy) {
+                break outcome;
+            }
+            if self.wait_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 break outcome;
             }
             std::hint::spin_loop();
@@ -4283,5 +4542,125 @@ mod tests {
         drop(online_scope);
         Arc::into_inner(cache).unwrap().finish().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durable_capture_and_verify_plan_roundtrip_and_reject_memory_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-session-cache-durable-spill-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let disk_scope = CacheScope::durable(cache.clone());
+        assert!(disk_scope.is_disk_backed());
+        assert!(disk_scope.can_persist_cold_blocks());
+
+        let mem_store = MemoryStore::new(16 * 1024 * 1024);
+        let mem_scope = CacheScope::memory(mem_store);
+        assert!(!mem_scope.is_disk_backed());
+        assert!(!mem_scope.can_persist_cold_blocks());
+
+        let eph_mem = Arc::new(
+            cache
+                .store()
+                .ephemeral(crate::context_store::EphemeralColdPolicy::MemoryOnly)
+                .unwrap(),
+        );
+        let eph_mem_scope = CacheScope::ephemeral(cache.clone(), eph_mem);
+        assert!(!eph_mem_scope.can_persist_cold_blocks());
+
+        let domain = Domain::new([11; 32], b"spill-test".to_vec());
+        let tokens: Vec<u32> = (0..(SNAPSHOT_BLOCK * 2) as u32).collect();
+        let mut chain = BlockChain::default();
+
+        // Memory scope refuses durable capture.
+        assert!(
+            mem_scope
+                .store_durable_with_chains(
+                    &domain,
+                    Some(&mut chain),
+                    None,
+                    &tokens,
+                    SNAPSHOT_BLOCK * 2,
+                    Duration::from_secs(5),
+                    |_, _| true,
+                )
+                .is_none()
+        );
+
+        let plan = disk_scope
+            .store_durable_with_chains(
+                &domain,
+                Some(&mut chain),
+                None,
+                &tokens,
+                SNAPSHOT_BLOCK * 2,
+                Duration::from_secs(5),
+                |ends, sink| {
+                    ends.iter().all(|&end| {
+                        sink(SnapshotRecord::Block {
+                            end: end as usize,
+                            bytes: &[end as u8; 64],
+                            cells: 0,
+                        })
+                    }) && sink(SnapshotRecord::Anchor {
+                        end: SNAPSHOT_BLOCK * 2,
+                        bytes: b"durable-anchor-payload",
+                    })
+                },
+            )
+            .expect("disk scope must persist plan durably");
+
+        assert_eq!(plan.end, SNAPSHOT_BLOCK * 2);
+        assert!(disk_scope.verify_durable_plan(&plan));
+        assert!(!mem_scope.verify_durable_plan(&plan));
+
+        let restored = disk_scope.load(&plan).expect("load verified durable plan");
+        assert_eq!(restored.end, SNAPSHOT_BLOCK * 2);
+        assert_eq!(restored.anchor(), b"durable-anchor-payload");
+        assert_eq!((*restored.read_block(0).unwrap()).as_ref(), &[0u8; 64]);
+
+        // Corrupting a non-tip block on disk must fail verify_durable_plan even while the tip
+        // remains intact.
+        let block0_lease = disk_scope.lease(plan.blocks[0]).unwrap();
+        disk_scope.invalidate(&block0_lease);
+        drop(block0_lease);
+        assert!(
+            !disk_scope.verify_durable_plan(&plan),
+            "verify_durable_plan must reject a plan with a missing or corrupted non-tip block"
+        );
+
+        // Re-store block 0 + anchor, then invalidate the anchor tip and confirm rejection.
+        let plan2 = disk_scope
+            .store_durable_with_chains(
+                &domain,
+                Some(&mut chain),
+                None,
+                &tokens,
+                SNAPSHOT_BLOCK * 2,
+                Duration::from_secs(5),
+                |ends, sink| {
+                    ends.iter().all(|&end| {
+                        sink(SnapshotRecord::Block {
+                            end: end as usize,
+                            bytes: &[end as u8; 64],
+                            cells: 0,
+                        })
+                    }) && sink(SnapshotRecord::Anchor {
+                        end: SNAPSHOT_BLOCK * 2,
+                        bytes: b"durable-anchor-payload",
+                    })
+                },
+            )
+            .expect("re-store plan after invalidating block 0");
+        assert!(disk_scope.verify_durable_plan(&plan2));
+        let tip_lease = disk_scope.lease(plan2.tip).unwrap();
+        disk_scope.invalidate(&tip_lease);
+        drop(tip_lease);
+        assert!(!disk_scope.verify_durable_plan(&plan2));
+        drop(disk_scope);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

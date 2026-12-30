@@ -28,7 +28,7 @@ use crate::{
 };
 use vesperforge::{
     chat::GenerationDefaults,
-    text_engine::{self, Device, Interrupts, LaneId, Opened, TextEngine},
+    text_engine::{self, Device, Interrupts, LaneId, Opened, SuspendedLaneState, TextEngine},
 };
 
 #[derive(Deserialize)]
@@ -473,6 +473,26 @@ impl Host {
     }
 }
 
+/// Default minimum prefilled tokens before a paused prefill lane qualifies for disk spill.
+pub(crate) const DEFAULT_SUSPEND_MIN_TOKENS: u64 = 8192;
+
+/// A paused prefill lane whose KV state was spilled to the disk context store.
+struct SuspendedHost {
+    suspended_id: u64,
+    suspended_at: Instant,
+    run: Box<dyn TextRun>,
+    link: Link,
+    budget: LaneBudget,
+    reserved: u64,
+    memory: Memory,
+    opened: Opened,
+    engine_constraint: bool,
+    stalled_since: Option<Instant>,
+    generated: u64,
+    prefill_at: Option<Instant>,
+    state: SuspendedLaneState,
+}
+
 /// Every text lane of the device thread. One step is one engine tick with the boundary work
 /// around it: cancellations, event delivery, stall expiry and memory growth before the tick,
 /// and the protocol after it.
@@ -483,12 +503,32 @@ pub(crate) struct TextBatch {
     retained_leases: BTreeMap<u64, Vec<Lease>>,
     /// Leases of lanes that ended while the engine keeps their device state.
     retired_leases: Vec<Lease>,
+    /// Paused long prefill lanes spilled to disk while waiting for memory headroom.
+    suspended: VecDeque<SuspendedHost>,
+    next_suspended_id: u64,
+    suspend_min_tokens: u64,
+    resume_backoff_until: Option<Instant>,
+    resume_timeout: Duration,
     stall_limit: Duration,
 }
 
-pub(crate) enum BatchEvent {
+pub(crate) enum BatchEvent<'a> {
     ReleaseResident { wired: u64, added_host_cache: u64 },
     TryGrow { grant_id: u64, more: Memory },
+    /// A paused long prefill lane was spilled to disk and its lease released (or detached for handoff).
+    LaneSuspended {
+        grant_id: Option<u64>,
+        suspended_id: u64,
+        single_handoff: Option<(Memory, bool)>,
+    },
+    /// A suspended lane was removed without resuming (cancelled, stalled, or shutdown).
+    SuspendedDropped { suspended_id: u64 },
+    /// Try to re-acquire an active lease before reading a suspended lane back from disk.
+    TryAcquireResume {
+        suspended_id: u64,
+        memory: Memory,
+        out: &'a mut Option<Lease>,
+    },
 }
 
 impl TextBatch {
@@ -498,8 +538,25 @@ impl TextBatch {
             hosts: BTreeMap::new(),
             retained_leases: BTreeMap::new(),
             retired_leases: Vec::new(),
+            suspended: VecDeque::new(),
+            next_suspended_id: 0,
+            suspend_min_tokens: DEFAULT_SUSPEND_MIN_TOKENS,
+            resume_backoff_until: None,
+            resume_timeout: stall_limit,
             stall_limit,
         }
+    }
+
+    pub(crate) fn set_suspend_min_tokens(&mut self, min_tokens: u64) {
+        self.suspend_min_tokens = min_tokens;
+    }
+
+    pub(crate) fn set_resume_timeout(&mut self, timeout: Duration) {
+        self.resume_timeout = timeout;
+    }
+
+    pub(crate) fn has_active_hosts(&self) -> bool {
+        !self.hosts.is_empty()
     }
 
     pub(crate) fn host_cache_memory(&self) -> Option<(u64, u64)> {
@@ -515,7 +572,273 @@ impl TextBatch {
     }
 
     pub(crate) fn idle(&self) -> bool {
-        self.hosts.is_empty() && self.retained_leases.is_empty()
+        self.hosts.is_empty() && self.retained_leases.is_empty() && self.suspended.is_empty()
+    }
+
+    /// Clean up all suspended lanes and retired state on server shutdown.
+    /// Returns the exact suspended ids dropped.
+    pub(crate) fn shutdown(&mut self) -> Vec<u64> {
+        let mut dropped = Vec::new();
+        while let Some(mut host) = self.suspended.pop_front() {
+            dropped.push(host.suspended_id);
+            host.run.interrupt();
+            let fault = Fault::new("device_unavailable", "The server is shutting down");
+            let event = failed(&fault);
+            host.link.finish(event, Some(fault), 0, None);
+        }
+        self.release_retired("shutdown");
+        dropped
+    }
+
+    /// Spill one eligible paused long prefill lane to disk, sorted by occupied wired KV
+    /// descending, and release its lease immediately. Returns the number of spilled lanes.
+    pub(crate) fn suspend_paused_for_pressure(
+        &mut self,
+        exclude: Option<LaneId>,
+        deadline: Instant,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) -> usize {
+        self.suspend_paused_inner(exclude, false, deadline, on_event)
+    }
+
+    /// Spill one eligible paused long prefill lane to disk and detach its single-model lease
+    /// so the caller can release and re-reserve atomically under one lock.
+    pub(crate) fn suspend_paused_for_single_handoff(
+        &mut self,
+        deadline: Instant,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) -> usize {
+        self.suspend_paused_inner(None, true, deadline, on_event)
+    }
+
+    fn suspend_paused_inner(
+        &mut self,
+        exclude: Option<LaneId>,
+        detach_single_lease: bool,
+        deadline: Instant,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) -> usize {
+        let mut candidates = self.engine.suspend_candidates(exclude, self.suspend_min_tokens);
+        candidates.retain(|(id, _)| {
+            self.hosts
+                .get(id)
+                .is_some_and(|host| !host.closed && !host.link.cancelled())
+        });
+        candidates.sort_by(|(a_id, a_toks), (b_id, b_toks)| {
+            let a_wired = self.hosts.get(a_id).map_or(0, |host| host.lease.memory().wired);
+            let b_wired = self.hosts.get(b_id).map_or(0, |host| host.lease.memory().wired);
+            b_wired
+                .cmp(&a_wired)
+                .then_with(|| b_toks.cmp(a_toks))
+                .then_with(|| a_id.cmp(b_id))
+        });
+        for (victim_id, _) in candidates {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match self.engine.suspend_lane(victim_id, deadline) {
+                Ok(Some(state)) => {
+                    let Some(mut host) = self.hosts.remove(&victim_id) else {
+                        continue;
+                    };
+                    let memory = host.lease.memory();
+                    let grant_id = host.lease.take_multi_grant();
+                    let single_handoff = if detach_single_lease {
+                        host.lease.detach_for_handoff()
+                    } else {
+                        None
+                    };
+                    drop(host.lease);
+                    self.next_suspended_id += 1;
+                    let suspended_id = self.next_suspended_id;
+                    self.suspended.push_back(SuspendedHost {
+                        suspended_id,
+                        suspended_at: Instant::now(),
+                        run: host.run,
+                        link: host.link,
+                        budget: host.budget,
+                        reserved: host.reserved,
+                        memory,
+                        opened: host.opened,
+                        engine_constraint: host.engine_constraint,
+                        stalled_since: host.stalled_since,
+                        generated: host.generated,
+                        prefill_at: host.prefill_at,
+                        state,
+                    });
+                    self.resume_backoff_until = None;
+                    let _ = on_event(BatchEvent::LaneSuspended {
+                        grant_id,
+                        suspended_id,
+                        single_handoff,
+                    });
+                    return 1;
+                }
+                Ok(None) | Err(_) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    pub(crate) fn poll_suspended_ids_now(
+        &mut self,
+        ids: &[u64],
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) {
+        self.cleanup_suspended(on_event);
+        for &target_id in ids.iter().rev() {
+            let Some(idx) = self
+                .suspended
+                .iter()
+                .position(|host| host.suspended_id == target_id)
+            else {
+                continue;
+            };
+            let _ = self.resume_suspended_at(idx, on_event);
+        }
+    }
+
+    fn cleanup_suspended(&mut self, on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>) {
+        // Flush recovered readers first, then drop cancelled or stall-expired suspended
+        // requests without touching disk.
+        let now = Instant::now();
+        let mut i = 0;
+        while i < self.suspended.len() {
+            if self.suspended[i].link.cancelled() {
+                let mut host = self.suspended.remove(i).unwrap();
+                let suspended_id = host.suspended_id;
+                let terminal = host.run.interrupt();
+                host.link.finish(terminal, None, 0, None);
+                let _ = on_event(BatchEvent::SuspendedDropped { suspended_id });
+                continue;
+            }
+            if self.suspended[i].link.can_flush() {
+                self.suspended[i].link.flush();
+                if self.suspended[i].link.pending.is_empty() {
+                    self.suspended[i].stalled_since = None;
+                }
+            }
+            if self.suspended[i]
+                .stalled_since
+                .is_some_and(|since| now.duration_since(since) >= self.stall_limit)
+            {
+                let mut host = self.suspended.remove(i).unwrap();
+                let suspended_id = host.suspended_id;
+                host.run.interrupt();
+                let fault = Fault::new("client_stalled", "The client stopped reading events");
+                let event = failed(&fault);
+                host.link.finish(event, Some(fault), 0, None);
+                let _ = on_event(BatchEvent::SuspendedDropped { suspended_id });
+            } else if now.duration_since(self.suspended[i].suspended_at) >= self.resume_timeout {
+                let mut host = self.suspended.remove(i).unwrap();
+                let suspended_id = host.suspended_id;
+                host.run.interrupt();
+                let fault = Fault::new(
+                    "memory_pressure",
+                    "The suspended request timed out waiting for memory headroom to resume",
+                );
+                let event = failed(&fault);
+                host.link.finish(event, Some(fault), 0, None);
+                let _ = on_event(BatchEvent::SuspendedDropped { suspended_id });
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn resume_suspended_at(
+        &mut self,
+        idx: usize,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) -> bool {
+        let suspended_id = self.suspended[idx].suspended_id;
+        let memory = self.suspended[idx].memory;
+        let mut acquired = None;
+        let _ = on_event(BatchEvent::TryAcquireResume {
+            suspended_id,
+            memory,
+            out: &mut acquired,
+        });
+        let Some(lease) = acquired else {
+            return false;
+        };
+        self.resume_backoff_until = None;
+        let mut host = self.suspended.remove(idx).unwrap();
+        let before_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
+        let outcome = self.engine.resume_lane(host.state, Some(host.reserved as usize));
+        self.drop_retired_leases();
+        let evicted = self.engine.take_evicted_table_bytes();
+        let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
+        let added_host_cache = after_cache.saturating_sub(before_cache);
+        if evicted > 0 || added_host_cache > 0 {
+            let _ = on_event(BatchEvent::ReleaseResident {
+                wired: evicted,
+                added_host_cache,
+            });
+        }
+        match outcome {
+            Ok((id, resumed_opened)) => {
+                // Keep the request's original external cache usage (`host.opened`) so internal
+                // checkpoint resume never inflates external `cached_tokens` / `prefill_tokens`.
+                let opened = if resumed_opened.cached_tokens == 0 && host.opened.cached_tokens > 0 {
+                    host.run.snapshot_miss();
+                    Opened::default()
+                } else {
+                    host.opened
+                };
+                self.hosts.insert(
+                    id,
+                    Host {
+                        run: host.run,
+                        link: host.link,
+                        budget: host.budget,
+                        lease,
+                        reserved: host.reserved,
+                        opened,
+                        closed: false,
+                        engine_constraint: host.engine_constraint,
+                        retained_cohort: None,
+                        retired_state: false,
+                        stalled_since: host.stalled_since,
+                        generated: host.generated,
+                        prefill_at: host.prefill_at,
+                        first_token_at: None,
+                        finished_at: None,
+                    },
+                );
+            }
+            Err(error) => {
+                drop(lease);
+                host.run.interrupt();
+                let fault = text_fault(error);
+                let event = failed(&fault);
+                host.link.finish(event, Some(fault), 0, None);
+            }
+        }
+        true
+    }
+
+    fn poll_suspended(&mut self, on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>) {
+        self.cleanup_suspended(on_event);
+        // Resume suspended lanes in fair `queued_at` order only after acquiring a fresh lease.
+        while !self.suspended.is_empty() {
+            let Some((idx, _)) = self
+                .suspended
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, host)| host.link.queued_at)
+            else {
+                break;
+            };
+            if !self.resume_suspended_at(idx, on_event) {
+                self.resume_backoff_until = Some(Instant::now() + Duration::from_millis(2));
+                break;
+            }
+        }
     }
 
     pub(crate) fn set_stall_limit(&mut self, limit: Duration) {
@@ -580,11 +903,23 @@ impl TextBatch {
 
     pub(crate) fn cancelled(&self) -> bool {
         self.hosts.values().any(|host| host.link.cancelled())
+            || self.suspended.iter().any(|host| host.link.cancelled())
     }
 
     pub(crate) fn runnable(&self) -> bool {
         let now = Instant::now();
         self.engine.has_work()
+            || self.suspended.iter().any(|host| {
+                host.link.cancelled()
+                    || host.link.can_flush()
+                    || host
+                        .stalled_since
+                        .is_some_and(|since| now.duration_since(since) >= self.stall_limit)
+                    || now.duration_since(host.suspended_at) >= self.resume_timeout
+            })
+            || (!self.suspended.is_empty()
+                && !self.engine.has_work()
+                && self.resume_backoff_until.is_none_or(|until| now >= until))
             || self.hosts.values().any(|host| {
                 host.link.cancelled()
                     || host.link.can_flush()
@@ -596,10 +931,14 @@ impl TextBatch {
     /// long prefill step can stop early for them. Any prefill step stops for a request that is
     /// cancelled meanwhile.
     pub(crate) fn tick(
-        &mut self, waiting: impl Fn() -> bool, mut on_event: impl FnMut(BatchEvent) -> Result<()>,
+        &mut self, waiting: impl Fn() -> bool, mut on_event: impl FnMut(BatchEvent<'_>) -> Result<()>,
     ) {
+        self.poll_suspended(&mut on_event);
         let ids: Vec<LaneId> = self.hosts.keys().copied().collect();
         for id in ids {
+            if !self.hosts.contains_key(&id) {
+                continue;
+            }
             self.boundary(id, &mut on_event);
         }
         let tick_at = Instant::now();
@@ -705,8 +1044,10 @@ impl TextBatch {
     }
 
     /// Work on one lane between ticks.
-    fn boundary(&mut self, id: LaneId, on_event: &mut impl FnMut(BatchEvent) -> Result<()>) {
-        let host = self.hosts.get_mut(&id).expect("lane host");
+    fn boundary(&mut self, id: LaneId, on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>) {
+        let Some(host) = self.hosts.get_mut(&id) else {
+            return;
+        };
         if host.link.cancelled() {
             let terminal = host.run.interrupt();
             return self.end(id, terminal);
@@ -741,9 +1082,9 @@ impl TextBatch {
     }
 
     /// Reserve the next step of memory before the lane outgrows its lease. A full budget
-    /// first frees the state of lanes that ended, then streamable resident tables, and then
-    /// ends the lane.
-    fn grow(&mut self, id: LaneId, on_event: &mut impl FnMut(BatchEvent) -> Result<()>) -> Result<()> {
+    /// first frees the state of lanes that ended, then streamable resident tables, then
+    /// spills eligible paused long prefills to disk, and finally ends the lane.
+    fn grow(&mut self, id: LaneId, on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>) -> Result<()> {
         let Some(tokens) = self.engine.tokens(id) else { return Ok(()) };
         let host = self.hosts.get_mut(&id).expect("lane host");
         // A verified MTP pair commits two tokens in one tick. Copy rows past the pair take only
@@ -761,44 +1102,67 @@ impl TextBatch {
             wired: projected.wired - current.wired,
             peak: projected.peak - current.peak,
         };
-        let mut grown = if let Some(grant_id) = host.lease.multi_grant_id() {
-            host.lease
-                .grow_via(more, |m| on_event(BatchEvent::TryGrow { grant_id, more: m }))
-        } else {
-            host.lease.grow(more)
-        };
-        if grown.is_err() && self.engine.holds_retired() {
-            self.engine.release_retired("memory");
-            self.retired_leases.clear();
-            grown = if let Some(grant_id) = host.lease.multi_grant_id() {
+        let try_grow = |host: &mut Host, on_event: &mut dyn FnMut(BatchEvent<'_>) -> Result<()>| {
+            if let Some(grant_id) = host.lease.multi_grant_id() {
                 host.lease
                     .grow_via(more, |m| on_event(BatchEvent::TryGrow { grant_id, more: m }))
             } else {
                 host.lease.grow(more)
-            };
+            }
+        };
+        let mut grown = try_grow(host, on_event);
+        if grown.is_err() && self.engine.holds_retired() {
+            self.engine.release_retired("memory");
+            self.retired_leases.clear();
+            let host = self.hosts.get_mut(&id).expect("lane host");
+            grown = try_grow(host, on_event);
         }
-        if let Err(err) = grown {
+        if grown.is_err() {
             let before_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
             let freed = self.engine.evict();
             let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
             let added_host_cache = after_cache.saturating_sub(before_cache);
-            let released_host = host.lease.update_host_cache_memory(self.engine.host_cache_memory());
-            if freed == 0 && !released_host {
-                return Err(err);
-            }
+            let released_host = self
+                .hosts
+                .get(&id)
+                .expect("lane host")
+                .lease
+                .update_host_cache_memory(self.engine.host_cache_memory());
             if freed > 0 || added_host_cache > 0 {
                 let _ = on_event(BatchEvent::ReleaseResident {
                     wired: freed,
                     added_host_cache,
                 });
             }
-            if let Some(grant_id) = host.lease.multi_grant_id() {
-                host.lease
-                    .grow_via(more, |m| on_event(BatchEvent::TryGrow { grant_id, more: m }))?;
-            } else {
-                host.lease.grow(more)?;
+            if freed > 0 || released_host {
+                let host = self.hosts.get_mut(&id).expect("lane host");
+                grown = try_grow(host, on_event);
             }
         }
+        let spill_deadline = Instant::now() + vesperforge::text_engine::SUSPEND_DURABLE_TIMEOUT;
+        while grown.is_err() {
+            let mut single_handoff = None;
+            let spilled = self.suspend_paused_inner(Some(id), true, spill_deadline, &mut |ev| {
+                if let BatchEvent::LaneSuspended {
+                    single_handoff: pair,
+                    ..
+                } = &ev
+                {
+                    single_handoff = *pair;
+                }
+                on_event(ev)
+            });
+            if spilled == 0 {
+                break;
+            }
+            let host = self.hosts.get_mut(&id).expect("lane host");
+            grown = if let Some(pair) = single_handoff {
+                host.lease.grow_with_single_handoff(more, &[pair])
+            } else {
+                try_grow(host, on_event)
+            };
+        }
+        grown?;
         self.engine.set_context_limit(id, reserve as usize).map_err(text_fault)?;
         self.hosts.get_mut(&id).expect("lane host").reserved = reserve;
         Ok(())
@@ -2799,5 +3163,1180 @@ mod tests {
         assert_eq!(second[0]["delta"], "lo");
         assert_eq!(second[0]["sequence_number"], 3);
         assert_eq!(proj.items[&0].value["content"][0]["text"], "Hello");
+    }
+
+    #[test]
+    fn grow_spill_during_tick_skips_removed_lane_in_both_orders() {
+        use vesperforge::context_store::memory::MemoryStore;
+        use vesperforge::session_cache::{CacheScope, Domain};
+        use vesperforge::text::{SnapshotRecord, SNAPSHOT_BLOCK};
+        use vesperforge::text_engine::SuspendedDeviceState;
+
+        struct TwoLaneGrowDevice {
+            slots: BTreeMap<usize, (u32, usize, Vec<u32>)>,
+        }
+
+        impl Device for TwoLaneGrowDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+                let tag = open.prompt[0];
+                self.slots.insert(slot, (tag, if tag == 1 { 1 } else { 0 }, open.prompt));
+                Ok(Opened {
+                    cached_tokens: if tag == 1 { 64 } else { 0 },
+                    ..Opened::default()
+                })
+            }
+            fn close(&mut self, slot: usize) {
+                self.slots.remove(&slot);
+            }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+                Ok(())
+            }
+            fn facts(&self, slot: usize) -> Facts {
+                let (tag, phase, prompt) = &self.slots[&slot];
+                let prefill_remaining = if *tag == 1 {
+                    prompt.len().saturating_sub(phase * SNAPSHOT_BLOCK)
+                } else {
+                    1
+                };
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: if *tag == 2 { 1 } else { 1024 },
+                    prefill_remaining,
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool {
+                false
+            }
+            fn prefill(
+                &mut self,
+                slot: usize,
+                _: &Readout,
+            ) -> std::result::Result<Option<u32>, TextError> {
+                let (tag, phase, _) = self.slots.get_mut(&slot).unwrap();
+                if *tag == 1 {
+                    match *phase {
+                        0 => {
+                            *phase = 1;
+                            Ok(None)
+                        }
+                        1 => {
+                            *phase = 2;
+                            Ok(None)
+                        }
+                        _ => Ok(Some(101)),
+                    }
+                } else {
+                    Ok(Some(202))
+                }
+            }
+            fn prefill_cohort(
+                &mut self,
+                _: &[usize],
+            ) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+                unreachable!()
+            }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+                lanes
+                    .iter()
+                    .map(|&(slot, _)| {
+                        let tag = self.slots[&slot].0;
+                        Ok(if tag == 1 { 102 } else { 203 })
+                    })
+                    .collect()
+            }
+            fn decode_one(
+                &mut self,
+                slot: usize,
+                _: u32,
+                _: &Readout,
+            ) -> std::result::Result<u32, TextError> {
+                let tag = self.slots[&slot].0;
+                Ok(if tag == 1 { 102 } else { 203 })
+            }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> {
+                unreachable!()
+            }
+            fn mtp_verify(
+                &mut self,
+                _: &[(usize, u32, u32, usize)],
+            ) -> Vec<std::result::Result<MtpStep, TextError>> {
+                unreachable!()
+            }
+            fn mtp_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: u32,
+                _: usize,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<MtpStep, TextError> {
+                unreachable!()
+            }
+            fn dflash2_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: usize,
+                _: &Readout,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+                unreachable!()
+            }
+            fn copy_step(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: usize,
+            ) -> std::result::Result<CopyStep, TextError> {
+                unreachable!()
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+                Ok(None)
+            }
+            fn evict(&mut self) -> u64 {
+                0
+            }
+            fn now(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn can_suspend_slot(&self, slot: usize) -> bool {
+                self.slots.get(&slot).is_some_and(|(tag, phase, _)| *tag == 1 && *phase >= 1)
+            }
+            fn suspend_slot(
+                &mut self,
+                slot: usize,
+                _: bool,
+                _deadline: Instant,
+            ) -> std::result::Result<Option<SuspendedDeviceState>, TextError> {
+                let Some((tag, phase, prompt)) = self.slots.get(&slot).cloned() else {
+                    return Ok(None);
+                };
+                if tag != 1 || phase == 0 {
+                    return Ok(None);
+                }
+                self.slots.remove(&slot);
+                let scope = CacheScope::memory(MemoryStore::new(1 << 20));
+                let domain = Domain::new([8; 32], b"grow-spill-test".to_vec());
+                scope
+                    .store(&domain, &prompt, SNAPSHOT_BLOCK, |ends, sink| {
+                        ends.iter().all(|&end| {
+                            sink(SnapshotRecord::Block {
+                                end: end as usize,
+                                bytes: b"b",
+                                cells: 0,
+                            })
+                        }) && sink(SnapshotRecord::Anchor {
+                            end: SNAPSHOT_BLOCK,
+                            bytes: b"a",
+                        })
+                    })
+                    .unwrap();
+                let plan = scope.probe(&domain, &prompt, &[SNAPSHOT_BLOCK]).unwrap();
+                Ok(Some(SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: Vec::new(),
+                    mtp: false,
+                    dflash2: false,
+                    scope,
+                    canonical: domain.clone(),
+                    ragged_domain: domain,
+                    anchor_at: Some(SNAPSHOT_BLOCK),
+                    from_ragged: false,
+                    live_qsa_paging_disabled: false,
+                }))
+            }
+            fn resume_slot(
+                &mut self,
+                slot: usize,
+                state: SuspendedDeviceState,
+                _: Option<usize>,
+            ) -> std::result::Result<Opened, TextError> {
+                let tag = state.prompt[0];
+                self.slots.insert(slot, (tag, 2, state.prompt));
+                // Report a larger internal restore count. TextBatch must keep the original
+                // external cached_tokens (64) rather than overwriting it with SNAPSHOT_BLOCK.
+                Ok(Opened {
+                    cached_tokens: SNAPSHOT_BLOCK,
+                    ..Opened::default()
+                })
+            }
+        }
+
+        struct RecordingRun {
+            limit: u64,
+            produced: u64,
+            seen_cached: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl TextRun for RecordingRun {
+            fn start(&mut self, opened: Opened, _: u32) -> Result<TextStep> {
+                self.seen_cached
+                    .store(opened.cached_tokens, std::sync::atomic::Ordering::Release);
+                self.produced += 1;
+                if self.produced >= self.limit {
+                    Ok(TextStep::Finished {
+                        events: Vec::new(),
+                        terminal: SemanticEvent::Completed {
+                            output_tokens: self.produced,
+                            stop_reason: StopReason::EndTurn,
+                            replay_segments: Vec::new(),
+                            tip_block_key: None,
+                        },
+                    })
+                } else {
+                    Ok(TextStep::Decode(Vec::new()))
+                }
+            }
+            fn accept(&mut self, _: u32) -> Result<TextStep> {
+                self.produced += 1;
+                if self.produced >= self.limit {
+                    Ok(TextStep::Finished {
+                        events: Vec::new(),
+                        terminal: SemanticEvent::Completed {
+                            output_tokens: self.produced,
+                            stop_reason: StopReason::EndTurn,
+                            replay_segments: Vec::new(),
+                            tip_block_key: None,
+                        },
+                    })
+                } else {
+                    Ok(TextStep::Decode(Vec::new()))
+                }
+            }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+                Err(fault)
+            }
+            fn interrupt(&mut self) -> SemanticEvent {
+                failed(&Fault::new("cancelled", "interrupted"))
+            }
+        }
+
+        // Run both join orders: (grower=0, victim=1) and (victim=0, grower=1).
+        for grower_first in [true, false] {
+            let mem = Memory {
+                wired: 1024,
+                peak: 1024,
+            };
+            // Budget fits 2 lanes initially (2048), but growing the grower by +1024 exceeds
+            // 2048 until the paused victim (1024) is spilled to disk.
+            let budget = DualGateBudget {
+                metal_cap_bytes: 2048,
+                policy_cap_bytes: 2048,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            };
+            let coord = Coordinator::new(budget, Duration::from_secs(1), || 8192).unwrap();
+            let lease_a = coord.reserve_text(mem).unwrap();
+            let lease_b = coord.reserve_text(mem).unwrap();
+
+            let make_lane = |tag: u32, grow: bool| {
+                let (events_tx, events_rx) = mpsc::channel(32);
+                let (terminal_tx, terminal_rx) = oneshot::channel();
+                let seen_cached = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+                let mut prompt = vec![tag];
+                if tag == 1 {
+                    prompt.resize(SNAPSHOT_BLOCK * 3, 7);
+                } else {
+                    prompt.resize(4, 9);
+                }
+                let reserved = if grow { prompt.len() } else { 1024 };
+                let limit = 2;
+                let lane = TextLane {
+                    prepared: PreparedText {
+                        lane: LaneSpec {
+                            open: SessionOpen {
+                                prompt,
+                                context: Some(reserved),
+                                stop_ids: Vec::new(),
+                                mode: PrecisionMode::Exact,
+                                plan: Plan::EXACT,
+                                mtp: false,
+                                dflash2: false,
+                                snapshots: None,
+                                media: Vec::new(),
+                            },
+                            limit,
+                            readout: Readout {
+                                spec: SamplingSpec::default(),
+                                mask: None,
+                            },
+                        },
+                        budget: LaneBudget {
+                            base: 1024,
+                            per_token: if grow { 256 } else { 0 },
+                            step_tokens: 2,
+                            max_tokens: 2048,
+                            growth_peak_per_token: 0,
+                            deepseek41: None,
+                        },
+                        run: Box::new(RecordingRun {
+                            limit,
+                            produced: 0,
+                            seen_cached: seen_cached.clone(),
+                        }),
+                    },
+                    reserved: reserved as u64,
+                    link: Link {
+                        cancel: CancellationToken::new(),
+                        events: events_tx,
+                        terminal: Some(terminal_tx),
+                        bytes: Arc::new(Semaphore::new(4096)),
+                        max_bytes: 4096,
+                        pending: VecDeque::new(),
+                        pending_terminal: None,
+                        output_bytes: 0,
+                        output_cap: 4096,
+                        stop: None,
+                        progress: false,
+                        queued_at: Instant::now(),
+                        _scope: None,
+                    },
+                };
+                (lane, events_rx, terminal_rx, seen_cached)
+            };
+
+            let (victim_lane, _victim_events, mut victim_rx, victim_cached) = make_lane(1, false);
+            let (grower_lane, _grower_events, mut grower_rx, _) = make_lane(2, true);
+
+            let mut batch = TextBatch::new(
+                Box::new(TwoLaneGrowDevice {
+                    slots: BTreeMap::new(),
+                }),
+                Duration::from_secs(60),
+            );
+            batch.set_suspend_min_tokens(0);
+
+            if grower_first {
+                batch.join(grower_lane, lease_a);
+                batch.join(victim_lane, lease_b);
+            } else {
+                batch.join(victim_lane, lease_a);
+                batch.join(grower_lane, lease_b);
+            }
+
+            let mut suspended_events = 0usize;
+            let mut blocked_ordinary_while_suspended = false;
+            for _ in 0..32 {
+                if batch.idle() {
+                    break;
+                }
+                batch.tick(|| false, |event| match event {
+                    BatchEvent::LaneSuspended { .. } => {
+                        suspended_events += 1;
+                        Ok(())
+                    }
+                    BatchEvent::TryAcquireResume { memory, out, .. } => {
+                        if !blocked_ordinary_while_suspended {
+                            let Err(err) = coord.reserve_text(Memory { wired: 1024, peak: 1024 })
+                            else {
+                                panic!("ordinary reserve must be blocked while grow-spilled lane is suspended");
+                            };
+                            assert_eq!(err.code, "memory_pressure");
+                            blocked_ordinary_while_suspended = true;
+                        }
+                        *out = Some(coord.reserve_text_for_resume(memory)?);
+                        Ok(())
+                    }
+                    BatchEvent::ReleaseResident { .. } | BatchEvent::SuspendedDropped { .. } => Ok(()),
+                    BatchEvent::TryGrow { .. } => Err(Fault::new("memory_pressure", "grow")),
+                });
+            }
+            assert!(batch.idle(), "grower_first={grower_first}: batch must finish cleanly");
+            assert!(blocked_ordinary_while_suspended);
+            drop(
+                coord
+                    .reserve_text(Memory { wired: 1024, peak: 1024 })
+                    .expect("suspended_lanes must return to zero after resume"),
+            );
+            assert_eq!(
+                suspended_events, 1,
+                "grower_first={grower_first}: victim must spill during grower grow"
+            );
+            assert_eq!(
+                victim_cached.load(std::sync::atomic::Ordering::Acquire),
+                64,
+                "grower_first={grower_first}: internal resume must not overwrite external cached_tokens"
+            );
+            assert!(matches!(
+                victim_rx.try_recv().expect("victim terminal").event,
+                SemanticEvent::Completed { .. }
+            ));
+            assert!(matches!(
+                grower_rx.try_recv().expect("grower terminal").event,
+                SemanticEvent::Completed { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn runnable_wakes_on_suspended_resume_timeout_even_when_active_host_stalled() {
+        use vesperforge::context_store::ContextStore;
+        use vesperforge::precision::{Plan, PrecisionMode};
+        use vesperforge::protocol::SamplingSpec;
+        use vesperforge::session_cache::{BlockChain, CacheScope, Domain, SessionCache};
+        use vesperforge::text::{
+            CohortPrefill, CopyStep, DFlash2Step, MtpStep, SNAPSHOT_BLOCK, SnapshotRecord,
+        };
+        use vesperforge::text_engine::{
+            Device, Facts, Opened, Readout, SessionOpen, SuspendedDeviceState,
+        };
+
+        struct StalledBAndSpillADevice {
+            slots: BTreeMap<usize, (Vec<u32>, usize)>,
+        }
+
+        impl Device for StalledBAndSpillADevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+                self.slots.insert(slot, (open.prompt, 0));
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) {
+                self.slots.remove(&slot);
+            }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> { Ok(()) }
+            fn facts(&self, slot: usize) -> Facts {
+                let (prompt, cursor) = &self.slots[&slot];
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: prompt.len().saturating_sub(*cursor),
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+                let (prompt, cursor) = self.slots.get_mut(&slot).unwrap();
+                *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
+                Ok((*cursor >= prompt.len()).then_some(7))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+                lanes.iter().map(|_| Ok(8)).collect()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(8) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_propose(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<bool, TextError> { Ok(false) }
+            fn dflash2_verify(&mut self, _: usize, _: u32, _: usize, _: &Readout) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn can_suspend_slot(&self, slot: usize) -> bool {
+                self.slots.get(&slot).is_some_and(|(p, c)| *c > 0 && *c < p.len())
+            }
+            fn suspend_slot(
+                &mut self,
+                slot: usize,
+                _: bool,
+                deadline: Instant,
+            ) -> std::result::Result<Option<SuspendedDeviceState>, TextError> {
+                let (prompt, cursor) = self.slots.remove(&slot).unwrap();
+                let dir = std::env::temp_dir().join(format!(
+                    "vf-text-api-runnable-timeout-{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let store = ContextStore::open(&dir).unwrap();
+                let cache = Arc::new(SessionCache::new(store).unwrap());
+                let scope = CacheScope::durable(cache);
+                let domain = Domain::new([19; 32], b"timeout-test".to_vec());
+                let mut chain = BlockChain::default();
+                let plan = scope
+                    .store_durable_with_chains_before(
+                        &domain,
+                        Some(&mut chain),
+                        None,
+                        &prompt,
+                        cursor,
+                        deadline,
+                        |ends, sink| {
+                            ends.iter().all(|&end| {
+                                sink(SnapshotRecord::Block {
+                                    end: end as usize,
+                                    bytes: &[1u8; 16],
+                                    cells: 0,
+                                })
+                            }) && sink(SnapshotRecord::Anchor {
+                                end: cursor,
+                                bytes: b"a",
+                            })
+                        },
+                    )
+                    .unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                Ok(Some(SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: Vec::new(),
+                    mtp: false,
+                    dflash2: false,
+                    scope,
+                    canonical: domain.clone(),
+                    ragged_domain: domain,
+                    anchor_at: Some(SNAPSHOT_BLOCK),
+                    from_ragged: false,
+                    live_qsa_paging_disabled: false,
+                }))
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        struct SimpleRun {
+            produced: u64,
+        }
+        impl TextRun for SimpleRun {
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+                self.produced += 1;
+                Ok(TextStep::Decode(vec![SemanticEvent::OutputTextDelta {
+                    item_index: 0,
+                    text: "x".repeat(64),
+                }]))
+            }
+            fn accept(&mut self, _: u32) -> Result<TextStep> {
+                self.produced += 1;
+                Ok(TextStep::Decode(vec![SemanticEvent::OutputTextDelta {
+                    item_index: 0,
+                    text: "x".repeat(64),
+                }]))
+            }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> { Err(fault) }
+            fn interrupt(&mut self) -> SemanticEvent {
+                SemanticEvent::Interrupted {
+                    output_tokens: self.produced,
+                    rolled_back_to_turn_start: false,
+                }
+            }
+        }
+
+        let budget = vesperforge::governor::DualGateBudget {
+            metal_cap_bytes: 8192,
+            policy_cap_bytes: 8192,
+            os_reserve_bytes: 0,
+            max_active_lanes: 4,
+        };
+        let coord = crate::coordinator::Coordinator::new(budget, Duration::from_secs(60), || 64 << 30).unwrap();
+        let lease_a = coord.reserve_text(Memory { wired: 1024, peak: 1024 }).unwrap();
+        let lease_b = coord.reserve_text(Memory { wired: 1024, peak: 1024 }).unwrap();
+
+        let make_lane = |prompt_len: usize, cap: usize| {
+            let (events_tx, events_rx) = mpsc::channel(1);
+            let (terminal_tx, terminal_rx) = oneshot::channel();
+            let lane = TextLane {
+                prepared: PreparedText {
+                    lane: LaneSpec {
+                        open: SessionOpen {
+                            prompt: vec![1u32; prompt_len],
+                            context: Some(2048),
+                            stop_ids: Vec::new(),
+                            mode: PrecisionMode::Exact,
+                            plan: Plan::EXACT,
+                            mtp: false,
+                            dflash2: false,
+                            snapshots: None,
+                            media: Vec::new(),
+                        },
+                        readout: Readout {
+                            spec: SamplingSpec::default(),
+                            mask: None,
+                        },
+                        limit: 4,
+                    },
+                    budget: LaneBudget {
+                        base: 1024,
+                        per_token: 0,
+                        step_tokens: 16,
+                        max_tokens: 2048,
+                        growth_peak_per_token: 0,
+                        deepseek41: None,
+                    },
+                    run: Box::new(SimpleRun { produced: 0 }),
+                },
+                reserved: 2048,
+                link: Link {
+                    cancel: CancellationToken::new(),
+                    events: events_tx,
+                    terminal: Some(terminal_tx),
+                    bytes: Arc::new(Semaphore::new(cap)),
+                    max_bytes: cap,
+                    pending: VecDeque::new(),
+                    pending_terminal: None,
+                    output_bytes: 0,
+                    output_cap: cap,
+                    stop: None,
+                    progress: false,
+                    queued_at: Instant::now(),
+                    _scope: None,
+                },
+            };
+            (lane, events_rx, terminal_rx)
+        };
+
+        // Lane A has 2*SNAPSHOT_BLOCK prompt (pauses at SNAPSHOT_BLOCK). Lane B has
+        // 1*SNAPSHOT_BLOCK with enough credit (4096 B >= 64 B event) to enqueue its delta
+        // without failing, while its 1-slot event channel is pre-filled so B genuinely stalls.
+        let (lane_a, _ev_a, mut term_a) = make_lane(SNAPSHOT_BLOCK * 4, 4096);
+        let (lane_b, _ev_b, _term_b) = make_lane(SNAPSHOT_BLOCK, 4096);
+        lane_b
+            .link
+            .events
+            .try_send((
+                SemanticEvent::OutputTextDelta {
+                    item_index: 0,
+                    text: String::new(),
+                },
+                lane_b
+                    .link
+                    .bytes
+                    .clone()
+                    .try_acquire_many_owned(0)
+                    .unwrap(),
+            ))
+            .expect("pre-fill B event channel");
+        let mut batch = TextBatch::new(
+            Box::new(StalledBAndSpillADevice {
+                slots: BTreeMap::new(),
+            }),
+            Duration::from_secs(60),
+        );
+        batch.set_suspend_min_tokens(0);
+        batch.set_resume_timeout(Duration::from_millis(50));
+        batch.join(lane_a, lease_a);
+        batch.join(lane_b, lease_b);
+
+        // Tick 1: A prefills to SNAPSHOT_BLOCK and pauses.
+        // Tick 2: B finishes prefill and pushes one 64 B delta into pending (channel full).
+        batch.tick(|| false, |_| Ok(()));
+        batch.tick(|| false, |_| Ok(()));
+        let spilled = batch.suspend_paused_for_pressure(
+            None,
+            Instant::now() + Duration::from_secs(5),
+            &mut |_| Ok(()),
+        );
+        assert_eq!(spilled, 1);
+
+        // Tick 3: boundary(B) observes pending events on the full channel and marks B stalled.
+        batch.resume_backoff_until = Some(Instant::now() + Duration::from_secs(60));
+        batch.tick(|| false, |ev| match ev {
+            BatchEvent::TryAcquireResume { .. } => Err(Fault::new("memory_pressure", "busy")),
+            _ => Ok(()),
+        });
+        assert_eq!(batch.hosts.len(), 1, "B must remain alive while stalled");
+        let b_host = batch.hosts.values().next().unwrap();
+        assert!(b_host.stalled_since.is_some(), "B must be genuinely stalled");
+        assert!(!batch.engine.has_work(), "stalled B must leave engine.has_work() false");
+
+        // Before resume_timeout elapses (with resume backoff active), runnable() is false.
+        batch.resume_backoff_until = Some(Instant::now() + Duration::from_secs(60));
+        batch.suspended[0].suspended_at = Instant::now();
+        assert!(
+            !batch.runnable(),
+            "runnable() must be false before suspended resume_timeout elapses"
+        );
+
+        // Once suspended_at exceeds resume_timeout, runnable() wakes even while B is stalled.
+        batch.suspended[0].suspended_at = Instant::now() - Duration::from_secs(1);
+        assert!(
+            batch.runnable(),
+            "runnable() must return true when a suspended lane exceeds resume_timeout while active hosts are stalled"
+        );
+        let mut dropped = 0usize;
+        batch.tick(|| false, |ev| match ev {
+            BatchEvent::SuspendedDropped { .. } => {
+                dropped += 1;
+                Ok(())
+            }
+            BatchEvent::TryAcquireResume { .. } => Err(Fault::new("memory_pressure", "busy")),
+            _ => Ok(()),
+        });
+        assert_eq!(dropped, 1);
+        assert!(batch.suspended.is_empty());
+        assert_eq!(batch.hosts.len(), 1, "B must still be alive after A times out");
+        let term = term_a.try_recv().expect("A must finish on resume timeout");
+        assert_eq!(term.fault.as_ref().map(|f| f.code), Some("memory_pressure"));
+    }
+
+    #[test]
+    fn poll_suspended_ids_now_rolls_back_exact_spilled_lane_past_older_larger_suspended_and_suppresses_repeat_spill() {
+        use crate::admission::{Action, AdmissionConfig, AdmissionEngine, QueueRequest};
+        use crate::registry::ModelRegistry;
+        use vesperforge::context_store::ContextStore;
+        use vesperforge::precision::{Plan, PrecisionMode};
+        use vesperforge::protocol::SamplingSpec;
+        use vesperforge::session_cache::{BlockChain, CacheScope, Domain, SessionCache};
+        use vesperforge::text::{
+            CohortPrefill, CopyStep, DFlash2Step, MtpStep, SNAPSHOT_BLOCK, SnapshotRecord,
+        };
+        use vesperforge::text_engine::{
+            Device, Facts, Opened, Readout, SessionOpen, SuspendedDeviceState,
+        };
+
+        struct RollbackDevice {
+            slots: BTreeMap<usize, (Vec<u32>, usize)>,
+        }
+        impl Device for RollbackDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+                self.slots.insert(slot, (open.prompt, 0));
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) {
+                self.slots.remove(&slot);
+            }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> { Ok(()) }
+            fn facts(&self, slot: usize) -> Facts {
+                let (prompt, cursor) = &self.slots[&slot];
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: prompt.len().saturating_sub(*cursor),
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+                let (prompt, cursor) = self.slots.get_mut(&slot).unwrap();
+                *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
+                Ok((*cursor >= prompt.len()).then_some(7))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+                lanes.iter().map(|_| Ok(8)).collect()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(8) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_propose(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<bool, TextError> { Ok(false) }
+            fn dflash2_verify(&mut self, _: usize, _: u32, _: usize, _: &Readout) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn can_suspend_slot(&self, slot: usize) -> bool {
+                self.slots.get(&slot).is_some_and(|(p, c)| *c > 0 && *c < p.len())
+            }
+            fn suspend_slot(
+                &mut self,
+                slot: usize,
+                _: bool,
+                deadline: Instant,
+            ) -> std::result::Result<Option<SuspendedDeviceState>, TextError> {
+                let (prompt, cursor) = self.slots.remove(&slot).unwrap();
+                let dir = std::env::temp_dir().join(format!(
+                    "vf-text-api-rollback-{}-{}",
+                    std::process::id(),
+                    slot
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let store = ContextStore::open(&dir).unwrap();
+                let cache = Arc::new(SessionCache::new(store).unwrap());
+                let scope = CacheScope::durable(cache);
+                let domain = Domain::new([23; 32], b"rollback-test".to_vec());
+                let mut chain = BlockChain::default();
+                let plan = scope
+                    .store_durable_with_chains_before(
+                        &domain,
+                        Some(&mut chain),
+                        None,
+                        &prompt,
+                        cursor,
+                        deadline,
+                        |ends, sink| {
+                            ends.iter().all(|&end| {
+                                sink(SnapshotRecord::Block {
+                                    end: end as usize,
+                                    bytes: &[1u8; 16],
+                                    cells: 0,
+                                })
+                            }) && sink(SnapshotRecord::Anchor {
+                                end: cursor,
+                                bytes: b"a",
+                            })
+                        },
+                    )
+                    .unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                Ok(Some(SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: Vec::new(),
+                    mtp: false,
+                    dflash2: false,
+                    scope,
+                    canonical: domain.clone(),
+                    ragged_domain: domain,
+                    anchor_at: Some(cursor),
+                    from_ragged: false,
+                    live_qsa_paging_disabled: false,
+                }))
+            }
+            fn resume_slot(
+                &mut self,
+                slot: usize,
+                state: SuspendedDeviceState,
+                _: Option<usize>,
+            ) -> std::result::Result<Opened, TextError> {
+                let at = state.plan.end;
+                self.slots.insert(slot, (state.prompt, at));
+                Ok(Opened {
+                    cached_tokens: at,
+                    ..Opened::default()
+                })
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        struct DummyRun;
+        impl TextRun for DummyRun {
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+                Ok(TextStep::Decode(Vec::new()))
+            }
+            fn accept(&mut self, _: u32) -> Result<TextStep> {
+                Ok(TextStep::Decode(Vec::new()))
+            }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> { Err(fault) }
+            fn interrupt(&mut self) -> SemanticEvent {
+                SemanticEvent::Interrupted {
+                    output_tokens: 0,
+                    rolled_back_to_turn_start: false,
+                }
+            }
+        }
+
+        let gib = 1u64 << 30;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.alpha]
+            path = "/example/alpha"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.zeta]
+            path = "/example/zeta"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: vesperforge::governor::DualGateBudget {
+                    metal_cap_bytes: 3 * gib,
+                    policy_cap_bytes: 3 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let avail = 8 * gib;
+        let lane_1g = Memory { wired: gib, peak: gib };
+        let lane_2g = Memory { wired: 2 * gib, peak: 2 * gib };
+
+        // Load zeta (1 GiB), admit and suspend older 2 GiB lane A, then load alpha (1 GiB),
+        // leaving 1 GiB for active lanes on the 3 GiB cap.
+        let load_z = engine.request_manual_load("zeta", 1, avail).unwrap();
+        let Some(Action::StartLoad { generation: gz, op_id: oz, .. }) =
+            load_z.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected zeta load");
+        };
+        let _ = engine.on_load_complete("zeta", gz, oz, gib, gib, 2, 2, avail);
+
+        let (_, a_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "zeta".to_owned(),
+                    lane_memory: lane_2g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 5,
+                },
+                5,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_a)) = a_acts.into_iter().next() else {
+            panic!("expected A admit");
+        };
+        engine.activate_grant(grant_a.grant_id, 5, 5);
+        engine
+            .release_grant_for_suspend_deferred(grant_a.grant_id, 1, 6, 6)
+            .unwrap();
+
+        let load_a = engine.request_manual_load("alpha", 7, avail).unwrap();
+        let Some(Action::StartLoad { generation: ga, op_id: oa, .. }) =
+            load_a.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected alpha load");
+        };
+        let _ = engine.on_load_complete("alpha", ga, oa, gib, gib, 8, 8, avail);
+
+        // Admit active lane B (1 GiB) on zeta (enqueued_at_ms=4 <= A's 5 so it admits while A is suspended).
+        let (_, b_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "zeta".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 4,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_b)) = b_acts.into_iter().next() else {
+            panic!("expected B admit");
+        };
+        engine.activate_grant(grant_b.grant_id, 10, 10);
+
+        // Enqueue alpha (1 GiB, t=20) and zeta head waiter (2 GiB, t=25).
+        let (_ticket_alpha, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 20,
+                },
+                20,
+                avail,
+            )
+            .unwrap();
+        let (ticket_zeta_2g, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "zeta".to_owned(),
+                    lane_memory: lane_2g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 5,
+                },
+                25,
+                avail,
+            )
+            .unwrap();
+        assert!(engine.has_same_model_pressured_waiter("zeta", 80, 50));
+
+        // Build a TextBatch with older 2 GiB suspended lane A and active 1 GiB lane B.
+        let dummy_coord = crate::coordinator::Coordinator::new(
+            vesperforge::governor::DualGateBudget {
+                metal_cap_bytes: 8 * gib,
+                policy_cap_bytes: 8 * gib,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            },
+            Duration::from_secs(60),
+            || 64 << 30,
+        )
+        .unwrap();
+        let make_lane = |queued_at: Instant| {
+            let (events_tx, events_rx) = mpsc::channel(4);
+            let (terminal_tx, terminal_rx) = oneshot::channel();
+            let lane = TextLane {
+                prepared: PreparedText {
+                    lane: LaneSpec {
+                        open: SessionOpen {
+                            prompt: vec![1u32; SNAPSHOT_BLOCK * 4],
+                            context: Some(2048),
+                            stop_ids: Vec::new(),
+                            mode: PrecisionMode::Exact,
+                            plan: Plan::EXACT,
+                            mtp: false,
+                            dflash2: false,
+                            snapshots: None,
+                            media: Vec::new(),
+                        },
+                        readout: Readout {
+                            spec: SamplingSpec::default(),
+                            mask: None,
+                        },
+                        limit: 4,
+                    },
+                    budget: LaneBudget {
+                        base: gib,
+                        per_token: 0,
+                        step_tokens: 16,
+                        max_tokens: 2048,
+                        growth_peak_per_token: 0,
+                        deepseek41: None,
+                    },
+                    run: Box::new(DummyRun),
+                },
+                reserved: 2048,
+                link: Link {
+                    cancel: CancellationToken::new(),
+                    events: events_tx,
+                    terminal: Some(terminal_tx),
+                    bytes: Arc::new(Semaphore::new(4096)),
+                    max_bytes: 4096,
+                    pending: VecDeque::new(),
+                    pending_terminal: None,
+                    output_bytes: 0,
+                    output_cap: 4096,
+                    stop: None,
+                    progress: false,
+                    queued_at,
+                    _scope: None,
+                },
+            };
+            (lane, events_rx, terminal_rx)
+        };
+
+        let mut batch = TextBatch::new(
+            Box::new(RollbackDevice {
+                slots: BTreeMap::new(),
+            }),
+            Duration::from_secs(60),
+        );
+        batch.set_suspend_min_tokens(0);
+        let older = Instant::now() - Duration::from_secs(10);
+        let newer = Instant::now();
+        let lease_a = dummy_coord.reserve_text(lane_2g).unwrap();
+        let (lane_a, _ev_a, _term_a) = make_lane(older);
+        batch.join(lane_a, lease_a);
+        batch.tick(|| false, |_| Ok(()));
+        let mut id_a = 0u64;
+        assert_eq!(
+            batch.suspend_paused_for_pressure(
+                None,
+                Instant::now() + Duration::from_secs(5),
+                &mut |ev| {
+                    if let BatchEvent::LaneSuspended { suspended_id, .. } = ev {
+                        id_a = suspended_id;
+                    }
+                    Ok(())
+                },
+            ),
+            1
+        );
+        batch.suspended[0].memory = lane_2g;
+        assert_eq!(id_a, 1);
+
+        // Now join active lane B (1 GiB), advance to boundary, and spill B in this round.
+        let lease_b = dummy_coord.reserve_text(lane_1g).unwrap();
+        let (lane_b, _ev_b, _term_b) = make_lane(newer);
+        batch.join(lane_b, lease_b);
+        batch.tick(|| false, |_| Ok(()));
+        let mut spilled_ids = Vec::new();
+        assert_eq!(
+            batch.suspend_paused_for_pressure(
+                None,
+                Instant::now() + Duration::from_secs(5),
+                &mut |ev| {
+                    if let BatchEvent::LaneSuspended { suspended_id, .. } = ev {
+                        spilled_ids.push(suspended_id);
+                    }
+                    Ok(())
+                },
+            ),
+            1
+        );
+        assert_eq!(spilled_ids.len(), 1);
+        let id_b = spilled_ids[0];
+        engine
+            .release_grant_for_suspend_deferred(grant_b.grant_id, id_b, 80, 80)
+            .unwrap();
+
+        // 1 GiB freed by B is not enough for 2 GiB zeta head waiter, and alpha (1 GiB) must not steal it.
+        let (admitted, actions) = engine.schedule_after_same_model_suspend("zeta", 80, avail);
+        assert!(!admitted);
+        assert!(actions.iter().all(|a| !matches!(a, Action::Admit(_))));
+
+        // Roll back ONLY `spilled_ids` ([id_b]): must resume B directly without being blocked by
+        // older 2 GiB suspended lane A.
+        let mut resumed_ids = Vec::new();
+        let mut resumed_grant_id = None;
+        batch.poll_suspended_ids_now(&spilled_ids, &mut |ev| match ev {
+            BatchEvent::TryAcquireResume {
+                suspended_id,
+                memory,
+                out,
+            } => {
+                if let Some(grant) = engine
+                    .try_admit_resume_bypassing_pressure("zeta", suspended_id, memory, 80, 80, avail)
+                {
+                    resumed_ids.push(suspended_id);
+                    resumed_grant_id = Some(grant.grant_id);
+                    *out = Some(dummy_coord.reserve_text(memory).unwrap());
+                    Ok(())
+                } else {
+                    Err(Fault::new("memory_pressure", "no headroom"))
+                }
+            }
+            _ => Ok(()),
+        });
+        assert_eq!(resumed_ids, vec![id_b], "exact spilled lane B must roll back past older 2 GiB A");
+        assert_eq!(batch.hosts.len(), 1, "B must be back in active hosts");
+        assert_eq!(batch.suspended.len(), 1, "older 2 GiB A must remain suspended");
+        assert_eq!(batch.suspended[0].suspended_id, id_a);
+
+        // Suppress repeat spill on next tick for the same unsatisfied head ticket.
+        engine.mark_unsatisfied_same_model_spill("zeta");
+        assert!(
+            !engine.has_same_model_pressured_waiter("zeta", 81, 0),
+            "same unsatisfied head ticket must not re-trigger spill on the next tick"
+        );
+        // Once real net budget is released (e.g. releasing B's grant), pressure check resumes.
+        let _ = engine.release_grant(resumed_grant_id.unwrap(), 82, 82, avail);
+        assert!(
+            engine.has_same_model_pressured_waiter("zeta", 82, 0),
+            "releasing a grant must clear unsatisfied spill suppression for ticket {ticket_zeta_2g}"
+        );
     }
 }

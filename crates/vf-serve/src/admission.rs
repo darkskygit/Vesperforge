@@ -114,6 +114,8 @@ pub struct ModelSlot {
     pub state: SlotState,
     pub active_lanes: usize,
     pub admitted_inflight: usize,
+    /// Original enqueue timestamps of paused lanes currently spilled to disk, keyed by stable suspended id.
+    pub suspended_origins: BTreeMap<u64, u64>,
     pub last_used_ms: u64,
     pub last_used_unix_ms: u64,
     pub load_count: u64,
@@ -126,6 +128,9 @@ pub struct ModelSlot {
     /// What blocked this model's queue for memory in the latest scheduling round, if
     /// memory blocked it.
     pub blocked_shortfall: Option<Shortfall>,
+    /// Head ticket that remained unsatisfiable after exhausting same-model spill victims.
+    /// Cleared whenever any budget is released or the queue head changes.
+    pub last_unsatisfied_spill_ticket: Option<u64>,
 }
 
 impl ModelSlot {
@@ -138,6 +143,7 @@ impl ModelSlot {
             state: SlotState::Cold,
             active_lanes: 0,
             admitted_inflight: 0,
+            suspended_origins: BTreeMap::new(),
             last_used_ms: 0,
             last_used_unix_ms: 0,
             load_count: 0,
@@ -148,11 +154,20 @@ impl ModelSlot {
             pending_l1_op: None,
             live_l1_bytes: 0,
             blocked_shortfall: None,
+            last_unsatisfied_spill_ticket: None,
         }
     }
 
     pub fn is_idle(&self) -> bool {
-        self.active_lanes == 0 && self.admitted_inflight == 0
+        self.active_lanes == 0 && self.admitted_inflight == 0 && self.suspended_origins.is_empty()
+    }
+
+    pub fn suspended_lanes(&self) -> usize {
+        self.suspended_origins.len()
+    }
+
+    pub fn oldest_suspended_ms(&self) -> Option<u64> {
+        self.suspended_origins.values().copied().min()
     }
 
     /// Whether the slot can take over a checkpoint that changed on disk: no device state
@@ -527,6 +542,7 @@ struct ActiveGrant {
     generation: u64,
     memory: Memory,
     active_on_device: bool,
+    enqueued_at_ms: u64,
 }
 
 /// Bounded intermediate frame pool for `gen -> upscale` handoff without holding
@@ -780,6 +796,11 @@ impl AdmissionEngine {
             *resident_peak = resident_peak
                 .saturating_sub(freed_bytes)
                 .saturating_add(added_host_cache_bytes);
+        }
+        if freed_bytes > 0 {
+            for slot in self.slots.values_mut() {
+                slot.last_unsatisfied_spill_ticket = None;
+            }
         }
     }
 
@@ -1247,6 +1268,9 @@ impl AdmissionEngine {
             return actions;
         };
         self.last_device_cache_reclaim_ms = None;
+        for slot in self.slots.values_mut() {
+            slot.last_unsatisfied_spill_ticket = None;
+        }
         self.reserved_lane_wired = self.reserved_lane_wired.saturating_sub(grant.memory.wired);
         self.reserved_lane_peak = self.reserved_lane_peak.saturating_sub(grant.memory.peak);
         if let Some(slot) = self.slots.get_mut(&grant.model_id)
@@ -1295,6 +1319,349 @@ impl AdmissionEngine {
         }
         self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         actions
+    }
+
+    /// Release a lane grant synchronously when spilling it to disk, without triggering
+    /// scheduling/eviction actions yet (used while a `TextBatch` is temporarily borrowed).
+    pub fn release_grant_for_suspend_deferred(
+        &mut self,
+        grant_id: u64,
+        suspended_id: u64,
+        now_ms: u64,
+        unix_ms: u64,
+    ) -> Option<String> {
+        let grant = self.grants.remove(&grant_id)?;
+        self.last_device_cache_reclaim_ms = None;
+        self.reserved_lane_wired = self.reserved_lane_wired.saturating_sub(grant.memory.wired);
+        self.reserved_lane_peak = self.reserved_lane_peak.saturating_sub(grant.memory.peak);
+        if let Some(slot) = self.slots.get_mut(&grant.model_id)
+            && slot.generation == grant.generation
+        {
+            if grant.active_on_device {
+                slot.active_lanes = slot.active_lanes.saturating_sub(1);
+            } else {
+                slot.admitted_inflight = slot.admitted_inflight.saturating_sub(1);
+            }
+            slot.suspended_origins.insert(suspended_id, grant.enqueued_at_ms);
+            slot.last_used_ms = now_ms;
+            slot.last_used_unix_ms = unix_ms;
+        }
+        Some(grant.model_id)
+    }
+
+    /// Run scheduling after one or more same-model suspended grants were released while the
+    /// batch is back in `MULTI_DEVICE_BATCHES`. Synchronously attempts to admit the head waiter
+    /// of `model_id` first (bypassing its own `oldest_suspended_ms` once) while sharing one
+    /// `OsBudget` pre-committed with unmaterialized peaks, then schedules other models only if
+    /// `model_id`'s head waiter was admitted.
+    pub fn schedule_after_same_model_suspend(
+        &mut self,
+        model_id: &str,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> (bool, Vec<Action>) {
+        let mut actions = Vec::new();
+        self.expire_deadlines(now_ms, &mut actions);
+        let mut os = OsBudget::new(os_available_bytes);
+        os.commit(self.inflight_unmaterialized_os_peak());
+        self.os_available_bytes = os.available;
+        let admitted = self.try_admit_same_model_head(model_id, now_ms, &mut os, &mut actions);
+        if admitted {
+            self.schedule_ready_with_os(now_ms, &mut os, &mut actions);
+        }
+        (admitted, actions)
+    }
+
+    fn try_admit_same_model_head(
+        &mut self,
+        model_id: &str,
+        now_ms: u64,
+        os: &mut OsBudget,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        if self
+            .directed_target
+            .as_deref()
+            .is_some_and(|target| target != model_id)
+        {
+            return false;
+        }
+        if !matches!(
+            self.slots.get(model_id).map(|s| &s.state),
+            Some(SlotState::Loaded {
+                draining_for_evict: false,
+                ..
+            })
+        ) {
+            return false;
+        }
+        if self.grants.len() + self.external_lanes >= self.config.budget.max_active_lanes {
+            return false;
+        }
+        let Some(front) = self.queues.get(model_id).and_then(VecDeque::front) else {
+            return false;
+        };
+        let lane_mem = front.lane_memory;
+        if !self.can_allocate_reclaiming(lane_mem.wired, lane_mem.peak, lane_mem.peak, now_ms, os) {
+            self.record_shortfall(model_id, lane_mem, os.available);
+            return false;
+        }
+        self.os_unsolvable_watch.remove(model_id);
+        let entry = self.queues.get_mut(model_id).unwrap().pop_front().unwrap();
+        if self.directed_target.as_deref() == Some(model_id) {
+            self.directed_target = None;
+        }
+        self.queued_count -= 1;
+        self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
+        os.commit(entry.lane_memory.peak);
+        self.os_available_bytes = os.available;
+        let slot = self.slots.get_mut(model_id).unwrap();
+        let generation = slot.generation;
+        slot.admitted_inflight += 1;
+        slot.served_since_load += 1;
+        slot.last_used_ms = now_ms;
+        self.next_grant_id += 1;
+        let grant_id = self.next_grant_id;
+        self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(entry.lane_memory.wired);
+        self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(entry.lane_memory.peak);
+        self.grants.insert(
+            grant_id,
+            ActiveGrant {
+                model_id: model_id.to_owned(),
+                generation,
+                memory: entry.lane_memory,
+                active_on_device: false,
+                enqueued_at_ms: entry.enqueued_at_ms,
+            },
+        );
+        actions.push(Action::Admit(AdmittedGrant {
+            ticket_id: entry.ticket_id,
+            grant_id,
+            model_id: model_id.to_owned(),
+            generation,
+            lane_memory: entry.lane_memory,
+        }));
+        true
+    }
+
+    /// Remove exact suspended lane records when spilled requests are cancelled, fail on
+    /// resume, or are cleaned up on shutdown, and re-run scheduling.
+    pub fn drop_suspended_lanes(
+        &mut self,
+        model_id: &str,
+        suspended_ids: &[u64],
+        now_ms: u64,
+        unix_ms: u64,
+        mut os_available_bytes: u64,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if let Some(slot) = self.slots.get_mut(model_id) {
+            for id in suspended_ids {
+                slot.suspended_origins.remove(id);
+            }
+            slot.last_used_ms = now_ms;
+            slot.last_used_unix_ms = unix_ms;
+            if slot.is_idle()
+                && let SlotState::Loaded {
+                    draining_for_evict: true,
+                    generation,
+                    resident_wired,
+                    resident_peak,
+                    ..
+                } = slot.state
+            {
+                let target = if slot.manual_unload_drain {
+                    slot.manual_unload_drain = false;
+                    None
+                } else {
+                    self.directed_target.clone()
+                };
+                self.next_op_id += 1;
+                let op_id = self.next_op_id;
+                slot.state = SlotState::Evicting {
+                    generation,
+                    op_id,
+                    target_model: target.clone(),
+                    barrier_error: None,
+                    retrying: false,
+                    releasing_wired: resident_wired,
+                    releasing_peak: resident_peak,
+                };
+                actions.push(Action::EvictL2 {
+                    model_id: model_id.to_owned(),
+                    generation,
+                    op_id,
+                    target_model: target,
+                });
+            }
+        }
+        self.schedule(now_ms, &mut os_available_bytes, &mut actions);
+        actions
+    }
+
+    fn inflight_unmaterialized_os_peak(&self) -> u64 {
+        let grants_peak = self
+            .grants
+            .values()
+            .filter(|grant| !grant.active_on_device)
+            .fold(0u64, |acc, grant| acc.saturating_add(grant.memory.peak));
+        let loading_peak = self.slots.values().fold(0u64, |acc, slot| match slot.state {
+            SlotState::Loading { reserved_peak, .. } => acc.saturating_add(reserved_peak),
+            _ => acc,
+        });
+        grants_peak.saturating_add(loading_peak)
+    }
+
+    /// Re-acquire an active lane grant for a suspended lane of `model_id` without re-entering
+    /// the queue or triggering cross-model evictions.
+    pub fn try_admit_resume(
+        &mut self,
+        model_id: &str,
+        suspended_id: u64,
+        memory: Memory,
+        now_ms: u64,
+        unix_ms: u64,
+        os_available_bytes: u64,
+    ) -> Option<AdmittedGrant> {
+        // Do not ping-pong back into memory while a same-model waiter is still blocked by memory.
+        if self.has_same_model_pressured_waiter(model_id, now_ms, 0) {
+            return None;
+        }
+        self.try_admit_resume_inner(
+            model_id,
+            suspended_id,
+            memory,
+            now_ms,
+            unix_ms,
+            os_available_bytes,
+        )
+    }
+
+    /// Re-acquire an active lane grant for a suspended lane of `model_id` after a same-model
+    /// pressure spill exhausted all spillable victims without satisfying the head waiter.
+    pub fn try_admit_resume_bypassing_pressure(
+        &mut self,
+        model_id: &str,
+        suspended_id: u64,
+        memory: Memory,
+        now_ms: u64,
+        unix_ms: u64,
+        os_available_bytes: u64,
+    ) -> Option<AdmittedGrant> {
+        self.try_admit_resume_inner(
+            model_id,
+            suspended_id,
+            memory,
+            now_ms,
+            unix_ms,
+            os_available_bytes,
+        )
+    }
+
+    fn try_admit_resume_inner(
+        &mut self,
+        model_id: &str,
+        suspended_id: u64,
+        memory: Memory,
+        now_ms: u64,
+        unix_ms: u64,
+        os_available_bytes: u64,
+    ) -> Option<AdmittedGrant> {
+        if self.grants.len() + self.external_lanes >= self.config.budget.max_active_lanes {
+            return None;
+        }
+        if self
+            .directed_target
+            .as_deref()
+            .is_some_and(|target| target != model_id)
+        {
+            return None;
+        }
+        // Allow resuming already-admitted suspended lanes even when `draining_for_evict` is true
+        // so manual `control_unload(drain=true)` drains suspended requests to completion.
+        let generation = match self.slots.get(model_id).map(|slot| &slot.state) {
+            Some(SlotState::Loaded { generation, .. }) => *generation,
+            _ => return None,
+        };
+        // Commit unmaterialized inflight and loading peaks into `OsBudget` so any OS resample
+        // inside `can_allocate_reclaiming` preserves the deduction.
+        let mut os = OsBudget::new(os_available_bytes);
+        os.commit(self.inflight_unmaterialized_os_peak());
+        if !self.can_allocate_reclaiming(memory.wired, memory.peak, memory.peak, now_ms, &mut os) {
+            return None;
+        }
+        let origin_ms = self
+            .slots
+            .get_mut(model_id)
+            .and_then(|slot| slot.suspended_origins.remove(&suspended_id))
+            .unwrap_or(now_ms);
+        self.next_grant_id += 1;
+        let grant_id = self.next_grant_id;
+        self.grants.insert(
+            grant_id,
+            ActiveGrant {
+                model_id: model_id.to_owned(),
+                generation,
+                memory,
+                active_on_device: true,
+                enqueued_at_ms: origin_ms,
+            },
+        );
+        self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(memory.wired);
+        self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(memory.peak);
+        if let Some(slot) = self.slots.get_mut(model_id)
+            && slot.generation == generation
+        {
+            slot.active_lanes += 1;
+            slot.last_used_ms = now_ms;
+            slot.last_used_unix_ms = unix_ms;
+        }
+        Some(AdmittedGrant {
+            ticket_id: 0,
+            grant_id,
+            model_id: model_id.to_owned(),
+            generation,
+            lane_memory: memory,
+        })
+    }
+
+    /// Record that `model_id`'s current head waiter remained unsatisfiable even after
+    /// exhausting all spillable paused lanes, preventing immediate spill-resume thrashing
+    /// on the next tick until budget is freed or the queue head changes.
+    pub fn mark_unsatisfied_same_model_spill(&mut self, model_id: &str) {
+        let head_ticket = self
+            .queues
+            .get(model_id)
+            .and_then(VecDeque::front)
+            .map(|entry| entry.ticket_id);
+        if let Some(slot) = self.slots.get_mut(model_id) {
+            slot.last_unsatisfied_spill_ticket = head_ticket;
+        }
+    }
+
+    /// Whether a queued request for `model_id` has waited at least `min_wait_ms` while its
+    /// loaded model slot still faces a memory shortfall.
+    pub fn has_same_model_pressured_waiter(
+        &self,
+        model_id: &str,
+        now_ms: u64,
+        min_wait_ms: u64,
+    ) -> bool {
+        if self.any_evicting() {
+            return false;
+        }
+        let Some(slot) = self.slots.get(model_id) else {
+            return false;
+        };
+        if !matches!(slot.state, SlotState::Loaded { .. }) || slot.blocked_shortfall.is_none() {
+            return false;
+        }
+        self.queues.get(model_id).is_some_and(|queue| {
+            queue.front().is_some_and(|entry| {
+                slot.last_unsatisfied_spill_ticket != Some(entry.ticket_id)
+                    && now_ms.saturating_sub(entry.enqueued_at_ms) >= min_wait_ms
+            })
+        })
     }
 
     pub(crate) fn is_current_load(&self, model_id: &str, generation: u64, op_id: u64) -> bool {
@@ -1639,6 +2006,11 @@ impl AdmissionEngine {
             }
         }
         self.last_device_cache_reclaim_ms = None;
+        if reclaimed_bytes > 0 {
+            for slot in self.slots.values_mut() {
+                slot.last_unsatisfied_spill_ticket = None;
+            }
+        }
         self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         (true, actions)
     }
@@ -1654,6 +2026,9 @@ impl AdmissionEngine {
     ) -> (bool, Vec<Action>) {
         let mut actions = Vec::new();
         self.last_device_cache_reclaim_ms = None;
+        for slot in self.slots.values_mut() {
+            slot.last_unsatisfied_spill_ticket = None;
+        }
         let Some(slot) = self.slots.get_mut(model_id) else {
             self.stale_acks_dropped += 1;
             return (false, actions);
@@ -1828,11 +2203,14 @@ impl AdmissionEngine {
                 resident_peak,
                 ..
             } => {
-                if slot.active_lanes > 0 || slot.admitted_inflight > 0 {
+                if slot.active_lanes > 0
+                    || slot.admitted_inflight > 0
+                    || !slot.suspended_origins.is_empty()
+                {
                     if !drain {
                         return Err(Fault::new(
                             "model_busy",
-                            format!("Model `{model_id}` has active lanes"),
+                            format!("Model `{model_id}` has active or suspended lanes"),
                         ));
                     }
                     *draining_for_evict = true;
@@ -2337,8 +2715,23 @@ impl AdmissionEngine {
         self.schedule_ready(now_ms, os_available_bytes, actions);
     }
 
-    fn schedule_ready(&mut self, now_ms: u64, os_available_bytes: &mut u64, actions: &mut Vec<Action>) {
+    fn schedule_ready(
+        &mut self,
+        now_ms: u64,
+        os_available_bytes: &mut u64,
+        actions: &mut Vec<Action>,
+    ) {
         let mut os = OsBudget::new(*os_available_bytes);
+        self.schedule_ready_with_os(now_ms, &mut os, actions);
+        *os_available_bytes = os.available;
+    }
+
+    fn schedule_ready_with_os(
+        &mut self,
+        now_ms: u64,
+        os: &mut OsBudget,
+        actions: &mut Vec<Action>,
+    ) {
         self.os_available_bytes = os.available;
         // Every round records again what memory blocks now.
         self.last_shortfall = None;
@@ -2372,7 +2765,7 @@ impl AdmissionEngine {
                     &target,
                     manual && !waiting,
                     now_ms,
-                    &mut os,
+                    os,
                     actions,
                 );
                 if load_res.is_err() && !self.any_evicting() {
@@ -2382,7 +2775,7 @@ impl AdmissionEngine {
                             head_ticket_id,
                             head_enqueued_ms,
                             now_ms,
-                            &mut os,
+                            os,
                             actions,
                         );
                     }
@@ -2403,14 +2796,13 @@ impl AdmissionEngine {
         // 2. Admit queued requests for already-Loaded, non-draining models.
         //    When a directed target is still waiting to load, do not let other models grab
         //    fresh lane headroom until the directed handoff starts loading.
-        self.admit_ready_queues(now_ms, &mut os, actions);
+        self.admit_ready_queues(now_ms, os, actions);
 
         if self.directed_target.is_some() && !self.any_evicting() && !self.any_draining() {
             self.directed_target = None;
         }
         if self.directed_target.is_some() {
             self.maybe_resume_snapshots(os.available);
-            *os_available_bytes = os.available;
             return;
         }
 
@@ -2444,7 +2836,7 @@ impl AdmissionEngine {
 
         for (head_enqueued_ms, head_ticket_id, model_id, is_manual) in waiting_cold {
             if self
-                .try_start_load(&model_id, is_manual, now_ms, &mut os, actions)
+                .try_start_load(&model_id, is_manual, now_ms, os, actions)
                 .is_ok()
             {
                 self.os_unsolvable_watch.remove(&model_id);
@@ -2460,13 +2852,12 @@ impl AdmissionEngine {
                     ticket_id,
                     head_enqueued_ms,
                     now_ms,
-                    &mut os,
+                    os,
                     actions,
                 );
             }
         }
         self.maybe_resume_snapshots(os.available);
-        *os_available_bytes = os.available;
     }
 
     fn handle_blocked_cold_model(
@@ -2590,7 +2981,17 @@ impl AdmissionEngine {
                 };
                 let ticket_id = front.ticket_id;
                 let lane_mem = front.lane_memory;
+                let enqueued_at_ms = front.enqueued_at_ms;
                 let aging_at_ms = front.aging_at_ms;
+                // Newer arrivals on the same model yield to older suspended lanes.
+                if let Some(oldest_suspended) = self
+                    .slots
+                    .get(&model_id)
+                    .and_then(ModelSlot::oldest_suspended_ms)
+                    && enqueued_at_ms > oldest_suspended
+                {
+                    break;
+                }
                 if !self.can_allocate_reclaiming(
                     lane_mem.wired,
                     lane_mem.peak,
@@ -2710,6 +3111,7 @@ impl AdmissionEngine {
                         generation,
                         memory: entry.lane_memory,
                         active_on_device: false,
+                        enqueued_at_ms: entry.enqueued_at_ms,
                     },
                 );
                 actions.push(Action::Admit(AdmittedGrant {
@@ -3832,5 +4234,536 @@ mod tests {
             serde_json::to_value(snap).unwrap()["estimated_wired_bytes"],
             expected
         );
+    }
+
+    #[test]
+    fn same_model_suspend_prioritizes_target_zeta_over_alphabetically_earlier_alpha() {
+        let gib = 1u64 << 30;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.alpha]
+            path = "/example/alpha"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.zeta]
+            path = "/example/zeta"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 3 * gib,
+                    policy_cap_bytes: 3 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let avail = 8 * gib;
+        let lane_1g = Memory { wired: gib, peak: gib };
+
+        // Load alpha (1 GiB weights) and zeta (1 GiB weights), total 2 GiB weights leaving 1 GiB for lanes.
+        let load_a = engine.request_manual_load("alpha", 1, avail).unwrap();
+        let Some(Action::StartLoad { generation: ga, op_id: oa, .. }) =
+            load_a.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected alpha load");
+        };
+        let _ = engine.on_load_complete("alpha", ga, oa, gib, gib, 2, 2, avail);
+
+        let load_z = engine.request_manual_load("zeta", 3, avail).unwrap();
+        let Some(Action::StartLoad { generation: gz, op_id: oz, .. }) =
+            load_z.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected zeta load");
+        };
+        let _ = engine.on_load_complete("zeta", gz, oz, gib, gib, 4, 4, avail);
+
+        // Admit active lane Z1 (1 GiB) on zeta, filling the 3 GiB cap.
+        let (_, z1_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "zeta".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_z1)) = z1_acts.into_iter().next() else {
+            panic!("expected Z1 admit");
+        };
+        engine.activate_grant(grant_z1.grant_id, 10, 10);
+
+        // Enqueue competing waiter on alphabetically earlier `alpha` (t=20) and `zeta` Z2 (t=25).
+        let (ticket_alpha, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 20,
+                },
+                20,
+                avail,
+            )
+            .unwrap();
+        let (ticket_z2, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "zeta".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 25,
+                },
+                25,
+                avail,
+            )
+            .unwrap();
+
+        // Suspend Z1 on zeta and run schedule_after_same_model_suspend("zeta", ...).
+        engine
+            .release_grant_for_suspend_deferred(grant_z1.grant_id, 1, 80, 80)
+            .unwrap();
+        let (admitted, actions) = engine.schedule_after_same_model_suspend("zeta", 80, avail);
+        assert!(admitted);
+        let admitted_tickets: Vec<u64> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Admit(g) => Some(g.ticket_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            admitted_tickets,
+            vec![ticket_z2],
+            "zeta head waiter must claim its own spilled capacity before alphabetically earlier alpha ({ticket_alpha})"
+        );
+    }
+
+    #[test]
+    fn same_model_suspend_unsatisfied_zeta_head_does_not_leak_capacity_to_alpha() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let half_gib = 512_u64 * 1024 * 1024;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.alpha]
+            path = "/example/alpha"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.zeta]
+            path = "/example/zeta"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 3 * gib,
+                    policy_cap_bytes: 3 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let avail = 8 * gib;
+        let lane_1g = Memory { wired: gib, peak: gib };
+        let lane_1_5g = Memory { wired: gib + half_gib, peak: gib + half_gib };
+
+        // Load alpha (1 GiB) and zeta (1 GiB), leaving 1 GiB for lanes.
+        let load_a = engine.request_manual_load("alpha", 1, avail).unwrap();
+        let Some(Action::StartLoad { generation: ga, op_id: oa, .. }) =
+            load_a.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected alpha load");
+        };
+        let _ = engine.on_load_complete("alpha", ga, oa, gib, gib, 2, 2, avail);
+
+        let load_z = engine.request_manual_load("zeta", 3, avail).unwrap();
+        let Some(Action::StartLoad { generation: gz, op_id: oz, .. }) =
+            load_z.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected zeta load");
+        };
+        let _ = engine.on_load_complete("zeta", gz, oz, gib, gib, 4, 4, avail);
+
+        // Admit active lane Z1 (1 GiB) on zeta.
+        let (_, z1_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "zeta".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_z1)) = z1_acts.into_iter().next() else {
+            panic!("expected Z1 admit");
+        };
+        engine.activate_grant(grant_z1.grant_id, 10, 10);
+
+        // Enqueue alpha (1 GiB) and zeta Z2 (1.5 GiB). Spilling Z1 frees 1 GiB, which is still
+        // not enough for Z2 (1.5 GiB), so alpha must NOT steal the freed 1 GiB and Z1 must be
+        // able to reclaim its own grant immediately.
+        let (_ticket_alpha, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 20,
+                },
+                20,
+                avail,
+            )
+            .unwrap();
+        let (_ticket_z2, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "zeta".to_owned(),
+                    lane_memory: lane_1_5g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 25,
+                },
+                25,
+                avail,
+            )
+            .unwrap();
+
+        engine
+            .release_grant_for_suspend_deferred(grant_z1.grant_id, 1, 80, 80)
+            .unwrap();
+        let (admitted, actions) = engine.schedule_after_same_model_suspend("zeta", 80, avail);
+        assert!(!admitted, "1.5 GiB Z2 must not fit in 1 GiB headroom");
+        assert!(
+            actions.iter().all(|a| !matches!(a, Action::Admit(_))),
+            "alpha must not steal zeta's spilled capacity when zeta head still does not fit"
+        );
+        let resumed = engine.try_admit_resume_bypassing_pressure("zeta", 1, lane_1g, 80, 80, avail);
+        assert!(
+            resumed.is_some(),
+            "zeta must be able to reclaim its own spilled lane immediately"
+        );
+    }
+
+    #[test]
+    fn same_model_suspend_preserves_os_budget_commitment_across_schedule_ready() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let half_gib = 512_u64 * 1024 * 1024;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.alpha]
+            path = "/example/alpha"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.zeta]
+            path = "/example/zeta"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 8 * gib,
+                    policy_cap_bytes: 8 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let lane_1g = Memory { wired: gib, peak: gib };
+
+        // Load alpha and zeta with plenty of OS headroom initially.
+        let load_a = engine.request_manual_load("alpha", 1, 8 * gib).unwrap();
+        let Some(Action::StartLoad { generation: ga, op_id: oa, .. }) =
+            load_a.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected alpha load");
+        };
+        let _ = engine.on_load_complete("alpha", ga, oa, gib, gib, 2, 2, 8 * gib);
+
+        let load_z = engine.request_manual_load("zeta", 3, 8 * gib).unwrap();
+        let Some(Action::StartLoad { generation: gz, op_id: oz, .. }) =
+            load_z.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected zeta load");
+        };
+        let _ = engine.on_load_complete("zeta", gz, oz, gib, gib, 4, 4, 8 * gib);
+
+        // Admit Z1 on zeta.
+        let (_, z1_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "zeta".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                8 * gib,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_z1)) = z1_acts.into_iter().next() else {
+            panic!("expected Z1 admit");
+        };
+        engine.activate_grant(grant_z1.grant_id, 10, 10);
+
+        // Under tight OS headroom (0.5 GiB), enqueue alpha (1 GiB) and zeta Z2 (1 GiB).
+        let (_ticket_alpha, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 20,
+                },
+                20,
+                half_gib,
+            )
+            .unwrap();
+        let (ticket_z2, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "zeta".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 25,
+                },
+                25,
+                half_gib,
+            )
+            .unwrap();
+
+        // Spill Z1: OS available rises to 1.5 GiB (enough for Z2 = 1 GiB, leaving 0.5 GiB).
+        // Inject a fixed 1.5 GiB HostMemory sampler so any resample inside schedule_ready_with_os
+        // would oversubscribe alpha (1 GiB) if OsBudget committed bytes were reset.
+        struct FixedHostMemory(u64);
+        impl HostMemory for FixedHostMemory {
+            fn release_device_cache(&mut self) -> Option<u64> {
+                Some(self.0)
+            }
+            fn reclaim_snapshots(&mut self, _need: u64) -> (u64, Option<u64>) {
+                (0, Some(self.0))
+            }
+            fn clear_snapshots(&mut self) -> (u64, Option<u64>) {
+                (0, Some(self.0))
+            }
+            fn pause_snapshots(&mut self, _paused: bool) {}
+        }
+        engine.set_host_memory(Box::new(FixedHostMemory(gib + half_gib)));
+        engine
+            .release_grant_for_suspend_deferred(grant_z1.grant_id, 1, 80, 80)
+            .unwrap();
+        let (admitted, actions) = engine.schedule_after_same_model_suspend("zeta", 80, gib + half_gib);
+        assert!(admitted);
+        let admitted_tickets: Vec<u64> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Admit(g) => Some(g.ticket_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(admitted_tickets, vec![ticket_z2]);
+    }
+
+    #[test]
+    fn unsatisfied_spill_suppression_does_not_cross_clear_between_two_pressured_models() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let half_gib = 512_u64 * 1024 * 1024;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.alpha]
+            path = "/example/alpha"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.beta]
+            path = "/example/beta"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 4 * gib,
+                    policy_cap_bytes: 4 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let avail = 8 * gib;
+        let lane_1g = Memory { wired: gib, peak: gib };
+        let lane_1_5g = Memory { wired: gib + half_gib, peak: gib + half_gib };
+
+        // Load alpha (1 GiB) and beta (1 GiB), leaving 2 GiB for lanes (1 GiB each).
+        let load_a = engine.request_manual_load("alpha", 1, avail).unwrap();
+        let Some(Action::StartLoad { generation: ga, op_id: oa, .. }) =
+            load_a.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected alpha load");
+        };
+        let _ = engine.on_load_complete("alpha", ga, oa, gib, gib, 2, 2, avail);
+
+        let load_b = engine.request_manual_load("beta", 3, avail).unwrap();
+        let Some(Action::StartLoad { generation: gb, op_id: ob, .. }) =
+            load_b.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected beta load");
+        };
+        let _ = engine.on_load_complete("beta", gb, ob, gib, gib, 4, 4, avail);
+
+        // Admit one active 1 GiB lane on alpha and one active 1 GiB lane on beta.
+        let (_, a1_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_a1)) = a1_acts.into_iter().next() else {
+            panic!("expected alpha active lane");
+        };
+        engine.activate_grant(grant_a1.grant_id, 10, 10);
+
+        let (_, b1_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "beta".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 11,
+                },
+                11,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_b1)) = b1_acts.into_iter().next() else {
+            panic!("expected beta active lane");
+        };
+        engine.activate_grant(grant_b1.grant_id, 11, 11);
+
+        // Enqueue a 1.5 GiB waiter on alpha and a 1.5 GiB waiter on beta.
+        let _ = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".to_owned(),
+                    lane_memory: lane_1_5g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 20,
+                },
+                20,
+                avail,
+            )
+            .unwrap();
+        let _ = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "beta".to_owned(),
+                    lane_memory: lane_1_5g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 21,
+                },
+                21,
+                avail,
+            )
+            .unwrap();
+        assert!(engine.has_same_model_pressured_waiter("alpha", 80, 50));
+        assert!(engine.has_same_model_pressured_waiter("beta", 80, 50));
+
+        // Alpha spills 1 GiB -> still < 1.5 GiB -> rolls back and marks unsatisfied.
+        engine
+            .release_grant_for_suspend_deferred(grant_a1.grant_id, 1, 80, 80)
+            .unwrap();
+        let (admitted_a, _) = engine.schedule_after_same_model_suspend("alpha", 80, avail);
+        assert!(!admitted_a);
+        assert!(engine
+            .try_admit_resume_bypassing_pressure("alpha", 1, lane_1g, 80, 80, avail)
+            .is_some());
+        engine.mark_unsatisfied_same_model_spill("alpha");
+        assert!(!engine.has_same_model_pressured_waiter("alpha", 81, 0));
+
+        // Beta spills 1 GiB -> still < 1.5 GiB -> rolls back and marks unsatisfied.
+        // Beta's temporary spill must NOT clear alpha's suppression marker.
+        engine
+            .release_grant_for_suspend_deferred(grant_b1.grant_id, 2, 81, 81)
+            .unwrap();
+        let (admitted_b, _) = engine.schedule_after_same_model_suspend("beta", 81, avail);
+        assert!(!admitted_b);
+        assert!(engine
+            .try_admit_resume_bypassing_pressure("beta", 2, lane_1g, 81, 81, avail)
+            .is_some());
+        engine.mark_unsatisfied_same_model_spill("beta");
+        assert!(
+            !engine.has_same_model_pressured_waiter("alpha", 82, 0),
+            "beta's temporary spill must not clear alpha's unsatisfied marker"
+        );
+        assert!(
+            !engine.has_same_model_pressured_waiter("beta", 82, 0),
+            "beta's own unsatisfied marker must remain active"
+        );
+
+        // Real net budget increase (L1 reclaim) clears both markers so both can retry.
+        engine.record_internal_l1_eviction_with_host_cache("alpha", half_gib, 0);
+        assert!(engine.has_same_model_pressured_waiter("alpha", 83, 0));
+        assert!(engine.has_same_model_pressured_waiter("beta", 83, 0));
     }
 }
