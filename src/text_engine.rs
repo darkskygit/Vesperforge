@@ -43,6 +43,7 @@ use std::{
 };
 
 use crate::{
+    context_store::BlockKey,
     grammar::{Constraint, TokenMask},
     precision::{self, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
@@ -50,8 +51,8 @@ use crate::{
     session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan, shared_prefix_boundary},
     text::{
         CohortOrder, CohortPrefill, CopyStep, DFlash2Step, DeepSeekCopyStep, MTP_VERIFY_ROWS, MtpStep,
-        OwnedVisionSpan, PrefillPause, PrefillUntil, SavepointId, StreamingWeights, TextError,
-        TextModel, TextSession,
+        OwnedVisionSpan, PrefillPause, PrefillUntil, SNAPSHOT_BLOCK, SavepointId, StreamingWeights,
+        TextError, TextModel, TextSession,
     },
     vision::{DecodedImageInput, ImageEmbedding, VisionEncoder},
 };
@@ -501,6 +502,8 @@ struct Lane {
     ragged: bool,
     /// The lane prefills in the long class.
     long: bool,
+    /// True after one `SnapshotFault` already restarted this lane from zero.
+    snapshot_restarted: bool,
 }
 
 impl Lane {
@@ -627,6 +630,7 @@ impl TextEngine {
             stalled: false,
             ragged: opened.ragged,
             long: false,
+            snapshot_restarted: false,
         });
         Ok((LaneId { slot: slot_id, generation: self.generation }, opened))
     }
@@ -1004,7 +1008,8 @@ impl TextEngine {
     }
 
     fn prefill_error(&mut self, slot: usize, error: TextError, events: &mut Vec<Event>) {
-        if error.is_snapshot_fault() {
+        if error.is_snapshot_fault() && !self.slot(slot).snapshot_restarted {
+            self.slot(slot).snapshot_restarted = true;
             match self.device.restart_snapshot_prefill(slot) {
                 Ok(()) => {
                     self.slot(slot).ragged = false;
@@ -1619,6 +1624,14 @@ impl Capture {
         Some(at) == self.anchor_at || (shared_prefix_boundary(at) && is_canonical_boundary())
     }
 
+    fn block_keys_for_range(&self, ragged: bool, start: usize, end: usize) -> Vec<BlockKey> {
+        if ragged {
+            self.ragged_chain.exported_keys_range(start, end)
+        } else {
+            self.canonical_chain.exported_keys_range(start, end)
+        }
+    }
+
     pub fn write_boundary(
         &mut self, session: &mut TextSession<'_>, prompt: &[u32], ragged: bool,
     ) -> Result<Option<[u8; 32]>, TextError> {
@@ -1653,6 +1666,16 @@ impl Capture {
             }
             stored
         };
+        if session.has_qsa_paging() && at.is_multiple_of(SNAPSHOT_BLOCK) {
+            let promoted = session.qsa_promoted_blocks();
+            let target = at / SNAPSHOT_BLOCK;
+            if target > promoted {
+                let keys = self.block_keys_for_range(ragged, promoted, target);
+                if keys.len() == target - promoted {
+                    let _ = session.promote_qsa_cold(&self.scope, at, &keys)?;
+                }
+            }
+        }
         Ok(tip.filter(|_| Some(at) == self.anchor_at).map(|key| key.0))
     }
 }
@@ -1661,10 +1684,17 @@ struct ModelLane<'m> {
     session: TextSession<'m>,
     prompt: Vec<u32>,
     capture: Option<Capture>,
+    live_qsa_paging_disabled: bool,
 }
 
 impl ModelLane<'_> {
     fn restart_prefill(&mut self) -> Result<(), TextError> {
+        if self.live_qsa_paging_disabled {
+            return Err(TextError::other(
+                "repeated snapshot fault after disabling live QSA paging".into(),
+            ));
+        }
+        self.live_qsa_paging_disabled = true;
         self.session.model().verify_streaming_weights()?;
         self.session.start_text_prefill(self.prompt.clone())?;
         if let Some(capture) = &mut self.capture {
@@ -2033,7 +2063,7 @@ impl Device for ModelDevice<'_> {
                 Some(Snapshots { scope, canonical, ragged, restored, .. }) => {
                     let mut canonical_prefix = 0;
                     if let Some((restored, from_ragged)) = restored {
-                        match restored.start(&mut session, open.prompt.clone()) {
+                        match restored.start_live_paged(&mut session, open.prompt.clone()) {
                             Ok(()) => {
                                 canonical_prefix = restored.canonical_prefix;
                                 opened = Opened { cached_tokens: restored.end, tip: Some(restored.tip.0), ragged: from_ragged };
@@ -2085,6 +2115,9 @@ impl Device for ModelDevice<'_> {
             session.start_multimodal_prefill(open.prompt.clone(), spans)?;
         } else if opened.cached_tokens == 0 {
             session.start_text_prefill(open.prompt.clone())?;
+            if let Some(ref cap) = capture {
+                session.maybe_enable_live_qsa_paging(&cap.scope, open.prompt.len())?;
+            }
         }
         if capture.is_some() {
             session.hold_snapshot_point();
@@ -2092,7 +2125,12 @@ impl Device for ModelDevice<'_> {
         if slot >= self.lanes.len() {
             self.lanes.resize_with(slot + 1, || None);
         }
-        self.lanes[slot] = Some(ModelLane { session, prompt: open.prompt, capture });
+        self.lanes[slot] = Some(ModelLane {
+            session,
+            prompt: open.prompt,
+            capture,
+            live_qsa_paging_disabled: false,
+        });
         Ok(opened)
     }
 
@@ -2508,6 +2546,7 @@ mod tests {
         /// The slot whose snapshot export finds changed weights.
         fail_capture: Option<usize>,
         snapshot_fault_at: Option<SnapshotFaultAt>,
+        persistent_snapshot_fault: bool,
         fail_snapshot_restart: bool,
         /// The slot whose cohort chunk fails once it reaches the cursor.
         fail_cohort: Option<(usize, usize)>,
@@ -2565,7 +2604,9 @@ mod tests {
 
         fn check_snapshot(&mut self, slot: usize, at: SnapshotFaultAt) -> Result<(), TextError> {
             if slot == 0 && self.snapshot_fault_at == Some(at) {
-                self.snapshot_fault_at = None;
+                if !self.persistent_snapshot_fault {
+                    self.snapshot_fault_at = None;
+                }
                 return Err(TextError::snapshot_fault("cold cell read failed".into()));
             }
             Ok(())
@@ -4102,6 +4143,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn repeated_snapshot_fault_fails_lane_instead_of_looping() {
+        let (mut engine, _) = engine_with(Fake {
+            snapshot_fault_at: Some(SnapshotFaultAt::Prefill),
+            persistent_snapshot_fault: true,
+            ..Fake::default()
+        });
+        let lane = engine
+            .admit(spec(300, 1, PrecisionMode::Exact, true, false))
+            .unwrap()
+            .0;
+
+        let mut events = Vec::new();
+        for _ in 0..8 {
+            if !engine.has_work() {
+                break;
+            }
+            events.extend(engine.tick());
+        }
+        assert!(!engine.has_work(), "lane must terminate after repeated snapshot fault");
+
+        let recovery: Vec<_> = events
+            .iter()
+            .filter(|event| match event {
+                Event::SnapshotMiss { lane: id } | Event::Failed { lane: id, .. } => *id == lane,
+                _ => false,
+            })
+            .collect();
+        assert!(
+            matches!(
+                recovery.as_slice(),
+                [Event::SnapshotMiss { .. }, Event::Failed { .. }]
+            ),
+            "expected exactly one restart followed by failure, got {recovery:?}"
+        );
     }
 
     #[test]

@@ -211,6 +211,13 @@ public:
     void clear() { frames_.clear(); }
     size_t depth() const { return frames_.size(); }
 
+    template<class Fn>
+    void for_each(Fn&& fn) const {
+        for (const auto& frame : frames_) {
+            fn(frame.snapshot);
+        }
+    }
+
 private:
     struct Frame {
         uint64_t id;

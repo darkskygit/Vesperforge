@@ -10162,7 +10162,48 @@ int vf_text_session_set_context_limit(void* handle, size_t new_limit, size_t con
     });
 }
 
+struct VfQsaPagedStats {
+    uint64_t fault_calls;
+    uint64_t fault_cells;
+    uint64_t hit_pages;
+    uint64_t evictions;
+    uint64_t pool_grows;
+    uint64_t promoted_pages;
+    uint64_t fault_ns;
+    uint64_t slot_capacity;
+    uint64_t allocated_bytes;
+    uint32_t paged_layers;
+    uint32_t _pad;
+};
+
+extern "C" void vf_text_session_qsa_paged_stats(const void* handle, VfQsaPagedStats* out_stats) noexcept;
+
 void vf_text_session_free(void* session) noexcept {
+    // Set VESPERFORGE_QSA_PAGED_STATS=1 to log aggregate QSA paging telemetry on session close.
+    static const bool log_stats = [] {
+        const char* env = std::getenv("VESPERFORGE_QSA_PAGED_STATS");
+        return env && std::strcmp(env, "1") == 0;
+    }();
+    if (session && log_stats) {
+        VfQsaPagedStats stats{};
+        vf_text_session_qsa_paged_stats(session, &stats);
+        if (stats.paged_layers > 0) {
+            std::fprintf(stderr,
+                         "qsa_paged_stats layers=%u slots=%llu alloc_bytes=%llu fault_calls=%llu "
+                         "fault_cells=%llu hit_pages=%llu evictions=%llu pool_grows=%llu "
+                         "promoted_pages=%llu fault_ns=%llu\n",
+                         stats.paged_layers,
+                         static_cast<unsigned long long>(stats.slot_capacity),
+                         static_cast<unsigned long long>(stats.allocated_bytes),
+                         static_cast<unsigned long long>(stats.fault_calls),
+                         static_cast<unsigned long long>(stats.fault_cells),
+                         static_cast<unsigned long long>(stats.hit_pages),
+                         static_cast<unsigned long long>(stats.evictions),
+                         static_cast<unsigned long long>(stats.pool_grows),
+                         static_cast<unsigned long long>(stats.promoted_pages),
+                         static_cast<unsigned long long>(stats.fault_ns));
+        }
+    }
     delete static_cast<vf::Session*>(session);
 }
 
@@ -13318,5 +13359,107 @@ extern "C" void vf_text_session_snapshot_abort(void* importer_handle) noexcept {
         }
     } else {
         importer->deepseek.reset();
+    }
+}
+
+extern "C" int vf_text_session_enable_qsa_paging(
+    void* handle, int physical_pages, vf::qsa_paged::FaultCellsFn fault, void* context,
+    void (*drop_context)(void*), char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        std::shared_ptr<void> owner;
+        if (drop_context) owner = std::shared_ptr<void>(context, drop_context);
+        if (!handle || (context && !drop_context) || !fault || !owner || physical_pages <= 0) {
+            throw std::invalid_argument("invalid QSA paging arguments");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        if (session.active_snapshot_importer || session.savepoints.depth() > 0) {
+            throw std::invalid_argument("cannot enable QSA paging on an active session");
+        }
+        if (session.deepseek || session.bailing || session.inkling2 || session.ernie55) {
+            throw std::invalid_argument("model does not support QSA paging");
+        }
+        auto layers = vf::snapshot::cold_layers(session);
+        if (layers.empty()) {
+            throw std::invalid_argument("session has no trunk QSA layers");
+        }
+        for (const auto* cache : layers) {
+            if (cache->kv_length != 0 || cache->paged || cache->keys || cache->values) {
+                throw std::invalid_argument("QSA paging requires an empty session");
+            }
+        }
+        std::vector<std::shared_ptr<vf::qsa_paged::Pool>> pools;
+        pools.reserve(layers.size());
+        for (size_t i = 0; i < layers.size(); ++i) {
+            pools.push_back(std::make_shared<vf::qsa_paged::Pool>(
+                physical_pages, 0, static_cast<uint32_t>(i), fault, owner));
+        }
+        for (size_t i = 0; i < layers.size(); ++i) {
+            layers[i]->paged = std::move(pools[i]);
+        }
+    });
+}
+
+extern "C" int vf_text_session_qsa_promote_cold(
+    void* handle, uint64_t cold_tokens, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || cold_tokens == 0 || cold_tokens % vf::snapshot::block_tokens != 0 ||
+            cold_tokens > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("invalid QSA cold promotion length");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        auto layers = vf::snapshot::cold_layers(session);
+        if (layers.empty()) {
+            throw std::invalid_argument("session has no trunk QSA layers");
+        }
+        const int target_tokens = static_cast<int>(cold_tokens);
+        if (session.savepoints.depth() > 0) {
+            int min_savepoint_len = std::numeric_limits<int>::max();
+            session.savepoints.for_each([&](const vf::SessionMark& mark) {
+                for (size_t i = 0; i < mark.layers.size() && i < session.layers.size(); ++i) {
+                    if (vf::snapshot::trunk_qsa(session, i)) {
+                        min_savepoint_len = std::min(min_savepoint_len, mark.layers[i].attention.kv.length);
+                    }
+                }
+            });
+            if (target_tokens > min_savepoint_len) {
+                throw std::invalid_argument("cannot promote QSA cold pages past an active savepoint");
+            }
+        }
+        const int new_cold_pages = target_tokens / vf::qsa_paged::page_rows;
+        for (const auto* cache : layers) {
+            if (!cache->paged) {
+                throw std::invalid_argument("QSA paging is not enabled on this session");
+            }
+            if (cache->kv_length < target_tokens) {
+                throw std::invalid_argument("cannot promote QSA cold pages past written tokens");
+            }
+            cache->paged->validate_promote_cold(new_cold_pages);
+        }
+        for (auto* cache : layers) {
+            cache->paged->promote_cold(new_cold_pages);
+        }
+    });
+}
+
+extern "C" void vf_text_session_qsa_paged_stats(const void* handle, VfQsaPagedStats* out_stats) noexcept {
+    if (!out_stats) return;
+    *out_stats = {};
+    if (!handle) return;
+    const auto& session = *static_cast<const vf::Session*>(handle);
+    for (size_t i = 0; i < session.layers.size(); ++i) {
+        if (!vf::snapshot::trunk_qsa(session, i)) continue;
+        const auto& paged = session.layers[i].attention.paged;
+        if (!paged) continue;
+        const auto& s = paged->stats();
+        out_stats->fault_calls += s.fault_calls;
+        out_stats->fault_cells += s.fault_cells;
+        out_stats->hit_pages += s.hit_pages;
+        out_stats->evictions += s.evictions;
+        out_stats->pool_grows += s.pool_grows;
+        out_stats->promoted_pages += s.promoted_pages;
+        out_stats->fault_ns += s.fault_ns;
+        out_stats->slot_capacity += static_cast<uint64_t>(paged->slot_capacity());
+        out_stats->allocated_bytes += static_cast<uint64_t>(paged->allocated_bytes());
+        ++out_stats->paged_layers;
     }
 }

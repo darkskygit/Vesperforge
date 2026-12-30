@@ -3,6 +3,7 @@
 #include "mlx/mlx.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -81,11 +82,21 @@ class Pool {
     }
 
 public:
+    struct Stats {
+        uint64_t fault_calls = 0;
+        uint64_t fault_cells = 0;
+        uint64_t hit_pages = 0;
+        uint64_t evictions = 0;
+        uint64_t pool_grows = 0;
+        uint64_t promoted_pages = 0;
+        uint64_t fault_ns = 0;
+    };
+
     Pool(int pages, int length, uint32_t layer, FaultCellsFn fault, std::shared_ptr<void> context)
         : keys(storage(capacity_rows(pages))), values(storage(capacity_rows(pages))),
           cold_pages_(std::max(length, 0) / page_rows), layer_(layer), fault_(fault), context_(std::move(context)),
           table_(cold_pages_, -1), slots_(pages) {
-        if (!fault || length <= 0 || length % page_rows != 0) {
+        if (!fault || length < 0 || length % page_rows != 0) {
             throw std::invalid_argument("invalid QSA cold prefix");
         }
     }
@@ -102,7 +113,30 @@ public:
     array values;
     int saved_capacity = 0;  // Logical capacity recorded by the snapshot.
 
+    const Stats& stats() const { return stats_; }
     int slot_capacity() const { return static_cast<int>(slots_.size()); }
+    size_t allocated_bytes() const { return slots_.size() * cell_bytes; }
+    int cold_pages() const { return cold_pages_; }
+
+    void validate_promote_cold(int new_cold_pages) const {
+        if (new_cold_pages < cold_pages_ || new_cold_pages % pages_per_block != 0 ||
+            new_cold_pages > static_cast<int>(table_.size())) {
+            throw std::invalid_argument("invalid QSA cold promotion");
+        }
+        for (int p = cold_pages_; p < new_cold_pages; ++p) {
+            const int slot = table_[p];
+            if (slot < 0 || slots_[slot].page != p || slots_[slot].written != page_rows) {
+                throw std::logic_error("QSA page is not resident or complete for cold promotion");
+            }
+        }
+    }
+
+    void promote_cold(int new_cold_pages) {
+        validate_promote_cold(new_cold_pages);
+        if (new_cold_pages == cold_pages_) return;
+        stats_.promoted_pages += static_cast<uint64_t>(new_cold_pages - cold_pages_);
+        cold_pages_ = new_cold_pages;
+    }
 
     bool fits(std::span<const int> sorted_pages) const {
         const auto cold = std::lower_bound(sorted_pages.begin(), sorted_pages.end(), cold_pages_) - sorted_pages.begin();
@@ -125,8 +159,11 @@ public:
     }
 
     // Rollback drops only appended pages. A slot retains its written watermark until reused.
-    void truncate(int length) {
-        const int end = std::max(cold_pages_, length / page_rows + (length % page_rows != 0));
+    void truncate(int new_length) {
+        if (new_length < cold_pages_ * page_rows) {
+            throw std::invalid_argument("cannot truncate QSA page pool into cold prefix");
+        }
+        const int end = new_length / page_rows + (new_length % page_rows != 0);
         for (int page = end; page < static_cast<int>(table_.size()); ++page) {
             if (const int slot = table_[page]; slot >= 0) {
                 slots_[slot].page = -1;
@@ -239,6 +276,7 @@ private:
         for (const int page : pages) {
             const int slot = physical_page(page);
             if (slot >= 0) {
+                if (!append) ++stats_.hit_pages;
                 fence |= append && slots_[slot].written > first_offset;
             } else {
                 if (!append) {
@@ -255,13 +293,20 @@ private:
 
         std::unique_ptr<CellBuffer[]> cells;
         if (!requests.empty()) {
+            const auto t0 = std::chrono::steady_clock::now();
             cells = std::make_unique_for_overwrite<CellBuffer[]>(requests.size());
             std::vector<uint8_t*> outputs;
             outputs.reserve(requests.size());
             for (size_t i = 0; i < requests.size(); ++i) outputs.push_back(cells[i].bytes);
-            if (!fault_(context_.get(), requests.data(), requests.size(), outputs.data())) {
+            const bool ok = fault_(context_.get(), requests.data(), requests.size(), outputs.data());
+            if (!ok) {
                 throw CellReadError();
             }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            stats_.fault_ns += static_cast<uint64_t>(std::max<int64_t>(0, elapsed));
+            ++stats_.fault_calls;
+            stats_.fault_cells += requests.size();
         }
 
         // Pin hits and the chosen victims during the bounded clock sweep.
@@ -301,16 +346,30 @@ private:
             keys = std::move(grown_keys);
             values = std::move(grown_values);
             for (size_t i = 0; i < extra; ++i) victims.push_back(static_cast<int>(capacity + i));
+            ++stats_.pool_grows;
             fence = false;
         }
         if (append && !pages.empty() && pages.back() >= static_cast<int>(table_.size())) {
             table_.resize(size_t(pages.back()) + 1, -1);
         }
-        if (fence) mx::synchronize();
+        if (fence) {
+            if (!requests.empty()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                mx::synchronize();
+                const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                stats_.fault_ns += static_cast<uint64_t>(std::max<int64_t>(0, elapsed));
+            } else {
+                mx::synchronize();
+            }
+        }
         for (size_t n = 0; n < victims.size(); ++n) {
             const int i = victims[n];
             auto& slot = slots_[i];
-            if (slot.page >= 0) table_[slot.page] = -1;
+            if (slot.page >= 0) {
+                table_[slot.page] = -1;
+                ++stats_.evictions;
+            }
             slot = {missing[n], 0, true, false};
             table_[slot.page] = i;
             if (!append) {
@@ -321,13 +380,14 @@ private:
         for (const int page : pages) slots_[table_[page]].used = true;
     }
 
-    const int cold_pages_;
+    int cold_pages_;
     const uint32_t layer_;
     const FaultCellsFn fault_;
     const std::shared_ptr<void> context_;
     std::vector<int> table_;
     std::vector<Slot> slots_;
     size_t clock_ = 0;
+    Stats stats_{};
 };
 
 } // namespace vf::qsa_paged

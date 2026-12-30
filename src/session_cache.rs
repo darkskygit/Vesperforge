@@ -20,7 +20,7 @@ use std::mem::MaybeUninit;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::context_store::key::PreparedKeyDomain;
 use crate::context_store::ring::{CaptureStatus, CaptureTicket, Enqueue, WriteBehindRing};
@@ -213,6 +213,8 @@ pub struct BlockChain {
     blocks: Vec<RecordId>,
     /// Lazily derived first-part keys of the anchors that end on each block.
     anchors: Vec<BlockKey>,
+    /// Exact block keys selected by the last `store_parts` call (canonical or hybrid ragged).
+    last_chain_keys: Vec<BlockKey>,
     /// Leading records of this prefill's export chain that a memory scope already stored.
     stored: usize,
     /// A memory scope evicted or could not fit a record of this prefill, so it stops capturing.
@@ -223,8 +225,21 @@ impl BlockChain {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.anchors.clear();
+        self.last_chain_keys.clear();
         self.stored = 0;
         self.abandoned = false;
+    }
+
+    pub(crate) fn exported_keys_range(&self, start: usize, end: usize) -> Vec<BlockKey> {
+        if start >= end || end > self.last_chain_keys.len() {
+            return Vec::new();
+        }
+        self.last_chain_keys[start..end].to_vec()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys_range(&self, start: usize, end: usize) -> Vec<BlockKey> {
+        self.exported_keys_range(start, end)
     }
 
     pub fn extend_to(&mut self, domain: &Domain, tokens: &[u32], end: usize) -> &[RecordId] {
@@ -281,6 +296,8 @@ pub struct SnapshotPlan {
     blocks: Vec<BlockKey>,
     /// The first part key of the anchor that ends on each block.
     anchors: Vec<BlockKey>,
+    /// Full prompt token count observed during `probe` / `probe_ragged`.
+    prompt_tokens: usize,
 }
 
 impl SnapshotPlan {
@@ -392,6 +409,35 @@ pub fn should_use_paged_restore(
     cold_kv_bytes > tight_budget
 }
 
+/// Decide whether a live QSA prefill of `projected_cold_kv_bytes` must enable on-disk paging.
+/// Never activates on non-disk scopes (`MemoryStore` or `NoContextStore`).
+pub fn should_use_paged_prefill(
+    disk_backed: bool,
+    env_override: Option<bool>,
+    projected_cold_kv_bytes: u64,
+    host_available: Option<u64>,
+    metal_headroom: Option<u64>,
+    reserved_inflight: u64,
+    host_reserve: u64,
+    metal_reserve: u64,
+) -> bool {
+    if !disk_backed || projected_cold_kv_bytes == 0 {
+        return false;
+    }
+    match env_override {
+        Some(false) => false,
+        Some(true) => true,
+        None => should_use_paged_restore(
+            projected_cold_kv_bytes,
+            host_available,
+            metal_headroom,
+            reserved_inflight,
+            host_reserve,
+            metal_reserve,
+        ),
+    }
+}
+
 /// Host bytes a resident restore may count on from a `(reclaimable, pressure)` sample.
 /// XNU warning or critical pressure leaves none.
 fn restore_host_available(sample: Option<(u64, u64)>) -> Option<u64> {
@@ -454,12 +500,12 @@ impl Restored {
     /// Read one block record on demand. Paged blocks expose only their hot region.
     pub fn read_block(&self, index: usize) -> Option<Arc<Payload>> {
         if let Some(provider) = &self.paging {
-            let lease = provider.leases.get(index)?;
+            let lease = provider.lease_at(index)?;
             match lease.read_hot() {
                 Ok(payload) => Some(Arc::new(payload)),
                 Err(error) => {
                     if CacheScope::damaged(&error) {
-                        self.scope.invalidate(lease);
+                        self.scope.invalidate(&lease);
                     }
                     None
                 }
@@ -475,13 +521,35 @@ impl Restored {
     }
 
     /// Restore the snapshot by streaming one block at a time and start a prefill of the rest.
+    /// Defaults to `live_promote = false` so callers that do not call `promote_qsa_cold`
+    /// keep full-suffix dirty-page slot budgeting.
     pub fn start(&self, session: &mut TextSession<'_>, tokens: Vec<u32>) -> Result<(), TextError> {
+        self.start_with_promotion(session, tokens, false)
+    }
+
+    /// Restore the snapshot for an engine lane that continuously promotes dirty QSA blocks to
+    /// disk cold storage on each chunk boundary, sizing the pool to the chunk working set.
+    pub fn start_live_paged(
+        &self,
+        session: &mut TextSession<'_>,
+        tokens: Vec<u32>,
+    ) -> Result<(), TextError> {
+        self.start_with_promotion(session, tokens, true)
+    }
+
+    fn start_with_promotion(
+        &self,
+        session: &mut TextSession<'_>,
+        tokens: Vec<u32>,
+        live_promote: bool,
+    ) -> Result<(), TextError> {
         session.start_text_prefill_snapshot(
             tokens,
             self.end,
             self.block_keys.len(),
             &self.anchor,
-            self.paging.clone(),
+            self.paging.as_ref().map(PagedFaultContext::fork_for_session),
+            live_promote,
             |index, stage| {
                 let payload = self.read_block(index).ok_or_else(|| {
                     TextError::other(format!("failed to read snapshot block {index}"))
@@ -496,18 +564,81 @@ impl Restored {
 #[derive(Clone)]
 pub(crate) struct PagedFaultContext {
     scope: CacheScope,
-    leases: Vec<BlockLease>,
+    leases: Arc<RwLock<Vec<BlockLease>>>,
     cells_per_block: usize,
 }
 
 impl PagedFaultContext {
+    pub(crate) fn new_live(scope: CacheScope, layers: usize) -> Self {
+        Self {
+            scope,
+            leases: Arc::new(RwLock::new(Vec::new())),
+            cells_per_block: layers * QSA_CELLS_PER_LAYER,
+        }
+    }
+
+    fn with_leases(scope: CacheScope, leases: Vec<BlockLease>, cells_per_block: usize) -> Self {
+        Self {
+            scope,
+            leases: Arc::new(RwLock::new(leases)),
+            cells_per_block,
+        }
+    }
+
     pub(crate) fn layers(&self) -> usize {
         self.cells_per_block / QSA_CELLS_PER_LAYER
     }
 
+    pub(crate) fn can_persist_cold_blocks(&self) -> bool {
+        self.scope.can_persist_cold_blocks()
+    }
+
+    /// Create an independent lease list copy so reusing one `Restored` handle across sessions
+    /// never shares mutable appended suffix leases.
+    pub(crate) fn fork_for_session(&self) -> Self {
+        let leases = self.leases.read().map(|guard| guard.clone()).unwrap_or_default();
+        Self {
+            scope: self.scope.clone(),
+            leases: Arc::new(RwLock::new(leases)),
+            cells_per_block: self.cells_per_block,
+        }
+    }
+
+    pub(crate) fn lease_at(&self, index: usize) -> Option<BlockLease> {
+        self.leases.read().ok()?.get(index).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lease_len(&self) -> usize {
+        self.leases.read().map_or(0, |guard| guard.len())
+    }
+
+    pub(crate) fn append_leases(&self, expected_start: usize, new_leases: Vec<BlockLease>) -> bool {
+        let Ok(mut guard) = self.leases.write() else {
+            return false;
+        };
+        if guard.len() != expected_start {
+            return false;
+        }
+        if new_leases.iter().any(|lease| lease.cell_count().ok() != Some(self.cells_per_block)) {
+            return false;
+        }
+        guard.extend(new_leases);
+        true
+    }
+
+    pub(crate) fn truncate_leases(&self, len: usize) {
+        if let Ok(mut guard) = self.leases.write() {
+            guard.truncate(len);
+        }
+    }
+
     fn read_into(&self, cells: &[SnapshotCell], outputs: Vec<&mut [MaybeUninit<u8>]>) -> bool {
+        let Ok(guard) = self.leases.read() else {
+            return false;
+        };
         let requests = cells.iter().map(|cell| {
-            let lease = self.leases.get(cell.block_index as usize)?;
+            let lease = guard.get(cell.block_index as usize)?;
             let index = cell.cell_index as usize;
             (index < self.cells_per_block).then_some(CellReadRequest { lease, index })
         }).collect::<Option<Vec<_>>>();
@@ -617,6 +748,107 @@ impl CacheScope {
             Records::Disk { ephemeral, .. } => ephemeral.as_ref().map_or(0, |store| Arc::as_ptr(store) as usize),
             Records::Memory { scope, .. } => *scope as usize,
         }
+    }
+
+    /// True when this scope writes to an on-disk `ContextStore` segment.
+    pub fn is_disk_backed(&self) -> bool {
+        matches!(self.records, Records::Disk { .. })
+    }
+
+    /// True when this scope can persist cold QSA blocks to on-disk segments.
+    /// Excludes `MemoryStore`, `read_only`, and `EphemeralColdPolicy::MemoryOnly` scopes
+    /// without locking the write-behind ring queue.
+    pub fn can_persist_cold_blocks(&self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        match &self.records {
+            Records::Disk { cache, ephemeral } => {
+                if let Some(store) = ephemeral
+                    && !store.persists_cold()
+                {
+                    return false;
+                }
+                cache.ring.capacity_bytes() > 0
+            }
+            Records::Memory { .. } => false,
+        }
+    }
+
+    /// Decide whether a live QSA prefill of `projected_cold_kv_bytes` should enable on-disk paging.
+    pub fn should_use_paged_prefill(&self, projected_cold_kv_bytes: u64) -> bool {
+        if !self.can_persist_cold_blocks() || projected_cold_kv_bytes == 0 {
+            return false;
+        }
+        let env_override = match std::env::var("VESPERFORGE_QSA_PAGED").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        };
+        if let Some(forced) = env_override {
+            return forced;
+        }
+        let host_available = restore_host_available(crate::bench_memory::live_memory_pressure());
+        let metal = crate::bench_memory::live_metal_headroom();
+        let rec = metal.map_or(0, |(_, rec)| rec);
+        let watermark = crate::engram_stream::low_watermark_bytes(rec);
+        let host_reserve = crate::load_policy::scaled_host_reserve(rec).max(watermark);
+        let metal_headroom = metal.map(|(used, recommended)| recommended.saturating_sub(used));
+        let inflight = INFLIGHT_RESIDENT_RESTORE_BYTES.load(std::sync::atomic::Ordering::Acquire);
+        should_use_paged_prefill(
+            true,
+            None,
+            projected_cold_kv_bytes,
+            host_available,
+            metal_headroom,
+            inflight,
+            host_reserve,
+            watermark,
+        )
+    }
+
+    /// Acquire durable leases for the longest already-persisted contiguous prefix of `keys`
+    /// without blocking on the write-behind ring.
+    pub fn try_lease_contiguous_prefix(&self, keys: &[BlockKey]) -> Vec<BlockLease> {
+        if !self.can_persist_cold_blocks() {
+            return Vec::new();
+        }
+        let mut leased = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let Some(lease) = self.lease(key) else {
+                break;
+            };
+            leased.push(lease);
+        }
+        leased
+    }
+
+    /// Lease persisted blocks for cold promotion.
+    /// In online non-blocking mode (`!self.wait_for_ring`), never waits on the ring and returns
+    /// only the contiguous prefix already persisted on disk. In offline mode (`self.wait_for_ring`),
+    /// drains the ring only when some keys are not yet persisted.
+    pub fn flush_and_lease_blocks(&self, keys: &[BlockKey]) -> Option<Vec<BlockLease>> {
+        if !self.can_persist_cold_blocks() {
+            return None;
+        }
+        if keys.is_empty() {
+            return Some(Vec::new());
+        }
+        let leased = self.try_lease_contiguous_prefix(keys);
+        if leased.len() == keys.len() {
+            return Some(leased);
+        }
+        if !self.wait_for_ring {
+            return (!leased.is_empty()).then_some(leased);
+        }
+        let Records::Disk { cache, .. } = &self.records else {
+            return None;
+        };
+        let capacity = usize::try_from(cache.ring.capacity_bytes()).ok()?;
+        if !cache.ring.wait_for_space(capacity) {
+            return None;
+        }
+        keys.iter().map(|&key| self.lease(key)).collect()
     }
 
     /// Pin an indexed block for hot and cell reads in this request's scope.
@@ -829,6 +1061,7 @@ impl CacheScope {
             parent,
             blocks: chain.blocks[..n].iter().map(|block| block.key).collect(),
             anchors,
+            prompt_tokens: tokens.len().max(end),
         };
         // A hit is about to be used. Admission may reclaim records before the load.
         self.refresh(&plan.keys());
@@ -925,6 +1158,7 @@ impl CacheScope {
             parent,
             blocks,
             anchors,
+            prompt_tokens: tokens.len().max(end),
         };
         // A hit is about to be used. Admission may reclaim records before the load.
         self.refresh(&plan.keys());
@@ -948,16 +1182,32 @@ impl CacheScope {
     /// Read the anchor and prepare a streaming handle for a snapshot previously located with
     /// [`probe`] or [`probe_ragged`].
     pub fn load(&self, plan: &SnapshotPlan) -> Option<Restored> {
+        self.load_for_prompt(plan, plan.prompt_tokens)
+    }
+
+    /// Read the anchor and prepare a streaming handle while sizing paging admission against
+    /// `total_prompt_tokens` so short prefix hits on long prompts enter paged mode immediately.
+    pub fn load_for_prompt(&self, plan: &SnapshotPlan, total_prompt_tokens: usize) -> Option<Restored> {
         // Set VESPERFORGE_QSA_PAGED=0 or 1 to force resident or paged restore.
         let paged = match std::env::var("VESPERFORGE_QSA_PAGED").as_deref() {
             Ok("0") => Some(false),
             Ok("1") => Some(true),
             _ => None,
         };
-        self.load_with_paging(plan, paged)
+        self.load_with_paging_for_prompt(plan, paged, total_prompt_tokens)
     }
 
+    #[cfg(test)]
     fn load_with_paging(&self, plan: &SnapshotPlan, paged: Option<bool>) -> Option<Restored> {
+        self.load_with_paging_for_prompt(plan, paged, plan.prompt_tokens)
+    }
+
+    fn load_with_paging_for_prompt(
+        &self,
+        plan: &SnapshotPlan,
+        paged: Option<bool>,
+        total_prompt_tokens: usize,
+    ) -> Option<Restored> {
         let anchor = self.read_anchor(&plan.domain, plan.parent, plan.end)?;
         let mut resident_guard = None;
         let paging = if paged != Some(false) {
@@ -969,10 +1219,16 @@ impl CacheScope {
             if !pageable {
                 None
             } else if paged == Some(true) {
-                Some(PagedFaultContext { scope: self.clone(), leases, cells_per_block })
+                Some(PagedFaultContext::with_leases(self.clone(), leases, cells_per_block))
             } else {
-                let cold_kv_bytes =
-                    plan.blocks.len() as u64 * cells_per_block as u64 * CELL_BYTES as u64;
+                let prefix_blocks = plan.blocks.len() as u64;
+                let total_blocks = if self.can_persist_cold_blocks() {
+                    ((total_prompt_tokens / SNAPSHOT_BLOCK) as u64).max(prefix_blocks)
+                } else {
+                    prefix_blocks
+                };
+                let projected_cold_kv_bytes =
+                    total_blocks * cells_per_block as u64 * CELL_BYTES as u64;
                 let host_available = restore_host_available(crate::bench_memory::live_memory_pressure());
                 let metal = crate::bench_memory::live_metal_headroom();
                 let rec = metal.map_or(0, |(_, rec)| rec);
@@ -981,7 +1237,7 @@ impl CacheScope {
                 let metal_headroom = metal.map(|(used, recommended)| recommended.saturating_sub(used));
                 if try_reserve_resident_bytes(
                     &INFLIGHT_RESIDENT_RESTORE_BYTES,
-                    cold_kv_bytes,
+                    projected_cold_kv_bytes,
                     host_available,
                     metal_headroom,
                     host_reserve,
@@ -989,11 +1245,11 @@ impl CacheScope {
                 ) {
                     resident_guard = Some(ResidentRestoreGuard {
                         counter: &INFLIGHT_RESIDENT_RESTORE_BYTES,
-                        bytes: cold_kv_bytes,
+                        bytes: projected_cold_kv_bytes,
                     });
                     None
                 } else {
-                    Some(PagedFaultContext { scope: self.clone(), leases, cells_per_block })
+                    Some(PagedFaultContext::with_leases(self.clone(), leases, cells_per_block))
                 }
             }
         } else {
@@ -1119,9 +1375,19 @@ impl CacheScope {
         let _capture = match &self.records {
             Records::Disk { cache, .. } => match cache.store.try_capture() {
                 Some(guard) => Some(guard),
-                None => return Ok(None),
+                None => {
+                    if let Some(chain) = domain_chain {
+                        chain.last_chain_keys.clear();
+                    }
+                    return Ok(None);
+                }
             },
-            Records::Memory { store, .. } if store.paused() => return Ok(None),
+            Records::Memory { store, .. } if store.paused() => {
+                if let Some(chain) = domain_chain {
+                    chain.last_chain_keys.clear();
+                }
+                return Ok(None);
+            }
             Records::Memory { .. } => None,
         };
         let mut fault = None;
@@ -1198,6 +1464,7 @@ impl CacheScope {
             Some(chain) => chain,
             None => &mut local_ragged,
         };
+        state.last_chain_keys.clear();
         let memory = matches!(self.records, Records::Memory { .. });
         if memory && state.abandoned {
             return None;
@@ -1309,6 +1576,9 @@ impl CacheScope {
             .map(|block| block.end)
             .collect();
         let chain_len = chain.len();
+        if !memory {
+            state.last_chain_keys = chain.iter().map(|block| block.key).collect();
+        }
         let done;
         let outcome = if !anchor {
             if missing.is_empty() {
@@ -1990,7 +2260,7 @@ mod tests {
         assert!(!fault());
         assert!(scope.lease(plan.blocks[0]).is_none());
         assert!(scope.lease(plan.blocks[1]).is_some());
-        assert_eq!(provider.leases[0].read_hot().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(provider.lease_at(0).unwrap().read_hot().unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(scope.load_with_paging(&plan, Some(true)).is_none());
 
         // An invalidated lease must not remove the replacement under the same key.
@@ -1999,7 +2269,7 @@ mod tests {
             sink(SnapshotRecord::Block { end: 256, bytes: &records[0], cells })
                 && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
         }).unwrap();
-        scope.invalidate(&provider.leases[0]);
+        scope.invalidate(&provider.lease_at(0).unwrap());
         drop(resident);
         drop(paged);
         drop(scope);
@@ -3501,5 +3771,516 @@ mod tests {
         assert!(!mem_chain.abandoned);
         assert_eq!(alt_ends, vec![(SNAPSHOT_BLOCK * 2) as u64, (SNAPSHOT_BLOCK * 3) as u64]);
         assert_eq!(mem_chain.stored, 3);
+    }
+
+    fn make_paged_block_payload(block_idx: usize, cells_per_block: usize) -> Vec<u8> {
+        // Hot header aligned to PAGE_BYTES + `cells_per_block` deterministic 64 KiB cells.
+        let hot_len = crate::context_store::segment::PAGE_BYTES;
+        let mut payload = vec![0u8; hot_len + cells_per_block * CELL_BYTES];
+        payload[..8].copy_from_slice(&(block_idx as u64).to_le_bytes());
+        for cell in 0..cells_per_block {
+            let start = hot_len + cell * CELL_BYTES;
+            let tag = ((block_idx * 31 + cell * 7 + 1) & 0xff) as u8;
+            payload[start..start + CELL_BYTES].fill(tag);
+            payload[start..start + 8].copy_from_slice(&(block_idx as u64).to_le_bytes());
+            payload[start + 8..start + 16].copy_from_slice(&(cell as u64).to_le_bytes());
+        }
+        payload
+    }
+
+    #[test]
+    fn qsa_paged_live_prefill_promote_and_evict_bit_exact() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-qsa-live-prefill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(Arc::clone(&cache)).waiting_for_ring();
+        assert!(scope.is_disk_backed());
+
+        let layers = 2;
+        let cells_per_block = layers * QSA_CELLS_PER_LAYER;
+        let total_blocks = 16; // 4096 tokens = 128 pages/layer
+        let domain = Domain::new([0x41; 32], b"qsa-live-prefill".to_vec());
+        let tokens: Vec<u32> = (0..(SNAPSHOT_BLOCK * total_blocks)).map(|i| i as u32 + 10).collect();
+        let mut chain = BlockChain::default();
+        let live_ctx = PagedFaultContext::new_live(scope.clone(), layers);
+        let mut payloads = Vec::with_capacity(total_blocks);
+        for b in 0..total_blocks {
+            payloads.push(make_paged_block_payload(b, cells_per_block));
+        }
+
+        // Write 512 tokens (2 blocks) per chunk, flush to .seg, lease, and append to live context.
+        let mut promoted = 0usize;
+        for chunk_blocks in (2..=total_blocks).step_by(2) {
+            let end = chunk_blocks * SNAPSHOT_BLOCK;
+            let stored = scope.store_parts(
+                &domain,
+                Some(&mut chain),
+                None,
+                &tokens,
+                end,
+                false,
+                |ends, sink| {
+                    ends.iter().all(|&block_end| {
+                        let idx = block_end as usize / SNAPSHOT_BLOCK - 1;
+                        sink(SnapshotRecord::Block {
+                            end: block_end as usize,
+                            bytes: &payloads[idx],
+                            cells: cells_per_block,
+                        })
+                    })
+                },
+            );
+            assert!(stored.is_some());
+            let keys = chain.keys_range(promoted, chunk_blocks);
+            let leases = scope
+                .flush_and_lease_blocks(&keys)
+                .expect("flushed blocks must be leasable from disk segment");
+            assert_eq!(leases.len(), 2);
+            assert!(live_ctx.append_leases(promoted, leases));
+            promoted = chunk_blocks;
+            assert_eq!(live_ctx.lease_len(), promoted);
+        }
+
+        // Fault back early blocks (0..8) and late blocks (8..16) via FFI callback and verify 0-ULP bytes.
+        let ctx_ptr = (&live_ctx as *const PagedFaultContext).cast_mut().cast();
+        for block_idx in [0u32, 3, 7, 8, 15] {
+            let reqs = [
+                SnapshotCell { block_index: block_idx, cell_index: 0 },
+                SnapshotCell { block_index: block_idx, cell_index: (cells_per_block - 1) as u32 },
+            ];
+            let mut buf0 = vec![0u8; CELL_BYTES];
+            let mut buf1 = vec![0u8; CELL_BYTES];
+            let outs = [buf0.as_mut_ptr(), buf1.as_mut_ptr()];
+            let ok = unsafe { fault_snapshot_cells(ctx_ptr, reqs.as_ptr(), reqs.len(), outs.as_ptr()) };
+            assert!(ok, "fault_snapshot_cells failed for block {block_idx}");
+            let expected = &payloads[block_idx as usize];
+            let hot_len = expected.len() - cells_per_block * CELL_BYTES;
+            assert_eq!(&buf0[..], &expected[hot_len..hot_len + CELL_BYTES]);
+            let last_off = hot_len + (cells_per_block - 1) * CELL_BYTES;
+            assert_eq!(&buf1[..], &expected[last_off..last_off + CELL_BYTES]);
+        }
+
+        drop(live_ctx);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qsa_paged_post_restore_dirty_promote() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-qsa-post-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(Arc::clone(&cache)).waiting_for_ring();
+
+        let layers = 2;
+        let cells_per_block = layers * QSA_CELLS_PER_LAYER;
+        let base_blocks = 4; // 1024 tokens
+        let total_blocks = 12; // +2048 dirty tokens
+        let domain = Domain::new([0x42; 32], b"qsa-post-restore".to_vec());
+        let tokens: Vec<u32> = (0..(SNAPSHOT_BLOCK * total_blocks)).map(|i| i as u32 + 100).collect();
+        let payloads: Vec<Vec<u8>> = (0..total_blocks)
+            .map(|b| make_paged_block_payload(b, cells_per_block))
+            .collect();
+
+        // Store initial 4-block snapshot with anchor and flush.
+        let mut chain = BlockChain::default();
+        let base_tip = scope.store_parts(
+            &domain,
+            Some(&mut chain),
+            None,
+            &tokens,
+            base_blocks * SNAPSHOT_BLOCK,
+            true,
+            |ends, sink| {
+                ends.iter().all(|&block_end| {
+                    let idx = block_end as usize / SNAPSHOT_BLOCK - 1;
+                    sink(SnapshotRecord::Block {
+                        end: block_end as usize,
+                        bytes: &payloads[idx],
+                        cells: cells_per_block,
+                    })
+                }) && sink(SnapshotRecord::Anchor {
+                    end: base_blocks * SNAPSHOT_BLOCK,
+                    bytes: b"anchor-base",
+                })
+            },
+        );
+        assert!(base_tip.is_some());
+        let ring = cache.ring();
+        assert!(ring.wait_for_space(ring.capacity_bytes() as usize));
+
+        let plan = scope
+            .probe(&domain, &tokens, &[base_blocks * SNAPSHOT_BLOCK])
+            .expect("base snapshot must be found");
+        let restored = scope
+            .load_with_paging(&plan, Some(true))
+            .expect("base snapshot must load in paged mode");
+        let ctx = restored.paging.clone().expect("paged context must be present");
+        assert_eq!(ctx.lease_len(), base_blocks);
+
+        // Append 8 more blocks (2048 tokens) and promote dynamically.
+        let mut promoted = base_blocks;
+        for chunk_blocks in (base_blocks + 2..=total_blocks).step_by(2) {
+            let end = chunk_blocks * SNAPSHOT_BLOCK;
+            let stored = scope.store_parts(
+                &domain,
+                Some(&mut chain),
+                None,
+                &tokens,
+                end,
+                false,
+                |ends, sink| {
+                    ends.iter().all(|&block_end| {
+                        let idx = block_end as usize / SNAPSHOT_BLOCK - 1;
+                        sink(SnapshotRecord::Block {
+                            end: block_end as usize,
+                            bytes: &payloads[idx],
+                            cells: cells_per_block,
+                        })
+                    })
+                },
+            );
+            assert!(stored.is_some());
+            let keys = chain.keys_range(promoted, chunk_blocks);
+            let leases = scope.flush_and_lease_blocks(&keys).expect("new blocks must flush and lease");
+            assert!(ctx.append_leases(promoted, leases));
+            promoted = chunk_blocks;
+        }
+        assert_eq!(ctx.lease_len(), total_blocks);
+
+        // Verify both restored prefix (block 1) and newly promoted tail (block 11) read bit-exact.
+        let ctx_ptr = (&ctx as *const PagedFaultContext).cast_mut().cast();
+        for block_idx in [1u32, 3, 4, 11] {
+            let req = SnapshotCell { block_index: block_idx, cell_index: 5 };
+            let mut buf = vec![0u8; CELL_BYTES];
+            let out = buf.as_mut_ptr();
+            let ok = unsafe { fault_snapshot_cells(ctx_ptr, &req, 1, &out) };
+            assert!(ok);
+            let expected = &payloads[block_idx as usize];
+            let hot_len = expected.len() - cells_per_block * CELL_BYTES;
+            let off = hot_len + 5 * CELL_BYTES;
+            assert_eq!(&buf[..], &expected[off..off + CELL_BYTES]);
+        }
+
+        drop(ctx);
+        drop(restored);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qsa_paged_lease_failure_and_admission_guards() {
+        const GIB: u64 = 1 << 30;
+        // Ample-memory (>64G) host must never activate paged prefill by default.
+        assert!(!should_use_paged_prefill(
+            true,
+            None,
+            4 * GIB,
+            Some(128 * GIB),
+            Some(128 * GIB),
+            0,
+            16 * GIB,
+            16 * GIB,
+        ));
+        // Tight-memory host activates paged prefill when projected cold KV exceeds budget.
+        assert!(should_use_paged_prefill(
+            true,
+            None,
+            8 * GIB,
+            Some(20 * GIB),
+            Some(20 * GIB),
+            0,
+            16 * GIB,
+            16 * GIB,
+        ));
+        // Explicit env overrides work on disk-backed scopes, but never on non-disk scopes.
+        assert!(should_use_paged_prefill(true, Some(true), 64 * 1024, Some(256 * GIB), Some(256 * GIB), 0, 16 * GIB, 16 * GIB));
+        assert!(!should_use_paged_prefill(true, Some(false), 64 * GIB, Some(8 * GIB), Some(8 * GIB), 0, 16 * GIB, 16 * GIB));
+        assert!(!should_use_paged_prefill(false, Some(true), 64 * GIB, Some(8 * GIB), Some(8 * GIB), 0, 16 * GIB, 16 * GIB));
+
+        // MemoryStore scope is never disk-backed and never flushes/leases for live paging.
+        let mem_scope = CacheScope::memory(MemoryStore::new(1 << 20));
+        assert!(!mem_scope.is_disk_backed());
+        assert!(mem_scope.flush_and_lease_blocks(&[BlockKey([1; 32])]).is_none());
+
+        // Missing block key on disk scope returns None without advancing leases.
+        let dir = std::env::temp_dir().join(format!(
+            "vf-qsa-lease-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let disk_scope = CacheScope::durable(Arc::clone(&cache));
+        assert!(disk_scope.is_disk_backed());
+        assert!(disk_scope.flush_and_lease_blocks(&[BlockKey([0x99; 32])]).is_none());
+
+        let ctx = PagedFaultContext::new_live(disk_scope.clone(), 2);
+        assert!(!ctx.append_leases(1, Vec::new())); // Continuity guard rejects gap.
+        assert_eq!(ctx.lease_len(), 0);
+
+        drop(ctx);
+        drop(disk_scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qsa_paged_nonblocking_online_prefix_and_memory_only_guard() {
+        use crate::context_store::EphemeralColdPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vf-qsa-nonblock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let online_scope = CacheScope::durable(Arc::clone(&cache));
+        assert!(online_scope.can_persist_cold_blocks());
+
+        // Ephemeral MemoryOnly scope is disk-typed but must NEVER be treated as persistable.
+        let mem_only = Arc::new(cache.store().ephemeral(EphemeralColdPolicy::MemoryOnly).unwrap());
+        let mem_only_scope = CacheScope::ephemeral(Arc::clone(&cache), mem_only);
+        assert!(mem_only_scope.is_disk_backed());
+        assert!(!mem_only_scope.can_persist_cold_blocks());
+        assert!(!mem_only_scope.should_use_paged_prefill(1 << 30));
+        assert!(mem_only_scope.flush_and_lease_blocks(&[BlockKey([0x55; 32])]).is_none());
+
+        // Store block 0 and let it become durable on disk.
+        let layers = 2;
+        let cells_per_block = layers * QSA_CELLS_PER_LAYER;
+        let domain = Domain::new([0x51; 32], b"qsa-nonblock".to_vec());
+        let tokens: Vec<u32> = (0..(SNAPSHOT_BLOCK * 2)).map(|i| i as u32 + 1).collect();
+        let p0 = make_paged_block_payload(0, cells_per_block);
+        let p1 = make_paged_block_payload(1, cells_per_block);
+        let mut chain = BlockChain::default();
+
+        assert!(
+            online_scope
+                .store_parts(&domain, Some(&mut chain), None, &tokens, SNAPSHOT_BLOCK, false, |ends, sink| {
+                    ends == [SNAPSHOT_BLOCK as u64]
+                        && sink(SnapshotRecord::Block { end: SNAPSHOT_BLOCK, bytes: &p0, cells: cells_per_block })
+                })
+                .is_some()
+        );
+        assert!(cache.ring().wait_for_space(cache.ring().capacity_bytes() as usize));
+
+        // Pause the next disk write so block 1 stays in-flight in the ring.
+        let gate = cache.store().pause_next_write();
+        assert!(
+            online_scope
+                .store_parts(&domain, Some(&mut chain), None, &tokens, SNAPSHOT_BLOCK * 2, false, |ends, sink| {
+                    ends == [(SNAPSHOT_BLOCK * 2) as u64]
+                        && sink(SnapshotRecord::Block {
+                            end: SNAPSHOT_BLOCK * 2,
+                            bytes: &p1,
+                            cells: cells_per_block,
+                        })
+                })
+                .is_some()
+        );
+        let keys = chain.exported_keys_range(0, 2);
+        assert_eq!(keys.len(), 2);
+        // Wait for the writer to enter `write_batch` and pause on the barrier.
+        gate.wait();
+
+        // Online scope (!wait_for_ring) must NOT block on the paused writer and returns only prefix [block 0].
+        let partial = online_scope
+            .flush_and_lease_blocks(&keys)
+            .expect("already-durable prefix block 0 must lease without blocking");
+        assert_eq!(partial.len(), 1);
+
+        // Resume the disk writer and drain; block 1 is now leasable.
+        gate.wait();
+        assert!(cache.ring().wait_for_space(cache.ring().capacity_bytes() as usize));
+        let rest = online_scope
+            .flush_and_lease_blocks(&keys[1..])
+            .expect("block 1 must lease once durable");
+        assert_eq!(rest.len(), 1);
+
+        // Verify fork_for_session isolates mutable suffix leases across sessions.
+        let base_ctx = PagedFaultContext::with_leases(online_scope.clone(), partial, cells_per_block);
+        let fork_a = base_ctx.fork_for_session();
+        let fork_b = base_ctx.fork_for_session();
+        assert!(fork_a.append_leases(1, rest.clone()));
+        assert_eq!(fork_a.lease_len(), 2);
+        assert_eq!(fork_b.lease_len(), 1);
+        assert_eq!(base_ctx.lease_len(), 1);
+        assert!(fork_b.append_leases(1, rest));
+        assert_eq!(fork_b.lease_len(), 2);
+
+        drop(fork_a);
+        drop(fork_b);
+        drop(base_ctx);
+        drop(mem_only_scope);
+        drop(online_scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qsa_paged_short_prefix_hit_on_long_prompt_tracks_full_prompt_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-qsa-short-prefix-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(Arc::clone(&cache)).waiting_for_ring();
+
+        let layers = 2;
+        let cells_per_block = layers * QSA_CELLS_PER_LAYER;
+        let prefix_tokens = 4096; // 16 blocks
+        let total_tokens = 262_144; // 1024 blocks
+        let domain = Domain::new([0x52; 32], b"qsa-short-prefix".to_vec());
+        let tokens: Vec<u32> = (0..total_tokens).map(|i| (i % 1000) as u32 + 1).collect();
+        let payloads: Vec<Vec<u8>> = (0..(prefix_tokens / SNAPSHOT_BLOCK))
+            .map(|b| make_paged_block_payload(b, cells_per_block))
+            .collect();
+
+        let mut chain = BlockChain::default();
+        assert!(
+            scope
+                .store_parts(&domain, Some(&mut chain), None, &tokens, prefix_tokens, true, |ends, sink| {
+                    ends.iter().all(|&end| {
+                        let idx = end as usize / SNAPSHOT_BLOCK - 1;
+                        sink(SnapshotRecord::Block {
+                            end: end as usize,
+                            bytes: &payloads[idx],
+                            cells: cells_per_block,
+                        })
+                    }) && sink(SnapshotRecord::Anchor { end: prefix_tokens, bytes: b"anc-4k" })
+                })
+                .is_some()
+        );
+        assert!(cache.ring().wait_for_space(cache.ring().capacity_bytes() as usize));
+
+        // Probe with the full 262K prompt; plan must record prompt_tokens == 262_144.
+        let plan = scope
+            .probe(&domain, &tokens, &[prefix_tokens])
+            .expect("4K prefix must hit");
+        assert_eq!(plan.end, prefix_tokens);
+        assert_eq!(plan.prompt_tokens, total_tokens);
+
+        // With 12 QSA layers, 4K prefix is 96 MiB (fits 4 GiB tight budget) whereas 262K total is 6 GiB (exceeds it).
+        const GIB: u64 = 1 << 30;
+        let prefix_bytes = (prefix_tokens / SNAPSHOT_BLOCK) as u64 * (12 * QSA_CELLS_PER_LAYER) as u64 * CELL_BYTES as u64;
+        let full_bytes = (total_tokens / SNAPSHOT_BLOCK) as u64 * (12 * QSA_CELLS_PER_LAYER) as u64 * CELL_BYTES as u64;
+        assert!(!should_use_paged_restore(prefix_bytes, Some(20 * GIB), Some(20 * GIB), 0, 16 * GIB, 16 * GIB));
+        assert!(should_use_paged_restore(full_bytes, Some(20 * GIB), Some(20 * GIB), 0, 16 * GIB, 16 * GIB));
+
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qsa_paged_partial_enqueue_still_promotes_durable_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-qsa-partial-enqueue-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let online_scope = CacheScope::durable(Arc::clone(&cache));
+
+        let layers = 2;
+        let cells_per_block = layers * QSA_CELLS_PER_LAYER;
+        let domain = Domain::new([0x53; 32], b"qsa-partial".to_vec());
+        let tokens: Vec<u32> = (0..(SNAPSHOT_BLOCK * 4)).map(|i| i as u32 + 1).collect();
+        let payloads: Vec<Vec<u8>> = (0..4)
+            .map(|b| make_paged_block_payload(b, cells_per_block))
+            .collect();
+        let mut chain = BlockChain::default();
+
+        // Enqueue blocks 0..3, then simulate block 3 failing to enqueue so store_parts returns None.
+        let tip = online_scope.store_parts(
+            &domain,
+            Some(&mut chain),
+            None,
+            &tokens,
+            SNAPSHOT_BLOCK * 4,
+            false,
+            |ends, sink| {
+                assert_eq!(ends.len(), 4);
+                for &end in &ends[..3] {
+                    let idx = end as usize / SNAPSHOT_BLOCK - 1;
+                    assert!(sink(SnapshotRecord::Block {
+                        end: end as usize,
+                        bytes: &payloads[idx],
+                        cells: cells_per_block,
+                    }));
+                }
+                false
+            },
+        );
+        assert!(tip.is_none());
+        let keys = chain.exported_keys_range(0, 4);
+        assert_eq!(keys.len(), 4, "partial disk export must still publish chain keys");
+
+        // Let blocks 0..3 reach disk, then verify online promotion leases the 3-block durable prefix.
+        assert!(cache.ring().wait_for_space(cache.ring().capacity_bytes() as usize));
+        let leased = online_scope
+            .flush_and_lease_blocks(&keys)
+            .expect("durable prefix of 3 blocks must lease even when block 4 failed");
+        assert_eq!(leased.len(), 3);
+        let live_ctx = PagedFaultContext::new_live(online_scope.clone(), layers);
+        assert!(live_ctx.append_leases(0, leased));
+        assert_eq!(live_ctx.lease_len(), 3);
+
+        // Memory scopes must not copy last_chain_keys on capture.
+        let mem_scope = CacheScope::memory(MemoryStore::new(1 << 22));
+        let mut mem_chain = BlockChain::default();
+        assert!(
+            mem_scope
+                .store_parts(&domain, Some(&mut mem_chain), None, &tokens, SNAPSHOT_BLOCK, false, |ends, sink| {
+                    ends == [SNAPSHOT_BLOCK as u64]
+                        && sink(SnapshotRecord::Block { end: SNAPSHOT_BLOCK, bytes: b"m", cells: 0 })
+                })
+                .is_some()
+        );
+        assert!(mem_chain.exported_keys_range(0, 1).is_empty());
+
+        drop(live_ctx);
+        drop(online_scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

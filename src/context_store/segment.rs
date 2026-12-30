@@ -1612,6 +1612,13 @@ pub struct EphemeralStore {
     flights: Singleflight<Payload>,
 }
 
+impl EphemeralStore {
+    /// True when this ephemeral store writes encrypted cold blocks to disk and is still open.
+    pub(crate) fn persists_cold(&self) -> bool {
+        self.policy != EphemeralColdPolicy::MemoryOnly && !self.target.closed.load(Acquire)
+    }
+}
+
 pub(super) type EphemeralTarget = Arc<EphemeralState>;
 
 pub(super) struct EphemeralState {

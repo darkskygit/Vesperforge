@@ -22,7 +22,7 @@ mod ernie55_runtime;
 mod inkling2_runtime;
 
 use crate::{
-    context_store::segment::CELL_BYTES,
+    context_store::{BlockKey, segment::CELL_BYTES},
     deepseek41_engram::DeepSeek41EngramHasher,
     deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, EngramFormat, PinnedShard, RowTableReader},
     engram_stream::{self, EngramStreamEngine, GlmStreamEmbed, StreamGuard, StreamMode},
@@ -33,7 +33,9 @@ use crate::{
     ple,
     quant_config::{QuantSpec, Quantization},
     quant_convert, reclaim_telemetry,
-    session_cache::{PagedFaultContext, PinnedSource, fault_snapshot_cells, drop_snapshot_context},
+    session_cache::{
+        CacheScope, PagedFaultContext, PinnedSource, drop_snapshot_context, fault_snapshot_cells,
+    },
     precision::{KernelRouting, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
     sampling::{FLAG_MASK, FLAG_SEEN, SampleParams},
@@ -204,6 +206,12 @@ enum PrefillChunks {
 }
 
 impl PrefillChunks {
+    fn max_chunk_rows(self) -> usize {
+        match self {
+            Self::Bounded(rows) | Self::Full(rows) => rows,
+        }
+    }
+
     fn forward_mode(self, prompt_tokens: usize, flash_text: bool) -> ForwardMode {
         let setting = if prompt_tokens > FLASH_GROUPED_PREFILL_LIMIT {
             env::var_os("VESPERFORGE_FLASH_PREFILL_GROUP8_LONG")
@@ -5109,6 +5117,7 @@ impl TextModel {
             mtp: false,
             glm_decode_schedule: self.glm_prefill_width.map(|_| crate::glm53::decode_schedule()),
             device_argmax: device_argmax(env::var_os("VESPERFORGE_DECODE_DEVICE_ARGMAX").as_deref()),
+            qsa_paging: None,
         })
     }
 
@@ -5137,7 +5146,17 @@ impl TextModel {
             mtp: false,
             glm_decode_schedule: self.glm_prefill_width.map(|_| crate::glm53::decode_schedule()),
             device_argmax: device_argmax(env::var_os("VESPERFORGE_DECODE_DEVICE_ARGMAX").as_deref()),
+            qsa_paging: None,
         })
+    }
+
+    /// Number of trunk QSA layers that participate in paged KV snapshots.
+    pub fn qsa_layer_count(&self) -> usize {
+        match self.kind {
+            ModelKind::Qwen4Moe35B => 10,
+            ModelKind::FlashNext => 12,
+            _ => 0,
+        }
     }
 
     fn default_session_plan(&self) -> Plan {
@@ -5401,6 +5420,29 @@ pub struct TextSession<'a> {
     savepoints: Vec<Savepoint>,
     seen_output_words: Vec<u32>,
     mtp: bool,
+    qsa_paging: Option<LiveQsaPaging>,
+}
+
+struct LiveQsaPaging {
+    context: PagedFaultContext,
+    promoted_blocks: usize,
+}
+
+/// Aggregate QSA page-pool telemetry across all paged layers of a session.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QsaPagedStats {
+    pub fault_calls: u64,
+    pub fault_cells: u64,
+    pub hit_pages: u64,
+    pub evictions: u64,
+    pub pool_grows: u64,
+    pub promoted_pages: u64,
+    pub fault_ns: u64,
+    pub slot_capacity: u64,
+    pub allocated_bytes: u64,
+    pub paged_layers: u32,
+    _pad: u32,
 }
 
 /// Tokens per snapshot block. It equals the context store's aligned attention block.
@@ -6502,12 +6544,13 @@ impl TextSession<'_> {
         blocks: &[&[u8]],
         anchor: &[u8],
     ) -> Result<(), TextError> {
-        self.start_text_prefill_snapshot(tokens, restored, blocks.len(), anchor, None, |index, stage| {
+        self.start_text_prefill_snapshot(tokens, restored, blocks.len(), anchor, None, false, |index, stage| {
             let block = blocks.get(index).ok_or_else(|| TextError::other("missing snapshot block".into()))?;
             stage(block)
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_text_prefill_snapshot<F>(
         &mut self,
         tokens: Vec<u32>,
@@ -6515,6 +6558,7 @@ impl TextSession<'_> {
         block_count: usize,
         anchor: &[u8],
         paging: Option<PagedFaultContext>,
+        live_promote: bool,
         mut stream_block: F,
     ) -> Result<(), TextError>
     where
@@ -6543,9 +6587,14 @@ impl TextSession<'_> {
         )?;
         self.reset_prefill()?;
         let paged_layers = paging.as_ref().map(|provider| provider.layers() as u64);
+        let live_promote = live_promote
+            && paging
+                .as_ref()
+                .is_some_and(PagedFaultContext::can_persist_cold_blocks);
+        let chunk_rows = self.prefill_schedule().max_chunk_rows();
         let configured = configured_qsa_snapshot_slots();
         let available = crate::bench_memory::live_memory_pressure().map(|(available, _)| available);
-        let plan = plan_snapshot_prefill_growth(
+        let plan = plan_snapshot_prefill_growth_with(
             self.model.kind,
             self.kv_limits(0),
             self.mtp,
@@ -6554,6 +6603,8 @@ impl TextSession<'_> {
             paged_layers,
             configured,
             available,
+            live_promote,
+            chunk_rows,
         );
         self.model.maybe_evict_resident_tables(false, plan.projected_tokens, plan.growth)?;
         let pages = if let Some(layers) = paged_layers {
@@ -6563,6 +6614,7 @@ impl TextSession<'_> {
         } else {
             0
         };
+        let live_paging = paging.as_ref().filter(|_| pages > 0).cloned();
         let mut raw_importer: *mut c_void = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             // Native takes ownership of the paging provider on entry, including when begin fails.
@@ -6597,6 +6649,15 @@ impl TextSession<'_> {
         native_call(|err, cap| unsafe {
             vf_text_session_snapshot_finish(importer, tokens.as_ptr(), err, cap)
         })?;
+        if live_promote
+            && let Some(ctx) = live_paging
+            && self.qsa_paged_stats().paged_layers > 0
+        {
+            self.qsa_paging = Some(LiveQsaPaging {
+                context: ctx,
+                promoted_blocks: restored / SNAPSHOT_BLOCK,
+            });
+        }
         if self.dflash2_active() {
             self.set_dflash2_expected_prompt_tokens(tokens.len())?;
         }
@@ -6765,6 +6826,7 @@ impl TextSession<'_> {
         self.pending_prefill = None;
         self.savepoints.clear();
         self.seen_output_words.clear();
+        self.qsa_paging = None;
         native_call(|err, cap| unsafe { vf_text_session_reset(self.native.as_ptr(), err, cap) })?;
         self.consumed = 0;
         self.prior_kv_limit = self.prior_kv_limit.map(|_| self.context_len);
@@ -7827,6 +7889,137 @@ impl<'a> TextSession<'a> {
     /// the source checkpoint digest and the owning model's effective post-load weight identity.
     pub fn session_cache_domain(&self, source_weights: [u8; 32]) -> crate::session_cache::Domain {
         self.model.session_cache_domain(source_weights, self)
+    }
+
+    /// Return aggregate QSA page-pool telemetry for this session.
+    pub fn qsa_paged_stats(&self) -> QsaPagedStats {
+        let mut stats = QsaPagedStats::default();
+        // SAFETY: `self.native` is a live session handle and `stats` is valid for writes.
+        unsafe { vf_text_session_qsa_paged_stats(self.native.as_ptr(), &mut stats) };
+        stats
+    }
+
+    /// True when this session has active QSA page pools backed by disk leases.
+    pub fn has_qsa_paging(&self) -> bool {
+        self.qsa_paging.is_some()
+    }
+
+    pub(crate) fn qsa_promoted_blocks(&self) -> usize {
+        self.qsa_paging.as_ref().map_or(0, |paging| paging.promoted_blocks)
+    }
+
+    pub(crate) fn enable_qsa_paging(
+        &mut self,
+        physical_pages: usize,
+        context: PagedFaultContext,
+    ) -> Result<(), TextError> {
+        let pages = i32::try_from(physical_pages)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| TextError::other("invalid QSA paging pool size".into()))?;
+        let cloned = context.clone();
+        native_call(|err, cap| unsafe {
+            vf_text_session_enable_qsa_paging(
+                self.native.as_ptr(),
+                pages,
+                Some(fault_snapshot_cells as SnapshotFault),
+                Box::into_raw(Box::new(context)).cast(),
+                Some(drop_snapshot_context as unsafe extern "C" fn(*mut c_void)),
+                err,
+                cap,
+            )
+        })?;
+        self.qsa_paging = Some(LiveQsaPaging {
+            context: cloned,
+            promoted_blocks: 0,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn maybe_enable_live_qsa_paging(
+        &mut self,
+        scope: &CacheScope,
+        prompt_tokens: usize,
+    ) -> Result<bool, TextError> {
+        let layers = self.model.qsa_layer_count();
+        if layers == 0 || !scope.can_persist_cold_blocks() || self.qsa_paging.is_some() {
+            return Ok(false);
+        }
+        let blocks = prompt_tokens / SNAPSHOT_BLOCK;
+        let projected_cold_kv_bytes = (blocks as u64)
+            .saturating_mul(layers as u64)
+            .saturating_mul((SNAPSHOT_BLOCK / QSA_PAGE_ROWS) as u64)
+            .saturating_mul(CELL_BYTES as u64);
+        if !scope.should_use_paged_prefill(projected_cold_kv_bytes) {
+            return Ok(false);
+        }
+        let chunk_rows = self.next_prefill_chunk_tokens().unwrap_or(4096);
+        let available = crate::bench_memory::live_memory_pressure().map(|(avail, _)| avail);
+        let pages = qsa_live_prefill_pages(
+            layers as u64,
+            chunk_rows,
+            configured_qsa_snapshot_slots(),
+            available,
+        );
+        self.enable_qsa_paging(pages, PagedFaultContext::new_live(scope.clone(), layers))?;
+        Ok(true)
+    }
+
+    /// Flush queued disk blocks, append their durable leases, and promote dirty QSA pages to cold.
+    /// Returns `Ok(false)` without mutating state if leasing fails or an active savepoint blocks it.
+    pub(crate) fn promote_qsa_cold(
+        &mut self,
+        scope: &CacheScope,
+        at: usize,
+        keys: &[BlockKey],
+    ) -> Result<bool, TextError> {
+        if !at.is_multiple_of(SNAPSHOT_BLOCK) || at == 0 {
+            return Ok(false);
+        }
+        let target_blocks = at / SNAPSHOT_BLOCK;
+        let Some(promoted_blocks) = self.qsa_paging.as_ref().map(|p| p.promoted_blocks) else {
+            return Ok(false);
+        };
+        if target_blocks <= promoted_blocks || keys.len() != target_blocks - promoted_blocks {
+            return Ok(false);
+        }
+        if self.savepoints.iter().any(|sp| at > sp.consumed) {
+            return Ok(false);
+        }
+        let Some(new_leases) = scope.flush_and_lease_blocks(keys) else {
+            return Ok(false);
+        };
+        if new_leases.is_empty() || new_leases.len() > keys.len() {
+            return Ok(false);
+        }
+        let next_promoted = promoted_blocks + new_leases.len();
+        let promote_tokens = next_promoted * SNAPSHOT_BLOCK;
+        if self.savepoints.iter().any(|sp| promote_tokens > sp.consumed) {
+            return Ok(false);
+        }
+        let Some(paging) = self.qsa_paging.as_ref() else {
+            return Ok(false);
+        };
+        if !paging.context.append_leases(promoted_blocks, new_leases) {
+            return Ok(false);
+        }
+        let promoted = native_call(|err, cap| unsafe {
+            vf_text_session_qsa_promote_cold(self.native.as_ptr(), promote_tokens as u64, err, cap)
+        });
+        match promoted {
+            Ok(()) => {
+                if let Some(paging) = self.qsa_paging.as_mut() {
+                    paging.promoted_blocks = next_promoted;
+                }
+                Ok(true)
+            }
+            Err(_) => {
+                if let Some(paging) = self.qsa_paging.as_ref() {
+                    paging.context.truncate_leases(promoted_blocks);
+                }
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -8955,8 +9148,28 @@ pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
 }
 
 const QSA_PAGE_ROWS: usize = 32;
+const QSA_MIN_LIVE_PAGES: usize = 640;
+const QSA_MAX_LIVE_PAGES: usize = 2048;
 const QSA_SNAPSHOT_RESERVE_PAGES: usize = 256;
 const QSA_SNAPSHOT_FALLBACK_MAX_BYTES: u64 = 8 << 30;
+
+fn qsa_live_prefill_pages(
+    layers: u64,
+    chunk_rows: usize,
+    configured: Option<usize>,
+    available_memory: Option<u64>,
+) -> usize {
+    let max_pages = i32::MAX as usize / QSA_PAGE_ROWS;
+    if let Some(pages) = configured.filter(|&pages| pages > 0) {
+        return pages.min(max_pages);
+    }
+    let min_pages = QSA_MIN_LIVE_PAGES.max(513 + chunk_rows.div_ceil(QSA_PAGE_ROWS));
+    let per_page = layers.max(1).saturating_mul(CELL_BYTES as u64);
+    let target = available_memory.map_or(1024, |available| {
+        (available / 16 / per_page) as usize
+    });
+    target.clamp(min_pages, QSA_MAX_LIVE_PAGES.max(min_pages)).min(max_pages)
+}
 
 fn configured_qsa_snapshot_slots() -> Option<usize> {
     // VESPERFORGE_QSA_PAGED_SLOTS sets the initial per-layer budget for cold and dirty slots.
@@ -8972,10 +9185,16 @@ fn qsa_snapshot_slots_demand(
     layers: u64,
     configured: Option<usize>,
     available_memory: Option<u64>,
+    live_promote: bool,
+    chunk_rows: usize,
 ) -> i32 {
     let max_pages = i32::MAX as usize / QSA_PAGE_ROWS;
     if let Some(pages) = configured.filter(|&pages| pages > 0) {
         return pages.min(max_pages) as i32;
+    }
+    if live_promote {
+        return qsa_live_prefill_pages(layers, chunk_rows, None, available_memory)
+            .min(max_pages) as i32;
     }
     let per_page = layers.max(1).saturating_mul(CELL_BYTES as u64);
     let default = available_memory.map_or(2048, |available| {
@@ -9038,8 +9257,13 @@ fn snapshot_paged_kv_growth(
     pages: i32,
     limits: Option<(usize, usize)>,
     resident_growth: u64,
+    live_promote: bool,
 ) -> u64 {
-    let dirty_pages = total_tokens.saturating_sub(restored).div_ceil(QSA_PAGE_ROWS);
+    let dirty_pages = if live_promote {
+        0
+    } else {
+        total_tokens.saturating_sub(restored).div_ceil(QSA_PAGE_ROWS)
+    };
     let projected_pages = (pages.max(0) as usize).max(dirty_pages) as u64;
     let pool_bytes = layers
         .saturating_mul(projected_pages)
@@ -9052,6 +9276,7 @@ fn snapshot_paged_kv_growth(
     pool_bytes.saturating_add(resident_growth.saturating_sub(trunk_bytes))
 }
 
+#[cfg(test)]
 fn plan_snapshot_prefill_growth(
     kind: ModelKind,
     limits: Option<(usize, usize)>,
@@ -9062,6 +9287,33 @@ fn plan_snapshot_prefill_growth(
     configured_slots: Option<usize>,
     available_memory: Option<u64>,
 ) -> SnapshotPrefillPlan {
+    plan_snapshot_prefill_growth_with(
+        kind,
+        limits,
+        mtp,
+        restored,
+        tokens,
+        paged_layers,
+        configured_slots,
+        available_memory,
+        false,
+        4096,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_snapshot_prefill_growth_with(
+    kind: ModelKind,
+    limits: Option<(usize, usize)>,
+    mtp: bool,
+    restored: usize,
+    tokens: &[u32],
+    paged_layers: Option<u64>,
+    configured_slots: Option<usize>,
+    available_memory: Option<u64>,
+    live_promote: bool,
+    chunk_rows: usize,
+) -> SnapshotPrefillPlan {
     let total_tokens = tokens.len();
     let resident_growth = projected_kv_growth(kind, 0, total_tokens, limits, mtp);
     if let Some(layers) = paged_layers {
@@ -9071,6 +9323,8 @@ fn plan_snapshot_prefill_growth(
             layers,
             configured_slots,
             available_memory,
+            live_promote,
+            chunk_rows,
         );
         let growth = snapshot_paged_kv_growth(
             restored,
@@ -9079,6 +9333,7 @@ fn plan_snapshot_prefill_growth(
             demand_pages,
             limits,
             resident_growth,
+            live_promote,
         );
         SnapshotPrefillPlan {
             demand_pages,
@@ -9940,6 +10195,15 @@ unsafe extern "C" {
         importer: *mut c_void, tokens: *const u32, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_session_snapshot_abort(importer: *mut c_void);
+    fn vf_text_session_enable_qsa_paging(
+        session: *mut c_void, physical_pages: i32, fault: Option<SnapshotFault>,
+        context: *mut c_void, drop_context: Option<unsafe extern "C" fn(*mut c_void)>,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_session_qsa_promote_cold(
+        session: *mut c_void, cold_tokens: u64, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_session_qsa_paged_stats(session: *const c_void, out_stats: *mut QsaPagedStats);
     fn vf_text_session_savepoint(
         session: *mut c_void, single_step: bool, id: *mut u64, error: *mut c_char, capacity: usize,
     ) -> i32;
@@ -12830,7 +13094,7 @@ mod tests {
             for restored in [256_usize, 4352, 16640, 65792] {
                 let base_budget = default_budget.min(restored / QSA_PAGE_ROWS + QSA_SNAPSHOT_RESERVE_PAGES);
                 assert_eq!(
-                    qsa_snapshot_slots_demand(restored, restored, layers, None, available),
+                    qsa_snapshot_slots_demand(restored, restored, layers, None, available, false, 4096),
                     base_budget as i32,
                     "zero append must preserve the existing budget for restored={restored}",
                 );
@@ -12838,7 +13102,7 @@ mod tests {
                     let total = restored + delta;
                     let dirty_pages = delta.div_ceil(QSA_PAGE_ROWS);
                     let expected = (base_budget + dirty_pages) as i32;
-                    let got = qsa_snapshot_slots_demand(restored, total, layers, None, available);
+                    let got = qsa_snapshot_slots_demand(restored, total, layers, None, available, false, 4096);
                     assert_eq!(
                         got, expected,
                         "available={available:?} restored={restored} delta={delta}",
@@ -12850,11 +13114,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(qsa_snapshot_slots_demand(4352, 4352 + 32768, layers, Some(96), None), 96);
-        assert_eq!(qsa_snapshot_slots_demand(4352, 4352 + 32768, layers, Some(usize::MAX), None), max_pages);
-        assert_eq!(qsa_snapshot_slots_demand(usize::MAX, usize::MAX, layers, None, None), 2048);
-        assert_eq!(qsa_snapshot_slots_demand(0, usize::MAX, layers, None, None), max_pages);
-        assert_eq!(qsa_snapshot_slots_demand(256, 256 + 32768, 0, None, Some(64 * gib)), 256 / 32 + 256 + 1024);
+        assert_eq!(qsa_snapshot_slots_demand(4352, 4352 + 32768, layers, Some(96), None, false, 4096), 96);
+        assert_eq!(qsa_snapshot_slots_demand(4352, 4352 + 32768, layers, Some(usize::MAX), None, false, 4096), max_pages);
+        assert_eq!(qsa_snapshot_slots_demand(usize::MAX, usize::MAX, layers, None, None, false, 4096), 2048);
+        assert_eq!(qsa_snapshot_slots_demand(0, usize::MAX, layers, None, None, false, 4096), max_pages);
+        assert_eq!(qsa_snapshot_slots_demand(256, 256 + 32768, 0, None, Some(64 * gib), false, 4096), 256 / 32 + 256 + 1024);
 
         // Memory capping lives solely in finalize_pages under None, 2 GiB, 0, and 16 GiB -> 1 GiB / 0.
         let fallback_cap = (QSA_SNAPSHOT_FALLBACK_MAX_BYTES / per_page) as i32;
@@ -12954,6 +13218,41 @@ mod tests {
         assert!(paged_total.demand_pages > paged_restored.demand_pages);
         assert!(paged_total.growth > paged_restored.growth);
         assert_eq!(paged_total.finalize_pages(layers, None, None), paged_total.demand_pages);
+
+        // When live cold promotion is enabled, short prefix (4K) + long suffix (262K) bounds
+        // slots to the chunk working set instead of holding the entire suffix dirty in RAM.
+        let long_tokens = vec![0_u32; 262_144];
+        let live_plan = plan_snapshot_prefill_growth_with(
+            ModelKind::FlashNext,
+            None,
+            false,
+            4096,
+            &long_tokens,
+            Some(12),
+            None,
+            Some(24 * gib),
+            true,
+            4096,
+        );
+        let non_live_plan = plan_snapshot_prefill_growth_with(
+            ModelKind::FlashNext,
+            None,
+            false,
+            4096,
+            &long_tokens,
+            Some(12),
+            None,
+            Some(24 * gib),
+            false,
+            4096,
+        );
+        assert!(
+            (641..=2048).contains(&live_plan.demand_pages),
+            "live-promoting demand_pages={} must stay bounded to chunk working set",
+            live_plan.demand_pages
+        );
+        assert!(live_plan.demand_pages < non_live_plan.demand_pages);
+        assert!(live_plan.growth < non_live_plan.growth);
 
         // Place host headroom strictly between paged_restored and paged_total so only total_tokens evicts.
         let low_watermark = 8 * gib;
@@ -14178,6 +14477,7 @@ mod tests {
                 savepoints: Vec::new(),
                 seen_output_words: Vec::new(),
                 mtp: true,
+                qsa_paging: None,
             })
         };
 

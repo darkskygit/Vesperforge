@@ -810,6 +810,249 @@ void check_index_key_qmm_quant_guards(bool cpu) {
     }
 }
 
+void check_live_prefill_promote_and_evict_bit_exact(const vf::Model& model) {
+    constexpr int total_tokens = 4096;
+    constexpr int chunk_tokens = 512;
+    constexpr int pool_pages = 64;
+    Store store;
+    int drops = 0;
+    struct Ctx {
+        Store* store;
+        int* drops;
+        ~Ctx() { ++(*drops); }
+    };
+    const auto fault = [](void* ctx, const paged::CellRequest* reqs, size_t count, uint8_t* const* outs) {
+        return Store::fault(static_cast<Ctx*>(ctx)->store, reqs, count, outs);
+    };
+    const auto release = [](void* ctx) { delete static_cast<Ctx*>(ctx); };
+
+    const Array full_k0 = noise({2, total_tokens, 256}, 7660);
+    const Array full_v0 = noise({2, total_tokens, 256}, 7661);
+    const Array full_k1 = noise({2, total_tokens, 256}, 7662);
+    const Array full_v1 = noise({2, total_tokens, 256}, 7663);
+    const Array full_ik0 = noise({total_tokens / 4, 128}, 7664);
+    const Array full_ik1 = noise({total_tokens / 4, 128}, 7665);
+    mx::eval(full_k0, full_v0, full_k1, full_v1, full_ik0, full_ik1);
+
+    {
+        vf::Session session(model, total_tokens + 256);
+        char error[512]{};
+        expect(vf_text_session_enable_qsa_paging(&session, pool_pages, fault, new Ctx{&store, &drops},
+                                                 release, error, sizeof(error)) == 0, error);
+
+        for (int offset = 0; offset < total_tokens; offset += chunk_tokens) {
+            const int end = offset + chunk_tokens;
+            session.layers[0].attention.paged->append(rows(full_k0, offset, end), rows(full_v0, offset, end), offset);
+            session.layers[1].attention.paged->append(rows(full_k1, offset, end), rows(full_v1, offset, end), offset);
+            session.layers[0].attention.kv_length = end;
+            session.layers[1].attention.kv_length = end;
+            session.layers[0].attention.index_keys = mx::slice(full_ik0, {0, 0}, {end / 4, 128});
+            session.layers[1].attention.index_keys = mx::slice(full_ik1, {0, 0}, {end / 4, 128});
+
+            std::vector<uint64_t> ends;
+            for (int e = offset + 256; e <= end; e += 256) ends.push_back(e);
+            snapshot::export_session(session, end, ends, false,
+                [&](bool is_anchor, uint64_t block_end, std::span<const uint8_t> data, uint32_t cells) {
+                    expect(!is_anchor && cells == cells_per_block &&
+                           block_end == (store.blocks.size() + 1) * 256, "live export block order");
+                    store.blocks.push_back({{data.begin(), data.end()}, cells});
+                    return true;
+                });
+            expect(vf_text_session_qsa_promote_cold(&session, static_cast<uint64_t>(end),
+                                                    error, sizeof(error)) == 0, error);
+        }
+
+        VfQsaPagedStats stats{};
+        vf_text_session_qsa_paged_stats(&session, &stats);
+        expect(stats.paged_layers == static_cast<uint32_t>(layers), "live paging layer count");
+        expect(stats.slot_capacity == static_cast<uint64_t>(pool_pages * layers), "live paging slot capacity");
+        expect(stats.allocated_bytes == static_cast<uint64_t>(pool_pages * layers) * paged::cell_bytes,
+               "live paging allocated bytes");
+        expect(stats.pool_grows == 0, "live promoted prefill must not grow the pool");
+        expect(stats.promoted_pages == static_cast<uint64_t>((total_tokens / paged::page_rows) * layers),
+               "live promoted page count");
+        expect(stats.evictions > 0, "live prefill with 128 pages in 64 slots must evict");
+
+        // Remap evicted early pages (0..2048) in batches that fit the 64-slot pool and verify 0 ULP.
+        for (int start = 0; start < 2048; start += 512) {
+            const auto probe = mx::arange(start, start + 512);
+            const auto m0 = session.layers[0].attention.paged->remap(probe, total_tokens);
+            const auto m1 = session.layers[1].attention.paged->remap(probe, total_tokens);
+            same(mx::take(session.layers[0].attention.paged->keys, m0, 1), rows(full_k0, start, start + 512),
+                 "live evicted layer 0 keys 0 ULP");
+            same(mx::take(session.layers[0].attention.paged->values, m0, 1), rows(full_v0, start, start + 512),
+                 "live evicted layer 0 values 0 ULP");
+            same(mx::take(session.layers[1].attention.paged->keys, m1, 1), rows(full_k1, start, start + 512),
+                 "live evicted layer 1 keys 0 ULP");
+            same(mx::take(session.layers[1].attention.paged->values, m1, 1), rows(full_v1, start, start + 512),
+                 "live evicted layer 1 values 0 ULP");
+        }
+        // Second remap of the last faulted range must hit resident slots.
+        const auto hit_probe = mx::arange(1536, 2048);
+        const auto hit_m0 = session.layers[0].attention.paged->remap(hit_probe, total_tokens);
+        same(mx::take(session.layers[0].attention.paged->keys, hit_m0, 1), rows(full_k0, 1536, 2048),
+             "live hit remap keys 0 ULP");
+
+        vf_text_session_qsa_paged_stats(&session, &stats);
+        expect(stats.pool_grows == 0, "remap after live promotion must not grow pool");
+        expect(stats.fault_calls > 0 && stats.fault_cells > 0, "evicted early pages must fault from store");
+        expect(stats.hit_pages > 0, "resident pages must record hit_pages");
+    }
+    expect(drops == 1, "live paging context must drop once on session destruction");
+}
+
+void check_post_restore_dirty_promote(const vf::Model& model) {
+    constexpr int base_tokens = 1024;
+    constexpr int append_tokens = 2048;
+    constexpr int total_tokens = base_tokens + append_tokens;
+    constexpr int chunk_tokens = 512;
+    constexpr int pool_pages = 64;
+
+    vf::Session source(model, total_tokens + 256);
+    const Array full_k0 = noise({2, total_tokens, 256}, 7670);
+    const Array full_v0 = noise({2, total_tokens, 256}, 7671);
+    const Array full_k1 = noise({2, total_tokens, 256}, 7672);
+    const Array full_v1 = noise({2, total_tokens, 256}, 7673);
+    const Array full_ik0 = noise({total_tokens / 4, 128}, 7674);
+    const Array full_ik1 = noise({total_tokens / 4, 128}, 7675);
+    mx::eval(full_k0, full_v0, full_k1, full_v1, full_ik0, full_ik1);
+
+    source.layers[0].attention.kv_length = base_tokens;
+    source.layers[0].attention.keys = rows(full_k0, 0, base_tokens);
+    source.layers[0].attention.values = rows(full_v0, 0, base_tokens);
+    source.layers[0].attention.index_keys = mx::slice(full_ik0, {0, 0}, {base_tokens / 4, 128});
+    source.layers[1].attention.kv_length = base_tokens;
+    source.layers[1].attention.keys = rows(full_k1, 0, base_tokens);
+    source.layers[1].attention.values = rows(full_v1, 0, base_tokens);
+    source.layers[1].attention.index_keys = mx::slice(full_ik1, {0, 0}, {base_tokens / 4, 128});
+    source.layers[2].attention.recurrent = noise({1, 2, 4, 8}, 7676);
+
+    Store store;
+    std::vector<uint64_t> init_ends;
+    for (int e = 256; e <= base_tokens; e += 256) init_ends.push_back(e);
+    snapshot::export_session(source, base_tokens, init_ends, true,
+        [&](bool is_anchor, uint64_t end, std::span<const uint8_t> data, uint32_t cells) {
+            if (is_anchor) {
+                store.anchor.assign(data.begin(), data.end());
+            } else {
+                expect(cells == cells_per_block && end == (store.blocks.size() + 1) * 256, "base snapshot order");
+                store.blocks.push_back({{data.begin(), data.end()}, cells});
+            }
+            return true;
+        });
+
+    vf::Session restored(model, total_tokens + 256);
+    std::vector<std::span<const uint8_t>> records;
+    for (const auto& block : store.blocks) {
+        records.emplace_back(block.bytes.data(), block.bytes.size() - block.cells * paged::cell_bytes);
+    }
+    const snapshot::Paging paging{
+        Store::fault, std::shared_ptr<void>(std::shared_ptr<void>{}, &store), pool_pages, 256
+    };
+    snapshot::import_session(restored, base_tokens, records, store.anchor, restored.context_len, paging);
+
+    char error[512]{};
+    for (int offset = base_tokens; offset < total_tokens; offset += chunk_tokens) {
+        const int end = offset + chunk_tokens;
+        restored.layers[0].attention.paged->append(rows(full_k0, offset, end), rows(full_v0, offset, end), offset);
+        restored.layers[1].attention.paged->append(rows(full_k1, offset, end), rows(full_v1, offset, end), offset);
+        restored.layers[0].attention.kv_length = end;
+        restored.layers[1].attention.kv_length = end;
+        restored.layers[0].attention.index_keys = mx::slice(full_ik0, {0, 0}, {end / 4, 128});
+        restored.layers[1].attention.index_keys = mx::slice(full_ik1, {0, 0}, {end / 4, 128});
+
+        std::vector<uint64_t> ends;
+        for (int e = offset + 256; e <= end; e += 256) ends.push_back(e);
+        snapshot::export_session(restored, end, ends, false,
+            [&](bool is_anchor, uint64_t block_end, std::span<const uint8_t> data, uint32_t cells) {
+                expect(!is_anchor && cells == cells_per_block &&
+                       block_end == (store.blocks.size() + 1) * 256, "post-restore export order");
+                store.blocks.push_back({{data.begin(), data.end()}, cells});
+                return true;
+            });
+        expect(vf_text_session_qsa_promote_cold(&restored, static_cast<uint64_t>(end),
+                                                error, sizeof(error)) == 0, error);
+    }
+
+    VfQsaPagedStats stats{};
+    vf_text_session_qsa_paged_stats(&restored, &stats);
+    expect(stats.pool_grows == 0, "post-restore promoted append must not grow pool");
+    expect(stats.promoted_pages == static_cast<uint64_t>((append_tokens / paged::page_rows) * layers),
+           "post-restore promoted page count");
+
+    // Verify both original cold prefix (0..1024) and newly promoted tail (1024..3072) are 0 ULP.
+    for (int start : {0, 512, 1024, 2048, 2560}) {
+        const auto probe = mx::arange(start, start + 512);
+        const auto m0 = restored.layers[0].attention.paged->remap(probe, total_tokens);
+        const auto m1 = restored.layers[1].attention.paged->remap(probe, total_tokens);
+        same(mx::take(restored.layers[0].attention.paged->keys, m0, 1), rows(full_k0, start, start + 512),
+             "post-restore layer 0 keys 0 ULP");
+        same(mx::take(restored.layers[0].attention.paged->values, m0, 1), rows(full_v0, start, start + 512),
+             "post-restore layer 0 values 0 ULP");
+        same(mx::take(restored.layers[1].attention.paged->keys, m1, 1), rows(full_k1, start, start + 512),
+             "post-restore layer 1 keys 0 ULP");
+        same(mx::take(restored.layers[1].attention.paged->values, m1, 1), rows(full_v1, start, start + 512),
+             "post-restore layer 1 values 0 ULP");
+    }
+}
+
+void check_savepoint_and_truncate_guard(const vf::Model& model) {
+    Store store;
+    const auto fault = [](void* ctx, const paged::CellRequest* reqs, size_t count, uint8_t* const* outs) {
+        return Store::fault(static_cast<Store*>(ctx), reqs, count, outs);
+    };
+    const auto noop_drop = [](void*) {};
+
+    vf::Session session(model, 2048);
+    char error[512]{};
+    expect(vf_text_session_enable_qsa_paging(&session, 64, fault, &store, noop_drop,
+                                             error, sizeof(error)) == 0, error);
+
+    const Array k = noise({2, 1024, 256}, 7680);
+    const Array v = noise({2, 1024, 256}, 7681);
+    mx::eval(k, v);
+
+    for (int l = 0; l < layers; ++l) {
+        session.layers[l].attention.paged->append(rows(k, 0, 512), rows(v, 0, 512), 0);
+        session.layers[l].attention.kv_length = 512;
+    }
+    expect(vf_text_session_qsa_promote_cold(&session, 512, error, sizeof(error)) == 0, error);
+
+    // Truncating into promoted cold prefix must throw.
+    bool trunc_rejected = false;
+    try {
+        session.layers[0].attention.paged->truncate(512 - 1);
+    } catch (const std::invalid_argument&) {
+        trunc_rejected = true;
+    }
+    expect(trunc_rejected, "truncate below cold_pages must throw");
+
+    // Active savepoint at 512 blocks promotion past 512, and rollback restores cleanly.
+    const uint64_t sp = session.savepoint(false);
+    for (int l = 0; l < layers; ++l) {
+        session.layers[l].attention.paged->append(rows(k, 512, 1024), rows(v, 512, 1024), 512);
+        session.layers[l].attention.kv_length = 1024;
+    }
+    expect(vf_text_session_qsa_promote_cold(&session, 1024, error, sizeof(error)) != 0,
+           "promote_cold past active savepoint must fail");
+    expect(session.layers[0].attention.paged->cold_pages() == 512 / paged::page_rows,
+           "rejected promote_cold must not advance cold_pages");
+
+    session.rollback(sp);
+    expect(session.layers[0].attention.kv_length == 512 &&
+           session.layers[1].attention.kv_length == 512, "rollback after blocked promote_cold");
+    session.commit(sp);
+
+    for (int l = 0; l < layers; ++l) {
+        session.layers[l].attention.paged->append(rows(k, 512, 1024), rows(v, 512, 1024), 512);
+        session.layers[l].attention.kv_length = 1024;
+    }
+    expect(vf_text_session_qsa_promote_cold(&session, 1024, error, sizeof(error)) == 0,
+           "promote_cold must succeed once savepoint is committed");
+    expect(session.layers[0].attention.paged->cold_pages() == 1024 / paged::page_rows,
+           "cold_pages must advance after commit and promote");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -831,6 +1074,9 @@ int main(int argc, char** argv) {
         check_growth(store, source.layers[0].attention);
         check_long_append_pool_growth(store, source.layers[0].attention);
         check_pair_remap(store, source.layers[0].attention);
+        check_live_prefill_promote_and_evict_bit_exact(model);
+        check_post_restore_dirty_promote(model);
+        check_savepoint_and_truncate_guard(model);
         check_index_key_qmm_quant_guards(cpu);
         if (!cpu) {
             check_decode(model, store, source);
