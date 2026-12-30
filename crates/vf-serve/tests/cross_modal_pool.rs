@@ -198,6 +198,7 @@ impl TextEngineBackend for MockTextBackend {
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
                     mtp: false, dflash2: false,
+                    qsa_paging: Default::default(),
                     snapshots: None, media: Vec::new() },
                 readout: Readout {
                     spec: request.sampling,
@@ -212,6 +213,7 @@ impl TextEngineBackend for MockTextBackend {
                 max_tokens: CHUNK as u64 + 1,
                 growth_peak_per_token: 0,
                 deepseek41: None,
+                qsa_paged: None,
             },
             run: Box::new(MockTextRun {
                 id: request.id,

@@ -576,6 +576,7 @@ impl TextEngineBackend for NoopTextBackend {
                     mtp: false, dflash2: false,
                     snapshots: None,
                     media: Vec::new(),
+                    qsa_paging: Default::default(),
                 },
                 readout: Readout {
                     spec: request.sampling,
@@ -590,6 +591,7 @@ impl TextEngineBackend for NoopTextBackend {
                 max_tokens: 4096,
                 growth_peak_per_token: 0,
                 deepseek41: None,
+                qsa_paged: None,
             },
             run: Box::new(NoopTextRun),
         })
@@ -1036,5 +1038,323 @@ fn manual_load_timeout_does_not_leak_committed_os_into_next_passive_pressure_tic
     assert!(
         !actions.iter().any(|a| matches!(a, Action::EvictL2 { .. })),
         "must not evict idle model a when L0a recovers above reserve: {actions:?}"
+    );
+}
+
+#[tokio::test]
+async fn phase_c_finalize_loaded_qsa_downgrade_tops_up_or_rejects_without_grant_leak() {
+    use std::sync::atomic::AtomicBool;
+    use vesperforge::load_policy::QsaPagedLaneMemory;
+    use vesperforge::text::{CohortPrefill, CopyStep, DFlash2Step, MtpStep, TextError};
+    use vesperforge::text_engine::{Device, Facts, QsaPagingPolicy};
+    use vf_serve::backend::{ContextScope, ContextStoreBackend, QsaPagedBudget};
+
+    struct InstantDevice {
+        open_slots: std::collections::BTreeSet<usize>,
+    }
+
+    impl Device for InstantDevice {
+        fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+            assert_eq!(open.qsa_paging, QsaPagingPolicy::Disabled);
+            self.open_slots.insert(slot);
+            Ok(Opened::default())
+        }
+        fn close(&mut self, slot: usize) {
+            self.open_slots.remove(&slot);
+        }
+        fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+            Ok(())
+        }
+        fn facts(&self, _: usize) -> Facts {
+            Facts {
+                plan: Plan::EXACT,
+                plain_plan: Plan::EXACT,
+                guard_nax_width: false,
+                mode: PrecisionMode::Exact,
+                context_left: 4096,
+                prefill_remaining: 4,
+                mtp_ready: false,
+                dflash2_ready: false,
+                copy_ready: false,
+                capture_due: false,
+                prefill_cohort: None,
+                has_media: false,
+            }
+        }
+        fn defers_prefill(&self) -> bool { false }
+        fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+            Ok(Some(7))
+        }
+        fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+            Vec::new()
+        }
+        fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+            lanes.iter().map(|_| Ok(8)).collect()
+        }
+        fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> {
+            Ok(8)
+        }
+        fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+        fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+            Vec::new()
+        }
+        fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+            Err(TextError::from("unused"))
+        }
+        fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<DFlash2Step, TextError> {
+            Err(TextError::from("unused"))
+        }
+        fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+            Err(TextError::from("unused"))
+        }
+        fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+            Ok(None)
+        }
+        fn evict(&mut self) -> u64 { 0 }
+        fn now(&self) -> Duration { Duration::ZERO }
+    }
+
+    struct ReadyLoader;
+    struct ReadyShard;
+    impl ShardLoader for ReadyShard {
+        fn advance(&mut self) -> Result<LoadStep> {
+            Ok(LoadStep::Ready {
+                device: Box::new(InstantDevice { open_slots: Default::default() }),
+                resident_wired: 16 * MIB,
+                resident_peak: 16 * MIB,
+            })
+        }
+    }
+    impl ModelLoader for ReadyLoader {
+        fn start_load(&self, _: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            Ok(Box::new(ReadyShard))
+        }
+    }
+
+    struct DowngradingQsaBackend {
+        downgrade_next: AtomicBool,
+        paged_budget: LaneBudget,
+    }
+
+    impl TextEngineBackend for DowngradingQsaBackend {
+        fn models(&self) -> Vec<Model> {
+            vec![Model {
+                id: "qsa".into(),
+                max_position_embeddings: 1_048_576,
+            }]
+        }
+        fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+            let paged = self.downgrade_next.load(Ordering::Acquire);
+            let budget = if paged {
+                self.paged_budget
+            } else {
+                LaneBudget {
+                    base: 8 * MIB,
+                    per_token: 0,
+                    step_tokens: 16,
+                    max_tokens: 4096,
+                    growth_peak_per_token: 0,
+                    deepseek41: None,
+                    qsa_paged: None,
+                }
+            };
+            let qsa_paging = if paged {
+                QsaPagingPolicy::Required { pages: 64 }
+            } else {
+                QsaPagingPolicy::Disabled
+            };
+            Ok(PreparedText {
+                lane: LaneSpec {
+                    open: SessionOpen {
+                        prompt: vec![1, 2, 3, 4],
+                        context: None,
+                        stop_ids: Vec::new(),
+                        mode: PrecisionMode::Exact,
+                        plan: Plan::EXACT,
+                        mtp: false,
+                        dflash2: false,
+                        snapshots: None,
+                        media: Vec::new(),
+                        qsa_paging,
+                    },
+                    readout: Readout { spec: request.sampling, mask: None },
+                    limit: 1,
+                },
+                budget,
+                run: Box::new(NoopTextRun),
+            })
+        }
+        fn finalize_loaded(
+            &self,
+            _: &str,
+            _: &ContextScope,
+            _: &dyn ContextStoreBackend,
+            prepared: &mut PreparedText,
+        ) -> Result<()> {
+            if prepared.budget.qsa_paged.is_some() {
+                prepared.budget = prepared.budget.monolithic();
+                prepared.lane.open.qsa_paging = QsaPagingPolicy::Disabled;
+            }
+            Ok(())
+        }
+    }
+
+    let geometry = QsaPagedLaneMemory {
+        base: 8 * MIB,
+        full_layers: 2,
+        kv_per_layer_per_token: 2048,
+        index_per_layer_per_token: 192,
+        with_mtp: false,
+    };
+    let paged_budget = LaneBudget {
+        base: geometry.base,
+        per_token: 2 * (2048 + 192),
+        step_tokens: 16_384,
+        max_tokens: 65_536,
+        growth_peak_per_token: 2048 + 192,
+        deepseek41: None,
+        qsa_paged: Some(QsaPagedBudget {
+            geometry,
+            pool_pages: 64,
+            prompt_tokens: 16_384,
+        }),
+    };
+    let reserve = paged_budget.reserve(4);
+    let paged_mem = paged_budget.memory(reserve).unwrap();
+    let mono_mem = paged_budget.monolithic().memory(reserve).unwrap();
+    assert!(mono_mem.peak > paged_mem.peak);
+
+    for allow_monolithic in [false, true] {
+        let model_mem = 16 * MIB;
+        let cap = if allow_monolithic {
+            model_mem + mono_mem.peak + 32 * MIB
+        } else {
+            model_mem + paged_mem.peak + 4 * MIB
+        };
+        assert!(allow_monolithic || cap < model_mem + mono_mem.peak);
+
+        let registry = ModelRegistry::new(vec![model_spec("qsa", model_mem, model_mem)]).unwrap();
+        let shared_reg = Arc::new(registry.clone());
+        let coord = Coordinator::with_multi_model(
+            admission_config(default_budget(cap)),
+            Duration::from_secs(1),
+            move || cap + RESERVE,
+            TextOptions { stall_limit: Duration::from_secs(60) },
+            registry,
+            Arc::new(ReadyLoader),
+        )
+        .unwrap();
+        let backend = Arc::new(DowngradingQsaBackend {
+            downgrade_next: AtomicBool::new(true),
+            paged_budget,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            database: dir.path().join("phase-c-qsa.sqlite"),
+            ..Config::default()
+        };
+        let app = App::with_context_and_registry(
+            config,
+            None,
+            backend.clone(),
+            Arc::new(NoImages),
+            coord,
+            Arc::new(NoContextStore),
+            Some(shared_reg),
+        )
+        .await
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.router()).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "qsa",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1
+            }))
+            .send()
+            .await
+            .unwrap();
+        if allow_monolithic {
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        } else {
+            assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            // Verify zero grant leaked by sending a small follow-up request that fits.
+            backend.downgrade_next.store(false, Ordering::Release);
+            let follow_up = client
+                .post(format!("http://{addr}/v1/chat/completions"))
+                .json(&json!({
+                    "model": "qsa",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 1
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                follow_up.status(),
+                reqwest::StatusCode::OK,
+                "rejected Phase C downgrade must release its initial grant cleanly"
+            );
+        }
+        server.abort();
+    }
+}
+
+#[test]
+fn try_grow_lane_deducts_unmaterialized_os_peak_independently_of_static_cap() {
+    // Generous static cap (64 GiB) isolates OS headroom enforcement from static limits.
+    let static_cap = 64 * GIB;
+    let os_reserve = 2 * GIB;
+    let budget = DualGateBudget {
+        metal_cap_bytes: static_cap,
+        policy_cap_bytes: static_cap,
+        os_reserve_bytes: os_reserve,
+        max_active_lanes: 8,
+    };
+    let registry = ModelRegistry::new(vec![model_spec("qsa", 16 * MIB, 16 * MIB)]).unwrap();
+    let raw_os_tight = os_reserve + 3 * GIB; // 3 GiB net OS headroom after reserve
+    let host_state = Arc::new(Mutex::new(MockHostState {
+        // Resample inside can_allocate_reclaiming returns the same raw 5 GiB OS reading.
+        device_sample: Some(raw_os_tight),
+        ..Default::default()
+    }));
+    let mut engine = engine_with_host(admission_config(budget), registry, MockHost(host_state));
+    engine.mark_preloaded("qsa", 16 * MIB, 16 * MIB, 1, 0, 0).unwrap();
+
+    // Phase B: admit 2 GiB lane grant (still unactivated on device: active_on_device = false).
+    let grant_2g = Memory {
+        wired: 2 * GIB,
+        peak: 2 * GIB,
+    };
+    let (_, actions) = engine
+        .enqueue(req("qsa", grant_2g, 100), 100, raw_os_tight)
+        .unwrap();
+    let grant_id = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Admit(admitted) => Some(admitted.grant_id),
+            _ => None,
+        })
+        .expect("Phase B 2 GiB grant must be admitted into 3 GiB net OS headroom");
+
+    // Phase C: try to grow by +2 GiB (4 GiB total > 3 GiB net OS headroom) while Phase B's 2 GiB
+    // is not yet materialized on device. Must be rejected even after OS resample!
+    let (grow_res, _) = engine.try_grow_lane(grant_id, grant_2g, 110, raw_os_tight);
+    let fault = grow_res.expect_err("growing 2 GiB unactivated grant by +2 GiB into 3 GiB net OS must fail");
+    assert_eq!(fault.code, "memory_pressure");
+
+    // With 4 GiB net OS headroom (6 GiB raw), growing 2 GiB + 2 GiB succeeds.
+    let raw_os_roomy = os_reserve + 4 * GIB;
+    let (grow_ok, _) = engine.try_grow_lane(grant_id, grant_2g, 120, raw_os_roomy);
+    assert!(
+        grow_ok.is_ok(),
+        "growing 2 GiB unactivated grant by +2 GiB must succeed when net OS headroom is 4 GiB"
     );
 }

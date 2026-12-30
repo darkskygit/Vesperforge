@@ -725,6 +725,7 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
             mtp: false, dflash2: false,
             snapshots: None,
             media: Vec::new(),
+            qsa_paging: Default::default(),
         }).unwrap();
         let greedy = Readout { spec: SamplingSpec::default(), mask: None };
         loop {

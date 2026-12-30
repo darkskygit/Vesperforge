@@ -372,6 +372,7 @@ impl TextEngineBackend for DsServeBackend {
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
                     mtp: false, dflash2: false,
+                    qsa_paging: Default::default(),
                     snapshots: None, media: Vec::new() },
                 readout: Readout {
                     mask: constraint.as_ref().map(Constraint::mask),
@@ -386,6 +387,7 @@ impl TextEngineBackend for DsServeBackend {
                 max_tokens: prompt_len + limit,
                 growth_peak_per_token: 0,
                 deepseek41: None,
+                qsa_paged: None,
             },
             run: Box::new(DsRun {
                 tok: self.tok.clone(),
@@ -1297,6 +1299,7 @@ fn production_deepseek_lane_budget(cone: bool, streams: usize) -> LaneBudget {
         max_tokens: 16384,
         growth_peak_per_token: 0,
         deepseek41: Some(deepseek),
+        qsa_paged: None,
     }
 }
 
@@ -1416,6 +1419,7 @@ fn served_short_prompts_leave_the_long_cohort_whole() {
             dflash2: false,
             snapshots: None,
             media: Vec::new(),
+            qsa_paging: Default::default(),
         },
         readout: Readout { spec: SamplingSpec::default(), mask: None },
         limit: 4,
@@ -1529,6 +1533,7 @@ fn four_deepseek_lanes_budget_copy_history_host_peak_without_inflating_wired() {
             max_tokens: 16384,
             growth_peak_per_token: 0,
             deepseek41: Some(ds),
+            qsa_paged: None,
         }
     };
     let off = make_budget(false).memory(8192).unwrap();
@@ -1877,6 +1882,7 @@ fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
                     mtp: false, dflash2: false,
+                    qsa_paging: Default::default(),
                     snapshots, media: Vec::new() };
                 let readout = Readout { spec: SamplingSpec::default(), mask: None };
                 engine.admit(LaneSpec { open, readout, limit: 1 }).unwrap().0
@@ -2415,6 +2421,7 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
             mode: PrecisionMode::Exact,
             plan: Plan::EXACT,
             mtp: false, dflash2: false,
+            qsa_paging: Default::default(),
             snapshots: None, media: Vec::new() },
         readout: Readout {
             spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
@@ -2553,6 +2560,7 @@ fn native_snapshot_lanes_keep_one_cohort_across_boundaries() {
                 mode: PrecisionMode::Auto,
                 plan: Plan::EXACT,
                 mtp: false, dflash2: false,
+                qsa_paging: Default::default(),
                 snapshots, media: Vec::new() };
             let readout = Readout { spec: SamplingSpec::default(), mask: None };
             let (id, opened) = engine.admit(LaneSpec { open, readout, limit: 4 }).unwrap();

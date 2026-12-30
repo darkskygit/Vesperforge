@@ -1329,7 +1329,17 @@ fn qwen_dense_lane_memory_with_tail_policy(
     Some((base, per_token))
 }
 
-fn qwen4_qsa_per_layer_per_token(raw: &Value, qsa_f32_mirror: bool) -> Option<u64> {
+/// Exact QSA paged lane memory geometry for the Qwen4 BF16 family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QsaPagedLaneMemory {
+    pub base: u64,
+    pub full_layers: u64,
+    pub kv_per_layer_per_token: u64,
+    pub index_per_layer_per_token: u64,
+    pub with_mtp: bool,
+}
+
+fn qwen4_qsa_per_layer_parts(raw: &Value, qsa_f32_mirror: bool) -> Option<(u64, u64)> {
     let text = raw.get("text_config")?;
     let matches_family = matches!(
         (raw["model_type"].as_str(), text["model_type"].as_str()),
@@ -1356,16 +1366,34 @@ fn qwen4_qsa_per_layer_per_token(raw: &Value, qsa_f32_mirror: bool) -> Option<u6
     } else {
         0
     };
-    kv.checked_add(index_bf16)?.checked_add(index_mirror)
+    Some((kv, index_bf16.checked_add(index_mirror)?))
 }
 
-fn qwen4_qsa_lane_memory_with_policy(
+fn qwen4_qsa_per_layer_per_token(raw: &Value, qsa_f32_mirror: bool) -> Option<u64> {
+    let (kv, index) = qwen4_qsa_per_layer_parts(raw, qsa_f32_mirror)?;
+    kv.checked_add(index)
+}
+
+/// Exact QSA paged lane memory geometry for Qwen4 BF16 checkpoints.
+pub fn qwen4_qsa_paged_lane_memory(raw: &Value, with_mtp: bool) -> Option<QsaPagedLaneMemory> {
+    let own_prefill_tail_disabled = std::env::var_os("VESPERFORGE_OWN_PREFILL_TAIL")
+        .is_some_and(|value| value == "0");
+    qwen4_qsa_paged_lane_memory_with_policy(
+        raw,
+        with_mtp,
+        own_prefill_tail_disabled,
+        qsa_index_f32_mirror_env(),
+    )
+}
+
+fn qwen4_qsa_paged_lane_memory_with_policy(
     raw: &Value,
     with_mtp: bool,
     own_prefill_tail_disabled: bool,
     qsa_f32_mirror: bool,
-) -> Option<(u64, u64)> {
-    let per_layer = qwen4_qsa_per_layer_per_token(raw, qsa_f32_mirror)?;
+) -> Option<QsaPagedLaneMemory> {
+    let (kv_per_layer_per_token, index_per_layer_per_token) =
+        qwen4_qsa_per_layer_parts(raw, qsa_f32_mirror)?;
     let text = raw.get("text_config")?;
     let positive = |key: &str| text[key].as_u64().filter(|&value| value > 0);
     let layers = text["layer_types"].as_array()?;
@@ -1383,7 +1411,6 @@ fn qwen4_qsa_lane_memory_with_policy(
     if full == 0 || linear == 0 {
         return None;
     }
-    let per_token = full.checked_add(u64::from(with_mtp))?.checked_mul(per_layer)?;
 
     let key_dim = positive("linear_key_head_dim")?;
     let value_width = positive("linear_num_value_heads")?.checked_mul(positive("linear_value_head_dim")?)?;
@@ -1398,7 +1425,35 @@ fn qwen4_qsa_lane_memory_with_policy(
         let retained = 1024u64.checked_add(tail_rows)?.checked_mul(conv_row)?.checked_mul(linear)?;
         base = base.checked_add(retained)?;
     }
-    Some((base, per_token))
+    Some(QsaPagedLaneMemory {
+        base,
+        full_layers: full,
+        kv_per_layer_per_token,
+        index_per_layer_per_token,
+        with_mtp,
+    })
+}
+
+fn qwen4_qsa_lane_memory_with_policy(
+    raw: &Value,
+    with_mtp: bool,
+    own_prefill_tail_disabled: bool,
+    qsa_f32_mirror: bool,
+) -> Option<(u64, u64)> {
+    let geometry = qwen4_qsa_paged_lane_memory_with_policy(
+        raw,
+        with_mtp,
+        own_prefill_tail_disabled,
+        qsa_f32_mirror,
+    )?;
+    let per_layer = geometry
+        .kv_per_layer_per_token
+        .checked_add(geometry.index_per_layer_per_token)?;
+    let per_token = geometry
+        .full_layers
+        .checked_add(u64::from(with_mtp))?
+        .checked_mul(per_layer)?;
+    Some((geometry.base, per_token))
 }
 
 fn glm53_per_layer_per_token(raw: &Value, glm_f32_bank: bool) -> Option<u64> {
@@ -3769,5 +3824,75 @@ mod tests {
             zero_ctx.peak_bytes,
             zero_ctx.resident_bytes + zero_ctx.kv_bytes + zero_ctx.sconv_bytes
         );
+    }
+
+    #[test]
+    fn qwen4_qsa_paged_lane_memory_geometry_and_family_filter() {
+        let layers: Vec<&str> = (0..40)
+            .map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" })
+            .collect();
+        let make_cfg = |model_type: &str, text_type: &str, dtype: &str| {
+            serde_json::json!({
+                "model_type": model_type,
+                "text_config": {
+                    "model_type": text_type,
+                    "dtype": dtype,
+                    "num_hidden_layers": 40,
+                    "layer_types": layers,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "indexer_kv_heads": 4,
+                    "indexer_head_dim": 128,
+                    "indexer_compress_ratio": 16,
+                    "linear_key_head_dim": 128,
+                    "linear_num_key_heads": 16,
+                    "linear_num_value_heads": 32,
+                    "linear_value_head_dim": 128,
+                    "linear_conv_kernel_dim": 4
+                }
+            })
+        };
+
+        for (mt, tt) in [
+            ("qwen4_moe", "qwen4_moe_text"),
+            ("qwen4_exp", "qwen4_exp_text"),
+        ] {
+            let cfg = make_cfg(mt, tt, "bfloat16");
+            let with_mirror =
+                qwen4_qsa_paged_lane_memory_with_policy(&cfg, true, false, true).unwrap();
+            assert_eq!(with_mirror.full_layers, 10);
+            assert_eq!(with_mirror.kv_per_layer_per_token, 2048);
+            assert_eq!(with_mirror.index_per_layer_per_token, 64 + 128);
+            assert!(with_mirror.with_mtp);
+
+            let no_mirror =
+                qwen4_qsa_paged_lane_memory_with_policy(&cfg, false, false, false).unwrap();
+            assert_eq!(no_mirror.full_layers, 10);
+            assert_eq!(no_mirror.kv_per_layer_per_token, 2048);
+            assert_eq!(no_mirror.index_per_layer_per_token, 64);
+            assert!(!no_mirror.with_mtp);
+            assert!(with_mirror.base > no_mirror.base);
+
+            let (mono_base, mono_per_token) =
+                qwen4_qsa_lane_memory_with_policy(&cfg, true, false, true).unwrap();
+            assert_eq!(mono_base, with_mirror.base);
+            assert_eq!(mono_per_token, (10 + 1) * (2048 + 192));
+        }
+
+        // Non-QSA family or non-BF16 dtype must return None.
+        assert!(qwen4_qsa_paged_lane_memory_with_policy(
+            &make_cfg("qwen3_5", "qwen3_5_text", "bfloat16"),
+            true,
+            false,
+            true,
+        )
+        .is_none());
+        assert!(qwen4_qsa_paged_lane_memory_with_policy(
+            &make_cfg("qwen4_moe", "qwen4_moe_text", "float16"),
+            true,
+            false,
+            true,
+        )
+        .is_none());
     }
 }

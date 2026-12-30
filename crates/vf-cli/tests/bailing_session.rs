@@ -768,6 +768,7 @@ fn engine_streams4_nextn_matches_w1_and_batches_draft_and_verify() {
             mtp: true, dflash2: false,
             snapshots: None,
             media: Vec::new(),
+            qsa_paging: Default::default(),
         },
         readout: Readout {
             spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
@@ -999,6 +1000,7 @@ fn context_store_snapshot_persists_and_restores_w1_and_w4_nextn_bit_exact() {
                         weights: streaming.clone(),
                     }),
                     media: Vec::new(),
+                    qsa_paging: Default::default(),
                 },
                 readout: Readout {
                     spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },

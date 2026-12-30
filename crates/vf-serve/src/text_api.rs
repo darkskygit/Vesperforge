@@ -1007,6 +1007,9 @@ impl TextBatch {
                         host.run.snapshot_miss();
                     }
                 }
+                text_engine::Event::RestartRequiresMonolithic { lane } => {
+                    self.upgrade_to_monolithic_restart(lane, &mut on_event);
+                }
                 text_engine::Event::Captured { lane, tip } => {
                     if let Some(host) = self.hosts.get_mut(&lane) {
                         host.run.captured(tip);
@@ -1116,6 +1119,23 @@ impl TextBatch {
             wired: projected.wired - current.wired,
             peak: projected.peak - current.peak,
         };
+        self.grow_lease(id, more, on_event)?;
+        self.engine.set_context_limit(id, reserve as usize).map_err(text_fault)?;
+        self.hosts.get_mut(&id).expect("lane host").reserved = reserve;
+        Ok(())
+    }
+
+    /// Top up `id`'s memory lease by `more`, using the full reclaim ladder (retired lanes,
+    /// streamable resident tables, and spilling eligible paused long prefills to disk).
+    fn grow_lease(
+        &mut self,
+        id: LaneId,
+        more: Memory,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if more.wired == 0 && more.peak == 0 {
+            return Ok(());
+        }
         let try_grow = |host: &mut Host, on_event: &mut dyn FnMut(BatchEvent<'_>) -> Result<()>| {
             if let Some(grant_id) = host.lease.multi_grant_id() {
                 host.lease
@@ -1124,6 +1144,7 @@ impl TextBatch {
                 host.lease.grow(more)
             }
         };
+        let host = self.hosts.get_mut(&id).expect("lane host");
         let mut grown = try_grow(host, on_event);
         if grown.is_err() && self.engine.holds_retired() {
             self.engine.release_retired("memory");
@@ -1176,10 +1197,63 @@ impl TextBatch {
                 try_grow(host, on_event)
             };
         }
-        grown?;
-        self.engine.set_context_limit(id, reserve as usize).map_err(text_fault)?;
-        self.hosts.get_mut(&id).expect("lane host").reserved = reserve;
-        Ok(())
+        grown
+    }
+
+    /// Top up a live-paged lane to its monolithic budget before completing a snapshot restart.
+    /// Never restarts on the device when memory top-up fails.
+    fn upgrade_to_monolithic_restart(
+        &mut self,
+        lane: LaneId,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) {
+        let Some((current_budget, reserved)) = self
+            .hosts
+            .get(&lane)
+            .filter(|host| !host.closed)
+            .map(|host| (host.budget, host.reserved))
+        else {
+            return;
+        };
+        let mono_budget = current_budget.monolithic();
+        let top_up = (|| -> Result<()> {
+            let current = current_budget
+                .memory(reserved)
+                .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
+            let target = mono_budget
+                .memory(reserved)
+                .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
+            let more = Memory {
+                wired: target.wired.saturating_sub(current.wired),
+                peak: target.peak.saturating_sub(current.peak),
+            };
+            self.grow_lease(lane, more, on_event)
+        })();
+        match top_up {
+            Ok(()) => {
+                if let Some(host) = self.hosts.get_mut(&lane) {
+                    host.budget = mono_budget;
+                }
+                match self.engine.complete_monolithic_restart(lane) {
+                    Ok(()) => {
+                        if let Some(host) = self.hosts.get_mut(&lane) {
+                            host.opened = Opened::default();
+                            host.run.snapshot_miss();
+                        }
+                    }
+                    Err(error) => self.apply(lane, Err(text_fault(error))),
+                }
+            }
+            Err(fault) => {
+                let host = self.hosts.get_mut(&lane).expect("lane host");
+                let step = if fault.code == "memory_pressure" {
+                    host.run.finish_on_memory_pressure(fault)
+                } else {
+                    Err(fault)
+                };
+                self.apply(lane, step);
+            }
+        }
     }
 
     fn apply(&mut self, id: LaneId, step: Result<TextStep>) {
@@ -1642,7 +1716,7 @@ pub(crate) async fn start(
     let (term_tx, terminal) = oneshot::channel();
     let lane_budget = prepared.budget;
     let mut reserved = lane_budget.reserve(prepared.lane.open.prompt.len() as u64);
-    let memory = lane_budget
+    let mut memory = lane_budget
         .memory(reserved)
         .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
     prepared.lane.open.context = Some(reserved as usize);
@@ -1716,6 +1790,10 @@ pub(crate) async fn start(
                 },
             )
             .await?;
+        memory = Memory {
+            wired: memory.wired.max(updated.wired),
+            peak: memory.peak.max(updated.peak),
+        };
     }
     // Phase C: bind resident-generation layout, plan, MTP, and snapshot probe before reading .seg.
     if let Err(fault) = app.text.finalize_loaded(
@@ -1727,6 +1805,25 @@ pub(crate) async fn start(
         drop(lease);
         return Err(fault);
     }
+    let finalized_memory = prepared
+        .budget
+        .memory(reserved)
+        .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
+    if finalized_memory.wired > memory.wired || finalized_memory.peak > memory.peak {
+        let more = Memory {
+            wired: finalized_memory.wired.saturating_sub(memory.wired),
+            peak: finalized_memory.peak.saturating_sub(memory.peak),
+        };
+        if let Err(fault) = app.device.grow_text_grant(&mut lease, more).await {
+            drop(lease);
+            return Err(fault);
+        }
+        memory = Memory {
+            wired: memory.wired.max(finalized_memory.wired),
+            peak: memory.peak.max(finalized_memory.peak),
+        };
+    }
+    let _ = memory;
     // Phase C: deferred snapshot read after holding both residency and lane grants.
     if prepared
         .lane
@@ -1745,9 +1842,10 @@ pub(crate) async fn start(
         let tracked = app.tasks.token();
         prepared = tokio::task::spawn_blocking(move || {
             let _tracked = tracked;
+            let qsa_paging = prepared.lane.open.qsa_paging;
             if let Some(snapshots) = prepared.lane.open.snapshots.as_mut() {
                 snapshots
-                    .load_restored()
+                    .load_restored_for_policy(qsa_paging)
                     .map_err(|error| crate::native::weights_changed(&error))?;
             }
             Ok::<_, Fault>(prepared)
@@ -3071,6 +3169,7 @@ mod tests {
                         mode: PrecisionMode::Exact,
                         plan: Plan::EXACT,
                         mtp: false, dflash2: false,
+                        qsa_paging: Default::default(),
                         snapshots: None, media: Vec::new() },
                     limit: 4,
                     readout: Readout {
@@ -3085,6 +3184,7 @@ mod tests {
                     max_tokens: 8,
                     growth_peak_per_token: 0,
                     deepseek41: None,
+                    qsa_paged: None,
                 },
                 run: Box::new(FinalBatchBackpressureRun),
             },
@@ -3369,6 +3469,7 @@ mod tests {
                     anchor_at: Some(SNAPSHOT_BLOCK),
                     from_ragged: false,
                     live_qsa_paging_disabled: false,
+                    qsa_paging: Default::default(),
                 }))
             }
             fn resume_slot(
@@ -3480,6 +3581,7 @@ mod tests {
                                 dflash2: false,
                                 snapshots: None,
                                 media: Vec::new(),
+                                qsa_paging: Default::default(),
                             },
                             limit,
                             readout: Readout {
@@ -3494,6 +3596,7 @@ mod tests {
                             max_tokens: 2048,
                             growth_peak_per_token: 0,
                             deepseek41: None,
+                            qsa_paged: None,
                         },
                         run: Box::new(RecordingRun {
                             limit,
@@ -3721,6 +3824,7 @@ mod tests {
                     anchor_at: Some(SNAPSHOT_BLOCK),
                     from_ragged: false,
                     live_qsa_paging_disabled: false,
+                    qsa_paging: Default::default(),
                 }))
             }
             fn evict(&mut self) -> u64 { 0 }
@@ -3780,6 +3884,7 @@ mod tests {
                             dflash2: false,
                             snapshots: None,
                             media: Vec::new(),
+                            qsa_paging: Default::default(),
                         },
                         readout: Readout {
                             spec: SamplingSpec::default(),
@@ -3794,6 +3899,7 @@ mod tests {
                         max_tokens: 2048,
                         growth_peak_per_token: 0,
                         deepseek41: None,
+                        qsa_paged: None,
                     },
                     run: Box::new(SimpleRun { produced: 0 }),
                 },
@@ -4030,6 +4136,7 @@ mod tests {
                     anchor_at: Some(cursor),
                     from_ragged: false,
                     live_qsa_paging_disabled: false,
+                    qsa_paging: Default::default(),
                 }))
             }
             fn resume_slot(
@@ -4215,6 +4322,7 @@ mod tests {
                             dflash2: false,
                             snapshots: None,
                             media: Vec::new(),
+                            qsa_paging: Default::default(),
                         },
                         readout: Readout {
                             spec: SamplingSpec::default(),
@@ -4229,6 +4337,7 @@ mod tests {
                         max_tokens: 2048,
                         growth_peak_per_token: 0,
                         deepseek41: None,
+                        qsa_paged: None,
                     },
                     run: Box::new(DummyRun),
                 },
@@ -4352,5 +4461,457 @@ mod tests {
             engine.has_same_model_pressured_waiter("zeta", 82, 0),
             "releasing a grant must clear unsatisfied spill suppression for ticket {ticket_zeta_2g}"
         );
+    }
+
+    #[test]
+    fn restart_requires_monolithic_tops_up_or_fails_without_device_restart() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vesperforge::load_policy::QsaPagedLaneMemory;
+        use vesperforge::precision::{Plan, PrecisionMode};
+        use vesperforge::protocol::SamplingSpec;
+        use vesperforge::text::{CohortPrefill, CopyStep, DFlash2Step, MtpStep, SNAPSHOT_BLOCK};
+        use vesperforge::text_engine::{
+            Device, Facts, LaneSpec, Opened, QsaPagingPolicy, Readout, SessionOpen,
+        };
+
+        struct FaultRestartDevice {
+            lanes: BTreeMap<usize, (Vec<u32>, usize)>,
+            fault_once: bool,
+            restart_calls: Arc<AtomicUsize>,
+        }
+
+        impl Device for FaultRestartDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+                self.lanes.insert(slot, (open.prompt, 0));
+                Ok(Opened { cached_tokens: 64, tip: None, ragged: false })
+            }
+            fn close(&mut self, slot: usize) { self.lanes.remove(&slot); }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> { Ok(()) }
+            fn facts(&self, slot: usize) -> Facts {
+                let (prompt, cursor) = &self.lanes[&slot];
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: prompt.len().saturating_sub(*cursor),
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+                if self.fault_once {
+                    self.fault_once = false;
+                    return Err(TextError::snapshot_fault("cold page missing".into()));
+                }
+                let (prompt, cursor) = self.lanes.get_mut(&slot).unwrap();
+                *cursor = prompt.len();
+                Ok(Some(7))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+                lanes.iter().map(|_| Ok(8)).collect()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(8) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
+                self.restart_calls.fetch_add(1, Ordering::AcqRel);
+                self.lanes.get_mut(&slot).unwrap().1 = 0;
+                Ok(())
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        struct TrackingRun {
+            snapshot_misses: Arc<AtomicUsize>,
+            pressure_finishes: Arc<AtomicUsize>,
+        }
+
+        impl TextRun for TrackingRun {
+            fn start(&mut self, opened: Opened, _: u32) -> Result<TextStep> {
+                assert_eq!(opened.cached_tokens, 0);
+                Ok(TextStep::Finished {
+                    events: Vec::new(),
+                    terminal: SemanticEvent::Completed {
+                        output_tokens: 1,
+                        stop_reason: StopReason::EndTurn,
+                        replay_segments: Vec::new(),
+                        tip_block_key: None,
+                    },
+                })
+            }
+            fn accept(&mut self, _: u32) -> Result<TextStep> {
+                Ok(TextStep::Decode(Vec::new()))
+            }
+            fn snapshot_miss(&mut self) {
+                self.snapshot_misses.fetch_add(1, Ordering::AcqRel);
+            }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+                self.pressure_finishes.fetch_add(1, Ordering::AcqRel);
+                Err(fault)
+            }
+            fn interrupt(&mut self) -> SemanticEvent {
+                failed(&Fault::new("cancelled", "interrupted"))
+            }
+        }
+
+        let geometry = QsaPagedLaneMemory {
+            base: 64 << 20,
+            full_layers: 10,
+            kv_per_layer_per_token: 2048,
+            index_per_layer_per_token: 192,
+            with_mtp: true,
+        };
+        let per_layer = geometry.kv_per_layer_per_token + geometry.index_per_layer_per_token;
+        let prompt_tokens = 131_072u64;
+        let paged_budget = LaneBudget {
+            base: geometry.base,
+            per_token: (geometry.full_layers + 1) * per_layer,
+            step_tokens: 2048,
+            max_tokens: prompt_tokens + 2048,
+            growth_peak_per_token: per_layer,
+            deepseek41: None,
+            qsa_paged: Some(crate::backend::QsaPagedBudget {
+                geometry,
+                pool_pages: 640,
+                prompt_tokens,
+            }),
+        };
+        let reserved = paged_budget.reserve(prompt_tokens);
+        let paged_mem = paged_budget.memory(reserved).unwrap();
+        let mono_mem = paged_budget.monolithic().memory(reserved).unwrap();
+        assert!(mono_mem.wired > paged_mem.wired && mono_mem.peak > paged_mem.peak);
+
+        for allow_top_up in [true, false] {
+            let cap = if allow_top_up {
+                mono_mem.peak + (64 << 20)
+            } else {
+                paged_mem.peak + (1 << 20)
+            };
+            let dual = DualGateBudget {
+                metal_cap_bytes: cap,
+                policy_cap_bytes: cap,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            };
+            let coord = Coordinator::new(
+                dual,
+                Duration::from_secs(1),
+                move || cap,
+            )
+            .unwrap();
+            let lease = coord.reserve_text(paged_mem).unwrap();
+            let restart_calls = Arc::new(AtomicUsize::new(0));
+            let snapshot_misses = Arc::new(AtomicUsize::new(0));
+            let pressure_finishes = Arc::new(AtomicUsize::new(0));
+            let mut batch = TextBatch::new(
+                Box::new(FaultRestartDevice {
+                    lanes: BTreeMap::new(),
+                    fault_once: true,
+                    restart_calls: Arc::clone(&restart_calls),
+                }),
+                Duration::from_secs(5),
+            );
+            let (ev_tx, _ev_rx) = mpsc::channel(8);
+            let (term_tx, mut term_rx) = oneshot::channel();
+            batch.join(
+                TextLane {
+                    prepared: PreparedText {
+                        lane: LaneSpec {
+                            open: SessionOpen {
+                                prompt: vec![1; SNAPSHOT_BLOCK],
+                                context: Some(reserved as usize),
+                                stop_ids: Vec::new(),
+                                mode: PrecisionMode::Exact,
+                                plan: Plan::EXACT,
+                                mtp: false,
+                                dflash2: false,
+                                snapshots: None,
+                                media: Vec::new(),
+                                qsa_paging: QsaPagingPolicy::Required { pages: 640 },
+                            },
+                            readout: Readout { spec: SamplingSpec::default(), mask: None },
+                            limit: 1,
+                        },
+                        budget: paged_budget,
+                        run: Box::new(TrackingRun {
+                            snapshot_misses: Arc::clone(&snapshot_misses),
+                            pressure_finishes: Arc::clone(&pressure_finishes),
+                        }),
+                    },
+                    reserved,
+                    link: Link {
+                        cancel: CancellationToken::new(),
+                        events: ev_tx,
+                        terminal: Some(term_tx),
+                        bytes: Arc::new(Semaphore::new(1 << 20)),
+                        max_bytes: 1 << 20,
+                        pending: VecDeque::new(),
+                        pending_terminal: None,
+                        output_bytes: 0,
+                        output_cap: 1 << 20,
+                        stop: None,
+                        progress: false,
+                        queued_at: Instant::now(),
+                        _scope: None,
+                    },
+                },
+                lease,
+            );
+
+            // Tick 1: hits SnapshotFault -> emits RestartRequiresMonolithic -> top-up runs.
+            batch.tick(|| false, |_| Ok(()));
+            if allow_top_up {
+                assert_eq!(restart_calls.load(Ordering::Acquire), 1);
+                assert_eq!(snapshot_misses.load(Ordering::Acquire), 1);
+                assert_eq!(pressure_finishes.load(Ordering::Acquire), 0);
+                assert_eq!(batch.hosts.len(), 1);
+                assert!(batch.hosts.values().next().unwrap().budget.qsa_paged.is_none());
+                // Tick 2: restarted monolithic prefill completes cleanly.
+                batch.tick(|| false, |_| Ok(()));
+                let terminal = term_rx.try_recv().expect("completed terminal");
+                assert!(matches!(terminal.event, SemanticEvent::Completed { .. }));
+            } else {
+                assert_eq!(
+                    restart_calls.load(Ordering::Acquire),
+                    0,
+                    "restart_snapshot_prefill must NEVER be called when monolithic top-up fails"
+                );
+                assert_eq!(snapshot_misses.load(Ordering::Acquire), 0);
+                assert_eq!(pressure_finishes.load(Ordering::Acquire), 1);
+                assert!(batch.hosts.is_empty(), "failed lane must be closed and released");
+                let terminal = term_rx.try_recv().expect("failed terminal");
+                assert_eq!(terminal.fault.as_ref().map(|f| f.code), Some("memory_pressure"));
+            }
+        }
+    }
+
+    #[test]
+    fn required_suspended_resume_missing_snapshot_fails_closed_and_releases_lease() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vesperforge::context_store::memory::MemoryStore;
+        use vesperforge::load_policy::QsaPagedLaneMemory;
+        use vesperforge::precision::{Plan, PrecisionMode};
+        use vesperforge::protocol::SamplingSpec;
+        use vesperforge::session_cache::{CacheScope, Domain};
+        use vesperforge::text::{CohortPrefill, CopyStep, DFlash2Step, MtpStep, SNAPSHOT_BLOCK, SnapshotRecord};
+        use vesperforge::text_engine::{
+            Device, Facts, Opened, QsaPagingPolicy, Readout, SessionOpen, SuspendedDeviceState,
+            SuspendedLaneState,
+        };
+
+        struct FailClosedResumeDevice {
+            resume_calls: Arc<AtomicUsize>,
+        }
+
+        impl Device for FailClosedResumeDevice {
+            fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+                Ok(Opened::default())
+            }
+            fn close(&mut self, _: usize) {}
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> { Ok(()) }
+            fn facts(&self, _: usize) -> Facts {
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: 0,
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> { Ok(None) }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn resume_slot(
+                &mut self,
+                _: usize,
+                state: SuspendedDeviceState,
+                _: Option<usize>,
+            ) -> std::result::Result<Opened, TextError> {
+                self.resume_calls.fetch_add(1, Ordering::AcqRel);
+                assert!(matches!(state.qsa_paging, QsaPagingPolicy::Required { .. }));
+                Err(TextError::from(
+                    "suspended snapshot missing for required live QSA paging lane",
+                ))
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        struct NoopRun;
+        impl TextRun for NoopRun {
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> { Ok(TextStep::Decode(Vec::new())) }
+            fn accept(&mut self, _: u32) -> Result<TextStep> { Ok(TextStep::Decode(Vec::new())) }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> { Err(fault) }
+            fn interrupt(&mut self) -> SemanticEvent { failed(&Fault::new("cancelled", "interrupted")) }
+        }
+
+        let geometry = QsaPagedLaneMemory {
+            base: 64 << 20,
+            full_layers: 10,
+            kv_per_layer_per_token: 2048,
+            index_per_layer_per_token: 192,
+            with_mtp: true,
+        };
+        let per_layer = geometry.kv_per_layer_per_token + geometry.index_per_layer_per_token;
+        let prompt_tokens = 131_072u64;
+        let paged_budget = LaneBudget {
+            base: geometry.base,
+            per_token: (geometry.full_layers + 1) * per_layer,
+            step_tokens: 2048,
+            max_tokens: prompt_tokens + 2048,
+            growth_peak_per_token: per_layer,
+            deepseek41: None,
+            qsa_paged: Some(crate::backend::QsaPagedBudget {
+                geometry,
+                pool_pages: 1153,
+                prompt_tokens,
+            }),
+        };
+        let reserved = paged_budget.reserve(prompt_tokens);
+        let paged_mem = paged_budget.memory(reserved).unwrap();
+
+        let store = MemoryStore::new(1 << 20);
+        let scope = CacheScope::memory(store);
+        let domain = Domain::new([49; 32], b"resume-fail-closed-test".to_vec());
+        let prompt: Vec<u32> = (0..SNAPSHOT_BLOCK as u32).collect();
+        let _ = scope.store(&domain, &prompt, SNAPSHOT_BLOCK, |ends, sink| {
+            ends.iter().all(|&end| {
+                sink(SnapshotRecord::Block { end: end as usize, bytes: &[1; 16], cells: 0 })
+            }) && sink(SnapshotRecord::Anchor { end: SNAPSHOT_BLOCK, bytes: b"a" })
+        });
+        let plan = scope.probe(&domain, &prompt, &[SNAPSHOT_BLOCK]).unwrap();
+
+        // Cap fits exactly one paged lane, so leaking the lease would block a follow-up reserve.
+        let cap = paged_mem.peak + (1 << 20);
+        let dual = DualGateBudget {
+            metal_cap_bytes: cap,
+            policy_cap_bytes: cap,
+            os_reserve_bytes: 0,
+            max_active_lanes: 4,
+        };
+        let coord = Coordinator::new(dual, Duration::from_secs(1), move || cap).unwrap();
+        let resume_calls = Arc::new(AtomicUsize::new(0));
+        let mut batch = TextBatch::new(
+            Box::new(FailClosedResumeDevice {
+                resume_calls: Arc::clone(&resume_calls),
+            }),
+            Duration::from_secs(5),
+        );
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let (term_tx, mut term_rx) = oneshot::channel();
+        batch.suspended.push_back(SuspendedHost {
+            suspended_id: 1,
+            suspended_at: Instant::now(),
+            run: Box::new(NoopRun),
+            link: Link {
+                cancel: CancellationToken::new(),
+                events: ev_tx,
+                terminal: Some(term_tx),
+                bytes: Arc::new(Semaphore::new(1 << 20)),
+                max_bytes: 1 << 20,
+                pending: VecDeque::new(),
+                pending_terminal: None,
+                output_bytes: 0,
+                output_cap: 1 << 20,
+                stop: None,
+                progress: false,
+                queued_at: Instant::now(),
+                _scope: None,
+            },
+            budget: paged_budget,
+            reserved,
+            memory: paged_mem,
+            opened: Opened { cached_tokens: 64, tip: None, ragged: false },
+            engine_constraint: false,
+            stalled_since: None,
+            generated: 0,
+            prefill_at: None,
+            state: SuspendedLaneState {
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                constraint: None,
+                prompt: prompt.len() as u64,
+                limit: 1,
+                produced: 0,
+                prefilled: 0,
+                draft: None,
+                dflash2_armed: false,
+                ragged: false,
+                long: true,
+                snapshot_restarted: false,
+                device: SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: Vec::new(),
+                    mtp: false,
+                    dflash2: false,
+                    scope,
+                    canonical: domain.clone(),
+                    ragged_domain: domain,
+                    anchor_at: None,
+                    from_ragged: false,
+                    live_qsa_paging_disabled: false,
+                    qsa_paging: QsaPagingPolicy::Required { pages: 1153 },
+                },
+            },
+        });
+
+        batch.poll_suspended_ids_now(&[1], &mut |ev| {
+            if let BatchEvent::TryAcquireResume { memory, out, .. } = ev {
+                *out = Some(coord.reserve_text(memory).unwrap());
+            }
+            Ok(())
+        });
+
+        assert_eq!(resume_calls.load(Ordering::Acquire), 1);
+        assert!(batch.hosts.is_empty());
+        let terminal = term_rx.try_recv().expect("fail-closed terminal");
+        assert!(terminal.fault.is_some());
+        // Lease must have been released cleanly on fail-closed error.
+        let _reacquired = coord
+            .reserve_text(paged_mem)
+            .expect("released lease must allow follow-up reserve");
     }
 }

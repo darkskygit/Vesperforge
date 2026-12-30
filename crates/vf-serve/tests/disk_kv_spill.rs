@@ -430,6 +430,7 @@ impl Device for MockSuspendDevice {
             anchor_at: None,
             from_ragged: ragged,
             live_qsa_paging_disabled: false,
+            qsa_paging: Default::default(),
         }))
     }
 
@@ -542,6 +543,7 @@ impl TextEngineBackend for SpillBackend {
                     dflash2: false,
                     snapshots: None,
                     media: Vec::new(),
+                    qsa_paging: Default::default(),
                 },
                 readout: Readout {
                     spec: request.sampling,
@@ -556,6 +558,7 @@ impl TextEngineBackend for SpillBackend {
                 max_tokens: prompt_len as u64 + limit,
                 growth_peak_per_token: 0,
                 deepseek41: None,
+                qsa_paged: None,
             },
             run: Box::new(SpillRun {
                 id: request.id,

@@ -769,7 +769,7 @@ impl Lane<'_> {
 
     fn capture_snapshot(&mut self) -> Result<(), TextError> {
         if let Some(snapshot) = &mut self.snapshot {
-            snapshot.capture.write_boundary(&mut self.session, &snapshot.prompt, snapshot.ragged)?;
+            snapshot.capture.write_boundary(&mut self.session, &snapshot.prompt, snapshot.ragged, None)?;
         }
         Ok(())
     }

@@ -528,7 +528,16 @@ impl Restored {
     /// Defaults to `live_promote = false` so callers that do not call `promote_qsa_cold`
     /// keep full-suffix dirty-page slot budgeting.
     pub fn start(&self, session: &mut TextSession<'_>, tokens: Vec<u32>) -> Result<(), TextError> {
-        self.start_with_promotion(session, tokens, false)
+        self.start_with_promotion(session, tokens, false, None, true)
+    }
+
+    /// Restore the snapshot strictly in monolithic resident mode without enabling live QSA paging.
+    pub fn start_resident(
+        &self,
+        session: &mut TextSession<'_>,
+        tokens: Vec<u32>,
+    ) -> Result<(), TextError> {
+        self.start_with_promotion(session, tokens, false, None, false)
     }
 
     /// Restore the snapshot for an engine lane that continuously promotes dirty QSA blocks to
@@ -538,7 +547,18 @@ impl Restored {
         session: &mut TextSession<'_>,
         tokens: Vec<u32>,
     ) -> Result<(), TextError> {
-        self.start_with_promotion(session, tokens, true)
+        self.start_with_promotion(session, tokens, true, None, true)
+    }
+
+    /// Restore the snapshot for a live-paged lane, locking the physical page pool to
+    /// `forced_pages` when provided by admission.
+    pub fn start_live_paged_with_pages(
+        &self,
+        session: &mut TextSession<'_>,
+        tokens: Vec<u32>,
+        forced_pages: Option<usize>,
+    ) -> Result<(), TextError> {
+        self.start_with_promotion(session, tokens, true, forced_pages, true)
     }
 
     fn start_with_promotion(
@@ -546,14 +566,21 @@ impl Restored {
         session: &mut TextSession<'_>,
         tokens: Vec<u32>,
         live_promote: bool,
+        forced_pages: Option<usize>,
+        allow_paging: bool,
     ) -> Result<(), TextError> {
         session.start_text_prefill_snapshot(
             tokens,
             self.end,
             self.block_keys.len(),
             &self.anchor,
-            self.paging.as_ref().map(PagedFaultContext::fork_for_session),
-            live_promote,
+            if allow_paging {
+                self.paging.as_ref().map(PagedFaultContext::fork_for_session)
+            } else {
+                None
+            },
+            live_promote && allow_paging,
+            if allow_paging { forced_pages } else { None },
             |index, stage| {
                 let payload = self.read_block(index).ok_or_else(|| {
                     TextError::other(format!("failed to read snapshot block {index}"))
@@ -1260,6 +1287,16 @@ impl CacheScope {
     /// [`probe`] or [`probe_ragged`].
     pub fn load(&self, plan: &SnapshotPlan) -> Option<Restored> {
         self.load_for_prompt(plan, plan.prompt_tokens)
+    }
+
+    /// Read the anchor and force paged restore metadata when the snapshot blocks are pageable.
+    pub fn load_paged(&self, plan: &SnapshotPlan) -> Option<Restored> {
+        self.load_with_paging_for_prompt(plan, Some(true), plan.prompt_tokens)
+    }
+
+    /// Read the anchor in resident mode without attaching a paged fault provider.
+    pub fn load_resident(&self, plan: &SnapshotPlan) -> Option<Restored> {
+        self.load_with_paging_for_prompt(plan, Some(false), plan.prompt_tokens)
     }
 
     /// Read the anchor and prepare a streaming handle while sizing paging admission against
@@ -4660,6 +4697,64 @@ mod tests {
         drop(tip_lease);
         assert!(!disk_scope.verify_durable_plan(&plan2));
         drop(disk_scope);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_paged_forces_paged_context_even_when_resident_would_fit() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-load-paged-force-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ContextStore::open(&dir).unwrap();
+        let cache = Arc::new(SessionCache::new(store).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let domain = Domain::new([41; 32], b"load-paged-force".to_vec());
+        let tokens: Vec<u32> = (0..SNAPSHOT_BLOCK as u32).collect();
+        let mut chain = BlockChain::default();
+        let block_payload = make_paged_block_payload(0, QSA_CELLS_PER_LAYER);
+        let plan = scope
+            .store_durable_with_chains(
+                &domain,
+                Some(&mut chain),
+                None,
+                &tokens,
+                SNAPSHOT_BLOCK,
+                Duration::from_secs(5),
+                |ends, sink| {
+                    ends.iter().all(|&end| {
+                        sink(SnapshotRecord::Block {
+                            end: end as usize,
+                            bytes: &block_payload,
+                            cells: QSA_CELLS_PER_LAYER,
+                        })
+                    }) && sink(SnapshotRecord::Anchor {
+                        end: SNAPSHOT_BLOCK,
+                        bytes: b"anchor",
+                    })
+                },
+            )
+            .expect("durable paged block");
+
+        let restored = scope.load_paged(&plan).expect("load_paged must succeed");
+        assert!(
+            restored.paging.is_some(),
+            "load_paged must always attach PagedFaultContext for pageable blocks"
+        );
+        assert_eq!(restored.paging.as_ref().unwrap().layers(), 1);
+        drop(restored);
+
+        let resident = scope.load_resident(&plan).expect("load_resident must succeed");
+        assert!(
+            resident.paging.is_none(),
+            "load_resident must never attach PagedFaultContext even for pageable blocks"
+        );
+        drop(resident);
+        drop(scope);
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
     }

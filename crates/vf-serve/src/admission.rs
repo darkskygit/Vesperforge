@@ -1243,7 +1243,10 @@ impl AdmissionEngine {
                 actions,
             );
         }
+        // Deduct unmaterialized inflight grants (including `grant_id` itself before activation)
+        // and loading model peaks, preserving the deduction across OS resample retries.
         let mut os = OsBudget::new(os_available_bytes);
+        os.commit(self.inflight_unmaterialized_os_peak());
         if self.can_allocate_reclaiming(
             more.wired,
             more.peak,

@@ -330,6 +330,14 @@ pub struct Prepared<T: ?Sized> {
     pub start: Box<dyn FnOnce() -> Result<Box<T>> + Send>,
 }
 
+/// Exact live-paged QSA KV pool and dirty-tail budget parameters for a text lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QsaPagedBudget {
+    pub geometry: vesperforge::load_policy::QsaPagedLaneMemory,
+    pub pool_pages: usize,
+    pub prompt_tokens: u64,
+}
+
 /// Memory of one text lane: fixed bytes plus bytes per context token. A lane reserves its
 /// prompt and up to `step_tokens` more, and reserves the next step when it grows past that.
 #[derive(Clone, Copy, Debug)]
@@ -343,6 +351,8 @@ pub struct LaneBudget {
     pub growth_peak_per_token: u64,
     /// DeepSeek slab growth and Engram staging for this lane.
     pub deepseek41: Option<vesperforge::load_policy::DeepSeek41LaneMemory>,
+    /// Live-paged QSA billing when admission binds the lane to on-disk cold KV paging.
+    pub qsa_paged: Option<QsaPagedBudget>,
 }
 
 impl LaneBudget {
@@ -351,7 +361,56 @@ impl LaneBudget {
         tokens.saturating_add(self.step_tokens).min(self.max_tokens).max(tokens)
     }
 
+    /// Return the monolithic equivalent of this lane budget without live QSA paging.
+    pub fn monolithic(&self) -> Self {
+        Self { qsa_paged: None, ..*self }
+    }
+
     pub fn memory(&self, tokens: u64) -> Option<Memory> {
+        if let Some(p) = self.qsa_paged {
+            let cell_bytes = u64::try_from(vesperforge::context_store::CELL_BYTES).ok()?;
+            let pool_bytes = u64::try_from(p.pool_pages)
+                .ok()?
+                .checked_mul(p.geometry.full_layers)?
+                .checked_mul(cell_bytes)?;
+            let decode_dirty_tokens = tokens.saturating_sub(p.prompt_tokens);
+            let decode_dirty_kv = p
+                .geometry
+                .full_layers
+                .checked_mul(p.geometry.kv_per_layer_per_token)?
+                .checked_mul(decode_dirty_tokens)?;
+            let trunk_index = p
+                .geometry
+                .full_layers
+                .checked_mul(p.geometry.index_per_layer_per_token)?
+                .checked_mul(tokens)?;
+            let mtp_layer_per_tok = if p.geometry.with_mtp {
+                p.geometry
+                    .kv_per_layer_per_token
+                    .checked_add(p.geometry.index_per_layer_per_token)?
+            } else {
+                0
+            };
+            let mtp_bytes = mtp_layer_per_tok.checked_mul(tokens)?;
+            let wired = p
+                .geometry
+                .base
+                .checked_add(pool_bytes)?
+                .checked_add(trunk_index)?
+                .checked_add(decode_dirty_kv)?
+                .checked_add(mtp_bytes)?;
+            let index_growth = p.geometry.index_per_layer_per_token.checked_mul(tokens)?;
+            // Cover old + new K/V pool coexistence during pool doubling once decode appends dirty rows.
+            let pool_growth_peak = if decode_dirty_tokens > 0 {
+                pool_bytes.checked_add(decode_dirty_kv)?
+            } else {
+                0
+            };
+            let peak = wired
+                .checked_add(mtp_bytes.max(index_growth))?
+                .checked_add(pool_growth_peak)?;
+            return Some(Memory { wired, peak });
+        }
         let wired = self.per_token.checked_mul(tokens)?.checked_add(self.base)?;
         let peak = match self.deepseek41 {
             Some(deepseek) => wired
@@ -562,5 +621,115 @@ pub trait ImageRun {
     fn cancel(&mut self) {}
     fn abort(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vesperforge::context_store::CELL_BYTES;
+    use vesperforge::load_policy::QsaPagedLaneMemory;
+
+    #[test]
+    fn qsa_paged_budget_exact_billing_and_admission_unlock() {
+        let geometry = QsaPagedLaneMemory {
+            base: 256 << 20,
+            full_layers: 10,
+            kv_per_layer_per_token: 2048,
+            index_per_layer_per_token: 192,
+            with_mtp: true,
+        };
+        let pool_pages = 640usize;
+        let prompt_tokens = 262_144u64;
+        let per_layer_total = geometry.kv_per_layer_per_token + geometry.index_per_layer_per_token;
+        let mono_per_token = (geometry.full_layers + 1) * per_layer_total;
+
+        let paged = LaneBudget {
+            base: geometry.base,
+            per_token: mono_per_token,
+            step_tokens: 2048,
+            max_tokens: 1_048_576,
+            growth_peak_per_token: per_layer_total,
+            deepseek41: None,
+            qsa_paged: Some(QsaPagedBudget {
+                geometry,
+                pool_pages,
+                prompt_tokens,
+            }),
+        };
+
+        // 1. At tokens = 0, full physical pool is charged immediately in wired (never min(logical, pool)).
+        let expected_pool = (pool_pages as u64) * geometry.full_layers * (CELL_BYTES as u64);
+        let m0 = paged.memory(0).unwrap();
+        assert_eq!(m0.wired, geometry.base + expected_pool);
+        assert_eq!(m0.peak, m0.wired);
+
+        // 2. At prompt_tokens (no decode dirty tail), trunk index + MTP layer + MTP growth peak are charged.
+        let m_prompt = paged.memory(prompt_tokens).unwrap();
+        let trunk_index = geometry.full_layers * geometry.index_per_layer_per_token * prompt_tokens;
+        let mtp_bytes = per_layer_total * prompt_tokens;
+        assert_eq!(m_prompt.wired, geometry.base + expected_pool + trunk_index + mtp_bytes);
+        assert_eq!(m_prompt.peak, m_prompt.wired + mtp_bytes);
+
+        // 3. Long decode past prompt_tokens charges un-evictable dirty KV tail + dirty growth peak.
+        let decode_tokens = 4096u64;
+        let total = prompt_tokens + decode_tokens;
+        let m_decode = paged.memory(total).unwrap();
+        let dirty_kv = geometry.full_layers * geometry.kv_per_layer_per_token * decode_tokens;
+        let total_index = geometry.full_layers * geometry.index_per_layer_per_token * total;
+        let total_mtp = per_layer_total * total;
+        assert_eq!(
+            m_decode.wired,
+            geometry.base + expected_pool + total_index + dirty_kv + total_mtp
+        );
+        assert_eq!(
+            m_decode.peak,
+            m_decode.wired + total_mtp + expected_pool + dirty_kv
+        );
+        assert!(m_decode.wired > m_prompt.wired && m_decode.peak > m_prompt.peak);
+
+        // 4. Without MTP, peak still covers single-layer index growth + pool doubling copy peak.
+        let no_mtp_geom = QsaPagedLaneMemory { with_mtp: false, ..geometry };
+        let paged_no_mtp = LaneBudget {
+            qsa_paged: Some(QsaPagedBudget {
+                geometry: no_mtp_geom,
+                pool_pages,
+                prompt_tokens,
+            }),
+            ..paged
+        };
+        let m_no_mtp = paged_no_mtp.memory(total).unwrap();
+        let single_index = no_mtp_geom.index_per_layer_per_token * total;
+        assert_eq!(m_no_mtp.peak, m_no_mtp.wired + single_index + expected_pool + dirty_kv);
+
+        // 5. monolithic() clears qsa_paged and matches monolithic billing.
+        let mono = paged.monolithic();
+        assert!(mono.qsa_paged.is_none());
+        let mono_at_prompt = mono.memory(prompt_tokens).unwrap();
+        assert_eq!(mono_at_prompt.wired, geometry.base + mono_per_token * prompt_tokens);
+        assert_eq!(mono_at_prompt.peak, mono_at_prompt.wired + per_layer_total * prompt_tokens);
+
+        // 6. Overflow safety: huge token count returns None rather than wrapping.
+        assert!(paged.memory(u64::MAX).is_none());
+
+        // 7. 32G / 64G / 128G admission unlock:
+        // At 256K..1M context, monolithic exceeds tight tier budgets while live-paged fits cleanly.
+        let gib = 1u64 << 30;
+        let reserve_256k = paged.reserve(262_144);
+        assert!(mono.memory(reserve_256k).unwrap().peak > 6 * gib);
+        assert!(paged.memory(reserve_256k).unwrap().peak < 3 * gib);
+
+        let paged_1m = LaneBudget {
+            qsa_paged: Some(QsaPagedBudget {
+                geometry,
+                pool_pages,
+                prompt_tokens: 1_048_576,
+            }),
+            ..paged
+        };
+        let mono_1m = paged_1m.monolithic().memory(1_048_576).unwrap();
+        let paged_1m_mem = paged_1m.memory(1_048_576).unwrap();
+        assert!(mono_1m.peak > 25 * gib);
+        assert!(paged_1m_mem.peak < 7 * gib);
     }
 }

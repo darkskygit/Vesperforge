@@ -1021,6 +1021,7 @@ impl TextEngineBackend for MultiTextBackend {
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
                     mtp: false, dflash2: false,
+                    qsa_paging: Default::default(),
                     snapshots: None, media: Vec::new() },
                 readout: Readout {
                     spec: request.sampling,
@@ -1035,6 +1036,7 @@ impl TextEngineBackend for MultiTextBackend {
                 max_tokens: CHUNK as u64 + limit,
                 growth_peak_per_token: 0,
                 deepseek41: None,
+                qsa_paged: None,
             },
             run: Box::new(SimpleRun {
                 id: request.id,
@@ -1611,6 +1613,7 @@ async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
                         mode: PrecisionMode::Auto,
                         plan: Plan::EXACT,
                         mtp: false, dflash2: false,
+                        qsa_paging: Default::default(),
                         snapshots: None, media: Vec::new() },
                     readout: Readout {
                         spec: request.sampling,
@@ -1628,6 +1631,7 @@ async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
                     max_tokens: CHUNK as u64 + limit,
                     growth_peak_per_token: 0,
                     deepseek41: None,
+                    qsa_paged: None,
                 },
                 run: Box::new(GrowRun {
                     id: request.id,
@@ -2053,6 +2057,7 @@ async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
                         mode: PrecisionMode::Auto,
                         plan: Plan::EXACT,
                         mtp: false, dflash2: false,
+                        qsa_paging: Default::default(),
                         snapshots: None, media: Vec::new() },
                     readout: Readout {
                         spec: request.sampling,
@@ -2069,6 +2074,7 @@ async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
                     max_tokens: CHUNK as u64 + limit,
                     growth_peak_per_token: 0,
                     deepseek41: None,
+                    qsa_paged: None,
                 },
                 run: Box::new(SimpleGrowRun {
                     id: request.id,
@@ -2742,6 +2748,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
                         mode: PrecisionMode::Auto,
                         plan: Plan::EXACT,
                         mtp: false, dflash2: false,
+                        qsa_paging: Default::default(),
                         snapshots: None, media: Vec::new() },
                     readout: Readout {
                         spec: request.sampling,
@@ -2768,6 +2775,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
                     max_tokens: CHUNK as u64 + limit,
                     growth_peak_per_token: 0,
                     deepseek41: None,
+                    qsa_paged: None,
                 },
                 run: Box::new(ExactSingleRun {
                     id: request.id,

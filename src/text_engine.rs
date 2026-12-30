@@ -188,17 +188,40 @@ pub struct Snapshots {
     pub weights: StreamingWeights,
 }
 
+/// Admission-bound QSA live paging policy for a text lane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QsaPagingPolicy {
+    /// Decide dynamically at open time based on scope and host memory.
+    #[default]
+    Auto,
+    /// Admission billed this lane for monolithic KV and forbids live QSA paging.
+    Disabled,
+    /// Admission already billed the lane for live QSA paging with this exact page pool.
+    Required { pages: usize },
+}
+
 impl Snapshots {
     /// Load the probed winning snapshot from disk. Safe to run on a worker thread after
     /// admission so rejected requests never read snapshot payloads. A changed streamed weight
     /// file is an error, not a miss.
     pub fn load_restored(&mut self) -> Result<(), TextError> {
+        self.load_restored_for_policy(QsaPagingPolicy::Auto)
+    }
+
+    /// Load the probed winning snapshot while honoring an admission-bound QSA paging policy.
+    pub fn load_restored_for_policy(&mut self, policy: QsaPagingPolicy) -> Result<(), TextError> {
         self.weights.verify()?;
         if self.restored.is_none()
             && let Some((plan, from_ragged)) = self.plan.take()
-            && let Some(restored) = self.scope.load(&plan)
         {
-            self.restored = Some((restored, from_ragged));
+            let restored = match policy {
+                QsaPagingPolicy::Auto => self.scope.load(&plan),
+                QsaPagingPolicy::Disabled => self.scope.load_resident(&plan),
+                QsaPagingPolicy::Required { .. } => self.scope.load_paged(&plan),
+            };
+            if let Some(restored) = restored {
+                self.restored = Some((restored, from_ragged));
+            }
         }
         Ok(())
     }
@@ -231,6 +254,7 @@ pub struct SuspendedDeviceState {
     pub anchor_at: Option<usize>,
     pub from_ragged: bool,
     pub live_qsa_paging_disabled: bool,
+    pub qsa_paging: QsaPagingPolicy,
 }
 
 /// Scheduler-side state saved alongside [`SuspendedDeviceState`] while a lane is on disk.
@@ -264,6 +288,8 @@ pub struct SessionOpen {
     pub snapshots: Option<Snapshots>,
     /// Optional decoded images to encode on the device host thread and bind into prefill.
     pub media: Vec<MediaAttachment>,
+    /// Admission-bound QSA live paging requirement.
+    pub qsa_paging: QsaPagingPolicy,
 }
 
 /// What opening a lane found.
@@ -459,8 +485,10 @@ pub trait Device {
     ) -> Result<Option<SuspendedDeviceState>, TextError> {
         Ok(None)
     }
-    /// Restore a previously suspended slot from its disk snapshot, falling back to
-    /// recomputing the prompt if disk blocks were externally damaged.
+    /// Restore a previously suspended slot from its disk snapshot. Non-required lanes fall back
+    /// to recomputing the prompt from zero if disk blocks were externally damaged, while
+    /// `QsaPagingPolicy::Required` lanes fail closed with an error instead of falling back to
+    /// monolithic recomputation without topping up their lease.
     fn resume_slot(
         &mut self,
         _slot: usize,
@@ -526,6 +554,9 @@ pub enum Event {
     Captured { lane: LaneId, tip: [u8; 32] },
     /// A cold read failed and the lane restarted prefill from zero.
     SnapshotMiss { lane: LaneId },
+    /// A live-paged lane hit a snapshot fault and must top up to a monolithic budget before
+    /// restarting prefill from zero.
+    RestartRequiresMonolithic { lane: LaneId },
     /// The lane failed and is closed.
     Failed { lane: LaneId, error: TextError },
 }
@@ -534,7 +565,8 @@ impl Event {
     pub fn lane(&self) -> LaneId {
         match *self {
             Self::Prefilled { lane, .. } | Self::Started { lane, .. } | Self::Tokens { lane, .. }
-            | Self::Captured { lane, .. } | Self::SnapshotMiss { lane } | Self::Failed { lane, .. } => lane,
+            | Self::Captured { lane, .. } | Self::SnapshotMiss { lane }
+            | Self::RestartRequiresMonolithic { lane } | Self::Failed { lane, .. } => lane,
         }
     }
 }
@@ -565,6 +597,10 @@ struct Lane {
     long: bool,
     /// True after one `SnapshotFault` already restarted this lane from zero.
     snapshot_restarted: bool,
+    /// True when admission bound this lane to live QSA paging and has not yet upgraded to monolithic.
+    qsa_paging_required: bool,
+    /// True after a `SnapshotFault` on a required-paged lane while awaiting host monolithic top-up.
+    pending_monolithic_restart: bool,
 }
 
 impl Lane {
@@ -671,6 +707,7 @@ impl TextEngine {
         let slot = self.lanes.iter().position(Option::is_none).unwrap_or(self.lanes.len());
         let slot_id = u32::try_from(slot).map_err(|_| TextError::other("too many text lanes".into()))?;
         let prompt = spec.open.prompt.len() as u64;
+        let qsa_paging_required = matches!(spec.open.qsa_paging, QsaPagingPolicy::Required { .. });
         self.release_retired("admission");
         let opened = self.device.open(slot, spec.open)?;
         if slot == self.lanes.len() {
@@ -692,6 +729,8 @@ impl TextEngine {
             ragged: opened.ragged,
             long: false,
             snapshot_restarted: false,
+            qsa_paging_required,
+            pending_monolithic_restart: false,
         });
         Ok((LaneId { slot: slot_id, generation: self.generation }, opened))
     }
@@ -874,7 +913,7 @@ impl TextEngine {
             if exclude == Some(id) {
                 continue;
             }
-            if !matches!(lane.phase, Phase::Prefill) || self.holds(slot) {
+            if !matches!(lane.phase, Phase::Prefill) || lane.pending_monolithic_restart || self.holds(slot) {
                 continue;
             }
             let facts = self.device.facts(slot);
@@ -908,7 +947,7 @@ impl TextEngine {
         let Some(lane) = self.lane(lane_id) else {
             return Ok(None);
         };
-        if !matches!(lane.phase, Phase::Prefill) || self.holds(slot) {
+        if !matches!(lane.phase, Phase::Prefill) || lane.pending_monolithic_restart || self.holds(slot) {
             return Ok(None);
         }
         let facts = self.device.facts(slot);
@@ -946,6 +985,8 @@ impl TextEngine {
         let slot = self.lanes.iter().position(Option::is_none).unwrap_or(self.lanes.len());
         let slot_id = u32::try_from(slot).map_err(|_| TextError::other("too many text lanes".into()))?;
         self.release_retired("admission");
+        let qsa_paging_required = matches!(suspended.device.qsa_paging, QsaPagingPolicy::Required { .. })
+            && !suspended.device.live_qsa_paging_disabled;
         let opened = self.device.resume_slot(slot, suspended.device, reserved)?;
         if opened.cached_tokens == 0 && suspended.snapshot_restarted {
             self.device.close(slot);
@@ -972,8 +1013,27 @@ impl TextEngine {
             ragged: opened.cached_tokens > 0 && opened.ragged,
             long: suspended.long,
             snapshot_restarted: suspended.snapshot_restarted || opened.cached_tokens == 0,
+            qsa_paging_required: qsa_paging_required && opened.cached_tokens > 0,
+            pending_monolithic_restart: false,
         });
         Ok((LaneId { slot: slot_id, generation: self.generation }, opened))
+    }
+
+    /// Complete a deferred monolithic snapshot restart after the host topped up the lane budget.
+    pub fn complete_monolithic_restart(&mut self, id: LaneId) -> Result<(), TextError> {
+        let Some(lane) = self.lane_mut(id) else {
+            return Err(TextError::from("cannot restart a closed lane"));
+        };
+        if !lane.pending_monolithic_restart {
+            return Err(TextError::from("lane is not awaiting monolithic restart"));
+        }
+        lane.pending_monolithic_restart = false;
+        lane.qsa_paging_required = false;
+        self.device.restart_snapshot_prefill(id.slot as usize)?;
+        if let Some(lane) = self.lane_mut(id) {
+            lane.ragged = false;
+        }
+        Ok(())
     }
 
     /// Some lane can decode now.
@@ -985,7 +1045,7 @@ impl TextEngine {
     pub fn has_work(&self) -> bool {
         !self.paused.is_empty() || !self.settled.is_empty() || self.decoding() || self.open_slots().any(|slot| {
             let lane = self.lanes[slot].as_ref().expect("open lane");
-            matches!(lane.phase, Phase::Prefill) && !lane.stalled
+            matches!(lane.phase, Phase::Prefill) && !lane.stalled && !lane.pending_monolithic_restart
         })
     }
 
@@ -1118,7 +1178,9 @@ impl TextEngine {
             .filter(|&slot| {
                 let lane = self.lanes[slot].as_ref().expect("open lane");
                 // A held step finishes even when one of its lanes stalls.
-                matches!(lane.phase, Phase::Prefill) && (!lane.stalled || self.holds(slot))
+                matches!(lane.phase, Phase::Prefill)
+                    && !lane.pending_monolithic_restart
+                    && (!lane.stalled || self.holds(slot))
                     && !self.device.facts(slot).capture_due
             })
             .collect()
@@ -1133,7 +1195,10 @@ impl TextEngine {
             .open_slots()
             .filter(|&slot| {
                 let lane = self.lanes[slot].as_ref().expect("open lane");
-                matches!(lane.phase, Phase::Prefill) && !lane.stalled && self.device.facts(slot).capture_due
+                matches!(lane.phase, Phase::Prefill)
+                    && !lane.stalled
+                    && !lane.pending_monolithic_restart
+                    && self.device.facts(slot).capture_due
             })
             .collect();
         let order: Vec<usize> = rotated(&due, self.capture_cursor).take(if drain { due.len() } else { 1 }).collect();
@@ -1189,6 +1254,11 @@ impl TextEngine {
     fn prefill_error(&mut self, slot: usize, error: TextError, events: &mut Vec<Event>) {
         if error.is_snapshot_fault() && !self.slot(slot).snapshot_restarted {
             self.slot(slot).snapshot_restarted = true;
+            if self.slot(slot).qsa_paging_required {
+                self.slot(slot).pending_monolithic_restart = true;
+                events.push(Event::RestartRequiresMonolithic { lane: self.id(slot) });
+                return;
+            }
             match self.device.restart_snapshot_prefill(slot) {
                 Ok(()) => {
                     self.slot(slot).ragged = false;
@@ -1812,7 +1882,11 @@ impl Capture {
     }
 
     pub fn write_boundary(
-        &mut self, session: &mut TextSession<'_>, prompt: &[u32], ragged: bool,
+        &mut self,
+        session: &mut TextSession<'_>,
+        prompt: &[u32],
+        ragged: bool,
+        required_pool_pages: Option<usize>,
     ) -> Result<Option<[u8; 32]>, TextError> {
         let Some((at, _)) = session.snapshot_boundary() else { return Ok(None) };
         if self.exported == Some(at) {
@@ -1845,7 +1919,33 @@ impl Capture {
             }
             stored
         };
-        if session.has_qsa_paging() && at.is_multiple_of(SNAPSHOT_BLOCK) {
+        if let Some(pool_pages) = required_pool_pages {
+            if !session.has_qsa_paging() {
+                return Err(TextError::snapshot_fault(
+                    "live QSA paging inactive on required paged lane".into(),
+                ));
+            }
+            if at.is_multiple_of(SNAPSHOT_BLOCK) {
+                let promoted = session.qsa_promoted_blocks();
+                let target = at / SNAPSHOT_BLOCK;
+                if target > promoted {
+                    let keys = self.block_keys_for_range(ragged, promoted, target);
+                    if keys.len() != target - promoted {
+                        return Err(TextError::snapshot_fault(
+                            "live QSA boundary capture missing block keys for required paged lane".into(),
+                        ));
+                    }
+                    let _ = session.promote_qsa_cold(&self.scope, at, &keys)?;
+                }
+            }
+            let promoted_after = session.qsa_promoted_blocks();
+            let next_chunk_rows = session.next_prefill_chunk_tokens().unwrap_or(0);
+            if !crate::text::qsa_required_pool_fits(at, promoted_after, next_chunk_rows, pool_pages) {
+                return Err(TextError::snapshot_fault(
+                    "live QSA unpromoted dirty pages exceed required page pool".into(),
+                ));
+            }
+        } else if session.has_qsa_paging() && at.is_multiple_of(SNAPSHOT_BLOCK) {
             let promoted = session.qsa_promoted_blocks();
             let target = at / SNAPSHOT_BLOCK;
             if target > promoted {
@@ -1864,6 +1964,7 @@ struct ModelLane<'m> {
     prompt: Vec<u32>,
     capture: Option<Capture>,
     live_qsa_paging_disabled: bool,
+    qsa_paging: QsaPagingPolicy,
     mode: PrecisionMode,
     scheduled_plan: Plan,
     stop_ids: Vec<u32>,
@@ -1872,6 +1973,25 @@ struct ModelLane<'m> {
 }
 
 impl ModelLane<'_> {
+    fn check_required_qsa_pool_before_prefill(&self, step_rows: usize) -> Result<(), TextError> {
+        let QsaPagingPolicy::Required { pages } = self.qsa_paging else {
+            return Ok(());
+        };
+        if !self.session.has_qsa_paging() {
+            return Err(TextError::snapshot_fault(
+                "live QSA paging inactive on required paged lane".into(),
+            ));
+        }
+        let cursor = self.prompt.len().saturating_sub(self.session.prefill_remaining());
+        let promoted_blocks = self.session.qsa_promoted_blocks();
+        if !crate::text::qsa_required_pool_fits(cursor, promoted_blocks, step_rows, pages) {
+            return Err(TextError::snapshot_fault(
+                "live QSA paging dirty backlog exceeds bound pool".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn restart_prefill(&mut self) -> Result<(), TextError> {
         if self.live_qsa_paging_disabled {
             return Err(TextError::other(
@@ -1879,6 +1999,7 @@ impl ModelLane<'_> {
             ));
         }
         self.live_qsa_paging_disabled = true;
+        self.qsa_paging = QsaPagingPolicy::Disabled;
         self.session.model().verify_streaming_weights()?;
         self.session.start_text_prefill(self.prompt.clone())?;
         if let Some(capture) = &mut self.capture {
@@ -2229,6 +2350,11 @@ impl Device for ModelDevice<'_> {
         // An MTP verification whose row 0 is terminal commits only row 0.
         session.set_stop_ids(&open.stop_ids);
         let has_media = !open.media.is_empty();
+        if has_media && matches!(open.qsa_paging, QsaPagingPolicy::Required { .. }) {
+            return Err(TextError::other(
+                "live QSA paging is not supported for multimodal prompts".into(),
+            ));
+        }
         if open.dflash2 {
             if has_media {
                 return Err(TextError::other("external DFlash2 requires a text-only prompt".into()));
@@ -2247,7 +2373,23 @@ impl Device for ModelDevice<'_> {
                 Some(Snapshots { scope, canonical, ragged, restored, .. }) => {
                     let mut canonical_prefix = 0;
                     if let Some((restored, from_ragged)) = restored {
-                        match restored.start_live_paged(&mut session, open.prompt.clone()) {
+                        let start_result = match open.qsa_paging {
+                            QsaPagingPolicy::Disabled => {
+                                restored.start_resident(&mut session, open.prompt.clone())
+                            }
+                            QsaPagingPolicy::Auto => restored.start_live_paged_with_pages(
+                                &mut session,
+                                open.prompt.clone(),
+                                None,
+                            ),
+                            QsaPagingPolicy::Required { pages } => restored
+                                .start_live_paged_with_pages(
+                                    &mut session,
+                                    open.prompt.clone(),
+                                    Some(pages),
+                                ),
+                        };
+                        match start_result {
                             Ok(()) => {
                                 canonical_prefix = restored.canonical_prefix;
                                 opened = Opened { cached_tokens: restored.end, tip: Some(restored.tip.0), ragged: from_ragged };
@@ -2299,8 +2441,19 @@ impl Device for ModelDevice<'_> {
             session.start_multimodal_prefill(open.prompt.clone(), spans)?;
         } else if opened.cached_tokens == 0 {
             session.start_text_prefill(open.prompt.clone())?;
-            if let Some(ref cap) = capture {
-                session.maybe_enable_live_qsa_paging(&cap.scope, open.prompt.len())?;
+            match open.qsa_paging {
+                QsaPagingPolicy::Required { pages } => {
+                    let cap = capture.as_ref().ok_or_else(|| {
+                        TextError::other("live QSA paging required without snapshot capture".into())
+                    })?;
+                    session.enable_live_qsa_paging_exact(&cap.scope, pages)?;
+                }
+                QsaPagingPolicy::Disabled => {}
+                QsaPagingPolicy::Auto => {
+                    if let Some(ref cap) = capture {
+                        session.maybe_enable_live_qsa_paging(&cap.scope, open.prompt.len())?;
+                    }
+                }
             }
         }
         if capture.is_some() {
@@ -2314,6 +2467,7 @@ impl Device for ModelDevice<'_> {
             prompt: open.prompt,
             capture,
             live_qsa_paging_disabled: false,
+            qsa_paging: open.qsa_paging,
             mode: open.mode,
             scheduled_plan: open.plan,
             stop_ids: open.stop_ids,
@@ -2367,10 +2521,33 @@ impl Device for ModelDevice<'_> {
     }
 
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
+        let lane = self.lane(slot);
+        let step_rows = lane.session.next_prefill_chunk_tokens().unwrap_or(0);
+        lane.check_required_qsa_pool_before_prefill(step_rows)?;
         self.lane_mut(slot).session.prefill_step_sampled(&readout.spec, readout.mask_words())
     }
 
     fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+        let planned_rows = {
+            let refs: Vec<&TextSession<'_>> = slots.iter().map(|&slot| &self.lane(slot).session).collect();
+            self.model
+                .plan_cohort_lane_rows(&refs, CohortOrder::Fair)
+                .unwrap_or_else(|_| refs.iter().map(|s| s.next_prefill_chunk_tokens().unwrap_or(0)).collect())
+        };
+        let checks: Vec<Result<(), TextError>> = slots
+            .iter()
+            .zip(planned_rows)
+            .map(|(&slot, step_rows)| self.lane(slot).check_required_qsa_pool_before_prefill(step_rows))
+            .collect();
+        if checks.iter().any(Result::is_err) {
+            return checks
+                .into_iter()
+                .map(|check| match check {
+                    Ok(()) => Ok(CohortPrefill { chunks: Vec::new(), seed: None }),
+                    Err(error) => Err(error),
+                })
+                .collect();
+        }
         let model = self.model;
         let mut lanes = self.group(slots);
         let mut sessions: Vec<&mut TextSession<'_>> = lanes.iter_mut().map(|lane| &mut lane.session).collect();
@@ -2386,6 +2563,32 @@ impl Device for ModelDevice<'_> {
         let (origin, model) = (self.origin, self.model);
         let mut poll = || stop(origin.elapsed());
         let held = self.paused.iter().position(|(held, _)| held == slots);
+        if held.is_none() {
+            let planned_rows = if let &[slot] = slots {
+                vec![self.lane(slot).session.next_prefill_chunk_tokens().unwrap_or(0)]
+            } else {
+                let refs: Vec<&TextSession<'_>> = slots.iter().map(|&slot| &self.lane(slot).session).collect();
+                model
+                    .plan_cohort_lane_rows(&refs, CohortOrder::Fair)
+                    .unwrap_or_else(|_| refs.iter().map(|s| s.next_prefill_chunk_tokens().unwrap_or(0)).collect())
+            };
+            let checks: Vec<Result<(), TextError>> = slots
+                .iter()
+                .zip(planned_rows)
+                .map(|(&slot, step_rows)| self.lane(slot).check_required_qsa_pool_before_prefill(step_rows))
+                .collect();
+            if checks.iter().any(Result::is_err) {
+                return Some(
+                    checks
+                        .into_iter()
+                        .map(|check| match check {
+                            Ok(()) => Ok(CohortPrefill { chunks: Vec::new(), seed: None }),
+                            Err(error) => Err(error),
+                        })
+                        .collect(),
+                );
+            }
+        }
         let mut pause = held.map(|at| self.paused.swap_remove(at).1).unwrap_or_default();
         let until = PrefillUntil { pause: &mut pause, poll: &mut poll };
         let outcomes = if let &[slot] = slots {
@@ -2681,7 +2884,7 @@ impl Device for ModelDevice<'_> {
                 ragged,
             )
         };
-        let (prompt, mode, scheduled_plan, stop_ids, mtp, dflash2, live_qsa_paging_disabled) = {
+        let (prompt, mode, scheduled_plan, stop_ids, mtp, dflash2, live_qsa_paging_disabled, qsa_paging) = {
             let lane = self.lane(slot);
             (
                 lane.prompt.clone(),
@@ -2691,6 +2894,7 @@ impl Device for ModelDevice<'_> {
                 lane.mtp,
                 lane.dflash2,
                 lane.live_qsa_paging_disabled,
+                lane.qsa_paging,
             )
         };
         // Step 3: only after disk verification succeeds, close the slot (never retire) and
@@ -2711,6 +2915,7 @@ impl Device for ModelDevice<'_> {
             anchor_at,
             from_ragged,
             live_qsa_paging_disabled,
+            qsa_paging,
         }))
     }
 
@@ -2740,11 +2945,22 @@ impl Device for ModelDevice<'_> {
         let mut opened = Opened::default();
         let mut canonical_prefix = 0;
         let mut live_qsa_paging_disabled = state.live_qsa_paging_disabled;
-        if let Some(restored) = state.scope.load(&state.plan) {
-            let start_result = if live_qsa_paging_disabled {
-                restored.start(&mut session, state.prompt.clone())
+        let restored = if live_qsa_paging_disabled || matches!(state.qsa_paging, QsaPagingPolicy::Disabled) {
+            state.scope.load_resident(&state.plan)
+        } else if matches!(state.qsa_paging, QsaPagingPolicy::Required { .. }) {
+            state.scope.load_paged(&state.plan)
+        } else {
+            state.scope.load(&state.plan)
+        };
+        if let Some(restored) = restored {
+            let start_result = if live_qsa_paging_disabled || matches!(state.qsa_paging, QsaPagingPolicy::Disabled) {
+                restored.start_resident(&mut session, state.prompt.clone())
             } else {
-                restored.start_live_paged(&mut session, state.prompt.clone())
+                let forced_pages = match state.qsa_paging {
+                    QsaPagingPolicy::Required { pages } => Some(pages),
+                    QsaPagingPolicy::Auto | QsaPagingPolicy::Disabled => None,
+                };
+                restored.start_live_paged_with_pages(&mut session, state.prompt.clone(), forced_pages)
             };
             match start_result {
                 Ok(()) => {
@@ -2762,6 +2978,11 @@ impl Device for ModelDevice<'_> {
             if live_qsa_paging_disabled {
                 return Err(TextError::other(
                     "repeated snapshot fault after disabling live QSA paging".into(),
+                ));
+            }
+            if matches!(state.qsa_paging, QsaPagingPolicy::Required { .. }) {
+                return Err(TextError::other(
+                    "suspended snapshot missing for required live QSA paging lane".into(),
                 ));
             }
             live_qsa_paging_disabled = true;
@@ -2784,6 +3005,7 @@ impl Device for ModelDevice<'_> {
             prompt: state.prompt,
             capture,
             live_qsa_paging_disabled,
+            qsa_paging: state.qsa_paging,
             mode: state.mode,
             scheduled_plan: state.scheduled_plan,
             stop_ids: state.stop_ids,
@@ -2795,8 +3017,12 @@ impl Device for ModelDevice<'_> {
 
     fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
         let lane = self.lane_mut(slot);
+        let required_pool_pages = match lane.qsa_paging {
+            QsaPagingPolicy::Required { pages } => Some(pages),
+            QsaPagingPolicy::Auto | QsaPagingPolicy::Disabled => None,
+        };
         let Some(capture) = lane.capture.as_mut() else { return Ok(None) };
-        capture.write_boundary(&mut lane.session, &lane.prompt, ragged)
+        capture.write_boundary(&mut lane.session, &lane.prompt, ragged, required_pool_pages)
     }
 
     fn host_cache_memory(&self) -> Option<(u64, u64)> {
@@ -3580,6 +3806,7 @@ mod tests {
                 mode,
                 plan: Plan::EXACT,
                 mtp, dflash2: false,
+                qsa_paging: Default::default(),
                 snapshots: None, media: Vec::new() },
             readout: Readout {
                 spec: SamplingSpec { temperature: if greedy { 0.0 } else { 0.7 }, ..SamplingSpec::default() },
@@ -6780,6 +7007,7 @@ mod tests {
                     anchor_at: None,
                     from_ragged: ragged,
                     live_qsa_paging_disabled: false,
+                    qsa_paging: Default::default(),
                 }))
             }
             fn resume_slot(
@@ -6834,6 +7062,7 @@ mod tests {
                     dflash2: false,
                     snapshots: None,
                     media: Vec::new(),
+                    qsa_paging: Default::default(),
                 },
                 readout: Readout { spec: spec.clone(), mask: None },
                 limit: 4,
@@ -7048,6 +7277,7 @@ mod tests {
                     anchor_at: None,
                     from_ragged: ragged,
                     live_qsa_paging_disabled: paging_disabled,
+                    qsa_paging: Default::default(),
                 }))
             }
             fn resume_slot(
@@ -7100,6 +7330,7 @@ mod tests {
                     dflash2: false,
                     snapshots: None,
                     media: Vec::new(),
+                    qsa_paging: Default::default(),
                 },
                 readout: Readout { spec: SamplingSpec::default(), mask: None },
                 limit: 2,
@@ -7185,5 +7416,616 @@ mod tests {
             miss_engine.resume_lane(suspended3, Some(2048)).is_err(),
             "second restart from zero must be rejected when snapshot_restarted is already true"
         );
+    }
+
+    #[test]
+    fn required_qsa_paging_defers_snapshot_fault_and_preserves_policy_across_suspend_resume() {
+        use crate::context_store::ContextStore;
+        use crate::session_cache::{CacheScope, Domain, SessionCache};
+        use crate::text::{SNAPSHOT_BLOCK, SnapshotRecord};
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vf-qsa-required-engine-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ContextStore::open(&dir).unwrap();
+        let cache = Arc::new(SessionCache::new(store).unwrap());
+        let scope = CacheScope::durable(cache);
+        let domain = Domain::new([37; 32], b"qsa-required-policy-test".to_vec());
+
+        struct RequiredPagingDevice {
+            scope: CacheScope,
+            domain: Domain,
+            lanes: BTreeMap<usize, (Vec<u32>, usize, QsaPagingPolicy)>,
+            seen_open_policy: Option<QsaPagingPolicy>,
+            seen_resume_policy: Option<QsaPagingPolicy>,
+            fault_next_prefill: bool,
+            restart_calls: usize,
+        }
+
+        impl Device for RequiredPagingDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+                self.seen_open_policy = Some(open.qsa_paging);
+                self.lanes.insert(slot, (open.prompt, 0, open.qsa_paging));
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) {
+                self.lanes.remove(&slot);
+            }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> {
+                Ok(())
+            }
+            fn facts(&self, slot: usize) -> Facts {
+                let (prompt, cursor, _) = &self.lanes[&slot];
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: prompt.len().saturating_sub(*cursor),
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
+                if self.fault_next_prefill {
+                    self.fault_next_prefill = false;
+                    return Err(TextError::snapshot_fault("cold block missing".into()));
+                }
+                let (prompt, cursor, _) = self.lanes.get_mut(&slot).unwrap();
+                *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
+                Ok((*cursor >= prompt.len()).then_some(99))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+                Vec::new()
+            }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+                lanes.iter().map(|_| Ok(100)).collect()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> Result<u32, TextError> {
+                Ok(100)
+            }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
+                Vec::new()
+            }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut Constraint) -> Result<MtpStep, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut Constraint) -> Result<DFlash2Step, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn dflash2_propose(&mut self, _: usize, _: u32, _: &Readout) -> Result<bool, TextError> { Ok(false) }
+            fn dflash2_verify(&mut self, _: usize, _: u32, _: usize, _: &Readout) -> Result<DFlash2Step, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> Result<CopyStep, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> Result<Option<[u8; 32]>, TextError> {
+                Ok(None)
+            }
+            fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> {
+                self.restart_calls += 1;
+                let (_, cursor, policy) = self.lanes.get_mut(&slot).unwrap();
+                *cursor = 0;
+                *policy = QsaPagingPolicy::Auto;
+                Ok(())
+            }
+            fn can_suspend_slot(&self, slot: usize) -> bool {
+                self.lanes.get(&slot).is_some_and(|(p, c, _)| *c > 0 && *c < p.len())
+            }
+            fn suspend_slot(
+                &mut self,
+                slot: usize,
+                ragged: bool,
+                deadline: std::time::Instant,
+            ) -> Result<Option<SuspendedDeviceState>, TextError> {
+                let (prompt, cursor, policy) = self.lanes.remove(&slot).unwrap();
+                let mut chain = crate::session_cache::BlockChain::default();
+                let Some(plan) = self.scope.store_durable_with_chains_before(
+                    &self.domain,
+                    Some(&mut chain),
+                    None,
+                    &prompt,
+                    cursor,
+                    deadline,
+                    |ends, sink| {
+                        ends.iter().all(|&end| {
+                            sink(SnapshotRecord::Block {
+                                end: end as usize,
+                                bytes: &[7; 16],
+                                cells: 0,
+                            })
+                        }) && sink(SnapshotRecord::Anchor {
+                            end: cursor,
+                            bytes: &[8; 16],
+                        })
+                    },
+                ) else {
+                    return Ok(None);
+                };
+                Ok(Some(SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: Vec::new(),
+                    mtp: false,
+                    dflash2: false,
+                    scope: self.scope.clone(),
+                    canonical: self.domain.clone(),
+                    ragged_domain: self.domain.clone(),
+                    anchor_at: None,
+                    from_ragged: ragged,
+                    live_qsa_paging_disabled: false,
+                    qsa_paging: policy,
+                }))
+            }
+            fn resume_slot(
+                &mut self,
+                slot: usize,
+                state: SuspendedDeviceState,
+                _: Option<usize>,
+            ) -> Result<Opened, TextError> {
+                self.seen_resume_policy = Some(state.qsa_paging);
+                let restored = state.scope.load(&state.plan).unwrap();
+                self.lanes.insert(slot, (state.prompt, restored.end, state.qsa_paging));
+                Ok(Opened {
+                    cached_tokens: restored.end,
+                    tip: Some(restored.tip.0),
+                    ragged: state.from_ragged,
+                })
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        let policy = QsaPagingPolicy::Required { pages: 704 };
+        let dev = RequiredPagingDevice {
+            scope,
+            domain,
+            lanes: BTreeMap::new(),
+            seen_open_policy: None,
+            seen_resume_policy: None,
+            fault_next_prefill: false,
+            restart_calls: 0,
+        };
+        let mut engine = TextEngine::new(Box::new(dev));
+        let prompt: Vec<u32> = (0..(SNAPSHOT_BLOCK * 3) as u32).collect();
+        let (lane, _) = engine
+            .admit(LaneSpec {
+                open: SessionOpen {
+                    prompt,
+                    context: Some(2048),
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    dflash2: false,
+                    snapshots: None,
+                    media: Vec::new(),
+                    qsa_paging: policy,
+                },
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                limit: 2,
+            })
+            .unwrap();
+        assert!(engine.lane(lane).unwrap().qsa_paging_required);
+
+        // Prefill one boundary, suspend, and resume: policy and qsa_paging_required must survive.
+        let _ = engine.tick();
+        let suspended = engine
+            .suspend_lane(lane, std::time::Instant::now() + SUSPEND_DURABLE_TIMEOUT)
+            .unwrap()
+            .expect("suspend at boundary");
+        assert_eq!(suspended.device.qsa_paging, policy);
+        let (resumed, opened) = engine.resume_lane(suspended, Some(2048)).unwrap();
+        assert_eq!(opened.cached_tokens, SNAPSHOT_BLOCK);
+        assert!(engine.lane(resumed).unwrap().qsa_paging_required);
+
+        // Now inject a SnapshotFault: engine must emit RestartRequiresMonolithic and NOT restart yet.
+        // We access the fault trigger via a fresh engine with the same device setup.
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir2 = std::env::temp_dir().join(format!(
+            "vf-qsa-required-fault-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store2 = ContextStore::open(&dir2).unwrap();
+        let cache2 = Arc::new(SessionCache::new(store2).unwrap());
+        let scope2 = CacheScope::durable(cache2);
+        let domain2 = Domain::new([38; 32], b"qsa-required-fault-test".to_vec());
+        let restart_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct FaultingRequiredDevice {
+            lanes: BTreeMap<usize, (Vec<u32>, usize)>,
+            fault_once: bool,
+            restart_calls: Arc<std::sync::atomic::AtomicUsize>,
+            _scope: CacheScope,
+            _domain: Domain,
+        }
+        impl Device for FaultingRequiredDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+                assert_eq!(open.qsa_paging, QsaPagingPolicy::Required { pages: 704 });
+                self.lanes.insert(slot, (open.prompt, 0));
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) { self.lanes.remove(&slot); }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> { Ok(()) }
+            fn facts(&self, slot: usize) -> Facts {
+                let (prompt, cursor) = &self.lanes[&slot];
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: prompt.len().saturating_sub(*cursor),
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
+                if self.fault_once {
+                    self.fault_once = false;
+                    return Err(TextError::snapshot_fault("injected cold fault".into()));
+                }
+                let (prompt, cursor) = self.lanes.get_mut(&slot).unwrap();
+                *cursor = prompt.len();
+                Ok(Some(55))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+                lanes.iter().map(|_| Ok(56)).collect()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> Result<u32, TextError> { Ok(56) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut Constraint) -> Result<MtpStep, TextError> { Err(TextError::other("unused".into())) }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut Constraint) -> Result<DFlash2Step, TextError> { Err(TextError::other("unused".into())) }
+            fn dflash2_propose(&mut self, _: usize, _: u32, _: &Readout) -> Result<bool, TextError> { Ok(false) }
+            fn dflash2_verify(&mut self, _: usize, _: u32, _: usize, _: &Readout) -> Result<DFlash2Step, TextError> { Err(TextError::other("unused".into())) }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> Result<CopyStep, TextError> { Err(TextError::other("unused".into())) }
+            fn capture(&mut self, _: usize, _: bool) -> Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> {
+                self.restart_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.lanes.get_mut(&slot).unwrap().1 = 0;
+                Ok(())
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        let mut engine2 = TextEngine::new(Box::new(FaultingRequiredDevice {
+            lanes: BTreeMap::new(),
+            fault_once: true,
+            restart_calls: Arc::clone(&restart_calls),
+            _scope: scope2,
+            _domain: domain2,
+        }));
+        let (l2, _) = engine2
+            .admit(LaneSpec {
+                open: SessionOpen {
+                    prompt: vec![1; SNAPSHOT_BLOCK],
+                    context: Some(1024),
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    dflash2: false,
+                    snapshots: None,
+                    media: Vec::new(),
+                    qsa_paging: policy,
+                },
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                limit: 1,
+            })
+            .unwrap();
+
+        let ev = engine2.tick();
+        assert!(matches!(ev.as_slice(), [Event::RestartRequiresMonolithic { lane }] if *lane == l2));
+        assert_eq!(restart_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        // Subsequent ticks must skip the pending lane without calling restart_snapshot_prefill.
+        assert!(!engine2.has_work());
+        assert!(engine2.tick().is_empty());
+        assert_eq!(restart_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // Once the host tops up and calls complete_monolithic_restart, device restart runs once and prefill finishes.
+        engine2.complete_monolithic_restart(l2).unwrap();
+        assert_eq!(restart_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(engine2.has_work());
+        let ev2 = engine2.tick();
+        assert!(ev2.iter().any(|e| matches!(e, Event::Started { lane, token: 55 } if *lane == l2)));
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn capture_promotion_fault_and_disabled_qsa_policy_behave_deterministically() {
+        use crate::text::SNAPSHOT_BLOCK;
+        use std::collections::BTreeMap;
+
+        struct CaptureFaultAndPolicyDevice {
+            lanes: BTreeMap<usize, (Vec<u32>, usize, bool)>,
+            seen_policies: Vec<QsaPagingPolicy>,
+            restart_calls: usize,
+        }
+
+        impl Device for CaptureFaultAndPolicyDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+                self.seen_policies.push(open.qsa_paging);
+                // Required lane starts with capture_due = true to simulate boundary cold promotion fault.
+                let capture_due = matches!(open.qsa_paging, QsaPagingPolicy::Required { .. });
+                self.lanes.insert(slot, (open.prompt, 0, capture_due));
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) { self.lanes.remove(&slot); }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> { Ok(()) }
+            fn facts(&self, slot: usize) -> Facts {
+                let (prompt, cursor, capture_due) = &self.lanes[&slot];
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: prompt.len().saturating_sub(*cursor),
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: *capture_due,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
+                let (prompt, cursor, _) = self.lanes.get_mut(&slot).unwrap();
+                *cursor = prompt.len();
+                Ok(Some(61))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+                lanes.iter().map(|_| Ok(62)).collect()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> Result<u32, TextError> { Ok(62) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut Constraint) -> Result<MtpStep, TextError> { Err(TextError::other("unused".into())) }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut Constraint) -> Result<DFlash2Step, TextError> { Err(TextError::other("unused".into())) }
+            fn dflash2_propose(&mut self, _: usize, _: u32, _: &Readout) -> Result<bool, TextError> { Ok(false) }
+            fn dflash2_verify(&mut self, _: usize, _: u32, _: usize, _: &Readout) -> Result<DFlash2Step, TextError> { Err(TextError::other("unused".into())) }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> Result<CopyStep, TextError> { Err(TextError::other("unused".into())) }
+            fn capture(&mut self, slot: usize, _: bool) -> Result<Option<[u8; 32]>, TextError> {
+                self.lanes.get_mut(&slot).unwrap().2 = false;
+                Err(TextError::snapshot_fault("live QSA cold promotion failed".into()))
+            }
+            fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> {
+                self.restart_calls += 1;
+                let entry = self.lanes.get_mut(&slot).unwrap();
+                entry.1 = 0;
+                entry.2 = false;
+                Ok(())
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        let mut engine = TextEngine::new(Box::new(CaptureFaultAndPolicyDevice {
+            lanes: BTreeMap::new(),
+            seen_policies: Vec::new(),
+            restart_calls: 0,
+        }));
+
+        // 1. Required lane failing cold promotion during capture must emit RestartRequiresMonolithic
+        //    and freeze rather than continuing prefill silently.
+        let (req_lane, _) = engine
+            .admit(LaneSpec {
+                open: SessionOpen {
+                    prompt: vec![1; SNAPSHOT_BLOCK],
+                    context: Some(1024),
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    dflash2: false,
+                    snapshots: None,
+                    media: Vec::new(),
+                    qsa_paging: QsaPagingPolicy::Required { pages: 1153 },
+                },
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                limit: 1,
+            })
+            .unwrap();
+        let ev = engine.tick();
+        assert!(matches!(ev.as_slice(), [Event::RestartRequiresMonolithic { lane }] if *lane == req_lane));
+        assert!(!engine.has_work());
+        assert!(engine.tick().is_empty());
+        engine.complete_monolithic_restart(req_lane).unwrap();
+        let ev2 = engine.tick();
+        assert!(ev2.iter().any(|e| matches!(e, Event::Started { lane, token: 61 } if *lane == req_lane)));
+        engine.release(req_lane);
+
+        // 2. Disabled lane never sets qsa_paging_required and runs monolithic directly.
+        let (dis_lane, _) = engine
+            .admit(LaneSpec {
+                open: SessionOpen {
+                    prompt: vec![2; SNAPSHOT_BLOCK],
+                    context: Some(1024),
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    dflash2: false,
+                    snapshots: None,
+                    media: Vec::new(),
+                    qsa_paging: QsaPagingPolicy::Disabled,
+                },
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                limit: 1,
+            })
+            .unwrap();
+        assert!(!engine.lane(dis_lane).unwrap().qsa_paging_required);
+        let ev3 = engine.tick();
+        assert!(ev3.iter().any(|e| matches!(e, Event::Started { lane, token: 61 } if *lane == dis_lane)));
+    }
+
+    #[test]
+    fn unaligned_cohort_to_single_lane_prefill_triggers_monolithic_restart_before_pool_overflow() {
+        use crate::text::SNAPSHOT_BLOCK;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Simulates cohort step advancing cursor to 64 (64 mod 256), then sibling cancels and
+        // single-lane prefill advances +4096 per step so every intermediate cursor stays 64 mod 256
+        // and capture_due is never true. The pre-append pool guard must trigger SnapshotFault /
+        // RestartRequiresMonolithic before any chunk append can exceed pool_pages.
+        struct UnalignedPrefillDevice {
+            lanes: BTreeMap<usize, (Vec<u32>, usize, QsaPagingPolicy)>,
+            capture_calls: Arc<AtomicUsize>,
+            max_cursor_before_restart: Arc<AtomicUsize>,
+            restart_calls: Arc<AtomicUsize>,
+        }
+
+        impl Device for UnalignedPrefillDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+                self.lanes.insert(slot, (open.prompt, 0, open.qsa_paging));
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) { self.lanes.remove(&slot); }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> { Ok(()) }
+            fn facts(&self, slot: usize) -> Facts {
+                let (prompt, cursor, _) = &self.lanes[&slot];
+                let capture_due = *cursor > 0 && cursor.is_multiple_of(SNAPSHOT_BLOCK);
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 65_536,
+                    prefill_remaining: prompt.len().saturating_sub(*cursor),
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
+                let (prompt, cursor, policy) = self.lanes.get_mut(&slot).unwrap();
+                let step_rows = if *cursor == 0 {
+                    64
+                } else {
+                    4096.min(prompt.len().saturating_sub(*cursor))
+                };
+                if let QsaPagingPolicy::Required { pages } = *policy
+                    && !crate::text::qsa_required_pool_fits(*cursor, 0, step_rows, pages)
+                {
+                    return Err(TextError::snapshot_fault(
+                        "live QSA paging dirty backlog exceeds bound pool".into(),
+                    ));
+                }
+                *cursor += step_rows;
+                if self.restart_calls.load(Ordering::Acquire) == 0 {
+                    self.max_cursor_before_restart.fetch_max(*cursor, Ordering::AcqRel);
+                }
+                Ok((*cursor >= prompt.len()).then_some(88))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+                lanes.iter().map(|_| Ok(89)).collect()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> Result<u32, TextError> { Ok(89) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut Constraint) -> Result<MtpStep, TextError> { Err(TextError::other("unused".into())) }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut Constraint) -> Result<DFlash2Step, TextError> { Err(TextError::other("unused".into())) }
+            fn dflash2_propose(&mut self, _: usize, _: u32, _: &Readout) -> Result<bool, TextError> { Ok(false) }
+            fn dflash2_verify(&mut self, _: usize, _: u32, _: usize, _: &Readout) -> Result<DFlash2Step, TextError> { Err(TextError::other("unused".into())) }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> Result<CopyStep, TextError> { Err(TextError::other("unused".into())) }
+            fn capture(&mut self, _: usize, _: bool) -> Result<Option<[u8; 32]>, TextError> {
+                self.capture_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(None)
+            }
+            fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> {
+                self.restart_calls.fetch_add(1, Ordering::AcqRel);
+                let entry = self.lanes.get_mut(&slot).unwrap();
+                entry.1 = 0;
+                entry.2 = QsaPagingPolicy::Disabled;
+                Ok(())
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        let capture_calls = Arc::new(AtomicUsize::new(0));
+        let max_cursor_before_restart = Arc::new(AtomicUsize::new(0));
+        let restart_calls = Arc::new(AtomicUsize::new(0));
+        let pool_pages = 1025 + 128 + 256; // 1409 pages: fits 64 + 2*4096 = 8256 rows, rejects 3rd 4096 chunk
+        let mut engine = TextEngine::new(Box::new(UnalignedPrefillDevice {
+            lanes: BTreeMap::new(),
+            capture_calls: Arc::clone(&capture_calls),
+            max_cursor_before_restart: Arc::clone(&max_cursor_before_restart),
+            restart_calls: Arc::clone(&restart_calls),
+        }));
+        let (lane, _) = engine
+            .admit(LaneSpec {
+                open: SessionOpen {
+                    prompt: vec![7; 40_960],
+                    context: Some(65_536),
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    dflash2: false,
+                    snapshots: None,
+                    media: Vec::new(),
+                    qsa_paging: QsaPagingPolicy::Required { pages: pool_pages },
+                },
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                limit: 1,
+            })
+            .unwrap();
+
+        let mut saw_restart_required = false;
+        for _ in 0..8 {
+            let events = engine.tick();
+            if events
+                .iter()
+                .any(|e| matches!(e, Event::RestartRequiresMonolithic { lane: id } if *id == lane))
+            {
+                saw_restart_required = true;
+                break;
+            }
+        }
+        assert!(saw_restart_required, "must emit RestartRequiresMonolithic before pool overflow");
+        assert_eq!(
+            capture_calls.load(Ordering::Acquire),
+            0,
+            "64 mod 256 cursor skips all capture boundaries"
+        );
+        assert_eq!(restart_calls.load(Ordering::Acquire), 0);
+        // Must stop before appending the overflowing chunk (8256 = 64 + 2*4096; never reaches 12352 or 36928).
+        assert_eq!(max_cursor_before_restart.load(Ordering::Acquire), 64 + 4096 * 2);
+        assert!(!engine.has_work());
     }
 }

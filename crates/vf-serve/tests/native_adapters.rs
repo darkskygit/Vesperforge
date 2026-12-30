@@ -145,11 +145,12 @@ impl TextEngineBackend for ContextProbeBackend {
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
                     mtp: false, dflash2: false,
+                    qsa_paging: Default::default(),
                     snapshots: None, media: Vec::new() },
                 readout: Readout { spec: request.sampling, mask: None },
                 limit: 1,
             },
-            budget: LaneBudget { base: 64 << 20, per_token: 1 << 10, step_tokens: 16, max_tokens: 257, growth_peak_per_token: 0, deepseek41: None },
+            budget: LaneBudget { base: 64 << 20, per_token: 1 << 10, step_tokens: 16, max_tokens: 257, growth_peak_per_token: 0, deepseek41: None, qsa_paged: None },
             run: Box::new(SingleStepRun { id: request.id, tip: record_id.key.0 }),
         })
     }

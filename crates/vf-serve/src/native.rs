@@ -50,10 +50,13 @@ use vesperforge::{
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
     sampling::{Stop, StopRules},
     stream_parser::{THINK_OPEN, THINK_CLOSE, ThinkParser, ParserConfig, Step, StreamParser},
-    text::{CohortPrefill, CopyStep, MtpStep, StreamingWeights, TextError, TextLayout, TextModel},
+    text::{
+        CohortPrefill, CopyStep, MtpStep, SNAPSHOT_BLOCK, StreamingWeights, TextError, TextLayout,
+        TextModel, qsa_projected_cold_kv_bytes, qsa_serve_required_pool_pages,
+    },
     text_engine::{
-        self, Device, Facts, LaneSpec, MediaAttachment, ModelDevice, Opened, Readout, SessionOpen,
-        Snapshots,
+        self, Device, Facts, LaneSpec, MediaAttachment, ModelDevice, Opened, QsaPagingPolicy,
+        Readout, SessionOpen, Snapshots,
     },
     upscale::{self, RunOptions, Tiling},
     vision::{
@@ -68,7 +71,8 @@ use crate::{
         ImageDetails, ImageDevice, ImageEngineBackend, ImageIssue, ImageJob, ImageRun, ImageStage,
         ImageStageOutput, LaneBudget, LoraListing, Memory, Model,
         NoContextStore, Prepared, PreparedImage, PreparedPipeline, PreparedStage, PreparedText,
-        PreparedUpscaleStage, Result, TextEngineBackend, TextRequest, TextRun, TextStep, Turn,
+        PreparedUpscaleStage, QsaPagedBudget, Result, TextEngineBackend, TextRequest, TextRun,
+        TextStep, Turn,
     },
     config::{ImageModelConfig, ModelEntryConfig, TextModelConfig},
     governor::DualGateBudget,
@@ -457,6 +461,7 @@ pub struct NativeText {
     lane_base_bytes: u64,
     lane_bytes_per_token: u64,
     lane_growth_peak_per_token: u64,
+    qsa_paged_lane_memory: Option<load_policy::QsaPagedLaneMemory>,
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
     deepseek41_prefill_streams: usize,
     deepseek41_shared_cone_bytes: u64,
@@ -794,9 +799,89 @@ fn select_lane_plan(
     Ok((plan, mtp, false))
 }
 
+/// Bind a QSA live-paged lane budget and execution policy when all 6 gating conditions hold.
+/// Returns the original monolithic budget with `QsaPagingPolicy::Disabled` otherwise so the
+/// device never silently opens a paged pool on a monolithic grant.
+fn select_qsa_paged_budget(
+    budget: LaneBudget,
+    geometry: Option<load_policy::QsaPagedLaneMemory>,
+    has_media: bool,
+    scope: Option<&vesperforge::session_cache::CacheScope>,
+    prompt_tokens: u64,
+    chunk_rows: usize,
+) -> (LaneBudget, QsaPagingPolicy) {
+    let env_disabled = std::env::var("VESPERFORGE_QSA_PAGED").as_deref() == Ok("0");
+    let pool_pages = geometry.map_or(0, |g| qsa_serve_required_pool_pages(g.full_layers, chunk_rows));
+    select_qsa_paged_budget_with(
+        budget,
+        geometry,
+        has_media,
+        env_disabled,
+        scope,
+        prompt_tokens,
+        pool_pages,
+        |scope, bytes| scope.should_use_paged_prefill(bytes),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_qsa_paged_budget_with(
+    budget: LaneBudget,
+    geometry: Option<load_policy::QsaPagedLaneMemory>,
+    has_media: bool,
+    env_disabled: bool,
+    scope: Option<&vesperforge::session_cache::CacheScope>,
+    prompt_tokens: u64,
+    pool_pages: usize,
+    should_use_paged: impl FnOnce(&vesperforge::session_cache::CacheScope, u64) -> bool,
+) -> (LaneBudget, QsaPagingPolicy) {
+    let Some(geometry) = geometry else {
+        return (budget, QsaPagingPolicy::Disabled);
+    };
+    if has_media || env_disabled || pool_pages == 0 || prompt_tokens < SNAPSHOT_BLOCK as u64 {
+        return (budget, QsaPagingPolicy::Disabled);
+    }
+    let Some(scope) = scope.filter(|scope| scope.can_persist_cold_blocks()) else {
+        return (budget, QsaPagingPolicy::Disabled);
+    };
+    let projected_cold_kv_bytes =
+        qsa_projected_cold_kv_bytes(geometry.full_layers, prompt_tokens as usize);
+    if projected_cold_kv_bytes == 0 || !should_use_paged(scope, projected_cold_kv_bytes) {
+        return (budget, QsaPagingPolicy::Disabled);
+    }
+    let initial_reserve = budget.reserve(prompt_tokens);
+    let paged_budget = LaneBudget {
+        qsa_paged: Some(QsaPagedBudget {
+            geometry,
+            pool_pages,
+            prompt_tokens,
+        }),
+        ..budget
+    };
+    let (Some(paged_mem), Some(mono_mem)) = (
+        paged_budget.memory(initial_reserve),
+        budget.memory(initial_reserve),
+    ) else {
+        return (budget, QsaPagingPolicy::Disabled);
+    };
+    if paged_mem.wired < mono_mem.wired && paged_mem.peak < mono_mem.peak {
+        (paged_budget, QsaPagingPolicy::Required { pages: pool_pages })
+    } else {
+        (budget, QsaPagingPolicy::Disabled)
+    }
+}
+
 #[cfg(test)]
 fn budget_of(max_tokens: u64) -> LaneBudget {
-    LaneBudget { base: 0, per_token: 0, step_tokens: 0, max_tokens, growth_peak_per_token: 0, deepseek41: None }
+    LaneBudget {
+        base: 0,
+        per_token: 0,
+        step_tokens: 0,
+        max_tokens,
+        growth_peak_per_token: 0,
+        deepseek41: None,
+        qsa_paged: None,
+    }
 }
 
 #[test]
@@ -1256,6 +1341,20 @@ impl NativeText {
             load_policy::text_lane_growth_peak_per_token(&raw)
         };
         let lane_base_bytes = lane_base_bytes.saturating_add(draft_lane_base_bytes);
+        let qsa_paged_lane_memory = if config.lane_base_bytes.is_none()
+            && config.lane_bytes_per_token.is_none()
+            && deepseek41_lane_memory.is_none()
+            && bailing.is_none()
+            && ernie55.is_none()
+            && inkling2.is_none()
+        {
+            load_policy::qwen4_qsa_paged_lane_memory(&raw, planned_mtp).map(|mut geometry| {
+                geometry.base = geometry.base.saturating_add(draft_lane_base_bytes);
+                geometry
+            })
+        } else {
+            None
+        };
         let inkling2_plain_lane_memory = inkling2.as_ref().map(|manifest| {
             load_policy::inkling2_lane_memory_with_external_draft(manifest, false, draft.is_some())
                 .map(|(base, per_token)| (base.saturating_add(draft_lane_base_bytes), per_token))
@@ -1329,6 +1428,7 @@ impl NativeText {
             lane_base_bytes,
             lane_bytes_per_token,
             lane_growth_peak_per_token,
+            qsa_paged_lane_memory,
             deepseek41_lane_memory,
             deepseek41_prefill_streams: streams,
             deepseek41_shared_cone_bytes,
@@ -2595,6 +2695,48 @@ impl TextEngineBackend for NativeText {
                 reusable,
             )
         };
+        if matches!(prepared.lane.open.qsa_paging, QsaPagingPolicy::Required { .. })
+            || prepared.budget.qsa_paged.is_some()
+        {
+            let can_fulfill = !has_media
+                && layout.qsa_layer_count() > 0
+                && prepared
+                    .lane
+                    .open
+                    .snapshots
+                    .as_ref()
+                    .is_some_and(|snapshots| snapshots.scope.can_persist_cold_blocks());
+            if !can_fulfill {
+                prepared.lane.open.qsa_paging = QsaPagingPolicy::Disabled;
+                prepared.budget = prepared.budget.monolithic();
+            } else if let Some(mut paged) = prepared.budget.qsa_paged {
+                let actual_pool_pages =
+                    qsa_serve_required_pool_pages(paged.geometry.full_layers, layout.max_chunk_rows());
+                if actual_pool_pages != paged.pool_pages {
+                    paged.pool_pages = actual_pool_pages;
+                    let candidate = LaneBudget {
+                        qsa_paged: Some(paged),
+                        ..prepared.budget
+                    };
+                    let initial_reserve = candidate.reserve(paged.prompt_tokens);
+                    let cheaper = candidate
+                        .memory(initial_reserve)
+                        .zip(candidate.monolithic().memory(initial_reserve))
+                        .is_some_and(|(pm, mm)| pm.wired < mm.wired && pm.peak < mm.peak);
+                    if cheaper {
+                        prepared.budget = candidate;
+                        prepared.lane.open.qsa_paging = QsaPagingPolicy::Required {
+                            pages: actual_pool_pages,
+                        };
+                    } else {
+                        prepared.budget = prepared.budget.monolithic();
+                        prepared.lane.open.qsa_paging = QsaPagingPolicy::Disabled;
+                    }
+                }
+            } else {
+                prepared.lane.open.qsa_paging = QsaPagingPolicy::Disabled;
+            }
+        }
         Ok(())
     }
 
@@ -2729,7 +2871,8 @@ impl NativeText {
         });
 
         let loaded_snapshot = self.loaded_lane_with_gen();
-        let mut budget = self.lane_budget(loaded_snapshot.as_ref().map(|(_, layout, _, _, _)| *layout), size);
+        let loaded_layout = loaded_snapshot.as_ref().map(|(_, layout, _, _, _)| *layout);
+        let mut budget = self.lane_budget(loaded_layout, size);
         if has_media
             && let Some(spec) = self.active_vision_spec()
         {
@@ -2741,19 +2884,31 @@ impl NativeText {
             budget.base = budget.base.saturating_add(vit_scratch);
         }
         let mut probe_guard = None;
-        let (plan, mtp, dflash2, snapshots) =
+        let (plan, mtp, dflash2, snapshots, qsa_paging) =
             if let Some((loaded_gen, layout, width, streaming, dflash2_caps)) = loaded_snapshot {
                 let greedy = request.sampling.is_greedy_unconstrained()
                     || (grammar.is_some()
                         && supports_greedy_constrained_spec(layout.kind(), &request.sampling));
                 let (plan, mtp, dflash2) =
                     self.lane_plan(layout, width, &budget, greedy, has_media, dflash2_caps)?;
-                // A changed checkpoint is an error here, never a snapshot miss.
+                // A changed checkpoint is an error here, never a snapshot miss. Verify weights
+                // before opening any temporary cache scope.
                 streaming.verify().map_err(|error| weights_changed(&error))?;
+                let cache = (!has_media)
+                    .then(|| request.context_store.session_scope(&request.scope))
+                    .flatten();
+                let (selected_budget, qsa_paging) = select_qsa_paged_budget(
+                    budget,
+                    self.qsa_paged_lane_memory,
+                    has_media,
+                    cache.as_ref(),
+                    count,
+                    layout.max_chunk_rows(),
+                );
+                budget = selected_budget;
                 let snapshots = if has_media {
                     None
                 } else {
-                    let cache = request.context_store.session_scope(&request.scope);
                     let mut canonical_chain = BlockChain::default();
                     let mut ragged_chain = BlockChain::default();
                     let snapshots = self.pick_snapshot_with_chains(
@@ -2796,11 +2951,25 @@ impl NativeText {
                     }
                     snapshots
                 };
-                (plan, mtp, dflash2, snapshots)
+                (plan, mtp, dflash2, snapshots, qsa_paging)
             } else {
-                // Model is currently Cold in Phase A. Defer layout/plan/MTP/snapshot
-                // binding to Phase C `finalize_loaded` after admission loads the model.
-                (vesperforge::precision::Plan::EXACT, false, false, None)
+                // Model is currently Cold in Phase A. Bind QSA paged admission if eligible,
+                // and defer layout/plan/MTP/snapshot binding to Phase C `finalize_loaded`.
+                let cache = (!has_media
+                    && self.qsa_paged_lane_memory.is_some()
+                    && count >= SNAPSHOT_BLOCK as u64)
+                    .then(|| request.context_store.session_scope(&request.scope))
+                    .flatten();
+                let (selected_budget, qsa_paging) = select_qsa_paged_budget(
+                    budget,
+                    self.qsa_paged_lane_memory,
+                    has_media,
+                    cache.as_ref(),
+                    count,
+                    4096,
+                );
+                budget = selected_budget;
+                (vesperforge::precision::Plan::EXACT, false, false, None, qsa_paging)
             };
         let constraint = grammar.map(Constraint::new);
         let readout = Readout {
@@ -2824,6 +2993,7 @@ impl NativeText {
                     dflash2,
                     snapshots,
                     media,
+                    qsa_paging,
                 },
                 readout,
                 limit,
@@ -3129,6 +3299,7 @@ impl NativeText {
             max_tokens: size,
             growth_peak_per_token: self.lane_growth_peak_per_token,
             deepseek41: self.deepseek41_lane_memory,
+            qsa_paged: None,
         }
     }
 
@@ -7333,6 +7504,7 @@ mod gguf_tests {
             max_tokens: 1_048_576,
             growth_peak_per_token: qwen4_growth,
             deepseek41: None,
+            qsa_paged: None,
         };
         let lane_1m = qwen4_budget.memory(1_048_576).unwrap();
         assert_eq!(lane_1m.peak - lane_1m.wired, 1_048_576 * qwen4_growth);
@@ -8741,6 +8913,52 @@ mod cache_probe_tests {
         assert_eq!(final_plan.tip, tip_b);
     }
 
+    #[test]
+    fn finalize_loaded_downgrades_required_qsa_paging_when_scope_cannot_persist() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = load(&fixture.0, PrecisionMode::Auto);
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let store: Arc<dyn ContextStoreBackend> = Arc::new(NoContextStore);
+        let req = TextRequest {
+            scope: ContextScope::Durable,
+            context_store: store.clone(),
+            id: "phase-c-downgrade".into(),
+            model: native.models().remove(0),
+            input: json!(prompt()),
+            instructions: None,
+            reasoning: Value::Null,
+            history: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            parallel_tool_calls: true,
+            sampling: SamplingSpec { max_output_tokens: Some(8), ..Default::default() },
+            generate: true,
+        };
+        let mut prepared = native.prepare(req).unwrap();
+        // Simulate Phase A having bound QsaPagedBudget + Required before losing persistable scope.
+        prepared.budget.qsa_paged = Some(QsaPagedBudget {
+            geometry: load_policy::QsaPagedLaneMemory {
+                base: 64 << 20,
+                full_layers: 10,
+                kv_per_layer_per_token: 2048,
+                index_per_layer_per_token: 192,
+                with_mtp: true,
+            },
+            pool_pages: 640,
+            prompt_tokens: 131_072,
+        });
+        prepared.lane.open.qsa_paging = QsaPagingPolicy::Required { pages: 640 };
+
+        native
+            .finalize_loaded("probe", &ContextScope::Durable, store.as_ref(), &mut prepared)
+            .unwrap();
+        assert!(
+            prepared.budget.qsa_paged.is_none(),
+            "finalize_loaded must clear qsa_paged when scope cannot persist cold blocks"
+        );
+        assert_eq!(prepared.lane.open.qsa_paging, QsaPagingPolicy::Disabled);
+    }
+
     #[tokio::test]
     async fn cache_probe_cold_has_no_side_effects() {
         let (fixture, _) = deepseek41_fixture::Fixture::new();
@@ -10039,6 +10257,7 @@ mod multimodal_tests {
                         anchor_at: Some(SNAPSHOT_BLOCK),
                         from_ragged: false,
                         live_qsa_paging_disabled: false,
+                        qsa_paging: Default::default(),
                     }))
                 } else {
                     Ok(None)
@@ -10083,5 +10302,101 @@ mod multimodal_tests {
         assert_eq!(opened.cached_tokens, SNAPSHOT_BLOCK);
         assert_eq!(arbiter.inner().suspend_calls, 1);
         assert_eq!(arbiter.inner().resume_calls, 1);
+    }
+
+    #[test]
+    fn qsa_paged_budget_gating_zero_regression_matrix() {
+        use vesperforge::context_store::memory::MemoryStore;
+        use vesperforge::context_store::{ContextStore, EphemeralColdPolicy};
+        use vesperforge::load_policy::QsaPagedLaneMemory;
+        use vesperforge::session_cache::{CacheScope, SessionCache};
+
+        let geometry = QsaPagedLaneMemory {
+            base: 256 << 20,
+            full_layers: 10,
+            kv_per_layer_per_token: 2048,
+            index_per_layer_per_token: 192,
+            with_mtp: true,
+        };
+        let per_layer = geometry.kv_per_layer_per_token + geometry.index_per_layer_per_token;
+        let mono_budget = LaneBudget {
+            base: geometry.base,
+            per_token: (geometry.full_layers + 1) * per_layer,
+            step_tokens: 2048,
+            max_tokens: 1_048_576,
+            growth_peak_per_token: per_layer,
+            deepseek41: None,
+            qsa_paged: None,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_store = ContextStore::open(dir.path()).unwrap();
+        let disk_cache = Arc::new(SessionCache::new(disk_store).unwrap());
+        let durable_scope = CacheScope::durable(disk_cache.clone());
+        let readonly_scope = durable_scope.clone().read_only();
+        let memory_only_ephemeral =
+            Arc::new(disk_cache.store().ephemeral(EphemeralColdPolicy::MemoryOnly).unwrap());
+        let memory_only_scope = CacheScope::ephemeral(disk_cache.clone(), memory_only_ephemeral);
+        let mem_store = MemoryStore::new(1 << 24);
+        let mem_scope = CacheScope::memory(mem_store);
+
+        let long_prompt = 131_072u64;
+        let pool_pages = 640usize;
+
+        // 1. Plenty-of-RAM host (should_use_paged = false) stays on monolithic fast path with Disabled.
+        let (b, p) = select_qsa_paged_budget_with(
+            mono_budget, Some(geometry), false, false, Some(&durable_scope), long_prompt, pool_pages, |_, _| false,
+        );
+        assert!(b.qsa_paged.is_none());
+        assert_eq!(p, QsaPagingPolicy::Disabled);
+
+        // 2. Non-QSA model stays monolithic with Disabled.
+        let (b, p) = select_qsa_paged_budget_with(
+            mono_budget, None, false, false, Some(&durable_scope), long_prompt, pool_pages, |_, _| true,
+        );
+        assert!(b.qsa_paged.is_none());
+        assert_eq!(p, QsaPagingPolicy::Disabled);
+
+        // 3. Multimodal prompt stays monolithic with Disabled.
+        let (b, p) = select_qsa_paged_budget_with(
+            mono_budget, Some(geometry), true, false, Some(&durable_scope), long_prompt, pool_pages, |_, _| true,
+        );
+        assert!(b.qsa_paged.is_none());
+        assert_eq!(p, QsaPagingPolicy::Disabled);
+
+        // 4. VESPERFORGE_QSA_PAGED=0 stays monolithic with Disabled.
+        let (b, p) = select_qsa_paged_budget_with(
+            mono_budget, Some(geometry), false, true, Some(&durable_scope), long_prompt, pool_pages, |_, _| true,
+        );
+        assert!(b.qsa_paged.is_none());
+        assert_eq!(p, QsaPagingPolicy::Disabled);
+
+        // 5. Non-persistable scopes (None, MemoryStore, MemoryOnly, read_only) stay monolithic with Disabled.
+        for scope in [None, Some(&mem_scope), Some(&memory_only_scope), Some(&readonly_scope)] {
+            let (b, p) = select_qsa_paged_budget_with(
+                mono_budget, Some(geometry), false, false, scope, long_prompt, pool_pages, |_, _| true,
+            );
+            assert!(b.qsa_paged.is_none());
+            assert_eq!(p, QsaPagingPolicy::Disabled);
+        }
+
+        // 6. Short prompt (< SNAPSHOT_BLOCK, or where paged >= monolithic like 4096) stays monolithic with Disabled.
+        for short_prompt in [128u64, 4096u64] {
+            let (b, p) = select_qsa_paged_budget_with(
+                mono_budget, Some(geometry), false, false, Some(&durable_scope), short_prompt, pool_pages, |_, _| true,
+            );
+            assert!(b.qsa_paged.is_none());
+            assert_eq!(p, QsaPagingPolicy::Disabled);
+        }
+
+        // 7. All 6 conditions satisfied activates QsaPagedBudget + Required { pages }.
+        let (b, p) = select_qsa_paged_budget_with(
+            mono_budget, Some(geometry), false, false, Some(&durable_scope), long_prompt, pool_pages, |_, _| true,
+        );
+        assert!(b.qsa_paged.is_some());
+        assert_eq!(p, QsaPagingPolicy::Required { pages: pool_pages });
+        let reserve = b.reserve(long_prompt);
+        assert!(b.memory(reserve).unwrap().wired < mono_budget.memory(reserve).unwrap().wired);
+        assert!(b.memory(reserve).unwrap().peak < mono_budget.memory(reserve).unwrap().peak);
     }
 }

@@ -260,6 +260,7 @@ fn inkling2_engine_streams4_dspark_matches_w1_when_provided() {
             mtp: true, dflash2: false,
             snapshots: None,
             media: Vec::new(),
+            qsa_paging: Default::default(),
         },
         readout: Readout {
             spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
@@ -493,6 +494,7 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
                         weights: streaming.clone(),
                     }),
                     media: Vec::new(),
+                    qsa_paging: Default::default(),
                 },
                 readout: Readout {
                     spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
@@ -751,6 +753,7 @@ fn inkling2_nax_sdpa_candidate_runs_w1_to_w4_dspark_when_provided() {
                     mtp: true, dflash2: false,
                     snapshots: None,
                     media: Vec::new(),
+                    qsa_paging: Default::default(),
                 },
                 readout: Readout { spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() }, mask: None },
                 limit: 12,

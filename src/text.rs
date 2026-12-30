@@ -496,7 +496,7 @@ impl TextError {
         self.kind == TextErrorKind::SnapshotFault
     }
 
-    pub(crate) fn snapshot_fault(message: String) -> Self {
+    pub fn snapshot_fault(message: String) -> Self {
         Self { kind: TextErrorKind::SnapshotFault, message, interrupted: false, wired_admission: false, copy_nonfinite_rows: None }
     }
 
@@ -1706,19 +1706,11 @@ impl TextModel {
         self.defers_prefill
     }
 
-    fn prefill_cohort_lanes(
+    fn cohort_layout_for_sessions(
         &self,
-        sessions: &mut [&mut TextSession<'_>],
+        sessions: &[&TextSession<'_>],
         order: CohortOrder,
-        mut until: Option<PrefillUntil<'_>>,
-    ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
-        let resumed = until.as_ref().is_some_and(|until| until.pause.is_active());
-        if let Some(until) = until.as_ref().filter(|_| resumed)
-            && !until.pause.matches(self, sessions)
-        {
-            return Err(TextError::other("a stopped prefill step needs the sessions of its first call".into()));
-        }
-        let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
+    ) -> Result<(Vec<(usize, std::ops::Range<usize>)>, usize), TextError> {
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => {
                 let chunk = self.deepseek_engram.as_ref()
@@ -1784,6 +1776,44 @@ impl TextModel {
             // and ConeCohort lane identity stay aligned on every steady-state chunk.
             layout.sort_by_key(|&(lane, _)| sessions[lane].native.as_ptr() as usize);
         }
+        Ok((layout, max_segment))
+    }
+
+    /// Compute the exact total rows each session in `sessions` will append during the next
+    /// cohort step under `order`.
+    pub(crate) fn plan_cohort_lane_rows(
+        &self,
+        sessions: &[&TextSession<'_>],
+        order: CohortOrder,
+    ) -> Result<Vec<usize>, TextError> {
+        let (layout, _) = self.cohort_layout_for_sessions(sessions, order)?;
+        let mut added = vec![0usize; sessions.len()];
+        for (lane, range) in layout {
+            if let Some(slot) = added.get_mut(lane) {
+                *slot = slot.saturating_add(range.len());
+            }
+        }
+        Ok(added)
+    }
+
+    fn prefill_cohort_lanes(
+        &self,
+        sessions: &mut [&mut TextSession<'_>],
+        order: CohortOrder,
+        mut until: Option<PrefillUntil<'_>>,
+    ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
+        let resumed = until.as_ref().is_some_and(|until| until.pause.is_active());
+        if let Some(until) = until.as_ref().filter(|_| resumed)
+            && !until.pause.matches(self, sessions)
+        {
+            return Err(TextError::other("a stopped prefill step needs the sessions of its first call".into()));
+        }
+        let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
+        let (mut layout, max_segment) = {
+            let session_refs: Vec<&TextSession<'_>> = sessions.iter().map(|s| &**s).collect();
+            self.cohort_layout_for_sessions(&session_refs, order)?
+        };
+        let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
         if let Some(until) = until.as_mut().filter(|_| resumed) {
             layout.clone_from(&until.pause.layout);
             // Another session can move the reader past this step or cancel its reads. Between the
@@ -5229,6 +5259,20 @@ impl TextLayout {
         self.mtp
     }
 
+    /// Number of trunk QSA layers that participate in paged KV snapshots.
+    pub fn qsa_layer_count(&self) -> usize {
+        match self.kind {
+            ModelKind::Qwen4Moe35B => 10,
+            ModelKind::FlashNext => 12,
+            _ => 0,
+        }
+    }
+
+    /// Maximum rows processed in one prefill chunk for this layout.
+    pub fn max_chunk_rows(&self) -> usize {
+        self.schedule.max_chunk_rows()
+    }
+
     /// Whether the loaded model activates the DeepSeek-V4.1 BOS sink routing guard in non-exact modes.
     pub fn has_bos_sink_guard(&self) -> bool {
         self.bos_sink_guard
@@ -6544,7 +6588,7 @@ impl TextSession<'_> {
         blocks: &[&[u8]],
         anchor: &[u8],
     ) -> Result<(), TextError> {
-        self.start_text_prefill_snapshot(tokens, restored, blocks.len(), anchor, None, false, |index, stage| {
+        self.start_text_prefill_snapshot(tokens, restored, blocks.len(), anchor, None, false, None, |index, stage| {
             let block = blocks.get(index).ok_or_else(|| TextError::other("missing snapshot block".into()))?;
             stage(block)
         })
@@ -6559,6 +6603,7 @@ impl TextSession<'_> {
         anchor: &[u8],
         paging: Option<PagedFaultContext>,
         live_promote: bool,
+        forced_pages: Option<usize>,
         mut stream_block: F,
     ) -> Result<(), TextError>
     where
@@ -6591,8 +6636,23 @@ impl TextSession<'_> {
             && paging
                 .as_ref()
                 .is_some_and(PagedFaultContext::can_persist_cold_blocks);
+        let locked_pages = match forced_pages {
+            Some(pages) => {
+                if !live_promote || paged_layers.is_none_or(|layers| layers == 0) {
+                    return Err(TextError::other(
+                        "live QSA paging required but snapshot cannot persist paged blocks".into(),
+                    ));
+                }
+                let locked = i32::try_from(pages)
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| TextError::other("invalid QSA paging pool size".into()))?;
+                Some(locked)
+            }
+            None => None,
+        };
         let chunk_rows = self.prefill_schedule().max_chunk_rows();
-        let configured = configured_qsa_snapshot_slots();
+        let configured = forced_pages.or_else(configured_qsa_snapshot_slots);
         let available = crate::bench_memory::live_memory_pressure().map(|(available, _)| available);
         let plan = plan_snapshot_prefill_growth_with(
             self.model.kind,
@@ -6607,7 +6667,9 @@ impl TextSession<'_> {
             chunk_rows,
         );
         self.model.maybe_evict_resident_tables(false, plan.projected_tokens, plan.growth)?;
-        let pages = if let Some(layers) = paged_layers {
+        let pages = if let Some(locked) = locked_pages {
+            locked
+        } else if let Some(layers) = paged_layers {
             let post_evict_available =
                 crate::bench_memory::live_memory_pressure().map(|(available, _)| available);
             plan.finalize_pages(layers, configured, post_evict_available)
@@ -6649,9 +6711,15 @@ impl TextSession<'_> {
         native_call(|err, cap| unsafe {
             vf_text_session_snapshot_finish(importer, tokens.as_ptr(), err, cap)
         })?;
+        let active_paged_layers = self.qsa_paged_stats().paged_layers;
+        if locked_pages.is_some() && active_paged_layers == 0 {
+            return Err(TextError::other(
+                "live QSA paging required but did not activate on restored session".into(),
+            ));
+        }
         if live_promote
             && let Some(ctx) = live_paging
-            && self.qsa_paged_stats().paged_layers > 0
+            && active_paged_layers > 0
         {
             self.qsa_paging = Some(LiveQsaPaging {
                 context: ctx,
@@ -7937,6 +8005,35 @@ impl<'a> TextSession<'a> {
         Ok(())
     }
 
+    /// Enable live QSA on-disk paging for a cold prefill using an exact admission-bound page
+    /// pool size. Skips live memory pressure re-checks and returns an error if paging cannot
+    /// activate.
+    pub fn enable_live_qsa_paging_exact(
+        &mut self,
+        scope: &CacheScope,
+        pages: usize,
+    ) -> Result<(), TextError> {
+        let layers = self.model.qsa_layer_count();
+        if layers == 0 {
+            return Err(TextError::other(
+                "model does not support live QSA paging".into(),
+            ));
+        }
+        if !scope.can_persist_cold_blocks() {
+            return Err(TextError::other(
+                "context scope cannot persist cold QSA blocks".into(),
+            ));
+        }
+        self.enable_qsa_paging(pages, PagedFaultContext::new_live(scope.clone(), layers))?;
+        if self.qsa_paged_stats().paged_layers == 0 {
+            self.qsa_paging = None;
+            return Err(TextError::other(
+                "live QSA paging did not activate on session".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Enable live QSA on-disk paging for a cold prefill when the scope persists cold blocks
     /// and the memory policy selects paged prefill.
     pub fn maybe_enable_live_qsa_paging(
@@ -7948,22 +8045,12 @@ impl<'a> TextSession<'a> {
         if layers == 0 || !scope.can_persist_cold_blocks() || self.qsa_paging.is_some() {
             return Ok(false);
         }
-        let blocks = prompt_tokens / SNAPSHOT_BLOCK;
-        let projected_cold_kv_bytes = (blocks as u64)
-            .saturating_mul(layers as u64)
-            .saturating_mul((SNAPSHOT_BLOCK / QSA_PAGE_ROWS) as u64)
-            .saturating_mul(CELL_BYTES as u64);
+        let projected_cold_kv_bytes = qsa_projected_cold_kv_bytes(layers as u64, prompt_tokens);
         if !scope.should_use_paged_prefill(projected_cold_kv_bytes) {
             return Ok(false);
         }
         let chunk_rows = self.next_prefill_chunk_tokens().unwrap_or(4096);
-        let available = crate::bench_memory::live_memory_pressure().map(|(avail, _)| avail);
-        let pages = qsa_live_prefill_pages(
-            layers as u64,
-            chunk_rows,
-            configured_qsa_snapshot_slots(),
-            available,
-        );
+        let pages = qsa_live_prefill_pool_pages(layers as u64, chunk_rows);
         self.enable_qsa_paging(pages, PagedFaultContext::new_live(scope.clone(), layers))?;
         Ok(true)
     }
@@ -9153,8 +9240,75 @@ pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
 const QSA_PAGE_ROWS: usize = 32;
 const QSA_MIN_LIVE_PAGES: usize = 640;
 const QSA_MAX_LIVE_PAGES: usize = 2048;
+/// Reserve pages in `vf-serve` required live-paged pools for MTP 2-row sparse selection union
+/// (`2 * 512 + 1`).
+pub(crate) const QSA_SERVE_SELECTION_RESERVE_PAGES: usize = 1025;
 const QSA_SNAPSHOT_RESERVE_PAGES: usize = 256;
 const QSA_SNAPSHOT_FALLBACK_MAX_BYTES: u64 = 8 << 30;
+
+/// Projected cold KV bytes for `prompt_tokens` across `layers` QSA layers.
+pub fn qsa_projected_cold_kv_bytes(layers: u64, prompt_tokens: usize) -> u64 {
+    let blocks = prompt_tokens / SNAPSHOT_BLOCK;
+    (blocks as u64)
+        .saturating_mul(layers)
+        .saturating_mul((SNAPSHOT_BLOCK / QSA_PAGE_ROWS) as u64)
+        .saturating_mul(CELL_BYTES as u64)
+}
+
+/// Compute the per-layer physical page pool size for `vf-serve` admission-bound QSA paging.
+/// Enforces the MTP 2-row selection union floor plus chunk dirty pages even when
+/// `VESPERFORGE_QSA_PAGED_SLOTS` specifies a smaller override.
+pub fn qsa_serve_required_pool_pages(layers: u64, chunk_rows: usize) -> usize {
+    let available = crate::bench_memory::live_memory_pressure().map(|(avail, _)| avail);
+    qsa_serve_required_pool_pages_with(
+        layers,
+        chunk_rows,
+        configured_qsa_snapshot_slots(),
+        available,
+    )
+}
+
+fn qsa_serve_required_pool_pages_with(
+    layers: u64,
+    chunk_rows: usize,
+    configured: Option<usize>,
+    available_memory: Option<u64>,
+) -> usize {
+    let max_pages = i32::MAX as usize / QSA_PAGE_ROWS;
+    let min_pages = QSA_MIN_LIVE_PAGES
+        .max(QSA_SERVE_SELECTION_RESERVE_PAGES + chunk_rows.div_ceil(QSA_PAGE_ROWS));
+    if let Some(pages) = configured.filter(|&pages| pages > 0) {
+        return pages.max(min_pages).min(max_pages);
+    }
+    let per_page = layers.max(1).saturating_mul(CELL_BYTES as u64);
+    let target = available_memory.map_or(1024, |available| {
+        (available / 16 / per_page) as usize
+    });
+    target.clamp(min_pages, QSA_MAX_LIVE_PAGES.max(min_pages)).min(max_pages)
+}
+
+/// Check whether unpromoted dirty QSA rows plus the next prefill chunk and selection reserve
+/// still fit within `pool_pages` without triggering native pool growth.
+pub(crate) fn qsa_required_pool_fits(
+    boundary_rows: usize,
+    promoted_blocks: usize,
+    next_chunk_rows: usize,
+    pool_pages: usize,
+) -> bool {
+    let promoted_rows = promoted_blocks.saturating_mul(SNAPSHOT_BLOCK);
+    let unpromoted_rows = boundary_rows.saturating_sub(promoted_rows);
+    let unpromoted_pages = unpromoted_rows.div_ceil(QSA_PAGE_ROWS);
+    let next_chunk_pages = next_chunk_rows.div_ceil(QSA_PAGE_ROWS);
+    unpromoted_pages
+        .saturating_add(next_chunk_pages)
+        .saturating_add(QSA_SERVE_SELECTION_RESERVE_PAGES)
+        <= pool_pages
+}
+
+fn qsa_live_prefill_pool_pages(layers: u64, chunk_rows: usize) -> usize {
+    let available = crate::bench_memory::live_memory_pressure().map(|(avail, _)| avail);
+    qsa_live_prefill_pages(layers, chunk_rows, configured_qsa_snapshot_slots(), available)
+}
 
 fn qsa_live_prefill_pages(
     layers: u64,
@@ -14781,6 +14935,7 @@ mod tests {
             mode: PrecisionMode::Exact,
             plan: Plan::EXACT,
             mtp: false, dflash2: false,
+            qsa_paging: Default::default(),
             snapshots: Some(snapshots), media: Vec::new() };
         let mut loaded = snapshots();
         loaded.load_restored().unwrap();
@@ -14840,7 +14995,7 @@ mod tests {
                 plan: None,
                 restored: None,
                 weights: model.streaming_weights(),
-            }), media: Vec::new() };
+            }), media: Vec::new(), qsa_paging: Default::default() };
         let readout = Readout { spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() }, mask: None };
         let mut device = ModelDevice::new(&model);
 
@@ -16871,6 +17026,7 @@ mod tests {
                         MediaAttachment { offset: 8, first_row: 0, rows: 16, input: Arc::new(img0) },
                         MediaAttachment { offset: 1016, first_row: 0, rows: 16, input: Arc::new(img1) },
                     ],
+                    qsa_paging: Default::default(),
                 },
             )
             .unwrap();
@@ -17026,6 +17182,7 @@ mod tests {
                         MediaAttachment { offset: 1000, first_row: 0, rows: 16, input: Arc::clone(&video_input) },
                         MediaAttachment { offset: 1020, first_row: 16, rows: 16, input: video_input },
                     ],
+                    qsa_paging: Default::default(),
                 },
             )
             .unwrap();
@@ -17416,6 +17573,7 @@ mod tests {
                         first_row: 0,
                         rows: 8,
                     }],
+                    qsa_paging: Default::default(),
                 },
             )
             .unwrap();
@@ -17979,6 +18137,7 @@ mod tests {
                         first_row: 0,
                         rows: 8,
                     }],
+                    qsa_paging: Default::default(),
                 },
             )
             .unwrap();
@@ -18619,6 +18778,7 @@ mod tests {
                 } else {
                     Vec::new()
                 },
+                qsa_paging: Default::default(),
             }).unwrap();
         };
         let alone = |device: &mut ModelDevice<'_>, slot: usize, prompt: &[u32], plan: Plan, media: bool, readout: &Readout| {
@@ -18910,6 +19070,7 @@ mod tests {
                         first_row: 0,
                         rows: 8,
                     }],
+                    qsa_paging: Default::default(),
                 },
             )
             .unwrap();
@@ -19333,5 +19494,84 @@ mod tests {
             ..SamplingSpec::default()
         };
         assert!(validate_dflash2_sampling(&penalized, true).is_err());
+    }
+
+    #[test]
+    fn qsa_serve_required_pool_pages_enforces_floor_while_auto_keeps_slots_override() {
+        // CLI/Batch Auto path keeps explicit VESPERFORGE_QSA_PAGED_SLOTS overrides unchanged.
+        assert_eq!(qsa_live_prefill_pages(10, 4096, Some(64), None), 64);
+        assert_eq!(
+            qsa_snapshot_slots_demand(256, 4096, 10, Some(64), None, true, 4096),
+            64
+        );
+
+        // vf-serve Required path enforces MTP 2-row selection union + chunk dirty pages floor.
+        let min_4k = QSA_SERVE_SELECTION_RESERVE_PAGES + 4096_usize.div_ceil(QSA_PAGE_ROWS);
+        assert_eq!(qsa_serve_required_pool_pages_with(10, 4096, Some(1), None), min_4k);
+        assert_eq!(qsa_serve_required_pool_pages_with(10, 4096, Some(64), Some(1 << 30)), min_4k);
+        assert_eq!(qsa_serve_required_pool_pages_with(10, 4096, Some(1500), None), 1500);
+        let min_8k = QSA_SERVE_SELECTION_RESERVE_PAGES + 8192_usize.div_ceil(QSA_PAGE_ROWS);
+        assert!(qsa_serve_required_pool_pages_with(10, 8192, None, Some(1 << 30)) >= min_8k);
+    }
+
+    #[test]
+    fn qsa_required_pool_fits_catches_partial_promotion_accumulation_without_killing_normal_lag() {
+        // Pool holds 1025 selection reserve + 128 next-chunk pages + 128 pages (16 blocks) of async slack.
+        let pool_pages = QSA_SERVE_SELECTION_RESERVE_PAGES + 128 + 128;
+
+        // Normal async lag (e.g. 4 blocks = 32 pages behind at 4K boundary) stays safely within pool_pages.
+        assert!(qsa_required_pool_fits(4096, 12, 4096, pool_pages));
+        // Even 16 blocks = 128 pages behind at 4K boundary still fits exactly.
+        assert!(qsa_required_pool_fits(4096, 0, 4096, pool_pages));
+
+        // Partial promotion: each 4K (16-block) chunk only promotes 1 block (promote_qsa_cold returns Ok(true)),
+        // so by 8K (32 blocks) only 2 blocks are promoted and 30 unpromoted blocks (240 pages) exceed slack.
+        assert!(!qsa_required_pool_fits(8192, 2, 4096, pool_pages));
+    }
+
+    #[test]
+    fn fair_cohort_planned_lane_rows_catches_overflow_that_single_chunk_size_would_miss() {
+        use std::ffi::OsStr;
+
+        // With PREFILL_CHUNK=1024-full and COHORT_SEG=4096, lone chunk is 1024 rows (32 pages),
+        // while Fair cohort schedules 4096 rows (128 pages) for the lane in one call.
+        let chunk = flash_prefill_chunk_for_cores(
+            ModelKind::FlashNext,
+            Some(OsStr::new("1024-full")),
+            Some(64 << 30),
+            2,
+            20,
+        );
+        let (rounds, rows, max_segment) = flash_cohort_limits(
+            chunk,
+            None,
+            Some(OsStr::new("4096")),
+        );
+        let make_pending = || TextPrefill {
+            schedule: PrefillChunks::Full(1024),
+            tokens: vec![1; 16_384],
+            positions: vec![[0, 0, 0]; 16_384],
+            next_position: 16_384,
+            cursor: 0,
+            stop: None,
+            vision_spans: Vec::new(),
+            multimodal: false,
+        };
+        let p0 = make_pending();
+        let p1 = make_pending();
+        let layout = fair_cohort_layout(ModelKind::FlashNext, &[&p0, &p1], rounds, rows, max_segment, true);
+        let mut added = [0usize; 2];
+        for (lane, range) in layout {
+            added[lane] = added[lane].saturating_add(range.len());
+        }
+        assert_eq!(added[0], 4096, "Fair cohort must schedule 4096 rows for lane 0");
+
+        // Pool sized with SLOTS=64 floor for 1024-row chunk (1025 + 32 = 1057 pages):
+        // checking against lone 1024 rows would falsely pass, while checking against planned 4096
+        // rows deterministically catches the overflow before native append.
+        let pool_pages = qsa_serve_required_pool_pages_with(12, 1024, Some(64), None);
+        assert_eq!(pool_pages, QSA_SERVE_SELECTION_RESERVE_PAGES + 32);
+        assert!(qsa_required_pool_fits(0, 0, 1024, pool_pages));
+        assert!(!qsa_required_pool_fits(0, 0, added[0], pool_pages));
     }
 }
