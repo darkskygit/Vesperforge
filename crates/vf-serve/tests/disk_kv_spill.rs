@@ -1536,3 +1536,524 @@ async fn single_model_multi_victim_spill_and_anti_starvation() {
     assert_eq!(app.device.reserved_lane_wired(), 0);
 }
 
+/// Cross-model spill main path:
+/// Model A is preloaded (1 GiB weights) and holds a paused long prefill (2 GiB lane) under a
+/// 4 GiB cap (leaving 1 GiB free). Cold Model B (1.5 GiB weights + 1.5 GiB lane) arrives and
+/// faces memory shortfall -> spills A's paused prefill to real disk `.seg`, loads and serves B
+/// to completion, then idle B unloads and A resumes 0-ULP bit-exact from disk matching the
+/// unpressured baseline output token-for-token.
+#[tokio::test]
+async fn cross_model_spill_frees_memory_for_cold_model_and_resumes_bit_exact() {
+    let dir = TempDir::new("cross-model-bit-exact");
+    let store = ContextStore::open(dir.path()).unwrap();
+    let cache = Arc::new(SessionCache::new(store).unwrap());
+    let scope = CacheScope::durable(cache);
+
+    // 1. Capture unpressured baseline output for long-a on model-a.
+    let base_probe = SpillProbe::new(false);
+    let (base_url, base_coord, _) =
+        spawn_spill_server(None, base_probe, 2 * GIB, 4 * GIB, 10_000).await;
+    let client = Client::new();
+    let base_resp: Value = client
+        .post(format!("{base_url}/v1/responses"))
+        .json(&json!({ "model": "model-spill", "input": "long-a" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(base_resp["status"], "completed");
+    let baseline_text = response_output_text(&base_resp);
+    drop(base_coord);
+
+    // 2. Start multi-model server with model-a (preloaded 1 GiB, 2 GiB lane) and
+    //    model-b (cold 1.5 GiB, 1.5 GiB lane, default idle_ttl = 0) under 4 GiB cap.
+    let probe = SpillProbe::new(true);
+    let budget = DualGateBudget {
+        metal_cap_bytes: 4 * GIB,
+        policy_cap_bytes: 4 * GIB,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let mut spec_a = spill_model_spec("model-a", GIB, 2 * GIB, 10_000);
+    spec_a.preload = true;
+    spec_a.min_residency_override_ms = Some(0);
+    let mut spec_b = spill_model_spec("model-b", (3 * GIB) / 2, (3 * GIB) / 2, 10_000);
+    spec_b.preload = false;
+    spec_b.idle_ttl_ms = 0;
+    spec_b.min_residency_override_ms = Some(0);
+    spec_b.default_for = Vec::new();
+
+    let registry = ModelRegistry::new(vec![spec_a, spec_b]).unwrap();
+    let cfg = AdmissionConfig {
+        budget,
+        max_queued: 32,
+        max_queue_bytes: 16 * MIB,
+        max_stall_ms: 60_000,
+    };
+    let clock_ms = Arc::new(AtomicU64::new(0));
+    let clock_read = clock_ms.clone();
+    let loader = Arc::new(SpillLoader {
+        scope: Some(scope),
+        probe: probe.clone(),
+        pause_boundary: SNAPSHOT_BLOCK * 2,
+    });
+    let coordinator = Coordinator::with_multi_model_and_clock(
+        cfg,
+        Duration::from_secs(60),
+        move || 64 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(60),
+        },
+        registry,
+        loader,
+        Arc::new(move || clock_read.load(Ordering::Acquire)),
+    )
+    .unwrap();
+    coordinator.set_suspend_min_tokens((SNAPSHOT_BLOCK * 2) as u64);
+
+    let mut model_lane_bytes = BTreeMap::new();
+    model_lane_bytes.insert("model-a".into(), 2 * GIB);
+    model_lane_bytes.insert("model-b".into(), (3 * GIB) / 2);
+    let backend = Arc::new(SpillBackend {
+        models: vec![
+            Model {
+                id: "model-a".into(),
+                max_position_embeddings: 1_048_576,
+            },
+            Model {
+                id: "model-b".into(),
+                max_position_embeddings: 1_048_576,
+            },
+        ],
+        lane_bytes: 2 * GIB,
+        model_lane_bytes,
+        probe: Some(probe.clone()),
+    });
+    let db_dir = TempDir::new("db-cross-model");
+    let config = Config {
+        database: db_dir.path().join("serve.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(config, None, backend, Arc::new(NoImages), coordinator)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router();
+    tokio::spawn(async move {
+        let _keep_db = db_dir;
+        let _ = axum::serve(listener, router).await;
+    });
+    let url = format!("http://{addr}");
+
+    // Start long-a on model-a and hold at 256-aligned boundary.
+    let ca = client.clone();
+    let ua = url.clone();
+    let task_a = tokio::spawn(async move {
+        ca.post(format!("{ua}/v1/responses"))
+            .json(&json!({ "model": "model-a", "input": "long-a" }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    assert!(probe.boundary_reached.wait_timeout(Duration::from_secs(5)).await);
+
+    // Send cold model-b request -> blocked until cross-model spill frees A's 2 GiB paused prefill.
+    let cb = client.clone();
+    let ub = url.clone();
+    let task_b = tokio::spawn(async move {
+        cb.post(format!("{ub}/v1/responses"))
+            .json(&json!({ "model": "model-b", "input": "short-b" }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !probe.suspended_signal.wait_timeout(Duration::from_millis(5)).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for cross-model spill of A"
+        );
+        clock_ms.fetch_add(60, Ordering::AcqRel);
+        let _ = app.device.tick_admission_for_test(0).await;
+    }
+
+    let resp_b = tokio::time::timeout(Duration::from_secs(10), task_b)
+        .await
+        .expect("cold model-b must complete after cross-model spill")
+        .unwrap();
+    assert_eq!(resp_b["status"], "completed");
+
+    // With default TTL=0 and no manual unload, schedule() evicts idle model-b automatically
+    // so model-a resumes bit-exact from disk.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !probe.resumed_signal.wait_timeout(Duration::from_millis(5)).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for A to resume after idle B evicts under TTL=0"
+        );
+        clock_ms.fetch_add(60, Ordering::AcqRel);
+        let _ = app.device.tick_admission_for_test(0).await;
+    }
+
+    let resp_a = tokio::time::timeout(Duration::from_secs(10), task_a)
+        .await
+        .expect("model-a must complete after resuming from disk")
+        .unwrap();
+    assert_eq!(resp_a["status"], "completed");
+    assert!(probe.payload_bit_exact.load(Ordering::Acquire));
+    assert_eq!(probe.restored_tokens.load(Ordering::Acquire), SNAPSHOT_BLOCK * 2);
+    assert_eq!(response_output_text(&resp_a), baseline_text);
+    let _ = app.device.tick_admission_for_test(0).await;
+    assert_eq!(app.device.active_lanes(), 0);
+    assert_eq!(app.device.reserved_lane_wired(), 0);
+}
+
+/// Concurrent `control_unload(drain=true)` on two loaded models holding active/paused lanes
+/// settles both models cleanly to `cold` with zero cross-model drain deadlock.
+#[tokio::test]
+async fn multi_model_concurrent_manual_unload_drain_has_no_deadlock() {
+    let dir = TempDir::new("dual-drain");
+    let store = ContextStore::open(dir.path()).unwrap();
+    let cache = Arc::new(SessionCache::new(store).unwrap());
+    let scope = CacheScope::durable(cache);
+
+    let probe = SpillProbe::new(true);
+    let budget = DualGateBudget {
+        metal_cap_bytes: 6 * GIB,
+        policy_cap_bytes: 6 * GIB,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let mut spec_a = spill_model_spec("model-a", GIB, GIB, 10_000);
+    spec_a.preload = true;
+    let mut spec_b = spill_model_spec("model-b", GIB, GIB, 10_000);
+    spec_b.preload = true;
+    spec_b.default_for = Vec::new();
+
+    let registry = ModelRegistry::new(vec![spec_a, spec_b]).unwrap();
+    let cfg = AdmissionConfig {
+        budget,
+        max_queued: 32,
+        max_queue_bytes: 16 * MIB,
+        max_stall_ms: 60_000,
+    };
+    let clock_ms = Arc::new(AtomicU64::new(0));
+    let clock_read = clock_ms.clone();
+    let loader = Arc::new(SpillLoader {
+        scope: Some(scope),
+        probe: probe.clone(),
+        pause_boundary: SNAPSHOT_BLOCK * 2,
+    });
+    let coordinator = Coordinator::with_multi_model_and_clock(
+        cfg,
+        Duration::from_secs(60),
+        move || 64 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(60),
+        },
+        registry,
+        loader,
+        Arc::new(move || clock_read.load(Ordering::Acquire)),
+    )
+    .unwrap();
+    coordinator.set_suspend_min_tokens((SNAPSHOT_BLOCK * 2) as u64);
+
+    let backend = Arc::new(SpillBackend {
+        models: vec![
+            Model {
+                id: "model-a".into(),
+                max_position_embeddings: 1_048_576,
+            },
+            Model {
+                id: "model-b".into(),
+                max_position_embeddings: 1_048_576,
+            },
+        ],
+        lane_bytes: GIB,
+        model_lane_bytes: BTreeMap::new(),
+        probe: Some(probe.clone()),
+    });
+    let db_dir = TempDir::new("db-dual-drain");
+    let config = Config {
+        database: db_dir.path().join("serve.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(config, None, backend, Arc::new(NoImages), coordinator)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router();
+    tokio::spawn(async move {
+        let _keep_db = db_dir;
+        let _ = axum::serve(listener, router).await;
+    });
+    let url = format!("http://{addr}");
+    let client = Client::new();
+
+    // Start one paused prefill on model-a and one on model-b simultaneously.
+    let ca = client.clone();
+    let ua = url.clone();
+    let task_a = tokio::spawn(async move {
+        ca.post(format!("{ua}/v1/responses"))
+            .json(&json!({ "model": "model-a", "input": "long-a" }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let cb = client.clone();
+    let ub = url.clone();
+    let task_b = tokio::spawn(async move {
+        cb.post(format!("{ub}/v1/responses"))
+            .json(&json!({ "model": "model-b", "input": "long-a2" }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    assert!(probe.boundary_reached.wait_many(2, Duration::from_secs(5)).await);
+
+    // Concurrently trigger manual_unload(drain=true) on both models.
+    let (res_a, res_b) = tokio::join!(
+        app.device.control_unload("model-a".into(), true),
+        app.device.control_unload("model-b".into(), true),
+    );
+    assert!(res_a.is_ok());
+    assert!(res_b.is_ok());
+
+    // Release boundary hold so both active lanes finish and drain both models to cold.
+    probe.hold_tag_a_at_boundary.store(false, Ordering::Release);
+    let (resp_a, resp_b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(task_a, task_b)
+    })
+    .await
+    .expect("concurrent manual_unload(drain=true) must not deadlock");
+    assert_eq!(resp_a.unwrap()["status"], "completed");
+    assert_eq!(resp_b.unwrap()["status"], "completed");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = app.device.tick_admission_for_test(0).await;
+        let snaps = app.device.model_snapshots();
+        if snaps.iter().all(|s| s.state == "cold") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "both models must finish draining to cold: {snaps:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(app.device.active_lanes(), 0);
+    assert_eq!(app.device.reserved_lane_wired(), 0);
+}
+
+/// Three-model 6 GiB cap dual-drain test:
+/// A (1 GiB + 2 GiB lane) and C (1 GiB + 2 GiB lane) both pause at 256-aligned boundaries.
+/// Cold B (2.5 GiB weights + 0.5 GiB lane, default TTL=0) arrives and spills A/C, completes,
+/// and remains resident idle (leaving 1.5 GiB free < 2 GiB). Concurrent `control_unload(drain=true)`
+/// on A and C evicts idle B via `schedule()` and drains both A and C cleanly to `cold`.
+#[tokio::test]
+async fn dual_drain_three_models_evicts_idle_resident_b_and_drains_a_c() {
+    let dir = TempDir::new("dual-drain-3model");
+    let store = ContextStore::open(dir.path()).unwrap();
+    let cache = Arc::new(SessionCache::new(store).unwrap());
+    let scope = CacheScope::durable(cache);
+
+    let probe = SpillProbe::new(true);
+    probe.hold_tag_b.store(true, Ordering::Release);
+    let budget = DualGateBudget {
+        metal_cap_bytes: 6 * GIB,
+        policy_cap_bytes: 6 * GIB,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let mut spec_a = spill_model_spec("model-a", GIB, 2 * GIB, 10_000);
+    spec_a.preload = true;
+    spec_a.min_residency_override_ms = Some(30_000);
+    let mut spec_c = spill_model_spec("model-c", GIB, 2 * GIB, 10_000);
+    spec_c.preload = true;
+    spec_c.min_residency_override_ms = Some(30_000);
+    spec_c.default_for = Vec::new();
+    let mut spec_b = spill_model_spec("model-b", (5 * GIB) / 2, GIB / 2, 10_000);
+    spec_b.preload = false;
+    spec_b.idle_ttl_ms = 0;
+    spec_b.min_residency_override_ms = Some(30_000);
+    spec_b.default_for = Vec::new();
+
+    let registry = ModelRegistry::new(vec![spec_a, spec_b, spec_c]).unwrap();
+    let cfg = AdmissionConfig {
+        budget,
+        max_queued: 32,
+        max_queue_bytes: 16 * MIB,
+        max_stall_ms: 60_000,
+    };
+    let clock_ms = Arc::new(AtomicU64::new(0));
+    let clock_read = clock_ms.clone();
+    let loader = Arc::new(SpillLoader {
+        scope: Some(scope),
+        probe: probe.clone(),
+        pause_boundary: SNAPSHOT_BLOCK * 2,
+    });
+    let coordinator = Coordinator::with_multi_model_and_clock(
+        cfg,
+        Duration::from_secs(60),
+        move || 64 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(60),
+        },
+        registry,
+        loader,
+        Arc::new(move || clock_read.load(Ordering::Acquire)),
+    )
+    .unwrap();
+    coordinator.set_suspend_min_tokens((SNAPSHOT_BLOCK * 2) as u64);
+
+    let mut model_lane_bytes = BTreeMap::new();
+    model_lane_bytes.insert("model-a".into(), 2 * GIB);
+    model_lane_bytes.insert("model-c".into(), 2 * GIB);
+    model_lane_bytes.insert("model-b".into(), GIB / 2);
+    let backend = Arc::new(SpillBackend {
+        models: vec![
+            Model {
+                id: "model-a".into(),
+                max_position_embeddings: 1_048_576,
+            },
+            Model {
+                id: "model-b".into(),
+                max_position_embeddings: 1_048_576,
+            },
+            Model {
+                id: "model-c".into(),
+                max_position_embeddings: 1_048_576,
+            },
+        ],
+        lane_bytes: 2 * GIB,
+        model_lane_bytes,
+        probe: Some(probe.clone()),
+    });
+    let db_dir = TempDir::new("db-dual-drain-3model");
+    let config = Config {
+        database: db_dir.path().join("serve.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(config, None, backend, Arc::new(NoImages), coordinator)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router();
+    tokio::spawn(async move {
+        let _keep_db = db_dir;
+        let _ = axum::serve(listener, router).await;
+    });
+    let url = format!("http://{addr}");
+    let client = Client::new();
+
+    // A (2 GiB) + C (2 GiB) + weights (2 GiB) = 6 GiB used.
+    let ca = client.clone();
+    let ua = url.clone();
+    let task_a = tokio::spawn(async move {
+        ca.post(format!("{ua}/v1/responses"))
+            .json(&json!({ "model": "model-a", "input": "long-a" }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let cc = client.clone();
+    let uc = url.clone();
+    let task_c = tokio::spawn(async move {
+        cc.post(format!("{uc}/v1/responses"))
+            .json(&json!({ "model": "model-c", "input": "long-a2" }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    assert!(probe.boundary_reached.wait_many(2, Duration::from_secs(5)).await);
+
+    // Cold B (2.5 GiB weights) needs both A and C spilled (spilling 1 frees only 2 GiB < 2.5 GiB).
+    let cb = client.clone();
+    let ub = url.clone();
+    let task_b = tokio::spawn(async move {
+        cb.post(format!("{ub}/v1/responses"))
+            .json(&json!({ "model": "model-b", "input": "short-b" }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !probe.b_started.wait_timeout(Duration::from_millis(5)).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for B to spill A and C and start"
+        );
+        clock_ms.fetch_add(60, Ordering::AcqRel);
+        let _ = app.device.tick_admission_for_test(0).await;
+    }
+    assert_eq!(probe.suspend_successes.load(Ordering::Acquire), 2);
+
+    // Release B so B finishes and becomes idle resident (2.5 GiB) with TTL=0 and 30s min_residency.
+    probe.hold_tag_b.store(false, Ordering::Release);
+    let resp_b = tokio::time::timeout(Duration::from_secs(10), task_b)
+        .await
+        .expect("B must complete")
+        .unwrap();
+    assert_eq!(resp_b["status"], "completed");
+
+    // Issue concurrent manual_unload(drain=true) on both A and C while B is idle resident inside 30s.
+    let (res_a, res_c) = tokio::join!(
+        app.device.control_unload("model-a".into(), true),
+        app.device.control_unload("model-c".into(), true),
+    );
+    assert!(res_a.is_ok());
+    assert!(res_c.is_ok());
+
+    let (resp_a, resp_c) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(task_a, task_c)
+    })
+    .await
+    .expect("A and C must evict idle B, resume, and finish draining without deadlock");
+    assert_eq!(resp_a.unwrap()["status"], "completed");
+    assert_eq!(resp_c.unwrap()["status"], "completed");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = app.device.tick_admission_for_test(0).await;
+        let snaps = app.device.model_snapshots();
+        if snaps.iter().all(|s| s.state == "cold") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "A, B, and C must all reach cold: {snaps:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(app.device.active_lanes(), 0);
+    assert_eq!(app.device.reserved_lane_wired(), 0);
+}
+

@@ -2520,6 +2520,92 @@ fn run_multi(
 
     const PRESSURE_SUSPEND_WAIT_MS: u64 = 50;
 
+    let rollback_spilled_ids = |model_id: &str,
+                                spilled_ids: &[u64],
+                                engine: &mut AdmissionEngine,
+                                state: &mut DeviceState| {
+        let Some(mut batch) = MULTI_DEVICE_BATCHES.with(|cell| cell.borrow_mut().remove(model_id))
+        else {
+            return;
+        };
+        let mut dropped_suspended = Vec::new();
+        let mut resume_failed = false;
+        batch.poll_suspended_ids_now(spilled_ids, &mut |event| match event {
+            BatchEvent::ReleaseResident {
+                wired,
+                added_host_cache,
+            } => {
+                if wired > 0 || added_host_cache > 0 {
+                    engine.record_internal_l1_eviction_with_host_cache(
+                        model_id,
+                        wired,
+                        added_host_cache,
+                    );
+                    refresh_shared(engine);
+                }
+                Ok(())
+            }
+            BatchEvent::SuspendedDropped { suspended_id } => {
+                dropped_suspended.push(suspended_id);
+                Ok(())
+            }
+            BatchEvent::TryAcquireResume {
+                suspended_id,
+                memory,
+                out,
+            } => {
+                let (el, ew, ep) = shared.external_usage();
+                engine.set_external_usage(el, ew, ep);
+                let Some(tx) = resume_tx.upgrade() else {
+                    resume_failed = true;
+                    return Err(device_unavailable());
+                };
+                if let Some(grant) = engine.try_admit_resume_bypassing_pressure(
+                    model_id,
+                    suspended_id,
+                    memory,
+                    (clock)(),
+                    unix_ms_now(),
+                    (shared.available)(),
+                ) {
+                    refresh_shared(engine);
+                    *out = Some(Lease::from_multi_resume(
+                        shared.clone(),
+                        &grant,
+                        (*tx).clone(),
+                    ));
+                    Ok(())
+                } else {
+                    resume_failed = true;
+                    Err(memory_fault())
+                }
+            }
+            _ => Ok(()),
+        });
+        if resume_failed {
+            eprintln!(
+                "vesperforge: spill rollback for model `{model_id}` deferred re-admission of {spilled_ids:?}"
+            );
+        }
+        MULTI_DEVICE_BATCHES.with(|cell| {
+            cell.borrow_mut().insert(model_id.to_owned(), batch);
+        });
+        if !dropped_suspended.is_empty() {
+            let actions = engine.drop_suspended_lanes(
+                model_id,
+                &dropped_suspended,
+                (clock)(),
+                unix_ms_now(),
+                (shared.available)(),
+            );
+            if !actions.is_empty() {
+                process_actions(actions, engine, state);
+            } else {
+                refresh_shared(engine);
+            }
+        }
+    };
+
     loop {
         loop {
             match rx.try_recv() {
@@ -2633,80 +2719,117 @@ fn run_multi(
                             refresh_shared(&engine);
                         }
                         if !spilled_ids.is_empty() && !admitted_head {
-                            let Some(mut batch) =
-                                MULTI_DEVICE_BATCHES.with(|cell| cell.borrow_mut().remove(&id))
-                            else {
-                                continue;
-                            };
-                            let mut dropped_suspended = Vec::new();
-                            batch.poll_suspended_ids_now(&spilled_ids, &mut |event| match event {
-                                BatchEvent::ReleaseResident {
-                                    wired,
-                                    added_host_cache,
-                                } => {
-                                    if wired > 0 || added_host_cache > 0 {
-                                        engine.record_internal_l1_eviction_with_host_cache(
-                                            &id,
-                                            wired,
-                                            added_host_cache,
-                                        );
-                                        refresh_shared(&engine);
-                                    }
-                                    Ok(())
-                                }
-                                BatchEvent::SuspendedDropped { suspended_id } => {
-                                    dropped_suspended.push(suspended_id);
-                                    Ok(())
-                                }
-                                BatchEvent::TryAcquireResume {
-                                    suspended_id,
-                                    memory,
-                                    out,
-                                } => {
-                                    let (el, ew, ep) = shared.external_usage();
-                                    engine.set_external_usage(el, ew, ep);
-                                    let Some(tx) = resume_tx.upgrade() else {
-                                        return Err(device_unavailable());
-                                    };
-                                    if let Some(grant) = engine.try_admit_resume_bypassing_pressure(
-                                        &id,
-                                        suspended_id,
-                                        memory,
-                                        (clock)(),
-                                        unix_ms_now(),
-                                        (shared.available)(),
-                                    ) {
-                                        refresh_shared(&engine);
-                                        *out = Some(Lease::from_multi_resume(
-                                            shared.clone(),
-                                            &grant,
-                                            (*tx).clone(),
-                                        ));
-                                        Ok(())
-                                    } else {
-                                        Err(memory_fault())
-                                    }
-                                }
-                                _ => Ok(()),
-                            });
-                            MULTI_DEVICE_BATCHES.with(|cell| {
-                                cell.borrow_mut().insert(id.clone(), batch);
-                            });
+                            rollback_spilled_ids(&id, &spilled_ids, &mut engine, &mut state);
                             engine.mark_unsatisfied_same_model_spill(&id);
-                            if !dropped_suspended.is_empty() {
-                                let actions = engine.drop_suspended_lanes(
-                                    &id,
-                                    &dropped_suspended,
-                                    (clock)(),
-                                    unix_ms_now(),
-                                    (shared.available)(),
+                        }
+                    }
+                } else if let Some((target_id, head_ticket_id)) =
+                    engine.cross_model_pressured_target(now_ms, PRESSURE_SUSPEND_WAIT_MS)
+                {
+                    let victim_ids: Vec<String> = MULTI_DEVICE_BATCHES.with(|cell| {
+                        let batches = cell.borrow();
+                        engine
+                            .cross_model_spill_victims(&target_id)
+                            .into_iter()
+                            .filter(|vid| {
+                                batches.get(vid).is_some_and(TextBatch::has_active_hosts)
+                            })
+                            .collect()
+                    });
+                    if !victim_ids.is_empty() {
+                        last_pressure_suspend_ms = Some(now_ms);
+                        let deadline =
+                            Instant::now() + vesperforge::text_engine::SUSPEND_DURABLE_TIMEOUT;
+                        let mut spilled_records: Vec<(String, u64)> = Vec::new();
+                        let mut satisfied_target = false;
+                        let mut timed_out = false;
+                        let mut pending_actions = Vec::new();
+                        'victims: for victim_id in victim_ids {
+                            loop {
+                                if Instant::now() >= deadline {
+                                    timed_out = true;
+                                    break 'victims;
+                                }
+                                let Some(mut batch) = MULTI_DEVICE_BATCHES
+                                    .with(|cell| cell.borrow_mut().remove(&victim_id))
+                                else {
+                                    break;
+                                };
+                                let mut spilled_this_round = false;
+                                let _ = batch.suspend_paused_for_pressure(
+                                    None,
+                                    deadline,
+                                    &mut |event| {
+                                        if let BatchEvent::LaneSuspended {
+                                            grant_id: Some(grant_id),
+                                            suspended_id,
+                                            ..
+                                        } = event
+                                            && engine
+                                                .release_grant_for_suspend_deferred(
+                                                    grant_id,
+                                                    suspended_id,
+                                                    (clock)(),
+                                                    unix_ms_now(),
+                                                )
+                                                .is_some()
+                                        {
+                                            spilled_this_round = true;
+                                            spilled_records
+                                                .push((victim_id.clone(), suspended_id));
+                                            refresh_shared(&engine);
+                                        }
+                                        Ok(())
+                                    },
                                 );
-                                if !actions.is_empty() {
-                                    process_actions(actions, &mut engine, &mut state);
-                                } else {
-                                    refresh_shared(&engine);
+                                MULTI_DEVICE_BATCHES.with(|cell| {
+                                    cell.borrow_mut().insert(victim_id.clone(), batch);
+                                });
+                                if !spilled_this_round {
+                                    if Instant::now() >= deadline {
+                                        timed_out = true;
+                                        break 'victims;
+                                    }
+                                    break;
+                                }
+                                let (satisfied, actions) = engine
+                                    .schedule_after_cross_model_suspend(
+                                        &target_id,
+                                        (clock)(),
+                                        (shared.available)(),
+                                    );
+                                pending_actions.extend(actions);
+                                if satisfied {
+                                    satisfied_target = true;
+                                    break 'victims;
+                                }
+                                if Instant::now() >= deadline {
+                                    timed_out = true;
+                                    break 'victims;
                                 }
                             }
+                        }
+                        if !pending_actions.is_empty() {
+                            process_actions(pending_actions, &mut engine, &mut state);
+                        } else if !spilled_records.is_empty() {
+                            refresh_shared(&engine);
+                        }
+                        if !spilled_records.is_empty() && !satisfied_target {
+                            for (victim_id, suspended_id) in spilled_records.into_iter().rev() {
+                                rollback_spilled_ids(
+                                    &victim_id,
+                                    &[suspended_id],
+                                    &mut engine,
+                                    &mut state,
+                                );
+                            }
+                            if !timed_out {
+                                engine.mark_unsatisfied_cross_model_spill(
+                                    &target_id,
+                                    head_ticket_id,
+                                );
+                            }
+                            refresh_shared(&engine);
                         }
                     }
                 }

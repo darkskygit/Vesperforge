@@ -317,7 +317,8 @@ fn l2_aged_waiter_overrides_min_residency_while_preserving_zero_progress_guard()
     );
 
     // Now test zero-progress ping-pong guard: if `c` has `served_since_load == 0 && has_waiters`,
-    // even `ignore_residency = true` must NOT evict `c`.
+    // even `ignore_residency = true` must NOT evict `c` during ORPHAN_GRACE_MS, then downgrades
+    // `c` to evictable once ORPHAN_GRACE_MS elapses without serving any request.
     let mut spec_c = model_spec("c", 20 * MIB, 20 * MIB);
     spec_c.min_residency_override_ms = Some(30_000);
     let spec_d = model_spec("d", 20 * MIB, 20 * MIB);
@@ -327,9 +328,28 @@ fn l2_aged_waiter_overrides_min_residency_while_preserving_zero_progress_guard()
     // Queue a waiter on `c` while blocked on OS so `c` has `served_since_load == 0 && has_waiters`.
     let _ = eng2.enqueue(req("c", LANE, 1), 1, RESERVE).unwrap();
     assert!(
-        eng2.plan_evictions(Some("d"), 20 * MIB, 20 * MIB, 0, 100_000, true).is_none(),
-        "must preserve served_since_load == 0 && has_waiters guard"
+        eng2.plan_evictions(
+            Some("d"),
+            20 * MIB,
+            20 * MIB,
+            0,
+            vf_serve::admission::ORPHAN_GRACE_MS - 1,
+            true,
+        )
+        .is_none(),
+        "must preserve served_since_load == 0 && has_waiters guard within ORPHAN_GRACE_MS"
     );
+    let (_, evicted) = eng2
+        .plan_evictions(
+            Some("d"),
+            20 * MIB,
+            20 * MIB,
+            0,
+            vf_serve::admission::ORPHAN_GRACE_MS,
+            false,
+        )
+        .expect("zero-service slot must downgrade to evictable after ORPHAN_GRACE_MS even with ignore_residency=false");
+    assert_eq!(evicted, vec!["c".to_owned()]);
 }
 
 #[test]

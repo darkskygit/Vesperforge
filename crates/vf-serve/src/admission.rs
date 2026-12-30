@@ -21,6 +21,8 @@ pub const TRANSIENT_BACKOFF_MS: u64 = 2_000;
 pub const DEVICE_CACHE_RECLAIM_COOLDOWN_MS: u64 = 1_000;
 /// Observation window before fast-failing an unsolvable pure OS memory shortfall.
 pub const OS_UNSOLVABLE_SETTLE_MS: u64 = 5_000;
+/// Bounded wall-clock yield lease after a cross-model spill starts loading a target model.
+pub const CROSS_MODEL_YIELD_LEASE_MS: u64 = 3_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedTier {
@@ -116,6 +118,8 @@ pub struct ModelSlot {
     pub admitted_inflight: usize,
     /// Original enqueue timestamps of paused lanes currently spilled to disk, keyed by stable suspended id.
     pub suspended_origins: BTreeMap<u64, u64>,
+    /// Lane memory required to resume each currently spilled lane, keyed by stable suspended id.
+    suspended_memories: BTreeMap<u64, Memory>,
     pub last_used_ms: u64,
     pub last_used_unix_ms: u64,
     pub load_count: u64,
@@ -131,6 +135,9 @@ pub struct ModelSlot {
     /// Head ticket that remained unsatisfiable after exhausting same-model spill victims.
     /// Cleared whenever any budget is released or the queue head changes.
     pub last_unsatisfied_spill_ticket: Option<u64>,
+    /// Head ticket that remained unsatisfiable after exhausting cross-model spill victims.
+    /// Cleared whenever net budget is freed or the queue head changes.
+    pub last_unsatisfied_cross_spill_ticket: Option<u64>,
 }
 
 impl ModelSlot {
@@ -144,6 +151,7 @@ impl ModelSlot {
             active_lanes: 0,
             admitted_inflight: 0,
             suspended_origins: BTreeMap::new(),
+            suspended_memories: BTreeMap::new(),
             last_used_ms: 0,
             last_used_unix_ms: 0,
             load_count: 0,
@@ -155,6 +163,7 @@ impl ModelSlot {
             live_l1_bytes: 0,
             blocked_shortfall: None,
             last_unsatisfied_spill_ticket: None,
+            last_unsatisfied_cross_spill_ticket: None,
         }
     }
 
@@ -168,6 +177,19 @@ impl ModelSlot {
 
     pub fn oldest_suspended_ms(&self) -> Option<u64> {
         self.suspended_origins.values().copied().min()
+    }
+
+    /// Oldest suspended lane's `(origin_ms, memory)` waiting to resume on this slot.
+    fn oldest_suspended_need(&self) -> Option<(u64, Memory)> {
+        self.suspended_origins
+            .iter()
+            .min_by_key(|&(&id, &origin_ms)| (origin_ms, id))
+            .and_then(|(id, &origin_ms)| {
+                self.suspended_memories
+                    .get(id)
+                    .copied()
+                    .map(|mem| (origin_ms, mem))
+            })
     }
 
     /// Whether the slot can take over a checkpoint that changed on disk: no device state
@@ -657,6 +679,12 @@ struct OsUnsolvableWatch {
     best_os_shortfall: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CrossModelYield {
+    target_model: String,
+    until_ms: u64,
+}
+
 pub struct AdmissionEngine {
     config: AdmissionConfig,
     registry: ModelRegistry,
@@ -674,6 +702,8 @@ pub struct AdmissionEngine {
     external_wired: u64,
     external_peak: u64,
     directed_target: Option<String>,
+    cross_model_yield: Option<CrossModelYield>,
+    resume_priority_for: Option<(String, u64)>,
     stale_acks_dropped: u64,
     passive_evictions: u64,
     host: Box<dyn HostMemory>,
@@ -719,6 +749,8 @@ impl AdmissionEngine {
             external_wired: 0,
             external_peak: 0,
             directed_target: None,
+            cross_model_yield: None,
+            resume_priority_for: None,
             stale_acks_dropped: 0,
             passive_evictions: 0,
             host: Box::new(Snapshots),
@@ -800,6 +832,7 @@ impl AdmissionEngine {
         if freed_bytes > 0 {
             for slot in self.slots.values_mut() {
                 slot.last_unsatisfied_spill_ticket = None;
+                slot.last_unsatisfied_cross_spill_ticket = None;
             }
         }
     }
@@ -1129,6 +1162,7 @@ impl AdmissionEngine {
                 self.os_unsolvable_watch.remove(&model_id);
             }
             self.check_orphan_load(&model_id, now_ms, &mut actions);
+            self.refresh_cross_model_yield(now_ms);
             self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         }
         actions
@@ -1270,6 +1304,7 @@ impl AdmissionEngine {
         self.last_device_cache_reclaim_ms = None;
         for slot in self.slots.values_mut() {
             slot.last_unsatisfied_spill_ticket = None;
+            slot.last_unsatisfied_cross_spill_ticket = None;
         }
         self.reserved_lane_wired = self.reserved_lane_wired.saturating_sub(grant.memory.wired);
         self.reserved_lane_peak = self.reserved_lane_peak.saturating_sub(grant.memory.peak);
@@ -1343,6 +1378,7 @@ impl AdmissionEngine {
                 slot.admitted_inflight = slot.admitted_inflight.saturating_sub(1);
             }
             slot.suspended_origins.insert(suspended_id, grant.enqueued_at_ms);
+            slot.suspended_memories.insert(suspended_id, grant.memory);
             slot.last_used_ms = now_ms;
             slot.last_used_unix_ms = unix_ms;
         }
@@ -1411,6 +1447,7 @@ impl AdmissionEngine {
         if self.directed_target.as_deref() == Some(model_id) {
             self.directed_target = None;
         }
+        self.clear_cross_model_yield_for(model_id);
         self.queued_count -= 1;
         self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
         os.commit(entry.lane_memory.peak);
@@ -1458,6 +1495,7 @@ impl AdmissionEngine {
         if let Some(slot) = self.slots.get_mut(model_id) {
             for id in suspended_ids {
                 slot.suspended_origins.remove(id);
+                slot.suspended_memories.remove(id);
             }
             slot.last_used_ms = now_ms;
             slot.last_used_unix_ms = unix_ms;
@@ -1512,6 +1550,116 @@ impl AdmissionEngine {
         grants_peak.saturating_add(loading_peak)
     }
 
+    /// Run scheduling after one or more cross-model victim lanes were spilled to disk.
+    /// Attempts to start loading or admit `target_model` first so bystander queues cannot
+    /// hijack the freed headroom. Returns `true` when `target_model` starts loading, starts
+    /// directed eviction, or is admitted, and attaches a bounded `CrossModelYield` lease when
+    /// `target_model` starts loading or evicting.
+    pub fn schedule_after_cross_model_suspend(
+        &mut self,
+        target_model: &str,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> (bool, Vec<Action>) {
+        let mut actions = Vec::new();
+        self.expire_deadlines(now_ms, &mut actions);
+        let mut os = OsBudget::new(os_available_bytes);
+        os.commit(self.inflight_unmaterialized_os_peak());
+        self.os_available_bytes = os.available;
+        self.refresh_cross_model_yield(now_ms);
+
+        let has_waiters = self
+            .queues
+            .get(target_model)
+            .is_some_and(|q| !q.is_empty());
+        if !has_waiters {
+            return (false, actions);
+        }
+
+        let satisfied = match self.slots.get(target_model).map(|s| &s.state) {
+            Some(SlotState::Loaded {
+                draining_for_evict: false,
+                ..
+            }) => self.try_admit_same_model_head(target_model, now_ms, &mut os, &mut actions),
+            Some(SlotState::Cold) => self
+                .try_start_load(target_model, false, now_ms, &mut os, &mut actions)
+                .is_ok(),
+            Some(SlotState::FailedTransient { retry_after_ms, .. }) if now_ms >= *retry_after_ms => {
+                self.try_start_load(target_model, false, now_ms, &mut os, &mut actions)
+                    .is_ok()
+            }
+            _ => false,
+        };
+
+        if satisfied {
+            let started_loading_or_evicting = matches!(
+                self.slots.get(target_model).map(|s| &s.state),
+                Some(SlotState::Loading { .. })
+            ) || self.directed_target.as_deref() == Some(target_model);
+            if started_loading_or_evicting {
+                self.cross_model_yield = Some(CrossModelYield {
+                    target_model: target_model.to_owned(),
+                    until_ms: now_ms.saturating_add(CROSS_MODEL_YIELD_LEASE_MS),
+                });
+            }
+            self.schedule_ready_with_os(now_ms, &mut os, &mut actions);
+        }
+        (satisfied, actions)
+    }
+
+    fn clear_cross_model_yield_for(&mut self, model_id: &str) {
+        if self
+            .cross_model_yield
+            .as_ref()
+            .is_some_and(|lease| lease.target_model == model_id)
+        {
+            self.cross_model_yield = None;
+        }
+    }
+
+    fn refresh_cross_model_yield(&mut self, now_ms: u64) {
+        let should_clear = match self.cross_model_yield.as_ref() {
+            None => false,
+            Some(lease) => {
+                if now_ms >= lease.until_ms {
+                    true
+                } else {
+                    let has_waiters = self
+                        .queues
+                        .get(&lease.target_model)
+                        .is_some_and(|q| !q.is_empty());
+                    let is_loading = matches!(
+                        self.slots.get(&lease.target_model).map(|s| &s.state),
+                        Some(SlotState::Loading { .. })
+                    );
+                    !has_waiters && !is_loading
+                }
+            }
+        };
+        if should_clear {
+            self.cross_model_yield = None;
+        }
+    }
+
+    fn refresh_resume_priority(&mut self, now_ms: u64) {
+        let should_clear = match self.resume_priority_for.as_ref() {
+            None => false,
+            Some((model_id, until_ms)) => {
+                if now_ms >= *until_ms {
+                    true
+                } else {
+                    self.slots.get(model_id).is_none_or(|slot| {
+                        !matches!(slot.state, SlotState::Loaded { .. })
+                            || slot.suspended_lanes() == 0
+                    })
+                }
+            }
+        };
+        if should_clear {
+            self.resume_priority_for = None;
+        }
+    }
+
     /// Re-acquire an active lane grant for a suspended lane of `model_id` without re-entering
     /// the queue or triggering cross-model evictions.
     pub fn try_admit_resume(
@@ -1523,6 +1671,16 @@ impl AdmissionEngine {
         unix_ms: u64,
         os_available_bytes: u64,
     ) -> Option<AdmittedGrant> {
+        self.refresh_cross_model_yield(now_ms);
+        self.refresh_resume_priority(now_ms);
+        // Yield resume for non-target models while a bounded cross-model yield lease is active.
+        if self
+            .cross_model_yield
+            .as_ref()
+            .is_some_and(|lease| lease.target_model != model_id)
+        {
+            return None;
+        }
         // Do not ping-pong back into memory while a same-model waiter is still blocked by memory.
         if self.has_same_model_pressured_waiter(model_id, now_ms, 0) {
             return None;
@@ -1534,11 +1692,13 @@ impl AdmissionEngine {
             now_ms,
             unix_ms,
             os_available_bytes,
+            false,
         )
     }
 
     /// Re-acquire an active lane grant for a suspended lane of `model_id` after a same-model
-    /// pressure spill exhausted all spillable victims without satisfying the head waiter.
+    /// or cross-model pressure spill exhausted all spillable victims without satisfying the
+    /// target waiter.
     pub fn try_admit_resume_bypassing_pressure(
         &mut self,
         model_id: &str,
@@ -1555,6 +1715,7 @@ impl AdmissionEngine {
             now_ms,
             unix_ms,
             os_available_bytes,
+            true,
         )
     }
 
@@ -1566,14 +1727,16 @@ impl AdmissionEngine {
         now_ms: u64,
         unix_ms: u64,
         os_available_bytes: u64,
+        bypass_directed_target: bool,
     ) -> Option<AdmittedGrant> {
         if self.grants.len() + self.external_lanes >= self.config.budget.max_active_lanes {
             return None;
         }
-        if self
-            .directed_target
-            .as_deref()
-            .is_some_and(|target| target != model_id)
+        if !bypass_directed_target
+            && self
+                .directed_target
+                .as_deref()
+                .is_some_and(|target| target != model_id)
         {
             return None;
         }
@@ -1593,7 +1756,10 @@ impl AdmissionEngine {
         let origin_ms = self
             .slots
             .get_mut(model_id)
-            .and_then(|slot| slot.suspended_origins.remove(&suspended_id))
+            .and_then(|slot| {
+                slot.suspended_memories.remove(&suspended_id);
+                slot.suspended_origins.remove(&suspended_id)
+            })
             .unwrap_or(now_ms);
         self.next_grant_id += 1;
         let grant_id = self.next_grant_id;
@@ -1616,6 +1782,7 @@ impl AdmissionEngine {
             slot.last_used_ms = now_ms;
             slot.last_used_unix_ms = unix_ms;
         }
+        self.refresh_resume_priority(now_ms);
         Some(AdmittedGrant {
             ticket_id: 0,
             grant_id,
@@ -1637,6 +1804,96 @@ impl AdmissionEngine {
         if let Some(slot) = self.slots.get_mut(model_id) {
             slot.last_unsatisfied_spill_ticket = head_ticket;
         }
+    }
+
+    /// Record that `model_id`'s `head_ticket_id` remained unsatisfiable even after exhausting
+    /// all cross-model spillable paused lanes. Only applies if `head_ticket_id` is still at the
+    /// head of `model_id`'s queue.
+    pub fn mark_unsatisfied_cross_model_spill(&mut self, model_id: &str, head_ticket_id: u64) {
+        let still_head = self
+            .queues
+            .get(model_id)
+            .and_then(VecDeque::front)
+            .is_some_and(|entry| entry.ticket_id == head_ticket_id);
+        if still_head && let Some(slot) = self.slots.get_mut(model_id) {
+            slot.last_unsatisfied_cross_spill_ticket = Some(head_ticket_id);
+        }
+    }
+
+    /// Select the oldest memory-pressured waiting model `(target_id, head_ticket_id)` eligible
+    /// for cross-model spill when no eviction or load is currently in flight.
+    pub fn cross_model_pressured_target(
+        &self,
+        now_ms: u64,
+        min_wait_ms: u64,
+    ) -> Option<(String, u64)> {
+        if self.last_shortfall.is_none() || self.any_evicting() || self.any_loading() {
+            return None;
+        }
+        let mut best: Option<(u64, u64, String)> = None;
+        for (model_id, queue) in &self.queues {
+            let Some(head) = queue.front() else {
+                continue;
+            };
+            let Some(slot) = self.slots.get(model_id) else {
+                continue;
+            };
+            if slot.blocked_shortfall.is_none()
+                || slot.last_unsatisfied_cross_spill_ticket == Some(head.ticket_id)
+                || now_ms.saturating_sub(head.enqueued_at_ms) < min_wait_ms
+            {
+                continue;
+            }
+            let eligible_state = match slot.state {
+                SlotState::Cold => true,
+                SlotState::FailedTransient { retry_after_ms, .. } => now_ms >= retry_after_ms,
+                SlotState::Loaded {
+                    draining_for_evict: false,
+                    ..
+                } => true,
+                _ => false,
+            };
+            if !eligible_state {
+                continue;
+            }
+            let key = (head.aging_at_ms, head.ticket_id);
+            if best.as_ref().is_none_or(|(aging, tid, _)| key < (*aging, *tid)) {
+                best = Some((head.aging_at_ms, head.ticket_id, model_id.clone()));
+            }
+        }
+        best.map(|(_, ticket_id, model_id)| (model_id, ticket_id))
+    }
+
+    /// Return loaded, non-pinned victim models (`id != target_model`) holding active lanes,
+    /// ordered by least-recently-used first and descending active lane wired bytes.
+    pub fn cross_model_spill_victims(&self, target_model: &str) -> Vec<String> {
+        let mut victims: Vec<(u64, std::cmp::Reverse<u64>, String)> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                if id == target_model
+                    || slot.spec.pinned
+                    || slot.active_lanes == 0
+                    || !matches!(
+                        slot.state,
+                        SlotState::Loaded {
+                            draining_for_evict: false,
+                            ..
+                        }
+                    )
+                {
+                    return None;
+                }
+                let active_wired = self
+                    .grants
+                    .values()
+                    .filter(|g| g.model_id == *id && g.active_on_device)
+                    .fold(0u64, |acc, g| acc.saturating_add(g.memory.wired));
+                Some((slot.last_used_ms, std::cmp::Reverse(active_wired), id.clone()))
+            })
+            .collect();
+        victims.sort();
+        victims.into_iter().map(|(_, _, id)| id).collect()
     }
 
     /// Whether a queued request for `model_id` has waited at least `min_wait_ms` while its
@@ -1684,6 +1941,7 @@ impl AdmissionEngine {
     fn expire_deadlines(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
         self.expire_timeouts(now_ms, actions);
         self.expire_orphan_loads(now_ms, actions);
+        self.refresh_cross_model_yield(now_ms);
     }
 
     /// Reject the queued requests that can never run on a checkpoint that changed after they
@@ -1931,6 +2189,7 @@ impl AdmissionEngine {
         if self.directed_target.as_deref() == Some(model_id) {
             self.directed_target = None;
         }
+        self.clear_cross_model_yield_for(model_id);
         self.last_device_cache_reclaim_ms = None;
         let (code, stage) = if permanent {
             ("model_too_large", FaultStage::ModelLoad)
@@ -2009,6 +2268,7 @@ impl AdmissionEngine {
         if reclaimed_bytes > 0 {
             for slot in self.slots.values_mut() {
                 slot.last_unsatisfied_spill_ticket = None;
+                slot.last_unsatisfied_cross_spill_ticket = None;
             }
         }
         self.schedule(now_ms, &mut os_available_bytes, &mut actions);
@@ -2025,24 +2285,24 @@ impl AdmissionEngine {
         mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = Vec::new();
-        self.last_device_cache_reclaim_ms = None;
-        for slot in self.slots.values_mut() {
-            slot.last_unsatisfied_spill_ticket = None;
-        }
         let Some(slot) = self.slots.get_mut(model_id) else {
             self.stale_acks_dropped += 1;
             return (false, actions);
         };
-        let target_model = match &slot.state {
+        let (target_model, releasing_wired, releasing_peak) = match &slot.state {
             SlotState::Evicting {
                 generation: cur_gen,
                 op_id: cur_op,
                 target_model,
                 barrier_error,
                 retrying,
-                ..
-            } if *cur_gen == generation && *cur_op == op_id && (barrier_error.is_none() || *retrying) => {
-                target_model.clone()
+                releasing_wired,
+                releasing_peak,
+            } if *cur_gen == generation
+                && *cur_op == op_id
+                && (barrier_error.is_none() || *retrying) =>
+            {
+                (target_model.clone(), *releasing_wired, *releasing_peak)
             }
             _ => {
                 self.stale_acks_dropped += 1;
@@ -2055,6 +2315,13 @@ impl AdmissionEngine {
         slot.live_l1_bytes = 0;
         slot.manual_unload_drain = false;
         slot.state = SlotState::Cold;
+        self.last_device_cache_reclaim_ms = None;
+        if releasing_wired > 0 || releasing_peak > 0 {
+            for slot in self.slots.values_mut() {
+                slot.last_unsatisfied_spill_ticket = None;
+                slot.last_unsatisfied_cross_spill_ticket = None;
+            }
+        }
         if let Some(target) = target_model {
             self.directed_target = Some(target);
         }
@@ -2722,6 +2989,7 @@ impl AdmissionEngine {
         actions: &mut Vec<Action>,
     ) {
         let mut os = OsBudget::new(*os_available_bytes);
+        os.commit(self.inflight_unmaterialized_os_peak());
         self.schedule_ready_with_os(now_ms, &mut os, actions);
         *os_available_bytes = os.available;
     }
@@ -2732,6 +3000,8 @@ impl AdmissionEngine {
         os: &mut OsBudget,
         actions: &mut Vec<Action>,
     ) {
+        self.refresh_cross_model_yield(now_ms);
+        self.refresh_resume_priority(now_ms);
         self.os_available_bytes = os.available;
         // Every round records again what memory blocks now.
         self.last_shortfall = None;
@@ -2807,57 +3077,129 @@ impl AdmissionEngine {
         }
 
         // 3. Consider Cold models with waiting requests (or pending manual load) in oldest-head order.
-        let mut waiting_cold: Vec<(u64, Option<u64>, String, bool)> = self
-            .queues
-            .iter()
-            .filter_map(|(model_id, queue)| {
-                let head = queue.front()?;
-                let slot = self.slots.get(model_id)?;
-                match slot.state {
-                    SlotState::Cold => {
-                        Some((head.aging_at_ms, Some(head.ticket_id), model_id.clone(), false))
+        //    When a bounded resume-priority window is active after evicting a bystander for a
+        //    suspended lane, defer new cold loads so the coordinator can resume the suspended lane
+        //    first; the window expires automatically (Fail-Open).
+        if self.resume_priority_for.is_none() {
+            let mut waiting_cold: Vec<(u64, Option<u64>, String, bool)> = self
+                .queues
+                .iter()
+                .filter_map(|(model_id, queue)| {
+                    let head = queue.front()?;
+                    let slot = self.slots.get(model_id)?;
+                    match slot.state {
+                        SlotState::Cold => {
+                            Some((head.aging_at_ms, Some(head.ticket_id), model_id.clone(), false))
+                        }
+                        SlotState::FailedTransient { retry_after_ms, .. }
+                            if now_ms >= retry_after_ms =>
+                        {
+                            Some((head.aging_at_ms, Some(head.ticket_id), model_id.clone(), false))
+                        }
+                        _ => None,
                     }
-                    SlotState::FailedTransient { retry_after_ms, .. } if now_ms >= retry_after_ms => {
-                        Some((head.aging_at_ms, Some(head.ticket_id), model_id.clone(), false))
-                    }
-                    _ => None,
+                })
+                .collect();
+            for (model_id, slot) in &self.slots {
+                if slot.manual_load_pending
+                    && !waiting_cold.iter().any(|(_, _, id, _)| id == model_id)
+                    && matches!(slot.state, SlotState::Cold | SlotState::FailedTransient { .. })
+                {
+                    waiting_cold.push((now_ms, None, model_id.clone(), true));
                 }
+            }
+            waiting_cold.sort_by_key(|(ts, _, _, _)| *ts);
+
+            for (head_enqueued_ms, head_ticket_id, model_id, is_manual) in waiting_cold {
+                if self
+                    .try_start_load(&model_id, is_manual, now_ms, os, actions)
+                    .is_ok()
+                {
+                    self.os_unsolvable_watch.remove(&model_id);
+                    continue;
+                }
+                // If we cannot load immediately and no eviction is already in flight, check
+                // anti-starvation aging and L3 fast-fail exhaustion.
+                if !is_manual
+                    && let Some(ticket_id) = head_ticket_id
+                {
+                    self.handle_blocked_cold_model(
+                        &model_id,
+                        ticket_id,
+                        head_enqueued_ms,
+                        now_ms,
+                        os,
+                        actions,
+                    );
+                }
+            }
+        }
+        self.reclaim_for_suspended_lanes(now_ms, os, actions);
+        self.maybe_resume_snapshots(os.available);
+    }
+
+    /// Reclaim idle bystander models via normal `plan_evictions` when a loaded slot holds
+    /// suspended lanes that cannot resume under current free headroom and no load or eviction
+    /// is in flight. Keeps `try_admit_resume` pure (never emitting `EvictL2` directly).
+    fn reclaim_for_suspended_lanes(
+        &mut self,
+        now_ms: u64,
+        os: &mut OsBudget,
+        actions: &mut Vec<Action>,
+    ) {
+        if self.any_evicting() || self.any_loading() || self.directed_target.is_some() {
+            return;
+        }
+        let mut candidates: Vec<(u64, String, Memory, bool)> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                if !matches!(slot.state, SlotState::Loaded { .. }) {
+                    return None;
+                }
+                if self
+                    .cross_model_yield
+                    .as_ref()
+                    .is_some_and(|lease| lease.target_model != *id)
+                {
+                    return None;
+                }
+                if self.has_same_model_pressured_waiter(id, now_ms, 0) {
+                    return None;
+                }
+                let (origin_ms, need_mem) = slot.oldest_suspended_need()?;
+                let ignore_residency = slot.manual_unload_drain
+                    || now_ms.saturating_sub(origin_ms) >= slot.spec.switch_aging_ms;
+                Some((origin_ms, id.clone(), need_mem, ignore_residency))
             })
             .collect();
-        for (model_id, slot) in &self.slots {
-            if slot.manual_load_pending
-                && !waiting_cold.iter().any(|(_, _, id, _)| id == model_id)
-                && matches!(slot.state, SlotState::Cold | SlotState::FailedTransient { .. })
-            {
-                waiting_cold.push((now_ms, None, model_id.clone(), true));
-            }
-        }
-        waiting_cold.sort_by_key(|(ts, _, _, _)| *ts);
-
-        for (head_enqueued_ms, head_ticket_id, model_id, is_manual) in waiting_cold {
-            if self
-                .try_start_load(&model_id, is_manual, now_ms, os, actions)
-                .is_ok()
-            {
-                self.os_unsolvable_watch.remove(&model_id);
+        candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (_, model_id, need_mem, ignore_residency) in candidates {
+            if self.can_allocate(need_mem.wired, need_mem.peak, need_mem.peak, os.available) {
                 continue;
             }
-            // If we cannot load immediately and no eviction is already in flight, check
-            // anti-starvation aging and L3 fast-fail exhaustion.
-            if !is_manual
-                && let Some(ticket_id) = head_ticket_id
+            let (nw, np, nos) =
+                self.shortfall(need_mem.wired, need_mem.peak, need_mem.peak, os.available);
+            if let Some((l1, l2)) = self.plan_evictions_inner(
+                Some(&model_id),
+                nw,
+                np,
+                nos,
+                now_ms,
+                ignore_residency,
+                true,
+            ) && (!l1.is_empty() || !l2.is_empty())
             {
-                self.handle_blocked_cold_model(
-                    &model_id,
-                    ticket_id,
-                    head_enqueued_ms,
-                    now_ms,
-                    os,
-                    actions,
-                );
+                if !l2.is_empty() {
+                    self.resume_priority_for = Some((
+                        model_id.clone(),
+                        now_ms.saturating_add(CROSS_MODEL_YIELD_LEASE_MS),
+                    ));
+                }
+                self.dispatch_evictions(l1, l2, None, actions);
+                break;
             }
         }
-        self.maybe_resume_snapshots(os.available);
     }
 
     fn handle_blocked_cold_model(
@@ -3090,6 +3432,7 @@ impl AdmissionEngine {
                 if self.directed_target.as_deref() == Some(model_id.as_str()) {
                     self.directed_target = None;
                 }
+                self.clear_cross_model_yield_for(&model_id);
                 self.queued_count -= 1;
                 self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
                 os.commit(entry.lane_memory.peak);
@@ -3460,7 +3803,7 @@ impl AdmissionEngine {
                     resident_wired,
                     resident_peak,
                     ..
-                } => {
+                } if slot.suspended_lanes() == 0 => {
                     already_draining_w = already_draining_w.saturating_add(resident_wired);
                     already_draining_p = already_draining_p.saturating_add(resident_peak);
                 }
@@ -3490,7 +3833,7 @@ impl AdmissionEngine {
             .slots
             .iter()
             .filter_map(|(id, slot)| {
-                if id == target_model || slot.spec.pinned {
+                if id == target_model || slot.spec.pinned || slot.suspended_lanes() > 0 {
                     return None;
                 }
                 if let SlotState::Loaded {
@@ -3506,11 +3849,17 @@ impl AdmissionEngine {
                         return None;
                     }
                     let has_waiters = self.queues.get(id).is_some_and(|q| !q.is_empty());
-                    if slot.served_since_load == 0 && has_waiters {
+                    let zero_service_expired = slot.served_since_load == 0
+                        && has_waiters
+                        && now_ms.saturating_sub(loaded_at_ms) >= ORPHAN_GRACE_MS;
+                    if slot.served_since_load == 0 && has_waiters && !zero_service_expired {
                         return None;
                     }
                     let min_res = effective_min_residency_ms(&slot.spec, measured_load_ms);
-                    if ignore_residency || now_ms.saturating_sub(loaded_at_ms) >= min_res {
+                    if ignore_residency
+                        || zero_service_expired
+                        || now_ms.saturating_sub(loaded_at_ms) >= min_res
+                    {
                         return Some((slot.last_used_ms, id.clone(), resident_wired, resident_peak));
                     }
                 }
@@ -3608,6 +3957,28 @@ impl AdmissionEngine {
         now_ms: u64,
         ignore_residency: bool,
     ) -> Option<(Vec<String>, Vec<String>)> {
+        self.plan_evictions_inner(
+            exclude_model,
+            need_wired,
+            need_peak,
+            need_os,
+            now_ms,
+            ignore_residency,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_evictions_inner(
+        &self,
+        exclude_model: Option<&str>,
+        need_wired: u64,
+        need_peak: u64,
+        need_os: u64,
+        now_ms: u64,
+        ignore_residency: bool,
+        protect_zero_service_grace: bool,
+    ) -> Option<(Vec<String>, Vec<String>)> {
         if need_wired == 0 && need_peak == 0 && need_os == 0 {
             return Some((Vec::new(), Vec::new()));
         }
@@ -3680,10 +4051,16 @@ impl AdmissionEngine {
                         return None;
                     }
                     let has_waiters = self.queues.get(id).is_some_and(|q| !q.is_empty());
-                    if slot.served_since_load == 0 && has_waiters {
+                    let in_zero_service_grace = slot.served_since_load == 0
+                        && now_ms.saturating_sub(loaded_at_ms) < ORPHAN_GRACE_MS;
+                    let zero_service_expired =
+                        slot.served_since_load == 0 && has_waiters && !in_zero_service_grace;
+                    if (slot.served_since_load == 0 && has_waiters && !zero_service_expired)
+                        || (protect_zero_service_grace && in_zero_service_grace)
+                    {
                         return None;
                     }
-                    if !ignore_residency {
+                    if !ignore_residency && !zero_service_expired {
                         let min_res = effective_min_residency_ms(&slot.spec, measured_load_ms);
                         if now_ms.saturating_sub(loaded_at_ms) < min_res {
                             return None;
@@ -4765,5 +5142,1252 @@ mod tests {
         engine.record_internal_l1_eviction_with_host_cache("alpha", half_gib, 0);
         assert!(engine.has_same_model_pressured_waiter("alpha", 83, 0));
         assert!(engine.has_same_model_pressured_waiter("beta", 83, 0));
+    }
+
+    #[test]
+    fn cross_model_orphan_grace_allows_b2_and_resumes_a_without_deadlock() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.model_a]
+            path = "/example/a"
+            kind = "text"
+            lane_wired_bytes = 2147483648
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.model_b]
+            path = "/example/b"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+            "#,
+        )
+        .unwrap();
+        let mut reg = ModelRegistry::from_config(&config).unwrap();
+        let mut spec_b = (*reg.get("model_b").unwrap()).clone();
+        spec_b.full_wired_bytes = gib;
+        spec_b.full_peak_bytes = gib;
+        spec_b.min_wired_bytes = gib;
+        spec_b.min_peak_bytes = gib;
+        spec_b.load_peak_wired_bytes = gib;
+        spec_b.load_peak_bytes = gib;
+        reg.insert_or_replace(spec_b);
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 4 * gib,
+                    policy_cap_bytes: 4 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            reg,
+        )
+        .unwrap();
+        let avail = 16 * gib;
+        let lane_a = Memory { wired: 2 * gib, peak: 2 * gib };
+        let lane_b = Memory { wired: gib, peak: gib };
+
+        // Preload model_a (1.5 GiB) and admit active lane A1 (2 GiB) at t=10 (3.5 GiB used, 0.5 GiB free).
+        engine
+            .mark_preloaded("model_a", (3 * gib) / 2, (3 * gib) / 2, 1, 1, 1)
+            .unwrap();
+        let (_, a1_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_a".into(),
+                    lane_memory: lane_a,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_a1)) = a1_acts.into_iter().next() else {
+            panic!("expected A1 admit");
+        };
+        engine.activate_grant(grant_a1.grant_id, 10, 10);
+
+        // Cold model_b (needs 1 GiB load) arrives at t=20 and is blocked (only 0.5 GiB free).
+        let (ticket_b1, b1_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_b".into(),
+                    lane_memory: lane_b,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 20,
+                },
+                20,
+                avail,
+            )
+            .unwrap();
+        assert!(b1_acts.is_empty());
+        assert_eq!(
+            engine.cross_model_pressured_target(80, 50),
+            Some(("model_b".to_owned(), ticket_b1))
+        );
+        assert_eq!(
+            engine.cross_model_spill_victims("model_b"),
+            vec!["model_a".to_owned()]
+        );
+
+        // Spill A1 to disk and trigger schedule_after_cross_model_suspend -> starts loading B + CrossModelYield.
+        engine
+            .release_grant_for_suspend_deferred(grant_a1.grant_id, 1, 80, 80)
+            .unwrap();
+        let (satisfied, acts) = engine.schedule_after_cross_model_suspend("model_b", 80, avail);
+        assert!(satisfied);
+        let Some(Action::StartLoad { generation: gb, op_id: ob, .. }) =
+            acts.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected StartLoad for model_b");
+        };
+
+        // While B is loading and CrossModelYield is active, A must yield resume.
+        assert!(
+            engine
+                .try_admit_resume("model_a", 1, lane_a, 100, 100, avail)
+                .is_none(),
+            "A must yield resume while CrossModelYield for B is active"
+        );
+
+        // B1 reaches 60% progress and cancels -> B enters 10s orphan_grace without aborting.
+        assert!(engine.on_load_progress("model_b", gb, ob, 60));
+        let cancel_acts = engine.cancel_ticket(ticket_b1, 200, avail);
+        assert!(
+            cancel_acts.iter().all(|a| !matches!(a, Action::AbortLoad { .. })),
+            "B (>50%) must enter orphan_grace rather than abort immediately"
+        );
+
+        // B2 arrives inside orphan_grace (t=300 > A's oldest_suspended_ms=10).
+        let (ticket_b2, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_b".into(),
+                    lane_memory: lane_b,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 300,
+                },
+                300,
+                avail,
+            )
+            .unwrap();
+
+        // B finishes loading at t=400 -> B2 MUST be admitted immediately (no cross-model age lock!).
+        let (accepted, load_acts) =
+            engine.on_load_complete("model_b", gb, ob, gib, gib, 400, 400, avail);
+        assert!(accepted);
+        let grant_b2 = load_acts
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Admit(g) if g.ticket_id == ticket_b2 => Some(g),
+                _ => None,
+            })
+            .expect("B2 arriving in orphan_grace must be admitted immediately without deadlock");
+        engine.activate_grant(grant_b2.grant_id, 400, 400);
+
+        // B2 finishes and B is unloaded -> A resumes without starvation.
+        let _ = engine.release_grant(grant_b2.grant_id, 500, 500, avail);
+        let unload_acts = engine.request_manual_unload("model_b", false, 501, avail).unwrap();
+        let Some(Action::EvictL2 { generation: eb_gen, op_id: eb_op, .. }) =
+            unload_acts.into_iter().find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for model_b");
+        };
+        let _ = engine.on_evict_complete("model_b", eb_gen, eb_op, 502, avail);
+
+        let resumed_a = engine.try_admit_resume("model_a", 1, lane_a, 503, 503, avail);
+        assert!(
+            resumed_a.is_some(),
+            "A must resume cleanly after B2 completes"
+        );
+    }
+
+    #[test]
+    fn zero_service_slot_downgrades_to_evictable_after_orphan_grace() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.model_a]
+            path = "/example/a"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.model_b]
+            path = "/example/b"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 3 * gib,
+                    policy_cap_bytes: 3 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let avail = 16 * gib;
+
+        // Model A is loaded (1 GiB) with an active 0.5 GiB lane, and Model B loads at t=100
+        // (1.5 GiB resident, served_since_load == 0). Total used = 3.0 GiB; B's 1 GiB waiter
+        // cannot fit yet and stays queued while A is active.
+        engine.mark_preloaded("model_a", gib, gib, 1, 1, 1).unwrap();
+        let (_, a_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_a".into(),
+                    lane_memory: Memory { wired: gib / 2, peak: gib / 2 },
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_a)) = a_acts.into_iter().next() else {
+            panic!("expected model_a admit");
+        };
+        engine.activate_grant(grant_a.grant_id, 10, 10);
+
+        engine
+            .mark_preloaded("model_b", (3 * gib) / 2, (3 * gib) / 2, 1, 100, 100)
+            .unwrap();
+        let (_, b_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_b".into(),
+                    lane_memory: Memory { wired: gib, peak: gib },
+                    payload_bytes: 1,
+                    enqueued_at_ms: 100,
+                },
+                100,
+                avail,
+            )
+            .unwrap();
+        assert!(b_acts.is_empty(), "B waiter must stay queued rather than fast-failing");
+        assert_eq!(engine.slot("model_b").unwrap().served_since_load, 0);
+
+        // Inside ORPHAN_GRACE_MS, B is protected from eviction.
+        assert!(
+            engine
+                .plan_evictions(
+                    Some("model_a"),
+                    gib,
+                    gib,
+                    0,
+                    100 + ORPHAN_GRACE_MS - 1,
+                    false,
+                )
+                .is_none(),
+            "B must remain protected while within ORPHAN_GRACE_MS"
+        );
+
+        // Once ORPHAN_GRACE_MS elapses with served_since_load == 0, B downgrades to evictable
+        // even with ignore_residency=false (bypassing its 30s min_residency floor).
+        let (_, l2) = engine
+            .plan_evictions(
+                Some("model_a"),
+                gib,
+                gib,
+                0,
+                100 + ORPHAN_GRACE_MS,
+                false,
+            )
+            .expect("B must downgrade to evictable after ORPHAN_GRACE_MS even with ignore_residency=false");
+        assert_eq!(l2, vec!["model_b".to_owned()]);
+    }
+
+    #[test]
+    fn cross_model_yield_expires_fail_open_exhausted_rollback_and_pinned_protection() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.pinned_a]
+            path = "/example/pinned"
+            kind = "text"
+            pin = true
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.victim_a]
+            path = "/example/victim"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.target_b]
+            path = "/example/target"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+            "#,
+        )
+        .unwrap();
+        let mut reg = ModelRegistry::from_config(&config).unwrap();
+        let mut spec_b = (*reg.get("target_b").unwrap()).clone();
+        spec_b.full_wired_bytes = 2 * gib;
+        spec_b.full_peak_bytes = 2 * gib;
+        spec_b.min_wired_bytes = 2 * gib;
+        spec_b.min_peak_bytes = 2 * gib;
+        spec_b.load_peak_wired_bytes = 2 * gib;
+        spec_b.load_peak_bytes = 2 * gib;
+        reg.insert_or_replace(spec_b);
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 4 * gib,
+                    policy_cap_bytes: 4 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            reg,
+        )
+        .unwrap();
+        let avail = 16 * gib;
+        let lane_1g = Memory { wired: gib, peak: gib };
+
+        // Load pinned_a (0.5 GiB) + active 1 GiB lane, and victim_a (1 GiB) + active 1 GiB lane.
+        // Total used = 3.5 GiB, free = 0.5 GiB.
+        engine
+            .mark_preloaded("pinned_a", gib / 2, gib / 2, 1, 1, 1)
+            .unwrap();
+        engine
+            .mark_preloaded("victim_a", gib, gib, 1, 2, 2)
+            .unwrap();
+        let (_, pa_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "pinned_a".into(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_pa)) = pa_acts.into_iter().next() else {
+            panic!("expected pinned_a admit");
+        };
+        engine.activate_grant(grant_pa.grant_id, 10, 10);
+
+        let (_, va_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "victim_a".into(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 11,
+                },
+                11,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_va)) = va_acts.into_iter().next() else {
+            panic!("expected victim_a admit");
+        };
+        engine.activate_grant(grant_va.grant_id, 11, 11);
+
+        // target_b needs 2 GiB to load, but spilling victim_a only frees 1 GiB (total free 1.5 GiB < 2 GiB).
+        let (ticket_b, _) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "target_b".into(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 20,
+                },
+                20,
+                avail,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.cross_model_pressured_target(80, 50),
+            Some(("target_b".to_owned(), ticket_b))
+        );
+        // Pinned model must NEVER be selected as a spill victim.
+        assert_eq!(
+            engine.cross_model_spill_victims("target_b"),
+            vec!["victim_a".to_owned()]
+        );
+
+        // Exhausting victim_a still cannot satisfy target_b -> returns false, rolls back victim_a,
+        // and suppresses repeat oscillation until net budget increases.
+        engine
+            .release_grant_for_suspend_deferred(grant_va.grant_id, 1, 80, 80)
+            .unwrap();
+        let (satisfied, _) = engine.schedule_after_cross_model_suspend("target_b", 80, avail);
+        assert!(!satisfied);
+        let rolled_back =
+            engine.try_admit_resume_bypassing_pressure("victim_a", 1, lane_1g, 80, 80, avail);
+        assert!(rolled_back.is_some(), "victim_a must roll back immediately");
+        // Wrong head_ticket_id must not suppress; matching head_ticket_id suppresses thrashing.
+        engine.mark_unsatisfied_cross_model_spill("target_b", ticket_b + 999);
+        assert_eq!(
+            engine.cross_model_pressured_target(80, 0),
+            Some(("target_b".to_owned(), ticket_b))
+        );
+        engine.mark_unsatisfied_cross_model_spill("target_b", ticket_b);
+        assert!(
+            engine.cross_model_pressured_target(81, 0).is_none(),
+            "unsatisfied cross spill must suppress immediate thrashing"
+        );
+        // Stale on_evict_complete ACK must NOT clear suppression.
+        let (stale_ok, _) = engine.on_evict_complete("victim_a", 999, 999, 82, avail);
+        assert!(!stale_ok);
+        assert!(
+            engine.cross_model_pressured_target(82, 0).is_none(),
+            "stale eviction ACK must not clear unsatisfied cross-spill suppression"
+        );
+        // Draining slot must never be selected as a cross-model spill victim.
+        if let SlotState::Loaded {
+            draining_for_evict, ..
+        } = &mut engine.slots.get_mut("victim_a").unwrap().state
+        {
+            *draining_for_evict = true;
+        }
+        assert!(
+            engine.cross_model_spill_victims("target_b").is_empty(),
+            "draining slot must be excluded from cross-model spill victims"
+        );
+        if let SlotState::Loaded {
+            draining_for_evict, ..
+        } = &mut engine.slots.get_mut("victim_a").unwrap().state
+        {
+            *draining_for_evict = false;
+        }
+
+        // Now release pinned_a's lane (real net budget increase) -> suppression clears!
+        let _ = engine.release_grant(grant_pa.grant_id, 90, 90, avail);
+        // Free is now 1.5 GiB (< 2 GiB), so target_b is still blocked and eligible again.
+        assert_eq!(
+            engine.cross_model_pressured_target(90, 50),
+            Some(("target_b".to_owned(), ticket_b))
+        );
+
+        // Spill victim_a again (now free = 2.5 GiB >= 2 GiB) -> target_b starts loading with CrossModelYield.
+        let va_grant_id = rolled_back.unwrap().grant_id;
+        engine
+            .release_grant_for_suspend_deferred(va_grant_id, 2, 100, 100)
+            .unwrap();
+        let (satisfied, _) = engine.schedule_after_cross_model_suspend("target_b", 100, avail);
+        assert!(satisfied);
+
+        // Before CROSS_MODEL_YIELD_LEASE_MS expires, victim_a yields resume.
+        assert!(
+            engine
+                .try_admit_resume(
+                    "victim_a",
+                    2,
+                    Memory { wired: gib / 4, peak: gib / 4 },
+                    100 + CROSS_MODEL_YIELD_LEASE_MS - 1,
+                    100 + CROSS_MODEL_YIELD_LEASE_MS - 1,
+                    avail,
+                )
+                .is_none()
+        );
+        // At wall-clock lease expiry, CrossModelYield fails open and victim_a can resume.
+        assert!(
+            engine
+                .try_admit_resume(
+                    "victim_a",
+                    2,
+                    Memory { wired: gib / 4, peak: gib / 4 },
+                    100 + CROSS_MODEL_YIELD_LEASE_MS,
+                    100 + CROSS_MODEL_YIELD_LEASE_MS,
+                    avail,
+                )
+                .is_some(),
+            "CrossModelYield must fail open once its bounded wall-clock lease expires"
+        );
+    }
+
+    #[test]
+    fn concurrent_manual_unload_drain_across_models_has_no_deadlock() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.model_a]
+            path = "/example/a"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.model_b]
+            path = "/example/b"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 4 * gib,
+                    policy_cap_bytes: 4 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let avail = 16 * gib;
+        let lane_1g = Memory { wired: gib, peak: gib };
+
+        engine.mark_preloaded("model_a", gib, gib, 1, 1, 1).unwrap();
+        engine.mark_preloaded("model_b", gib, gib, 1, 2, 2).unwrap();
+
+        let (_, a_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_a".into(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_a)) = a_acts.into_iter().next() else {
+            panic!("expected model_a admit");
+        };
+        engine.activate_grant(grant_a.grant_id, 10, 10);
+
+        let (_, b_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_b".into(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 11,
+                },
+                11,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_b)) = b_acts.into_iter().next() else {
+            panic!("expected model_b admit");
+        };
+        engine.activate_grant(grant_b.grant_id, 11, 11);
+
+        // Suspend both lanes so both models hold suspended lanes when dual manual_unload(drain=true) arrives.
+        engine
+            .release_grant_for_suspend_deferred(grant_a.grant_id, 1, 20, 20)
+            .unwrap();
+        engine
+            .release_grant_for_suspend_deferred(grant_b.grant_id, 2, 21, 21)
+            .unwrap();
+
+        let _ = engine.request_manual_unload("model_a", true, 30, avail).unwrap();
+        let _ = engine.request_manual_unload("model_b", true, 31, avail).unwrap();
+
+        // Both suspended lanes can resume without cross-model drain deadlock, finish, and trigger EvictL2.
+        let resumed_a = engine
+            .try_admit_resume("model_a", 1, lane_1g, 40, 40, avail)
+            .expect("model_a suspended lane must resume while both models drain");
+        let resumed_b = engine
+            .try_admit_resume("model_b", 2, lane_1g, 41, 41, avail)
+            .expect("model_b suspended lane must resume while both models drain");
+
+        let evict_a = engine.release_grant(resumed_a.grant_id, 50, 50, avail);
+        let Some(Action::EvictL2 { generation: ga, op_id: oa, .. }) =
+            evict_a.into_iter().find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for model_a after draining");
+        };
+        let _ = engine.on_evict_complete("model_a", ga, oa, 51, avail);
+
+        let evict_b = engine.release_grant(resumed_b.grant_id, 52, 52, avail);
+        let Some(Action::EvictL2 { generation: gb, op_id: ob, .. }) =
+            evict_b.into_iter().find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for model_b after draining");
+        };
+        let _ = engine.on_evict_complete("model_b", gb, ob, 53, avail);
+
+        assert_eq!(engine.slot("model_a").unwrap().state, SlotState::Cold);
+        assert_eq!(engine.slot("model_b").unwrap().state, SlotState::Cold);
+        assert_eq!(engine.stats().active_lanes, 0);
+    }
+
+    #[test]
+    fn default_ttl_zero_evicts_idle_b_in_schedule_to_resume_a_and_dual_drain_three_models() {
+        let gib = 1024_u64 * 1024 * 1024;
+        // Part 1: Default TTL=0, no manual unload. A (1 GiB weights + 2 GiB lane) spills for
+        // cold B (1.5 GiB weights + 1.5 GiB lane) under 4 GiB cap. When B completes, schedule()
+        // automatically evicts idle B so A can resume without manual intervention.
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.model_a]
+            path = "/example/a"
+            kind = "text"
+            lane_wired_bytes = 2147483648
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+
+            [models.model_b]
+            path = "/example/b"
+            kind = "text"
+            lane_wired_bytes = 1610612736
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+            "#,
+        )
+        .unwrap();
+        let mut reg = ModelRegistry::from_config(&config).unwrap();
+        let mut spec_b = (*reg.get("model_b").unwrap()).clone();
+        spec_b.full_wired_bytes = (3 * gib) / 2;
+        spec_b.full_peak_bytes = (3 * gib) / 2;
+        spec_b.min_wired_bytes = (3 * gib) / 2;
+        spec_b.min_peak_bytes = (3 * gib) / 2;
+        spec_b.load_peak_wired_bytes = (3 * gib) / 2;
+        spec_b.load_peak_bytes = (3 * gib) / 2;
+        reg.insert_or_replace(spec_b);
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 4 * gib,
+                    policy_cap_bytes: 4 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            reg,
+        )
+        .unwrap();
+        let avail = 16 * gib;
+        let lane_a = Memory { wired: 2 * gib, peak: 2 * gib };
+        let lane_b = Memory { wired: (3 * gib) / 2, peak: (3 * gib) / 2 };
+
+        engine.mark_preloaded("model_a", gib, gib, 1, 1, 1).unwrap();
+        let (_, a_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_a".into(),
+                    lane_memory: lane_a,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_a)) = a_acts.into_iter().next() else {
+            panic!("expected model_a admit");
+        };
+        engine.activate_grant(grant_a.grant_id, 10, 10);
+
+        let _ = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_b".into(),
+                    lane_memory: lane_b,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 20,
+                },
+                20,
+                avail,
+            )
+            .unwrap();
+        engine
+            .release_grant_for_suspend_deferred(grant_a.grant_id, 1, 80, 80)
+            .unwrap();
+        let (satisfied, acts) = engine.schedule_after_cross_model_suspend("model_b", 80, avail);
+        assert!(satisfied);
+        let Some(Action::StartLoad { generation: gb, op_id: ob, .. }) =
+            acts.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected StartLoad for model_b");
+        };
+        let (ok, load_acts) = engine.on_load_complete(
+            "model_b",
+            gb,
+            ob,
+            (3 * gib) / 2,
+            (3 * gib) / 2,
+            100,
+            100,
+            avail,
+        );
+        assert!(ok);
+        let Some(Action::Admit(grant_b)) =
+            load_acts.into_iter().find(|a| matches!(a, Action::Admit(_)))
+        else {
+            panic!("expected model_b admit");
+        };
+        engine.activate_grant(grant_b.grant_id, 100, 100);
+
+        // B finishes with TTL=0 -> release_grant -> schedule() automatically emits EvictL2(model_b)!
+        let rel_acts = engine.release_grant(grant_b.grant_id, 200, 200, avail);
+        let Some(Action::EvictL2 {
+            model_id,
+            generation: eb_gen,
+            op_id: eb_op,
+            ..
+        }) = rel_acts.into_iter().find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("schedule() must emit EvictL2 for idle model_b to let suspended model_a resume");
+        };
+        assert_eq!(model_id, "model_b");
+        let (ev_ok, _) = engine.on_evict_complete("model_b", eb_gen, eb_op, 201, avail);
+        assert!(ev_ok);
+        assert!(
+            engine
+                .try_admit_resume("model_a", 1, lane_a, 202, 202, avail)
+                .is_some(),
+            "model_a must resume after idle model_b is evicted under TTL=0"
+        );
+
+        // Part 2: 6 GiB cap, 3 models: A (1 GiB + 2 GiB lane), C (1 GiB + 2 GiB lane),
+        // B (2.5 GiB resident idle, TTL=0). Both A and C hold suspended lanes and receive
+        // manual_unload(drain=true) concurrently -> schedule() evicts idle B -> A and C both
+        // resume, finish draining, and reach Cold.
+        let config3 = crate::config::Config::parse_toml(
+            r#"
+            [models.model_a]
+            path = "/example/a"
+            kind = "text"
+            lane_wired_bytes = 2147483648
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+
+            [models.model_b]
+            path = "/example/b"
+            kind = "text"
+            lane_wired_bytes = 536870912
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+
+            [models.model_c]
+            path = "/example/c"
+            kind = "text"
+            lane_wired_bytes = 2147483648
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+            "#,
+        )
+        .unwrap();
+        let mut eng3 = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 6 * gib,
+                    policy_cap_bytes: 6 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config3).unwrap(),
+        )
+        .unwrap();
+        eng3.mark_preloaded("model_a", gib, gib, 1, 1, 1).unwrap();
+        eng3.mark_preloaded("model_c", gib, gib, 1, 2, 2).unwrap();
+        let (_, aa) = eng3
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_a".into(),
+                    lane_memory: lane_a,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(ga)) = aa.into_iter().next() else {
+            panic!("expected model_a admit");
+        };
+        eng3.activate_grant(ga.grant_id, 10, 10);
+        let (_, ca) = eng3
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_c".into(),
+                    lane_memory: lane_a,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 11,
+                },
+                11,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(gc)) = ca.into_iter().next() else {
+            panic!("expected model_c admit");
+        };
+        eng3.activate_grant(gc.grant_id, 11, 11);
+
+        // Suspend A and C, and make B resident idle (2.5 GiB) -> total weights 4.5 GiB, free 1.5 GiB < 2 GiB.
+        eng3.release_grant_for_suspend_deferred(ga.grant_id, 1, 20, 20)
+            .unwrap();
+        eng3.release_grant_for_suspend_deferred(gc.grant_id, 2, 21, 21)
+            .unwrap();
+        eng3.mark_preloaded("model_b", (5 * gib) / 2, (5 * gib) / 2, 1, 25, 25)
+            .unwrap();
+        eng3.slots.get_mut("model_b").unwrap().served_since_load = 1;
+
+        // Dual manual_unload(drain=true) on A and C -> schedule() evicts idle B even inside 30s min_residency!
+        let drain_a_acts = eng3.request_manual_unload("model_a", true, 30, avail).unwrap();
+        let _ = eng3.request_manual_unload("model_c", true, 31, avail).unwrap();
+        let Some(Action::EvictL2 {
+            model_id: ev_id,
+            generation: eb_gen,
+            op_id: eb_op,
+            ..
+        }) = drain_a_acts
+            .into_iter()
+            .find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("dual drain on A/C must evict idle resident B");
+        };
+        assert_eq!(ev_id, "model_b");
+        let (ev_ok, _) = eng3.on_evict_complete("model_b", eb_gen, eb_op, 32, avail);
+        assert!(ev_ok);
+
+        // Now free = 4 GiB -> both A (2 GiB) and C (2 GiB) resume, complete, and evict to Cold!
+        let ra = eng3
+            .try_admit_resume("model_a", 1, lane_a, 40, 40, avail)
+            .expect("model_a must resume after B evicts");
+        let rc = eng3
+            .try_admit_resume("model_c", 2, lane_a, 41, 41, avail)
+            .expect("model_c must resume after B evicts");
+        let ea = eng3.release_grant(ra.grant_id, 50, 50, avail);
+        let Some(Action::EvictL2 { generation: ea_gen, op_id: ea_op, .. }) =
+            ea.into_iter().find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for model_a");
+        };
+        let _ = eng3.on_evict_complete("model_a", ea_gen, ea_op, 51, avail);
+        let ec = eng3.release_grant(rc.grant_id, 52, 52, avail);
+        let Some(Action::EvictL2 { generation: ec_gen, op_id: ec_op, .. }) =
+            ec.into_iter().find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for model_c");
+        };
+        let _ = eng3.on_evict_complete("model_c", ec_gen, ec_op, 53, avail);
+        assert_eq!(eng3.slot("model_a").unwrap().state, SlotState::Cold);
+        assert_eq!(eng3.slot("model_b").unwrap().state, SlotState::Cold);
+        assert_eq!(eng3.slot("model_c").unwrap().state, SlotState::Cold);
+        assert_eq!(eng3.stats().active_lanes, 0);
+    }
+
+    #[test]
+    fn resume_priority_window_prevents_b_preempting_a_and_skips_draining_suspended_slots() {
+        let gib = 1u64 << 30;
+        let avail = 32 * gib;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.model_a]
+            path = "/example/model_a"
+            kind = "text"
+            lane_wired_bytes = 2147483648
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+            switch_aging_ms = 15000
+
+            [models.model_b]
+            path = "/example/model_b"
+            kind = "text"
+            lane_wired_bytes = 2147483648
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+            switch_aging_ms = 15000
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 4 * gib,
+                    policy_cap_bytes: 4 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let lane_2g = Memory {
+            wired: 2 * gib,
+            peak: 2 * gib,
+        };
+
+        // 1. Load A (1 GiB weights), admit 2 GiB lane, suspend A at t=50.
+        engine.mark_preloaded("model_a", gib, gib, 1, 0, 0).unwrap();
+        let (_, a_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_a".into(),
+                    lane_memory: lane_2g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_a)) = a_acts.into_iter().next() else {
+            panic!("expected model_a admit");
+        };
+        engine.activate_grant(grant_a.grant_id, 10, 10);
+        engine
+            .release_grant_for_suspend_deferred(grant_a.grant_id, 1, 50, 50)
+            .unwrap();
+
+        // 2. B arrives with 2 GiB waiter; B loads (1.5 GiB weights), leaving 1.5 GiB free (< 2 GiB).
+        //    Neither B's waiter nor A's suspended lane can fit while both weights are resident.
+        let (_, b_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_b".into(),
+                    lane_memory: lane_2g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 100,
+                },
+                100,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::StartLoad {
+            generation: gb,
+            op_id: ob,
+            ..
+        }) = b_acts
+            .into_iter()
+            .find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected model_b load");
+        };
+        let _ = engine.on_load_complete(
+            "model_b",
+            gb,
+            ob,
+            (3 * gib) / 2,
+            (3 * gib) / 2,
+            200,
+            200,
+            avail,
+        );
+        assert_eq!(engine.slot("model_b").unwrap().served_since_load, 0);
+
+        // 3. Before 10s ORPHAN_GRACE_MS, B stays protected; after 10s (t=10_200), tick()
+        //    evicts zero-service B via reclaim_for_suspended_lanes and arms resume_priority_for(A).
+        let early = engine.tick(5_000, avail, 0);
+        assert!(
+            !early
+                .iter()
+                .any(|a| matches!(a, Action::EvictL2 { model_id, .. } if model_id == "model_b"))
+        );
+
+        let evict_acts = engine.tick(200 + ORPHAN_GRACE_MS, avail, 0);
+        let Some(Action::EvictL2 {
+            model_id: ev_id,
+            generation: ev_gen,
+            op_id: ev_op,
+            ..
+        }) = evict_acts
+            .into_iter()
+            .find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for zero-service expired model_b");
+        };
+        assert_eq!(ev_id, "model_b");
+        assert!(engine.resume_priority_for.is_some());
+
+        // 4. on_evict_complete(B) runs schedule() synchronously: must NOT preempt A by restarting B!
+        let (ok, post_evict_acts) =
+            engine.on_evict_complete("model_b", ev_gen, ev_op, 200 + ORPHAN_GRACE_MS + 10, avail);
+        assert!(ok);
+        assert!(
+            !post_evict_acts
+                .iter()
+                .any(|a| matches!(a, Action::StartLoad { model_id, .. } if model_id == "model_b")),
+            "on_evict_complete(B) must not preempt A's recovery window: {post_evict_acts:?}"
+        );
+        assert_eq!(engine.slot("model_b").unwrap().state, SlotState::Cold);
+
+        // 5. A resumes cleanly into the freed 3 GiB headroom and clears resume_priority_for!
+        let resume_a = engine
+            .try_admit_resume(
+                "model_a",
+                1,
+                lane_2g,
+                200 + ORPHAN_GRACE_MS + 20,
+                200 + ORPHAN_GRACE_MS + 20,
+                avail,
+            )
+            .expect("model_a must resume during its bounded priority window");
+        assert!(engine.resume_priority_for.is_none());
+
+        // 6. Verify trigger_draining_for_starved_model skips slots with suspended_lanes > 0
+        //    even past switch_aging_ms (15s), and zero-byte EvictL2 ACK does not clear suppression.
+        engine
+            .release_grant_for_suspend_deferred(
+                resume_a.grant_id,
+                2,
+                200 + ORPHAN_GRACE_MS + 30,
+                200 + ORPHAN_GRACE_MS + 30,
+            )
+            .unwrap();
+        let mut drain_acts = Vec::new();
+        engine.trigger_draining_for_starved_model(
+            "model_b",
+            Memory {
+                wired: (7 * gib) / 2,
+                peak: (7 * gib) / 2,
+            },
+            30_000,
+            avail,
+            &mut drain_acts,
+        );
+        assert!(
+            !matches!(
+                engine.slot("model_a").unwrap().state,
+                SlotState::Loaded {
+                    draining_for_evict: true,
+                    ..
+                }
+            ),
+            "trigger_draining_for_starved_model must never drain a slot holding suspended lanes"
+        );
+        assert!(engine.directed_target.is_none());
+
+        // Zero-byte eviction (StagedStreaming (0, 0)) must not clear unsatisfied spill suppression.
+        let b_head = engine
+            .queues
+            .get("model_b")
+            .and_then(VecDeque::front)
+            .map(|e| e.ticket_id)
+            .unwrap();
+        engine.mark_unsatisfied_cross_model_spill("model_b", b_head);
+        assert_eq!(
+            engine
+                .slot("model_b")
+                .unwrap()
+                .last_unsatisfied_cross_spill_ticket,
+            Some(b_head)
+        );
+        engine.slots.get_mut("model_b").unwrap().state = SlotState::Evicting {
+            generation: 99,
+            op_id: 999,
+            target_model: None,
+            barrier_error: None,
+            retrying: false,
+            releasing_wired: 0,
+            releasing_peak: 0,
+        };
+        let (zero_ok, _) = engine.on_evict_complete("model_b", 99, 999, 30_010, avail);
+        assert!(zero_ok);
+        assert_eq!(
+            engine
+                .slot("model_b")
+                .unwrap()
+                .last_unsatisfied_cross_spill_ticket,
+            Some(b_head),
+            "zero-byte eviction must not clear cross-model spill suppression"
+        );
+    }
+
+    #[test]
+    fn manual_unload_drain_with_suspended_lane_does_not_lock_directed_target_before_b_evicts() {
+        let gib = 1u64 << 30;
+        let avail = 32 * gib;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.model_a]
+            path = "/example/model_a"
+            kind = "text"
+            lane_wired_bytes = 2147483648
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+            switch_aging_ms = 15000
+
+            [models.model_b]
+            path = "/example/model_b"
+            kind = "text"
+            lane_wired_bytes = 2147483648
+            idle_ttl_seconds = 0
+            min_residency_ms = 30000
+            switch_aging_ms = 15000
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 4 * gib,
+                    policy_cap_bytes: 4 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let lane_2g = Memory {
+            wired: 2 * gib,
+            peak: 2 * gib,
+        };
+
+        // Preload A (1 GiB), admit and suspend 2 GiB lane.
+        engine.mark_preloaded("model_a", gib, gib, 1, 0, 0).unwrap();
+        let (_, a_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_a".into(),
+                    lane_memory: lane_2g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::Admit(grant_a)) = a_acts.into_iter().next() else {
+            panic!("expected model_a admit");
+        };
+        engine.activate_grant(grant_a.grant_id, 10, 10);
+        engine
+            .release_grant_for_suspend_deferred(grant_a.grant_id, 1, 50, 50)
+            .unwrap();
+
+        // t=100: B enqueues 2 GiB waiter and starts loading; t=8_000: B finishes loading (1.5 GiB).
+        let (_, b_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "model_b".into(),
+                    lane_memory: lane_2g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 100,
+                },
+                100,
+                avail,
+            )
+            .unwrap();
+        let Some(Action::StartLoad {
+            generation: gb,
+            op_id: ob,
+            ..
+        }) = b_acts
+            .into_iter()
+            .find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected model_b load");
+        };
+        let _ = engine.on_load_complete(
+            "model_b",
+            gb,
+            ob,
+            (3 * gib) / 2,
+            (3 * gib) / 2,
+            8_000,
+            8_000,
+            avail,
+        );
+
+        // t=8_500: manual_unload(A, drain=true) while A still has 1 suspended lane.
+        let _ = engine
+            .request_manual_unload("model_a", true, 8_500, avail)
+            .unwrap();
+
+        // t=15_100 (> 100 + 15_000 switch_aging_ms): A's draining weights must NOT count toward
+        // already_draining for B and must NOT set directed_target = Some("model_b").
+        let _ = engine.tick(15_100, avail, 0);
+        assert_eq!(
+            engine.directed_target, None,
+            "draining slot with suspended lanes must not lock directed_target to model_b"
+        );
+
+        // t=18_000 (8_000 + ORPHAN_GRACE_MS): tick evicts zero-service B via EvictL2(B).
+        let evict_acts = engine.tick(18_000, avail, 0);
+        let Some(Action::EvictL2 {
+            model_id: ev_id,
+            generation: ev_gen,
+            op_id: ev_op,
+            ..
+        }) = evict_acts
+            .into_iter()
+            .find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for model_b at t=18_000");
+        };
+        assert_eq!(ev_id, "model_b");
+
+        let (ok, post_evict) = engine.on_evict_complete("model_b", ev_gen, ev_op, 18_010, avail);
+        assert!(ok);
+        assert!(
+            !post_evict
+                .iter()
+                .any(|a| matches!(a, Action::StartLoad { model_id, .. } if model_id == "model_b")),
+            "on_evict_complete(B) must preserve A's resume window"
+        );
+
+        // A resumes cleanly and drains to Cold upon grant release.
+        let resumed = engine
+            .try_admit_resume("model_a", 1, lane_2g, 18_020, 18_020, avail)
+            .expect("model_a must resume after B evicts");
+        let drain_done = engine.release_grant(resumed.grant_id, 18_030, 18_030, avail);
+        let Some(Action::EvictL2 {
+            model_id: ea_id,
+            generation: ea_gen,
+            op_id: ea_op,
+            ..
+        }) = drain_done
+            .into_iter()
+            .find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for model_a after draining");
+        };
+        assert_eq!(ea_id, "model_a");
+        let (a_ok, _) = engine.on_evict_complete("model_a", ea_gen, ea_op, 18_040, avail);
+        assert!(a_ok);
+        assert_eq!(engine.slot("model_a").unwrap().state, SlotState::Cold);
+        assert_eq!(engine.stats().active_lanes, 0);
     }
 }
