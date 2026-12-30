@@ -559,6 +559,20 @@ impl TextBatch {
         !self.hosts.is_empty()
     }
 
+    pub(crate) fn has_spillable_paused_lane(&self) -> bool {
+        if self.hosts.is_empty() {
+            return false;
+        }
+        self.engine
+            .suspend_candidates(None, self.suspend_min_tokens)
+            .into_iter()
+            .any(|(id, _)| {
+                self.hosts
+                    .get(&id)
+                    .is_some_and(|host| !host.closed && !host.link.cancelled())
+            })
+    }
+
     pub(crate) fn host_cache_memory(&self) -> Option<(u64, u64)> {
         self.engine.host_cache_memory()
     }

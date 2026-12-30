@@ -237,6 +237,7 @@ struct Shared {
     reserved: Mutex<Reserved>,
     retired_leases: AtomicUsize,
     device_failed: AtomicBool,
+    spillable_paused_lanes: AtomicBool,
     multi_model: bool,
     snapshots: RwLock<Vec<ModelSnapshot>>,
     /// `None` without an admission engine.
@@ -316,6 +317,14 @@ impl Shared {
 
     fn has_suspended_lanes(&self) -> bool {
         self.reserved.lock().unwrap().suspended_lanes > 0
+    }
+
+    fn has_spillable_paused_lanes(&self) -> bool {
+        self.spillable_paused_lanes.load(Ordering::Acquire)
+    }
+
+    fn set_spillable_paused_lanes(&self, value: bool) {
+        self.spillable_paused_lanes.store(value, Ordering::Release);
     }
 
     fn dec_suspended_lanes(&self, count: usize) {
@@ -934,6 +943,7 @@ impl Coordinator {
             reserved: Mutex::new(Reserved::default()),
             retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
+            spillable_paused_lanes: AtomicBool::new(false),
             multi_model: true,
             snapshots: RwLock::new(initial_snapshots),
             envelopes: RwLock::new(Some(initial_envelopes)),
@@ -996,6 +1006,7 @@ impl Coordinator {
             }),
             retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
+            spillable_paused_lanes: AtomicBool::new(false),
             multi_model: false,
             snapshots: RwLock::new(Vec::new()),
             envelopes: RwLock::new(None),
@@ -1284,7 +1295,11 @@ impl Coordinator {
         match self.lease(memory) {
             Ok(lease) => Ok(lease),
             Err(err) => {
-                if err.code == "memory_pressure" && !self.shared.multi_model {
+                if err.code == "memory_pressure"
+                    && !self.shared.multi_model
+                    && !self.shared.has_suspended_lanes()
+                    && self.shared.has_spillable_paused_lanes()
+                {
                     let (reply, rx) = oneshot::channel();
                     if self
                         .send(Submission::SuspendAndReserve { memory, reply })
@@ -1760,6 +1775,7 @@ fn run_single(
             }
             _ => {}
         }
+        shared.set_spillable_paused_lanes(batches.values().any(TextBatch::has_spillable_paused_lane));
     };
     loop {
         loop {
@@ -1782,6 +1798,7 @@ fn run_single(
         }
         let text_idle = batches.values().all(TextBatch::idle);
         if closed && entries.is_empty() && text_idle {
+            shared.set_spillable_paused_lanes(false);
             image_devices.clear();
             shared.clear_image_residents();
             batches.clear();
@@ -1841,6 +1858,9 @@ fn run_single(
             if let Some(memory) = batch.host_cache_memory() {
                 shared.set_host_cache_memory(memory);
             }
+            shared.set_spillable_paused_lanes(
+                batches.values().any(TextBatch::has_spillable_paused_lane),
+            );
             text_since = Instant::now();
         } else if let Some((_, i)) = next_work {
             let mut entry = entries.remove(i);
@@ -3529,6 +3549,7 @@ mod tests {
             }),
             retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
+            spillable_paused_lanes: AtomicBool::new(false),
             multi_model: false,
             snapshots: RwLock::new(Vec::new()),
             envelopes: RwLock::new(None),
@@ -3612,6 +3633,7 @@ mod tests {
             }),
             retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
+            spillable_paused_lanes: AtomicBool::new(false),
             multi_model: false,
             snapshots: RwLock::new(Vec::new()),
             envelopes: RwLock::new(None),
