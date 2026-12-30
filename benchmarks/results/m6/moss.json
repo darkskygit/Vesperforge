@@ -9,62 +9,62 @@
         "1": {
           "512×512": {
             "metrics": {
-              "seconds": 58.793089791,
-              "memory": 7.113728515803814
+              "seconds": 44.039631042,
+              "memory": 6.061665393412113
             },
             "status": "ok",
-            "engineVersion": "0.0.62",
+            "engineVersion": "0.0.81",
             "checkpoint": "Comfy-Org/MOSS-Image",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.62",
-              "tarballSha256": "36bbee922ef07650ffb4f21fb269de36c05e352db96c71886cb6f2d4fc8bc5a8",
-              "binarySha256": "1f6566951f7e684152a02296b095ac90ad609abae5cdf1f141138d143541d17a",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 59.18260791600915,
-              "measuredAt": "2026-12-21T04:13:01.835247Z",
-              "cellDigest": "4894259c9d86cb660168872fe6983305a99a6e43834f163fb518f23a28f588e4"
+              "wallSeconds": 44.24325529206544,
+              "measuredAt": "2026-12-30T17:34:13.010683Z",
+              "cellDigest": "173eeb89cd5d67f6a727df3777e777d2c3917766857aa856ed46a409a0052fe9"
             }
           },
           "768×768": {
             "metrics": {
-              "seconds": 197.723948583,
-              "memory": 7.457890771329403
+              "seconds": 111.630688,
+              "memory": 6.760087288916111
             },
             "status": "ok",
-            "engineVersion": "0.0.62",
+            "engineVersion": "0.0.81",
             "checkpoint": "Comfy-Org/MOSS-Image",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.62",
-              "tarballSha256": "36bbee922ef07650ffb4f21fb269de36c05e352db96c71886cb6f2d4fc8bc5a8",
-              "binarySha256": "1f6566951f7e684152a02296b095ac90ad609abae5cdf1f141138d143541d17a",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 197.8988038340467,
-              "measuredAt": "2026-12-21T04:18:42.806838Z",
-              "cellDigest": "c745aa90c394d1aff3b1b2e9319598f23e24ad70674f029f8ef2dad929fecbe4"
+              "wallSeconds": 112.15023979195394,
+              "measuredAt": "2026-12-30T17:37:54.958130Z",
+              "cellDigest": "c81d6ef531bd3142a744ad3bc58625a51578598e7e21b33b1ba679930ade72d7"
             }
           },
           "1024×1024": {
             "metrics": {
-              "seconds": 439.08699175,
-              "memory": 8.568879246711731
+              "seconds": 246.313874,
+              "memory": 9.063386149704456
             },
             "status": "ok",
-            "engineVersion": "0.0.62",
+            "engineVersion": "0.0.81",
             "checkpoint": "Comfy-Org/MOSS-Image",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.62",
-              "tarballSha256": "36bbee922ef07650ffb4f21fb269de36c05e352db96c71886cb6f2d4fc8bc5a8",
-              "binarySha256": "1f6566951f7e684152a02296b095ac90ad609abae5cdf1f141138d143541d17a",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 439.66702979197726,
-              "measuredAt": "2026-12-21T04:26:02.511491Z",
-              "cellDigest": "e64e15fee1564340cd4e258287cbada230d8160d9eaa8b8ed01fc5b8403a8e83"
+              "wallSeconds": 246.7643475001678,
+              "measuredAt": "2026-12-30T17:42:01.788899Z",
+              "cellDigest": "b7ef3652ee889981027bdb4c9c67f40dd1d2a126b726e43fba250d5cd4391b4f"
             }
           }
         }
