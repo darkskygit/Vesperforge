@@ -751,7 +751,18 @@ impl AdmissionEngine {
 
     /// Account for streamable table bytes evicted inline by a resident `TextBatch`.
     pub fn record_internal_l1_eviction(&mut self, model_id: &str, freed_bytes: u64) {
-        if freed_bytes == 0 {
+        self.record_internal_l1_eviction_with_host_cache(model_id, freed_bytes, 0);
+    }
+
+    /// Account for streamable table bytes evicted inline by a resident `TextBatch` together with
+    /// any host-side hot cache activated by switching to disk-streamed tables.
+    pub fn record_internal_l1_eviction_with_host_cache(
+        &mut self,
+        model_id: &str,
+        freed_bytes: u64,
+        added_host_cache_bytes: u64,
+    ) {
+        if freed_bytes == 0 && added_host_cache_bytes == 0 {
             return;
         }
         if let Some(slot) = self.slots.get_mut(model_id)
@@ -762,9 +773,13 @@ impl AdmissionEngine {
                 ..
             } = &mut slot.state
         {
-            *tier = LoadedTier::DegradedL1;
+            if freed_bytes > 0 {
+                *tier = LoadedTier::DegradedL1;
+            }
             *resident_wired = resident_wired.saturating_sub(freed_bytes);
-            *resident_peak = resident_peak.saturating_sub(freed_bytes);
+            *resident_peak = resident_peak
+                .saturating_sub(freed_bytes)
+                .saturating_add(added_host_cache_bytes);
         }
     }
 
@@ -1568,6 +1583,29 @@ impl AdmissionEngine {
         op_id: u64,
         reclaimed_bytes: u64,
         now_ms: u64,
+        os_available_bytes: u64,
+    ) -> (bool, Vec<Action>) {
+        self.on_l1_complete_with_host_cache(
+            model_id,
+            generation,
+            op_id,
+            reclaimed_bytes,
+            0,
+            now_ms,
+            os_available_bytes,
+        )
+    }
+
+    /// Completion callback for L1 table eviction when switching from resident to disk-streamed
+    /// tables also activates a host-side hot cache.
+    pub fn on_l1_complete_with_host_cache(
+        &mut self,
+        model_id: &str,
+        generation: u64,
+        op_id: u64,
+        reclaimed_bytes: u64,
+        added_host_cache_bytes: u64,
+        now_ms: u64,
         mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = Vec::new();
@@ -1591,7 +1629,9 @@ impl AdmissionEngine {
                 slot.live_l1_bytes = 0;
                 *tier = LoadedTier::DegradedL1;
                 *resident_wired = resident_wired.saturating_sub(reclaimed_bytes);
-                *resident_peak = resident_peak.saturating_sub(reclaimed_bytes);
+                *resident_peak = resident_peak
+                    .saturating_sub(reclaimed_bytes)
+                    .saturating_add(added_host_cache_bytes);
             }
             _ => {
                 self.stale_acks_dropped += 1;

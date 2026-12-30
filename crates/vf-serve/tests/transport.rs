@@ -162,7 +162,7 @@ impl TextEngineBackend for Backend {
                 readout: Readout { spec: request.sampling.clone(), mask: None },
                 limit: if request.generate { 1000 } else { 0 },
             },
-            budget: LaneBudget { base: 5, per_token: 0, step_tokens: 16, max_tokens: 1010, deepseek41: None },
+            budget: LaneBudget { base: 5, per_token: 0, step_tokens: 16, max_tokens: 1010, growth_peak_per_token: 0, deepseek41: None },
             run: Box::new(TextFixture {
                 mock: self.0.clone(),
                 id: request.id,

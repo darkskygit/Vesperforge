@@ -1287,6 +1287,9 @@ pub struct TextLoadOptions {
     pub policy_cap_bytes: Option<u64>,
     /// Hard resident-weight byte budget enforced by the wired pool or caller cap.
     pub wired_model_limit_bytes: Option<u64>,
+    /// Honor a preflight decision to stream streamable tables from disk even if host pressure
+    /// relaxes before the load runs.
+    pub force_stream_tables: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2435,7 +2438,11 @@ impl TextModel {
             ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
-            stream_mode: StreamMode::from_env(),
+            stream_mode: if options.force_stream_tables {
+                StreamMode::Always
+            } else {
+                StreamMode::from_env()
+            },
             low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             #[cfg(test)]
             ignore_live_host_pressure: false,
@@ -3160,7 +3167,11 @@ impl TextModel {
             ple_table_meta: None,
             glm_embedding: None,
             deepseek_engram: None,
-            stream_mode: StreamMode::from_env(),
+            stream_mode: if options.force_stream_tables {
+                StreamMode::Always
+            } else {
+                StreamMode::from_env()
+            },
             low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             #[cfg(test)]
             ignore_live_host_pressure: false,
@@ -4138,13 +4149,23 @@ impl TextModel {
         if let Some(engram) = &self.deepseek_engram {
             return Some(engram.rows.cache_memory());
         }
-        self.ple_tables.as_ref().map(|ple| {
-            if self.resident_tables_evicted.load(Ordering::Acquire) {
-                (ple.cache_limit() as u64, ple.cache_allocated_bytes() as u64)
-            } else {
-                (0, 0)
-            }
-        })
+        if self.ple_tables.is_none() && self.glm_embedding.is_none() {
+            return None;
+        }
+        if !self.resident_tables_evicted.load(Ordering::Acquire) {
+            return Some((0, 0));
+        }
+        let mut limit = 0u64;
+        let mut allocated = 0u64;
+        if let Some(ple) = &self.ple_tables {
+            limit = limit.saturating_add(ple.cache_limit() as u64);
+            allocated = allocated.saturating_add(ple.cache_allocated_bytes() as u64);
+        }
+        if let Some(glm) = &self.glm_embedding {
+            limit = limit.saturating_add(glm.cache_limit() as u64);
+            allocated = allocated.saturating_add(glm.cache_allocated_bytes() as u64);
+        }
+        Some((limit, allocated))
     }
 
     /// Shrink the DeepSeek host table cache to at most `target_bytes`, returning bytes freed.
@@ -13707,7 +13728,7 @@ mod tests {
             1,
             crate::load_policy::ModelLoad::Plain,
             &quant_convert::Options::default(),
-            TextLoadOptions { policy_cap_bytes: Some(512), wired_model_limit_bytes: Some(512) },
+            TextLoadOptions { policy_cap_bytes: Some(512), wired_model_limit_bytes: Some(512), ..Default::default() },
         )
         .finish();
         let _ = fs::remove_dir_all(&dir);
@@ -13995,8 +14016,49 @@ mod tests {
         fs::write(glm_dir.0.join("model.safetensors.index.json"), serde_json::to_vec(&glm_wmap).unwrap()).unwrap();
         let glm_quant = Quantization::from_config(&glm_cfg).unwrap();
         let (_, glm_shards) = read_index_file(&glm_dir.0, glm_embed::is_tensor).unwrap();
-        let (_, glm_loader_bytes) = glm_embed::load_indexed(&glm_quant, &glm_shards, PinnedShard::open).unwrap().unwrap();
+        let (glm_table, glm_loader_bytes) = glm_embed::load_indexed(&glm_quant, &glm_shards, PinnedShard::open).unwrap().unwrap();
         assert_eq!(glm_loader_bytes.resident, glm_bytes);
+        {
+            use std::mem::ManuallyDrop;
+            let evicted = Arc::new(AtomicBool::new(false));
+            let expected_limit = glm_table.cache_limit() as u64;
+            assert_eq!(expected_limit, load_policy::glm_cache_limit_bytes() as u64);
+            let glm_model = ManuallyDrop::new(TextModel {
+                native: NonNull::dangling(),
+                routing: KernelRouting::from_env(),
+                vocab_size: 154_880,
+                max_context: 1_048_576,
+                spatial_merge_size: 2,
+                kind: ModelKind::Glm53,
+                ple_tables: None,
+                ple_table_meta: None,
+                glm_embedding: Some(glm_table),
+                deepseek_engram: None,
+                stream_mode: StreamMode::Auto,
+                low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                ignore_live_host_pressure: false,
+                has_standby_tables: true,
+                resident_tables_evicted: Arc::clone(&evicted),
+                loaded_weight_bytes: glm_bytes,
+                streamed_table_bytes: 0,
+                evicted_table_bytes: AtomicU64::new(0),
+                last_memory_probe_ns: AtomicU64::new(0),
+                last_kv_probe_bucket: AtomicU64::new(0),
+                glm_prefill_width: None,
+                streams: 1,
+                mtp: false,
+                policy_cap_bytes: None,
+                source_weight_fingerprint: None,
+                _allocator_lease: None,
+                source: None,
+                effective_weight_fingerprint: [0; 32],
+                has_bos_sink_guard: false,
+                defers_prefill: false,
+            });
+            assert_eq!(glm_model.host_cache_memory(), Some((0, 0)));
+            evicted.store(true, Ordering::Release);
+            assert_eq!(glm_model.host_cache_memory(), Some((expected_limit, 0)));
+        }
         assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto), glm_bytes);
         assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Never), 0);
         assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Always), glm_bytes);

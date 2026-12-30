@@ -27,6 +27,19 @@ const GIB: u64 = 1 << 30;
 const HOST_RESERVE_BYTES: u64 = 16 * GIB;
 /// MLX buffer-cache limit for GLM-5.3.
 pub const GLM_CACHE_LIMIT_BYTES: u64 = 2 * GIB;
+/// Host-scaled MLX buffer-cache limit for GLM-5.3.
+/// Preserves 2 GiB on hosts above 64 GiB and scales down on 16 GiB, 32 GiB and 64 GiB hosts.
+pub fn glm_cache_limit_for_host(host_total_bytes: u64) -> u64 {
+    if host_total_bytes == 0 || host_total_bytes > 64 * GIB {
+        GLM_CACHE_LIMIT_BYTES
+    } else if host_total_bytes <= 16 * GIB {
+        256 << 20
+    } else if host_total_bytes <= 32 * GIB {
+        512 << 20
+    } else {
+        GIB
+    }
+}
 /// Upper bound GLM staging caches stay within under arbiter management (matches CLI 4 GiB clamp).
 pub const GLM_MAX_CACHE_LIMIT_BYTES: u64 = 4 * GIB;
 
@@ -59,6 +72,19 @@ pub fn text_cache_limit_for_host(host_total_bytes: u64) -> u64 {
 }
 /// MLX buffer-cache limits for DeepSeek prefill and decode, respectively.
 pub const DEEPSEEK41_PREFILL_CACHE_BYTES: u64 = 3 * GIB / 2;
+/// Host-scaled MLX prefill buffer-cache limit for DeepSeek.
+/// Preserves 1.5 GiB on hosts above 64 GiB and scales down on 16 GiB, 32 GiB and 64 GiB hosts.
+pub fn deepseek41_prefill_cache_limit_for_host(host_total_bytes: u64) -> u64 {
+    if host_total_bytes == 0 || host_total_bytes > 64 * GIB {
+        DEEPSEEK41_PREFILL_CACHE_BYTES
+    } else if host_total_bytes <= 16 * GIB {
+        192 << 20
+    } else if host_total_bytes <= 32 * GIB {
+        384 << 20
+    } else {
+        768 << 20
+    }
+}
 pub const DEEPSEEK41_DECODE_CACHE_BYTES: u64 = GIB;
 /// Extra headroom margin required above trunk + mtp before admitting DSpark weights.
 pub const DEEPSEEK41_DSPARK_OVERHEAD_BYTES: u64 = 2 * GIB;
@@ -498,7 +524,7 @@ pub fn resolve_for_host(
             glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
             wired_candidates_gib: None,
-            cache_limit_bytes: Some(DEEPSEEK41_PREFILL_CACHE_BYTES),
+            cache_limit_bytes: Some(deepseek41_prefill_cache_limit_for_host(host_total_bytes)),
         };
     }
     let auto = input.precision.allows_certified_defaults() && !env.candidate_plan;
@@ -558,11 +584,12 @@ pub fn resolve_for_host(
     } else {
         None
     };
-    let family_cache = if checkpoint.glm { GLM_CACHE_LIMIT_BYTES } else { text_cache_limit };
+    let glm_cache_limit = glm_cache_limit_for_host(host_total_bytes);
+    let family_cache = if checkpoint.glm { glm_cache_limit } else { text_cache_limit };
     let cache_limit_bytes = match input.entry {
         Entry::Batch { .. } | Entry::Serve => Some(family_cache),
         Entry::Prompt if checkpoint.flash_next => Some(text_cache_limit),
-        Entry::Prompt => (defaults && checkpoint.glm).then_some(GLM_CACHE_LIMIT_BYTES),
+        Entry::Prompt => (defaults && checkpoint.glm).then_some(glm_cache_limit),
     };
     ResolvedLoadPolicy {
         auto_mtp,
@@ -830,6 +857,7 @@ pub(crate) fn deepseek41_resident_engram_scales(manifest: &DeepSeek41Manifest, s
         lane,
         streams,
         deepseek41_engram_cache_bytes(manifest),
+        deepseek41_prefill_cache_limit_for_host(host),
         scales,
         limits[0],
         crate::engram_stream::low_watermark_bytes(limits[0]),
@@ -842,6 +870,7 @@ fn deepseek41_resident_engram_scales_needed(
     lane: DeepSeek41LaneMemory,
     streams: usize,
     engram_cache_bytes: u64,
+    prefill_cache_bytes: u64,
     scales_bytes: u64,
     recommended: u64,
     low_watermark_bytes: u64,
@@ -849,7 +878,7 @@ fn deepseek41_resident_engram_scales_needed(
     let forward_workspace = lane.step_workspace_bytes(streams);
     let reserve = scaled_host_reserve(recommended).max(low_watermark_bytes);
     wired_floor
-        .saturating_add(DEEPSEEK41_PREFILL_CACHE_BYTES)
+        .saturating_add(prefill_cache_bytes)
         .saturating_add(forward_workspace)
         .saturating_add(engram_cache_bytes)
         .saturating_add(scales_bytes)
@@ -1177,11 +1206,80 @@ pub fn ernie55_mtp_enabled() -> bool {
     std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
 }
 
+/// Fixed state and per-token lane bytes for Qwen dense, Qwen4 MoE, Flash-Next and GLM-5.3.
+pub fn text_lane_memory(raw: &Value, with_mtp: bool) -> Option<(u64, u64)> {
+    let own_prefill_tail_disabled = std::env::var_os("VESPERFORGE_OWN_PREFILL_TAIL")
+        .is_some_and(|value| value == "0");
+    let qsa_f32_mirror = qsa_index_f32_mirror_env();
+    let glm_f32_bank = glm_index_f32_bank_env();
+    text_lane_memory_with_policy(
+        raw,
+        with_mtp,
+        own_prefill_tail_disabled,
+        qsa_f32_mirror,
+        glm_f32_bank,
+    )
+}
+
+/// Extra transient peak per context token while one attention layer replaces its KV and index slab.
+pub fn text_lane_growth_peak_per_token(raw: &Value) -> u64 {
+    text_lane_growth_peak_per_token_with_policy(
+        raw,
+        qsa_index_f32_mirror_env(),
+        glm_index_f32_bank_env(),
+    )
+}
+
+fn qsa_index_f32_mirror_env() -> bool {
+    std::env::var_os("VESPERFORGE_FLASH_QSA_F32_BANK")
+        .is_none_or(|value| value != "0")
+}
+
+fn glm_index_f32_bank_env() -> bool {
+    std::env::var_os("VESPERFORGE_GLM_DECODE_BF16_BANK")
+        .is_some_and(|value| value == "0")
+}
+
+fn text_lane_memory_with_policy(
+    raw: &Value,
+    with_mtp: bool,
+    own_prefill_tail_disabled: bool,
+    qsa_f32_mirror: bool,
+    glm_f32_bank: bool,
+) -> Option<(u64, u64)> {
+    qwen_dense_lane_memory_with_tail_policy(raw, with_mtp, own_prefill_tail_disabled)
+        .or_else(|| {
+            qwen4_qsa_lane_memory_with_policy(
+                raw,
+                with_mtp,
+                own_prefill_tail_disabled,
+                qsa_f32_mirror,
+            )
+        })
+        .or_else(|| glm53_lane_memory_with_policy(raw, with_mtp, glm_f32_bank))
+}
+
+fn text_lane_growth_peak_per_token_with_policy(
+    raw: &Value,
+    qsa_f32_mirror: bool,
+    glm_f32_bank: bool,
+) -> u64 {
+    qwen4_qsa_per_layer_per_token(raw, qsa_f32_mirror)
+        .or_else(|| glm53_per_layer_per_token(raw, glm_f32_bank))
+        .unwrap_or(0)
+}
+
 /// Fixed state and per-token lane bytes for dense Qwen.
 pub fn qwen_dense_lane_memory(raw: &Value, with_mtp: bool) -> Option<(u64, u64)> {
     let own_prefill_tail_disabled = std::env::var_os("VESPERFORGE_OWN_PREFILL_TAIL")
         .is_some_and(|value| value == "0");
     qwen_dense_lane_memory_with_tail_policy(raw, with_mtp, own_prefill_tail_disabled)
+}
+
+fn is_bf16_or_default_dtype(raw: &Value, text: &Value) -> bool {
+    let dtype = [text.get("dtype"), text.get("torch_dtype"), raw.get("dtype"), raw.get("torch_dtype")]
+        .into_iter().flatten().find_map(Value::as_str);
+    !dtype.is_some_and(|dtype| dtype != "bfloat16")
 }
 
 fn qwen_dense_lane_memory_with_tail_policy(
@@ -1190,10 +1288,8 @@ fn qwen_dense_lane_memory_with_tail_policy(
     own_prefill_tail_disabled: bool,
 ) -> Option<(u64, u64)> {
     let text = raw.get("text_config")?;
-    let dtype = [text.get("dtype"), text.get("torch_dtype"), raw.get("dtype"), raw.get("torch_dtype")]
-        .into_iter().flatten().find_map(Value::as_str);
     if raw["model_type"] != "qwen3_5" || text["model_type"] != "qwen3_5_text"
-        || dtype.is_some_and(|dtype| dtype != "bfloat16")
+        || !is_bf16_or_default_dtype(raw, text)
     {
         return None;
     }
@@ -1230,6 +1326,129 @@ fn qwen_dense_lane_memory_with_tail_policy(
         let retained = 1024u64.checked_add(tail_rows)?.checked_mul(conv_row)?.checked_mul(linear)?;
         base = base.checked_add(retained)?;
     }
+    Some((base, per_token))
+}
+
+fn qwen4_qsa_per_layer_per_token(raw: &Value, qsa_f32_mirror: bool) -> Option<u64> {
+    let text = raw.get("text_config")?;
+    let matches_family = matches!(
+        (raw["model_type"].as_str(), text["model_type"].as_str()),
+        (Some("qwen4_moe"), Some("qwen4_moe_text")) | (Some("qwen4_exp"), Some("qwen4_exp_text"))
+    );
+    if !matches_family || !is_bf16_or_default_dtype(raw, text) {
+        return None;
+    }
+    let positive = |key: &str| text[key].as_u64().filter(|&value| value > 0);
+    // KV cache (K + V in BF16) plus compressed QSA index bank keys (BF16, plus FP32 mirror when active).
+    let kv = positive("num_key_value_heads")?.checked_mul(positive("head_dim")?)?.checked_mul(4)?;
+    let indexer_kv_heads = positive("indexer_kv_heads")?;
+    let indexer_head_dim = positive("indexer_head_dim")?;
+    let indexer_compress_ratio = positive("indexer_compress_ratio")?;
+    let index_bf16 = indexer_kv_heads
+        .checked_mul(indexer_head_dim)?
+        .checked_mul(2)?
+        .div_ceil(indexer_compress_ratio);
+    let index_mirror = if qsa_f32_mirror {
+        indexer_kv_heads
+            .checked_mul(indexer_head_dim)?
+            .checked_mul(4)?
+            .div_ceil(indexer_compress_ratio)
+    } else {
+        0
+    };
+    kv.checked_add(index_bf16)?.checked_add(index_mirror)
+}
+
+fn qwen4_qsa_lane_memory_with_policy(
+    raw: &Value,
+    with_mtp: bool,
+    own_prefill_tail_disabled: bool,
+    qsa_f32_mirror: bool,
+) -> Option<(u64, u64)> {
+    let per_layer = qwen4_qsa_per_layer_per_token(raw, qsa_f32_mirror)?;
+    let text = raw.get("text_config")?;
+    let positive = |key: &str| text[key].as_u64().filter(|&value| value > 0);
+    let layers = text["layer_types"].as_array()?;
+    if u64::try_from(layers.len()).ok()? != positive("num_hidden_layers")? {
+        return None;
+    }
+    let (mut full, mut linear) = (0u64, 0u64);
+    for layer in layers {
+        match layer.as_str()? {
+            "full_attention" => full += 1,
+            "linear_attention" => linear += 1,
+            _ => return None,
+        }
+    }
+    if full == 0 || linear == 0 {
+        return None;
+    }
+    let per_token = full.checked_add(u64::from(with_mtp))?.checked_mul(per_layer)?;
+
+    let key_dim = positive("linear_key_head_dim")?;
+    let value_width = positive("linear_num_value_heads")?.checked_mul(positive("linear_value_head_dim")?)?;
+    let matrix = value_width.checked_mul(key_dim)?.checked_mul(4)?;
+    let conv_row = positive("linear_num_key_heads")?.checked_mul(key_dim)?.checked_mul(2)?
+        .checked_add(value_width)?.checked_mul(2)?;
+    let tail_rows = positive("linear_conv_kernel_dim")? - 1;
+    let linear_state = linear.checked_mul(matrix.checked_add(tail_rows.checked_mul(conv_row)?)?)?;
+    let copies = if with_mtp { 3 } else { 2 };
+    let mut base = linear_state.checked_mul(copies)?.checked_add(64 << 20)?;
+    if own_prefill_tail_disabled {
+        let retained = 1024u64.checked_add(tail_rows)?.checked_mul(conv_row)?.checked_mul(linear)?;
+        base = base.checked_add(retained)?;
+    }
+    Some((base, per_token))
+}
+
+fn glm53_per_layer_per_token(raw: &Value, glm_f32_bank: bool) -> Option<u64> {
+    let text = raw.get("text_config")?;
+    if raw["model_type"] != "glm5_next" || text["model_type"] != "glm5_next_text"
+        || !is_bf16_or_default_dtype(raw, text)
+    {
+        return None;
+    }
+    let positive = |obj: &Value, key: &str| obj[key].as_u64().filter(|&value| value > 0);
+    // Latent MLA KV cache (BF16) plus compressed index pool keys (BF16, or FP32 when promoted).
+    let mla_kv = positive(text, "kv_lora_rank")?.checked_mul(2)?;
+    let index_elem_bytes = if glm_f32_bank { 4 } else { 2 };
+    let index_pool = positive(text, "index_head_dim")?
+        .checked_mul(index_elem_bytes)?
+        .div_ceil(positive(text, "index_kpool")?);
+    mla_kv.checked_add(index_pool)
+}
+
+fn glm53_lane_memory_with_policy(raw: &Value, with_mtp: bool, glm_f32_bank: bool) -> Option<(u64, u64)> {
+    let per_layer = glm53_per_layer_per_token(raw, glm_f32_bank)?;
+    let text = raw.get("text_config")?;
+    let positive = |obj: &Value, key: &str| obj[key].as_u64().filter(|&value| value > 0);
+    let layers = text["layer_types"].as_array()?;
+    if u64::try_from(layers.len()).ok()? != positive(text, "num_hidden_layers")? {
+        return None;
+    }
+    let (mut sparse, mut linear) = (0u64, 0u64);
+    for layer in layers {
+        match layer.as_str()? {
+            "deepseek_sparse_attention" => sparse += 1,
+            "linear_attention" => linear += 1,
+            _ => return None,
+        }
+    }
+    if sparse == 0 || linear == 0 {
+        return None;
+    }
+    let per_token = sparse.checked_add(u64::from(with_mtp))?.checked_mul(per_layer)?;
+
+    let linear_cfg = text.get("linear_attn_config")?;
+    let num_heads = positive(linear_cfg, "num_heads")?;
+    let head_dim = positive(linear_cfg, "head_dim")?;
+    let conv_tail = positive(linear_cfg, "short_conv_kernel_size")? - 1;
+    let width = num_heads.checked_mul(head_dim)?;
+    let matrix = width.checked_mul(head_dim)?.checked_mul(4)?;
+    let conv_state = width.checked_mul(conv_tail)?.checked_mul(6)?;
+    let linear_state = linear.checked_mul(matrix.checked_add(conv_state)?)?;
+    let copies = if with_mtp { 3 } else { 2 };
+    let base = linear_state.checked_mul(copies)?.checked_add(64 << 20)?;
     Some((base, per_token))
 }
 
@@ -2041,6 +2260,11 @@ pub fn ple_cache_limit_bytes(host: u64, planned_wired: u64, backbone: u64) -> us
     crate::engram_stream::cache_limit_bytes(default_ple_cache_mib(host, planned_wired, backbone))
 }
 
+/// Host-side hot-row cache budget for streamed GLM token embeddings.
+pub fn glm_cache_limit_bytes() -> usize {
+    crate::engram_stream::cache_limit_bytes(crate::engram_stream::DEFAULT_GLM_CACHE_MIB)
+}
+
 fn default_ple_cache_mib(host: u64, wired: u64, backbone: u64) -> usize {
     if host >= 96 * GIB && host.saturating_sub(wired.max(backbone)) >= 24 * GIB {
         1024
@@ -2132,6 +2356,139 @@ mod tests {
             invalid_raw["text_config"][key] = invalid;
             assert_eq!(estimate(&invalid_raw), None, "{key}");
         }
+    }
+
+    #[test]
+    fn text_lane_memory_covers_qwen4_flash_next_and_glm53_geometry() {
+        let qwen4_layers: Vec<_> = (1..=40).map(|index| {
+            if index % 4 == 0 { "full_attention" } else { "linear_attention" }
+        }).collect();
+        let qwen4 = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text", "dtype": "bfloat16",
+                "num_hidden_layers": 40, "layer_types": qwen4_layers,
+                "num_key_value_heads": 2, "head_dim": 256,
+                "indexer_kv_heads": 1, "indexer_head_dim": 128, "indexer_compress_ratio": 4,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4
+            }
+        });
+        let qwen4_plain = text_lane_memory_with_policy(&qwen4, false, false, true, false).unwrap();
+        let qwen4_mtp = text_lane_memory_with_policy(&qwen4, true, false, true, false).unwrap();
+        assert_eq!(qwen4_plain.1, 22_400);
+        assert_eq!(qwen4_mtp.1, 24_640);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, true, false), 2_240);
+        // Disabling the FP32 index mirror recovers exact BF16-only index bytes (21,120 / 23,232).
+        assert_eq!(text_lane_memory_with_policy(&qwen4, false, false, false, false).unwrap().1, 21_120);
+        assert_eq!(text_lane_memory_with_policy(&qwen4, true, false, false, false).unwrap().1, 23_232);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, false, false), 2_112);
+        // 1M tokens with conservative FP32 mirror stays around 24.06 GiB instead of 256 GiB.
+        assert_eq!(qwen4_mtp.1 * 1_048_576, 25_836_912_640);
+        let qwen4_linear = 30u64 * (32 * 128 * 128 * 4 + 3 * ((16 * 128 * 2 + 32 * 128) * 2));
+        assert_eq!(qwen4_plain.0, qwen4_linear * 2 + (64 << 20));
+        assert_eq!(qwen4_mtp.0, qwen4_linear * 3 + (64 << 20));
+
+        let flash_layers: Vec<_> = (1..=48).map(|index| {
+            if index % 4 == 0 { "full_attention" } else { "linear_attention" }
+        }).collect();
+        let flash = serde_json::json!({
+            "model_type": "qwen4_exp",
+            "text_config": {
+                "model_type": "qwen4_exp_text", "dtype": "bfloat16",
+                "num_hidden_layers": 48, "layer_types": flash_layers,
+                "num_key_value_heads": 2, "head_dim": 256,
+                "indexer_kv_heads": 1, "indexer_head_dim": 128, "indexer_compress_ratio": 4,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4
+            }
+        });
+        assert_eq!(text_lane_memory_with_policy(&flash, false, false, true, false).unwrap().1, 26_880);
+        assert_eq!(text_lane_memory_with_policy(&flash, true, false, true, false).unwrap().1, 29_120);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&flash, true, false), 2_240);
+        assert_eq!(text_lane_memory_with_policy(&flash, false, false, false, false).unwrap().1, 25_344);
+        assert_eq!(text_lane_memory_with_policy(&flash, true, false, false, false).unwrap().1, 27_456);
+
+        let glm_layers: Vec<_> = (0..45).map(|index| {
+            if index % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }
+        }).collect();
+        let glm = serde_json::json!({
+            "model_type": "glm5_next",
+            "text_config": {
+                "model_type": "glm5_next_text", "dtype": "bfloat16",
+                "num_hidden_layers": 45, "layer_types": glm_layers,
+                "kv_lora_rank": 512, "index_head_dim": 128, "index_kpool": 4,
+                "linear_attn_config": {
+                    "num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4
+                }
+            }
+        });
+        let glm_plain = text_lane_memory_with_policy(&glm, false, false, false, false).unwrap();
+        let glm_mtp = text_lane_memory_with_policy(&glm, true, false, false, false).unwrap();
+        assert_eq!(glm_plain.1, 11_968);
+        assert_eq!(glm_mtp.1, 13_056);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, false, false), 1_088);
+        // FP32 index bank promotion adds 64 B/tok/layer.
+        assert_eq!(text_lane_memory_with_policy(&glm, true, false, false, true).unwrap().1, 13_056 + 12 * 64);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, false, true), 1_088 + 64);
+        let glm_linear = 34u64 * (64 * 128 * 128 * 4 + 64 * 128 * 3 * 6);
+        assert_eq!(glm_plain.0, glm_linear * 2 + (64 << 20));
+        assert_eq!(glm_mtp.0, glm_linear * 3 + (64 << 20));
+
+        // Unknown architecture or non-BF16 dtype returns None so callers fall back safely.
+        assert_eq!(text_lane_memory_with_policy(&serde_json::json!({"model_type": "unknown"}), true, false, false, false), None);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&serde_json::json!({"model_type": "unknown"}), false, false), 0);
+        let mut bad_dtype = qwen4.clone();
+        bad_dtype["text_config"]["dtype"] = "float32".into();
+        assert_eq!(text_lane_memory_with_policy(&bad_dtype, true, false, false, false), None);
+    }
+
+    #[test]
+    fn qwen4_ple_streaming_and_lane_budget_fit_64g_1m_and_32g_128k() {
+        let total = 30 * GIB;
+        let ple = 12 * GIB;
+        let backbone = total - ple;
+        // 32 GiB host: startup wired admission streams PLE to 18 GiB + 256 MiB hot cache.
+        let limits_32g = [24 * GIB, 26 * GIB, 1, 0];
+        let plan_32g = plan_text_wired(&[], limits_32g, 32 * GIB, total, ple, 1).unwrap();
+        let (wired_32g, floor_32g) = plan_32g.selected();
+        assert_eq!(floor_32g, backbone);
+        assert_eq!(
+            resident_after_streaming(total, ple, crate::engram_stream::StreamMode::Auto, 1, Some(limits_32g), wired_32g),
+            backbone,
+        );
+        let ple_cache_32g = ple_cache_limit_bytes(32 * GIB, wired_32g, backbone) as u64;
+        assert_eq!(ple_cache_32g, 256 << 20);
+        // 64 GiB host: PLE cache stays 256 MiB (saves 11.75 GiB when streamed for 1M context).
+        let limits_64g = [48 * GIB, 46 * GIB, 1, 0];
+        let plan_64g = plan_text_wired(&[], limits_64g, 64 * GIB, total, ple, 1).unwrap();
+        let (wired_64g, _) = plan_64g.selected();
+        let ple_cache_64g = ple_cache_limit_bytes(64 * GIB, wired_64g, backbone) as u64;
+        assert_eq!(ple_cache_64g, 256 << 20);
+        assert!(backbone + ple_cache_64g + 24_640 * 1_048_576 + (260 << 20) <= 48 * GIB);
+
+        // Preflight pressure [48G, 39G] streams 30G (12G PLE) -> 18G; even if host pressure
+        // recovers to [48G, 46G] before load, propagating StreamMode::Always keeps it at 18G.
+        let pressured_64g = [48 * GIB, 39 * GIB, 1, 0];
+        let plan_pressured = plan_text_wired(&[], pressured_64g, 64 * GIB, total, ple, 1).unwrap();
+        let (wired_pressured, _) = plan_pressured.selected();
+        let preflight_pressured = startup_resident_weight_bytes(
+            total, ple, 1, Some(pressured_64g), wired_pressured,
+        );
+        assert_eq!(preflight_pressured, backbone);
+        let recovered_64g = [48 * GIB, 46 * GIB, 1, 0];
+        assert_eq!(
+            resident_after_streaming(
+                total, ple, crate::engram_stream::StreamMode::Auto, 1, Some(recovered_64g), wired_pressured,
+            ),
+            total,
+        );
+        assert_eq!(
+            resident_after_streaming(
+                total, ple, crate::engram_stream::StreamMode::Always, 1, Some(recovered_64g), wired_pressured,
+            ),
+            backbone,
+        );
     }
 
     #[test]
@@ -2578,6 +2935,7 @@ mod tests {
                 lane,
                 streams,
                 cache_256,
+                deepseek41_prefill_cache_limit_for_host(256 * GIB),
                 scales,
                 limits_256[0],
                 low_watermark,
@@ -2604,6 +2962,7 @@ mod tests {
                 lane,
                 streams,
                 cache_512,
+                deepseek41_prefill_cache_limit_for_host(512 * GIB),
                 scales,
                 limits_512[0],
                 low_watermark,
@@ -3284,23 +3643,29 @@ mod tests {
     #[test]
     fn text_cache_limit_scales_for_small_hosts_and_preserves_64g_plus() {
         let env = EnvKnobs::default();
+        let deepseek = Checkpoint { deepseek41: true, ..DENSE };
         let host_cases = [
-            (0, TEXT_CACHE_LIMIT_BYTES),
-            (7 * GIB, 512 << 20),
-            (16 * GIB, 512 << 20),
-            (24 * GIB, GIB),
-            (32 * GIB, GIB),
-            (64 * GIB, TEXT_CACHE_LIMIT_BYTES),
-            (256 * GIB, TEXT_CACHE_LIMIT_BYTES),
+            (0, TEXT_CACHE_LIMIT_BYTES, GLM_CACHE_LIMIT_BYTES, DEEPSEEK41_PREFILL_CACHE_BYTES),
+            (7 * GIB, 512 << 20, 256 << 20, 192 << 20),
+            (16 * GIB, 512 << 20, 256 << 20, 192 << 20),
+            (24 * GIB, GIB, 512 << 20, 384 << 20),
+            (32 * GIB, GIB, 512 << 20, 384 << 20),
+            (64 * GIB, TEXT_CACHE_LIMIT_BYTES, GIB, 768 << 20),
+            (128 * GIB, TEXT_CACHE_LIMIT_BYTES, GLM_CACHE_LIMIT_BYTES, DEEPSEEK41_PREFILL_CACHE_BYTES),
+            (256 * GIB, TEXT_CACHE_LIMIT_BYTES, GLM_CACHE_LIMIT_BYTES, DEEPSEEK41_PREFILL_CACHE_BYTES),
         ];
-        for (host, expected) in host_cases {
-            assert_eq!(text_cache_limit_for_host(host), expected, "host={host}");
+        for (host, expected_text, expected_glm, expected_deepseek) in host_cases {
+            assert_eq!(text_cache_limit_for_host(host), expected_text, "host={host}");
+            assert_eq!(glm_cache_limit_for_host(host), expected_glm, "host={host}");
+            assert_eq!(deepseek41_prefill_cache_limit_for_host(host), expected_deepseek, "host={host}");
             let dense = resolve_for_host(&LoadPolicyInput::serve(), &DENSE, &env, host);
-            assert_eq!(dense.cache_limit_bytes, Some(expected), "host={host}");
+            assert_eq!(dense.cache_limit_bytes, Some(expected_text), "host={host}");
             let flash = resolve_for_host(&input(Entry::Prompt), &FLASH, &env, host);
-            assert_eq!(flash.cache_limit_bytes, Some(expected), "host={host}");
+            assert_eq!(flash.cache_limit_bytes, Some(expected_text), "host={host}");
             let glm = resolve_for_host(&LoadPolicyInput::serve(), &GLM, &env, host);
-            assert_eq!(glm.cache_limit_bytes, Some(GLM_CACHE_LIMIT_BYTES), "host={host}");
+            assert_eq!(glm.cache_limit_bytes, Some(expected_glm), "host={host}");
+            let ds = resolve_for_host(&LoadPolicyInput::serve(), &deepseek, &env, host);
+            assert_eq!(ds.cache_limit_bytes, Some(expected_deepseek), "host={host}");
         }
     }
 

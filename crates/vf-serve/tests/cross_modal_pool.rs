@@ -210,6 +210,7 @@ impl TextEngineBackend for MockTextBackend {
                 per_token: 0,
                 step_tokens: 16,
                 max_tokens: CHUNK as u64 + 1,
+                growth_peak_per_token: 0,
                 deepseek41: None,
             },
             run: Box::new(MockTextRun {

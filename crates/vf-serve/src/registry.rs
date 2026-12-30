@@ -847,7 +847,12 @@ fn inspect_header_estimates(
             let raw = if vesperforge::gguf::is_gguf(path) {
                 vesperforge::gguf::Checkpoint::open(path).ok()
                     .and_then(|checkpoint| checkpoint.config().ok())
-                    .filter(|raw| raw["model_type"] == "qwen3_5")
+                    .filter(|raw| {
+                        matches!(
+                            raw["model_type"].as_str(),
+                            Some("qwen3_5" | "qwen4_moe" | "qwen4_exp" | "glm5_next")
+                        )
+                    })
             } else {
                 fs::read(path.join("config.json")).ok()
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -881,7 +886,7 @@ fn inspect_header_estimates(
                 }
                 lane_base = (layers.saturating_mul(1 << 20)).max(16 << 20);
                 if let Some((base, per_token)) =
-                    vesperforge::load_policy::qwen_dense_lane_memory(&val, entry.draft_model.is_none())
+                    vesperforge::load_policy::text_lane_memory(&val, entry.draft_model.is_none())
                 {
                     lane_base = base;
                     lane_per_token = per_token;

@@ -487,7 +487,7 @@ pub(crate) struct TextBatch {
 }
 
 pub(crate) enum BatchEvent {
-    ReleaseResident(u64),
+    ReleaseResident { wired: u64, added_host_cache: u64 },
     TryGrow { grant_id: u64, more: Memory },
 }
 
@@ -530,13 +530,16 @@ impl TextBatch {
         self.engine.evict()
     }
 
-    pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease) -> u64 {
+    pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease) -> (u64, u64) {
         let TextLane { prepared: PreparedText { lane, budget, run }, reserved, mut link } = lane;
         let initial_constraint = run.constraint();
         lease.activate();
+        let before_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
         let outcome = self.engine.admit(lane);
         self.drop_retired_leases();
         let evicted = self.engine.take_evicted_table_bytes();
+        let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
+        let added_host_cache = after_cache.saturating_sub(before_cache);
         match outcome {
             Ok((id, opened)) => {
                 let engine_constraint = initial_constraint.is_some();
@@ -568,7 +571,7 @@ impl TextBatch {
                 link.finish(event, Some(fault), 0, None);
             }
         }
-        evicted
+        (evicted, added_host_cache)
     }
 
     pub(crate) fn class(&self) -> WorkClass {
@@ -600,6 +603,7 @@ impl TextBatch {
             self.boundary(id, &mut on_event);
         }
         let tick_at = Instant::now();
+        let before_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
         let hosts = &self.hosts;
         let events = self.engine.tick_until(Interrupts {
             arrived: &waiting,
@@ -610,9 +614,11 @@ impl TextBatch {
                 host.prefill_at.get_or_insert(tick_at);
             }
         }
-        let _ = on_event(BatchEvent::ReleaseResident(
-            self.engine.take_evicted_table_bytes(),
-        ));
+        let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
+        let _ = on_event(BatchEvent::ReleaseResident {
+            wired: self.engine.take_evicted_table_bytes(),
+            added_host_cache: after_cache.saturating_sub(before_cache),
+        });
         for event in events {
             match event {
                 text_engine::Event::Prefilled { lane, completed, total } => {
@@ -772,13 +778,19 @@ impl TextBatch {
             };
         }
         if let Err(err) = grown {
+            let before_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
             let freed = self.engine.evict();
+            let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
+            let added_host_cache = after_cache.saturating_sub(before_cache);
             let released_host = host.lease.update_host_cache_memory(self.engine.host_cache_memory());
             if freed == 0 && !released_host {
                 return Err(err);
             }
-            if freed > 0 {
-                let _ = on_event(BatchEvent::ReleaseResident(freed));
+            if freed > 0 || added_host_cache > 0 {
+                let _ = on_event(BatchEvent::ReleaseResident {
+                    wired: freed,
+                    added_host_cache,
+                });
             }
             if let Some(grant_id) = host.lease.multi_grant_id() {
                 host.lease
@@ -2693,6 +2705,7 @@ mod tests {
                     per_token: 0,
                     step_tokens: 8,
                     max_tokens: 8,
+                    growth_peak_per_token: 0,
                     deepseek41: None,
                 },
                 run: Box::new(FinalBatchBackpressureRun),

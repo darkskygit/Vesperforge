@@ -58,8 +58,12 @@ static_assert(attention_detail::index_bank_capacity(245761, 0) == 262144);
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr int kMaxInt = std::numeric_limits<int>::max();
 static_assert(attention_detail::kv_eager_release_min_capacity(-1, 0) == 262144);
-static_assert(attention_detail::kv_eager_release_min_capacity(-1, 24 * kGiB) == 262144);
-static_assert(attention_detail::kv_eager_release_min_capacity(-1, 48 * kGiB) == 262144);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 16 * kGiB) == 16384);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 24 * kGiB) == 16384);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 32 * kGiB) == 16384);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 48 * kGiB) == 32768);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 64 * kGiB) == 32768);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 96 * kGiB) == 262144);
 static_assert(attention_detail::kv_eager_release_min_capacity(-1, 128 * kGiB) == 262144);
 static_assert(attention_detail::kv_eager_release_min_capacity(-1, 256 * kGiB) == 262144);
 static_assert(attention_detail::kv_eager_release_min_capacity(0, 24 * kGiB) == kMaxInt);
@@ -675,7 +679,7 @@ void check_kv_fused_grow_three_state() {
     }
 
     // 3. Three-state large_replacement, fused hit count, eager eval, and 0-ULP parity
-    // across capacity in {65536, 131072, 262144, 524288}.
+    // across capacity in {16384, 32768, 65536, 131072, 262144, 524288}.
     struct GrowCase {
         int past;
         int expected_cap;
@@ -685,7 +689,9 @@ void check_kv_fused_grow_three_state() {
     const int eager_min = attention_detail::kv_eager_release_min_capacity(
         -1, attention_detail::kv_grow_working_set_bytes());
     constexpr int heads = 1, dim = 8, max_cap = 1048576;
-    const std::array<GrowCase, 4> cases{{
+    const std::array<GrowCase, 6> cases{{
+        {8192, 16384, false, 16384 >= eager_min},
+        {16384, 32768, false, 32768 >= eager_min},
         {32768, 65536, false, 65536 >= eager_min},
         {65536, 131072, false, 131072 >= eager_min},
         {196608, 262144, true, 262144 >= eager_min},
@@ -738,7 +744,7 @@ void check_kv_fused_grow_three_state() {
         };
 
         auto out_0 = run_mode("0", false, false);
-        auto out_1 = run_mode("1", true, true);
+        auto out_1 = run_mode("1", true, c.expected_cap >= 65536);
         assert(glm_g6::same_bits(out_1, out_0));
 
         // Auto mode (-1): below eager_min behaves like stock; at >= eager_min decouples prefix
@@ -771,7 +777,8 @@ void check_kv_fused_grow_three_state() {
                 assert(buf_lazy->shape(1) == c.expected_cap);
                 assert(lazy_prefix.shape(1) == c.past + 1);
                 assert(!flag_lazy);
-                assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) == 1u);
+                assert(attention_detail::kv_grow_fused_hits.load(std::memory_order_relaxed) ==
+                       (c.expect_fused_auto ? 1u : 0u));
                 assert(lazy_block.status() == Array::Status::unscheduled);
                 assert(buf_lazy->status() == Array::Status::unscheduled &&
                        buf_lazy->has_primitive());

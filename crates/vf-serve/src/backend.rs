@@ -339,6 +339,8 @@ pub struct LaneBudget {
     pub step_tokens: u64,
     /// The most context tokens the lane can hold: its prompt and output limit.
     pub max_tokens: u64,
+    /// Transient extra peak per token while one attention layer replaces its KV and index slab.
+    pub growth_peak_per_token: u64,
     /// DeepSeek slab growth and Engram staging for this lane.
     pub deepseek41: Option<vesperforge::load_policy::DeepSeek41LaneMemory>,
 }
@@ -357,7 +359,7 @@ impl LaneBudget {
                 .checked_add(deepseek.slab_growth_peak_bytes(tokens))?
                 .checked_add(deepseek.cold_read_peak_bytes(tokens))?
                 .checked_add(deepseek.forward_workspace_peak_bytes(tokens))?,
-            None => wired,
+            None => wired.checked_add(self.growth_peak_per_token.checked_mul(tokens)?)?,
         };
         Some(Memory { wired, peak })
     }

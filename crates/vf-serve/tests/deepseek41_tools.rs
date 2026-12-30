@@ -384,6 +384,7 @@ impl TextEngineBackend for DsServeBackend {
                 per_token: 1024,
                 step_tokens: 16,
                 max_tokens: prompt_len + limit,
+                growth_peak_per_token: 0,
                 deepseek41: None,
             },
             run: Box::new(DsRun {
@@ -1294,6 +1295,7 @@ fn production_deepseek_lane_budget(cone: bool, streams: usize) -> LaneBudget {
         per_token: deepseek.per_token,
         step_tokens: 4096,
         max_tokens: 16384,
+        growth_peak_per_token: 0,
         deepseek41: Some(deepseek),
     }
 }
@@ -1525,6 +1527,7 @@ fn four_deepseek_lanes_budget_copy_history_host_peak_without_inflating_wired() {
             per_token: ds.per_token,
             step_tokens: 4096,
             max_tokens: 16384,
+            growth_peak_per_token: 0,
             deepseek41: Some(ds),
         }
     };

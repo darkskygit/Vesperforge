@@ -1385,8 +1385,11 @@ fn run_single(
                 lease,
             } => match batches.get_mut(&model_id) {
                 Some(batch) => {
-                    let evicted = batch.join(*lane, lease);
+                    let (evicted, _) = batch.join(*lane, lease);
                     shared.release_resident(evicted);
+                    if let Some(memory) = batch.host_cache_memory() {
+                        shared.set_host_cache_memory(memory);
+                    }
                 }
                 None => lane.reject(Fault::new("device_unavailable", "No text model is loaded")),
             },
@@ -1452,8 +1455,8 @@ fn run_single(
             let batch = batches.get_mut(&id).unwrap();
             shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
             batch.tick(|| rx.waiting(), |event| match event {
-                BatchEvent::ReleaseResident(bytes) => {
-                    shared.release_resident(bytes);
+                BatchEvent::ReleaseResident { wired, .. } => {
+                    shared.release_resident(wired);
                     Ok(())
                 }
                 BatchEvent::TryGrow { .. } => Err(memory_fault()),
@@ -1759,27 +1762,33 @@ fn run_multi(
                     let reclaimed = MULTI_DEVICE_BATCHES.with(|cell| {
                         let mut batches = cell.borrow_mut();
                         if let Some(batch) = batches.get_mut(&model_id) {
-                            Some(batch.evict_streamable())
+                            let before_cache =
+                                batch.host_cache_memory().map_or(0, |(limit, _)| limit);
+                            let evicted = batch.evict_streamable();
+                            let after_cache =
+                                batch.host_cache_memory().map_or(0, |(limit, _)| limit);
+                            Some((evicted, after_cache.saturating_sub(before_cache)))
                         } else {
                             None
                         }
                     });
-                    let reclaimed = if let Some(bytes) = reclaimed {
-                        bytes
+                    let (reclaimed, added_host_cache) = if let Some(pair) = reclaimed {
+                        pair
                     } else if let Some(img_dev) = state.image_devices.get_mut(&model_id) {
-                        img_dev.evict_l1()
+                        (img_dev.evict_l1(), 0)
                     } else {
-                        0
+                        (0, 0)
                     };
                     if reclaimed > 0 {
                         vesperforge::context_store::memory::relief_host_allocator();
                     }
                     let now_ms = (clock)();
-                    let (_, follow) = engine.on_l1_complete(
+                    let (_, follow) = engine.on_l1_complete_with_host_cache(
                         &model_id,
                         generation,
                         op_id,
                         reclaimed,
+                        added_host_cache,
                         now_ms,
                         (shared.available)(),
                     );
@@ -1897,10 +1906,14 @@ fn run_multi(
                         }
                     }
                 });
-                if let Some(evicted) = joined
-                    && evicted > 0
+                if let Some((evicted, added_host_cache)) = joined
+                    && (evicted > 0 || added_host_cache > 0)
                 {
-                    engine.record_internal_l1_eviction(&model_id, evicted);
+                    engine.record_internal_l1_eviction_with_host_cache(
+                        &model_id,
+                        evicted,
+                        added_host_cache,
+                    );
                     refresh_shared(engine);
                 }
             }
@@ -2186,9 +2199,16 @@ fn run_multi(
                 let (el, ew, ep) = shared.external_usage();
                 engine.set_external_usage(el, ew, ep);
                 batch.tick(|| rx.waiting(), |event| match event {
-                    BatchEvent::ReleaseResident(bytes) => {
-                        if bytes > 0 {
-                            engine.record_internal_l1_eviction(&id, bytes);
+                    BatchEvent::ReleaseResident {
+                        wired,
+                        added_host_cache,
+                    } => {
+                        if wired > 0 || added_host_cache > 0 {
+                            engine.record_internal_l1_eviction_with_host_cache(
+                                &id,
+                                wired,
+                                added_host_cache,
+                            );
                             refresh_shared(&engine);
                         }
                         Ok(())

@@ -2777,9 +2777,14 @@ inline bool kv_fused_grow_active(int capacity, int min_auto_capacity = 262144,
     return capacity >= min_auto_capacity;
 }
 
-inline constexpr int kv_eager_release_min_capacity(int mode, uint64_t /*working_set_bytes*/) {
+inline constexpr int kv_eager_release_min_capacity(int mode, uint64_t working_set_bytes) {
     if (mode == 0) return std::numeric_limits<int>::max();
     if (mode > 0) return 65536;
+    constexpr uint64_t kGiB = 1ull << 30;
+    if (working_set_bytes > 0) {
+        if (working_set_bytes <= 32 * kGiB) return 16384;
+        if (working_set_bytes <= 64 * kGiB) return 32768;
+    }
     return 262144;
 }
 

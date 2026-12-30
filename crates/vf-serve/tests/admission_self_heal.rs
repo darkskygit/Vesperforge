@@ -568,6 +568,7 @@ impl TextEngineBackend for NoopTextBackend {
                 per_token: 0,
                 step_tokens: 16,
                 max_tokens: 4096,
+                growth_peak_per_token: 0,
                 deepseek41: None,
             },
             run: Box::new(NoopTextRun),

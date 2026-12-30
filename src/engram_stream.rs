@@ -2860,7 +2860,6 @@ impl GlmStreamEmbed {
         self.cache.is_allocated()
     }
 
-    #[cfg(test)]
     pub(crate) fn cache_allocated_bytes(&self) -> usize {
         self.cache.allocated_bytes()
     }

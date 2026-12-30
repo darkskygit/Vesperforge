@@ -3746,11 +3746,9 @@ impl BatchPhaseCache {
         Self::new(flash_prefill_cache_bytes(), GIB / 2)
     }
 
-    fn deepseek41() -> Self {
-        Self::new(
-            load_policy::DEEPSEEK41_PREFILL_CACHE_BYTES,
-            load_policy::DEEPSEEK41_DECODE_CACHE_BYTES,
-        )
+    fn deepseek41(host_total_bytes: u64) -> Self {
+        let prefill = load_policy::deepseek41_prefill_cache_limit_for_host(host_total_bytes);
+        Self::new(prefill, load_policy::DEEPSEEK41_DECODE_CACHE_BYTES.min(prefill))
     }
 
     fn enter(&mut self) -> io::Result<()> {
@@ -3873,8 +3871,9 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
         &checkpoint,
         options.quiet,
     );
+    let host_memory = vesperforge::text::host_memory_bytes().unwrap_or(0);
     let mut cache = if checkpoint.deepseek41 {
-        BatchPhaseCache::deepseek41()
+        BatchPhaseCache::deepseek41(host_memory)
     } else {
         BatchPhaseCache::flash()
     };
@@ -3889,7 +3888,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
         },
         &checkpoint,
         &EnvKnobs::from_env(),
-        vesperforge::text::host_memory_bytes().unwrap_or(0),
+        host_memory,
     );
     let draft_setup = if let Some(draft_dir) = &options.draft_model {
         let (_, target_spec) = TextModel::probe_dflash2_target(&path)?;
@@ -5786,7 +5785,7 @@ mod tests {
             assert_eq!(limit(), flash_prefill_cache_bytes());
             cache.restore().unwrap();
         }
-        let mut dsv = BatchPhaseCache::deepseek41();
+        let mut dsv = BatchPhaseCache::deepseek41(256 * GIB);
         dsv.enter().unwrap();
         assert_eq!(limit(), load_policy::DEEPSEEK41_PREFILL_CACHE_BYTES);
         dsv.decode().unwrap();
@@ -5796,6 +5795,13 @@ mod tests {
         assert_eq!(dsv.decode_transitions, 1);
         assert_eq!(dsv.prefill_restores, 1);
         dsv.restore().unwrap();
+
+        let mut dsv_64g = BatchPhaseCache::deepseek41(64 * GIB);
+        dsv_64g.enter().unwrap();
+        assert_eq!(limit(), 768 << 20);
+        dsv_64g.decode().unwrap();
+        assert_eq!(limit(), 768 << 20);
+        dsv_64g.restore().unwrap();
     }
 
     #[test]

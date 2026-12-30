@@ -103,16 +103,19 @@ its lifetime within this budget. Deleting a response removes its SQLite
 record and leaves the content-addressed cache under its own retention policy.
 
 To serve native text, configure a model table such as `[models.qwen4]` with `path` and optional
-`lane_base_bytes` (default `64 MiB`) and `lane_bytes_per_token` (default `256 KiB`). Requests inherit sampling
-defaults from the checkpoint's `generation_config.json` and can pass `temperature: 0` for greedy decoding.
-Size explicit lane estimates for the selected model and plan, including transient buffers
-(`DeepSeek-V4.1-Flash`, `Ling-3.2`, `ERNIE-5.5` and `Inkling-2-Mini` replace these with family-specific
-estimates).
+`lane_base_bytes` and `lane_bytes_per_token`. Requests inherit sampling defaults from the checkpoint's
+`generation_config.json` and can pass `temperature: 0` for greedy decoding. Unknown layouts fall back to
+`64 MiB` base and `256 KiB` per token. Known families (`Qwen4-35B-A3B`, `Flash-Next`, `GLM-5.3`, dense Qwen,
+`DeepSeek-V4.1-Flash`, `Ling-3.2`, `ERNIE-5.5` and `Inkling-2-Mini`) derive their lane memory budgets from
+checkpoint geometry.
 
-The server applies the dense Qwen defaults to checkpoints with valid hybrid layer geometry when the text
-`dtype` is `bfloat16` or unspecified. It reserves a fixed amount for GDN state and budgets full attention KV
-and the optional MTP head per token. Explicit lane estimates override these Qwen defaults. The adapter loads
-the checkpoint on the device thread and reserves checkpoint bytes for the resident weights. See [model
+The server applies geometry-derived lane budgets to Qwen dense, Qwen4 MoE, Flash-Next and GLM-5.3 checkpoints
+when the text `dtype` is `bfloat16` or unspecified. Dense Qwen reserves fixed GDN state and uses `2x`
+per-token KV budgeting for full attention layers and the optional MTP head. Qwen4 MoE, Flash-Next and
+GLM-5.3 reserve fixed recurrent state, budget attention KV and index keys per token (including the optional
+MTP head), and add single-layer KV and index replacement overlap to peak admission memory. Explicit
+`lane_base_bytes` and `lane_bytes_per_token` settings override these defaults. The adapter loads the
+checkpoint on the device thread and reserves checkpoint bytes for the resident weights. See [model
 formats](models.md) for supported checkpoint layouts.
 
 `convert_target` selects the converted layout and `quant_cache_dir` stores converted shards and weight

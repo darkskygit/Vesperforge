@@ -456,6 +456,7 @@ pub struct NativeText {
     vocab_size: usize,
     lane_base_bytes: u64,
     lane_bytes_per_token: u64,
+    lane_growth_peak_per_token: u64,
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
     deepseek41_prefill_streams: usize,
     deepseek41_shared_cone_bytes: u64,
@@ -468,6 +469,9 @@ pub struct NativeText {
     lane_reserve_tokens: u64,
     precision: PrecisionMode,
     policy_cap_bytes: Option<u64>,
+    metal_cap_bytes: Option<u64>,
+    startup_wired_cap: Option<u64>,
+    startup_streamed_tables: bool,
     checkpoint_bytes: u64,
     vision_cold_bytes: u64,
     startup_memory: Memory,
@@ -792,7 +796,7 @@ fn select_lane_plan(
 
 #[cfg(test)]
 fn budget_of(max_tokens: u64) -> LaneBudget {
-    LaneBudget { base: 0, per_token: 0, step_tokens: 0, max_tokens, deepseek41: None }
+    LaneBudget { base: 0, per_token: 0, step_tokens: 0, max_tokens, growth_peak_per_token: 0, deepseek41: None }
 }
 
 #[test]
@@ -1213,7 +1217,7 @@ impl NativeText {
         } else {
             vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes)
         };
-        let (base, per_token) = load_policy::qwen_dense_lane_memory(&raw, planned_mtp).unwrap_or_else(|| {
+        let (base, per_token) = load_policy::text_lane_memory(&raw, planned_mtp).unwrap_or_else(|| {
             (crate::config::default_lane_base_bytes(), crate::config::default_lane_bytes_per_token())
         });
         let (lane_base_bytes, lane_bytes_per_token) = deepseek41_lane_memory.map_or(
@@ -1241,6 +1245,16 @@ impl NativeText {
         } else {
             (lane_base_bytes, lane_bytes_per_token)
         };
+        let lane_growth_peak_per_token = if config.lane_bytes_per_token.is_some()
+            || deepseek41_lane_memory.is_some()
+            || bailing.is_some()
+            || ernie55.is_some()
+            || inkling2.is_some()
+        {
+            0
+        } else {
+            load_policy::text_lane_growth_peak_per_token(&raw)
+        };
         let lane_base_bytes = lane_base_bytes.saturating_add(draft_lane_base_bytes);
         let inkling2_plain_lane_memory = inkling2.as_ref().map(|manifest| {
             load_policy::inkling2_lane_memory_with_external_draft(manifest, false, draft.is_some())
@@ -1249,18 +1263,29 @@ impl NativeText {
         }).transpose()?;
         let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
         let limits = hardware_limits();
+        let effective_cap = match (metal_cap_bytes, policy_cap_bytes) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let planned_wired = limits.and_then(|limits| {
             load_policy::plan_text_wired(
                 policy.wired_candidates_gib?, limits, host, checkpoint_bytes,
                 streamable_table_bytes, streams,
             ).map(|plan| plan.selected().0)
         }).unwrap_or(0);
+        let startup_wired = match (planned_wired, effective_cap) {
+            (0, Some(cap)) => cap,
+            (wired, Some(cap)) => wired.min(cap),
+            (wired, None) => wired,
+        };
         let startup_weights = load_policy::startup_resident_weight_bytes(
-            checkpoint_bytes, streamable_table_bytes, streams, limits, planned_wired,
+            checkpoint_bytes, streamable_table_bytes, streams, limits, startup_wired,
         );
         let host_cache_bytes = if let Some(manifest) = &deepseek {
             load_policy::deepseek41_engram_cache_bytes(manifest)
-        } else if streamable_table_bytes > 0 && !kind.glm {
+        } else if streamable_table_bytes > 0 && kind.glm {
+            load_policy::glm_cache_limit_bytes() as u64
+        } else if streamable_table_bytes > 0 {
             load_policy::ple_cache_limit_bytes(
                 host, planned_wired, checkpoint_bytes - streamable_table_bytes,
             ) as u64
@@ -1303,6 +1328,7 @@ impl NativeText {
             vocab_size,
             lane_base_bytes,
             lane_bytes_per_token,
+            lane_growth_peak_per_token,
             deepseek41_lane_memory,
             deepseek41_prefill_streams: streams,
             deepseek41_shared_cone_bytes,
@@ -1314,6 +1340,9 @@ impl NativeText {
             lane_reserve_tokens: config.lane_reserve_tokens,
             precision: config.precision,
             policy_cap_bytes,
+            metal_cap_bytes,
+            startup_wired_cap: (startup_wired > 0).then_some(startup_wired),
+            startup_streamed_tables: startup_weights < checkpoint_bytes,
             checkpoint_bytes,
             vision_cold_bytes,
             startup_memory,
@@ -1407,7 +1436,12 @@ impl NativeText {
     }
 
     fn draft_head_cap_bytes(&self, wired_limit: Option<u64>) -> Option<u64> {
-        self.policy_cap_bytes.into_iter().chain(wired_limit).min()
+        self.policy_cap_bytes
+            .into_iter()
+            .chain(self.metal_cap_bytes)
+            .chain(self.startup_wired_cap)
+            .chain(wired_limit)
+            .min()
     }
 
     /// Called on the device owner before any session is created. Limits left open by the
@@ -1556,14 +1590,20 @@ impl NativeText {
                 }
             }
         } else {
-            wired_limit.or_else(|| {
-                let limits = pre_load_limits?;
+            let auto_wired = pre_load_limits.and_then(|limits| {
                 let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
                 load_policy::plan_text_wired(
                     policy.wired_candidates_gib?, limits, host, self.checkpoint_bytes,
                     self.streamable_table_bytes, streams,
                 ).map(|plan| plan.selected().0)
-            })
+            });
+            wired_limit
+                .into_iter()
+                .chain(auto_wired)
+                .chain(self.startup_wired_cap)
+                .chain(self.policy_cap_bytes)
+                .chain(self.metal_cap_bytes)
+                .min()
         };
         let cache_limit = load_policy::resolve_serve_cache_limit(&checkpoint, cache_limit, &policy);
         let arbiter = vesperforge::governor::WiredLimitArbiter::global();
@@ -1620,7 +1660,7 @@ impl NativeText {
                     vesperforge::text::TextLoadOptions {
                         policy_cap_bytes: load_cap,
                         wired_model_limit_bytes: target_wired_cap,
-                        ..Default::default()
+                        force_stream_tables: self.startup_streamed_tables,
                     },
                 )
             };
@@ -3087,6 +3127,7 @@ impl NativeText {
             per_token: lane_bytes_per_token,
             step_tokens: self.lane_reserve_tokens,
             max_tokens: size,
+            growth_peak_per_token: self.lane_growth_peak_per_token,
             deepseek41: self.deepseek41_lane_memory,
         }
     }
@@ -7051,6 +7092,406 @@ mod gguf_tests {
                 None => assert_eq!(load(&configured).err().unwrap().code, "invalid_config"),
             }
         }
+    }
+
+    #[test]
+    fn native_qwen4_flash_next_and_glm53_use_geometry_lane_memory_and_ple_streaming() {
+        let write_checkpoint = |dir: &Path, model_config: &serde_json::Value, tensor_name: &str| {
+            std::fs::write(dir.join("config.json"), model_config.to_string()).unwrap();
+            write_minimal_tokenizer(dir);
+            let header_json = format!(
+                r#"{{"{tensor_name}":{{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}}}"#
+            );
+            let mut header = header_json.into_bytes();
+            header.resize(header.len().next_multiple_of(8), b' ');
+            let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+            weights.extend(header);
+            weights.extend([0; 4]);
+            std::fs::write(dir.join("model.safetensors"), weights).unwrap();
+            if model_config["model_type"] == "glm5_next" {
+                let index = json!({
+                    "weight_map": { tensor_name: "model.safetensors" }
+                });
+                std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
+            }
+        };
+
+        let qwen4_layers: Vec<_> = (1..=40)
+            .map(|layer| if layer % 4 == 0 { "full_attention" } else { "linear_attention" })
+            .collect();
+        let qwen4_config = json!({
+            "model_type": "qwen4_moe",
+            "eos_token_id": 0,
+            "text_config": {
+                "model_type": "qwen4_moe_text", "dtype": "bfloat16", "vocab_size": 16,
+                "max_position_embeddings": 1_048_576, "num_hidden_layers": 40,
+                "num_key_value_heads": 2, "head_dim": 256, "layer_types": qwen4_layers,
+                "indexer_kv_heads": 1, "indexer_head_dim": 128, "indexer_compress_ratio": 4,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4
+            }
+        });
+        let flash_layers: Vec<_> = (1..=48)
+            .map(|layer| if layer % 4 == 0 { "full_attention" } else { "linear_attention" })
+            .collect();
+        let flash_config = json!({
+            "model_type": "qwen4_exp",
+            "eos_token_id": 0,
+            "text_config": {
+                "model_type": "qwen4_exp_text", "dtype": "bfloat16", "vocab_size": 16,
+                "max_position_embeddings": 1_000_000, "num_hidden_layers": 48,
+                "num_key_value_heads": 2, "head_dim": 256, "layer_types": flash_layers,
+                "indexer_kv_heads": 1, "indexer_head_dim": 128, "indexer_compress_ratio": 4,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4
+            }
+        });
+        let glm_layers: Vec<_> = (0..45)
+            .map(|layer| if layer % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" })
+            .collect();
+        let glm_config = json!({
+            "model_type": "glm5_next",
+            "eos_token_id": 0,
+            "text_config": {
+                "model_type": "glm5_next_text", "dtype": "bfloat16", "vocab_size": 16,
+                "max_position_embeddings": 1_048_576, "num_hidden_layers": 45,
+                "layer_types": glm_layers, "kv_lora_rank": 512,
+                "index_head_dim": 128, "index_kpool": 4,
+                "linear_attn_config": {
+                    "num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4
+                }
+            }
+        });
+
+        let qsa_f32 = std::env::var_os("VESPERFORGE_FLASH_QSA_F32_BANK")
+            .is_none_or(|value| value != "0");
+        let qsa_extra = if qsa_f32 { 128u64 } else { 0 };
+        for (name, cfg, tensor, expected_per_token_no_mtp, expected_per_token_mtp) in [
+            ("qwen4", &qwen4_config, "model.language_model.embed_tokens.weight", 21_120u64 + 10 * qsa_extra, 23_232u64 + 11 * qsa_extra),
+            ("flash", &flash_config, "model.language_model.embed_tokens.weight", 25_344u64 + 12 * qsa_extra, 27_456u64 + 13 * qsa_extra),
+            ("glm53", &glm_config, "model.language_model.embed_tokens.weight", 11_968u64, 13_056u64),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_checkpoint(dir.path(), cfg, tensor);
+            let entry = crate::config::ModelEntryConfig {
+                path: Some(dir.path().to_path_buf()),
+                kind: crate::config::ModelKindConfig::Text,
+                ..Default::default()
+            };
+            let native = NativeText::load_with_host(
+                entry.to_text_model_config(name).unwrap(), None, None, 1, || None,
+            ).unwrap();
+            let policy = load_policy::resolve(
+                &LoadPolicyInput::serve_with_precision(entry.precision),
+                &Checkpoint::probe(dir.path()),
+                &EnvKnobs::from_env(),
+            );
+            let with_mtp = vesperforge::text::resolves_mtp(dir.path(), cfg, policy.load, None);
+            let expected = load_policy::text_lane_memory(cfg, with_mtp).unwrap();
+            assert_eq!(
+                expected.1,
+                if with_mtp { expected_per_token_mtp } else { expected_per_token_no_mtp },
+                "{name}",
+            );
+            assert_eq!((native.lane_base_bytes(), native.lane_bytes_per_token()), expected, "{name}");
+            assert!(native.lane_bytes_per_token() < crate::config::default_lane_bytes_per_token(), "{name}");
+
+            // Explicit overrides keep working.
+            let mut override_entry = entry.clone();
+            override_entry.lane_base_bytes = Some(1234);
+            override_entry.lane_bytes_per_token = Some(5678);
+            let overridden = NativeText::load_with_host(
+                override_entry.to_text_model_config(name).unwrap(), None, None, 1, || None,
+            ).unwrap();
+            assert_eq!((overridden.lane_base_bytes(), overridden.lane_bytes_per_token()), (1234, 5678), "{name}");
+
+            // Registry pre-load spec matches geometry (conservative with_mtp=true).
+            let server_cfg = crate::config::Config {
+                models: [(name.to_owned(), entry)].into(),
+                ..Default::default()
+            };
+            let registry = crate::registry::ModelRegistry::from_config(&server_cfg).unwrap();
+            let mut spec = (*registry.get(name).unwrap()).clone();
+            assert_eq!(
+                (spec.lane_base_bytes, spec.lane_bytes_per_token),
+                load_policy::text_lane_memory(cfg, true).unwrap(),
+                "{name}",
+            );
+            native.apply_preflight(&mut spec);
+            assert_eq!((spec.lane_base_bytes, spec.lane_bytes_per_token), expected, "{name}");
+        }
+
+        // Unknown architecture preserves default 256 KiB/token fallback.
+        let unknown_dir = tempfile::tempdir().unwrap();
+        let unknown_cfg = json!({
+            "model_type": "unknown_family",
+            "eos_token_id": 0,
+            "max_position_embeddings": 32768
+        });
+        write_checkpoint(unknown_dir.path(), &unknown_cfg, "model.embed_tokens.weight");
+        let unknown_entry = crate::config::ModelEntryConfig {
+            path: Some(unknown_dir.path().to_path_buf()),
+            kind: crate::config::ModelKindConfig::Text,
+            ..Default::default()
+        };
+        let unknown_native = NativeText::load_with_host(
+            unknown_entry.to_text_model_config("unknown").unwrap(), None, None, 1, || None,
+        ).unwrap();
+        assert_eq!(
+            (unknown_native.lane_base_bytes(), unknown_native.lane_bytes_per_token()),
+            (crate::config::default_lane_base_bytes(), crate::config::default_lane_bytes_per_token()),
+        );
+
+        // Simulated 64G admission for Qwen4 1M with PLE streaming (18 GiB backbone + 12 GiB PLE):
+        // fits within 48 GiB cap instead of rejecting at 256 GiB.
+        let gib = 1u64 << 30;
+        let (qwen4_base, qwen4_per_token) = load_policy::text_lane_memory(&qwen4_config, true).unwrap();
+        let mut qwen4_spec = crate::registry::ModelSpec {
+            id: "qwen4".into(),
+            kind: crate::registry::ModelKind::Text,
+            family: "text".into(),
+            path: PathBuf::from("/tmp/qwen4"),
+            max_position_embeddings: 1_048_576,
+            weights_digest: String::new(),
+            disk_fingerprint: None,
+            precision: PrecisionMode::Auto,
+            convert_target: "auto".into(),
+            quant_cache_dir: None,
+            residency_mode: crate::registry::ResidencyMode::Auto,
+            preload: false,
+            pinned: false,
+            idle_ttl_ms: 0,
+            switch_aging_ms: 0,
+            queue_wait_timeout_ms: 1000,
+            load_timeout_ms: 1000,
+            min_residency_override_ms: None,
+            estimate_available: true,
+            full_wired_bytes: 30 * gib,
+            full_peak_bytes: 30 * gib,
+            min_wired_bytes: 18 * gib,
+            min_peak_bytes: 18 * gib + (256 << 20),
+            load_peak_wired_bytes: 30 * gib,
+            load_peak_bytes: 30 * gib,
+            l1_reclaimable_bytes: 12 * gib,
+            lane_base_bytes: qwen4_base,
+            lane_bytes_per_token: qwen4_per_token,
+            lane_reserve_tokens: 4096,
+            default_for: Vec::new(),
+        };
+        let budget_64g = DualGateBudget {
+            metal_cap_bytes: 48 * gib,
+            policy_cap_bytes: 48 * gib,
+            os_reserve_bytes: 0,
+            max_active_lanes: 4,
+        };
+        let qwen4_growth = load_policy::text_lane_growth_peak_per_token(&qwen4_config);
+        assert_eq!(qwen4_growth, 2_112 + qsa_extra);
+        let qwen4_budget = crate::backend::LaneBudget {
+            base: qwen4_base,
+            per_token: qwen4_per_token,
+            step_tokens: 4096,
+            max_tokens: 1_048_576,
+            growth_peak_per_token: qwen4_growth,
+            deepseek41: None,
+        };
+        let lane_1m = qwen4_budget.memory(1_048_576).unwrap();
+        assert_eq!(lane_1m.peak - lane_1m.wired, 1_048_576 * qwen4_growth);
+        // Lease renewal from 512K to 1M reserves both persistent KV and single-layer growth overlap.
+        let lane_512k = qwen4_budget.memory(524_288).unwrap();
+        assert_eq!(lane_1m.wired - lane_512k.wired, 524_288 * qwen4_per_token);
+        assert_eq!(lane_1m.peak - lane_512k.peak, 524_288 * (qwen4_per_token + qwen4_growth));
+        let reg_64g = crate::registry::ModelRegistry::new(vec![qwen4_spec.clone()]).unwrap();
+        let mut engine_64g = crate::admission::AdmissionEngine::new(
+            crate::admission::AdmissionConfig {
+                budget: budget_64g,
+                max_queued: 16,
+                max_queue_bytes: 16 << 20,
+                max_stall_ms: 5_000,
+            },
+            reg_64g,
+        )
+        .unwrap();
+        assert!(engine_64g.validate_envelope("qwen4", lane_1m).is_ok());
+
+        // 32G host (24 GiB cap) with startup PLE streaming admits Qwen4 128K.
+        qwen4_spec.load_peak_wired_bytes = 18 * gib;
+        qwen4_spec.load_peak_bytes = 18 * gib + (256 << 20);
+        let budget_32g = DualGateBudget {
+            metal_cap_bytes: 24 * gib,
+            policy_cap_bytes: 24 * gib,
+            os_reserve_bytes: 0,
+            max_active_lanes: 4,
+        };
+        let lane_128k = qwen4_budget.memory(131_072).unwrap();
+        let reg_32g = crate::registry::ModelRegistry::new(vec![qwen4_spec]).unwrap();
+        let mut engine_32g = crate::admission::AdmissionEngine::new(
+            crate::admission::AdmissionConfig {
+                budget: budget_32g,
+                max_queued: 16,
+                max_queue_bytes: 16 << 20,
+                max_stall_ms: 5_000,
+            },
+            reg_32g,
+        )
+        .unwrap();
+        assert!(engine_32g.validate_envelope("qwen4", lane_128k).is_ok());
+
+        // 64G Metal=52 GiB / policy=56 GiB with 54 GiB weights (12 GiB streamable):
+        // preflight and load share the same effective_cap (52 GiB) and both stream to 42 GiB.
+        let dir_cap = tempfile::tempdir().unwrap();
+        write_checkpoint(dir_cap.path(), &qwen4_config, "model.language_model.embed_tokens.weight");
+        let cap_entry = crate::config::ModelEntryConfig {
+            path: Some(dir_cap.path().to_path_buf()),
+            kind: crate::config::ModelKindConfig::Text,
+            ..Default::default()
+        };
+        let cap_native = NativeText::load_with_host(
+            cap_entry.to_text_model_config("qwen4-cap").unwrap(),
+            Some(56 * gib),
+            Some(52 * gib),
+            1,
+            || None,
+        )
+        .unwrap();
+        let effective_cap = cap_native.draft_head_cap_bytes(None).unwrap();
+        assert_eq!(effective_cap, 52 * gib);
+        let preflight_resident = load_policy::startup_resident_weight_bytes(
+            54 * gib,
+            12 * gib,
+            1,
+            Some([56 * gib, 56 * gib, 1, 0]),
+            effective_cap,
+        );
+        assert_eq!(preflight_resident, 42 * gib);
+        let load_resident = load_policy::startup_resident_weight_bytes(
+            54 * gib,
+            12 * gib,
+            1,
+            Some([56 * gib, 56 * gib, 1, 0]),
+            cap_native.draft_head_cap_bytes(Some(56 * gib)).unwrap(),
+        );
+        assert_eq!(load_resident, preflight_resident);
+
+        // host=128G / limits=[112,126,1,0] / metal=108G / policy=120G / weights=105G / streamable=12G:
+        // preflight automatic pool (104G) caps load even when wired_limit=Some(108G), so both stream to 93G.
+        let limits_128g = [112 * gib, 126 * gib, 1, 0];
+        let auto_pool_128g = load_policy::plan_text_wired(
+            &[], limits_128g, 128 * gib, 105 * gib, 12 * gib, 1,
+        )
+        .unwrap()
+        .selected()
+        .0;
+        assert_eq!(auto_pool_128g, 104 * gib);
+        let mut cap_128g = NativeText::load_with_host(
+            cap_entry.to_text_model_config("qwen4-cap-128g").unwrap(),
+            Some(120 * gib),
+            Some(108 * gib),
+            1,
+            || Some(limits_128g),
+        )
+        .unwrap();
+        cap_128g.startup_wired_cap = Some(auto_pool_128g.min(108 * gib));
+        let load_cap_128g = cap_128g.draft_head_cap_bytes(Some(108 * gib)).unwrap();
+        assert_eq!(load_cap_128g, 104 * gib);
+        assert_eq!(
+            load_policy::startup_resident_weight_bytes(105 * gib, 12 * gib, 1, Some(limits_128g), load_cap_128g),
+            93 * gib,
+        );
+
+        // GLM host cache budget matches load_policy::glm_cache_limit_bytes().
+        let glm_stream_dir = tempfile::tempdir().unwrap();
+        let mut glm_stream_cfg = glm_config.clone();
+        glm_stream_cfg["quantization"] = json!({"group_size": 64, "bits": 8, "mode": "affine"});
+        std::fs::write(glm_stream_dir.path().join("config.json"), glm_stream_cfg.to_string()).unwrap();
+        write_minimal_tokenizer(glm_stream_dir.path());
+        let rows = 154_880u64;
+        let w_len = rows * 1024 * 4;
+        let s_len = rows * 64 * 2;
+        let b_len = rows * 64 * 2;
+        let total_glm_table = w_len + s_len + b_len;
+        let glm_header_json = format!(
+            concat!(
+                r#"{{"model.language_model.embed_tokens.weight":{{"dtype":"U32","shape":[154880,1024],"data_offsets":[0,{}]}},"#,
+                r#""model.language_model.embed_tokens.scales":{{"dtype":"BF16","shape":[154880,64],"data_offsets":[{},{}]}},"#,
+                r#""model.language_model.embed_tokens.biases":{{"dtype":"BF16","shape":[154880,64],"data_offsets":[{},{}]}}}}"#,
+            ),
+            w_len,
+            w_len,
+            w_len + s_len,
+            w_len + s_len,
+            total_glm_table,
+        );
+        let mut glm_header = glm_header_json.into_bytes();
+        glm_header.resize(glm_header.len().next_multiple_of(8), b' ');
+        let mut glm_shard = std::fs::File::create(glm_stream_dir.path().join("model.safetensors")).unwrap();
+        use std::io::Write as _;
+        glm_shard.write_all(&(glm_header.len() as u64).to_le_bytes()).unwrap();
+        glm_shard.write_all(&glm_header).unwrap();
+        glm_shard.set_len(8 + glm_header.len() as u64 + total_glm_table).unwrap();
+        drop(glm_shard);
+        std::fs::write(
+            glm_stream_dir.path().join("model.safetensors.index.json"),
+            json!({
+                "weight_map": {
+                    "model.language_model.embed_tokens.weight": "model.safetensors",
+                    "model.language_model.embed_tokens.scales": "model.safetensors",
+                    "model.language_model.embed_tokens.biases": "model.safetensors",
+                }
+            }).to_string(),
+        ).unwrap();
+        let glm_stream_entry = crate::config::ModelEntryConfig {
+            path: Some(glm_stream_dir.path().to_path_buf()),
+            kind: crate::config::ModelKindConfig::Text,
+            ..Default::default()
+        };
+        let glm_stream_native = NativeText::load_with_host(
+            glm_stream_entry.to_text_model_config("glm53-stream").unwrap(),
+            None,
+            None,
+            1,
+            || None,
+        ).unwrap();
+        assert_eq!(glm_stream_native.streamable_table_bytes(), total_glm_table);
+        assert_eq!(glm_stream_native.host_cache_bytes, load_policy::glm_cache_limit_bytes() as u64);
+
+        // Preflight streaming decision sets startup_streamed_tables when cap forces streaming.
+        let glm_pressured_native = NativeText::load_with_host(
+            glm_stream_entry.to_text_model_config("glm53-pressured").unwrap(),
+            Some(total_glm_table / 2),
+            Some(total_glm_table / 2),
+            1,
+            || None,
+        ).unwrap();
+        assert!(glm_pressured_native.startup_streamed_tables);
+
+        // Internal L1 eviction of 12G table activating 256 MiB host cache updates wired=18G, peak=18.25G.
+        let load_actions = engine_64g.request_manual_load("qwen4", 0, 48 * gib).unwrap();
+        let (load_gen, load_op) = load_actions
+            .iter()
+            .find_map(|action| match action {
+                crate::admission::Action::StartLoad { generation, op_id, .. } => {
+                    Some((*generation, *op_id))
+                }
+                _ => None,
+            })
+            .expect("expected StartLoad");
+        let (ok, _) = engine_64g.on_load_complete(
+            "qwen4",
+            load_gen,
+            load_op,
+            30 * gib,
+            30 * gib,
+            0,
+            0,
+            48 * gib,
+        );
+        assert!(ok);
+        engine_64g.record_internal_l1_eviction_with_host_cache("qwen4", 12 * gib, 256 << 20);
+        let stats = engine_64g.stats();
+        assert_eq!(stats.reserved_model_wired, 18 * gib);
+        assert_eq!(stats.reserved_model_peak, 18 * gib + (256 << 20));
     }
 
     #[test]

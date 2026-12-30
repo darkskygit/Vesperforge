@@ -1033,6 +1033,7 @@ impl TextEngineBackend for MultiTextBackend {
                 per_token: 0,
                 step_tokens: 16,
                 max_tokens: CHUNK as u64 + limit,
+                growth_peak_per_token: 0,
                 deepseek41: None,
             },
             run: Box::new(SimpleRun {
@@ -1625,6 +1626,7 @@ async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
                     per_token: 16 << 20,
                     step_tokens: 4,
                     max_tokens: CHUNK as u64 + limit,
+                    growth_peak_per_token: 0,
                     deepseek41: None,
                 },
                 run: Box::new(GrowRun {
@@ -2065,6 +2067,7 @@ async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
                     per_token: 16 << 20,
                     step_tokens: 4,
                     max_tokens: CHUNK as u64 + limit,
+                    growth_peak_per_token: 0,
                     deepseek41: None,
                 },
                 run: Box::new(SimpleGrowRun {
@@ -2763,6 +2766,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
                     per_token: 10,
                     step_tokens: 10,
                     max_tokens: CHUNK as u64 + limit,
+                    growth_peak_per_token: 0,
                     deepseek41: None,
                 },
                 run: Box::new(ExactSingleRun {
