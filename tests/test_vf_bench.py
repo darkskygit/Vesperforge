@@ -1080,7 +1080,7 @@ class RunnerTests(unittest.TestCase):
         output.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
         for machine, used, accepted in (
             ("m5-pro", "auto", True), ("m5-pro", "exact", False),
-            ("m6", "exact", True), ("m6", "auto", False), ("m6", "fast", False),
+            ("m6", "exact", False), ("m6", "auto", True), ("m6", "fast", False),
         ):
             with self.subTest(machine=machine, used=used):
                 record = moss_record(**moss_run(seed=42, precision={"requested": "auto", "used": used}))

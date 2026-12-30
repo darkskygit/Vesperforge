@@ -56,14 +56,14 @@ class Cell:
 MOSS_QUEUE_CELL = Cell(4, "1024×1024")
 MOSS_QUEUE_MODE = "serial_model_reuse"
 MOSS_QUEUE_SEEDS = (42, 43, 44, 45)
-# The 16 GB panel runs the rotated 8-bit checkpoint. Its weights never take the BF16 block route, so `auto`
-# correctly reports `exact`. Every other panel runs dense BF16 weights.
-MOSS_USED_PRECISION = {"m6": "exact"}
+# Starting in v0.0.81, rotated 8-bit MOSS checkpoints also take the BF16 paired-attention route, so `auto`
+# reports `auto` across all panels.
+MOSS_USED_PRECISION = {}
 MOSS_APPROXIMATION_COUNTERS = (
     "cached_steps", "probe_fallbacks", "nonfinite_fallbacks",
 )
 # Raise this when check_moss_run changes, so a resumed receipt never keeps cells that passed other rules.
-MOSS_ADMISSION_VERSION = 2
+MOSS_ADMISSION_VERSION = 3
 
 
 def cell_plan(panel, series):
