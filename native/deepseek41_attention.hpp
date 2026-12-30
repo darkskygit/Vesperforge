@@ -8608,26 +8608,6 @@ inline const mx::fast::CustomKernelFunction& sparse_split_wide_pv_kernel(int num
     return inserted->second;
 }
 
-inline uint64_t& nax_sparse_split_calls() noexcept {
-    thread_local uint64_t calls = 0;
-    return calls;
-}
-
-inline std::string sparse_split_nax_header() {
-    return std::string(quant::kQuantMetalHeader) + R"metal(
-#if __METAL_VERSION__ >= 400
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-#endif
-)metal";
-}
-
-inline bool sparse_attn_split_nax_supported(int num_heads, int head_dim, int swa_gs, int global_gs) {
-    return num_heads == 64 && head_dim == 512 && swa_gs == 32 && global_gs == 16 &&
-           sparse_attn_split_supported(num_heads, head_dim, swa_gs, global_gs) &&
-           mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
-}
-
 struct SparseSplitQkChunk {
     Array scores;
     Array kv;
@@ -8983,564 +8963,6 @@ inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chu
     return wide_parts.size() == 1 ? std::move(wide_parts[0]) : mx::concatenate(wide_parts, 0);
 }
 
-// Single-pass online softmax Metal 4 NAX decode sparse attention kernel for H=64, D=512.
-// Eight SIMD groups split HEAD_DIM into BD=64 slices, load and dequantize BK=16 KV slots per
-// group with byte-aligned safe loads, reduce QK partial scores in parallel (2 heads per SG),
-// keep FP32 softmax probabilities through PV, and fuse inverse partial RoPE on the RoPE slice
-// by reusing kv_slice[sg] as staging storage (24,672 bytes TG SRAM total, < 32 KiB).
-inline constexpr int kSparseDecodeNaxMaxUniqueKvBuffers = 24;
-
-inline constexpr const char* kSparseDecodeNaxBody = R"metal(
-#if __METAL_VERSION__ >= 400
-            using namespace mpp::tensor_ops;
-            using Extents = metal::dextents<int32_t, 2>;
-            using Strides = metal::array<int32_t, 2>;
-            using DevBf = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
-            using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
-            using ShFloat = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
-
-            constexpr int H = 16, BK = 16, BD = 64, QK_K = 64;
-            constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
-            constexpr auto qk_desc = matmul2d_descriptor(H, BK, QK_K, false, true, false, mode);
-            constexpr auto pv_desc = matmul2d_descriptor(H, BD, BK, false, false, false, mode);
-            matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
-            matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
-
-            const int h0 = int(threadgroup_position_in_grid.y) * H;
-            const int sg = int(simdgroup_index_in_threadgroup);
-            const int lane = int(thread_index_in_simdgroup);
-            const int d_base = sg * BD;
-            const int h_base = sg * 2;
-            const auto row_idxs = topk_idxs;
-            const float sm_scale = rsqrt(float(HEAD_DIM));
-            (void)score_stride;
-
-            alignas(16) threadgroup bfloat kv_slice[8][BK][BD];
-            threadgroup float partial_scores[7][H][BK];
-            threadgroup float prob[H][BK];
-            threadgroup float alpha_sh[H];
-            threadgroup uint rescale_sg[8];
-            static_assert(sizeof(kv_slice) + sizeof(partial_scores) + sizeof(prob) +
-                          sizeof(alpha_sh) + sizeof(rescale_sg) < 32 * 1024);
-
-            auto q_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-            auto o_acc = pv_op.template get_destination_cooperative_tensor<ShFloat, ShBf, float>();
-            auto score = qk_op.template get_destination_cooperative_tensor<DevBf, ShBf, float>();
-
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < q_ct.get_capacity(); ++e) {
-                if (q_ct.is_valid_element(e)) {
-                    const auto xy = q_ct.get_multidimensional_index(e);
-                    const int head = h0 + int(xy[1]);
-                    q_ct[e] = q[size_t(head) * HEAD_DIM + size_t(d_base + int(xy[0]))];
-                }
-            }
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
-                o_acc[e] = 0.0f;
-            }
-
-            // Two 16-lane halves per SIMD group reduce two heads in parallel over BK=16 keys.
-            const int sub_half = lane >> 4;
-            const int kl = lane & 15;
-            float scores_max = -INFINITY;
-            float sum_exp = 0.0f;
-
-            ShBf kv_view(&kv_slice[sg][0][0], Extents(BD, BK), Strides{1, BD});
-            ShFloat probabilities(&prob[0][0], Extents(BK, H), Strides{1, BK});
-
-            const int r = kl;
-            const int c_off = sub_half * 32;
-            const int d_off = d_base + c_off;
-            auto dst4 = reinterpret_cast<threadgroup bfloat4*>(&kv_slice[sg][r][c_off]);
-            for (int blk = 0; blk < total_slots; blk += BK) {
-                const int sub_n = min(BK, total_slots - blk);
-                if (blk + sub_n <= swa_slots &&
-                    (swa_origin + blk + sub_n - 1 < swa_valid_start || swa_origin + blk > abs_pos)) {
-                    continue;
-                }
-                bool valid = false;
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                if (r < sub_n) {
-                    const int slot = blk + r;
-                    if (slot < swa_slots) {
-                        const int kp = swa_origin + slot;
-                        if (kp >= swa_valid_start && kp <= abs_pos) {
-                            valid = true;
-                            const int row_idx = (use_ring != 0) ? (kp % ring_size) : (kp - swa_base);
-                            const auto row = swa_src + size_t(row_idx) * SWA_STRIDE;
-                            const float scale = dsv41_ue8m0_to_f32(row[HEAD_DIM + (d_off >> 5)]);
-                            const auto src4 = reinterpret_cast<const device packed_uchar4*>(row + d_off);
-                            #pragma unroll
-                            for (int v = 0; v < 8; ++v) {
-                                const uchar4 b = uchar4(src4[v]);
-                                dst4[v] = bfloat4(
-                                    bfloat(dsv41_e4m3fn_to_f32(b.x) * scale),
-                                    bfloat(dsv41_e4m3fn_to_f32(b.y) * scale),
-                                    bfloat(dsv41_e4m3fn_to_f32(b.z) * scale),
-                                    bfloat(dsv41_e4m3fn_to_f32(b.w) * scale));
-                            }
-                        }
-                    } else {
-                        const int g = row_idxs[slot - swa_slots];
-                        if (g >= 0) {
-                            valid = true;
-                            const auto row = global_main + size_t(g) * MAIN_STRIDE;
-                            const uchar2 sc2 = uchar2(*reinterpret_cast<const device packed_uchar2*>(
-                                row + HEAD_DIM / 2 + (d_off >> 4)));
-                            const float sc0 = dsv41_e4m3fn_to_f32(sc2.x);
-                            const float sc1 = dsv41_e4m3fn_to_f32(sc2.y);
-                            const auto pk_ptr = row + (d_off >> 1);
-                            uint words[4];
-                            if ((reinterpret_cast<uintptr_t>(pk_ptr) & 15u) == 0u) {
-                                const uint4 pk = *reinterpret_cast<const device uint4*>(pk_ptr);
-                                words[0] = pk.x; words[1] = pk.y; words[2] = pk.z; words[3] = pk.w;
-                            } else {
-                                const auto pk4 = reinterpret_cast<const device packed_uchar4*>(pk_ptr);
-                                #pragma unroll
-                                for (int w = 0; w < 4; ++w) {
-                                    words[w] = as_type<uint>(uchar4(pk4[w]));
-                                }
-                            }
-                            #pragma unroll
-                            for (int w = 0; w < 4; ++w) {
-                                const float sc = w < 2 ? sc0 : sc1;
-                                const uint u = words[w];
-                                dst4[w * 2] = bfloat4(
-                                    bfloat(dsv41_e2m1fn_to_f32(u & 0xFu) * sc),
-                                    bfloat(dsv41_e2m1fn_to_f32((u >> 4) & 0xFu) * sc),
-                                    bfloat(dsv41_e2m1fn_to_f32((u >> 8) & 0xFu) * sc),
-                                    bfloat(dsv41_e2m1fn_to_f32((u >> 12) & 0xFu) * sc));
-                                dst4[w * 2 + 1] = bfloat4(
-                                    bfloat(dsv41_e2m1fn_to_f32((u >> 16) & 0xFu) * sc),
-                                    bfloat(dsv41_e2m1fn_to_f32((u >> 20) & 0xFu) * sc),
-                                    bfloat(dsv41_e2m1fn_to_f32((u >> 24) & 0xFu) * sc),
-                                    bfloat(dsv41_e2m1fn_to_f32((u >> 28) & 0xFu) * sc));
-                            }
-                        }
-                    }
-                }
-                // valid depends only on (vf_lane, blk, r), so simd_any(valid) is uniform across all 8 SIMD groups.
-                if (!simd_any(valid)) {
-                    continue;
-                }
-                if (!valid) {
-                    #pragma unroll
-                    for (int v = 0; v < 8; ++v) {
-                        dst4[v] = bfloat4(bfloat(0.0f));
-                    }
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-
-                #pragma clang loop unroll(full)
-                for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-                    score[e] = 0.0f;
-                }
-                qk_op.run(q_ct, kv_view, score);
-                #pragma clang loop unroll(full)
-                for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-                    if (score.is_valid_element(e)) {
-                        const auto xy = score.get_multidimensional_index(e);
-                        const int h = int(xy[1]);
-                        const int owner = h >> 1;
-                        if (sg != owner) {
-                            const int slot = sg < owner ? sg : sg - 1;
-                            partial_scores[slot][h][xy[0]] = score[e];
-                        }
-                    }
-                }
-                // Barrier 1 retires the prior tile's PV reads of prob/alpha_sh and publishes partial_scores.
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                #pragma clang loop unroll(full)
-                for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-                    if (score.is_valid_element(e)) {
-                        const auto xy = score.get_multidimensional_index(e);
-                        const int h = int(xy[1]);
-                        if ((h >> 1) == sg) {
-                            const int k = int(xy[0]);
-                            const float lower = (score[e] + partial_scores[0][h][k]) +
-                                                (partial_scores[1][h][k] + partial_scores[2][h][k]);
-                            const float upper = (partial_scores[3][h][k] + partial_scores[4][h][k]) +
-                                                (partial_scores[5][h][k] + partial_scores[6][h][k]);
-                            prob[h][k] = lower + upper;
-                        }
-                    }
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-
-                const int h = h_base + sub_half;
-                const float logit = valid ? prob[h][kl] * sm_scale : -INFINITY;
-                float m = logit;
-                m = max(m, simd_shuffle_xor(m, ushort(1)));
-                m = max(m, simd_shuffle_xor(m, ushort(2)));
-                m = max(m, simd_shuffle_xor(m, ushort(4)));
-                m = max(m, simd_shuffle_xor(m, ushort(8)));
-                const float next = max(scores_max, m);
-                const bool empty = (next == -INFINITY);
-                const float keep = empty ? 1.0f : exp(scores_max - next);
-                // A live NaN can leave the max reduction at negative infinity.
-                const float p = (!valid || (empty && logit == -INFINITY))
-                    ? 0.0f : exp(logit - next);
-                // Keep the numerator weights as precise as the softmax mass.
-                prob[h][kl] = p;
-                float mass = p;
-                mass += simd_shuffle_xor(mass, ushort(1));
-                mass += simd_shuffle_xor(mass, ushort(2));
-                mass += simd_shuffle_xor(mass, ushort(4));
-                mass += simd_shuffle_xor(mass, ushort(8));
-                scores_max = next;
-                sum_exp = sum_exp * keep + mass;
-                if (kl == 0) {
-                    alpha_sh[h] = keep;
-                }
-                const bool sg_need_rescale = simd_any(keep != 1.0f);
-                if (lane == 0) {
-                    rescale_sg[sg] = sg_need_rescale ? 1u : 0u;
-                }
-                // Barrier 2 retires softmax reads of partial_scores and publishes prob/alpha_sh for PV.
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                if ((rescale_sg[0] | rescale_sg[1] | rescale_sg[2] | rescale_sg[3] |
-                     rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != 0u) {
-                    #pragma clang loop unroll(full)
-                    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
-                        if (o_acc.is_valid_element(e)) {
-                            o_acc[e] *= alpha_sh[o_acc.get_multidimensional_index(e)[1]];
-                        }
-                    }
-                }
-                pv_op.run(probabilities, kv_view, o_acc);
-            }
-
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (kl == 0) {
-                const int h = h_base + sub_half;
-                const float sink = attn_sink[h0 + h];
-                // The sink adds softmax mass with a zero value vector.
-                float inv_sum = 0.0f;
-                if (scores_max > -INFINITY && sum_exp > 0.0f) {
-                    const float pivot = max(scores_max, sink);
-                    const float scale = exp(scores_max - pivot);
-                    inv_sum = scale / (sum_exp * scale + exp(sink - pivot));
-                }
-                alpha_sh[h] = inv_sum;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (FUSE_INV_ROPE != 0 && (d_base + BD) > NOPE_DIM) {
-                // Reuse kv_slice[sg][H][BD] (private to this SIMD group) as BF16 staging storage.
-                #pragma clang loop unroll(full)
-                for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
-                    if (o_acc.is_valid_element(e)) {
-                        const auto xy = o_acc.get_multidimensional_index(e);
-                        const int h = int(xy[1]);
-                        kv_slice[sg][h][int(xy[0])] = bfloat(o_acc[e] * alpha_sh[h]);
-                    }
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-
-                const int pair_in_head = (d_base >> 1) + lane;
-                const int nope_pairs = NOPE_DIM >> 1;
-                const bool do_rope = pair_in_head >= nope_pairs;
-                const float angle = do_rope ? (float(start_pos) * inv_freqs[pair_in_head - nope_pairs]) : 0.0f;
-                const float c = do_rope ? cos(angle) : 1.0f;
-                const float s = do_rope ? -sin(angle) : 0.0f;
-                for (int hh = 0; hh < H; ++hh) {
-                    device bfloat* o_ptr =
-                        out + (size_t(vf_lane) * NUM_HEADS + size_t(h0 + hh)) * HEAD_DIM + size_t(d_base + lane * 2);
-                    const bfloat b0 = kv_slice[sg][hh][lane * 2];
-                    const bfloat b1 = kv_slice[sg][hh][lane * 2 + 1];
-                    if (do_rope) {
-                        const float re = float(b0);
-                        const float im = float(b1);
-                        o_ptr[0] = bfloat(re * c - im * s);
-                        o_ptr[1] = bfloat(re * s + im * c);
-                    } else {
-                        o_ptr[0] = b0;
-                        o_ptr[1] = b1;
-                    }
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
-                    if (o_acc.is_valid_element(e)) {
-                        const auto xy = o_acc.get_multidimensional_index(e);
-                        const int h = int(xy[1]);
-                        const size_t off = (size_t(vf_lane) * NUM_HEADS + size_t(h0 + h)) * HEAD_DIM;
-                        out[off + size_t(d_base + int(xy[0]))] = bfloat(o_acc[e] * alpha_sh[h]);
-                    }
-                }
-            }
-#endif
-)metal";
-
-inline const mx::fast::CustomKernelFunction& sparse_decode_nax_kernel(int n_swa, int n_glob) {
-    if (n_swa + n_glob > kSparseDecodeNaxMaxUniqueKvBuffers) {
-        throw std::invalid_argument("sparse decode NAX exceeds the Metal buffer limit");
-    }
-    static std::mutex mu;
-    static std::unordered_map<int, mx::fast::CustomKernelFunction> cache;
-    const int key = n_swa * 32 + n_glob;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-
-    std::vector<std::string> inputs;
-    inputs.reserve(static_cast<size_t>(5 + n_swa + n_glob));
-    inputs.push_back("q_all");
-    inputs.push_back("topk_all");
-    for (int i = 0; i < n_swa; ++i) inputs.push_back("swa_src" + std::to_string(i));
-    for (int i = 0; i < n_glob; ++i) inputs.push_back("global_main" + std::to_string(i));
-    inputs.push_back("attn_sink");
-    inputs.push_back("inv_freqs");
-    inputs.push_back("params");
-
-    std::string source =
-        "            const uint vf_lane = threadgroup_position_in_grid.z;\n"
-        "            const int topk_stride = params[1];\n"
-        "            const uint swa_idx = uint(params[2u + vf_lane * 10u + 8u]);\n"
-        "            const uint global_idx = uint(params[2u + vf_lane * 10u + 9u]);\n"
-        "            const auto q = q_all + size_t(vf_lane) * NUM_HEADS * HEAD_DIM;\n"
-        "            const auto topk_idxs = topk_all + size_t(vf_lane) * size_t(topk_stride);\n";
-    source += sparse_split_select("swa_src", "swa_idx", n_swa);
-    source += sparse_split_select("global_main", "global_idx", n_glob);
-    source += kSparseSplitLaneSetup;
-    source += kSparseDecodeNaxBody;
-    const std::string name =
-        "vf_dsv41_sparse_decode_nax_" + std::to_string(n_swa) + "_" + std::to_string(n_glob);
-    auto [inserted, _] = cache.emplace(
-        key, vf::metal_kernel(name, inputs, {"out"}, source, sparse_split_nax_header()));
-    return inserted->second;
-}
-
-inline Array sparse_attn_decode_nax_gpu(std::span<const SparseAttnLane> lanes,
-                                        const Array& attn_sink,
-                                        int swa_gs,
-                                        int global_gs,
-                                        const Array* q_batched = nullptr,
-                                        const Array* topk_batched = nullptr,
-                                        const Array* inv_freqs = nullptr,
-                                        int rope_dim = 0) {
-    if (lanes.empty()) throw std::invalid_argument("sparse_attn_decode_nax_gpu requires lanes");
-    const int total_lanes = static_cast<int>(lanes.size());
-    std::optional<Array> q_batched_cont;
-    if (q_batched != nullptr) {
-        if (q_batched->ndim() != 3 || q_batched->shape(0) != total_lanes) {
-            throw std::invalid_argument("sparse_attn_decode_nax_gpu q_batched shape mismatch");
-        }
-        q_batched_cont = mx::contiguous(q_batched->dtype() == mx::bfloat16
-                                            ? *q_batched
-                                            : mx::astype(*q_batched, mx::bfloat16));
-    }
-    std::optional<Array> topk_batched_cont;
-    if (topk_batched != nullptr) {
-        if (topk_batched->ndim() != 2 || topk_batched->shape(0) != total_lanes) {
-            throw std::invalid_argument("sparse_attn_decode_nax_gpu topk_batched shape mismatch");
-        }
-        topk_batched_cont = mx::contiguous(topk_batched->dtype() == mx::int32
-                                               ? *topk_batched
-                                               : mx::astype(*topk_batched, mx::int32));
-    }
-
-    const int num_heads = q_batched_cont ? q_batched_cont->shape(1) : lanes[0].q.shape(1);
-    const int head_dim = q_batched_cont ? q_batched_cont->shape(2) : lanes[0].q.shape(2);
-    const int swa_stride = lanes[0].swa_src.shape(1);
-    const int main_stride = lanes[0].global_main.shape(1);
-    if (!sparse_attn_split_nax_supported(num_heads, head_dim, swa_gs, global_gs)) {
-        throw std::invalid_argument("sparse_attn_decode_nax_gpu does not support this geometry");
-    }
-    const bool fuse_inv_rope = (inv_freqs != nullptr && rope_dim > 0);
-    if (fuse_inv_rope && ((rope_dim % 2) != 0 || rope_dim > head_dim)) {
-        throw std::invalid_argument("sparse_attn_decode_nax_gpu invalid rope_dim");
-    }
-    const int nope_dim = fuse_inv_rope ? (head_dim - rope_dim) : head_dim;
-    const Array sink_f32 =
-        mx::contiguous(attn_sink.dtype() == mx::float32 ? attn_sink : mx::astype(attn_sink, mx::float32));
-    const Array inv_freqs_f32 = fuse_inv_rope
-                                    ? mx::contiguous(inv_freqs->dtype() == mx::float32
-                                                         ? *inv_freqs
-                                                         : mx::astype(*inv_freqs, mx::float32))
-                                    : sink_f32;
-
-    auto find_or_check = [](const std::uintptr_t* ids, int count, std::uintptr_t id) -> int {
-        for (int idx = 0; idx < count; ++idx) {
-            if (ids[idx] == id) return idx;
-        }
-        return -1;
-    };
-
-    // Count minimum chunks required by the Metal buffer limit, then balance lanes evenly.
-    int min_chunks = 0;
-    {
-        size_t p = 0;
-        while (p < lanes.size()) {
-            std::array<std::uintptr_t, kSparseDecodeNaxMaxUniqueKvBuffers> swa_ids{};
-            std::array<std::uintptr_t, kSparseDecodeNaxMaxUniqueKvBuffers> glob_ids{};
-            int n_swa = 0, n_glob = 0;
-            size_t e = p;
-            while (e < lanes.size()) {
-                const auto sid = lanes[e].swa_src.id();
-                const auto gid = lanes[e].global_main.id();
-                const int add_s = find_or_check(swa_ids.data(), n_swa, sid) >= 0 ? 0 : 1;
-                const int add_g = find_or_check(glob_ids.data(), n_glob, gid) >= 0 ? 0 : 1;
-                if (n_swa + n_glob + add_s + add_g > kSparseDecodeNaxMaxUniqueKvBuffers) {
-                    break;
-                }
-                if (add_s) swa_ids[static_cast<size_t>(n_swa++)] = sid;
-                if (add_g) glob_ids[static_cast<size_t>(n_glob++)] = gid;
-                ++e;
-            }
-            ++min_chunks;
-            p = e;
-        }
-    }
-
-    const std::vector<std::pair<std::string, mx::fast::TemplateArg>> tmpl{
-        {"HEAD_DIM", head_dim},
-        {"NUM_HEADS", num_heads},
-        {"SWA_STRIDE", swa_stride},
-        {"MAIN_STRIDE", main_stride},
-        {"FUSE_INV_ROPE", fuse_inv_rope ? 1 : 0},
-        {"NOPE_DIM", nope_dim},
-    };
-
-    std::vector<Array> parts;
-    parts.reserve(static_cast<size_t>(min_chunks));
-    size_t i = 0;
-    while (i < lanes.size()) {
-        const int rem_chunks = std::max(1, min_chunks - static_cast<int>(parts.size()));
-        const size_t rem_lanes = lanes.size() - i;
-        const size_t target_lanes = (rem_lanes + static_cast<size_t>(rem_chunks) - 1u) /
-                                    static_cast<size_t>(rem_chunks);
-        std::array<std::uintptr_t, kSparseDecodeNaxMaxUniqueKvBuffers> swa_ids{};
-        std::array<std::uintptr_t, kSparseDecodeNaxMaxUniqueKvBuffers> glob_ids{};
-        std::vector<Array> uniq_swa;
-        std::vector<Array> uniq_global;
-        uniq_swa.reserve(kSparseDecodeNaxMaxUniqueKvBuffers);
-        uniq_global.reserve(kSparseDecodeNaxMaxUniqueKvBuffers);
-        std::vector<int32_t> lane_swa_idx;
-        std::vector<int32_t> lane_global_idx;
-        lane_swa_idx.reserve(target_lanes);
-        lane_global_idx.reserve(target_lanes);
-        size_t end = i;
-        while (end < lanes.size() && (end - i) < target_lanes) {
-            const auto swa_id = lanes[end].swa_src.id();
-            const auto glob_id = lanes[end].global_main.id();
-            const int n_swa = static_cast<int>(uniq_swa.size());
-            const int n_glob = static_cast<int>(uniq_global.size());
-            int s_idx = find_or_check(swa_ids.data(), n_swa, swa_id);
-            int g_idx = find_or_check(glob_ids.data(), n_glob, glob_id);
-            const int add_swa = s_idx >= 0 ? 0 : 1;
-            const int add_glob = g_idx >= 0 ? 0 : 1;
-            if (n_swa + n_glob + add_swa + add_glob > kSparseDecodeNaxMaxUniqueKvBuffers) {
-                break;
-            }
-            if (add_swa) {
-                s_idx = n_swa;
-                swa_ids[static_cast<size_t>(s_idx)] = swa_id;
-                uniq_swa.push_back(lanes[end].swa_src);
-            }
-            if (add_glob) {
-                g_idx = n_glob;
-                glob_ids[static_cast<size_t>(g_idx)] = glob_id;
-                uniq_global.push_back(lanes[end].global_main);
-            }
-            lane_swa_idx.push_back(static_cast<int32_t>(s_idx));
-            lane_global_idx.push_back(static_cast<int32_t>(g_idx));
-            ++end;
-        }
-
-        const auto sub = lanes.subspan(i, end - i);
-        const int n = static_cast<int>(sub.size());
-        std::vector<int32_t> pvals(2 + static_cast<size_t>(n) * kSparseSplitLaneParams);
-        int topk_stride = 1;
-        bool any_has_global = false;
-        for (int k = 0; k < n; ++k) {
-            const auto& l = sub[static_cast<size_t>(k)];
-            if ((!q_batched_cont && (l.q.shape(0) != 1 || l.q.shape(1) != num_heads || l.q.shape(2) != head_dim)) ||
-                l.swa_src.shape(1) != swa_stride || l.global_main.shape(1) != main_stride ||
-                (!topk_batched_cont && l.topk_idxs.shape(0) != 1)) {
-                throw std::invalid_argument("sparse_attn_decode_nax_gpu lanes must share one single-row geometry");
-            }
-            if (l.has_global) any_has_global = true;
-            const int topk_k = topk_batched_cont ? topk_batched_cont->shape(1) : l.topk_idxs.shape(1);
-            topk_stride = std::max(topk_stride, topk_k);
-            int32_t* lp = pvals.data() + 2 + static_cast<size_t>(k) * kSparseSplitLaneParams;
-            lp[0] = l.start_pos;
-            lp[1] = l.window_size;
-            lp[2] = l.ring_size;
-            lp[3] = l.swa_valid_start;
-            lp[4] = l.swa_base;
-            lp[5] = l.use_ring ? 1 : 0;
-            lp[6] = l.has_global ? 1 : 0;
-            lp[7] = topk_k;
-            lp[8] = lane_swa_idx[static_cast<size_t>(k)];
-            lp[9] = lane_global_idx[static_cast<size_t>(k)];
-        }
-
-        Array q_all = q_batched_cont
-                          ? mx::contiguous(mx::slice(*q_batched_cont, {static_cast<int>(i), 0, 0},
-                                                     {static_cast<int>(end), num_heads, head_dim}))
-                          : (n == 1) ? mx::contiguous(sub[0].q)
-                                     : [&] {
-                                           std::vector<Array> qs;
-                                           qs.reserve(static_cast<size_t>(n));
-                                           for (int k = 0; k < n; ++k) qs.push_back(sub[static_cast<size_t>(k)].q);
-                                           return mx::contiguous(mx::concatenate(qs, 0));
-                                       }();
-
-        Array topk_all = [&] {
-            if (!any_has_global) {
-                topk_stride = 0;
-                return make_host_filled_int32(16, -1);
-            }
-            if (topk_batched_cont) {
-                const int topk_w = topk_batched_cont->shape(1);
-                topk_stride = topk_w;
-                return mx::contiguous(
-                    mx::slice(*topk_batched_cont, {static_cast<int>(i), 0}, {static_cast<int>(end), topk_w}));
-            }
-            std::vector<Array> topk_inputs;
-            topk_inputs.reserve(static_cast<size_t>(n));
-            for (int k = 0; k < n; ++k) {
-                const Array& topk = sub[static_cast<size_t>(k)].topk_idxs;
-                const int topk_k = topk.shape(1);
-                topk_inputs.push_back(topk_k == topk_stride
-                                          ? mx::contiguous(topk)
-                                          : mx::concatenate({topk, mx::full({1, topk_stride - topk_k}, -1, mx::int32)}, 1));
-            }
-            return (n == 1) ? topk_inputs[0] : mx::contiguous(mx::concatenate(topk_inputs, 0));
-        }();
-
-        pvals[0] = 0;
-        pvals[1] = topk_stride;
-        auto pbuf = mx::allocator::malloc(pvals.size() * sizeof(int32_t));
-        std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), pvals.size() * sizeof(int32_t));
-        Array params(std::move(pbuf), {static_cast<int>(pvals.size())}, mx::int32);
-
-        std::vector<Array> inputs;
-        inputs.reserve(5 + uniq_swa.size() + uniq_global.size());
-        inputs.push_back(std::move(q_all));
-        inputs.push_back(std::move(topk_all));
-        inputs.insert(inputs.end(), uniq_swa.begin(), uniq_swa.end());
-        inputs.insert(inputs.end(), uniq_global.begin(), uniq_global.end());
-        inputs.push_back(sink_f32);
-        inputs.push_back(inv_freqs_f32);
-        inputs.push_back(std::move(params));
-
-        parts.push_back(
-            sparse_decode_nax_kernel(static_cast<int>(uniq_swa.size()), static_cast<int>(uniq_global.size()))(
-                inputs, {{n, num_heads, head_dim}}, {mx::bfloat16},
-                {256u, static_cast<uint32_t>(num_heads / 16), static_cast<uint32_t>(n)},
-                {256u, 1u, 1u}, tmpl, std::nullopt, false, {})[0]);
-        i = end;
-    }
-    return parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(parts, 0);
-}
-
-enum class SparseDecodeNax : int { disabled = 0, all_rows = 1, wide = kVerifyNaxMinRows };
-
 // Single-row decode attention for every lane. Returns [lanes, H, D] bf16.
 inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
                                    const Array& attn_sink,
@@ -9549,8 +8971,7 @@ inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
                                    const Array* q_batched = nullptr,
                                    const Array* topk_batched = nullptr,
                                    const Array* inv_freqs = nullptr,
-                                   int rope_dim = 0,
-                                   SparseDecodeNax sparse_nax = SparseDecodeNax::disabled) {
+                                   int rope_dim = 0) {
     if (lanes.empty()) throw std::invalid_argument("sparse_attn_split_gpu requires lanes");
     if (q_batched != nullptr &&
         (q_batched->ndim() != 3 || q_batched->shape(0) != static_cast<int>(lanes.size()))) {
@@ -9558,16 +8979,6 @@ inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
     }
     const int num_heads = q_batched ? q_batched->shape(1) : lanes[0].q.shape(1);
     const int head_dim = q_batched ? q_batched->shape(2) : lanes[0].q.shape(2);
-    const bool nax_active =
-        sparse_nax != SparseDecodeNax::disabled &&
-        static_cast<int>(lanes.size()) >= static_cast<int>(sparse_nax) &&
-        sparse_attn_split_nax_supported(num_heads, head_dim, swa_gs, global_gs);
-    if (nax_active) {
-        auto out = sparse_attn_decode_nax_gpu(lanes, attn_sink, swa_gs, global_gs, q_batched, topk_batched,
-                                              inv_freqs, rope_dim);
-        ++nax_sparse_split_calls();
-        return out;
-    }
     auto chunks = sparse_attn_split_qk_chunks(lanes, swa_gs, global_gs, q_batched, topk_batched);
     return sparse_attn_split_pv_chunks(chunks, attn_sink, num_heads, head_dim,
                                        sparse_split_pv_wide_enabled(), inv_freqs, rope_dim);
@@ -11549,13 +10960,11 @@ inline Array attention_run_exact_rows(const std::vector<SparseAttnLane>& row_lan
                                       const Config& cfg,
                                       const Array& attn_sink,
                                       bool single_row_mqa8,
-                                      bool split_attn,
-                                      SparseDecodeNax sparse_nax = SparseDecodeNax::disabled) {
+                                      bool split_attn) {
     if (split_attn && sparse_attn_split_supported(cfg.num_heads, cfg.head_dim,
                                                   cfg.swa_main_group_size, cfg.global_kv_group_size)) {
         return sparse_attn_split_gpu(row_lanes, attn_sink, cfg.swa_main_group_size, cfg.global_kv_group_size,
-                                     nullptr, nullptr, &row_lanes.front().inv_freqs, cfg.rope_head_dim,
-                                     sparse_nax);
+                                     nullptr, nullptr, &row_lanes.front().inv_freqs, cfg.rope_head_dim);
     }
     std::vector<Array> parts;
     parts.reserve(row_lanes.size());
@@ -11585,14 +10994,13 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
                                           const Array& inv_freqs,
                                           bool single_row_mqa8,
                                           bool split_attn,
-                                          SparseDecodeNax sparse_nax = SparseDecodeNax::disabled,
                                           const PrecomputedOwnerProjection* precomputed_owner = nullptr) {
     const auto row_lanes = attention_prepare_exact_rows(x_norm, q, wkv_in, iq_in, iw_in,
                                                         start_pos, layer, session, shared, weights,
                                                         layer_prefix, inv_freqs, precomputed_owner);
     return attention_run_exact_rows(row_lanes, start_pos, session.config,
                                     weights.get(layer_prefix + ".attn.attn_sink"),
-                                    single_row_mqa8, split_attn, sparse_nax);
+                                    single_row_mqa8, split_attn);
 }
 
 // Prepare contiguous [G, N, K] activations for grouped matrix multiplication.
@@ -11986,15 +11394,11 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                                           const Config& cfg,
                                           bool exact_lanes,
                                           std::optional<Woa8Policy> woa8_policy = std::nullopt,
-                                          bool verify_nax = false,
                                           bool grouped_input = false,
                                           int original_rows = 0) {
     const int total_n = o_all.shape(grouped_input ? 1 : 0);
-    const bool use_verify_nax = verify_nax && total_n >= kVerifyNaxMinRows &&
-        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
-    const bool exact_woa_lanes = exact_lanes && !use_verify_nax;
     const auto project_wo_b = [&](const Array& in) {
-        return decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes, verify_nax, original_rows);
+        return decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes, original_rows);
     };
     const int heads_per_group = cfg.num_heads / cfg.o_groups;
     const int group_in_dim = heads_per_group * cfg.head_dim;
@@ -12014,13 +11418,13 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                 auto out = project_replay_rows(o, grouped_input ? 1 : 0, original_rows, [&](const Array& in) {
                     return woa8_dispatch(in, w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank,
                                          group_in_dim, exact_lanes, *woa8_policy, nullptr, {},
-                                         use_verify_nax, grouped_input);
+                                         grouped_input);
                 }, 0);
                 return project_wo_b(out);
             }
         }
         const auto b_raw = weights.biases(attn_prefix + ".wo_a");
-        if (exact_woa_lanes && qmode == QuantMode::affine && b_raw) {
+        if (exact_lanes && qmode == QuantMode::affine && b_raw) {
             if (auto shared = affine_gemv::project_grouped_wgn(
                     o, w_raw, s_raw, *b_raw, qparams, cfg.o_groups, cfg.o_lora_rank,
                     grouped_input)) {
@@ -12035,7 +11439,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         if (b_raw) {
             b_g = mx::reshape(*b_raw, {cfg.o_groups, cfg.o_lora_rank, b_raw->shape(-1)});
         }
-        if (exact_woa_lanes) {
+        if (exact_lanes) {
             std::optional<Array> b_exp;
             if (b_g) b_exp = mx::expand_dims(*b_g, 1);
             o_proj = mx::squeeze(
@@ -12051,14 +11455,14 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         }
     } else {
         const auto& w_raw = weights.get(attn_prefix + ".wo_a.weight");
-        if (exact_woa_lanes && !grouped_input) {
+        if (exact_lanes && !grouped_input) {
             if (auto shared = bf16_gemv::project_grouped_wgn(o, w_raw)) {
                 return project_wo_b(*shared);
             }
         }
         const auto o_g = group_major();
         auto woa = mx::reshape(w_raw, {cfg.o_groups, cfg.o_lora_rank, group_in_dim});
-        o_proj = exact_woa_lanes
+        o_proj = exact_lanes
                      ? mx::squeeze(mx::matmul(mx::expand_dims(o_g, 2),
                                               mx::expand_dims(mx::transpose(woa, {0, 2, 1}), 1)), 2)
                      : project_replay_rows(o_g, 1, original_rows, [&](const Array& in) {

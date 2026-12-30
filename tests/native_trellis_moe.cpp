@@ -1515,7 +1515,7 @@ void check_folded_t6_shared() {
                     setenv("VESPERFORGE_DSV41_FOLD_MOE", "0", 1);
                     const uint64_t before_off = gpu::folded_calls;
                     const auto got_off = mx::contiguous(
-                        ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, m, nullptr, false, hc_ptr));
+                        ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, m, nullptr, hc_ptr));
                     mx::eval(got_off);
                     require(gpu::folded_calls == before_off, "disabled fold mode incremented folded_calls: " + tag);
                     equal_bits(got_off.data<Bf>(), expected.data<Bf>(), expected.size(), "fold=0 " + tag);
@@ -1526,7 +1526,7 @@ void check_folded_t6_shared() {
                     }
                     const uint64_t before_def = gpu::folded_calls;
                     const auto got_def = mx::contiguous(
-                        ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, m, nullptr, false, hc_ptr));
+                        ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, m, nullptr, hc_ptr));
                     mx::eval(got_def);
                     const uint64_t want_inc = (has_nax && m <= fold_max) ? 1u : 0u;
                     require(gpu::folded_calls - before_def == want_inc,

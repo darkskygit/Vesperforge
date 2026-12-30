@@ -695,11 +695,10 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
                                                       const Array& x,
                                                       const std::string& sp,
                                                       float swiglu_limit,
-                                                      bool exact_lanes,
-                                                      bool use_verify_nax) {
+                                                      bool exact_lanes) {
     // Affine dispatch starts at W >= 2 for 4-bit and W == 2 or W >= 4 for 8-bit,
     // bypassing W == 1 (stock M=1 qmv_fast wins) and 8-bit W == 3 (unfused affine_gemv wins).
-    if (!enabled() || !exact_lanes || use_verify_nax || x.ndim() != 2 || x.shape(0) < 1) {
+    if (!enabled() || !exact_lanes || x.ndim() != 2 || x.shape(0) < 1) {
         return std::nullopt;
     }
     const std::string k1 = sp + ".w1";

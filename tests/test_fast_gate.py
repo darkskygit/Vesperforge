@@ -375,7 +375,7 @@ class FastGateTests(unittest.TestCase):
             self.assertIn("--out must differ from --records", error.getvalue())
             self.assertEqual(records.read_bytes(), data)
 
-    def test_deepseek_eligibility_enforces_decode_and_wide_verify_width(self):
+    def test_deepseek_prefill_plan_is_ineligible_for_decode(self):
         for plan in ("C_DS41_PREFILL", "0x00400000"):
             for width in (1, 16):
                 with self.subTest(prefill_only=plan, width=width):
@@ -386,35 +386,6 @@ class FastGateTests(unittest.TestCase):
                     self.assertEqual(verdict["verdict"], "NOT_CERTIFIED")
                     self.assertIn("prefill-only DeepSeek plan", verdict["issues"][0])
 
-        for plan in ("C_DS41_VERIFY_NAX", "0x02000000", "0x02400000"):
-            for bad_width in (1, 2, 15):
-                with self.subTest(wide_plan=plan, bad_width=bad_width):
-                    scope_bad, rows_bad, suite = fixture(width=bad_width, plan=plan)
-                    matrix_bad = gate.plan_matrix(scope_bad, gate.parse_suite(suite)[1])
-                    self.assertFalse(matrix_bad["eligible"])
-                    self.assertEqual(matrix_bad["arms"], {
-                        "exact": {"precision": "exact", "quant": scope_bad["quant"]},
-                    })
-                    verdict_bad = gate.evaluate(scope_bad, rows_bad, suite)
-                    self.assertEqual(verdict_bad["verdict"], "NOT_CERTIFIED")
-
-            with self.subTest(wide_plan=plan, width=16):
-                scope_w16, rows_w16, suite_w16 = fixture(width=16, plan=plan)
-                matrix_w16 = gate.plan_matrix(scope_w16, gate.parse_suite(suite_w16)[1])
-                self.assertTrue(matrix_w16["eligible"])
-                self.assertTrue(all(cell["neighbor_lanes"] == 15 for cell in matrix_w16["cells"]))
-                verdict_w16 = gate.evaluate(scope_w16, rows_w16, suite_w16)
-                self.assertEqual(verdict_w16["verdict"], "CERTIFIED", verdict_w16["issues"])
-                self.assertEqual(verdict_w16["exact_W"], 16)
-
-        for width in (2, 16):
-            with self.subTest(mixed_ds41_mask="0x0e000001", width=width):
-                scope_mix, rows_mix, suite_mix = fixture(width=width, plan="0x0e000001")
-                matrix_mix = gate.plan_matrix(scope_mix, gate.parse_suite(suite_mix)[1])
-                self.assertFalse(matrix_mix["eligible"])
-                verdict_mix = gate.evaluate(scope_mix, rows_mix, suite_mix)
-                self.assertEqual(verdict_mix["verdict"], "NOT_CERTIFIED")
-                self.assertIn("non-DeepSeek bits", verdict_mix["issues"][0])
 
 
 def self_test():

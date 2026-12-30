@@ -264,7 +264,7 @@ fn resolve_decode_batch_plan(plans: &[Plan], guard_nax: impl Fn(usize) -> bool) 
 }
 
 fn single_decode_plan(plan: Plan, guard_nax: bool, sampled: bool) -> Plan {
-    let plan = plan.for_active_decode_width(1, guard_nax).for_verify_rows(1);
+    let plan = plan.for_active_decode_width(1, guard_nax);
     if sampled { plan.for_sampled_decode() } else { plan }
 }
 
@@ -1514,8 +1514,8 @@ impl TextModel {
         Ok((family.kind(), spec))
     }
 
-    /// Check whether this model can use the DeepSeek-V4.1 wide NAX verify plan.
-    pub fn has_dsv41_verify_nax(&self) -> bool {
+    /// Check whether this model can use the DeepSeek-V4.1 NAX prefill plans.
+    pub fn has_dsv41_prefill_nax(&self) -> bool {
         self.kind == ModelKind::DeepSeek41 && crate::session_cache::is_nax_available()
     }
 
@@ -4513,8 +4513,7 @@ impl TextModel {
             resolve_sampled_decode_batch_plan(raw_plans, sampling, guard_nax)?
         } else {
             resolve_decode_batch_plan(raw_plans, guard_nax)?
-        }
-        .for_verify_rows(width);
+        };
         let mut inputs = [NativeDecodeLane::default(); MAX_DEEPSEEK_DECODE_LANES];
         let inputs = &mut inputs[..width];
         let mut max_projected = 0usize;
@@ -5896,7 +5895,6 @@ impl TextSession<'_> {
     /// Select the precision plan for later calls. Prefill calls drop decode-only knobs.
     pub fn set_plan(&mut self, plan: Plan) -> Result<(), TextError> {
         let plan = plan.validate().map_err(TextError::other)?;
-        self.prewarm_decode_plan(plan)?;
         self.plan = plan;
         self.guard_nax_width = false;
         Ok(())
@@ -5914,19 +5912,9 @@ impl TextSession<'_> {
             guard = false;
         }
         plan = plan.admit_nax_sdpa(|| self.model.has_nax_sdpa());
-        plan = plan.admit_dsv41_verify_nax(self.model.kind, self.model.has_dsv41_verify_nax());
-        self.prewarm_decode_plan(plan)?;
+        plan = plan.admit_dsv41_prefill(self.model.kind, self.model.has_dsv41_prefill_nax());
         self.plan = plan;
         self.guard_nax_width = guard;
-        Ok(())
-    }
-
-    fn prewarm_decode_plan(&self, plan: Plan) -> Result<(), TextError> {
-        if plan.contains(Plan::C_DS41_SPARSE_DECODE_NAX) && self.model.has_dsv41_verify_nax() {
-            native_call(|err, cap| unsafe {
-                vf_dsv41_prewarm_decode(self.model.native.as_ptr(), plan.bits(), err, cap)
-            })?;
-        }
         Ok(())
     }
 
@@ -5937,7 +5925,6 @@ impl TextSession<'_> {
     pub fn decode_plan_for_width(&self, width: usize) -> Plan {
         self.plan
             .for_active_decode_width(width, self.guard_nax_width)
-            .for_verify_rows(width)
     }
 
     pub(crate) fn plain_decode_plan(&self) -> Plan {
@@ -6221,6 +6208,17 @@ impl TextSession<'_> {
         })
     }
 
+    /// Read and release the captured FP32 logits in `slot` (0 or 1).
+    pub fn take_captured_logits(&mut self, slot: i32) -> Result<Vec<f32>, TextError> {
+        let mut logits = vec![0.0f32; self.model.vocab_size()];
+        native_call(|err, cap| unsafe {
+            vf_text_session_take_captured(
+                self.native.as_ptr(), slot, logits.as_mut_ptr(), logits.len(), err, cap,
+            )
+        })?;
+        Ok(logits)
+    }
+
     /// Relative Frobenius distance between probe `slot` and the current recurrent states.
     pub fn state_probe_distance(&mut self, slot: u32) -> Result<f32, TextError> {
         let mut distance = 0.0;
@@ -6281,17 +6279,6 @@ impl TextSession<'_> {
             )
         })?;
         Ok(stats)
-    }
-
-    /// Read and release the captured FP32 logits in `slot` (0 or 1).
-    pub fn take_captured_logits(&mut self, slot: i32) -> Result<Vec<f32>, TextError> {
-        let mut logits = vec![0.0f32; self.model.vocab_size()];
-        native_call(|err, cap| unsafe {
-            vf_text_session_take_captured(
-                self.native.as_ptr(), slot, logits.as_mut_ptr(), logits.len(), err, cap,
-            )
-        })?;
-        Ok(logits)
     }
 
     /// Relative Frobenius distance `||S_cand - S_exact|| / ||S_exact||` across two sessions.
@@ -7585,8 +7572,7 @@ impl TextSession<'_> {
         let native_cap = if self.model.kind == ModelKind::DeepSeek41 { DEEPSEEK_COPY_ROWS } else { 8 };
         let cap = max_emit.min(self.context_left()).min(native_cap).min(N);
         let plan = match self.model.kind {
-            ModelKind::Inkling2 => self.plan.for_decode(),
-            ModelKind::DeepSeek41 => self.plan.for_decode().for_verify_rows(cap),
+            ModelKind::Inkling2 | ModelKind::DeepSeek41 => self.plan.for_decode(),
             _ => self.plan,
         };
         self.probe_kv_growth(self.consumed, self.consumed + cap)?;
@@ -9409,21 +9395,6 @@ pub fn dsv41_nax_sparse_prefill_calls() -> u64 {
     unsafe { vf_dsv41_nax_sparse_prefill_calls() }
 }
 
-/// Read the current thread's DeepSeek single-pass NAX sparse decode attention launches.
-pub fn dsv41_sparse_decode_nax_hits() -> u64 {
-    unsafe { vf_dsv41_sparse_decode_nax_hits() }
-}
-
-/// Read the current thread's DeepSeek segmented MoE and WOA8 verify NAX launches.
-pub fn dsv41_verify_nax_hits() -> u64 {
-    unsafe { vf_dsv41_verify_nax_hits() }
-}
-
-/// Reset the current thread's DeepSeek verify NAX launch counters.
-pub fn reset_dsv41_verify_nax_hits() {
-    unsafe { vf_dsv41_reset_verify_nax_hits() }
-}
-
 /// Calls and rows for unmasked then masked sharded DeepSeek Indexer selection.
 pub fn dsv41_indexer_shard_stats() -> [u64; 4] {
     let mut counts = [0; 4];
@@ -9446,10 +9417,6 @@ pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
 }
 
 unsafe extern "C" {
-    fn vf_dsv41_prewarm_decode(model: *const c_void, plan: u32, error: *mut c_char, capacity: usize) -> i32;
-    fn vf_dsv41_sparse_decode_nax_hits() -> u64;
-    fn vf_dsv41_verify_nax_hits() -> u64;
-    fn vf_dsv41_reset_verify_nax_hits();
     fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;
     fn vf_text_model_has_nax_sdpa(model: *const c_void) -> bool;
     fn vf_text_model_has_qwen27_dflash2_nax_qmv(model: *const c_void) -> bool;
@@ -14231,43 +14198,6 @@ mod tests {
                 session.commit(turn).unwrap();
             }
         }
-    }
-
-    #[test]
-    fn deepseek41_nonfinite_copy_restores_the_plain_decode_frontier() {
-        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
-        let shard = fixture.0.join("model.safetensors");
-        let mut bytes = std::fs::read(&shard).unwrap();
-        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-        let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
-        let offsets = &header["language_model.embed.weight"]["data_offsets"];
-        let last_row = 8 + header_len + offsets[1].as_u64().unwrap() as usize - 128;
-        for elem in bytes[last_row..last_row + 128].chunks_exact_mut(2) {
-            elem.copy_from_slice(&0x7fc0u16.to_le_bytes());
-        }
-        std::fs::write(shard, bytes).unwrap();
-
-        let model = TextModel::load_deepseek41(&fixture.0, 1, None).unwrap();
-        let mut session = model.session(64).unwrap();
-        let mut reference = model.session(64).unwrap();
-        let prompt = [3, 7, 11, 13, 17];
-        let next = session.prefill(&prompt).unwrap().token_id;
-        reference.prefill(&prompt).unwrap();
-        let turn = session.savepoint().unwrap();
-        session.set_plan(Plan::C_DS41_VERIFY_NAX).unwrap();
-        let err = session.copy_step_wide_with_rows(255, 1).unwrap_err();
-        assert_eq!(err.copy_nonfinite_rows(), Some(1));
-        assert!(session.ready);
-        assert_eq!(session.consumed(), prompt.len());
-        assert_eq!(session.next_position, prompt.len() as i32);
-        assert_eq!(session.savepoint_depth(), 1);
-
-        session.set_plan(Plan::EXACT).unwrap();
-        let replay = session.decode(next).unwrap();
-        let exact = reference.decode(next).unwrap();
-        assert_eq!(replay.token_id, exact.token_id);
-        assert!(replay.logits.iter().zip(&exact.logits).all(|(a, b)| a.to_bits() == b.to_bits()));
-        session.commit(turn).unwrap();
     }
 
     #[test]

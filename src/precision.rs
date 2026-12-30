@@ -136,15 +136,7 @@ impl Plan {
     pub const C_VERIFY_NAX_SDPA: Self = Self(1 << 21);
     /// Metal 4 NAX sparse attention for compatible DeepSeek prefill chunks of at least 16 rows.
     pub const C_DS41_PREFILL: Self = Self(1 << 22);
-    /// Narrow group-64 affine NAX dense projections from 4 Q4 or 6 Q8 rows, plus single-pass NAX
-    /// sparse attention, wide projections (including wo_a and WOA8) and segmented routed MoE from
-    /// 16 rows for greedy DeepSeek-V4.1 decode and verification. Only an explicit candidate sets it.
-    pub const C_DS41_VERIFY_NAX: Self = Self(1 << 25);
-    /// Single-pass Metal 4 NAX sparse attention for greedy DeepSeek decode and verification.
-    pub const C_DS41_SPARSE_DECODE_NAX: Self = Self(1 << 26);
-    const DS41_DECODE_NAX: Self = Self::C_DS41_VERIFY_NAX.union(Self::C_DS41_SPARSE_DECODE_NAX);
     const DS41_PREFILL_NAX: Self = Self::C_DS41_PREFILL.union(Self::K_DS41_PREFILL_INT8);
-    const DS41_NAX_ALL: Self = Self::DS41_PREFILL_NAX.union(Self::DS41_DECODE_NAX);
     // K class.
     /// Opt-in INT8 G128 Metal 4 NAX prefill kernel for DeepSeek-V4.1 Trellis MoE.
     pub const K_DS41_PREFILL_INT8: Self = Self(1 << 10);
@@ -153,7 +145,7 @@ impl Plan {
     pub const W_HOT_HI4: Self = Self(1 << 13);
     pub const W_HOT_HI5: Self = Self(1 << 14);
 
-    pub const C_MASK: Self = Self(0x0670_00ff);
+    pub const C_MASK: Self = Self(0x0070_00ff);
     pub const K_MASK: Self = Self(0x0000_0f00);
     pub const W_MASK: Self = Self(0x000f_f000);
     pub const FAST_MASK: Self = Self(0x7100_0000);
@@ -164,8 +156,7 @@ impl Plan {
             | Self::C_FLASH_WIDE_QMV.0
             | Self::C_QWEN_DFLASH_QMM.0
             | Self::C_VERIFY_NAX_QMV.0
-            | Self::C_VERIFY_NAX_SDPA.0
-            | Self::DS41_DECODE_NAX.0,
+            | Self::C_VERIFY_NAX_SDPA.0,
     );
 
     /// Knobs that act only in prefill. Decode ignores them, so they never block MTP.
@@ -181,12 +172,11 @@ impl Plan {
     pub const GREEDY_DECODE_ONLY: Self = Self(
         Self::C_QWEN_WIDE_M4.0
             | Self::C_VERIFY_NAX_QMV.0
-            | Self::C_VERIFY_NAX_SDPA.0
-            | Self::DS41_DECODE_NAX.0,
+            | Self::C_VERIFY_NAX_SDPA.0,
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 15] = [
+    pub const KNOWN: [(Self, &'static str); 13] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
@@ -196,8 +186,6 @@ impl Plan {
         (Self::C_VERIFY_NAX_QMV, "C_VERIFY_NAX_QMV"),
         (Self::C_VERIFY_NAX_SDPA, "C_VERIFY_NAX_SDPA"),
         (Self::C_DS41_PREFILL, "C_DS41_PREFILL"),
-        (Self::C_DS41_VERIFY_NAX, "C_DS41_VERIFY_NAX"),
-        (Self::C_DS41_SPARSE_DECODE_NAX, "C_DS41_SPARSE_DECODE_NAX"),
         (Self::K_DS41_PREFILL_INT8, "K_DS41_PREFILL_INT8"),
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
@@ -223,7 +211,6 @@ impl Plan {
             }
             // The explicit NAX remote attention candidate keeps DSpark verification.
             ModelKind::Inkling2 => decode.without(Self::C_VERIFY_NAX_SDPA).is_exact(),
-            ModelKind::DeepSeek41 => decode.without(Self::DS41_DECODE_NAX).is_exact(),
             _ => decode.is_exact(),
         }
     }
@@ -291,24 +278,12 @@ impl Plan {
         self.without(Self::DECODE_ONLY)
     }
 
-    /// Minimum target row count for the wide DeepSeek NAX projection and routed MoE paths.
-    pub const DSV41_VERIFY_NAX_MIN_ROWS: usize = 16;
-
-    /// Strip DeepSeek NAX decode candidates when there are no target rows.
-    pub const fn for_verify_rows(self, rows: usize) -> Self {
-        if rows == 0 {
-            self.without(Self::DS41_DECODE_NAX)
-        } else {
-            self
-        }
-    }
-
-    /// Strip DeepSeek NAX candidates when the model is not DeepSeek-V4.1 or the device lacks NAX.
-    pub const fn admit_dsv41_verify_nax(self, model: ModelKind, has_nax: bool) -> Self {
+    /// Strip DeepSeek NAX prefill plans when the model is not DeepSeek-V4.1 or the device lacks NAX.
+    pub const fn admit_dsv41_prefill(self, model: ModelKind, has_nax: bool) -> Self {
         if matches!(model, ModelKind::DeepSeek41) && has_nax {
             self
         } else {
-            self.without(Self::DS41_NAX_ALL)
+            self.without(Self::DS41_PREFILL_NAX)
         }
     }
 
@@ -913,7 +888,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 15);
+        assert_eq!(Plan::KNOWN.len(), 13);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -935,6 +910,8 @@ mod tests {
         assert!((Plan::C_TF32_PREFILL | Plan::W_HOT_HI6).validate().is_ok());
         assert!(Plan(1 << 23).validate().is_err());
         assert!(Plan(1 << 24).validate().is_err());
+        assert!(Plan(1 << 25).validate().is_err());
+        assert!(Plan(1 << 26).validate().is_err());
         assert!(Plan(1 << 30).validate().is_err());
         assert!((Plan::W_HOT_HI6 | Plan::W_HOT_HI4).validate().is_err());
     }
@@ -1076,8 +1053,6 @@ mod tests {
         assert_eq!(plan.for_decode(), Plan::EXACT);
         assert_eq!(parse_candidate_plan_override(Some("C_DS41_PREFILL")), Ok(Some(plan)));
         assert_eq!(effective_decode_plans(&[plan, Plan::EXACT]), [Plan::EXACT; 2]);
-        let verify = Plan::C_DS41_VERIFY_NAX;
-        assert_eq!(effective_decode_plans(&[plan | verify, verify]), [verify; 2]);
         for width in [1, 2, 4, 16, 32, 33, usize::MAX] {
             for context in CONTEXT_BUCKETS {
                 assert_eq!(auto_plan_for(ModelKind::DeepSeek41, context, width), plan);
@@ -1087,81 +1062,6 @@ mod tests {
                     assert_eq!(resolve_with_candidate(mode, ModelKind::DeepSeek41, context, width, true, None), Plan::EXACT);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn deepseek41_verify_nax_plan_is_explicit_decode_and_greedy_only() {
-        let plan = Plan::C_DS41_VERIFY_NAX;
-        assert_eq!(plan.bits(), 1 << 25);
-        assert!(Plan::C_MASK.contains(plan));
-        assert!(!Plan::FAST_MASK.contains(plan));
-        assert!(Plan::DECODE_ONLY.contains(plan));
-        assert!(Plan::GREEDY_DECODE_ONLY.contains(plan));
-        assert_eq!(plan.names(), ["C_DS41_VERIFY_NAX"]);
-        assert_eq!(plan.validate(), Ok(plan));
-        assert_eq!(plan.for_prefill(), Plan::EXACT);
-        assert_eq!(plan.for_decode(), plan);
-        assert_eq!(plan.for_sampled_decode(), Plan::EXACT);
-        assert!(plan.allows_mtp(ModelKind::DeepSeek41));
-        assert!(!plan.allows_mtp(ModelKind::Qwen27));
-        assert!(!plan.allows_mtp(ModelKind::Inkling2));
-        assert!(!(plan | Plan::C_FLASH_WIDE_QMV).allows_mtp(ModelKind::DeepSeek41));
-        assert_eq!(plan.for_verify_rows(0), Plan::EXACT);
-        assert_eq!(plan.for_verify_rows(1), plan);
-        assert_eq!(plan.for_verify_rows(15), plan);
-        assert_eq!(plan.for_verify_rows(16), plan);
-        assert_eq!(plan.for_verify_rows(32), plan);
-        assert_eq!(plan.for_verify_rows(128), plan);
-        assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::DeepSeek41, false), Plan::EXACT);
-        assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::Qwen27, true), Plan::EXACT);
-        assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::DeepSeek41, true), plan);
-        assert_eq!(effective_plain_decode_plans(&[plan], |_| false), vec![plan]);
-        assert_eq!(effective_plain_decode_plans(&[plan; 15], |_| false), vec![plan; 15]);
-        assert_eq!(effective_plain_decode_plans(&[plan; 16], |_| false), vec![plan; 16]);
-        assert_eq!(effective_decode_plans_with_nax_guard(&vec![plan; 16], |_| false), vec![plan; 16]);
-        assert_eq!(parse_candidate_plan_override(Some("C_DS41_VERIFY_NAX")), Ok(Some(plan)));
-        assert_eq!(parse_candidate_plan_override(Some("0x2000000")), Ok(Some(plan)));
-        assert!(!AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED).any(|entry| entry.plan.intersects(plan)));
-        for context in [1, 8192, 65_536, 262_145, 1_048_576] {
-            for width in [1, 2, 4, 32] {
-                for draft in [false, true] {
-                    assert_eq!(resolve_with_candidate(PrecisionMode::Auto, ModelKind::DeepSeek41, context, width, draft, Some(plan)), plan);
-                    assert_eq!(resolve_with_candidate(PrecisionMode::Fast, ModelKind::DeepSeek41, context, width, draft, Some(plan)), plan);
-                    assert_eq!(resolve_with_candidate(PrecisionMode::Exact, ModelKind::DeepSeek41, context, width, draft, Some(plan)), Plan::EXACT);
-                }
-            }
-        }
-        let all_dsv41_nax = plan | Plan::C_DS41_PREFILL;
-        assert_eq!(all_dsv41_nax.admit_dsv41_verify_nax(ModelKind::DeepSeek41, true), all_dsv41_nax);
-        assert_eq!(all_dsv41_nax.admit_dsv41_verify_nax(ModelKind::DeepSeek41, false), Plan::EXACT);
-        assert_eq!(all_dsv41_nax.admit_dsv41_verify_nax(ModelKind::Qwen27, true), Plan::EXACT);
-    }
-
-    #[test]
-    fn deepseek41_sparse_decode_nax_plan_is_explicit_and_attention_only() {
-        let plan = Plan::C_DS41_SPARSE_DECODE_NAX;
-        let model = ModelKind::DeepSeek41;
-        assert_eq!(plan.bits(), 1 << 26);
-        assert_eq!(parse_candidate_plan_override(Some("C_DS41_SPARSE_DECODE_NAX")), Ok(Some(plan)));
-        assert!(Plan::C_MASK.contains(plan));
-        assert_eq!(plan.for_prefill(), Plan::EXACT);
-        assert_eq!(plan.for_sampled_decode(), Plan::EXACT);
-        assert_eq!(plan.for_verify_rows(0), Plan::EXACT);
-        for rows in [1, 4, 6, 16, 128] {
-            assert_eq!(plan.for_verify_rows(rows), plan);
-            assert_eq!(plan.for_decode_width(rows), plan);
-        }
-        assert!(plan.allows_mtp(model));
-        assert!((plan | Plan::C_DS41_VERIFY_NAX).allows_mtp(model));
-        assert!(!plan.allows_mtp(ModelKind::Qwen27));
-        assert_eq!(plan.admit_dsv41_verify_nax(model, true), plan);
-        assert_eq!(plan.admit_dsv41_verify_nax(model, false), Plan::EXACT);
-        assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::Qwen27, true), Plan::EXACT);
-        assert!(!AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED).any(|entry| entry.plan.intersects(plan)));
-        for mode in [PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::Exact] {
-            let expected = if mode == PrecisionMode::Exact { Plan::EXACT } else { plan };
-            assert_eq!(resolve_with_candidate(mode, model, 8192, 1, false, Some(plan)), expected);
         }
     }
 
@@ -1178,9 +1078,9 @@ mod tests {
         assert_eq!(plan.for_prefill(), plan);
         assert_eq!(plan.for_decode(), Plan::EXACT);
         assert!(plan.allows_mtp(model));
-        assert_eq!(plan.admit_dsv41_verify_nax(model, true), plan);
-        assert_eq!(plan.admit_dsv41_verify_nax(model, false), Plan::EXACT);
-        assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::Qwen27, true), Plan::EXACT);
+        assert_eq!(plan.admit_dsv41_prefill(model, true), plan);
+        assert_eq!(plan.admit_dsv41_prefill(model, false), Plan::EXACT);
+        assert_eq!(plan.admit_dsv41_prefill(ModelKind::Qwen27, true), Plan::EXACT);
         assert_eq!(parse_candidate_plan_override(Some("K_DS41_PREFILL_INT8")), Ok(Some(plan)));
         assert_eq!(parse_candidate_plan_override(Some("0x400")), Ok(Some(plan)));
         assert!(!AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED).any(|entry| entry.plan.intersects(plan)));
@@ -1212,8 +1112,6 @@ mod tests {
             | Plan::C_QWEN_DFLASH_QMM
             | Plan::C_VERIFY_NAX_QMV
             | Plan::C_VERIFY_NAX_SDPA
-            | Plan::C_DS41_VERIFY_NAX
-            | Plan::C_DS41_SPARSE_DECODE_NAX
             | Plan::K_DS41_PREFILL_INT8
             | Plan::W_HOT_HI6;
         assert_eq!(
@@ -1224,8 +1122,6 @@ mod tests {
                 | Plan::C_QWEN_DFLASH_QMM
                 | Plan::C_VERIFY_NAX_QMV
                 | Plan::C_VERIFY_NAX_SDPA
-                | Plan::C_DS41_VERIFY_NAX
-                | Plan::C_DS41_SPARSE_DECODE_NAX
         );
         assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::K_DS41_PREFILL_INT8);
         assert_eq!(Plan::C_QWEN_WIDE_M4.for_prefill(), Plan::EXACT);

@@ -1335,20 +1335,6 @@ void check_trellis_load_layout() {
     add_bank(bank);
     verify("");
 
-    constexpr auto verify_nax = vf::precision::c_ds41_verify_nax;
-    CHECK(!vf::deepseek_plan_supported(verify_nax, true), "DeepSeek prefill rejects the verify decode candidate");
-    CHECK(vf::precision::cache_key(verify_nax) == vf::precision::exact,
-          "Verify NAX must share exact rollback bindings");
-    vf::Session session(model, 16);
-    {
-        char error[256]{};
-        const auto rc = vf_text_decode_p(&session, nullptr, nullptr, 0, nullptr, 0, nullptr, 0, nullptr,
-                                         verify_nax, nullptr, error, sizeof(error));
-        // The call must reach DeepSeek's input check after passing precision validation.
-        CHECK(rc != 0 && std::string_view(error) == "invalid DeepSeek forward length",
-              "DeepSeek decode FFI must accept the verify NAX plan before checking inputs: %s", error);
-    }
-
     const auto reject_special_projection = [&](const std::string& name, int outputs, int inputs, bool dspark = false) {
         auto saved_weights = std::move(weights);
         const auto saved_cfg = cfg;

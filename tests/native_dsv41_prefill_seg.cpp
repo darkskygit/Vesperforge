@@ -32,7 +32,6 @@ constexpr int production_experts = 384;
 constexpr auto ffn = "layers.0.ffn";
 constexpr auto experts_prefix = "layers.0.ffn.experts";
 constexpr auto env = "VESPERFORGE_DSV41_PREFILL_SEG";
-constexpr auto route_maps_env = "VESPERFORGE_DSV41_SEG_ROUTE_MAPS";
 constexpr auto route_sort_env = "VESPERFORGE_GLM_MOE_ROUTE_SORT";
 
 void require(bool condition, const char* message) {
@@ -199,46 +198,6 @@ void check_gate_rejects_expert_count_mismatch() {
     require(rejects([&] { dsv::moe_gate_cohort(x, lengths, masks, weights, gate, cfg, true); }),
             "moe_gate_cohort accepted a gate with an extra expert");
     std::puts("moe_route and moe_gate_cohort reject mismatched expert counts");
-}
-
-dsv::GateSelection metadata_routing(int rows, int experts, bool skew) {
-    std::vector<uint32_t> indices;
-    std::vector<float> weights;
-    for (int r = 0; r < rows; ++r) {
-        for (int k = 0; k < topk; ++k) {
-            const int rank = (r + k * 5) % topk;
-            const int expert = skew && rank < 3 ? experts - 1 - rank :
-                (skew ? (r * 3 + rank - 3) % (experts - 3) : experts - 1 - (r * topk + rank) % experts);
-            indices.push_back(uint32_t(expert));
-            weights.push_back(k == 0 ? -0.0f : float(r * topk + k) / 197.0f);
-        }
-    }
-    const mx::Shape shape{rows, topk};
-    return {Array(indices.data(), shape, mx::uint32), Array(weights.data(), shape, mx::float32)};
-}
-
-void check_single_tg_route_maps() {
-    // A hot expert occupies every row. The sparse case covers up to 192 tiles
-    // and the large banks exercise expert IDs in the last scan group.
-    for (const int rows : {16, 32}) {
-        for (const int experts : {topk, production_experts, 1024}) {
-            for (const bool skew : {false, true}) {
-                const auto sel = metadata_routing(rows, experts, skew);
-                const auto stock = dsv::seg_route_maps_stock(sel, experts);
-                const auto before = dsv::seg_route_maps_single_tg_calls;
-                const auto fused = dsv::seg_route_maps_single_tg(sel, experts);
-                require(dsv::seg_route_maps_single_tg_calls == before + 1, "single-group route maps did not run");
-                require(same(fused.row_map, stock.row_map), "single-group row_map differs from argsort");
-                require(same(fused.inv, stock.inv), "single-group inv differs from expert-ranked argsort");
-                require(same(fused.w_sorted, stock.w_sorted), "single-group w_sorted changed bits");
-                require(same(fused.tiles.count, stock.tiles.count), "single-group tile count differs from scan");
-                const int used = 4 * static_cast<int>(stock.tiles.count.item<uint32_t>());
-                require(same(mx::slice(fused.tiles.tiles, {0}, {used}), mx::slice(stock.tiles.tiles, {0}, {used})),
-                        "single-group tile records differ from scan");
-                std::printf("single-group route maps W=%d experts=%d skew=%d: 0 ULP\n", rows, experts, skew);
-            }
-        }
-    }
 }
 
 Array routed(const Array& x, const dsv::GateSelection& sel, const vf::Weights& weights,
@@ -736,91 +695,6 @@ void check_tail_and_fallback() {
             seg::down_calls == before_off_down &&
             gp::usage.route_sort_calls == before_off_sort,
             "the environment switch did not select stock");
-}
-
-std::pair<float, float> diff_stats(const Array& actual, const Array& expected) {
-    auto a = mx::contiguous(mx::astype(actual, mx::float32));
-    auto b = mx::contiguous(mx::astype(expected, mx::float32));
-    mx::eval(a, b);
-    const auto* ap = a.data<float>();
-    const auto* bp = b.data<float>();
-    const size_t n = a.size();
-    double diff_sq = 0.0;
-    double ref_sq = 0.0;
-    float max_abs = 0.0f;
-    for (size_t i = 0; i < n; ++i) {
-        require(std::isfinite(ap[i]) && std::isfinite(bp[i]), "non-finite verify NAX MoE output");
-        const float d = std::fabs(ap[i] - bp[i]);
-        max_abs = std::max(max_abs, d);
-        diff_sq += static_cast<double>(d) * static_cast<double>(d);
-        ref_sq += static_cast<double>(bp[i]) * static_cast<double>(bp[i]);
-    }
-    const float rel_l2 = ref_sq > 0.0 ? static_cast<float>(std::sqrt(diff_sq / ref_sq)) : max_abs;
-    return {rel_l2, max_abs};
-}
-
-void check_verify_nax_routed() {
-    constexpr int test_experts = 16;
-    constexpr int w_hidden = 512;
-    constexpr int w_inner = 256;
-    dsv::Config cfg;
-    cfg.swiglu_limit = 7.0f;
-    for (const int gu_bits : {2, 3}) {
-        for (const int down_bits : {2, 3}) {
-            auto weights = make_weights(test_experts, w_hidden, w_inner, gu_bits, down_bits);
-            for (const bool rotated : {false, true}) {
-                if (rotated) {
-                    rotate_down(weights, w_inner, 256);
-                } else {
-                    weights.oqh.reset();
-                }
-                // R < 16 must stay 0-ULP identical to exact.
-                {
-                    const auto x15 = tokens(15, w_hidden);
-                    const auto sel15 = routing(15, test_experts, true, topk);
-                    const auto exact = dsv::moe_forward_routed(x15, sel15, weights, ffn, cfg, true, 1, nullptr, false);
-                    const auto before_seg = dsv::verify_nax_seg_calls;
-                    const auto cand = dsv::moe_forward_routed(x15, sel15, weights, ffn, cfg, true, 1, nullptr, true);
-                    require(dsv::verify_nax_seg_calls == before_seg,
-                            "C_DS41_VERIFY_NAX seg_nax fired below 16 rows");
-                    require(same(cand, exact), "C_DS41_VERIFY_NAX changed output below 16 rows");
-                }
-                for (const int rows : {16, 32, 64, 128}) {
-                    const auto x = tokens(rows, w_hidden);
-                    const auto sel = routing(rows, test_experts, true, topk);
-                    const auto exact = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, false);
-                    const auto before_fused = vf::dsv41::moe_fused::calls;
-                    const auto before_seg = dsv::verify_nax_seg_calls;
-                    const auto before_maps = dsv::seg_route_maps_single_tg_calls;
-                    const auto cand = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, true);
-                    const auto after_fused = vf::dsv41::moe_fused::calls;
-                    require(after_fused == before_fused, "C_DS41_VERIFY_NAX did not route through seg_nax");
-                    require(dsv::verify_nax_seg_calls == before_seg + 1,
-                            "C_DS41_VERIFY_NAX did not record a seg_nax hit");
-                    require(dsv::seg_route_maps_single_tg_calls == before_maps + (rows <= dsv::kSegRouteMaxRows ? 1 : 0),
-                            "C_DS41_VERIFY_NAX selected the wrong route map path");
-                    if (rows == 32 || rows == 64) {
-                        setenv(route_maps_env, "0", 1);
-                        const auto stock_maps = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, true);
-                        unsetenv(route_maps_env);
-                        require(dsv::verify_nax_seg_calls == before_seg + 2 &&
-                                dsv::seg_route_maps_single_tg_calls == before_maps + 1,
-                                "route map control did not keep seg_nax with the argsort path");
-                        require(same(cand, stock_maps), "single-group metadata changed routed MoE output bits");
-                        std::printf("single-group routed MoE W=%d w13=%d w2=%d oqh=%d: 0 ULP\n",
-                                    rows, gu_bits, down_bits, rotated);
-                    }
-                    const auto [rel_l2, max_abs] = diff_stats(cand, exact);
-                    std::printf("verify_nax_moe rows=%d w13=%d w2=%d oqh=%d rel_L2=%.6f max_abs=%.6f\n",
-                                rows, gu_bits, down_bits, rotated ? 1 : 0, rel_l2, max_abs);
-                    require(rel_l2 < 0.02f && max_abs <= 1.5f,
-                            "C_DS41_VERIFY_NAX MoE exceeded tolerance against exact");
-                    mx::synchronize();
-                }
-                mx::clear_cache();
-            }
-        }
-    }
 }
 
 double evict_and_time(const Array& eviction, const auto& fn) {
@@ -1466,7 +1340,7 @@ void check_wide_bits_and_tail_lane() {
         }
 
         // Heterogeneous tail-lane cohort (min_lane_len=1 < 64, total routes/E = 64*6/16 = 24 >= 4).
-        // Under exact precision (nax_prefill=false, verify_nax=false), tail-lane cohorts must stay
+        // Under exact precision (nax_prefill=false), tail-lane cohorts must stay
         // on the unsorted path to preserve W>1 == W=1 width invariance.
         const int rows = 64;
         const auto x = tokens(rows, w_hidden);
@@ -1475,23 +1349,23 @@ void check_wide_bits_and_tail_lane() {
         const auto before_exact_sort = gp::usage.route_sort_calls;
         setenv(env, "1", 1);
         const auto exact_tail = dsv::moe_forward_routed(
-            x, sel, weights, ffn, cfg, false, 1, nullptr, false, nullptr, 0, false);
+            x, sel, weights, ffn, cfg, false, 1, nullptr, nullptr, 0, false);
         mx::eval(exact_tail);
         require(seg::down_calls == before_exact_down && gp::usage.route_sort_calls == before_exact_sort,
                 "exact tail-lane cohort unexpectedly entered sorted NAX MoE");
 
-        // Under C_DS41_PREFILL (verify_nax=false, nax_prefill=true), heterogeneous tail-lane
+        // Under C_DS41_PREFILL (nax_prefill=true), heterogeneous tail-lane
         // cohorts must enter sorted NAX MoE and match stock sorted QMM at 0 ULP.
         const auto before_down = seg::down_calls;
         const auto before_sort = gp::usage.route_sort_calls;
         setenv(env, "1", 1);
         const auto tail_fused = dsv::moe_forward_routed(
-            x, sel, weights, ffn, cfg, false, 1, nullptr, false, nullptr, 0, true);
+            x, sel, weights, ffn, cfg, false, 1, nullptr, nullptr, 0, true);
         require(seg::down_calls == before_down + 1 && gp::usage.route_sort_calls == before_sort + 1,
                 "heterogeneous tail-lane cohort did not enter sorted NAX MoE under nax_prefill");
         setenv(env, "0", 1);
         const auto tail_stock = dsv::moe_forward_routed(
-            x, sel, weights, ffn, cfg, false, 1, nullptr, false, nullptr, 0, true);
+            x, sel, weights, ffn, cfg, false, 1, nullptr, nullptr, 0, true);
         require(same(tail_fused, tail_stock), "wide-bit tail-lane NAX MoE differs from stock");
 
         // Hessian tap still requires eff_min_lane >= 64 even when nax_prefill is enabled.
@@ -1499,7 +1373,7 @@ void check_wide_bits_and_tail_lane() {
         bool threw = false;
         try {
             (void)dsv::moe_forward_routed(
-                x, sel, weights, ffn, cfg, false, 1, &tap, false, nullptr, 0, true);
+                x, sel, weights, ffn, cfg, false, 1, &tap, nullptr, 0, true);
         } catch (const std::invalid_argument&) {
             threw = true;
         }
@@ -1524,7 +1398,7 @@ void check_wide_bits_and_tail_lane() {
         const auto before_exact_down = seg::down_calls;
         const auto before_exact_sort = gp::usage.route_sort_calls;
         const auto exact_w4 = dsv::moe_forward_routed(
-            x4, sel4, weights, ffn, cfg, false, lane_len, nullptr, false, nullptr, 0, false);
+            x4, sel4, weights, ffn, cfg, false, lane_len, nullptr, nullptr, 0, false);
         require(seg::down_calls == before_exact_down && gp::usage.route_sort_calls == before_exact_sort,
                 "exact E=384 L=64 W=4 unexpectedly entered sorted NAX MoE");
         std::vector<Array> w1_parts;
@@ -1537,7 +1411,7 @@ void check_wide_bits_and_tail_lane() {
                 mx::slice(sel4.weights, {start, 0}, {start + lane_len, topk}),
             };
             w1_parts.push_back(dsv::moe_forward_routed(
-                xi, sel_i, weights, ffn, cfg, false, lane_len, nullptr, false, nullptr, 0, false));
+                xi, sel_i, weights, ffn, cfg, false, lane_len, nullptr, nullptr, 0, false));
         }
         const auto exact_w1 = mx::concatenate(w1_parts, 0);
         require(same(exact_w4, exact_w1), "exact E=384 L=64 W=4 differs from W=1");
@@ -1545,12 +1419,12 @@ void check_wide_bits_and_tail_lane() {
         const auto before_nax_down = seg::down_calls;
         const auto before_nax_sort = gp::usage.route_sort_calls;
         const auto nax_w4 = dsv::moe_forward_routed(
-            x4, sel4, weights, ffn, cfg, false, lane_len, nullptr, false, nullptr, 0, true);
+            x4, sel4, weights, ffn, cfg, false, lane_len, nullptr, nullptr, 0, true);
         require(seg::down_calls == before_nax_down + 1 && gp::usage.route_sort_calls == before_nax_sort + 1,
                 "nax_prefill E=384 L=64 W=4 did not enter sorted NAX MoE");
         setenv(env, "0", 1);
         const auto nax_stock = dsv::moe_forward_routed(
-            x4, sel4, weights, ffn, cfg, false, lane_len, nullptr, false, nullptr, 0, true);
+            x4, sel4, weights, ffn, cfg, false, lane_len, nullptr, nullptr, 0, true);
         require(same(nax_w4, nax_stock), "nax_prefill E=384 L=64 W=4 differs from stock");
         mx::synchronize();
         mx::clear_cache();
@@ -1582,14 +1456,11 @@ int main(int argc, char** argv) {
             bench(bits, pairs, window == "primary");
         } else {
             require(argc == 1, "unknown option");
-            unsetenv(route_maps_env);
             unsetenv(route_sort_env);
             check_exact_cohort_gate();
-            check_single_tg_route_maps();
             check_counting_route_maps_384();
             check_seg_down_guards_and_standalone();
             check_tail_and_fallback();
-            check_verify_nax_routed();
             check_production_widths();
             check_wide_bits_and_tail_lane();
             check_production_prefill_dispatch();

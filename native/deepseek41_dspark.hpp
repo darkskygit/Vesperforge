@@ -1479,7 +1479,6 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
         uint64_t bf16_woa8 = bf16_gemv::woa8_calls;
         uint64_t affine_calls = affine_gemv::calls;
         uint64_t mxfp8_calls = mxfp8_gemv::calls;
-        uint64_t verify_nax_dense = verify_nax_dense_calls;
         ~RestoreProbeCounters() noexcept {
             trellis::nax_rows_calls = trellis_nax_rows;
             trellis::nax_prefill_calls = trellis_nax_prefill;
@@ -1498,7 +1497,6 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
             bf16_gemv::woa8_calls = bf16_woa8;
             affine_gemv::calls = affine_calls;
             mxfp8_gemv::calls = mxfp8_calls;
-            verify_nax_dense_calls = verify_nax_dense;
         }
     };
     const int probe_kept = regime_kept_rep(kept_reg);
@@ -2084,9 +2082,8 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
     const std::string last_p = dspark_key(prefix, "mtp." + std::to_string(cfg.dspark_num_stages - 1));
     Array hidden_before_norm = hc_pre(h, pre_mix);
     Array normed = rms_norm(hidden_before_norm, weights.get(last_p + ".norm.weight"), cfg.norm_eps);
-    const bool head_nax = weights.packed_head && verify_nax_active(precision::current().effective());
     Array base_logits = decode_linear(weights, normed, dspark_key(prefix, "head"),
-                                     exact_lanes, head_nax);
+                                     exact_lanes);
     if (base_logits.dtype() != mx::float32) {
         base_logits = mx::astype(base_logits, mx::float32);
     }
@@ -2484,9 +2481,8 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
     const std::string last_p = dspark_key(prefix, "mtp." + std::to_string(cfg.dspark_num_stages - 1));
     Array hidden_before_norm = hc_pre(h, pre_mix);
     Array normed = rms_norm(hidden_before_norm, weights.get(last_p + ".norm.weight"), cfg.norm_eps);
-    const bool head_nax = weights.packed_head && verify_nax_active(precision::current().effective());
     Array base_logits = decode_linear(weights, normed, dspark_key(prefix, "head"),
-                                     exact_lanes, head_nax);
+                                     exact_lanes);
     if (base_logits.dtype() != mx::float32) {
         base_logits = mx::astype(base_logits, mx::float32);
     }

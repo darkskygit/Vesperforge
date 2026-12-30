@@ -3405,7 +3405,7 @@ mod prompt_decoder_tests {
     #[test]
     fn prompt_replays_rolled_back_lossy_copy_once() {
         for finite in [true, false] {
-            let mut session = FakePromptSession::new(Plan::C_DS41_VERIFY_NAX);
+            let mut session = FakePromptSession::new(Plan::C_VERIFY_NAX_SDPA);
             session.copy_error = Some(TextError::copy_nonfinite(1, "non-finite text logits"));
             session.observed_outcomes.push_back(Ok((11, finite)));
             let mut decoder = Decoder::new(MtpMode::Off, false, SamplingSpec::default());
@@ -3424,7 +3424,7 @@ mod prompt_decoder_tests {
     fn prompt_reports_exact_and_unrecoverable_copy_errors_directly() {
         for (plan, error) in [
             (Plan::EXACT, TextError::copy_nonfinite(1, "non-finite text logits")),
-            (Plan::C_DS41_VERIFY_NAX, TextError::from("device lost")),
+            (Plan::C_VERIFY_NAX_SDPA, TextError::from("device lost")),
         ] {
             let message = error.to_string();
             let mut session = FakePromptSession::new(plan);

@@ -117,7 +117,6 @@ void non_trellis() {
               "packed non-Trellis head changed Exact bits");
 
     const bool nax_available = mx::metal::is_nax_available();
-    const auto before = vf::dsv41::verify_nax_dense_calls;
     {
         const auto exact = vf::dsv41::decode_linear(weights, input, "head", false);
         same_bits(expected, exact, "Exact plan must keep SIMT even without exact lanes");
@@ -138,14 +137,13 @@ void non_trellis() {
         const auto reference = use_nax ? head::nax(*weights.packed_head, x)
                                        : head::simt(*weights.packed_head, x);
         same_bits(actual, reference, "Auto head dispatched an unexpected kernel");
-        const auto verifier = vf::dsv41::decode_linear(weights, x, "head", false, false, 0, true);
+        const auto verifier = vf::dsv41::decode_linear(weights, x, "head", false, 0, true);
         same_bits(mx::astype(reference, mx::bfloat16), verifier,
                   "Auto verifier head changed BF16 bits");
         same_bits(head::simt(*weights.packed_head, x),
-                  vf::dsv41::decode_linear(weights, x, "head", true, false, 0, true),
+                  vf::dsv41::decode_linear(weights, x, "head", true, 0, true),
                   "BF16 permission changed Exact lane bits");
     }
-    require(vf::dsv41::verify_nax_dense_calls == before, "Auto must keep the verify counter");
 }
 
 void text_head() {
@@ -267,27 +265,18 @@ void parity() {
                              packed.rare_bits, packed.params}) {
         require(slot.size() >= 8, "packed head kernel slots must use device buffers");
     }
-    const auto& calls = vf::dsv41::verify_nax_dense_calls;
-    const auto before = calls;
     const auto row = mx::slice(inputs, {0, 0}, {1, k});
     {
         const auto exact = vf::dsv41::decode_linear(weights, row, "head", true);
         mx::eval(exact);
-        require(exact.dtype() == mx::bfloat16 && calls == before, "Exact must keep the NAX counter");
-        const bool nax_available = mx::metal::is_nax_available();
-        const auto verified = vf::dsv41::decode_linear(weights, row, "head", true, true);
-        mx::eval(verified);
-        require(verified.dtype() == (nax_available ? mx::float32 : mx::bfloat16) &&
-                calls == before + nax_available, "count only dispatched NAX head projections");
+        require(exact.dtype() == mx::bfloat16, "Exact must keep BF16");
     }
     mx::synchronize();
     const size_t resident = mx::get_active_memory();
-    const auto after_dispatch = calls;
     for (int attempt = 0; attempt < 2; ++attempt) {
         head::prewarm(packed);
         mx::synchronize();
         require(mx::get_active_memory() == resident, "prewarm leaked live array memory");
-        require(calls == after_dispatch, "prewarm changed the NAX dispatch counter");
     }
 
     const array p({0, n, k, packed.base, 0, 0, 0, 0, 0}, mx::uint32);

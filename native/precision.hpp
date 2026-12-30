@@ -33,9 +33,6 @@ inline constexpr Plan c_qwen_dflash_qmm = 1u << 7;
 inline constexpr Plan c_verify_nax_qmv = 1u << 20;
 inline constexpr Plan c_verify_nax_sdpa = 1u << 21;
 inline constexpr Plan c_ds41_prefill = 1u << 22;
-inline constexpr Plan c_ds41_verify_nax = 1u << 25;
-inline constexpr Plan c_ds41_sparse_decode_nax = 1u << 26;
-inline constexpr Plan ds41_decode_nax = c_ds41_verify_nax | c_ds41_sparse_decode_nax;
 // K class: cache shadows and prefill activation quantization.
 inline constexpr Plan k_ds41_prefill_int8 = 1u << 10;
 inline constexpr Plan ds41_prefill_nax = c_ds41_prefill | k_ds41_prefill_int8;
@@ -44,18 +41,17 @@ inline constexpr Plan w_hot_hi6 = 1u << 12;
 inline constexpr Plan w_hot_hi4 = 1u << 13;
 inline constexpr Plan w_hot_hi5 = 1u << 14;
 
-inline constexpr Plan c_mask = 0x0670'00ffu;
+inline constexpr Plan c_mask = 0x0070'00ffu;
 inline constexpr Plan k_mask = 0x0000'0f00u;
 inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan fast_mask = 0x7100'0000u;
 inline constexpr Plan decode_only = w_mask | c_qwen_wide_m4 | c_flash_wide_qmv |
-    c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | ds41_decode_nax;
+    c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa;
 inline constexpr Plan prefill_only = c_tf32_prefill | c_bailing_prefill |
     c_ernie55_prefill | c_ds41_prefill | k_ds41_prefill_int8;
 inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv |
     c_bailing_prefill | c_ernie55_prefill |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
-    ds41_decode_nax |
     k_ds41_prefill_int8 |
     w_hot_hi6 | w_hot_hi5 | w_hot_hi4;
 
@@ -201,7 +197,7 @@ inline Context reporting_context() {
 // Key fused expert bindings and other plan-derived caches by the knobs that change
 // weights or compute. Exact and every plan without such knobs share one entry.
 inline constexpr Plan cache_key(Plan plan) {
-    return plan & ((c_mask & ~(c_verify_nax_qmv | c_verify_nax_sdpa | ds41_decode_nax)) | w_mask);
+    return plan & ((c_mask & ~(c_verify_nax_qmv | c_verify_nax_sdpa)) | w_mask);
 }
 
 // Plan-keyed cache of derived bindings (fused expert plans). Entries keep stable addresses,

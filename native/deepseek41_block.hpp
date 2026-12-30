@@ -1406,138 +1406,6 @@ inline GateSelection sort_moe_routes(const GateSelection& sel) {
             mx::take_along_axis(sel.weights, order, -1)};
 }
 
-struct SegRouteMaps {
-    Array row_map, inv, w_sorted;
-    glm_prefill_moe::Tiles tiles;
-};
-
-inline SegRouteMaps seg_route_maps_stock(const GateSelection& sel, int experts) {
-    const auto sorted = sort_moe_routes(sel);
-    const auto flat_idx = mx::reshape(sorted.indices, {-1});
-    const auto order = mx::argsort(flat_idx);
-    const auto ids = mx::take(flat_idx, order, 0);
-    auto [row_map, inv] = moe_route_maps_gpu(order, sel.indices.shape(1));
-    auto w_sorted = mx::take(mx::reshape(sorted.weights, {-1}), order, 0);
-    auto tiles = glm_prefill_moe::scan_tiles(mx::contiguous(mx::astype(ids, mx::uint32), false),
-                                             experts, dsv41_prefill_seg::plan_for());
-    return {std::move(row_map), std::move(inv), std::move(w_sorted), std::move(tiles)};
-}
-
-inline constexpr int kSegRouteMaxRows = 64;
-inline constexpr int kSegRouteTopk = 6;
-inline thread_local uint64_t seg_route_maps_single_tg_calls = 0;
-
-// One group builds the expert-major schedule. Each router row has distinct
-// experts, so one bit per token row records all routes to an expert.
-inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int experts) {
-    constexpr auto plan = dsv41_prefill_seg::plan_for();
-    static_assert(plan.bm > 0 && (plan.bm % 32) == 0 && kSegRouteMaxRows <= 64);
-    const int rows = sel.indices.shape(0);
-    const int words = (rows <= 32) ? 1 : 2;
-    const int threads = (words == 1) ? 256 : kSegRouteMaxRows * kSegRouteTopk;
-    const int routes = rows * kSegRouteTopk;
-    const int max_tiles = (routes + plan.bm - 1) / plan.bm + std::min(experts, routes);
-    static const auto kernel = vf::metal_kernel(
-        "vf_dsv41_seg_route_maps", {"ids", "weight_bits", "routes"},
-        {"row_map", "inv", "sorted_bits", "tiles", "count"},
-        R"metal(
-        constexpr uint experts_per_thread = (uint(E) + uint(THREADS) - 1) / uint(THREADS);
-        threadgroup atomic_uint tokens[WORDS][E];
-        threadgroup uint route_start[E];
-        threadgroup uint simd_totals[THREADS / 32];
-        const uint lid = thread_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint first = lid * experts_per_thread;
-        for (uint j = 0; j < experts_per_thread && first + j < uint(E); ++j) {
-            #pragma unroll
-            for (uint word = 0; word < uint(WORDS); ++word) {
-                atomic_store_explicit(&tokens[word][first + j], 0u, memory_order_relaxed);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint expert = 0u;
-        const uint token = lid / uint(K);
-        const uint word = (WORDS == 1) ? 0u : (token >> 5);
-        const uint token_bit = 1u << (token & 31u);
-        if (lid < routes) {
-            expert = ids[lid];
-            atomic_fetch_or_explicit(&tokens[word][expert], token_bit, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Both totals fit in 16 bits. Scan routes and nonempty experts together.
-        uint sizes[experts_per_thread];
-        uint total = 0u;
-        for (uint j = 0; j < experts_per_thread; ++j) {
-            const uint e = first + j;
-            uint size = 0u;
-            if (e < uint(E)) {
-                #pragma unroll
-                for (uint w = 0; w < uint(WORDS); ++w) {
-                    size += popcount(atomic_load_explicit(&tokens[w][e], memory_order_relaxed));
-                }
-            }
-            const uint nt = (size + uint(BM) - 1u) / uint(BM);
-            sizes[j] = size + (nt << 16);
-            total += sizes[j];
-        }
-        uint prefix = simd_prefix_exclusive_sum(total);
-        if (lane == 31u) {
-            simd_totals[sg] = prefix + total;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = 0; s < sg; ++s) {
-            prefix += simd_totals[s];
-        }
-        for (uint j = 0; j < experts_per_thread; ++j) {
-            if (sizes[j] != 0u) {
-                const uint e = first + j;
-                const uint start = prefix & 0xffffu;
-                const uint cnt = sizes[j] & 0xffffu;
-                const uint nt = sizes[j] >> 16;
-                const uint tile_base = prefix >> 16;
-                route_start[e] = start;
-                for (uint t = 0u; t < nt; ++t) {
-                    *((device uint4*)tiles + tile_base + t) =
-                        uint4(start + t * uint(BM), e, min(uint(BM), cnt - t * uint(BM)), 0u);
-                }
-                prefix += sizes[j];
-            }
-        }
-        if (lid == uint(THREADS) - 1u) {
-            count[0] = prefix >> 16;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (lid < routes) {
-            const uint mask = atomic_load_explicit(&tokens[word][expert], memory_order_relaxed);
-            uint slot = route_start[expert] + popcount(mask & (token_bit - 1u));
-            if (word != 0u) {
-                slot += popcount(atomic_load_explicit(&tokens[0][expert], memory_order_relaxed));
-            }
-            uint rank = 0u;
-            for (uint k = 0; k < uint(K); ++k) {
-                rank += uint(ids[token * uint(K) + k] < expert);
-            }
-            row_map[slot] = token;
-            inv[token * uint(K) + rank] = slot;
-            sorted_bits[slot] = weight_bits[lid];
-        }
-        )metal");
-    auto out = kernel(
-        {sel.indices, mx::view(sel.weights, mx::uint32), Array(uint32_t(routes))},
-        {{routes}, {routes}, {routes}, {max_tiles * 4}, {1}},
-        {mx::uint32, mx::uint32, mx::uint32, mx::uint32, mx::uint32},
-        {threads, 1, 1}, {threads, 1, 1},
-        {{"E", experts}, {"K", kSegRouteTopk}, {"THREADS", threads}, {"WORDS", words}, {"BM", plan.bm}},
-        std::nullopt, false, {});
-    ++seg_route_maps_single_tg_calls;
-    return {std::move(out[0]), std::move(out[1]), mx::view(out[2], mx::float32),
-            {std::move(out[3]), std::move(out[4]), max_tiles, plan}};
-}
-
 // GPU Metal kernel: fused clamped SwiGLU * route_weight -> BF16 (avoids 4 FP32 intermediates).
 inline Array swiglu_clamped_weighted_bf16_gpu(const Array& gate_raw,
                                               const Array& up_raw,
@@ -1578,8 +1446,6 @@ struct HessianTap {
 // Pure GPU MoE FFN across a packed cohort (shared weights across W lanes, lazy execution).
 // Sort routed experts by ascending expert id, apply FP32 routing weights before BF16 cast and w2,
 // accumulate routed experts sequentially in FP32, then add shared_experts output last.
-inline thread_local uint64_t verify_nax_seg_calls = 0;
-
 struct HcPostInput {
     const Array& residual;
     const Array& post;
@@ -1594,7 +1460,6 @@ inline Array moe_forward_routed(const Array& x,
                                 bool exact_lanes,
                                 int min_lane_len = -1,
                                 HessianTap* tap = nullptr,
-                                bool verify_nax = false,
                                 const HcPostInput* hc = nullptr,
                                 int original_rows = 0,
                                 bool nax_prefill = false) {
@@ -1604,12 +1469,8 @@ inline Array moe_forward_routed(const Array& x,
     const int eff_min_lane = (min_lane_len >= 0) ? min_lane_len : n;
     const int topk = sel.indices.shape(1);
     const int dim = x.shape(1);
-    const bool can_verify_nax = verify_nax && mx::default_device() == mx::Device::gpu &&
+    const bool allow_tail_sort = nax_prefill && mx::default_device() == mx::Device::gpu &&
         mx::metal::is_nax_available();
-    const bool use_verify_nax = can_verify_nax && n >= kVerifyNaxMinRows;
-    const bool allow_tail_sort =
-        verify_nax ||
-        (nax_prefill && mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available());
     const int density_rows = allow_tail_sort ? n : eff_min_lane;
 
     // A rotated bank (`omlx_oqh`) reads its inputs in the rotated basis: w1 and w3 rotate x
@@ -1778,65 +1639,33 @@ inline Array moe_forward_routed(const Array& x,
     } else if (tap) {
         throw std::invalid_argument("Hessian taps need the sorted prefill path");
     } else {
-        bool routed_seg_nax = false;
-        if (use_verify_nax && one_input && x_w1.dtype() == mx::bfloat16 && sel.weights.dtype() == mx::float32) {
-            if (auto banks = dsv41_prefill_seg::banks(weights, ep, dim, cfg.swiglu_limit, false)) {
-                if (auto down_b = dsv41_prefill_seg::down_bank(weights, ep, dim,
-                                                               banks->shape.experts, banks->shape.inner)) {
-                    const int experts = banks->shape.experts;
-                    // VESPERFORGE_DSV41_SEG_ROUTE_MAPS=0 selects the argsort and tile scan.
-                    const bool single_tg = n <= kSegRouteMaxRows && topk == kSegRouteTopk &&
-                        experts <= kMoeRouteMaxExperts && sel.indices.dtype() == mx::uint32 &&
-                        glm_prefill_moe::env_flag("VESPERFORGE_DSV41_SEG_ROUTE_MAPS", true);
-                    auto [row_map, inv, w_sorted, tiles] = single_tg ?
-                        seg_route_maps_single_tg(sel, experts) : seg_route_maps_stock(sel, experts);
-                    profile_eval(ProfilePhase::moe_take, tiles.tiles, tiles.count, inv, row_map, w_sorted);
-                    auto act = dsv41_prefill_seg::gate_up(
-                        x_w1, banks->gate, banks->up, row_map, w_sorted, tiles,
-                        banks->shape.bits, banks->shape.limit);
-                    auto weighted_act = rotate_down(act);
-                    profile_eval(ProfilePhase::moe_w13, weighted_act);
-                    down = glm_prefill_moe::seg_down(
-                        weighted_act, down_b->first, tiles, dsv41_prefill_seg::group, down_b->second);
-                    profile_eval(ProfilePhase::moe_w2, down);
-                    down_inverse = std::move(inv);
-                    ++verify_nax_seg_calls;
-                    routed_seg_nax = true;
-                }
-            }
-        }
-        if (!routed_seg_nax) {
-            const auto [sorted_idx, sorted_w] = sort_moe_routes(sel);
-            auto fused = one_input ?
-                moe_fused::project_routed(x_w1, sorted_idx, sorted_w, weights, ep, cfg.swiglu_limit, down_rotation)
-                : std::nullopt;
-            if (fused) {
-                down = std::move(*fused);
-            } else {
-                auto x_exp = mx::expand_dims(mx::expand_dims(x_w1, 1), 2);
-                auto x_exp_w3 = one_input ? x_exp : mx::expand_dims(mx::expand_dims(x_w3, 1), 2);
-                profile_eval(ProfilePhase::moe_take, sorted_idx, sorted_w, x_exp, x_exp_w3);
-                auto g = weights.expert(x_exp, sorted_idx, ep + ".w1");
-                auto u = weights.expert(x_exp_w3, sorted_idx, ep + ".w3");
-                auto act = swiglu_clamped(g, u, cfg.swiglu_limit);
-                auto weighted_act = mx::multiply(act, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1));
-                auto weighted = rotate_down(mx::astype(weighted_act, x.dtype()));
-                profile_eval(ProfilePhase::moe_w13, weighted);
-                down = mx::squeeze(weights.expert(weighted, sorted_idx, ep + ".w2"), 2);
-                profile_eval(ProfilePhase::moe_w2, down);
-            }
+        const auto [sorted_idx, sorted_w] = sort_moe_routes(sel);
+        auto fused = one_input ?
+            moe_fused::project_routed(x_w1, sorted_idx, sorted_w, weights, ep, cfg.swiglu_limit, down_rotation)
+            : std::nullopt;
+        if (fused) {
+            down = std::move(*fused);
+        } else {
+            auto x_exp = mx::expand_dims(mx::expand_dims(x_w1, 1), 2);
+            auto x_exp_w3 = one_input ? x_exp : mx::expand_dims(mx::expand_dims(x_w3, 1), 2);
+            profile_eval(ProfilePhase::moe_take, sorted_idx, sorted_w, x_exp, x_exp_w3);
+            auto g = weights.expert(x_exp, sorted_idx, ep + ".w1");
+            auto u = weights.expert(x_exp_w3, sorted_idx, ep + ".w3");
+            auto act = swiglu_clamped(g, u, cfg.swiglu_limit);
+            auto weighted_act = mx::multiply(act, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1));
+            auto weighted = rotate_down(mx::astype(weighted_act, x.dtype()));
+            profile_eval(ProfilePhase::moe_w13, weighted);
+            down = mx::squeeze(weights.expert(weighted, sorted_idx, ep + ".w2"), 2);
+            profile_eval(ProfilePhase::moe_w2, down);
         }
     }
 
     const std::string sp = ffn_prefix + ".shared_experts";
     const std::string w1 = sp + ".w1";
     const std::string w3 = sp + ".w3";
-    const bool narrow_nax_w13 = can_verify_nax && !use_verify_nax &&
-        narrow_verify_nax_supported(weights, x, w1) && narrow_verify_nax_supported(weights, x, w3) &&
-        weights.quant(w1).bits == weights.quant(w3).bits;
     auto shared_out = [&]() -> Array {
         auto sh_act = shared_ffn::project_shared_w13_swiglu(
-            weights, x, sp, cfg.swiglu_limit, exact_lanes, use_verify_nax || narrow_nax_w13);
+            weights, x, sp, cfg.swiglu_limit, exact_lanes);
         if (!sh_act) {
             if (const auto* tr1 = weights.trellis_linear(w1);
                 tr1 != nullptr && x.dtype() == mx::bfloat16) {
@@ -1855,13 +1684,12 @@ inline Array moe_forward_routed(const Array& x,
         }
         if (!sh_act) {
             const auto shared_gate_up = [&](const std::string& key) {
-                return narrow_nax_w13 ? narrow_verify_nax_project(weights, x, key)
-                                      : decode_linear(weights, x, key, exact_lanes, use_verify_nax, original_rows);
+                return decode_linear(weights, x, key, exact_lanes, original_rows);
             };
             sh_act = swiglu_clamped_bf16(shared_gate_up(w1), shared_gate_up(w3),
                                          cfg.swiglu_limit, x.dtype());
         }
-        return decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax, original_rows);
+        return decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, original_rows);
     }();
     profile_eval(ProfilePhase::moe_shared, shared_out);
     if (hc) {
@@ -1887,7 +1715,6 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 const Config& cfg,
                                                 bool exact_lanes,
                                                 HessianTap* tap = nullptr,
-                                                bool verify_nax = false,
                                                 const Array* bias_non_bos = nullptr,
                                                 bool all_non_bos = false,
                                                 const AttnPostInput* attn_post = nullptr,
@@ -1935,7 +1762,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         mx::default_device() == mx::Device::gpu && detail::hc_chain_requested();
     if (defer_post) {
         auto ffn_out = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
-                                          min_lane_len, tap, verify_nax, nullptr, original_rows,
+                                          min_lane_len, tap, nullptr, original_rows,
                                           nax_prefill);
         profile_materialize(ffn_out);
         ++detail::hc_chain_calls;
@@ -1945,7 +1772,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
     }
     const HcPostInput post{h_mid, ffn_mix.post, ffn_mix.comb};
     auto h_next = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
-                                    min_lane_len, tap, verify_nax, (tap && tap->pass_a_only) ? nullptr : &post,
+                                    min_lane_len, tap, (tap && tap->pass_a_only) ? nullptr : &post,
                                     original_rows, nax_prefill);
     if (tap && tap->pass_a_only) {
         return {h_mid, ffn_mix.pre};

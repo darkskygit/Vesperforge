@@ -9,8 +9,6 @@
 
 namespace vf::dsv41 {
 
-inline thread_local uint64_t verify_nax_dense_calls = 0;
-
 // MLX chooses its reduction from the matrix shape. Keep the original row
 // count for stock projections and discard only the padding outputs.
 template <class Project>
@@ -25,47 +23,6 @@ Array project_replay_rows(const Array& x, int axis, int original_rows, Project&&
     return mx::slice(output, start, output.shape());
 }
 
-// These affine group-64 shapes beat row-exact GEMV over the full narrow range.
-// Match the stock MLX affine NAX kernel's minimum of four Q4 or six Q8 rows.
-inline bool narrow_verify_nax_supported(const Weights& weights, const Array& x,
-                                       const std::string& key) {
-    if (x.ndim() != 2 || x.dtype() != mx::bfloat16 || x.shape(0) < 4 ||
-        x.shape(0) >= kVerifyNaxMinRows || !weights.affine(key) ||
-        (x.shape(0) == 4 && weights.has_fast(key)) || !weights.has(key + ".biases")) {
-        return false;
-    }
-    const auto params = weights.quant(key);
-    if (params.group_size != 64 || (params.bits != 4 && params.bits != 8) ||
-        (params.bits == 8 && x.shape(0) < 6)) {
-        return false;
-    }
-    const auto& w = weights.get(key + ".weight");
-    const auto& scales = weights.get(key + ".scales");
-    if (w.ndim() != 2 || scales.dtype() != mx::bfloat16 ||
-        weights.get(key + ".biases").dtype() != mx::bfloat16 ||
-        x.offset() % (8 * x.itemsize()) || w.offset() % 16 || scales.offset() % 2) {
-        return false;
-    }
-    const int n = w.shape(0);
-    switch (x.shape(1)) {
-        case 1280: return n == 32768;
-        case 5120: return n == 512 || n == 1280 || n == 2304;
-        case 8192: return n == 5120;
-        case 2304: return n == 5120;
-        default: return false;
-    }
-}
-
-inline Array narrow_verify_nax_project(const Weights& weights, const Array& x,
-                                       const std::string& key) {
-    const auto& w = weights.get(key + ".weight");
-    const auto& scales = weights.get(key + ".scales");
-    const auto& biases = weights.get(key + ".biases");
-    const auto params = weights.quant(key);
-    ++verify_nax_dense_calls;
-    return mx::quantized_matmul(x, w, scales, biases, true, params.group_size, params.bits);
-}
-
 // Prefer the shared affine kernel only for the measured decode projections and widths.
 inline bool prefer_row_exact_affine(std::string_view key, int rows, int k, int n, Quant params) {
     if (params.group_size != 64) return false;
@@ -77,7 +34,7 @@ inline bool prefer_row_exact_affine(std::string_view key, int rows, int k, int n
 }
 
 inline Array decode_linear(const Weights& weights, const Array& x, const std::string& key,
-                           bool exact_lanes, bool verify_nax = false, int original_rows = 0,
+                           bool exact_lanes, int original_rows = 0,
                            bool allow_bf16_head = false) {
     if (weights.packed_head && key == weights.packed_head_key) {
         return project_replay_rows(x, 0, original_rows, [&](const Array& rows) {
@@ -88,24 +45,14 @@ inline Array decode_linear(const Weights& weights, const Array& x, const std::st
             constexpr int packed_head_nax_min_rows = 5;
             const bool auto_nax = !exact_lanes && rows.shape(0) >= packed_head_nax_min_rows &&
                 precision::current().has(precision::c_ds41_prefill);
-            if ((verify_nax || auto_nax) && mx::metal::is_nax_available()) {
-                auto logits = packed_head::nax(head, rows, allow_bf16_head ? mx::bfloat16 : mx::float32);
-                if (verify_nax) ++verify_nax_dense_calls;
-                return logits;
+            if (auto_nax && mx::metal::is_nax_available()) {
+                return packed_head::nax(head, rows, allow_bf16_head ? mx::bfloat16 : mx::float32);
             }
             return packed_head::simt(head, rows);
         });
     }
     if (const auto* tr = weights.trellis_linear(key)) {
         return trellis::project_linear(*tr, x);
-    }
-    if (verify_nax && mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
-        if (x.shape(0) >= kVerifyNaxMinRows) {
-            return weights.linear(x, key, false);
-        }
-        if (narrow_verify_nax_supported(weights, x, key)) {
-            return narrow_verify_nax_project(weights, x, key);
-        }
     }
     const bool fast_companion = x.ndim() == 2 && x.shape(0) <= 4 && weights.has_fast(key);
     if (exact_lanes && !fast_companion && !weights.is_iq4_nl(key)) {

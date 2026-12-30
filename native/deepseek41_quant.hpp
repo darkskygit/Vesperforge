@@ -52,17 +52,7 @@ inline mlx::core::array woa8_stock_bf16_reference(const mlx::core::array& o_wgn,
                        {total_n, o_groups * o_lora_rank}, stream);
 }
 
-inline constexpr int kVerifyNaxMinRows = 16;
 inline constexpr int kWoa8PrefillMinRows = 32;
-inline thread_local uint64_t woa8_qmm_calls = 0;
-
-inline bool verify_nax_active(vf::precision::Plan plan) {
-    namespace mx = mlx::core;
-    return (plan & vf::precision::c_ds41_verify_nax) != 0 &&
-           mx::default_device() == mx::Device::gpu &&
-           mx::metal::is_nax_available();
-}
-
 // Single shared 3-tier 0-ULP WOA8 dispatch used by both the load-time probe
 // and runtime attention output projection.
 //
@@ -82,16 +72,14 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o,
                                       Woa8Policy policy,
                                       Woa8Route* route_out = nullptr,
                                       mlx::core::StreamOrDevice stream = {},
-                                      bool allow_verify_nax = false,
                                       bool grouped_input = false) {
     namespace mx = mlx::core;
     const int total_n = o.shape(grouped_input ? 1 : 0);
     const auto w_c = w_2d.flags().row_contiguous ? w_2d : mx::contiguous(w_2d, false, stream);
     const auto s_c = s_2d.flags().row_contiguous ? s_2d : mx::contiguous(s_2d, false, stream);
 
-    // Tier 2: native MLX MXFP8 QMM for prefill or explicitly admitted NAX verify.
-    if (((!exact_lanes && total_n >= kWoa8PrefillMinRows) ||
-         (allow_verify_nax && total_n >= kVerifyNaxMinRows)) &&
+    // Tier 2: native MLX MXFP8 QMM for prefill.
+    if (!exact_lanes && total_n >= kWoa8PrefillMinRows &&
         policy.allow_mxfp8_prefill && mx::default_device() == mx::Device::gpu &&
         mx::metal::is_nax_available()) {
         auto o_g = grouped_input ? o : mx::transpose(o, {1, 0, 2}, stream);
@@ -99,7 +87,6 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o,
         auto s_g = mx::reshape(s_c, {o_groups, o_lora_rank, group_in_dim / 32}, stream);
         auto o_proj = mx::quantized_matmul(o_g, w_g, s_g, std::nullopt, true,
                                            32, 8, "mxfp8", stream);
-        if (allow_verify_nax) ++woa8_qmm_calls;
         if (route_out) *route_out = Woa8Route::mxfp8_qmm_prefill;
         return mx::reshape(mx::transpose(o_proj, {1, 0, 2}, stream),
                            {total_n, o_groups * o_lora_rank}, stream);
@@ -178,7 +165,7 @@ inline std::optional<Woa8Policy> woa8_probe_policy(const mlx::core::array& packe
         if (exact_lanes || width == 1) return true;
         auto grouped = mx::contiguous(mx::transpose(probe, {1, 0, 2}, stream), false, stream);
         auto grouped_got = woa8_dispatch(grouped, packed, scales, o_groups, o_lora_rank,
-                                         group_in_dim, false, pol, nullptr, stream, false, true);
+                                         group_in_dim, false, pol, nullptr, stream, true);
         return same_bits(ref, grouped_got);
     };
 

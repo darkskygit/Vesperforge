@@ -301,76 +301,6 @@ void test_router_four_row_parity() {
     std::puts("PASS: four-row router logits, expert IDs and weights are bit-exact, including 33/40/64 draft rows");
 }
 
-void test_draft_seg_route_maps_parity() {
-    namespace ds = vf::dsv41;
-    constexpr int topk = ds::kSegRouteTopk;
-    const auto require_bits = [](const array& got, const array& ref, const std::string& label) {
-        const auto a = mx::contiguous(mx::view(got, mx::uint32));
-        const auto b = mx::contiguous(mx::view(ref, mx::uint32));
-        mx::eval(a, b);
-        if (a.shape() != b.shape() ||
-            std::memcmp(a.data<uint32_t>(), b.data<uint32_t>(), a.nbytes()) != 0) {
-            throw std::runtime_error(label + ": route map differs from stock");
-        }
-    };
-    for (const int rows : {33, 48, 64}) {
-        for (const int experts : {384, ds::kMoeRouteMaxExperts}) {
-            std::vector<uint32_t> indices;
-            std::vector<float> weights;
-            for (int r = 0; r < rows; ++r) {
-                for (int k = 0; k < topk; ++k) {
-                    const int rank = (r + k * 5) % topk;
-                    // Cover experts with all rows, both mask words and only the high word.
-                    const int expert = rank == 0 ? experts - 1 : (r * (topk - 1) + rank - 1);
-                    indices.push_back(static_cast<uint32_t>(expert));
-                    weights.push_back(k == 0 ? -0.0f : float(r * topk + k) / 197.0f);
-                }
-            }
-            const ds::GateSelection sel{array(indices.data(), {rows, topk}, mx::uint32),
-                                        array(weights.data(), {rows, topk}, mx::float32)};
-            const auto got = ds::seg_route_maps_single_tg(sel, experts);
-            const auto ref = ds::seg_route_maps_stock(sel, experts);
-            const auto tag = "draft rows=" + std::to_string(rows) + " experts=" + std::to_string(experts);
-            require_bits(got.row_map, ref.row_map, tag + " row_map");
-            require_bits(got.inv, ref.inv, tag + " inv");
-            require_bits(got.w_sorted, ref.w_sorted, tag + " w_sorted");
-            require_bits(got.tiles.count, ref.tiles.count, tag + " tile count");
-            const int entries = 4 * static_cast<int>(ref.tiles.count.item<uint32_t>());
-            require_bits(mx::slice(got.tiles.tiles, {0}, {entries}),
-                         mx::slice(ref.tiles.tiles, {0}, {entries}), tag + " tile offsets");
-        }
-    }
-    // Dense E=6 split-tile coverage: R=33 (32+1) and R=64 (32+32) emit 12 tiles total.
-    for (const int rows : {33, 64}) {
-        constexpr int experts = topk;
-        std::vector<uint32_t> indices;
-        std::vector<float> weights;
-        for (int r = 0; r < rows; ++r) {
-            for (int k = 0; k < topk; ++k) {
-                indices.push_back(static_cast<uint32_t>((r + k * 5) % topk));
-                weights.push_back(k == 0 ? -0.0f : float(r * topk + k) / 197.0f);
-            }
-        }
-        const ds::GateSelection sel{array(indices.data(), {rows, topk}, mx::uint32),
-                                    array(weights.data(), {rows, topk}, mx::float32)};
-        const auto got = ds::seg_route_maps_single_tg(sel, experts);
-        const auto ref = ds::seg_route_maps_stock(sel, experts);
-        const auto tag = "dense_split rows=" + std::to_string(rows) + " experts=6";
-        require_bits(got.row_map, ref.row_map, tag + " row_map");
-        require_bits(got.inv, ref.inv, tag + " inv");
-        require_bits(got.w_sorted, ref.w_sorted, tag + " w_sorted");
-        require_bits(got.tiles.count, ref.tiles.count, tag + " tile count");
-        const int tile_count = static_cast<int>(ref.tiles.count.item<uint32_t>());
-        if (tile_count != 12) {
-            throw std::runtime_error(tag + ": expected 12 split tiles");
-        }
-        const int entries = 4 * tile_count;
-        require_bits(mx::slice(got.tiles.tiles, {0}, {entries}),
-                     mx::slice(ref.tiles.tiles, {0}, {entries}), tag + " tile offsets");
-    }
-    std::puts("PASS: R=33/48/64 draft route maps and dense E=6 split tiles are bit-exact");
-}
-
 void test_bf16_head_parity() {
     const int k = 5120;
     const int n = 129280;
@@ -2798,7 +2728,6 @@ int main(int argc, char** argv) {
         }
         test_affine_decode_row_exact_routing();
         test_router_four_row_parity();
-        test_draft_seg_route_maps_parity();
         test_engram_fp8_dequant_parity();
         test_engram_merge_parity();
         test_mxfp8_indexer_parity();

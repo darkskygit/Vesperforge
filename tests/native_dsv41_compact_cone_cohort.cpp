@@ -671,8 +671,8 @@ void test_cohort_tail_unaligned_4b_slice() {
     mx::eval(x_unaligned, x_aligned);
 
     // 1) Batched final_readout linear (exact_lanes=true) on 4B-offset view vs aligned copy.
-    auto y_unaligned = decode_linear(model.weights, x_unaligned, model.key("head"), true, false);
-    auto y_aligned = decode_linear(model.weights, x_aligned, model.key("head"), true, false);
+    auto y_unaligned = decode_linear(model.weights, x_unaligned, model.key("head"), true);
+    auto y_aligned = decode_linear(model.weights, x_aligned, model.key("head"), true);
     require_same_bytes(y_unaligned, y_aligned, "unaligned 4B slice batched head");
 
     // 2) Batched inject_dspark_context_kv_cohort on 4B-offset tap view vs aligned copy.
@@ -732,9 +732,9 @@ void test_cohort_tail_row_isolation_qnan() {
 
     auto norm_w = model.weights.get(model.key("norm.weight"));
     auto out_clean = decode_linear(model.weights, hc_pre_norm(h_clean, pre_clean, norm_w, cfg.norm_eps),
-                                   model.key("head"), true, false);
+                                   model.key("head"), true);
     auto out_poison = decode_linear(model.weights, hc_pre_norm(h_poison, pre_clean, norm_w, cfg.norm_eps),
-                                    model.key("head"), true, false);
+                                    model.key("head"), true);
     for (int lane : {0, 2, 3}) {
         require_same_bytes(mx::slice(out_clean, {lane, 0}, {lane + 1, cfg.vocab_size}),
                            mx::slice(out_poison, {lane, 0}, {lane + 1, cfg.vocab_size}),
@@ -763,10 +763,9 @@ void test_cohort_tail_row_isolation_qnan() {
     std::puts("parity,row isolation qNaN/+Inf/-Inf/subnormal/-0.0f 0-ULP");
 }
 
-void test_cohort_tail_cpu_and_prewarm() {
+void test_cohort_tail_cpu() {
     Config cfg;
     auto model = build_dspark_mini_model(cfg, false, 6501u);
-    (void)prewarm_decode(cfg, vf::precision::exact);
 
     mx::set_default_device(mx::Device::cpu);
     try {
@@ -785,7 +784,7 @@ void test_cohort_tail_cpu_and_prewarm() {
         // 1) CPU batched final_readout path (hc_pre_norm + decode_linear exact_lanes=true) vs per-lane.
         auto norm_w = model.weights.get(model.key("norm.weight"));
         auto batch_logits = decode_linear(model.weights, hc_pre_norm(h, pre, norm_w, cfg.norm_eps),
-                                          model.key("head"), true, false);
+                                          model.key("head"), true);
         for (int i = 0; i < kW; ++i) {
             auto hi = mx::slice(h, {i, 0, 0}, {i + 1, cfg.hc_mult, cfg.hidden_size});
             auto pi = mx::slice(pre, {i, 0}, {i + 1, cfg.hc_mult});
@@ -1431,7 +1430,7 @@ int main(int argc, char** argv) {
             test_cohort_tail_batch_parity();
             test_cohort_tail_unaligned_4b_slice();
             test_cohort_tail_row_isolation_qnan();
-            test_cohort_tail_cpu_and_prewarm();
+            test_cohort_tail_cpu();
             test_swa_stitch_and_cone_gather_parity();
             test_swa_stitch_cone_unaligned_4b_slice();
             test_swa_stitch_cone_skipped_slot_qnan_inf_isolation();

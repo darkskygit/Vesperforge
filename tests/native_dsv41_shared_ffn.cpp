@@ -344,7 +344,7 @@ void test_moe_sum_hc_post_forward() {
         auto baseline = moe_forward_routed(in.shared, selection, weights, prefix, cfg, true);
         const HcPostInput hc{in.residual, in.post, in.comb};
         auto fused = moe_forward_routed(in.shared, selection, weights, prefix, cfg, true, -1, nullptr,
-                                        false, &hc);
+                                        &hc);
         if (moe_fused::calls != calls_before + 2) {
             throw std::runtime_error("moe_sum_hc_post forward fixture missed project_routed");
         }
@@ -470,7 +470,7 @@ void run_parity_tests() {
         }
     }
 
-    // 5. Weights dispatch integration and use_verify_nax / W=1 bypass checks.
+    // 5. Weights dispatch integration and W=1 bypass checks.
     {
         vf::Weights weights;
         auto w1 = make_quant_linear(128, 512, 64, 4, 14001u);
@@ -486,26 +486,23 @@ void run_parity_tests() {
         weights.overrides[sp + ".w3"] = {64, 4};
         auto x = make_distinct_lanes_bf16(4, 512, 14003u);
         auto ref = run_stock_w13_swiglu(x, w1, w3, 64, 4, 7.0f);
-        auto got = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x, sp, 7.0f, true, false);
+        auto got = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x, sp, 7.0f, true);
         if (!got) {
             throw std::runtime_error("project_shared_w13_swiglu returned nullopt on supported weights");
         }
         assert_zero_ulp("weights_dispatch_b4_W4", ref, *got);
-        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x, sp, 7.0f, true, true)) {
-            throw std::runtime_error("project_shared_w13_swiglu must bypass when use_verify_nax is true");
-        }
         auto x1 = make_distinct_lanes_bf16(1, 512, 14004u);
-        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x1, sp, 7.0f, true, false)) {
+        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x1, sp, 7.0f, true)) {
             throw std::runtime_error("project_shared_w13_swiglu must bypass at W=1");
         }
         auto x2 = make_distinct_lanes_bf16(2, 512, 14005u);
-        auto got2 = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x2, sp, 7.0f, true, false);
+        auto got2 = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x2, sp, 7.0f, true);
         if (!got2) {
             throw std::runtime_error("project_shared_w13_swiglu must dispatch 4-bit at W=2");
         }
         assert_zero_ulp("weights_dispatch_b4_W2", run_stock_w13_swiglu(x2, w1, w3, 64, 4, 7.0f), *got2);
         auto x3 = make_distinct_lanes_bf16(3, 512, 14006u);
-        auto got3 = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x3, sp, 7.0f, true, false);
+        auto got3 = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x3, sp, 7.0f, true);
         if (!got3) {
             throw std::runtime_error("project_shared_w13_swiglu must dispatch 4-bit at W=3");
         }
@@ -522,15 +519,15 @@ void run_parity_tests() {
         weights8.tensors.emplace(sp + ".w3.biases", w3_8.b);
         weights8.overrides[sp + ".w1"] = {64, 8};
         weights8.overrides[sp + ".w3"] = {64, 8};
-        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights8, x1, sp, 7.0f, true, false)) {
+        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights8, x1, sp, 7.0f, true)) {
             throw std::runtime_error("project_shared_w13_swiglu must bypass 8-bit at W=1");
         }
-        auto got8_2 = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights8, x2, sp, 7.0f, true, false);
+        auto got8_2 = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights8, x2, sp, 7.0f, true);
         if (!got8_2) {
             throw std::runtime_error("project_shared_w13_swiglu must dispatch 8-bit at W=2");
         }
         assert_zero_ulp("weights_dispatch_b8_W2", run_stock_w13_swiglu(x2, w1_8, w3_8, 64, 8, 7.0f), *got8_2);
-        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights8, x3, sp, 7.0f, true, false)) {
+        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights8, x3, sp, 7.0f, true)) {
             throw std::runtime_error("project_shared_w13_swiglu must bypass 8-bit at W=3");
         }
     }
@@ -715,9 +712,9 @@ void test_packed_shared_dispatch() {
         }
         bool wide_pipeline_built = false;
         for (int rows = 1; rows <= 257; ++rows) {
-            const auto dispatch = [&](const array& x, bool verify_nax = false) {
+            const auto dispatch = [&](const array& x) {
                 return vf::dsv41::shared_ffn::project_shared_w13_swiglu(
-                    weights, x, kSharedPrefix, limit, true, verify_nax);
+                    weights, x, kSharedPrefix, limit, true);
             };
             const bool existing = std::find(existing_widths.begin(), existing_widths.end(), rows) !=
                 existing_widths.end();
@@ -768,7 +765,6 @@ void test_packed_shared_dispatch() {
                 throw std::runtime_error(label + " changed output bytes");
             }
 
-            if (dispatch(view, true)) throw std::runtime_error(label + " fused NAX control");
             setenv("VESPERFORGE_DSV41_SHARED_FFN_FUSED", "0", 1);
             const bool fused_disabled = dispatch(view).has_value();
             unsetenv("VESPERFORGE_DSV41_SHARED_FFN_FUSED");

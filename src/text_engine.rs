@@ -5324,7 +5324,7 @@ mod tests {
 
     #[test]
     fn dsv41_copy_nonfinite_replays_only_lossy_lanes() {
-        for (width, plan) in [(1, Plan::C_DS41_VERIFY_NAX), (2, Plan::C_DS41_VERIFY_NAX), (1, Plan::EXACT)] {
+        for (width, plan) in [(1, Plan::C_VERIFY_NAX_SDPA), (2, Plan::C_VERIFY_NAX_SDPA), (1, Plan::EXACT)] {
             let (mut engine, calls) = engine_with(Fake {
                 copy_ready: true,
                 batch_copy: true,
@@ -5436,19 +5436,6 @@ mod tests {
         assert!(
             recorded.iter().all(|c| !matches!(c, Call::Cohort(slots) if slots.contains(&1))),
             "media lane 1 must never join a prefill cohort: {recorded:?}"
-        );
-    }
-
-    #[test]
-    fn dsv41_verify_nax_plain_decode_stays_active_at_narrow_widths() {
-        let plan = Plan::C_DS41_VERIFY_NAX;
-        for width in [1, 4, 8, 15, 16, 32] {
-            assert_eq!(lossy_lanes(&vec![plan; width], &vec![false; width]), vec![true; width],
-                       "plain decode width {width}");
-        }
-        assert_eq!(
-            precision::effective_decode_plans_with_nax_guard(&[plan; 4], |_| false),
-            vec![plan; 4],
         );
     }
 

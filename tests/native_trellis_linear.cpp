@@ -163,7 +163,7 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
         const uint64_t before_exact_prefill = gpu::exact_prefill_calls;
         const uint64_t before_nax_rows = gpu::nax_rows_calls;
         const uint64_t before_nax_prefill = gpu::nax_prefill_calls;
-        const auto result = vf::dsv41::decode_linear(weights, xw, "proj", true, false);
+        const auto result = vf::dsv41::decode_linear(weights, xw, "proj", true);
         mx::eval(result);
         if (mx::metal::is_nax_available()) {
             const bool rows_route = (rows <= gpu::nax_tile_rows && gpu::nax_rows_supported(tr)) ||
@@ -198,7 +198,7 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
     for (int rows : prefill_widths) {
         const auto xw = mx::slice(x, {0, 0}, {rows, k});
         const auto prefill = weights.linear(xw, "proj");
-        const auto verify = vf::dsv41::decode_linear(weights, xw, "proj", true, true);
+        const auto verify = vf::dsv41::decode_linear(weights, xw, "proj", true);
         const auto simd = gpu::dense_prefill_exact(tr, xw);
         const auto verify_expected = mx::metal::is_nax_available() && gpu::nax_rows_supported(tr)
             ? gpu::nax_rows(tr, xw) : weights.linear(xw, "proj", true);
@@ -949,7 +949,6 @@ void bench_exact_prefill_2048() {
 void test_trellis_decode_readout() {
     namespace dsv41 = vf::dsv41;
     namespace precision = vf::precision;
-    constexpr auto verify = precision::c_ds41_verify_nax;
     const bool has_nax = mx::metal::is_nax_available();
 
     size_t prewarm_dispatches[2] = {};
@@ -1026,23 +1025,8 @@ void test_trellis_decode_readout() {
             require(gpu::nax_prefill_calls - before_prefill == uint64_t(expect_nax_prefill),
                     "exact decode Trellis NAX prefill hits");
             require(exact.shape() == mx::Shape{rows, n}, "decode readout shape");
-            {
-                const auto before_verify_rows = gpu::nax_rows_calls;
-                const auto before_verify_prefill = gpu::nax_prefill_calls;
-                const auto actual = decode(rows, verify);
-                const auto label = "Trellis head N=" + std::to_string(n) + " M=" + std::to_string(rows) +
-                                   " plan=" + std::to_string(verify);
-                require(gpu::nax_rows_calls - before_verify_rows == uint64_t(expect_nax_rows),
-                        label + " NAX rows hits");
-                require(gpu::nax_prefill_calls - before_verify_prefill == uint64_t(expect_nax_prefill),
-                        label + " NAX prefill hits");
-                require(actual.shape() == exact.shape(), label + " readout shape");
-                for (size_t i = 0; i < actual.size(); ++i) {
-                    const float value = actual.data<float>()[i];
-                    require(std::isfinite(value), label + " requires finite logits");
-                    require(std::bit_cast<uint32_t>(value) == std::bit_cast<uint32_t>(exact.data<float>()[i]),
-                            label + " 0-ULP readout parity");
-                }
+            for (size_t i = 0; i < exact.size(); ++i) {
+                require(std::isfinite(exact.data<float>()[i]), "decode readout must be finite");
             }
         }
     }

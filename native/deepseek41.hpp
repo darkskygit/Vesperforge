@@ -281,8 +281,8 @@ struct CopyBatchBudget {
     int lane_drafts;
 };
 
-constexpr CopyBatchBudget copy_batch_budget(int lanes, bool narrow, vf::precision::Plan target_plan) {
-    if (narrow || target_plan != vf::precision::exact) {
+constexpr CopyBatchBudget copy_batch_budget(int lanes, bool narrow) {
+    if (narrow) {
         return {MIN_COPY_BATCH_ROWS, lanes == 2 ? 3 : 2};
     }
     return {COPY_BATCH_ROWS, 4};
@@ -602,6 +602,5 @@ size_t prewarm_request(const Model& model, bool use_cone, std::optional<EngramTa
                        int dspark_batch_k = 0);
 
 // Compile the narrow sparse attention variants when a session installs the candidate plan.
-size_t prewarm_decode(const Config& cfg, vf::precision::Plan plan);
 
 }  // namespace vf::dsv41

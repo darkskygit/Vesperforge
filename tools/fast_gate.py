@@ -32,14 +32,6 @@ SCHEMA_VERSION = 1
 KL_NEG_TOL = -1e-6
 # Upper limits by zero-based context bucket index in src/precision.rs.
 CONTEXT_BUCKETS = (8192, 16384, 32768, 65536, 262144, None)
-DEEPSEEK_WIDE_ROWS = 16
-DEEPSEEK_MAX_WIDE_ROWS = 32
-DS41_PLAN_NAMES = (
-    "C_DS41_PREFILL",
-    "C_DS41_VERIFY_NAX",
-)
-
-
 def _load_plan_catalog():
     catalog_path = Path(__file__).resolve().with_name("lossy_gate_plans.json")
     plans = json.loads(catalog_path.read_text(encoding="utf-8"))["plans"]
@@ -47,10 +39,6 @@ def _load_plan_catalog():
 
 
 PLAN_CATALOG = _load_plan_catalog()
-DS41_PLAN_BITS = {name: PLAN_CATALOG[name] for name in DS41_PLAN_NAMES}
-DS41_ALL_MASK = sum(DS41_PLAN_BITS.values())
-DS41_DECODE_MASK = DS41_PLAN_BITS["C_DS41_VERIFY_NAX"]
-
 RECEIPT_HELP = """
 Use the scope from plan-matrix. Pass the frozen JSON manifest to both
 plan-matrix and evaluate with --suite. It contains quant_ladder (levels from
@@ -157,19 +145,8 @@ def plan_width_ineligible_reason(plan, width):
         bits = PLAN_CATALOG[plan]
     elif isinstance(plan, str) and re.fullmatch(r"0[xX][0-9a-fA-F]+", plan):
         bits = int(plan, 16)
-    if bits is not None and (bits & DS41_ALL_MASK) != 0:
-        if (bits & ~DS41_ALL_MASK) != 0:
-            return "DeepSeek candidate plan must not include non-DeepSeek bits"
-        if (bits & DS41_DECODE_MASK) == 0:
-            return "prefill-only DeepSeek plan requires a decode acceleration bit"
-        if width > DEEPSEEK_MAX_WIDE_ROWS:
-            return f"DeepSeek batch width must be at most {DEEPSEEK_MAX_WIDE_ROWS}"
-        if (bits & DS41_PLAN_BITS["C_DS41_VERIFY_NAX"]) != 0:
-            if width == 1:
-                return "W = 1 uses exact precision"
-            if width < DEEPSEEK_WIDE_ROWS:
-                return f"C_DS41_VERIFY_NAX requires exact_W >= {DEEPSEEK_WIDE_ROWS}"
-        return None
+    if bits is not None and (bits & PLAN_CATALOG["C_DS41_PREFILL"]) != 0:
+        return "prefill-only DeepSeek plan requires a decode acceleration bit"
     if width == 1:
         return "W = 1 uses exact precision"
     return None

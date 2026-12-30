@@ -549,11 +549,11 @@ void test_grouped_affine_woa_cohort_dispatch() {
             const auto before = affine_gemv::grouped_calls;
             set_env_flag(flag, "0");
             auto stock = attention_output_proj_cohort(input, weights, "attn", cfg, true,
-                                                       std::nullopt, false, grouped_input);
+                                                       std::nullopt, grouped_input);
             require_true(affine_gemv::grouped_calls == before, "ENV=0 must bypass grouped wo_a");
             set_env_flag(flag, nullptr);
             auto fused = attention_output_proj_cohort(input, weights, "attn", cfg, true,
-                                                       std::nullopt, false, grouped_input);
+                                                       std::nullopt, grouped_input);
             require_true(affine_gemv::grouped_calls == before + 1, "grouped wo_a must dispatch once");
             require_bitwise_same(fused, stock, "grouped affine wo_a cohort with wo_b");
         }
@@ -644,8 +644,7 @@ void test_ratio0_ragged_4b_slice_and_nan_isolation() {
                 starts[static_cast<size_t>(i)], 0, sessions[static_cast<size_t>(i)],
                 shared[static_cast<size_t>(i)], empty_w, "l0", inv_freqs);
             o_parts.push_back(attention_run_exact_rows(
-                rows, starts[static_cast<size_t>(i)], cfg, attn_sink, false, true,
-                SparseDecodeNax::disabled));
+                rows, starts[static_cast<size_t>(i)], cfg, attn_sink, false, true));
             off += len;
         }
         return mx::concatenate(o_parts, 0);
@@ -668,7 +667,7 @@ void test_ratio0_ragged_4b_slice_and_nan_isolation() {
         }
         return sparse_attn_split_gpu(
             split_lanes, attn_sink, cfg.swa_main_group_size, cfg.global_kv_group_size,
-            &q_in, nullptr, &inv_freqs, cfg.rope_head_dim, SparseDecodeNax::disabled);
+            &q_in, nullptr, &inv_freqs, cfg.rope_head_dim);
     };
 
     // 1. 4B-sliced heterogeneous W=4 {1,3,5,8} 0-ULP parity
