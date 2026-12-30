@@ -682,7 +682,7 @@ Array h3_vae_packed_swiglu(const Array& uv, int ffn_inner) {
 }
 
 Weights load_h3_vae_weights(const std::filesystem::path& path) {
-    Weights weights;
+    Weights raw;
     for (const auto& shard : collect_vae_shards(path)) {
         auto [tensors, metadata] = mx::load_safetensors(shard.string());
         (void)metadata;
@@ -691,8 +691,133 @@ Weights load_h3_vae_weights(const std::filesystem::path& path) {
             if (name.starts_with("encoder.") || name.starts_with("quant_conv.")) {
                 continue;
             }
-            weights.tensors.emplace(name, std::move(tensor));
+            raw.tensors.emplace(name, std::move(tensor));
         }
+    }
+
+    const bool is_comfy_layout =
+        raw.has("decoder.x_embedder.weight") ||
+        raw.has("decoder.transformer_blocks.0.attn.to_qkv.weight");
+    if (!is_comfy_layout) {
+        return raw;
+    }
+
+    constexpr int kHeadDim = 64;
+    Weights weights;
+    std::vector<Array> derived;
+    auto insert_unique = [&](std::string dst_key, Array value) {
+        if (!weights.tensors.emplace(std::move(dst_key), std::move(value)).second) {
+            throw std::runtime_error("Duplicate H3 VAE weight key after Comfy remap");
+        }
+    };
+
+    for (auto& [name, tensor] : raw.tensors) {
+        if (name == "decoder.mask_token") {
+            continue;
+        }
+        if (name == "decoder.x_embedder.weight") {
+            insert_unique("decoder.proj_in.weight", std::move(tensor));
+            continue;
+        }
+        if (name == "decoder.x_embedder.bias") {
+            insert_unique("decoder.proj_in.bias", std::move(tensor));
+            continue;
+        }
+
+        constexpr std::string_view kBlkPrefix = "decoder.transformer_blocks.";
+        if (name.starts_with(kBlkPrefix)) {
+            const size_t dot = name.find('.', kBlkPrefix.size());
+            if (dot != std::string::npos) {
+                const std::string blk = name.substr(0, dot);
+                const std::string_view suffix = std::string_view(name).substr(dot + 1);
+                if (suffix == "attn.to_qkv.weight" || suffix == "attn.to_qkv.bias") {
+                    const bool is_weight = (suffix == "attn.to_qkv.weight");
+                    const size_t expected_ndim = is_weight ? 2u : 1u;
+                    if (tensor.ndim() != expected_ndim || tensor.shape(0) <= 0 ||
+                        (tensor.shape(0) % 3) != 0) {
+                        throw std::runtime_error("Invalid Comfy H3 VAE to_qkv shape for " + name);
+                    }
+                    const int hidden = tensor.shape(0) / 3;
+                    if (hidden <= 0 || (hidden % kHeadDim) != 0) {
+                        throw std::runtime_error("Comfy H3 VAE to_qkv hidden dim must be a multiple of 64 for " + name);
+                    }
+                    const int num_heads = hidden / kHeadDim;
+                    const std::string tail = is_weight ? ".weight" : ".bias";
+                    Array q(0.0f), k(0.0f), v(0.0f);
+                    if (is_weight) {
+                        const int in_dim = tensor.shape(1);
+                        const Array r = mx::reshape(tensor, {num_heads, 3, kHeadDim, in_dim});
+                        q = mx::contiguous(mx::reshape(
+                            mx::slice(r, {0, 0, 0, 0}, {num_heads, 1, kHeadDim, in_dim}), {hidden, in_dim}));
+                        k = mx::contiguous(mx::reshape(
+                            mx::slice(r, {0, 1, 0, 0}, {num_heads, 2, kHeadDim, in_dim}), {hidden, in_dim}));
+                        v = mx::contiguous(mx::reshape(
+                            mx::slice(r, {0, 2, 0, 0}, {num_heads, 3, kHeadDim, in_dim}), {hidden, in_dim}));
+                    } else {
+                        const Array r = mx::reshape(tensor, {num_heads, 3, kHeadDim});
+                        q = mx::contiguous(mx::reshape(
+                            mx::slice(r, {0, 0, 0}, {num_heads, 1, kHeadDim}), {hidden}));
+                        k = mx::contiguous(mx::reshape(
+                            mx::slice(r, {0, 1, 0}, {num_heads, 2, kHeadDim}), {hidden}));
+                        v = mx::contiguous(mx::reshape(
+                            mx::slice(r, {0, 2, 0}, {num_heads, 3, kHeadDim}), {hidden}));
+                    }
+                    derived.push_back(q);
+                    derived.push_back(k);
+                    derived.push_back(v);
+                    insert_unique(blk + ".attn.to_q" + tail, std::move(q));
+                    insert_unique(blk + ".attn.to_k" + tail, std::move(k));
+                    insert_unique(blk + ".attn.to_v" + tail, std::move(v));
+                    continue;
+                }
+                if (suffix == "attn.to_out.weight") {
+                    insert_unique(blk + ".attn.to_out.0.weight", std::move(tensor));
+                    continue;
+                }
+                if (suffix == "attn.to_out.bias") {
+                    insert_unique(blk + ".attn.to_out.0.bias", std::move(tensor));
+                    continue;
+                }
+                if (suffix == "ff.w1.weight" || suffix == "ff.w1.bias") {
+                    const bool is_weight = (suffix == "ff.w1.weight");
+                    const size_t expected_ndim = is_weight ? 2u : 1u;
+                    if (tensor.ndim() != expected_ndim || tensor.shape(0) <= 0 ||
+                        (tensor.shape(0) % 2) != 0) {
+                        throw std::runtime_error("Invalid Comfy H3 VAE ff.w1 shape for " + name);
+                    }
+                    const int half = tensor.shape(0) / 2;
+                    Array swapped(0.0f);
+                    if (is_weight) {
+                        const int cols = tensor.shape(1);
+                        const Array gate = mx::slice(tensor, {0, 0}, {half, cols});
+                        const Array up = mx::slice(tensor, {half, 0}, {2 * half, cols});
+                        swapped = mx::contiguous(mx::concatenate({up, gate}, 0));
+                    } else {
+                        const Array gate = mx::slice(tensor, {0}, {half});
+                        const Array up = mx::slice(tensor, {half}, {2 * half});
+                        swapped = mx::contiguous(mx::concatenate({up, gate}, 0));
+                    }
+                    derived.push_back(swapped);
+                    insert_unique(
+                        blk + (is_weight ? ".ff.net.0.proj.weight" : ".ff.net.0.proj.bias"),
+                        std::move(swapped));
+                    continue;
+                }
+                if (suffix == "ff.w2.weight") {
+                    insert_unique(blk + ".ff.net.2.weight", std::move(tensor));
+                    continue;
+                }
+                if (suffix == "ff.w2.bias") {
+                    insert_unique(blk + ".ff.net.2.bias", std::move(tensor));
+                    continue;
+                }
+            }
+        }
+        insert_unique(name, std::move(tensor));
+    }
+
+    if (!derived.empty()) {
+        mx::eval(derived);
     }
     return weights;
 }

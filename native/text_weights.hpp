@@ -423,6 +423,9 @@ struct Weights {
     // Prefixes whose .comfy_quant metadata and .weight_scale were validated by
     // prepare_convrot_weights, keyed to the validated .comfy_quant array id.
     std::unordered_map<std::string, uintptr_t> validated_convrot_prefixes;
+    // Embedding prefixes validated as plain non-rotated int8_tensorwise by
+    // prepare_convrot_weights, keyed to the validated .comfy_quant array id.
+    std::unordered_map<std::string, uintptr_t> validated_int8_tensorwise_embeds;
     // Prefixes whose FP8 .comfy_quant metadata was validated by prepare_fp8_weights,
     // keyed to the validated .comfy_quant array id.
     std::unordered_map<std::string, uintptr_t> validated_fp8_prefixes;
@@ -440,6 +443,8 @@ struct Weights {
     std::unordered_map<std::string, uintptr_t> unswizzled_nvfp4_scales;
     // Cached NVFP4 weight_scale_2 scalar validation per prefix, keyed to array id.
     std::unordered_map<std::string, std::pair<uintptr_t, float>> validated_nvfp4_scale2;
+    // Cached NVFP4 AWQ pre_quant_scale validation per prefix, keyed to array id.
+    std::unordered_map<std::string, uintptr_t> validated_nvfp4_pre_quant_scales;
     // Prefixes whose NVFP4 packed weights have already been nibble-swapped from ComfyUI
     // hi_first order to MLX lo_first order, keyed to the swapped weight array id.
     std::unordered_map<std::string, uintptr_t> swapped_nvfp4_weights;

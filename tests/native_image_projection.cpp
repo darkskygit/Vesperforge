@@ -2445,6 +2445,140 @@ void test_fp4_nvfp4_comfy_parity_and_validation() {
         }
         check(prod_ok, "nvfp4_production_shape_n1536_k6144_m1_12_600_bf16_matches_ref");
     }
+
+    // 6. NVFP4 AWQ pre_quant_scale (multiply x * pqs before matmul) + fail-closed validation.
+    {
+        constexpr int M = 6, N = 64, K = 64;
+        const Array wf_arr = mx::random::normal({N, K}, mx::float32, 0.0f, 0.4f, mx::random::key(seed++));
+        mx::eval(wf_arr);
+        std::vector<float> wf(static_cast<size_t>(N) * static_cast<size_t>(K));
+        std::memcpy(wf.data(), wf_arr.data<float>(), wf.size() * sizeof(float));
+        Array w_hi(0), ws_blk(0), w_ref(0.0f);
+        encode_nvfp4_comfy(wf, N, K, 0.02f, w_hi, ws_blk, w_ref);
+
+        const Array pqs_f32 = 0.5f + mx::abs(mx::random::normal({K}, mx::float32, 0.0f, 0.5f, mx::random::key(seed++)));
+        const Array pqs_bf16 = mx::astype(pqs_f32, mx::bfloat16);
+        const Array x = mx::random::normal({M, K}, mx::float32, 0.0f, 0.5f, mx::random::key(seed++));
+        const Array down = mx::random::normal({4, K}, mx::float32, 0.0f, 0.05f, mx::random::key(seed++));
+        const Array up = mx::random::normal({N, 4}, mx::float32, 0.0f, 0.05f, mx::random::key(seed++));
+        const std::vector<LoraBypass> loras{LoraBypass(down, up, 0.5f)};
+
+        Weights w;
+        w.tensors.emplace("awq.weight", w_hi);
+        w.tensors.emplace("awq.weight_scale", ws_blk);
+        w.tensors.emplace("awq.weight_scale_2", Array(0.02f, mx::float32));
+        w.tensors.emplace("awq.pre_quant_scale", pqs_bf16);
+        w.tensors.emplace("awq.comfy_quant", make_comfy_quant_u8(R"({"format": "nvfp4"})"));
+        prepare_fp4_weights(w);
+        finalize_nvfp4_weights(w);
+
+        const Array y_awq = linear_auto(x, w, "awq");
+        const Array y_awq_lora = linear_auto(x, w, "awq", loras);
+        const Array y_ref = mx::matmul(x * mx::astype(pqs_bf16, mx::float32), mx::transpose(w_ref));
+        const Array lora_delta = Array(0.5f, mx::float32) * mx::matmul(mx::matmul(x, mx::transpose(down)), mx::transpose(up));
+        const float diff = max_abs_diff_f32(y_awq, y_ref);
+        const float mag = mx::max(mx::abs(y_ref)).item<float>();
+        const float tol = std::max(1e-3f, 2e-3f * mag);
+        const float lora_diff = max_abs_diff_f32(y_awq_lora, y_awq + lora_delta);
+        if (!(diff <= tol) || !(lora_diff <= 1e-4f)) {
+            std::printf("  [nvfp4 awq fail] diff=%g mag=%g tol=%g lora_diff=%g\n",
+                        diff, mag, tol, lora_diff);
+        }
+        check(diff <= tol && lora_diff <= 1e-4f, "nvfp4_awq_pre_quant_scale_mul_and_unscaled_lora_parity");
+
+        auto rejects = [](auto fn) {
+            try {
+                (void)fn();
+                return false;
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+        };
+        auto make_pqs_case = [&](Array pqs) {
+            Weights wb;
+            wb.tensors.emplace("n.weight", mx::zeros({64, 32}, mx::uint8));
+            wb.tensors.emplace("n.weight_scale", mx::full({128, 4}, uint8_t(0x38), mx::uint8));
+            wb.tensors.emplace("n.weight_scale_2", Array(1.0f, mx::float32));
+            wb.tensors.emplace("n.pre_quant_scale", std::move(pqs));
+            return wb;
+        };
+        std::vector<float> nan_v(K, 1.0f);
+        nan_v[3] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> inf_v(K, 1.0f);
+        inf_v[5] = std::numeric_limits<float>::infinity();
+        Weights w_bad_shape = make_pqs_case(mx::ones({K - 1}, mx::float32));
+        Weights w_bad_rank = make_pqs_case(mx::ones({1, K}, mx::float32));
+        Weights w_bad_dtype = make_pqs_case(mx::ones({K}, mx::int32));
+        Weights w_bad_nan = make_pqs_case(Array(nan_v.data(), {K}, mx::float32));
+        Weights w_bad_inf = make_pqs_case(Array(inf_v.data(), {K}, mx::float32));
+        check(rejects([&] { return prepare_fp4_weights(w_bad_shape); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_bad_rank); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_bad_dtype); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_bad_nan); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_bad_inf); }),
+              "nvfp4_awq_pre_quant_scale_rejects_bad_shape_dtype_nan_inf");
+
+        // Direct linear_auto and post-prepare tamper on MXFP4 with pre_quant_scale must fail closed.
+        Weights w_mxfp4_direct;
+        w_mxfp4_direct.tensors.emplace("m.weight", mx::zeros({64, 32}, mx::uint8));
+        w_mxfp4_direct.tensors.emplace("m.weight_scale", mx::full({64, 2}, uint8_t(127), mx::uint8));
+        w_mxfp4_direct.tensors.emplace("m.pre_quant_scale", mx::ones({64}, mx::float32));
+        Weights w_mxfp4_tamper;
+        w_mxfp4_tamper.tensors.emplace("m.weight", mx::zeros({64, 32}, mx::uint8));
+        w_mxfp4_tamper.tensors.emplace("m.weight_scale", mx::full({64, 2}, uint8_t(127), mx::uint8));
+        w_mxfp4_tamper.tensors.emplace("m.comfy_quant", make_comfy_quant_u8(R"({"format": "mxfp4"})"));
+        prepare_fp4_weights(w_mxfp4_tamper);
+        w_mxfp4_tamper.tensors.emplace("m.pre_quant_scale", mx::ones({64}, mx::float32));
+        const Array x_mx = mx::ones({4, 64}, mx::float32);
+        check(rejects([&] { return linear_auto(x_mx, w_mxfp4_direct, "m"); }) &&
+                  rejects([&] { return linear_auto(x_mx, w_mxfp4_tamper, "m"); }),
+              "mxfp4_runtime_rejects_pre_quant_scale_direct_and_post_prepare");
+    }
+
+    // 7. Plain int8_tensorwise embed_tokens (no H256 rotation) + non-embed fail-closed rejection.
+    {
+        constexpr int V = 16, D = 96; // D not divisible by 256 to prove H256 is bypassed.
+        const Array w_i8 = mx::astype(mx::random::randint(-127, 128, {V, D}, mx::int32, mx::random::key(seed++)), mx::int8);
+        const Array sc_row = 0.01f + mx::abs(mx::random::normal({V}, mx::float32, 0.0f, 0.02f, mx::random::key(seed++)));
+        const Array cq_plain = make_comfy_quant_u8(R"({"format": "int8_tensorwise"})");
+        const std::vector<uint32_t> ids_v{0u, 5u, 15u, 2u};
+        const Array ids(ids_v.data(), {4}, mx::uint32);
+
+        Weights w_row;
+        w_row.tensors.emplace("model.embed_tokens.weight", w_i8);
+        w_row.tensors.emplace("model.embed_tokens.weight_scale", sc_row);
+        w_row.tensors.emplace("model.embed_tokens.comfy_quant", cq_plain);
+        const int n_prep = prepare_convrot_weights(w_row);
+        const bool flags_ok = is_int8_tensorwise_embed(w_row, "model.embed_tokens") &&
+                              !is_int8_convrot_layer(w_row, "model.embed_tokens");
+        const Array got_row = take_dequant_embed_i8(w_row, "model.embed_tokens", ids, mx::float32);
+        const Array ref_row = mx::astype(mx::take(w_i8, ids, 0), mx::float32) *
+                              mx::expand_dims(mx::take(sc_row, ids, 0), -1);
+
+        Weights w_scalar;
+        w_scalar.tensors.emplace("embed_tokens.weight", w_i8);
+        w_scalar.tensors.emplace("embed_tokens.weight_scale", Array(0.025f, mx::float32));
+        w_scalar.tensors.emplace("embed_tokens.comfy_quant", cq_plain);
+        prepare_convrot_weights(w_scalar);
+        const Array got_sc = take_dequant_embed_i8(w_scalar, "embed_tokens", ids, mx::float32);
+        const Array ref_sc = mx::astype(mx::take(w_i8, ids, 0), mx::float32) * Array(0.025f, mx::float32);
+
+        bool linear_rejected = false;
+        try {
+            Weights w_bad_lin;
+            w_bad_lin.tensors.emplace("layers.0.self_attn.q_proj.weight", mx::zeros({64, 256}, mx::int8));
+            w_bad_lin.tensors.emplace("layers.0.self_attn.q_proj.weight_scale", mx::ones({64}, mx::float32));
+            w_bad_lin.tensors.emplace("layers.0.self_attn.q_proj.comfy_quant", cq_plain);
+            (void)prepare_convrot_weights(w_bad_lin);
+        } catch (const std::runtime_error&) {
+            linear_rejected = true;
+        }
+        check(n_prep == 1 && flags_ok &&
+                  bit_equal_f32(got_row, ref_row) &&
+                  bit_equal_f32(got_sc, ref_sc) &&
+                  linear_rejected,
+              "int8_tensorwise_plain_embed_scalar_per_row_and_non_embed_fail_closed");
+    }
 }
 
 } // namespace

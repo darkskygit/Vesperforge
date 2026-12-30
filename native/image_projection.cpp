@@ -1633,6 +1633,9 @@ void validate_fp4_comfy_quant_if_present(const Weights& w, const std::string& pr
 }
 
 void ensure_fp4_comfy_quant_valid(const Weights& w, const std::string& prefix, StorageKind kind) {
+    if (kind == StorageKind::Mxfp4 && w.has(prefix + ".pre_quant_scale")) {
+        throw std::runtime_error("Unsupported pre_quant_scale on MXFP4 layer " + prefix);
+    }
     const std::string cq_key = prefix + ".comfy_quant";
     if (!w.has(cq_key)) {
         return;
@@ -1689,6 +1692,140 @@ float parse_nvfp4_scale2(const Array& s2, const std::string& key_ctx) {
     return val;
 }
 
+void ensure_nvfp4_pre_quant_scale_valid(const Array& pqs, int k, const std::string& key_ctx) {
+    const auto dt = pqs.dtype();
+    if (dt != mx::bfloat16 && dt != mx::float16 && dt != mx::float32) {
+        throw std::runtime_error("NVFP4 pre_quant_scale must be bfloat16, float16, or float32 for " + key_ctx);
+    }
+    if (pqs.ndim() != 1 || pqs.shape(0) != k) {
+        throw std::runtime_error("NVFP4 pre_quant_scale must have 1D shape [K] for " + key_ctx);
+    }
+    const Array ok = mx::all(mx::isfinite(pqs));
+    mx::eval(ok);
+    if (!ok.item<bool>()) {
+        throw std::runtime_error("NVFP4 pre_quant_scale must be finite for " + key_ctx);
+    }
+}
+
+bool is_embed_tokens_prefix(std::string_view prefix) {
+    return prefix == "embed_tokens" || prefix.ends_with(".embed_tokens");
+}
+
+// Parses an int8 .comfy_quant UTF-8 uint8 tensor. Returns true when convrot
+// (H_256) is enabled, or false for plain non-rotated int8_tensorwise when
+// allow_plain_tensorwise is true. Throws std::runtime_error otherwise.
+bool parse_int8_comfy_quant_kind(const Array& comfy_quant_u8, const std::string& key_ctx,
+                                 bool allow_plain_tensorwise) {
+    if (comfy_quant_u8.dtype() != mx::uint8 || comfy_quant_u8.ndim() != 1 ||
+        comfy_quant_u8.size() == 0) {
+        throw std::runtime_error("Invalid .comfy_quant tensor dtype/shape for " + key_ctx);
+    }
+    Array host_owner(0);
+    std::string_view sv;
+    if (comfy_quant_u8.flags().row_contiguous && comfy_quant_u8.is_available()) {
+        sv = std::string_view(
+            reinterpret_cast<const char*>(comfy_quant_u8.data<uint8_t>()),
+            comfy_quant_u8.size());
+    } else {
+        host_owner = mx::contiguous(comfy_quant_u8);
+        mx::eval(host_owner);
+        sv = std::string_view(
+            reinterpret_cast<const char*>(host_owner.data<uint8_t>()),
+            host_owner.size());
+    }
+
+    size_t pos = 0;
+    skip_ws(sv, pos);
+    if (pos >= sv.size() || sv[pos] != '{') {
+        throw std::runtime_error("Malformed .comfy_quant JSON for " + key_ctx + ": " + std::string(sv));
+    }
+    ++pos;
+    skip_ws(sv, pos);
+
+    bool seen_format = false;
+    bool seen_convrot = false;
+    bool seen_groupsize = false;
+    bool seen_per_row = false;
+    std::string format_val;
+    bool convrot_val = false;
+    int groupsize_val = 0;
+    bool per_row_val = true;
+
+    bool closed = false;
+    bool first = true;
+    while (pos < sv.size()) {
+        skip_ws(sv, pos);
+        if (pos < sv.size() && sv[pos] == '}') {
+            ++pos;
+            closed = true;
+            break;
+        }
+        if (!first) {
+            if (pos >= sv.size() || sv[pos] != ',') {
+                throw std::runtime_error("Malformed .comfy_quant JSON for " + key_ctx + ": " + std::string(sv));
+            }
+            ++pos;
+        }
+        first = false;
+
+        std::string key;
+        if (!parse_json_string(sv, pos, key)) {
+            throw std::runtime_error("Malformed .comfy_quant key for " + key_ctx + ": " + std::string(sv));
+        }
+        skip_ws(sv, pos);
+        if (pos >= sv.size() || sv[pos] != ':') {
+            throw std::runtime_error("Malformed .comfy_quant colon for " + key_ctx + ": " + std::string(sv));
+        }
+        ++pos;
+
+        if (key == "format") {
+            if (seen_format || !parse_json_string(sv, pos, format_val)) {
+                throw std::runtime_error("Invalid .comfy_quant format for " + key_ctx + ": " + std::string(sv));
+            }
+            seen_format = true;
+        } else if (key == "convrot") {
+            if (seen_convrot || !parse_json_bool(sv, pos, convrot_val)) {
+                throw std::runtime_error("Invalid .comfy_quant convrot for " + key_ctx + ": " + std::string(sv));
+            }
+            seen_convrot = true;
+        } else if (key == "convrot_groupsize") {
+            if (seen_groupsize || !parse_json_int(sv, pos, groupsize_val)) {
+                throw std::runtime_error("Invalid .comfy_quant convrot_groupsize for " + key_ctx + ": " + std::string(sv));
+            }
+            seen_groupsize = true;
+        } else if (key == "per_row") {
+            if (seen_per_row || !parse_json_bool(sv, pos, per_row_val)) {
+                throw std::runtime_error("Invalid .comfy_quant per_row for " + key_ctx + ": " + std::string(sv));
+            }
+            seen_per_row = true;
+        } else {
+            throw std::runtime_error("Unsupported .comfy_quant key '" + key + "' for " + key_ctx);
+        }
+    }
+
+    if (!closed) {
+        throw std::runtime_error("Unterminated .comfy_quant JSON for " + key_ctx + ": " + std::string(sv));
+    }
+
+    skip_ws(sv, pos);
+    if (pos != sv.size()) {
+        throw std::runtime_error("Trailing content in .comfy_quant JSON for " + key_ctx + ": " + std::string(sv));
+    }
+    if (!seen_format || format_val != "int8_tensorwise") {
+        throw std::runtime_error("Unsupported .comfy_quant spec for " + key_ctx + ": " + std::string(sv));
+    }
+    if (seen_convrot && convrot_val) {
+        if (!seen_groupsize || groupsize_val != 256 || (seen_per_row && !per_row_val)) {
+            throw std::runtime_error("Unsupported .comfy_quant spec for " + key_ctx + ": " + std::string(sv));
+        }
+        return true;
+    }
+    if (!allow_plain_tensorwise || seen_groupsize) {
+        throw std::runtime_error("Unsupported .comfy_quant spec for " + key_ctx + ": " + std::string(sv));
+    }
+    return false;
+}
+
 Array linear_nvfp4_high_prec(const Array& x, const Weights& w,
                              const std::string& prefix,
                              std::span<const LoraBypass> loras) {
@@ -1703,6 +1840,18 @@ Array linear_nvfp4_high_prec(const Array& x, const Weights& w,
     const int k_blocks = k / 16;
     if (x.ndim() < 1 || x.shape(-1) != k) {
         throw std::runtime_error("linear_nvfp4 input shape mismatch for " + prefix);
+    }
+    Array x_in = x;
+    const std::string pqs_key = prefix + ".pre_quant_scale";
+    if (w.has(pqs_key)) {
+        const auto& pqs = w.get(pqs_key);
+        const auto pqs_it = w.validated_nvfp4_pre_quant_scales.find(prefix);
+        const bool pqs_valid =
+            (pqs_it != w.validated_nvfp4_pre_quant_scales.end() && pqs_it->second == pqs.id());
+        if (!pqs_valid) {
+            ensure_nvfp4_pre_quant_scale_valid(pqs, k, prefix);
+        }
+        x_in = x_in * (pqs.dtype() == x_in.dtype() ? pqs : mx::astype(pqs, x_in.dtype()));
     }
     const size_t rows_sz = x.size() / static_cast<size_t>(k);
     if (rows_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
@@ -1756,7 +1905,7 @@ Array linear_nvfp4_high_prec(const Array& x, const Weights& w,
 
     Array y(0.0f);
     if (mx::default_device() == mx::Device::gpu && !fp4_ref_enabled() && (k % 32) == 0) {
-        Array x_2d = mx::reshape(x, {rows, k});
+        Array x_2d = mx::reshape(x_in, {rows, k});
         if (x_2d.dtype() == mx::float16) {
             x_2d = mx::astype(x_2d, mx::bfloat16);
         }
@@ -1766,7 +1915,7 @@ Array linear_nvfp4_high_prec(const Array& x, const Weights& w,
         y = mx::quantized_matmul(x_2d, w_u32, ws_c, std::nullopt, true, 16, 4, "nvfp4");
         y = (y.dtype() == mx::float32 ? y : mx::astype(y, mx::float32)) * Array(s2_val, mx::float32);
     } else {
-        const Array x_2d = mx::reshape(x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32), {rows, k});
+        const Array x_2d = mx::reshape(x_in.dtype() == mx::float32 ? x_in : mx::astype(x_in, mx::float32), {rows, k});
         const Array w_f32 = decode_fp4_e2m1fn_array(w_lo);
         const Array ws_f32 = decode_fp8_e4m3fn_array(ws_u8);
         const Array w_deq = mx::reshape(
@@ -1958,101 +2107,7 @@ bool w8a8_nax_available(mx::Device device) {
 }
 
 ConvRotSpec parse_comfy_quant(const Array& comfy_quant_u8, const std::string& key_ctx) {
-    if (comfy_quant_u8.dtype() != mx::uint8 || comfy_quant_u8.ndim() != 1 ||
-        comfy_quant_u8.size() == 0) {
-        throw std::runtime_error("Invalid .comfy_quant tensor dtype/shape for " + key_ctx);
-    }
-    Array host_owner(0);
-    std::string_view sv;
-    if (comfy_quant_u8.flags().row_contiguous && comfy_quant_u8.is_available()) {
-        sv = std::string_view(
-            reinterpret_cast<const char*>(comfy_quant_u8.data<uint8_t>()),
-            comfy_quant_u8.size());
-    } else {
-        host_owner = mx::contiguous(comfy_quant_u8);
-        mx::eval(host_owner);
-        sv = std::string_view(
-            reinterpret_cast<const char*>(host_owner.data<uint8_t>()),
-            host_owner.size());
-    }
-
-    size_t pos = 0;
-    skip_ws(sv, pos);
-    if (pos >= sv.size() || sv[pos] != '{') {
-        throw std::runtime_error("Malformed .comfy_quant JSON for " + key_ctx + ": " + std::string(sv));
-    }
-    ++pos;
-    skip_ws(sv, pos);
-
-    bool seen_format = false;
-    bool seen_convrot = false;
-    bool seen_groupsize = false;
-    bool seen_per_row = false;
-    std::string format_val;
-    bool convrot_val = false;
-    int groupsize_val = 0;
-    bool per_row_val = true;
-
-    bool first = true;
-    while (pos < sv.size()) {
-        skip_ws(sv, pos);
-        if (pos < sv.size() && sv[pos] == '}') {
-            ++pos;
-            break;
-        }
-        if (!first) {
-            if (pos >= sv.size() || sv[pos] != ',') {
-                throw std::runtime_error("Malformed .comfy_quant JSON for " + key_ctx + ": " + std::string(sv));
-            }
-            ++pos;
-        }
-        first = false;
-
-        std::string key;
-        if (!parse_json_string(sv, pos, key)) {
-            throw std::runtime_error("Malformed .comfy_quant key for " + key_ctx + ": " + std::string(sv));
-        }
-        skip_ws(sv, pos);
-        if (pos >= sv.size() || sv[pos] != ':') {
-            throw std::runtime_error("Malformed .comfy_quant colon for " + key_ctx + ": " + std::string(sv));
-        }
-        ++pos;
-
-        if (key == "format") {
-            if (seen_format || !parse_json_string(sv, pos, format_val)) {
-                throw std::runtime_error("Invalid .comfy_quant format for " + key_ctx + ": " + std::string(sv));
-            }
-            seen_format = true;
-        } else if (key == "convrot") {
-            if (seen_convrot || !parse_json_bool(sv, pos, convrot_val)) {
-                throw std::runtime_error("Invalid .comfy_quant convrot for " + key_ctx + ": " + std::string(sv));
-            }
-            seen_convrot = true;
-        } else if (key == "convrot_groupsize") {
-            if (seen_groupsize || !parse_json_int(sv, pos, groupsize_val)) {
-                throw std::runtime_error("Invalid .comfy_quant convrot_groupsize for " + key_ctx + ": " + std::string(sv));
-            }
-            seen_groupsize = true;
-        } else if (key == "per_row") {
-            if (seen_per_row || !parse_json_bool(sv, pos, per_row_val)) {
-                throw std::runtime_error("Invalid .comfy_quant per_row for " + key_ctx + ": " + std::string(sv));
-            }
-            seen_per_row = true;
-        } else {
-            throw std::runtime_error("Unsupported .comfy_quant key '" + key + "' for " + key_ctx);
-        }
-    }
-
-    skip_ws(sv, pos);
-    if (pos != sv.size()) {
-        throw std::runtime_error("Trailing content in .comfy_quant JSON for " + key_ctx + ": " + std::string(sv));
-    }
-    if (!seen_format || format_val != "int8_tensorwise" ||
-        !seen_convrot || !convrot_val ||
-        !seen_groupsize || groupsize_val != 256 ||
-        (seen_per_row && !per_row_val)) {
-        throw std::runtime_error("Unsupported .comfy_quant spec for " + key_ctx + ": " + std::string(sv));
-    }
+    (void)parse_int8_comfy_quant_kind(comfy_quant_u8, key_ctx, false);
     return ConvRotSpec{256};
 }
 
@@ -2082,7 +2137,44 @@ Array normalize_weight_scale(const Array& raw_scale, int out_features, const std
 
 bool is_int8_convrot_layer(const Weights& w, const std::string& prefix) {
     const std::string wkey = prefix + ".weight";
-    return w.has(wkey) && w.get(wkey).dtype() == mx::int8 && w.has(prefix + ".comfy_quant");
+    const std::string cq_key = prefix + ".comfy_quant";
+    if (!w.has(wkey) || w.get(wkey).dtype() != mx::int8 || !w.has(cq_key)) {
+        return false;
+    }
+    if (is_embed_tokens_prefix(prefix)) {
+        const auto& cq = w.get(cq_key);
+        if (auto it = w.validated_convrot_prefixes.find(prefix);
+            it != w.validated_convrot_prefixes.end() && it->second == cq.id()) {
+            return true;
+        }
+        if (auto it = w.validated_int8_tensorwise_embeds.find(prefix);
+            it != w.validated_int8_tensorwise_embeds.end() && it->second == cq.id()) {
+            return false;
+        }
+        return parse_int8_comfy_quant_kind(cq, prefix, true);
+    }
+    return true;
+}
+
+bool is_int8_tensorwise_embed(const Weights& w, const std::string& prefix) {
+    if (!is_embed_tokens_prefix(prefix)) {
+        return false;
+    }
+    const std::string wkey = prefix + ".weight";
+    const std::string cq_key = prefix + ".comfy_quant";
+    if (!w.has(wkey) || w.get(wkey).dtype() != mx::int8 || !w.has(cq_key)) {
+        return false;
+    }
+    const auto& cq = w.get(cq_key);
+    if (auto it = w.validated_int8_tensorwise_embeds.find(prefix);
+        it != w.validated_int8_tensorwise_embeds.end() && it->second == cq.id()) {
+        return true;
+    }
+    if (auto it = w.validated_convrot_prefixes.find(prefix);
+        it != w.validated_convrot_prefixes.end() && it->second == cq.id()) {
+        return false;
+    }
+    return !parse_int8_comfy_quant_kind(cq, prefix, true);
 }
 
 StorageKind classify_layer(const Weights& w, const std::string& prefix) {
@@ -2217,6 +2309,7 @@ int logical_in_features(const Weights& w, const std::string& prefix) {
 
 int prepare_convrot_weights(Weights& w) {
     w.validated_convrot_prefixes.clear();
+    w.validated_int8_tensorwise_embeds.clear();
     std::vector<std::string> prefixes;
     std::vector<Array> cq_batch;
     for (const auto& [key, tensor] : w.tensors) {
@@ -2229,11 +2322,11 @@ int prepare_convrot_weights(Weights& w) {
                 throw std::runtime_error("Orphan or non-int8 .comfy_quant tensor for " + prefix);
             }
             const auto& wt = w.get(prefix + ".weight");
-            if (wt.ndim() != 2 || wt.shape(1) <= 0 || (wt.shape(1) % 256) != 0) {
-                throw std::runtime_error("Invalid int8_convrot weight shape for " + prefix);
+            if (wt.ndim() != 2 || wt.shape(0) <= 0 || wt.shape(1) <= 0) {
+                throw std::runtime_error("Invalid int8 weight shape for " + prefix);
             }
             if (!w.has(prefix + ".weight_scale")) {
-                throw std::runtime_error("Missing .weight_scale for int8_convrot layer " + prefix);
+                throw std::runtime_error("Missing .weight_scale for int8 layer " + prefix);
             }
             prefixes.push_back(prefix);
             if (!tensor.flags().row_contiguous || !tensor.is_available()) {
@@ -2254,22 +2347,46 @@ int prepare_convrot_weights(Weights& w) {
     }
     std::vector<Array> scale_batch;
     scale_batch.reserve(prefixes.size());
+    std::vector<std::pair<std::string, Array>> plain_embed_scale_checks;
     for (const auto& prefix : prefixes) {
         const auto& cq = w.get(prefix + ".comfy_quant");
-        parse_comfy_quant(cq, prefix);
-        w.validated_convrot_prefixes.insert_or_assign(prefix, cq.id());
-        const int n = w.get(prefix + ".weight").shape(0);
+        const bool allow_plain = is_embed_tokens_prefix(prefix);
+        const bool is_convrot = parse_int8_comfy_quant_kind(cq, prefix, allow_plain);
+        const auto& wt = w.get(prefix + ".weight");
+        if (is_convrot) {
+            if ((wt.shape(1) % 256) != 0) {
+                throw std::runtime_error("Invalid int8_convrot weight shape for " + prefix);
+            }
+            w.validated_convrot_prefixes.insert_or_assign(prefix, cq.id());
+        } else {
+            w.validated_int8_tensorwise_embeds.insert_or_assign(prefix, cq.id());
+        }
+        const int n = wt.shape(0);
         const auto& raw_scale = w.get(prefix + ".weight_scale");
+        Array norm(0.0f);
         if (raw_scale.dtype() == mx::float32 && raw_scale.ndim() == 1 && raw_scale.shape(0) == n &&
             raw_scale.flags().row_contiguous && raw_scale.is_available()) {
-            continue;
+            norm = raw_scale;
+        } else {
+            norm = mx::contiguous(normalize_weight_scale(raw_scale, n, prefix));
+            scale_batch.push_back(norm);
+            w.tensors.insert_or_assign(prefix + ".weight_scale", norm);
         }
-        Array norm = mx::contiguous(normalize_weight_scale(raw_scale, n, prefix));
-        scale_batch.push_back(norm);
-        w.tensors.insert_or_assign(prefix + ".weight_scale", std::move(norm));
+        if (!is_convrot) {
+            Array valid = mx::all(mx::logical_and(
+                mx::isfinite(norm), mx::greater_equal(norm, Array(0.0f, mx::float32))));
+            scale_batch.push_back(valid);
+            plain_embed_scale_checks.emplace_back(prefix, std::move(valid));
+        }
     }
     if (!scale_batch.empty()) {
         mx::eval(scale_batch);
+    }
+    for (const auto& [prefix, valid] : plain_embed_scale_checks) {
+        if (!valid.item<bool>()) {
+            w.validated_int8_tensorwise_embeds.erase(prefix);
+            throw std::runtime_error("int8_tensorwise embed weight_scale must be finite and non-negative for " + prefix);
+        }
     }
     return static_cast<int>(prefixes.size());
 }
@@ -2360,6 +2477,7 @@ int prepare_fp4_weights(Weights& w) {
     w.validated_fp4_prefixes.clear();
     w.validated_fp4_scales.clear();
     w.validated_nvfp4_scale2.clear();
+    w.validated_nvfp4_pre_quant_scales.clear();
     std::vector<std::pair<std::string, StorageKind>> layers;
     std::vector<Array> cq_batch;
     for (const auto& [key, tensor] : w.tensors) {
@@ -2389,6 +2507,7 @@ int prepare_fp4_weights(Weights& w) {
     std::vector<Array> eval_batch;
     std::vector<std::tuple<std::string, StorageKind, uintptr_t, Array>> scale_checks;
     std::vector<std::pair<std::string, Array>> scale2_checks;
+    std::vector<std::tuple<std::string, uintptr_t, Array>> pqs_checks;
     scale_checks.reserve(layers.size());
 
     for (const auto& [prefix, kind] : layers) {
@@ -2401,6 +2520,9 @@ int prepare_fp4_weights(Weights& w) {
         const auto& raw_s1 = w.get(skey);
         Array s1 = raw_s1;
         if (kind == StorageKind::Mxfp4) {
+            if (w.has(prefix + ".pre_quant_scale")) {
+                throw std::runtime_error("Unsupported pre_quant_scale on MXFP4 layer " + prefix);
+            }
             if (!s1.flags().row_contiguous || !s1.is_available()) {
                 s1 = mx::contiguous(s1);
                 eval_batch.push_back(s1);
@@ -2412,6 +2534,7 @@ int prepare_fp4_weights(Weights& w) {
         } else {
             const auto& wt = w.get(prefix + ".weight");
             const int n = wt.shape(0);
+            const int k = wt.shape(1) * 2;
             const int k_blocks = wt.shape(1) / 8;
             const auto uit = w.unswizzled_nvfp4_scales.find(prefix);
             const bool already_unswizzled =
@@ -2442,6 +2565,26 @@ int prepare_fp4_weights(Weights& w) {
                 eval_batch.push_back(s2);
             }
             scale2_checks.emplace_back(prefix, std::move(s2));
+
+            const std::string pqs_key = prefix + ".pre_quant_scale";
+            if (w.has(pqs_key)) {
+                Array pqs = w.get(pqs_key);
+                const auto pdt = pqs.dtype();
+                if (pdt != mx::bfloat16 && pdt != mx::float16 && pdt != mx::float32) {
+                    throw std::runtime_error("NVFP4 pre_quant_scale must be bfloat16, float16, or float32 for " + prefix);
+                }
+                if (pqs.ndim() != 1 || pqs.shape(0) != k) {
+                    throw std::runtime_error("NVFP4 pre_quant_scale must have 1D shape [K] for " + prefix);
+                }
+                if (!pqs.flags().row_contiguous || !pqs.is_available()) {
+                    pqs = mx::contiguous(pqs);
+                    eval_batch.push_back(pqs);
+                    w.tensors.insert_or_assign(pqs_key, pqs);
+                }
+                Array pqs_ok = mx::all(mx::isfinite(pqs));
+                eval_batch.push_back(pqs_ok);
+                pqs_checks.emplace_back(prefix, pqs.id(), std::move(pqs_ok));
+            }
         }
     }
 
@@ -2466,6 +2609,12 @@ int prepare_fp4_weights(Weights& w) {
         }
         pending_s2.emplace_back(prefix, s2.id(), val);
     }
+    for (const auto& [prefix, pqs_id, ok] : pqs_checks) {
+        (void)pqs_id;
+        if (!ok.item<bool>()) {
+            throw std::runtime_error("NVFP4 pre_quant_scale must be finite for " + prefix);
+        }
+    }
     for (const auto& [prefix, kind, s1_id, ok] : scale_checks) {
         (void)kind;
         (void)ok;
@@ -2473,6 +2622,10 @@ int prepare_fp4_weights(Weights& w) {
     }
     for (const auto& [prefix, s2_id, val] : pending_s2) {
         w.validated_nvfp4_scale2.insert_or_assign(prefix, std::make_pair(s2_id, val));
+    }
+    for (const auto& [prefix, pqs_id, ok] : pqs_checks) {
+        (void)ok;
+        w.validated_nvfp4_pre_quant_scales.insert_or_assign(prefix, pqs_id);
     }
     return static_cast<int>(layers.size());
 }
@@ -3060,6 +3213,34 @@ Array take_dequant_embed_h256(const Weights& w, const std::string& prefix,
     const Array deq = mx::astype(rows_i8, mx::float32) * mx::expand_dims(rows_sc, -1);
     const Array unrot = apply_conference_h256(deq);
     return unrot.dtype() == out_dtype ? unrot : mx::astype(unrot, out_dtype);
+}
+
+Array take_dequant_embed_i8(const Weights& w, const std::string& prefix,
+                            const Array& token_ids, mx::Dtype out_dtype) {
+    if (!is_embed_tokens_prefix(prefix)) {
+        throw std::runtime_error("take_dequant_embed_i8 only supports embed_tokens, got " + prefix);
+    }
+    const auto& wt = w.get(prefix + ".weight");
+    if (wt.dtype() != mx::int8 || wt.ndim() != 2 || wt.shape(0) <= 0 || wt.shape(1) <= 0) {
+        throw std::runtime_error("Expected 2D int8 embedding table at " + prefix);
+    }
+    const auto& cq = w.get(prefix + ".comfy_quant");
+    auto it = w.validated_int8_tensorwise_embeds.find(prefix);
+    if (it == w.validated_int8_tensorwise_embeds.end() || it->second != cq.id()) {
+        if (parse_int8_comfy_quant_kind(cq, prefix, true)) {
+            throw std::runtime_error("Expected plain int8_tensorwise (non-convrot) embedding at " + prefix);
+        }
+    }
+    const int n = wt.shape(0);
+    const auto& sc = w.get(prefix + ".weight_scale");
+    const Array norm_sc =
+        (sc.dtype() == mx::float32 && sc.ndim() == 1 && sc.shape(0) == n)
+            ? sc
+            : normalize_weight_scale(sc, n, prefix);
+    const Array rows_i8 = mx::take(wt, token_ids, 0);
+    const Array rows_sc = mx::take(norm_sc, token_ids, 0);
+    const Array deq = mx::astype(rows_i8, mx::float32) * mx::expand_dims(rows_sc, -1);
+    return deq.dtype() == out_dtype ? deq : mx::astype(deq, out_dtype);
 }
 
 Array linear_w8a8(const RotatedQuantActivation& qx, const Weights& w,

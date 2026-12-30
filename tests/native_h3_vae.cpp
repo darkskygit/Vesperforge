@@ -24,10 +24,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <numbers>
 #include <optional>
 #include <set>
 #include <string>
+#include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace vf::h3 {
@@ -1035,6 +1038,141 @@ void test_h3_vae_tile_batch_0ulp_hits_and_peak() {
     }
 }
 
+void test_comfy_fp16_vae_remap_0_ulp() {
+    // 2-layer H3 VAE with production [H=16, D=64] attention head layout (hidden=1024)
+    // in float16, verifying exact 0-ULP parity between Comfy and Diffusers safetensors.
+    H3VaeConfig cfg{
+        .num_layers = 2,
+        .hidden_size = 1024,
+        .num_heads = 16,
+        .head_dim = 64,
+        .ffn_mult = 2,
+        .latent_channels = 24,
+        .patch_pixels = 4,
+        .num_registers = 4,
+        .tile_px = 64,
+        .overlap_px = 16,
+    };
+    const int d = cfg.hidden_size;
+    const int h = cfg.num_heads;
+    const int hd = cfg.head_dim;
+    const int ffn_inner = d * cfg.ffn_mult;
+    const int out_dim = 3 * cfg.patch_pixels * cfg.patch_pixels;
+
+    uint32_t seed = 6700;
+    auto synth_f16 = [&](mx::Shape shape, float scale = 0.05f) {
+        return mx::astype(synth_f32(std::move(shape), seed++, scale), mx::float16);
+    };
+
+    std::unordered_map<std::string, Array> diffusers_tensors;
+    std::unordered_map<std::string, Array> comfy_tensors;
+    auto put_both = [&](const std::string& key, const Array& t) {
+        diffusers_tensors.emplace(key, t);
+        comfy_tensors.emplace(key, t);
+    };
+
+    const Array proj_in_w = synth_f16({d, cfg.latent_channels});
+    const Array proj_in_b = synth_f16({d}, 0.01f);
+    diffusers_tensors.emplace("decoder.proj_in.weight", proj_in_w);
+    diffusers_tensors.emplace("decoder.proj_in.bias", proj_in_b);
+    comfy_tensors.emplace("decoder.x_embedder.weight", proj_in_w);
+    comfy_tensors.emplace("decoder.x_embedder.bias", proj_in_b);
+    comfy_tensors.emplace("decoder.mask_token", synth_f16({1, 1, d}, 0.1f));
+    comfy_tensors.emplace("encoder.unused.weight", synth_f16({4, 4}, 0.1f));
+
+    put_both("decoder.register_tokens", synth_f16({1, cfg.num_registers, d}, 0.1f));
+    put_both("decoder.norm_out.weight", mx::astype(1.0f + synth_f32({d}, seed++, 0.02f), mx::float16));
+    put_both("decoder.norm_out.bias", synth_f16({d}, 0.01f));
+    put_both("decoder.proj_out.weight", synth_f16({out_dim, d}));
+    put_both("decoder.proj_out.bias", synth_f16({out_dim}, 0.01f));
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string b = "decoder.transformer_blocks." + std::to_string(i);
+        put_both(b + ".norm1.weight", mx::astype(1.0f + synth_f32({d}, seed++, 0.02f), mx::float16));
+        put_both(b + ".scale1", mx::astype(0.5f + synth_f32({d}, seed++, 0.05f), mx::float16));
+        put_both(b + ".norm2.weight", mx::astype(1.0f + synth_f32({d}, seed++, 0.02f), mx::float16));
+        put_both(b + ".scale2", mx::astype(0.5f + synth_f32({d}, seed++, 0.05f), mx::float16));
+
+        // Build head-interleaved [H=16, 3, D=64, ...] Comfy to_qkv from distinct Q, K, V.
+        const Array qw = synth_f16({d, d});
+        const Array kw = synth_f16({d, d});
+        const Array vw = synth_f16({d, d});
+        const Array qb = synth_f16({d}, 0.01f);
+        const Array kb = synth_f16({d}, 0.01f);
+        const Array vb = synth_f16({d}, 0.01f);
+        diffusers_tensors.emplace(b + ".attn.to_q.weight", qw);
+        diffusers_tensors.emplace(b + ".attn.to_k.weight", kw);
+        diffusers_tensors.emplace(b + ".attn.to_v.weight", vw);
+        diffusers_tensors.emplace(b + ".attn.to_q.bias", qb);
+        diffusers_tensors.emplace(b + ".attn.to_k.bias", kb);
+        diffusers_tensors.emplace(b + ".attn.to_v.bias", vb);
+
+        const Array qkv_w = mx::reshape(
+            mx::stack({mx::reshape(qw, {h, hd, d}),
+                       mx::reshape(kw, {h, hd, d}),
+                       mx::reshape(vw, {h, hd, d})}, 1),
+            {3 * d, d});
+        const Array qkv_b = mx::reshape(
+            mx::stack({mx::reshape(qb, {h, hd}),
+                       mx::reshape(kb, {h, hd}),
+                       mx::reshape(vb, {h, hd})}, 1),
+            {3 * d});
+        comfy_tensors.emplace(b + ".attn.to_qkv.weight", qkv_w);
+        comfy_tensors.emplace(b + ".attn.to_qkv.bias", qkv_b);
+
+        const Array out_w = synth_f16({d, d});
+        const Array out_b = synth_f16({d}, 0.01f);
+        diffusers_tensors.emplace(b + ".attn.to_out.0.weight", out_w);
+        diffusers_tensors.emplace(b + ".attn.to_out.0.bias", out_b);
+        comfy_tensors.emplace(b + ".attn.to_out.weight", out_w);
+        comfy_tensors.emplace(b + ".attn.to_out.bias", out_b);
+
+        // Diffusers ff.net.0.proj is [up, gate]; Comfy ff.w1 is [gate, up].
+        const Array up_w = synth_f16({ffn_inner, d});
+        const Array gate_w = synth_f16({ffn_inner, d});
+        const Array up_b = synth_f16({ffn_inner}, 0.01f);
+        const Array gate_b = synth_f16({ffn_inner}, 0.01f);
+        diffusers_tensors.emplace(b + ".ff.net.0.proj.weight", mx::concatenate({up_w, gate_w}, 0));
+        diffusers_tensors.emplace(b + ".ff.net.0.proj.bias", mx::concatenate({up_b, gate_b}, 0));
+        comfy_tensors.emplace(b + ".ff.w1.weight", mx::concatenate({gate_w, up_w}, 0));
+        comfy_tensors.emplace(b + ".ff.w1.bias", mx::concatenate({gate_b, up_b}, 0));
+
+        const Array w2_w = synth_f16({d, ffn_inner});
+        const Array w2_b = synth_f16({d}, 0.01f);
+        diffusers_tensors.emplace(b + ".ff.net.2.weight", w2_w);
+        diffusers_tensors.emplace(b + ".ff.net.2.bias", w2_b);
+        comfy_tensors.emplace(b + ".ff.w2.weight", w2_w);
+        comfy_tensors.emplace(b + ".ff.w2.bias", w2_b);
+    }
+
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / ("vf_h3_comfy_vae_" + std::to_string(getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    const std::filesystem::path diff_path = tmp_dir / "diffusers_fp16.safetensors";
+    const std::filesystem::path comfy_path = tmp_dir / "comfy_fp16.safetensors";
+    mx::save_safetensors(diff_path.string(), diffusers_tensors, {});
+    mx::save_safetensors(comfy_path.string(), comfy_tensors, {});
+
+    const Weights w_diff = load_h3_vae_weights(diff_path);
+    const Weights w_comfy = load_h3_vae_weights(comfy_path);
+    check(!w_comfy.has("decoder.mask_token") && !w_comfy.has("encoder.unused.weight") &&
+              w_comfy.has("decoder.proj_in.weight") &&
+              w_comfy.has("decoder.transformer_blocks.0.attn.to_q.weight") &&
+              w_comfy.has("decoder.transformer_blocks.0.ff.net.0.proj.weight"),
+          "comfy_fp16_vae_keys_remapped_and_mask_token_dropped");
+
+    const Array lat = synth_f32({1, cfg.latent_channels, 4, 4}, seed++, 0.6f);
+    mx::eval(lat);
+    const Array out_diff = h3_vae_decode(w_diff, lat, cfg);
+    const Array out_comfy = h3_vae_decode(w_comfy, lat, cfg);
+    mx::eval(out_diff, out_comfy);
+    check(all_finite(out_comfy) && bit_equal_f32(out_comfy, out_diff),
+          "comfy_fp16_vae_decode_0_ulp_matches_diffusers");
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
 } // namespace
 
 int main() {
@@ -1044,5 +1182,6 @@ int main() {
     test_h3_vae_fused_qk_rope_and_swiglu_guards();
     test_h3_vae_fused_residual_0ulp_and_guards();
     test_h3_vae_tile_batch_0ulp_hits_and_peak();
+    test_comfy_fp16_vae_remap_0_ulp();
     return failures == 0 ? 0 : 1;
 }

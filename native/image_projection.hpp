@@ -73,8 +73,12 @@ ConvRotSpec parse_comfy_quant(const Array& comfy_quant_u8, const std::string& ke
 Array normalize_weight_scale(const Array& raw_scale, int out_features, const std::string& key_ctx);
 
 // Returns true when `w` contains an int8_convrot layer at `prefix`
-// (`prefix + ".weight"` is int8 and `prefix + ".comfy_quant"` exists).
+// (`prefix + ".weight"` is int8 and `prefix + ".comfy_quant"` specifies convrot).
 bool is_int8_convrot_layer(const Weights& w, const std::string& prefix);
+
+// Returns true when `w` contains a plain non-rotated int8_tensorwise embedding
+// table at `prefix` (only supported for `embed_tokens`).
+bool is_int8_tensorwise_embed(const Weights& w, const std::string& prefix);
 
 // Classifies the weight storage kind at `prefix` (Dense, Int8ConvRot, Fp8Scaled,
 // Fp8PerRow, Fp8Block128, Mxfp4, or Nvfp4). Throws std::runtime_error on malformed metadata.
@@ -168,6 +172,12 @@ bool w8a8_nax_available(mx::Device device = mx::Device::gpu);
 // without dequantizing the full vocabulary table.
 Array take_dequant_embed_h256(const Weights& w, const std::string& prefix,
                               const Array& token_ids, mx::Dtype out_dtype);
+
+// Dequantizes selected token rows [L] from a plain non-rotated int8_tensorwise
+// `embed_tokens` table via `take(weight, ids, 0) * take(scale, ids, 0)`,
+// returning out_dtype [L, D] without H_256 rotation.
+Array take_dequant_embed_i8(const Weights& w, const std::string& prefix,
+                            const Array& token_ids, mx::Dtype out_dtype);
 
 // Dynamically quantizes activation `x` per row to OCP FP8 E4M3FN using
 // `absmax / 448.0f` with RNE rounding. Propagates NaN/Inf to x_scale = NaN.

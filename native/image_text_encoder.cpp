@@ -387,6 +387,11 @@ Weights load_qwen3_weights(const std::filesystem::path& path, int keep_layers, b
         }
     }
     vf::image_proj::prepare_convrot_weights(weights);
+    vf::image_proj::prepare_fp4_weights(weights);
+    if (vf::image_proj::finalize_nvfp4_weights(weights) > 0) {
+        mx::synchronize();
+        mx::clear_cache();
+    }
     return weights;
 }
 
@@ -469,6 +474,13 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
                 w.get(root + "layers.0.input_layernorm.weight"));
         }
         x = vf::image_proj::take_dequant_embed_h256(w, embed_prefix, token_arr, embed_dtype);
+    } else if (vf::image_proj::is_int8_tensorwise_embed(w, embed_prefix)) {
+        mx::Dtype embed_dtype = mx::bfloat16;
+        if (cfg.num_layers > 0 && w.has(root + "layers.0.input_layernorm.weight")) {
+            embed_dtype = vf::image_proj::infer_activation_dtype(
+                w.get(root + "layers.0.input_layernorm.weight"));
+        }
+        x = vf::image_proj::take_dequant_embed_i8(w, embed_prefix, token_arr, embed_dtype);
     } else {
         x = w.embedding(token_arr, embed_prefix);
     }

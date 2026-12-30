@@ -127,23 +127,87 @@ pub fn resolve_h3_paths(
     }
 }
 
+/// Official 24-channel `latents_mean` from `MiniMax-H3-Image` `vae_diffusers/config.json`.
+pub const H3_OFFICIAL_LATENTS_MEAN: [f32; 24] = [
+    0.858_090_34,
+    -0.960_659_15,
+    1.066_164,
+    -0.509_032_55,
+    -0.272_758_2,
+    -1.367_541_4,
+    -0.255_325_5,
+    -0.269_075_54,
+    -0.537_684_1,
+    -0.046_409_73,
+    0.665_737_03,
+    0.196_901_28,
+    -0.546_060_8,
+    -0.403_534_2,
+    -0.236_830_25,
+    0.259_284_53,
+    -0.301_339_45,
+    0.211_341_99,
+    -1.120_684_9,
+    0.358_193_34,
+    -0.042_251_438,
+    0.260_483,
+    0.228_640_93,
+    0.705_603_2,
+];
+
+/// Official 24-channel `latents_std` from `MiniMax-H3-Image` `vae_diffusers/config.json`.
+pub const H3_OFFICIAL_LATENTS_STD: [f32; 24] = [
+    1.222_377_4,
+    1.276_726_4,
+    1.683_177_5,
+    1.754_945_5,
+    1.563_621_6,
+    2.194_143_5,
+    0.965_313_8,
+    1.056_988_6,
+    0.841_948_9,
+    0.772_995_3,
+    1.895_593_8,
+    0.946_841_84,
+    0.799_680_95,
+    0.449_889,
+    0.719_74,
+    0.693_629_3,
+    2.961_095,
+    2.769_42,
+    3.049_618_5,
+    2.108_805_4,
+    3.276_226_3,
+    3.162_735_7,
+    2.281_681_3,
+    2.612_784_4,
+];
+
 #[derive(Deserialize)]
 struct VaeConfigStats {
     latents_mean: Option<Vec<f32>>,
     latents_std: Option<Vec<f32>>,
 }
 
-/// Reads required 24-channel `latents_mean` and `latents_std` from
-/// `vae_diffusers/config.json`. Fails closed when missing or invalid.
+/// Reads 24-channel `latents_mean` and `latents_std` from `config.json`.
+/// When `vae_path` is a single file with no sibling `config.json`, falls back
+/// to the official 24-channel `MiniMax-H3-Image` statistics. Directory paths
+/// and present `config.json` files are strictly validated fail-closed.
 pub fn load_vae_latent_stats(vae_path: &Path) -> Result<([f32; 24], [f32; 24])> {
+    let is_single_file = vae_path.is_file();
     let config_path = if vae_path.is_dir() {
         vae_path.join("config.json")
-    } else {
+    } else if is_single_file {
         vae_path
             .parent()
             .ok_or("VAE path has no parent directory for config.json")?
             .join("config.json")
+    } else {
+        return Err(format!("Missing H3 VAE path {}", vae_path.display()).into());
     };
+    if is_single_file && matches!(fs::symlink_metadata(&config_path), Err(err) if err.kind() == io::ErrorKind::NotFound) {
+        return Ok((H3_OFFICIAL_LATENTS_MEAN, H3_OFFICIAL_LATENTS_STD));
+    }
     let text = read_small_json(&config_path)
         .ok_or_else(|| format!("Missing or unreadable H3 VAE config {}", config_path.display()))?;
     let parsed: VaeConfigStats = serde_json::from_str(&text)?;
@@ -819,6 +883,39 @@ mod tests {
         let (loaded_mean, loaded_std) = load_vae_latent_stats(&paths.vae).unwrap();
         assert!((loaded_mean[5] - 0.5).abs() < 1e-6);
         assert!((loaded_std[4] - 1.2).abs() < 1e-6);
+
+        // Single-file Comfy VAE without sibling config.json falls back to official 24-ch stats.
+        let single_dir = tmp.join("comfy_single_vae");
+        fs::create_dir_all(&single_dir).unwrap();
+        let single_vae = single_dir.join("h3_vae_fp16.safetensors");
+        fs::write(&single_vae, b"placeholder").unwrap();
+        let (fb_mean, fb_std) = load_vae_latent_stats(&single_vae).unwrap();
+        assert_eq!(fb_mean, H3_OFFICIAL_LATENTS_MEAN);
+        assert_eq!(fb_std, H3_OFFICIAL_LATENTS_STD);
+
+        // Single-file VAE with a sibling config.json still reads and validates that config.json.
+        fs::write(
+            single_dir.join("config.json"),
+            serde_json::json!({"latents_mean": mean, "latents_std": std}).to_string(),
+        )
+        .unwrap();
+        let (override_mean, override_std) = load_vae_latent_stats(&single_vae).unwrap();
+        assert!((override_mean[5] - 0.5).abs() < 1e-6);
+        assert!((override_std[4] - 1.2).abs() < 1e-6);
+
+        // Invalid sibling config.json next to a single-file VAE must fail closed.
+        fs::write(single_dir.join("config.json"), r#"{"latents_mean": [0.0]}"#).unwrap();
+        assert!(load_vae_latent_stats(&single_vae).is_err());
+
+        // Dangling symlink config.json next to a single-file VAE must fail closed, not fall back.
+        let _ = fs::remove_file(single_dir.join("config.json"));
+        std::os::unix::fs::symlink(
+            single_dir.join("missing.json"),
+            single_dir.join("config.json"),
+        )
+        .unwrap();
+        assert!(load_vae_latent_stats(&single_vae).is_err());
+
         let _ = fs::remove_dir_all(&tmp);
 
         // Passing a .safetensors file path to --transformer must never read its contents.

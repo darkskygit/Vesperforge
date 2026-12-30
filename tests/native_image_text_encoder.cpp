@@ -8,6 +8,7 @@
 
 #include "image_text_encoder.hpp"
 #include "image_projection.hpp"
+#include "metal41_nax.hpp"
 
 #include <mlx/primitives.h>
 
@@ -1222,6 +1223,266 @@ void test_qk_norm_mrope_pack_0_ulp_and_guards() {
     }
 }
 
+void test_nvfp4_awq_and_int8_tensorwise_embed_safetensors() {
+    const Qwen3TextConfig cfg{
+        .num_layers = 2,
+        .hidden_size = 64,
+        .num_heads = 2,
+        .num_kv_heads = 1,
+        .head_dim = 32,
+        .rms_eps = 1e-6f,
+        .rope_theta = 1000000.0f,
+        .mrope_section = {6, 5, 5},
+        .apply_final_norm = true,
+    };
+    const int vocab = 24;
+    const int d = cfg.hidden_size;
+    const int ffn = 128;
+    const std::string root = "model.";
+
+    auto make_cq = [](std::string_view json) {
+        std::vector<uint8_t> bytes(json.size());
+        std::memcpy(bytes.data(), json.data(), json.size());
+        return Array(bytes.data(), {static_cast<int>(bytes.size())}, mx::uint8);
+    };
+    auto to_blocked = [](const std::vector<uint8_t>& logical, int n, int k_blocks) {
+        const int n_pad = ((n + 127) / 128) * 128;
+        const int k_pad = ((k_blocks + 3) / 4) * 4;
+        std::vector<uint8_t> blocked(static_cast<size_t>(n_pad) * static_cast<size_t>(k_pad), 0u);
+        const int n_col_blocks = k_pad / 4;
+        for (int r = 0; r < n; ++r) {
+            const int rb = r / 128;
+            const int in_rb = r % 128;
+            const int d3 = in_rb / 32;
+            const int d2 = in_rb % 32;
+            for (int c = 0; c < k_blocks; ++c) {
+                const int cb = c / 4;
+                const int d4 = c % 4;
+                const size_t dst = ((((static_cast<size_t>(rb) * static_cast<size_t>(n_col_blocks) +
+                                       static_cast<size_t>(cb)) * 32u + static_cast<size_t>(d2)) * 4u +
+                                     static_cast<size_t>(d3)) * 4u + static_cast<size_t>(d4));
+                blocked[dst] = logical[static_cast<size_t>(r) * static_cast<size_t>(k_blocks) + static_cast<size_t>(c)];
+            }
+        }
+        return blocked;
+    };
+
+    uint32_t seed = 9100;
+    std::unordered_map<std::string, Array> tensors;
+    Weights ref_w;
+
+    auto add_nvfp4_layer = [&](const std::string& prefix, int n, int k, bool with_pqs) {
+        const Array wf_arr = mx::random::normal({n, k}, mx::float32, 0.0f, 0.08f, mx::random::key(seed++));
+        mx::eval(wf_arr);
+        std::vector<float> wf(static_cast<size_t>(n) * static_cast<size_t>(k));
+        std::memcpy(wf.data(), wf_arr.data<float>(), wf.size() * sizeof(float));
+        const int k_blocks = k / 16;
+        const int n_pad = ((n + 127) / 128) * 128;
+        const int k_pad = ((k_blocks + 3) / 4) * 4;
+        const float s2 = 0.002f;
+        std::vector<uint8_t> packed(static_cast<size_t>(n) * static_cast<size_t>(k / 2), 0u);
+        std::vector<uint8_t> logical_s(static_cast<size_t>(n) * static_cast<size_t>(k_blocks), 0u);
+        std::vector<float> deq(static_cast<size_t>(n) * static_cast<size_t>(k), 0.0f);
+        for (int r = 0; r < n; ++r) {
+            for (int kb = 0; kb < k_blocks; ++kb) {
+                float amax = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    amax = std::fmax(amax, std::fabs(wf[static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(kb * 16 + j)]));
+                }
+                uint8_t sb = 1u;
+                float s_f32 = 0.0f;
+                if (amax > 0.0f) {
+                    const float target = std::fmin(amax / (6.0f * s2), 448.0f);
+                    sb = vf::metal41::encode_fp8_e4m3fn(target);
+                    if (sb == 0u) sb = 1u;
+                    if (sb > 0x7Eu) sb = 0x7Eu;
+                    s_f32 = vf::metal41::decode_fp8_e4m3fn(sb);
+                }
+                logical_s[static_cast<size_t>(r) * static_cast<size_t>(k_blocks) + static_cast<size_t>(kb)] = sb;
+                const float inv = (s_f32 > 0.0f) ? (1.0f / (s_f32 * s2)) : 0.0f;
+                for (int j = 0; j < 16; j += 2) {
+                    const size_t i0 = static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(kb * 16 + j);
+                    const uint8_t n0 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0] * inv) : 0u;
+                    const uint8_t n1 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0 + 1] * inv) : 0u;
+                    packed[static_cast<size_t>(r) * static_cast<size_t>(k / 2) + static_cast<size_t>(kb * 8 + j / 2)] =
+                        static_cast<uint8_t>(((n0 & 0x0Fu) << 4) | (n1 & 0x0Fu));
+                    deq[i0] = vf::metal41::decode_fp4_e2m1fn(n0) * s_f32 * s2;
+                    deq[i0 + 1] = vf::metal41::decode_fp4_e2m1fn(n1) * s_f32 * s2;
+                }
+            }
+        }
+        const auto blocked = to_blocked(logical_s, n, k_blocks);
+        tensors.emplace(prefix + ".weight", Array(packed.data(), {n, k / 2}, mx::uint8));
+        tensors.emplace(prefix + ".weight_scale", Array(blocked.data(), {n_pad, k_pad}, mx::uint8));
+        tensors.emplace(prefix + ".weight_scale_2", Array(s2, mx::float32));
+        tensors.emplace(prefix + ".comfy_quant", make_cq(R"({"format": "nvfp4", "group_size": 16})"));
+        Array w_deq(deq.data(), {n, k}, mx::float32);
+        if (with_pqs) {
+            const Array pqs = mx::astype(
+                0.5f + mx::abs(mx::random::normal({k}, mx::float32, 0.0f, 0.4f, mx::random::key(seed++))),
+                mx::bfloat16);
+            tensors.emplace(prefix + ".pre_quant_scale", pqs);
+            ref_w.tensors.emplace(prefix + ".weight", w_deq * mx::astype(pqs, mx::float32));
+        } else {
+            ref_w.tensors.emplace(prefix + ".weight", w_deq);
+        }
+    };
+
+    // Plain int8_tensorwise embed_tokens (no convrot).
+    const Array emb_i8 = mx::astype(
+        mx::random::randint(-127, 128, {vocab, d}, mx::int32, mx::random::key(seed++)), mx::int8);
+    const Array emb_sc = 0.01f + mx::abs(mx::random::normal({vocab}, mx::float32, 0.0f, 0.01f, mx::random::key(seed++)));
+    tensors.emplace(root + "embed_tokens.weight", emb_i8);
+    tensors.emplace(root + "embed_tokens.weight_scale", emb_sc);
+    tensors.emplace(root + "embed_tokens.comfy_quant", make_cq(R"({"format": "int8_tensorwise"})"));
+    ref_w.tensors.emplace(root + "embed_tokens.weight",
+                          mx::astype(emb_i8, mx::float32) * mx::expand_dims(emb_sc, -1));
+
+    // Use float32 layernorms so activation dtype is float32 for tight <1e-3 parity check.
+    auto synth_norm_f32 = [&](int dim) {
+        return 1.0f + mx::random::normal({dim}, mx::float32, 0.0f, 0.05f, mx::random::key(seed++));
+    };
+    const Array final_norm = synth_norm_f32(d);
+    tensors.emplace(root + "norm.weight", final_norm);
+    ref_w.tensors.emplace(root + "norm.weight", final_norm);
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string l = root + "layers." + std::to_string(i);
+        const Array ln1 = synth_norm_f32(d);
+        const Array ln2 = synth_norm_f32(d);
+        const Array qn = synth_norm_f32(cfg.head_dim);
+        const Array kn = synth_norm_f32(cfg.head_dim);
+        tensors.emplace(l + ".input_layernorm.weight", ln1);
+        tensors.emplace(l + ".post_attention_layernorm.weight", ln2);
+        tensors.emplace(l + ".self_attn.q_norm.weight", qn);
+        tensors.emplace(l + ".self_attn.k_norm.weight", kn);
+        ref_w.tensors.emplace(l + ".input_layernorm.weight", ln1);
+        ref_w.tensors.emplace(l + ".post_attention_layernorm.weight", ln2);
+        ref_w.tensors.emplace(l + ".self_attn.q_norm.weight", qn);
+        ref_w.tensors.emplace(l + ".self_attn.k_norm.weight", kn);
+
+        add_nvfp4_layer(l + ".self_attn.q_proj", cfg.num_heads * cfg.head_dim, d, false);
+        add_nvfp4_layer(l + ".self_attn.k_proj", cfg.num_kv_heads * cfg.head_dim, d, false);
+        add_nvfp4_layer(l + ".self_attn.v_proj", cfg.num_kv_heads * cfg.head_dim, d, false);
+        add_nvfp4_layer(l + ".self_attn.o_proj", d, cfg.num_heads * cfg.head_dim, true);
+        add_nvfp4_layer(l + ".mlp.gate_proj", ffn, d, false);
+        add_nvfp4_layer(l + ".mlp.up_proj", ffn, d, false);
+        add_nvfp4_layer(l + ".mlp.down_proj", d, ffn, true);
+    }
+
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / ("vf_qwen3_nvfp4_awq_" + std::to_string(getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    const std::filesystem::path sf_path = tmp_dir / "model.safetensors";
+    mx::save_safetensors(sf_path.string(), tensors, {});
+
+    const Weights loaded = load_qwen3_weights(sf_path, cfg.num_layers, true);
+    const std::vector<uint32_t> tokens{1u, 7u, 13u, 4u, 20u};
+    const int rows = static_cast<int>(tokens.size());
+    const Array p = mx::arange(rows, mx::int32);
+    const Array pos = mx::stack({p, p, p}, 1);
+    const std::vector<int> tap_ids{0, 1, 2};
+    const auto got_taps = encode_qwen3_taps(loaded, tokens, pos, tap_ids, cfg);
+    const auto ref_taps = encode_qwen3_taps(ref_w, tokens, pos, tap_ids, cfg);
+    for (size_t i = 0; i < tap_ids.size(); ++i) {
+        mx::eval(got_taps[i], ref_taps[i]);
+    }
+    const float emb_diff = mx::max(mx::abs(got_taps[0] - ref_taps[0])).item<float>();
+    const float l1_diff = mx::max(mx::abs(got_taps[1] - ref_taps[1])).item<float>();
+    const float l2_diff = mx::max(mx::abs(got_taps[2] - ref_taps[2])).item<float>();
+
+    std::vector<Array> got_ref_taps;
+    {
+        const char* prev = std::getenv("VESPERFORGE_FP4_REF");
+        std::optional<std::string> saved = prev ? std::optional<std::string>(prev) : std::nullopt;
+        setenv("VESPERFORGE_FP4_REF", "1", 1);
+        got_ref_taps = encode_qwen3_taps(loaded, tokens, pos, tap_ids, cfg);
+        for (auto& t : got_ref_taps) {
+            mx::eval(t);
+        }
+        if (saved.has_value()) {
+            setenv("VESPERFORGE_FP4_REF", saved->c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_FP4_REF");
+        }
+    }
+    const float ref_emb_diff = mx::max(mx::abs(got_ref_taps[0] - ref_taps[0])).item<float>();
+    const float ref_l1_diff = mx::max(mx::abs(got_ref_taps[1] - ref_taps[1])).item<float>();
+    const float ref_l2_diff = mx::max(mx::abs(got_ref_taps[2] - ref_taps[2])).item<float>();
+    if (!(emb_diff == 0.0f && l1_diff < 5e-3f && l2_diff < 5e-3f &&
+          ref_emb_diff == 0.0f && ref_l1_diff < 1e-3f && ref_l2_diff < 1e-3f)) {
+        std::printf("  [qwen3 nvfp4 awq] gpu=(%g,%g,%g) ref=(%g,%g,%g)\n",
+                    emb_diff, l1_diff, l2_diff, ref_emb_diff, ref_l1_diff, ref_l2_diff);
+    }
+    check(emb_diff == 0.0f && l1_diff < 5e-3f && l2_diff < 5e-3f &&
+              ref_emb_diff == 0.0f && ref_l1_diff < 1e-3f && ref_l2_diff < 1e-3f,
+          "qwen3_2l_nvfp4_awq_pqs_and_int8_tensorwise_embed_safetensors_parity");
+
+    // Fail-closed checks via load_qwen3_weights: bad pre_quant_scale (shape/NaN/Inf)
+    // and plain int8_tensorwise on a non-embedding linear layer.
+    auto load_rejects = [&](const std::string& fname, std::unordered_map<std::string, Array> bad_tensors) {
+        const auto bad_path = tmp_dir / fname;
+        mx::save_safetensors(bad_path.string(), bad_tensors, {});
+        try {
+            (void)load_qwen3_weights(bad_path, cfg.num_layers, true);
+            return false;
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+    };
+    {
+        auto bad_shape = tensors;
+        bad_shape.insert_or_assign(root + "layers.0.self_attn.o_proj.pre_quant_scale",
+                                   mx::ones({d - 1}, mx::float32));
+        auto bad_nan = tensors;
+        std::vector<float> nan_v(static_cast<size_t>(ffn), 1.0f);
+        nan_v[0] = std::numeric_limits<float>::quiet_NaN();
+        bad_nan.insert_or_assign(root + "layers.0.mlp.down_proj.pre_quant_scale",
+                                 Array(nan_v.data(), {ffn}, mx::float32));
+        auto bad_inf = tensors;
+        std::vector<float> inf_v(static_cast<size_t>(ffn), 1.0f);
+        inf_v[1] = std::numeric_limits<float>::infinity();
+        bad_inf.insert_or_assign(root + "layers.0.mlp.down_proj.pre_quant_scale",
+                                 Array(inf_v.data(), {ffn}, mx::float32));
+        auto bad_plain_linear = tensors;
+        bad_plain_linear.erase(root + "layers.0.self_attn.q_proj.weight_scale_2");
+        bad_plain_linear.insert_or_assign(root + "layers.0.self_attn.q_proj.weight",
+                                          mx::zeros({d, d}, mx::int8));
+        bad_plain_linear.insert_or_assign(root + "layers.0.self_attn.q_proj.weight_scale",
+                                          mx::ones({d}, mx::float32));
+        bad_plain_linear.insert_or_assign(root + "layers.0.self_attn.q_proj.comfy_quant",
+                                          make_cq(R"({"format": "int8_tensorwise"})"));
+        auto bad_trunc_cq = tensors;
+        bad_trunc_cq.insert_or_assign(root + "embed_tokens.comfy_quant",
+                                      make_cq(R"json({"format":"int8_tensorwise")json"));
+        check(load_rejects("bad_pqs_shape.safetensors", std::move(bad_shape)) &&
+                  load_rejects("bad_pqs_nan.safetensors", std::move(bad_nan)) &&
+                  load_rejects("bad_pqs_inf.safetensors", std::move(bad_inf)) &&
+                  load_rejects("bad_plain_linear.safetensors", std::move(bad_plain_linear)) &&
+                  load_rejects("bad_trunc_cq.safetensors", std::move(bad_trunc_cq)),
+              "qwen3_load_rejects_bad_pqs_trunc_cq_and_non_embed_plain_int8_tensorwise");
+
+        // Plain int8_tensorwise embed_tokens with [V, 1] weight_scale and BF16 layernorm activation.
+        auto bf16_tensors = tensors;
+        bf16_tensors.insert_or_assign(root + "embed_tokens.weight_scale", mx::reshape(emb_sc, {vocab, 1}));
+        bf16_tensors.insert_or_assign(root + "layers.0.input_layernorm.weight",
+                                      mx::astype(tensors.at(root + "layers.0.input_layernorm.weight"), mx::bfloat16));
+        const auto bf16_path = tmp_dir / "bf16_col_scale.safetensors";
+        mx::save_safetensors(bf16_path.string(), bf16_tensors, {});
+        const Weights loaded_bf16 = load_qwen3_weights(bf16_path, cfg.num_layers, true);
+        const std::vector<int> tap0{0};
+        const Array emb_bf16 = encode_qwen3_taps(loaded_bf16, tokens, pos, tap0, cfg).front();
+        const Array emb_bf16_ref = mx::astype(ref_taps[0], mx::bfloat16);
+        mx::eval(emb_bf16, emb_bf16_ref);
+        check(emb_bf16.dtype() == mx::bfloat16 &&
+                  mx::array_equal(mx::view(emb_bf16, mx::uint16), mx::view(emb_bf16_ref, mx::uint16)).item<bool>(),
+              "qwen3_plain_int8_embed_col_scale_bf16_0_ulp");
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
 } // namespace
 
 int main() {
@@ -1236,5 +1497,6 @@ int main() {
     test_sharded_index_and_traversal_guard();
     test_multitap_and_expanded_q_0_ulp();
     test_int8_convrot_embed_and_layers_parity();
+    test_nvfp4_awq_and_int8_tensorwise_embed_safetensors();
     return failures == 0 ? 0 : 1;
 }
