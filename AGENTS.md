@@ -59,7 +59,7 @@ The complete manual lives in `docs/`. Read the relevant section before changing 
 - `--precision exact` (`Plan::EXACT`) is bit-exact across widths and runs.
   A fused kernel enters the default path only after `tests/native_*.cpp` shows
   `0 ULP` against the stock MLX graph, subject to the named tolerance exceptions below.
-- Approved reference-tolerance exceptions: QSA sparse prefill attention, MOSS-Image BF16 block projections, Ling-3.2 fused Metal kernels (`C_BAILING_PREFILL`), ERNIE-5.5 prefill (`C_ERNIE55_PREFILL`), DeepSeek-V4.1 sparse prefill (`C_DS41_PREFILL`), affine NAX decode projections (`C_VERIFY_NAX_QMV`), and NAX BF16 decode SDPA for Qwen3.8-27B and Inkling-2 (`C_VERIFY_NAX_SDPA`).
+- Approved reference-tolerance exceptions: QSA sparse prefill attention, MOSS-Image BF16 block projections, Ling-3.2 fused Metal kernels (`C_BAILING_PREFILL`), ERNIE-5.5 prefill (`C_ERNIE55_PREFILL`), DeepSeek-V4.1 sparse prefill (`C_DS41_PREFILL`), affine NAX decode projections (`C_VERIFY_NAX_QMV`), NAX BF16 decode SDPA for Qwen3.8-27B and Inkling-2 (`C_VERIFY_NAX_SDPA`), and fused hyperconnection decode projections (`native/flash_hc_v2.hpp`).
 - See [precision plans and certification](docs/architecture.md#4-transactional-state-precision-plans-and-memory-residency)
   for the scope of each exception.
 - Rust parses the plan in `src/precision.rs` and passes it per FFI call. Never latch it in
