@@ -104,12 +104,27 @@ pub fn detect_image_checkpoint(
     .unwrap_or(ImageModelKind::MossImage)
 }
 
-/// Resolved component paths for a Diffusers `MiniMax-H3-Image` checkpoint.
+/// Resolved component paths for a Diffusers or Comfy single-file `MiniMax-H3-Image` checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct H3CheckpointPaths {
     pub text_encoder: PathBuf,
     pub transformer: PathBuf,
     pub vae: PathBuf,
     pub tokenizer: PathBuf,
+}
+
+fn has_h3_diffusers_layout(model_root: &Path, transformer: Option<&Path>) -> bool {
+    if transformer.is_some_and(Path::is_dir) {
+        return true;
+    }
+    if model_root.join("transformer_diffusers").is_dir() {
+        return true;
+    }
+    model_root.is_dir()
+        && (model_root.join("modular_model_index.json").is_file()
+            || model_root.join("model_index.json").is_file())
+        && !model_root.join("diffusion_models").is_dir()
+        && !model_root.join("split_files/diffusion_models").is_dir()
 }
 
 pub fn resolve_h3_paths(
@@ -118,13 +133,111 @@ pub fn resolve_h3_paths(
     text_encoder: Option<PathBuf>,
     vae: Option<PathBuf>,
     tokenizer: Option<PathBuf>,
-) -> H3CheckpointPaths {
-    H3CheckpointPaths {
-        text_encoder: text_encoder.unwrap_or_else(|| model_root.join("text_encoder")),
-        transformer: transformer.unwrap_or_else(|| model_root.join("transformer_diffusers")),
-        vae: vae.unwrap_or_else(|| model_root.join("vae_diffusers")),
-        tokenizer: tokenizer.unwrap_or_else(|| model_root.join("tokenizer/tokenizer.json")),
+) -> std::result::Result<H3CheckpointPaths, String> {
+    let force_single_file =
+        model_root.is_file() || transformer.as_deref().is_some_and(Path::is_file);
+    let is_diffusers = !force_single_file
+        && (model_root.is_dir() || transformer.as_deref().is_some_and(Path::is_dir))
+        && has_h3_diffusers_layout(model_root, transformer.as_deref());
+
+    if is_diffusers {
+        let diffusers_root: PathBuf =
+            if model_root.is_dir() && has_h3_diffusers_layout(model_root, None) {
+                model_root.to_path_buf()
+            } else if let Some(tf_parent) = transformer
+                .as_deref()
+                .filter(|p| p.is_dir())
+                .and_then(Path::parent)
+            {
+                tf_parent.to_path_buf()
+            } else {
+                model_root.to_path_buf()
+            };
+        let tf_path = transformer.unwrap_or_else(|| diffusers_root.join("transformer_diffusers"));
+        let te_path = text_encoder.unwrap_or_else(|| diffusers_root.join("text_encoder"));
+        let vae_path = vae.unwrap_or_else(|| diffusers_root.join("vae_diffusers"));
+        let tok_path = match tokenizer {
+            Some(path) if path.is_dir() => path.join("tokenizer.json"),
+            Some(path) => path,
+            None => diffusers_root.join("tokenizer/tokenizer.json"),
+        };
+        crate::image_manifest::check_h3_component_weights_supported(
+            &tf_path, &te_path, &vae_path,
+        )?;
+        return Ok(H3CheckpointPaths {
+            text_encoder: te_path,
+            transformer: tf_path,
+            vae: vae_path,
+            tokenizer: tok_path,
+        });
     }
+
+    if !model_root.exists() && transformer.is_none() {
+        return Err(format!(
+            "MiniMax-H3-Image checkpoint path does not exist: {}",
+            model_root.display()
+        ));
+    }
+
+    let search_roots =
+        crate::image_manifest::comfy_search_roots(model_root, transformer.as_deref());
+
+    let tf_path = match transformer {
+        Some(path) => path,
+        None if model_root.is_file() => model_root.to_path_buf(),
+        None => crate::image_manifest::find_h3_transformer(&search_roots)?,
+    };
+    if !tf_path.is_file() {
+        return Err(format!(
+            "Missing MiniMax-H3-Image transformer file: {}",
+            tf_path.display()
+        ));
+    }
+    if !crate::image_manifest::is_h3_safetensors(&tf_path) {
+        return Err(format!(
+            "Safetensors file is not a MiniMax-H3-Image checkpoint: {}",
+            tf_path.display()
+        ));
+    }
+    crate::image_manifest::check_h3_dit_weight_supported(&tf_path)?;
+
+    let te_path = match text_encoder {
+        Some(path) => {
+            if !path.is_file() && !path.is_dir() {
+                return Err(format!(
+                    "Missing MiniMax-H3-Image text encoder path: {}",
+                    path.display()
+                ));
+            }
+            path
+        }
+        None => crate::image_manifest::find_h3_text_encoder(&search_roots, &tf_path)?,
+    };
+    crate::image_manifest::check_h3_text_encoder_weight_supported(&te_path)?;
+
+    let vae_path = match vae {
+        Some(path) => {
+            if !path.is_file() && !path.is_dir() {
+                return Err(format!(
+                    "Missing MiniMax-H3-Image VAE path: {}",
+                    path.display()
+                ));
+            }
+            path
+        }
+        None => crate::image_manifest::find_h3_vae(&search_roots)?,
+    };
+    crate::image_manifest::check_h3_vae_weight_supported(&vae_path)?;
+
+    let tok_path =
+        crate::image_manifest::resolve_h3_tokenizer_path(tokenizer.as_deref(), &search_roots)?;
+
+    Ok(H3CheckpointPaths {
+        text_encoder: te_path,
+        transformer: tf_path,
+        vae: vae_path,
+        tokenizer: tok_path,
+    })
 }
 
 /// Official 24-channel `latents_mean` from `MiniMax-H3-Image` `vae_diffusers/config.json`.
@@ -866,7 +979,7 @@ mod tests {
             detect_image_checkpoint(&tmp, None, None, None),
             ImageModelKind::MinimaxH3Image
         );
-        let paths = resolve_h3_paths(&tmp, None, None, None, None);
+        let paths = resolve_h3_paths(&tmp, None, None, None, None).unwrap();
         assert_eq!(paths.transformer, tmp.join("transformer_diffusers"));
         assert_eq!(paths.vae, tmp.join("vae_diffusers"));
 
@@ -1069,6 +1182,152 @@ mod tests {
         fs::write(&bad_header, bogus).unwrap();
         let err = h3_transformer_weight_digest(&bad_header, Some(&cache_dir)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_h3_paths_comfy_dir_filters_pe_and_requires_tokenizer() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("vf_test_h3_comfy_resolve_{pid}"));
+        let _ = fs::remove_dir_all(&root);
+
+        let write_st = |path: &Path, entries: &[(&str, &str, &[u64], &[u8])]| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut payload = Vec::new();
+            let mut json = String::from("{");
+            for (idx, (k, dt, shape, data)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    json.push(',');
+                }
+                let start = payload.len();
+                payload.extend_from_slice(data);
+                let end = payload.len();
+                let shape_s = shape
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                json.push_str(&format!(
+                    "\"{k}\":{{\"dtype\":\"{dt}\",\"shape\":[{shape_s}],\"data_offsets\":[{start},{end}]}}"
+                ));
+            }
+            json.push('}');
+            let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(json.as_bytes());
+            bytes.extend_from_slice(&payload);
+            fs::write(path, bytes).unwrap();
+        };
+
+        let i8_q = br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}"#;
+        let embed_q = br#"{"format":"int8_tensorwise"}"#;
+        let tf = root.join("diffusion_models/minimax_h3_int8.safetensors");
+        let te = root.join("text_encoders/qwen3_vl_int8.safetensors");
+        let pe = root.join("text_encoders/qwen3.8_27b_pe_bf16.safetensors");
+        let vae = root.join("vae/minimax_h3_vae_fp16.safetensors");
+        write_st(
+            &tf,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8], &[0u8; 4]),
+                ("video_patch_proj.weight", "F32", &[5376, 96], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight", "I8", &[256, 256], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight_scale", "F32", &[256, 1], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.comfy_quant", "U8", &[i8_q.len() as u64], i8_q),
+                ("blocks.0.attn.qkv_proj.input_scale", "F32", &[], &[0u8; 4]),
+                ("blocks.0.attn.comfy_attention.config", "U8", &[2], b"{}"),
+            ],
+        );
+        write_st(
+            &te,
+            &[
+                ("model.language_model.embed_tokens.weight", "I8", &[1024, 256], &[0u8; 4]),
+                ("model.language_model.embed_tokens.weight_scale", "F32", &[1024, 1], &[0u8; 4]),
+                (
+                    "model.language_model.embed_tokens.comfy_quant",
+                    "U8",
+                    &[embed_q.len() as u64],
+                    embed_q,
+                ),
+                ("model.language_model.layers.0.self_attn.q_proj.weight", "I8", &[256, 256], &[0u8; 4]),
+                ("model.language_model.layers.0.self_attn.q_proj.weight_scale", "F32", &[256, 1], &[0u8; 4]),
+                (
+                    "model.language_model.layers.0.self_attn.q_proj.comfy_quant",
+                    "U8",
+                    &[i8_q.len() as u64],
+                    i8_q,
+                ),
+            ],
+        );
+        // PE model contains linear_attn and must NOT be selected as the H3 text encoder.
+        write_st(
+            &pe,
+            &[
+                ("model.language_model.embed_tokens.weight", "BF16", &[1024, 256], &[0u8; 4]),
+                ("model.language_model.layers.0.linear_attn.in_proj.weight", "BF16", &[256, 256], &[0u8; 4]),
+            ],
+        );
+        write_st(&vae, &[("post_quant_conv.weight", "F16", &[24, 24, 1, 1], &[0u8; 4])]);
+
+        // Missing tokenizer produces a clear --tokenizer error.
+        let tok_err = resolve_h3_paths(&root, None, None, None, None).unwrap_err();
+        assert!(tok_err.contains("--tokenizer"), "{tok_err}");
+
+        // Adding tokenizer/tokenizer.json resolves Comfy directory cleanly and skips PE file.
+        let tok = root.join("tokenizer/tokenizer.json");
+        fs::create_dir_all(tok.parent().unwrap()).unwrap();
+        fs::write(&tok, "{}").unwrap();
+        let resolved = resolve_h3_paths(&root, None, None, None, None).unwrap();
+        assert_eq!(resolved.transformer, tf);
+        assert_eq!(resolved.text_encoder, te);
+        assert_eq!(resolved.vae, vae);
+        assert_eq!(resolved.tokenizer, tok);
+
+        // Single-file mode rooted at the transformer file resolves sibling components too.
+        let single = resolve_h3_paths(&tf, None, None, None, None).unwrap();
+        assert_eq!(single, resolved);
+
+        // Bare relative filename ("h3.safetensors") searches current directory "." via comfy_search_roots.
+        let bare_roots = crate::image_manifest::comfy_search_roots(Path::new("h3.safetensors"), None);
+        assert!(bare_roots.contains(&PathBuf::from(".")), "{bare_roots:?}");
+
+        // Passing a directory containing two complete Comfy single-file checkpoints fails closed.
+        let tf2 = root.join("diffusion_models/minimax_h3_bf16.safetensors");
+        write_st(
+            &tf2,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8], &[0u8; 4]),
+                ("video_patch_proj.weight", "F32", &[5376, 96], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight", "BF16", &[256, 256], &[0u8; 4]),
+            ],
+        );
+        let dup_dir_err = resolve_h3_paths(
+            &root,
+            Some(root.join("diffusion_models")),
+            Some(te.clone()),
+            Some(vae.clone()),
+            Some(tok.clone()),
+        )
+        .unwrap_err();
+        assert!(
+            dup_dir_err.contains("Multiple") && dup_dir_err.contains("--transformer"),
+            "{dup_dir_err}"
+        );
+        let _ = fs::remove_file(&tf2);
+
+        // Passing a w4a8 transformer fails closed.
+        let bad_w4a8 = root.join("diffusion_models/h3_w4a8_test.safetensors");
+        write_st(
+            &bad_w4a8,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8], &[0u8; 4]),
+                ("video_patch_proj.weight", "F32", &[5376, 96], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight", "I8", &[256, 128], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight_codebook", "F32", &[16], &[0u8; 4]),
+            ],
+        );
+        let w4a8_err =
+            resolve_h3_paths(&root, Some(bad_w4a8), None, None, None).unwrap_err();
+        assert!(w4a8_err.contains("asym_w4a8_int8"), "{w4a8_err}");
 
         let _ = fs::remove_dir_all(&root);
     }

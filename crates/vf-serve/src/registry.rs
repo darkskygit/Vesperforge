@@ -698,10 +698,10 @@ impl StagedImagePaths {
             ).map(Self::Anima).map(Some),
             "krea2" => resolve_krea2_paths(path, transformer, text_encoder, vae, tokenizer, None)
                 .map(Self::Krea2).map(Some),
-            "h3-image" => Ok(Some(Self::H3(resolve_h3_paths(
+            "h3-image" => resolve_h3_paths(
                 path, entry.transformer.clone(), entry.text_encoder.clone(),
                 entry.vae.clone(), entry.tokenizer.clone(),
-            )))),
+            ).map(Self::H3).map(Some),
             _ => Ok(None),
         }
     }

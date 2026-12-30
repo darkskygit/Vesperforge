@@ -48,6 +48,7 @@ std::pair<Array, Array> h3_qk_norm_partial_rope_pack_pair(
     const Array& q_norm_w, const Array& k_norm_w,
     const Array& cos_t, const Array& sin_t, float eps);
 Array h3_packed_swiglu(const Array& uv, int ffn_size);
+Array h3_packed_swiglu_gate_first(const Array& uv, int ffn_size);
 
 struct H3DitConfig {
     int num_layers = 50;
@@ -163,8 +164,11 @@ H3RopeTable build_h3_mm_rope(int text_len, int lat_h, int lat_w, const H3DitConf
 // pass through) to x [N, H, head_dim].
 Array apply_h3_partial_rope(const Array& x, const H3RopeTable& rope, const H3DitConfig& cfg = {});
 
-// Runs context_embedder + 2-layer TokenRefiner (no RoPE, no AdaLN) + final RMSNorm.
+// Runs context_embedder/condition_proj + 2-layer TokenRefiner (no RoPE, no AdaLN) + final RMSNorm.
 Array run_h3_token_refiner(const Weights& w, const Array& prompt_embeds, const H3DitConfig& cfg = {});
+
+// Erases condition_proj/context_embedder and token_refiner weights after prompt refinement.
+void erase_h3_token_refiner_weights(Weights& w);
 
 // Runs one single-stream DiT denoising step using either a precomputed
 // H3AdalnTable (recommended, adaln_proj already unloaded) or online AdaLN

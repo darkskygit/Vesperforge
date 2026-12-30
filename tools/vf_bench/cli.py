@@ -156,10 +156,11 @@ def idle_cell(args, watch, *, after_cell=False):
     check_omlx()
 
 
-def measure_pending(args, package, receipt, plan, profile, model, fixtures, scratch, lock_fd):
+def measure_pending(args, package, receipt, plan, profile, model, fixtures, scratch, lock_fd, component_inputs=None):
     pending = [cell for cell in plan if not receipt.contains(cell)]
     if not pending:
         return
+    extra_inputs = tuple((component_inputs or {}).values())
 
     with ExitStack() as stack:
         quant_cache = args.quant_cache
@@ -173,6 +174,8 @@ def measure_pending(args, package, receipt, plan, profile, model, fixtures, scra
         binary = package.binary(profile is not None)
         for index, cell in enumerate(pending):
             model.verify()
+            for item in extra_inputs:
+                item.verify()
             fixtures.verify()
             if not profile:
                 requests = measure.request_rows(
@@ -193,6 +196,8 @@ def measure_pending(args, package, receipt, plan, profile, model, fixtures, scra
                     metrics, wall = measure.measure_image(
                         binary, model.root, profile, cell, prompt, scratch, lock_fd, receipt.cap,
                         series=args.series, machine=receipt.identity["machine"],
+                        transformer=args.transformer, text_encoder=args.text_encoder,
+                        vae=args.vae, tokenizer=args.tokenizer,
                     )
                     result = {"metrics": metrics}
                 else:
@@ -200,6 +205,8 @@ def measure_pending(args, package, receipt, plan, profile, model, fixtures, scra
                         binary, model.root, requests, scratch, lock_fd, receipt.cap, args.max_tokens, quant_cache
                     )
             model.verify()
+            for item in extra_inputs:
+                item.verify()
             fixtures.verify()
             receipt.append(cell, result, wall)
             emit({"status": "ok", "cell": cell.name})
@@ -245,6 +252,9 @@ def run(args):
         raise ValueError("The catalog image model has no release adapter")
     if image and args.quant_cache is not None:
         raise ValueError("--quant-cache applies to text models")
+    component_overrides = (args.transformer, args.text_encoder, args.vae, args.tokenizer)
+    if not image and any(path is not None for path in component_overrides):
+        raise ValueError("--transformer, --text-encoder, --vae and --tokenizer apply to image models")
     plan = measure.cell_plan(panel, args.series)
     selected = measure.select_cells(plan, args.cells)
     moss_queue = (machine["id"] == "m5-ultra" and panel["id"] == "moss" and args.series == "vf"
@@ -263,10 +273,26 @@ def run(args):
     work = args.repo.resolve() / "target" / "vf-bench"
     out = args.out or work / f"receipt-{machine['id']}-{args.model}-{args.series}-{args.release}.json"
     models = model_paths(args.model_path, args.series, image)
+    resolved_components = {}
+    for name in ("transformer", "text_encoder", "vae", "tokenizer"):
+        value = getattr(args, name)
+        if value is not None:
+            # Resolve target for content hashing and overlap checks, but keep
+            # the symlink filename passed to the engine (e.g. HF snapshot links).
+            resolved = value.resolve(strict=True)
+            cli_path = value.parent.resolve(strict=True) / value.name
+            setattr(args, name, cli_path)
+            resolved_components[name] = resolved
     fixtures = args.fixtures_dir.resolve(strict=True)
     if not fixtures.is_dir():
         raise ValueError("Fixtures must be a directory")
-    inputs = (*models, *(path.resolve(strict=True) for path in models), fixtures)
+    inputs = (
+        *models,
+        *(path.resolve(strict=True) for path in models),
+        *resolved_components.values(),
+        *(getattr(args, name) for name in resolved_components),
+        fixtures,
+    )
     for destination in (out, work, args.quant_cache):
         if destination is not None:
             reject_input_output_overlap(destination, inputs)
@@ -285,6 +311,10 @@ def run(args):
         endpoint = host.online_omlx(args.omlx_url)
         host.require_idle(args.max_load, ignored_pid=host.omlx_pid(endpoint))
         model_input = Content(*models, hash_file=sha256_model_file)
+        component_inputs = {
+            name: Content(getattr(args, name), hash_file=sha256_model_file)
+            for name in resolved_components
+        }
         fixtures_input = Content(fixtures)
         with owned_directory(work, "release-", keep=not args.cleanup and release_cache is None) as download_dir:
             package = fetch_release(
@@ -305,6 +335,14 @@ def run(args):
                 }
                 if profile.model == "moss-image":
                     image_config["admissionVersion"] = measure.MOSS_ADMISSION_VERSION
+                if resolved_components:
+                    image_config["components"] = {
+                        name: {
+                            "name": getattr(args, name).name,
+                            "fingerprint": component_inputs[name].fingerprint,
+                        }
+                        for name in resolved_components
+                    }
                 if moss_queue:
                     image_config["queue"] = {
                         "mode": measure.MOSS_QUEUE_MODE, "seeds": measure.MOSS_QUEUE_SEEDS,
@@ -327,7 +365,8 @@ def run(args):
             try:
                 with owned_directory(work, "run-", failure_log="stderr.log") as scratch:
                     measure_pending(
-                        args, package, receipt, selected, profile, model_input, fixtures_input, scratch, lock_fd,
+                        args, package, receipt, selected, profile, model_input, fixtures_input,
+                        scratch, lock_fd, component_inputs=component_inputs,
                     )
             except LOCAL_ERRORS as error:
                 if args.allow_partial_ingest and receipt.cells:
@@ -393,6 +432,10 @@ def arguments(argv):
     run_parser.add_argument("--release-cache", type=Path, help="Cache directory printed by fetch-release")
     run_parser.add_argument("--binary", type=Path)
     run_parser.add_argument("--model-path", type=Path, required=True)
+    run_parser.add_argument("--transformer", type=Path)
+    run_parser.add_argument("--text-encoder", type=Path)
+    run_parser.add_argument("--vae", type=Path)
+    run_parser.add_argument("--tokenizer", type=Path)
     run_parser.add_argument("--fixtures-dir", type=Path, required=True)
     run_parser.add_argument("--cells", help="Comma separated WIDTH:STOP entries, such as 1:8K or 1:512x512")
     run_parser.add_argument("--max-tokens", type=token_limit, default=measure.OFFICIAL_OUTPUT_TOKENS)

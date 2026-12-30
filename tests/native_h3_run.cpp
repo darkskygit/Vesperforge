@@ -868,6 +868,114 @@ void test_stepped_run_adaln_cache_hit_skips_weights_zero_pixel_diff() {
     clear_h3_adaln_memory_cache();
 }
 
+std::unordered_map<std::string, Array> build_comfy_dit_tensors(const H3DitConfig& cfg) {
+    std::unordered_map<std::string, Array> m;
+    uint32_t seed = 5500;
+    const int d = cfg.hidden_size;
+    const int inner = cfg.num_heads * cfg.head_dim;
+    const int patch_dim = cfg.latent_channels * cfg.patch_size * cfg.patch_size;
+
+    m.emplace("video_patch_proj.weight", synth_f32({d, patch_dim}, seed++));
+    m.emplace("video_patch_proj.bias", synth_f32({d}, seed++, 0.01f));
+    m.emplace("condition_proj.weight", synth_bf16({d, cfg.text_dim}, seed++));
+    m.emplace("condition_proj.bias", synth_bf16({d}, seed++, 0.01f));
+    m.emplace("adaln_t_table", synth_f32({16, 8}, seed++, 0.25f));
+
+    auto add_block = [&](const std::string& p, bool trunk) {
+        m.emplace(p + ".norm1.weight", synth_norm_bf16(d, seed++));
+        m.emplace(p + ".attn.qkv_proj.weight", synth_bf16({3 * inner, d}, seed++));
+        m.emplace(p + ".attn.qkv_proj.input_scale", Array(1.0f, mx::float32));
+        m.emplace(p + ".attn.q_norm.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        m.emplace(p + ".attn.k_norm.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        m.emplace(p + ".attn.out_proj.weight", synth_bf16({d, inner}, seed++));
+        if (trunk) {
+            const std::string cfg_json = R"({"mode":"flash"})";
+            std::vector<uint8_t> bytes(cfg_json.begin(), cfg_json.end());
+            m.emplace(p + ".attn.comfy_attention.config",
+                      Array(bytes.data(), {static_cast<int>(bytes.size())}, mx::uint8));
+        }
+        m.emplace(p + ".norm2.weight", synth_norm_bf16(d, seed++));
+        m.emplace(p + ".mlp.fc1.weight", synth_bf16({2 * cfg.ffn_size, d}, seed++));
+        m.emplace(p + ".mlp.fc2.weight", synth_bf16({d, cfg.ffn_size}, seed++));
+    };
+
+    for (int i = 0; i < cfg.num_refiner_layers; ++i) {
+        add_block("token_refiner.blocks." + std::to_string(i), false);
+    }
+    m.emplace("token_refiner.final_norm.weight", synth_norm_bf16(d, seed++));
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        add_block(blk, true);
+        m.emplace(blk + ".adaln_proj.linear.weight", mx::astype(synth_f32({3 * 6 * d, 8}, seed++), mx::float16));
+        m.emplace(blk + ".adaln_proj.linear.bias", synth_bf16({3 * 6 * d}, seed++, 0.01f));
+    }
+
+    m.emplace("final_layer.norm.weight", synth_norm_bf16(d, seed++));
+    m.emplace("final_layer.adaln_proj.linear.weight", mx::astype(synth_f32({2 * d, 8}, seed++), mx::float16));
+    m.emplace("final_layer.adaln_proj.linear.bias", synth_bf16({2 * d}, seed++, 0.01f));
+    m.emplace("final_layer.video_out.weight", synth_f32({cfg.num_pdd_heads * patch_dim, d}, seed++));
+    m.emplace("final_layer.video_out.bias", synth_f32({cfg.num_pdd_heads * patch_dim}, seed++, 0.02f));
+    return m;
+}
+
+void test_stepped_run_comfy_pruned_end_to_end() {
+    auto fx = make_fixture("comfy_pruned");
+    mx::save_safetensors(fx.dit_file.string(), build_comfy_dit_tensors(fx.dit_cfg));
+
+    const std::vector<uint32_t> tokens = {1, 5, 9, 13};
+    const std::vector<int32_t> tags(tokens.size(), 1);
+    const H3RunRequest req{
+        .text_encoder = fx.enc_file.c_str(),
+        .transformer = fx.dit_file.c_str(),
+        .vae = fx.vae_file.c_str(),
+        .noise_file = nullptr,
+        .dump_stages_dir = nullptr,
+        .token_ids = tokens.data(),
+        .token_count = tokens.size(),
+        .token_tags = tags.data(),
+        .sigmas = kPddSigmas.data(),
+        .sigma_count = kPddSigmas.size(),
+        .latents_mean = fx.vae_cfg.latents_mean.data(),
+        .latents_std = fx.vae_cfg.latents_std.data(),
+        .width = 64,
+        .height = 64,
+        .seed = 42,
+        .adaln_cache_dir = nullptr,
+        .adaln_weight_digest = nullptr,
+        .adaln_shards = nullptr,
+        .adaln_shard_count = 0,
+    };
+
+    void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+    char err[256] = {};
+    H3RunStep step{};
+    bool all_ok = true;
+    for (int i = 0; i < 10 && !step.done; ++i) {
+        if (vf_h3_run_step(run, &step, err, sizeof(err)) != 0) {
+            std::printf("comfy_pruned step failed: %s\n", err);
+            all_ok = false;
+            break;
+        }
+    }
+    check(all_ok && step.done && step.stage == H3RunStage::Done, "h3_run_comfy_pruned_reaches_done");
+
+    uint8_t* rgb = nullptr;
+    size_t len = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    const int rc = vf_h3_run_take_rgb8(run, &rgb, &len, &w, &h, &step, err, sizeof(err));
+    check(rc == 0 && rgb != nullptr && len == 64u * 64u * 3u && w == 64 && h == 64,
+          "h3_run_comfy_pruned_rgb8_valid");
+    vf_h3_free_u8_buf(rgb);
+    vf_h3_run_free(run);
+
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+    check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+          "h3_run_comfy_pruned_zero_gpu_memory_after_free");
+}
+
 } // namespace
 
 int main() {
@@ -875,5 +983,6 @@ int main() {
     test_diffusers_truncation_boundary();
     test_mid_run_cancel_zero_memory();
     test_stepped_run_adaln_cache_hit_skips_weights_zero_pixel_diff();
+    test_stepped_run_comfy_pruned_end_to_end();
     return failures == 0 ? 0 : 1;
 }

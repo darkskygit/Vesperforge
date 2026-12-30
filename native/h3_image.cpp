@@ -382,6 +382,7 @@ private:
 
         refined_text_.emplace(run_h3_token_refiner(*dit_weights_, *hidden_50_, dit_cfg_));
         hidden_50_.reset();
+        erase_h3_token_refiner_weights(*dit_weights_);
         rope_.emplace(build_h3_mm_rope(static_cast<int>(token_ids_.size()), lat_h, lat_w, dit_cfg_));
         mx::eval(*refined_text_, rope_->cos, rope_->sin);
 

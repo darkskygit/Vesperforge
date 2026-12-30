@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -106,13 +106,14 @@ fn read_small_json(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-fn read_safetensors_header(path: &Path) -> Option<String> {
+fn read_safetensors_header_with_offset(path: &Path) -> Option<(String, u64, u64)> {
     if path.extension() != Some(OsStr::new("safetensors")) {
         return None;
     }
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() < 10 {
+    let file_len = meta.len();
+    if !meta.is_file() || file_len < 10 {
         return None;
     }
     let mut len_buf = [0u8; 8];
@@ -121,12 +122,53 @@ fn read_safetensors_header(path: &Path) -> Option<String> {
     if header_len < 2 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
         return None;
     }
-    if meta.len() < 8u64.saturating_add(header_len) {
+    let data_start = 8u64.checked_add(header_len)?;
+    if file_len < data_start {
         return None;
     }
     let mut buf = vec![0u8; header_len as usize];
     file.read_exact(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
+    let header = String::from_utf8(buf).ok()?;
+    Some((header, data_start, file_len))
+}
+
+fn read_safetensors_header(path: &Path) -> Option<String> {
+    read_safetensors_header_with_offset(path).map(|(header, _, _)| header)
+}
+
+fn read_safetensors_u8_tensor(
+    path: &Path,
+    data_start: u64,
+    file_len: u64,
+    meta: &Value,
+) -> Option<Vec<u8>> {
+    let dtype = meta.get("dtype").and_then(Value::as_str)?;
+    if !dtype.eq_ignore_ascii_case("U8") {
+        return None;
+    }
+    let shape = parse_safetensors_shape(meta)?;
+    if shape.len() != 1 || shape[0] == 0 {
+        return None;
+    }
+    let offsets = meta.get("data_offsets")?.as_array()?;
+    if offsets.len() != 2 {
+        return None;
+    }
+    let start = offsets[0].as_u64()?;
+    let end = offsets[1].as_u64()?;
+    if end < start || end - start != shape[0] || end - start > 64 * 1024 {
+        return None;
+    }
+    let abs_start = data_start.checked_add(start)?;
+    let abs_end = data_start.checked_add(end)?;
+    if abs_end > file_len {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(abs_start)).ok()?;
+    let mut buf = vec![0u8; (end - start) as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
 }
 
 fn is_anima_safetensors(path: &Path) -> bool {
@@ -146,6 +188,35 @@ fn is_krea2_safetensors(path: &Path) -> bool {
         || header.contains("tproj.1.weight")
         || header.contains("text_fusion.layerwise_blocks.")
         || header.contains("time_mod_proj.weight")
+}
+
+/// Returns true when `path` is a Comfy pruned MiniMax-H3-Image DiT `.safetensors` file.
+pub fn is_h3_safetensors(path: &Path) -> bool {
+    let Some(header) = read_safetensors_header(path) else {
+        return false;
+    };
+    header.contains("\"adaln_t_table\"")
+        && header.contains("\"video_patch_proj.weight\"")
+        && header.contains("\"blocks.0.attn.qkv_proj.weight\"")
+}
+
+fn has_h3_single_file(root: &Path) -> bool {
+    let candidates = [
+        root.join("split_files/diffusion_models"),
+        root.join("diffusion_models"),
+        root.to_path_buf(),
+    ];
+    for dir in candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        for path in sorted_dir_entries(&dir) {
+            if path.is_file() && is_h3_safetensors(&path) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn file_name_lower(path: &Path) -> Option<String> {
@@ -641,6 +712,9 @@ pub fn detect_image_checkpoint_with_components(
             if is_krea2_safetensors(tf) {
                 return Ok(ImageModelKind::Krea2);
             }
+            if is_h3_safetensors(tf) {
+                return Ok(ImageModelKind::MinimaxH3Image);
+            }
             if is_moss_weight_path(tf) {
                 return Ok(ImageModelKind::MossImage);
             }
@@ -670,6 +744,9 @@ pub fn detect_image_checkpoint_with_components(
         }
         if is_krea2_safetensors(root) {
             return Ok(ImageModelKind::Krea2);
+        }
+        if is_h3_safetensors(root) {
+            return Ok(ImageModelKind::MinimaxH3Image);
         }
         if is_moss_weight_path(root) {
             return Ok(ImageModelKind::MossImage);
@@ -722,6 +799,10 @@ pub fn detect_image_checkpoint_with_components(
 
     if has_krea2_single_file(root) {
         return Ok(ImageModelKind::Krea2);
+    }
+
+    if has_h3_single_file(root) {
+        return Ok(ImageModelKind::MinimaxH3Image);
     }
 
     if has_h3_layout(root, transformer, text_encoder, vae) {
@@ -1448,6 +1529,629 @@ fn check_krea2_non_dit_weight_supported(path: &Path, component: &str) -> Result<
     check_krea2_weight_supported_mode(path, false, component)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum H3ComponentKind {
+    Dit,
+    TextEncoder,
+    Vae,
+}
+
+fn is_embed_tokens_layer_name(name: &str) -> bool {
+    name == "embed_tokens" || name.ends_with(".embed_tokens")
+}
+
+fn validate_h3_quant_spec(
+    spec_obj: &serde_json::Map<String, Value>,
+    layer_name: &str,
+    kind: H3ComponentKind,
+) -> Option<&'static str> {
+    let Some(fmt) = spec_obj.get("format").and_then(Value::as_str) else {
+        return Some("unknown");
+    };
+    if fmt == "asym_w4a8_int8" || fmt.contains("w4a8") {
+        return Some("asym_w4a8_int8");
+    }
+    match fmt {
+        "nvfp4" => {
+            if kind == H3ComponentKind::Vae {
+                return Some("nvfp4");
+            }
+            for (k, v) in spec_obj {
+                match k.as_str() {
+                    "format" => {}
+                    "group_size" => {
+                        if v.as_u64() != Some(16) {
+                            return Some("nvfp4");
+                        }
+                    }
+                    "full_precision_matrix_mult" => {
+                        if !v.is_boolean() {
+                            return Some("nvfp4");
+                        }
+                    }
+                    _ => return Some("nvfp4"),
+                }
+            }
+        }
+        "int8_tensorwise" => {
+            if kind == H3ComponentKind::Vae {
+                return Some("int8_tensorwise");
+            }
+            let allow_plain = kind == H3ComponentKind::TextEncoder
+                && is_embed_tokens_layer_name(layer_name);
+            let mut convrot_ok = false;
+            let mut has_convrot_groupsize = false;
+            for (k, v) in spec_obj {
+                match k.as_str() {
+                    "format" => {}
+                    "convrot" => {
+                        if v.as_bool() == Some(true) {
+                            convrot_ok = true;
+                        } else if allow_plain && v.as_bool() == Some(false) {
+                            // Plain int8_tensorwise embed_tokens is supported.
+                        } else {
+                            return Some("unknown");
+                        }
+                    }
+                    "convrot_groupsize" => {
+                        if v.as_u64() != Some(256) {
+                            return Some("unknown");
+                        }
+                        has_convrot_groupsize = true;
+                    }
+                    "per_row" => {
+                        if v.as_bool() != Some(true) {
+                            return Some("unknown");
+                        }
+                    }
+                    _ => return Some("unknown"),
+                }
+            }
+            if convrot_ok {
+                if !has_convrot_groupsize {
+                    return Some("unknown");
+                }
+            } else if !allow_plain || has_convrot_groupsize {
+                return Some("unknown");
+            }
+        }
+        "mxfp4" => return Some("mxfp4"),
+        "mxfp8" | "float8_e8m0fnu" => return Some("mxfp8"),
+        "float8_e4m3fn"
+        | "fp8_e4m3fn"
+        | "float8_e4m3fn_rowwise"
+        | "float8_e4m3fn_blockwise" => return Some("fp8"),
+        _ => return Some("unknown"),
+    }
+    None
+}
+
+fn validate_h3_quantization_metadata_header(
+    meta_obj: &serde_json::Map<String, Value>,
+    kind: H3ComponentKind,
+) -> (Option<&'static str>, std::collections::HashSet<String>) {
+    let mut annotated_layers = std::collections::HashSet::new();
+    let Some(raw_val) = meta_obj.get("_quantization_metadata") else {
+        return (None, annotated_layers);
+    };
+    let Some(raw_str) = raw_val.as_str() else {
+        return (Some("unknown"), annotated_layers);
+    };
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(raw_str) else {
+        return (Some("unknown"), annotated_layers);
+    };
+    let Some(layers_val) = root.get("layers") else {
+        return (None, annotated_layers);
+    };
+    let Some(layers) = layers_val.as_object() else {
+        return (Some("unknown"), annotated_layers);
+    };
+    for (layer_name, spec) in layers {
+        let Some(spec_obj) = spec.as_object() else {
+            return (Some("unknown"), annotated_layers);
+        };
+        if let Some(err) = validate_h3_quant_spec(spec_obj, layer_name, kind) {
+            return (Some(err), annotated_layers);
+        }
+        annotated_layers.insert(layer_name.clone());
+    }
+    (None, annotated_layers)
+}
+
+fn unsupported_h3_quant_in_file(path: &Path, kind: H3ComponentKind) -> Option<&'static str> {
+    if let Some(name) = file_name_lower(path) {
+        if name.contains("w4a8") {
+            return Some("asym_w4a8_int8");
+        }
+        if name.contains("mxfp8") {
+            return Some("mxfp8");
+        }
+        if name.contains("mxfp4") {
+            return Some("mxfp4");
+        }
+        if name.contains("fp8") {
+            return Some("fp8");
+        }
+        if kind == H3ComponentKind::Vae && (name.contains("nvfp4") || name.contains("int8")) {
+            return Some("quantized");
+        }
+    }
+    let Some((header, data_start, file_len)) = read_safetensors_header_with_offset(path) else {
+        return Some("malformed safetensors header");
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&header) else {
+        return Some("malformed safetensors header");
+    };
+    if let Some(Value::Object(meta_obj)) = map.get("__metadata__") {
+        let (err, _layers) = validate_h3_quantization_metadata_header(meta_obj, kind);
+        if let Some(e) = err {
+            return Some(e);
+        }
+    }
+    for key in map.keys() {
+        if key.ends_with(".weight_codebook")
+            || key.ends_with(".weight_s_channel")
+            || key.ends_with(".weight_s_rel")
+        {
+            return Some("asym_w4a8_int8");
+        }
+        if key.ends_with(".weight_packed") {
+            return Some("weight_packed");
+        }
+    }
+    for (key, meta) in &map {
+        if key == "__metadata__" {
+            continue;
+        }
+        let Some(dtype) = meta.get("dtype").and_then(Value::as_str) else {
+            return Some("malformed safetensors header");
+        };
+        let dt = dtype.to_ascii_uppercase();
+        if key.ends_with(".comfy_attention.config") {
+            if kind == H3ComponentKind::Dit && dt == "U8" {
+                continue;
+            }
+            return Some("unknown");
+        }
+        if key.ends_with(".input_scale") {
+            if kind != H3ComponentKind::Vae && matches!(dt.as_str(), "F32" | "BF16" | "F16") {
+                continue;
+            }
+            return Some("unknown");
+        }
+        if key.ends_with(".pre_quant_scale") {
+            if kind == H3ComponentKind::TextEncoder
+                && matches!(dt.as_str(), "F32" | "BF16" | "F16")
+            {
+                continue;
+            }
+            return Some("unknown");
+        }
+        if let Some(prefix) = key.strip_suffix(".weight_scale_2") {
+            if kind == H3ComponentKind::Vae
+                || map.contains_key(&format!("{prefix}.weight_packed"))
+                || !validate_nvfp4_layer(&map, prefix)
+            {
+                return Some("nvfp4");
+            }
+            continue;
+        }
+        match dt.as_str() {
+            "F4_E2M1" => return Some("nvfp4"),
+            "F8_E8M0" => return Some("mxfp8"),
+            "F8_E5M2" => return Some("fp8_e5m2"),
+            "F8_E4M3" => {
+                if kind == H3ComponentKind::Vae {
+                    return Some("fp8");
+                }
+                if let Some(prefix) = key.strip_suffix(".weight_scale") {
+                    if map.contains_key(&format!("{prefix}.weight_packed"))
+                        || !validate_nvfp4_layer(&map, prefix)
+                    {
+                        return Some("nvfp4");
+                    }
+                    continue;
+                }
+                return Some("fp8");
+            }
+            "U8" => {
+                if let Some(prefix) = key.strip_suffix(".comfy_quant") {
+                    if kind == H3ComponentKind::Vae {
+                        return Some("quantized");
+                    }
+                    let Some(raw_bytes) = read_safetensors_u8_tensor(path, data_start, file_len, meta)
+                    else {
+                        return Some("malformed comfy_quant");
+                    };
+                    let Ok(Value::Object(spec_obj)) = serde_json::from_slice::<Value>(&raw_bytes) else {
+                        return Some("malformed comfy_quant");
+                    };
+                    if let Some(err) = validate_h3_quant_spec(&spec_obj, prefix, kind) {
+                        return Some(err);
+                    }
+                    continue;
+                }
+                if let Some(prefix) = key.strip_suffix(".weight_scale") {
+                    let is_fp8_weight = map
+                        .get(&format!("{prefix}.weight"))
+                        .and_then(|m| m.get("dtype"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.eq_ignore_ascii_case("F8_E4M3"))
+                        .unwrap_or(false);
+                    if is_fp8_weight {
+                        return Some("mxfp8");
+                    }
+                    return Some("mxfp4");
+                }
+                if key.ends_with(".weight_scale_inv") {
+                    return Some("mxfp4");
+                }
+                if let Some(prefix) = key.strip_suffix(".weight") {
+                    if let Some(scale_meta) = map.get(&format!("{prefix}.weight_scale")) {
+                        let Some(scale_dt) = scale_meta.get("dtype").and_then(Value::as_str) else {
+                            return Some("fp4");
+                        };
+                        match scale_dt.to_ascii_uppercase().as_str() {
+                            "F8_E4M3" => {
+                                if kind == H3ComponentKind::Vae
+                                    || !validate_nvfp4_layer(&map, prefix)
+                                {
+                                    return Some("nvfp4");
+                                }
+                            }
+                            "U8" => return Some("mxfp4"),
+                            _ => return Some("fp4"),
+                        }
+                    } else {
+                        return Some("fp4");
+                    }
+                } else {
+                    return Some("fp4");
+                }
+            }
+            "I8" => {
+                if kind == H3ComponentKind::Vae {
+                    return Some("int8");
+                }
+                let Some(prefix) = key.strip_suffix(".weight") else {
+                    return Some("int8");
+                };
+                let Some(scale_meta) = map.get(&format!("{prefix}.weight_scale")) else {
+                    return Some("unscaled int8");
+                };
+                let Some(scale_dt) = scale_meta.get("dtype").and_then(Value::as_str) else {
+                    return Some("unscaled int8");
+                };
+                if !matches!(scale_dt.to_ascii_uppercase().as_str(), "F32" | "BF16" | "F16") {
+                    return Some("int8");
+                }
+                let Some(cq_meta) = map.get(&format!("{prefix}.comfy_quant")) else {
+                    return Some("unannotated int8");
+                };
+                let Some(raw_bytes) = read_safetensors_u8_tensor(path, data_start, file_len, cq_meta)
+                else {
+                    return Some("malformed comfy_quant");
+                };
+                let Ok(Value::Object(spec_obj)) = serde_json::from_slice::<Value>(&raw_bytes) else {
+                    return Some("malformed comfy_quant");
+                };
+                if spec_obj.get("format").and_then(Value::as_str) != Some("int8_tensorwise") {
+                    return Some("int8_comfy_quant_mismatch");
+                }
+                if let Some(err) = validate_h3_quant_spec(&spec_obj, prefix, kind) {
+                    return Some(err);
+                }
+            }
+            "BF16" | "F16" | "F32" | "F64" | "I16" | "U16" | "I32" | "U32"
+            | "I64" | "U64" | "BOOL" => {}
+            _ => return Some("unknown"),
+        }
+    }
+    None
+}
+
+fn check_h3_component_dir_unambiguous(
+    dir: &Path,
+    component: &str,
+    flag: &str,
+) -> Result<(), String> {
+    let shards: Vec<PathBuf> = sorted_dir_entries(dir)
+        .into_iter()
+        .filter(|p| p.is_file() && p.extension() == Some(OsStr::new("safetensors")))
+        .collect();
+    if shards.len() <= 1 {
+        return Ok(());
+    }
+    let mut seen_keys = std::collections::HashSet::new();
+    for shard in &shards {
+        let Some(header) = read_safetensors_header(shard) else {
+            return Err(format!(
+                "Unreadable MiniMax-H3-Image {component} safetensors header in {}",
+                shard.display()
+            ));
+        };
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&header) else {
+            return Err(format!(
+                "Malformed MiniMax-H3-Image {component} safetensors header in {}",
+                shard.display()
+            ));
+        };
+        for key in map.keys() {
+            if key == "__metadata__" {
+                continue;
+            }
+            if !seen_keys.insert(key.clone()) {
+                return Err(format!(
+                    "Multiple MiniMax-H3-Image {component} checkpoints found in {}, pass a single .safetensors file via {flag} PATH",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_h3_weight_supported_mode(
+    path: &Path,
+    kind: H3ComponentKind,
+    component: &str,
+) -> Result<(), String> {
+    let hint = match kind {
+        H3ComponentKind::Dit | H3ComponentKind::TextEncoder => {
+            "use bf16, int8_convrot, or nvfp4"
+        }
+        H3ComponentKind::Vae => "use bf16, fp16, or fp32",
+    };
+    let flag = match kind {
+        H3ComponentKind::Dit => "--transformer",
+        H3ComponentKind::TextEncoder => "--text-encoder",
+        H3ComponentKind::Vae => "--vae",
+    };
+    if path.is_file() {
+        if let Some(quant) = unsupported_h3_quant_in_file(path, kind) {
+            return Err(format!(
+                "Unsupported MiniMax-H3-Image {component} {quant} weights in {}: {hint}",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    if path.is_dir() {
+        check_h3_component_dir_unambiguous(path, component, flag)?;
+        for entry in sorted_dir_entries(path) {
+            if entry.is_file() && entry.extension() == Some(OsStr::new("safetensors")) {
+                if let Some(quant) = unsupported_h3_quant_in_file(&entry, kind) {
+                    return Err(format!(
+                        "Unsupported MiniMax-H3-Image {component} {quant} weights in {}: {hint}",
+                        entry.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates that a MiniMax-H3-Image DiT checkpoint uses a supported format (`bf16`, `int8_convrot`, or `nvfp4`).
+pub fn check_h3_dit_weight_supported(path: &Path) -> Result<(), String> {
+    check_h3_weight_supported_mode(path, H3ComponentKind::Dit, "transformer")
+}
+
+/// Validates that a MiniMax-H3-Image text encoder checkpoint uses a supported format (`bf16`, `int8_convrot`, or `nvfp4`).
+pub fn check_h3_text_encoder_weight_supported(path: &Path) -> Result<(), String> {
+    check_h3_weight_supported_mode(path, H3ComponentKind::TextEncoder, "text_encoder")
+}
+
+/// Validates that a MiniMax-H3-Image VAE checkpoint uses an unquantized floating-point format.
+pub fn check_h3_vae_weight_supported(path: &Path) -> Result<(), String> {
+    check_h3_weight_supported_mode(path, H3ComponentKind::Vae, "vae")
+}
+
+/// Validates all three MiniMax-H3-Image component checkpoints before loading weights.
+pub fn check_h3_component_weights_supported(
+    transformer: &Path,
+    text_encoder: &Path,
+    vae: &Path,
+) -> Result<(), String> {
+    check_h3_dit_weight_supported(transformer)?;
+    check_h3_text_encoder_weight_supported(text_encoder)?;
+    check_h3_vae_weight_supported(vae)?;
+    Ok(())
+}
+
+pub(crate) fn comfy_search_roots(model_root: &Path, transformer: Option<&Path>) -> Vec<PathBuf> {
+    krea2_search_roots(model_root, transformer)
+}
+
+pub(crate) fn is_h3_text_encoder_safetensors(path: &Path) -> bool {
+    if path.extension() != Some(OsStr::new("safetensors"))
+        || is_h3_safetensors(path)
+        || is_vae_safetensors(path)
+    {
+        return false;
+    }
+    let Some(header) = read_safetensors_header(path) else {
+        return false;
+    };
+    if header.contains("linear_attn") {
+        return false;
+    }
+    header.contains("embed_tokens.weight") || header.contains("layers.0.")
+}
+
+pub(crate) fn is_h3_vae_safetensors(path: &Path) -> bool {
+    if path.extension() != Some(OsStr::new("safetensors")) || is_h3_safetensors(path) {
+        return false;
+    }
+    if is_vae_safetensors(path) {
+        return true;
+    }
+    let Some(header) = read_safetensors_header(path) else {
+        return false;
+    };
+    header.contains("post_quant_conv.weight") || header.contains("decoder.register_tokens")
+}
+
+pub(crate) fn resolve_h3_tokenizer_path(
+    explicit: Option<&Path>,
+    search_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        let resolved = if path.is_dir() {
+            path.join("tokenizer.json")
+        } else {
+            path.to_path_buf()
+        };
+        if !resolved.is_file() {
+            return Err(format!(
+                "Missing MiniMax-H3-Image tokenizer file: {}",
+                resolved.display()
+            ));
+        }
+        return Ok(resolved);
+    }
+    for dir in search_roots {
+        for rel in [
+            "tokenizer/tokenizer.json",
+            "text_encoders/tokenizer.json",
+            "split_files/text_encoders/tokenizer.json",
+            "tokenizer.json",
+        ] {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(
+        "Missing MiniMax-H3-Image tokenizer JSON, pass --tokenizer /path/to/tokenizer.json"
+            .to_owned(),
+    )
+}
+
+pub(crate) fn find_h3_transformer(search_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    for root in search_roots {
+        for rel in ["split_files/diffusion_models", "diffusion_models", "."] {
+            let dir = if rel == "." {
+                root.clone()
+            } else {
+                root.join(rel)
+            };
+            if !dir.is_dir() {
+                continue;
+            }
+            let matches: Vec<PathBuf> = sorted_dir_entries(&dir)
+                .into_iter()
+                .filter(|p| p.is_file() && is_h3_safetensors(p))
+                .collect();
+            if matches.len() == 1 {
+                return Ok(matches.into_iter().next().unwrap());
+            }
+            if matches.len() > 1 {
+                return Err(format!(
+                    "Multiple MiniMax-H3-Image transformer files found in {}, pass --transformer PATH",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Err("Missing MiniMax-H3-Image transformer safetensors, pass --transformer PATH".to_owned())
+}
+
+pub(crate) fn find_h3_text_encoder(
+    search_roots: &[PathBuf],
+    tf_path: &Path,
+) -> Result<PathBuf, String> {
+    let tf_name = file_name_lower(tf_path).unwrap_or_default();
+    let prefer_tag = if tf_name.contains("nvfp4") {
+        Some("nvfp4")
+    } else if tf_name.contains("int8") {
+        Some("int8")
+    } else if tf_name.contains("bf16") {
+        Some("bf16")
+    } else {
+        None
+    };
+    let pick_matching = |matches: Vec<PathBuf>, dir: &Path| -> Result<Option<PathBuf>, String> {
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        if matches.len() == 1 {
+            return Ok(Some(matches.into_iter().next().unwrap()));
+        }
+        if let Some(tag) = prefer_tag {
+            let narrowed: Vec<PathBuf> = matches
+                .iter()
+                .filter(|p| file_name_lower(p).is_some_and(|n| n.contains(tag)))
+                .cloned()
+                .collect();
+            if narrowed.len() == 1 {
+                return Ok(Some(narrowed.into_iter().next().unwrap()));
+            }
+        }
+        Err(format!(
+            "Multiple MiniMax-H3-Image text encoder files found in {}, pass --text-encoder PATH",
+            dir.display()
+        ))
+    };
+
+    for root in search_roots {
+        for rel in ["split_files/text_encoders", "text_encoders"] {
+            let dir = root.join(rel);
+            if !dir.is_dir() {
+                continue;
+            }
+            let matches: Vec<PathBuf> = sorted_dir_entries(&dir)
+                .into_iter()
+                .filter(|p| p.is_file() && is_h3_text_encoder_safetensors(p))
+                .collect();
+            if let Some(found) = pick_matching(matches, &dir)? {
+                return Ok(found);
+            }
+        }
+        if root.is_dir() {
+            let matches: Vec<PathBuf> = sorted_dir_entries(root)
+                .into_iter()
+                .filter(|p| p.is_file() && is_h3_text_encoder_safetensors(p))
+                .collect();
+            if let Some(found) = pick_matching(matches, root)? {
+                return Ok(found);
+            }
+        }
+    }
+    Err("Missing MiniMax-H3-Image text encoder file, pass --text-encoder PATH".to_owned())
+}
+
+pub(crate) fn find_h3_vae(search_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    for root in search_roots {
+        for rel in ["split_files/vae", "vae"] {
+            let dir = root.join(rel);
+            if !dir.is_dir() {
+                continue;
+            }
+            if let Some(found) = find_single_safetensors(&[dir])? {
+                return Ok(found);
+            }
+        }
+        if root.is_dir() {
+            let matches: Vec<PathBuf> = sorted_dir_entries(root)
+                .into_iter()
+                .filter(|p| p.is_file() && is_h3_vae_safetensors(p))
+                .collect();
+            if matches.len() == 1 {
+                return Ok(matches.into_iter().next().unwrap());
+            }
+            if matches.len() > 1 {
+                return Err(format!(
+                    "Multiple MiniMax-H3-Image VAE safetensors files found in {}, pass --vae PATH",
+                    root.display()
+                ));
+            }
+        }
+    }
+    Err("Missing MiniMax-H3-Image VAE file, pass --vae PATH".to_owned())
+}
+
 fn krea2_search_roots(model_root: &Path, transformer: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push_unique = |p: PathBuf| {
@@ -1457,15 +2161,28 @@ fn krea2_search_roots(model_root: &Path, transformer: Option<&Path>) -> Vec<Path
     };
     let push_ancestors = |file: &Path, push: &mut dyn FnMut(PathBuf)| {
         if let Some(parent) = file.parent() {
-            if !parent.as_os_str().is_empty() {
-                push(parent.to_path_buf());
-                if parent.file_name() == Some(OsStr::new("diffusion_models")) {
-                    if let Some(grand) = parent.parent() {
-                        push(grand.to_path_buf());
-                        if grand.file_name() == Some(OsStr::new("split_files")) {
-                            if let Some(great) = grand.parent() {
-                                push(great.to_path_buf());
-                            }
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            push(dir.to_path_buf());
+            if dir.file_name() == Some(OsStr::new("diffusion_models")) {
+                if let Some(grand) = dir.parent() {
+                    let grand_dir = if grand.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        grand
+                    };
+                    push(grand_dir.to_path_buf());
+                    if grand_dir.file_name() == Some(OsStr::new("split_files")) {
+                        if let Some(great) = grand_dir.parent() {
+                            let great_dir = if great.as_os_str().is_empty() {
+                                Path::new(".")
+                            } else {
+                                great
+                            };
+                            push(great_dir.to_path_buf());
                         }
                     }
                 }
@@ -2330,5 +3047,307 @@ mod tests {
         );
         let err = check_krea2_dit_weight_supported(&bad_shape).unwrap_err();
         assert!(err.contains("fp8"), "{err}");
+    }
+
+    #[test]
+    fn h3_comfy_detection_whitelist_and_w4a8_rejection() {
+        let dir = TempDir::new("h3-comfy-manifest");
+
+        // 1. Comfy pruned H3 DiT with U8 .comfy_attention.config and F32 .input_scale -> detected & admitted.
+        let dit_bf16 = dir.path().join("diffusion_models/minimax_h3_bf16.safetensors");
+        write_typed_safetensors(
+            &dit_bf16,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8]),
+                ("video_patch_proj.weight", "F32", &[5376, 96]),
+                ("blocks.0.attn.qkv_proj.weight", "BF16", &[21504, 5376]),
+                ("blocks.0.attn.qkv_proj.input_scale", "F32", &[]),
+                ("blocks.0.attn.comfy_attention.config", "U8", &[32]),
+            ],
+        );
+        assert!(is_h3_safetensors(&dit_bf16));
+        assert_eq!(
+            detect_image_checkpoint(dir.path()).unwrap(),
+            ImageModelKind::MinimaxH3Image
+        );
+        assert_eq!(
+            detect_image_checkpoint(&dit_bf16).unwrap(),
+            ImageModelKind::MinimaxH3Image
+        );
+        assert_eq!(
+            detect_image_checkpoint_with_components(dir.path(), Some(&dit_bf16), None, None)
+                .unwrap(),
+            ImageModelKind::MinimaxH3Image
+        );
+        assert!(check_h3_dit_weight_supported(&dit_bf16).is_ok());
+
+        // 2. Comfy pruned NVFP4 H3 DiT with U8 .comfy_attention.config and F32 .input_scale -> admitted.
+        let write_safetensors_with_payloads =
+            |path: &Path, entries: &[(&str, &str, &[u64], &[u8])]| {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                let mut payload = Vec::new();
+                let mut json = String::from("{");
+                for (idx, (key, dtype, shape, data)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        json.push(',');
+                    }
+                    let start = payload.len();
+                    payload.extend_from_slice(data);
+                    let end = payload.len();
+                    let shape_str = shape
+                        .iter()
+                        .map(|d| d.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    json.push_str(&format!(
+                        "\"{key}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_str}],\"data_offsets\":[{start},{end}]}}"
+                    ));
+                }
+                json.push('}');
+                let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+                bytes.extend_from_slice(json.as_bytes());
+                bytes.extend_from_slice(&payload);
+                fs::write(path, bytes).unwrap();
+            };
+
+        let nvfp4_q = br#"{"format":"nvfp4","full_precision_matrix_mult":true}"#;
+        let dit_nvfp4 = dir.path().join("h3_nvfp4.safetensors");
+        write_safetensors_with_payloads(
+            &dit_nvfp4,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8], &[0u8; 4]),
+                ("video_patch_proj.weight", "F32", &[5376, 96], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight", "U8", &[128, 128], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight_scale", "F8_E4M3", &[128, 16], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight_scale_2", "F32", &[], &[0u8; 4]),
+                (
+                    "blocks.0.attn.qkv_proj.comfy_quant",
+                    "U8",
+                    &[nvfp4_q.len() as u64],
+                    nvfp4_q,
+                ),
+                ("blocks.0.attn.qkv_proj.input_scale", "F32", &[], &[0u8; 4]),
+                ("blocks.0.attn.comfy_attention.config", "U8", &[2], b"{}"),
+            ],
+        );
+        assert!(check_h3_dit_weight_supported(&dit_nvfp4).is_ok());
+
+        // 3. Comfy pruned int8_convrot H3 DiT -> admitted.
+        let i8_q = br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}"#;
+        let dit_i8 = dir.path().join("h3_int8_convrot.safetensors");
+        write_safetensors_with_payloads(
+            &dit_i8,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8], &[0u8; 4]),
+                ("video_patch_proj.weight", "F32", &[5376, 96], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight", "I8", &[256, 256], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight_scale", "F32", &[256, 1], &[0u8; 4]),
+                (
+                    "blocks.0.attn.qkv_proj.comfy_quant",
+                    "U8",
+                    &[i8_q.len() as u64],
+                    i8_q,
+                ),
+                ("blocks.0.attn.comfy_attention.config", "U8", &[2], b"{}"),
+            ],
+        );
+        assert!(check_h3_dit_weight_supported(&dit_i8).is_ok());
+
+        // 3b. I8 weight without .comfy_quant or with asym_w4a8_int8 in .comfy_quant -> rejected fail-closed.
+        let dit_i8_no_meta = dir.path().join("h3_i8_unannotated.safetensors");
+        write_typed_safetensors(
+            &dit_i8_no_meta,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8]),
+                ("video_patch_proj.weight", "F32", &[5376, 96]),
+                ("blocks.0.attn.qkv_proj.weight", "I8", &[256, 256]),
+                ("blocks.0.attn.qkv_proj.weight_scale", "F32", &[256, 1]),
+            ],
+        );
+        let err = check_h3_dit_weight_supported(&dit_i8_no_meta).unwrap_err();
+        assert!(err.contains("unannotated int8"), "{err}");
+
+        let w4a8_q = br#"{"format":"asym_w4a8_int8"}"#;
+        let dit_i8_w4a8_q = dir.path().join("h3_i8_bad_comfy_quant.safetensors");
+        write_safetensors_with_payloads(
+            &dit_i8_w4a8_q,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8], &[0u8; 4]),
+                ("video_patch_proj.weight", "F32", &[5376, 96], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight", "I8", &[256, 256], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight_scale", "F32", &[256, 1], &[0u8; 4]),
+                (
+                    "blocks.0.attn.qkv_proj.comfy_quant",
+                    "U8",
+                    &[w4a8_q.len() as u64],
+                    w4a8_q,
+                ),
+            ],
+        );
+        let err = check_h3_dit_weight_supported(&dit_i8_w4a8_q).unwrap_err();
+        assert!(err.contains("asym_w4a8_int8"), "{err}");
+
+        // 3b-ii. I8 weight with mismatched U8 .comfy_quant ("nvfp4") or non-U8 .comfy_quant -> rejected fail-closed.
+        let dit_i8_nvfp4_q = dir.path().join("h3_i8_nvfp4_comfy_quant.safetensors");
+        write_safetensors_with_payloads(
+            &dit_i8_nvfp4_q,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8], &[0u8; 4]),
+                ("video_patch_proj.weight", "F32", &[5376, 96], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight", "I8", &[256, 256], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight_scale", "F32", &[256, 1], &[0u8; 4]),
+                (
+                    "blocks.0.attn.qkv_proj.comfy_quant",
+                    "U8",
+                    &[nvfp4_q.len() as u64],
+                    nvfp4_q,
+                ),
+            ],
+        );
+        let err = check_h3_dit_weight_supported(&dit_i8_nvfp4_q).unwrap_err();
+        assert!(err.contains("int8_comfy_quant_mismatch"), "{err}");
+
+        let dit_i8_f32_q = dir.path().join("h3_i8_f32_comfy_quant.safetensors");
+        write_typed_safetensors(
+            &dit_i8_f32_q,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8]),
+                ("video_patch_proj.weight", "F32", &[5376, 96]),
+                ("blocks.0.attn.qkv_proj.weight", "I8", &[256, 256]),
+                ("blocks.0.attn.qkv_proj.weight_scale", "F32", &[256, 1]),
+                ("blocks.0.attn.qkv_proj.comfy_quant", "F32", &[1]),
+            ],
+        );
+        let err = check_h3_dit_weight_supported(&dit_i8_f32_q).unwrap_err();
+        assert!(err.contains("malformed comfy_quant"), "{err}");
+
+        // 3b-iii. convrot: true without convrot_groupsize -> rejected fail-closed.
+        let i8_no_gs_q = br#"{"format":"int8_tensorwise","convrot":true}"#;
+        let dit_i8_no_gs = dir.path().join("h3_i8_no_gs.safetensors");
+        write_safetensors_with_payloads(
+            &dit_i8_no_gs,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8], &[0u8; 4]),
+                ("video_patch_proj.weight", "F32", &[5376, 96], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight", "I8", &[256, 256], &[0u8; 4]),
+                ("blocks.0.attn.qkv_proj.weight_scale", "F32", &[256, 1], &[0u8; 4]),
+                (
+                    "blocks.0.attn.qkv_proj.comfy_quant",
+                    "U8",
+                    &[i8_no_gs_q.len() as u64],
+                    i8_no_gs_q,
+                ),
+            ],
+        );
+        let err = check_h3_dit_weight_supported(&dit_i8_no_gs).unwrap_err();
+        assert!(err.contains("unknown"), "{err}");
+
+        // 3c. .weight_packed in H3 DiT -> rejected fail-closed.
+        let dit_packed = dir.path().join("h3_packed.safetensors");
+        write_typed_safetensors(
+            &dit_packed,
+            &[
+                ("adaln_t_table", "F32", &[1024, 8]),
+                ("video_patch_proj.weight", "F32", &[5376, 96]),
+                ("blocks.0.attn.qkv_proj.weight_packed", "U8", &[128, 128]),
+                ("blocks.0.attn.qkv_proj.weight_scale", "F8_E4M3", &[128, 16]),
+                ("blocks.0.attn.qkv_proj.weight_scale_2", "F32", &[]),
+            ],
+        );
+        let err = check_h3_dit_weight_supported(&dit_packed).unwrap_err();
+        assert!(err.contains("weight_packed"), "{err}");
+
+        // 3d. Malformed / truncated safetensors header -> rejected fail-closed (never treated as supported).
+        let bad_st = dir.path().join("h3_corrupt.safetensors");
+        fs::write(&bad_st, b"not a valid safetensors file").unwrap();
+        let err = check_h3_dit_weight_supported(&bad_st).unwrap_err();
+        assert!(err.contains("malformed safetensors header"), "{err}");
+
+        let bad_json_st = dir.path().join("h3_bad_json.safetensors");
+        let bad_json = b"{not valid json";
+        let mut bad_bytes = (bad_json.len() as u64).to_le_bytes().to_vec();
+        bad_bytes.extend_from_slice(bad_json);
+        bad_bytes.extend_from_slice(&[0u8; 4]);
+        fs::write(&bad_json_st, bad_bytes).unwrap();
+        let err = check_h3_dit_weight_supported(&bad_json_st).unwrap_err();
+        assert!(err.contains("malformed safetensors header"), "{err}");
+
+        // 4. H3 TE with AWQ NVFP4 (.pre_quant_scale) and plain int8_tensorwise embed_tokens (physical U8 .comfy_quant) -> admitted.
+        let te_nvfp4 = dir.path().join("qwen3_vl_nvfp4.safetensors");
+        {
+            let embed_cq = br#"{"format":"int8_tensorwise"}"#;
+            let qmeta = serde_json::json!({
+                "format_version": "1.0",
+                "layers": {
+                    "model.language_model.embed_tokens": {"format": "int8_tensorwise"},
+                    "model.language_model.layers.0.self_attn.q_proj": {"format": "nvfp4"}
+                }
+            })
+            .to_string();
+            let hdr = serde_json::json!({
+                "__metadata__": {"_quantization_metadata": qmeta},
+                "model.language_model.embed_tokens.weight": {"dtype": "I8", "shape": [1024, 256], "data_offsets": [0, 4]},
+                "model.language_model.embed_tokens.weight_scale": {"dtype": "F32", "shape": [1024, 1], "data_offsets": [0, 4]},
+                "model.language_model.embed_tokens.comfy_quant": {"dtype": "U8", "shape": [embed_cq.len()], "data_offsets": [4, 4 + embed_cq.len()]},
+                "model.language_model.layers.0.self_attn.q_proj.weight": {"dtype": "U8", "shape": [128, 128], "data_offsets": [0, 4]},
+                "model.language_model.layers.0.self_attn.q_proj.weight_scale": {"dtype": "F8_E4M3", "shape": [128, 16], "data_offsets": [0, 4]},
+                "model.language_model.layers.0.self_attn.q_proj.weight_scale_2": {"dtype": "F32", "shape": [], "data_offsets": [0, 4]},
+                "model.language_model.layers.0.self_attn.q_proj.pre_quant_scale": {"dtype": "BF16", "shape": [256], "data_offsets": [0, 4]}
+            })
+            .to_string();
+            let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(hdr.as_bytes());
+            bytes.extend_from_slice(&[0u8; 4]);
+            bytes.extend_from_slice(embed_cq);
+            fs::write(&te_nvfp4, bytes).unwrap();
+        }
+        assert!(check_h3_text_encoder_weight_supported(&te_nvfp4).is_ok());
+
+        // 4b. H3 TE with I8 embed_tokens annotated ONLY in _quantization_metadata (no physical U8 .comfy_quant) -> rejected fail-closed.
+        let te_meta_only = dir.path().join("qwen3_vl_meta_only.safetensors");
+        {
+            let qmeta = serde_json::json!({
+                "format_version": "1.0",
+                "layers": {
+                    "model.language_model.embed_tokens": {"format": "int8_tensorwise"}
+                }
+            })
+            .to_string();
+            let hdr = serde_json::json!({
+                "__metadata__": {"_quantization_metadata": qmeta},
+                "model.language_model.embed_tokens.weight": {"dtype": "I8", "shape": [1024, 256], "data_offsets": [0, 4]},
+                "model.language_model.embed_tokens.weight_scale": {"dtype": "F32", "shape": [1024, 1], "data_offsets": [0, 4]}
+            })
+            .to_string();
+            let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(hdr.as_bytes());
+            bytes.extend_from_slice(&[0u8; 4]);
+            fs::write(&te_meta_only, bytes).unwrap();
+        }
+        let err = check_h3_text_encoder_weight_supported(&te_meta_only).unwrap_err();
+        assert!(err.contains("unannotated int8"), "{err}");
+
+        // 5. w4a8 / asym_w4a8_int8 rejected fail-closed with guidance to use int8_convrot or nvfp4.
+        for suffix in ["weight_codebook", "weight_s_channel", "weight_s_rel"] {
+            let w4a8_file = dir.path().join(format!("h3_custom_{suffix}.safetensors"));
+            write_typed_safetensors(
+                &w4a8_file,
+                &[
+                    ("adaln_t_table", "F32", &[1024, 8]),
+                    ("video_patch_proj.weight", "F32", &[5376, 96]),
+                    ("blocks.0.attn.qkv_proj.weight", "I8", &[256, 128]),
+                    (&format!("blocks.0.attn.qkv_proj.{suffix}"), "F32", &[256]),
+                ],
+            );
+            let err = check_h3_dit_weight_supported(&w4a8_file).unwrap_err();
+            assert!(
+                err.contains("asym_w4a8_int8")
+                    && err.contains("int8_convrot")
+                    && err.contains("nvfp4"),
+                "{err}"
+            );
+        }
     }
 }

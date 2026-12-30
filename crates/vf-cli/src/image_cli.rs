@@ -1352,7 +1352,8 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         options.text_encoder,
         options.vae,
         options.tokenizer,
-    );
+    )
+    .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
     let cond = tokenize_h3_prompt_from_path(&paths.tokenizer, prompt)?;
 
     if options.dry_run {

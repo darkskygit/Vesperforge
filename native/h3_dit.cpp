@@ -3,6 +3,7 @@
 // sgl-project/sglang@4c7038ea (Apache-2.0, AdaLN precomputation cache).
 
 #include "h3_dit.hpp"
+#include "image_projection.hpp"
 #include "metal_kernel.hpp"
 #include "row_contiguous.hpp"
 
@@ -56,20 +57,32 @@ constexpr uint32_t kH3AdalnCacheVersion = 1;
 constexpr size_t kH3AdalnMemoryCacheMaxEntries = 2;
 
 bool is_h3_adaln_weight_name(std::string_view name, int num_layers) noexcept {
-    if (name == "time_embedder.linear_1.weight" ||
+    if (name == "adaln_t_table" ||
+        name == "time_embedder.linear_1.weight" ||
         name == "time_embedder.linear_1.bias" ||
         name == "time_embedder.linear_2.weight" ||
         name == "time_embedder.linear_2.bias" ||
         name == "norm_out.linear.weight" ||
-        name == "norm_out.linear.bias") {
+        name == "norm_out.linear.bias" ||
+        name == "final_layer.adaln_proj.linear.weight" ||
+        name == "final_layer.adaln_proj.linear.bias") {
         return true;
     }
-    constexpr std::string_view kPrefix = "transformer_blocks.";
-    if (num_layers <= 0 || name.size() <= kPrefix.size() ||
-        name.compare(0, kPrefix.size(), kPrefix) != 0) {
+    if (num_layers <= 0) {
         return false;
     }
-    std::string_view rest = name.substr(kPrefix.size());
+    std::string_view rest;
+    constexpr std::string_view kDiffusersPrefix = "transformer_blocks.";
+    constexpr std::string_view kComfyPrefix = "blocks.";
+    if (name.size() > kDiffusersPrefix.size() &&
+        name.compare(0, kDiffusersPrefix.size(), kDiffusersPrefix) == 0) {
+        rest = name.substr(kDiffusersPrefix.size());
+    } else if (name.size() > kComfyPrefix.size() &&
+               name.compare(0, kComfyPrefix.size(), kComfyPrefix) == 0) {
+        rest = name.substr(kComfyPrefix.size());
+    } else {
+        return false;
+    }
     const size_t dot = rest.find('.');
     if (dot == std::string_view::npos || dot == 0) {
         return false;
@@ -94,6 +107,58 @@ bool is_h3_adaln_weight_name(std::string_view name, int num_layers) noexcept {
     }
     const std::string_view suffix = rest.substr(dot);
     return suffix == ".adaln_proj.linear.weight" || suffix == ".adaln_proj.linear.bias";
+}
+
+bool is_comfy_h3_dit(const Weights& w) noexcept {
+    return w.has("adaln_t_table") ||
+           w.has("blocks.0.attn.qkv_proj.weight") ||
+           w.has("blocks.0.attn.qkv_proj.weight_packed") ||
+           w.has("video_patch_proj.weight") ||
+           w.has("final_layer.video_out.weight");
+}
+
+Array h3_rank8_time_embed(const Weights& w, const std::vector<float>& timesteps) {
+    if (timesteps.empty()) {
+        throw std::runtime_error("Invalid empty timesteps for Rank-8 AdaLN table");
+    }
+    for (float t : timesteps) {
+        if (!std::isfinite(t)) {
+            throw std::runtime_error("Non-finite timestep for Rank-8 AdaLN table");
+        }
+    }
+    const auto& raw_table = w.get("adaln_t_table");
+    if (raw_table.ndim() != 2 || raw_table.shape(0) < 2 || raw_table.shape(1) != 8) {
+        throw std::runtime_error("Invalid adaln_t_table shape (expected 2D [N>=2, 8])");
+    }
+    const int n_rows = raw_table.shape(0);
+    const Array table_f32 = mx::contiguous(
+        raw_table.dtype() == mx::float32 ? raw_table : mx::astype(raw_table, mx::float32));
+    mx::eval(table_f32);
+    mx::synchronize();
+    const float* src = table_f32.data<float>();
+    const size_t total_elems = static_cast<size_t>(n_rows) * 8u;
+    for (size_t idx = 0; idx < total_elems; ++idx) {
+        if (!std::isfinite(src[idx])) {
+            throw std::runtime_error("Non-finite value in adaln_t_table");
+        }
+    }
+
+    const int u = static_cast<int>(timesteps.size());
+    std::vector<float> out(static_cast<size_t>(u) * 8u);
+    const float max_pos = static_cast<float>(n_rows - 1);
+    for (int i = 0; i < u; ++i) {
+        const float tc = std::clamp(timesteps[static_cast<size_t>(i)], 0.0f, 1.0f);
+        const float pos = tc * max_pos;
+        const int i0 = std::min(static_cast<int>(std::floor(pos)), n_rows - 2);
+        const float frac = pos - static_cast<float>(i0);
+        const float* r0 = src + static_cast<size_t>(i0) * 8u;
+        const float* r1 = src + static_cast<size_t>(i0 + 1) * 8u;
+        float* dst = out.data() + static_cast<size_t>(i) * 8u;
+        for (int c = 0; c < 8; ++c) {
+            dst[c] = std::lerp(r0[c], r1[c], frac);
+        }
+    }
+    return Array(out.data(), {u, 8}, mx::float32);
 }
 
 void sha256_update_bytes(CC_SHA256_CTX* ctx, const void* data, size_t len) noexcept {
@@ -799,12 +864,12 @@ Array linear_with_optional_bias(const Weights& w, const Array& x, const std::str
     return y;
 }
 
-std::string block_prefix(int index) {
-    return "transformer_blocks." + std::to_string(index);
+std::string block_prefix(int index, bool comfy) {
+    return (comfy ? "blocks." : "transformer_blocks.") + std::to_string(index);
 }
 
-std::string refiner_block_prefix(int index) {
-    return "token_refiner.refiner_blocks." + std::to_string(index);
+std::string refiner_block_prefix(int index, bool comfy) {
+    return (comfy ? "token_refiner.blocks." : "token_refiner.refiner_blocks.") + std::to_string(index);
 }
 
 Array sdpa_bidirectional(const Array& q, const Array& k, const Array& v, float scale) {
@@ -816,21 +881,50 @@ Array sdpa_bidirectional(const Array& q, const Array& k, const Array& v, float s
     return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {q.shape(0), q.shape(1) * q.shape(2)});
 }
 
-// Diffusers SwiGLU FFN: ff.net.0.proj is [value, gate], bias=False.
-Array swiglu_ffn(const Weights& w, const Array& x, const std::string& ff_prefix, int ffn_size) {
-    const auto uv = w.linear(x, ff_prefix + ".net.0.proj");
-    return w.linear(h3_packed_swiglu(uv, ffn_size), ff_prefix + ".net.2");
+// Diffusers SwiGLU FFN uses [value, gate]; Comfy mlp.fc1 uses [gate, up].
+Array swiglu_ffn(const Weights& w, const Array& x, const std::string& ff_prefix,
+                 int ffn_size, bool comfy) {
+    if (comfy) {
+        const auto uv = vf::image_proj::linear_auto(x, w, ff_prefix + ".fc1");
+        return vf::image_proj::linear_auto(
+            h3_packed_swiglu_gate_first(uv, ffn_size), w, ff_prefix + ".fc2");
+    }
+    const auto uv = vf::image_proj::linear_auto(x, w, ff_prefix + ".net.0.proj");
+    return vf::image_proj::linear_auto(h3_packed_swiglu(uv, ffn_size), w, ff_prefix + ".net.2");
 }
 
 Array block_attention(const Weights& w, const Array& x, const std::string& attn_prefix,
-                      const H3RopeTable* rope, const H3DitConfig& cfg) {
+                      const H3RopeTable* rope, const H3DitConfig& cfg, bool comfy) {
     const int n = x.shape(0);
-    auto q = mx::reshape(w.linear(x, attn_prefix + ".to_q"), {n, cfg.num_heads, cfg.head_dim});
-    auto k = mx::reshape(w.linear(x, attn_prefix + ".to_k"), {n, cfg.num_heads, cfg.head_dim});
-    const auto v = mx::reshape(w.linear(x, attn_prefix + ".to_v"), {n, cfg.num_heads, cfg.head_dim});
+    const int inner = cfg.num_heads * cfg.head_dim;
+    Array q(0.0f);
+    Array k(0.0f);
+    Array v(0.0f);
+    std::string out_prefix;
+    if (comfy) {
+        const auto qkv = vf::image_proj::linear_auto(x, w, attn_prefix + ".qkv_proj");
+        if (qkv.ndim() != 2 || qkv.shape(0) != n || qkv.shape(1) != 3 * inner) {
+            throw std::runtime_error("Invalid Comfy qkv_proj output shape at " + attn_prefix);
+        }
+        q = mx::reshape(mx::contiguous(mx::slice(qkv, {0, 0}, {n, inner})),
+                        {n, cfg.num_heads, cfg.head_dim});
+        k = mx::reshape(mx::contiguous(mx::slice(qkv, {0, inner}, {n, 2 * inner})),
+                        {n, cfg.num_heads, cfg.head_dim});
+        v = mx::reshape(mx::contiguous(mx::slice(qkv, {0, 2 * inner}, {n, 3 * inner})),
+                        {n, cfg.num_heads, cfg.head_dim});
+        out_prefix = attn_prefix + ".out_proj";
+    } else {
+        q = mx::reshape(vf::image_proj::linear_auto(x, w, attn_prefix + ".to_q"),
+                        {n, cfg.num_heads, cfg.head_dim});
+        k = mx::reshape(vf::image_proj::linear_auto(x, w, attn_prefix + ".to_k"),
+                        {n, cfg.num_heads, cfg.head_dim});
+        v = mx::reshape(vf::image_proj::linear_auto(x, w, attn_prefix + ".to_v"),
+                        {n, cfg.num_heads, cfg.head_dim});
+        out_prefix = attn_prefix + ".to_out.0";
+    }
 
-    const auto& q_norm_w = w.get(attn_prefix + ".norm_q.weight");
-    const auto& k_norm_w = w.get(attn_prefix + ".norm_k.weight");
+    const auto& q_norm_w = w.get(attn_prefix + (comfy ? ".q_norm.weight" : ".norm_q.weight"));
+    const auto& k_norm_w = w.get(attn_prefix + (comfy ? ".k_norm.weight" : ".norm_k.weight"));
     const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     const bool rope_shape_ok =
         rope &&
@@ -847,8 +941,8 @@ Array block_attention(const Weights& w, const Array& x, const std::string& attn_
             q, k, q_norm_w, k_norm_w, rope->cos, rope->sin, cfg.rms_eps);
         const auto v_packed = mx::transpose(mx::expand_dims(v, 0), {0, 2, 1, 3});
         const auto y = mx::fast::scaled_dot_product_attention(q_packed, k_packed, v_packed, scale, -1, "");
-        const auto attended = mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {n, cfg.num_heads * cfg.head_dim});
-        return w.linear(attended, attn_prefix + ".to_out.0");
+        const auto attended = mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {n, inner});
+        return vf::image_proj::linear_auto(attended, w, out_prefix);
     }
 
     q = mx::fast::rms_norm(q, q_norm_w, cfg.rms_eps);
@@ -860,7 +954,7 @@ Array block_attention(const Weights& w, const Array& x, const std::string& attn_
     }
 
     const auto attended = sdpa_bidirectional(q, k, v, scale);
-    return w.linear(attended, attn_prefix + ".to_out.0");
+    return vf::image_proj::linear_auto(attended, w, out_prefix);
 }
 
 Array patchify_latent(const Array& latent, int patch_size) {
@@ -1122,6 +1216,26 @@ Array h3_packed_swiglu(const Array& uv, int ffn_size) {
         return compiled({value, gate})[0];
     }
     return value * silu(gate);
+}
+
+Array h3_packed_swiglu_gate_first(const Array& uv, int ffn_size) {
+    if (uv.ndim() != 2 || uv.shape(0) <= 0 || ffn_size <= 0 ||
+        static_cast<int64_t>(uv.shape(1)) != 2LL * static_cast<int64_t>(ffn_size)) {
+        throw std::invalid_argument("Invalid H3 packed SwiGLU input shape or ffn_size");
+    }
+    const int rows = uv.shape(0);
+    const int two_ffn = static_cast<int>(2LL * static_cast<int64_t>(ffn_size));
+    const auto gate = mx::slice(uv, {0, 0}, {rows, ffn_size});
+    const auto up = mx::slice(uv, {0, ffn_size}, {rows, two_ffn});
+    if (h3_dit_fused_enabled() && mx::default_device() == mx::Device::gpu &&
+        uv.dtype() == mx::bfloat16) {
+        g_h3_packed_swiglu_hits.fetch_add(1, std::memory_order_relaxed);
+        static const auto compiled = mx::compile([](const std::vector<Array>& inputs) {
+            return std::vector<Array>{inputs[0] * (inputs[1] * mx::sigmoid(inputs[1]))};
+        }, true);
+        return compiled({up, gate})[0];
+    }
+    return up * silu(gate);
 }
 
 int H3AdalnTable::find_timestep(float t) const {
@@ -1455,6 +1569,9 @@ Weights load_h3_dit_weights(const std::filesystem::path& path, bool include_adal
         auto [tensors, metadata] = mx::load_safetensors(shard.string());
         (void)metadata;
         for (auto& [name, tensor] : tensors) {
+            if (name.ends_with(".input_scale") || name.ends_with(".comfy_attention.config")) {
+                continue;
+            }
             if (is_h3_adaln_weight_name(name, num_layers)) {
                 const uint64_t nbytes = static_cast<uint64_t>(tensor.nbytes());
                 if (!include_adaln) {
@@ -1465,9 +1582,15 @@ Weights load_h3_dit_weights(const std::filesystem::path& path, bool include_adal
                 g_adaln_tensors_loaded.fetch_add(1, std::memory_order_relaxed);
                 g_adaln_bytes_loaded.fetch_add(nbytes, std::memory_order_relaxed);
             }
-            // Keep BF16 and FP32 weights verbatim without FP32 precasting.
+            // Keep BF16, FP32, and quantized weights verbatim without FP32 precasting.
             weights.tensors.emplace(name, std::move(tensor));
         }
+    }
+    vf::image_proj::prepare_convrot_weights(weights);
+    vf::image_proj::prepare_fp4_weights(weights);
+    if (vf::image_proj::finalize_nvfp4_weights(weights) > 0) {
+        mx::synchronize();
+        mx::clear_cache();
     }
     return weights;
 }
@@ -1503,13 +1626,20 @@ H3AdalnTable precompute_h3_adaln(Weights& w, const std::vector<float>& unique_ti
     H3AdalnTable table;
     table.timesteps = unique_timesteps;
     const int u = static_cast<int>(unique_timesteps.size());
-    const auto emb = h3_time_embed(w, unique_timesteps, cfg);
-    const auto silu_emb = mx::astype(silu(emb), mx::bfloat16);
+    const bool has_rank8 = w.has("adaln_t_table");
+    const bool comfy = is_comfy_h3_dit(w);
+    // Comfy pruned adaln_t_table already stores post-SiLU Rank-8 basis coordinates.
+    const auto adaln_in = has_rank8
+        ? mx::astype(h3_rank8_time_embed(w, unique_timesteps), mx::bfloat16)
+        : mx::astype(silu(h3_time_embed(w, unique_timesteps, cfg)), mx::bfloat16);
 
     table.blocks.reserve(static_cast<size_t>(cfg.num_layers));
     for (int i = 0; i < cfg.num_layers; ++i) {
-        const std::string prefix = block_prefix(i) + ".adaln_proj.linear";
-        auto mod = linear_with_optional_bias(w, silu_emb, prefix);
+        const std::string prefix = block_prefix(i, comfy) + ".adaln_proj.linear";
+        auto mod = linear_with_optional_bias(w, adaln_in, prefix);
+        if (mod.dtype() != mx::bfloat16) {
+            mod = mx::astype(mod, mx::bfloat16);
+        }
         mod = mx::reshape(mod, {u, 3, 6, cfg.hidden_size});
         mx::eval(mod);
         table.blocks.push_back(std::move(mod));
@@ -1519,14 +1649,20 @@ H3AdalnTable precompute_h3_adaln(Weights& w, const std::vector<float>& unique_ti
         }
     }
 
-    const std::string norm_out_prefix = "norm_out.linear";
-    auto norm_mod = linear_with_optional_bias(w, silu_emb, norm_out_prefix);
+    const std::string norm_out_prefix = comfy ? "final_layer.adaln_proj.linear" : "norm_out.linear";
+    auto norm_mod = linear_with_optional_bias(w, adaln_in, norm_out_prefix);
+    if (norm_mod.dtype() != mx::bfloat16) {
+        norm_mod = mx::astype(norm_mod, mx::bfloat16);
+    }
     norm_mod = mx::reshape(norm_mod, {u, 2, cfg.hidden_size});
     mx::eval(norm_mod);
     table.norm_out = std::move(norm_mod);
     if (unload_projections) {
         w.tensors.erase(norm_out_prefix + ".weight");
         w.tensors.erase(norm_out_prefix + ".bias");
+        if (has_rank8) {
+            w.tensors.erase("adaln_t_table");
+        }
         mx::clear_cache();
     }
     return table;
@@ -1619,13 +1755,16 @@ Array apply_h3_partial_rope(const Array& x, const H3RopeTable& rope, const H3Dit
 }
 
 Array run_h3_token_refiner(const Weights& w, const Array& prompt_embeds, const H3DitConfig& cfg) {
-    auto x = linear_with_optional_bias(w, mx::astype(prompt_embeds, mx::bfloat16), "context_embedder");
+    const bool comfy = is_comfy_h3_dit(w);
+    const std::string ctx_prefix = comfy ? "condition_proj" : "context_embedder";
+    const std::string ff_suffix = comfy ? ".mlp" : ".ff";
+    auto x = vf::image_proj::linear_auto(mx::astype(prompt_embeds, mx::bfloat16), w, ctx_prefix);
     for (int i = 0; i < cfg.num_refiner_layers; ++i) {
-        const std::string blk = refiner_block_prefix(i);
+        const std::string blk = refiner_block_prefix(i, comfy);
         const auto h1 = affine_rms(w, x, blk + ".norm1", cfg.rms_eps);
-        x = x + block_attention(w, h1, blk + ".attn", nullptr, cfg);
+        x = x + block_attention(w, h1, blk + ".attn", nullptr, cfg, comfy);
         const auto h2 = affine_rms(w, x, blk + ".norm2", cfg.rms_eps);
-        x = x + swiglu_ffn(w, h2, blk + ".ff", cfg.ffn_size);
+        x = x + swiglu_ffn(w, h2, blk + ff_suffix, cfg.ffn_size, comfy);
         mx::eval(x);
     }
     x = affine_rms(w, x, "token_refiner.final_norm", cfg.rms_eps);
@@ -1633,22 +1772,37 @@ Array run_h3_token_refiner(const Weights& w, const Array& prompt_embeds, const H
     return x;
 }
 
+void erase_h3_token_refiner_weights(Weights& w) {
+    for (auto it = w.tensors.begin(); it != w.tensors.end();) {
+        const std::string& name = it->first;
+        if (name.starts_with("condition_proj.") ||
+            name.starts_with("context_embedder.") ||
+            name.starts_with("token_refiner.")) {
+            it = w.tensors.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& refined_text,
                           const H3RopeTable& rope, float t_img, float t_text, int step_index,
                           const H3AdalnTable* adaln_table, const H3DitConfig& cfg) {
+    const bool comfy = is_comfy_h3_dit(w);
     const int lat_c = latent.shape(1);
     const int lat_h = latent.shape(2);
     const int lat_w = latent.shape(3);
     const int n_txt = refined_text.shape(0);
 
-    // FP32 proj_in + bias, then enter the BF16 single-stream trunk.
+    // FP32 proj_in/video_patch_proj + bias, then enter the BF16 single-stream trunk.
     const auto patches = patchify_latent(latent, cfg.patch_size);
-    const auto img_tokens = mx::astype(linear_bias_fp32(w, patches, "proj_in"), mx::bfloat16);
+    const auto img_tokens = mx::astype(
+        linear_bias_fp32(w, patches, comfy ? "video_patch_proj" : "proj_in"), mx::bfloat16);
     const int n_img = img_tokens.shape(0);
     auto x = mx::concatenate({mx::astype(refined_text, mx::bfloat16), img_tokens}, 0);
 
-    // Prepare online SiLU(time_embed) only when no precomputed table is passed.
-    std::optional<Array> online_silu_emb;
+    // Prepare online AdaLN input only when no precomputed table is passed.
+    std::optional<Array> online_adaln_in;
     int u_img = 0;
     int u_txt = 0;
     if (adaln_table) {
@@ -1663,7 +1817,9 @@ Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& re
             ts.push_back(t_text);
             u_txt = 1;
         }
-        online_silu_emb = mx::astype(silu(h3_time_embed(w, ts, cfg)), mx::bfloat16);
+        online_adaln_in = w.has("adaln_t_table")
+            ? mx::astype(h3_rank8_time_embed(w, ts), mx::bfloat16)
+            : mx::astype(silu(h3_time_embed(w, ts, cfg)), mx::bfloat16);
     }
 
     auto slice_mod = [&](const Array& mod_u36d, int u_idx, int g_idx, int chunk) {
@@ -1707,28 +1863,33 @@ Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& re
     };
 
     auto load_block_mod = [&](int layer_idx) -> Array {
-        const std::string blk = block_prefix(layer_idx);
-        return adaln_table
-            ? adaln_table->blocks[static_cast<size_t>(layer_idx)]
-            : mx::reshape(linear_with_optional_bias(w, *online_silu_emb, blk + ".adaln_proj.linear"),
-                          {online_silu_emb->shape(0), 3, 6, cfg.hidden_size});
+        const std::string blk = block_prefix(layer_idx, comfy);
+        if (adaln_table) {
+            return adaln_table->blocks[static_cast<size_t>(layer_idx)];
+        }
+        auto mod = linear_with_optional_bias(w, *online_adaln_in, blk + ".adaln_proj.linear");
+        if (mod.dtype() != mx::bfloat16) {
+            mod = mx::astype(mod, mx::bfloat16);
+        }
+        return mx::reshape(mod, {online_adaln_in->shape(0), 3, 6, cfg.hidden_size});
     };
 
+    const std::string ff_suffix = comfy ? ".mlp" : ".ff";
     if (cfg.num_layers > 0) {
         Array mod_u36d = load_block_mod(0);
-        Array h1 = apply_rms_mod(x, block_prefix(0) + ".norm1", mod_u36d, 0, 1);
+        Array h1 = apply_rms_mod(x, block_prefix(0, comfy) + ".norm1", mod_u36d, 0, 1);
         for (int i = 0; i < cfg.num_layers; ++i) {
-            const std::string blk = block_prefix(i);
-            const auto attn_out = block_attention(w, h1, blk + ".attn", &rope, cfg);
+            const std::string blk = block_prefix(i, comfy);
+            const auto attn_out = block_attention(w, h1, blk + ".attn", &rope, cfg, comfy);
             auto [x_mid, h2] = apply_gated_residual_rms_mod(
                 x, attn_out, mod_u36d, 2, blk + ".norm2", mod_u36d, 3, 4);
             x = std::move(x_mid);
 
-            const auto ffn_out = swiglu_ffn(w, h2, blk + ".ff", cfg.ffn_size);
+            const auto ffn_out = swiglu_ffn(w, h2, blk + ff_suffix, cfg.ffn_size, comfy);
             if (i + 1 < cfg.num_layers) {
                 Array next_mod = load_block_mod(i + 1);
                 auto [x_next, h1_next] = apply_gated_residual_rms_mod(
-                    x, ffn_out, mod_u36d, 5, block_prefix(i + 1) + ".norm1", next_mod, 0, 1);
+                    x, ffn_out, mod_u36d, 5, block_prefix(i + 1, comfy) + ".norm1", next_mod, 0, 1);
                 x = std::move(x_next);
                 h1 = std::move(h1_next);
                 mod_u36d = std::move(next_mod);
@@ -1740,24 +1901,67 @@ Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& re
         }
     }
 
-    // Read out image tokens through affine norm_out.norm + (shift, scale) -> FP32 PDD head.
+    // Read out image tokens through affine norm_out.norm/final_layer.norm + (shift, scale) -> FP32 PDD head.
     const auto x_img = mx::slice(x, {n_txt, 0}, {n_txt + n_img, cfg.hidden_size});
-    const Array norm_mod = adaln_table
+    const std::string norm_out_linear = comfy ? "final_layer.adaln_proj.linear" : "norm_out.linear";
+    Array norm_mod = adaln_table
         ? adaln_table->norm_out
-        : mx::reshape(linear_with_optional_bias(w, *online_silu_emb, "norm_out.linear"),
-                      {online_silu_emb->shape(0), 2, cfg.hidden_size});
+        : linear_with_optional_bias(w, *online_adaln_in, norm_out_linear);
+    if (!adaln_table) {
+        if (norm_mod.dtype() != mx::bfloat16) {
+            norm_mod = mx::astype(norm_mod, mx::bfloat16);
+        }
+        norm_mod = mx::reshape(norm_mod, {online_adaln_in->shape(0), 2, cfg.hidden_size});
+    }
     const auto shift = mx::reshape(
         mx::slice(norm_mod, {u_img, 0, 0}, {u_img + 1, 1, cfg.hidden_size}), {1, cfg.hidden_size});
     const auto scale = mx::reshape(
         mx::slice(norm_mod, {u_img, 1, 0}, {u_img + 1, 2, cfg.hidden_size}), {1, cfg.hidden_size});
-    const auto normed_img = affine_rms(w, x_img, "norm_out.norm", cfg.rms_eps)
+    const auto normed_img = affine_rms(w, x_img, comfy ? "final_layer.norm" : "norm_out.norm", cfg.rms_eps)
         * (mx::astype(Array(1.0f), mx::bfloat16) + scale) + shift;
 
     if (step_index < 0 || step_index >= cfg.num_pdd_heads) {
-        throw std::runtime_error("H3 PDD step_index out of range for pdd_proj_out heads");
+        throw std::runtime_error("H3 PDD step_index out of range for PDD readout heads");
     }
-    const std::string head_prefix = "pdd_proj_out." + std::to_string(step_index);
-    const auto vel_tokens = linear_bias_fp32(w, normed_img, head_prefix);
+    Array vel_tokens(0.0f);
+    if (comfy) {
+        const int patch_dim = lat_c * cfg.patch_size * cfg.patch_size;
+        const auto& wt = w.get("final_layer.video_out.weight");
+        if (wt.ndim() != 2 || wt.shape(0) != cfg.num_pdd_heads * patch_dim || wt.shape(1) != cfg.hidden_size) {
+            throw std::runtime_error("Invalid final_layer.video_out.weight shape");
+        }
+        const auto x32 = normed_img.dtype() == mx::float32 ? normed_img : mx::astype(normed_img, mx::float32);
+        const auto wt0_raw = mx::slice(wt, {0, 0}, {patch_dim, cfg.hidden_size});
+        Array wt32 = wt0_raw.dtype() == mx::float32 ? wt0_raw : mx::astype(wt0_raw, mx::float32);
+        if (step_index > 0) {
+            // Comfy final_layer.video_out stores head 0 as base and heads 1..5 as deltas relative to head 0.
+            const int row0 = step_index * patch_dim;
+            const int row1 = row0 + patch_dim;
+            const auto wtk_raw = mx::slice(wt, {row0, 0}, {row1, cfg.hidden_size});
+            const auto wtk32 = wtk_raw.dtype() == mx::float32 ? wtk_raw : mx::astype(wtk_raw, mx::float32);
+            wt32 = wt32 + wtk32;
+        }
+        vel_tokens = mx::matmul(x32, mx::transpose(wt32));
+        if (w.has("final_layer.video_out.bias")) {
+            const auto& b = w.get("final_layer.video_out.bias");
+            if (b.ndim() != 1 || b.shape(0) != cfg.num_pdd_heads * patch_dim) {
+                throw std::runtime_error("Invalid final_layer.video_out.bias shape");
+            }
+            const auto b0_raw = mx::slice(b, {0}, {patch_dim});
+            Array b32 = b0_raw.dtype() == mx::float32 ? b0_raw : mx::astype(b0_raw, mx::float32);
+            if (step_index > 0) {
+                const int row0 = step_index * patch_dim;
+                const int row1 = row0 + patch_dim;
+                const auto bk_raw = mx::slice(b, {row0}, {row1});
+                const auto bk32 = bk_raw.dtype() == mx::float32 ? bk_raw : mx::astype(bk_raw, mx::float32);
+                b32 = b32 + bk32;
+            }
+            vel_tokens = vel_tokens + b32;
+        }
+    } else {
+        const std::string head_prefix = "pdd_proj_out." + std::to_string(step_index);
+        vel_tokens = linear_bias_fp32(w, normed_img, head_prefix);
+    }
     return unpatchify_latent(vel_tokens, lat_c, lat_h, lat_w, cfg.patch_size);
 }
 

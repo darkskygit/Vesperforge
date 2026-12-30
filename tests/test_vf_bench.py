@@ -865,6 +865,120 @@ class RunnerTests(unittest.TestCase):
                 self.assertTrue({"inputTokens", "outputTokens"}.isdisjoint(cell))
                 self.assertGreater(cell["wallSeconds"], 0)
 
+    def test_image_profile_passes_component_overrides_for_minimax_h3(self):
+        catalog_path = self.repo / "benchmarks/catalog.json"
+        catalog = json.loads(catalog_path.read_text())
+        machine = next(item for item in catalog["machines"] if item["id"] == "m5-pro")
+        machine["panels"].append({
+            "id": "minimax-h3-image", "modality": "image",
+            "stops": ["512×512", "1024×1024"], "streamTargets": {"1": "1024×1024"},
+        })
+        catalog_path.write_text(json.dumps(catalog))
+        blobs = self.root / "hf-blobs"
+        blobs.mkdir()
+        blob = blobs / "deadbeef01234567"
+        blob.write_bytes(b"fixture")
+        tf = self.model / "h3_nvfp4.safetensors"
+        tf.symlink_to(blob)
+        te = self.model / "qwen3_vl_nvfp4.safetensors"
+        vae = self.model / "h3_vae_fp16.safetensors"
+        tok = self.model / "tokenizer.json"
+        for path in (te, vae, tok):
+            path.write_bytes(b"fixture")
+        seen = {}
+
+        def engine(command, **kwargs):
+            for flag in ("--transformer", "--text-encoder", "--vae", "--tokenizer"):
+                seen[flag] = Path(bin_option(command, flag))
+            Path(bin_option(command, "--output")).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            json.dump({"model": "minimax-h3-image", "width": 512, "height": 512,
+                       "steps": 6, "seconds": 19.2}, kwargs["stdout"])
+            return GuardReport(0, 28, 0)
+
+        self.engine.side_effect = engine
+        code, _, error = self.command(
+            model="minimax-h3-image", cells="1:512x512",
+            extra=(
+                "--release", "v0.0.56", "--overwrite",
+                "--transformer", str(tf), "--text-encoder", str(te),
+                "--vae", str(vae), "--tokenizer", str(tok),
+            ),
+        )
+        self.assertEqual(code, 0, error)
+        # Symlink filename (.safetensors) must be preserved rather than resolved to blobs/<hash>.
+        self.assertEqual(seen, {
+            "--transformer": tf.parent.resolve() / tf.name,
+            "--text-encoder": te.resolve(),
+            "--vae": vae.resolve(),
+            "--tokenizer": tok.resolve(),
+        })
+        self.assertEqual(seen["--transformer"].suffix, ".safetensors")
+
+        # Modifying an external component between cells must fail verification before writing cell 2.
+        ext_tf = self.root / "external_h3_nvfp4.safetensors"
+        ext_tf.write_bytes(b"v1-bytes")
+        calls = 0
+
+        def tamper_engine(command, **kwargs):
+            nonlocal calls
+            calls += 1
+            width = int(bin_option(command, "--width"))
+            height = int(bin_option(command, "--height"))
+            Path(bin_option(command, "--output")).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            json.dump({"model": "minimax-h3-image", "width": width, "height": height,
+                       "steps": 6, "seconds": 19.2}, kwargs["stdout"])
+            if calls == 1:
+                ext_tf.write_bytes(b"v2-tampered-bytes")
+            return GuardReport(0, 28, 0)
+
+        self.engine.side_effect = tamper_engine
+        code, _, error = self.command(
+            model="minimax-h3-image", cells="1:512x512,1:1024x1024",
+            extra=(
+                "--release", "v0.0.56", "--overwrite",
+                "--transformer", str(ext_tf), "--text-encoder", str(te),
+                "--vae", str(vae), "--tokenizer", str(tok),
+            ),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Benchmark inputs changed during the run", error)
+        self.assertEqual(calls, 1)
+
+        # Retargeting an external symlink from blob-A to blob-B between cells (leaving blob-A intact) must also fail.
+        blob_a = blobs / "blob_a_unchanged"
+        blob_b = blobs / "blob_b_replacement"
+        blob_a.write_bytes(b"blob-a-bytes")
+        blob_b.write_bytes(b"blob-b-bytes-longer")
+        ext_link = self.root / "external_h3_link.safetensors"
+        ext_link.symlink_to(blob_a)
+        link_calls = 0
+
+        def retarget_engine(command, **kwargs):
+            nonlocal link_calls
+            link_calls += 1
+            width = int(bin_option(command, "--width"))
+            height = int(bin_option(command, "--height"))
+            Path(bin_option(command, "--output")).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            json.dump({"model": "minimax-h3-image", "width": width, "height": height,
+                       "steps": 6, "seconds": 19.2}, kwargs["stdout"])
+            if link_calls == 1:
+                ext_link.unlink()
+                ext_link.symlink_to(blob_b)
+            return GuardReport(0, 28, 0)
+
+        self.engine.side_effect = retarget_engine
+        code, _, error = self.command(
+            model="minimax-h3-image", cells="1:512x512,1:1024x1024",
+            extra=(
+                "--release", "v0.0.56", "--overwrite",
+                "--transformer", str(ext_link), "--text-encoder", str(te),
+                "--vae", str(vae), "--tokenizer", str(tok),
+            ),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Benchmark inputs changed during the run", error)
+        self.assertEqual(link_calls, 1)
+
     def set_image_queue_plan(self, *, machine="m5-ultra", model="moss", series="vf", stop="1024×1024"):
         host_row = next(row for row in self.catalog["machines"] if row["id"] == machine)
         panel = next(row for row in host_row["panels"] if row["id"] == model)

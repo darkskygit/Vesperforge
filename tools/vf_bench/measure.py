@@ -432,7 +432,10 @@ def measure_text(binary, model, requests, scratch, lock_fd, cap, max_tokens, qua
         request_file.unlink(missing_ok=True)
 
 
-def measure_image(binary, model, profile, cell, prompt, scratch, lock_fd, cap, *, series, machine):
+def measure_image(
+    binary, model, profile, cell, prompt, scratch, lock_fd, cap, *, series, machine,
+    transformer=None, text_encoder=None, vae=None, tokenizer=None,
+):
     with ExitStack() as cleanup:
         if cell.streams == 1:
             image_path = scratch / "image.png"
@@ -454,8 +457,17 @@ def measure_image(binary, model, profile, cell, prompt, scratch, lock_fd, cap, *
             seed_flags = ()
         prompt_file.write_text(prompt, encoding="utf-8")
         width, height = cell.stop.split("×")
+        component_flags = []
+        for flag, value in (
+            ("--transformer", transformer),
+            ("--text-encoder", text_encoder),
+            ("--vae", vae),
+            ("--tokenizer", tokenizer),
+        ):
+            if value is not None:
+                component_flags.extend((flag, str(value)))
         command = [
-            str(binary), "--model", str(model), "--prompt-file", str(prompt_file),
+            str(binary), "--model", str(model), *component_flags, "--prompt-file", str(prompt_file),
             *output_flags, "--width", width, "--height", height, *profile.flags, *seed_flags,
         ]
         if binary.name == "vesperforge":

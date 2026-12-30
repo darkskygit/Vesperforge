@@ -2,7 +2,8 @@
 //
 //   c++ -std=c++20 -O2 -Wall -Wextra -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_h3_dit.cpp \
-//     native/h3_dit.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     native/h3_dit.cpp native/image_projection.cpp -L"$MLX_ROOT/lib" \
+//     -Wl,-rpath,"$MLX_ROOT/lib" -framework Foundation -framework Metal \
 //     -lmlx -lobjc -o target/native_h3_dit
 //   target/native_h3_dit
 //
@@ -16,6 +17,8 @@
 //    output precision boundary.
 
 #include "h3_dit.hpp"
+#include "image_projection.hpp"
+#include "metal41_nax.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1387,6 +1390,462 @@ void test_adaln_cache_parity_invalidation_and_benchmark() {
                 static_cast<unsigned long long>(mem_stats.adaln_bytes_skipped));
 }
 
+Array make_u8_tensor(std::string_view text) {
+    std::vector<uint8_t> bytes(text.begin(), text.end());
+    return Array(bytes.data(), {static_cast<int>(bytes.size())}, mx::uint8);
+}
+
+void encode_convrot_layer(std::unordered_map<std::string, Array>& dst,
+                          const std::string& prefix,
+                          const Array& bf16_w,
+                          Array& deq_ref_out) {
+    const Array w_f32 = mx::astype(bf16_w, mx::float32);
+    const Array w_rot = vf::image_proj::apply_conference_h256(w_f32);
+    const Array row_max = mx::max(mx::abs(w_rot), -1, true);
+    const Array scale = mx::maximum(row_max / Array(127.0f), Array(1e-8f));
+    const Array w_i8 = mx::astype(
+        mx::clip(mx::round(w_rot / scale), Array(-127.0f), Array(127.0f)),
+        mx::int8);
+    const Array w_deq_rot = mx::astype(w_i8, mx::float32) * scale;
+    deq_ref_out = mx::astype(vf::image_proj::apply_conference_h256(w_deq_rot), mx::bfloat16);
+    mx::eval(w_i8, scale, deq_ref_out);
+    dst.emplace(prefix + ".weight", w_i8);
+    dst.emplace(prefix + ".weight_scale", mx::reshape(scale, {bf16_w.shape(0), 1}));
+    dst.emplace(prefix + ".comfy_quant",
+                make_u8_tensor(R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})"));
+}
+
+void encode_nvfp4_layer(std::unordered_map<std::string, Array>& dst,
+                        const std::string& prefix,
+                        const Array& bf16_w,
+                        Array& deq_ref_out) {
+    const int n = bf16_w.shape(0);
+    const int k = bf16_w.shape(1);
+    const int k_blocks = k / 16;
+    const int n_pad = ((n + 127) / 128) * 128;
+    const int k_pad = ((k_blocks + 3) / 4) * 4;
+    const int n_cb = k_pad / 4;
+    const Array w_f32 = mx::contiguous(mx::astype(bf16_w, mx::float32));
+    mx::eval(w_f32);
+    const float* wf = w_f32.data<float>();
+    const float s2 = 0.0025f;
+
+    std::vector<uint8_t> packed(static_cast<size_t>(n) * static_cast<size_t>(k / 2), 0u);
+    std::vector<uint8_t> logical_s(static_cast<size_t>(n) * static_cast<size_t>(k_blocks), 0u);
+    std::vector<float> ref(static_cast<size_t>(n) * static_cast<size_t>(k), 0.0f);
+    for (int r = 0; r < n; ++r) {
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            float amax = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                amax = std::fmax(amax, std::fabs(wf[static_cast<size_t>(r) * k + kb * 16 + j]));
+            }
+            uint8_t sb = 0u;
+            float s_f32 = 0.0f;
+            if (amax > 0.0f) {
+                const float target = std::fmin(amax / (6.0f * s2), 448.0f);
+                sb = vf::metal41::encode_fp8_e4m3fn(target);
+                if (sb == 0u) sb = 1u;
+                if (sb > 0x7Eu) sb = 0x7Eu;
+                s_f32 = vf::metal41::decode_fp8_e4m3fn(sb);
+            }
+            logical_s[static_cast<size_t>(r) * k_blocks + kb] = sb;
+            const float inv = (s_f32 > 0.0f) ? (1.0f / (s_f32 * s2)) : 0.0f;
+            for (int j = 0; j < 16; j += 2) {
+                const size_t i0 = static_cast<size_t>(r) * k + kb * 16 + j;
+                const uint8_t n0 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0] * inv) : 0u;
+                const uint8_t n1 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0 + 1] * inv) : 0u;
+                packed[static_cast<size_t>(r) * (k / 2) + kb * 8 + j / 2] =
+                    static_cast<uint8_t>(((n0 & 0x0Fu) << 4) | (n1 & 0x0Fu));
+                ref[i0] = vf::metal41::decode_fp4_e2m1fn(n0) * s_f32 * s2;
+                ref[i0 + 1] = vf::metal41::decode_fp4_e2m1fn(n1) * s_f32 * s2;
+            }
+        }
+    }
+    std::vector<uint8_t> blocked(static_cast<size_t>(n_pad) * static_cast<size_t>(k_pad), 0u);
+    for (int r = 0; r < n; ++r) {
+        const int rb = r / 128;
+        const int g4 = (r % 128) / 32;
+        const int lane32 = r % 32;
+        for (int c = 0; c < k_blocks; ++c) {
+            const int cb = c / 4;
+            const int k4 = c % 4;
+            const size_t idx = (((static_cast<size_t>(rb) * n_cb + cb) * 32u + lane32) * 4u + g4) * 4u + k4;
+            blocked[idx] = logical_s[static_cast<size_t>(r) * k_blocks + c];
+        }
+    }
+    dst.emplace(prefix + ".weight", Array(packed.data(), {n, k / 2}, mx::uint8));
+    dst.emplace(prefix + ".weight_scale", Array(blocked.data(), {n_pad, k_pad}, mx::uint8));
+    dst.emplace(prefix + ".weight_scale_2", Array(s2, mx::float32));
+    dst.emplace(prefix + ".comfy_quant",
+                make_u8_tensor(R"({"format":"nvfp4","full_precision_matrix_mult":true})"));
+    deq_ref_out = mx::astype(Array(ref.data(), {n, k}, mx::float32), mx::bfloat16);
+}
+
+float cosine_sim_f32(const Array& a, const Array& b) {
+    const Array af = mx::reshape(mx::astype(a, mx::float32), {-1});
+    const Array bf = mx::reshape(mx::astype(b, mx::float32), {-1});
+    const float dot = mx::sum(af * bf).item<float>();
+    const float na = std::sqrt(mx::sum(af * af).item<float>());
+    const float nb = std::sqrt(mx::sum(bf * bf).item<float>());
+    return (na > 0.0f && nb > 0.0f) ? (dot / (na * nb)) : 0.0f;
+}
+
+void test_comfy_pruned_bf16_zero_ulp_and_quantized() {
+    const H3DitConfig cfg{
+        .num_layers = 2,
+        .num_refiner_layers = 2,
+        .hidden_size = 256,
+        .num_heads = 2,
+        .head_dim = 128,
+        .ffn_size = 512,
+        .text_dim = 256,
+        .latent_channels = 24,
+        .patch_size = 2,
+        .time_freq_dim = 32,
+        .time_hidden_dim = 64,
+        .time_embed_dim = 64,
+        .num_pdd_heads = 6,
+        .rms_eps = 1e-5f,
+        .rope_theta = 10000.0,
+        .rope_axes_freqs = 16,
+    };
+
+    const int d = cfg.hidden_size;
+    const int inner = cfg.num_heads * cfg.head_dim;
+    const int patch_dim = cfg.latent_channels * cfg.patch_size * cfg.patch_size;
+    uint32_t seed = 41000;
+
+    // Build paired Diffusers and Comfy pruned BF16 weight maps with identical math.
+    Weights w_diff;
+    std::unordered_map<std::string, Array> comfy_bf16_map;
+    std::unordered_map<std::string, Array> comfy_i8_map;
+    std::unordered_map<std::string, Array> comfy_fp4_map;
+    Weights w_i8_ref;
+    Weights w_fp4_ref;
+
+    auto put_common = [&](const std::string& comfy_k, const std::string& diff_k, const Array& arr) {
+        w_diff.tensors.emplace(diff_k, arr);
+        comfy_bf16_map.emplace(comfy_k, arr);
+        comfy_i8_map.emplace(comfy_k, arr);
+        comfy_fp4_map.emplace(comfy_k, arr);
+        w_i8_ref.tensors.emplace(comfy_k, arr);
+        w_fp4_ref.tensors.emplace(comfy_k, arr);
+    };
+
+    auto put_linear = [&](const std::string& comfy_p, const Array& wt) {
+        comfy_bf16_map.emplace(comfy_p + ".weight", wt);
+        comfy_bf16_map.emplace(comfy_p + ".input_scale", Array(1.0f, mx::float32));
+        Array i8_deq(0.0f);
+        encode_convrot_layer(comfy_i8_map, comfy_p, wt, i8_deq);
+        comfy_i8_map.emplace(comfy_p + ".input_scale", Array(1.0f, mx::float32));
+        w_i8_ref.tensors.emplace(comfy_p + ".weight", i8_deq);
+        Array fp4_deq(0.0f);
+        encode_nvfp4_layer(comfy_fp4_map, comfy_p, wt, fp4_deq);
+        comfy_fp4_map.emplace(comfy_p + ".input_scale", Array(1.0f, mx::float32));
+        w_fp4_ref.tensors.emplace(comfy_p + ".weight", fp4_deq);
+    };
+
+    // Patch input projection (FP32).
+    put_common("video_patch_proj.weight", "proj_in.weight", synth_f32({d, patch_dim}, seed++));
+    put_common("video_patch_proj.bias", "proj_in.bias", synth_f32({d}, seed++, 0.01f));
+
+    // Condition projection (BF16 / quantized).
+    {
+        const Array cw = synth_bf16({d, cfg.text_dim}, seed++);
+        const Array cb = synth_bf16({d}, seed++, 0.01f);
+        w_diff.tensors.emplace("context_embedder.weight", cw);
+        put_linear("condition_proj", cw);
+        put_common("condition_proj.bias", "context_embedder.bias", cb);
+    }
+
+    // TokenRefiner blocks + final_norm.
+    auto build_block_pair = [&](const std::string& comfy_blk, const std::string& diff_blk, bool is_trunk) {
+        put_common(comfy_blk + ".norm1.weight", diff_blk + ".norm1.weight", synth_norm_bf16(d, seed++));
+        const Array wq = synth_bf16({inner, d}, seed++);
+        const Array wk = synth_bf16({inner, d}, seed++);
+        const Array wv = synth_bf16({inner, d}, seed++);
+        const Array wqkv = mx::concatenate({wq, wk, wv}, 0);
+        w_diff.tensors.emplace(diff_blk + ".attn.to_q.weight", wq);
+        w_diff.tensors.emplace(diff_blk + ".attn.to_k.weight", wk);
+        w_diff.tensors.emplace(diff_blk + ".attn.to_v.weight", wv);
+        put_linear(comfy_blk + ".attn.qkv_proj", wqkv);
+        put_common(comfy_blk + ".attn.q_norm.weight", diff_blk + ".attn.norm_q.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        put_common(comfy_blk + ".attn.k_norm.weight", diff_blk + ".attn.norm_k.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        const Array wo = synth_bf16({d, inner}, seed++);
+        w_diff.tensors.emplace(diff_blk + ".attn.to_out.0.weight", wo);
+        put_linear(comfy_blk + ".attn.out_proj", wo);
+
+        // Add Comfy attention config sidecar metadata (U8) on trunk blocks.
+        if (is_trunk) {
+            const Array cfg_u8 = make_u8_tensor(R"({"attn_mode":"flash"})");
+            comfy_bf16_map.emplace(comfy_blk + ".attn.comfy_attention.config", cfg_u8);
+            comfy_i8_map.emplace(comfy_blk + ".attn.comfy_attention.config", cfg_u8);
+            comfy_fp4_map.emplace(comfy_blk + ".attn.comfy_attention.config", cfg_u8);
+        }
+
+        put_common(comfy_blk + ".norm2.weight", diff_blk + ".norm2.weight", synth_norm_bf16(d, seed++));
+        const Array w_val = synth_bf16({cfg.ffn_size, d}, seed++);
+        const Array w_gate = synth_bf16({cfg.ffn_size, d}, seed++);
+        // Diffusers ff.net.0.proj is [value, gate]; Comfy mlp.fc1 is [gate, up].
+        w_diff.tensors.emplace(diff_blk + ".ff.net.0.proj.weight", mx::concatenate({w_val, w_gate}, 0));
+        put_linear(comfy_blk + ".mlp.fc1", mx::concatenate({w_gate, w_val}, 0));
+        const Array w_fc2 = synth_bf16({d, cfg.ffn_size}, seed++);
+        w_diff.tensors.emplace(diff_blk + ".ff.net.2.weight", w_fc2);
+        put_linear(comfy_blk + ".mlp.fc2", w_fc2);
+    };
+
+    for (int i = 0; i < cfg.num_refiner_layers; ++i) {
+        build_block_pair("token_refiner.blocks." + std::to_string(i),
+                         "token_refiner.refiner_blocks." + std::to_string(i), false);
+    }
+    put_common("token_refiner.final_norm.weight", "token_refiner.final_norm.weight", synth_norm_bf16(d, seed++));
+
+    // Rank-8 AdaLN curve table [5, 8] + per-block and final_layer projections.
+    const Array t_table = synth_f32({5, 8}, seed++, 0.5f);
+    comfy_bf16_map.emplace("adaln_t_table", t_table);
+    comfy_i8_map.emplace("adaln_t_table", t_table);
+    comfy_fp4_map.emplace("adaln_t_table", t_table);
+    w_i8_ref.tensors.emplace("adaln_t_table", t_table);
+    w_fp4_ref.tensors.emplace("adaln_t_table", t_table);
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string cblk = "blocks." + std::to_string(i);
+        const std::string dblk = "transformer_blocks." + std::to_string(i);
+        build_block_pair(cblk, dblk, true);
+        // Official Comfy H3 DiT stores adaln_proj.linear.weight in FP16 and bias in BF16.
+        const Array aw = mx::astype(synth_f32({3 * 6 * d, 8}, seed++), mx::float16);
+        const Array ab = synth_bf16({3 * 6 * d}, seed++, 0.01f);
+        comfy_bf16_map.emplace(cblk + ".adaln_proj.linear.weight", aw);
+        comfy_bf16_map.emplace(cblk + ".adaln_proj.linear.bias", ab);
+        comfy_i8_map.emplace(cblk + ".adaln_proj.linear.weight", aw);
+        comfy_i8_map.emplace(cblk + ".adaln_proj.linear.bias", ab);
+        comfy_fp4_map.emplace(cblk + ".adaln_proj.linear.weight", aw);
+        comfy_fp4_map.emplace(cblk + ".adaln_proj.linear.bias", ab);
+        w_i8_ref.tensors.emplace(cblk + ".adaln_proj.linear.weight", aw);
+        w_i8_ref.tensors.emplace(cblk + ".adaln_proj.linear.bias", ab);
+        w_fp4_ref.tensors.emplace(cblk + ".adaln_proj.linear.weight", aw);
+        w_fp4_ref.tensors.emplace(cblk + ".adaln_proj.linear.bias", ab);
+    }
+
+    put_common("final_layer.norm.weight", "norm_out.norm.weight", synth_norm_bf16(d, seed++));
+    {
+        const Array naw = mx::astype(synth_f32({2 * d, 8}, seed++), mx::float16);
+        const Array nab = synth_bf16({2 * d}, seed++, 0.01f);
+        comfy_bf16_map.emplace("final_layer.adaln_proj.linear.weight", naw);
+        comfy_bf16_map.emplace("final_layer.adaln_proj.linear.bias", nab);
+        comfy_i8_map.emplace("final_layer.adaln_proj.linear.weight", naw);
+        comfy_i8_map.emplace("final_layer.adaln_proj.linear.bias", nab);
+        comfy_fp4_map.emplace("final_layer.adaln_proj.linear.weight", naw);
+        comfy_fp4_map.emplace("final_layer.adaln_proj.linear.bias", nab);
+        w_i8_ref.tensors.emplace("final_layer.adaln_proj.linear.weight", naw);
+        w_i8_ref.tensors.emplace("final_layer.adaln_proj.linear.bias", nab);
+        w_fp4_ref.tensors.emplace("final_layer.adaln_proj.linear.weight", naw);
+        w_fp4_ref.tensors.emplace("final_layer.adaln_proj.linear.bias", nab);
+    }
+
+    // Comfy final_layer.video_out stores head 0 as base and heads 1..5 as deltas relative to head 0.
+    std::vector<Array> comfy_pdd_ws;
+    std::vector<Array> comfy_pdd_bs;
+    const Array base_hw = synth_f32({patch_dim, d}, seed++);
+    const Array base_hb = synth_f32({patch_dim}, seed++, 0.02f);
+    for (int k = 0; k < cfg.num_pdd_heads; ++k) {
+        if (k == 0) {
+            w_diff.tensors.emplace("pdd_proj_out.0.weight", base_hw);
+            w_diff.tensors.emplace("pdd_proj_out.0.bias", base_hb);
+            comfy_pdd_ws.push_back(base_hw);
+            comfy_pdd_bs.push_back(base_hb);
+        } else {
+            const Array dw = synth_f32({patch_dim, d}, seed++, 0.01f);
+            const Array db = synth_f32({patch_dim}, seed++, 0.005f);
+            w_diff.tensors.emplace("pdd_proj_out." + std::to_string(k) + ".weight", base_hw + dw);
+            w_diff.tensors.emplace("pdd_proj_out." + std::to_string(k) + ".bias", base_hb + db);
+            comfy_pdd_ws.push_back(dw);
+            comfy_pdd_bs.push_back(db);
+        }
+    }
+    const Array video_out_w = mx::concatenate(comfy_pdd_ws, 0);
+    const Array video_out_b = mx::concatenate(comfy_pdd_bs, 0);
+    comfy_bf16_map.emplace("final_layer.video_out.weight", video_out_w);
+    comfy_bf16_map.emplace("final_layer.video_out.bias", video_out_b);
+    comfy_i8_map.emplace("final_layer.video_out.weight", video_out_w);
+    comfy_i8_map.emplace("final_layer.video_out.bias", video_out_b);
+    comfy_fp4_map.emplace("final_layer.video_out.weight", video_out_w);
+    comfy_fp4_map.emplace("final_layer.video_out.bias", video_out_b);
+    w_i8_ref.tensors.emplace("final_layer.video_out.weight", video_out_w);
+    w_i8_ref.tensors.emplace("final_layer.video_out.bias", video_out_b);
+    w_fp4_ref.tensors.emplace("final_layer.video_out.weight", video_out_w);
+    w_fp4_ref.tensors.emplace("final_layer.video_out.bias", video_out_b);
+
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / ("vf_test_comfy_h3_dit_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    struct CleanupDir {
+        std::filesystem::path p;
+        ~CleanupDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } cleanup{tmp_dir};
+
+    const auto bf16_path = tmp_dir / "comfy_bf16.safetensors";
+    const auto i8_path = tmp_dir / "comfy_i8.safetensors";
+    const auto fp4_path = tmp_dir / "comfy_fp4.safetensors";
+    mx::save_safetensors(bf16_path.string(), comfy_bf16_map);
+    mx::save_safetensors(i8_path.string(), comfy_i8_map);
+    mx::save_safetensors(fp4_path.string(), comfy_fp4_map);
+
+    // 1. Verify loader skips .input_scale and .comfy_attention.config, and include_adaln=false skips Rank-8 AdaLN.
+    Weights w_comfy_no_adaln = load_h3_dit_weights(bf16_path, false, cfg.num_layers);
+    check(!w_comfy_no_adaln.has("blocks.0.attn.qkv_proj.input_scale") &&
+          !w_comfy_no_adaln.has("blocks.0.attn.comfy_attention.config"),
+          "comfy_loader_skips_input_scale_and_attention_config");
+    check(!w_comfy_no_adaln.has("adaln_t_table") &&
+          !w_comfy_no_adaln.has("blocks.0.adaln_proj.linear.weight") &&
+          !w_comfy_no_adaln.has("final_layer.adaln_proj.linear.weight"),
+          "comfy_loader_include_adaln_false_skips_rank8_adaln");
+
+    Weights w_comfy = load_h3_dit_weights(bf16_path, true, cfg.num_layers);
+    const std::vector<float> unique_ts = {0.0f, 0.375f, 1.0f};
+    const auto adaln = precompute_h3_adaln(w_comfy, unique_ts, cfg, true);
+    check(!w_comfy.has("adaln_t_table") &&
+          !w_comfy.has("blocks.0.adaln_proj.linear.weight") &&
+          !w_comfy.has("blocks.1.adaln_proj.linear.weight") &&
+          !w_comfy.has("final_layer.adaln_proj.linear.weight"),
+          "comfy_precompute_adaln_unloads_table_and_projections");
+
+    // Verify F16 adaln_proj.linear.weight + BF16 bias produces BF16 H3AdalnTable and round-trips through disk cache.
+    check(adaln.norm_out.dtype() == mx::bfloat16 && adaln.blocks[0].dtype() == mx::bfloat16,
+          "comfy_f16_adaln_proj_outputs_bfloat16_table");
+    {
+        std::array<uint8_t, 32> digest{};
+        digest.fill(0x5au);
+        const auto cache_dir = tmp_dir / "comfy_adaln_cache";
+        const auto key = make_h3_adaln_cache_key(digest, unique_ts, cfg);
+        clear_h3_adaln_memory_cache();
+        check(store_h3_adaln_cached(key, adaln, cache_dir), "comfy_f16_adaln_cache_store_ok");
+        clear_h3_adaln_memory_cache();
+        const auto loaded = try_load_h3_adaln_cached(key, cache_dir);
+        check(loaded.has_value() && memcmp_equal(adaln.norm_out, loaded->norm_out) &&
+                  memcmp_equal(adaln.blocks[0], loaded->blocks[0]),
+              "comfy_f16_adaln_cache_roundtrip_0_ulp");
+        clear_h3_adaln_memory_cache();
+    }
+
+    // Verify Rank-8 interpolation does NOT apply SiLU by checking midpoint lerp directly.
+    {
+        const Array t_c = mx::contiguous(t_table);
+        mx::eval(t_c);
+        const float* tp = t_c.data<float>();
+        std::vector<float> mid(8);
+        for (int c = 0; c < 8; ++c) {
+            mid[static_cast<size_t>(c)] = std::lerp(tp[1 * 8 + c], tp[2 * 8 + c], 0.5f);
+        }
+        const Array mid_bf16 = mx::astype(Array(mid.data(), {1, 8}, mx::float32), mx::bfloat16);
+        const Array expected_norm = mx::reshape(
+            mx::astype(
+                mx::matmul(mid_bf16, mx::transpose(comfy_bf16_map.at("final_layer.adaln_proj.linear.weight"))) +
+                    mx::astype(comfy_bf16_map.at("final_layer.adaln_proj.linear.bias"), mx::float32),
+                mx::bfloat16),
+            {1, 2, d});
+        const Array got_norm = mx::slice(adaln.norm_out, {1, 0, 0}, {2, 2, d});
+        mx::eval(expected_norm, got_norm);
+        check(memcmp_equal(expected_norm, got_norm), "comfy_rank8_adaln_lerp_no_silu_0_ulp");
+    }
+
+    // 2. Compare Comfy BF16 vs Diffusers BF16: TokenRefiner + 2-layer DiT forward step across all 6 PDD heads at 0 ULP.
+    const int text_len = 5;
+    const int lat_h = 4;
+    const int lat_w = 6;
+    const Array prompt_embeds = synth_bf16({text_len, cfg.text_dim}, 49001, 0.2f);
+    const Array latent = synth_f32({1, cfg.latent_channels, lat_h, lat_w}, 49002, 1.0f);
+    const auto rope = build_h3_mm_rope(text_len, lat_h, lat_w, cfg);
+
+    const Array refined_diff = run_h3_token_refiner(w_diff, prompt_embeds, cfg);
+    const Array refined_comfy = run_h3_token_refiner(w_comfy, prompt_embeds, cfg);
+    mx::eval(refined_diff, refined_comfy);
+    check(memcmp_equal(refined_diff, refined_comfy), "comfy_bf16_token_refiner_matches_diffusers_0_ulp");
+
+    erase_h3_token_refiner_weights(w_comfy);
+    check(!w_comfy.has("condition_proj.weight") &&
+          !w_comfy.has("token_refiner.blocks.0.attn.qkv_proj.weight") &&
+          !w_comfy.has("token_refiner.final_norm.weight"),
+          "comfy_erase_token_refiner_weights_clears_all_keys");
+
+    bool all_six_heads_0_ulp = true;
+    for (int head = 0; head < cfg.num_pdd_heads; ++head) {
+        const Array v_diff = h3_dit_forward_step(
+            w_diff, latent, refined_diff, rope, 0.375f, 0.375f, head, &adaln, cfg);
+        const Array v_comfy = h3_dit_forward_step(
+            w_comfy, latent, refined_comfy, rope, 0.375f, 0.375f, head, &adaln, cfg);
+        mx::eval(v_diff, v_comfy);
+        const bool eq = memcmp_equal(v_diff, v_comfy);
+        if (!eq) {
+            const float diff = mx::max(mx::abs(v_diff - v_comfy)).item<float>();
+            std::printf("comfy_bf16_vs_diffusers head=%d max_abs=%.3e\n", head, diff);
+            all_six_heads_0_ulp = false;
+        }
+    }
+    check(all_six_heads_0_ulp, "comfy_bf16_forward_all_6_pdd_heads_match_diffusers_0_ulp");
+
+    // 3. Quantized Comfy pruned H3 DiT (int8_convrot) vs dequantized reference forward.
+    {
+        Weights w_i8 = load_h3_dit_weights(i8_path, true, cfg.num_layers);
+        const auto adaln_i8 = precompute_h3_adaln(w_i8, unique_ts, cfg, true);
+        const auto adaln_i8_ref = precompute_h3_adaln(w_i8_ref, unique_ts, cfg, true);
+        const Array ref_txt = run_h3_token_refiner(w_i8_ref, prompt_embeds, cfg);
+        const Array got_txt = run_h3_token_refiner(w_i8, prompt_embeds, cfg);
+        erase_h3_token_refiner_weights(w_i8);
+        const Array v_ref = h3_dit_forward_step(w_i8_ref, latent, ref_txt, rope, 0.375f, 0.375f, 2, &adaln_i8_ref, cfg);
+        const Array v_got = h3_dit_forward_step(w_i8, latent, got_txt, rope, 0.375f, 0.375f, 2, &adaln_i8, cfg);
+        mx::eval(v_ref, v_got);
+        const bool finite = mx::all(mx::isfinite(v_got)).item<bool>();
+        const float cos = cosine_sim_f32(v_ref, v_got);
+        const float max_abs = mx::max(mx::abs(v_ref - v_got)).item<float>();
+        std::printf("comfy_i8_vs_deq_ref cos=%.6f max_abs=%.3e\n", cos, max_abs);
+        check(finite && cos > 0.99f && max_abs < 0.05f, "comfy_int8_convrot_forward_matches_deq_ref");
+    }
+
+    // 4. Quantized Comfy pruned H3 DiT (nvfp4) vs dequantized reference forward.
+    {
+        Weights w_fp4 = load_h3_dit_weights(fp4_path, true, cfg.num_layers);
+        const auto adaln_fp4 = precompute_h3_adaln(w_fp4, unique_ts, cfg, true);
+        const auto adaln_fp4_ref = precompute_h3_adaln(w_fp4_ref, unique_ts, cfg, true);
+        const Array ref_txt = run_h3_token_refiner(w_fp4_ref, prompt_embeds, cfg);
+        const Array got_txt = run_h3_token_refiner(w_fp4, prompt_embeds, cfg);
+        erase_h3_token_refiner_weights(w_fp4);
+        const Array v_ref = h3_dit_forward_step(w_fp4_ref, latent, ref_txt, rope, 0.375f, 0.375f, 3, &adaln_fp4_ref, cfg);
+        const Array v_got = h3_dit_forward_step(w_fp4, latent, got_txt, rope, 0.375f, 0.375f, 3, &adaln_fp4, cfg);
+        mx::eval(v_ref, v_got);
+        const bool finite = mx::all(mx::isfinite(v_got)).item<bool>();
+        const float cos = cosine_sim_f32(v_ref, v_got);
+        const float max_abs = mx::max(mx::abs(v_ref - v_got)).item<float>();
+        std::printf("comfy_nvfp4_vs_deq_ref cos=%.6f max_abs=%.3e\n", cos, max_abs);
+        check(finite && cos > 0.999f && max_abs < 0.01f, "comfy_nvfp4_forward_matches_deq_ref");
+    }
+
+    // 5. Fail-closed validation of malformed adaln_t_table (N < 2, bad rank, NaN).
+    {
+        auto expect_throws_matching = [&](const Array& bad_table, std::string_view expected_substr) -> bool {
+            Weights wb;
+            wb.tensors.emplace("adaln_t_table", bad_table);
+            try {
+                (void)precompute_h3_adaln(wb, {0.5f}, cfg, false);
+                return false;
+            } catch (const std::exception& ex) {
+                return std::string_view(ex.what()).find(expected_substr) != std::string_view::npos;
+            }
+        };
+        check(expect_throws_matching(mx::zeros({1, 8}, mx::float32), "adaln_t_table shape"),
+              "comfy_rank8_rejects_n_lt_2");
+        check(expect_throws_matching(mx::zeros({4, 7}, mx::float32), "adaln_t_table shape"),
+              "comfy_rank8_rejects_bad_rank");
+        const float nan_vals[16] = {0, 0, 0, 0, 0, 0, 0, std::numeric_limits<float>::quiet_NaN()};
+        check(expect_throws_matching(Array(nan_vals, {2, 8}, mx::float32), "Non-finite value in adaln_t_table"),
+              "comfy_rank8_rejects_nan");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1394,5 +1853,6 @@ int main() {
     test_partial_96_rope();
     test_fused_extremes_qnan_strided_and_guards();
     test_adaln_cache_parity_invalidation_and_benchmark();
+    test_comfy_pruned_bf16_zero_ulp_and_quantized();
     return failures == 0 ? 0 : 1;
 }
