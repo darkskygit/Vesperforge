@@ -2,11 +2,7 @@
 // and standalone mini DSpark contract parity suite.
 //
 // Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
-//   clang++ -std=c++20 -O2 -I native -isystem "$MLX_ROOT/include" \
-//     -isystem "$MLX_ROOT/include/metal_cpp" \
-//     native/deepseek41.cpp tests/native_deepseek41.cpp \
-//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_deepseek41
-//   /tmp/native_deepseek41
+//   python3 tools/run_native_tests.py --suite deepseek41 --mlx-root "$MLX_ROOT"
 
 #include "deepseek41.hpp"
 #include "deepseek41_reference.hpp"
@@ -5487,6 +5483,8 @@ void test_prefill_cone_width_transition_and_engram_async_eval() {
     }
 }
 
+void test_copy_batch_dspark_priority(vf::dsv41::Model dspark_model);
+
 void test_single_stream_dspark_verify_zero_ulp() {
     auto cfg = Config::mini_4();
     cfg.num_heads = 16;
@@ -5637,6 +5635,7 @@ void test_single_stream_dspark_verify_zero_ulp() {
                                        "low confidence DSpark versus plain decode").equal,
                  "verifying the retained first draft must match plain decode at 0 ULP");
     std::puts("[DSpark confidence floor] retained first draft matches plain decode at 0 ULP");
+    test_copy_batch_dspark_priority(std::move(model));
 }
 
 void test_speculative_verify_zero_ulp() {
@@ -14402,3 +14401,135 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+
+// Keep the text FFI types local to the batch fixture below.
+#include "text.cpp"
+
+const mlx::core::array& vf_vision_embedding_array(const void*) {
+    throw std::logic_error("image embeddings are outside this test");
+}
+
+namespace {
+
+void test_copy_batch_dspark_priority(vf::dsv41::Model dspark_model) {
+    using vf::dsv41::Session;
+    struct Env {
+        const char* name;
+        std::optional<std::string> previous;
+        explicit Env(const char* key, const char* value) : name(key) {
+            if (const char* old = std::getenv(name)) previous = old;
+            if (value) setenv(name, value, 1);
+            else unsetenv(name);
+        }
+        ~Env() {
+            if (previous) setenv(name, previous->c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+    const Env batch("VESPERFORGE_DSV41_COPY_BATCH", "1");
+    const Env dspark("VESPERFORGE_DSV41_DSPARK", "1");
+    const Env fixed_k("VESPERFORGE_DSV41_DSPARK_BATCH_K", "3");
+    const Env ngram("VESPERFORGE_DSV41_COPY_BATCH_NGRAM", nullptr);
+    const Env draft_k("VESPERFORGE_DSV41_COPY_DRAFT_K", nullptr);
+    const Env confidence("VESPERFORGE_DSV41_DSPARK_CONF", "0");
+    vf::Model model(false, false);
+    model.deepseek.emplace(std::move(dspark_model));
+    const auto& target = *model.deepseek;
+    const auto& cfg = target.config;
+    constexpr int width = 4;
+
+    // Lane 0 has a weak match and a warm drafter. Lane 1 has a confirmed match.
+    // Lane 2 has a weak match and a cold drafter. Lane 3 starts in copy cooldown.
+    std::array<std::unique_ptr<vf::Session>, width> states;
+    std::array<std::unique_ptr<Session>, width> exact;
+    std::array<vf::CopyBatchLane, width> lanes;
+    const std::array<int32_t, 12> prefix{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    for (int i = 0; i < width; ++i) {
+        states[i] = std::make_unique<vf::Session>(model, cfg.max_position_embeddings);
+        exact[i] = std::make_unique<Session>(cfg);
+        const std::vector<int32_t> prompt(prefix.begin(), prefix.end() - 1);
+        for (auto* session : {&*states[i]->deepseek, exact[i].get()}) {
+            std::vector<Session*> sessions{session};
+            std::vector<Array> logits;
+            forward_prefill_cohort(target, sessions, {{prompt, {}, true, false, false}}, nullptr,
+                                   vf::precision::exact, false, logits);
+        }
+        auto& state = *states[i];
+        if (i == 2) state.deepseek->dspark_rings.front().truncate_zero_copy(0);
+
+        require_true(state.deepseek->dspark_warm() == (i != 2), "unexpected DSpark warm state");
+        std::vector<Session*> probe{exact[i].get()};
+        const auto anchor_step = forward_verify_step(target, *probe.front(),
+            {prefix.back()}, nullptr, nullptr, vf::precision::exact);
+        const auto wrong = (anchor_step.emitted.front() + 1) % cfg.vocab_size;
+        exact[i] = std::make_unique<Session>(cfg);
+        probe = {exact[i].get()};
+        std::vector<Array> logits;
+        forward_prefill_cohort(target, probe, {{prompt, {}, true, false, false}}, nullptr,
+                               vf::precision::exact, false, logits);
+
+        std::vector<uint32_t> history(prefix.begin(), prefix.end());
+        if (i == 0 || i == 2) history.erase(history.begin(), history.end() - 6);
+        history.push_back(wrong);
+        history.insert(history.end(), prefix.begin(), prefix.end() - 1);
+        state.deepseek_copy.emplace(3);
+        state.deepseek_copy->append(history);
+        lanes[i] = {&state, static_cast<uint32_t>(prefix.back()), MAX_COPY_BATCH_EMIT};
+    }
+    auto& cooldown = states[3]->deepseek_copy_window;
+    for (int miss = 0; miss < 4; ++miss) cooldown.settle(1, 0, true);
+
+    std::array<CopyBatchStep, width> steps{};
+    char error[512]{};
+    const int status = vf_dsv41_copy_batch_step(lanes.data(), width, vf::precision::exact,
+                                               steps.data(), error, sizeof(error));
+    require_true(status == 0, error);
+    require_true(states[0]->deepseek_dspark_stats.steps == 1, "weak match displaced a warm DSpark lane");
+    require_true(states[1]->deepseek_dspark_stats.steps == 0 && steps[1].drafted > 0,
+                 "confirmed match did not preempt DSpark");
+    require_true(states[2]->deepseek_dspark_stats.steps == 0 && steps[2].drafted == 1,
+                 "cold DSpark lane lost the six-token fallback");
+    require_true(states[3]->deepseek_dspark_stats.steps == 1, "confirmed copy ignored cooldown");
+    int rows = width;
+    for (int i = 0; i < width; ++i) {
+        const auto& step = steps[i];
+        require_true(!step.nonfinite && step.count > 0, "batch verify emitted no tokens");
+        rows += static_cast<int>(step.drafted);
+        int32_t token = lanes[i].token;
+        for (uint32_t j = 0; j < step.count; ++j) {
+            const auto plain = forward_verify_step(target, *exact[i], {token}, nullptr, nullptr,
+                                                   vf::precision::exact, 1, {}, nullptr, false);
+            require_true(plain.emitted == std::vector<uint32_t>{step.emitted[j]},
+                         "copy batch changed the exact token sequence");
+            token = static_cast<int32_t>(step.emitted[j]);
+        }
+        Array actual(0.0f), expected(0.0f);
+        std::vector<Session*> candidate_lane{&*states[i]->deepseek}, exact_lane{exact[i].get()};
+        forward_decode_batch(target, candidate_lane, {token}, nullptr, nullptr,
+                             vf::precision::exact, actual, false);
+        forward_decode_batch(target, exact_lane, {token}, nullptr, nullptr,
+                             vf::precision::exact, expected, false);
+        require_true(compare_exact_f32(expected, actual, "copy batch next logits").equal,
+                     "copy batch changed subsequent exact logits");
+    }
+    require_true(rows <= COPY_BATCH_ROWS, "copy batch exceeded its verification row budget");
+    for (int remaining = 7; remaining > 0; --remaining) {
+        require_true(!cooldown.unanchored_prefix(3), "copy cooldown ended early");
+        cooldown.settle(0, 0);
+    }
+    require_true(cooldown.unanchored_prefix(3) == 12, "copy cooldown failed to recover");
+
+    // A trimmed neural tail leaves room for drafts on the confirmed copy lane.
+    const std::array<float, 3> low_tail{0.99f, 0.01f, 0.01f};
+    const DsparkDraftBudget budget;
+    const int trimmed = budget.verify_drafts(low_tail, 3);
+    require_true(trimmed == 1, "low-confidence DSpark tail was not trimmed");
+    std::array<int, width> grants{};
+    const std::array<int, width> caps{trimmed, 8, 1, 3};
+    distribute_copy_batch_drafts(caps, grants, COPY_BATCH_ROWS - width, 0, 15);
+    require_true(grants == std::array<int, width>{1, 7, 1, 3},
+                 "trimmed neural rows did not return to the copy lane within the row budget");
+    std::puts("[copy batch] W=4 DSpark priority, cooldown, fallback, row budget and exact parity PASS");
+}
+
+} // namespace
