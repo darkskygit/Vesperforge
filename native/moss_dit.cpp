@@ -792,7 +792,16 @@ Array block_projection(const Weights& w, const Array& x, const std::string& name
                        ProjectionMode mode, DenoiseStats* stats,
                        const image_proj::RotatedQuantActivation* w8a8 = nullptr) {
     if (vf::image_proj::is_int8_convrot_layer(w, name)) {
-        return vf::image_proj::linear_auto_shared(x, w8a8, w, name);
+        const mx::Dtype out_dtype =
+            (mode == ProjectionMode::bf16_fused) ? mx::bfloat16 : x.dtype();
+        if (mode == ProjectionMode::bf16_fused && stats) {
+            ++stats->bf16_projections;
+        }
+        if (w8a8 != nullptr) {
+            return vf::image_proj::linear_w8a8(*w8a8, w, name, out_dtype);
+        }
+        const auto qx = vf::image_proj::rotate_quantize_h256(x);
+        return vf::image_proj::linear_w8a8(qx, w, name, out_dtype);
     }
     if (mode == ProjectionMode::fp32) {
         return linear(w, x, name);
@@ -960,8 +969,7 @@ std::pair<Array, std::optional<DitNormInput>> block(
     Array x_next(0.0f);
     std::optional<DitNormInput> next_a;
     {
-        const auto ffn_proj = s_w8a8 ? image_proj::linear_w8a8(*s_w8a8, w, down, s_out.dtype())
-            : project(s_out, ".proj.ffn_down");
+        const auto ffn_proj = project(s_out, ".proj.ffn_down", s_w8a8 ? &*s_w8a8 : nullptr);
         s_out = Array(0.0f);
         s_w8a8.reset();
         bool fused_next = false;
@@ -1073,14 +1081,154 @@ bool supports_bf16_projections_for_config(const Weights& weights, const DitConfi
     size_t count = 0;
     for (const auto& [name, weight] : weights.tensors) {
         if (is_block_weight_name(name)) {
+            const std::string prefix = name.substr(0, name.size() - 7);
             if (weight.dtype() != mx::bfloat16 || weight.ndim() != 2
-                || weights.has(name.substr(0, name.size() - 7) + ".scales")) {
+                || weights.has(prefix + ".scales")
+                || weights.has(prefix + ".comfy_quant")
+                || weights.has(prefix + ".weight_scale")) {
                 return false;
             }
             ++count;
         }
     }
     return count == static_cast<size_t>(cfg.num_layers) * 4;
+}
+
+bool supports_bf16_fused_for_config(const Weights& weights, const DitConfig& cfg) {
+    size_t count = 0;
+    for (const auto& [name, weight] : weights.tensors) {
+        if (!is_block_weight_name(name)) {
+            continue;
+        }
+        const std::string prefix = name.substr(0, name.size() - 7);
+        const bool dense_bf16 = weight.dtype() == mx::bfloat16 && weight.ndim() == 2
+            && !weights.has(prefix + ".scales")
+            && !weights.has(prefix + ".comfy_quant")
+            && !weights.has(prefix + ".weight_scale");
+        const bool convrot_i8 = weight.ndim() == 2
+            && vf::image_proj::is_int8_convrot_layer(weights, prefix);
+        if (!dense_bf16 && !convrot_i8) {
+            return false;
+        }
+        ++count;
+    }
+    return count == static_cast<size_t>(cfg.num_layers) * 4;
+}
+
+bool online_convrot_enabled_for_config(
+    const Weights& weights, const DitConfig& cfg, const DenoiseOptions& options) {
+    // Set VESPERFORGE_MOSS_W8A8=0 to fall back to native BF16 block projections on NAX GPUs.
+    const auto* env = std::getenv("VESPERFORGE_MOSS_W8A8");
+    const bool env_on = !env || std::string_view(env) != "0";
+    return env_on
+        && options.bf16_fused
+        && cfg.hidden > 0 && (cfg.hidden % 256) == 0
+        && cfg.ffn > 0 && (cfg.ffn % 256) == 0
+        && supports_bf16_projections_for_config(weights, cfg)
+        && vf::image_proj::w8a8_nax_available(mx::Device::gpu);
+}
+
+namespace {
+
+Array make_online_convrot_comfy_quant() {
+    static constexpr const char kComfyQuantJson[] =
+        R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})";
+    Array comfy_quant(
+        reinterpret_cast<const uint8_t*>(kComfyQuantJson),
+        {static_cast<int>(std::strlen(kComfyQuantJson))},
+        mx::uint8);
+    mx::eval(comfy_quant);
+    return comfy_quant;
+}
+
+void quantize_single_block_weight_to_convrot(
+    Weights& weights, const std::string& weight_key, const Array& w_bf16) {
+    if (w_bf16.dtype() != mx::bfloat16 || w_bf16.ndim() != 2
+        || w_bf16.shape(1) <= 0 || (w_bf16.shape(1) % 256) != 0) {
+        throw std::runtime_error(
+            "Online int8_convrot quantization expects 2D BF16 block weight with K % 256 == 0: "
+            + weight_key);
+    }
+    const std::string prefix = weight_key.substr(0, weight_key.size() - 7);
+    auto q = vf::image_proj::rotate_quantize_h256(w_bf16);
+    Array scale_1d = mx::contiguous(mx::reshape(q.x_scale, {w_bf16.shape(0)}));
+    const Array finite = mx::all(mx::isfinite(scale_1d));
+    mx::eval(q.x_q, scale_1d, finite);
+    if (!finite.item<bool>()) {
+        throw std::runtime_error("Non-finite scale during online int8_convrot quantization for " + prefix);
+    }
+    Array cq = make_online_convrot_comfy_quant();
+    weights.tensors.insert_or_assign(weight_key, std::move(q.x_q));
+    weights.tensors.insert_or_assign(prefix + ".weight_scale", std::move(scale_1d));
+    weights.tensors.insert_or_assign(prefix + ".comfy_quant", cq);
+    weights.validated_convrot_prefixes.insert_or_assign(prefix, cq.id());
+}
+
+} // namespace
+
+void quantize_dit_blocks_to_convrot_in_place(Weights& weights, const DitConfig& cfg) {
+    if (cfg.hidden <= 0 || (cfg.hidden % 256) != 0 || cfg.ffn <= 0 || (cfg.ffn % 256) != 0) {
+        throw std::runtime_error(
+            "Online int8_convrot quantization requires hidden and ffn divisible by 256");
+    }
+    const Array comfy_quant = make_online_convrot_comfy_quant();
+
+    static constexpr const char* kBlockSuffixes[] = {
+        ".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down",
+    };
+    std::vector<Array> batch;
+    std::vector<Array> scale_checks;
+    batch.reserve(4 * 4 * 2);
+    scale_checks.reserve(4 * 4);
+    for (int layer = 0; layer < cfg.num_layers; ++layer) {
+        const std::string layer_prefix = "layers." + std::to_string(layer);
+        for (const char* suffix : kBlockSuffixes) {
+            const std::string prefix = layer_prefix + suffix;
+            const std::string weight_key = prefix + ".weight";
+            if (weights.has(prefix + ".scales")
+                || weights.has(prefix + ".comfy_quant")
+                || weights.has(prefix + ".weight_scale")) {
+                throw std::runtime_error(
+                    "Online int8_convrot quantization rejects existing quantization metadata on " + prefix);
+            }
+            auto it = weights.tensors.find(weight_key);
+            if (it == weights.tensors.end()) {
+                throw std::runtime_error("Missing MOSS block weight " + weight_key);
+            }
+            const Array w_bf16 = it->second;
+            if (w_bf16.dtype() != mx::bfloat16 || w_bf16.ndim() != 2
+                || w_bf16.shape(1) <= 0 || (w_bf16.shape(1) % 256) != 0) {
+                throw std::runtime_error(
+                    "Online int8_convrot quantization expects 2D BF16 block weight with K % 256 == 0: "
+                    + weight_key);
+            }
+            auto q = vf::image_proj::rotate_quantize_h256(w_bf16);
+            Array scale_1d = mx::contiguous(mx::reshape(q.x_scale, {w_bf16.shape(0)}));
+            batch.push_back(q.x_q);
+            batch.push_back(scale_1d);
+            scale_checks.push_back(mx::all(mx::isfinite(scale_1d)));
+            it->second = std::move(q.x_q);
+            weights.tensors.insert_or_assign(prefix + ".weight_scale", std::move(scale_1d));
+            weights.tensors.insert_or_assign(prefix + ".comfy_quant", comfy_quant);
+        }
+        if (((layer + 1) % 4) == 0 || layer + 1 == cfg.num_layers) {
+            for (const auto& ok : scale_checks) {
+                batch.push_back(ok);
+            }
+            mx::eval(batch);
+            for (const auto& ok : scale_checks) {
+                if (!ok.item<bool>()) {
+                    throw std::runtime_error(
+                        "Non-finite scale during online int8_convrot quantization");
+                }
+            }
+            batch.clear();
+            scale_checks.clear();
+            mx::synchronize();
+            mx::clear_cache();
+        }
+    }
+    vf::image_proj::prepare_convrot_weights(weights);
 }
 
 void materialize_dit_weights_for_config(Weights& weights, const DitConfig& cfg, bool timing) {
@@ -1887,23 +2035,40 @@ Array fuse_tensor_fp32_on_gpu(
     return w32;
 }
 
+namespace {
+
+std::shared_ptr<Weights> clone_dit_weights(const Weights& src) {
+    auto dst = std::make_shared<Weights>();
+    dst->tensors = src.tensors;
+    dst->overrides = src.overrides;
+    dst->defaults = src.defaults;
+    dst->modes = src.modes;
+    dst->validated_convrot_prefixes = src.validated_convrot_prefixes;
+    return dst;
+}
+
+} // namespace
+
 MossModel::MossModel(
     Weights dit_weights,
     std::optional<Weights> vae_weights,
     std::string vae_path,
     DenoiseOptions options,
     bool precast_f32,
-    bool supports_bf16)
-    : dit_weights_(std::move(dit_weights)),
+    bool supports_bf16,
+    bool online_convrot)
+    : dit_weights_(std::make_shared<Weights>(std::move(dit_weights))),
       vae_weights_(std::move(vae_weights)),
       vae_path_(std::move(vae_path)),
-      cfg_(DitConfig::from_weights(dit_weights_)),
+      cfg_(DitConfig::from_weights(*dit_weights_)),
       options_(options),
       precast_f32_(precast_f32),
       exact_block_fp32_(precast_f32 && !options.bf16_fused && supports_bf16),
       resident_block_fp32_(exact_block_fp32_),
-      supports_bf16_(supports_bf16) {
-    validate_and_prepare_dit_weights(dit_weights_);
+      supports_bf16_(supports_bf16),
+      online_convrot_capable_(online_convrot),
+      online_convrot_active_(online_convrot) {
+    validate_and_prepare_dit_weights(*dit_weights_);
 }
 
 MossModel::MossModel(
@@ -1911,7 +2076,7 @@ MossModel::MossModel(
     std::string vae_path,
     DenoiseOptions options,
     bool precast_f32)
-    : dit_weights_(),
+    : dit_weights_(std::make_shared<Weights>()),
       vae_weights_(std::move(vae_weights)),
       vae_path_(std::move(vae_path)),
       cfg_(),
@@ -1921,35 +2086,115 @@ MossModel::MossModel(
       resident_block_fp32_(false),
       supports_bf16_(false) {}
 
+Weights& MossModel::ensure_unique_dit_weights() {
+    if (!dit_weights_) {
+        dit_weights_ = std::make_shared<Weights>();
+    } else if (dit_weights_.use_count() > 1) {
+        dit_weights_ = clone_dit_weights(*dit_weights_);
+    }
+    return *dit_weights_;
+}
+
 void MossModel::insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes) {
     Array arr = array_from_bytes_on_gpu(bytes);
     mx::eval(arr);
-    dit_weights_.tensors.insert_or_assign(name, std::move(arr));
+    ensure_unique_dit_weights().tensors.insert_or_assign(name, std::move(arr));
 }
 
 void MossModel::compute_config() {
-    cfg_ = DitConfig::from_weights(dit_weights_);
-    supports_bf16_ = supports_bf16_projections_for_config(dit_weights_, cfg_);
+    cfg_ = DitConfig::from_weights(*dit_weights_);
+    supports_bf16_ = supports_bf16_projections_for_config(*dit_weights_, cfg_);
 }
 
 void MossModel::finalize_dit_weights(bool use_d1c, bool timing) {
-    validate_and_prepare_dit_weights(dit_weights_);
-    compute_config();
-    options_.bf16_fused = options_.bf16_fused && supports_bf16_;
-    exact_block_fp32_ = precast_f32_ && !options_.bf16_fused && !use_d1c && supports_bf16_;
-    resident_block_fp32_ = exact_block_fp32_;
-    if (resident_block_fp32_) {
-        materialize_dit_weights_for_config(dit_weights_, cfg_, timing);
+    auto next = clone_dit_weights(*dit_weights_);
+    validate_and_prepare_dit_weights(*next);
+    const auto cfg = DitConfig::from_weights(*next);
+    bool supports_bf16 = supports_bf16_projections_for_config(*next, cfg);
+    bool online_convrot = false;
+    if (online_convrot_enabled_for_config(*next, cfg, options_)) {
+        const auto quant_start = std::chrono::steady_clock::now();
+        quantize_dit_blocks_to_convrot_in_place(*next, cfg);
+        if (timing) {
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - quant_start;
+            std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", elapsed.count());
+        }
+        online_convrot = true;
+        supports_bf16 = false;
+    }
+    const bool bf16_fused = options_.bf16_fused && supports_bf16_fused_for_config(*next, cfg);
+    const bool exact_fp32 = precast_f32_ && !bf16_fused && !use_d1c && supports_bf16;
+    if (exact_fp32) {
+        materialize_dit_weights_for_config(*next, cfg, timing);
+    }
+    dit_weights_ = std::move(next);
+    staged_weights_.reset();
+    cfg_ = cfg;
+    supports_bf16_ = supports_bf16;
+    online_convrot_capable_ = online_convrot;
+    online_convrot_active_ = online_convrot;
+    options_.bf16_fused = bf16_fused;
+    exact_block_fp32_ = exact_fp32;
+    resident_block_fp32_ = exact_fp32;
+}
+
+void MossModel::clear_online_convrot_metadata(Weights& target) const {
+    for (int layer = 0; layer < cfg_.num_layers; ++layer) {
+        const auto prefix = "layers." + std::to_string(layer);
+        for (const char* suffix : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
+            const auto layer_prefix = prefix + suffix;
+            target.tensors.erase(layer_prefix + ".comfy_quant");
+            target.tensors.erase(layer_prefix + ".weight_scale");
+            target.validated_convrot_prefixes.erase(layer_prefix);
+        }
     }
 }
 
+void MossModel::ensure_online_convrot_weights(bool timing) {
+    if (!needs_online_convrot_requant()) {
+        return;
+    }
+    auto next = clone_dit_weights(*dit_weights_);
+    const auto quant_start = std::chrono::steady_clock::now();
+    quantize_dit_blocks_to_convrot_in_place(*next, cfg_);
+    if (timing) {
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - quant_start;
+        std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", elapsed.count());
+    }
+    dit_weights_ = std::move(next);
+    online_convrot_active_ = true;
+}
+
+std::shared_ptr<const Weights> MossModel::make_online_convrot_snapshot(bool timing) const {
+    auto next = clone_dit_weights(*dit_weights_);
+    const auto quant_start = std::chrono::steady_clock::now();
+    quantize_dit_blocks_to_convrot_in_place(*next, cfg_);
+    if (timing) {
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - quant_start;
+        std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", elapsed.count());
+    }
+    return next;
+}
+
 bool MossModel::has_exact_dit_weights() const {
+    if (!dit_weights_) {
+        return false;
+    }
     for (int layer = 0; layer < cfg_.num_layers; ++layer) {
         const auto prefix = "layers." + std::to_string(layer);
-        for (const char* suffix : {".proj.qkv.weight", ".proj.o.weight", ".proj.ffn_up_gate.weight",
-                                   ".proj.ffn_down.weight"}) {
-            if (!dit_weights_.has(prefix + suffix)) {
+        for (const char* suffix : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
+            const auto layer_prefix = prefix + suffix;
+            const auto weight_key = layer_prefix + ".weight";
+            if (!dit_weights_->has(weight_key)) {
                 return false;
+            }
+            if (online_convrot_capable_) {
+                const auto dt = dit_weights_->get(weight_key).dtype();
+                if ((dt != mx::bfloat16 && dt != mx::float32)
+                    || dit_weights_->has(layer_prefix + ".comfy_quant")
+                    || dit_weights_->has(layer_prefix + ".weight_scale")) {
+                    return false;
+                }
             }
         }
     }
@@ -1957,16 +2202,33 @@ bool MossModel::has_exact_dit_weights() const {
 }
 
 void MossModel::finish_exact_restore() {
-    validate_and_prepare_dit_weights(dit_weights_);
+    auto next = staged_weights_ ? std::move(staged_weights_) : clone_dit_weights(*dit_weights_);
+    if (online_convrot_capable_) {
+        clear_online_convrot_metadata(*next);
+    }
+    validate_and_prepare_dit_weights(*next);
+    dit_weights_ = std::move(next);
+    if (online_convrot_capable_) {
+        online_convrot_active_ = false;
+    }
 }
 
 void MossModel::restore_exact_weights(Weights loaded) {
-    for (auto& [name, tensor] : loaded.tensors) {
-        dit_weights_.tensors.insert_or_assign(name, std::move(tensor));
+    auto next = clone_dit_weights(*dit_weights_);
+    if (online_convrot_capable_) {
+        clear_online_convrot_metadata(*next);
     }
-    finish_exact_restore();
+    for (auto& [name, tensor] : loaded.tensors) {
+        next->tensors.insert_or_assign(name, std::move(tensor));
+    }
+    validate_and_prepare_dit_weights(*next);
     if (resident_block_fp32_) {
-        materialize_dit_weights_for_config(dit_weights_, cfg_, false);
+        materialize_dit_weights_for_config(*next, cfg_, false);
+    }
+    dit_weights_ = std::move(next);
+    staged_weights_.reset();
+    if (online_convrot_capable_) {
+        online_convrot_active_ = false;
     }
 }
 
@@ -1985,7 +2247,8 @@ void MossModel::set_vae_weights(Weights vae_weights) {
 }
 
 void MossModel::release_dit_weights() {
-    dit_weights_.tensors.clear();
+    staged_weights_.reset();
+    dit_weights_ = std::make_shared<Weights>();
     // Drain in-flight GPU work and completion handlers before clearing the cache so freed DiT
     // buffers return to the allocator before the VAE loads.
     if (mx::default_device() == mx::Device::gpu) {
@@ -1998,18 +2261,72 @@ void MossModel::gpu_fence() const {
     mx::synchronize(mx::default_stream(mx::Device::gpu));
 }
 
+void MossModel::begin_lora_transaction() {
+    staged_weights_ = clone_dit_weights(*dit_weights_);
+    lora_tx_active_ = true;
+}
+
+void MossModel::commit_lora_transaction() {
+    if (lora_tx_active_) {
+        if (staged_weights_) {
+            dit_weights_ = std::move(staged_weights_);
+        }
+        lora_tx_active_ = false;
+    }
+}
+
+void MossModel::abort_lora_transaction() {
+    if (lora_tx_active_) {
+        staged_weights_.reset();
+        lora_tx_active_ = false;
+    }
+}
+
 void MossModel::restore_pristine_tensor(
     const std::string& name,
     const NativeTensorBytes& bytes,
     bool is_block) {
     Array base = array_from_bytes_on_gpu(bytes);
-    if (is_block && resident_block_fp32_) {
+    if (active_exact_replays_ > 0) {
+        if (!staged_weights_) {
+            staged_weights_ = clone_dit_weights(*dit_weights_);
+        }
+        if (is_block && online_convrot_capable_) {
+            mx::eval(base);
+            staged_weights_->tensors.insert_or_assign(name, std::move(base));
+            const std::string prefix = name.substr(0, name.size() - 7);
+            staged_weights_->tensors.erase(prefix + ".comfy_quant");
+            staged_weights_->tensors.erase(prefix + ".weight_scale");
+            staged_weights_->validated_convrot_prefixes.erase(prefix);
+        } else if (is_block && resident_block_fp32_) {
+            Array w32 = mx::astype(base, mx::float32);
+            mx::eval(w32);
+            staged_weights_->tensors.insert_or_assign(name, std::move(w32));
+        } else {
+            mx::eval(base);
+            staged_weights_->tensors.insert_or_assign(name, std::move(base));
+        }
+        return;
+    }
+    Weights& target = (lora_tx_active_ && staged_weights_) ? *staged_weights_ : ensure_unique_dit_weights();
+    if (is_block && online_convrot_capable_) {
+        if (!online_convrot_active_) {
+            mx::eval(base);
+            target.tensors.insert_or_assign(name, std::move(base));
+            const std::string prefix = name.substr(0, name.size() - 7);
+            target.tensors.erase(prefix + ".comfy_quant");
+            target.tensors.erase(prefix + ".weight_scale");
+            target.validated_convrot_prefixes.erase(prefix);
+        } else {
+            quantize_single_block_weight_to_convrot(target, name, base);
+        }
+    } else if (is_block && resident_block_fp32_) {
         Array w32 = mx::astype(base, mx::float32);
         mx::eval(w32);
-        dit_weights_.tensors.insert_or_assign(name, std::move(w32));
+        target.tensors.insert_or_assign(name, std::move(w32));
     } else {
         mx::eval(base);
-        dit_weights_.tensors.insert_or_assign(name, std::move(base));
+        target.tensors.insert_or_assign(name, std::move(base));
     }
 }
 
@@ -2028,7 +2345,33 @@ void MossModel::apply_lora_to_tensor(
         ? mx::float32
         : base.dtype();
     Array fused = fuse_tensor_fp32_on_gpu(base, ops, op_count, target_dtype);
-    dit_weights_.tensors.insert_or_assign(name, std::move(fused));
+    if (active_exact_replays_ > 0) {
+        if (!staged_weights_) {
+            staged_weights_ = clone_dit_weights(*dit_weights_);
+        }
+        staged_weights_->tensors.insert_or_assign(name, std::move(fused));
+        if (is_block && online_convrot_capable_) {
+            const std::string prefix = name.substr(0, name.size() - 7);
+            staged_weights_->tensors.erase(prefix + ".comfy_quant");
+            staged_weights_->tensors.erase(prefix + ".weight_scale");
+            staged_weights_->validated_convrot_prefixes.erase(prefix);
+        }
+        return;
+    }
+    Weights& target = (lora_tx_active_ && staged_weights_) ? *staged_weights_ : ensure_unique_dit_weights();
+    if (is_block && online_convrot_capable_) {
+        if (!online_convrot_active_) {
+            target.tensors.insert_or_assign(name, std::move(fused));
+            const std::string prefix = name.substr(0, name.size() - 7);
+            target.tensors.erase(prefix + ".comfy_quant");
+            target.tensors.erase(prefix + ".weight_scale");
+            target.validated_convrot_prefixes.erase(prefix);
+        } else {
+            quantize_single_block_weight_to_convrot(target, name, fused);
+        }
+    } else {
+        target.tensors.insert_or_assign(name, std::move(fused));
+    }
 }
 
 MossRun::MossRun(
@@ -2051,6 +2394,7 @@ MossRun::MossRun(
     Sampler sampler,
     bool exact)
     : model_(model),
+      run_weights_(model.dit_weights_snapshot()),
       pixels_(height_lat * width_lat),
       sigmas_(std::move(sigmas)),
       total_steps_(sigmas_.size() >= 2 ? sigmas_.size() - 1 : 0),
@@ -2085,10 +2429,17 @@ MossRun::MossRun(
     step_seconds_.reserve(total_steps_);
     if (exact) {
         // Like a stock replay, an exact run reads the exact block weights. When the model released the DiT
-        // before a previous decode, the owner restores them before the first `advance`.
+        // before a previous decode or converted block weights online, the owner restores them before `advance`.
         model_.acquire_exact_replay();
         holding_exact_replay_ = true;
         awaiting_exact_weights_ = !model_.has_exact_dit_weights();
+    } else if (use_bf16_fused_ && model_.online_convrot_capable() && !model_.online_convrot_active()) {
+        if (model_.active_exact_replays() == 0) {
+            model_.ensure_online_convrot_weights(timing_);
+            run_weights_ = model_.dit_weights_snapshot();
+        } else {
+            run_weights_ = model_.make_online_convrot_snapshot(timing_);
+        }
     }
 }
 
@@ -2205,6 +2556,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 break;
             }
             awaiting_exact_weights_ = false;
+            run_weights_ = model_.dit_weights_snapshot();
         }
         const size_t i = step_index_;
         const bool edge_ok = i >= fp32_edge_steps_ && total_steps_ - i > fp32_edge_steps_;
@@ -2242,6 +2594,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 holding_exact_replay_ = true;
             }
             awaiting_exact_weights_ = !model_.has_exact_dit_weights();
+            run_weights_ = awaiting_exact_weights_ ? nullptr : model_.dit_weights_snapshot();
         };
         auto release_exact_replay_hold = [&]() {
             if (holding_exact_replay_) {
@@ -2253,6 +2606,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             if (pause_before_decode_) {
                 // Keep only the latent and what a stock replay reads while other images denoise.
                 mx::eval(latent_);
+                run_weights_.reset();
                 residual_samples_.clear();
                 sampler_.reset();
                 release_exact_replay_hold();
@@ -2262,6 +2616,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             }
             const bool may_replay = mixed_ever_used_ && !stock_replayed_;
             if (release_dit_on_finish_) {
+                run_weights_.reset();
                 model_.release_dit_weights();
             }
             auto decoded = decode_image(model_.vae_weights(), latent_);
@@ -2287,6 +2642,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             }
             break;
         }
+        const Weights& active_weights = *run_weights_;
 
         if (!cursor_.active) {
             const auto step_start = Clock::now();
@@ -2299,7 +2655,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     Array next(0.0f);
                     if (sampler_.kind() == Sampler::euler) {
                         next = run_predicted_residual_step(
-                            model_.dit_weights(),
+                            active_weights,
                             model_.config(),
                             pixels_,
                             model_.options(),
@@ -2315,15 +2671,15 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                             &flow_uncond_0_);
                     } else {
                         const auto dtype = pred_pos.dtype();
-                        const auto m = compute_modulation(model_.dit_weights(), sigma, dtype, model_.config());
+                        const auto m = compute_modulation(active_weights, sigma, dtype, model_.config());
                         const auto image = image_projection(
-                            model_.dit_weights(), latent_, pixels_, dtype, model_.config());
+                            active_weights, latent_, pixels_, dtype, model_.config());
                         Array flow(0.0f);
                         if (!paired_cfg_) {
                             const auto flow_cond = mx::astype(
                                 mx::reshape(
                                     output_projection(
-                                        model_.dit_weights(), model_.config(), image + pred_pos, m,
+                                        active_weights, model_.config(), image + pred_pos, m,
                                         model_.options()),
                                     latent_.shape()),
                                 mx::float32);
@@ -2332,7 +2688,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                                 const auto flow_uncond = mx::astype(
                                     mx::reshape(
                                         output_projection(
-                                            model_.dit_weights(), model_.config(), image + *pred_neg, m,
+                                            active_weights, model_.config(), image + *pred_neg, m,
                                             model_.options()),
                                         latent_.shape()),
                                     mx::float32);
@@ -2347,7 +2703,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                         } else {
                             const auto images = mx::concatenate({image, image}, 0) + pred_pos;
                             const auto flow_both = output_projection(
-                                model_.dit_weights(), model_.config(), images, m, model_.options());
+                                active_weights, model_.config(), images, m, model_.options());
                             const auto flow_cond = mx::astype(
                                 mx::reshape(rows(flow_both, 0, pixels_), latent_.shape()), mx::float32);
                             const auto flow_uncond = mx::astype(
@@ -2395,7 +2751,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
 
             if (paired_cfg_) {
                 cursor_ = begin_dit_step(
-                    model_.dit_weights(),
+                    active_weights,
                     model_.config(),
                     pos_ctx_.text,
                     &neg_ctx_->text,
@@ -2411,7 +2767,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     record_dump_ && i == 0);
             } else {
                 cursor_ = begin_dit_step(
-                    model_.dit_weights(),
+                    active_weights,
                     model_.config(),
                     pos_ctx_.text,
                     nullptr,
@@ -2436,7 +2792,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             : static_cast<int>(budget);
         if (!neg_cursor_) {
             const bool pos_blocks_done = advance_dit_blocks(
-                model_.dit_weights(),
+                active_weights,
                 model_.config(),
                 pos_ctx_.cos,
                 pos_ctx_.sin,
@@ -2457,7 +2813,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             }
             if (!paired_cfg_ && neg_ctx_) {
                 neg_cursor_.emplace(begin_dit_step(
-                    model_.dit_weights(),
+                    active_weights,
                     model_.config(),
                     neg_ctx_->text,
                     nullptr,
@@ -2478,7 +2834,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             }
         } else {
             const bool neg_blocks_done = advance_dit_blocks(
-                model_.dit_weights(),
+                active_weights,
                 model_.config(),
                 neg_ctx_->cos,
                 neg_ctx_->sin,
@@ -2508,7 +2864,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             const auto neg_output_rows = rows(neg_cursor_->x, 0, pixels_);
             const auto flow_cond_raw = mx::reshape(
                 output_projection(
-                    model_.dit_weights(),
+                    active_weights,
                     model_.config(),
                     pos_output_rows,
                     *cursor_.mod,
@@ -2517,7 +2873,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             const auto flow_cond = mx::astype(flow_cond_raw, mx::float32);
             const auto flow_uncond_raw = mx::reshape(
                 output_projection(
-                    model_.dit_weights(),
+                    active_weights,
                     model_.config(),
                     neg_output_rows,
                     *neg_cursor_->mod,
@@ -2542,7 +2898,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             neg_cursor_.reset();
         } else if (sampler_.kind() == Sampler::euler) {
             DitStepOutput out = finish_dit_step(
-                model_.dit_weights(),
+                active_weights,
                 model_.config(),
                 pixels_,
                 model_.options(),
@@ -2565,7 +2921,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 }
                 const auto flow_raw = mx::reshape(
                     output_projection(
-                        model_.dit_weights(), model_.config(), output, *cursor_.mod,
+                        active_weights, model_.config(), output, *cursor_.mod,
                         model_.options()),
                     cursor_.latent.shape());
                 flow = mx::astype(flow_raw, mx::float32);
@@ -2589,7 +2945,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     measured_residual.emplace(images - mx::concatenate({cursor_.image, cursor_.image}, 0));
                 }
                 const auto flow_both = output_projection(
-                    model_.dit_weights(), model_.config(), images, *cursor_.mod, model_.options());
+                    active_weights, model_.config(), images, *cursor_.mod, model_.options());
                 const auto flow_cond = mx::astype(
                     mx::reshape(rows(flow_both, 0, pixels_), cursor_.latent.shape()), mx::float32);
                 const auto flow_uncond = mx::astype(

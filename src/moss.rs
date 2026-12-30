@@ -467,6 +467,9 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_moss_model_destroy(model: *mut c_void);
     fn vf_moss_model_gpu_fence(model: *mut c_void);
+    fn vf_moss_model_begin_lora_tx(model: *mut c_void);
+    fn vf_moss_model_commit_lora_tx(model: *mut c_void);
+    fn vf_moss_model_abort_lora_tx(model: *mut c_void);
     fn vf_moss_model_finish_exact_restore(
         model: *mut c_void,
         error: *mut c_char,
@@ -916,6 +919,22 @@ impl MossModel {
                 let refresh = pending.tensors_to_restore(&plan.touched_tensors);
                 let ops_by_target = group_ops_by_target(&plan);
                 let lora_sources = open_lora_sources(&plan)?;
+                struct LoraTxGuard {
+                    model: *mut c_void,
+                    committed: bool,
+                }
+                impl Drop for LoraTxGuard {
+                    fn drop(&mut self) {
+                        if !self.committed {
+                            unsafe { vf_moss_model_abort_lora_tx(self.model) };
+                        }
+                    }
+                }
+                unsafe { vf_moss_model_begin_lora_tx(self.ptr.as_ptr()) };
+                let mut tx = LoraTxGuard {
+                    model: self.ptr.as_ptr(),
+                    committed: false,
+                };
                 for tensor_name in &refresh {
                     let target_ops = ops_by_target
                         .get(tensor_name.as_str())
@@ -923,6 +942,8 @@ impl MossModel {
                         .unwrap_or(&[]);
                     self.load_dit_tensor(tensor_name, target_ops, &lora_sources)?;
                 }
+                unsafe { vf_moss_model_commit_lora_tx(self.ptr.as_ptr()) };
+                tx.committed = true;
 
                 let new_touched = plan.touched_tensors.clone();
                 self.active_plan = plan;

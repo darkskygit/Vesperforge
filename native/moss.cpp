@@ -459,8 +459,18 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
         if (!model) {
             auto dit_weights = load(r.transformer);
             const auto dit_cfg = DitConfig::from_weights(dit_weights);
-            const bool supports_bf16 = supports_bf16_projections_for_config(dit_weights, dit_cfg);
-            cfg.options.bf16_fused = cfg.options.bf16_fused && supports_bf16;
+            bool supports_bf16 = supports_bf16_projections_for_config(dit_weights, dit_cfg);
+            bool online_convrot = false;
+            if (r.precision != Precision::exact
+                && online_convrot_enabled_for_config(dit_weights, dit_cfg, cfg.options)) {
+                const auto quant_start = Clock::now();
+                quantize_dit_blocks_to_convrot_in_place(dit_weights, dit_cfg);
+                report_seconds("dit_convrot_quantize", quant_start);
+                supports_bf16 = supports_bf16_projections_for_config(dit_weights, dit_cfg);
+                online_convrot = true;
+            }
+            const bool supports_bf16_fused = supports_bf16_fused_for_config(dit_weights, dit_cfg);
+            cfg.options.bf16_fused = cfg.options.bf16_fused && supports_bf16_fused;
             cfg.use_d1c = cfg.use_d1c && supports_bf16;
             if (cfg.precast_f32 && !cfg.options.bf16_fused && !cfg.use_d1c
                 && supports_bf16) {
@@ -474,7 +484,8 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
                 std::string(r.vae),
                 cfg.options,
                 cfg.precast_f32,
-                supports_bf16);
+                supports_bf16,
+                online_convrot);
             mx::clear_cache();
             if (cfg.timing) {
                 std::fprintf(stderr, "moss_model_load dit\n");
@@ -610,12 +621,12 @@ extern "C" int vf_moss_model_finalize(
         using namespace vf::moss;
         auto* h = static_cast<NativeMossModelHandle*>(model);
         h->model.compute_config();
-        const bool supports_bf16 = h->model.supports_bf16();
-        h->use_d1c = h->use_d1c && supports_bf16;
+        const bool pre_supports_bf16 = h->model.supports_bf16();
+        h->use_d1c = h->use_d1c && pre_supports_bf16;
         h->model.finalize_dit_weights(h->use_d1c, h->timing);
         mx::clear_cache();
         if (out_precast_f32) *out_precast_f32 = h->model.resident_block_fp32();
-        if (out_supports_bf16) *out_supports_bf16 = supports_bf16;
+        if (out_supports_bf16) *out_supports_bf16 = h->model.supports_bf16();
         if (out_use_d1c) *out_use_d1c = h->use_d1c;
         if (out_paired) *out_paired = h->paired;
         return 0;
@@ -652,6 +663,24 @@ extern "C" int vf_moss_model_finish_exact_restore(
 extern "C" void vf_moss_model_gpu_fence(void* model) noexcept {
     if (model) {
         static_cast<vf::moss::NativeMossModelHandle*>(model)->model.gpu_fence();
+    }
+}
+
+extern "C" void vf_moss_model_begin_lora_tx(void* model) noexcept {
+    if (model) {
+        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.begin_lora_transaction();
+    }
+}
+
+extern "C" void vf_moss_model_commit_lora_tx(void* model) noexcept {
+    if (model) {
+        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.commit_lora_transaction();
+    }
+}
+
+extern "C" void vf_moss_model_abort_lora_tx(void* model) noexcept {
+    if (model) {
+        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.abort_lora_transaction();
     }
 }
 

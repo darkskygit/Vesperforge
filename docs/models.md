@@ -92,7 +92,9 @@ sizes, steps and server jobs.
 | Real-ESRGAN | `x4plus`, `x2plus`, `anime_6B` and `realesr-general-x4v3` as `.safetensors` or `.pth` |
 | Real-CUGAN | Standard `2x`, `3x`, `4x` and pro `2x`, `3x` as `.safetensors` or `.pth` |
 
-- Anima and Krea 2 also load `W8A8` `int8_convrot` weights. Krea 2 adds scaled `F8_E4M3`, `MXFP4` and `NVFP4`.
+- MOSS-Image, Anima and Krea 2 load `W8A8` `int8_convrot` weights. Krea 2 adds scaled `F8_E4M3`, `MXFP4` and `NVFP4`.
+  On NAX GPUs, MOSS-Image also quantizes dense BF16 DiT block weights to `int8_convrot` online by default in `auto`,
+  `fast` and `veryfast` (`VESPERFORGE_MOSS_W8A8=0` keeps native BF16 weights).
 - MOSS-Image, Anima and Krea 2 accept `--lora PATH[:SCALE]`. An Anima adapter can target the denoiser and its text
   conditioner.
 - The MiniMax Model License covers the official MiniMax-H3-Image weights, with regional, commercial and hosted-service

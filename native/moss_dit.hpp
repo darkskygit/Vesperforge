@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -221,6 +222,10 @@ Array fuse_tensor_fp32_on_gpu(
 
 bool is_block_weight_name(std::string_view name);
 bool supports_bf16_projections_for_config(const Weights& weights, const DitConfig& cfg);
+bool supports_bf16_fused_for_config(const Weights& weights, const DitConfig& cfg);
+bool online_convrot_enabled_for_config(
+    const Weights& weights, const DitConfig& cfg, const DenoiseOptions& options);
+void quantize_dit_blocks_to_convrot_in_place(Weights& weights, const DitConfig& cfg);
 void materialize_dit_weights_for_config(Weights& weights, const DitConfig& cfg, bool timing);
 
 struct MossRunStepProgress {
@@ -241,7 +246,8 @@ public:
         std::string vae_path,
         DenoiseOptions options,
         bool precast_f32,
-        bool supports_bf16);
+        bool supports_bf16,
+        bool online_convrot = false);
 
     // Construct an empty shell to be populated tensor-by-tensor via `insert_pristine_tensor`
     // and `finalize_dit_weights` (e.g. from `F_NOCACHE` `PristineSource`).
@@ -251,13 +257,21 @@ public:
         DenoiseOptions options,
         bool precast_f32);
 
-    const Weights& dit_weights() const { return dit_weights_; }
+    const Weights& dit_weights() const { return *dit_weights_; }
+    std::shared_ptr<const Weights> dit_weights_snapshot() const { return dit_weights_; }
     const Weights& vae_weights() const;
     const DitConfig& config() const { return cfg_; }
     const DenoiseOptions& options() const { return options_; }
     bool precast_f32() const { return precast_f32_; }
     bool resident_block_fp32() const { return resident_block_fp32_; }
     bool supports_bf16() const { return supports_bf16_; }
+    bool online_convrot_capable() const { return online_convrot_capable_; }
+    bool online_convrot_active() const { return online_convrot_active_; }
+    bool needs_online_convrot_requant() const {
+        return online_convrot_capable_ && !online_convrot_active_ && active_exact_replays_ == 0;
+    }
+    void ensure_online_convrot_weights(bool timing);
+    std::shared_ptr<const Weights> make_online_convrot_snapshot(bool timing) const;
 
     void set_vae_weights(Weights vae_weights);
     void release_dit_weights();
@@ -279,6 +293,9 @@ public:
     size_t active_exact_replays() const { return active_exact_replays_; }
 
     void gpu_fence() const;
+    void begin_lora_transaction();
+    void commit_lora_transaction();
+    void abort_lora_transaction();
     void restore_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes, bool is_block);
     void apply_lora_to_tensor(
         const std::string& name,
@@ -288,7 +305,8 @@ public:
         bool is_block);
 
 private:
-    Weights dit_weights_;
+    std::shared_ptr<Weights> dit_weights_ = std::make_shared<Weights>();
+    std::shared_ptr<Weights> staged_weights_;
     mutable std::optional<Weights> vae_weights_;
     std::string vae_path_;
     DitConfig cfg_;
@@ -297,7 +315,12 @@ private:
     bool exact_block_fp32_;
     bool resident_block_fp32_;
     bool supports_bf16_;
+    bool online_convrot_capable_ = false;
+    bool online_convrot_active_ = false;
+    bool lora_tx_active_ = false;
     size_t active_exact_replays_ = 0;
+    void clear_online_convrot_metadata(Weights& target) const;
+    Weights& ensure_unique_dit_weights();
 };
 
 class MossRun {
@@ -359,6 +382,7 @@ public:
 
 private:
     MossModel& model_;
+    std::shared_ptr<const Weights> run_weights_;
     int pixels_;
     std::vector<float> sigmas_;
     size_t total_steps_;

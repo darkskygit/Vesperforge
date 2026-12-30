@@ -1,8 +1,10 @@
 use std::{
+    cell::RefCell,
     ffi::OsString,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -390,20 +392,37 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
         run_case(DenoiseRoute::Paired, DenoisePrecision::Exact, &[], usize::MAX, &tmp.path("base.png"));
     assert_eq!(base_rcpt.precision_used, DenoisePrecision::Exact);
 
-    // 2. Auto uses native BF16 by default. Disabling it matches Exact bitwise.
+    // 2. Auto uses online int8_convrot on NAX GPUs (or native BF16 elsewhere). Disabling it matches Exact bitwise.
     let (auto_default, auto_rcpt, auto_model) = {
-        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None), ("VESPERFORGE_MOSS_W8A8", None)]);
         run_case(DenoiseRoute::Paired, DenoisePrecision::Auto, &[], usize::MAX, &tmp.path("auto_def.png"))
     };
     assert_eq!(auto_rcpt.precision_used, DenoisePrecision::Auto);
     assert_eq!(auto_rcpt.bf16_steps, 3);
-    assert_eq!(
-        auto_model.weight_dtype("layers.0.proj.qkv.weight").unwrap(),
-        SafetensorsDType::BF16
+    let auto_block_dtype = auto_model.weight_dtype("layers.0.proj.qkv.weight").unwrap();
+    assert!(
+        matches!(auto_block_dtype, SafetensorsDType::I8 | SafetensorsDType::BF16),
+        "expected I8 (NAX online convrot) or BF16 block weight, got {auto_block_dtype:?}"
     );
     drop(auto_model);
     assert_eq!(auto_rcpt.nonfinite_fallbacks, 0);
-    assert!(rel_l2(&auto_default.rgb_f32, &base_exact.rgb_f32) < 5e-3);
+    let auto_tol = if auto_block_dtype == SafetensorsDType::I8 { 5e-2 } else { 5e-3 };
+    assert!(
+        rel_l2(&auto_default.rgb_f32, &base_exact.rgb_f32) < auto_tol,
+        "auto rel_l2={} exceeded {auto_tol}",
+        rel_l2(&auto_default.rgb_f32, &base_exact.rgb_f32)
+    );
+
+    // VESPERFORGE_MOSS_W8A8=0 falls back to native BF16 block weights.
+    {
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None), ("VESPERFORGE_MOSS_W8A8", Some("0"))]);
+        let (auto_bf16, bf16_rcpt, bf16_model) =
+            run_case(DenoiseRoute::Paired, DenoisePrecision::Auto, &[], usize::MAX, &tmp.path("auto_bf16.png"));
+        assert_eq!(bf16_rcpt.precision_used, DenoisePrecision::Auto);
+        assert_eq!(bf16_rcpt.bf16_steps, 3);
+        assert_eq!(bf16_model.weight_dtype("layers.0.proj.qkv.weight").unwrap(), SafetensorsDType::BF16);
+        assert!(rel_l2(&auto_bf16.rgb_f32, &base_exact.rgb_f32) < 5e-3);
+    }
 
     let (auto_off, auto_off_rcpt, _) = {
         let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", Some("0"))]);
@@ -417,7 +436,7 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
     );
 
     {
-        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None), ("VESPERFORGE_MOSS_W8A8", None)]);
         let bf16_cond = MossConditioning::from_synthetic_bf16(
             &pos_cond, 4, text_in as i32, Some((&neg_cond, 4, text_in as i32)),
         ).unwrap();
@@ -433,7 +452,7 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
         assert_eq!(fast_rcpt.bf16_steps, 3);
         assert_eq!(
             fast_model.weight_dtype("layers.0.proj.o.weight").unwrap(),
-            SafetensorsDType::BF16
+            auto_block_dtype
         );
     }
 
@@ -452,7 +471,7 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
 
     // 4. Auto with LoRA: chunked advance(6) matches full advance(usize::MAX) bitwise.
     {
-        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None), ("VESPERFORGE_MOSS_W8A8", None)]);
         let (chunked_bf16, chunk_rcpt, mut model) = run_case(
             DenoiseRoute::Paired,
             DenoisePrecision::Auto,
@@ -462,7 +481,7 @@ fn bf16_auto_exact_invariance_and_chunked_parity() {
         );
         assert_eq!(
             model.weight_dtype("layers.0.proj.o.weight").unwrap(),
-            SafetensorsDType::BF16
+            auto_block_dtype
         );
         assert_eq!(chunk_rcpt.bf16_steps, 3);
 
@@ -735,14 +754,20 @@ fn resident_and_single_image_replay_match_exact() {
             [(MossSampler::Euler, "euler"), (MossSampler::UniPc, "unipc")]
         {
             let what = format!("{sampler_name} lora={}", !loras.is_empty());
-            let render = |precision: DenoisePrecision, single: bool, label: &str| {
-                let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None)]);
+            let render = |precision: DenoisePrecision,
+                          single: bool,
+                          w8a8_env: Option<&str>,
+                          truncate_checkpoint: bool,
+                          label: &str| {
+                let _env = EnvGuard::set(&[
+                    ("VESPERFORGE_MOSS_BF16_FUSED", None),
+                    ("VESPERFORGE_MOSS_W8A8", w8a8_env),
+                ]);
                 let opts = DenoiseOptions {
                     route: DenoiseRoute::Paired,
                     precision,
                     ..Default::default()
                 };
-                let truncate_checkpoint = precision != DenoisePrecision::Exact && !single;
                 let run_dit = if truncate_checkpoint {
                     let resident = tmp.path("resident_dit.safetensors");
                     fs::copy(&dit, &resident).unwrap();
@@ -783,14 +808,22 @@ fn resident_and_single_image_replay_match_exact() {
             let (exact_frame, exact_rcpt, exact_latent) = render(
                 DenoisePrecision::Exact,
                 false,
+                None,
+                false,
                 &format!("exact_{sampler_name}"),
             );
             assert_eq!(exact_rcpt.nonfinite_fallbacks, 0, "{what}");
-            for (single, replay) in [(false, "resident_bf16"), (true, "single_bf16")] {
+            for (single, w8a8_env, truncate, replay) in [
+                (false, Some("0"), true, "resident_bf16"),
+                (false, None, false, "resident_online_w8a8"),
+                (true, None, false, "single_auto"),
+            ] {
                 let what = format!("{what} {replay}");
                 let (frame, rcpt, latent) = render(
                     DenoisePrecision::Auto,
                     single,
+                    w8a8_env,
+                    truncate,
                     &format!("{replay}_{sampler_name}"),
                 );
                 assert_eq!(
@@ -918,7 +951,14 @@ fn resident_model_isolates_the_plan_of_each_request() {
                 _ => render(&mut open(route, plan.route), plan, &[]),
             };
             assert!(shared == fresh, "{route_name} {precision}: pixels");
-            assert_eq!(block_dtypes(&resident), opened_dtypes, "{route_name} {precision}: resident weights");
+            let expected_dtypes = if precision == ImagePrecision::Exact
+                && opened_dtypes[0] == SafetensorsDType::I8
+            {
+                [SafetensorsDType::BF16; 4]
+            } else {
+                opened_dtypes
+            };
+            assert_eq!(block_dtypes(&resident), expected_dtypes, "{route_name} {precision}: resident weights");
         }
         exact_images.push(exact.0);
     }
@@ -954,4 +994,222 @@ fn resident_model_isolates_the_plan_of_each_request() {
         let run = model.start_single_run(&plan_request(&sigmas, exact_plan, &[]), &cond).unwrap();
         assert!(finish(run, exact_plan).0 == exact_images[0], "single image opened with {precision:?}");
     }
+}
+
+// Interleaved OwnedMossRuns on the same resident model must keep immutable per-run weight snapshots:
+// pausing an auto (online int8_convrot) run mid-step while an exact run restores BF16 weights must
+// keep both runs bit-exact against standalone models.
+#[test]
+fn interleaved_owned_runs_isolate_online_convrot_and_exact_snapshots() {
+    let _serial = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None), ("VESPERFORGE_MOSS_W8A8", None)]);
+    let tmp = TempDirGuard::new("moss_interleaved_snapshots");
+    let (hidden, text_in) = (256usize, 256usize);
+    let dit = tmp.path("dit.safetensors");
+    let vae = tmp.path("vae.safetensors");
+    build_synthetic_checkpoint(&dit, &vae, 4, hidden, 128, 512, text_in, 128, false, [0.0; 3]);
+
+    let pos_cond = deterministic_vec(4 * text_in, 811, 0.25);
+    let neg_cond = deterministic_vec(4 * text_in, 812, 0.25);
+    let cond = MossConditioning::from_synthetic_bf16(
+        &pos_cond,
+        4,
+        text_in as i32,
+        Some((&neg_cond, 4, text_in as i32)),
+    )
+    .unwrap();
+    let sigmas = [1.0f32, 0.65, 0.30, 0.0];
+    let make_req = |precision| MossRunRequest {
+        sigmas: Some(&sigmas),
+        sampler: MossSampler::Euler,
+        precision,
+        seed: 42,
+        width: 128,
+        height: 128,
+        guidance: 3.0,
+        skip_unconditional: None,
+        noise: None,
+        dump: None,
+        loras: &[],
+    };
+
+    // Standalone references for auto and exact.
+    let standalone = |precision| {
+        let opts = DenoiseOptions { route: DenoiseRoute::Paired, precision, ..Default::default() };
+        let mut model = MossModel::open(&dit, Some(&vae), opts).unwrap();
+        let req = make_req(precision);
+        let mut run = model.start_run(&req, &cond).unwrap();
+        while !run.advance(2).unwrap().done {}
+        bits(&run.take_rgb_f32().unwrap().2)
+    };
+    let ref_auto = standalone(DenoisePrecision::Auto);
+    let ref_exact = standalone(DenoisePrecision::Exact);
+
+    let opts = DenoiseOptions {
+        route: DenoiseRoute::Paired,
+        precision: DenoisePrecision::Auto,
+        ..Default::default()
+    };
+    let resident = Rc::new(RefCell::new(MossModel::open(&dit, Some(&vae), opts).unwrap()));
+    let auto_req = make_req(DenoisePrecision::Auto);
+    let exact_req = make_req(DenoisePrecision::Exact);
+
+    // Start run A (auto / online int8_convrot) and pause halfway through step 0.
+    let mut run_a = MossModel::start_owned_run(Rc::clone(&resident), &auto_req, &cond).unwrap();
+    let prog_a0 = run_a.advance(2).unwrap();
+    assert!(!prog_a0.done, "run A must pause mid-step");
+
+    // Start run B (exact) on the same resident model, restoring BF16 weights and pausing mid-step.
+    let mut run_b = MossModel::start_owned_run(Rc::clone(&resident), &exact_req, &cond).unwrap();
+    let prog_b0 = run_b.advance(2).unwrap();
+    assert!(!prog_b0.done, "run B must pause mid-step");
+
+    // Reverse interleaving: while run B (exact) is still active and paused, start run C (auto).
+    // C must receive its own online int8_convrot snapshot without mutating the BF16 model weights B reads.
+    let mut run_c = MossModel::start_owned_run(Rc::clone(&resident), &auto_req, &cond).unwrap();
+    let prog_c0 = run_c.advance(2).unwrap();
+    assert!(!prog_c0.done, "run C must pause mid-step");
+
+    // Finish B, C and A; each must match its standalone reference bit-for-bit.
+    while !run_b.advance(2).unwrap().done {}
+    let pixels_b = bits(&run_b.take_rgb_f32().unwrap().2);
+    drop(run_b);
+    assert_eq!(pixels_b, ref_exact, "interleaved exact run B must match standalone exact bit-for-bit");
+
+    while !run_c.advance(2).unwrap().done {}
+    let pixels_c = bits(&run_c.take_rgb_f32().unwrap().2);
+    drop(run_c);
+    assert_eq!(pixels_c, ref_auto, "reverse-interleaved auto run C must match standalone auto bit-for-bit");
+
+    // Resume run A to completion: it must still read its immutable int8_convrot snapshot.
+    while !run_a.advance(2).unwrap().done {}
+    let pixels_a = bits(&run_a.take_rgb_f32().unwrap().2);
+    drop(run_a);
+    assert_eq!(pixels_a, ref_auto, "resumed auto run A must match standalone auto bit-for-bit");
+
+    // After B drops, a subsequent auto run D re-quantizes the resident model and matches standalone auto.
+    let mut run_d = MossModel::start_owned_run(Rc::clone(&resident), &auto_req, &cond).unwrap();
+    while !run_d.advance(2).unwrap().done {}
+    let pixels_d = bits(&run_d.take_rgb_f32().unwrap().2);
+    assert_eq!(pixels_d, ref_auto, "subsequent auto run D must match standalone auto bit-for-bit");
+}
+
+// A failed multi-target LoRA swap (target 1 succeeds, target 2 produces a non-finite scale during
+// online int8_convrot quantization) must abort its staged transaction in O(1) without rereading
+// the previous LoRA file, leaving no partial target-1 contamination on a subsequent no-LoRA run.
+#[test]
+fn failed_multi_target_lora_rolls_back_online_convrot_weights() {
+    let _serial = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_BF16_FUSED", None), ("VESPERFORGE_MOSS_W8A8", None)]);
+    let tmp = TempDirGuard::new("moss_lora_rollback");
+    let (hidden, text_in) = (256usize, 256usize);
+    let dit = tmp.path("dit.safetensors");
+    let vae = tmp.path("vae.safetensors");
+    build_synthetic_checkpoint(&dit, &vae, 2, hidden, 128, 512, text_in, 128, false, [0.0; 3]);
+
+    // Previous LoRA modifies only layer 1, then gets deleted from disk before the bad swap.
+    let prev_lora_path = tmp.path("prev_layer1.safetensors");
+    write_safetensors(
+        &prev_lora_path,
+        vec![TensorSpec {
+            name: "layers.1.proj.o.diff",
+            dtype: "F32",
+            shape: vec![hidden, hidden],
+            bytes: make_f32_bytes(&deterministic_vec(hidden * hidden, 820, 0.10)),
+        }],
+    );
+    let prev_lora = [MossLoraLayer {
+        path: prev_lora_path.to_string_lossy().into_owned(),
+        scale: 1.0,
+    }];
+
+    let mut bad_diff = deterministic_vec(hidden * hidden, 822, 0.05);
+    bad_diff[0] = f32::NAN;
+    let bad_lora_path = tmp.path("bad_multi_target.safetensors");
+    write_safetensors(
+        &bad_lora_path,
+        vec![
+            TensorSpec {
+                name: "layers.0.proj.o.diff",
+                dtype: "F32",
+                shape: vec![hidden, hidden],
+                bytes: make_f32_bytes(&deterministic_vec(hidden * hidden, 821, 0.25)),
+            },
+            TensorSpec {
+                name: "layers.1.proj.o.diff",
+                dtype: "F32",
+                shape: vec![hidden, hidden],
+                bytes: make_f32_bytes(&bad_diff),
+            },
+        ],
+    );
+    let bad_lora = [MossLoraLayer {
+        path: bad_lora_path.to_string_lossy().into_owned(),
+        scale: 1.0,
+    }];
+
+    let pos_cond = deterministic_vec(4 * text_in, 823, 0.25);
+    let neg_cond = deterministic_vec(4 * text_in, 824, 0.25);
+    let cond = MossConditioning::from_synthetic_bf16(
+        &pos_cond,
+        4,
+        text_in as i32,
+        Some((&neg_cond, 4, text_in as i32)),
+    )
+    .unwrap();
+    let sigmas = [1.0f32, 0.65, 0.30, 0.0];
+    let clean_req = MossRunRequest {
+        sigmas: Some(&sigmas),
+        sampler: MossSampler::Euler,
+        precision: DenoisePrecision::Auto,
+        seed: 42,
+        width: 128,
+        height: 128,
+        guidance: 3.0,
+        skip_unconditional: None,
+        noise: None,
+        dump: None,
+        loras: &[],
+    };
+
+    let opts = DenoiseOptions {
+        route: DenoiseRoute::Paired,
+        precision: DenoisePrecision::Auto,
+        ..Default::default()
+    };
+    let mut model = MossModel::open(&dit, Some(&vae), opts).unwrap();
+    // Only NAX GPUs quantize block weights online to I8 and reject non-finite scales at LoRA swap time.
+    if model.weight_dtype("layers.0.proj.o.weight").unwrap() != SafetensorsDType::I8 {
+        return;
+    }
+
+    let run_clean = |m: &mut MossModel| {
+        let mut r = m.start_run(&clean_req, &cond).unwrap();
+        while !r.advance(DEFAULT_MOSS_MAX_BLOCKS).unwrap().done {}
+        bits(&r.take_rgb_f32().unwrap().2)
+    };
+    let baseline = run_clean(&mut model);
+
+    // Load previous layer-1 LoRA, release its lease, and delete the file from disk.
+    {
+        let _prev_lease = model.set_loras(&prev_lora).unwrap();
+    }
+    fs::remove_file(&prev_lora_path).unwrap();
+
+    // Attempt to swap to the failing two-target LoRA; abort must discard staged weights without rereading prev_lora.
+    let err = match model.set_loras(&bad_lora) {
+        Ok(_) => panic!("non-finite second LoRA target must fail online convrot quantization"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("Non-finite scale"),
+        "unexpected error: {err}"
+    );
+
+    // Switch back to no-LoRA auto: layer 0 was never in prev_lora's touched set, so any leakage would fail here.
+    let after_failed_swap = run_clean(&mut model);
+    assert_eq!(
+        after_failed_swap, baseline,
+        "no-LoRA run after failed multi-target LoRA swap must match clean baseline bit-for-bit"
+    );
 }

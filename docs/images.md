@@ -78,17 +78,18 @@ It selects the projection route and the schedule for that request only.
 | `precision` | Projections | HTTP sampler | Steps | Sigma schedule | Use |
 | --- | --- | --- | --- | --- | --- |
 | `exact` | TF32/FP32 | `flow_euler` | 50 | Uniform | Reference output |
-| `auto` | BF16 | `flow_euler` | 50 | Uniform | Default |
-| `fast` | BF16 | `unipc` | 30 | Uniform | Fewer steps with a different trajectory |
-| `veryfast` | BF16 | `unipc` | 15 | Beta(0.6, 0.6) | Fewest steps, with a larger difference from `auto` than `fast` |
+| `auto` | BF16 activations (online `int8_convrot` W8A8 block weights on NAX GPUs, or BF16 weights elsewhere) | `flow_euler` | 50 | Uniform | Default |
+| `fast` | Same as `auto` | `unipc` | 30 | Uniform | Fewer steps with a different trajectory |
+| `veryfast` | Same as `auto` | `unipc` | 15 | Beta(0.6, 0.6) | Fewest steps, with a larger difference from `auto` than `fast` |
 
 The uniform schedule spaces its sigmas evenly before the flow shift. The Beta(0.6, 0.6) schedule takes them from the
 quantiles of that distribution, which places more steps near both ends. Both apply a flow shift of 5. HTTP requests
-cannot change it. The CLI accepts `--shift`.
+cannot change it. The CLI accepts `--shift`. Set `VESPERFORGE_MOSS_W8A8=0` to keep native BF16 block weights on NAX GPUs.
 
 A request without `precision` uses the model's configured `precision`, which defaults to `auto`. That setting
 accepts `exact`, `auto` or `fast`. A model configured as `exact` keeps its TF32/FP32 projections for every request,
-and `precision` then only selects the schedule. An 8-bit checkpoint also keeps its exact projections.
+and `precision` then only selects the schedule. An offline `int8_convrot` checkpoint uses BF16 activations and paired
+attention in `auto`, `fast` and `veryfast`, and keeps FP32 activations in `exact`.
 
 Without LoRA adapters, an `exact` request to a model configured as `auto` or `fast` matches a model configured as
 `exact` bit for bit. Adapters fuse at the precision the model is configured with. Configure the model as `exact` to

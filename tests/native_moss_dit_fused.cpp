@@ -1579,6 +1579,508 @@ bool test_batched_bf16_attention() {
     return true;
 }
 
+bool test_convrot_bf16_fused_and_online_quant() {
+    constexpr int num_layers = 2;
+    constexpr int text_in = 256;
+    constexpr int latent_ch = 128;
+    const DitConfig stock{};
+
+    // 1. int8_convrot block weights under bf16_fused hit BF16 activations and batched BF16 paired_self_attention.
+    {
+        Weights raw = make_synthetic_convrot_dit_weights(
+            num_layers, stock.hidden, stock.head_dim, stock.ffn, text_in, latent_ch, mx::bfloat16);
+        Weights prepared = clone_weights(raw);
+        if (vf::image_proj::prepare_convrot_weights(prepared) != 15) {
+            return fail("convrot_bf16_fused prepare");
+        }
+        const auto cfg = DitConfig::from_weights(prepared);
+        if (supports_bf16_projections_for_config(prepared, cfg)) {
+            return fail("convrot_bf16_fused expects supports_bf16_projections=false");
+        }
+        if (!supports_bf16_fused_for_config(prepared, cfg)) {
+            return fail("convrot_bf16_fused expects supports_bf16_fused=true");
+        }
+
+        DenoiseOptions opts_bf16{};
+        opts_bf16.compiled_situ = true;
+        opts_bf16.compiled_residual = true;
+        opts_bf16.async_blocks = false;
+        opts_bf16.bf16_fused = true;
+
+        DenoiseOptions opts_fp32 = opts_bf16;
+        opts_fp32.bf16_fused = false;
+
+        // Direct and staged MossModel must preserve bf16_fused and keep resident_block_fp32 false even when precast_f32=true.
+        MossModel direct_bf16(clone_weights(raw), std::nullopt, "", opts_bf16, true, false);
+        MossModel direct_fp32(clone_weights(raw), std::nullopt, "", opts_fp32, true, false);
+        if (!direct_bf16.options().bf16_fused || direct_bf16.resident_block_fp32() || direct_bf16.supports_bf16()) {
+            return fail("convrot_bf16_fused direct model state");
+        }
+        if (direct_fp32.options().bf16_fused || direct_fp32.resident_block_fp32()) {
+            return fail("convrot_bf16_fused fp32 model state");
+        }
+
+        MossModel staged_bf16(std::nullopt, "", opts_bf16, true);
+        for (const auto& [name, tensor] : raw.tensors) {
+            auto contig = mx::contiguous(tensor);
+            mx::eval(contig);
+            std::vector<int> shape(contig.shape().begin(), contig.shape().end());
+            NativeTensorBytes bytes{};
+            bytes.ndim = shape.size();
+            bytes.shape = shape.empty() ? nullptr : shape.data();
+            if (contig.dtype() == mx::float32) {
+                bytes.dtype = NativeDType::f32;
+                bytes.ptr = reinterpret_cast<const uint8_t*>(contig.data<float>());
+                bytes.byte_len = contig.size() * sizeof(float);
+            } else if (contig.dtype() == mx::bfloat16) {
+                bytes.dtype = NativeDType::bf16;
+                bytes.ptr = reinterpret_cast<const uint8_t*>(contig.data<mx::bfloat16_t>());
+                bytes.byte_len = contig.size() * sizeof(mx::bfloat16_t);
+            } else if (contig.dtype() == mx::int8) {
+                bytes.dtype = NativeDType::i8;
+                bytes.ptr = reinterpret_cast<const uint8_t*>(contig.data<int8_t>());
+                bytes.byte_len = contig.size();
+            } else {
+                bytes.dtype = NativeDType::u8;
+                bytes.ptr = contig.data<uint8_t>();
+                bytes.byte_len = contig.size();
+            }
+            staged_bf16.insert_pristine_tensor(name, bytes);
+        }
+        staged_bf16.finalize_dit_weights(false, false);
+        if (!staged_bf16.options().bf16_fused || staged_bf16.resident_block_fp32() || staged_bf16.supports_bf16()) {
+            return fail("convrot_bf16_fused staged model state");
+        }
+
+        const auto enc_pos = mx::astype(
+            mx::random::normal({12, text_in}, mx::float32, mx::random::key(9500)), mx::bfloat16);
+        const auto enc_neg = mx::astype(
+            mx::random::normal({12, text_in}, mx::float32, mx::random::key(9501)), mx::bfloat16);
+        const auto noise = mx::random::normal({1, latent_ch, 4, 4}, mx::float32, mx::random::key(9502));
+        mx::eval(enc_pos, enc_neg, noise);
+        const std::vector<float> sigmas = {1.0f, 0.5f, 0.0f};
+
+        ScopedEnv fused_qk("VESPERFORGE_MOSS_FUSED_QK_ROPE", "1");
+        ScopedEnv vec4_qk("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
+        ScopedEnv pair_attn("VESPERFORGE_MOSS_PAIRED_ATTENTION", "1");
+
+        MossRun run_bf16(direct_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
+                         false, 0, -1.0f, false, false, true, Sampler::euler, false);
+        const uint64_t qk_before = moss_qk_norm_rope_vec4_dispatch_count();
+        const auto prog_bf16 = run_bf16.advance(num_layers);
+        const uint64_t qk_dispatches = moss_qk_norm_rope_vec4_dispatch_count() - qk_before;
+        if (prog_bf16.current_step != 1 || prog_bf16.done) {
+            return fail("convrot_bf16_fused step progress");
+        }
+        // Batched paired_self_attention dispatches 1 paired QK-RoPE kernel per block (2 total), not 2 per block (4).
+        if (qk_dispatches != static_cast<uint64_t>(num_layers)) {
+            std::fprintf(stderr, "FAIL convrot_bf16_fused: expected %d batched QK-RoPE dispatches, got %llu\n",
+                         num_layers, static_cast<unsigned long long>(qk_dispatches));
+            return false;
+        }
+        if (run_bf16.bf16_steps() != 1 || run_bf16.nonfinite_fallbacks() != 0
+            || run_bf16.stats().bf16_projections != static_cast<size_t>(num_layers * 4)) {
+            std::fprintf(stderr,
+                         "FAIL convrot_bf16_fused stats: bf16_steps=%zu nonfinite=%zu bf16_proj=%zu\n",
+                         run_bf16.bf16_steps(), run_bf16.nonfinite_fallbacks(),
+                         run_bf16.stats().bf16_projections);
+            return false;
+        }
+        Array lat_bf16 = run_bf16.latent();
+        mx::eval(lat_bf16);
+        if (lat_bf16.dtype() != mx::float32 || !mx::all(mx::isfinite(lat_bf16)).item<bool>()) {
+            return fail("convrot_bf16_fused finite FP32 latent");
+        }
+
+        // Staged model must match direct model at 0-ULP.
+        MossRun run_staged(staged_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
+                           false, 0, -1.0f, false, false, false, Sampler::euler, false);
+        (void)run_staged.advance(num_layers);
+        Array lat_staged = run_staged.latent();
+        mx::eval(lat_staged);
+        if (!assert_bitwise_equal("convrot_bf16_fused_staged_vs_direct", lat_staged, lat_bf16)) {
+            return false;
+        }
+
+        // Direct graph assertion: paired_self_attention on int8_convrot BF16 QKV enters SDPA with
+        // batch == 2, BF16 Q/K/V, and produces a single flat BF16 output (no split FP32 fallback).
+        {
+            const int split = 16 + 12;
+            const auto norm_in = mx::astype(
+                mx::random::normal({2 * split, stock.hidden}, mx::float32, mx::random::key(9510)), mx::bfloat16);
+            const auto qx = vf::image_proj::rotate_quantize_h256(norm_in);
+            const auto qkv_bf16 = vf::image_proj::linear_w8a8(qx, prepared, "layers.0.proj.qkv", mx::bfloat16);
+            const auto theta = mx::random::normal({split, 1, stock.head_dim / 2}, mx::float32, mx::random::key(9511));
+            const auto cos_v = mx::cos(theta);
+            const auto sin_v = mx::sin(theta);
+            mx::eval(qkv_bf16, cos_v, sin_v);
+            if (qkv_bf16.dtype() != mx::bfloat16) {
+                return fail("convrot_bf16_fused qkv output must be BF16");
+            }
+            const auto [attn_out, neg_out] = paired_self_attention(
+                prepared, qkv_bf16, "layers.0", cos_v, sin_v, cos_v, sin_v, cfg, true);
+            if (neg_out.has_value() || attn_out.dtype() != mx::bfloat16) {
+                return fail("convrot_bf16_fused paired_self_attention must return flat BF16 output");
+            }
+            // Walk the unscheduled graph back from attn_out to locate the ScaledDotProductAttention node.
+            const Array* sdpa_node = nullptr;
+            std::vector<const Array*> stack{&attn_out};
+            while (!stack.empty() && !sdpa_node) {
+                const Array* cur = stack.back();
+                stack.pop_back();
+                if (!cur->has_primitive()) {
+                    continue;
+                }
+                if (cur->primitive().name() == std::string_view("ScaledDotProductAttention")) {
+                    sdpa_node = cur;
+                    break;
+                }
+                for (const auto& inp : cur->inputs()) {
+                    stack.push_back(&inp);
+                }
+            }
+            if (!sdpa_node || sdpa_node->inputs().size() < 3) {
+                return fail("convrot_bf16_fused could not locate ScaledDotProductAttention node");
+            }
+            for (size_t idx = 0; idx < 3; ++idx) {
+                const auto& t = sdpa_node->inputs()[idx];
+                if (t.dtype() != mx::bfloat16 || t.ndim() != 4 || t.shape(0) != 2) {
+                    std::fprintf(stderr,
+                                 "FAIL convrot_bf16_fused SDPA input %zu: expected batch=2 BF16, got shape[0]=%d\n",
+                                 idx, t.ndim() > 0 ? t.shape(0) : -1);
+                    return false;
+                }
+            }
+            mx::eval(attn_out);
+            std::printf("convrot_bf16_fused_sdpa_graph: verified batch=2 BF16 Q/K/V and BF16 output\n");
+        }
+
+        // Exact run on the bf16_fused model and bf16_fused=false (VESPERFORGE_MOSS_BF16_FUSED=0) run
+        // must both stay on the stock FP32 activation path with bf16_steps == 0 and 0-ULP parity.
+        MossRun run_fp32(direct_fp32, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
+                         false, 0, -1.0f, false, false, false, Sampler::euler, false);
+        (void)run_fp32.advance(num_layers);
+        Array lat_fp32 = run_fp32.latent();
+        mx::eval(lat_fp32);
+        if (run_fp32.bf16_steps() != 0) {
+            return fail("convrot_fp32_off bf16_steps == 0");
+        }
+
+        MossRun run_exact(direct_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
+                          false, 0, -1.0f, false, false, false, Sampler::euler, true);
+        (void)run_exact.advance(num_layers);
+        Array lat_exact = run_exact.latent();
+        mx::eval(lat_exact);
+        if (run_exact.bf16_steps() != 0
+            || !assert_bitwise_equal("convrot_exact_vs_fp32", lat_exact, lat_fp32)) {
+            return false;
+        }
+
+        // BF16 fused NAX path must match W8A8 FP32 reference accumulation at 0-ULP.
+        {
+            ScopedW8A8Ref ref_guard(true);
+            MossRun run_bf16_ref(direct_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
+                                 false, 0, -1.0f, false, false, false, Sampler::euler, false);
+            (void)run_bf16_ref.advance(num_layers);
+            Array lat_bf16_ref = run_bf16_ref.latent();
+            mx::eval(lat_bf16_ref);
+            if (!assert_bitwise_equal("convrot_bf16_fused_nax_vs_ref", lat_bf16, lat_bf16_ref)) {
+                return false;
+            }
+        }
+
+        // BF16 fused latent must align with FP32 reference within BF16 activation tolerance.
+        const Array diff = mx::abs(lat_bf16 - lat_fp32);
+        const float max_abs = mx::max(diff).item<float>();
+        const float ref_norm = std::sqrt(mx::sum(mx::square(lat_fp32)).item<float>());
+        const float diff_norm = std::sqrt(mx::sum(mx::square(lat_bf16 - lat_fp32)).item<float>());
+        const float rel_l2 = diff_norm / std::max(ref_norm, 1e-6f);
+        std::printf("convrot_bf16_fused_vs_fp32: max_abs=%.6e rel_l2=%.6e\n", max_abs, rel_l2);
+        if (!std::isfinite(max_abs) || !std::isfinite(rel_l2) || rel_l2 > 1e-1f) {
+            std::fprintf(stderr, "FAIL convrot_bf16_fused_vs_fp32: rel_l2=%.6e exceeds tolerance\n", rel_l2);
+            return false;
+        }
+    }
+
+    // 2. quantize_dit_blocks_to_convrot_in_place matches offline int8_convrot at 0-ULP and preserves non-block weights.
+    {
+        constexpr int hidden = 512;
+        constexpr int head_dim = 128;
+        constexpr int ffn = 512;
+        Weights dense_bf16;
+        uint64_t seed = 9600;
+        auto add_bf16 = [&](const std::string& name, const mx::Shape& shape, float scale) {
+            ++seed;
+            auto arr = mx::astype(mx::random::normal(shape, mx::float32, mx::random::key(seed)) * scale, mx::bfloat16);
+            mx::eval(arr);
+            dense_bf16.tensors.emplace(name, std::move(arr));
+        };
+        for (int l = 0; l < num_layers; ++l) {
+            const auto p = "layers." + std::to_string(l);
+            add_bf16(p + ".proj.qkv.weight", {3 * hidden, hidden}, 0.04f);
+            add_bf16(p + ".proj.qkv.bias", {3 * hidden}, 0.01f);
+            add_bf16(p + ".proj.o.weight", {hidden, hidden}, 0.04f);
+            add_bf16(p + ".proj.o.bias", {hidden}, 0.01f);
+            add_bf16(p + ".proj.ffn_up_gate.weight", {2 * ffn, hidden}, 0.04f);
+            add_bf16(p + ".proj.ffn_up_gate.bias", {2 * ffn}, 0.01f);
+            add_bf16(p + ".proj.ffn_down.weight", {hidden, ffn}, 0.04f);
+            add_bf16(p + ".proj.ffn_down.bias", {hidden}, 0.01f);
+            add_bf16(p + ".norm1.weight", {hidden}, 1.0f);
+            add_bf16(p + ".norm2.weight", {hidden}, 1.0f);
+            add_bf16(p + ".q_norm.weight", {head_dim}, 1.0f);
+            add_bf16(p + ".k_norm.weight", {head_dim}, 1.0f);
+        }
+        add_bf16("text_embedder.proj.weight", {hidden, text_in}, 0.04f);
+        add_bf16("text_embedder.proj.bias", {hidden}, 0.01f);
+        add_bf16("time_embedding.0.weight", {hidden, 256}, 0.03f);
+        add_bf16("time_embedding.0.bias", {hidden}, 0.01f);
+        add_bf16("time_embedding.2.weight", {hidden, hidden}, 0.03f);
+        add_bf16("time_embedding.2.bias", {hidden}, 0.01f);
+        add_bf16("shared_block_modulation.weight", {6 * hidden, hidden}, 0.02f);
+        add_bf16("shared_block_modulation.bias", {6 * hidden}, 0.01f);
+        add_bf16("video_embedder.weight", {hidden, latent_ch}, 0.03f);
+        add_bf16("video_embedder.bias", {hidden}, 0.01f);
+        add_bf16("video_head_modulation.weight", {2 * hidden, hidden}, 0.02f);
+        add_bf16("video_head_modulation.bias", {2 * hidden}, 0.01f);
+        add_bf16("final_norm_video.weight", {hidden}, 1.0f);
+        add_bf16("final_linear_video.weight", {latent_ch, hidden}, 0.04f);
+        add_bf16("final_linear_video.bias", {latent_ch}, 0.01f);
+
+        const auto cfg = DitConfig::from_weights(dense_bf16);
+        Weights online_w = clone_weights(dense_bf16);
+        quantize_dit_blocks_to_convrot_in_place(online_w, cfg);
+
+        if (online_w.validated_convrot_prefixes.size() != static_cast<size_t>(num_layers * 4)) {
+            return fail("online_convrot validated prefix count");
+        }
+        if (supports_bf16_projections_for_config(online_w, cfg)
+            || !supports_bf16_fused_for_config(online_w, cfg)) {
+            return fail("online_convrot supports_bf16 predicates");
+        }
+        for (const char* kept : {
+                 "text_embedder.proj.weight", "time_embedding.0.weight",
+                 "shared_block_modulation.weight", "video_embedder.weight",
+                 "final_linear_video.weight"}) {
+            if (online_w.get(kept).dtype() != mx::bfloat16) {
+                std::fprintf(stderr, "FAIL online_convrot: expected %s to remain BF16\n", kept);
+                return false;
+            }
+        }
+
+        // Build an offline equivalent using rotate_quantize_h256 + prepare_convrot_weights.
+        Weights offline_w = clone_weights(dense_bf16);
+        const auto cq = make_comfy_quant_u8();
+        for (int l = 0; l < num_layers; ++l) {
+            const auto lp = "layers." + std::to_string(l);
+            for (const char* suf : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
+                const auto prefix = lp + suf;
+                const auto q = vf::image_proj::rotate_quantize_h256(offline_w.get(prefix + ".weight"));
+                mx::eval(q.x_q, q.x_scale);
+                offline_w.tensors.insert_or_assign(prefix + ".weight", q.x_q);
+                offline_w.tensors.insert_or_assign(prefix + ".weight_scale", q.x_scale);
+                offline_w.tensors.insert_or_assign(prefix + ".comfy_quant", cq);
+            }
+        }
+        if (vf::image_proj::prepare_convrot_weights(offline_w) != num_layers * 4) {
+            return fail("offline_convrot prepare");
+        }
+
+        DenoiseOptions opts{};
+        opts.compiled_situ = true;
+        opts.compiled_residual = true;
+        opts.async_blocks = false;
+        opts.bf16_fused = true;
+
+        MossModel online_model(std::move(online_w), std::nullopt, "", opts, false, false);
+        MossModel offline_model(std::move(offline_w), std::nullopt, "", opts, false, false);
+
+        const auto enc_pos = mx::astype(
+            mx::random::normal({11, text_in}, mx::float32, mx::random::key(9650)), mx::bfloat16);
+        const auto enc_neg = mx::astype(
+            mx::random::normal({11, text_in}, mx::float32, mx::random::key(9651)), mx::bfloat16);
+        const auto noise = mx::random::normal({1, latent_ch, 4, 4}, mx::float32, mx::random::key(9652));
+        mx::eval(enc_pos, enc_neg, noise);
+        const std::vector<float> sigmas = {1.0f, 0.5f, 0.0f};
+
+        auto run_step = [&](MossModel& m) {
+            MossRun run(m, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
+                        false, 0, -1.0f, false, false, false, Sampler::euler, false);
+            (void)run.advance(num_layers);
+            if (run.bf16_steps() != 1) {
+                throw std::runtime_error("online/offline convrot expected bf16_steps == 1");
+            }
+            Array lat = run.latent();
+            mx::eval(lat);
+            return lat;
+        };
+        const auto lat_online = run_step(online_model);
+        const auto lat_offline = run_step(offline_model);
+        if (!assert_bitwise_equal("online_vs_offline_convrot_bf16_fused", lat_online, lat_offline)) {
+            return false;
+        }
+
+        // 3. Reject existing quantization metadata and non-finite scales fail-closed.
+        {
+            Weights dirty = clone_weights(dense_bf16);
+            dirty.tensors.emplace("layers.0.proj.qkv.comfy_quant", make_comfy_quant_u8());
+            if (supports_bf16_projections_for_config(dirty, cfg)) {
+                return fail("dirty metadata must disqualify supports_bf16_projections");
+            }
+            bool threw = false;
+            try {
+                quantize_dit_blocks_to_convrot_in_place(dirty, cfg);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            if (!threw) {
+                return fail("quantize_dit_blocks_to_convrot_in_place must reject existing metadata");
+            }
+
+            Weights nan_w = clone_weights(dense_bf16);
+            auto qkv_f32 = mx::astype(nan_w.get("layers.0.proj.qkv.weight"), mx::float32);
+            mx::eval(qkv_f32);
+            std::vector<float> host(qkv_f32.data<float>(), qkv_f32.data<float>() + qkv_f32.size());
+            host[0] = std::numeric_limits<float>::quiet_NaN();
+            auto bad_bf16 = mx::astype(Array(host.data(), qkv_f32.shape(), mx::float32), mx::bfloat16);
+            mx::eval(bad_bf16);
+            nan_w.tensors.insert_or_assign("layers.0.proj.qkv.weight", std::move(bad_bf16));
+            bool nan_threw = false;
+            try {
+                quantize_dit_blocks_to_convrot_in_place(nan_w, cfg);
+            } catch (const std::runtime_error&) {
+                nan_threw = true;
+            }
+            if (!nan_threw) {
+                return fail("quantize_dit_blocks_to_convrot_in_place must fail closed on non-finite scales");
+            }
+            std::printf("online_convrot_fail_closed_guards: passed\n");
+        }
+
+        // 4. Default VESPERFORGE_MOSS_W8A8 on NAX GPU vs VESPERFORGE_MOSS_W8A8=0 fallback, plus
+        //    resident auto -> exact -> auto round-trip with exact weight restoration and metadata cleanup.
+        {
+            DenoiseOptions auto_opts{};
+            auto_opts.compiled_situ = true;
+            auto_opts.compiled_residual = true;
+            auto_opts.async_blocks = false;
+            auto_opts.bf16_fused = true;
+
+            auto make_staged = [&](const Weights& src, const DenoiseOptions& mopts) {
+                MossModel m(std::nullopt, "", mopts, false);
+                for (const auto& [name, tensor] : src.tensors) {
+                    auto contig = mx::contiguous(tensor);
+                    mx::eval(contig);
+                    std::vector<int> shape(contig.shape().begin(), contig.shape().end());
+                    NativeTensorBytes bytes{};
+                    bytes.ndim = shape.size();
+                    bytes.shape = shape.empty() ? nullptr : shape.data();
+                    bytes.dtype = NativeDType::bf16;
+                    bytes.ptr = reinterpret_cast<const uint8_t*>(contig.data<mx::bfloat16_t>());
+                    bytes.byte_len = contig.size() * sizeof(mx::bfloat16_t);
+                    m.insert_pristine_tensor(name, bytes);
+                }
+                m.finalize_dit_weights(false, false);
+                return m;
+            };
+
+            // Non-256-aligned hidden/ffn must return false from online_convrot_enabled_for_config without throwing.
+            {
+                ScopedEnv w8a8_def("VESPERFORGE_MOSS_W8A8", nullptr);
+                DitConfig unaligned = cfg;
+                unaligned.hidden = 384;
+                if (online_convrot_enabled_for_config(dense_bf16, unaligned, auto_opts)) {
+                    return fail("online_convrot_enabled_for_config must reject non-256 hidden");
+                }
+            }
+
+            // VESPERFORGE_MOSS_W8A8=0 keeps dense BF16 block weights.
+            {
+                ScopedEnv w8a8_off("VESPERFORGE_MOSS_W8A8", "0");
+                if (online_convrot_enabled_for_config(dense_bf16, cfg, auto_opts)) {
+                    return fail("VESPERFORGE_MOSS_W8A8=0 must disable online convrot");
+                }
+                MossModel bf16_model = make_staged(dense_bf16, auto_opts);
+                if (bf16_model.online_convrot_active()
+                    || !bf16_model.supports_bf16()
+                    || bf16_model.dit_weights().get("layers.0.proj.qkv.weight").dtype() != mx::bfloat16) {
+                    return fail("VESPERFORGE_MOSS_W8A8=0 must keep dense BF16 weights");
+                }
+            }
+
+            // Default (unset) enables online convrot on NAX GPUs and supports auto -> exact -> auto.
+            if (vf::image_proj::w8a8_nax_available(mx::Device::gpu)) {
+                ScopedEnv w8a8_def("VESPERFORGE_MOSS_W8A8", nullptr);
+                if (!online_convrot_enabled_for_config(dense_bf16, cfg, auto_opts)) {
+                    return fail("online_convrot_enabled_for_config should be true by default on NAX");
+                }
+                MossModel resident = make_staged(dense_bf16, auto_opts);
+                if (!resident.online_convrot_active()
+                    || resident.dit_weights().get("layers.0.proj.qkv.weight").dtype() != mx::int8
+                    || resident.has_exact_dit_weights()) {
+                    return fail("resident online convrot initial state");
+                }
+
+                // Pure exact reference model.
+                DenoiseOptions exact_opts = auto_opts;
+                exact_opts.bf16_fused = false;
+                MossModel exact_ref = make_staged(dense_bf16, exact_opts);
+                Array lat_exact_ref(0.0f);
+                {
+                    MossRun r(exact_ref, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
+                              false, 0, -1.0f, false, false, false, Sampler::euler, true);
+                    (void)r.advance(num_layers);
+                    lat_exact_ref = r.latent();
+                    mx::eval(lat_exact_ref);
+                }
+
+                // Initial auto run on resident online_convrot model.
+                const Array lat_auto_1 = run_step(resident);
+                if (!assert_bitwise_equal("resident_online_convrot_auto1_vs_offline", lat_auto_1, lat_offline)) {
+                    return false;
+                }
+
+                // Exact run on resident online_convrot model must request restore, purge .comfy_quant/.weight_scale,
+                // and match pure exact at 0-ULP.
+                {
+                    MossRun r_exact(resident, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
+                                    false, 0, -1.0f, false, false, false, Sampler::euler, true);
+                    if (!r_exact.awaits_exact_weights()) {
+                        return fail("exact run on online convrot resident must await exact weights");
+                    }
+                    resident.restore_exact_weights(clone_weights(dense_bf16));
+                    if (!resident.has_exact_dit_weights()
+                        || resident.online_convrot_active()
+                        || resident.dit_weights().has("layers.0.proj.qkv.comfy_quant")
+                        || resident.dit_weights().has("layers.0.proj.qkv.weight_scale")
+                        || !resident.dit_weights().validated_convrot_prefixes.empty()) {
+                        return fail("restore_exact_weights did not clear online convrot metadata");
+                    }
+                    (void)r_exact.advance(num_layers);
+                    if (r_exact.bf16_steps() != 0) {
+                        return fail("exact run on restored resident expected bf16_steps == 0");
+                    }
+                    Array lat_exact = r_exact.latent();
+                    mx::eval(lat_exact);
+                    if (!assert_bitwise_equal("resident_online_convrot_exact_vs_ref", lat_exact, lat_exact_ref)) {
+                        return false;
+                    }
+                }
+
+                // Subsequent auto run must re-quantize online and match initial auto run at 0-ULP.
+                const Array lat_auto_2 = run_step(resident);
+                if (!resident.online_convrot_active()
+                    || resident.dit_weights().get("layers.0.proj.qkv.weight").dtype() != mx::int8) {
+                    return fail("resident online convrot did not re-quantize on subsequent auto run");
+                }
+                if (!assert_bitwise_equal("resident_online_convrot_auto2_vs_auto1", lat_auto_2, lat_auto_1)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1592,6 +2094,7 @@ int main() {
     ok = ok && test_batched_bf16_attention();
     ok = ok && test_rejects_unsupported_layouts();
     ok = ok && test_convrot_w8a8_parity();
+    ok = ok && test_convrot_bf16_fused_and_online_quant();
     ok = ok && test_packed_situ_w8a8();
     ok = ok && test_norm_residual_w8a8();
     ok = ok && test_rotate_quantize_h256_pair();
