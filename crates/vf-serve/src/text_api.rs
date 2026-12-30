@@ -4203,6 +4203,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )

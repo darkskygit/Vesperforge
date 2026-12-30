@@ -390,6 +390,8 @@ async fn serve(opts: Options) -> StartupResult<()> {
     }
     registry.validate_static_budgets(&budget).map_err(fault)?;
 
+    let native_working_set_bytes =
+        Some(vesperforge::bench_memory::wired_limits().map_or(0, |limits| limits[0]));
     let native_images = if !image_models.is_empty() || !upscale_models.is_empty() {
         let mut images = NativeImages::from_catalog(
             BTreeMap::new(),
@@ -398,6 +400,7 @@ async fn serve(opts: Options) -> StartupResult<()> {
             config.mlx_cache_limit_bytes,
         )
         .map_err(fault)?;
+        images.set_native_working_set_bytes(native_working_set_bytes);
         for spec in image_models {
             let entry = &config.models[&spec.id];
             if matches!(spec.family.as_str(), "anima" | "krea2" | "h3-image") {
@@ -437,6 +440,7 @@ async fn serve(opts: Options) -> StartupResult<()> {
             max_queued: config.max_queued,
             max_queue_bytes: config.max_queue_bytes,
             max_stall_ms: config.max_stall_seconds.saturating_mul(1000),
+            native_working_set_bytes,
         };
         let loader = Arc::new(NativeModelLoader::new(multi_text.clone(), native_images));
         let device = Coordinator::with_multi_model(

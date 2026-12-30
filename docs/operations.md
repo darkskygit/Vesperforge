@@ -230,8 +230,10 @@ and MiniMax-H3-Image. Configure the latter three with `kind = "anima"`,
 `"krea2"` or `"h3-image"` under `[models.<id>]`. Set `path` to the
 checkpoint root or use `transformer`, `text_encoder`, `vae` and `tokenizer`
 for separate components. Anima also accepts `t5_tokenizer`. The server
-uses staged residency for these three families and estimates each run from
-the largest checkpoint component plus workspace headroom.
+uses staged residency for these three families and for MOSS-Image when memory
+is tight, sizing each run from the peak stage under the native layer-streaming
+budget instead of the full unstreamed checkpoint. Explicit `lane_wired_bytes`
+or `lane_peak_bytes` overrides bypass streaming reduction.
 
 Resident MOSS-Image keeps a bounded conditioning cache and invalidates it
 when the encoder or tokenizer changes. Configure `lora_dir` to expose

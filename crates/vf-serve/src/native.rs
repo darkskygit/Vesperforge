@@ -4155,6 +4155,7 @@ pub struct NativeImages {
     wired_limit: Option<u64>,
     cache_limit: Option<u64>,
     budget: RwLock<Option<DualGateBudget>>,
+    native_working_set_bytes: RwLock<Option<u64>>,
     live_specs: RwLock<BTreeMap<String, (ResidencyMode, Memory)>>,
 }
 
@@ -4321,8 +4322,13 @@ impl NativeImages {
             wired_limit,
             cache_limit,
             budget: RwLock::new(None),
+            native_working_set_bytes: RwLock::new(None),
             live_specs: RwLock::new(live_specs),
         })
+    }
+
+    pub fn set_native_working_set_bytes(&self, native_working_set_bytes: Option<u64>) {
+        *self.native_working_set_bytes.write().unwrap() = native_working_set_bytes;
     }
 
     pub fn add_moss_model(
@@ -4332,7 +4338,8 @@ impl NativeImages {
         budget: &DualGateBudget,
     ) -> Result<()> {
         let config = entry.to_image_model_config(&spec.id)?;
-        let model = Self::open_moss_model(spec, budget, config)?;
+        let native_ws = *self.native_working_set_bytes.read().unwrap();
+        let model = Self::open_moss_model(spec, budget, native_ws, config)?;
         self.moss_models.write().unwrap().insert(spec.id.clone(), Arc::new(model));
         self.moss_entries.insert(spec.id.clone(), entry.clone());
         Ok(())
@@ -4341,10 +4348,15 @@ impl NativeImages {
     fn open_moss_model(
         spec: &ModelSpec,
         budget: &DualGateBudget,
+        native_working_set_bytes: Option<u64>,
         mut config: ImageModelConfig,
     ) -> Result<ConfiguredMoss> {
         let residency = spec.effective_residency_mode(budget);
-        let lane_memory = spec.image_lane_memory(residency);
+        let lane_memory = spec.image_lane_memory_for_budget_with_working_set(
+            residency,
+            Some(budget),
+            native_working_set_bytes,
+        );
         config.lane_wired_bytes = spec.full_wired_bytes;
         config.lane_peak_bytes = spec.full_peak_bytes;
         ConfiguredMoss::open(
@@ -4359,7 +4371,8 @@ impl NativeImages {
         entry: &ModelEntryConfig,
         budget: &DualGateBudget,
     ) -> Result<()> {
-        let model = Self::open_staged_model(spec, entry, budget)?;
+        let native_ws = *self.native_working_set_bytes.read().unwrap();
+        let model = Self::open_staged_model(spec, entry, budget, native_ws)?;
         self.staged_models.write().unwrap().insert(spec.id.clone(), Arc::new(model));
         self.staged_entries.insert(spec.id.clone(), entry.clone());
         Ok(())
@@ -4369,24 +4382,34 @@ impl NativeImages {
         spec: &ModelSpec,
         entry: &ModelEntryConfig,
         budget: &DualGateBudget,
+        native_working_set_bytes: Option<u64>,
     ) -> Result<StagedImage> {
         let paths = StagedImagePaths::resolve(&spec.family, &spec.path, entry)
             .map_err(|err| Fault::new("invalid_config", err))?
             .ok_or_else(Fault::internal)?;
-        let lane_memory = spec.image_lane_memory(spec.effective_residency_mode(budget));
+        let lane_memory = spec.image_lane_memory_for_budget_with_working_set(
+            spec.effective_residency_mode(budget),
+            Some(budget),
+            native_working_set_bytes,
+        );
         StagedImage::new(paths, entry.lora_dir.as_deref(), lane_memory, spec.disk_fingerprint.clone())
     }
 
     /// Open the checkpoint that `spec` describes without publishing it.
     fn open_image_model(&self, spec: &ModelSpec, budget: &DualGateBudget) -> Result<OpenedImage> {
+        let native_ws = *self.native_working_set_bytes.read().unwrap();
         if let Some(entry) = self.staged_entries.get(&spec.id) {
-            return Ok(OpenedImage::Staged(Arc::new(Self::open_staged_model(spec, entry, budget)?)));
+            return Ok(OpenedImage::Staged(Arc::new(Self::open_staged_model(
+                spec, entry, budget, native_ws,
+            )?)));
         }
         let config = match self.moss_entries.get(&spec.id) {
             Some(entry) => entry.to_image_model_config(&spec.id)?,
             None => self.resolve_moss(&spec.id)?.1.config.clone(),
         };
-        Ok(OpenedImage::Moss(Arc::new(Self::open_moss_model(spec, budget, config)?)))
+        Ok(OpenedImage::Moss(Arc::new(Self::open_moss_model(
+            spec, budget, native_ws, config,
+        )?)))
     }
 
     fn refresh_image_spec(&self, spec: &ModelSpec, budget: &DualGateBudget) -> Result<()> {
@@ -4418,11 +4441,17 @@ impl NativeImages {
         if !matches!(spec.kind, ModelKind::Image | ModelKind::Upscale) {
             return;
         }
-        let effective = match *self.budget.read().unwrap() {
+        let budget = *self.budget.read().unwrap();
+        let native_ws = *self.native_working_set_bytes.read().unwrap();
+        let effective = match budget {
             Some(budget) => spec.effective_residency_mode(&budget),
             None => spec.residency_mode,
         };
-        let lane_memory = spec.image_lane_memory(effective);
+        let lane_memory = spec.image_lane_memory_for_budget_with_working_set(
+            effective,
+            budget.as_ref(),
+            native_ws,
+        );
         self.live_specs
             .write()
             .unwrap()
@@ -5501,6 +5530,7 @@ fn single_model_spec(
         lane_bytes_per_token: 0,
         lane_reserve_tokens: 0,
         default_for: Vec::new(),
+        image_profile: None,
     }
 }
 
@@ -6744,6 +6774,7 @@ fn native_text_load_progress_keeps_an_orphan_through_grace() {
         max_queued: 8,
         max_queue_bytes: 1024,
         max_stall_ms: 60_000,
+        native_working_set_bytes: None,
     }, registry).unwrap();
     let (ticket, actions) = engine.enqueue(QueueRequest {
         model_id: id.into(),
@@ -7488,6 +7519,7 @@ mod gguf_tests {
             lane_bytes_per_token: qwen4_per_token,
             lane_reserve_tokens: 4096,
             default_for: Vec::new(),
+            image_profile: None,
         };
         let budget_64g = DualGateBudget {
             metal_cap_bytes: 48 * gib,
@@ -7519,6 +7551,7 @@ mod gguf_tests {
                 max_queued: 16,
                 max_queue_bytes: 16 << 20,
                 max_stall_ms: 5_000,
+                native_working_set_bytes: None,
             },
             reg_64g,
         )
@@ -7542,6 +7575,7 @@ mod gguf_tests {
                 max_queued: 16,
                 max_queue_bytes: 16 << 20,
                 max_stall_ms: 5_000,
+                native_working_set_bytes: None,
             },
             reg_32g,
         )

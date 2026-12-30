@@ -325,6 +325,7 @@ pub struct AdmissionConfig {
     pub max_queued: usize,
     pub max_queue_bytes: usize,
     pub max_stall_ms: u64,
+    pub native_working_set_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -407,6 +408,7 @@ impl HostMemory for Snapshots {
 #[derive(Clone, Debug)]
 pub(crate) struct RequestEnvelopes {
     pub(crate) budget: DualGateBudget,
+    native_working_set_bytes: Option<u64>,
     models: BTreeMap<String, ModelEnvelope>,
 }
 
@@ -495,7 +497,11 @@ impl RequestEnvelopes {
         // 1. Model lower bound or cold load envelope alone exceeds hardware or policy cap:
         //    negative-cache per digest so Cold models never hang until queue_timeout.
         let (min, floor) = if staged {
-            let run = spec.image_lane_memory(ResidencyMode::StagedStreaming);
+            let run = spec.image_lane_memory_for_budget_with_working_set(
+                ResidencyMode::StagedStreaming,
+                Some(&self.budget),
+                self.native_working_set_bytes,
+            );
             (run, run)
         } else {
             (spec.min_memory(), spec.min_memory().max(model.load))
@@ -951,10 +957,19 @@ impl AdmissionEngine {
                 } else {
                     slot.state.residency_tier_name().to_owned()
                 };
-                let estimated_wired = slot
-                    .spec
-                    .min_wired_bytes
-                    .max(self.load_envelope(&slot.spec).wired);
+                let estimated_wired = if slot.effective_residency == ResidencyMode::StagedStreaming {
+                    slot.spec
+                        .image_lane_memory_for_budget_with_working_set(
+                            ResidencyMode::StagedStreaming,
+                            Some(&self.config.budget),
+                            self.config.native_working_set_bytes,
+                        )
+                        .wired
+                } else {
+                    slot.spec
+                        .min_wired_bytes
+                        .max(self.load_envelope(&slot.spec).wired)
+                };
                 ModelSnapshot {
                     id: slot.spec.id.clone(),
                     kind: slot.spec.kind,
@@ -1069,7 +1084,11 @@ impl AdmissionEngine {
                 refreshable: slot.checkpoint_refreshable(),
             })
         }).collect();
-        RequestEnvelopes { budget: self.config.budget, models }
+        RequestEnvelopes {
+            budget: self.config.budget,
+            native_working_set_bytes: self.config.native_working_set_bytes,
+            models,
+        }
     }
 
     /// Enqueue a request after Phase A preparation has completed and released its permit.
@@ -4321,6 +4340,7 @@ mod tests {
                 max_queued: 4,
                 max_queue_bytes: 1024,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         ).unwrap();
@@ -4377,6 +4397,7 @@ mod tests {
                 max_queued: 4,
                 max_queue_bytes: 1024,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         ).unwrap();
@@ -4424,6 +4445,7 @@ mod tests {
                 max_queued: 4,
                 max_queue_bytes: 1024,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -4480,6 +4502,7 @@ mod tests {
                 max_queued: 4,
                 max_queue_bytes: 1024,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         ).unwrap()
@@ -4602,6 +4625,7 @@ mod tests {
                 max_queued: 4,
                 max_queue_bytes: 1024,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -4648,6 +4672,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -4769,6 +4794,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -4889,6 +4915,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -5021,6 +5048,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -5189,6 +5217,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             reg,
         )
@@ -5345,6 +5374,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -5470,6 +5500,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             reg,
         )
@@ -5665,6 +5696,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -5794,6 +5826,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             reg,
         )
@@ -5921,6 +5954,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 1000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config3).unwrap(),
         )
@@ -6049,6 +6083,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 60_000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -6269,6 +6304,7 @@ mod tests {
                 max_queued: 8,
                 max_queue_bytes: 4096,
                 max_stall_ms: 60_000,
+                native_working_set_bytes: None,
             },
             ModelRegistry::from_config(&config).unwrap(),
         )
@@ -6392,5 +6428,1079 @@ mod tests {
         assert!(a_ok);
         assert_eq!(engine.slot("model_a").unwrap().state, SlotState::Cold);
         assert_eq!(engine.stats().active_lanes, 0);
+    }
+
+    fn write_sparse_weight(path: &std::path::Path, size: u64, header: &str) {
+        use std::io::Write;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header.as_bytes()).unwrap();
+        file.set_len(size).unwrap();
+    }
+
+    fn te_safetensors_header(bytes: u64) -> String {
+        format!(
+            r#"{{"model.language_model.layers.0.weight":{{"dtype":"BF16","shape":[1],"data_offsets":[0,{bytes}]}}}}"#
+        )
+    }
+
+    fn write_sparse_te_weight(path: &std::path::Path, tensor_bytes: u64) {
+        let header = te_safetensors_header(tensor_bytes);
+        let file_len = tensor_bytes + 8 + header.len() as u64;
+        write_sparse_weight(path, file_len, &header);
+    }
+
+    fn build_h3_spec(root: &std::path::Path, dit_bytes: u64, te_bytes: u64, vae_bytes: u64) -> ModelSpec {
+        write_sparse_weight(&root.join("transformer_diffusers/model.safetensors"), dit_bytes, "{}");
+        write_sparse_te_weight(&root.join("text_encoder/model.safetensors"), te_bytes);
+        write_sparse_weight(&root.join("vae_diffusers/model.safetensors"), vae_bytes, "{}");
+        std::fs::write(root.join("tokenizer.json"), "{}").unwrap();
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(root.to_path_buf()),
+            tokenizer: Some(root.join("tokenizer.json")),
+            ..Default::default()
+        };
+        ModelSpec::from_config_entry("h3", &entry, &crate::config::Config::default()).unwrap()
+    }
+
+    fn build_krea2_spec(root: &std::path::Path, dit_bytes: u64, te_bytes: u64, vae_bytes: u64) -> ModelSpec {
+        let dit = root.join("transformer.safetensors");
+        let te = root.join("text_encoder");
+        let vae = root.join("vae.safetensors");
+        let tok = root.join("tokenizer.json");
+        write_sparse_weight(
+            &dit,
+            dit_bytes,
+            r#"{"model.diffusion_model.txtfusion.layerwise_blocks.0.weight": {}}"#,
+        );
+        write_sparse_te_weight(&te.join("model.safetensors"), te_bytes);
+        write_sparse_weight(&vae, vae_bytes, "{}");
+        std::fs::write(&tok, "{}").unwrap();
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(dit),
+            text_encoder: Some(te),
+            vae: Some(vae),
+            tokenizer: Some(tok),
+            ..Default::default()
+        };
+        ModelSpec::from_config_entry("krea2", &entry, &crate::config::Config::default()).unwrap()
+    }
+
+    fn build_moss_spec(
+        root: &std::path::Path,
+        dit_bytes: u64,
+        te_bytes: u64,
+        vae_bytes: u64,
+        pin: bool,
+    ) -> ModelSpec {
+        write_sparse_weight(&root.join("transformer/model.safetensors"), dit_bytes, "{}");
+        write_sparse_te_weight(&root.join("text_encoder/model.safetensors"), te_bytes);
+        write_sparse_weight(&root.join("vae/model.safetensors"), vae_bytes, "{}");
+        std::fs::create_dir_all(root.join("tokenizer")).unwrap();
+        std::fs::write(root.join("tokenizer/tokenizer.json"), "{}").unwrap();
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(root.to_path_buf()),
+            kind: crate::config::ModelKindConfig::MossImage,
+            pin: Some(pin),
+            ..Default::default()
+        };
+        ModelSpec::from_config_entry("moss", &entry, &crate::config::Config::default()).unwrap()
+    }
+
+    #[test]
+    fn staged_image_streaming_admits_h3_on_32g_and_krea2_moss_on_16g() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+
+        // 32G host admits H3 int8_convrot (22 GiB DiT + 8 GiB TE + 512 MiB VAE).
+        let budget_32g = DualGateBudget::for_host_memory(32 * GIB);
+        let h3_spec = build_h3_spec(&temp.path().join("h3"), 22 * GIB, 8 * GIB, 512 * MIB);
+        let h3_lane = h3_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_32g));
+        let mut engine_32g = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_32g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![h3_spec]).unwrap(),
+        )
+        .unwrap();
+        let h3_snap = engine_32g.snapshots().into_iter().find(|s| s.id == "h3").unwrap();
+        assert_eq!(h3_snap.estimated_wired_bytes, Some(h3_lane.wired));
+        let (_, acts) = engine_32g
+            .enqueue(
+                QueueRequest {
+                    model_id: "h3".into(),
+                    lane_memory: h3_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                32 * GIB,
+            )
+            .expect("32G host must admit staged H3");
+        assert!(acts.iter().any(|a| matches!(a, Action::StartLoad { model_id, .. } if model_id == "h3")));
+
+        // 16G host admits Krea 2 int8_convrot and MOSS-Image in StagedStreaming mode.
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let krea_spec = build_krea2_spec(&temp.path().join("krea2"), 12 * GIB, 8 * GIB, 512 * MIB);
+        let moss_spec = build_moss_spec(&temp.path().join("moss"), 9 * GIB, 8 * GIB, 512 * MIB, false);
+        let krea_lane = krea_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        let moss_lane = moss_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        let mut engine_16g = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![krea_spec, moss_spec]).unwrap(),
+        )
+        .unwrap();
+        let snaps = engine_16g.snapshots();
+        assert_eq!(
+            snaps.iter().find(|s| s.id == "krea2").unwrap().estimated_wired_bytes,
+            Some(krea_lane.wired)
+        );
+        assert_eq!(
+            snaps.iter().find(|s| s.id == "moss").unwrap().estimated_wired_bytes,
+            Some(moss_lane.wired)
+        );
+        let (_, krea_acts) = engine_16g
+            .enqueue(
+                QueueRequest {
+                    model_id: "krea2".into(),
+                    lane_memory: krea_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                16 * GIB,
+            )
+            .expect("16G host must admit staged Krea 2");
+        assert!(krea_acts.iter().any(|a| matches!(a, Action::StartLoad { model_id, .. } if model_id == "krea2")));
+
+        let envelopes = engine_16g.request_envelopes();
+        assert!(envelopes.check("moss", moss_lane).is_ok());
+    }
+
+    #[test]
+    fn staged_image_streaming_rejects_tiny_host_and_pinned_conflict() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+
+        // 6G VM rejects H3 with model_too_large.
+        let budget_6g = DualGateBudget::for_host_memory(6 * GIB);
+        let h3_spec = build_h3_spec(&temp.path().join("h3-6g"), 22 * GIB, 8 * GIB, 512 * MIB);
+        let h3_lane = h3_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_6g));
+        let mut engine_6g = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_6g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![h3_spec]).unwrap(),
+        )
+        .unwrap();
+        let err = engine_6g
+            .enqueue(
+                QueueRequest {
+                    model_id: "h3".into(),
+                    lane_memory: h3_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                6 * GIB,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "model_too_large");
+
+        // 16G host with a 6 GiB pinned text model rejects staged Krea 2 (~8.175 GiB wired > 5.5 GiB left).
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let krea_spec = build_krea2_spec(&temp.path().join("krea2-pin"), 12 * GIB, 8 * GIB, 512 * MIB);
+        let krea_lane = krea_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        let text_dir = temp.path().join("pinned-text");
+        write_sparse_weight(&text_dir.join("model.safetensors"), 6 * GIB, "{}");
+        let text_entry = crate::config::ModelEntryConfig {
+            path: Some(text_dir),
+            kind: crate::config::ModelKindConfig::Text,
+            pin: Some(true),
+            ..Default::default()
+        };
+        let pinned_text =
+            ModelSpec::from_config_entry("text", &text_entry, &crate::config::Config::default()).unwrap();
+        let mut engine_pin = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![pinned_text, krea_spec]).unwrap(),
+        )
+        .unwrap();
+        let err = engine_pin
+            .enqueue(
+                QueueRequest {
+                    model_id: "krea2".into(),
+                    lane_memory: krea_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                16 * GIB,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "model_too_large");
+
+        // Pinned MOSS-Image stays ResidentDit and fails static budget validation on 16G.
+        let pinned_moss = build_moss_spec(&temp.path().join("moss-pin"), 9 * GIB, 8 * GIB, 512 * MIB, true);
+        let err = ModelRegistry::new(vec![pinned_moss])
+            .unwrap()
+            .validate_static_budgets(&budget_16g)
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_config");
+    }
+
+    #[test]
+    fn staged_image_streaming_evicts_idle_text_model_when_combined_exceeds_cap() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let krea_spec = build_krea2_spec(&temp.path().join("krea2-evict"), 12 * GIB, 8 * GIB, 512 * MIB);
+        let krea_lane = krea_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+
+        let text_dir = temp.path().join("idle-text");
+        write_sparse_weight(&text_dir.join("model.safetensors"), 6 * GIB, "{}");
+        let text_entry = crate::config::ModelEntryConfig {
+            path: Some(text_dir),
+            kind: crate::config::ModelKindConfig::Text,
+            min_residency_ms: Some(0),
+            ..Default::default()
+        };
+        let idle_text =
+            ModelSpec::from_config_entry("text", &text_entry, &crate::config::Config::default()).unwrap();
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![idle_text, krea_spec]).unwrap(),
+        )
+        .unwrap();
+        engine.mark_preloaded("text", 6 * GIB, 6 * GIB, 1, 0, 0).unwrap();
+
+        let (_, acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "krea2".into(),
+                    lane_memory: krea_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 100,
+                },
+                100,
+                16 * GIB,
+            )
+            .expect("staged Krea 2 should enqueue and start staged load");
+        let Some(Action::StartLoad {
+            model_id: load_id,
+            generation: load_gen,
+            op_id: load_op,
+            ..
+        }) = acts.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected StartLoad for staged krea2");
+        };
+        assert_eq!(load_id, "krea2");
+
+        let (load_ok, load_acts) =
+            engine.on_load_complete("krea2", load_gen, load_op, 0, 0, 110, 110, 16 * GIB);
+        assert!(load_ok);
+        let Some(Action::EvictL2 {
+            model_id: ev_id,
+            generation: ev_gen,
+            op_id: ev_op,
+            ..
+        }) = load_acts.into_iter().find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for idle text model when combined footprint exceeds 16G cap");
+        };
+        assert_eq!(ev_id, "text");
+
+        let (ev_ok, post_evict) = engine.on_evict_complete("text", ev_gen, ev_op, 120, 16 * GIB);
+        assert!(ev_ok);
+        assert!(post_evict.iter().any(|a| matches!(a, Action::Admit(g) if g.model_id == "krea2")));
+    }
+
+    #[test]
+    fn moss_file_path_generic_image_family_still_counts_coresident_vae() {
+        const GIB: u64 = 1 << 30;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("moss-generic");
+        let dit = root.join("d.safetensors");
+        let vae = root.join("vae.safetensors");
+        let te = root.join("text_encoder");
+        let tok = root.join("tokenizer.json");
+        write_sparse_weight(&dit, 9 * GIB, "{}");
+        write_sparse_weight(&vae, 3 * GIB, "{}");
+        write_sparse_weight(&te.join("model.safetensors"), 8 * GIB, "{}");
+        std::fs::write(&tok, "{}").unwrap();
+
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(dit),
+            kind: crate::config::ModelKindConfig::Image,
+            vae: Some(vae),
+            text_encoder: Some(te),
+            tokenizer: Some(tok),
+            ..Default::default()
+        };
+        let spec =
+            ModelSpec::from_config_entry("moss-file", &entry, &crate::config::Config::default())
+                .unwrap();
+        assert_eq!(spec.family, "image");
+        let profile = spec.image_profile.expect("generic image profile");
+        assert!(profile.vae_coresident_with_transformer);
+
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let lane =
+            spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert!(lane.wired >= 12 * GIB);
+        assert!(lane.wired > budget_16g.metal_cap_bytes);
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![spec]).unwrap(),
+        )
+        .unwrap();
+        let err = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "moss-file".into(),
+                    lane_memory: lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                16 * GIB,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "model_too_large");
+    }
+
+    #[test]
+    fn moss_te_88_percent_budget_evicts_concurrent_text_on_16g() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+
+        // MOSS TE 8 GiB + DiT+VAE 6.5 GiB alongside 4 GiB idle text:
+        // MOSS TE uses 88% of 11.5 GiB (10.12 GiB), so 8 + 1 <= 10.12 keeps TE resident (wired 8 GiB).
+        let moss_spec = build_moss_spec(
+            &temp.path().join("moss-88"),
+            6 * GIB,
+            8 * GIB,
+            512 * MIB,
+            false,
+        );
+        let moss_lane =
+            moss_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert_eq!(moss_lane.wired, 8 * GIB);
+
+        let text_dir = temp.path().join("text-4g");
+        write_sparse_weight(&text_dir.join("model.safetensors"), 4 * GIB, "{}");
+        let text_entry = crate::config::ModelEntryConfig {
+            path: Some(text_dir),
+            kind: crate::config::ModelKindConfig::Text,
+            min_residency_ms: Some(0),
+            ..Default::default()
+        };
+        let idle_text =
+            ModelSpec::from_config_entry("text", &text_entry, &crate::config::Config::default())
+                .unwrap();
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![idle_text, moss_spec]).unwrap(),
+        )
+        .unwrap();
+        engine.mark_preloaded("text", 4 * GIB, 4 * GIB, 1, 0, 0).unwrap();
+
+        let (_, acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "moss".into(),
+                    lane_memory: moss_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 100,
+                },
+                100,
+                16 * GIB,
+            )
+            .expect("staged MOSS should start staged load");
+        let Some(Action::StartLoad {
+            generation: load_gen,
+            op_id: load_op,
+            ..
+        }) = acts.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected StartLoad for moss");
+        };
+
+        let (load_ok, load_acts) =
+            engine.on_load_complete("moss", load_gen, load_op, 0, 0, 110, 110, 16 * GIB);
+        assert!(load_ok);
+        let Some(Action::EvictL2 {
+            model_id: ev_id,
+            generation: ev_gen,
+            op_id: ev_op,
+            ..
+        }) = load_acts.into_iter().find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for 4 GiB text model when 8 GiB MOSS TE + 4 GiB > 11.5 GiB");
+        };
+        assert_eq!(ev_id, "text");
+
+        let (ev_ok, post_evict) = engine.on_evict_complete("text", ev_gen, ev_op, 120, 16 * GIB);
+        assert!(ev_ok);
+        assert!(post_evict.iter().any(|a| matches!(a, Action::Admit(g) if g.model_id == "moss")));
+
+        // Solo MOSS on 16G (TE 7.6 GiB + DiT+VAE 9.92 GiB) still admits cleanly (9.92 / 11.92 <= 11.5 / 13.0).
+        let solo_moss = build_moss_spec(
+            &temp.path().join("moss-solo"),
+            9 * GIB + 430 * MIB,
+            7 * GIB + 614 * MIB,
+            512 * MIB,
+            false,
+        );
+        let solo_lane =
+            solo_moss.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert!(solo_lane.wired <= budget_16g.metal_cap_bytes);
+        assert!(solo_lane.peak <= budget_16g.policy_cap_bytes);
+    }
+
+    #[test]
+    fn custom_low_metal_cap_and_zero_working_set_fail_closed() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+        let krea_spec = build_krea2_spec(&temp.path().join("krea2-cap"), 12 * GIB, 8 * GIB, 512 * MIB);
+
+        // Case 1: 32G host (native working set 24 GiB) with custom low metal_cap = 5 GiB.
+        // C++ streams against 24 GiB so 12 GiB DiT stays resident and exceeds the 5 GiB cap.
+        let low_cap_budget = DualGateBudget {
+            metal_cap_bytes: 5 * GIB,
+            policy_cap_bytes: 16 * GIB,
+            os_reserve_bytes: 3 * GIB,
+            max_active_lanes: 4,
+        };
+        let low_lane = krea_spec.image_lane_memory_for_budget_with_working_set(
+            ResidencyMode::StagedStreaming,
+            Some(&low_cap_budget),
+            Some(24 * GIB),
+        );
+        assert_eq!(low_lane.wired, 12 * GIB);
+        let mut low_engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: low_cap_budget,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: Some(24 * GIB),
+            },
+            ModelRegistry::new(vec![krea_spec.clone()]).unwrap(),
+        )
+        .unwrap();
+        let err = low_engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "krea2".into(),
+                    lane_memory: low_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                32 * GIB,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "model_too_large");
+
+        // Case 2: native_working_set_bytes = Some(0) disables streaming reduction and fails closed on 16G.
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let zero_ws_lane = krea_spec.image_lane_memory_for_budget_with_working_set(
+            ResidencyMode::StagedStreaming,
+            Some(&budget_16g),
+            Some(0),
+        );
+        assert_eq!(zero_ws_lane.wired, 12 * GIB);
+        let mut zero_ws_engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: Some(0),
+            },
+            ModelRegistry::new(vec![krea_spec]).unwrap(),
+        )
+        .unwrap();
+        let err = zero_ws_engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "krea2".into(),
+                    lane_memory: zero_ws_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                16 * GIB,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "model_too_large");
+    }
+
+    #[test]
+    fn explicit_lane_base_bytes_floor_preserved() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("krea2-base");
+        let dit = root.join("transformer.safetensors");
+        let te = root.join("text_encoder");
+        let vae = root.join("vae.safetensors");
+        let tok = root.join("tokenizer.json");
+        write_sparse_weight(
+            &dit,
+            12 * GIB,
+            r#"{"model.diffusion_model.txtfusion.layerwise_blocks.0.weight": {}}"#,
+        );
+        write_sparse_weight(&te.join("model.safetensors"), 8 * GIB, "{}");
+        write_sparse_weight(&vae, 512 * MIB, "{}");
+        std::fs::write(&tok, "{}").unwrap();
+
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(dit),
+            text_encoder: Some(te),
+            vae: Some(vae),
+            tokenizer: Some(tok),
+            lane_base_bytes: Some(14 * GIB),
+            ..Default::default()
+        };
+        let spec =
+            ModelSpec::from_config_entry("krea2", &entry, &crate::config::Config::default())
+                .unwrap();
+        assert!(spec.image_profile.expect("profile").explicit_lane_base);
+
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let lane =
+            spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert!(lane.peak >= 14 * GIB);
+        assert!(lane.peak > budget_16g.policy_cap_bytes);
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![spec]).unwrap(),
+        )
+        .unwrap();
+        let err = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "krea2".into(),
+                    lane_memory: lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                16 * GIB,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "model_too_large");
+    }
+
+    #[test]
+    fn low_policy_cap_does_not_trigger_false_te_streaming_on_32g() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+
+        // 32G host (native working set 24 GiB) with tight TOML caps (metal=11.5G, policy=13G).
+        // C++ compares 16 GiB MOSS TE against 88% of 24 GiB (21.12 GiB), keeping TE resident.
+        let moss_spec = build_moss_spec(
+            &temp.path().join("moss-32g-low-policy"),
+            6 * GIB,
+            16 * GIB,
+            512 * MIB,
+            false,
+        );
+        let tight_budget = DualGateBudget {
+            metal_cap_bytes: 11 * GIB + 512 * MIB,
+            policy_cap_bytes: 13 * GIB,
+            os_reserve_bytes: 3 * GIB,
+            max_active_lanes: 4,
+        };
+        let lane = moss_spec.image_lane_memory_for_budget_with_working_set(
+            ResidencyMode::StagedStreaming,
+            Some(&tight_budget),
+            Some(24 * GIB),
+        );
+        assert_eq!(lane.wired, 16 * GIB);
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: tight_budget,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: Some(24 * GIB),
+            },
+            ModelRegistry::new(vec![moss_spec]).unwrap(),
+        )
+        .unwrap();
+        let err = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "moss".into(),
+                    lane_memory: lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 10,
+                },
+                10,
+                32 * GIB,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "model_too_large");
+    }
+
+    #[test]
+    fn moss_te_ignores_non_language_tensors_for_streaming_decision() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("moss-vision-te");
+
+        // MOSS TE file has 8 GiB model.language_model.* weights + 2 GiB model.layers.0.extra.weight.
+        // Native MOSS loader only keeps model.language_model.* tensors, so 8 + 1 <= 10.12 GiB stays resident.
+        let lm_end = 8 * GIB;
+        let extra_end = 10 * GIB;
+        let te_header = format!(
+            r#"{{"model.language_model.layers.0.weight":{{"dtype":"BF16","shape":[1],"data_offsets":[0,{lm_end}]}},"model.layers.0.extra.weight":{{"dtype":"BF16","shape":[1],"data_offsets":[{lm_end},{extra_end}]}}}}"#
+        );
+        let te_file = root.join("text_encoder/model.safetensors");
+        write_sparse_weight(&root.join("transformer/model.safetensors"), 6 * GIB, "{}");
+        write_sparse_weight(&root.join("vae/model.safetensors"), 512 * MIB, "{}");
+        write_sparse_weight(
+            &te_file,
+            extra_end + 8 + te_header.len() as u64,
+            &te_header,
+        );
+        std::fs::create_dir_all(root.join("tokenizer")).unwrap();
+        std::fs::write(root.join("tokenizer/tokenizer.json"), "{}").unwrap();
+
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(root.clone()),
+            kind: crate::config::ModelKindConfig::MossImage,
+            ..Default::default()
+        };
+        let moss_spec =
+            ModelSpec::from_config_entry("moss", &entry, &crate::config::Config::default())
+                .unwrap();
+        let moss_profile = moss_spec.image_profile.expect("moss profile");
+        assert!(moss_profile.text_encoder_streamable);
+        assert_eq!(moss_profile.text_encoder_bytes, 8 * GIB);
+
+        // Extensionless symlink to the same 8G + 2G file inspects by content and still counts 8 GiB.
+        let symlink_te = temp.path().join("te_blob_link");
+        std::os::unix::fs::symlink(&te_file, &symlink_te).unwrap();
+        let symlink_entry = crate::config::ModelEntryConfig {
+            path: Some(root.clone()),
+            kind: crate::config::ModelKindConfig::MossImage,
+            text_encoder: Some(symlink_te),
+            ..Default::default()
+        };
+        let symlink_spec =
+            ModelSpec::from_config_entry("moss-link", &symlink_entry, &crate::config::Config::default())
+                .unwrap();
+        let symlink_profile = symlink_spec.image_profile.expect("symlink profile");
+        assert!(symlink_profile.text_encoder_streamable);
+        assert_eq!(symlink_profile.text_encoder_bytes, 8 * GIB);
+
+        // Empty header "{}" fails header verification: text_encoder_streamable == false and no TE streaming.
+        let unverified_root = temp.path().join("moss-unverified-te");
+        write_sparse_weight(&unverified_root.join("transformer/model.safetensors"), 6 * GIB, "{}");
+        write_sparse_weight(&unverified_root.join("vae/model.safetensors"), 512 * MIB, "{}");
+        write_sparse_weight(&unverified_root.join("text_encoder/model.safetensors"), 12 * GIB, "{}");
+        std::fs::create_dir_all(unverified_root.join("tokenizer")).unwrap();
+        std::fs::write(unverified_root.join("tokenizer/tokenizer.json"), "{}").unwrap();
+        let unverified_entry = crate::config::ModelEntryConfig {
+            path: Some(unverified_root),
+            kind: crate::config::ModelKindConfig::MossImage,
+            ..Default::default()
+        };
+        let unverified_spec = ModelSpec::from_config_entry(
+            "moss-unverified",
+            &unverified_entry,
+            &crate::config::Config::default(),
+        )
+        .unwrap();
+        let unverified_profile = unverified_spec.image_profile.expect("unverified profile");
+        assert!(!unverified_profile.text_encoder_streamable);
+        assert_eq!(unverified_profile.text_encoder_bytes, 12 * GIB);
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let unverified_lane = unverified_spec.image_lane_memory_for_budget(
+            ResidencyMode::StagedStreaming,
+            Some(&budget_16g),
+        );
+        assert_eq!(unverified_lane.wired, 12 * GIB);
+        assert!(unverified_lane.wired > budget_16g.metal_cap_bytes);
+
+        let moss_lane = moss_spec.image_lane_memory_for_budget_with_working_set(
+            ResidencyMode::StagedStreaming,
+            Some(&budget_16g),
+            Some(budget_16g.metal_cap_bytes),
+        );
+        assert_eq!(moss_lane.wired, 8 * GIB);
+
+        let text_dir = temp.path().join("text-4g-vis");
+        write_sparse_weight(&text_dir.join("model.safetensors"), 4 * GIB, "{}");
+        let text_entry = crate::config::ModelEntryConfig {
+            path: Some(text_dir),
+            kind: crate::config::ModelKindConfig::Text,
+            min_residency_ms: Some(0),
+            ..Default::default()
+        };
+        let idle_text =
+            ModelSpec::from_config_entry("text", &text_entry, &crate::config::Config::default())
+                .unwrap();
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: Some(budget_16g.metal_cap_bytes),
+            },
+            ModelRegistry::new(vec![idle_text, moss_spec]).unwrap(),
+        )
+        .unwrap();
+        engine.mark_preloaded("text", 4 * GIB, 4 * GIB, 1, 0, 0).unwrap();
+
+        let (_, acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "moss".into(),
+                    lane_memory: moss_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 100,
+                },
+                100,
+                16 * GIB,
+            )
+            .expect("staged MOSS should start staged load");
+        let Some(Action::StartLoad {
+            generation: load_gen,
+            op_id: load_op,
+            ..
+        }) = acts.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected StartLoad for moss");
+        };
+
+        let (load_ok, load_acts) =
+            engine.on_load_complete("moss", load_gen, load_op, 0, 0, 110, 110, 16 * GIB);
+        assert!(load_ok);
+        let Some(Action::EvictL2 {
+            model_id: ev_id,
+            generation: ev_gen,
+            op_id: ev_op,
+            ..
+        }) = load_acts.into_iter().find(|a| matches!(a, Action::EvictL2 { .. }))
+        else {
+            panic!("expected EvictL2 for 4 GiB text model when 8 GiB language TE + 4 GiB > 11.5 GiB");
+        };
+        assert_eq!(ev_id, "text");
+
+        let (ev_ok, post_evict) = engine.on_evict_complete("text", ev_gen, ev_op, 120, 16 * GIB);
+        assert!(ev_ok);
+        assert!(post_evict.iter().any(|a| matches!(a, Action::Admit(g) if g.model_id == "moss")));
+    }
+
+    #[test]
+    fn forced_resident_env_disables_streaming_reduction() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let temp = tempfile::tempdir().unwrap();
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let krea_spec = build_krea2_spec(&temp.path().join("krea2-env"), 12 * GIB, 8 * GIB, 512 * MIB);
+        let profile = krea_spec.image_profile.expect("krea2 profile");
+
+        // Forced resident DiT override disables DiT streaming without mutating process env.
+        let dit_forced = crate::registry::staged_image_streaming_memory_with_overrides(
+            &profile,
+            &budget_16g,
+            None,
+            crate::registry::StreamingEnvOverrides {
+                te_force_resident: false,
+                dit_force_resident: true,
+            },
+        );
+        assert!(dit_forced.wired >= 12 * GIB);
+        assert!(dit_forced.wired > budget_16g.metal_cap_bytes);
+
+        // Forced resident TE override disables TE streaming for 12 GiB TE on 16G.
+        let te_heavy_profile = crate::registry::ImageComponentProfile {
+            text_encoder_bytes: 12 * GIB,
+            ..profile
+        };
+        let te_forced = crate::registry::staged_image_streaming_memory_with_overrides(
+            &te_heavy_profile,
+            &budget_16g,
+            None,
+            crate::registry::StreamingEnvOverrides {
+                te_force_resident: true,
+                dit_force_resident: false,
+            },
+        );
+        assert!(te_forced.wired >= 12 * GIB);
+        assert!(te_forced.wired > budget_16g.metal_cap_bytes);
+    }
+
+    #[test]
+    fn anima_te_never_streams_even_with_36_layers() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("anima-36l");
+        let dit = root.join("transformer.safetensors");
+        let te = root.join("text_encoder");
+        let vae = root.join("vae.safetensors");
+        let tok = root.join("tokenizer.json");
+        let t5 = root.join("t5_tokenizer.json");
+
+        // Anima TE with 36 layers (7 GiB total) + 4 GiB DiT.
+        let te_hdr = format!(
+            r#"{{"model.layers.35.weight":{{"dtype":"BF16","shape":[1],"data_offsets":[0,{}]}}}}"#,
+            7 * GIB
+        );
+        write_sparse_weight(&dit, 4 * GIB, r#"{"net.llm_adapter.weight": {}}"#);
+        write_sparse_weight(
+            &te.join("model.safetensors"),
+            7 * GIB + 8 + te_hdr.len() as u64,
+            &te_hdr,
+        );
+        write_sparse_weight(&vae, 512 * MIB, "{}");
+        std::fs::write(&tok, "{}").unwrap();
+        std::fs::write(&t5, "{}").unwrap();
+
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(dit),
+            text_encoder: Some(te),
+            vae: Some(vae),
+            tokenizer: Some(tok),
+            t5_tokenizer: Some(t5),
+            ..Default::default()
+        };
+        let anima_spec =
+            ModelSpec::from_config_entry("anima", &entry, &crate::config::Config::default())
+                .unwrap();
+        let profile = anima_spec.image_profile.expect("anima profile");
+        assert!(!profile.text_encoder_streamable);
+        assert!(profile.text_encoder_bytes >= 7 * GIB);
+
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let anima_lane = anima_spec
+            .image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert!(anima_lane.wired >= 7 * GIB);
+
+        // Alongside 5 GiB idle text on 16G (5 + 7 = 12 > 11.5), Anima triggers EvictL2.
+        let text_dir = temp.path().join("text-5g-anima");
+        write_sparse_weight(&text_dir.join("model.safetensors"), 5 * GIB, "{}");
+        let text_entry = crate::config::ModelEntryConfig {
+            path: Some(text_dir),
+            kind: crate::config::ModelKindConfig::Text,
+            min_residency_ms: Some(0),
+            ..Default::default()
+        };
+        let idle_text =
+            ModelSpec::from_config_entry("text", &text_entry, &crate::config::Config::default())
+                .unwrap();
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![idle_text, anima_spec]).unwrap(),
+        )
+        .unwrap();
+        engine.mark_preloaded("text", 5 * GIB, 5 * GIB, 1, 0, 0).unwrap();
+
+        let (_, acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "anima".into(),
+                    lane_memory: anima_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 100,
+                },
+                100,
+                16 * GIB,
+            )
+            .expect("staged Anima should start staged load");
+        let Some(Action::StartLoad {
+            generation: load_gen,
+            op_id: load_op,
+            ..
+        }) = acts.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected StartLoad for anima");
+        };
+        let (load_ok, load_acts) =
+            engine.on_load_complete("anima", load_gen, load_op, 0, 0, 110, 110, 16 * GIB);
+        assert!(load_ok);
+        assert!(
+            load_acts.iter().any(|a| matches!(a, Action::EvictL2 { model_id, .. } if model_id == "text")),
+            "expected EvictL2 for 5 GiB text model when unstreamed 7 GiB Anima TE + 5 GiB > 11.5 GiB"
+        );
+    }
+
+    #[test]
+    fn te_index_json_ignores_unreferenced_stale_shard() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("krea2-index");
+        let dit = root.join("transformer.safetensors");
+        let te = root.join("text_encoder");
+        let vae = root.join("vae.safetensors");
+        let tok = root.join("tokenizer.json");
+
+        // Active shard holds 7 GiB language weights; stale unreferenced shard holds 2 GiB.
+        write_sparse_weight(
+            &dit,
+            4 * GIB,
+            r#"{"model.diffusion_model.txtfusion.layerwise_blocks.0.weight": {}}"#,
+        );
+        write_sparse_te_weight(&te.join("model-00001.safetensors"), 7 * GIB);
+        write_sparse_te_weight(&te.join("stale-unused.safetensors"), 2 * GIB);
+        std::fs::write(
+            te.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.language_model.layers.0.weight":"model-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        write_sparse_weight(&vae, 512 * MIB, "{}");
+        std::fs::write(&tok, "{}").unwrap();
+
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(dit),
+            text_encoder: Some(te),
+            vae: Some(vae),
+            tokenizer: Some(tok),
+            ..Default::default()
+        };
+        let krea_spec =
+            ModelSpec::from_config_entry("krea2", &entry, &crate::config::Config::default())
+                .unwrap();
+        let profile = krea_spec.image_profile.expect("krea2 profile");
+        assert!(profile.text_encoder_streamable);
+        assert_eq!(profile.text_encoder_bytes, 7 * GIB);
+
+        // On 16G (stream_budget 8.175 GiB), 7 + 1 = 8 <= 8.175 keeps TE resident at 7 GiB.
+        // With 5 GiB idle text (5 + 7 = 12 > 11.5), Krea 2 triggers EvictL2 instead of false streaming.
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let krea_lane = krea_spec
+            .image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert_eq!(krea_lane.wired, 7 * GIB);
+
+        let text_dir = temp.path().join("text-5g-idx");
+        write_sparse_weight(&text_dir.join("model.safetensors"), 5 * GIB, "{}");
+        let text_entry = crate::config::ModelEntryConfig {
+            path: Some(text_dir),
+            kind: crate::config::ModelKindConfig::Text,
+            min_residency_ms: Some(0),
+            ..Default::default()
+        };
+        let idle_text =
+            ModelSpec::from_config_entry("text", &text_entry, &crate::config::Config::default())
+                .unwrap();
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![idle_text, krea_spec]).unwrap(),
+        )
+        .unwrap();
+        engine.mark_preloaded("text", 5 * GIB, 5 * GIB, 1, 0, 0).unwrap();
+
+        let (_, acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "krea2".into(),
+                    lane_memory: krea_lane,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 100,
+                },
+                100,
+                16 * GIB,
+            )
+            .expect("staged Krea 2 should start staged load");
+        let Some(Action::StartLoad {
+            generation: load_gen,
+            op_id: load_op,
+            ..
+        }) = acts.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected StartLoad for krea2");
+        };
+        let (load_ok, load_acts) =
+            engine.on_load_complete("krea2", load_gen, load_op, 0, 0, 110, 110, 16 * GIB);
+        assert!(load_ok);
+        assert!(
+            load_acts.iter().any(|a| matches!(a, Action::EvictL2 { model_id, .. } if model_id == "text")),
+            "expected EvictL2 for 5 GiB text model when 7 GiB indexed TE + 5 GiB > 11.5 GiB"
+        );
     }
 }

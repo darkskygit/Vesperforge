@@ -90,6 +90,7 @@ fn base_spec(id: &str, kind: ModelKind, wired_gib: u64, peak_gib: u64) -> ModelS
         lane_bytes_per_token: 0,
         lane_reserve_tokens: 16,
         default_for: Vec::new(),
+        image_profile: None,
     }
 }
 
@@ -108,6 +109,7 @@ fn admission_cfg(budget: DualGateBudget) -> AdmissionConfig {
         max_queued: 128,
         max_queue_bytes: 64 * MIB,
         max_stall_ms: 60_000,
+        native_working_set_bytes: None,
     }
 }
 
@@ -2320,6 +2322,7 @@ async fn scenario_7_async_image_jobs_sync_rejection_and_handoff_bounds() {
         max_queued: 1,
         max_queue_bytes: 64 * MIB,
         max_stall_ms: 60_000,
+        native_working_set_bytes: None,
     };
     let device = Coordinator::with_multi_model(
         cfg_adm,

@@ -229,6 +229,7 @@ mod admission {
             lane_bytes_per_token: 0,
             lane_reserve_tokens: 16,
             default_for: Vec::new(),
+            image_profile: None,
         }
     }
 
@@ -245,7 +246,7 @@ mod admission {
             os_reserve_bytes: RESERVE,
             max_active_lanes: lanes,
         };
-        let config = AdmissionConfig { budget, max_queued: 16, max_queue_bytes: 1 << 20, max_stall_ms: 60_000 };
+        let config = AdmissionConfig { budget, max_queued: 16, max_queue_bytes: 1 << 20, max_stall_ms: 60_000, native_working_set_bytes: None };
         let mut engine = AdmissionEngine::new(config, ModelRegistry::new(
             std::iter::once("model").chain(idle.iter().copied()).map(spec).collect(),
         )

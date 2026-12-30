@@ -384,6 +384,192 @@ pub struct CalibrationEntry {
     pub measured_load_ms: u64,
 }
 
+/// Per-component weight sizes for image models used to compute streaming envelopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageComponentProfile {
+    pub text_encoder_bytes: u64,
+    pub text_encoder_streamable: bool,
+    pub transformer_bytes: u64,
+    pub transformer_streamable: bool,
+    pub vae_bytes: u64,
+    pub aux_stage_bytes: u64,
+    pub vae_coresident_with_transformer: bool,
+    pub explicit_lane_override: bool,
+    pub explicit_lane_base: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StreamingEnvOverrides {
+    pub te_force_resident: bool,
+    pub dit_force_resident: bool,
+}
+
+impl StreamingEnvOverrides {
+    fn from_env(family: &str, profile: &ImageComponentProfile) -> Self {
+        let te_env = if profile.vae_coresident_with_transformer {
+            "VESPERFORGE_MOSS_TEXT_STREAM"
+        } else {
+            "VESPERFORGE_IMAGE_TEXT_STREAM"
+        };
+        let te_force_resident = std::env::var(te_env).ok().as_deref() == Some("0");
+        let dit_env = match family {
+            "h3-image" => Some("VESPERFORGE_H3_RESIDENT_LAYERS"),
+            "krea2" => Some("VESPERFORGE_KREA2_RESIDENT_LAYERS"),
+            _ => None,
+        };
+        let dit_force_resident = dit_env.is_some_and(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|v| !v.is_empty() && v != "0")
+        });
+        Self {
+            te_force_resident,
+            dit_force_resident,
+        }
+    }
+}
+
+/// Mirror the native piecewise resident budget curve (`h3_dit.cpp` / `krea2.cpp`).
+pub(crate) fn image_streaming_resident_budget_bytes(metal_cap_bytes: u64) -> u64 {
+    if metal_cap_bytes == 0 {
+        return 0;
+    }
+    const GIB: u64 = 1 << 30;
+    const WS_10: u64 = 10 * GIB;
+    const WS_12: u64 = 12 * GIB;
+    const WS_16: u64 = 16 * GIB;
+    const WS_21: u64 = 21 * GIB;
+
+    const BUDGET_10: u64 = (WS_10 / 100) * 75;
+    const BUDGET_12: u64 = (WS_12 / 10) * 7;
+    const BUDGET_16: u64 = (WS_16 / 4) * 3;
+    const BUDGET_21: u64 = (WS_21 / 100) * 88;
+
+    let lerp = |x: u64, x0: u64, x1: u64, y0: u64, y1: u64, round_up: bool| -> u64 {
+        let dx = u128::from(x - x0);
+        let dy = u128::from(y1 - y0);
+        let span = u128::from(x1 - x0);
+        let num = dx * dy + if round_up { span - 1 } else { 0 };
+        y0 + (num / span) as u64
+    };
+
+    if metal_cap_bytes <= WS_10 {
+        (metal_cap_bytes / 100) * 75
+    } else if metal_cap_bytes <= WS_12 {
+        lerp(metal_cap_bytes, WS_10, WS_12, BUDGET_10, BUDGET_12, false)
+    } else if metal_cap_bytes <= WS_16 {
+        lerp(metal_cap_bytes, WS_12, WS_16, BUDGET_12, BUDGET_16, false)
+    } else if metal_cap_bytes < WS_21 {
+        lerp(metal_cap_bytes, WS_16, WS_21, BUDGET_16, BUDGET_21, true)
+    } else {
+        (metal_cap_bytes / 100) * 88
+    }
+}
+
+fn staged_image_streaming_memory(
+    family: &str,
+    profile: &ImageComponentProfile,
+    budget: &DualGateBudget,
+    native_working_set_bytes: Option<u64>,
+) -> Memory {
+    staged_image_streaming_memory_with_overrides(
+        profile,
+        budget,
+        native_working_set_bytes,
+        StreamingEnvOverrides::from_env(family, profile),
+    )
+}
+
+pub(crate) fn staged_image_streaming_memory_with_overrides(
+    profile: &ImageComponentProfile,
+    budget: &DualGateBudget,
+    native_working_set_bytes: Option<u64>,
+    overrides: StreamingEnvOverrides,
+) -> Memory {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    let disable_streaming = native_working_set_bytes == Some(0);
+    let effective_ws = match native_working_set_bytes {
+        Some(hw_ws) if hw_ws > 0 => hw_ws.max(budget.metal_cap_bytes),
+        Some(_) => 0,
+        None => budget.metal_cap_bytes,
+    };
+    let stream_budget = image_streaming_resident_budget_bytes(effective_ws);
+    let te_budget = if profile.vae_coresident_with_transformer {
+        (effective_ws / 100) * 88
+    } else {
+        stream_budget
+    };
+
+    let mut wired = 0u64;
+    let mut peak = 0u64;
+
+    // Stage 1: Qwen3 text encoder (layer-streamable when safetensors header is verified).
+    if profile.text_encoder_bytes > 0 {
+        let te = profile.text_encoder_bytes;
+        let te_floor = te.min((te / 8).saturating_add(GIB));
+        let te_wired = if profile.text_encoder_streamable
+            && !disable_streaming
+            && !overrides.te_force_resident
+            && te.saturating_add(GIB) > te_budget
+        {
+            te_floor
+        } else {
+            te
+        };
+        let te_peak = te_wired.saturating_add((te_wired / 4).clamp(64 * MIB, GIB));
+        wired = wired.max(te_wired);
+        peak = peak.max(te_peak);
+    }
+
+    // Stage 2: DiT (plus co-resident VAE for MOSS-Image after TE unload).
+    if profile.transformer_streamable {
+        if profile.transformer_bytes > 0 {
+            let dit = profile.transformer_bytes;
+            let dit_wired = if disable_streaming || overrides.dit_force_resident {
+                dit
+            } else {
+                let dit_floor = dit.min((dit / 5).saturating_add(1536 * MIB));
+                dit.min(stream_budget.max(dit_floor))
+            };
+            let dit_peak = dit_wired.saturating_add((dit_wired / 4).clamp(64 * MIB, 2 * GIB));
+            wired = wired.max(dit_wired);
+            peak = peak.max(dit_peak);
+        }
+    } else if profile.vae_coresident_with_transformer {
+        let s2_wired = profile.transformer_bytes.saturating_add(profile.vae_bytes);
+        if s2_wired > 0 {
+            let s2_peak = s2_wired.saturating_add((s2_wired / 4).clamp(64 * MIB, 2 * GIB));
+            wired = wired.max(s2_wired);
+            peak = peak.max(s2_peak);
+        }
+    } else if profile.transformer_bytes > 0 {
+        let dit = profile.transformer_bytes;
+        let dit_peak = dit.saturating_add((dit / 3).max(64 * MIB));
+        wired = wired.max(dit);
+        peak = peak.max(dit_peak);
+    }
+
+    // Non-streamable auxiliary stages (VAE for h3/krea2/anima and Anima text conditioner).
+    if !profile.vae_coresident_with_transformer && profile.vae_bytes > 0 {
+        let s = profile.vae_bytes;
+        let s_peak = s.saturating_add((s / 3).max(64 * MIB));
+        wired = wired.max(s);
+        peak = peak.max(s_peak);
+    }
+    if profile.aux_stage_bytes > 0 {
+        let s = profile.aux_stage_bytes;
+        let s_peak = s.saturating_add((s / 3).max(64 * MIB));
+        wired = wired.max(s);
+        peak = peak.max(s_peak);
+    }
+
+    let wired = wired.max(64 * MIB);
+    let peak = peak.max(wired);
+    Memory { wired, peak }
+}
+
 /// Immutable specification of a registered model in the server catalog.
 #[derive(Clone, Debug)]
 pub struct ModelSpec {
@@ -417,6 +603,7 @@ pub struct ModelSpec {
     pub lane_bytes_per_token: u64,
     pub lane_reserve_tokens: u64,
     pub default_for: Vec<String>,
+    pub image_profile: Option<ImageComponentProfile>,
 }
 
 impl ModelSpec {
@@ -516,6 +703,44 @@ impl ModelSpec {
         }
     }
 
+    /// Per-request GPU working memory beyond persistent model weights,
+    /// accounting for streaming budgets in `StagedStreaming` residency.
+    pub fn image_lane_memory_for_budget(
+        &self,
+        effective: ResidencyMode,
+        budget: Option<&DualGateBudget>,
+    ) -> Memory {
+        self.image_lane_memory_for_budget_with_working_set(effective, budget, None)
+    }
+
+    /// Like [`Self::image_lane_memory_for_budget`], using the host's native Metal working set
+    /// when known (`Some(0)` disables streaming reduction to stay fail-closed).
+    pub fn image_lane_memory_for_budget_with_working_set(
+        &self,
+        effective: ResidencyMode,
+        budget: Option<&DualGateBudget>,
+        native_working_set_bytes: Option<u64>,
+    ) -> Memory {
+        if self.kind == ModelKind::Image
+            && effective == ResidencyMode::StagedStreaming
+            && let Some(profile) = &self.image_profile
+            && !profile.explicit_lane_override
+            && let Some(budget) = budget
+        {
+            let mut mem = staged_image_streaming_memory(
+                &self.family,
+                profile,
+                budget,
+                native_working_set_bytes,
+            );
+            if profile.explicit_lane_base {
+                mem.peak = mem.peak.max(self.lane_base_bytes);
+            }
+            return mem;
+        }
+        self.image_lane_memory(effective)
+    }
+
     pub fn from_config_entry(
         id: &str,
         entry: &ModelEntryConfig,
@@ -595,9 +820,16 @@ impl ModelSpec {
             .as_ref()
             .map(|fp| fp.weights_digest.clone())
             .unwrap_or_else(|| format!("synthetic-{id}"));
-        let (max_pos, mut est_wired, mut est_peak, est_lane_base, est_lane_per_tok, l1_reclaimable) =
-            inspect_header_estimates(&path, kind, entry, staged.as_ref(), disk_fingerprint.as_ref())
-                .map_err(inspect_error)?;
+        let HeaderEstimate {
+            max_position_embeddings: max_pos,
+            wired_bytes: mut est_wired,
+            peak_bytes: mut est_peak,
+            lane_base_bytes: est_lane_base,
+            lane_bytes_per_token: est_lane_per_tok,
+            l1_reclaimable_bytes: l1_reclaimable,
+            image_profile,
+        } = inspect_header_estimates(&path, kind, entry, staged.as_ref(), disk_fingerprint.as_ref())
+            .map_err(inspect_error)?;
         let mut draft_lane_base = 0u64;
         if kind == ModelKind::Text
             && let Some(draft_dir) = &entry.draft_model
@@ -676,6 +908,7 @@ impl ModelSpec {
             lane_bytes_per_token: entry.lane_bytes_per_token.unwrap_or(est_lane_per_tok),
             lane_reserve_tokens: entry.lane_reserve_tokens.unwrap_or(4096),
             default_for: entry.default_for.clone(),
+            image_profile,
         })
     }
 }
@@ -780,22 +1013,110 @@ fn infer_kind_and_family(path: &Path, entry: &ModelEntryConfig) -> (ModelKind, S
     }
 }
 
+struct HeaderEstimate {
+    max_position_embeddings: u64,
+    wired_bytes: u64,
+    peak_bytes: u64,
+    lane_base_bytes: u64,
+    lane_bytes_per_token: u64,
+    l1_reclaimable_bytes: u64,
+    image_profile: Option<ImageComponentProfile>,
+}
+
 fn inspect_header_estimates(
     path: &Path,
     kind: ModelKind,
     entry: &ModelEntryConfig,
     staged: Option<&StagedImagePaths>,
     fingerprint: Option<&DiskFingerprint>,
-) -> io::Result<(u64, u64, u64, u64, u64, u64)> {
+) -> io::Result<HeaderEstimate> {
+    let explicit_lane_override = entry.lane_wired_bytes.is_some() || entry.lane_peak_bytes.is_some();
+    let explicit_lane_base = entry.lane_base_bytes.is_some();
     if let Some(paths) = staged {
-        let mut weights = 0;
-        for component in paths.weight_components() {
-            weights = weights.max(directory_weight_bytes(component)?);
-        }
+        let (
+            text_encoder_path,
+            text_encoder_filter,
+            text_encoder_disk_bytes,
+            transformer_bytes,
+            vae_bytes,
+            aux_stage_bytes,
+            transformer_streamable,
+        ) = match paths {
+            StagedImagePaths::H3(p) => (
+                p.text_encoder.as_path(),
+                Some(TextEncoderFilter::Qwen3 {
+                    keep_layers: 50,
+                    keep_final_norm: false,
+                }),
+                directory_weight_bytes(&p.text_encoder)?,
+                directory_weight_bytes(&p.transformer)?,
+                directory_weight_bytes(&p.vae)?,
+                0,
+                true,
+            ),
+            StagedImagePaths::Krea2(p) => (
+                p.text_encoder.as_path(),
+                Some(TextEncoderFilter::Qwen3 {
+                    keep_layers: 35,
+                    keep_final_norm: false,
+                }),
+                directory_weight_bytes(&p.text_encoder)?,
+                directory_weight_bytes(&p.transformer)?,
+                directory_weight_bytes(&p.vae)?,
+                0,
+                true,
+            ),
+            StagedImagePaths::Anima(p) => (
+                p.text_encoder.as_path(),
+                None,
+                directory_weight_bytes(&p.text_encoder)?,
+                directory_weight_bytes(&p.transformer)?,
+                directory_weight_bytes(&p.vae)?,
+                match &p.text_conditioner {
+                    Some(cond) => directory_weight_bytes(cond)?,
+                    None => 0,
+                },
+                false,
+            ),
+        };
+        let weights = text_encoder_disk_bytes
+            .max(transformer_bytes)
+            .max(vae_bytes)
+            .max(aux_stage_bytes);
+        let disk_bytes = text_encoder_disk_bytes
+            .saturating_add(transformer_bytes)
+            .saturating_add(vae_bytes)
+            .saturating_add(aux_stage_bytes);
         let wired = entry.lane_wired_bytes.unwrap_or(weights.max(64 << 20));
         let margin = (wired / 3).max(64 << 20);
         let peak = entry.lane_peak_bytes.unwrap_or_else(|| wired.saturating_add(margin));
-        return Ok((0, wired, peak, 0, 0, 0));
+        let (text_encoder_bytes, text_encoder_streamable) = match text_encoder_filter {
+            Some(filter) => match text_encoder_kept_weight_bytes(text_encoder_path, filter)? {
+                Some(kept) => (kept, true),
+                None => (text_encoder_disk_bytes, false),
+            },
+            None => (text_encoder_disk_bytes, false),
+        };
+        let image_profile = (disk_bytes > 0).then_some(ImageComponentProfile {
+            text_encoder_bytes,
+            text_encoder_streamable,
+            transformer_bytes,
+            transformer_streamable,
+            vae_bytes,
+            aux_stage_bytes,
+            vae_coresident_with_transformer: false,
+            explicit_lane_override,
+            explicit_lane_base,
+        });
+        return Ok(HeaderEstimate {
+            max_position_embeddings: 0,
+            wired_bytes: wired,
+            peak_bytes: peak,
+            lane_base_bytes: 0,
+            lane_bytes_per_token: 0,
+            l1_reclaimable_bytes: 0,
+            image_profile,
+        });
     }
     Ok(match kind {
         ModelKind::Image => {
@@ -805,8 +1126,9 @@ fn inspect_header_estimates(
                 entry.text_encoder.clone(),
                 entry.vae.clone(),
             );
-            let disk_bytes = directory_weight_bytes(&paths.transformer)?
-                .saturating_add(directory_weight_bytes(&paths.vae)?);
+            let transformer_bytes = directory_weight_bytes(&paths.transformer)?;
+            let vae_bytes = directory_weight_bytes(&paths.vae)?;
+            let disk_bytes = transformer_bytes.saturating_add(vae_bytes);
             let text_enc_bytes = directory_weight_bytes(&paths.text_encoder)?;
             let wired = entry.lane_wired_bytes.unwrap_or_else(|| {
                 if disk_bytes > 0 {
@@ -829,7 +1151,34 @@ fn inspect_header_estimates(
                 .saturating_sub(wired)
                 .max(text_enc_bytes)
                 .max((64 << 20).min(wired));
-            (0, wired, peak, lane_base, 0, 0)
+            let (profile_text_enc_bytes, text_encoder_streamable) = if disk_bytes > 0 {
+                match text_encoder_kept_weight_bytes(&paths.text_encoder, TextEncoderFilter::Moss)? {
+                    Some(kept) => (kept, true),
+                    None => (text_enc_bytes, false),
+                }
+            } else {
+                (0, false)
+            };
+            let image_profile = (disk_bytes > 0).then_some(ImageComponentProfile {
+                text_encoder_bytes: profile_text_enc_bytes,
+                text_encoder_streamable,
+                transformer_bytes,
+                transformer_streamable: false,
+                vae_bytes,
+                aux_stage_bytes: 0,
+                vae_coresident_with_transformer: true,
+                explicit_lane_override,
+                explicit_lane_base,
+            });
+            HeaderEstimate {
+                max_position_embeddings: 0,
+                wired_bytes: wired,
+                peak_bytes: peak,
+                lane_base_bytes: lane_base,
+                lane_bytes_per_token: 0,
+                l1_reclaimable_bytes: 0,
+                image_profile,
+            }
         }
         ModelKind::Upscale => {
             let bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(64 << 20);
@@ -838,7 +1187,15 @@ fn inspect_header_estimates(
                 .lane_peak_bytes
                 .unwrap_or_else(|| wired.saturating_mul(2));
             let lane_base = (256 << 20).min(wired);
-            (0, wired, peak, lane_base, 0, 0)
+            HeaderEstimate {
+                max_position_embeddings: 0,
+                wired_bytes: wired,
+                peak_bytes: peak,
+                lane_base_bytes: lane_base,
+                lane_bytes_per_token: 0,
+                l1_reclaimable_bytes: 0,
+                image_profile: None,
+            }
         }
         ModelKind::Text => {
             let mut max_pos = 131_072_u64;
@@ -901,7 +1258,15 @@ fn inspect_header_estimates(
                 directory_weight_bytes(path)?
             };
             let total_bytes = weight_bytes.max(64 << 20);
-            (max_pos, total_bytes, total_bytes, lane_base, lane_per_token, 0)
+            HeaderEstimate {
+                max_position_embeddings: max_pos,
+                wired_bytes: total_bytes,
+                peak_bytes: total_bytes,
+                lane_base_bytes: lane_base,
+                lane_bytes_per_token: lane_per_token,
+                l1_reclaimable_bytes: 0,
+                image_profile: None,
+            }
         }
     })
 }
@@ -951,6 +1316,203 @@ fn directory_weight_bytes(path: &Path) -> io::Result<u64> {
         }
     }
     Ok(sum)
+}
+
+#[derive(Clone, Copy)]
+enum TextEncoderFilter {
+    Moss,
+    Qwen3 {
+        keep_layers: u32,
+        keep_final_norm: bool,
+    },
+}
+
+fn should_keep_text_encoder_tensor(name: &str, filter: TextEncoderFilter) -> bool {
+    match filter {
+        TextEncoderFilter::Moss => name.starts_with("model.language_model."),
+        TextEncoderFilter::Qwen3 {
+            keep_layers,
+            keep_final_norm,
+        } => {
+            if name.starts_with("visual.")
+                || name.starts_with("model.visual.")
+                || name.starts_with("lm_head.")
+                || name == "lm_head.weight"
+            {
+                return false;
+            }
+            let tail = [
+                "model.language_model.",
+                "language_model.model.",
+                "language_model.",
+                "model.",
+            ]
+            .into_iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .unwrap_or(name);
+            if matches!(
+                tail,
+                "embed_tokens.weight"
+                    | "embed_tokens.scales"
+                    | "embed_tokens.biases"
+                    | "embed_tokens.weight_scale"
+                    | "embed_tokens.comfy_quant"
+            ) {
+                return true;
+            }
+            if tail == "norm.weight" || tail.starts_with("norm.") {
+                return keep_final_norm && tail == "norm.weight";
+            }
+            tail.strip_prefix("layers.")
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|idx| idx.parse::<u32>().ok())
+                .is_some_and(|idx| idx < keep_layers)
+        }
+    }
+}
+
+fn safetensors_kept_weight_bytes(
+    path: &Path,
+    file_len: u64,
+    filter: TextEncoderFilter,
+) -> io::Result<Option<u64>> {
+    const MAX_HEADER_BYTES: u64 = 64 << 20;
+    let mut file = File::open(path).map_err(|err| path_error(path, err))?;
+    let mut len_buf = [0u8; 8];
+    if file.read_exact(&mut len_buf).is_err() {
+        return Ok(None);
+    }
+    let header_len = u64::from_le_bytes(len_buf);
+    if !(2..=MAX_HEADER_BYTES).contains(&header_len) || header_len.saturating_add(8) > file_len {
+        return Ok(None);
+    }
+    let mut header_buf = vec![0u8; header_len as usize];
+    if file.read_exact(&mut header_buf).is_err() {
+        return Ok(None);
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&header_buf)
+    else {
+        return Ok(None);
+    };
+    let mut saw_tensor = false;
+    let mut kept = 0u64;
+    for (key, value) in &map {
+        if key == "__metadata__" {
+            continue;
+        }
+        saw_tensor = true;
+        let Some(offsets) = value.get("data_offsets").and_then(|v| v.as_array()) else {
+            return Ok(None);
+        };
+        if offsets.len() != 2 {
+            return Ok(None);
+        }
+        let (Some(start), Some(end)) = (offsets[0].as_u64(), offsets[1].as_u64()) else {
+            return Ok(None);
+        };
+        if start > end
+            || header_len
+                .checked_add(8)
+                .and_then(|base| base.checked_add(end))
+                .is_none_or(|needed| needed > file_len)
+        {
+            return Ok(None);
+        }
+        if should_keep_text_encoder_tensor(key, filter) {
+            kept = kept.saturating_add(end - start);
+        }
+    }
+    Ok(saw_tensor.then_some(kept))
+}
+
+fn indexed_text_encoder_shards(
+    dir: &Path,
+    index_path: &Path,
+    filter: TextEncoderFilter,
+) -> Option<Vec<PathBuf>> {
+    let raw = fs::read(index_path).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let weight_map = val.get("weight_map")?.as_object()?;
+    let mut shards = std::collections::BTreeSet::new();
+    for (key, shard_val) in weight_map {
+        let name = shard_val.as_str()?;
+        let sp = Path::new(name);
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || sp.is_absolute()
+            || sp.file_name().and_then(|f| f.to_str()) != Some(name)
+            || name == "."
+            || name == ".."
+            || sp.extension().and_then(|e| e.to_str()) != Some("safetensors")
+        {
+            return None;
+        }
+        if should_keep_text_encoder_tensor(key, filter) {
+            shards.insert(name.to_owned());
+        }
+    }
+    if shards.is_empty() {
+        return None;
+    }
+    let mut paths = Vec::with_capacity(shards.len());
+    for name in shards {
+        let shard_path = dir.join(name);
+        let meta = optional_metadata(&shard_path).ok()??;
+        if !meta.is_file() {
+            return None;
+        }
+        paths.push(shard_path);
+    }
+    Some(paths)
+}
+
+fn text_encoder_kept_weight_bytes(
+    path: &Path,
+    filter: TextEncoderFilter,
+) -> io::Result<Option<u64>> {
+    let Some(meta) = optional_metadata(path)? else {
+        return Ok(None);
+    };
+    if meta.is_file() {
+        return Ok(safetensors_kept_weight_bytes(path, meta.len(), filter)?.filter(|&b| b > 0));
+    }
+    let index_path = path.join("model.safetensors.index.json");
+    if let Some(index_meta) = optional_metadata(&index_path)?
+        && index_meta.is_file()
+    {
+        let Some(shards) = indexed_text_encoder_shards(path, &index_path, filter) else {
+            return Ok(None);
+        };
+        let mut sum = 0u64;
+        for shard_path in shards {
+            let file_len = file_metadata(&shard_path)?.len();
+            let Some(kept) = safetensors_kept_weight_bytes(&shard_path, file_len, filter)? else {
+                return Ok(None);
+            };
+            sum = sum.saturating_add(kept);
+        }
+        return Ok((sum > 0).then_some(sum));
+    }
+    let mut sum = 0u64;
+    let mut saw_safetensors = false;
+    for entry in fs::read_dir(path).map_err(|err| path_error(path, err))? {
+        let file_path = entry?.path();
+        match file_path.extension().and_then(|ext| ext.to_str()) {
+            Some("safetensors") => {
+                saw_safetensors = true;
+                let file_len = file_metadata(&file_path)?.len();
+                let Some(kept) = safetensors_kept_weight_bytes(&file_path, file_len, filter)?
+                else {
+                    return Ok(None);
+                };
+                sum = sum.saturating_add(kept);
+            }
+            Some("gguf") => return Ok(None),
+            _ => {}
+        }
+    }
+    Ok((saw_safetensors && sum > 0).then_some(sum))
 }
 
 /// Consistent read-only snapshot of a single model returned by `GET /v1/models` and `/metrics`.
@@ -1664,5 +2226,285 @@ mod tests {
         };
         let err = ModelSpec::from_config_entry("qwen", &missing_entry, &cfg).unwrap_err();
         assert_eq!(err.code, "invalid_config");
+    }
+
+    #[test]
+    fn streaming_budget_curve_matches_cpp_knots() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        assert_eq!(image_streaming_resident_budget_bytes(0), 0);
+        assert_eq!(image_streaming_resident_budget_bytes(8 * GIB), (8 * GIB / 100) * 75);
+        assert_eq!(image_streaming_resident_budget_bytes(10 * GIB), (10 * GIB / 100) * 75);
+        assert_eq!(image_streaming_resident_budget_bytes(12 * GIB), (12 * GIB / 10) * 7);
+        assert_eq!(image_streaming_resident_budget_bytes(16 * GIB), 12 * GIB);
+        assert_eq!(image_streaming_resident_budget_bytes(21 * GIB), (21 * GIB / 100) * 88);
+        assert_eq!(image_streaming_resident_budget_bytes(24 * GIB), (24 * GIB / 100) * 88);
+        assert_eq!(image_streaming_resident_budget_bytes(48 * GIB), (48 * GIB / 100) * 88);
+
+        // Midpoint of 10..12 GiB: 7.5 GiB -> 8.4 GiB gives 7.95 GiB.
+        let b10 = (10 * GIB / 100) * 75;
+        let b12 = (12 * GIB / 10) * 7;
+        assert_eq!(image_streaming_resident_budget_bytes(11 * GIB), b10 + (b12 - b10) / 2);
+
+        // Midpoint of 12..16 GiB: 8.4 GiB -> 12.0 GiB gives 10.2 GiB.
+        let b16 = 12 * GIB;
+        assert_eq!(image_streaming_resident_budget_bytes(14 * GIB), b12 + (b16 - b12) / 2);
+
+        // Monotonicity across 0..=64 GiB in 512 MiB increments.
+        let mut prev = 0u64;
+        for step in 0..=128u64 {
+            let cap = step * 512 * MIB;
+            let budget = image_streaming_resident_budget_bytes(cap);
+            assert!(budget >= prev, "budget decreased at cap={cap}: {budget} < {prev}");
+            assert!(budget <= cap, "budget exceeded cap={cap}: {budget}");
+            prev = budget;
+        }
+    }
+
+    #[test]
+    fn h3_and_krea2_streaming_envelopes_unlock_16g_and_32g() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let temp = tempfile::tempdir().unwrap();
+        let te_header = |size: u64| {
+            format!(
+                r#"{{"model.language_model.layers.0.weight":{{"dtype":"BF16","shape":[1],"data_offsets":[0,{size}]}}}}"#
+            )
+        };
+        let h3_te_hdr = te_header(8 * GIB);
+        let h3_root = temp.path().join("h3");
+        sparse_weight(&h3_root.join("transformer_diffusers/model.safetensors"), 22 * GIB, "{}");
+        sparse_weight(
+            &h3_root.join("text_encoder/model.safetensors"),
+            8 * GIB + 8 + h3_te_hdr.len() as u64,
+            &h3_te_hdr,
+        );
+        sparse_weight(&h3_root.join("vae_diffusers/model.safetensors"), 512 * MIB, "{}");
+        fs::write(h3_root.join("tokenizer.json"), "{}").unwrap();
+        let h3_entry = ModelEntryConfig {
+            path: Some(h3_root.clone()),
+            tokenizer: Some(h3_root.join("tokenizer.json")),
+            ..Default::default()
+        };
+        let h3_spec = ModelSpec::from_config_entry("h3", &h3_entry, &Config::default()).unwrap();
+        assert_eq!(h3_spec.family, "h3-image");
+        let h3_profile = h3_spec.image_profile.expect("h3 profile");
+        assert!(h3_profile.transformer_streamable);
+        assert!(h3_profile.text_encoder_streamable);
+        assert_eq!(h3_profile.transformer_bytes, 22 * GIB);
+        assert_eq!(h3_profile.text_encoder_bytes, 8 * GIB);
+        assert_eq!(h3_profile.vae_bytes, 512 * MIB);
+        assert_eq!(h3_profile.aux_stage_bytes, 0);
+        assert!(!h3_profile.explicit_lane_override);
+        // full_wired/full_peak preserve the legacy unstreamed formula.
+        assert_eq!(h3_spec.full_wired_bytes, 22 * GIB);
+        assert_eq!(h3_spec.full_peak_bytes, 22 * GIB + (22 * GIB) / 3);
+
+        let budget_32g = DualGateBudget::for_host_memory(32 * GIB);
+        let h3_unstreamed = h3_spec.image_lane_memory(ResidencyMode::StagedStreaming);
+        assert!(h3_unstreamed.peak > budget_32g.policy_cap_bytes);
+        let h3_32g = h3_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_32g));
+        assert!(h3_32g.wired <= budget_32g.metal_cap_bytes);
+        assert!(h3_32g.peak <= budget_32g.policy_cap_bytes);
+
+        // Tiny 6G host still fails closed on H3 dit_floor.
+        let budget_6g = DualGateBudget::for_host_memory(6 * GIB);
+        let h3_6g = h3_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_6g));
+        assert!(h3_6g.wired > budget_6g.metal_cap_bytes);
+
+        // Krea 2 int8_convrot (12 GiB DiT + 8 GiB TE + 512 MiB VAE) unlocks 16G.
+        let krea_root = temp.path().join("krea2");
+        let krea_dit = krea_root.join("transformer.safetensors");
+        let krea_te = krea_root.join("text_encoder");
+        let krea_vae = krea_root.join("vae.safetensors");
+        let krea_tok = krea_root.join("tokenizer.json");
+        sparse_weight(
+            &krea_dit,
+            12 * GIB,
+            r#"{"model.diffusion_model.txtfusion.layerwise_blocks.0.weight": {}}"#,
+        );
+        let krea_te_hdr = te_header(8 * GIB);
+        sparse_weight(
+            &krea_te.join("model.safetensors"),
+            8 * GIB + 8 + krea_te_hdr.len() as u64,
+            &krea_te_hdr,
+        );
+        sparse_weight(&krea_vae, 512 * MIB, "{}");
+        fs::write(&krea_tok, "{}").unwrap();
+        let krea_entry = ModelEntryConfig {
+            path: Some(krea_dit),
+            text_encoder: Some(krea_te),
+            vae: Some(krea_vae),
+            tokenizer: Some(krea_tok),
+            ..Default::default()
+        };
+        let krea_spec = ModelSpec::from_config_entry("krea2", &krea_entry, &Config::default()).unwrap();
+        assert_eq!(krea_spec.family, "krea2");
+        assert!(krea_spec.image_profile.unwrap().transformer_streamable);
+        assert!(krea_spec.image_profile.unwrap().text_encoder_streamable);
+
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let krea_unstreamed = krea_spec.image_lane_memory(ResidencyMode::StagedStreaming);
+        assert!(krea_unstreamed.wired > budget_16g.metal_cap_bytes);
+        let krea_16g = krea_spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert!(krea_16g.wired <= budget_16g.metal_cap_bytes);
+        assert!(krea_16g.peak <= budget_16g.policy_cap_bytes);
+    }
+
+    #[test]
+    fn moss_staged_streaming_excludes_unloaded_text_encoder_and_preserves_resident_dit() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let temp = tempfile::tempdir().unwrap();
+        let moss_root = temp.path().join("moss");
+        let te_header = format!(
+            r#"{{"model.language_model.layers.0.weight":{{"dtype":"BF16","shape":[1],"data_offsets":[0,{}]}}}}"#,
+            8 * GIB
+        );
+        sparse_weight(&moss_root.join("transformer/model.safetensors"), 9 * GIB, "{}");
+        sparse_weight(&moss_root.join("vae/model.safetensors"), 512 * MIB, "{}");
+        sparse_weight(
+            &moss_root.join("text_encoder/model.safetensors"),
+            8 * GIB + 8 + te_header.len() as u64,
+            &te_header,
+        );
+        fs::create_dir_all(moss_root.join("tokenizer")).unwrap();
+        fs::write(moss_root.join("tokenizer/tokenizer.json"), "{}").unwrap();
+        let entry = ModelEntryConfig {
+            path: Some(moss_root),
+            kind: ModelKindConfig::MossImage,
+            ..Default::default()
+        };
+        let spec = ModelSpec::from_config_entry("moss", &entry, &Config::default()).unwrap();
+        assert_eq!(spec.family, "moss-image");
+        let profile = spec.image_profile.expect("moss profile");
+        assert!(!profile.transformer_streamable);
+        assert_eq!(profile.transformer_bytes, 9 * GIB);
+        assert_eq!(profile.vae_bytes, 512 * MIB);
+        assert_eq!(profile.text_encoder_bytes, 8 * GIB);
+        assert_eq!(profile.aux_stage_bytes, 0);
+
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        assert_eq!(spec.effective_residency_mode(&budget_16g), ResidencyMode::StagedStreaming);
+        // StagedStreaming excludes unloaded TE from DiT+VAE stage: 9.5 GiB wired, 11.5 GiB peak.
+        let staged = spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert_eq!(staged.wired, 9 * GIB + 512 * MIB);
+        assert_eq!(staged.peak, 9 * GIB + 512 * MIB + 2 * GIB);
+        assert!(staged.wired <= budget_16g.metal_cap_bytes);
+        assert!(staged.peak <= budget_16g.policy_cap_bytes);
+
+        // ResidentDit keeps full_peak_bytes (including TE + margin) and delegates to image_lane_memory.
+        assert!(spec.full_peak_bytes > budget_16g.policy_cap_bytes);
+        assert_eq!(
+            spec.image_lane_memory_for_budget(ResidencyMode::ResidentDit, Some(&budget_16g)),
+            spec.image_lane_memory(ResidencyMode::ResidentDit)
+        );
+
+        // Synthetic weightless MOSS-Image (disk_bytes == 0) leaves image_profile as None.
+        let synth_entry = ModelEntryConfig {
+            path: Some(temp.path().join("nonexistent-moss")),
+            kind: ModelKindConfig::MossImage,
+            ..Default::default()
+        };
+        let synth_spec = ModelSpec::from_config_entry("moss-synth", &synth_entry, &Config::default()).unwrap();
+        assert_eq!(synth_spec.image_profile, None);
+    }
+
+    #[test]
+    fn anima_non_streamable_dit_and_oversized_vae_fail_closed() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("anima");
+        let dit = root.join("transformer.safetensors");
+        let te = root.join("text_encoder");
+        let vae = root.join("vae.safetensors");
+        let cond = root.join("text_conditioner/model.safetensors");
+        let tok = root.join("tokenizer.json");
+        let t5 = root.join("t5_tokenizer.json");
+        sparse_weight(&dit, 12 * GIB, r#"{"net.llm_adapter.weight": {}}"#);
+        sparse_weight(&te.join("model.safetensors"), 8 * GIB, "{}");
+        sparse_weight(&vae, 512 * MIB, "{}");
+        sparse_weight(&cond, GIB, "{}");
+        fs::write(&tok, "{}").unwrap();
+        fs::write(&t5, "{}").unwrap();
+        let entry = ModelEntryConfig {
+            path: Some(dit),
+            text_encoder: Some(te),
+            vae: Some(vae),
+            tokenizer: Some(tok),
+            t5_tokenizer: Some(t5),
+            ..Default::default()
+        };
+        let spec = ModelSpec::from_config_entry("anima", &entry, &Config::default()).unwrap();
+        assert_eq!(spec.family, "anima");
+        let profile = spec.image_profile.expect("anima profile");
+        assert!(!profile.transformer_streamable);
+        assert_eq!(profile.transformer_bytes, 12 * GIB);
+
+        // Anima DiT is non-streamable so 12 GiB DiT fails closed on 16G.
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let env = spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert_eq!(env.wired, 12 * GIB);
+        assert_eq!(env.peak, 12 * GIB + 4 * GIB);
+        assert!(env.wired > budget_16g.metal_cap_bytes);
+        assert!(env.peak > budget_16g.policy_cap_bytes);
+
+        // Oversized non-streamable VAE forces even a streamable H3 profile to fail closed on 16G.
+        let mut oversized_vae_spec = spec.clone();
+        oversized_vae_spec.family = "h3-image".into();
+        oversized_vae_spec.image_profile = Some(ImageComponentProfile {
+            text_encoder_bytes: 8 * GIB,
+            text_encoder_streamable: true,
+            transformer_bytes: 12 * GIB,
+            transformer_streamable: true,
+            vae_bytes: 14 * GIB,
+            aux_stage_bytes: 0,
+            vae_coresident_with_transformer: false,
+            explicit_lane_override: false,
+            explicit_lane_base: false,
+        });
+        let vae_env = oversized_vae_spec
+            .image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        assert!(vae_env.wired >= 14 * GIB);
+        assert!(vae_env.wired > budget_16g.metal_cap_bytes);
+        assert!(vae_env.peak > budget_16g.policy_cap_bytes);
+    }
+
+    #[test]
+    fn explicit_lane_override_bypasses_streaming_reduction() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("h3-override");
+        sparse_weight(&root.join("transformer_diffusers/model.safetensors"), 22 * GIB, "{}");
+        sparse_weight(&root.join("text_encoder/model.safetensors"), 8 * GIB, "{}");
+        sparse_weight(&root.join("vae_diffusers/model.safetensors"), 512 * MIB, "{}");
+        fs::write(root.join("tokenizer.json"), "{}").unwrap();
+
+        let budget_32g = DualGateBudget::for_host_memory(32 * GIB);
+        for (lane_wired_bytes, lane_peak_bytes) in [
+            (Some(20 * GIB), None),
+            (None, Some(28 * GIB)),
+        ] {
+            let entry = ModelEntryConfig {
+                path: Some(root.clone()),
+                tokenizer: Some(root.join("tokenizer.json")),
+                lane_wired_bytes,
+                lane_peak_bytes,
+                ..Default::default()
+            };
+            let spec = ModelSpec::from_config_entry("h3", &entry, &Config::default()).unwrap();
+            assert!(spec.image_profile.expect("profile").explicit_lane_override);
+            assert_eq!(
+                spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_32g)),
+                spec.image_lane_memory(ResidencyMode::StagedStreaming)
+            );
+        }
     }
 }

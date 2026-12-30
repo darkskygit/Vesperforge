@@ -65,6 +65,7 @@ fn model_spec(id: &str, wired: u64, peak: u64) -> ModelSpec {
         lane_bytes_per_token: 0,
         lane_reserve_tokens: 16,
         default_for: Vec::new(),
+        image_profile: None,
     }
 }
 
@@ -83,6 +84,7 @@ fn admission_config(budget: DualGateBudget) -> AdmissionConfig {
         max_queued: 16,
         max_queue_bytes: 1 << 20,
         max_stall_ms: 60_000,
+        native_working_set_bytes: None,
     }
 }
 

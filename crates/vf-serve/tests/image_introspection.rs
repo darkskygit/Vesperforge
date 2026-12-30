@@ -183,6 +183,7 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
             max_queued: 8,
             max_queue_bytes: 1 << 20,
             max_stall_ms: 1000,
+            native_working_set_bytes: None,
         },
         Duration::from_millis(25),
         || 128 * GIB,

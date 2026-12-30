@@ -83,6 +83,7 @@ fn spec(id: &str, wired_gib: u64) -> ModelSpec {
         lane_bytes_per_token: 0,
         lane_reserve_tokens: 16,
         default_for: Vec::new(),
+        image_profile: None,
     }
 }
 
@@ -101,6 +102,7 @@ fn admission_cfg(budget: DualGateBudget) -> AdmissionConfig {
         max_queued: 128,
         max_queue_bytes: 64 * MIB,
         max_stall_ms: 60_000,
+        native_working_set_bytes: None,
     }
 }
 

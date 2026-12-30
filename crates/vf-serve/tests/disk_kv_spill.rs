@@ -708,6 +708,7 @@ fn spill_model_spec(id: &str, resident_bytes: u64, lane_bytes: u64, queue_timeou
         lane_bytes_per_token: 0,
         lane_reserve_tokens: 16,
         default_for: vec!["text".into()],
+        image_profile: None,
     }
 }
 
@@ -733,6 +734,7 @@ async fn spawn_spill_server(
         max_queued: 32,
         max_queue_bytes: 16 * MIB,
         max_stall_ms: 60_000,
+        native_working_set_bytes: None,
     };
     let clock_ms = Arc::new(AtomicU64::new(0));
     let clock_read = clock_ms.clone();
@@ -1594,6 +1596,7 @@ async fn cross_model_spill_frees_memory_for_cold_model_and_resumes_bit_exact() {
         max_queued: 32,
         max_queue_bytes: 16 * MIB,
         max_stall_ms: 60_000,
+        native_working_set_bytes: None,
     };
     let clock_ms = Arc::new(AtomicU64::new(0));
     let clock_read = clock_ms.clone();
@@ -1749,6 +1752,7 @@ async fn multi_model_concurrent_manual_unload_drain_has_no_deadlock() {
         max_queued: 32,
         max_queue_bytes: 16 * MIB,
         max_stall_ms: 60_000,
+        native_working_set_bytes: None,
     };
     let clock_ms = Arc::new(AtomicU64::new(0));
     let clock_read = clock_ms.clone();
@@ -1905,6 +1909,7 @@ async fn dual_drain_three_models_evicts_idle_resident_b_and_drains_a_c() {
         max_queued: 32,
         max_queue_bytes: 16 * MIB,
         max_stall_ms: 60_000,
+        native_working_set_bytes: None,
     };
     let clock_ms = Arc::new(AtomicU64::new(0));
     let clock_read = clock_ms.clone();

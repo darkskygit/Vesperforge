@@ -1358,6 +1358,7 @@ mod tests {
                         metal_cap_bytes: CAP, policy_cap_bytes: CAP, os_reserve_bytes: 0, max_active_lanes: 1,
                     },
                     max_queued, max_queue_bytes: 1024, max_stall_ms: 1000,
+                    native_working_set_bytes: None,
                 },
                 Duration::from_secs(1), || CAP * 2,
                 TextOptions { stall_limit: Duration::from_secs(1) },
