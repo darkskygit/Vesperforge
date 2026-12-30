@@ -9,102 +9,102 @@
         "1": {
           "512×512": {
             "metrics": {
-              "seconds": 21.415761083,
-              "memory": 8.595155149698257
+              "seconds": 21.913627084,
+              "memory": 9.323014758527279
             },
             "status": "ok",
-            "engineVersion": "0.0.61",
+            "engineVersion": "0.0.81",
             "checkpoint": "Comfy-Org/Krea-2 + Qwen/Qwen3-VL-4B-Instruct",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.61",
-              "tarballSha256": "10a2407bdf4d696681a87f1ede414e20f6d72393a7a006c3b2e8cc70f399609f",
-              "binarySha256": "545bf26c2b74311e3ba26b8182e51e60bfa8e755ac3fa5d7cf62d28c5152e427",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 21.73005858299439,
-              "measuredAt": "2026-12-19T21:23:43.776379Z",
-              "cellDigest": "bc58b2cc027a20c55e02c25e5283120dc82fdcc9c18552097f3ac720a5cd09da"
+              "wallSeconds": 22.31170062487945,
+              "measuredAt": "2026-12-30T20:19:52.478918Z",
+              "cellDigest": "7c6146795a607fdbd564e4e55b8dce16f3f6f52420057681940bc228c4067e42"
             }
           },
           "768×768": {
             "metrics": {
-              "seconds": 29.306154625,
-              "memory": 8.601777374744415
+              "seconds": 47.257917791,
+              "memory": 9.32603581994772
             },
             "status": "ok",
-            "engineVersion": "0.0.61",
+            "engineVersion": "0.0.81",
             "checkpoint": "Comfy-Org/Krea-2 + Qwen/Qwen3-VL-4B-Instruct",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.61",
-              "tarballSha256": "10a2407bdf4d696681a87f1ede414e20f6d72393a7a006c3b2e8cc70f399609f",
-              "binarySha256": "545bf26c2b74311e3ba26b8182e51e60bfa8e755ac3fa5d7cf62d28c5152e427",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 29.605744417000096,
-              "measuredAt": "2026-12-19T21:24:13.437447Z",
-              "cellDigest": "25ea18b4dddd007aed51254431f0f9818429458c1f2bd60b2fcb207f5bc16791"
+              "wallSeconds": 47.68618804193102,
+              "measuredAt": "2026-12-30T20:21:58.825274Z",
+              "cellDigest": "5abedacaf20179aad7f167ce64c2524a90cffc85f0c2a3136d5e362f1c587814"
             }
           },
           "1024×1024": {
             "metrics": {
-              "seconds": 49.967903333,
-              "memory": 8.59892400354147
+              "seconds": 82.387719375,
+              "memory": 9.311509519815445
             },
             "status": "ok",
-            "engineVersion": "0.0.61",
+            "engineVersion": "0.0.81",
             "checkpoint": "Comfy-Org/Krea-2 + Qwen/Qwen3-VL-4B-Instruct",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.61",
-              "tarballSha256": "10a2407bdf4d696681a87f1ede414e20f6d72393a7a006c3b2e8cc70f399609f",
-              "binarySha256": "545bf26c2b74311e3ba26b8182e51e60bfa8e755ac3fa5d7cf62d28c5152e427",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 50.18968958299956,
-              "measuredAt": "2026-12-19T21:25:03.684839Z",
-              "cellDigest": "6fa63f8faa6ff138fefe0f559d4069862acc1a43a628206abf8287c7362e134e"
+              "wallSeconds": 82.92725520790555,
+              "measuredAt": "2026-12-30T20:23:21.821195Z",
+              "cellDigest": "693e5984e634122ff1c3bd935b4c4837fe64244a6d60f8c19bcd59af2def846e"
             }
           },
           "1536×1536": {
             "metrics": {
-              "seconds": 126.507227125,
-              "memory": 8.599198639392853
+              "seconds": 224.201306625,
+              "memory": 9.325059302151203
             },
             "status": "ok",
-            "engineVersion": "0.0.61",
+            "engineVersion": "0.0.81",
             "checkpoint": "Comfy-Org/Krea-2 + Qwen/Qwen3-VL-4B-Instruct",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.61",
-              "tarballSha256": "10a2407bdf4d696681a87f1ede414e20f6d72393a7a006c3b2e8cc70f399609f",
-              "binarySha256": "545bf26c2b74311e3ba26b8182e51e60bfa8e755ac3fa5d7cf62d28c5152e427",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 127.0668134589796,
-              "measuredAt": "2026-12-19T21:27:10.792624Z",
-              "cellDigest": "0502f97e924ba6835e706d57143de774763851c335659da5d4c23c63b0e0f406"
+              "wallSeconds": 224.63666295818985,
+              "measuredAt": "2026-12-30T20:27:06.532283Z",
+              "cellDigest": "758fc0ef8e49ca51a8deece4025b44915d893118501b6d3c1c7a56dbc34f7be6"
             }
           },
           "2048×2048": {
             "metrics": {
-              "seconds": 274.673353,
-              "memory": 8.601182281970978
+              "seconds": 443.15327,
+              "memory": 9.580079108476639
             },
             "status": "ok",
-            "engineVersion": "0.0.61",
+            "engineVersion": "0.0.81",
             "checkpoint": "Comfy-Org/Krea-2 + Qwen/Qwen3-VL-4B-Instruct",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.61",
-              "tarballSha256": "10a2407bdf4d696681a87f1ede414e20f6d72393a7a006c3b2e8cc70f399609f",
-              "binarySha256": "545bf26c2b74311e3ba26b8182e51e60bfa8e755ac3fa5d7cf62d28c5152e427",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 275.2074000419816,
-              "measuredAt": "2026-12-19T21:31:46.070142Z",
-              "cellDigest": "3e201f3452459fdda384bc3d3347af17e77dad62e402fce62f46deb2555db9fd"
+              "wallSeconds": 443.3658377081156,
+              "measuredAt": "2026-12-30T20:34:29.957804Z",
+              "cellDigest": "e7e3695f2124d3b125d39c03a1ada2ef4f1330abc5d4fbc1b7d3d8f3ca2e51a8"
             }
           }
         }
