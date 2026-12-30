@@ -5084,6 +5084,8 @@ fn start_moss_run_on_device(
             .min(resident.l1_budget_cap_bytes);
         resident.cond_cache.set_max_bytes_and_trim(eff_cap);
         let prev_l1 = resident.cond_cache.bytes_resident();
+        let dit_resident_bytes =
+            usize::try_from(resident.resident_memory().wired).unwrap_or(usize::MAX);
         let cond = encode_moss_conditioning_with_cache(
             &model,
             (!resident.cond_disabled).then_some(&mut resident.cond_cache),
@@ -5093,6 +5095,7 @@ fn start_moss_run_on_device(
             positive,
             negative,
             MOSS_CFG,
+            dit_resident_bytes,
         )?;
         if resident.cond_cache.bytes_resident() != prev_l1 && resident.sync_arbiter_slot().is_err() {
             resident.cond_cache.clear();
@@ -5897,6 +5900,7 @@ fn estimate_moss_cond_bytes(positive: &[u32], negative: &[u32], guidance: f32) -
         .max(MOSS_COND_MIN_APPROX_BYTES)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_moss_conditioning_with_cache(
     model: &Rc<RefCell<MossModel>>,
     cond_cache: Option<&mut MossCondCache<Rc<MossConditioning>>>,
@@ -5906,11 +5910,18 @@ fn encode_moss_conditioning_with_cache(
     positive: &[u32],
     negative: &[u32],
     guidance: f32,
+    dit_resident_bytes: usize,
 ) -> Result<Rc<MossConditioning>> {
     let encode_uncached = || -> Result<MossConditioning> {
         let encoded = model
             .borrow()
-            .encode_text(text_encoder, positive, negative, guidance)
+            .encode_text_with_resident_bytes(
+                text_encoder,
+                positive,
+                negative,
+                guidance,
+                dit_resident_bytes,
+            )
             .map_err(|e| {
                 Fault::new(
                     "device_unavailable",

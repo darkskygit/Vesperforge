@@ -1164,13 +1164,50 @@ void quantize_single_block_weight_to_convrot(
     weights.validated_convrot_prefixes.insert_or_assign(prefix, cq.id());
 }
 
+void validate_online_convrot_block_shapes(const Weights& weights, const DitConfig& cfg) {
+    if (cfg.num_layers <= 0 || cfg.hidden <= 0 || (cfg.hidden % 256) != 0
+        || cfg.ffn <= 0 || (cfg.ffn % 256) != 0
+        || cfg.hidden > std::numeric_limits<int>::max() / 3
+        || cfg.ffn > std::numeric_limits<int>::max() / 2) {
+        throw std::runtime_error(
+            "Online int8_convrot requires positive num_layers and 256-aligned hidden and ffn");
+    }
+    const std::pair<const char*, mx::Shape> expected_specs[] = {
+        {".proj.qkv", mx::Shape{3 * cfg.hidden, cfg.hidden}},
+        {".proj.o", mx::Shape{cfg.hidden, cfg.hidden}},
+        {".proj.ffn_up_gate", mx::Shape{2 * cfg.ffn, cfg.hidden}},
+        {".proj.ffn_down", mx::Shape{cfg.hidden, cfg.ffn}},
+    };
+    for (int layer = 0; layer < cfg.num_layers; ++layer) {
+        const std::string layer_prefix = "layers." + std::to_string(layer);
+        for (const auto& [suffix, expected_shape] : expected_specs) {
+            const std::string weight_key = layer_prefix + suffix + ".weight";
+            auto it = weights.tensors.find(weight_key);
+            if (it == weights.tensors.end()) {
+                throw std::runtime_error("Missing canonical MOSS block weight " + weight_key);
+            }
+            if (it->second.shape() != expected_shape) {
+                throw std::runtime_error(
+                    "Unexpected MOSS block weight shape for " + weight_key);
+            }
+        }
+    }
+    size_t block_count = 0;
+    for (const auto& [name, unused] : weights.tensors) {
+        (void)unused;
+        if (is_block_weight_name(name)) {
+            ++block_count;
+        }
+    }
+    if (block_count != static_cast<size_t>(cfg.num_layers) * 4) {
+        throw std::runtime_error("Unexpected extra MOSS block weight outside 0..num_layers");
+    }
+}
+
 } // namespace
 
 void quantize_dit_blocks_to_convrot_in_place(Weights& weights, const DitConfig& cfg) {
-    if (cfg.hidden <= 0 || (cfg.hidden % 256) != 0 || cfg.ffn <= 0 || (cfg.ffn % 256) != 0) {
-        throw std::runtime_error(
-            "Online int8_convrot quantization requires hidden and ffn divisible by 256");
-    }
+    validate_online_convrot_block_shapes(weights, cfg);
     const Array comfy_quant = make_online_convrot_comfy_quant();
 
     static constexpr const char* kBlockSuffixes[] = {
@@ -2095,7 +2132,33 @@ Weights& MossModel::ensure_unique_dit_weights() {
     return *dit_weights_;
 }
 
+bool MossModel::enable_streaming_online_convrot() {
+    const auto* env = std::getenv("VESPERFORGE_MOSS_W8A8");
+    const bool env_on = !env || std::string_view(env) != "0";
+    streaming_online_convrot_ = env_on
+        && options_.bf16_fused
+        && vf::image_proj::w8a8_nax_available(mx::Device::gpu);
+    streaming_convrot_blocks_ = 0;
+    streaming_convrot_seconds_ = 0.0;
+    return streaming_online_convrot_;
+}
+
 void MossModel::insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes) {
+    if (streaming_online_convrot_ && is_block_weight_name(name)) {
+        const auto quant_start = std::chrono::steady_clock::now();
+        {
+            Array arr = array_from_bytes_on_gpu(bytes);
+            quantize_single_block_weight_to_convrot(ensure_unique_dit_weights(), name, arr);
+        }
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - quant_start;
+        streaming_convrot_seconds_ += elapsed.count();
+        ++streaming_convrot_blocks_;
+        if ((streaming_convrot_blocks_ % 16) == 0) {
+            mx::synchronize();
+            mx::clear_cache();
+        }
+        return;
+    }
     Array arr = array_from_bytes_on_gpu(bytes);
     mx::eval(arr);
     ensure_unique_dit_weights().tensors.insert_or_assign(name, std::move(arr));
@@ -2107,12 +2170,42 @@ void MossModel::compute_config() {
 }
 
 void MossModel::finalize_dit_weights(bool use_d1c, bool timing) {
-    auto next = clone_dit_weights(*dit_weights_);
+    std::shared_ptr<Weights> next;
+    if (dit_weights_.use_count() == 1) {
+        auto empty = std::make_shared<Weights>();
+        next = std::move(dit_weights_);
+        dit_weights_ = std::move(empty);
+    } else {
+        next = clone_dit_weights(*dit_weights_);
+    }
     validate_and_prepare_dit_weights(*next);
     const auto cfg = DitConfig::from_weights(*next);
     bool supports_bf16 = supports_bf16_projections_for_config(*next, cfg);
     bool online_convrot = false;
-    if (online_convrot_enabled_for_config(*next, cfg, options_)) {
+    if (streaming_online_convrot_ && streaming_convrot_blocks_ > 0) {
+        validate_online_convrot_block_shapes(*next, cfg);
+        const size_t expected_blocks = static_cast<size_t>(cfg.num_layers) * 4;
+        if (streaming_convrot_blocks_ != expected_blocks) {
+            throw std::runtime_error(
+                "Streaming online int8_convrot quantization mismatch with finalized DiT config");
+        }
+        for (int layer = 0; layer < cfg.num_layers; ++layer) {
+            const std::string layer_prefix = "layers." + std::to_string(layer);
+            for (const char* suffix : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
+                if (!vf::image_proj::is_int8_convrot_layer(*next, layer_prefix + suffix)) {
+                    throw std::runtime_error(
+                        "Streaming online int8_convrot missing quantized block " + layer_prefix + suffix);
+                }
+            }
+        }
+        if (timing) {
+            std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", streaming_convrot_seconds_);
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        online_convrot = true;
+        supports_bf16 = false;
+    } else if (online_convrot_enabled_for_config(*next, cfg, options_)) {
         const auto quant_start = std::chrono::steady_clock::now();
         quantize_dit_blocks_to_convrot_in_place(*next, cfg);
         if (timing) {
@@ -2122,6 +2215,9 @@ void MossModel::finalize_dit_weights(bool use_d1c, bool timing) {
         online_convrot = true;
         supports_bf16 = false;
     }
+    streaming_online_convrot_ = false;
+    streaming_convrot_blocks_ = 0;
+    streaming_convrot_seconds_ = 0.0;
     const bool bf16_fused = options_.bf16_fused && supports_bf16_fused_for_config(*next, cfg);
     const bool exact_fp32 = precast_f32_ && !bf16_fused && !use_d1c && supports_bf16;
     if (exact_fp32) {

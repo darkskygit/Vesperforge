@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -58,6 +59,24 @@ void test_should_stream_budget() {
           "moss_te_resident_on_64g_host");
     check(!vf::moss::should_stream_text_encoder(moss_te_bytes, 0, 0),
           "moss_te_resident_when_budget_unknown");
+
+    // ResidentDiT accounting: 0 preserves original decision. A 5-9.5 GiB resident DiT tips 32G
+    // into streaming while leaving 64G and 256G full-resident.
+    const size_t dit_w8a8_bytes = 5 * gib;
+    const size_t dit_bf16_bytes = static_cast<size_t>(9.5 * static_cast<double>(gib));
+    check(!vf::moss::should_stream_text_encoder(moss_te_bytes, 24 * gib, 32 * gib, 0),
+          "moss_te_resident_on_32g_with_zero_resident_bytes");
+    check(vf::moss::should_stream_text_encoder(moss_te_bytes, 24 * gib, 32 * gib, dit_w8a8_bytes),
+          "moss_te_streams_on_32g_with_w8a8_resident_dit");
+    check(vf::moss::should_stream_text_encoder(moss_te_bytes, 24 * gib, 32 * gib, dit_bf16_bytes),
+          "moss_te_streams_on_32g_with_bf16_resident_dit");
+    check(!vf::moss::should_stream_text_encoder(moss_te_bytes, 48 * gib, 64 * gib, dit_bf16_bytes),
+          "moss_te_resident_on_64g_with_resident_dit");
+    check(!vf::moss::should_stream_text_encoder(moss_te_bytes, 192 * gib, 256 * gib, dit_bf16_bytes),
+          "moss_te_resident_on_256g_with_resident_dit");
+    check(vf::moss::should_stream_text_encoder(
+              moss_te_bytes, 48 * gib, 64 * gib, std::numeric_limits<size_t>::max()),
+          "moss_te_streams_on_resident_bytes_overflow");
 }
 
 void test_streaming_vs_resident_0_ulp() {

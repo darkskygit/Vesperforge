@@ -560,6 +560,7 @@ extern "C" int vf_moss_model_create_empty(
     bool experimental_d1c,
     size_t fp32_edge_steps,
     float cache_delta,
+    bool header_online_convrot,
     void** out_model,
     char* error,
     size_t capacity) noexcept {
@@ -572,15 +573,18 @@ extern "C" int vf_moss_model_create_empty(
         auto cfg = resolve_route_config(route, precision, experimental_d1c, fp32_edge_steps, 50);
         std::optional<vf::Weights> vae_weights;
         std::string vae_str = vae_path ? std::string(vae_path) : std::string{};
-        auto* handle = new NativeMossModelHandle{
+        auto handle = std::make_unique<NativeMossModelHandle>(NativeMossModelHandle{
             MossModel(std::move(vae_weights), std::move(vae_str), cfg.options, cfg.precast_f32),
             cfg.paired,
             cfg.use_d1c,
             fp32_edge_steps,
             cache_delta,
             cfg.timing,
-        };
-        *out_model = handle;
+        });
+        if (header_online_convrot) {
+            handle->model.enable_streaming_online_convrot();
+        }
+        *out_model = handle.release();
         return 0;
     } catch (const std::exception& e) {
         vf::moss::write_error(error, capacity, e.what());
@@ -666,10 +670,22 @@ extern "C" void vf_moss_model_gpu_fence(void* model) noexcept {
     }
 }
 
-extern "C" void vf_moss_model_begin_lora_tx(void* model) noexcept {
-    if (model) {
+extern "C" int vf_moss_model_begin_lora_tx(
+    void* model,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        if (!model) {
+            throw std::invalid_argument("null MOSS model handle");
+        }
         static_cast<vf::moss::NativeMossModelHandle*>(model)->model.begin_lora_transaction();
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error beginning MOSS LoRA transaction");
     }
+    return 1;
 }
 
 extern "C" void vf_moss_model_commit_lora_tx(void* model) noexcept {
@@ -804,6 +820,7 @@ extern "C" int vf_moss_encode_text(
     const uint32_t* negative_ids,
     size_t negative_length,
     float guidance,
+    size_t resident_bytes,
     void** out_cond,
     char* error,
     size_t capacity) noexcept {
@@ -818,7 +835,8 @@ extern "C" int vf_moss_encode_text(
             if (guidance != 1.0f) {
                 neg_ids.emplace(negative_ids, negative_length);
             }
-            auto encoded = encode_text_file(text_encoder_path, {positive_ids, positive_length}, neg_ids);
+            auto encoded = encode_text_file(
+                text_encoder_path, {positive_ids, positive_length}, neg_ids, resident_bytes);
             pos = std::move(encoded.positive);
             neg = std::move(encoded.negative);
         }

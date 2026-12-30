@@ -58,11 +58,12 @@ struct EncodedTextPair {
 // Queries physical host memory size in bytes via sysctl hw.memsize (0 if unavailable).
 uint64_t host_memory_bytes();
 
-// Returns true when holding all MOSS text encoder weights resident plus activation headroom
-// would exceed the safe unified-memory budget.
+// Returns true when holding resident weights plus all MOSS text encoder weights and activation
+// headroom would exceed the safe unified-memory budget.
 bool should_stream_text_encoder(size_t weight_bytes,
                                 size_t working_set_bytes,
-                                uint64_t host_memory_bytes);
+                                uint64_t host_memory_bytes,
+                                size_t resident_bytes = 0);
 
 // Encodes positive (and optional negative) prompt token IDs from a SafeTensors text encoder
 // file using F_NOCACHE row-only embedding reads and layer-by-layer weight release.
@@ -74,7 +75,8 @@ EncodedTextPair encode_streaming(const char* path,
 // file, choosing streaming on low-memory hosts and full-resident loading otherwise.
 EncodedTextPair encode_text_file(const char* path,
                                  std::span<const uint32_t> positive_ids,
-                                 std::optional<std::span<const uint32_t>> negative_ids = std::nullopt);
+                                 std::optional<std::span<const uint32_t>> negative_ids = std::nullopt,
+                                 size_t resident_bytes = 0);
 // `finite` is reduced from the unclipped image, so an overflow to +inf or -inf cannot pass as a saturated pixel.
 struct DecodedImage {
     Array image;

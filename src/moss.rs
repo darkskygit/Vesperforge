@@ -445,6 +445,7 @@ unsafe extern "C" {
         experimental_d1c: bool,
         fp32_edge_steps: usize,
         cache_delta: f32,
+        header_online_convrot: bool,
         out_model: *mut *mut c_void,
         error: *mut c_char,
         capacity: usize,
@@ -467,7 +468,11 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_moss_model_destroy(model: *mut c_void);
     fn vf_moss_model_gpu_fence(model: *mut c_void);
-    fn vf_moss_model_begin_lora_tx(model: *mut c_void);
+    fn vf_moss_model_begin_lora_tx(
+        model: *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn vf_moss_model_commit_lora_tx(model: *mut c_void);
     fn vf_moss_model_abort_lora_tx(model: *mut c_void);
     fn vf_moss_model_finish_exact_restore(
@@ -519,6 +524,7 @@ unsafe extern "C" {
         negative_ids: *const u32,
         negative_length: usize,
         guidance: f32,
+        resident_bytes: usize,
         out_cond: *mut *mut c_void,
         error: *mut c_char,
         capacity: usize,
@@ -617,6 +623,16 @@ impl MossConditioning {
         negative: &[u32],
         guidance: f32,
     ) -> Result<Self> {
+        Self::encode_text_with_resident_bytes(text_encoder, positive, negative, guidance, 0)
+    }
+
+    pub fn encode_text_with_resident_bytes(
+        text_encoder: &Path,
+        positive: &[u32],
+        negative: &[u32],
+        guidance: f32,
+        resident_bytes: usize,
+    ) -> Result<Self> {
         if positive.is_empty()
             || !guidance.is_finite()
             || guidance < 0.0
@@ -635,6 +651,7 @@ impl MossConditioning {
                 negative.as_ptr(),
                 negative.len(),
                 guidance,
+                resident_bytes,
                 &mut raw,
                 error.as_mut_ptr().cast(),
                 error.len(),
@@ -789,6 +806,7 @@ impl MossModel {
         let mut use_d1c = false;
         let mut paired = false;
         let mut error = [0u8; 2048];
+        let header_online_convrot = header_supports_online_convrot(pristine.header());
         let rc = unsafe {
             vf_moss_model_create_empty(
                 optional_ptr(c_vae.as_ref()),
@@ -797,6 +815,7 @@ impl MossModel {
                 options.experimental_d1c,
                 options.fp32_edge_steps,
                 options.cache_delta.unwrap_or(-1.0),
+                header_online_convrot,
                 &mut raw,
                 error.as_mut_ptr().cast(),
                 error.len(),
@@ -873,6 +892,23 @@ impl MossModel {
         MossConditioning::encode_text(text_encoder, positive, negative, guidance)
     }
 
+    pub fn encode_text_with_resident_bytes(
+        &self,
+        text_encoder: &Path,
+        positive: &[u32],
+        negative: &[u32],
+        guidance: f32,
+        resident_bytes: usize,
+    ) -> Result<MossConditioning> {
+        MossConditioning::encode_text_with_resident_bytes(
+            text_encoder,
+            positive,
+            negative,
+            guidance,
+            resident_bytes,
+        )
+    }
+
     pub fn pristine_source(&self) -> &PristineSource {
         &self.pristine
     }
@@ -930,7 +966,17 @@ impl MossModel {
                         }
                     }
                 }
-                unsafe { vf_moss_model_begin_lora_tx(self.ptr.as_ptr()) };
+                let mut tx_error = [0u8; 2048];
+                let tx_rc = unsafe {
+                    vf_moss_model_begin_lora_tx(
+                        self.ptr.as_ptr(),
+                        tx_error.as_mut_ptr().cast(),
+                        tx_error.len(),
+                    )
+                };
+                if tx_rc != 0 {
+                    return Err(c_error_string(&tx_error).into());
+                }
                 let mut tx = LoraTxGuard {
                     model: self.ptr.as_ptr(),
                     committed: false,
@@ -1728,6 +1774,64 @@ fn is_moss_u8_metadata_key(name: &str) -> bool {
     name.ends_with(".comfy_quant") || name.ends_with(".comfy_attention.config")
 }
 
+fn header_supports_online_convrot(header: &crate::moss_lora::SafetensorsHeader) -> bool {
+    let mut num_layers = 0usize;
+    while header
+        .tensors
+        .contains_key(&format!("layers.{num_layers}.proj.qkv.weight"))
+    {
+        num_layers += 1;
+    }
+    if num_layers == 0 {
+        return false;
+    }
+    let Some(o_meta) = header.tensors.get("layers.0.proj.o.weight") else {
+        return false;
+    };
+    let Some(ffn_down_meta) = header.tensors.get("layers.0.proj.ffn_down.weight") else {
+        return false;
+    };
+    if o_meta.shape.len() != 2 || ffn_down_meta.shape.len() != 2 {
+        return false;
+    }
+    let hidden = o_meta.shape[0];
+    let ffn = ffn_down_meta.shape[1];
+    if hidden == 0 || hidden % 256 != 0 || ffn == 0 || ffn % 256 != 0 {
+        return false;
+    }
+    let (Some(qkv_out), Some(ffn_up_out)) = (hidden.checked_mul(3), ffn.checked_mul(2)) else {
+        return false;
+    };
+    let expected_specs = [
+        (".proj.qkv", [qkv_out, hidden]),
+        (".proj.o", [hidden, hidden]),
+        (".proj.ffn_up_gate", [ffn_up_out, hidden]),
+        (".proj.ffn_down", [hidden, ffn]),
+    ];
+    for layer in 0..num_layers {
+        for &(suffix, expected_shape) in &expected_specs {
+            let prefix = format!("layers.{layer}{suffix}");
+            let Some(meta) = header.tensors.get(&format!("{prefix}.weight")) else {
+                return false;
+            };
+            if meta.dtype != SafetensorsDType::BF16
+                || meta.shape != expected_shape
+                || header.tensors.contains_key(&format!("{prefix}.scales"))
+                || header.tensors.contains_key(&format!("{prefix}.comfy_quant"))
+                || header.tensors.contains_key(&format!("{prefix}.weight_scale"))
+            {
+                return false;
+            }
+        }
+    }
+    let block_count = header
+        .tensors
+        .keys()
+        .filter(|name| is_block_weight_name(name))
+        .count();
+    block_count == num_layers * 4
+}
+
 fn collect_dit_loadable_tensors(header: &crate::moss_lora::SafetensorsHeader) -> Result<Vec<String>> {
     let mut names = Vec::with_capacity(header.tensors.len());
     for (name, meta) in &header.tensors {
@@ -1909,6 +2013,75 @@ mod tests {
         let err = collect_dit_loadable_tensors(&invalid)
             .expect_err("non-metadata U8 tensor must be rejected");
         assert!(err.to_string().contains("layers.0.proj.qkv.weight"));
+    }
+
+    #[test]
+    fn header_online_convrot_checks_bf16_alignment_and_absence_of_quant_metadata() {
+        let valid = make_synthetic_header(&[
+            ("layers.0.proj.qkv.weight", "BF16", &[768, 256]),
+            ("layers.0.proj.o.weight", "BF16", &[256, 256]),
+            ("layers.0.proj.ffn_up_gate.weight", "BF16", &[1024, 256]),
+            ("layers.0.proj.ffn_down.weight", "BF16", &[256, 512]),
+            ("video_embedder.weight", "BF16", &[256, 128]),
+        ]);
+        assert!(header_supports_online_convrot(&valid));
+
+        let unaligned_hidden = make_synthetic_header(&[
+            ("layers.0.proj.qkv.weight", "BF16", &[384, 128]),
+            ("layers.0.proj.o.weight", "BF16", &[128, 128]),
+            ("layers.0.proj.ffn_up_gate.weight", "BF16", &[512, 128]),
+            ("layers.0.proj.ffn_down.weight", "BF16", &[128, 256]),
+        ]);
+        assert!(!header_supports_online_convrot(&unaligned_hidden));
+
+        let with_comfy_quant = make_synthetic_header(&[
+            ("layers.0.proj.qkv.weight", "BF16", &[768, 256]),
+            ("layers.0.proj.qkv.comfy_quant", "U8", &[16]),
+            ("layers.0.proj.o.weight", "BF16", &[256, 256]),
+            ("layers.0.proj.ffn_up_gate.weight", "BF16", &[1024, 256]),
+            ("layers.0.proj.ffn_down.weight", "BF16", &[256, 512]),
+        ]);
+        assert!(!header_supports_online_convrot(&with_comfy_quant));
+
+        let with_scales = make_synthetic_header(&[
+            ("layers.0.proj.qkv.weight", "BF16", &[768, 256]),
+            ("layers.0.proj.o.weight", "BF16", &[256, 256]),
+            ("layers.0.proj.o.scales", "BF16", &[256, 4]),
+            ("layers.0.proj.ffn_up_gate.weight", "BF16", &[1024, 256]),
+            ("layers.0.proj.ffn_down.weight", "BF16", &[256, 512]),
+        ]);
+        assert!(!header_supports_online_convrot(&with_scales));
+
+        let non_bf16 = make_synthetic_header(&[
+            ("layers.0.proj.qkv.weight", "F32", &[768, 256]),
+            ("layers.0.proj.o.weight", "BF16", &[256, 256]),
+            ("layers.0.proj.ffn_up_gate.weight", "BF16", &[1024, 256]),
+            ("layers.0.proj.ffn_down.weight", "BF16", &[256, 512]),
+        ]);
+        assert!(!header_supports_online_convrot(&non_bf16));
+
+        let missing_proj = make_synthetic_header(&[
+            ("layers.0.proj.qkv.weight", "BF16", &[768, 256]),
+            ("layers.0.proj.o.weight", "BF16", &[256, 256]),
+            ("layers.0.proj.ffn_down.weight", "BF16", &[256, 512]),
+        ]);
+        assert!(!header_supports_online_convrot(&missing_proj));
+
+        let malformed_qkv_width = make_synthetic_header(&[
+            ("layers.0.proj.qkv.weight", "BF16", &[1024, 256]),
+            ("layers.0.proj.o.weight", "BF16", &[256, 256]),
+            ("layers.0.proj.ffn_up_gate.weight", "BF16", &[1024, 256]),
+            ("layers.0.proj.ffn_down.weight", "BF16", &[256, 512]),
+        ]);
+        assert!(!header_supports_online_convrot(&malformed_qkv_width));
+
+        let orphaned_layer_key = make_synthetic_header(&[
+            ("layers.0.proj.qkv.weight", "BF16", &[768, 256]),
+            ("layers.0.proj.o.weight", "BF16", &[256, 256]),
+            ("layers.2.proj.ffn_up_gate.weight", "BF16", &[1024, 256]),
+            ("layers.0.proj.ffn_down.weight", "BF16", &[256, 512]),
+        ]);
+        assert!(!header_supports_online_convrot(&orphaned_layer_key));
     }
 
     #[test]

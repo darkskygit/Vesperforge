@@ -1126,7 +1126,8 @@ Array encode(const Weights& w, std::span<const uint32_t> ids) {
 
 bool should_stream_text_encoder(size_t weight_bytes,
                                 size_t working_set_bytes,
-                                uint64_t host_memory_bytes) {
+                                uint64_t host_memory_bytes,
+                                size_t resident_bytes) {
     // Reserve 12% of the Metal working set and cap at 13/16 of host RAM, keeping
     // 1 GiB of headroom for text activations and allocator overhead.
     constexpr size_t kHeadroomBytes = 1024ULL * 1024 * 1024;
@@ -1141,7 +1142,14 @@ bool should_stream_text_encoder(size_t weight_bytes,
     if (budget == 0) {
         return false;
     }
-    return weight_bytes + kHeadroomBytes > budget;
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t resident_plus_weights =
+        resident_bytes > max_sz - weight_bytes ? max_sz : resident_bytes + weight_bytes;
+    const size_t needed =
+        resident_plus_weights > max_sz - kHeadroomBytes
+            ? max_sz
+            : resident_plus_weights + kHeadroomBytes;
+    return needed > budget;
 }
 
 EncodedTextPair encode_streaming(const char* path,
@@ -1160,7 +1168,8 @@ EncodedTextPair encode_streaming(const char* path,
 
 EncodedTextPair encode_text_file(const char* path,
                                  std::span<const uint32_t> positive_ids,
-                                 std::optional<std::span<const uint32_t>> negative_ids) {
+                                 std::optional<std::span<const uint32_t>> negative_ids,
+                                 size_t resident_bytes) {
     const int fd = open_text_encoder_fd(path);
     SafetensorsHeaderSummary header;
     try {
@@ -1169,7 +1178,8 @@ EncodedTextPair encode_text_file(const char* path,
         ::close(fd);
         throw;
     }
-    if (should_stream_text_encoder(header.text_weight_bytes, query_working_set_bytes(), host_memory_bytes())) {
+    if (should_stream_text_encoder(
+            header.text_weight_bytes, query_working_set_bytes(), host_memory_bytes(), resident_bytes)) {
         return run_streaming_from_fd(fd, path, header.embed_meta, positive_ids, negative_ids);
     }
     ::close(fd);

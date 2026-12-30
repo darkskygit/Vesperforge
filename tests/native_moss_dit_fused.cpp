@@ -2075,6 +2075,151 @@ bool test_convrot_bf16_fused_and_online_quant() {
                 if (!assert_bitwise_equal("resident_online_convrot_auto2_vs_auto1", lat_auto_2, lat_auto_1)) {
                     return false;
                 }
+
+                // Streaming per-tensor online convrot during insert_pristine_tensor must match
+                // finalize_dit_weights quantization bit-for-bit and preserve auto -> exact -> auto.
+                auto make_streaming = [&](const Weights& src, const DenoiseOptions& mopts, bool expect_enabled) {
+                    MossModel m(std::nullopt, "", mopts, false);
+                    const bool enabled = m.enable_streaming_online_convrot();
+                    if (enabled != expect_enabled) {
+                        throw std::runtime_error("unexpected enable_streaming_online_convrot() state");
+                    }
+                    for (const auto& [name, tensor] : src.tensors) {
+                        auto contig = mx::contiguous(tensor);
+                        mx::eval(contig);
+                        std::vector<int> shape(contig.shape().begin(), contig.shape().end());
+                        NativeTensorBytes bytes{};
+                        bytes.ndim = shape.size();
+                        bytes.shape = shape.empty() ? nullptr : shape.data();
+                        bytes.dtype = NativeDType::bf16;
+                        bytes.ptr = reinterpret_cast<const uint8_t*>(contig.data<mx::bfloat16_t>());
+                        bytes.byte_len = contig.size() * sizeof(mx::bfloat16_t);
+                        m.insert_pristine_tensor(name, bytes);
+                    }
+                    m.finalize_dit_weights(false, false);
+                    return m;
+                };
+
+                {
+                    ScopedEnv w8a8_off("VESPERFORGE_MOSS_W8A8", "0");
+                    MossModel disabled_m = make_streaming(dense_bf16, auto_opts, false);
+                    if (disabled_m.online_convrot_active()
+                        || disabled_m.online_convrot_capable()
+                        || !disabled_m.supports_bf16()
+                        || disabled_m.dit_weights().get("layers.0.proj.qkv.weight").dtype() != mx::bfloat16) {
+                        return fail("streaming online convrot must stay disabled when VESPERFORGE_MOSS_W8A8=0");
+                    }
+                }
+                {
+                    MossModel exact_m = make_streaming(dense_bf16, exact_opts, false);
+                    if (exact_m.online_convrot_active()
+                        || exact_m.online_convrot_capable()
+                        || !exact_m.supports_bf16()) {
+                        return fail("streaming online convrot must stay disabled in exact mode");
+                    }
+                }
+
+                MossModel streamed = make_streaming(dense_bf16, auto_opts, true);
+                if (!streamed.online_convrot_capable()
+                    || !streamed.online_convrot_active()
+                    || streamed.supports_bf16()
+                    || streamed.has_exact_dit_weights()) {
+                    return fail("streamed online convrot initial state");
+                }
+                for (int l = 0; l < num_layers; ++l) {
+                    const std::string lp = "layers." + std::to_string(l);
+                    for (const char* suf : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
+                        const std::string p = lp + suf;
+                        if (!assert_bitwise_equal(
+                                ("streamed_vs_finalize_w_" + p).c_str(),
+                                streamed.dit_weights().get(p + ".weight"),
+                                resident.dit_weights().get(p + ".weight"))) {
+                            return false;
+                        }
+                        if (!assert_bitwise_equal(
+                                ("streamed_vs_finalize_s_" + p).c_str(),
+                                streamed.dit_weights().get(p + ".weight_scale"),
+                                resident.dit_weights().get(p + ".weight_scale"))) {
+                            return false;
+                        }
+                    }
+                }
+                const Array lat_streamed_auto1 = run_step(streamed);
+                if (!assert_bitwise_equal("streamed_auto1_vs_offline", lat_streamed_auto1, lat_offline)) {
+                    return false;
+                }
+                {
+                    MossRun r_exact(streamed, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
+                                    false, 0, -1.0f, false, false, false, Sampler::euler, true);
+                    if (!r_exact.awaits_exact_weights()) {
+                        return fail("exact run on streamed online convrot must await exact weights");
+                    }
+                    streamed.restore_exact_weights(clone_weights(dense_bf16));
+                    if (!streamed.has_exact_dit_weights()
+                        || !streamed.online_convrot_capable()
+                        || streamed.online_convrot_active()) {
+                        return fail("streamed restore_exact_weights state mismatch");
+                    }
+                    (void)r_exact.advance(num_layers);
+                    Array lat_streamed_exact = r_exact.latent();
+                    mx::eval(lat_streamed_exact);
+                    if (!assert_bitwise_equal("streamed_exact_vs_ref", lat_streamed_exact, lat_exact_ref)) {
+                        return false;
+                    }
+                }
+                const Array lat_streamed_auto2 = run_step(streamed);
+                if (!streamed.online_convrot_active()
+                    || !assert_bitwise_equal("streamed_auto2_vs_auto1", lat_streamed_auto2, lat_streamed_auto1)) {
+                    return false;
+                }
+
+                // Direct quantize_dit_blocks_to_convrot_in_place (CLI path) must also reject malformed qkv width.
+                {
+                    Weights bad_qkv = clone_weights(dense_bf16);
+                    bad_qkv.tensors.insert_or_assign(
+                        "layers.0.proj.qkv.weight",
+                        mx::zeros({4 * cfg.hidden, cfg.hidden}, mx::bfloat16));
+                    bool threw = false;
+                    try {
+                        quantize_dit_blocks_to_convrot_in_place(bad_qkv, cfg);
+                    } catch (const std::exception&) {
+                        threw = true;
+                    }
+                    if (!threw) {
+                        return fail("quantize_dit_blocks_to_convrot_in_place must reject malformed qkv output width");
+                    }
+                }
+                // Finalize must reject malformed block output width and orphaned out-of-range layer keys.
+                {
+                    Weights bad_qkv = clone_weights(dense_bf16);
+                    bad_qkv.tensors.insert_or_assign(
+                        "layers.0.proj.qkv.weight",
+                        mx::zeros({4 * cfg.hidden, cfg.hidden}, mx::bfloat16));
+                    bool threw = false;
+                    try {
+                        (void)make_streaming(bad_qkv, auto_opts, true);
+                    } catch (const std::exception&) {
+                        threw = true;
+                    }
+                    if (!threw) {
+                        return fail("streaming finalize must reject malformed qkv output width");
+                    }
+                }
+                {
+                    Weights orphan_layer = clone_weights(dense_bf16);
+                    auto moved = orphan_layer.tensors.at("layers.0.proj.ffn_up_gate.weight");
+                    orphan_layer.tensors.erase("layers.0.proj.ffn_up_gate.weight");
+                    orphan_layer.tensors.insert_or_assign("layers.2.proj.ffn_up_gate.weight", moved);
+                    bool threw = false;
+                    try {
+                        (void)make_streaming(orphan_layer, auto_opts, true);
+                    } catch (const std::exception&) {
+                        threw = true;
+                    }
+                    if (!threw) {
+                        return fail("streaming finalize must reject orphaned out-of-range layer block key");
+                    }
+                }
             }
         }
     }

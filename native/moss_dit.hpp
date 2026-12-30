@@ -275,6 +275,7 @@ public:
 
     void set_vae_weights(Weights vae_weights);
     void release_dit_weights();
+    bool enable_streaming_online_convrot();
     void insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes);
     void compute_config();
     void finalize_dit_weights(bool use_d1c, bool timing);
@@ -317,6 +318,9 @@ private:
     bool supports_bf16_;
     bool online_convrot_capable_ = false;
     bool online_convrot_active_ = false;
+    bool streaming_online_convrot_ = false;
+    size_t streaming_convrot_blocks_ = 0;
+    double streaming_convrot_seconds_ = 0.0;
     bool lora_tx_active_ = false;
     size_t active_exact_replays_ = 0;
     void clear_online_convrot_metadata(Weights& target) const;
