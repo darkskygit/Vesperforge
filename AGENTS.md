@@ -87,7 +87,7 @@ The complete manual lives in `docs/`. Read the relevant section before changing 
 - Serve concurrent streams with ragged cohort prefill and batched decode. Never fall back to serial queues. Never turn
   off MTP to make batching work.
 - Batched decode reads each weight once for all ready lanes (`native/row_exact_qmv.hpp`). On exact routes it keeps
-  each row's reduction order, so `W > 1` matches `W = 1` at `0 ULP`. Batched MTP verifies `2W` base rows in one trunk pass. Flash-Next and Qwen4 can add copy rows up to 16 total rows.
+  each row's reduction order, so `W > 1` matches `W = 1` at `0 ULP`. Batched MTP verifies `2W` rows in one trunk pass.
 - On NAX GPUs, Qwen3.8-27B and Inkling-2 can use BF16 decode attention for one to four greedy lanes at any
   context length within FP32 reference tolerance. Exact, sampled and constrained lanes keep the bit-exact path.
 - Build every custom kernel in `native/` with `vf::metal_kernel` (`native/metal_kernel.hpp`), never

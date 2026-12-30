@@ -1062,139 +1062,6 @@ void check_trunk(const vf::Session& a, const vf::Session& b) {
     }
 }
 
-void run_batch_copy_draft(const Geo& g) {
-    constexpr int width = 4;
-    constexpr int max_rows = vf::flash_mtp::max_verify_rows;
-    struct Case {
-        const char* name;
-        std::array<int, width> levels, verify, reject;
-        bool enabled = true;
-        bool sparse_boundary = false;
-    };
-    const Case cases[] = {
-        {"mixed eight and four", {8, 4, 0, 0}, {8, 4, 2, 2}, {}},
-        {"mixed six", {0, 6, 0, 0}, {2, 6, 2, 2}, {}, true, true},
-        {"all hit", {4, 4, 4, 4}, {4, 4, 4, 4}, {}},
-        {"all hit over budget", {8, 8, 8, 8}, {8, 4, 2, 2}, {}},
-        {"reject first and middle", {4, 6, 0, 0}, {4, 6, 2, 2}, {1, 3, 0, 0}},
-        {"disabled", {8, 8, 8, 8}, {2, 2, 2, 2}, {}, false},
-    };
-    mx::set_cache_limit(size_t{512} << 20);
-    auto* handle = make_model(g, true);
-    const auto* previous = std::getenv("VESPERFORGE_COPY_DRAFT");
-    const std::optional<std::string> copy_setting = previous ? std::make_optional(std::string(previous)) : std::nullopt;
-    using SessionPtr = std::unique_ptr<vf::Session, decltype(&vf_text_session_free)>;
-    const auto session = [&](int capacity, bool mtp) {
-        void* raw = nullptr;
-        ok(vf_text_session_new_bounded(handle, capacity, &raw, error_buffer, sizeof(error_buffer)), "session");
-        SessionPtr result(static_cast<vf::Session*>(raw), vf_text_session_free);
-        if (mtp) {
-            ok(vf_text_mtp_enable(result.get(), error_buffer, sizeof(error_buffer)), "mtp enable");
-        }
-        return result;
-    };
-
-    std::vector<float> logits(vf::vocabulary), batch_logits(vf::vocabulary);
-    for (const auto& c : cases) {
-        setenv("VESPERFORGE_COPY_DRAFT", c.enabled ? "1" : "0", 1);
-        std::vector<SessionPtr> plain, batch;
-        std::array<vf::MtpLane, width> lanes{};
-        std::array<vf::MtpStep, width> results{};
-        std::array<std::array<float, max_rows>, width> probabilities{};
-        std::array<std::array<uint32_t, max_rows + 1>, width> greedy{};
-        std::array<int64_t, width> history_lengths{};
-        for (int n = 0; n < width; ++n) {
-            const int ctx = c.sparse_boundary ? vf::flash_mtp::pair_dense_limit - 1 - n : 19 + n;
-            const int capacity = ctx + max_rows + 2;
-            const auto tokens = prompt(ctx, 443 + n);
-            // Generate the reference continuation without an MTP head and keep a second plain
-            // session at the verification frontier for the state and next-logits comparison.
-            auto reference = session(capacity, false);
-            greedy[n][0] = prefill(reference.get(), tokens, logits);
-            for (int r = 0; r < max_rows; ++r) {
-                greedy[n][r + 1] = decode(reference.get(), greedy[n][r], ctx + r, logits);
-            }
-            plain.push_back(session(capacity, false));
-            batch.push_back(session(capacity, true));
-            CHECK(prefill(plain.back().get(), tokens, logits) == greedy[n][0] &&
-                  prefill(batch.back().get(), tokens, logits) == greedy[n][0], "%s: seed lane %d", c.name, n);
-            uint32_t draft = 0;
-            ok(vf_text_mtp_draft(batch.back().get(), greedy[n][0], &draft, error_buffer, sizeof(error_buffer)),
-               "draft");
-
-            auto proposed = greedy[n];
-            if (c.reject[n] > 0) {
-                auto& wrong = proposed[c.reject[n]];
-                wrong = (wrong + 1) % vf::vocabulary;
-                if (batch.back()->stops(wrong)) {
-                    wrong = (wrong + 1) % vf::vocabulary;
-                }
-            }
-            auto& copy = batch.back()->flash_mtp->copy;
-            if (c.levels[n] != 0) {
-                const auto anchor = std::span(tokens).last(vf::flash_mtp::CopyHistory::ngram - 1);
-                std::vector<uint32_t> history(anchor.begin(), anchor.end());
-                history.insert(history.end(), proposed.begin(), proposed.end());
-                history.insert(history.end(), anchor.begin(), anchor.end());
-                copy.rebuild(history);
-                if (c.levels[n] >= 6) copy.settle(4, 4);
-                if (c.levels[n] == 8) copy.settle(6, 6);
-                std::array<uint32_t, max_rows> found{};
-                CHECK(copy.propose(proposed[0], proposed[1], c.levels[n] - 2, found, [&](uint32_t token) {
-                    return batch.back()->stops(token);
-                }) == c.levels[n] - 2, "%s: unarmed history lane %d", c.name, n);
-            } else {
-                copy.reset();
-            }
-            history_lengths[n] = copy.length();
-            lanes[n] = {batch.back().get(), proposed[0], proposed[1], ctx, max_rows};
-            probabilities[n].fill(std::numeric_limits<float>::quiet_NaN());
-        }
-        const int total = std::accumulate(c.verify.begin(), c.verify.end(), 0);
-        const auto hc_before = vf::flash_hc_v2::calls_by_width[total];
-        const auto moe_before = vf::flash_batch_counts.fused_moe_layers_by_width[width];
-        ok(vf_flash_verify_mtp2_batch(lanes.data(), width, results.data(), vf::precision::exact,
-                                     probabilities.front().data(), error_buffer, sizeof(error_buffer)),
-           c.name);
-        CHECK(vf::flash_hc_v2::calls_by_width[total] > hc_before, "%s: fused HC missed %d rows", c.name, total);
-        CHECK(vf::flash_batch_counts.fused_moe_layers_by_width[width] == moe_before + static_cast<uint64_t>(trunk_layers),
-              "%s: fused MoE did not run once per trunk layer", c.name);
-        for (int n = 0; n < width; ++n) {
-            const auto& step = results[n];
-            const auto& head = *batch[n]->flash_mtp;
-            const int committed = c.reject[n] ? c.reject[n] : c.verify[n];
-            CHECK(step.count == static_cast<uint32_t>(committed), "%s: lane %d committed %u, expected %d",
-                  c.name, n, step.count, committed);
-            for (int r = 0; r < max_rows; ++r) {
-                CHECK(std::isfinite(probabilities[n][r]) == (r < c.verify[n]), "%s: lane %d verified row %d",
-                      c.name, n, r);
-            }
-            for (int r = 0; r < committed; ++r) {
-                const int position = lanes[n].position + r;
-                CHECK(step.tokens[r] == greedy[n][r + 1] &&
-                      step.tokens[r] == decode(plain[n].get(), greedy[n][r], position, logits),
-                      "%s: lane %d token %d differs from plain decode", c.name, n, r);
-            }
-            const int expected_level = committed == c.verify[n] && committed > 2 ? std::min(committed + 2, 8) : 4;
-            CHECK(head.copy.level() == expected_level && head.copy.length() == history_lengths[n] + committed,
-                  "%s: lane %d copy history did not settle", c.name, n);
-            CHECK(head.pending_position == lanes[n].position + committed - 1 &&
-                  head.offset() == lanes[n].position + committed && step.draft < vf::vocabulary,
-                  "%s: lane %d head frontier differs", c.name, n);
-            check_trunk(*plain[n], *batch[n]);
-            const int position = lanes[n].position + committed;
-            CHECK(decode(plain[n].get(), greedy[n][committed], position, logits) ==
-                  decode(batch[n].get(), greedy[n][committed], position, batch_logits) &&
-                  std::memcmp(logits.data(), batch_logits.data(), logits.size() * sizeof(float)) == 0,
-                  "%s: lane %d next logits differ from plain decode", c.name, n);
-        }
-        std::printf("   batch copy draft: %s, %d verify rows at 0 ULP\n", c.name, total);
-    }
-    if (copy_setting) setenv("VESPERFORGE_COPY_DRAFT", copy_setting->c_str(), 1);
-    else unsetenv("VESPERFORGE_COPY_DRAFT");
-    vf_text_model_free(handle);
-}
-
 void check_nax_copy_draft(void* handle, const std::vector<uint32_t>& ids, int capacity) {
     if (!mx::metal::is_nax_available()) {
         return;
@@ -3254,7 +3121,6 @@ int main(int argc, char** argv) {
             run_wide_spec(g);
             run_wide_qsa(g);
             run_copy_history();
-            run_batch_copy_draft(g);
             run_copy_draft(g, 15);
             run_copy_draft(g, flash_mtp_sparse_context);
             run_mtp_nonfinite(g, ctx);
@@ -3272,7 +3138,6 @@ int main(int argc, char** argv) {
             run_wide_qsa(g);
         } else if (command == "copy-draft") {
             run_copy_history();
-            run_batch_copy_draft(g);
             run_copy_draft(g, 15);
             run_copy_draft(g, flash_mtp_sparse_context);
         } else if (command == "bench") {

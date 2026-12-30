@@ -19,9 +19,8 @@ inline constexpr int rank_for(int hidden_width) {
     return hidden_width == 2560 ? 320 : hidden_width == 2048 ? 256 : 0;
 }
 inline thread_local uint64_t calls = 0, write_calls = 0;
-inline constexpr int max_rows = 16;
-inline thread_local uint64_t calls_by_width[max_rows + 1]{};
-inline thread_local uint64_t writes_by_width[max_rows + 1]{};
+inline thread_local uint64_t calls_by_width[9]{};
+inline thread_local uint64_t writes_by_width[9]{};
 
 struct ResidualWrite {
     const Array& branch;
@@ -309,7 +308,7 @@ inline std::optional<Result> project(const Weights& w, const std::string& prefix
                                      bool inject, const ResidualWrite* write = nullptr) {
     const auto dtype = x.dtype();
     if (dtype != mx::bfloat16 || x.ndim() != 2 || x.shape(1) % hc != 0 ||
-        x.shape(0) < 1 || x.shape(0) > max_rows) {
+        x.shape(0) < 1 || x.shape(0) > 8) {
         return std::nullopt;
     }
     const int hidden = x.shape(1) / hc;

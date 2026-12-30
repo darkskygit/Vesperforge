@@ -54,7 +54,7 @@ operators preserve the same within-segment ordering as a standalone run.
   RMSNorm at `0 ULP` up to width 8,192.
   Above width 4,096 a first-use BF16 probe checks reduction order.
 
-### Concurrent Decode and Batched MTP
+### Concurrent Decode and `2W`-Row Batched MTP
 - **Cross-lane weight sharing (`row_exact_qmv`)**: Ready lanes (`W = 1..4`) evaluate dense, shared-expert, GDN/KDA, QSA/MLA, and readout projections in one weight pass while preserving per-row reduction order (`0 ULP` vs single-lane decode), with register-tiled BF16 kernels for 4-, 6-, and 8-bit projections at 4, 6, 8, 12, and 16 rows.
 - The scheduler groups rows by precision plan. See [quantitative eligibility
   and parity rules](#4-transactional-state-precision-plans-and-memory-residency)
@@ -65,14 +65,15 @@ operators preserve the same within-segment ordering as a standalone run.
   `dflash_config.target_hidden_reduction`, it must match the target capture. On GPU, the
   five-layer DFlash2 block proposal fuses Q and K RMSNorm with precise NeoX RoPE
   and fuses FP32-compute BF16 SwiGLU at `0 ULP`.
-- **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` base rows in a single trunk pass. On GPU, Qwen3.8-27B MTP fuses embedding and hidden RMSNorm concatenation and reuses fused residual RMSNorm and SwiGLU at `0 ULP`, while Flash-Next, Qwen4-35B-A3B, and Qwen3.8-27B shortlist drafting share a two-pass GPU argmax kernel at `0 ULP`:
+- **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` rows in a single trunk pass. On GPU, Qwen3.8-27B MTP fuses embedding and hidden RMSNorm concatenation and reuses fused residual RMSNorm and SwiGLU at `0 ULP`, while Flash-Next, Qwen4-35B-A3B, and Qwen3.8-27B shortlist drafting share a two-pass GPU argmax kernel at `0 ULP`:
   - Flash-Next and Qwen4 can load a standalone GGUF MTP head. Its layer,
     required weights and geometry must match the trunk. The converted weight
     cache and disk snapshots bind the external head's path and file digest.
   - `flash_batch_qsa` shares block selection and indexed attention for both
     plain and speculative rows. GLM batches hyper-connection, KDA and MLA
     work while keeping recurrent state per lane.
-  - Each Flash-Next or Qwen4 lane can extend its draft pair with copy rows from committed history, up to 16 total rows across a batch.
+  - A lone Flash-Next or Qwen4 lane may extend its draft pair with copy rows
+    from committed history. It verifies all rows against the same target path.
   - The affine Qwen draft readout can limit its vocabulary using a per-session
     tier. Its verifier always reads the full vocabulary.
   - Rejected drafts roll back without copying KV caches. GDN keeps compact

@@ -1608,7 +1608,6 @@ inline RowQueries row_queries(const Weights& weights, const std::string& prefix,
 // Most trunk rows one verification step checks: the row-exact QMV, fused MoE, HC-v2 and
 // GDN multistep kernels all serve up to eight rows of one sequence.
 inline constexpr int max_verify_rows = 8;
-inline constexpr int max_batch_verify_rows = 16;
 
 // The cache updates and query preparation of `rows` consecutive verify rows of one
 // sequence, before their attention.
