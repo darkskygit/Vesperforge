@@ -9,8 +9,8 @@
         "1": {
           "512×512": {
             "metrics": {
-              "seconds": 21.913627084,
-              "memory": 9.323014758527279
+              "seconds": 21.536262792,
+              "memory": 8.619004681706429
             },
             "status": "ok",
             "engineVersion": "0.0.81",
@@ -22,15 +22,15 @@
               "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 22.31170062487945,
-              "measuredAt": "2026-12-30T20:19:52.478918Z",
-              "cellDigest": "7c6146795a607fdbd564e4e55b8dce16f3f6f52420057681940bc228c4067e42"
+              "wallSeconds": 21.928061333019286,
+              "measuredAt": "2026-12-30T21:57:20.209068Z",
+              "cellDigest": "b908ec23ad32969b86add45f7e2ee87d763a7aff0f314f6074d4065a7843fab2"
             }
           },
           "768×768": {
             "metrics": {
-              "seconds": 47.257917791,
-              "memory": 9.32603581994772
+              "seconds": 28.214061375,
+              "memory": 8.59793222695589
             },
             "status": "ok",
             "engineVersion": "0.0.81",
@@ -42,15 +42,15 @@
               "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 47.68618804193102,
-              "measuredAt": "2026-12-30T20:21:58.825274Z",
-              "cellDigest": "5abedacaf20179aad7f167ce64c2524a90cffc85f0c2a3136d5e362f1c587814"
+              "wallSeconds": 28.419531374936923,
+              "measuredAt": "2026-12-30T21:57:48.691345Z",
+              "cellDigest": "e5b9ec69be7a1773f5a24d41f63d16900ceae5065f6b940d343fb46a48257efc"
             }
           },
           "1024×1024": {
             "metrics": {
-              "seconds": 82.387719375,
-              "memory": 9.311509519815445
+              "seconds": 47.380473917,
+              "memory": 8.600114300847054
             },
             "status": "ok",
             "engineVersion": "0.0.81",
@@ -62,15 +62,15 @@
               "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 82.92725520790555,
-              "measuredAt": "2026-12-30T20:23:21.821195Z",
-              "cellDigest": "693e5984e634122ff1c3bd935b4c4837fe64244a6d60f8c19bcd59af2def846e"
+              "wallSeconds": 47.77738416707143,
+              "measuredAt": "2026-12-30T21:58:36.498163Z",
+              "cellDigest": "1b1303dab6ae42e474b21ce7e1f71fefb7a673bc31aa9e5caab09e58f8ea088d"
             }
           },
           "1536×1536": {
             "metrics": {
-              "seconds": 224.201306625,
-              "memory": 9.325059302151203
+              "seconds": 120.041700667,
+              "memory": 8.600480489432812
             },
             "status": "ok",
             "engineVersion": "0.0.81",
@@ -82,15 +82,15 @@
               "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 224.63666295818985,
-              "measuredAt": "2026-12-30T20:27:06.532283Z",
-              "cellDigest": "758fc0ef8e49ca51a8deece4025b44915d893118501b6d3c1c7a56dbc34f7be6"
+              "wallSeconds": 120.580078125,
+              "measuredAt": "2026-12-30T22:00:37.143451Z",
+              "cellDigest": "dfb9fc3253464da8f0bca92b5a62cfe923aa97716f2683a8ec603445515229c9"
             }
           },
           "2048×2048": {
             "metrics": {
-              "seconds": 443.15327,
-              "memory": 9.580079108476639
+              "seconds": 260.169268541,
+              "memory": 8.603364422917366
             },
             "status": "ok",
             "engineVersion": "0.0.81",
@@ -102,9 +102,9 @@
               "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 443.3658377081156,
-              "measuredAt": "2026-12-30T20:34:29.957804Z",
-              "cellDigest": "e7e3695f2124d3b125d39c03a1ada2ef4f1330abc5d4fbc1b7d3d8f3ca2e51a8"
+              "wallSeconds": 260.7086071658414,
+              "measuredAt": "2026-12-30T22:04:57.915966Z",
+              "cellDigest": "0cc70ba373475db13145bf50e47e5d1a9ae978f8567b781e27a89d4f912c635c"
             }
           }
         }
