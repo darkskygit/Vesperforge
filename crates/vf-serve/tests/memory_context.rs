@@ -456,6 +456,7 @@ mod admission {
         }
         // A lane runs: active text lanes still respect cooldown, and once cooldown expires L0a fires.
         let first = grant(&engine.tick(600, RESERVE + 8 * MIB, 0));
+        assert!(engine.activate_grant(first, 600, 600));
         take(&calls);
         let (_, actions) = engine.enqueue(request(601), 601, RESERVE).unwrap();
         assert_eq!(admitted(&actions), 0);
