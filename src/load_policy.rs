@@ -3728,4 +3728,46 @@ mod tests {
         assert_eq!(with_draft.resident_bytes, plain_budget.resident_bytes + draft_reserve);
         assert_eq!(with_draft.peak_bytes, plain_budget.peak_bytes + draft_reserve);
     }
+
+    #[test]
+    fn inkling2_chunked_mtp_fold_keeps_load_reserve_bounded() {
+        let manifest = Inkling2Manifest::synthetic_for_budget_test(18_889_358_496, 635_795_744);
+        let expected_fold_load =
+            (8192 * 2304 + 2304 * 257 + 8192 * 256) * 4 + 8192 * 2304 * 2 + 8192 * (256 * 2 + 4);
+        assert_eq!(manifest.mtp_fold_load_bytes(), expected_fold_load);
+        assert!(expected_fold_load < 130 * (1 << 20));
+
+        // 32 GiB host (24 GiB wired cap): startup admits MTP, while 200K remains inference-bounded.
+        let limits_32g = [32 * GIB, 32 * GIB, 1, 0];
+        let cache_32g = text_cache_limit_for_host(32 * GIB);
+        let (wired_32g, budget_0) = plan_inkling2_wired(
+            &manifest, limits_32g, 1, true, 0, None, cache_32g,
+        )
+        .unwrap();
+        assert!(budget_0.with_mtp);
+        assert!(budget_0.peak_bytes <= wired_32g);
+        assert!(plan_inkling2_wired(
+            &manifest, limits_32g, 1, true, 200_000, None, cache_32g,
+        )
+        .is_err());
+
+        // 48 GiB host at 200K context admits MTP cleanly.
+        let limits_48g = [48 * GIB, 48 * GIB, 1, 0];
+        let cache_48g = text_cache_limit_for_host(48 * GIB);
+        let (wired_48g, budget_200k) = plan_inkling2_wired(
+            &manifest, limits_48g, 1, true, 200_000, None, cache_48g,
+        )
+        .unwrap();
+        assert!(budget_200k.with_mtp);
+        assert!(budget_200k.peak_bytes <= wired_48g);
+
+        // At zero context with zero scratch, chunked fold load no longer spikes peak above KV rings.
+        let zero_ctx = manifest
+            .memory_budget(0, 1, true, Inkling2Scratch::default())
+            .unwrap();
+        assert_eq!(
+            zero_ctx.peak_bytes,
+            zero_ctx.resident_bytes + zero_ctx.kv_bytes + zero_ctx.sconv_bytes
+        );
+    }
 }

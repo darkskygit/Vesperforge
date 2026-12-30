@@ -108,9 +108,27 @@ fn inkling2_inspects_and_streams_mixed_checkpoint_with_optional_mtp() {
     assert_eq!(text_budget.kv_bytes, (40 * 1040 + 8 * cap as u64) * 4096);
     assert_eq!(text_budget.sconv_bytes, 1_916_928);
     let draft_load = manifest.memory_budget(0, 1, true, no_scratch).unwrap();
+    let expected_fold_load =
+        (8192 * 2304 + 2304 * 257 + 8192 * 256) * 4 + 8192 * 2304 * 2 + 8192 * (256 * 2 + 4);
+    assert_eq!(manifest.mtp_fold_load_bytes(), expected_fold_load);
     assert_eq!(
         draft_load.peak_bytes,
-        draft_load.resident_bytes + (200058 * 2304 + 2304 * 257 + 200058 * 256) * 4
+        draft_load.resident_bytes + (draft_load.kv_bytes + draft_load.sconv_bytes).max(expected_fold_load)
+    );
+    let load_dominated = manifest
+        .memory_budget(
+            0,
+            1,
+            true,
+            Inkling2Scratch {
+                load_bytes: GIB,
+                inference_bytes: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        load_dominated.peak_bytes,
+        load_dominated.resident_bytes + expected_fold_load + GIB
     );
     let paged = manifest.memory_budget(4097, 2, true, no_scratch).unwrap();
     assert_eq!(paged.kv_bytes, 2 * (42 * 1040 + 8 * 8192 + 16_400) * 4096);

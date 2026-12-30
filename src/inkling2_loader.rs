@@ -23,6 +23,7 @@ const MTP_SHARD: &str = "mtp.safetensors";
 const NVFP4_LAYERS: usize = 20;
 const KV_PAGE_ROWS: u64 = 4096;
 const SWA_ROLLBACK_ROWS: u64 = 16;
+pub const MTP_FOLD_CHUNK_ROWS: usize = 8192;
 const LOCAL_LAYERS: [usize; 20] = [
     0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22,
 ];
@@ -718,14 +719,51 @@ impl Inkling2Manifest {
             }}"#
         ))
         .unwrap();
+        let mut config = Inkling2Config::from_config(&raw).unwrap();
+        let mtp_shard = (mtp_bytes > 0).then(|| {
+            config.mtp_config = Some(Inkling2MtpConfig {
+                hidden_size: 2304,
+                num_hidden_layers: 3,
+                num_attention_heads: 24,
+                num_key_value_heads: 8,
+                head_dim: 128,
+                intermediate_size: 9216,
+                max_position_embeddings: 1_048_576,
+                torch_dtype: "bfloat16".into(),
+                q_bias: false,
+                o_bias: false,
+                rms_norm_eps: 1e-6,
+                rope_theta: 1_000_000.0,
+                local_layer_ids: vec![0, 2],
+                sliding_window_size: 1024,
+                block_size: 8,
+                markov_rank: 256,
+                markov_head_type: "rnn_hidden".into(),
+                target_layer_ids: vec![5, 23, 41, 48],
+            });
+            Shard {
+                path: PathBuf::new(),
+                identity: FileIdentity {
+                    dev: 0,
+                    ino: 0,
+                    nlink: 0,
+                    size: mtp_bytes,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    ctime_sec: 0,
+                    ctime_nsec: 0,
+                },
+                tensors: Vec::new(),
+            }
+        });
         Self {
-            config: Inkling2Config::from_config(&raw).unwrap(),
+            config,
             skipped_vision_tensors: 0,
             skipped_vision_bytes: 0,
             text_bytes,
             mtp_bytes,
             text_shards: Vec::new(),
-            mtp_shard: None,
+            mtp_shard,
         }
     }
 }
@@ -1020,6 +1058,32 @@ impl Inkling2Manifest {
         self.with_mapped_tensors(with_mtp, |mapped| mapped.stream(push))
     }
 
+    /// Transient device memory required above resident weights while folding the MTP readout
+    /// in `MTP_FOLD_CHUNK_ROWS` row chunks (`native/inkling2_load.hpp`).
+    pub fn mtp_fold_load_bytes(&self) -> u64 {
+        let Some(mtp) = self.config.mtp_config.as_ref().filter(|_| self.has_mtp()) else {
+            return 0;
+        };
+        let text = &self.config.text_config;
+        let vocab = text.unpadded_vocab_size;
+        let hidden = text.hidden_size;
+        let rank = mtp.markov_rank;
+        let folded_resident = (vocab * (rank * 2 + 4)) as u64;
+        let chunk_rows = vocab.min(MTP_FOLD_CHUNK_ROWS);
+        let chunk_fp32 =
+            ((chunk_rows * hidden + hidden * (rank + 1) + chunk_rows * rank) * 4) as u64;
+        if vocab > MTP_FOLD_CHUNK_ROWS {
+            let tail_pad = if vocab % MTP_FOLD_CHUNK_ROWS != 0 {
+                (chunk_rows * hidden * 2 + chunk_rows * (rank * 2 + 4)) as u64
+            } else {
+                0
+            };
+            chunk_fp32.saturating_add(tail_pad).max(folded_resident)
+        } else {
+            chunk_fp32
+        }
+    }
+
     /// Budget the maximum of load and inference peaks. The caller provides bounds for
     /// native load staging and inference workspace for its chosen batch and prefill plan.
     pub fn memory_budget(
@@ -1074,12 +1138,11 @@ impl Inkling2Manifest {
                 return Err("context exceeds the Inkling 2 MTP limit".into());
             }
             let vocab = text.unpadded_vocab_size;
-            let hidden = text.hidden_size;
             let rank = mtp.markov_rank;
             // The folded readout retains BF16 weights and a FP32 bias over valid tokens.
             resident += self.mtp_bytes + (vocab * (rank * 2 + 4)) as u64;
-            // Bound the FP32 input casts and matrix product while evaluating the folded readout.
-            derived_load = ((vocab * hidden + hidden * (rank + 1) + vocab * rank) * 4) as u64;
+            // Bound transient FP32 chunk casts, tail padding, and final chunk concatenation.
+            derived_load = self.mtp_fold_load_bytes();
             local += mtp.local_layer_ids.len() as u64;
             mtp_long += (mtp.num_hidden_layers - mtp.local_layer_ids.len()) as u64;
         }

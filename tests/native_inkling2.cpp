@@ -8303,6 +8303,52 @@ void run_verify_pipe_stage1_bench(const std::string& csv_path) {
     }
 }
 
+void test_mtp_fold_chunked_zero_ulp() {
+    struct Case {
+        int vocab;
+        int hidden;
+        int rank;
+        uint32_t seed;
+    };
+    const std::array<Case, 5> cases = {{
+        {512, 256, 64, 7640},
+        {8192, 256, 64, 7641},
+        {8193, 256, 64, 7642},
+        {16500, 256, 64, 7643},
+        {16500, 2304, 256, 7644},
+    }};
+    for (const auto& c : cases) {
+        std::mt19937 rng(c.seed);
+        Array u = rand_bf16({c.vocab, c.hidden}, rng, 0.5f);
+        Array w = rand_bf16({c.hidden, c.rank}, rng, 0.5f);
+        Array b = rand_bf16({c.hidden}, rng, 0.5f);
+        mx::eval({u, w, b});
+
+        Array u_f32 = mx::astype(u, mx::float32);
+        Array w_f32 = mx::astype(w, mx::float32);
+        Array b_f32 = mx::astype(b, mx::float32);
+        Array ref_w = mx::astype(mx::matmul(u_f32, w_f32), mx::bfloat16);
+        Array ref_b = mx::matmul(u_f32, b_f32);
+        mx::eval({ref_w, ref_b});
+        u_f32 = Array(0.0f);
+        w_f32 = Array(0.0f);
+        b_f32 = Array(0.0f);
+        mx::synchronize();
+        mx::clear_cache();
+
+        auto [got_w, got_b] = fold_mtp_readout(u, w, b, kMtpFoldChunkRows);
+        check(got_w.shape() == mx::Shape{c.vocab, c.rank} && got_w.dtype() == mx::bfloat16,
+              "fold_mtp_readout fold_w shape or dtype mismatch");
+        check(got_b.shape() == mx::Shape{c.vocab} && got_b.dtype() == mx::float32,
+              "fold_mtp_readout fold_b shape or dtype mismatch");
+        check(bits_equal(ref_w, got_w),
+              "fold_mtp_readout fold_w must match unchunked matmul at 0 ULP");
+        check(bits_equal(ref_b, got_b),
+              "fold_mtp_readout fold_b must match unchunked matmul at 0 ULP");
+    }
+    std::cout << "PASS: mtp_fold_chunked_zero_ulp\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -8360,6 +8406,7 @@ int main(int argc, char** argv) {
     test_moe_fast_route_sort_mechanical_gates();
     test_moe_fast_route_mechanical_gates();
     test_cohort_mtp_spans_and_batch_mechanical_gates();
+    test_mtp_fold_chunked_zero_ulp();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

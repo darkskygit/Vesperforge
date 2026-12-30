@@ -380,6 +380,68 @@ struct Inkling2MtpWeights {
     }
 };
 
+inline constexpr int kMtpFoldChunkRows = 8192;
+
+// Fold unembed [vocab, hidden] BF16 with the Markov readout projection in fixed
+// row chunks so large vocabularies avoid materializing a full FP32 copy of unembed.
+// Tail chunks are zero-padded to chunk_rows before matmul and sliced back so every
+// chunk uses the same MLX kernel dispatch and matches unchunked matmul at 0 ULP.
+inline std::pair<Array, Array> fold_mtp_readout(
+    const Array& unembed,
+    const Array& markov_hidden_out_weight,
+    const Array& markov_hidden_out_bias,
+    int chunk_rows = kMtpFoldChunkRows) {
+    Array w_f32 = mx::astype(markov_hidden_out_weight, mx::float32);
+    Array b_f32 = mx::astype(markov_hidden_out_bias, mx::float32);
+    const int vocab = unembed.shape(0);
+    const int hidden = unembed.shape(1);
+    const int rank = markov_hidden_out_weight.shape(1);
+    if (chunk_rows <= 0 || vocab <= chunk_rows) {
+        Array u_f32 = mx::astype(unembed, mx::float32);
+        Array fold_w = mx::astype(mx::matmul(u_f32, w_f32), mx::bfloat16);
+        Array fold_b = mx::matmul(u_f32, b_f32);
+        mx::eval({fold_w, fold_b});
+        return {std::move(fold_w), std::move(fold_b)};
+    }
+    mx::eval({w_f32, b_f32});
+    std::vector<Array> w_chunks;
+    std::vector<Array> b_chunks;
+    w_chunks.reserve(static_cast<size_t>((vocab + chunk_rows - 1) / chunk_rows));
+    b_chunks.reserve(w_chunks.capacity());
+    for (int start = 0; start < vocab; start += chunk_rows) {
+        const int end = std::min(start + chunk_rows, vocab);
+        const int rows = end - start;
+        {
+            Array u_chunk = mx::slice(unembed, {start, 0}, {end, hidden});
+            if (rows < chunk_rows) {
+                u_chunk = mx::pad(u_chunk, {{0, chunk_rows - rows}, {0, 0}});
+            }
+            Array u_chunk_f32 = mx::astype(u_chunk, mx::float32);
+            Array w_chunk = mx::astype(mx::matmul(u_chunk_f32, w_f32), mx::bfloat16);
+            Array b_chunk = mx::matmul(u_chunk_f32, b_f32);
+            if (rows < chunk_rows) {
+                w_chunk = mx::slice(w_chunk, {0, 0}, {rows, rank});
+                b_chunk = mx::slice(b_chunk, {0}, {rows});
+            }
+            mx::eval({w_chunk, b_chunk});
+            w_chunks.push_back(std::move(w_chunk));
+            b_chunks.push_back(std::move(b_chunk));
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    w_f32 = Array(0.0f);
+    b_f32 = Array(0.0f);
+    Array fold_w = mx::concatenate(w_chunks, 0);
+    Array fold_b = mx::concatenate(b_chunks, 0);
+    mx::eval({fold_w, fold_b});
+    w_chunks.clear();
+    b_chunks.clear();
+    mx::synchronize();
+    mx::clear_cache();
+    return {std::move(fold_w), std::move(fold_b)};
+}
+
 struct Inkling2Model {
     Inkling2Config config;
     Array embed;       // [vocab_size, D] BF16
@@ -473,12 +535,11 @@ struct Inkling2Model {
                 throw std::invalid_argument("Inkling 2 MTP fuse weight must be 4 by 4");
             }
             Array fuse_alpha = mx::softmax(mx::astype(mtp->fuse_weight, mx::float32), -1);
-            Array u_f32 = mx::astype(unembed, mx::float32);
-            Array w_f32 = mx::astype(mtp->markov_hidden_out_weight, mx::float32);
-            Array b_f32 = mx::astype(mtp->markov_hidden_out_bias, mx::float32);
-            mtp->fold_w = mx::astype(mx::matmul(u_f32, w_f32), mx::bfloat16);
-            mtp->fold_b = mx::matmul(u_f32, b_f32);
-            mx::eval({mtp->fold_w, mtp->fold_b, fuse_alpha});
+            auto [fold_w, fold_b] = fold_mtp_readout(
+                unembed, mtp->markov_hidden_out_weight, mtp->markov_hidden_out_bias);
+            mtp->fold_w = std::move(fold_w);
+            mtp->fold_b = std::move(fold_b);
+            mx::eval(fuse_alpha);
             std::copy_n(fuse_alpha.data<float>(), mtp->fuse_alpha.size(), mtp->fuse_alpha.begin());
         }
         // This checkpoint loader requires an independent BF16 unembed tensor.
