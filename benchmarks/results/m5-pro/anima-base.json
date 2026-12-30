@@ -68,14 +68,23 @@
             }
           },
           "1536×1536": {
-            "status": "ok",
-            "engineVersion": "0.0.21",
             "metrics": {
-              "seconds": 149.9,
-              "memory": 5.1
+              "seconds": 148.174387583,
+              "memory": 5.080982036888599
             },
+            "status": "ok",
+            "engineVersion": "0.0.81",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 148.6090896659298,
+              "measuredAt": "2026-12-30T16:14:44.259622Z",
+              "cellDigest": "82aacb9dfc4658afcd1232c11ee37a813eab6f0be08e399b85fe35948e200b39"
             }
           },
           "2048×2048": {

@@ -8,14 +8,23 @@
       "streams": {
         "1": {
           "512×512": {
-            "status": "ok",
-            "engineVersion": "0.0.24",
             "metrics": {
-              "seconds": 51.4,
-              "memory": 15.9
+              "seconds": 41.499762333,
+              "memory": 15.869091145694256
             },
+            "status": "ok",
+            "engineVersion": "0.0.81",
+            "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.81",
+              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
+              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 41.775828875019215,
+              "measuredAt": "2026-12-30T16:11:44.504555Z",
+              "cellDigest": "3877ea8d8262297b7fae0c634993fd472362a0442dfe84bdd386b5f063cad4de"
             }
           },
           "768×768": {
