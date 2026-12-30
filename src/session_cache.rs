@@ -230,7 +230,8 @@ impl BlockChain {
         self.abandoned = false;
     }
 
-    pub(crate) fn exported_keys_range(&self, start: usize, end: usize) -> Vec<BlockKey> {
+    /// Return exported block keys in `[start, end)` from the last captured chain.
+    pub fn exported_keys_range(&self, start: usize, end: usize) -> Vec<BlockKey> {
         if start >= end || end > self.last_chain_keys.len() {
             return Vec::new();
         }

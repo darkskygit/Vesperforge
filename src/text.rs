@@ -7904,7 +7904,8 @@ impl<'a> TextSession<'a> {
         self.qsa_paging.is_some()
     }
 
-    pub(crate) fn qsa_promoted_blocks(&self) -> usize {
+    /// Number of 256-token blocks already promoted to disk cold storage for this session.
+    pub fn qsa_promoted_blocks(&self) -> usize {
         self.qsa_paging.as_ref().map_or(0, |paging| paging.promoted_blocks)
     }
 
@@ -7936,7 +7937,9 @@ impl<'a> TextSession<'a> {
         Ok(())
     }
 
-    pub(crate) fn maybe_enable_live_qsa_paging(
+    /// Enable live QSA on-disk paging for a cold prefill when the scope persists cold blocks
+    /// and the memory policy selects paged prefill.
+    pub fn maybe_enable_live_qsa_paging(
         &mut self,
         scope: &CacheScope,
         prompt_tokens: usize,
@@ -7967,7 +7970,7 @@ impl<'a> TextSession<'a> {
 
     /// Flush queued disk blocks, append their durable leases, and promote dirty QSA pages to cold.
     /// Returns `Ok(false)` without mutating state if leasing fails or an active savepoint blocks it.
-    pub(crate) fn promote_qsa_cold(
+    pub fn promote_qsa_cold(
         &mut self,
         scope: &CacheScope,
         at: usize,

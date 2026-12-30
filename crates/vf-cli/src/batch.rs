@@ -740,6 +740,17 @@ struct BatchSnapshot {
     prompt: Vec<u32>,
     cached_tokens: usize,
     ragged: bool,
+    snapshot_restarted: bool,
+}
+
+impl BatchSnapshot {
+    fn begin_restart(&mut self) -> Result<(), &'static str> {
+        if self.snapshot_restarted {
+            return Err("repeated snapshot fault after disabling live QSA paging");
+        }
+        self.snapshot_restarted = true;
+        Ok(())
+    }
 }
 
 impl Lane<'_> {
@@ -763,10 +774,11 @@ impl Lane<'_> {
         Ok(())
     }
 
-    fn restart_prefill(&mut self) -> Result<(), TextError> {
+    fn restart_prefill(&mut self) -> Result<(), String> {
         let snapshot = self.snapshot.as_mut().expect("a paged lane has a snapshot scope");
-        self.session.model().verify_streaming_weights()?;
-        self.session.start_text_prefill(snapshot.prompt.clone())?;
+        snapshot.begin_restart().map_err(str::to_owned)?;
+        self.session.model().verify_streaming_weights().map_err(|err| err.to_string())?;
+        self.session.start_text_prefill(snapshot.prompt.clone()).map_err(|err| err.to_string())?;
         self.session.hold_snapshot_point();
         snapshot.capture.restart();
         snapshot.cached_tokens = 0;
@@ -1209,7 +1221,12 @@ fn admit<'model>(
         if let Some((plan, from_ragged)) = picked
             && let Some(snapshot) = scope.load(&plan)
         {
-            if snapshot.start(&mut session, tokens.clone()).is_ok() {
+            let started = if scope.can_persist_cold_blocks() {
+                snapshot.start_live_paged(&mut session, tokens.clone())
+            } else {
+                snapshot.start(&mut session, tokens.clone())
+            };
+            if started.is_ok() {
                 restored = (snapshot.end, snapshot.canonical_prefix, from_ragged);
             } else {
                 model.verify_streaming_weights().map_err(|err| ("prompt_tokens", err.to_string()))?;
@@ -1217,6 +1234,9 @@ fn admit<'model>(
         }
         if restored.0 == 0 {
             session.start_text_prefill(tokens.clone()).map_err(|err| ("prompt_tokens", err.to_string()))?;
+            session
+                .maybe_enable_live_qsa_paging(scope, tokens.len())
+                .map_err(|err| ("prompt_tokens", err.to_string()))?;
         }
         session.hold_snapshot_point();
         Some(BatchSnapshot {
@@ -1226,6 +1246,7 @@ fn admit<'model>(
             prompt: tokens,
             cached_tokens: restored.0,
             ragged: restored.2,
+            snapshot_restarted: false,
         })
     } else {
         session.start_text_prefill(tokens).map_err(|err| ("prompt_tokens", err.to_string()))?;
@@ -1527,17 +1548,17 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
     /// Restart a failed snapshot from zero or close just the failed lane.
     fn recover_prefill(&mut self, slot: &mut Option<Lane<'model>>, error: TextError) -> CliResult<()> {
         let lane = slot.as_mut().expect("prefilling slot");
-        let error = if error.is_snapshot_fault() && lane.snapshot.is_some() {
+        let message = if error.is_snapshot_fault() && lane.snapshot.is_some() {
             match lane.restart_prefill() {
                 Ok(()) => return Ok(()),
-                Err(error) => error,
+                Err(message) => message,
             }
         } else {
-            error
+            error.to_string()
         };
         let line_no = lane.line_no;
         let lane = slot.take().expect("prefilling slot");
-        self.fail_lane(lane, "prefill", format!("line {line_no}: {error}"))
+        self.fail_lane(lane, "prefill", format!("line {line_no}: {message}"))
     }
 
     /// Keep the session of a lane that finished its prefill until [`Self::release_due`] or the
@@ -6262,4 +6283,22 @@ fn inkling2_dflash2_batch_partition_keeps_w1_serial_and_batches_w2_to_w4() {
         partition_flash_dflash2_batch_slots(vec![0, 1, 2], |slot| slot != 1);
     assert_eq!(batch, vec![0, 2]);
     assert_eq!(fallback, vec![1]);
+}
+
+#[test]
+fn batch_snapshot_restart_is_bounded_to_one_attempt() {
+    let store = vesperforge::context_store::memory::MemoryStore::new(1 << 20);
+    let scope = CacheScope::memory(store);
+    let domain = vesperforge::session_cache::Domain::new([0u8; 32], Vec::new());
+    let mut snapshot = BatchSnapshot {
+        capture: Capture::from_opened(scope, domain.clone(), domain, None, 0, 0),
+        prompt: vec![1, 2, 3],
+        cached_tokens: 0,
+        ragged: false,
+        snapshot_restarted: false,
+    };
+    assert!(snapshot.begin_restart().is_ok());
+    assert!(snapshot.snapshot_restarted);
+    let second = snapshot.begin_restart().unwrap_err();
+    assert!(second.contains("repeated snapshot fault"));
 }

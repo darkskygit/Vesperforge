@@ -2068,6 +2068,14 @@ pub(crate) fn finish_context_cache(
     Ok(())
 }
 
+fn allow_snapshot_fault_restart(snapshot_restarted: &mut bool, is_snapshot_fault: bool) -> bool {
+    if !is_snapshot_fault || *snapshot_restarted {
+        return false;
+    }
+    *snapshot_restarted = true;
+    true
+}
+
 /// Restore the deepest cached prefix of `tokens`, prefill the rest one chunk at a time and
 /// store a snapshot at the start of the last chunk. Return the seed token and the
 /// number of restored tokens.
@@ -2084,7 +2092,12 @@ fn cached_prefill(
     let mut restored = 0;
     session.model().verify_streaming_weights()?;
     if let Some(snapshot) = scope.find(&domain, tokens, &boundaries) {
-        if snapshot.start(session, tokens.to_vec()).is_ok() {
+        let started = if scope.can_persist_cold_blocks() {
+            snapshot.start_live_paged(session, tokens.to_vec())
+        } else {
+            snapshot.start(session, tokens.to_vec())
+        };
+        if started.is_ok() {
             restored = snapshot.end;
         } else {
             session.model().verify_streaming_weights()?;
@@ -2092,17 +2105,37 @@ fn cached_prefill(
     }
     if restored == 0 {
         session.start_text_prefill(tokens.to_vec())?;
+        if scope.can_persist_cold_blocks() {
+            session.maybe_enable_live_qsa_paging(&scope, tokens.len())?;
+        }
     }
     session.hold_snapshot_point();
     let mut chain = vesperforge::session_cache::BlockChain::default();
+    let mut snapshot_restarted = false;
     loop {
         vesperforge::signal::check()?;
+        let boundary = session.snapshot_boundary().map(|(at, _)| at);
         let step = scope.capture_with_chain(&domain, &mut chain, session, tokens)
-            .and_then(|_| session.prefill_step_sampled(sampling, None));
+            .and_then(|_| {
+                if let Some(at) = boundary
+                    && session.has_qsa_paging()
+                    && at.is_multiple_of(vesperforge::text::SNAPSHOT_BLOCK)
+                {
+                    let promoted = session.qsa_promoted_blocks();
+                    let target = at / vesperforge::text::SNAPSHOT_BLOCK;
+                    if target > promoted {
+                        let keys = chain.exported_keys_range(promoted, target);
+                        if keys.len() == target - promoted {
+                            let _ = session.promote_qsa_cold(&scope, at, &keys)?;
+                        }
+                    }
+                }
+                session.prefill_step_sampled(sampling, None)
+            });
         match step {
             Ok(Some(token)) => return Ok((token, restored)),
             Ok(None) => {}
-            Err(error) if restored > 0 && error.is_snapshot_fault() => {
+            Err(error) if allow_snapshot_fault_restart(&mut snapshot_restarted, error.is_snapshot_fault()) => {
                 session.model().verify_streaming_weights()?;
                 session.start_text_prefill(tokens.to_vec())?;
                 session.hold_snapshot_point();
@@ -3610,5 +3643,16 @@ mod prompt_decoder_tests {
 
         assert_eq!(decoder.next(&mut session, 17, 3).unwrap(), 19);
         assert_eq!(session.calls.last(), Some(&"decode_greedy"));
+    }
+
+    #[test]
+    fn prompt_snapshot_fault_restart_handles_zero_restored_once_then_fails() {
+        let mut restarted = false;
+
+        assert!(!allow_snapshot_fault_restart(&mut restarted, false));
+        assert!(!restarted);
+        assert!(allow_snapshot_fault_restart(&mut restarted, true));
+        assert!(restarted);
+        assert!(!allow_snapshot_fault_restart(&mut restarted, true));
     }
 }
