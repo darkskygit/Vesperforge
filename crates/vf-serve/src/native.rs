@@ -637,11 +637,12 @@ impl crate::coordinator::ShardLoader for NativeTextLoader {
 impl crate::coordinator::ModelLoader for NativeMultiText {
     fn refresh_spec(&self, spec: &mut ModelSpec, budget: &DualGateBudget) -> Result<()> {
         let current = self.get(&spec.id).ok_or_else(unavailable)?;
-        let mut next = NativeText::load_with_limits(
+        let mut next = NativeText::load_with_cache_limit(
             current.config.clone(),
             Some(budget.policy_cap_bytes),
             Some(budget.metal_cap_bytes),
             self.max_active_lanes,
+            self.cache_limit,
         )?;
         if spec
             .disk_fingerprint
@@ -936,7 +937,17 @@ impl NativeText {
         metal_cap_bytes: Option<u64>,
         lanes: usize,
     ) -> Result<Self> {
-        Self::load_with_host(config, policy_cap_bytes, metal_cap_bytes, lanes, vesperforge::bench_memory::wired_limits)
+        Self::load_with_cache_limit(config, policy_cap_bytes, metal_cap_bytes, lanes, None)
+    }
+
+    pub(crate) fn load_with_cache_limit(
+        config: TextModelConfig, policy_cap_bytes: Option<u64>, metal_cap_bytes: Option<u64>,
+        lanes: usize, mlx_cache_limit_bytes: Option<u64>,
+    ) -> Result<Self> {
+        Self::load_with_host(
+            config, policy_cap_bytes, metal_cap_bytes, lanes, mlx_cache_limit_bytes,
+            vesperforge::bench_memory::wired_limits,
+        )
     }
 
     fn load_with_host(
@@ -944,6 +955,7 @@ impl NativeText {
         policy_cap_bytes: Option<u64>,
         metal_cap_bytes: Option<u64>,
         lanes: usize,
+        mlx_cache_limit_bytes: Option<u64>,
         hardware_limits: impl Fn() -> Option<[u64; 4]>,
     ) -> Result<Self> {
         if config.id.is_empty()
@@ -956,6 +968,10 @@ impl NativeText {
                 "A model ID, nonzero lane estimates and a lane reserve of two or more tokens are required",
             ));
         }
+        // Registry admission uses configured and device caps. Device load checks live headroom.
+        let static_limits = |[recommended, _, _, override_limit]: [u64; 4]| {
+            [recommended, u64::MAX, 1, override_limit]
+        };
         let target = match config.convert_target.as_deref() {
             None => vesperforge::quant_convert::Target::Auto,
             Some(target) => target
@@ -1133,7 +1149,8 @@ impl NativeText {
                 matches!(policy.load, load_policy::ModelLoad::Mtp),
                 limits,
                 cap,
-                policy.cache_limit_bytes.unwrap_or(load_policy::TEXT_CACHE_LIMIT_BYTES),
+                load_policy::resolve_serve_cache_limit(&kind, mlx_cache_limit_bytes, &policy)
+                    .unwrap_or(load_policy::TEXT_CACHE_LIMIT_BYTES),
             )
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))
         }).transpose()?;
@@ -1196,7 +1213,7 @@ impl NativeText {
                 load_policy::select_deepseek41_dspark_with_vision(
                     &mut manifest,
                     deepseek_vision_bytes,
-                    hardware_limits(),
+                    hardware_limits().map(static_limits),
                     streams,
                     policy_cap_bytes.map(|cap| cap - shared_cone),
                     metal_cap_bytes,
@@ -1245,7 +1262,7 @@ impl NativeText {
         let mut planned_mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, policy.load, gguf.as_ref());
         let mut direct_conversion = false;
         let checkpoint_bytes = if let Some(budget) = inkling2_budget {
-            budget.resident_bytes
+            budget.resident_bytes + if budget.streamed_embedding { inkling2.as_ref().unwrap().embed_table_bytes() } else { 0 }
         } else {
             (if ernie55.is_some() {
                 load_policy::ernie55_weight_bytes(ernie55_mtp)
@@ -1301,8 +1318,13 @@ impl NativeText {
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
-        let streamable_table_bytes = if direct_conversion || deepseek.is_some() || bailing.is_some() || inkling2.is_some() || ernie55.is_some() {
+        let specialized_embed = deepseek.as_ref().map(|m| m.embed_table_bytes())
+            .or_else(|| inkling2.as_ref().map(|m| m.embed_table_bytes()))
+            .or_else(|| ernie55.as_ref().map(|_| load_policy::ERNIE55_EMBED_BYTES));
+        let streamable_table_bytes = if direct_conversion || bailing.is_some() {
             0
+        } else if let Some(bytes) = specialized_embed {
+            load_policy::eligible_embed_bytes(bytes)
         } else {
             vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes)
         };
@@ -1366,6 +1388,7 @@ impl NativeText {
         }).transpose()?;
         let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
         let limits = hardware_limits();
+        let limits = if specialized_embed.is_some() { limits.map(static_limits) } else { limits };
         let effective_cap = match (metal_cap_bytes, policy_cap_bytes) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1381,22 +1404,47 @@ impl NativeText {
             (wired, Some(cap)) => wired.min(cap),
             (wired, None) => wired,
         };
-        let startup_weights = load_policy::startup_resident_weight_bytes(
-            checkpoint_bytes, streamable_table_bytes, streams, limits, startup_wired,
-        );
-        let host_cache_bytes = if let Some(manifest) = &deepseek {
-            load_policy::deepseek41_engram_cache_bytes(manifest)
-        } else if streamable_table_bytes > 0 && kind.glm {
-            load_policy::glm_cache_limit_bytes() as u64
-        } else if streamable_table_bytes > 0 {
-            vesperforge::text::streamable_table_budget(
-                &checkpoint, host, planned_wired, checkpoint_bytes,
-            ).1
-        } else {
-            0
-        };
+        let engram_cache = deepseek.as_ref().map_or(0, load_policy::deepseek41_engram_cache_bytes);
         let deepseek41_step_surplus_bytes = deepseek41_lane_memory
             .map_or(0, |memory| memory.wide_step_surplus_bytes());
+        let mut startup_weights = load_policy::startup_resident_weight_bytes(
+            checkpoint_bytes, streamable_table_bytes, streams, limits, startup_wired,
+        );
+        let mut startup_streamed_tables = startup_weights < checkpoint_bytes;
+        if let Some(budget) = inkling2_budget {
+            startup_streamed_tables = budget.streamed_embedding;
+        } else if effective_cap.is_some() && (deepseek.is_some() || ernie55.is_some()) {
+            let limits = limits.ok_or_else(unavailable)?;
+            let (_, stream) = if let Some(manifest) = &deepseek {
+                let peak = checkpoint_bytes.saturating_add(engram_cache)
+                    .saturating_add(deepseek41_shared_cone_bytes).saturating_add(deepseek41_step_surplus_bytes);
+                let force = policy_cap_bytes.is_some_and(|cap| peak > cap);
+                let plan = load_policy::plan_deepseek41_embedding(
+                    manifest, vision_cold_bytes, limits, streams, metal_cap_bytes, force,
+                );
+                if let Ok((_, streamed)) = plan
+                    && streamed && policy_cap_bytes.is_some_and(|cap|
+                        peak.saturating_sub(streamable_table_bytes)
+                            .saturating_add(load_policy::embed_cache_limit_bytes() as u64) > cap)
+                {
+                    return Err(Fault::new("invalid_config", "DeepSeek checkpoint exceeds the memory policy cap"));
+                }
+                plan
+            } else {
+                load_policy::plan_ernie55_embedding(ernie55_mtp, 0, streams, limits, effective_cap, false)
+            }.map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            startup_streamed_tables = stream;
+            startup_weights = checkpoint_bytes - if stream { streamable_table_bytes } else { 0 };
+        }
+        let host_cache_bytes = engram_cache + if streamable_table_bytes == 0 {
+                0
+            } else if specialized_embed.is_some() {
+                load_policy::embed_cache_limit_bytes() as u64
+            } else if kind.glm {
+                load_policy::glm_cache_limit_bytes() as u64
+            } else {
+                vesperforge::text::streamable_table_budget(&checkpoint, host, planned_wired, checkpoint_bytes).1
+            };
         let startup_memory = if let Some(budget) = inkling2_budget {
             Memory { wired: budget.resident_bytes, peak: budget.peak_bytes }
         } else if let Some(manifest) = &bailing {
@@ -1405,7 +1453,7 @@ impl NativeText {
                 peak: manifest.load_peak_bytes().saturating_add(vision_cold_bytes),
             }
         } else {
-            let cache = if startup_weights < checkpoint_bytes || deepseek.is_some() { host_cache_bytes } else { 0 };
+            let cache = if startup_streamed_tables { host_cache_bytes } else { engram_cache };
             let wired = startup_weights.saturating_add(deepseek41_shared_cone_bytes);
             Memory { wired, peak: wired.saturating_add(cache) }
         };
@@ -1446,7 +1494,7 @@ impl NativeText {
             policy_cap_bytes,
             metal_cap_bytes,
             startup_wired_cap: (startup_wired > 0).then_some(startup_wired),
-            startup_streamed_tables: startup_weights < checkpoint_bytes,
+            startup_streamed_tables,
             checkpoint_bytes,
             vision_cold_bytes,
             startup_memory,
@@ -1598,19 +1646,24 @@ impl NativeText {
         let deepseek41 = self.deepseek41_lane_memory.is_some();
         let streams = self.resolved_device_streams(lanes);
         let pre_load_limits = vesperforge::bench_memory::wired_limits();
+        let cache_limit = load_policy::resolve_serve_cache_limit(&checkpoint, cache_limit, &policy);
+        let inkling_cache_limit = cache_limit.unwrap_or(load_policy::TEXT_CACHE_LIMIT_BYTES);
         let mut inkling2_live_mtp = self.inkling2_mtp;
+        let mut force_stream_tables = self.startup_streamed_tables;
         let planned_wired = if checkpoint.ernie55 {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
             let with_dspark = matches!(policy.load, load_policy::ModelLoad::Mtp)
                 && load_policy::ernie55_mtp_enabled();
-            let wired = load_policy::plan_ernie55_wired(
+            let (wired, streamed) = load_policy::plan_ernie55_embedding(
                 with_dspark,
                 0,
                 streams,
                 limits,
-                wired_limit,
+                self.draft_head_cap_bytes(wired_limit),
+                force_stream_tables,
             )
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            force_stream_tables = streamed;
             Some(wired)
         } else if checkpoint.inkling2 {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
@@ -1634,12 +1687,13 @@ impl NativeText {
                 streams,
                 self.inkling2_mtp == Some(true) && self.draft.is_none(),
                 0,
-                wired_limit,
-                load_policy::resolve_serve_cache_limit(&checkpoint, cache_limit, &policy)
-                    .unwrap_or(load_policy::TEXT_CACHE_LIMIT_BYTES),
+                self.draft_head_cap_bytes(wired_limit),
+                inkling_cache_limit,
+                force_stream_tables,
             )
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
             inkling2_live_mtp = Some(budget.with_mtp);
+            force_stream_tables = budget.streamed_embedding;
             Some(wired)
         } else if checkpoint.bailing {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
@@ -1668,31 +1722,16 @@ impl NativeText {
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
             Some(wired)
         } else if deepseek41 {
-            match wired_limit {
-                Some(limit) => Some(limit),
-                None => {
-                    let limits = pre_load_limits.ok_or_else(unavailable)?;
-                    let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(
-                        &self.checkpoint,
-                        self.deepseek41_dspark,
-                    )
-                    .map_err(|_| unavailable())?;
-                    let deepseek_vision_bytes = self
-                        .vision_spec
-                        .as_ref()
-                        .filter(|spec| spec.flavor() == VisionFlavor::DeepSeek41)
-                        .map_or(0, |_| manifest.vision_bytes());
-                    let wired = load_policy::plan_deepseek41_wired_with_vision(
-                        &manifest,
-                        deepseek_vision_bytes,
-                        limits,
-                        streams,
-                        false,
-                    )
-                    .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
-                    Some(wired)
-                }
-            }
+            let limits = pre_load_limits.ok_or_else(unavailable)?;
+            let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(
+                &self.checkpoint, self.deepseek41_dspark,
+            ).map_err(|_| unavailable())?;
+            let (wired, streamed) = load_policy::plan_deepseek41_embedding(
+                &manifest, self.vision_cold_bytes, limits, streams,
+                wired_limit.into_iter().chain(self.metal_cap_bytes).min(), force_stream_tables,
+            ).map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            force_stream_tables = streamed;
+            Some(wired)
         } else {
             let auto_wired = pre_load_limits.and_then(|limits| {
                 let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
@@ -1709,7 +1748,6 @@ impl NativeText {
                 .chain(self.metal_cap_bytes)
                 .min()
         };
-        let cache_limit = load_policy::resolve_serve_cache_limit(&checkpoint, cache_limit, &policy);
         let arbiter = vesperforge::governor::WiredLimitArbiter::global();
         let slot = arbiter
             .acquire_slot(vesperforge::governor::WiredDemand {
@@ -1728,14 +1766,17 @@ impl NativeText {
                     &self.checkpoint,
                     streams,
                     with_mtp,
-                    wired_limit,
+                    planned_wired,
+                    force_stream_tables,
                 )
             } else if checkpoint.inkling2 {
                 TextModel::load_inkling2_admitted_steps(
                     &self.checkpoint,
                     streams,
                     inkling2_live_mtp == Some(true),
-                    wired_limit,
+                    planned_wired,
+                    force_stream_tables,
+                    inkling_cache_limit,
                 )
             } else if checkpoint.bailing {
                 TextModel::load_bailing_admitted_steps(
@@ -1751,6 +1792,7 @@ impl NativeText {
                     self.deepseek41_dspark,
                     self.checkpoint_bytes.saturating_sub(self.vision_cold_bytes),
                     self.vision_cold_bytes,
+                    force_stream_tables,
                 )
             } else {
                 let load_cap = self.draft_head_cap_bytes(planned_wired.or(wired_limit));
@@ -6466,7 +6508,7 @@ fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
     };
     let gib = 1u64 << 30;
     let limits = || Some([64 * gib, 56 * gib, 1, 0]);
-    let native = NativeText::load_with_host(config(), None, None, 4, limits).unwrap();
+    let native = NativeText::load_with_host(config(), None, None, 4, None, limits).unwrap();
     assert_eq!(native.models()[0].max_position_embeddings, 1048576);
     assert_eq!(native.vocab_size, 200058);
     assert_eq!(native.dialect.as_ref().unwrap().kind, DialectKind::Inkling2);
@@ -6480,7 +6522,7 @@ fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
     assert_eq!(native.policy_cap_bytes, None);
     assert_eq!(native.draft_head_cap_bytes(None), None);
     assert_eq!(native.draft_head_cap_bytes(Some(32 * gib)), Some(32 * gib));
-    let capped = NativeText::load_with_host(config(), Some(30 * gib), None, 4, limits).unwrap();
+    let capped = NativeText::load_with_host(config(), Some(30 * gib), None, 4, None, limits).unwrap();
     assert_eq!(capped.policy_cap_bytes, Some(30 * gib));
     assert_eq!(capped.draft_head_cap_bytes(None), Some(30 * gib));
     assert_eq!(capped.draft_head_cap_bytes(Some(48 * gib)), Some(30 * gib));
@@ -6496,7 +6538,7 @@ fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
     assert!(!load_policy::flash_mtp_draft_head_admitted(
         29 * gib, head_bytes, 1, limits(), Some((29 * gib, 48 * gib)), None, true,
     ));
-    assert!(NativeText::load_with_host(config(), Some(16 * gib), None, 1, limits).is_err());
+    assert!(NativeText::load_with_host(config(), Some(16 * gib), None, 1, None, limits).is_err());
 }
 
 #[cfg(test)]
@@ -6723,6 +6765,7 @@ fn ling_and_inkling_startup_reserve_fails_before_loading_weights() {
             convert_target: None,
             quant_cache_dir: None, draft_model: None, draft_quant: None,
         }, Some(budget.policy_cap_bytes), Some(budget.metal_cap_bytes), 1,
+            None,
             || Some([64 * gib, available, 1, 0]),
         ).unwrap();
         let resident = native.resident_memory();
@@ -7008,7 +7051,7 @@ mod gguf_tests {
             precision: PrecisionMode::Auto,
             convert_target: None,
             quant_cache_dir: None, draft_model: None, draft_quant: None,
-        }, Some(512), Some(512), 1, || None).unwrap();
+        }, Some(512), Some(512), 1, None, || None).unwrap();
         assert!(untied.startup_streamed_tables);
         assert_eq!(untied.streamable_table_bytes(), 160);
         let startup = untied.startup_preflight_memory();
@@ -7166,7 +7209,7 @@ mod gguf_tests {
             precision: PrecisionMode::Auto,
             convert_target: None,
             quant_cache_dir: None, draft_model: None, draft_quant: None,
-        }, Some(embedding), Some(embedding), 1, || None).unwrap();
+        }, Some(embedding), Some(embedding), 1, None, || None).unwrap();
         let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
         let expected_cache_mib = if (1..=16 * gib).contains(&host) {
             288
@@ -7436,7 +7479,7 @@ mod gguf_tests {
         };
         let load = |entry: &crate::config::ModelEntryConfig| {
             NativeText::load_with_host(
-                entry.to_text_model_config("qwen").unwrap(), None, None, 1, || None,
+                entry.to_text_model_config("qwen").unwrap(), None, None, 1, None, || None,
             )
         };
         let native = load(&entry).unwrap();
@@ -7579,7 +7622,7 @@ mod gguf_tests {
                 ..Default::default()
             };
             let native = NativeText::load_with_host(
-                entry.to_text_model_config(name).unwrap(), None, None, 1, || None,
+                entry.to_text_model_config(name).unwrap(), None, None, 1, None, || None,
             ).unwrap();
             let policy = load_policy::resolve(
                 &LoadPolicyInput::serve_with_precision(entry.precision),
@@ -7601,7 +7644,7 @@ mod gguf_tests {
             override_entry.lane_base_bytes = Some(1234);
             override_entry.lane_bytes_per_token = Some(5678);
             let overridden = NativeText::load_with_host(
-                override_entry.to_text_model_config(name).unwrap(), None, None, 1, || None,
+                override_entry.to_text_model_config(name).unwrap(), None, None, 1, None, || None,
             ).unwrap();
             assert_eq!((overridden.lane_base_bytes(), overridden.lane_bytes_per_token()), (1234, 5678), "{name}");
 
@@ -7635,7 +7678,7 @@ mod gguf_tests {
             ..Default::default()
         };
         let unknown_native = NativeText::load_with_host(
-            unknown_entry.to_text_model_config("unknown").unwrap(), None, None, 1, || None,
+            unknown_entry.to_text_model_config("unknown").unwrap(), None, None, 1, None, || None,
         ).unwrap();
         assert_eq!(
             (unknown_native.lane_base_bytes(), unknown_native.lane_bytes_per_token()),
@@ -7754,6 +7797,7 @@ mod gguf_tests {
             Some(56 * gib),
             Some(52 * gib),
             1,
+            None,
             || None,
         )
         .unwrap();
@@ -7791,6 +7835,7 @@ mod gguf_tests {
             Some(120 * gib),
             Some(108 * gib),
             1,
+            None,
             || Some(limits_128g),
         )
         .unwrap();
@@ -7853,6 +7898,7 @@ mod gguf_tests {
             None,
             None,
             1,
+            None,
             || None,
         ).unwrap();
         assert_eq!(glm_stream_native.streamable_table_bytes(), total_glm_table);
@@ -7864,6 +7910,7 @@ mod gguf_tests {
             Some(total_glm_table / 2),
             Some(total_glm_table / 2),
             1,
+            None,
             || None,
         ).unwrap();
         assert!(glm_pressured_native.startup_streamed_tables);
@@ -8570,7 +8617,8 @@ fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
     assert_eq!(native.models()[0].max_position_embeddings, 1_048_576);
     assert_eq!(native.vocab_size, 201_216);
     let with_dspark = load_policy::ernie55_mtp_enabled();
-    assert_eq!(native.minimum_resident_memory().wired, load_policy::ernie55_weight_bytes(with_dspark));
+    assert_eq!(native.minimum_resident_memory().wired,
+        load_policy::ernie55_weight_bytes(with_dspark) - load_policy::eligible_embed_bytes(load_policy::ERNIE55_EMBED_BYTES));
     assert_eq!((native.lane_base_bytes, native.lane_bytes_per_token), load_policy::ernie55_lane_memory(with_dspark));
     let dialect = native.dialect.as_ref().unwrap();
     assert_eq!(dialect.kind, DialectKind::Ernie55);
@@ -8580,6 +8628,105 @@ fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
     ).unwrap();
     assert!(prompt.starts_in_reasoning);
     assert_eq!(prompt.reasoning_prefix, [vesperforge::ernie55_chat::Control::ThinkOpen as u32]);
+}
+
+#[cfg(test)]
+#[test]
+fn specialized_embedding_preflight_keeps_loader_placement_at_the_fit_boundary() {
+    const TEST: &str = "native::specialized_embedding_preflight_keeps_loader_placement_at_the_fit_boundary";
+    let Ok(mode) = std::env::var("VF_TEST_SPECIALIZED_EMBED_POLICY") else {
+        for mode in ["auto", "never", "auto-cache"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env("VF_TEST_SPECIALIZED_EMBED_POLICY", mode)
+                .env("VESPERFORGE_ENGRAM_STREAM", if mode == "never" { "never" } else { "auto" })
+                .env("VESPERFORGE_STREAM_CACHE_MIB", if mode == "auto-cache" { "1" } else { "0" })
+                .env("VESPERFORGE_DSV41_ENGRAM_CACHE_MIB", if mode == "auto-cache" { "1" } else { "0" })
+                .env("VESPERFORGE_MTP", "0")
+                .output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{mode}: {}", String::from_utf8_lossy(&output.stdout).lines()
+                    .filter(|line| line.len() < 4096).collect::<Vec<_>>().join("\n"));
+        }
+        return;
+    };
+    let inkling = inkling2_fixture::session_fixture();
+    let ernie = ernie55_fixture::Fixture::new();
+    ernie55_fixture::write_chat(ernie.path());
+    ernie55_fixture::write_sparse_weights(ernie.path());
+    let (deepseek, _) = deepseek41_fixture::Fixture::new();
+    let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(&deepseek.0, false).unwrap();
+    let limits = [512 << 30, 512 << 30, 1, 0];
+    let pressured = [limits[0], 1, 3, 0];
+    assert!(load_policy::plan_deepseek41_embedding(&manifest, 0, pressured, 1, None, false).is_err());
+    assert!(load_policy::plan_ernie55_embedding(false, 0, 1, pressured, None, false).is_err());
+    let cache = if mode == "auto-cache" { 1 << 20 } else { 0 };
+    let first_fit = |fits: &dyn Fn(u64) -> bool| {
+        let (mut low, mut high) = (0, 256 << 30);
+        assert!(fits(high));
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if fits(mid) { high = mid; } else { low = mid; }
+        }
+        high
+    };
+    let ernie_floor = first_fit(&|cap| load_policy::plan_ernie55_embedding(
+        false, 0, 1, limits, Some(cap), false,
+    ).is_ok()) + if mode != "never" { load_policy::ERNIE55_EMBED_BYTES - cache } else { 0 };
+    let inkling_table = vesperforge::inkling2_loader::Inkling2Manifest::inspect(&inkling.0).unwrap().embed_table_bytes();
+    for (path, table, floor) in [
+        (deepseek.0.as_path(), manifest.embed_table_bytes(), None),
+        (inkling.0.as_path(), inkling_table, None),
+        (ernie.path(), load_policy::ERNIE55_EMBED_BYTES, Some(ernie_floor)),
+    ] {
+        let load_with_cache = |cap, cache_limit| NativeText::load_with_host(TextModelConfig {
+            id: "embedding-budget".into(),
+            checkpoint: path.to_owned(),
+            lane_base_bytes: None,
+            lane_bytes_per_token: None,
+            lane_reserve_tokens: 16,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
+        }, Some(cap), None, 1, cache_limit, || Some(pressured));
+        let load = |cap| load_with_cache(cap, None);
+        if path == inkling.0 && mode == "auto" {
+            let manifest = vesperforge::inkling2_loader::Inkling2Manifest::inspect(path).unwrap();
+            let plain_peak = load_with_cache(256 << 30, Some(0)).unwrap().startup_memory.peak;
+            for cache_limit in [0, load_policy::TEXT_CACHE_LIMIT_BYTES + (1 << 30)] {
+                let boundary = plain_peak - table + cache_limit;
+                assert!(load_with_cache(boundary - 1, Some(cache_limit)).is_err());
+                let registered = load_with_cache(boundary, Some(cache_limit)).unwrap();
+                assert!(registered.startup_streamed_tables);
+                let plan = |cap| load_policy::plan_inkling2_wired_with_extras(
+                    &manifest, 0, 0, 0, limits, 1, false, 0, Some(cap), cache_limit, true,
+                );
+                assert!(plan(boundary - 1).is_err());
+                let (_, device) = plan(registered.draft_head_cap_bytes(None).unwrap()).unwrap();
+                assert_eq!(device.peak_bytes, registered.startup_memory.peak);
+                assert_eq!(device.resident_bytes, registered.startup_memory.wired);
+                assert!(device.streamed_embedding);
+            }
+        }
+        let roomy = load(256 << 30).unwrap();
+        let resident_peak = floor.unwrap_or_else(|| roomy.startup_preflight_memory().peak);
+        let boundary = resident_peak - table + cache;
+        assert_eq!(roomy.streamable_table_bytes(), if mode == "never" { 0 } else { table });
+        assert!(!roomy.startup_streamed_tables);
+        if cache >= table {
+            assert!(load(resident_peak - 1).is_err());
+            assert!(!load(resident_peak).unwrap().startup_streamed_tables);
+            continue;
+        }
+        assert!(load(boundary - 1).is_err());
+        if mode == "never" {
+            assert!(load(boundary).is_err());
+        } else {
+            let fit = load(boundary).unwrap();
+            assert!(fit.startup_streamed_tables);
+            assert_eq!(fit.startup_preflight_memory().wired + table, roomy.startup_preflight_memory().wired);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9823,7 +9970,7 @@ mod multimodal_tests {
         };
         let gib = 1u64 << 30;
         let limits = || Some([64 * gib, 56 * gib, 1, 0]);
-        let native = NativeText::load_with_host(config, None, None, 4, limits).unwrap();
+        let native = NativeText::load_with_host(config, None, None, 4, None, limits).unwrap();
 
         // 1. /v1/models reports ["text", "image"] (no "video"), and Inkling-2 transient scratch is linear.
         assert_eq!(native.input_modalities("inkling2-mm-test"), vec!["text", "image"]);
@@ -9965,7 +10112,7 @@ mod multimodal_tests {
         };
         let gib = 1u64 << 30;
         let limits = || Some([64 * gib, 56 * gib, 1, 0]);
-        let native = NativeText::load_with_host(config, None, None, 4, limits).unwrap();
+        let native = NativeText::load_with_host(config, None, None, 4, None, limits).unwrap();
 
         // 1. /v1/models reports ["text", "image"] (no "video").
         assert_eq!(native.input_modalities("deepseek41-mm-test"), vec!["text", "image"]);
@@ -10162,7 +10309,7 @@ mod multimodal_tests {
             quant_cache_dir: None, draft_model: None, draft_quant: None,
         };
         let gib = 1u64 << 30;
-        let native = NativeText::load_with_host(config, None, None, 1, || Some([64 * gib, 56 * gib, 1, 0])).unwrap();
+        let native = NativeText::load_with_host(config, None, None, 1, None, || Some([64 * gib, 56 * gib, 1, 0])).unwrap();
 
         let declared_tools = vec![json!({
             "type": "function",
@@ -10663,6 +10810,7 @@ mod multimodal_tests {
             Some(embed_bytes / 2),
             Some(embed_bytes / 2),
             1,
+            None,
             || None,
         ).unwrap();
         assert_eq!(native.streamable_table_bytes(), embed_bytes);
@@ -10713,6 +10861,7 @@ mod multimodal_tests {
             Some(embed_bytes / 2),
             Some(embed_bytes / 2),
             1,
+            None,
             || None,
         ).unwrap();
         assert_eq!(mtp_native.streamable_table_bytes(), 0);

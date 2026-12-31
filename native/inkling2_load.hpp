@@ -1,5 +1,7 @@
 #pragma once
 
+#include "glm_mmap_embed.hpp"
+
 // Zero-copy NVFP4 / MXFP8 weight structures and checkpoint loader for Inkling-2.
 // Skips model.visual.* for text-only serving, crops unembed to unpadded_vocab_size,
 // transposes rel_logits_proj to [rel_extent, d_rel] for contiguous Metal reads,
@@ -444,6 +446,7 @@ inline std::pair<Array, Array> fold_mtp_readout(
 
 struct Inkling2Model {
     Inkling2Config config;
+    glm_mmap_embed::Source streamed_embed, streamed_embed_standby;
     Array embed;       // [vocab_size, D] BF16
     Array embed_norm;  // [D] BF16
     Array norm;        // [D] BF16
@@ -505,7 +508,7 @@ struct Inkling2Model {
     }
 
     uint64_t weight_bytes() const {
-        uint64_t total = embed.nbytes() + embed_norm.nbytes() + norm.nbytes() +
+        uint64_t total = (embed.ndim() == 2 ? embed.nbytes() : 0) + embed_norm.nbytes() + norm.nbytes() +
                          (packed_unembed ? packed_unembed->nbytes() : unembed.nbytes()) +
                          attn_res_output_query.nbytes() +
                          middle_cycle_cross_pass_queries.nbytes() +
@@ -556,7 +559,9 @@ struct Inkling2Model {
     void validate() const {
         config.validate();
         const int d = config.hidden_size;
-        if (embed.shape() != mx::Shape{config.vocab_size, d} ||
+        if ((streamed_embed
+                ? streamed_embed.vocab_size != config.vocab_size || streamed_embed.hidden_size != d
+                : embed.shape() != mx::Shape{config.vocab_size, d}) ||
             embed_norm.shape() != mx::Shape{d} ||
             norm.shape() != mx::Shape{d} ||
             (packed_unembed

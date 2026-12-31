@@ -178,6 +178,16 @@ impl Loader {
     }
 }
 
+pub(crate) fn dense_bf16(
+    shard: &PinnedShard, offset: u64, vocab: usize, hidden: usize, cache_bytes: usize,
+) -> io::Result<Box<StreamEmbed>> {
+    let mut files = FilePool::default();
+    let file = files.open(shard, shard.identity.size as usize)?;
+    let weight = TensorRange { file, start: offset as usize, row_bytes: hidden * 2, rows: vocab };
+    Ok(StreamEmbed::new_general(files, EmbedEncoding::Dense { f16: false },
+        vocab, hidden, weight, None, None, cache_bytes))
+}
+
 pub(crate) struct LoadedTextEmbed {
     pub(crate) table: Box<StreamEmbed>,
     pub(crate) bytes: StreamableTableBytes,
@@ -212,6 +222,18 @@ impl TextEmbedLayout {
         })
     }
 
+    fn component(&self, i: usize, dtype: &str, shape: &[usize]) -> Option<(usize, bool)> {
+        let (width, item_size, is_f16) = match (self.affine, i, dtype) {
+            (Some((_, b)), 0, "U32") => (self.hidden * b / 32, 4, false),
+            (None, 0, "BF16") => (self.hidden, 2, false),
+            (None, 0, "F16") => (self.hidden, 2, true),
+            (Some((gs, _)), 1 | 2, "BF16") => (self.hidden / gs, 2, false),
+            (Some((gs, _)), 1 | 2, "F16") => (self.hidden / gs, 2, true),
+            _ => return None,
+        };
+        (shape == [self.vocab, width]).then_some((width * item_size, is_f16))
+    }
+
     fn parse_header(
         &self, shard: &PinnedShard, header: &Header, indices: &[usize],
         files: &mut FilePool, comps: &mut [Option<TensorRange>; 3], f16: &mut [Option<bool>; 3],
@@ -222,18 +244,9 @@ impl TextEmbedLayout {
             let entry = Entry::deserialize(
                 header.entries.get(name).ok_or_else(|| invalid(format!("missing indexed tensor {name}")))?,
             )?;
-            let (width, item_size, is_f16) = match (self.affine, i, entry.dtype.as_str()) {
-                (Some((_, b)), 0, "U32") => (self.hidden * b / 32, 4, false),
-                (None, 0, "BF16") => (self.hidden, 2, false),
-                (None, 0, "F16") => (self.hidden, 2, true),
-                (Some((gs, _)), 1 | 2, "BF16") => (self.hidden / gs, 2, false),
-                (Some((gs, _)), 1 | 2, "F16") => (self.hidden / gs, 2, true),
-                _ => return Ok(false),
-            };
-            if entry.shape != [self.vocab, width] {
+            let Some((row_bytes, is_f16)) = self.component(i, &entry.dtype, &entry.shape) else {
                 return Ok(false);
-            }
-            let row_bytes = width * item_size;
+            };
             let range = header.range(&entry, self.vocab * row_bytes)
                 .map_err(|err| invalid(format!("{name}: {err}")))?;
             ranges.push((i, row_bytes, is_f16, range));
@@ -277,6 +290,31 @@ impl TextEmbedLayout {
         let bytes = StreamableTableBytes::same(table.table_bytes());
         Some(LoadedTextEmbed { table, bytes, matched_names })
     }
+}
+
+pub(crate) fn deepseek_embed_layout(
+    manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
+) -> Option<(Quantization, u64)> {
+    let tensors = manifest.tensors();
+    let weight = tensors.get("embed.weight")?;
+    let prefix = weight.name.strip_suffix(".weight")?;
+    let quant = Quantization { defaults: manifest.quantization("embed"), ..Quantization::default() };
+    let layout = TextEmbedLayout::resolve(prefix, manifest.config.vocab_size,
+        manifest.config.geometry().ok()?.hidden_size as usize, false, &quant)?;
+    let (mut bytes, mut scale_f16) = (0, false);
+    for (i, suffix) in ["weight", "scales", "biases"].into_iter().enumerate() {
+        let tensor = tensors.get(&format!("embed.{suffix}"));
+        if i > 0 && layout.affine.is_none() {
+            if tensor.is_some() { return None; }
+            continue;
+        }
+        let tensor = tensor?;
+        let (_, f16) = layout.component(i, &tensor.dtype, &tensor.shape)?;
+        if tensor.name != layout.names[i] || (i == 2 && f16 != scale_f16) { return None; }
+        scale_f16 = f16;
+        bytes += tensor.bytes();
+    }
+    Some((quant, bytes))
 }
 
 #[allow(clippy::too_many_arguments)]

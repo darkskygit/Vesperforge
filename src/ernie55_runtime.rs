@@ -102,6 +102,7 @@ async fn load_weights(
     native: *mut c_void,
     manifest: &Ernie55Manifest,
     with_dspark: bool,
+    stream_embedding: bool,
 ) -> Result<(), String> {
     let mut data = Vec::new();
     let mut tensors: Vec<_> = manifest.tensors().iter().collect();
@@ -109,7 +110,7 @@ async fn load_weights(
     let mut last_shard = None;
     for (name, tensor) in tensors {
         let spec = &tensor.spec;
-        if spec.expert.is_some() {
+        if spec.expert.is_some() || (stream_embedding && name == "model.embed_tokens.weight") {
             continue;
         }
         let wanted = match spec.owner {
@@ -237,6 +238,7 @@ impl TextModel {
             requested,
             wired_limit,
             apply_wired,
+            false,
         ))
     }
 
@@ -246,6 +248,7 @@ impl TextModel {
         streams: usize,
         with_dspark: bool,
         wired_limit: Option<u64>,
+        force_stream_tables: bool,
     ) -> TextModelLoader<'_> {
         TextModelLoader::new(Self::ernie55_weight_steps(
             path,
@@ -254,6 +257,7 @@ impl TextModel {
             0,
             wired_limit,
             false,
+            force_stream_tables,
         ))
     }
 
@@ -264,6 +268,7 @@ impl TextModel {
         requested: usize,
         wired_limit: Option<u64>,
         apply_wired: bool,
+        force_stream_tables: bool,
     ) -> Result<Self, TextError> {
         let manifest = Ernie55Manifest::inspect(path).map_err(|err| file_error(path, err))?;
         let cfg = &manifest.config;
@@ -273,16 +278,14 @@ impl TextModel {
             ));
         }
         let with_dspark = with_dspark && crate::load_policy::ernie55_mtp_enabled();
-        let wired = if apply_wired {
-            Some(crate::load_policy::configure_ernie55_wired(
-                with_dspark,
-                requested,
-                streams,
-                wired_limit,
-            )?)
-        } else {
-            None
-        };
+        let limits = crate::bench_memory::wired_limits().ok_or_else(||
+            TextError::wired_admission("Metal memory limits unavailable for ERNIE 5.5".into()))?;
+        let (wired, stream) = load_policy::plan_ernie55_embedding(
+            with_dspark, requested, streams, limits, wired_limit, force_stream_tables,
+        )?;
+        let lease = if apply_wired {
+            Some(load_policy::wired_lease(wired, "ERNIE 5.5")?)
+        } else { None };
         let mut native = std::ptr::null_mut();
         {
             let config = NativeConfig::new(cfg)?;
@@ -302,8 +305,8 @@ impl TextModel {
             glm_embedding: None,
             text_embedding: None,
             deepseek_engram: None,
-            stream_mode: StreamMode::Always,
-            low_watermark_bytes: 0,
+            stream_mode: StreamMode::from_env(),
+            low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             #[cfg(test)]
             ignore_live_host_pressure: false,
             has_standby_tables: false,
@@ -317,17 +320,22 @@ impl TextModel {
             streams,
             mtp: with_dspark,
             source_weight_fingerprint: None,
-            _allocator_lease: wired,
+            _allocator_lease: lease,
             source: None,
             effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
             defers_prefill: false,
             policy_cap_bytes: None,
         };
-        load_weights(native, &manifest, with_dspark)
+        if model.stream_mode != StreamMode::Never {
+            let table = manifest.open_embedding(load_policy::embed_cache_limit_bytes())
+                .map_err(|err| file_error(path, err))?;
+            model.install_text_embedding("model.embed_tokens", table, stream)?;
+        }
+        load_weights(native, &manifest, with_dspark, stream)
             .await
             .map_err(|err| file_error(path, err))?;
-        model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) };
+        model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) } + model.streamed_table_bytes;
         Ok(model)
     }
 }
@@ -385,6 +393,10 @@ impl TextModel {
     /// Build a tiny synthetic ERNIE 5.5 model with three HCA layers, one MLA-DSA layer and a
     /// DSpark head.
     pub(super) fn synthetic_ernie55_for_test(with_dspark: bool) -> Self {
+        Self::synthetic_ernie55_with_embedding(with_dspark, None)
+    }
+
+    pub(super) fn synthetic_ernie55_with_embedding(with_dspark: bool, fixture: Option<(&Path, StreamMode)>) -> Self {
         const D: i32 = 64;
         const VOCAB: i32 = 96;
         const CONTEXT: i32 = 256;
@@ -429,6 +441,39 @@ impl TextModel {
         native_call(|err, cap| unsafe { vf_ernie55_model_new(&cfg, with_dspark, &mut native, err, cap) })
             .expect("vf_ernie55_model_new");
 
+        let mut model = Self {
+            native: NonNull::new(native).unwrap(),
+            routing: KernelRouting::from_env(),
+            vocab_size: VOCAB as usize,
+            max_context: CONTEXT as usize,
+            spatial_merge_size: 2,
+            kind: ModelKind::Ernie55,
+            ple_tables: None,
+            ple_table_meta: None,
+            glm_embedding: None,
+            text_embedding: None,
+            deepseek_engram: None,
+            stream_mode: fixture.map_or(StreamMode::Always, |(_, mode)| mode),
+            low_watermark_bytes: 0,
+            ignore_live_host_pressure: fixture.is_some(),
+            has_standby_tables: false,
+            resident_tables_evicted: Arc::new(AtomicBool::new(true)),
+            loaded_weight_bytes: 0,
+            streamed_table_bytes: 0,
+            evicted_table_bytes: AtomicU64::new(0),
+            last_memory_probe_ns: AtomicU64::new(0),
+            last_kv_probe_bucket: AtomicU64::new(0),
+            glm_prefill_width: None,
+            streams: 1,
+            mtp: with_dspark,
+            source_weight_fingerprint: None,
+            _allocator_lease: None,
+            source: None,
+            effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
+            defers_prefill: false,
+            policy_cap_bytes: None,
+        };
         let seed = std::cell::Cell::new(81u32);
         let next = || {
             seed.set(seed.get().wrapping_mul(1664525).wrapping_add(1013904223));
@@ -560,7 +605,16 @@ impl TextModel {
         // Large embeddings let the current token decide most of the next one, so greedy decode
         // enters a cycle that a history copy can follow.
         let embeddings: Vec<u8> = (0..VOCAB * D).flat_map(|_| bf16(32.0 * noise())).collect();
-        load("model.embed_tokens.weight", &[VOCAB, D], 0, &embeddings);
+        if let Some((path, mode)) = fixture {
+            if let Some(table) = synthetic_bf16_embedding(
+                path, "model.embed_tokens.weight", VOCAB as usize, D as usize, &embeddings, mode,
+            ) {
+                model.install_text_embedding("model.embed_tokens", table, mode == StreamMode::Always).unwrap();
+            }
+        }
+        if model.stream_mode != StreamMode::Always || fixture.is_none() {
+            load("model.embed_tokens.weight", &[VOCAB, D], 0, &embeddings);
+        }
         raw("lm_head.weight", &[VOCAB, D]);
         contract("model.");
         for (name, terms) in [
@@ -585,38 +639,7 @@ impl TextModel {
         }
         native_call(|err, cap| unsafe { vf_ernie55_finish(native, err, cap) }).expect("vf_ernie55_finish");
 
-        Self {
-            native: NonNull::new(native).unwrap(),
-            routing: KernelRouting::from_env(),
-            vocab_size: VOCAB as usize,
-            max_context: CONTEXT as usize,
-            spatial_merge_size: 2,
-            kind: ModelKind::Ernie55,
-            ple_tables: None,
-            ple_table_meta: None,
-            glm_embedding: None,
-            text_embedding: None,
-            deepseek_engram: None,
-            stream_mode: StreamMode::Always,
-            low_watermark_bytes: 0,
-            ignore_live_host_pressure: false,
-            has_standby_tables: false,
-            resident_tables_evicted: Arc::new(AtomicBool::new(true)),
-            loaded_weight_bytes: unsafe { vf_text_model_weight_bytes(native) },
-            streamed_table_bytes: 0,
-            evicted_table_bytes: AtomicU64::new(0),
-            last_memory_probe_ns: AtomicU64::new(0),
-            last_kv_probe_bucket: AtomicU64::new(0),
-            glm_prefill_width: None,
-            streams: 1,
-            mtp: with_dspark,
-            source_weight_fingerprint: None,
-            _allocator_lease: None,
-            source: None,
-            effective_weight_fingerprint: [0; 32],
-            has_bos_sink_guard: false,
-            defers_prefill: false,
-            policy_cap_bytes: None,
-        }
+        model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) } + model.streamed_table_bytes;
+        model
     }
 }

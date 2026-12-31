@@ -1064,10 +1064,12 @@ fn native_checkpoint_admission_and_tool_result_prefill() {
     }).unwrap();
     let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
     let minimum = native.minimum_resident_memory();
-    assert_eq!(minimum.wired, manifest.resident_bytes(false));
+    let table = native.streamable_table_bytes();
+    assert_eq!(minimum.wired, manifest.resident_bytes(false) - table);
+    let cache = if table > 0 { vesperforge::load_policy::embed_cache_limit_bytes() as u64 } else { 0 };
     assert_eq!(
         minimum.peak - minimum.wired,
-        vesperforge::load_policy::deepseek41_engram_cache_bytes(&manifest),
+        vesperforge::load_policy::deepseek41_engram_cache_bytes(&manifest) + cache,
     );
     let mut device = native.start_device(None, Some(8 << 20), 4).unwrap();
 
@@ -1138,15 +1140,15 @@ fn wide_deepseek_startup_selects_dspark_at_its_wired_floor_and_keeps_one_cone_re
     };
 
     let narrow = inspect(4, floor, None);
-    assert_eq!(narrow.minimum_resident_memory().wired, manifest.resident_bytes(false));
+    assert_eq!(narrow.minimum_resident_memory().wired, manifest.resident_bytes(false) - narrow.streamable_table_bytes());
     let tight = inspect(32, floor, None);
-    assert_eq!(tight.minimum_resident_memory().wired, manifest.trunk_bytes() + cone);
+    assert_eq!(tight.minimum_resident_memory().wired, manifest.trunk_bytes() + cone - tight.streamable_table_bytes());
     let peak = manifest.resident_bytes(false) + cone
         + vesperforge::load_policy::deepseek41_engram_cache_bytes(&manifest);
     let tight_peak = inspect(32, floor + 1, Some(peak - 1));
-    assert_eq!(tight_peak.minimum_resident_memory().wired, manifest.trunk_bytes() + cone);
+    assert_eq!(tight_peak.minimum_resident_memory().wired, manifest.trunk_bytes() + cone - tight_peak.streamable_table_bytes());
     let wide = Arc::new(inspect(32, floor + 1, Some(peak)));
-    assert_eq!(wide.minimum_resident_memory().wired, manifest.resident_bytes(false) + cone);
+    assert_eq!(wide.minimum_resident_memory().wired, manifest.resident_bytes(false) + cone - wide.streamable_table_bytes());
     assert_eq!(wide.startup_preflight_memory().peak, peak);
     assert_eq!(wide.lane_base_bytes(), memory.decode_base_bytes());
 
@@ -2215,7 +2217,9 @@ fn native_start_uses_the_dspark_weights_selected_under_the_policy_cap() {
         )
         .unwrap();
         assert_eq!(native.resident_memory().wired, expected);
-        assert_eq!(native.minimum_resident_memory().peak, expected + cache);
+        let table = native.streamable_table_bytes();
+        let embed_cache = if table > 0 { load_policy::embed_cache_limit_bytes() as u64 } else { 0 };
+        assert_eq!(native.minimum_resident_memory().peak, expected + cache + embed_cache - table);
         let device = native.start_device(None, None, 4).unwrap();
         let resident = device.resident_weight_bytes().unwrap();
         assert_eq!(native.resident_memory().wired, resident);

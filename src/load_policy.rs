@@ -826,6 +826,10 @@ fn deepseek41_default_engram_cache_bytes(weights: u64, working_set: u64) -> u64 
 
 /// VESPERFORGE_DSV41_ENGRAM_CACHE_MIB overrides the adaptive shared Clock budget.
 pub fn deepseek41_engram_cache_bytes(manifest: &crate::deepseek41_loader::DeepSeek41Manifest) -> u64 {
+    #[cfg(test)]
+    if let Some((_, cache)) = crate::engram_stream::EMBEDDING_TEST_POLICY.get() {
+        return (cache as u64).min(manifest.streamable_table_bytes().disk.saturating_mul(2));
+    }
     std::env::var("VESPERFORGE_DSV41_ENGRAM_CACHE_MIB").ok()
         .and_then(|v| v.parse::<u64>().ok()).and_then(|v| v.checked_mul(1 << 20))
         .unwrap_or_else(|| {
@@ -1048,11 +1052,46 @@ pub fn select_deepseek41_dspark_with_vision(
     }
 }
 
+/// Select a resident or streamed embedding placement within the available pool.
+fn embedding_wired_plan(
+    floor: u64, table: u64, limits: [u64; 4], cap: Option<u64>, force: bool,
+) -> Option<(u64, bool)> {
+    use crate::engram_stream::StreamMode;
+    let wired = wired_limit_for_floor(0, limits)?.min(cap.unwrap_or(u64::MAX));
+    let mode = StreamMode::from_env();
+    let streamed = table > 0 && mode != StreamMode::Never
+        && (force || mode == StreamMode::Always || floor > wired);
+    let needed = if streamed {
+        floor.saturating_sub(table).saturating_add(embed_cache_limit_bytes() as u64)
+    } else { floor };
+    ((!force || streamed) && needed <= wired).then_some((wired, streamed))
+}
+
+/// Budget for an active non-GLM embedding row cache.
+pub fn embed_cache_limit_bytes() -> usize {
+    crate::engram_stream::embed_cache_limit_for_host(crate::text::host_memory_bytes().unwrap_or(0))
+}
+
+/// Embedding bytes eligible for startup streaming or runtime eviction under the current policy.
+pub fn eligible_embed_bytes(bytes: u64) -> u64 {
+    if crate::engram_stream::StreamMode::from_env() == crate::engram_stream::StreamMode::Never { 0 } else { bytes }
+}
+
+/// Check the DeepSeek trunk, vision tower, and starting lane allocations together.
+pub fn plan_deepseek41_embedding(
+    manifest: &DeepSeek41Manifest, vision: u64, limits: [u64; 4], streams: usize,
+    cap: Option<u64>, force: bool,
+) -> Result<(u64, bool), TextError> {
+    embedding_wired_plan(deepseek41_wired_floor_with_vision(manifest, vision, streams),
+        manifest.embed_table_bytes(), limits, cap, force)
+        .ok_or_else(|| TextError::wired_admission("DeepSeek checkpoint exceeds available unified memory".into()))
+}
+
 /// Plan a wired pool from the adopted weights and current host headroom.
 pub fn deepseek41_wired_limit(
     manifest: &crate::deepseek41_loader::DeepSeek41Manifest, limits: [u64; 4], streams: usize,
 ) -> Option<u64> {
-    wired_limit_for_floor(deepseek41_wired_floor(manifest, streams), limits)
+    plan_deepseek41_embedding(manifest, 0, limits, streams, None, false).ok().map(|(wired, _)| wired)
 }
 
 fn wired_limit_for_floor(floor: u64, limits: [u64; 4]) -> Option<u64> {
@@ -1074,7 +1113,7 @@ pub fn deepseek41_want_dspark(want_mtp: Option<bool>, streams: usize, trellis: b
 
 type MemoryLease = crate::governor::WiredLease<'static>;
 
-fn wired_lease(bytes: u64, family: &str) -> Result<MemoryLease, TextError> {
+pub(crate) fn wired_lease(bytes: u64, family: &str) -> Result<MemoryLease, TextError> {
     crate::governor::WiredLimitArbiter::global().wired_lease(bytes)
         .map_err(|error| TextError::wired_admission(format!("{family}: {error}")))
 }
@@ -1127,17 +1166,9 @@ pub fn plan_deepseek41_wired_with_vision(
         )
         && full_floor < static_cap;
     let floor = if allow_drop_mtp && !try_mtp { trunk_floor } else { full_floor };
-    if floor >= static_cap {
-        return Err(unavailable());
-    }
-    wired_limit_for_floor(floor, limits)
-        .or_else(|| {
-            if allow_drop_mtp && try_mtp {
-                wired_limit_for_floor(trunk_floor, limits)
-            } else {
-                None
-            }
-        })
+    let plan = |floor| embedding_wired_plan(floor, manifest.embed_table_bytes(), limits, None, false)
+        .map(|(wired, _)| wired);
+    plan(floor).or_else(|| (allow_drop_mtp && try_mtp).then(|| plan(trunk_floor)).flatten())
         .ok_or_else(unavailable)
 }
 
@@ -1158,6 +1189,12 @@ pub(crate) fn configure_deepseek41_wired_manifest(
         && full_floor < static_cap;
     let floor = if allow_drop_mtp && !try_mtp { trunk_floor } else { full_floor };
     let reserve = scaled_host_reserve(limits[0]);
+    let available = static_cap.saturating_sub(1).min(crate::text::host_memory_bytes().unwrap_or(u64::MAX).saturating_sub(reserve));
+    let floor = if eligible_embed_bytes(manifest.embed_table_bytes()) > 0
+        && (floor > available || crate::engram_stream::StreamMode::from_env() == crate::engram_stream::StreamMode::Always)
+    {
+        floor.saturating_sub(manifest.embed_table_bytes()).saturating_add(embed_cache_limit_bytes() as u64)
+    } else { floor };
     let effective_floor = if allow_drop_mtp
         && try_mtp
         && crate::text::host_memory_bytes().is_some_and(|total| total.saturating_sub(reserve) < full_floor)
@@ -1535,6 +1572,9 @@ fn ernie55_device_lane_memory(with_dspark: bool) -> (u64, u64) {
     )
 }
 
+/// Bytes of the independently stored BF16 token embedding.
+pub const ERNIE55_EMBED_BYTES: u64 = 201_216 * 4_096 * 2;
+
 /// Compute the ERNIE 5.5 wired pool from one live headroom snapshot with no sleep or FFI write.
 pub fn plan_ernie55_wired(
     with_dspark: bool,
@@ -1543,6 +1583,14 @@ pub fn plan_ernie55_wired(
     limits: [u64; 4],
     cap: Option<u64>,
 ) -> Result<u64, TextError> {
+    plan_ernie55_embedding(with_dspark, requested, streams, limits, cap, false).map(|(wired, _)| wired)
+}
+
+/// Plan ERNIE 5.5 weights and the starting context with the selected embedding placement.
+pub fn plan_ernie55_embedding(
+    with_dspark: bool, requested: usize, streams: usize, limits: [u64; 4],
+    cap: Option<u64>, force: bool,
+) -> Result<(u64, bool), TextError> {
     let (base, per_token) = ernie55_device_lane_memory(with_dspark);
     let floor = ernie55_weight_bytes(with_dspark)
         .saturating_add(
@@ -1550,23 +1598,8 @@ pub fn plan_ernie55_wired(
                 .saturating_mul(streams as u64),
         )
         .saturating_add(4 * GIB);
-    let unavailable = || TextError::other("ERNIE 5.5 checkpoint exceeds available unified memory".into());
-    let wired = wired_limit_for_floor(floor, limits).ok_or_else(unavailable)?;
-    let wired = cap.map_or(wired, |cap| cap.min(wired));
-    if wired < floor {
-        return Err(unavailable());
-    }
-    Ok(wired)
-}
-
-pub(crate) fn configure_ernie55_wired(
-    with_dspark: bool, requested: usize, streams: usize, cap: Option<u64>,
-) -> Result<MemoryLease, TextError> {
-    let unavailable = || TextError::wired_admission("ERNIE 5.5 checkpoint exceeds available unified memory".into());
-    let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
-    let wired = plan_ernie55_wired(with_dspark, requested, streams, limits, cap)
-        .map_err(|error| TextError::wired_admission(error.to_string()))?;
-    wired_lease(wired, "ERNIE 5.5")
+    embedding_wired_plan(floor, ERNIE55_EMBED_BYTES, limits, cap, force)
+        .ok_or_else(|| TextError::wired_admission("ERNIE 5.5 checkpoint exceeds available unified memory".into()))
 }
 
 /// Disable loading the Inkling 2 DSpark head with `VESPERFORGE_MTP=0`.
@@ -1642,30 +1675,42 @@ fn inkling2_budget(
     requested: usize,
     wired: u64,
     cache_limit_bytes: u64,
+    force_stream_tables: bool,
 ) -> Result<Inkling2MemoryBudget, TextError> {
     let extra_resident = vision_bytes.saturating_add(external_draft_bytes);
     let extra_lane_peak = external_draft_lane_bytes.saturating_mul(streams as u64);
     let wired_for_text = wired.saturating_sub(extra_resident.saturating_add(extra_lane_peak));
-    let plain = inkling2_scratch(manifest, streams, false, cache_limit_bytes)?;
-    let mut budget = if mtp && manifest.has_mtp() {
-        let draft = inkling2_scratch(manifest, streams, true, cache_limit_bytes)?;
-        manifest
-            .admit(requested, streams, wired_for_text, plain, draft)
-            .map_err(TextError::other)?
-    } else {
-        manifest
-            .memory_budget(requested, streams, false, plain)
-            .map_err(TextError::other)?
+    use crate::engram_stream::StreamMode;
+    let mode = StreamMode::from_env();
+    let embed = eligible_embed_bytes(manifest.embed_table_bytes());
+    let host_cache = if embed > 0 { embed_cache_limit_bytes() as u64 } else { 0 };
+    let budget_for = |streamed: bool| {
+        if streamed && embed == 0 {
+            return Err(TextError::wired_admission("Inkling 2 admission requires streaming embeddings".into()));
+        }
+        let saved = if streamed { embed } else { 0 };
+        let cache = if streamed { host_cache } else { 0 };
+        let plain = inkling2_scratch(manifest, streams, false, cache_limit_bytes)?;
+        let mut budget = if mtp && manifest.has_mtp() {
+            let draft = inkling2_scratch(manifest, streams, true, cache_limit_bytes)?;
+            manifest.admit(requested, streams, wired_for_text.saturating_add(saved).saturating_sub(cache), plain, draft)
+        } else {
+            manifest.memory_budget(requested, streams, false, plain)
+        }.map_err(TextError::other)?;
+        budget.resident_bytes = budget.resident_bytes.saturating_sub(saved).saturating_add(extra_resident);
+        budget.peak_bytes = budget.peak_bytes.saturating_sub(saved)
+            .saturating_add(extra_resident).saturating_add(extra_lane_peak).saturating_add(cache);
+        budget.streamed_embedding = streamed;
+        if budget.peak_bytes > wired {
+            return Err(TextError::wired_admission("Inkling 2 checkpoint exceeds available unified memory".into()));
+        }
+        Ok(budget)
     };
-    budget.resident_bytes = budget.resident_bytes.saturating_add(extra_resident);
-    budget.peak_bytes = budget
-        .peak_bytes
-        .saturating_add(extra_resident)
-        .saturating_add(extra_lane_peak);
-    if budget.peak_bytes > wired {
-        return Err(TextError::other("Inkling 2 checkpoint exceeds available unified memory".into()));
+    if force_stream_tables || (embed > 0 && mode == StreamMode::Always) {
+        budget_for(true)
+    } else {
+        budget_for(false).or_else(|err| if embed > host_cache { budget_for(true) } else { Err(err) })
     }
-    Ok(budget)
 }
 
 /// Estimate the startup footprint against the device cap before using live host headroom.
@@ -1717,6 +1762,7 @@ pub fn inkling2_preflight_with_extras(
         0,
         cap.map_or(wired, |cap| cap.min(wired)),
         cache_limit_bytes,
+        false,
     )
 }
 
@@ -1756,6 +1802,7 @@ pub fn plan_inkling2_wired_with_draft(
         requested,
         cap,
         cache_limit_bytes,
+        false,
     )
 }
 
@@ -1770,7 +1817,7 @@ pub fn plan_inkling2_wired_with_vision(
     cap: Option<u64>,
     cache_limit_bytes: u64,
 ) -> Result<(u64, Inkling2MemoryBudget), TextError> {
-    plan_inkling2_wired_with_extras(manifest, vision_bytes, 0, 0, limits, streams, mtp, requested, cap, cache_limit_bytes)
+    plan_inkling2_wired_with_extras(manifest, vision_bytes, 0, 0, limits, streams, mtp, requested, cap, cache_limit_bytes, false)
 }
 
 /// Plan the Inkling 2 wired budget including optional resident vision and external draft bytes.
@@ -1786,6 +1833,7 @@ pub fn plan_inkling2_wired_with_extras(
     requested: usize,
     cap: Option<u64>,
     cache_limit_bytes: u64,
+    force_stream_tables: bool,
 ) -> Result<(u64, Inkling2MemoryBudget), TextError> {
     let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
     let wired = wired_limit_for_floor(0, limits).ok_or_else(unavailable)?;
@@ -1800,6 +1848,7 @@ pub fn plan_inkling2_wired_with_extras(
         requested,
         wired,
         cache_limit_bytes,
+        force_stream_tables,
     )?;
     Ok((wired, budget))
 }
@@ -1816,11 +1865,18 @@ pub fn configure_inkling2_wired_with_draft(
     manifest: &Inkling2Manifest, external_draft_bytes: u64, streams: usize, mtp: bool,
     requested: usize, cap: Option<u64>,
 ) -> Result<(Inkling2MemoryBudget, MemoryLease), TextError> {
+    configure_inkling2_wired_for_load(manifest, external_draft_bytes, streams, mtp, requested, cap, false, None)
+}
+
+pub(crate) fn configure_inkling2_wired_for_load(
+    manifest: &Inkling2Manifest, external_draft_bytes: u64, streams: usize, mtp: bool,
+    requested: usize, cap: Option<u64>, force_stream_tables: bool, cache_limit_bytes: Option<u64>,
+) -> Result<(Inkling2MemoryBudget, MemoryLease), TextError> {
     let unavailable = || TextError::wired_admission("Inkling 2 checkpoint exceeds available unified memory".into());
     let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
-    let cache_limit_bytes = text_cache_limit_for_host(crate::text::host_memory_bytes().unwrap_or(0));
-    let (wired, budget) = plan_inkling2_wired_with_draft(
-        manifest, external_draft_bytes, limits, streams, mtp, requested, cap, cache_limit_bytes,
+    let cache_limit_bytes = cache_limit_bytes.unwrap_or_else(|| text_cache_limit_for_host(crate::text::host_memory_bytes().unwrap_or(0)));
+    let (wired, budget) = plan_inkling2_wired_with_extras(
+        manifest, 0, external_draft_bytes, 0, limits, streams, mtp, requested, cap, cache_limit_bytes, force_stream_tables,
     )
     .map_err(|error| TextError::wired_admission(error.to_string()))?;
     #[cfg(not(test))]
@@ -3722,6 +3778,46 @@ mod tests {
             let ds = resolve_for_host(&LoadPolicyInput::serve(), &deepseek, &env, host);
             assert_eq!(ds.cache_limit_bytes, Some(expected_deepseek), "host={host}");
         }
+    }
+
+    #[test]
+    fn inkling2_forced_stream_checks_its_own_peak() {
+        use crate::engram_stream::{EMBEDDING_TEST_POLICY, StreamMode};
+        let manifest = Inkling2Manifest::synthetic_for_budget_test(24 * GIB, 0);
+        let limits = [64 * GIB, 64 * GIB, 1, 0];
+        let plan = |cap, force| plan_inkling2_wired_with_extras(
+            &manifest, 0, 0, 0, limits, 1, false, 0, cap, GIB, force,
+        );
+        EMBEDDING_TEST_POLICY.set(Some((StreamMode::Auto, (2 * GIB) as usize)));
+        let peak = plan(None, false).unwrap().1.peak_bytes;
+        assert!(!plan(Some(peak), false).unwrap().1.streamed_embedding);
+        assert!(plan(Some(peak), true).is_err());
+        let streamed_peak = peak - manifest.embed_table_bytes() + 2 * GIB;
+        assert!(plan(Some(streamed_peak - 1), true).is_err());
+        assert!(plan(Some(streamed_peak), true).unwrap().1.streamed_embedding);
+        EMBEDDING_TEST_POLICY.set(Some((StreamMode::Never, 0)));
+        assert!(plan(None, true).is_err());
+        EMBEDDING_TEST_POLICY.set(None);
+    }
+
+    #[test]
+    fn embedding_admission_respects_cache_and_never_mode_at_the_boundary() {
+        use crate::engram_stream::{EMBEDDING_TEST_POLICY, StreamMode};
+        let limits = [64 * GIB, 64 * GIB, 1, 0];
+        let (floor, table, cache) = (32 * GIB, GIB, 64u64 << 20);
+        let boundary = floor - table + cache;
+        for mode in [StreamMode::Never, StreamMode::Auto, StreamMode::Always] {
+            EMBEDDING_TEST_POLICY.set(Some((mode, cache as usize)));
+            assert_eq!(eligible_embed_bytes(table), if mode == StreamMode::Never { 0 } else { table });
+            assert_eq!(embedding_wired_plan(floor, table, limits, Some(boundary), false),
+                (mode != StreamMode::Never).then_some((boundary, true)));
+            assert_eq!(embedding_wired_plan(floor, table, limits, Some(boundary - 1), false), None);
+            assert_eq!(embedding_wired_plan(floor, table, limits, Some(floor), false),
+                Some((floor, mode == StreamMode::Always)));
+            assert_eq!(embedding_wired_plan(floor, table, limits, Some(floor), true),
+                (mode != StreamMode::Never).then_some((floor, true)));
+        }
+        EMBEDDING_TEST_POLICY.set(None);
     }
 
     #[test]

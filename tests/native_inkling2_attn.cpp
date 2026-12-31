@@ -6,12 +6,13 @@
 // Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
 //   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
-//     tests/native_inkling2_attn.cpp \
+//     native/inkling2.cpp tests/native_inkling2_attn.cpp \
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_inkling2_attn
 //   /tmp/native_inkling2_attn [--bench] [--200k]
 //   /tmp/native_inkling2_attn --global-probe [--1m]
 //   /tmp/native_inkling2_attn --mtp-probe
 
+#include "inkling2.hpp"
 #include "inkling2_attention.hpp"
 #include "inkling2_mtp.hpp"
 
@@ -30,6 +31,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -3988,7 +3990,35 @@ void run_alpha_skip_bench() {
     }
 }
 
+static void test_streamed_embedding_bounds() {
+    Inkling2Model model;
+    model.config.unpadded_vocab_size = 8;
+    model.embed_norm = mx::ones({4}, mx::bfloat16);
+    auto& source = model.streamed_embed;
+    source.vocab_size = 8;
+    source.hidden_size = 4;
+    source.bits = 0;
+    source.stream_tables = &model;
+    source.stream_lookup = [](const void*, const uint32_t*, size_t count,
+                              uint8_t* weights, uint8_t*, uint8_t*) {
+        std::fill_n(weights, count * 4 * 2, 0);
+        return true;
+    };
+    for (const int32_t id : {-1, source.vocab_size}) {
+        bool rejected = false;
+        try {
+            (void)embed_tokens_norm(model, {&id, 1});
+        } catch (const std::out_of_range& error) {
+            rejected = std::string_view(error.what()) == "Inkling 2 token is outside the unpadded vocabulary";
+        }
+        if (!rejected) throw std::runtime_error("invalid Inkling 2 embedding ID was accepted");
+    }
+    const int32_t last = source.vocab_size - 1;
+    mx::eval(embed_tokens_norm(model, {&last, 1}));
+}
+
 int main(int argc, char** argv) {
+    test_streamed_embedding_bounds();
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     bool global_probe = false;
     bool bench_global_decode_pipe = false;

@@ -79,8 +79,16 @@ pub(crate) enum StreamMode {
     Never,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EMBEDDING_TEST_POLICY: std::cell::Cell<Option<(StreamMode, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl StreamMode {
     pub(crate) fn from_env() -> Self {
+        #[cfg(test)]
+        if let Some((mode, _)) = EMBEDDING_TEST_POLICY.get() { return mode; }
         Self::parse(std::env::var_os("VESPERFORGE_ENGRAM_STREAM").as_deref())
     }
 
@@ -187,6 +195,8 @@ pub(crate) fn parse_cache_limit_bytes(value: Option<&OsStr>, default_mib: usize)
 }
 
 pub(crate) fn embed_cache_limit_for_host(host_total_bytes: u64) -> usize {
+    #[cfg(test)]
+    if let Some((_, cache)) = EMBEDDING_TEST_POLICY.get() { return cache; }
     parse_embed_cache_limit_for_host(std::env::var_os("VESPERFORGE_STREAM_CACHE_MIB").as_deref(), host_total_bytes)
 }
 

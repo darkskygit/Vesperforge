@@ -1321,6 +1321,7 @@ impl LoadMode {
 /// value has no streamed files and always passes.
 #[derive(Clone, Default)]
 pub struct StreamingWeights {
+    engram: Option<Arc<StreamGuard>>,
     guards: Vec<Arc<StreamGuard>>,
     streaming: Arc<AtomicBool>,
 }
@@ -1329,6 +1330,9 @@ impl StreamingWeights {
     /// Fail once a streamed weight file differs from the one the model loaded. The failure is
     /// permanent for the model. Tables that are still resident do not depend on their files.
     pub fn verify(&self) -> Result<(), TextError> {
+        if let Some(engram) = &self.engram {
+            engram.verify_all().map_err(|err| TextError::other(err.to_string()))?;
+        }
         if !self.streaming.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2368,6 +2372,7 @@ impl TextModel {
                 0,
                 None,
                 true,
+                options.force_stream_tables,
             )
             .await;
         }
@@ -2381,6 +2386,8 @@ impl TextModel {
                 None,
                 true,
                 0,
+                options.force_stream_tables,
+                None,
             )
             .await;
         }
@@ -2410,6 +2417,7 @@ impl TextModel {
                 convert.cache.as_deref(),
                 want_mtp,
                 deepseek_wired_limits_override,
+                options.force_stream_tables,
             )
             .await;
         }
@@ -2633,6 +2641,7 @@ impl TextModel {
             cache,
             want_mtp,
             wired_limits_override,
+            false,
         ))
     }
 
@@ -2642,7 +2651,7 @@ impl TextModel {
         cache: Option<&Path>,
         want_mtp: Option<bool>,
     ) -> Result<Self, TextError> {
-        Self::load_deepseek41_steps_with_limits(path, streams, cache, want_mtp, None).await
+        Self::load_deepseek41_steps_with_limits(path, streams, cache, want_mtp, None, false).await
     }
 
     async fn load_deepseek41_steps_with_limits(
@@ -2651,6 +2660,7 @@ impl TextModel {
         cache: Option<&Path>,
         want_mtp: Option<bool>,
         wired_limits_override: Option<[u64; 4]>,
+        force_stream_tables: bool,
     ) -> Result<Self, TextError> {
         Self::deepseek41_steps_with_hooks(
             path,
@@ -2659,6 +2669,7 @@ impl TextModel {
             want_mtp,
             None,
             wired_limits_override,
+            force_stream_tables,
             || Ok(()),
             || Ok(()),
         )
@@ -2685,6 +2696,7 @@ impl TextModel {
             Some(include_mtp),
             Some((checkpoint_bytes, 0, configure_wired)),
             wired_limits_override,
+            false,
             || Ok(()),
             || Ok(()),
         ))
@@ -2697,7 +2709,7 @@ impl TextModel {
         include_mtp: bool,
         checkpoint_bytes: u64,
     ) -> TextModelLoader<'_> {
-        Self::load_deepseek41_admitted_steps_with_vision(path, streams, include_mtp, checkpoint_bytes, 0)
+        Self::load_deepseek41_admitted_steps_with_vision(path, streams, include_mtp, checkpoint_bytes, 0, false)
     }
 
     /// Begin loading DeepSeek weights with separate text trunk and vision tower byte budgets.
@@ -2707,6 +2719,7 @@ impl TextModel {
         include_mtp: bool,
         text_bytes: u64,
         vision_bytes: u64,
+        force_stream_tables: bool,
     ) -> TextModelLoader<'_> {
         TextModelLoader::new(Self::deepseek41_steps_with_hooks(
             path,
@@ -2715,6 +2728,7 @@ impl TextModel {
             Some(include_mtp),
             Some((text_bytes, vision_bytes, false)),
             None,
+            force_stream_tables,
             || Ok(()),
             || Ok(()),
         ))
@@ -2751,6 +2765,7 @@ impl TextModel {
             Some(want_dspark),
             admitted,
             Self::TEST_DEEPSEEK41_WIRED_LIMITS,
+            false,
             after_inspect,
             after_fingerprint,
         ))
@@ -2763,6 +2778,7 @@ impl TextModel {
         want_mtp: Option<bool>,
         admitted: Option<(u64, u64, bool)>,
         wired_limits_override: Option<[u64; 4]>,
+        force_stream_tables: bool,
         after_inspect: impl FnOnce() -> std::io::Result<()>,
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
@@ -2821,11 +2837,12 @@ impl TextModel {
 
         after_inspect().map_err(|err| file_error(path, err))?;
 
-        if let Some(limits) = wired_limits_override.or_else(crate::bench_memory::wired_limits)
-            && crate::load_policy::deepseek41_wired_limit(&manifest, limits, streams).is_none()
-        {
-            return Err(TextError::other("DeepSeek checkpoint exceeds available unified memory".into()));
-        }
+        let stream_mode = StreamMode::from_env();
+        let limits = wired_limits_override.or_else(crate::bench_memory::wired_limits)
+            .ok_or_else(|| TextError::wired_admission("Metal memory limits unavailable for DeepSeek".into()))?;
+        let (_, stream) = load_policy::plan_deepseek41_embedding(
+            &manifest, admitted.map_or(0, |(_, vision, _)| vision), limits, streams, None, force_stream_tables,
+        )?;
         manifest.config.validate_native_geometry().map_err(|err| file_error(path, err))?;
         let max_context = manifest.config.max_position_embeddings;
         let native_context = i32::try_from(max_context)
@@ -2883,7 +2900,9 @@ impl TextModel {
 
         after_fingerprint().map_err(|err| file_error(path, err))?;
 
-        let engram = if admitted.is_none() && crate::load_policy::deepseek41_resident_engram_scales(&manifest, streams) {
+        let engram = if admitted.is_none() && wired_limits_override.is_none()
+            && crate::load_policy::deepseek41_resident_engram_scales(&manifest, streams)
+        {
             load_io(cooperative_load(), move |cancel| {
                 engram.rows.load_fp8_scales(cancel)?;
                 Ok(engram)
@@ -2929,8 +2948,8 @@ impl TextModel {
             glm_embedding: None,
             text_embedding: None,
             deepseek_engram: Some(engram),
-            stream_mode: StreamMode::Always,
-            low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
+            stream_mode,
+            low_watermark_bytes: engram_stream::low_watermark_bytes(limits[0]),
             #[cfg(test)]
             ignore_live_host_pressure: false,
             has_standby_tables: false,
@@ -2953,8 +2972,27 @@ impl TextModel {
             has_bos_sink_guard: false,
             defers_prefill: cone,
         };
+        let mut strip = Vec::new();
+        if stream_mode != StreamMode::Never && let Some((quant, _)) = glm_embed::deepseek_embed_layout(&manifest) {
+            let prefix = manifest.tensors()["embed.weight"].name.strip_suffix(".weight").unwrap();
+            let mut parts = BTreeMap::<PathBuf, Vec<String>>::new();
+            for key in ["embed.weight", "embed.scales", "embed.biases"] {
+                if let Some(tensor) = manifest.tensors().get(key) {
+                    parts.entry(tensor.path.clone()).or_default().push(tensor.name.clone());
+                }
+            }
+            let loaded = glm_embed::load_text_embed_indexed(
+                prefix, vocab_size, manifest.config.geometry().map_err(TextError::other)?.hidden_size as usize, false, &quant,
+                &parts.into_iter().collect::<Vec<_>>(), load_policy::embed_cache_limit_bytes(),
+                |path| Ok(pinned_files[path].clone()),
+            ).map_err(|(path, err)| file_error(&path, err))?
+                .ok_or_else(|| TextError::other("DeepSeek embedding no longer matches its inspected layout".into()))?;
+            model.install_text_embedding(prefix, loaded.table, stream)?;
+            if stream { strip = loaded.matched_names; }
+        }
         let mut shards = BTreeMap::<PathBuf, Vec<(String, String)>>::new();
         for (key, tensor) in manifest.tensors() {
+            if strip.contains(&tensor.name) { continue; }
             shards
                 .entry(tensor.path.clone())
                 .or_default()
@@ -3993,6 +4031,18 @@ impl TextModel {
         Ok(strip)
     }
 
+    fn install_text_embedding(&mut self, prefix: &str, table: Box<StreamEmbed>, active: bool) -> Result<(), TextError> {
+        if active {
+            table.activate();
+            self.streamed_table_bytes += table.table_bytes();
+        }
+        self.set_text_embed_source(prefix, &table, active)?;
+        self.text_embedding = Some(table);
+        self.has_standby_tables = !active;
+        self.resident_tables_evicted.store(active, Ordering::Release);
+        Ok(())
+    }
+
     fn set_text_embed_source(&self, prefix: &str, table: &StreamEmbed, active: bool) -> Result<(), TextError> {
         let prefix = cstring(prefix.as_bytes())?;
         let (bits, group_size, f16_data, encoding, row_bytes) = match table.encoding() {
@@ -4234,10 +4284,8 @@ impl TextModel {
     }
 
     pub fn evict_resident_tables_bytes(&self) -> Result<u64, TextError> {
-        if self.deepseek_engram.is_some() {
-            return Ok(self.shrink_host_cache(0));
-        }
-        self.evict_gpu_resident_tables_bytes()
+        let host = self.shrink_host_cache(0);
+        self.evict_gpu_resident_tables_bytes().map(|gpu| gpu.saturating_add(host))
     }
 
     fn evict_gpu_resident_tables_bytes(&self) -> Result<u64, TextError> {
@@ -4268,8 +4316,14 @@ impl TextModel {
             let (host, available) = GGUF_TEST_MEMORY.with(|fixture| {
                 fixture.get().map_or_else(pressure, |m| (m.host, Some(m.limits[1])))
             });
+            let (limit, allocated) = self.deepseek_engram.as_ref()
+                .map_or((0, 0), |engram| engram.rows.cache_memory());
             check_standby_stream_cache_fits_host(
-                self.loaded_weight_bytes, evictable_bytes, cache_limit as u64, host, available,
+                self.resident_weight_bytes().saturating_add(allocated),
+                evictable_bytes,
+                (cache_limit as u64).saturating_add(limit.saturating_sub(allocated)),
+                host,
+                available,
             )?;
         }
         if self.resident_tables_evicted.swap(true, Ordering::AcqRel) {
@@ -4310,7 +4364,6 @@ impl TextModel {
     /// Collect every streamed-table tamper guard owned by this model.
     fn stream_guards(&self) -> Vec<Arc<StreamGuard>> {
         [
-            self.deepseek_engram.as_ref().map(|e| e.rows.guard()),
             self.ple_tables.as_ref().map(|t| t.guard()),
             self.glm_embedding.as_ref().map(|t| t.guard()),
             self.text_embedding.as_ref().map(|t| t.guard()),
@@ -4324,6 +4377,7 @@ impl TextModel {
     /// A handle that checks this model's streamed files away from its device thread.
     pub fn streaming_weights(&self) -> StreamingWeights {
         StreamingWeights {
+            engram: self.deepseek_engram.as_ref().map(|engram| engram.rows.guard().clone()),
             guards: self.stream_guards(),
             streaming: self.resident_tables_evicted.clone(),
         }
@@ -4369,23 +4423,23 @@ impl TextModel {
     }
 
     pub fn host_cache_memory(&self) -> Option<(u64, u64)> {
-        if let Some(engram) = &self.deepseek_engram {
-            return Some(engram.rows.cache_memory());
-        }
+        let active = self.resident_tables_evicted.load(Ordering::Acquire);
         let caches = [
             self.ple_tables.as_deref().map(|t| (t.cache_limit() as u64, t.cache_allocated_bytes() as u64)),
             self.glm_embedding.as_deref().map(|t| (t.cache_limit() as u64, t.cache_allocated_bytes() as u64)),
             self.text_embedding.as_deref().map(|t| (t.cache_limit() as u64, t.cache_allocated_bytes() as u64)),
         ];
-        if caches.iter().all(Option::is_none) {
+        if self.deepseek_engram.is_none() && caches.iter().all(Option::is_none) {
             return None;
         }
-        if !self.resident_tables_evicted.load(Ordering::Acquire) {
-            return Some((0, 0));
+        let engram = self.deepseek_engram.as_ref().map(|engram| engram.rows.cache_memory());
+        if active {
+            Some(caches.into_iter().flatten().fold(engram.unwrap_or_default(), |(l, a), (dl, da)| {
+                (l.saturating_add(dl), a.saturating_add(da))
+            }))
+        } else {
+            Some(engram.unwrap_or_default())
         }
-        Some(caches.into_iter().flatten().fold((0u64, 0u64), |(l, a), (dl, da)| {
-            (l.saturating_add(dl), a.saturating_add(da))
-        }))
     }
 
     /// Shrink the DeepSeek host table cache to at most `target_bytes`, returning bytes freed.
@@ -4444,7 +4498,7 @@ impl TextModel {
         self.evicted_table_bytes.swap(0, Ordering::AcqRel)
     }
 
-    /// Bytes currently held resident in `weights.tensors` for streamable PLE or GLM tables.
+    /// Bytes currently held resident for tables that can switch to disk streaming.
     pub fn resident_table_bytes(&self) -> u64 {
         unsafe { vf_text_resident_table_bytes(self.native.as_ptr()) }
     }
@@ -10651,6 +10705,26 @@ pub(crate) static CACHE_LIMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 mod bailing_fixture;
 
 #[cfg(test)]
+fn synthetic_bf16_embedding(
+    path: &Path, name: &str, vocab: usize, hidden: usize, bytes: &[u8], mode: StreamMode,
+) -> Option<Box<StreamEmbed>> {
+    use std::io::Write;
+    let mut header = serde_json::to_vec(&serde_json::json!({
+        name: { "dtype": "BF16", "shape": [vocab, hidden], "data_offsets": [0, bytes.len()] }
+    })).unwrap();
+    header.resize(header.len().next_multiple_of(8), b' ');
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(bytes).unwrap();
+    drop(file);
+    (mode != StreamMode::Never).then(|| {
+        let shard = PinnedShard::open(path).unwrap();
+        glm_embed::dense_bf16(&shard, 8 + header.len() as u64, vocab, hidden, 1 << 20).unwrap()
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -10662,6 +10736,122 @@ mod tests {
             "{context}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status
         );
+    }
+
+    #[test]
+    fn deepseek_embedding_eviction_excludes_disk_engram_from_host_peak() {
+        use engram_stream::EMBEDDING_TEST_POLICY;
+        let gib = 1 << 30;
+        EMBEDDING_TEST_POLICY.set(Some((StreamMode::Auto, 1 << 20)));
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let mut model = TextModel::load_deepseek41_for_test(&fixture.0, 1, None, Some(false)).unwrap();
+        let disk = 189 * gib;
+        model.streamed_table_bytes += disk;
+        model.loaded_weight_bytes += disk + 60 * gib;
+        let rows = &model.deepseek_engram.as_ref().unwrap().rows;
+        rows.fetch_rows_ordered(0, 1, &[0]).unwrap();
+        assert!(rows.cache_memory().1 > 0);
+        GGUF_TEST_MEMORY.set(Some(GgufTestMemory {
+            host: 256 * gib, limits: [256 * gib, gib, 1, 0], cache_bytes: 1 << 20,
+        }));
+        let resident = model.resident_table_bytes();
+        assert!(resident > 0);
+        assert_eq!(model.evict_gpu_resident_tables_bytes().unwrap(), resident);
+        assert_eq!(model.resident_table_bytes(), 0);
+        GGUF_TEST_MEMORY.set(None);
+        EMBEDDING_TEST_POLICY.set(None);
+    }
+
+    #[test]
+    fn specialized_embeddings_match_bits_and_reclaim_resident_bytes() {
+        use engram_stream::EMBEDDING_TEST_POLICY;
+        use std::io::Write;
+
+        let weight_bytes = |model: &TextModel| unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) };
+        let bits = |out: TextOutput| {
+            assert!(out.logits.iter().all(|v| v.is_finite()));
+            (out.token_id, out.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+        };
+        GGUF_TEST_MEMORY.set(Some(GgufTestMemory {
+            host: 16 << 30, limits: [16 << 30, 16 << 30, 1, 0], cache_bytes: 1 << 20,
+        }));
+
+        for (family, affine) in [
+            (ModelKind::DeepSeek41, false), (ModelKind::DeepSeek41, true),
+            (ModelKind::Inkling2, false), (ModelKind::Ernie55, false),
+        ] {
+            let fixture = match affine {
+                true => deepseek41_fixture::Fixture::with_affine_dense(64),
+                false => deepseek41_fixture::Fixture::new().0,
+            };
+            let load = |mode, tag: &str| {
+                EMBEDDING_TEST_POLICY.set(Some((mode, 1 << 20)));
+                let shard = fixture.0.join(format!("{tag}.safetensors"));
+                let mut model = match family {
+                    ModelKind::DeepSeek41 =>
+                        TextModel::load_deepseek41_for_test(&fixture.0, 1, None, Some(false)).unwrap(),
+                    ModelKind::Inkling2 => TextModel::synthetic_inkling2_with_embedding(false, Some((&shard, mode))),
+                    ModelKind::Ernie55 => TextModel::synthetic_ernie55_with_embedding(false, Some((&shard, mode))),
+                    _ => unreachable!(),
+                };
+                model.ignore_live_host_pressure = true;
+                model
+            };
+            let resident = load(StreamMode::Never, "resident");
+            let auto = load(StreamMode::Auto, "standby");
+            let always = load(StreamMode::Always, "active");
+            let bytes = auto.resident_table_bytes();
+            assert!(bytes > 0);
+            assert_eq!(always.streamed_table_bytes(), resident.streamed_table_bytes() + bytes);
+            assert!(!resident.has_standby_tables && resident.text_embedding.is_none());
+            assert!(auto.has_standby_tables);
+            assert!(!always.has_standby_tables);
+            assert_eq!(always.resident_table_bytes(), 0);
+            assert_eq!(weight_bytes(&always) + bytes, weight_bytes(&resident));
+            assert_eq!(weight_bytes(&auto), weight_bytes(&resident));
+            assert_eq!(always.loaded_weight_bytes, resident.loaded_weight_bytes);
+
+            let (mut r, mut a, mut s) = (resident.session(128).unwrap(), auto.session(128).unwrap(), always.session(128).unwrap());
+            let tokens = [4, 11, 3, 11, 7];
+            let logits = bits(r.prefill(&tokens).unwrap());
+            assert_eq!(bits(a.prefill(&tokens).unwrap()), logits);
+            assert_eq!(bits(s.prefill(&tokens).unwrap()), logits);
+            let engram = auto.deepseek_engram.as_ref().map(|e| e.rows.cache_memory()).unwrap_or_default();
+            assert_eq!(auto.host_cache_memory(), Some(engram));
+            if let Some(engram) = &always.deepseek_engram {
+                let (limit, allocated) = engram.rows.cache_memory();
+                let embed = always.text_embedding.as_ref().unwrap();
+                assert_eq!(always.host_cache_memory(), Some((
+                    limit + embed.cache_limit() as u64, allocated + embed.cache_allocated_bytes() as u64,
+                )));
+            }
+            assert_eq!(auto.evict_resident_tables_bytes().unwrap(), bytes + engram.1);
+            assert_eq!(auto.evict_resident_tables_bytes().unwrap(), 0);
+            assert_eq!(weight_bytes(&auto) + bytes, weight_bytes(&resident));
+            assert_eq!(auto.resident_table_bytes(), 0);
+            let next = bits(r.decode(logits.0).unwrap());
+            assert_eq!(bits(a.decode(logits.0).unwrap()), next);
+            assert_eq!(bits(s.decode(logits.0).unwrap()), next);
+            for token in [u32::MAX, resident.vocab_size as u32] {
+                assert!(auto.session(128).unwrap().prefill(&[token]).is_err());
+            }
+
+            let tamper = load(StreamMode::Auto, "tamper");
+            let corrupt = |name| fs::OpenOptions::new().append(true).open(fixture.0.join(name))
+                .unwrap().write_all(&[1]).unwrap();
+            if family == ModelKind::DeepSeek41 {
+                corrupt("model.safetensors");
+            } else {
+                corrupt("tamper.safetensors");
+                corrupt("active.safetensors");
+            }
+            assert!(tamper.verify_streaming_weights().is_ok());
+            assert!(always.verify_streaming_weights().is_err());
+            assert!(tamper.evict_resident_tables_bytes().is_err());
+            assert_eq!(tamper.resident_table_bytes(), bytes);
+        }
+        EMBEDDING_TEST_POLICY.set(None);
+        GGUF_TEST_MEMORY.set(None);
     }
 
     #[test]
@@ -13209,7 +13399,7 @@ mod tests {
         let (fixture, _) = super::deepseek41_fixture::Fixture::new();
         let root = &fixture.0;
         let mut loader = TextModelLoader::new(TextModel::deepseek41_steps_with_hooks(
-            root, 1, None, Some(false), None, TextModel::TEST_DEEPSEEK41_WIRED_LIMITS, || Ok(()), || Ok(()),
+            root, 1, None, Some(false), None, TextModel::TEST_DEEPSEEK41_WIRED_LIMITS, false, || Ok(()), || Ok(()),
         ));
         let mut saw_waiting_io = false;
         let loaded = loop {
@@ -13843,6 +14033,7 @@ mod tests {
 
     #[test]
     fn runtime_deepseek_engram_eviction_requires_host_pressure() {
+        engram_stream::EMBEDDING_TEST_POLICY.set(Some((StreamMode::Never, 1 << 20)));
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let gib = 1_u64 << 30;
         for (host, warm, evict) in [
@@ -13886,6 +14077,7 @@ mod tests {
                 ).unwrap();
             }
         }
+        engram_stream::EMBEDDING_TEST_POLICY.set(None);
     }
 
     #[test]
@@ -14960,6 +15152,7 @@ mod tests {
             Some(false),
             Some((budget, 0, false)),
             TextModel::TEST_DEEPSEEK41_WIRED_LIMITS,
+            false,
             || Ok(()),
             || Ok(()),
         ));

@@ -1007,6 +1007,22 @@ impl Inkling2Manifest {
         self.skipped_vision_bytes
     }
 
+    pub(crate) fn open_embedding(&self, cache_bytes: usize) -> Result<Box<crate::engram_stream::StreamEmbed>, String> {
+        let (shard, tensor) = self.text_shards.iter().find_map(|shard| {
+            shard.tensors.iter().find(|t| t.name == "model.llm.embed.weight").map(|t| (shard, t))
+        }).ok_or("missing Inkling 2 embedding")?;
+        let pinned = crate::deepseek41_loader::PinnedShard::open(&shard.path).map_err(|e| e.to_string())?;
+        MappedShard::verify_file(shard, &pinned.file)?;
+        let cfg = &self.config.text_config;
+        crate::glm_embed::dense_bf16(&pinned, tensor.range.start as u64,
+            cfg.vocab_size, cfg.hidden_size, cache_bytes).map_err(|e| e.to_string())
+    }
+
+    pub fn embed_table_bytes(&self) -> u64 {
+        let cfg = &self.config.text_config;
+        cfg.vocab_size as u64 * cfg.hidden_size as u64 * 2
+    }
+
     pub fn text_tensors(&self) -> impl Iterator<Item = &Inkling2Tensor> {
         self.text_shards.iter().flat_map(|shard| &shard.tensors)
     }
@@ -1170,6 +1186,7 @@ impl Inkling2Manifest {
             .ok_or("Inkling 2 peak size overflow")?;
         Ok(Inkling2MemoryBudget {
             with_mtp,
+            streamed_embedding: false,
             resident_bytes: resident,
             kv_bytes: kv,
             sconv_bytes: sconv,
@@ -1244,6 +1261,7 @@ pub struct Inkling2Scratch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inkling2MemoryBudget {
     pub with_mtp: bool,
+    pub streamed_embedding: bool,
     pub resident_bytes: u64,
     pub kv_bytes: u64,
     pub sconv_bytes: u64,

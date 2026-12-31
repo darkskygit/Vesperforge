@@ -355,11 +355,12 @@ async fn serve(opts: Options) -> StartupResult<()> {
         match spec.kind {
             ModelKind::Text => {
                 let text_cfg = entry.to_text_model_config(&spec.id).map_err(fault)?;
-                let loaded = NativeText::load_with_limits(
+                let loaded = NativeText::load_with_cache_limit(
                     text_cfg,
                     Some(budget.policy_cap_bytes),
                     Some(budget.metal_cap_bytes),
                     config.max_active_lanes,
+                    config.mlx_cache_limit_bytes,
                 )
                 .map_err(fault)?;
                 let mut updated = (*spec).clone();

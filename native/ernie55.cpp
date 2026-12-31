@@ -139,6 +139,15 @@ void Ernie55Model::load_expert_bank(int layer, int projection, const Array& pack
     dest = std::move(bank);
 }
 
+size_t Ernie55Model::evict_embedding() {
+    if (!streamed_embed_standby || embed_tokens.ndim() != 2) return 0;
+    streamed_embed = streamed_embed_standby;
+    const auto bytes = embed_tokens.nbytes();
+    embed_tokens = Array(0.0f);
+    loaded_bytes_ -= bytes;
+    return bytes;
+}
+
 void Ernie55Model::finish_weights() {
     const auto take = [&](const std::string& name) {
         auto node = tensors_.extract(name);
@@ -172,7 +181,12 @@ void Ernie55Model::finish_weights() {
         }
     };
 
-    load("model.embed_tokens.weight", embed_tokens);
+    if (!streamed_embed) {
+        load("model.embed_tokens.weight", embed_tokens);
+    } else if (streamed_embed.vocab_size != config.vocab_size ||
+               streamed_embed.hidden_size != config.hidden_size) {
+        throw std::invalid_argument("invalid streamed ERNIE 5.5 embedding shape");
+    }
     load("model.mhc_contract.hc_head_fn", contract.hc_head_fn);
     load("model.mhc_contract.hc_head_base", contract.hc_head_base);
     load("model.mhc_contract.hc_head_scale", contract.hc_head_scale);
@@ -720,8 +734,15 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     const bool defer_last_combine = !full_logits && !last_layer_captured && !exact_mhc &&
                                     ernie55_mhc_chain_enabled();
 
-    const auto ids = Array(tokens.data(), {rows}, mx::int32);
-    auto x = mhc_expand_streams(mx::take(model.embed_tokens, ids, 0), cfg.hc_mult);
+    if (std::any_of(tokens.begin(), tokens.end(),
+                    [&](int32_t id) { return id < 0 || id >= cfg.vocab_size; })) {
+        throw std::out_of_range("ERNIE 5.5 token is outside the vocabulary");
+    }
+    auto emb = model.streamed_embed
+        ? glm_mmap_embed::lookup(model.streamed_embed,
+              std::vector<uint32_t>(tokens.begin(), tokens.end()), cfg.vocab_size)
+        : mx::take(model.embed_tokens, Array(tokens.data(), {rows}, mx::int32), 0);
+    auto x = mhc_expand_streams(emb, cfg.hc_mult);
     std::optional<MhcBranch> attn_mix;
     std::vector<std::optional<Array>> captures(cfg.dspark_target_layer_ids.size());
     size_t stage_start = 0;

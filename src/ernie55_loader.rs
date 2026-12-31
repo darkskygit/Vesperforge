@@ -901,6 +901,15 @@ impl Ernie55Manifest {
         })
     }
 
+    pub(crate) fn open_embedding(&self, cache_bytes: usize) -> Result<Box<crate::engram_stream::StreamEmbed>, String> {
+        let tensor = &self.tensors["model.embed_tokens.weight"];
+        let shard = &self.shards[tensor.shard];
+        let pinned = crate::deepseek41_loader::PinnedShard::new(shard.open()?).map_err(|e| e.to_string())?;
+        shard.verify(&pinned.file)?;
+        crate::glm_embed::dense_bf16(&pinned, tensor.range.start, self.config.vocab_size,
+            self.config.hidden_size, cache_bytes).map_err(|e| e.to_string())
+    }
+
     pub fn tensors(&self) -> &BTreeMap<String, Tensor> {
         &self.tensors
     }

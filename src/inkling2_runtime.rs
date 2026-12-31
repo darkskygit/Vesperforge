@@ -163,12 +163,13 @@ async fn load_weights(
     native: *mut c_void,
     manifest: &Inkling2Manifest,
     mtp: bool,
+    stream_embedding: bool,
 ) -> Result<(), String> {
     let cfg = &manifest.config.text_config;
     let mapped = manifest.map_tensors(mtp)?;
     mapped
         .stream_steps(|tensor, data, draft| {
-            if tensor.name.contains(".mlp.experts.") {
+            if tensor.name.contains(".mlp.experts.") || (stream_embedding && tensor.name == "model.llm.embed.weight") {
                 return Ok(());
             }
             let name =
@@ -275,6 +276,8 @@ impl TextModel {
             wired_limit,
             true,
             external_draft_bytes,
+            false,
+            None,
         ))
     }
 
@@ -296,6 +299,8 @@ impl TextModel {
             wired_limit,
             apply_wired,
             0,
+            false,
+            None,
         ))
     }
 
@@ -305,6 +310,8 @@ impl TextModel {
         streams: usize,
         mtp: bool,
         wired_limit: Option<u64>,
+        force_stream_tables: bool,
+        cache_limit_bytes: u64,
     ) -> TextModelLoader<'_> {
         TextModelLoader::new(Self::inkling2_weight_steps(
             path,
@@ -314,6 +321,8 @@ impl TextModel {
             wired_limit,
             false,
             0,
+            force_stream_tables,
+            Some(cache_limit_bytes),
         ))
     }
 
@@ -325,34 +334,39 @@ impl TextModel {
         wired_limit: Option<u64>,
         apply_wired: bool,
         external_draft_bytes: u64,
+        force_stream_tables: bool,
+        cache_limit_bytes: Option<u64>,
     ) -> Result<Self, TextError> {
         let manifest = Inkling2Manifest::inspect(path).map_err(|err| file_error(path, err))?;
         let mtp_enabled = mtp && crate::load_policy::inkling2_mtp_enabled();
         let (budget, allocator_lease) = if apply_wired {
-            let (budget, lease) = crate::load_policy::configure_inkling2_wired_with_draft(
+            let (budget, lease) = crate::load_policy::configure_inkling2_wired_for_load(
                 &manifest,
                 external_draft_bytes,
                 streams,
                 mtp_enabled,
                 requested,
                 wired_limit,
+                force_stream_tables,
+                cache_limit_bytes,
             )?;
             (budget, Some(lease))
         } else {
             let limits = crate::bench_memory::wired_limits().ok_or_else(|| {
                 TextError::other("Inkling 2 checkpoint exceeds available unified memory".into())
             })?;
-            let (_, budget) = crate::load_policy::plan_inkling2_wired_with_draft(
+            let (_, budget) = crate::load_policy::plan_inkling2_wired_with_extras(
                 &manifest,
+                0,
                 external_draft_bytes,
+                0,
                 limits,
                 streams,
                 mtp_enabled,
                 requested,
                 wired_limit,
-                crate::load_policy::text_cache_limit_for_host(
-                    crate::text::host_memory_bytes().unwrap_or(0),
-                ),
+                cache_limit_bytes.unwrap_or_else(|| load_policy::text_cache_limit_for_host(host_memory_bytes().unwrap_or(0))),
+                force_stream_tables,
             )?;
             (budget, None)
         };
@@ -401,8 +415,8 @@ impl TextModel {
             glm_embedding: None,
             text_embedding: None,
             deepseek_engram: None,
-            stream_mode: StreamMode::Always,
-            low_watermark_bytes: 0,
+            stream_mode: StreamMode::from_env(),
+            low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             #[cfg(test)]
             ignore_live_host_pressure: false,
             has_standby_tables: false,
@@ -423,10 +437,16 @@ impl TextModel {
             has_bos_sink_guard: false,
             defers_prefill: false,
         };
-        load_weights(native, &manifest, budget.with_mtp)
+        let stream = budget.streamed_embedding;
+        if model.stream_mode != StreamMode::Never {
+            let table = manifest.open_embedding(load_policy::embed_cache_limit_bytes())
+                .map_err(|err| file_error(path, err))?;
+            model.install_text_embedding("model.llm.embed", table, stream)?;
+        }
+        load_weights(native, &manifest, budget.with_mtp, stream)
             .await
             .map_err(|err| file_error(path, err))?;
-        model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) };
+        model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) } + model.streamed_table_bytes;
         Ok(model)
     }
 }
@@ -522,6 +542,10 @@ impl TextModel {
     /// Builds a tiny 4-layer synthetic Inkling-2 model (MXFP8 experts, non-identity `embed_norm`)
     /// directly through the native C ABI for fast GPU multimodal end-to-end tests on 16 GiB hosts.
     pub(super) fn synthetic_inkling2_for_test(mtp: bool) -> Self {
+        Self::synthetic_inkling2_with_embedding(mtp, None)
+    }
+
+    pub(super) fn synthetic_inkling2_with_embedding(mtp: bool, fixture: Option<(&Path, StreamMode)>) -> Self {
         let d = 128i32;
         let vocab = 256i32;
         let unpadded = 240i32;
@@ -591,12 +615,53 @@ impl TextModel {
             seed.set(s);
             ((s >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0
         };
+        let mut model = Self {
+            native: NonNull::new(native).unwrap(),
+            routing: KernelRouting::from_env(),
+            vocab_size: unpadded as usize,
+            max_context: 256,
+            spatial_merge_size: 2,
+            kind: ModelKind::Inkling2,
+            ple_tables: None,
+            ple_table_meta: None,
+            glm_embedding: None,
+            text_embedding: None,
+            deepseek_engram: None,
+            stream_mode: fixture.map_or(StreamMode::Always, |(_, mode)| mode),
+            low_watermark_bytes: 0,
+            #[cfg(test)]
+            ignore_live_host_pressure: fixture.is_some(),
+            has_standby_tables: false,
+            resident_tables_evicted: Arc::new(AtomicBool::new(true)),
+            loaded_weight_bytes: 0,
+            streamed_table_bytes: 0,
+            evicted_table_bytes: AtomicU64::new(0),
+            last_memory_probe_ns: AtomicU64::new(0),
+            last_kv_probe_bucket: AtomicU64::new(0),
+            glm_prefill_width: None,
+            streams: 1,
+            mtp,
+            policy_cap_bytes: None,
+            source_weight_fingerprint: None,
+            _allocator_lease: None,
+            source: None,
+            effective_weight_fingerprint: [0u8; 32],
+            has_bos_sink_guard: false,
+            defers_prefill: false,
+        };
+        let pending_embed = std::cell::RefCell::new(None);
         let push_bf16 = |name: &str, shape: &[i32], scale: f32, bias: f32| {
             let elems: usize = shape.iter().map(|&x| x as usize).product();
             let mut bytes = Vec::with_capacity(elems * 2);
             for _ in 0..elems {
                 let v = bias + next_u() * scale;
                 bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            if let Some((path, mode)) = fixture && name == "model.llm.embed.weight" {
+                let table = synthetic_bf16_embedding(path, name, vocab as usize, d as usize, &bytes, mode);
+                // Move the source into the model after all synthetic weights are registered.
+                pending_embed.replace(table);
+                if mode == StreamMode::Always { return; }
             }
             let cname = std::ffi::CString::new(name).unwrap();
             let view = TensorView {
@@ -756,42 +821,13 @@ impl TextModel {
             push_bf16(&format!("{prefix}mlp.up_proj.weight"), &[mtp_inter, d], 0.05, 0.0);
             push_bf16(&format!("{prefix}mlp.down_proj.weight"), &[d, mtp_inter], 0.05, 0.0);
         }
+        if let Some(table) = pending_embed.into_inner() {
+            model.install_text_embedding("model.llm.embed", table, model.stream_mode == StreamMode::Always).unwrap();
+        }
         native_call(|err, cap| unsafe { vf_inkling2_finish(native, err, cap) })
             .expect("vf_inkling2_finish");
 
-        Self {
-            native: NonNull::new(native).unwrap(),
-            routing: KernelRouting::from_env(),
-            vocab_size: unpadded as usize,
-            max_context: 256,
-            spatial_merge_size: 2,
-            kind: ModelKind::Inkling2,
-            ple_tables: None,
-            ple_table_meta: None,
-            glm_embedding: None,
-            text_embedding: None,
-            deepseek_engram: None,
-            stream_mode: StreamMode::Always,
-            low_watermark_bytes: 0,
-            #[cfg(test)]
-            ignore_live_host_pressure: false,
-            has_standby_tables: false,
-            resident_tables_evicted: Arc::new(AtomicBool::new(true)),
-            loaded_weight_bytes: unsafe { vf_text_model_weight_bytes(native) },
-            streamed_table_bytes: 0,
-            evicted_table_bytes: AtomicU64::new(0),
-            last_memory_probe_ns: AtomicU64::new(0),
-            last_kv_probe_bucket: AtomicU64::new(0),
-            glm_prefill_width: None,
-            streams: 1,
-            mtp,
-            policy_cap_bytes: None,
-            source_weight_fingerprint: None,
-            _allocator_lease: None,
-            source: None,
-            effective_weight_fingerprint: [0u8; 32],
-            has_bos_sink_guard: false,
-            defers_prefill: false,
-        }
+        model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) } + model.streamed_table_bytes;
+        model
     }
 }

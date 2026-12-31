@@ -407,8 +407,10 @@ inline Array embed_tokens_norm_impl(const Inkling2Model& model, std::span<const 
     if (std::any_of(tokens.begin(), tokens.end(), [vocab](int32_t id) { return id < 0 || id >= vocab; })) {
         throw std::out_of_range("Inkling 2 token is outside the unpadded vocabulary");
     }
-    Array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
-    Array emb = mx::take(model.embed, ids, 0);
+    auto emb = model.streamed_embed
+        ? glm_mmap_embed::lookup(model.streamed_embed,
+              std::vector<uint32_t>(tokens.begin(), tokens.end()), vocab)
+        : mx::take(model.embed, Array(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32), 0);
     return rms_norm_v2(emb, model.embed_norm, model.config.rms_norm_eps);
 }
 

@@ -902,6 +902,11 @@ impl DeepSeek41Manifest {
         self.table_bytes
     }
 
+    /// Resident token embedding bytes that can stream from the checkpoint.
+    pub fn embed_table_bytes(&self) -> u64 {
+        crate::glm_embed::deepseek_embed_layout(self).map_or(0, |(_, bytes)| bytes)
+    }
+
     pub fn adopted_files(&self) -> Vec<PathBuf> {
         self.files.clone()
     }

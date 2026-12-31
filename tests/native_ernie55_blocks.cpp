@@ -1,9 +1,9 @@
 // Build on Apple silicon with MLX_ROOT set.
 // clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
-//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_ernie55_blocks.cpp native/ernie55.cpp \
+//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_ernie55_blocks.cpp \
 //   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_ernie55_blocks
 
-#include "ernie55.hpp"
+#include "ernie55.cpp"
 #include "ernie55_blocks.hpp"
 #include "metal_pipeline_counter.hpp"
 #include <mlx/config.h>
@@ -22,6 +22,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -3892,9 +3893,40 @@ void test_mhc_post_branch_prefill_bm8() {
     std::cout << "PASS mHC chained post_branch_prefill_bm8 0-ULP and end-to-end prefill gates\n";
 }
 
+void test_streamed_embedding_bounds() {
+    auto model = make_tiny_ernie55_model_for_readout_test(128);
+    auto& source = model.streamed_embed;
+    source.vocab_size = model.config.vocab_size;
+    source.hidden_size = model.config.hidden_size;
+    source.bits = 0;
+    source.stream_tables = &model;
+    source.stream_lookup = [](const void* context, const uint32_t*, size_t count,
+                              uint8_t* weights, uint8_t*, uint8_t*) {
+        const auto& model = *static_cast<const Ernie55Model*>(context);
+        std::fill_n(weights, count * model.config.hidden_size * 2, 0);
+        return true;
+    };
+    for (const int32_t id : {-1, source.vocab_size}) {
+        Ernie55Session session(model);
+        bool rejected = false;
+        const PrefillLane lane{&session, {&id, 1}, true};
+        try {
+            (void)run_chunk(model, {&lane, 1}, false, true, true);
+        } catch (const std::out_of_range& error) {
+            rejected = std::string_view(error.what()) == "ERNIE 5.5 token is outside the vocabulary";
+        }
+        if (!rejected) throw std::runtime_error("invalid ERNIE 5.5 embedding ID was accepted");
+    }
+    Ernie55Session session(model);
+    const int32_t last = source.vocab_size - 1;
+    const PrefillLane lane{&session, {&last, 1}, true};
+    mx::eval(run_chunk(model, {&lane, 1}, false, true, true));
+}
+
 }  // namespace
 
 int main() {
+    test_streamed_embedding_bounds();
     test_latent_moe_mxfp4_load_prewarm();
     test_config_validation();
     test_mhc_asymmetric_and_eps();

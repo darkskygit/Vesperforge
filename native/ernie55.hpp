@@ -1,5 +1,7 @@
 #pragma once
 
+#include "glm_mmap_embed.hpp"
+
 #include "ernie55_attn.hpp"
 #include "ernie55_blocks.hpp"
 #include "ernie55_dspark.hpp"
@@ -34,6 +36,8 @@ struct Ernie55Model {
     Ernie55Config config;
     std::vector<Ernie55AttnConfig> attention_configs;
     std::vector<Ernie55BlockWeights> layers;
+    size_t evict_embedding();
+    glm_mmap_embed::Source streamed_embed, streamed_embed_standby;
     Array embed_tokens{0.0f};
     MhcContractWeights contract;
     Array norm{0.0f};

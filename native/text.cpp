@@ -8777,9 +8777,19 @@ void vf_text_set_stream_embedding(void* handle, const char* prefix,
     src.gguf_encoding = gguf_encoding;
     src.raw_row_bytes = raw_row_bytes;
     src.raw_decode = gguf_encoding == UINT32_MAX ? nullptr : &vf::gguf::decode_embedding_rows;
-    m.weights.streamed_embed_standby = src;
-    if (active) {
-        m.weights.streamed_embed = std::move(src);
+    const auto install = [&](auto& weights) {
+        weights.streamed_embed_standby = src;
+        if (active) weights.streamed_embed = std::move(src);
+    };
+    if (m.deepseek) {
+        src.prefix = m.deepseek->key("embed");
+        install(m.deepseek->weights);
+    } else if (m.inkling2) {
+        install(*m.inkling2);
+    } else if (m.ernie55) {
+        install(*m.ernie55);
+    } else {
+        install(m.weights);
     }
 }
 
@@ -8811,7 +8821,16 @@ uint64_t vf_text_resident_table_bytes(const void* handle) noexcept {
         return 0;
     }
     const auto& model = *static_cast<const vf::Model*>(handle);
-    const auto& tensors = model.weights.tensors;
+    if (model.inkling2) {
+        const auto& m = *model.inkling2;
+        return m.streamed_embed_standby && m.embed.ndim() == 2 ? m.embed.nbytes() : 0;
+    }
+    if (model.ernie55) {
+        const auto& m = *model.ernie55;
+        return m.streamed_embed_standby && m.embed_tokens.ndim() == 2 ? m.embed_tokens.nbytes() : 0;
+    }
+    const auto& weights = model.deepseek ? model.deepseek->weights : model.weights;
+    const auto& tensors = weights.tensors;
     uint64_t total = 0;
     auto add_if_present = [&](const std::string& name) {
         if (auto it = tensors.find(name); it != tensors.end()) {
@@ -8840,8 +8859,8 @@ uint64_t vf_text_resident_table_bytes(const void* handle) noexcept {
             }
         }
     }
-    if (model.weights.streamed_embed_standby && !model.weights.streamed_embed_standby.prefix.empty()) {
-        const auto& base = model.weights.streamed_embed_standby.prefix;
+    if (weights.streamed_embed_standby && !weights.streamed_embed_standby.prefix.empty()) {
+        const auto& base = weights.streamed_embed_standby.prefix;
         for (const char* comp : {".weight", ".scales", ".biases"}) {
             add_if_present(base + comp);
         }
@@ -8860,8 +8879,9 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
         if (model.glm && model.glm_embedding_standby) {
             model.glm_embedding = model.glm_embedding_standby;
         }
-        if (model.weights.streamed_embed_standby) {
-            model.weights.streamed_embed = model.weights.streamed_embed_standby;
+        auto& weights = model.deepseek ? model.deepseek->weights : model.weights;
+        if (weights.streamed_embed_standby) {
+            weights.streamed_embed = weights.streamed_embed_standby;
         }
         if (!model.ple_standby_by_layer.empty()) {
             if (model.ple_by_layer.size() < model.ple_standby_by_layer.size()) {
@@ -8875,8 +8895,14 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
         }
         ++model.weights.resident_ple_epoch;
 
-        auto& tensors = model.weights.tensors;
-        uint64_t freed = 0;
+        auto& tensors = weights.tensors;
+        uint64_t freed = model.ernie55 ? model.ernie55->evict_embedding() : 0;
+        if (model.inkling2 && model.inkling2->streamed_embed_standby && model.inkling2->embed.ndim() == 2) {
+            auto& m = *model.inkling2;
+            m.streamed_embed = m.streamed_embed_standby;
+            freed += m.embed.nbytes();
+            m.embed = vf::Array(0.0f);
+        }
         auto erase_if_present = [&](const std::string& name) {
             if (auto it = tensors.find(name); it != tensors.end()) {
                 freed += static_cast<uint64_t>(it->second.nbytes());
@@ -8902,14 +8928,14 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
                 }
             }
         }
-        if (model.weights.streamed_embed && !model.weights.streamed_embed.prefix.empty()) {
-            const auto& base = model.weights.streamed_embed.prefix;
+        if (weights.streamed_embed && !weights.streamed_embed.prefix.empty()) {
+            const auto& base = weights.streamed_embed.prefix;
             for (const char* comp : {".weight", ".scales", ".biases"}) {
                 erase_if_present(base + comp);
             }
-            model.weights.iq4_nl.erase(base);
-            model.weights.overrides.erase(base);
-            model.weights.modes.erase(base);
+            weights.iq4_nl.erase(base);
+            weights.overrides.erase(base);
+            weights.modes.erase(base);
         }
         if (evicted_bytes) {
             *evicted_bytes = freed;
@@ -9921,7 +9947,13 @@ static int check_text_model(void* handle, bool prepare_head, char* error, size_t
                     vf::check_projection(weights, shared + ".w2", intermediate, cfg.hidden_size);
                 }
             };
-            vf::check_projection(weights, deepseek.key("embed"), cfg.hidden_size, cfg.vocab_size);
+            const auto embed = deepseek.key("embed");
+            if (!weights.has_streamed_embedding(embed)) {
+                vf::check_projection(weights, embed, cfg.hidden_size, cfg.vocab_size);
+            } else if (weights.streamed_embed.vocab_size != cfg.vocab_size ||
+                       weights.streamed_embed.hidden_size != cfg.hidden_size) {
+                throw std::runtime_error("invalid DeepSeek embedding shape");
+            }
             if (const auto& head = weights.packed_head) {
                 if (head->k != cfg.hidden_size || head->n != cfg.vocab_size) {
                     throw std::runtime_error("invalid packed DeepSeek head shape");
