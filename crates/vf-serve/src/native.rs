@@ -4494,7 +4494,17 @@ impl NativeImages {
             Some(budget),
             native_working_set_bytes,
         );
-        StagedImage::new(paths, entry.lora_dir.as_deref(), lane_memory, spec.disk_fingerprint.clone())
+        let stages = spec.staged_image_stages(budget, native_working_set_bytes);
+        let (anima_dit, explicit_wired, explicit_peak, explicit_lane_base_bytes) = spec.image_profile.as_ref()
+            .map(|p| (
+                p.anima_dit.clone(), p.explicit_wired_override, p.explicit_peak_override,
+                if p.explicit_lane_base { spec.lane_base_bytes } else { 0 },
+            ))
+            .unwrap_or((None, false, false, 0));
+        StagedImage::new(
+            paths, entry.lora_dir.as_deref(), lane_memory, stages, spec.disk_fingerprint.clone(),
+            anima_dit, explicit_wired, explicit_peak, explicit_lane_base_bytes,
+        )
     }
 
     /// Open the checkpoint that `spec` describes without publishing it.
@@ -5286,6 +5296,13 @@ impl NativeImages {
         &self, details: &mut ImageDetails, root: Option<&Path>, loras: &[MossLoraLayer],
         prepared_loras: Option<&PreparedLoras>,
     ) -> Result<()> {
+        self.record_loras_with_digests(details, root, loras, prepared_loras, None)
+    }
+
+    fn record_loras_with_digests(
+        &self, details: &mut ImageDetails, root: Option<&Path>, loras: &[MossLoraLayer],
+        prepared_loras: Option<&PreparedLoras>, precomputed_digests: Option<&[String]>,
+    ) -> Result<()> {
         let mut effective = Vec::new();
         for (index, layer) in loras.iter().enumerate() {
             let path = Path::new(&layer.path);
@@ -5293,6 +5310,8 @@ impl NativeImages {
                 .ok_or_else(Fault::internal)?;
             let sha256 = if let Some(prepared) = prepared_loras {
                 prepared.plan().files[index].sha256.clone()
+            } else if let Some(digests) = precomputed_digests {
+                digests[index].clone()
             } else {
                 let (_, info) = OpenOptions::new()
                     .read(true)
@@ -5395,6 +5414,49 @@ fn moss_staged_lora_memory(header: &SafetensorsHeader, prepared: &PreparedLoras)
         wired: replacement_bytes,
         peak: replacement_bytes.saturating_add(scratch_peak),
     })
+}
+
+fn anima_staged_lora_memory(
+    paths: &vesperforge::image_manifest::AnimaPaths, loras: &[MossLoraLayer], image_rows: u64,
+) -> Result<crate::registry::AnimaLoraMemory> {
+    let refs: Vec<&Path> = loras.iter().map(|l| Path::new(&l.path)).collect();
+    crate::registry::inspect_anima_lora_memory(paths, &refs, image_rows).map_err(crate::text_api::invalid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adjust_anima_staged_request_memory(
+    base_memory: Memory, stages: crate::registry::StagedImageStages,
+    anima_dit: Option<&crate::registry::AnimaDitMeta>,
+    explicit_wired: bool, explicit_peak: bool, explicit_lane_base_bytes: u64,
+    width: u32, height: u32,
+    lora: &crate::registry::AnimaLoraMemory, env_override: Option<&str>,
+) -> Result<Memory> {
+    match crate::registry::parse_anima_resident_layers_env(env_override, anima_dit.map(|d| d.num_layers)) {
+        Some(crate::registry::AnimaResidentLayers::OutOfRange { requested, num_layers }) => {
+            return Err(Fault::new("invalid_config", format!("VESPERFORGE_ANIMA_RESIDENT_LAYERS={requested} exceeds Anima layer count {num_layers}")));
+        }
+        Some(crate::registry::AnimaResidentLayers::Invalid) => {
+            return Err(Fault::new("invalid_config", "VESPERFORGE_ANIMA_RESIDENT_LAYERS must be a non-negative integer"));
+        }
+        _ => {}
+    }
+    let image_rows = (u64::from(width) / 16).saturating_mul(u64::from(height) / 16);
+    let dit_stage = if let Some(dit) = anima_dit {
+        let req_act = crate::registry::anima_dit_activation_bytes(image_rows, dit.hidden_size, dit.ffn_size);
+        let req_rope = crate::registry::anima_dit_rope_bytes(image_rows, dit.head_dim);
+        let rope_delta = req_rope.saturating_sub(dit.rope_1024_bytes);
+        let dit_wired_no_lora = stages.dit.wired.saturating_add(rope_delta);
+        let dit_margin = (dit_wired_no_lora / 4).clamp(64 << 20, 2 << 30).max(req_act);
+        let dit_peak_no_lora = stages.dit.peak.saturating_add(rope_delta).max(dit_wired_no_lora.saturating_add(dit_margin));
+        Memory { wired: dit_wired_no_lora.saturating_add(lora.dit.wired), peak: dit_peak_no_lora.saturating_add(lora.dit.peak) }
+    } else {
+        Memory { wired: stages.dit.wired.saturating_add(lora.dit.wired), peak: stages.dit.peak.saturating_add(lora.dit.peak) }
+    };
+    let aux_stage = Memory { wired: stages.aux.wired.saturating_add(lora.aux.wired), peak: stages.aux.peak.saturating_add(lora.aux.peak) };
+    let combined = stages.non_dit.max(aux_stage).max(dit_stage);
+    let wired = if explicit_wired { base_memory.wired } else { combined.wired.max(64 << 20) };
+    let peak = if explicit_peak { base_memory.peak } else { combined.peak.max(explicit_lane_base_bytes) };
+    Ok(Memory { wired, peak: peak.max(wired) })
 }
 
 fn capability_fault(error: CapabilityError) -> Fault {
@@ -6096,11 +6158,34 @@ impl NativeImages {
                 };
                 if let Some(OpenedImage::Staged(staged)) = opened {
                     let staged_images::Preparation {
-                        width, height, prepared, mut details,
+                        width, height, mut prepared, mut details,
                         loras,
                     } = staged.prepare(&spec, &options)?;
-                    self.record_loras(&mut details, staged.lora_dir(), &loras, None)?;
-                    let memory = staged.memory;
+                    let mut memory = staged.memory;
+                    if let Some(anima_paths) = staged.anima_paths() {
+                        let image_rows = (u64::from(width) / 16).saturating_mul(u64::from(height) / 16);
+                        let lora = if loras.is_empty() {
+                            self.record_loras(&mut details, staged.lora_dir(), &loras, None)?;
+                            crate::registry::AnimaLoraMemory::default()
+                        } else {
+                            let mut res = anima_staged_lora_memory(anima_paths, &loras, image_rows)
+                                .map_err(|fault| fault.at("/loras"))?;
+                            let digests: Vec<String> = res.fingerprints.iter().map(|fp| fp.sha256_hex()).collect();
+                            self.record_loras_with_digests(&mut details, staged.lora_dir(), &loras, None, Some(&digests))?;
+                            if let staged_images::PreparedStaged::Anima { lora_fingerprints, .. } = &mut prepared {
+                                *lora_fingerprints = std::mem::take(&mut res.fingerprints);
+                            }
+                            res
+                        };
+                        let env_val = std::env::var("VESPERFORGE_ANIMA_RESIDENT_LAYERS").ok();
+                        memory = adjust_anima_staged_request_memory(
+                            memory, staged.stages(), staged.anima_dit(), staged.explicit_wired_override(),
+                            staged.explicit_peak_override(), staged.explicit_lane_base_bytes(),
+                            width, height, &lora, env_val.as_deref(),
+                        )?;
+                    } else {
+                        self.record_loras(&mut details, staged.lora_dir(), &loras, None)?;
+                    }
                     let wired_limit = self.wired_limit;
                     let cache_limit = self.cache_limit;
                     let models = self.staged_models.clone();
@@ -11477,5 +11562,105 @@ mod multimodal_tests {
         assert_eq!(mtp_native.host_cache_bytes, 0);
         assert_eq!(mtp_native.startup_memory.wired, mtp_native.checkpoint_bytes);
         assert_eq!(vesperforge::text::streamable_table_bytes(mtp_dir.path()), embed_bytes);
+    }
+
+    #[test]
+    fn anima_staged_request_memory_resolution_override_and_isolation() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let dit = crate::registry::AnimaDitMeta {
+            streamable: true,
+            num_layers: 40,
+            hidden_size: 3072,
+            ffn_size: 12288,
+            head_dim: 128,
+            non_streamable_bytes: 512 * MIB,
+            cross_kv_bytes: 2 * GIB,
+            rope_1024_bytes: crate::registry::anima_dit_rope_bytes(4096, 128),
+            max_released_cross_kv_layer: 64 * MIB,
+            stream_floor_no_rope_bytes: 3 * GIB,
+            layer_streamable: vec![50 * MIB; 40],
+        };
+        let stages = crate::registry::StagedImageStages {
+            non_dit: Memory { wired: 1 * GIB, peak: 2 * GIB },
+            aux: Memory { wired: 512 * MIB, peak: 768 * MIB },
+            dit: Memory { wired: 3 * GIB, peak: 4 * GIB + 64 * MIB },
+        };
+        let base_memory = Memory { wired: 3 * GIB, peak: 4 * GIB + 64 * MIB };
+        let empty_lora = crate::registry::AnimaLoraMemory::default();
+
+        // 4096x4096 charges 8960 MiB activation + RoPE delta (21 MiB - rope_1024) into DiT stage wired & peak.
+        let rope_4k = crate::registry::anima_dit_rope_bytes(65_536, 128);
+        assert_eq!(rope_4k, 21 * MIB);
+        let rope_delta = rope_4k - dit.rope_1024_bytes;
+        let hi_res = adjust_anima_staged_request_memory(
+            base_memory, stages, Some(&dit), false, false, 0, 4096, 4096, &empty_lora, None,
+        ).unwrap();
+        assert_eq!(hi_res.wired, base_memory.wired + rope_delta);
+        assert_eq!(hi_res.peak, hi_res.wired + 8960 * MIB);
+
+        // Fallback full-resident (streamable == false) still charges 4096x4096 activation + RoPE delta.
+        let mut fallback_dit = dit.clone();
+        fallback_dit.streamable = false;
+        let fb_hi_res = adjust_anima_staged_request_memory(
+            base_memory, stages, Some(&fallback_dit), false, false, 0, 4096, 4096, &empty_lora, None,
+        ).unwrap();
+        assert_eq!(fb_hi_res.peak, fb_hi_res.wired + 8960 * MIB);
+
+        // VESPERFORGE_ANIMA_RESIDENT_LAYERS=41 (> 40 layers) and invalid strings ("bogus", "-1") are rejected.
+        for bad_env in ["41", "bogus", "-1"] {
+            assert!(adjust_anima_staged_request_memory(
+                base_memory, stages, Some(&dit), false, false, 0, 1024, 1024, &empty_lora, Some(bad_env),
+            ).is_err(), "expected error for env={bad_env}");
+        }
+
+        // Stage separation: TE 8 GiB (peak 9 GiB) + DiT 2 GiB (peak 4 GiB) -> peak 9 GiB, NOT 12 GiB.
+        let te_heavy_stages = crate::registry::StagedImageStages {
+            non_dit: Memory { wired: 8 * GIB, peak: 9 * GIB },
+            aux: Memory::default(),
+            dit: Memory { wired: 2 * GIB, peak: 4 * GIB },
+        };
+        let te_heavy = adjust_anima_staged_request_memory(
+            Memory { wired: 8 * GIB, peak: 9 * GIB }, te_heavy_stages, Some(&dit),
+            false, false, 0, 1024, 1024, &empty_lora, None,
+        ).unwrap();
+        assert_eq!(te_heavy.wired, 8 * GIB);
+        assert_eq!(te_heavy.peak, 9 * GIB);
+
+        // Explicit lane_base_bytes (14 GiB) acts as peak floor when all stages max at 9 GiB.
+        let floored = adjust_anima_staged_request_memory(
+            Memory { wired: 8 * GIB, peak: 14 * GIB }, te_heavy_stages, Some(&dit),
+            false, false, 14 * GIB, 1024, 1024, &empty_lora, None,
+        ).unwrap();
+        assert_eq!(floored.wired, 8 * GIB);
+        assert_eq!(floored.peak, 14 * GIB);
+
+        // Split overrides: explicit_wired_override still adds LoRA peak; explicit_peak_override still adds LoRA wired.
+        let dit_lora = crate::registry::AnimaLoraMemory {
+            dit: Memory { wired: 100 * MIB, peak: 500 * MIB },
+            ..Default::default()
+        };
+        let wired_only = adjust_anima_staged_request_memory(
+            base_memory, stages, Some(&dit), true, false, 0, 1024, 1024, &dit_lora, None,
+        ).unwrap();
+        assert_eq!(wired_only.wired, base_memory.wired);
+        assert_eq!(wired_only.peak, base_memory.peak + 500 * MIB);
+
+        let peak_only = adjust_anima_staged_request_memory(
+            base_memory, stages, Some(&dit), false, true, 0, 1024, 1024, &dit_lora, None,
+        ).unwrap();
+        assert_eq!(peak_only.wired, base_memory.wired + 100 * MIB);
+        assert_eq!(peak_only.peak, base_memory.peak);
+
+        // Interleaved LoRA and non-LoRA requests never pollute base_memory.
+        let with_lora = adjust_anima_staged_request_memory(
+            base_memory, stages, Some(&dit), false, false, 0, 1024, 1024, &dit_lora, None,
+        ).unwrap();
+        let after_plain = adjust_anima_staged_request_memory(
+            base_memory, stages, Some(&dit), false, false, 0, 1024, 1024, &empty_lora, None,
+        ).unwrap();
+        assert_eq!(with_lora.wired, base_memory.wired + 100 * MIB);
+        assert_eq!(after_plain.wired, base_memory.wired);
+        assert_eq!(after_plain.peak, base_memory.peak);
     }
 }

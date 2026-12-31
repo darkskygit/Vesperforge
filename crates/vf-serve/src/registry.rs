@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -385,8 +385,30 @@ pub struct CalibrationEntry {
     pub measured_load_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimaDitMeta {
+    pub streamable: bool, pub num_layers: u32, pub hidden_size: u64, pub ffn_size: u64, pub head_dim: u64,
+    pub non_streamable_bytes: u64, pub cross_kv_bytes: u64, pub rope_1024_bytes: u64,
+    pub max_released_cross_kv_layer: u64, pub stream_floor_no_rope_bytes: u64,
+    pub layer_streamable: Vec<u64>,
+}
+
+impl AnimaDitMeta {
+    pub(crate) fn wired_for_resident_layers(&self, r: u32) -> u64 {
+        let (n, r) = (self.num_layers as usize, r as usize);
+        if r == 0 { return self.stream_floor_no_rope_bytes.saturating_add(self.rope_1024_bytes); }
+        if r >= n || n > self.layer_streamable.len() { return u64::MAX; }
+        let (layers, suffix) = (&self.layer_streamable[..n], &self.layer_streamable[r..n]);
+        let prefix = layers[..r].iter().fold(0u64, |a, &b| a.saturating_add(b));
+        let suffix_win = if suffix.len() == 1 { suffix[0] }
+            else { suffix.windows(2).map(|w| w[0].saturating_add(w[1])).max().unwrap_or(0) };
+        self.non_streamable_bytes.saturating_add(self.cross_kv_bytes).saturating_add(self.rope_1024_bytes)
+            .saturating_add(prefix).saturating_add(suffix_win.max(self.max_released_cross_kv_layer))
+    }
+}
+
 /// Per-component weight sizes for image models used to compute streaming envelopes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageComponentProfile {
     pub text_encoder_bytes: u64,
     /// Bytes in the total that native inference can read as token rows from disk.
@@ -399,12 +421,20 @@ pub struct ImageComponentProfile {
     pub transformer_convrot_max_block_bytes: u64,
     pub transformer_streamable: bool,
     pub transformer_stream_floor_bytes: u64,
+    pub transformer_stream_activation_floor_bytes: u64,
+    pub transformer_lora_merge_scratch_bytes: u64,
     pub vae_bytes: u64,
     pub aux_stage_bytes: u64,
     pub vae_coresident_with_transformer: bool,
     pub explicit_lane_override: bool,
+    pub explicit_wired_override: bool,
+    pub explicit_peak_override: bool,
     pub explicit_lane_base: bool,
+    pub anima_dit: Option<AnimaDitMeta>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnimaResidentLayers { Exact(u32), ForceResident, OutOfRange { requested: u32, num_layers: u32 }, Invalid }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StreamingEnvOverrides {
@@ -412,6 +442,20 @@ pub(crate) struct StreamingEnvOverrides {
     pub te_embed_force_resident: bool,
     pub dit_force_resident: bool,
     pub dit_convrot_force_bf16: bool,
+    pub anima_resident_layers: Option<AnimaResidentLayers>,
+}
+
+pub(crate) fn parse_anima_resident_layers_env(val: Option<&str>, num_layers: Option<u32>) -> Option<AnimaResidentLayers> {
+    let s = val.filter(|v| !v.is_empty())?;
+    let parsed = (s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok()).flatten();
+    Some(match (parsed, num_layers) {
+        (Some(0), _) => AnimaResidentLayers::Exact(0),
+        (Some(r), Some(n)) if r < n => AnimaResidentLayers::Exact(r),
+        (Some(r), Some(n)) if r == n => AnimaResidentLayers::ForceResident,
+        (Some(r), Some(n)) => AnimaResidentLayers::OutOfRange { requested: r, num_layers: n },
+        (Some(_), None) => AnimaResidentLayers::ForceResident,
+        (None, _) => AnimaResidentLayers::Invalid,
+    })
 }
 
 impl StreamingEnvOverrides {
@@ -439,17 +483,26 @@ impl StreamingEnvOverrides {
         };
         let te_force_resident = std::env::var(te_env).ok().as_deref() == Some("0");
         let te_embed_force_resident = std::env::var(te_embed_env).ok().as_deref() == Some("0");
+        let anima_resident_layers = (family == "anima").then(|| {
+            parse_anima_resident_layers_env(
+                std::env::var("VESPERFORGE_ANIMA_RESIDENT_LAYERS").ok().as_deref(),
+                profile.anima_dit.as_ref().map(|m| m.num_layers),
+            )
+        }).flatten();
         let dit_env = match family {
             "h3-image" => Some("VESPERFORGE_H3_RESIDENT_LAYERS"),
             "krea2" => Some("VESPERFORGE_KREA2_RESIDENT_LAYERS"),
             "moss-image" => Some("VESPERFORGE_MOSS_RESIDENT_LAYERS"),
             _ => None,
         };
-        let dit_force_resident = dit_env.is_some_and(|var| {
-            std::env::var(var)
-                .ok()
-                .is_some_and(|v| !v.is_empty() && v != "0")
-        });
+        let dit_force_resident = matches!(
+            anima_resident_layers,
+            Some(AnimaResidentLayers::ForceResident | AnimaResidentLayers::OutOfRange { .. } | AnimaResidentLayers::Invalid)
+        ) || dit_env.is_some_and(|var| {
+                std::env::var(var)
+                    .ok()
+                    .is_some_and(|v| !v.is_empty() && v != "0")
+            });
         // Set either native control to 0 to disable online W8A8 conversion.
         let dit_convrot_force_bf16 = profile.transformer_convrot_savings_bytes > 0
             && (precision == PrecisionMode::Exact
@@ -461,6 +514,7 @@ impl StreamingEnvOverrides {
             te_embed_force_resident,
             dit_force_resident,
             dit_convrot_force_bf16,
+            anima_resident_layers,
         }
     }
 }
@@ -484,41 +538,118 @@ pub(crate) fn moss_dit_resident_budget_bytes(working_set_bytes: u64) -> u64 {
     pct70.min(reserve_cap)
 }
 
-/// Mirror the native piecewise resident budget curve (`h3_dit.cpp` / `krea2.cpp`).
 pub(crate) fn image_streaming_resident_budget_bytes(metal_cap_bytes: u64) -> u64 {
-    if metal_cap_bytes == 0 {
-        return 0;
-    }
+    if metal_cap_bytes == 0 { return 0; }
     const GIB: u64 = 1 << 30;
-    const WS_10: u64 = 10 * GIB;
-    const WS_12: u64 = 12 * GIB;
-    const WS_16: u64 = 16 * GIB;
-    const WS_21: u64 = 21 * GIB;
-
-    const BUDGET_10: u64 = (WS_10 / 100) * 75;
-    const BUDGET_12: u64 = (WS_12 / 10) * 7;
-    const BUDGET_16: u64 = (WS_16 / 4) * 3;
-    const BUDGET_21: u64 = (WS_21 / 100) * 88;
-
-    let lerp = |x: u64, x0: u64, x1: u64, y0: u64, y1: u64, round_up: bool| -> u64 {
-        let dx = u128::from(x - x0);
-        let dy = u128::from(y1 - y0);
+    let (w10, w12, w16, w21) = (10 * GIB, 12 * GIB, 16 * GIB, 21 * GIB);
+    let (b10, b12, b16, b21) = ((w10 / 100) * 75, (w12 / 10) * 7, 12 * GIB, (w21 / 100) * 88);
+    let lerp = |x: u64, x0: u64, x1: u64, y0: u64, y1: u64, up: bool| -> u64 {
         let span = u128::from(x1 - x0);
-        let num = dx * dy + if round_up { span - 1 } else { 0 };
-        y0 + (num / span) as u64
+        y0 + ((u128::from(x - x0) * u128::from(y1 - y0) + if up { span - 1 } else { 0 }) / span) as u64
     };
+    if metal_cap_bytes <= w10 { (metal_cap_bytes / 100) * 75 }
+    else if metal_cap_bytes <= w12 { lerp(metal_cap_bytes, w10, w12, b10, b12, false) }
+    else if metal_cap_bytes <= w16 { lerp(metal_cap_bytes, w12, w16, b12, b16, false) }
+    else if metal_cap_bytes < w21 { lerp(metal_cap_bytes, w16, w21, b16, b21, true) }
+    else { (metal_cap_bytes / 100) * 88 }
+}
+pub(crate) fn anima_dit_resident_budget_bytes(working_set_bytes: u64) -> u64 {
+    if working_set_bytes == 0 { return 0; }
+    const GIB: u64 = 1 << 30;
+    let pct = |x: u64, num: u64, den: u64| ((u128::from(x) * u128::from(num)) / u128::from(den)) as u64;
+    let lerp = |x: u64, x0: u64, x1: u64, y0: u64, y1: u64| -> u64 {
+        y0 + ((u128::from(x - x0) * u128::from(y1 - y0)) / u128::from(x1 - x0)) as u64
+    };
+    let (w10, w12, w16, w21) = (10 * GIB, 12 * GIB, 16 * GIB, 21 * GIB);
+    let (b10, b12, b16, b21) = (pct(w10, 75, 100), pct(w12, 7, 10), pct(w16, 3, 4), pct(w21, 88, 100));
+    if working_set_bytes <= w10 { pct(working_set_bytes, 75, 100) }
+    else if working_set_bytes <= w12 { lerp(working_set_bytes, w10, w12, b10, b12) }
+    else if working_set_bytes <= w16 { lerp(working_set_bytes, w12, w16, b12, b16) }
+    else if working_set_bytes < w21 { lerp(working_set_bytes, w16, w21, b16, b21) }
+    else { pct(working_set_bytes, 88, 100) }
+}
+pub(crate) fn anima_dit_activation_bytes(image_rows: u64, hidden: u64, ffn_size: u64) -> u64 {
+    image_rows.saturating_mul(hidden.saturating_mul(20).saturating_add(ffn_size.saturating_mul(6))).saturating_add(512 << 20)
+}
+pub(crate) fn anima_dit_rope_bytes(image_rows: u64, head_dim: u64) -> u64 {
+    image_rows.saturating_mul((head_dim / 6).saturating_mul(2)).saturating_mul(8)
+}
 
-    if metal_cap_bytes <= WS_10 {
-        (metal_cap_bytes / 100) * 75
-    } else if metal_cap_bytes <= WS_12 {
-        lerp(metal_cap_bytes, WS_10, WS_12, BUDGET_10, BUDGET_12, false)
-    } else if metal_cap_bytes <= WS_16 {
-        lerp(metal_cap_bytes, WS_12, WS_16, BUDGET_12, BUDGET_16, false)
-    } else if metal_cap_bytes < WS_21 {
-        lerp(metal_cap_bytes, WS_16, WS_21, BUDGET_16, BUDGET_21, true)
-    } else {
-        (metal_cap_bytes / 100) * 88
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StagedImageStages { pub non_dit: Memory, pub aux: Memory, pub dit: Memory }
+
+pub(crate) fn staged_image_stages_with_overrides(
+    profile: &ImageComponentProfile,
+    budget: &DualGateBudget,
+    native_working_set_bytes: Option<u64>,
+    overrides: StreamingEnvOverrides,
+) -> StagedImageStages {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let disable_streaming = native_working_set_bytes == Some(0);
+    let effective_ws = match native_working_set_bytes {
+        Some(hw_ws) if hw_ws > 0 => hw_ws.max(budget.metal_cap_bytes),
+        Some(_) => 0,
+        None => budget.metal_cap_bytes,
+    };
+    let stream_budget = image_streaming_resident_budget_bytes(effective_ws);
+    let te_budget = if profile.vae_coresident_with_transformer { (effective_ws / 100) * 88 } else { stream_budget };
+    let (mut non_dit, mut aux, mut dit_stage) = (Memory::default(), Memory::default(), Memory::default());
+
+    let te = if disable_streaming || overrides.te_embed_force_resident { profile.text_encoder_bytes }
+        else { profile.text_encoder_bytes.saturating_sub(profile.text_encoder_embed_bytes) };
+    if te > 0 {
+        let te_floor = te.min((te / 8).saturating_add(GIB));
+        let te_wired = if profile.text_encoder_streamable && !disable_streaming && !overrides.te_force_resident
+            && profile.text_encoder_layer_bytes.saturating_add(GIB) > te_budget { te_floor } else { te };
+        non_dit = non_dit.max(Memory { wired: te_wired, peak: te_wired.saturating_add((te_wired / 4).clamp(64 * MIB, GIB)) });
     }
+    if profile.vae_coresident_with_transformer {
+        let convrot = !disable_streaming && !overrides.dit_convrot_force_bf16 && profile.transformer_convrot_savings_bytes > 0;
+        let dit_stream = !convrot && profile.transformer_streamable && !disable_streaming && !overrides.dit_force_resident;
+        let eff = if convrot { profile.transformer_bytes.saturating_sub(profile.transformer_convrot_savings_bytes) }
+            else if dit_stream {
+                let d = profile.transformer_bytes;
+                let floor = if profile.transformer_stream_floor_bytes > 0 { profile.transformer_stream_floor_bytes.min(d) }
+                    else { d.min((d / 5).saturating_add(1536 * MIB)) };
+                d.min(moss_dit_resident_budget_bytes(effective_ws).max(floor))
+            } else { profile.transformer_bytes };
+        let s2_wired = eff.saturating_add(profile.vae_bytes);
+        if s2_wired > 0 {
+            let scratch = if convrot { profile.transformer_convrot_max_block_bytes.saturating_mul(4) } else { 0 };
+            dit_stage = Memory { wired: s2_wired, peak: s2_wired.saturating_add((s2_wired / 4).clamp(64 * MIB, 2 * GIB).max(scratch)) };
+        }
+    } else if profile.transformer_streamable {
+        if profile.transformer_bytes > 0 {
+            let dit = profile.transformer_bytes;
+            let dit_wired = match overrides.anima_resident_layers {
+                Some(AnimaResidentLayers::Exact(r)) => profile.anima_dit.as_ref().map(|m| m.wired_for_resident_layers(r).min(dit))
+                    .unwrap_or_else(|| if r == 0 && profile.transformer_stream_floor_bytes > 0 { profile.transformer_stream_floor_bytes.min(dit) } else { dit }),
+                Some(AnimaResidentLayers::ForceResident | AnimaResidentLayers::OutOfRange { .. } | AnimaResidentLayers::Invalid) => dit,
+                None if disable_streaming || overrides.dit_force_resident => dit,
+                None => {
+                    let dit_floor = if profile.transformer_stream_floor_bytes > 0 { profile.transformer_stream_floor_bytes.min(dit) }
+                        else { dit.min((dit / 5).saturating_add(1536 * MIB)) };
+                    let cap = if profile.anima_dit.is_some() { anima_dit_resident_budget_bytes(effective_ws) } else { stream_budget };
+                    dit.min(cap.max(dit_floor))
+                }
+            };
+            let dit_margin = (dit_wired / 4).clamp(64 * MIB, 2 * GIB).max(profile.transformer_stream_activation_floor_bytes);
+            dit_stage = Memory { wired: dit_wired, peak: dit_wired.saturating_add(dit_margin) };
+        }
+    } else if profile.transformer_bytes > 0 {
+        let d = profile.transformer_bytes;
+        dit_stage = Memory { wired: d, peak: d.saturating_add((d / 3).max(64 * MIB)) };
+    }
+    if !profile.vae_coresident_with_transformer && profile.vae_bytes > 0 {
+        let s = profile.vae_bytes;
+        non_dit = non_dit.max(Memory { wired: s, peak: s.saturating_add((s / 3).max(64 * MIB)) });
+    }
+    if profile.aux_stage_bytes > 0 {
+        let s = profile.aux_stage_bytes;
+        aux = Memory { wired: s, peak: s.saturating_add((s / 3).max(64 * MIB)) };
+    }
+    StagedImageStages { non_dit, aux, dit: dit_stage }
 }
 
 pub(crate) fn staged_image_streaming_memory_with_overrides(
@@ -527,121 +658,10 @@ pub(crate) fn staged_image_streaming_memory_with_overrides(
     native_working_set_bytes: Option<u64>,
     overrides: StreamingEnvOverrides,
 ) -> Memory {
-    const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-
-    let disable_streaming = native_working_set_bytes == Some(0);
-    let effective_ws = match native_working_set_bytes {
-        Some(hw_ws) if hw_ws > 0 => hw_ws.max(budget.metal_cap_bytes),
-        Some(_) => 0,
-        None => budget.metal_cap_bytes,
-    };
-    let stream_budget = image_streaming_resident_budget_bytes(effective_ws);
-    let te_budget = if profile.vae_coresident_with_transformer {
-        (effective_ws / 100) * 88
-    } else {
-        stream_budget
-    };
-
-    let mut wired = 0u64;
-    let mut peak = 0u64;
-
-    // Stage 1: Qwen3 text encoder (layer-streamable when safetensors header is verified).
-    let te = if disable_streaming || overrides.te_embed_force_resident {
-        profile.text_encoder_bytes
-    } else {
-        profile.text_encoder_bytes.saturating_sub(profile.text_encoder_embed_bytes)
-    };
-    if te > 0 {
-        let te_floor = te.min((te / 8).saturating_add(GIB));
-        let te_wired = if profile.text_encoder_streamable
-            && !disable_streaming
-            && !overrides.te_force_resident
-            && profile.text_encoder_layer_bytes.saturating_add(GIB) > te_budget
-        {
-            te_floor
-        } else {
-            te
-        };
-        let te_peak = te_wired.saturating_add((te_wired / 4).clamp(64 * MIB, GIB));
-        wired = wired.max(te_wired);
-        peak = peak.max(te_peak);
-    }
-
-    // Stage 2: DiT (plus co-resident VAE for MOSS-Image after TE unload).
-    if profile.vae_coresident_with_transformer {
-        let convrot_active = !disable_streaming
-            && !overrides.dit_convrot_force_bf16
-            && profile.transformer_convrot_savings_bytes > 0;
-        let dit_stream_active = !convrot_active
-            && profile.transformer_streamable
-            && !disable_streaming
-            && !overrides.dit_force_resident;
-        let effective_transformer = if convrot_active {
-            profile
-                .transformer_bytes
-                .saturating_sub(profile.transformer_convrot_savings_bytes)
-        } else if dit_stream_active {
-            let dit = profile.transformer_bytes;
-            let moss_budget = moss_dit_resident_budget_bytes(effective_ws);
-            let dit_floor = if profile.transformer_stream_floor_bytes > 0 {
-                profile.transformer_stream_floor_bytes.min(dit)
-            } else {
-                dit.min((dit / 5).saturating_add(1536 * MIB))
-            };
-            dit.min(moss_budget.max(dit_floor))
-        } else {
-            profile.transformer_bytes
-        };
-        let s2_wired = effective_transformer.saturating_add(profile.vae_bytes);
-        if s2_wired > 0 {
-            let quant_scratch = if convrot_active {
-                profile.transformer_convrot_max_block_bytes.saturating_mul(4)
-            } else {
-                0
-            };
-            let margin = (s2_wired / 4).clamp(64 * MIB, 2 * GIB).max(quant_scratch);
-            let s2_peak = s2_wired.saturating_add(margin);
-            wired = wired.max(s2_wired);
-            peak = peak.max(s2_peak);
-        }
-    } else if profile.transformer_streamable {
-        if profile.transformer_bytes > 0 {
-            let dit = profile.transformer_bytes;
-            let dit_wired = if disable_streaming || overrides.dit_force_resident {
-                dit
-            } else {
-                let dit_floor = dit.min((dit / 5).saturating_add(1536 * MIB));
-                dit.min(stream_budget.max(dit_floor))
-            };
-            let dit_peak = dit_wired.saturating_add((dit_wired / 4).clamp(64 * MIB, 2 * GIB));
-            wired = wired.max(dit_wired);
-            peak = peak.max(dit_peak);
-        }
-    } else if profile.transformer_bytes > 0 {
-        let dit = profile.transformer_bytes;
-        let dit_peak = dit.saturating_add((dit / 3).max(64 * MIB));
-        wired = wired.max(dit);
-        peak = peak.max(dit_peak);
-    }
-
-    // Non-streamable auxiliary stages (VAE for h3/krea2/anima and Anima text conditioner).
-    if !profile.vae_coresident_with_transformer && profile.vae_bytes > 0 {
-        let s = profile.vae_bytes;
-        let s_peak = s.saturating_add((s / 3).max(64 * MIB));
-        wired = wired.max(s);
-        peak = peak.max(s_peak);
-    }
-    if profile.aux_stage_bytes > 0 {
-        let s = profile.aux_stage_bytes;
-        let s_peak = s.saturating_add((s / 3).max(64 * MIB));
-        wired = wired.max(s);
-        peak = peak.max(s_peak);
-    }
-
-    let wired = wired.max(64 * MIB);
-    let peak = peak.max(wired);
-    Memory { wired, peak }
+    let stages = staged_image_stages_with_overrides(profile, budget, native_working_set_bytes, overrides);
+    let combined = stages.non_dit.max(stages.aux).max(stages.dit);
+    let wired = combined.wired.max(64 << 20);
+    Memory { wired, peak: combined.peak.max(wired) }
 }
 
 /// Immutable specification of a registered model in the server catalog.
@@ -826,6 +846,14 @@ impl ModelSpec {
             return mem;
         }
         self.image_lane_memory(effective)
+    }
+
+    pub(crate) fn staged_image_stages(&self, budget: &DualGateBudget, native_ws: Option<u64>) -> StagedImageStages {
+        if let Some(profile) = &self.image_profile {
+            let overrides = StreamingEnvOverrides::from_env(&self.family, profile, self.precision);
+            return staged_image_stages_with_overrides(profile, budget, native_ws, overrides);
+        }
+        StagedImageStages { non_dit: self.image_lane_memory(ResidencyMode::StagedStreaming), aux: Memory::default(), dit: Memory::default() }
     }
 
     pub fn from_config_entry(
@@ -1117,54 +1145,48 @@ fn inspect_header_estimates(
     staged: Option<&StagedImagePaths>,
     fingerprint: Option<&DiskFingerprint>,
 ) -> io::Result<HeaderEstimate> {
-    let explicit_lane_override = entry.lane_wired_bytes.is_some() || entry.lane_peak_bytes.is_some();
+    let explicit_wired_override = entry.lane_wired_bytes.is_some();
+    let explicit_peak_override = entry.lane_peak_bytes.is_some();
+    let explicit_lane_override = explicit_wired_override || explicit_peak_override;
     let explicit_lane_base = entry.lane_base_bytes.is_some();
     if let Some(paths) = staged {
         let (
-            text_encoder_path,
-            text_encoder_filter,
-            text_encoder_disk_bytes,
-            transformer_bytes,
-            vae_bytes,
-            aux_stage_bytes,
-            transformer_streamable,
+            text_encoder_path, text_encoder_filter, text_encoder_disk_bytes, transformer_bytes,
+            vae_bytes, aux_stage_bytes, transformer_streamable, transformer_stream_floor_bytes,
+            transformer_stream_activation_floor_bytes, transformer_lora_merge_scratch_bytes,
+            anima_dit,
         ) = match paths {
             StagedImagePaths::H3(p) => (
                 p.text_encoder.as_path(),
-                Some(TextEncoderFilter::Qwen3 {
-                    keep_layers: 50,
-                    keep_final_norm: false,
-                }),
-                directory_weight_bytes(&p.text_encoder)?,
-                directory_weight_bytes(&p.transformer)?,
-                directory_weight_bytes(&p.vae)?,
-                0,
-                true,
+                Some(TextEncoderFilter::Qwen3 { keep_layers: 50, keep_final_norm: false }),
+                directory_weight_bytes(&p.text_encoder)?, directory_weight_bytes(&p.transformer)?,
+                directory_weight_bytes(&p.vae)?, 0, true, 0, 0, 0, None,
             ),
             StagedImagePaths::Krea2(p) => (
                 p.text_encoder.as_path(),
-                Some(TextEncoderFilter::Qwen3 {
-                    keep_layers: 35,
-                    keep_final_norm: false,
-                }),
-                directory_weight_bytes(&p.text_encoder)?,
-                directory_weight_bytes(&p.transformer)?,
-                directory_weight_bytes(&p.vae)?,
-                0,
-                true,
+                Some(TextEncoderFilter::Qwen3 { keep_layers: 35, keep_final_norm: false }),
+                directory_weight_bytes(&p.text_encoder)?, directory_weight_bytes(&p.transformer)?,
+                directory_weight_bytes(&p.vae)?, 0, true, 0, 0, 0, None,
             ),
-            StagedImagePaths::Anima(p) => (
-                p.text_encoder.as_path(),
-                None,
-                directory_weight_bytes(&p.text_encoder)?,
-                directory_weight_bytes(&p.transformer)?,
-                directory_weight_bytes(&p.vae)?,
-                match &p.text_conditioner {
-                    Some(cond) => directory_weight_bytes(cond)?,
-                    None => 0,
-                },
-                false,
-            ),
+            StagedImagePaths::Anima(p) => {
+                let scan = inspect_anima_transformer(&p.transformer)?.unwrap_or_default();
+                let mut dit_disk = anima_transformer_disk_bytes(&p.transformer)?;
+                let aux = match &p.text_conditioner {
+                    Some(c) => directory_weight_bytes(c)?.saturating_add(inspect_anima_conditioner_scale_overhead(c)?),
+                    None => {
+                        if scan.embedded_adapter_bytes > 0 { dit_disk = dit_disk.saturating_sub(scan.embedded_adapter_disk_bytes); }
+                        scan.embedded_adapter_bytes
+                    }
+                };
+                let dit_bytes = dit_disk.saturating_add(scan.resident_scale_overhead_bytes).max(scan.full_resident_bytes);
+                (
+                    p.text_encoder.as_path(), None, directory_weight_bytes(&p.text_encoder)?, dit_bytes,
+                    directory_weight_bytes(&p.vae)?, aux, scan.streamable,
+                    if scan.streamable { scan.stream_floor_bytes.min(dit_bytes) } else { 0 },
+                    if scan.streamable { scan.activation_floor_bytes } else { 0 },
+                    scan.max_lora_merge_scratch_bytes, scan.anima_dit,
+                )
+            }
         };
         let weights = text_encoder_disk_bytes
             .max(transformer_bytes)
@@ -1209,12 +1231,17 @@ fn inspect_header_estimates(
             transformer_convrot_savings_bytes: 0,
             transformer_convrot_max_block_bytes: 0,
             transformer_streamable,
-            transformer_stream_floor_bytes: 0,
+            transformer_stream_floor_bytes,
+            transformer_stream_activation_floor_bytes,
+            transformer_lora_merge_scratch_bytes,
             vae_bytes,
             aux_stage_bytes,
             vae_coresident_with_transformer: false,
             explicit_lane_override,
+            explicit_wired_override,
+            explicit_peak_override,
             explicit_lane_base,
+            anima_dit,
         });
         return Ok(HeaderEstimate {
             max_position_embeddings: 0,
@@ -1294,11 +1321,16 @@ fn inspect_header_estimates(
                 transformer_convrot_max_block_bytes: scan.convrot_max_block_bytes,
                 transformer_streamable: scan.streamable,
                 transformer_stream_floor_bytes: scan.stream_floor_bytes.min(transformer_bytes),
+                transformer_stream_activation_floor_bytes: 0,
+                transformer_lora_merge_scratch_bytes: 0,
                 vae_bytes,
                 aux_stage_bytes: 0,
                 vae_coresident_with_transformer: true,
                 explicit_lane_override,
+                explicit_wired_override,
+                explicit_peak_override,
                 explicit_lane_base,
+                anima_dit: None,
             });
             HeaderEstimate {
                 max_position_embeddings: 0,
@@ -2059,6 +2091,511 @@ fn inspect_moss_transformer(path: &Path) -> io::Result<Option<MossTransformerSca
     }))
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AnimaTransformerScan {
+    streamable: bool, stream_floor_bytes: u64, full_resident_bytes: u64, activation_floor_bytes: u64,
+    resident_scale_overhead_bytes: u64, embedded_adapter_bytes: u64, embedded_adapter_disk_bytes: u64,
+    max_lora_merge_scratch_bytes: u64, anima_dit: Option<AnimaDitMeta>,
+}
+
+struct AnimaTensorMeta { dtype: String, shape: Vec<u64>, bytes: u64, comfy_quant_valid: bool }
+
+fn is_valid_convrot_comfy_quant_json(bytes: &[u8]) -> bool {
+    let Ok(UniqueJson(serde_json::Value::Object(map))) = serde_json::from_slice(bytes) else { return false; };
+    map.keys().all(|k| matches!(k.as_str(), "format" | "convrot" | "convrot_groupsize" | "per_row"))
+        && map.get("format").and_then(|v| v.as_str()) == Some("int8_tensorwise")
+        && map.get("convrot").and_then(|v| v.as_bool()) == Some(true)
+        && map.get("convrot_groupsize").and_then(|v| v.as_u64()) == Some(256)
+        && map.get("per_row").map_or(true, |v| v.as_bool() == Some(true))
+}
+
+fn anima_transformer_disk_bytes(path: &Path) -> io::Result<u64> {
+    let Some(meta) = optional_metadata(path)? else { return Ok(0); };
+    if meta.is_file() { return Ok(meta.len()); }
+    let mut total = 0u64;
+    for entry in fs::read_dir(path).map_err(|err| path_error(path, err))? {
+        let p = entry?.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("safetensors")
+            && let Some(m) = optional_metadata(&p)?.filter(|m| m.is_file()) {
+            total = total.saturating_add(m.len());
+        }
+    }
+    Ok(total)
+}
+
+fn anima_streamable_layer(name: &str) -> Option<usize> {
+    let (i, sub) = name.strip_prefix("blocks.")?.split_once('.')?;
+    matches!(sub, "self_attn.q_proj.weight" | "self_attn.k_proj.weight" | "self_attn.v_proj.weight"
+        | "self_attn.output_proj.weight" | "cross_attn.q_proj.weight" | "cross_attn.output_proj.weight"
+        | "mlp.layer1.weight" | "mlp.layer2.weight").then(|| parse_anima_nonneg_index(i).map(|idx| idx as usize)).flatten()
+}
+
+fn read_anima_safetensors_shards(path: &Path) -> io::Result<Option<(BTreeMap<String, AnimaTensorMeta>, bool, bool)>> {
+    let Some(meta) = optional_metadata(path)? else { return Ok(None); };
+    let shards = if meta.is_file() {
+        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) { return Ok(None); }
+        vec![path.to_path_buf()]
+    } else if meta.is_dir() {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(path).map_err(|err| path_error(path, err))? {
+            let p = entry?.path();
+            if optional_metadata(&p)?.is_some_and(|m| m.is_file()) && p.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                files.push(p);
+            }
+        }
+        files.sort();
+        if files.is_empty() { return Ok(None); }
+        files
+    } else { return Ok(None); };
+
+    #[derive(Deserialize)]
+    struct RawTensor { dtype: String, shape: Vec<u64>, data_offsets: [u64; 2] }
+    let (mut raw_tensors, mut metadata_valid, mut structure_valid) = (BTreeMap::new(), true, true);
+    for shard in shards {
+        let mut file = File::open(&shard).map_err(|err| path_error(&shard, err))?;
+        let file_len = file.metadata()?.len();
+        let mut len_buf = [0; 8];
+        if file.read_exact(&mut len_buf).is_err() { structure_valid = false; continue; }
+        let header_len = u64::from_le_bytes(len_buf);
+        if !(2..=64 << 20).contains(&header_len) || 8 + header_len > file_len { structure_valid = false; continue; }
+        let mut header = vec![0; header_len as usize];
+        if file.read_exact(&mut header).is_err() { structure_valid = false; continue; }
+        let Ok(UniqueJson(serde_json::Value::Object(entries))) = serde_json::from_slice(&header) else { structure_valid = false; continue; };
+        let (data_len, mut spans, mut shard_ok, mut shard_tensors) = (file_len - 8 - header_len, Vec::new(), true, Vec::new());
+        for (name, entry) in entries {
+            if name == "__metadata__" { metadata_valid &= entry.is_object(); continue; }
+            let Ok(t) = serde_json::from_value::<RawTensor>(entry) else { shard_ok = false; break; };
+            let [start, end] = t.data_offsets;
+            let (_, width) = SafetensorsDType::from_raw(&t.dtype);
+            if start > end || end > data_len || width == 0
+                || t.shape.iter().try_fold(width as u64, |b, &d| b.checked_mul(d)) != Some(end - start) { shard_ok = false; break; }
+            if start < end { spans.push((start, end)); }
+            let cq_ok = name.ends_with(".comfy_quant") && t.dtype == "U8" && t.shape.len() == 1 && (1..=64 << 20).contains(&t.shape[0]) && {
+                let mut buf = vec![0u8; (end - start) as usize];
+                file.seek(io::SeekFrom::Start(8 + header_len + start)).is_ok()
+                    && file.read_exact(&mut buf).is_ok() && is_valid_convrot_comfy_quant_json(&buf)
+            };
+            shard_tensors.push((name, AnimaTensorMeta { dtype: t.dtype, shape: t.shape, bytes: end - start, comfy_quant_valid: cq_ok }));
+        }
+        spans.sort_unstable();
+        if !shard_ok || spans.windows(2).any(|p| p[0].1 > p[1].0) { structure_valid = false; continue; }
+        for (name, info) in shard_tensors { structure_valid &= raw_tensors.insert(name, info).is_none(); }
+    }
+    Ok(Some((raw_tensors, metadata_valid, structure_valid)))
+}
+
+fn inspect_anima_conditioner_scale_overhead(path: &Path) -> io::Result<u64> {
+    let Some((raw_tensors, _, _)) = read_anima_safetensors_shards(path)? else { return Ok(0); };
+    let mut adapter_tensors = BTreeMap::new();
+    for (raw_key, info) in raw_tensors {
+        let k = strip_anima_prefix(&raw_key);
+        if let Some(m) = canonicalize_anima_adapter_key(k.strip_prefix("llm_adapter.").unwrap_or(k)) {
+            adapter_tensors.entry(m).or_insert(info);
+        }
+    }
+    Ok(validate_anima_i8_tensors(&adapter_tensors).1)
+}
+
+fn strip_anima_prefix(mut key: &str) -> &str {
+    for p in ["base_model.model.", "model.diffusion_model.", "diffusion_model.", "transformer.", "net."] {
+        if let Some(rest) = key.strip_prefix(p) { key = rest; }
+    }
+    key
+}
+
+fn parse_anima_nonneg_index(s: &str) -> Option<u32> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse::<u32>().ok().filter(|&v| v <= i32::MAX as u32)).flatten()
+}
+
+fn canonicalize_anima_quant_suffix(k: &str, base: fn(&str) -> Option<String>) -> Option<String> {
+    let suffix = [".weight_scale", ".comfy_quant"].into_iter().find(|&s| k.ends_with(s))?;
+    let mapped = base(&format!("{}.weight", &k[..k.len() - suffix.len()]))?;
+    let is_norm = matches!(mapped.as_str(), "t_embedding_norm.weight" | "llm_adapter.norm.weight")
+        || [".q_norm.weight", ".k_norm.weight", ".norm_self_attn.weight",
+            ".norm_cross_attn.weight", ".norm_mlp.weight"].iter().any(|s| mapped.ends_with(s));
+    (!is_norm).then(|| format!("{}{suffix}", &mapped[..mapped.len() - 7]))
+}
+
+fn canonicalize_anima_adapter_key(k: &str) -> Option<String> {
+    if k.ends_with(".weight_scale") || k.ends_with(".comfy_quant") {
+        return canonicalize_anima_quant_suffix(k, canonicalize_anima_adapter_key);
+    }
+    if matches!(k, "embed.weight" | "out_proj.weight" | "out_proj.bias" | "norm.weight") { return Some(format!("llm_adapter.{k}")); }
+    if k == "out_norm.weight" { return Some("llm_adapter.norm.weight".into()); }
+    let (idx_str, sub) = k.strip_prefix("blocks.")?.split_once('.')?;
+    let p = format!("llm_adapter.blocks.{}.", parse_anima_nonneg_index(idx_str)?);
+    let mapped = match sub {
+        "norm_self_attn.weight" | "norm_cross_attn.weight" | "norm_mlp.weight"
+        | "mlp.0.weight" | "mlp.0.bias" | "mlp.2.weight" | "mlp.2.bias" => return Some(format!("{p}{sub}")),
+        "norm1.weight" => "norm_self_attn.weight", "norm2.weight" => "norm_cross_attn.weight", "norm3.weight" => "norm_mlp.weight",
+        _ => {
+            let (out_p, tail) = [("self_attn.", "self_attn."), ("attn1.", "self_attn."),
+                ("cross_attn.", "cross_attn."), ("attn2.", "cross_attn.")]
+                .into_iter().find_map(|(i, o)| sub.strip_prefix(i).map(|t| (o, t)))?;
+            let t = match tail {
+                "q_proj.weight" | "to_q.weight" => "q_proj.weight", "k_proj.weight" | "to_k.weight" => "k_proj.weight",
+                "v_proj.weight" | "to_v.weight" => "v_proj.weight", "o_proj.weight" | "out_proj.weight" | "to_out.0.weight" => "o_proj.weight",
+                "q_norm.weight" | "norm_q.weight" => "q_norm.weight", "k_norm.weight" | "norm_k.weight" => "k_norm.weight",
+                _ => return None,
+            };
+            return Some(format!("{p}{out_p}{t}"));
+        }
+    };
+    Some(format!("{p}{mapped}"))
+}
+
+fn canonicalize_anima_dit_key(k: &str) -> Option<String> {
+    if k.ends_with(".weight_scale") || k.ends_with(".comfy_quant") {
+        return canonicalize_anima_quant_suffix(k, canonicalize_anima_dit_key);
+    }
+    const ROOTS: &[(&str, &str)] = &[
+        ("x_embedder.proj.1.weight", "x_embedder.proj.1.weight"), ("patch_embed.proj.weight", "x_embedder.proj.1.weight"),
+        ("t_embedder.1.linear_1.weight", "t_embedder.1.linear_1.weight"), ("time_embed.t_embedder.linear_1.weight", "t_embedder.1.linear_1.weight"),
+        ("t_embedder.1.linear_2.weight", "t_embedder.1.linear_2.weight"), ("time_embed.t_embedder.linear_2.weight", "t_embedder.1.linear_2.weight"),
+        ("t_embedding_norm.weight", "t_embedding_norm.weight"), ("time_embed.norm.weight", "t_embedding_norm.weight"),
+        ("final_layer.adaln_modulation.1.weight", "final_layer.adaln_modulation.1.weight"), ("norm_out.linear_1.weight", "final_layer.adaln_modulation.1.weight"),
+        ("final_layer.adaln_modulation.2.weight", "final_layer.adaln_modulation.2.weight"), ("norm_out.linear_2.weight", "final_layer.adaln_modulation.2.weight"),
+        ("final_layer.linear.weight", "final_layer.linear.weight"), ("proj_out.weight", "final_layer.linear.weight"),
+    ];
+    if let Some(&(_, dst)) = ROOTS.iter().find(|&&(src, _)| src == k) { return Some(dst.into()); }
+    const BLOCK_SUBS: &[(&str, &str)] = &[
+        ("attn1.to_q.weight", "self_attn.q_proj.weight"), ("attn1.to_k.weight", "self_attn.k_proj.weight"),
+        ("attn1.to_v.weight", "self_attn.v_proj.weight"), ("attn1.to_out.0.weight", "self_attn.output_proj.weight"),
+        ("attn1.norm_q.weight", "self_attn.q_norm.weight"), ("attn1.norm_k.weight", "self_attn.k_norm.weight"),
+        ("attn2.to_q.weight", "cross_attn.q_proj.weight"), ("attn2.to_k.weight", "cross_attn.k_proj.weight"),
+        ("attn2.to_v.weight", "cross_attn.v_proj.weight"), ("attn2.to_out.0.weight", "cross_attn.output_proj.weight"),
+        ("attn2.norm_q.weight", "cross_attn.q_norm.weight"), ("attn2.norm_k.weight", "cross_attn.k_norm.weight"),
+        ("ff.net.0.proj.weight", "mlp.layer1.weight"), ("ff.net.2.weight", "mlp.layer2.weight"),
+        ("norm1.linear_1.weight", "adaln_modulation_self_attn.1.weight"), ("norm1.linear_2.weight", "adaln_modulation_self_attn.2.weight"),
+        ("norm2.linear_1.weight", "adaln_modulation_cross_attn.1.weight"), ("norm2.linear_2.weight", "adaln_modulation_cross_attn.2.weight"),
+        ("norm3.linear_1.weight", "adaln_modulation_mlp.1.weight"), ("norm3.linear_2.weight", "adaln_modulation_mlp.2.weight"),
+    ];
+    let (rest, is_diff) = k.strip_prefix("blocks.").map(|r| (r, false))
+        .or_else(|| k.strip_prefix("transformer_blocks.").map(|r| (r, true)))?;
+    let (idx_str, sub) = rest.split_once('.')?;
+    let idx = parse_anima_nonneg_index(idx_str)?;
+    let mapped = BLOCK_SUBS.iter().find(|&&(s, d)| if is_diff { s == sub } else { d == sub })?.1;
+    Some(format!("blocks.{idx}.{mapped}"))
+}
+
+fn validate_anima_i8_tensors(tensors: &BTreeMap<String, AnimaTensorMeta>) -> (bool, u64, BTreeMap<String, u64>) {
+    let valid_dim = |d: u64| (1..=i32::MAX as u64).contains(&d);
+    let valid_w = |t: &AnimaTensorMeta| t.dtype == "I8" && t.shape.len() == 2 && valid_dim(t.shape[0]) && valid_dim(t.shape[1]) && t.shape[1] % 256 == 0;
+    let valid_cq_shape = |t: &AnimaTensorMeta| t.dtype == "U8" && t.shape.len() == 1 && valid_dim(t.shape[0]);
+    let valid_cq = |t: &AnimaTensorMeta| valid_cq_shape(t) && t.comfy_quant_valid;
+    let valid_ws = |t: &AnimaTensorMeta, out: u64| matches!(t.dtype.as_str(), "F32" | "BF16" | "F16")
+        && (t.shape.is_empty() || t.shape == [1] || t.shape == [out] || t.shape == [out, 1]);
+    let (mut valid, mut overhead, mut norm_scales) = (true, 0u64, BTreeMap::new());
+    for (name, tensor) in tensors {
+        if let Some(p) = name.strip_suffix(".comfy_quant").or_else(|| name.strip_suffix(".weight_scale")) {
+            valid &= tensors.get(&format!("{p}.weight")).filter(|w| valid_w(w)).is_some_and(|w| {
+                tensors.get(&format!("{p}.comfy_quant")).is_some_and(valid_cq)
+                    && tensors.get(&format!("{p}.weight_scale")).is_some_and(|ws| valid_ws(ws, w.shape[0]))
+            });
+        } else if !matches!(tensor.dtype.as_str(), "F32" | "BF16" | "F16" | "I8") {
+            valid = false;
+        } else if tensor.dtype == "I8" {
+            let Some(p) = name.strip_suffix(".weight").filter(|_| valid_w(tensor)) else { valid = false; continue; };
+            let (out, ws_key) = (tensor.shape[0], format!("{p}.weight_scale"));
+            match (tensors.get(&format!("{p}.comfy_quant")).filter(|t| valid_cq_shape(t)), tensors.get(&ws_key).filter(|t| valid_ws(t, out))) {
+                (Some(cq), Some(ws)) => {
+                    valid &= cq.comfy_quant_valid;
+                    let native = ws.bytes.max(out.saturating_mul(4));
+                    overhead = overhead.saturating_add(native.saturating_sub(ws.bytes));
+                    norm_scales.insert(ws_key, native);
+                }
+                _ => valid = false,
+            }
+        }
+    }
+    (valid, overhead, norm_scales)
+}
+
+fn inspect_anima_transformer(path: &Path) -> io::Result<Option<AnimaTransformerScan>> {
+    let Some((raw_tensors, metadata_valid, mut structure_valid)) = read_anima_safetensors_shards(path)? else {
+        return Ok(None);
+    };
+
+    let (mut dit_tensors, mut adapter_tensors) = (BTreeMap::new(), BTreeMap::new());
+    let (mut has_prefixed, mut has_dit, mut has_bare) = (false, false, false);
+    for (raw_key, info) in raw_tensors {
+        let k = strip_anima_prefix(&raw_key);
+        if k.starts_with("llm_adapter.") { has_prefixed = true; }
+        else if matches!(k, "x_embedder.proj.1.weight" | "patch_embed.proj.weight" | "final_layer.linear.weight"
+            | "proj_out.weight" | "t_embedder.1.linear_1.weight" | "time_embed.t_embedder.linear_1.weight") { has_dit = true; }
+        else if matches!(k, "embed.weight" | "out_proj.weight" | "norm.weight" | "out_norm.weight") { has_bare = true; }
+        if matches!(k, "pos_embedder.seq" | "pos_embedder.dim_spatial_range" | "pos_embedder.dim_temporal_range") { continue; }
+        structure_valid &= if let Some(rest) = k.strip_prefix("llm_adapter.") {
+            canonicalize_anima_adapter_key(rest).is_some_and(|m| adapter_tensors.insert(m, info).is_none())
+        } else {
+            canonicalize_anima_dit_key(k).is_some_and(|m| dit_tensors.insert(m, info).is_none())
+        };
+    }
+    structure_valid &= !(has_bare && !has_dit && !has_prefixed);
+
+    let (dit_q_ok, overhead, norm_scales) = validate_anima_i8_tensors(&dit_tensors);
+    let (adapter_q_ok, _, adapter_scales) = validate_anima_i8_tensors(&adapter_tensors);
+    let embedded_adapter_disk = adapter_tensors.values().fold(0u64, |s, t| s.saturating_add(t.bytes));
+    let embedded_adapter = adapter_tensors.iter().fold(0u64, |s, (k, t)| s.saturating_add(adapter_scales.get(k).copied().unwrap_or(t.bytes)));
+    let geom = (|| -> Option<(usize, u64, u64, u64, u64)> {
+        let block_ids: std::collections::BTreeSet<u32> = dit_tensors.keys()
+            .filter_map(|k| k.strip_prefix("blocks.")?.split_once('.').and_then(|(i, _)| parse_anima_nonneg_index(i))).collect();
+        let n = block_ids.len();
+        if n == 0 || !(0..n as u32).all(|i| block_ids.contains(&i)) { return None; }
+        let anchor = |name: &str, rank: usize| -> Option<&[u64]> {
+            dit_tensors.get(name).filter(|t| t.shape.len() == rank && t.shape.iter().all(|&d| (1..=i32::MAX as u64).contains(&d))).map(|t| t.shape.as_slice())
+        };
+        let (Some([q_out, hidden]), Some([head_dim]), Some([_, _]), Some([ffn_size, _]), Some([_, _]), Some([out_dim, _])) = (
+            anchor("blocks.0.self_attn.q_proj.weight", 2), anchor("blocks.0.self_attn.q_norm.weight", 1),
+            anchor("blocks.0.cross_attn.k_proj.weight", 2), anchor("blocks.0.mlp.layer1.weight", 2),
+            anchor("blocks.0.adaln_modulation_self_attn.1.weight", 2), anchor("final_layer.linear.weight", 2),
+        ) else { return None; };
+        (*q_out % *head_dim == 0 && *out_dim % 4 == 0).then_some((n, *q_out, *hidden, *head_dim, *ffn_size))
+    })();
+    let fallback_meta = geom.map(|(n, q_out, hidden, head_dim, ffn_size)| {
+        let cross_kv = (n as u64).saturating_mul(q_out).saturating_mul(512 * 2 * 2 * 4);
+        let rope_1024 = anima_dit_rope_bytes(4096, head_dim);
+        AnimaDitMeta {
+            streamable: false, num_layers: n as u32, hidden_size: hidden, ffn_size, head_dim,
+            non_streamable_bytes: 0, cross_kv_bytes: cross_kv, rope_1024_bytes: rope_1024,
+            max_released_cross_kv_layer: 0, stream_floor_no_rope_bytes: 0,
+            layer_streamable: Vec::new(),
+        }
+    });
+    let fallback_full_resident = fallback_meta.as_ref().map_or(0, |m| {
+        dit_tensors.iter().fold(0u64, |s, (k, t)| s.saturating_add(norm_scales.get(k).copied().unwrap_or(t.bytes)))
+            .saturating_add(m.cross_kv_bytes).saturating_add(m.rope_1024_bytes)
+    });
+    let ineligible = || (overhead > 0 || embedded_adapter > 0 || fallback_meta.is_some()).then(|| AnimaTransformerScan {
+        full_resident_bytes: fallback_full_resident,
+        resident_scale_overhead_bytes: overhead, embedded_adapter_bytes: embedded_adapter,
+        embedded_adapter_disk_bytes: embedded_adapter_disk, anima_dit: fallback_meta.clone(), ..Default::default()
+    });
+    if !metadata_valid || !structure_valid || !dit_q_ok || !adapter_q_ok { return Ok(ineligible()); }
+    let Some((num_layers, q_out, hidden, head_dim, ffn_size)) = geom else { return Ok(ineligible()); };
+
+    let (mut layer_stream, mut layer_cross_kv, mut layer_scratch) = (vec![0u64; num_layers], vec![0u64; num_layers], vec![0u64; num_layers]);
+    let (mut non_stream_scratch, mut non_stream) = (0u64, 0u64);
+    for (name, t) in &dit_tensors {
+        let bytes = norm_scales.get(name).copied().unwrap_or(t.bytes);
+        let scratch = (name.ends_with(".weight") && t.shape.len() == 2 && matches!(t.dtype.as_str(), "F32" | "BF16" | "F16"))
+            .then(|| t.shape[0].saturating_mul(t.shape[1]).saturating_mul(12).saturating_add(bytes));
+        if t.shape.len() == 2 && let Some(layer) = anima_streamable_layer(name) {
+            layer_stream[layer] = layer_stream[layer].saturating_add(bytes);
+            if let Some(s) = scratch { layer_scratch[layer] = layer_scratch[layer].saturating_add(s); }
+            continue;
+        }
+        if let Some((layer, sub)) = name.strip_prefix("blocks.").and_then(|r| r.split_once('.'))
+            .and_then(|(i, s)| parse_anima_nonneg_index(i).map(|idx| (idx as usize, s)))
+            && matches!(sub, "cross_attn.k_proj.weight" | "cross_attn.k_proj.bias"
+                | "cross_attn.v_proj.weight" | "cross_attn.v_proj.bias" | "cross_attn.k_norm.weight") {
+            layer_cross_kv[layer] = layer_cross_kv[layer].saturating_add(bytes);
+            if let Some(s) = scratch { non_stream_scratch = non_stream_scratch.max(s); }
+            continue;
+        }
+        non_stream = non_stream.saturating_add(bytes);
+        if let Some(s) = scratch { non_stream_scratch = non_stream_scratch.max(s); }
+    }
+    if layer_stream.iter().all(|&b| b == 0) { return Ok(ineligible()); }
+    let adj_window = if layer_stream.len() == 1 { layer_stream[0] }
+        else { layer_stream.windows(2).map(|w| w[0].saturating_add(w[1])).max().unwrap_or(0) };
+    let cross_kv = (num_layers as u64).saturating_mul(q_out).saturating_mul(512 * 2 * 2 * 4);
+    let rope_1024 = anima_dit_rope_bytes(4096, head_dim);
+    let max_cross_kv = layer_cross_kv.iter().copied().max().unwrap_or(0);
+    let total_stream = layer_stream.iter().fold(0u64, |a, &b| a.saturating_add(b));
+    let stream_floor_no_rope = non_stream.saturating_add(cross_kv).saturating_add(adj_window.max(max_cross_kv));
+    Ok(Some(AnimaTransformerScan {
+        streamable: true,
+        stream_floor_bytes: stream_floor_no_rope.saturating_add(rope_1024),
+        full_resident_bytes: non_stream.saturating_add(cross_kv).saturating_add(rope_1024).saturating_add(total_stream.max(max_cross_kv)),
+        activation_floor_bytes: anima_dit_activation_bytes(4096, hidden, ffn_size),
+        resident_scale_overhead_bytes: overhead, embedded_adapter_bytes: embedded_adapter,
+        embedded_adapter_disk_bytes: embedded_adapter_disk,
+        max_lora_merge_scratch_bytes: layer_scratch.into_iter().fold(non_stream_scratch, u64::max),
+        anima_dit: Some(AnimaDitMeta {
+            streamable: true, num_layers: num_layers as u32, hidden_size: hidden, ffn_size, head_dim,
+            non_streamable_bytes: non_stream, cross_kv_bytes: cross_kv, rope_1024_bytes: rope_1024,
+            max_released_cross_kv_layer: max_cross_kv, stream_floor_no_rope_bytes: stream_floor_no_rope,
+            layer_streamable: layer_stream,
+        }),
+    }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoraFileFingerprint {
+    pub path: PathBuf, pub len: u64, pub modified: Option<std::time::SystemTime>,
+    pub dev: u64, pub ino: u64, pub content_digest: [u8; 32],
+}
+
+impl LoraFileFingerprint {
+    pub(crate) fn sha256_hex(&self) -> String {
+        self.content_digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub(crate) fn capture(path: &Path) -> std::result::Result<(Self, Vec<u8>), String> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+                .map_err(|_| format!("LoRA file `{}` is unreadable", path.display()))?
+        };
+        #[cfg(not(unix))]
+        let mut file = File::open(path).map_err(|_| format!("LoRA file `{}` is unreadable", path.display()))?;
+        let meta = file.metadata().map_err(|_| format!("LoRA file `{}` metadata unreadable", path.display()))?;
+        if !meta.is_file() { return Err(format!("LoRA path `{}` is not a file", path.display())); }
+        #[cfg(unix)]
+        let (dev, ino) = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        let (len, mut len_buf) = (meta.len(), [0u8; 8]);
+        file.read_exact(&mut len_buf).map_err(|_| format!("LoRA file `{}` has truncated header", path.display()))?;
+        let header_len = u64::from_le_bytes(len_buf);
+        if !(2..=64 << 20).contains(&header_len) || 8 + header_len > len { return Err(format!("LoRA file `{}` has invalid SafeTensors header", path.display())); }
+        let mut header = vec![0u8; header_len as usize];
+        file.read_exact(&mut header).map_err(|_| format!("LoRA file `{}` header read failed", path.display()))?;
+        let mut hasher = Sha256::new();
+        hasher.update(len_buf);
+        hasher.update(&header);
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = file.read(&mut buf).map_err(|_| format!("LoRA file `{}` read failed", path.display()))?;
+            if n == 0 { break; }
+            hasher.update(&buf[..n]);
+        }
+        Ok((Self { path: path.to_path_buf(), len, modified: meta.modified().ok(), dev, ino, content_digest: hasher.finalize().into() }, header))
+    }
+
+    pub(crate) fn verify(&self) -> std::result::Result<(), String> {
+        let (now, _) = Self::capture(&self.path)?;
+        if now != *self { return Err(format!("LoRA file `{}` changed while queued", self.path.display())); }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AnimaLoraMemory {
+    pub dit: Memory, pub aux: Memory, pub fingerprints: Vec<LoraFileFingerprint>,
+}
+
+pub(crate) fn inspect_anima_lora_memory(
+    paths: &AnimaPaths, lora_paths: &[&Path], image_rows: u64,
+) -> std::result::Result<AnimaLoraMemory, String> {
+    let (mut dit_tensors, mut adapter_tensors) = (BTreeMap::new(), BTreeMap::new());
+    if let Some((raw_dit, _, _)) = read_anima_safetensors_shards(&paths.transformer)
+        .map_err(|e| format!("failed to read Anima transformer headers: {e}"))?
+    {
+        for (raw_key, info) in raw_dit {
+            let k = strip_anima_prefix(&raw_key);
+            if let Some(rest) = k.strip_prefix("llm_adapter.") {
+                if let Some(m) = canonicalize_anima_adapter_key(rest) { adapter_tensors.entry(m).or_insert(info); }
+            } else if let Some(m) = canonicalize_anima_dit_key(k) { dit_tensors.entry(m).or_insert(info); }
+        }
+    }
+    if let Some(cond_path) = &paths.text_conditioner {
+        adapter_tensors.clear();
+        if let Some((raw_cond, _, _)) = read_anima_safetensors_shards(cond_path).map_err(|e| format!("failed to read Anima conditioner headers: {e}"))? {
+            for (raw_key, info) in raw_cond {
+                let k = strip_anima_prefix(&raw_key);
+                if let Some(m) = canonicalize_anima_adapter_key(k.strip_prefix("llm_adapter.").unwrap_or(k)) { adapter_tensors.entry(m).or_insert(info); }
+            }
+        }
+    }
+    #[derive(Deserialize)]
+    struct RawTensor { dtype: String, shape: Vec<u64>, data_offsets: [u64; 2] }
+    type Factor = (String, Vec<u64>);
+    let (mut dit_lora_disk, mut aux_lora_disk) = (0u64, 0u64);
+    let (mut dit_i8_bypass_peak, mut aux_i8_bypass_peak, mut non_stream_scratch, mut cond_scratch) = (0u64, 0u64, 0u64, 0u64);
+    let (mut cond_fp32_delta, mut stream_block_scratch) = (BTreeMap::new(), BTreeMap::<usize, BTreeMap<String, u64>>::new());
+    let mut fingerprints = Vec::with_capacity(lora_paths.len());
+
+    for &lora_path in lora_paths {
+        let (fp, header) = LoraFileFingerprint::capture(lora_path)?;
+        let data_len = fp.len - 8 - header.len() as u64;
+        let UniqueJson(serde_json::Value::Object(entries)) = serde_json::from_slice(&header)
+            .map_err(|_| format!("LoRA file `{}` has malformed header JSON", lora_path.display()))?
+        else { return Err(format!("LoRA file `{}` header is not a JSON object", lora_path.display())); };
+        let (mut spans, mut pairs) = (Vec::new(), BTreeMap::<String, (Option<Factor>, Option<Factor>)>::new());
+        for (raw_key, entry) in entries {
+            if raw_key == "__metadata__" { continue; }
+            if raw_key.contains(".lokr_") || raw_key.starts_with("lycoris_") { return Err(format!("Unsupported LoRA tensor `{raw_key}`")); }
+            let t = serde_json::from_value::<RawTensor>(entry).map_err(|_| format!("Malformed LoRA tensor `{raw_key}`"))?;
+            let ([start, end], (_, width)) = (t.data_offsets, SafetensorsDType::from_raw(&t.dtype));
+            if start > end || end > data_len || width == 0
+                || t.shape.iter().try_fold(width as u64, |b, &d| b.checked_mul(d)) != Some(end - start) { return Err(format!("Invalid LoRA bounds `{raw_key}`")); }
+            if start < end { spans.push((start, end)); }
+            let (target, role) = if let Some(s) = raw_key.strip_suffix(".lora_A.weight").or_else(|| raw_key.strip_suffix(".lora_down.weight")).or_else(|| raw_key.strip_suffix(".lora.down.weight")) { (s, 1u8) }
+            else if let Some(s) = raw_key.strip_suffix(".lora_B.weight").or_else(|| raw_key.strip_suffix(".lora_up.weight")).or_else(|| raw_key.strip_suffix(".lora.up.weight")) { (s, 2u8) }
+            else if let Some(s) = raw_key.strip_suffix(".alpha") {
+                if t.shape.iter().try_fold(1u64, |a, &d| a.checked_mul(d)) != Some(1) { return Err(format!("LoRA alpha `{raw_key}` must be scalar")); }
+                (s, 3u8)
+            } else { return Err(format!("Unknown Anima LoRA tensor key `{raw_key}`")); };
+            let k = strip_anima_prefix(target);
+            let canonical = if let Some(sub) = k.strip_prefix("llm_adapter.") { canonicalize_anima_adapter_key(&format!("{sub}.weight")) }
+                else { canonicalize_anima_dit_key(&format!("{k}.weight")).or_else(|| canonicalize_anima_adapter_key(&format!("{k}.weight"))) }
+                .ok_or_else(|| format!("Unknown Anima LoRA target `{raw_key}`"))?;
+            let slot = pairs.entry(canonical).or_default();
+            if role == 1 { slot.0 = Some((t.dtype, t.shape)); } else if role == 2 { slot.1 = Some((t.dtype, t.shape)); }
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|p| p[0].1 > p[1].0) { return Err(format!("LoRA file `{}` has overlapping offsets", lora_path.display())); }
+        let (mut touches_dit, mut touches_aux) = (false, false);
+        for (canonical, (down, up)) in pairs {
+            let (Some((d_dt, d_shape)), Some((u_dt, u_shape))) = (down, up) else { return Err(format!("Incomplete Anima LoRA pair `{canonical}`")); };
+            if d_shape.len() != 2 || u_shape.len() != 2 || d_shape[0] == 0 || d_shape[0] != u_shape[1] { return Err(format!("Invalid Anima LoRA shape `{canonical}`")); }
+            let rank = d_shape[0];
+            let factor_f32 = (if d_dt != "F32" { d_shape[0].saturating_mul(d_shape[1]).saturating_mul(4) } else { 0 })
+                .saturating_add(if u_dt != "F32" { u_shape[0].saturating_mul(u_shape[1]).saturating_mul(4) } else { 0 });
+            if canonical.starts_with("llm_adapter.") {
+                touches_aux = true;
+                let base = adapter_tensors.get(&canonical).ok_or_else(|| format!("LoRA target `{canonical}` missing from conditioner"))?;
+                if base.shape.len() != 2 || u_shape[0] != base.shape[0] || d_shape[1] != base.shape[1] { return Err(format!("LoRA shape mismatch `{canonical}`")); }
+                if base.dtype == "I8" {
+                    aux_i8_bypass_peak = aux_i8_bypass_peak.max(512u64.saturating_mul(rank).saturating_mul(4).saturating_add(factor_f32));
+                } else {
+                    let fp32 = base.shape[0].saturating_mul(base.shape[1]).saturating_mul(4);
+                    cond_fp32_delta.insert(canonical, fp32.saturating_sub(base.bytes));
+                    cond_scratch = cond_scratch.max(fp32.saturating_mul(3).saturating_add(base.bytes).saturating_add(factor_f32));
+                }
+            } else {
+                touches_dit = true;
+                let base = dit_tensors.get(&canonical).ok_or_else(|| format!("LoRA target `{canonical}` missing from DiT"))?;
+                if base.shape.len() != 2 { return Err(format!("LoRA target `{canonical}` is not 2D")); }
+                let in_ok = d_shape[1] == base.shape[1] || (canonical == "x_embedder.proj.1.weight"
+                    && ((d_shape[1] == 68 && base.shape[1] == 64) || (d_shape[1] == 64 && base.shape[1] == 68)));
+                if u_shape[0] != base.shape[0] || !in_ok { return Err(format!("LoRA shape mismatch `{canonical}`")); }
+                if base.dtype == "I8" {
+                    let rows = if canonical.starts_with("t_embedder.") || canonical.contains("adaln_modulation") { 1 }
+                        else if canonical.ends_with(".cross_attn.k_proj.weight") || canonical.ends_with(".cross_attn.v_proj.weight") { 512 }
+                        else { image_rows };
+                    dit_i8_bypass_peak = dit_i8_bypass_peak.max(rows.saturating_mul(rank).saturating_mul(4).saturating_add(factor_f32));
+                } else if matches!(base.dtype.as_str(), "F32" | "BF16" | "F16") {
+                    let scratch = base.shape[0].saturating_mul(base.shape[1]).saturating_mul(12).saturating_add(base.bytes).saturating_add(factor_f32);
+                    if let Some(layer) = anima_streamable_layer(&canonical) {
+                        stream_block_scratch.entry(layer).or_default().entry(canonical)
+                            .and_modify(|v| *v = (*v).max(scratch)).or_insert(scratch);
+                    } else { non_stream_scratch = non_stream_scratch.max(scratch); }
+                }
+            }
+        }
+        if touches_dit || !touches_aux { dit_lora_disk = dit_lora_disk.saturating_add(fp.len); }
+        if touches_aux { aux_lora_disk = aux_lora_disk.saturating_add(fp.len); }
+        fingerprints.push(fp);
+    }
+    let cond_wired_delta = cond_fp32_delta.values().copied().fold(0u64, u64::saturating_add);
+    let dense_dit_scratch = stream_block_scratch.values().map(|m| m.values().copied().fold(0u64, u64::saturating_add)).fold(non_stream_scratch, u64::max);
+    let dit = Memory {
+        wired: dit_lora_disk,
+        peak: dit_lora_disk.saturating_mul(3).saturating_add(dense_dit_scratch.max(dit_i8_bypass_peak)),
+    };
+    let aux_wired = aux_lora_disk.saturating_add(cond_wired_delta);
+    let aux = Memory {
+        wired: aux_wired,
+        peak: aux_wired.saturating_add(aux_lora_disk.saturating_mul(2)).saturating_add(cond_scratch.max(aux_i8_bypass_peak)),
+    };
+    Ok(AnimaLoraMemory { dit, aux, fingerprints })
+}
+
 struct TextEncoderScan {
     kept: u64,
     layer_bytes: u64,
@@ -2694,7 +3231,7 @@ mod tests {
             assert!(scan.streamable);
             assert!(scan.stream_floor_bytes > 0 && scan.stream_floor_bytes <= transformer_bytes);
             let mut spec = ModelSpec::from_config_entry("moss", &entry, &Config::default()).unwrap();
-            let profile = spec.image_profile.unwrap();
+            let profile = spec.image_profile.as_ref().unwrap();
             assert_eq!(profile.transformer_convrot_savings_bytes, savings);
             assert_eq!(profile.transformer_convrot_max_block_bytes, max_block);
             assert!(profile.transformer_streamable);
@@ -3067,7 +3604,7 @@ mod tests {
                 ..Default::default()
             };
             let spec = ModelSpec::from_config_entry("moss-i8", &entry, &Config::default()).unwrap();
-            let profile = spec.image_profile.expect("moss profile");
+            let profile = spec.image_profile.as_ref().expect("moss profile");
             assert!(profile.transformer_streamable, "{case_name}");
 
             let expected_overhead = total_native_scale_bytes - disk_scale_bytes;
@@ -3218,7 +3755,7 @@ mod tests {
             ..Default::default()
         };
         let spec = ModelSpec::from_config_entry("moss-i8-orphan", &entry, &Config::default()).unwrap();
-        let profile = spec.image_profile.expect("moss profile");
+        let profile = spec.image_profile.as_ref().expect("moss profile");
         assert!(!profile.transformer_streamable, "orphan unused.weight_scale must disable streaming");
         assert_eq!(profile.transformer_stream_floor_bytes, 0);
         assert!(expected_overhead > 108 * 1024);
@@ -3250,11 +3787,16 @@ mod tests {
             transformer_convrot_max_block_bytes: 2,
             transformer_streamable: true,
             transformer_stream_floor_bytes: 0,
+            transformer_stream_activation_floor_bytes: 0,
+            transformer_lora_merge_scratch_bytes: 0,
             vae_bytes: 0,
             aux_stage_bytes: 0,
             vae_coresident_with_transformer: true,
             explicit_lane_override: false,
+            explicit_wired_override: false,
+            explicit_peak_override: false,
             explicit_lane_base: false,
+            anima_dit: None,
         };
         let controls = [
             "VESPERFORGE_MOSS_W8A8",
@@ -3980,11 +4522,16 @@ mod tests {
                 transformer_convrot_max_block_bytes: 0,
                 transformer_streamable: false,
                 transformer_stream_floor_bytes: 0,
+                transformer_stream_activation_floor_bytes: 0,
+                transformer_lora_merge_scratch_bytes: 0,
                 vae_bytes: 0,
                 aux_stage_bytes: 0,
                 vae_coresident_with_transformer: true,
                 explicit_lane_override: false,
+                explicit_wired_override: false,
+                explicit_peak_override: false,
                 explicit_lane_base: false,
+                anima_dit: None,
             };
             let budget = DualGateBudget::for_host_memory(16 << 30);
             for (working_set, force_resident, deducted) in [
@@ -4064,11 +4611,16 @@ mod tests {
                 transformer_convrot_max_block_bytes: 0,
                 transformer_streamable: false,
                 transformer_stream_floor_bytes: 0,
+                transformer_stream_activation_floor_bytes: 0,
+                transformer_lora_merge_scratch_bytes: 0,
                 vae_bytes: 0,
                 aux_stage_bytes: 0,
                 vae_coresident_with_transformer: moss,
                 explicit_lane_override: false,
+                explicit_wired_override: false,
+                explicit_peak_override: false,
                 explicit_lane_base: false,
+                anima_dit: None,
             };
             let resident = staged_image_streaming_memory_with_overrides(
                 &profile,
@@ -4169,7 +4721,7 @@ mod tests {
                 ..Default::default()
             };
             let spec = ModelSpec::from_config_entry("anima", &entry, &Config::default()).unwrap();
-            let profile = spec.image_profile.unwrap();
+            let profile = spec.image_profile.as_ref().unwrap();
             assert_eq!(profile.text_encoder_bytes, bytes);
             assert_eq!(profile.text_encoder_embed_bytes, 2048);
             assert!(!profile.text_encoder_streamable);
@@ -4241,7 +4793,7 @@ mod tests {
         };
         let h3_spec = ModelSpec::from_config_entry("h3", &h3_entry, &Config::default()).unwrap();
         assert_eq!(h3_spec.family, "h3-image");
-        let h3_profile = h3_spec.image_profile.expect("h3 profile");
+        let h3_profile = h3_spec.image_profile.as_ref().expect("h3 profile");
         assert!(h3_profile.transformer_streamable);
         assert!(h3_profile.text_encoder_streamable);
         assert_eq!(h3_profile.transformer_bytes, 22 * GIB);
@@ -4293,8 +4845,8 @@ mod tests {
         };
         let krea_spec = ModelSpec::from_config_entry("krea2", &krea_entry, &Config::default()).unwrap();
         assert_eq!(krea_spec.family, "krea2");
-        assert!(krea_spec.image_profile.unwrap().transformer_streamable);
-        assert!(krea_spec.image_profile.unwrap().text_encoder_streamable);
+        assert!(krea_spec.image_profile.as_ref().unwrap().transformer_streamable);
+        assert!(krea_spec.image_profile.as_ref().unwrap().text_encoder_streamable);
 
         let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
         let krea_unstreamed = krea_spec.image_lane_memory(ResidencyMode::StagedStreaming);
@@ -4331,7 +4883,7 @@ mod tests {
         };
         let spec = ModelSpec::from_config_entry("moss", &entry, &Config::default()).unwrap();
         assert_eq!(spec.family, "moss-image");
-        let profile = spec.image_profile.expect("moss profile");
+        let profile = spec.image_profile.as_ref().expect("moss profile");
         assert!(!profile.transformer_streamable);
         assert_eq!(profile.transformer_bytes, 9 * GIB);
         assert_eq!(profile.vae_bytes, 512 * MIB);
@@ -4393,7 +4945,7 @@ mod tests {
         };
         let spec = ModelSpec::from_config_entry("anima", &entry, &Config::default()).unwrap();
         assert_eq!(spec.family, "anima");
-        let profile = spec.image_profile.expect("anima profile");
+        let profile = spec.image_profile.as_ref().expect("anima profile");
         assert!(!profile.transformer_streamable);
         assert_eq!(profile.transformer_bytes, 12 * GIB);
 
@@ -4418,11 +4970,16 @@ mod tests {
             transformer_convrot_max_block_bytes: 0,
             transformer_streamable: true,
             transformer_stream_floor_bytes: 0,
+            transformer_stream_activation_floor_bytes: 0,
+            transformer_lora_merge_scratch_bytes: 0,
             vae_bytes: 14 * GIB,
             aux_stage_bytes: 0,
             vae_coresident_with_transformer: false,
             explicit_lane_override: false,
+            explicit_wired_override: false,
+            explicit_peak_override: false,
             explicit_lane_base: false,
+            anima_dit: None,
         });
         let vae_env = oversized_vae_spec
             .image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
@@ -4456,11 +5013,898 @@ mod tests {
                 ..Default::default()
             };
             let spec = ModelSpec::from_config_entry("h3", &entry, &Config::default()).unwrap();
-            assert!(spec.image_profile.expect("profile").explicit_lane_override);
+            assert!(spec.image_profile.as_ref().expect("profile").explicit_lane_override);
             assert_eq!(
                 spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_32g)),
                 spec.image_lane_memory(ResidencyMode::StagedStreaming)
             );
         }
+    }
+
+    const VALID_CONVROT_CQ_JSON: &[u8] =
+        br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}"#;
+
+    fn write_anima_safetensors_with_cq(
+        path: &Path,
+        entries: &[(&str, &str, &[u64])],
+        extra_prefix_json: Option<&str>,
+        cq_payload: Option<&[u8]>,
+    ) -> u64 {
+        use std::io::Write as _;
+        let mut cursor = 0u64;
+        let mut parts = Vec::new();
+        let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+        if let Some(extra) = extra_prefix_json {
+            parts.push(extra.to_string());
+        }
+        for &(name, dtype, shape) in entries {
+            let (_, width) = SafetensorsDType::from_raw(dtype);
+            let bytes = shape.iter().fold(width as u64, |acc, &d| acc * d);
+            let shape_json = shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push(format!(
+                r#""{name}":{{"dtype":"{dtype}","shape":[{shape_json}],"data_offsets":[{cursor},{}]}}"#,
+                cursor + bytes
+            ));
+            if name.ends_with(".comfy_quant") && dtype == "U8" {
+                if let Some(payload) = cq_payload {
+                    if payload.len() as u64 == bytes {
+                        writes.push((cursor, payload.to_vec()));
+                    }
+                }
+            }
+            cursor += bytes;
+        }
+        let header = format!("{{{}}}", parts.join(","));
+        let file_len = 8 + header.len() as u64 + cursor;
+        sparse_weight(path, file_len, &header);
+        if !writes.is_empty() {
+            let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            for (off, data) in writes {
+                file.seek(io::SeekFrom::Start(8 + header.len() as u64 + off)).unwrap();
+                file.write_all(&data).unwrap();
+            }
+        }
+        file_len
+    }
+
+    fn write_anima_safetensors(
+        path: &Path,
+        entries: &[(&str, &str, &[u64])],
+        extra_prefix_json: Option<&str>,
+    ) -> u64 {
+        write_anima_safetensors_with_cq(path, entries, extra_prefix_json, Some(VALID_CONVROT_CQ_JSON))
+    }
+
+    #[test]
+    fn anima_single_file_and_diffusers_sharded_streaming_scan() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let temp = tempfile::tempdir().unwrap();
+
+        // 4-layer BF16 Anima DiT with non-uniform layer sizes (layers 0 & 3 large, 1 & 2 small)
+        // so adjacent 2-block window (l0+l1) is strictly smaller than top-2 (l0+l3).
+        // hidden=256, q_out=256, head_dim=64, text_dim=128, ffn=512, adaln_rank=32, out_dim=64.
+        let mut single_entries: Vec<(String, &'static str, Vec<u64>)> = vec![
+            ("net.x_embedder.proj.1.weight".into(), "BF16", vec![256, 64]),
+            ("net.t_embedder.1.linear_1.weight".into(), "BF16", vec![256, 256]),
+            ("net.t_embedder.1.linear_2.weight".into(), "BF16", vec![256, 256]),
+            ("net.t_embedding_norm.weight".into(), "BF16", vec![256]),
+            ("net.final_layer.adaln_modulation.1.weight".into(), "BF16", vec![32, 256]),
+            ("net.final_layer.adaln_modulation.2.weight".into(), "BF16", vec![512, 32]),
+            ("net.final_layer.linear.weight".into(), "BF16", vec![64, 256]),
+            ("net.pos_embedder.seq".into(), "I64", vec![128]),
+            ("net.pos_embedder.dim_spatial_range".into(), "I64", vec![64]),
+            ("net.pos_embedder.dim_temporal_range".into(), "I64", vec![32]),
+            ("net.llm_adapter.embed.weight".into(), "BF16", vec![1024, 256]),
+            ("net.llm_adapter.out_proj.weight".into(), "BF16", vec![256, 256]),
+        ];
+        for i in 0..4usize {
+            let mlp2_in = if i == 0 || i == 3 { 4096 } else { 512 };
+            for (sub, shape) in [
+                ("self_attn.q_proj.weight", vec![256, 256]),
+                ("self_attn.k_proj.weight", vec![256, 256]),
+                ("self_attn.v_proj.weight", vec![256, 256]),
+                ("self_attn.output_proj.weight", vec![256, 256]),
+                ("self_attn.q_norm.weight", vec![64]),
+                ("self_attn.k_norm.weight", vec![64]),
+                ("cross_attn.q_proj.weight", vec![256, 256]),
+                ("cross_attn.k_proj.weight", vec![256, 128]),
+                ("cross_attn.v_proj.weight", vec![256, 128]),
+                ("cross_attn.output_proj.weight", vec![256, 256]),
+                ("cross_attn.q_norm.weight", vec![64]),
+                ("cross_attn.k_norm.weight", vec![64]),
+                ("mlp.layer1.weight", vec![512, 256]),
+                ("mlp.layer2.weight", vec![256, mlp2_in]),
+                ("adaln_modulation_self_attn.1.weight", vec![32, 256]),
+                ("adaln_modulation_self_attn.2.weight", vec![768, 32]),
+            ] {
+                single_entries.push((format!("net.blocks.{i}.{sub}"), "BF16", shape));
+            }
+        }
+        let single_refs: Vec<(&str, &str, &[u64])> = single_entries
+            .iter()
+            .map(|(k, dt, s)| (k.as_str(), *dt, s.as_slice()))
+            .collect();
+
+        let root = temp.path().join("anima-single");
+        let dit = root.join("transformer.safetensors");
+        let te = root.join("text_encoder/model.safetensors");
+        let vae = root.join("vae.safetensors");
+        let tok = root.join("tokenizer.json");
+        let t5 = root.join("t5_tokenizer.json");
+        let dit_disk = write_anima_safetensors(&dit, &single_refs, None);
+        sparse_weight(&te, 256 * MIB, "{}");
+        sparse_weight(&vae, 64 * MIB, "{}");
+        fs::write(&tok, "{}").unwrap();
+        fs::write(&t5, "{}").unwrap();
+
+        // Independent hand-derived byte counts (BF16 = 2 bytes/elem):
+        // Root non-streamable: 2*(256*64 + 256*256 + 256*256 + 256 + 32*256 + 512*32 + 64*256)
+        //   = 2*(16384 + 65536 + 65536 + 256 + 8192 + 16384 + 16384) = 2*188672 = 377_344.
+        // Per-layer non-streamable: 3 norms (self q/k, cross q) * 64*2 + adaln1 (32*256*2) + adaln2 (768*32*2)
+        //   = 384 + 16384 + 49152 = 65_920 -> 4 layers = 263_680.
+        // Total non_streamable = 377_344 + 263_680 = 641_024.
+        // Per-layer streamable:
+        //   6*256*256*2 (786_432) + mlp1 512*256*2 (262_144) + mlp2:
+        //     layers 0,3: 256*4096*2 = 2_097_152 -> layer_stream = 3_145_728
+        //     layers 1,2: 256*512*2  = 262_144   -> layer_stream = 1_310_720
+        // Adjacent 2-block window = 3_145_728 + 1_310_720 = 4_456_448 (< top-2 = 6_291_456).
+        // Released cross_kv per layer = 2*(256*128*2) + 64*2 = 131_200.
+        // FP32 CFG CrossKvCache = 4 * 256 * 512 * 2 * 2 * 4 = 8_388_608.
+        // FP32 RoPE at 1024x1024 (4096 rows, head_dim=64 -> (64/6)*2 = 20 cols): 4096 * 20 * 8 = 655_360.
+        // stream_floor_bytes = 641_024 + 8_388_608 + 655_360 + 4_456_448 = 14_141_440.
+        // total_streamable = 2*3_145_728 + 2*1_310_720 = 8_912_896.
+        // full_resident_bytes = 641_024 + 8_388_608 + 655_360 + 8_912_896 = 18_597_888.
+        // activation_floor_bytes = 4096 * (256*20 + 512*6) + 512 MiB = 33_554_432 + 536_870_912 = 570_425_344.
+        // embedded_adapter_bytes = 2*(1024*256 + 256*256) = 655_360.
+        // BF16 LoRA merge scratch for layer 0 (largest): elems = 3_145_728 / 2 = 1_572_864;
+        //   scratch = 1_572_864 * 12 + 3_145_728 = 22_020_096.
+        let expected_stream_floor = 14_141_440u64;
+        let expected_full_resident = 18_597_888u64;
+        let expected_activation_floor = 570_425_344u64;
+        let expected_adapter_bytes = 655_360u64;
+        let expected_lora_scratch = 22_020_096u64;
+
+        let scan = inspect_anima_transformer(&dit).unwrap().expect("single-file anima scan");
+        assert!(scan.streamable);
+        assert_eq!(scan.stream_floor_bytes, expected_stream_floor);
+        assert_eq!(scan.full_resident_bytes, expected_full_resident);
+        assert_eq!(scan.activation_floor_bytes, expected_activation_floor);
+        assert_eq!(scan.embedded_adapter_bytes, expected_adapter_bytes);
+        assert_eq!(scan.max_lora_merge_scratch_bytes, expected_lora_scratch);
+
+        let entry = ModelEntryConfig {
+            path: Some(dit.clone()),
+            text_encoder: Some(te),
+            vae: Some(vae),
+            tokenizer: Some(tok),
+            t5_tokenizer: Some(t5),
+            ..Default::default()
+        };
+        let spec = ModelSpec::from_config_entry("anima", &entry, &Config::default()).unwrap();
+        let profile = spec.image_profile.as_ref().expect("anima profile");
+        assert!(profile.transformer_streamable);
+        assert!(!profile.text_encoder_streamable);
+        assert_eq!(profile.aux_stage_bytes, expected_adapter_bytes);
+        // Single-file embedded adapter disk bytes are deduplicated from DiT disk bytes.
+        assert_eq!(profile.transformer_bytes, (dit_disk - expected_adapter_bytes).max(expected_full_resident));
+        assert_eq!(profile.transformer_stream_floor_bytes, expected_stream_floor);
+        assert_eq!(profile.transformer_stream_activation_floor_bytes, expected_activation_floor);
+        assert_eq!(profile.transformer_lora_merge_scratch_bytes, expected_lora_scratch);
+
+        // Verify working_set=Some(0) and dit_force_resident=true disable streaming.
+        let mut big_profile = profile.clone();
+        big_profile.transformer_bytes = 12 * GIB;
+        big_profile.text_encoder_bytes = 1 * GIB;
+        let budget_12g = DualGateBudget::for_host_memory(12 * GIB);
+        let streamed = staged_image_streaming_memory_with_overrides(
+            &big_profile, &budget_12g, None, StreamingEnvOverrides::default(),
+        );
+        assert!(streamed.wired < 12 * GIB);
+        assert_eq!(
+            staged_image_streaming_memory_with_overrides(
+                &big_profile, &budget_12g, Some(0), StreamingEnvOverrides::default(),
+            ).wired,
+            12 * GIB
+        );
+        assert_eq!(
+            staged_image_streaming_memory_with_overrides(
+                &big_profile,
+                &budget_12g,
+                None,
+                StreamingEnvOverrides { dit_force_resident: true, ..Default::default() },
+            ).wired,
+            12 * GIB
+        );
+
+        // Diffusers 2-shard directory with identical geometry produces identical scan metrics.
+        let diff_dir = temp.path().join("anima-diffusers");
+        let mut shard1: Vec<(String, &'static str, Vec<u64>)> = vec![
+            ("patch_embed.proj.weight".into(), "BF16", vec![256, 64]),
+            ("time_embed.t_embedder.linear_1.weight".into(), "BF16", vec![256, 256]),
+            ("time_embed.t_embedder.linear_2.weight".into(), "BF16", vec![256, 256]),
+            ("time_embed.norm.weight".into(), "BF16", vec![256]),
+        ];
+        let mut shard2: Vec<(String, &'static str, Vec<u64>)> = vec![
+            ("norm_out.linear_1.weight".into(), "BF16", vec![32, 256]),
+            ("norm_out.linear_2.weight".into(), "BF16", vec![512, 32]),
+            ("proj_out.weight".into(), "BF16", vec![64, 256]),
+        ];
+        for i in 0..4usize {
+            let mlp2_in = if i == 0 || i == 3 { 4096 } else { 512 };
+            let target = if i < 2 { &mut shard1 } else { &mut shard2 };
+            for (sub, shape) in [
+                ("attn1.to_q.weight", vec![256, 256]),
+                ("attn1.to_k.weight", vec![256, 256]),
+                ("attn1.to_v.weight", vec![256, 256]),
+                ("attn1.to_out.0.weight", vec![256, 256]),
+                ("attn1.norm_q.weight", vec![64]),
+                ("attn1.norm_k.weight", vec![64]),
+                ("attn2.to_q.weight", vec![256, 256]),
+                ("attn2.to_k.weight", vec![256, 128]),
+                ("attn2.to_v.weight", vec![256, 128]),
+                ("attn2.to_out.0.weight", vec![256, 256]),
+                ("attn2.norm_q.weight", vec![64]),
+                ("attn2.norm_k.weight", vec![64]),
+                ("ff.net.0.proj.weight", vec![512, 256]),
+                ("ff.net.2.weight", vec![256, mlp2_in]),
+                ("norm1.linear_1.weight", vec![32, 256]),
+                ("norm1.linear_2.weight", vec![768, 32]),
+            ] {
+                target.push((format!("transformer_blocks.{i}.{sub}"), "BF16", shape));
+            }
+        }
+        let s1_refs: Vec<(&str, &str, &[u64])> = shard1.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        let s2_refs: Vec<(&str, &str, &[u64])> = shard2.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        write_anima_safetensors(&diff_dir.join("model-00001-of-00002.safetensors"), &s1_refs, None);
+        write_anima_safetensors(&diff_dir.join("model-00002-of-00002.safetensors"), &s2_refs, None);
+        let diff_scan = inspect_anima_transformer(&diff_dir).unwrap().expect("diffusers scan");
+        assert!(diff_scan.streamable);
+        assert_eq!(diff_scan.stream_floor_bytes, expected_stream_floor);
+        assert_eq!(diff_scan.full_resident_bytes, expected_full_resident);
+        assert_eq!(diff_scan.activation_floor_bytes, expected_activation_floor);
+        assert_eq!(diff_scan.embedded_adapter_bytes, 0);
+        assert_eq!(diff_scan.max_lora_merge_scratch_bytes, expected_lora_scratch);
+    }
+
+    #[test]
+    fn anima_resident_layers_env_control() {
+        const CHILD: &str = "VF_TEST_ANIMA_RESIDENT_ENV";
+        let dit_meta = AnimaDitMeta {
+            streamable: true,
+            num_layers: 4,
+            hidden_size: 256,
+            ffn_size: 512,
+            head_dim: 64,
+            non_streamable_bytes: 64 << 20,
+            cross_kv_bytes: 128 << 20,
+            rope_1024_bytes: 655_360,
+            max_released_cross_kv_layer: 128 << 10,
+            stream_floor_no_rope_bytes: (64 + 128 + 400) << 20,
+            layer_streamable: vec![300 << 20, 100 << 20, 100 << 20, 300 << 20],
+        };
+        let profile = ImageComponentProfile {
+            text_encoder_bytes: 0,
+            text_encoder_embed_bytes: 0,
+            text_encoder_layer_bytes: 0,
+            text_encoder_streamable: false,
+            transformer_bytes: 10 << 30,
+            transformer_convrot_savings_bytes: 0,
+            transformer_convrot_max_block_bytes: 0,
+            transformer_streamable: true,
+            transformer_stream_floor_bytes: ((64 + 128 + 400) << 20) + 655_360,
+            transformer_stream_activation_floor_bytes: 1 << 30,
+            transformer_lora_merge_scratch_bytes: 0,
+            vae_bytes: 0,
+            aux_stage_bytes: 0,
+            vae_coresident_with_transformer: false,
+            explicit_lane_override: false,
+            explicit_wired_override: false,
+            explicit_peak_override: false,
+            explicit_lane_base: false,
+            anima_dit: Some(dit_meta),
+        };
+        if let Ok(mode) = std::env::var(CHILD) {
+            let overrides = StreamingEnvOverrides::from_env_with_nax(
+                "anima", &profile, PrecisionMode::Auto, || true,
+            );
+            let budget_12g = DualGateBudget::for_host_memory(12 << 30);
+            match mode.as_str() {
+                "unset" | "empty" => {
+                    assert_eq!(overrides.anima_resident_layers, None);
+                    assert!(!overrides.dit_force_resident);
+                }
+                "zero" => {
+                    assert_eq!(overrides.anima_resident_layers, Some(AnimaResidentLayers::Exact(0)));
+                    assert!(!overrides.dit_force_resident);
+                    // Explicit "0"/"00" overrides working_set == Some(0) and streams with 0 resident layers.
+                    let mem = staged_image_streaming_memory_with_overrides(
+                        &profile, &budget_12g, Some(0), overrides,
+                    );
+                    assert_eq!(mem.wired, ((64 + 128 + 400) << 20) + 655_360);
+                }
+                "partial" => {
+                    assert_eq!(overrides.anima_resident_layers, Some(AnimaResidentLayers::Exact(2)));
+                    assert!(!overrides.dit_force_resident);
+                    // r=2: prefix (300+100=400 MiB) + suffix window [100,300] (400 MiB) + non_stream(64) + cross_kv(128) + rope.
+                    let mem = staged_image_streaming_memory_with_overrides(
+                        &profile, &budget_12g, Some(0), overrides,
+                    );
+                    assert_eq!(mem.wired, ((64 + 128 + 400 + 400) << 20) + 655_360);
+                }
+                "full" => {
+                    assert_eq!(overrides.anima_resident_layers, Some(AnimaResidentLayers::ForceResident));
+                    assert!(overrides.dit_force_resident);
+                    let mem = staged_image_streaming_memory_with_overrides(
+                        &profile, &budget_12g, None, overrides,
+                    );
+                    assert_eq!(mem.wired, 10 << 30);
+                }
+                "out_of_range" => {
+                    assert_eq!(
+                        overrides.anima_resident_layers,
+                        Some(AnimaResidentLayers::OutOfRange { requested: 40, num_layers: 4 })
+                    );
+                    assert!(overrides.dit_force_resident);
+                }
+                "invalid" => {
+                    assert_eq!(overrides.anima_resident_layers, Some(AnimaResidentLayers::Invalid));
+                    assert!(overrides.dit_force_resident);
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        for (mode, val) in [
+            ("unset", None),
+            ("empty", Some("")),
+            ("zero", Some("0")),
+            ("zero", Some("00")),
+            ("partial", Some("2")),
+            ("full", Some("4")),
+            ("out_of_range", Some("40")),
+            ("invalid", Some("bogus")),
+            ("invalid", Some("-1")),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("registry::tests::anima_resident_layers_env_control")
+                .arg("--nocapture")
+                .env(CHILD, mode)
+                .env_remove("VESPERFORGE_ANIMA_RESIDENT_LAYERS");
+            if let Some(v) = val {
+                cmd.env("VESPERFORGE_ANIMA_RESIDENT_LAYERS", v);
+            }
+            let status = cmd.status().unwrap();
+            assert!(status.success(), "child mode={mode} val={val:?}");
+        }
+    }
+
+    #[test]
+    fn anima_i8_convrot_scale_expansion_and_negative_matrix() {
+        let cq_len = VALID_CONVROT_CQ_JSON.len() as u64;
+        let temp = tempfile::tempdir().unwrap();
+        let make_i8_entries = |in_dim: u64| -> Vec<(String, &'static str, Vec<u64>)> {
+            let mut v = Vec::new();
+            let add_i8 = |v: &mut Vec<(String, &'static str, Vec<u64>)>, name: &str, out: u64, inp: u64, scale_kind: u8| {
+                v.push((format!("{name}.weight"), "I8", vec![out, inp]));
+                v.push((format!("{name}.comfy_quant"), "U8", vec![cq_len]));
+                match scale_kind {
+                    0 => v.push((format!("{name}.weight_scale"), "F16", vec![out])),
+                    1 => v.push((format!("{name}.weight_scale"), "BF16", vec![])),
+                    2 => v.push((format!("{name}.weight_scale"), "F16", vec![1])),
+                    _ => v.push((format!("{name}.weight_scale"), "F16", vec![out, 1])),
+                }
+            };
+            add_i8(&mut v, "net.final_layer.linear", 64, 256, 1);
+            add_i8(&mut v, "net.llm_adapter.out_proj", 256, 256, 2);
+            for i in 0..2usize {
+                let kind = if i == 0 { 0 } else { 1 };
+                add_i8(&mut v, &format!("net.blocks.{i}.self_attn.q_proj"), 256, in_dim, if i == 0 { 3 } else { 2 });
+                v.push((format!("net.blocks.{i}.self_attn.q_norm.weight"), "BF16", vec![64]));
+                add_i8(&mut v, &format!("net.blocks.{i}.cross_attn.k_proj"), 256, 256, kind);
+                add_i8(&mut v, &format!("net.blocks.{i}.mlp.layer1"), 512, 256, kind);
+                add_i8(&mut v, &format!("net.blocks.{i}.adaln_modulation_self_attn.1"), 256, 256, kind);
+            }
+            v
+        };
+
+        let valid_entries = make_i8_entries(256);
+        let valid_refs: Vec<(&str, &str, &[u64])> = valid_entries.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        let valid_path = temp.path().join("i8-valid.safetensors");
+        write_anima_safetensors(&valid_path, &valid_refs, None);
+        let scan = inspect_anima_transformer(&valid_path).unwrap().expect("valid i8 scan");
+        assert!(scan.streamable);
+        assert_eq!(scan.max_lora_merge_scratch_bytes, 0);
+
+        // Independent FP32 scale expansion overhead (DiT only):
+        //   final_layer.linear (out=64, BF16 []): 64*4 - 2 = 254
+        //   layer 0 (F16 [out,1] and [out]): q_proj (256*2=512) + k_proj (512) + mlp1 (512*2=1024) + adaln1 (512) = 2_560
+        //   layer 1 (F16 [1] and BF16 []): q_proj (1022) + k_proj (1022) + mlp1 (2046) + adaln1 (1022) = 5_112
+        //   Total overhead = 254 + 2_560 + 5_112 = 7_926.
+        assert_eq!(scan.resident_scale_overhead_bytes, 7_926);
+        // Embedded adapter: out_proj I8 [256,256] (65_536) + comfy_quant (cq_len) + expanded scale (256*4=1024).
+        assert_eq!(scan.embedded_adapter_bytes, 65_536 + cq_len + 1024);
+        // FP32 CrossKvCache for 2 layers, q_out=256: 2 * 256 * 512 * 16 = 4_194_304.
+        assert!(scan.stream_floor_bytes > 4_194_304);
+        assert!(scan.full_resident_bytes >= scan.stream_floor_bytes);
+        // Cross-attn K/V .comfy_quant and expanded .weight_scale across ALL layers stay in non_streamable_bytes.
+        // final_layer.linear (16_384 + cq_len + 256) + 2 layers * (q_proj meta cq_len+1024 + q_norm 128
+        //   + k_proj meta cq_len+1024 + mlp1 meta cq_len+2048 + adaln1 65_536+cq_len+1024) = 158_208 + 9 * cq_len.
+        let i8_meta = scan.anima_dit.as_ref().expect("i8 dit meta");
+        assert_eq!(i8_meta.non_streamable_bytes, 158_208 + 9 * cq_len);
+        assert_eq!(i8_meta.max_released_cross_kv_layer, 256 * 256);
+
+        // Negative matrix: every invalid case must fail closed (streamable == false).
+        let check_not_streamable = |label: &str, path: &Path| {
+            let res = inspect_anima_transformer(path).unwrap();
+            assert!(!res.as_ref().is_some_and(|s| s.streamable), "expected non-streamable for {label}: {res:?}");
+        };
+
+        // 0a. all-zero .comfy_quant payload rejected
+        let p = temp.path().join("zero-cq.safetensors");
+        write_anima_safetensors_with_cq(&p, &valid_refs, None, None);
+        check_not_streamable("all_zero_comfy_quant_payload", &p);
+
+        // 0b. invalid convrot_groupsize in .comfy_quant JSON payload rejected
+        let bad_cq_json = br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":128}"#;
+        assert_eq!(bad_cq_json.len(), VALID_CONVROT_CQ_JSON.len());
+        let p = temp.path().join("bad-cq-json.safetensors");
+        write_anima_safetensors_with_cq(&p, &valid_refs, None, Some(bad_cq_json));
+        check_not_streamable("bad_comfy_quant_json_payload", &p);
+
+        // 0c. > 64 MiB .comfy_quant skips JSON scan (streamable == false) but still
+        // conservatively preserves FP32 row-scale expansion for DiT, embedded adapter,
+        // and standalone conditioner.
+        let oversized_cq = (64 << 20) + 16;
+        let mut big_cq_entries = valid_entries.clone();
+        for (k, _, s) in &mut big_cq_entries {
+            if k == "net.blocks.0.self_attn.q_proj.comfy_quant" || k == "net.llm_adapter.out_proj.comfy_quant" {
+                *s = vec![oversized_cq];
+            }
+        }
+        let big_cq_refs: Vec<(&str, &str, &[u64])> = big_cq_entries.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        let big_cq_path = temp.path().join("oversized-cq.safetensors");
+        write_anima_safetensors_with_cq(&big_cq_path, &big_cq_refs, None, None);
+        let big_cq_scan = inspect_anima_transformer(&big_cq_path).unwrap().expect("oversized cq fallback scan");
+        assert!(!big_cq_scan.streamable);
+        assert_eq!(big_cq_scan.resident_scale_overhead_bytes, 7_926);
+        assert_eq!(big_cq_scan.embedded_adapter_bytes, 65_536 + oversized_cq + 1024);
+        let big_cond_path = temp.path().join("oversized-cond.safetensors");
+        write_anima_safetensors_with_cq(
+            &big_cond_path,
+            &[
+                ("out_proj.weight", "I8", &[256, 256]),
+                ("out_proj.comfy_quant", "U8", &[oversized_cq]),
+                ("out_proj.weight_scale", "F16", &[1]),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(inspect_anima_conditioner_scale_overhead(&big_cond_path).unwrap(), 1022);
+
+        // 1. in % 256 != 0
+        let bad_in = make_i8_entries(300);
+        let p = temp.path().join("bad-in.safetensors");
+        let r: Vec<_> = bad_in.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        write_anima_safetensors(&p, &r, None);
+        check_not_streamable("in_mod_256", &p);
+
+        // 2. missing .comfy_quant
+        let no_cq: Vec<_> = valid_entries.iter().filter(|(k, _, _)| k != "net.blocks.0.self_attn.q_proj.comfy_quant").cloned().collect();
+        let p = temp.path().join("no-cq.safetensors");
+        let r: Vec<_> = no_cq.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        write_anima_safetensors(&p, &r, None);
+        check_not_streamable("missing_comfy_quant", &p);
+
+        // 3. missing .weight_scale
+        let no_ws: Vec<_> = valid_entries.iter().filter(|(k, _, _)| k != "net.blocks.0.self_attn.q_proj.weight_scale").cloned().collect();
+        let p = temp.path().join("no-ws.safetensors");
+        let r: Vec<_> = no_ws.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        write_anima_safetensors(&p, &r, None);
+        check_not_streamable("missing_weight_scale", &p);
+
+        // 4. invalid .comfy_quant shape [2, 2]
+        let mut bad_cq = valid_entries.clone();
+        bad_cq.iter_mut().find(|(k, _, _)| k == "net.blocks.0.self_attn.q_proj.comfy_quant").unwrap().2 = vec![2, 2];
+        let p = temp.path().join("bad-cq.safetensors");
+        let r: Vec<_> = bad_cq.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        write_anima_safetensors(&p, &r, None);
+        check_not_streamable("bad_comfy_quant_shape", &p);
+
+        // 5. non-Object __metadata__
+        let p = temp.path().join("bad-meta.safetensors");
+        write_anima_safetensors(&p, &valid_refs, Some(r#""__metadata__":[]"#));
+        check_not_streamable("non_object_metadata", &p);
+
+        // 6. duplicate JSON key
+        let p = temp.path().join("dup-json.safetensors");
+        let dup_hdr = r#"{"net.blocks.0.self_attn.q_norm.weight":{"dtype":"BF16","shape":[64],"data_offsets":[0,128]},"net.blocks.0.self_attn.q_norm.weight":{"dtype":"BF16","shape":[64],"data_offsets":[128,256]}}"#;
+        sparse_weight(&p, 8 + dup_hdr.len() as u64 + 256, dup_hdr);
+        assert_eq!(inspect_anima_transformer(&p).unwrap(), None);
+
+        // 7. cross-shard duplicate raw key
+        let dup_dir = temp.path().join("dup-shard");
+        write_anima_safetensors(&dup_dir.join("a.safetensors"), &valid_refs, None);
+        write_anima_safetensors(&dup_dir.join("b.safetensors"), &[("net.blocks.0.self_attn.q_norm.weight", "BF16", &[64])], None);
+        check_not_streamable("cross_shard_dup_raw_key", &dup_dir);
+
+        // 8. duplicate canonical key
+        let mut dup_canon = valid_entries.clone();
+        dup_canon.push(("transformer_blocks.0.attn1.norm_q.weight".into(), "BF16", vec![64]));
+        let p = temp.path().join("dup-canon.safetensors");
+        let r: Vec<_> = dup_canon.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        write_anima_safetensors(&p, &r, None);
+        check_not_streamable("dup_canonical_key", &p);
+
+        // 9. non-contiguous layers (0 and 2, missing 1)
+        let non_contig: Vec<_> = valid_entries.iter().map(|(k, d, s)| (k.replace("blocks.1.", "blocks.2."), *d, s.clone())).collect();
+        let p = temp.path().join("non-contig.safetensors");
+        let r: Vec<_> = non_contig.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        write_anima_safetensors(&p, &r, None);
+        check_not_streamable("non_contiguous_layers", &p);
+
+        // 10. unknown key
+        let mut unk = valid_entries.clone();
+        unk.push(("net.unknown_extra.weight".into(), "BF16", vec![16]));
+        let p = temp.path().join("unknown-key.safetensors");
+        let r: Vec<_> = unk.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        write_anima_safetensors(&p, &r, None);
+        check_not_streamable("unknown_key", &p);
+
+        // 11. standalone conditioner
+        let p = temp.path().join("standalone-cond.safetensors");
+        write_anima_safetensors(&p, &[("embed.weight", "BF16", &[64, 64]), ("out_proj.weight", "BF16", &[64, 64])], None);
+        check_not_streamable("standalone_conditioner", &p);
+
+        // 12. non-.comfy_quant U8 weight
+        let mut u8_bad = valid_entries.clone();
+        u8_bad.iter_mut().find(|(k, _, _)| k == "net.blocks.0.self_attn.q_norm.weight").unwrap().1 = "U8";
+        let p = temp.path().join("u8-non-cq.safetensors");
+        let r: Vec<_> = u8_bad.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        write_anima_safetensors(&p, &r, None);
+        check_not_streamable("non_comfy_quant_u8", &p);
+
+        // Orphan weight_scale must fail streaming eligibility while preserving valid I8
+        // resident_scale_overhead_bytes into transformer_bytes.
+        let mut orphan: Vec<_> = valid_entries
+            .iter()
+            .filter(|(k, _, _)| !k.starts_with("net.final_layer.linear."))
+            .cloned()
+            .collect();
+        orphan.push(("net.final_layer.linear.weight".into(), "BF16", vec![64, 256]));
+        orphan.push(("net.final_layer.linear.weight_scale".into(), "F16", vec![64]));
+        let orphan_root = temp.path().join("anima-orphan");
+        let orphan_dit = orphan_root.join("transformer.safetensors");
+        let orphan_te = orphan_root.join("text_encoder/model.safetensors");
+        let orphan_vae = orphan_root.join("vae.safetensors");
+        let orphan_tok = orphan_root.join("tokenizer.json");
+        let orphan_t5 = orphan_root.join("t5_tokenizer.json");
+        let r: Vec<_> = orphan.iter().map(|(k, d, s)| (k.as_str(), *d, s.as_slice())).collect();
+        let orphan_disk = write_anima_safetensors(&orphan_dit, &r, None);
+        sparse_weight(&orphan_te, 1024, "{}");
+        sparse_weight(&orphan_vae, 1024, "{}");
+        fs::write(&orphan_tok, "{}").unwrap();
+        fs::write(&orphan_t5, "{}").unwrap();
+
+        let orphan_scan = inspect_anima_transformer(&orphan_dit).unwrap().expect("preserves overhead");
+        assert!(!orphan_scan.streamable);
+        // Geometry + CrossKvCache + 1024^2 RoPE are preserved on fallback full-resident.
+        let orphan_meta = orphan_scan.anima_dit.expect("fallback geometry preserved");
+        assert!(!orphan_meta.streamable);
+        assert_eq!((orphan_meta.num_layers, orphan_meta.hidden_size, orphan_meta.ffn_size, orphan_meta.head_dim), (2, 256, 512, 64));
+        assert_eq!(orphan_meta.cross_kv_bytes, 2 * 256 * 512 * 16);
+        assert_eq!(orphan_meta.rope_1024_bytes, anima_dit_rope_bytes(4096, 64));
+        assert!(orphan_scan.full_resident_bytes > orphan_meta.cross_kv_bytes + orphan_meta.rope_1024_bytes);
+        // Overhead without final_layer.linear (254): 2_560 + 5_112 = 7_672.
+        assert_eq!(orphan_scan.resident_scale_overhead_bytes, 7_672);
+        let entry = ModelEntryConfig {
+            path: Some(orphan_dit),
+            text_encoder: Some(orphan_te),
+            vae: Some(orphan_vae),
+            tokenizer: Some(orphan_tok),
+            t5_tokenizer: Some(orphan_t5),
+            ..Default::default()
+        };
+        let spec = ModelSpec::from_config_entry("anima-orphan", &entry, &Config::default()).unwrap();
+        let profile = spec.image_profile.expect("orphan profile");
+        assert!(!profile.transformer_streamable);
+        // Fallback full_resident_bytes includes CrossKvCache + 1024^2 RoPE, never underestimated.
+        let orphan_adapter_disk = 65_536 + cq_len + 2;
+        assert_eq!(
+            profile.transformer_bytes,
+            (orphan_disk - orphan_adapter_disk + 7_672).max(orphan_scan.full_resident_bytes)
+        );
+
+        // Sibling .gguf in transformer directory is ignored for both scan and disk total.
+        let gguf_dir = temp.path().join("dit-with-gguf");
+        let sf_len = write_anima_safetensors(&gguf_dir.join("model.safetensors"), &valid_refs, None);
+        fs::write(gguf_dir.join("extra.gguf"), vec![0u8; 4096]).unwrap();
+        let gguf_scan = inspect_anima_transformer(&gguf_dir).unwrap().expect("sibling gguf ignored");
+        assert!(gguf_scan.streamable);
+        assert_eq!(gguf_scan.resident_scale_overhead_bytes, 7_926);
+        assert_eq!(anima_transformer_disk_bytes(&gguf_dir).unwrap(), sf_len);
+
+        // Large whitespace-padded 65 KiB .comfy_quant JSON payload is accepted.
+        let mut padded_cq = VALID_CONVROT_CQ_JSON.to_vec();
+        padded_cq.resize(65 * 1024, b' ');
+        let padded_len = padded_cq.len() as u64;
+        let padded_entries: Vec<(String, &'static str, Vec<u64>)> = valid_entries
+            .iter()
+            .map(|(k, dt, s)| (k.clone(), *dt, if k.ends_with(".comfy_quant") { vec![padded_len] } else { s.clone() }))
+            .collect();
+        let padded_refs: Vec<(&str, &str, &[u64])> = padded_entries.iter().map(|(k, dt, s)| (k.as_str(), *dt, s.as_slice())).collect();
+        let padded_path = temp.path().join("padded-65k-cq.safetensors");
+        write_anima_safetensors_with_cq(&padded_path, &padded_refs, None, Some(&padded_cq));
+        assert!(inspect_anima_transformer(&padded_path).unwrap().unwrap().streamable);
+
+        // Corrupt sibling shard disables streaming but preserves good shard's I8 scale overhead.
+        let corrupt_dir = temp.path().join("dit-corrupt-shard");
+        write_anima_safetensors(&corrupt_dir.join("01-good.safetensors"), &valid_refs, None);
+        fs::write(corrupt_dir.join("02-bad.safetensors"), b"not a safetensors file").unwrap();
+        let corrupt_scan = inspect_anima_transformer(&corrupt_dir).unwrap().expect("preserves good shard overhead");
+        assert!(!corrupt_scan.streamable);
+        assert_eq!(corrupt_scan.resident_scale_overhead_bytes, 7_926);
+
+        // Standalone text_conditioner I8 scale FP32 expansion is charged into aux_stage_bytes.
+        let cond_root = temp.path().join("anima-standalone-cond");
+        let cond_dit = cond_root.join("transformer/model.safetensors");
+        let cond_file = cond_root.join("text_conditioner/model.safetensors");
+        let cond_te = cond_root.join("text_encoder/model.safetensors");
+        let cond_vae = cond_root.join("vae/model.safetensors");
+        let cond_tok = cond_root.join("tokenizer/tokenizer.json");
+        let cond_t5 = cond_root.join("t5_tokenizer/tokenizer.json");
+        write_anima_safetensors(&cond_dit, &valid_refs, None);
+        let cond_disk = write_anima_safetensors(
+            &cond_file,
+            &[
+                ("out_proj.weight", "I8", &[512, 256]),
+                ("out_proj.comfy_quant", "U8", &[cq_len]),
+                ("out_proj.weight_scale", "BF16", &[]),
+            ],
+            None,
+        );
+        sparse_weight(&cond_te, 1024, "{}");
+        sparse_weight(&cond_vae, 1024, "{}");
+        fs::create_dir_all(cond_tok.parent().unwrap()).unwrap();
+        fs::create_dir_all(cond_t5.parent().unwrap()).unwrap();
+        fs::write(&cond_tok, "{}").unwrap();
+        fs::write(&cond_t5, "{}").unwrap();
+        let cond_entry = ModelEntryConfig {
+            path: Some(cond_root),
+            ..Default::default()
+        };
+        let cond_spec = ModelSpec::from_config_entry("anima-cond", &cond_entry, &Config::default()).unwrap();
+        // out=512 BF16 scalar scale (2 bytes) -> FP32 [512] (2048 bytes): +2046 overhead.
+        assert_eq!(cond_spec.image_profile.unwrap().aux_stage_bytes, cond_disk + 2046);
+    }
+
+    #[test]
+    fn anima_single_layer_budget_exactness_and_lora_inspection() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let cq_len = VALID_CONVROT_CQ_JSON.len() as u64;
+        let temp = tempfile::tempdir().unwrap();
+
+        // H3/Krea2 preserves original integer division order (10 GiB -> 8_053_063_650);
+        // Anima DiT uses exact u128 multiply-then-divide (10 GiB -> 8_053_063_680).
+        assert_eq!(image_streaming_resident_budget_bytes(10 * GIB), 8_053_063_650);
+        assert_eq!(anima_dit_resident_budget_bytes(10 * GIB), 8_053_063_680);
+        // 4096x4096 activation (40L/3072/12288) = 8,960 MiB; RoPE (head_dim=128) = 21 MiB.
+        assert_eq!(anima_dit_activation_bytes(65_536, 3072, 12288), 8960 * MIB);
+        assert_eq!(anima_dit_rope_bytes(65_536, 128), 21 * MIB);
+
+        // 65-layer AnimaDitMeta supports resident prefix > 64 without truncation.
+        let meta_65 = AnimaDitMeta {
+            streamable: true, num_layers: 65, hidden_size: 256, ffn_size: 512, head_dim: 64,
+            non_streamable_bytes: 1 << 20, cross_kv_bytes: 2 << 20, rope_1024_bytes: 655_360,
+            max_released_cross_kv_layer: 0, stream_floor_no_rope_bytes: (1 + 2 + 20) << 20,
+            layer_streamable: vec![10 << 20; 65],
+        };
+        assert_eq!(meta_65.wired_for_resident_layers(1), ((1 + 2 + 10 + 20) << 20) + 655_360);
+
+        // Single-layer (N=1) mixed-precision DiT: I8 q_proj + I8 cross_attn.k_proj + BF16 mlp.layer1 + [256,68] x_embedder,
+        // plus embedded BF16 llm_adapter.embed.weight [32128, 1024].
+        let dit_path = temp.path().join("n1-mixed.safetensors");
+        let cq_shape = [cq_len];
+        let n1_entries: Vec<(&str, &str, &[u64])> = vec![
+            ("net.x_embedder.proj.1.weight", "BF16", &[256, 68]),
+            ("net.t_embedder.1.linear_1.weight", "I8", &[256, 256]),
+            ("net.t_embedder.1.linear_1.comfy_quant", "U8", &cq_shape),
+            ("net.t_embedder.1.linear_1.weight_scale", "F16", &[256]),
+            ("net.blocks.0.self_attn.q_proj.weight", "I8", &[256, 256]),
+            ("net.blocks.0.self_attn.q_proj.comfy_quant", "U8", &cq_shape),
+            ("net.blocks.0.self_attn.q_proj.weight_scale", "F16", &[256]),
+            ("net.blocks.0.self_attn.q_norm.weight", "BF16", &[128]),
+            ("net.blocks.0.cross_attn.k_proj.weight", "I8", &[256, 256]),
+            ("net.blocks.0.cross_attn.k_proj.comfy_quant", "U8", &cq_shape),
+            ("net.blocks.0.cross_attn.k_proj.weight_scale", "F16", &[256]),
+            ("net.blocks.0.mlp.layer1.weight", "BF16", &[512, 256]),
+            ("net.blocks.0.adaln_modulation_self_attn.1.weight", "I8", &[256, 256]),
+            ("net.blocks.0.adaln_modulation_self_attn.1.comfy_quant", "U8", &cq_shape),
+            ("net.blocks.0.adaln_modulation_self_attn.1.weight_scale", "F16", &[256]),
+            ("net.final_layer.linear.weight", "BF16", &[64, 256]),
+            ("net.llm_adapter.embed.weight", "BF16", &[32128, 1024]),
+        ];
+        write_anima_safetensors(&dit_path, &n1_entries, None);
+        let n1_scan = inspect_anima_transformer(&dit_path).unwrap().expect("n1 scan");
+        assert!(n1_scan.streamable);
+        assert_eq!(n1_scan.anima_dit.unwrap().num_layers, 1);
+
+        let anima_paths = vesperforge::image_manifest::AnimaPaths {
+            transformer: dit_path,
+            text_encoder: temp.path().join("te"),
+            vae: temp.path().join("vae"),
+            qwen_tokenizer: temp.path().join("tok"),
+            t5_tokenizer: temp.path().join("t5"),
+            text_conditioner: None,
+            is_diffusers_layout: false,
+        };
+
+        // High-rank I8 bypass LoRA (rank=32768 @ 4096x4096 = 65536 rows -> 8 GiB bypass peak)
+        // hits ONLY I8 q_proj: zero dense BF16 scratch and zero aux stage cost.
+        let i8_lora = temp.path().join("i8-high-rank.safetensors");
+        let i8_lora_disk = write_anima_safetensors(
+            &i8_lora,
+            &[
+                ("blocks.0.self_attn.q_proj.lora_down.weight", "BF16", &[32768, 256]),
+                ("blocks.0.self_attn.q_proj.lora_up.weight", "BF16", &[256, 32768]),
+            ],
+            None,
+        );
+        let i8_res = inspect_anima_lora_memory(&anima_paths, &[&i8_lora], 65_536).unwrap();
+        assert_eq!(i8_res.dit.wired, i8_lora_disk);
+        let i8_factor_f32 = 2 * 32768 * 256 * 4;
+        assert_eq!(i8_res.dit.peak, i8_lora_disk * 3 + 8 * GIB + i8_factor_f32);
+        assert_eq!(i8_res.aux, Memory::default());
+        assert!(i8_res.fingerprints[0].verify().is_ok());
+
+        // I8 cross_attn.k_proj uses 512 text-conditioning rows (not 65536 image rows @ 4096x4096),
+        // and includes non-FP32 factor conversion (4x expansion for U8 factors).
+        let kv_lora = temp.path().join("i8-cross-kv.safetensors");
+        let kv_disk = write_anima_safetensors(
+            &kv_lora,
+            &[
+                ("blocks.0.cross_attn.k_proj.lora_down.weight", "U8", &[1024, 256]),
+                ("blocks.0.cross_attn.k_proj.lora_up.weight", "U8", &[256, 1024]),
+            ],
+            None,
+        );
+        let kv_res = inspect_anima_lora_memory(&anima_paths, &[&kv_lora], 65_536).unwrap();
+        let kv_factor_f32 = 2 * 1024 * 256 * 4;
+        assert_eq!(kv_res.dit.peak, kv_disk * 3 + 512 * 1024 * 4 + kv_factor_f32);
+
+        // I8 t_embedder and adaln_modulation_* use single-row (1 * rank * 4 = 256 KiB for rank=65536) + factor_f32.
+        let te_lora = temp.path().join("i8-t-embedder.safetensors");
+        let te_disk = write_anima_safetensors(
+            &te_lora,
+            &[
+                ("t_embedder.1.linear_1.lora_down.weight", "BF16", &[65536, 256]),
+                ("t_embedder.1.linear_1.lora_up.weight", "BF16", &[256, 65536]),
+            ],
+            None,
+        );
+        let te_factor_f32 = 2 * 65536 * 256 * 4;
+        let te_res = inspect_anima_lora_memory(&anima_paths, &[&te_lora], 65_536).unwrap();
+        assert_eq!(te_res.dit.peak, te_disk * 3 + 65536 * 4 + te_factor_f32);
+
+        let adaln_lora = temp.path().join("i8-adaln.safetensors");
+        let adaln_disk = write_anima_safetensors(
+            &adaln_lora,
+            &[
+                ("blocks.0.adaln_modulation_self_attn.1.lora_down.weight", "BF16", &[65536, 256]),
+                ("blocks.0.adaln_modulation_self_attn.1.lora_up.weight", "BF16", &[256, 65536]),
+            ],
+            None,
+        );
+        let adaln_res = inspect_anima_lora_memory(&anima_paths, &[&adaln_lora], 4096).unwrap();
+        assert_eq!(adaln_res.dit.peak, adaln_disk * 3 + 256 * 1024 + te_factor_f32);
+
+        // Duplicate dense LoRA targets take order-independent max scratch:
+        //   base mlp.layer1 [512,256] BF16: 512*256*12 + 512*256*2 = 1_835_008
+        //   rank=32 BF16 factors to FP32: (32*256 + 512*32)*4 = 98_304 -> max scratch = 1_933_312.
+        let dup_hi = temp.path().join("dup-hi.safetensors");
+        let dup_lo = temp.path().join("dup-lo.safetensors");
+        let dup_hi_disk = write_anima_safetensors(
+            &dup_hi,
+            &[
+                ("blocks.0.mlp.layer1.lora_down.weight", "BF16", &[32, 256]),
+                ("blocks.0.mlp.layer1.lora_up.weight", "BF16", &[512, 32]),
+            ],
+            None,
+        );
+        let dup_lo_disk = write_anima_safetensors(
+            &dup_lo,
+            &[
+                ("blocks.0.mlp.layer1.lora_down.weight", "BF16", &[4, 256]),
+                ("blocks.0.mlp.layer1.lora_up.weight", "BF16", &[512, 4]),
+            ],
+            None,
+        );
+        let dup_disk = dup_hi_disk + dup_lo_disk;
+        let ab = inspect_anima_lora_memory(&anima_paths, &[&dup_hi, &dup_lo], 4096).unwrap();
+        let ba = inspect_anima_lora_memory(&anima_paths, &[&dup_lo, &dup_hi], 4096).unwrap();
+        assert_eq!(ab.dit.peak, dup_disk * 3 + 1_933_312);
+        assert_eq!(ba.dit.peak, dup_disk * 3 + 1_933_312);
+        assert_eq!(ab.dit, ba.dit);
+
+        // Same-length, same-mtime content overwrite of data bytes is caught by full-content SHA-256.
+        {
+            use std::io::Write as _;
+            let orig_mtime = fs::metadata(&i8_lora).unwrap().modified().unwrap();
+            let mut f = fs::OpenOptions::new().write(true).open(&i8_lora).unwrap();
+            f.seek(io::SeekFrom::End(-4)).unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+            let _ = f.set_modified(orig_mtime);
+        }
+        assert!(i8_res.fingerprints[0].verify().is_err());
+
+        // [D,68] x_embedder accepts [r,64] LoRA and includes non-FP32 factor conversion (R*r + r*C)*4.
+        let patch_lora = temp.path().join("patch-64-on-68.safetensors");
+        let patch_disk = write_anima_safetensors(
+            &patch_lora,
+            &[
+                ("x_embedder.proj.1.lora_down.weight", "BF16", &[16, 64]),
+                ("x_embedder.proj.1.lora_up.weight", "BF16", &[256, 16]),
+                ("x_embedder.proj.1.alpha", "F32", &[]),
+            ],
+            None,
+        );
+        let patch_res = inspect_anima_lora_memory(&anima_paths, &[&patch_lora], 4096).unwrap();
+        let expected_factor_f32 = (16 * 64 + 256 * 16) * 4;
+        let expected_base_scratch = 256 * 68 * 12 + 256 * 68 * 2 + expected_factor_f32;
+        assert_eq!(patch_res.dit.peak, patch_disk * 3 + expected_base_scratch);
+
+        // 1D target (q_norm.weight) fails closed without panicking.
+        let norm_lora = temp.path().join("1d-norm.safetensors");
+        write_anima_safetensors(
+            &norm_lora,
+            &[
+                ("blocks.0.self_attn.q_norm.lora_down.weight", "BF16", &[4, 128]),
+                ("blocks.0.self_attn.q_norm.lora_up.weight", "BF16", &[128, 4]),
+            ],
+            None,
+        );
+        assert!(inspect_anima_lora_memory(&anima_paths, &[&norm_lora], 4096).is_err());
+
+        // Non-scalar 2-element .alpha is rejected.
+        let bad_alpha = temp.path().join("bad-alpha.safetensors");
+        write_anima_safetensors(
+            &bad_alpha,
+            &[
+                ("x_embedder.proj.1.lora_down.weight", "BF16", &[4, 64]),
+                ("x_embedder.proj.1.lora_up.weight", "BF16", &[256, 4]),
+                ("x_embedder.proj.1.alpha", "F32", &[2]),
+            ],
+            None,
+        );
+        assert!(inspect_anima_lora_memory(&anima_paths, &[&bad_alpha], 4096).is_err());
+
+        // Dense conditioner LoRA: llm_adapter.embed.weight [32128, 1024] BF16 + rank=1
+        // adds +62.75 MiB to aux stage ONLY (zero DiT wired/peak/r0_extra).
+        let cond_lora = temp.path().join("cond-dense.safetensors");
+        let cond_lora_disk = write_anima_safetensors(
+            &cond_lora,
+            &[
+                ("llm_adapter.embed.lora_down.weight", "BF16", &[1, 1024]),
+                ("llm_adapter.embed.lora_up.weight", "BF16", &[32128, 1]),
+            ],
+            None,
+        );
+        let cond_res = inspect_anima_lora_memory(&anima_paths, &[&cond_lora], 4096).unwrap();
+        assert_eq!(cond_res.dit, Memory::default());
+        let expected_wired_delta = 32128u64 * 1024 * 2; // 65_798_144 = 62.75 MiB
+        assert_eq!(cond_res.aux.wired, cond_lora_disk + expected_wired_delta);
+        assert!(cond_res.aux.peak > cond_res.aux.wired);
+
+        // Unknown / missing target LoRA fails closed.
+        let bad_lora = temp.path().join("bad-lora.safetensors");
+        write_anima_safetensors(&bad_lora, &[("unknown.layer.lora_down.weight", "BF16", &[4, 256])], None);
+        assert!(inspect_anima_lora_memory(&anima_paths, &[&bad_lora], 4096).is_err());
     }
 }

@@ -8,7 +8,7 @@ use super::{
 use crate::{
     backend::GenerationOptions,
     coordinator::{LoadStep, ShardLoader},
-    registry::{DiskFingerprint, StagedImagePaths},
+    registry::{AnimaDitMeta, DiskFingerprint, LoraFileFingerprint, StagedImagePaths, StagedImageStages},
     text_api::invalid,
 };
 use vesperforge::{
@@ -46,14 +46,25 @@ pub(super) struct StagedImage {
     tokenizer: Tokenizer,
     t5_tokenizer: Option<Tokenizer>,
     pub(super) memory: Memory,
+    stages: StagedImageStages,
+    anima_dit: Option<AnimaDitMeta>,
+    explicit_wired_override: bool,
+    explicit_peak_override: bool,
+    explicit_lane_base_bytes: u64,
 }
 
 impl StagedImage {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         paths: StagedImagePaths,
         lora_dir: Option<&Path>,
         memory: Memory,
+        stages: StagedImageStages,
         disk_fingerprint: Option<DiskFingerprint>,
+        anima_dit: Option<AnimaDitMeta>,
+        explicit_wired_override: bool,
+        explicit_peak_override: bool,
+        explicit_lane_base_bytes: u64,
     ) -> Result<Self> {
         let (tokenizer, t5_tokenizer) = match &paths {
             StagedImagePaths::Anima(p) => (
@@ -84,8 +95,22 @@ impl StagedImage {
             tokenizer: tokenizer.map_err(config_error)?,
             t5_tokenizer,
             memory,
+            stages,
+            anima_dit,
+            explicit_wired_override,
+            explicit_peak_override,
+            explicit_lane_base_bytes,
         })
     }
+
+    pub(super) fn anima_paths(&self) -> Option<&vesperforge::image_manifest::AnimaPaths> {
+        match &self.paths { StagedImagePaths::Anima(p) => Some(p), _ => None }
+    }
+    pub(super) fn stages(&self) -> StagedImageStages { self.stages }
+    pub(super) fn anima_dit(&self) -> Option<&AnimaDitMeta> { self.anima_dit.as_ref() }
+    pub(super) fn explicit_wired_override(&self) -> bool { self.explicit_wired_override }
+    pub(super) fn explicit_peak_override(&self) -> bool { self.explicit_peak_override }
+    pub(super) fn explicit_lane_base_bytes(&self) -> u64 { self.explicit_lane_base_bytes }
 
     pub(super) fn krea_defaults(&self) -> Option<Krea2Options> {
         match &self.paths {
@@ -217,6 +242,7 @@ impl StagedImage {
                             scale: l.scale,
                         })
                         .collect(),
+                    lora_fingerprints: Vec::new(),
                 }
             }
             StagedImagePaths::Krea2(p) => {
@@ -313,25 +339,31 @@ impl StagedImage {
                     steps,
                     cfg,
                     loras,
+                    lora_fingerprints,
                 },
-            ) => AnimaRun::new(&AnimaRunRequest {
-                paths,
-                positive: &positive,
-                negative: negative.as_ref(),
-                noise_file: None,
-                dump_stages_dir: None,
-                loras: &loras,
-                sampler,
-                schedule: FlowSchedule::Simple,
-                steps,
-                cfg_scale: cfg,
-                shift: ANIMA_DEFAULT_SHIFT,
-                width: width as i32,
-                height: height as i32,
-                seed,
-                manage_cache_limit: false,
-            })
-            .map(NativeRun::Anima),
+            ) => {
+                for fp in &lora_fingerprints {
+                    fp.verify().map_err(|err| Fault::new("model_changed", err))?;
+                }
+                AnimaRun::new(&AnimaRunRequest {
+                    paths,
+                    positive: &positive,
+                    negative: negative.as_ref(),
+                    noise_file: None,
+                    dump_stages_dir: None,
+                    loras: &loras,
+                    sampler,
+                    schedule: FlowSchedule::Simple,
+                    steps,
+                    cfg_scale: cfg,
+                    shift: ANIMA_DEFAULT_SHIFT,
+                    width: width as i32,
+                    height: height as i32,
+                    seed,
+                    manage_cache_limit: false,
+                })
+                .map(NativeRun::Anima)
+            }
             (
                 StagedImagePaths::Krea2(paths),
                 PreparedStaged::Krea2 {
@@ -378,6 +410,7 @@ pub(super) enum PreparedStaged {
         steps: usize,
         cfg: f32,
         loras: Vec<AnimaLoraSpec>,
+        lora_fingerprints: Vec<LoraFileFingerprint>,
     },
     Krea2 {
         positive: Krea2PromptTokens,
@@ -596,6 +629,11 @@ mod tests {
             tokenizer: Tokenizer::from_bytes(tokenizer.to_string()).unwrap(),
             t5_tokenizer: None,
             memory: Memory::default(),
+            stages: StagedImageStages::default(),
+            anima_dit: None,
+            explicit_wired_override: false,
+            explicit_peak_override: false,
+            explicit_lane_base_bytes: 0,
         };
         let mut job = ImageJobSpec::text_to_image("image", "test", ImageSizeSpec::Exact {
             width: 32,

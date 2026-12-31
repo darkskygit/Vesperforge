@@ -6996,7 +6996,7 @@ mod tests {
             ModelSpec::from_config_entry("moss-file", &entry, &crate::config::Config::default())
                 .unwrap();
         assert_eq!(spec.family, "image");
-        let profile = spec.image_profile.expect("generic image profile");
+        let profile = spec.image_profile.as_ref().expect("generic image profile");
         assert!(profile.vae_coresident_with_transformer);
 
         let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
@@ -7239,7 +7239,7 @@ mod tests {
         let spec =
             ModelSpec::from_config_entry("krea2", &entry, &crate::config::Config::default())
                 .unwrap();
-        assert!(spec.image_profile.expect("profile").explicit_lane_base);
+        assert!(spec.image_profile.as_ref().expect("profile").explicit_lane_base);
 
         let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
         let lane =
@@ -7360,7 +7360,7 @@ mod tests {
         let moss_spec =
             ModelSpec::from_config_entry("moss", &entry, &crate::config::Config::default())
                 .unwrap();
-        let moss_profile = moss_spec.image_profile.expect("moss profile");
+        let moss_profile = moss_spec.image_profile.as_ref().expect("moss profile");
         assert!(moss_profile.text_encoder_streamable);
         assert_eq!(moss_profile.text_encoder_bytes, 8 * GIB);
 
@@ -7398,7 +7398,7 @@ mod tests {
             &crate::config::Config::default(),
         )
         .unwrap();
-        let unverified_profile = unverified_spec.image_profile.expect("unverified profile");
+        let unverified_profile = unverified_spec.image_profile.as_ref().expect("unverified profile");
         assert!(!unverified_profile.text_encoder_streamable);
         assert_eq!(unverified_profile.text_encoder_bytes, 12 * GIB);
         let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
@@ -7515,7 +7515,7 @@ mod tests {
             &config,
         )
         .unwrap();
-        let profile = image.image_profile.unwrap();
+        let profile = image.image_profile.as_ref().unwrap();
         assert_eq!(profile.text_encoder_bytes, 8 * GIB);
         assert_eq!(profile.text_encoder_embed_bytes, 2 * GIB);
 
@@ -7622,7 +7622,7 @@ mod tests {
         let profile = image.image_profile.as_mut().unwrap();
         profile.transformer_convrot_savings_bytes = 3 * GIB;
         profile.transformer_convrot_max_block_bytes = GIB / 8;
-        let profile = *profile;
+        let profile = profile.clone();
         let budget = DualGateBudget {
             metal_cap_bytes: 12 * GIB,
             policy_cap_bytes: 16 * GIB,
@@ -7730,7 +7730,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
         let krea_spec = build_krea2_spec(&temp.path().join("krea2-env"), 12 * GIB, 8 * GIB, 512 * MIB);
-        let profile = krea_spec.image_profile.expect("krea2 profile");
+        let profile = krea_spec.image_profile.as_ref().expect("krea2 profile");
 
         // Forced resident DiT override disables DiT streaming without mutating process env.
         let dit_forced = crate::registry::staged_image_streaming_memory_with_overrides(
@@ -7751,7 +7751,7 @@ mod tests {
         let te_heavy_profile = crate::registry::ImageComponentProfile {
             text_encoder_bytes: 12 * GIB,
             text_encoder_layer_bytes: 12 * GIB,
-            ..profile
+            ..profile.clone()
         };
         let te_forced = crate::registry::staged_image_streaming_memory_with_overrides(
             &te_heavy_profile,
@@ -7806,7 +7806,7 @@ mod tests {
         let anima_spec =
             ModelSpec::from_config_entry("anima", &entry, &crate::config::Config::default())
                 .unwrap();
-        let profile = anima_spec.image_profile.expect("anima profile");
+        let profile = anima_spec.image_profile.as_ref().expect("anima profile");
         assert!(!profile.text_encoder_streamable);
         assert!(profile.text_encoder_bytes >= 7 * GIB);
 
@@ -7907,7 +7907,7 @@ mod tests {
         let krea_spec =
             ModelSpec::from_config_entry("krea2", &entry, &crate::config::Config::default())
                 .unwrap();
-        let profile = krea_spec.image_profile.expect("krea2 profile");
+        let profile = krea_spec.image_profile.as_ref().expect("krea2 profile");
         assert!(profile.text_encoder_streamable);
         assert_eq!(profile.text_encoder_bytes, 7 * GIB);
 
@@ -8028,7 +8028,7 @@ mod tests {
         let spec =
             ModelSpec::from_config_entry("moss", &entry, &crate::config::Config::default())
                 .unwrap();
-        let profile = spec.image_profile.expect("moss profile");
+        let profile = spec.image_profile.as_ref().expect("moss profile");
         assert!(profile.transformer_streamable);
         assert!(profile.transformer_stream_floor_bytes > 0);
 
@@ -8095,5 +8095,161 @@ mod tests {
             12 * GIB,
         );
         assert!(rejected.is_err(), "forced-resident Exact MOSS must fail admission on 12G");
+    }
+
+    #[test]
+    fn anima_40l_streaming_admission_on_12g_and_eviction_on_16g() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("anima-40l");
+        let dit = root.join("transformer.safetensors");
+        let te = root.join("text_encoder");
+        let vae = root.join("vae.safetensors");
+        let tok = root.join("tokenizer.json");
+        let t5 = root.join("t5_tokenizer.json");
+
+        // Build a sparse 40-layer BF16 Anima DiT (~10.3 GiB on disk):
+        // hidden=3072, q_out=3072, head_dim=128, text_dim=1024, ffn=12288, adaln_rank=256, out_dim=64.
+        let mut cursor = 0u64;
+        let mut parts = Vec::new();
+        let mut add = |name: String, dtype: &str, shape: &[u64]| {
+            let width = match dtype { "BF16" => 2u64, _ => 4u64 };
+            let bytes = shape.iter().fold(width, |a, &d| a * d);
+            let s = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+            parts.push(format!(
+                r#""{name}":{{"dtype":"{dtype}","shape":[{s}],"data_offsets":[{cursor},{}]}}"#,
+                cursor + bytes
+            ));
+            cursor += bytes;
+        };
+        add("net.x_embedder.proj.1.weight".into(), "BF16", &[3072, 64]);
+        add("net.final_layer.linear.weight".into(), "BF16", &[64, 3072]);
+        add("net.llm_adapter.embed.weight".into(), "BF16", &[1024, 256]);
+        for i in 0..40usize {
+            add(format!("net.blocks.{i}.self_attn.q_proj.weight"), "BF16", &[3072, 3072]);
+            add(format!("net.blocks.{i}.self_attn.k_proj.weight"), "BF16", &[3072, 3072]);
+            add(format!("net.blocks.{i}.self_attn.v_proj.weight"), "BF16", &[3072, 3072]);
+            add(format!("net.blocks.{i}.self_attn.output_proj.weight"), "BF16", &[3072, 3072]);
+            add(format!("net.blocks.{i}.self_attn.q_norm.weight"), "BF16", &[128]);
+            add(format!("net.blocks.{i}.cross_attn.q_proj.weight"), "BF16", &[3072, 3072]);
+            add(format!("net.blocks.{i}.cross_attn.k_proj.weight"), "BF16", &[3072, 1024]);
+            add(format!("net.blocks.{i}.cross_attn.v_proj.weight"), "BF16", &[3072, 1024]);
+            add(format!("net.blocks.{i}.cross_attn.output_proj.weight"), "BF16", &[3072, 3072]);
+            add(format!("net.blocks.{i}.mlp.layer1.weight"), "BF16", &[12288, 3072]);
+            add(format!("net.blocks.{i}.mlp.layer2.weight"), "BF16", &[3072, 12288]);
+            add(format!("net.blocks.{i}.adaln_modulation_self_attn.1.weight"), "BF16", &[256, 3072]);
+        }
+        let header = format!("{{{}}}", parts.join(","));
+        write_sparse_weight(&dit, 8 + header.len() as u64 + cursor, &header);
+        write_sparse_weight(&te.join("model.safetensors"), 1126 * MIB, "{}");
+        write_sparse_weight(&vae, 512 * MIB, "{}");
+        std::fs::write(&tok, "{}").unwrap();
+        std::fs::write(&t5, "{}").unwrap();
+
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(dit),
+            text_encoder: Some(te),
+            vae: Some(vae),
+            tokenizer: Some(tok),
+            t5_tokenizer: Some(t5),
+            ..Default::default()
+        };
+        let spec = ModelSpec::from_config_entry("anima", &entry, &crate::config::Config::default()).unwrap();
+        let profile = spec.image_profile.as_ref().expect("anima 40l profile");
+        assert!(profile.transformer_streamable);
+        assert!(!profile.text_encoder_streamable);
+        assert!(profile.transformer_bytes >= 10 * GIB);
+
+        // 12G budget: streamed Anima admits, while forced-resident and working_set=Some(0) fail.
+        let budget_12g = DualGateBudget::for_host_memory(12 * GIB);
+        let streamed_12g = crate::registry::staged_image_streaming_memory_with_overrides(
+            &profile, &budget_12g, None, crate::registry::StreamingEnvOverrides::default(),
+        );
+        let forced_12g = crate::registry::staged_image_streaming_memory_with_overrides(
+            &profile,
+            &budget_12g,
+            None,
+            crate::registry::StreamingEnvOverrides { dit_force_resident: true, ..Default::default() },
+        );
+        let no_ws_12g = crate::registry::staged_image_streaming_memory_with_overrides(
+            &profile, &budget_12g, Some(0), crate::registry::StreamingEnvOverrides::default(),
+        );
+        assert!(streamed_12g.wired <= budget_12g.metal_cap_bytes);
+        assert!(forced_12g.wired > budget_12g.metal_cap_bytes);
+        assert!(no_ws_12g.wired > budget_12g.metal_cap_bytes);
+
+        let mut engine_12g = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_12g,
+                max_queued: 4,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![spec.clone()]).unwrap(),
+        )
+        .unwrap();
+        assert!(engine_12g.enqueue(
+            QueueRequest { model_id: "anima".into(), lane_memory: streamed_12g, payload_bytes: 1, enqueued_at_ms: 100 },
+            100, 12 * GIB,
+        ).is_ok());
+        assert!(engine_12g.enqueue(
+            QueueRequest { model_id: "anima".into(), lane_memory: forced_12g, payload_bytes: 1, enqueued_at_ms: 101 },
+            101, 12 * GIB,
+        ).is_err());
+        assert!(engine_12g.enqueue(
+            QueueRequest { model_id: "anima".into(), lane_memory: no_ws_12g, payload_bytes: 1, enqueued_at_ms: 102 },
+            102, 12 * GIB,
+        ).is_err());
+
+        // 16G budget with 4 GiB idle text model triggers EvictL2 and admits Anima.
+        let budget_16g = DualGateBudget::for_host_memory(16 * GIB);
+        let anima_16g = spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget_16g));
+        let text_dir = temp.path().join("text-4g-anima");
+        write_sparse_weight(&text_dir.join("model.safetensors"), 4 * GIB, "{}");
+        let text_entry = crate::config::ModelEntryConfig {
+            path: Some(text_dir),
+            kind: crate::config::ModelKindConfig::Text,
+            min_residency_ms: Some(0),
+            ..Default::default()
+        };
+        let idle_text = ModelSpec::from_config_entry("text", &text_entry, &crate::config::Config::default()).unwrap();
+
+        let mut engine_16g = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_16g,
+                max_queued: 4,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![idle_text, spec]).unwrap(),
+        )
+        .unwrap();
+        engine_16g.mark_preloaded("text", 4 * GIB, 4 * GIB, 1, 0, 0).unwrap();
+        let (_, acts) = engine_16g.enqueue(
+            QueueRequest { model_id: "anima".into(), lane_memory: anima_16g, payload_bytes: 1, enqueued_at_ms: 100 },
+            100, 16 * GIB,
+        ).unwrap();
+        let Some(Action::StartLoad { generation: load_gen, op_id: load_op, .. }) =
+            acts.into_iter().find(|a| matches!(a, Action::StartLoad { .. }))
+        else {
+            panic!("expected StartLoad for anima");
+        };
+        let (load_ok, load_acts) =
+            engine_16g.on_load_complete("anima", load_gen, load_op, 0, 0, 110, 110, 16 * GIB);
+        assert!(load_ok);
+        let Some(Action::EvictL2 { generation: evict_gen, op_id: evict_op, .. }) = load_acts
+            .into_iter()
+            .find(|a| matches!(a, Action::EvictL2 { model_id, .. } if model_id == "text"))
+        else {
+            panic!("expected EvictL2 for 4 GiB idle text model");
+        };
+        let (evict_ok, after_evict) =
+            engine_16g.on_evict_complete("text", evict_gen, evict_op, 120, 16 * GIB);
+        assert!(evict_ok);
+        assert!(after_evict.iter().any(|a| matches!(a, Action::Admit(g) if g.model_id == "anima")));
     }
 }
