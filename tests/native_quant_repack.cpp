@@ -13,13 +13,16 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 extern "C" {
 void* vf_quant_batch_new() noexcept;
 void vf_quant_batch_free(void* batch) noexcept;
+int vf_quant_save(void* batch, const char* path, char* error, size_t capacity) noexcept;
 int vf_quant_stage(void* batch, const char* name, int dtype, const int64_t* shape, size_t ndim,
                    uint8_t** data, char* error, size_t capacity) noexcept;
 int vf_quant_awq(void* batch, const char* prefix, const char* output, int bits, int group_size,
@@ -413,6 +416,100 @@ bool hf_qwen_layout_normalization() {
     return ok && same_bits(w.get("language_model.model.layers.0.input_layernorm.weight"), norm_once);
 }
 
+struct SaveDirectory {
+    std::filesystem::path path;
+
+    SaveDirectory() {
+        auto pattern = (std::filesystem::temp_directory_path() / "vf-quant-save-XXXXXX").string();
+        if (!::mkdtemp(pattern.data())) {
+            throw std::runtime_error("could not create SafeTensors test directory");
+        }
+        path = pattern;
+    }
+
+    ~SaveDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+};
+
+bool vf_quant_save_nocache_bit_parity() {
+    const SaveDirectory dir;
+    const auto path = dir.path / "converted.safetensors";
+    Batch batch;
+    auto& tensors = static_cast<TensorBatch*>(batch.handle)->tensors;
+    tensors.emplace("bf16", host<uint16_t>({0x8000, 0x7fc1, 0x3f80}, {3}, mx::bfloat16));
+    tensors.emplace("f16", host<uint16_t>({0x8000, 0x7e01, 0x3c00}, {3}, mx::float16));
+    tensors.emplace("f32", host<uint32_t>({0x80000000, 0x7fc00001}, {2}, mx::float32));
+    tensors.emplace("u32", host<uint32_t>({0x80000000, 0xfedcba98}, {2}, mx::uint32));
+    tensors.emplace("i32", host<int32_t>({-1234567, 42}, {2}, mx::int32));
+    tensors.emplace("nvfp4.global_scale", mx::array(0.125f));
+    tensors.emplace("empty", mx::zeros({0}, mx::float32));
+    auto large = std::vector<uint8_t>((4u << 20) + 29);
+    for (size_t i = 0; i < large.size(); ++i) {
+        large[i] = static_cast<uint8_t>(i * 37 + i / 16384);
+    }
+    tensors.emplace("u8", host(large, {static_cast<int>(large.size())}, mx::uint8));
+    auto view = mx::transpose(host<int32_t>({1, 2, 3, 4, 5, 6}, {2, 3}, mx::int32));
+    mx::eval(view);
+    if (view.flags().row_contiguous) return false;
+    tensors.emplace("transposed", view);
+    auto strided = mx::slice(host<int32_t>({1, 2, 3, 4, 5, 6}, {6}, mx::int32), {0}, {6}, {2});
+    if (strided.is_available()) return false;
+    tensors.emplace("strided", strided);
+    auto expected = tensors;
+    expected.at("strided") = host<int32_t>({1, 3, 5}, {3}, mx::int32);
+    expected.at("transposed") = host<int32_t>({1, 4, 2, 5, 3, 6}, {3, 2}, mx::int32);
+
+    char error[256] = {};
+    check(vf_quant_save(batch.handle, path.c_str(), error, sizeof error), error);
+    auto [saved, meta] = mx::load_safetensors(path.string(), mx::Device::cpu);
+    if (!meta.empty() || saved.size() != expected.size()) return false;
+    for (const auto& [name, tensor] : expected) {
+        auto& loaded = saved.at(name);
+        if (loaded.shape() != tensor.shape() || loaded.dtype() != tensor.dtype()) return false;
+        mx::eval(loaded, tensor);
+        if (tensor.nbytes() &&
+            std::memcmp(loaded.data<const char>(), tensor.data<const char>(), tensor.nbytes()) != 0) {
+            return false;
+        }
+    }
+    return !std::filesystem::exists(path.string() + ".part");
+}
+
+bool vf_quant_save_error_leaves_no_partial_file() {
+    const SaveDirectory dir;
+    const auto path = dir.path / "occupied.safetensors";
+    std::filesystem::create_directory(path);
+    Batch batch;
+    static_cast<TensorBatch*>(batch.handle)->tensors.emplace("tensor", mx::array(1.0f));
+
+    char error[256] = {};
+    return vf_quant_save(batch.handle, path.c_str(), error, sizeof error) != 0 &&
+           std::string_view(error).starts_with("rename ") &&
+           std::filesystem::is_directory(path) &&
+           !std::filesystem::exists(path.string() + ".part");
+}
+
+bool vf_quant_save_handles_empty_batch_and_invalid_paths() {
+    const SaveDirectory dir;
+    Batch batch;
+    const auto missing = dir.path / "missing" / "converted.safetensors";
+    char error[256] = {};
+    if (vf_quant_save(batch.handle, "", error, sizeof error) == 0 ||
+        std::filesystem::exists(".part")) {
+        return false;
+    }
+    if (vf_quant_save(batch.handle, missing.c_str(), error, sizeof error) == 0 ||
+        std::filesystem::exists(missing) || std::filesystem::exists(missing.string() + ".part")) {
+        return false;
+    }
+    const auto empty = dir.path / "empty.safetensors";
+    check(vf_quant_save(batch.handle, empty.c_str(), error, sizeof error), error);
+    auto [saved, meta] = mx::load_safetensors(empty.string(), mx::Device::cpu);
+    return saved.empty() && meta.empty() && !std::filesystem::exists(empty.string() + ".part");
+}
+
 int failures = 0;
 
 void report(const std::string& name, bool passed) {
@@ -424,6 +521,10 @@ void report(const std::string& name, bool passed) {
 int main() {
     try {
         mx::set_default_device(mx::Device::gpu);
+        report("vf_quant_save_nocache_bit_parity", vf_quant_save_nocache_bit_parity());
+        report("vf_quant_save_error_leaves_no_partial_file", vf_quant_save_error_leaves_no_partial_file());
+        report("vf_quant_save_handles_empty_batch_and_invalid_paths",
+               vf_quant_save_handles_empty_batch_and_invalid_paths());
         for (int group : {32, 64, 128}) {
             const auto g = std::to_string(group);
             report("awq gemm bf16 scales power-two zeros g" + g, awq_case(64, 512, group, true, true));

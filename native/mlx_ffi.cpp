@@ -1,6 +1,7 @@
 #include "metal_kernel.hpp"
 #include "quant_repack.hpp"
 #include "stream_sync.hpp"
+#include "uncached_safetensors.hpp"
 
 #include <mlx/backend/metal/device.h>
 #include <mlx/device.h>
@@ -359,7 +360,7 @@ extern "C" int vf_quant_fp4(void* handle, const char* prefix, const char* output
 // Write the converted tensors as one MLX SafeTensors file.
 extern "C" int vf_quant_save(void* handle, const char* path, char* error, size_t capacity) noexcept {
     return quant_call(error, capacity, [&] {
-        vf::mx::save_safetensors(path, batch(handle).tensors);
+        vf::save_safetensors_nocache(path, batch(handle).tensors);
     });
 }
 

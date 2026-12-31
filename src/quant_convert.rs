@@ -33,8 +33,19 @@ use crate::{
 
 /// MLX keeps at most this many freed bytes cached while a checkpoint converts.
 const CACHE_LIMIT: u64 = 512 << 20;
+
 /// A cache shard is written once its converted tensors reach this size.
-const CACHE_SHARD_BYTES: u64 = 2 << 30;
+fn cache_shard_bytes(host_bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    if host_bytes == 0 || host_bytes > 64 * GIB {
+        2 * GIB
+    } else if host_bytes > 32 * GIB {
+        GIB
+    } else {
+        512 << 20
+    }
+}
+
 /// MLX NVFP4 global scales are the tensor amplitude: `F8E4M3_MAX * F4E2M1_MAX` times the
 /// per-tensor scale that ModelOpt stores.
 const NVFP4_AMPLITUDE: f32 = 448.0 * 6.0;
@@ -1006,6 +1017,7 @@ struct CacheInput<'a> {
     picked: Target,
     digests: Vec<[u8; 32]>,
     key: String,
+    shard_bytes: u64,
 }
 
 impl<'a> CacheInput<'a> {
@@ -1032,7 +1044,10 @@ impl<'a> CacheInput<'a> {
         let picked = target.pick(&plan.sizes, host_bytes);
         note_auto_target(target, picked, host_bytes);
         let key = cache_key(&reader, config_bytes, index, &plan, &digests, accepts, target, picked, host_bytes);
-        Ok(Self { reader, config, quant, plan, picked, digests, key })
+        Ok(Self {
+            reader, config, quant, plan, picked, digests, key,
+            shard_bytes: cache_shard_bytes(host_bytes),
+        })
     }
 }
 
@@ -1303,7 +1318,7 @@ fn cache_input(input: CacheInput<'_>, cache: &Path) -> Result<PathBuf, String> {
 }
 
 async fn cache_input_steps(input: CacheInput<'_>, cache: &Path) -> Result<PathBuf, String> {
-    let CacheInput { reader, config, quant, plan, picked, digests, key } = input;
+    let CacheInput { reader, config, quant, plan, picked, digests, key, shard_bytes } = input;
     let done = cache.join(&key);
     if done.join("READY").is_file() {
         return Ok(done);
@@ -1315,21 +1330,14 @@ async fn cache_input_steps(input: CacheInput<'_>, cache: &Path) -> Result<PathBu
     let mut weight_map = BTreeMap::new();
     let mut shard = 0usize;
     let mut flush = |batch: &Batch, last: bool| -> Result<(), String> {
-        if batch.bytes() < CACHE_SHARD_BYTES && !last {
-            return Ok(());
-        }
-        if batch.bytes() == 0 {
+        if batch.bytes() < shard_bytes && !last {
             return Ok(());
         }
         shard += 1;
         let name = format!("model-{shard:05}.safetensors");
         let file = work.join(&name);
-        // MLX appends `.safetensors` to a path without that suffix.
-        let part = work.join(format!("model-{shard:05}.part.safetensors"));
-        let target = cstring(&part.to_string_lossy())?;
+        let target = cstring(&file.to_string_lossy())?;
         call(|err, cap| unsafe { vf_quant_save(batch.0, target.as_ptr(), err, cap) })?;
-        writer::full_sync_path(&part).map_err(|err| format!("{}: {err}", part.display()))?;
-        fs::rename(&part, &file).map_err(|err| format!("{}: {err}", file.display()))?;
         writer::sync_dir(&work).map_err(|err| format!("{}: {err}", work.display()))?;
         for tensor in crate::moss_lora::SafetensorsHeader::read(&file)
             .map_err(|err| err.to_string())?
@@ -1429,6 +1437,23 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_shard_bytes_scales_by_host_memory() {
+        let gib = 1u64 << 30;
+        for (host, expected) in [
+            (0, 2 * gib),
+            (1, gib / 2),
+            (16 * gib, gib / 2),
+            (32 * gib, gib / 2),
+            (32 * gib + 1, gib),
+            (64 * gib, gib),
+            (64 * gib + 1, 2 * gib),
+            (u64::MAX, 2 * gib),
+        ] {
+            assert_eq!(cache_shard_bytes(host), expected, "host bytes {host}");
+        }
+    }
 
     #[test]
     fn quant_target_picks_the_widest_layout_that_fits_half_the_host() {
@@ -1585,6 +1610,104 @@ mod tests {
         }
 
         const GIB: u64 = 1 << 30;
+
+        #[test]
+        fn cache_key_invariant_across_shard_thresholds() {
+            let dir = scratch("threshold-source");
+            let cache = scratch("threshold-cache");
+            let name = "language_model.model.embed_tokens.weight";
+            write_checkpoint(&dir, json!({}), vec![vec![
+                tensor(name, "BF16", &[1, 2], halves(&[0x3f80, 0x4000])),
+            ]]);
+            let source = PinnedSource::open(&dir).unwrap();
+            let quant = Quantization::default();
+            let open = |host_bytes| {
+                crate::text::finish_steps(CacheInput::open(
+                    &source, &quant, &accepts, Target::Bf16, host_bytes, &cache,
+                )).unwrap()
+            };
+            let small = open(16 * GIB);
+            let medium = open(64 * GIB);
+            let large = open(128 * GIB);
+            assert!(small.shard_bytes < medium.shard_bytes && medium.shard_bytes < large.shard_bytes);
+            assert_eq!(small.key, medium.key);
+            assert_eq!(medium.key, large.key);
+            fs::remove_dir_all(dir).unwrap();
+            fs::remove_dir_all(cache).unwrap();
+        }
+
+        #[test]
+        fn multi_shard_flush_produces_valid_index_and_no_part_leftovers() {
+            let dir = scratch("multi-shard-source");
+            let cache = scratch("multi-shard-cache");
+            let names = [
+                "language_model.model.embed_tokens.weight",
+                "language_model.model.norm.weight",
+            ];
+            let payloads = [halves(&[0x3f80, 0x4000]), halves(&[0x4040, 0x4080])];
+            write_checkpoint(&dir, json!({}), vec![vec![
+                tensor(names[0], "BF16", &[2], payloads[0].clone()),
+                tensor(names[1], "BF16", &[2], payloads[1].clone()),
+            ]]);
+            let source = PinnedSource::open(&dir).unwrap();
+            let quant = Quantization::default();
+            let mut input = crate::text::finish_steps(CacheInput::open(
+                &source, &quant, &accepts, Target::Bf16, 64 * GIB, &cache,
+            )).unwrap();
+            input.shard_bytes = 4;
+            let done = cache_input(input, &cache).unwrap();
+            let index: Value = serde_json::from_slice(
+                &fs::read(done.join("model.safetensors.index.json")).unwrap(),
+            ).unwrap();
+            let map = index["weight_map"].as_object().unwrap();
+            assert_eq!(map.len(), names.len());
+            assert_ne!(map[names[0]], map[names[1]]);
+            let actual = read_cache(&done);
+            for (name, bytes) in names.into_iter().zip(payloads) {
+                assert_eq!(actual[name], ("BF16".to_owned(), vec![2], bytes));
+            }
+            for entry in fs::read_dir(&done).unwrap() {
+                assert!(!entry.unwrap().file_name().to_string_lossy().contains(".part"));
+            }
+            fs::remove_dir_all(dir).unwrap();
+            fs::remove_dir_all(cache).unwrap();
+        }
+
+        #[test]
+        fn cache_flush_preserves_zero_byte_tensors() {
+            let first = "language_model.model.embed_tokens.weight";
+            let tail = "language_model.model.norm.weight";
+            let bytes = halves(&[0x3f80, 0x4000]);
+            for (case, first_shape, first_bytes, tail_shard) in [
+                ("zero-tail", vec![2], bytes.clone(), "model-00002.safetensors"),
+                ("all-zero", vec![0], Vec::new(), "model-00001.safetensors"),
+            ] {
+                let dir = scratch(case);
+                let cache = dir.join("cache");
+                write_checkpoint(&dir, json!({}), vec![vec![
+                    tensor(first, "BF16", &first_shape, first_bytes.clone()),
+                    tensor(tail, "BF16", &[0], Vec::new()),
+                ]]);
+                let source = PinnedSource::open(&dir).unwrap();
+                let quant = Quantization::default();
+                let mut input = crate::text::finish_steps(CacheInput::open(
+                    &source, &quant, &accepts, Target::Bf16, 16 * GIB, &cache,
+                )).unwrap();
+                input.shard_bytes = 4;
+                let done = cache_input(input, &cache).unwrap();
+                let index: Value = serde_json::from_slice(
+                    &fs::read(done.join("model.safetensors.index.json")).unwrap(),
+                ).unwrap();
+                assert_eq!(index["weight_map"], json!({
+                    (first): "model-00001.safetensors",
+                    (tail): tail_shard,
+                }), "{case}");
+                let actual = read_cache(&done);
+                assert_eq!(actual[first], ("BF16".to_owned(), first_shape, first_bytes), "{case}");
+                assert_eq!(actual[tail], ("BF16".to_owned(), vec![0], Vec::new()), "{case}");
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
 
         #[test]
         fn quant_convert_end_to_end_awq_experts_across_shards_and_float16() {
