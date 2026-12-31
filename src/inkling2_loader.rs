@@ -1284,6 +1284,23 @@ impl Inkling2Mapped<'_> {
         Err(format!("Inkling 2 tensor not mapped: {name}"))
     }
 
+    pub(crate) fn with_tensor_fd<T>(
+        &self,
+        name: &str,
+        mtp: bool,
+        load: impl FnOnce(&Inkling2Tensor, std::os::fd::RawFd) -> Result<T, String>,
+    ) -> Result<T, String> {
+        for shard in self.shards.iter().filter(|shard| shard.mtp == mtp) {
+            if let Some(tensor) = shard.info.tensors.iter().find(|tensor| tensor.name == name) {
+                shard.verify()?;
+                let result = load(tensor, shard.file.as_raw_fd());
+                shard.verify()?;
+                return result;
+            }
+        }
+        Err(format!("Inkling 2 tensor not mapped: {name}"))
+    }
+
     pub(crate) fn verify(&self) -> Result<(), String> {
         self.shards.iter().try_for_each(MappedShard::verify)
     }
@@ -1411,8 +1428,93 @@ impl Drop for Mapping {
 }
 
 #[cfg(test)]
+pub(crate) fn with_unembed_fixture<T>(
+    shape: [usize; 2],
+    bytes: &[u8],
+    load: impl FnOnce(&Inkling2Mapped<'_>, &Path) -> T,
+) -> T {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RemoveFile(PathBuf);
+    impl Drop for RemoveFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = format!(
+        "vf-inkling2-unembed-{}-{}.safetensors",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let root = std::env::temp_dir();
+    let path = root.join(&name);
+    let mut file = File::create_new(&path).unwrap();
+    let cleanup = RemoveFile(path);
+    let key = "model.llm.unembed.weight";
+    let header = serde_json::to_vec(&json!({
+        key: { "dtype": "BF16", "shape": shape, "data_offsets": [0, bytes.len()] }
+    }))
+    .unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes())
+        .unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(bytes).unwrap();
+    drop(file);
+
+    let mut layout = Layout::new();
+    add(
+        &mut layout,
+        key.into(),
+        "BF16",
+        &shape,
+        Some(Format::Readout),
+    );
+    let info = inspect_shard(
+        &root,
+        Path::new(&name),
+        &mut layout,
+        &mut BTreeSet::new(),
+        None,
+        &mut Inventory::default(),
+    )
+    .unwrap();
+    let mapped = Inkling2Mapped {
+        shards: vec![MappedShard::open(&info, false).unwrap()],
+    };
+    load(&mapped, &cleanup.0)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inkling2_with_tensor_fd_toctou_detects_shard_mutation() {
+        for callback_fails in [false, true] {
+            with_unembed_fixture([2, 8], &[42; 32], |mapped, path| {
+                let result =
+                    mapped.with_tensor_fd("model.llm.unembed.weight", false, |tensor, fd| {
+                        assert_eq!(fd, mapped.shards[0].file.as_raw_fd());
+                        assert_eq!(tensor.range.len(), 32);
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(path)
+                            .unwrap()
+                            .set_len(tensor.range.end as u64 - 1)
+                            .unwrap();
+                        if callback_fails {
+                            Err("callback failed".into())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                assert!(result.unwrap_err().contains("Inkling 2 shard changed"));
+            });
+        }
+    }
 
     #[test]
     fn inkling2_rejects_unsupported_quant_group_metadata() {

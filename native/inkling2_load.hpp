@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -388,18 +389,17 @@ inline constexpr int kMtpFoldChunkRows = 8192;
 // row chunks so large vocabularies avoid materializing a full FP32 copy of unembed.
 // Tail chunks are zero-padded to chunk_rows before matmul and sliced back so every
 // chunk uses the same MLX kernel dispatch and matches unchunked matmul at 0 ULP.
-inline std::pair<Array, Array> fold_mtp_readout(
-    const Array& unembed,
+template <class ReadChunk>
+inline std::pair<Array, Array> fold_mtp_readout_chunks(
+    int vocab, ReadChunk read_chunk,
     const Array& markov_hidden_out_weight,
     const Array& markov_hidden_out_bias,
-    int chunk_rows = kMtpFoldChunkRows) {
+    int chunk_rows) {
     Array w_f32 = mx::astype(markov_hidden_out_weight, mx::float32);
     Array b_f32 = mx::astype(markov_hidden_out_bias, mx::float32);
-    const int vocab = unembed.shape(0);
-    const int hidden = unembed.shape(1);
     const int rank = markov_hidden_out_weight.shape(1);
     if (chunk_rows <= 0 || vocab <= chunk_rows) {
-        Array u_f32 = mx::astype(unembed, mx::float32);
+        Array u_f32 = mx::astype(read_chunk(0, vocab), mx::float32);
         Array fold_w = mx::astype(mx::matmul(u_f32, w_f32), mx::bfloat16);
         Array fold_b = mx::matmul(u_f32, b_f32);
         mx::eval({fold_w, fold_b});
@@ -408,13 +408,12 @@ inline std::pair<Array, Array> fold_mtp_readout(
     mx::eval({w_f32, b_f32});
     std::vector<Array> w_chunks;
     std::vector<Array> b_chunks;
-    w_chunks.reserve(static_cast<size_t>((vocab + chunk_rows - 1) / chunk_rows));
+    w_chunks.reserve(static_cast<size_t>(1 + (vocab - 1) / chunk_rows));
     b_chunks.reserve(w_chunks.capacity());
-    for (int start = 0; start < vocab; start += chunk_rows) {
-        const int end = std::min(start + chunk_rows, vocab);
-        const int rows = end - start;
+    for (int start = 0; start < vocab;) {
+        const int rows = std::min(chunk_rows, vocab - start);
         {
-            Array u_chunk = mx::slice(unembed, {start, 0}, {end, hidden});
+            Array u_chunk = read_chunk(start, rows);
             if (rows < chunk_rows) {
                 u_chunk = mx::pad(u_chunk, {{0, chunk_rows - rows}, {0, 0}});
             }
@@ -431,6 +430,7 @@ inline std::pair<Array, Array> fold_mtp_readout(
         }
         mx::synchronize();
         mx::clear_cache();
+        start += rows;
     }
     w_f32 = Array(0.0f);
     b_f32 = Array(0.0f);
@@ -444,6 +444,29 @@ inline std::pair<Array, Array> fold_mtp_readout(
     return {std::move(fold_w), std::move(fold_b)};
 }
 
+inline std::pair<Array, Array> fold_mtp_readout(
+    const Array& unembed, const Array& weight, const Array& bias, int chunk_rows = kMtpFoldChunkRows) {
+    return fold_mtp_readout_chunks(unembed.shape(0), [&](int start, int rows) {
+        if (rows == unembed.shape(0)) return unembed;
+        return mx::slice(unembed, {start, 0}, {start + rows, unembed.shape(1)});
+    }, weight, bias, chunk_rows);
+}
+
+inline std::pair<Array, Array> fold_mtp_readout_from_fd(
+    int fd, uint64_t byte_offset, int vocab, int hidden, const Array& weight, const Array& bias,
+    int chunk_rows = kMtpFoldChunkRows) {
+    unembed_fd_nbytes(byte_offset, vocab, hidden);
+    PinnedFdReader reader(fd, "model.llm.unembed.weight", /*force_nocache=*/true);
+    const int tile_rows = chunk_rows > 0 ? std::min(vocab, chunk_rows) : vocab;
+    std::vector<uint16_t> tile(size_t(tile_rows) * hidden);
+    const size_t row_bytes = size_t(hidden) * sizeof(uint16_t);
+    return fold_mtp_readout_chunks(vocab, [&](int start, int rows) {
+        reader.read(reinterpret_cast<char*>(tile.data()), size_t(rows) * row_bytes,
+                    byte_offset + size_t(start) * row_bytes);
+        return mx::view(Array(tile.data(), {rows, hidden}, mx::uint16), mx::bfloat16);
+    }, weight, bias, chunk_rows);
+}
+
 struct Inkling2Model {
     Inkling2Config config;
     glm_mmap_embed::Source streamed_embed, streamed_embed_standby;
@@ -453,6 +476,7 @@ struct Inkling2Model {
     Array unembed;     // [unpadded_vocab_size, D] BF16 (cropped at load time)
     std::optional<PackedUnembed> packed_unembed;
     bool pack_unembed_on_finish = false;
+    bool prewarm_packed_unembed_on_finish = false;
 
     // attn_res.attn_queries.{0..num_hidden_layers-2} for physical layers 1..L-1.
     // Local layers have shape [D] F32. Global layers have shape [3, D] F32.
@@ -533,26 +557,27 @@ struct Inkling2Model {
                 mx::eval(lw.attn.rel_logits_proj_t);
             }
         }
-        if (mtp && mtp->markov_hidden_out_weight.ndim() == 2 && unembed.ndim() == 2) {
+        if (mtp && mtp->markov_hidden_out_weight.ndim() == 2) {
             if (mtp->fuse_weight.shape() != mx::Shape{4, 4}) {
                 throw std::invalid_argument("Inkling 2 MTP fuse weight must be 4 by 4");
             }
             Array fuse_alpha = mx::softmax(mx::astype(mtp->fuse_weight, mx::float32), -1);
-            auto [fold_w, fold_b] = fold_mtp_readout(
-                unembed, mtp->markov_hidden_out_weight, mtp->markov_hidden_out_bias);
-            mtp->fold_w = std::move(fold_w);
-            mtp->fold_b = std::move(fold_b);
+            if (mtp->fold_w.ndim() == 0 && unembed.ndim() == 2) {
+                std::tie(mtp->fold_w, mtp->fold_b) = fold_mtp_readout(
+                    unembed, mtp->markov_hidden_out_weight, mtp->markov_hidden_out_bias);
+            }
             mx::eval(fuse_alpha);
             std::copy_n(fuse_alpha.data<float>(), mtp->fuse_alpha.size(), mtp->fuse_alpha.begin());
         }
-        // This checkpoint loader requires an independent BF16 unembed tensor.
-        // The MTP fold needs that tensor until its derived weights are evaluated.
         if (std::exchange(pack_unembed_on_finish, false)) {
             if (auto packed = pack_unembed(unembed)) {
                 packed_unembed = std::move(packed);
                 unembed = Array(0.0f);
-                prewarm_packed_unembed(*packed_unembed);
+                prewarm_packed_unembed_on_finish = true;
             }
+        }
+        if (std::exchange(prewarm_packed_unembed_on_finish, false) && packed_unembed) {
+            prewarm_packed_unembed(*packed_unembed);
         }
     }
 
@@ -1146,6 +1171,44 @@ inline void load_mtp_tensor(Inkling2Model& model, std::string_view name, const T
         if (sub == "mlp.down_proj.weight") { expect(ml.down_proj, {c.hidden_size, c.mtp_intermediate_size}); return; }
     }
     throw std::invalid_argument("unknown Inkling2 MTP tensor: " + std::string(name));
+}
+
+inline void load_unembed_from_fd(Inkling2Model& model, int fd, uint64_t byte_offset) {
+    if (model.packed_unembed || model.unembed.ndim() != 0) {
+        throw std::invalid_argument("Inkling2 model cannot accept another unembed.weight");
+    }
+    constexpr const char* label = "model.llm.unembed.weight";
+    const int n = model.config.unpadded_vocab_size;
+    const int k = model.config.hidden_size;
+    const size_t dense_bytes = unembed_fd_nbytes(byte_offset, n, k);
+    const size_t row_bytes = size_t(k) * sizeof(uint16_t);
+    std::optional<std::pair<Array, Array>> fold;
+    if (model.mtp && model.mtp->markov_hidden_out_weight.ndim() == 2) {
+        const auto& mtp = *model.mtp;
+        if (mtp.markov_hidden_out_bias.ndim() != 1) {
+            throw std::invalid_argument("missing Inkling2 MTP hidden_out.bias");
+        }
+        fold = fold_mtp_readout_from_fd(
+            fd, byte_offset, n, k, mtp.markov_hidden_out_weight, mtp.markov_hidden_out_bias);
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    if (auto packed = pack_unembed_from_fd(fd, byte_offset, n, k, label)) {
+        model.packed_unembed = std::move(packed);
+        model.prewarm_packed_unembed_on_finish = true;
+    } else {
+        mx::clear_cache();
+        PinnedFdReader reader(fd, label, /*force_nocache=*/true);
+        Array dense(mx::allocator::malloc(dense_bytes), {n, k}, mx::bfloat16);
+        for (int start = 0; start < n;) {
+            const int rows = std::min(packed_head::kPackTileRows, n - start);
+            const size_t offset = size_t(start) * row_bytes;
+            reader.read(dense.data<char>() + offset, size_t(rows) * row_bytes, byte_offset + offset);
+            start += rows;
+        }
+        model.unembed = std::move(dense);
+    }
+    if (fold) std::tie(model.mtp->fold_w, model.mtp->fold_b) = std::move(*fold);
 }
 
 }  // namespace vf::inkling2

@@ -29,6 +29,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -7093,6 +7094,18 @@ void test_mxfp8_decode_union_mechanical_gates() {
     std::cout << "PASS: mxfp8_decode_union_mechanical_gates\n";
 }
 
+struct RestoreEnv {
+    const char* name;
+    std::optional<std::string> previous;
+    explicit RestoreEnv(const char* key) : name(key) {
+        if (const char* value = std::getenv(key)) previous = value;
+    }
+    ~RestoreEnv() {
+        if (previous) ::setenv(name, previous->c_str(), 1);
+        else ::unsetenv(name);
+    }
+};
+
 void test_packed_unembed_projection_and_snapshot_identity() {
     constexpr int vocab = 70, padded = 96, hidden = 256;
     std::mt19937 rng(536);
@@ -7113,18 +7126,8 @@ void test_packed_unembed_projection_and_snapshot_identity() {
         model.prepare_derived_weights();
         return model;
     };
-    struct RestoreEnv {
-        const char* name;
-        std::optional<std::string> previous;
-        explicit RestoreEnv(const char* key) : name(key) {
-            if (const char* value = std::getenv(key)) previous = value;
-        }
-        ~RestoreEnv() {
-            if (previous) ::setenv(name, previous->c_str(), 1);
-            else ::unsetenv(name);
-        }
-    } packed_env("VESPERFORGE_PACKED_HEAD"), shared_env("VESPERFORGE_DSV41_PACKED_HEAD"),
-      prewarm_env("VESPERFORGE_SKIP_DECODE_PREWARM");
+    RestoreEnv packed_env("VESPERFORGE_PACKED_HEAD"), shared_env("VESPERFORGE_DSV41_PACKED_HEAD"),
+        prewarm_env("VESPERFORGE_SKIP_DECODE_PREWARM");
     ::setenv(prewarm_env.name, "1", 1);
     ::setenv(packed_env.name, "0", 1);
     auto stock = load_head();
@@ -7171,6 +7174,201 @@ void test_packed_unembed_projection_and_snapshot_identity() {
           "packed CPU fallback differs from stock CPU");
     mx::set_default_device(gpu);
     std::cout << "PASS: packed_unembed_projection_and_snapshot_identity\n";
+}
+
+using HeadFixtureFile = std::unique_ptr<FILE, decltype(&std::fclose)>;
+
+HeadFixtureFile unembed_file(size_t offset) {
+    HeadFixtureFile file(std::tmpfile(), &std::fclose);
+    check(bool(file), "create unembed fixture");
+    check(fseeko(file.get(), static_cast<off_t>(offset), SEEK_SET) == 0, "seek unembed fixture");
+    return file;
+}
+
+void write_unembed(FILE* file, const uint16_t* bits, size_t count) {
+    check(std::fwrite(bits, sizeof(uint16_t), count, file) == count && std::fflush(file) == 0,
+          "write unembed fixture");
+}
+
+Inkling2Model unembed_model(int vocab, int hidden) {
+    Inkling2Model model;
+    model.config.unpadded_vocab_size = vocab;
+    model.config.vocab_size = vocab + (32 - vocab % 32) % 32;
+    model.config.hidden_size = hidden;
+    model.config.num_hidden_layers = 0;
+    return model;
+}
+
+void test_fold_mtp_readout_from_fd_zero_ulp() {
+    struct Case { int vocab; int hidden; size_t offset; };
+    std::mt19937 rng(780);
+    for (const auto& [vocab, hidden, offset] : {
+             Case{58, 128, 0}, Case{8192, 256, PinnedFdReader::kPage}, Case{8192 + 26, 128, 117}}) {
+        auto dense = rand_bf16({vocab, hidden}, rng);
+        auto w = rand_bf16({hidden, 16}, rng);
+        auto b = rand_bf16({hidden}, rng);
+        mx::eval(dense);
+        auto file = unembed_file(offset);
+        write_unembed(file.get(), dense.data<uint16_t>(), dense.size());
+        auto [ref_w, ref_b] = fold_mtp_readout(dense, w, b);
+        auto [got_w, got_b] = fold_mtp_readout_from_fd(fileno(file.get()), offset, vocab, hidden, w, b);
+        check(bits_equal(ref_w, got_w) && bits_equal(ref_b, got_b),
+              "streamed MTP fold must match dense fold at 0 ULP (vocab=" + std::to_string(vocab) + ")");
+    }
+    std::cout << "PASS: fold_mtp_readout_from_fd_zero_ulp\n";
+}
+
+void test_load_unembed_from_fd_tail_and_mtp_0ulp() {
+    RestoreEnv packed_env("VESPERFORGE_PACKED_HEAD"), shared_env("VESPERFORGE_DSV41_PACKED_HEAD"),
+        prewarm_env("VESPERFORGE_SKIP_DECODE_PREWARM");
+    ::unsetenv(packed_env.name);
+    ::unsetenv(shared_env.name);
+    ::setenv(prewarm_env.name, "1", 1);
+    constexpr int vocab = 8192 + 26, hidden = 128;
+    constexpr size_t offset = 121;
+    std::mt19937 rng(781);
+    std::vector<uint16_t> bits(size_t(vocab + 6) * hidden);
+    for (auto& value : bits) value = uint16_t(0x3c00 | (rng() & 0x83ff));
+    bits[42] = 0;
+    // Padding in the checkpoint must be ignored even when it would prevent packing.
+    std::fill_n(bits.begin() + size_t(vocab) * hidden, size_t(6) * hidden, uint16_t(0x7fc0));
+    auto file = unembed_file(offset);
+    write_unembed(file.get(), bits.data(), bits.size());
+    for (bool mtp : {false, true}) {
+        auto legacy = unembed_model(vocab, hidden);
+        auto streamed = unembed_model(vocab, hidden);
+        if (mtp) {
+            legacy.mtp.emplace();
+            legacy.mtp->markov_hidden_out_weight = rand_bf16({hidden, 16}, rng);
+            legacy.mtp->markov_hidden_out_bias = rand_bf16({hidden}, rng);
+            legacy.mtp->fuse_weight = rand_bf16({4, 4}, rng);
+            streamed.mtp = legacy.mtp;
+        }
+        auto dense = mx::view(Array(bits.data(), {vocab, hidden}, mx::uint16), mx::bfloat16);
+        legacy.unembed = dense;
+        legacy.pack_unembed_on_finish = true;
+        legacy.prepare_derived_weights();
+        load_unembed_from_fd(streamed, fileno(file.get()), offset);
+        streamed.prepare_derived_weights();
+        check(legacy.packed_unembed && streamed.packed_unembed && streamed.unembed.ndim() == 0,
+              "aligned prefix must pack without retaining dense weights");
+        check(streamed.packed_unembed->tail->shape() == mx::Shape{26, hidden}, "26 tail rows");
+        const auto& a = *legacy.packed_unembed;
+        const auto& b = *streamed.packed_unembed;
+        check(bits_equal(a.weights.blocks, b.weights.blocks) &&
+                  bits_equal(a.weights.rare_at, b.weights.rare_at) &&
+                  bits_equal(a.weights.rare_col, b.weights.rare_col) &&
+                  bits_equal(a.weights.rare_bits, b.weights.rare_bits) &&
+                  bits_equal(a.weights.params, b.weights.params) &&
+                  bits_equal(*a.tail, *b.tail) && a.snapshot_sample == b.snapshot_sample,
+              "streamed packed arrays and snapshot prefix must be bit-identical");
+        check(legacy.weight_bytes() == streamed.weight_bytes(), "packed resident bytes must agree");
+        check(compute_identity(legacy) == compute_identity(streamed), "packed identities must agree");
+        if (mtp) {
+            check(bits_equal(legacy.mtp->fold_w, streamed.mtp->fold_w) &&
+                      bits_equal(legacy.mtp->fold_b, streamed.mtp->fold_b), "MTP fold arrays must agree");
+            check(std::memcmp(legacy.mtp->fuse_alpha.data(), streamed.mtp->fuse_alpha.data(),
+                              sizeof(legacy.mtp->fuse_alpha)) == 0 && streamed.mtp->fuse_alpha[0] > 0,
+                  "packed MTP fuse alpha must be populated and bit-identical");
+        }
+        auto stock = unembed_model(vocab, hidden);
+        stock.unembed = dense;
+        for (int rows : {1, 4, 8, 16, 28, 32}) {
+            auto x = rand_bf16({rows, hidden}, rng);
+            check(bits_equal(project_unembed(x, stock, true), project_unembed(x, streamed, true)),
+                  "streamed packed logits must match dense at width " + std::to_string(rows));
+        }
+    }
+    auto cfg = Inkling2Config::mini_synthetic();
+    cfg.vocab_size = 128;
+    cfg.unpadded_vocab_size = 122;
+    auto target = build_synthetic_model(cfg, 782);
+    auto candidate = target;
+    target.unembed = mx::view(Array(bits.data(), {cfg.unpadded_vocab_size, hidden}, mx::uint16), mx::bfloat16);
+    target.mtp->fold_w = Array(0.0f);
+    target.prepare_derived_weights();
+    candidate.unembed = Array(0.0f);
+    load_unembed_from_fd(candidate, fileno(file.get()), offset);
+    candidate.prepare_derived_weights();
+    check(candidate.packed_unembed.has_value(), "MTP proposal fixture must use the packed head");
+    constexpr int32_t prompt[] = {2, 19, 31, 67, 107, 53};
+    Inkling2Session a(cfg), b(cfg);
+    check(bits_equal(forward_prefill(target, a, prompt), forward_prefill(candidate, b, prompt)),
+          "streamed MTP prefill logits must agree");
+    const auto draft_a = forward_mtp_propose(target, a, 41);
+    const auto draft_b = forward_mtp_propose(candidate, b, 41);
+    check(bits_equal(draft_a.base_logits, draft_b.base_logits) && draft_a.draft_tokens == draft_b.draft_tokens,
+          "streamed MTP draft logits and Markov tokens must agree");
+    std::cout << "PASS: load_unembed_from_fd_tail_and_mtp_0ulp\n";
+}
+
+void test_load_unembed_from_fd_env_and_refusal_fallback() {
+    RestoreEnv packed_env("VESPERFORGE_PACKED_HEAD"), shared_env("VESPERFORGE_DSV41_PACKED_HEAD");
+    constexpr int vocab = 58, hidden = 128;
+    constexpr size_t offset = 19;
+    const auto gpu = mx::default_device();
+    struct Case { const char* env; bool cpu; uint16_t bits; size_t count; };
+    for (const auto& [env, cpu, bits, count] : {
+             Case{packed_env.name, false, 0x3e81, 1}, Case{shared_env.name, false, 0x3e81, 1},
+             Case{nullptr, true, 0x3e81, 1}, Case{nullptr, false, 0, size_t(vocab) * hidden},
+             Case{nullptr, false, 0x7fc0, 1}, Case{nullptr, false, 0x7f80, 1},
+             Case{nullptr, false, 0, 5}}) {
+        ::unsetenv(packed_env.name);
+        ::unsetenv(shared_env.name);
+        if (env) ::setenv(env, "0", 1);
+        if (cpu) mx::set_default_device(mx::Device::cpu);
+        std::vector<uint16_t> raw(size_t(vocab) * hidden, 0x3e80);
+        std::fill_n(raw.begin(), count, bits);
+        auto file = unembed_file(offset);
+        write_unembed(file.get(), raw.data(), raw.size());
+        auto model = unembed_model(vocab, hidden);
+        load_unembed_from_fd(model, fileno(file.get()), offset);
+        check(!model.packed_unembed && model.unembed.shape() == mx::Shape{vocab, hidden} &&
+                  model.unembed.dtype() == mx::bfloat16 &&
+                  std::memcmp(model.unembed.data<uint16_t>(), raw.data(), model.unembed.nbytes()) == 0,
+              "dense fallback must preserve the raw BF16 bits");
+        bool rejected = false;
+        try {
+            load_unembed_from_fd(model, fileno(file.get()), offset);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected, "duplicate stream load must be rejected");
+        if (cpu) mx::set_default_device(gpu);
+    }
+    std::cout << "PASS: load_unembed_from_fd_env_and_refusal_fallback\n";
+}
+
+void test_load_unembed_from_fd_peak_memory_guard() {
+    RestoreEnv packed_env("VESPERFORGE_PACKED_HEAD"), shared_env("VESPERFORGE_DSV41_PACKED_HEAD");
+    ::unsetenv(shared_env.name);
+    constexpr int vocab = 65562, hidden = 1024;
+    constexpr size_t offset = 137;
+    for (const std::string mode : {"packed", "rare refusal", "disabled"}) {
+        if (mode == "disabled") ::setenv(packed_env.name, "0", 1);
+        else ::unsetenv(packed_env.name);
+        auto file = unembed_file(offset);
+        std::vector<uint16_t> tile(size_t(packed_head::kPackTileRows) * hidden, 0x3e80);
+        for (int start = 0; start < vocab; start += packed_head::kPackTileRows) {
+            if (mode == "rare refusal" && start == 57344) {
+                std::fill_n(tile.begin(), size_t(65536) * hidden / 1000 + 1, 0);
+            }
+            const int rows = std::min(packed_head::kPackTileRows, vocab - start);
+            write_unembed(file.get(), tile.data(), size_t(rows) * hidden);
+        }
+        auto model = unembed_model(vocab, hidden);
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        load_unembed_from_fd(model, fileno(file.get()), offset);
+        const size_t delta = mx::get_peak_memory() - active;
+        const size_t resident = model.packed_unembed ? model.packed_unembed->nbytes() : model.unembed.nbytes();
+        check(model.packed_unembed.has_value() == (mode == "packed"), "load peak fixture route: " + mode);
+        check(delta < resident + (24u << 20), "streamed unembed exceeds Metal peak budget: " + mode);
+        std::cout << "PASS: load_unembed_from_fd_peak_memory_guard [65562, 1024] "
+                  << mode << " resident=" << resident << " peak_delta=" << delta << " bytes\n";
+    }
 }
 
 void test_paged_kv_single_pass_page_init() {
@@ -8365,6 +8563,10 @@ int main(int argc, char** argv) {
     }
     test_verify_pipe_zero_ulp_and_gates();
     test_paged_kv_single_pass_page_init();
+    test_fold_mtp_readout_from_fd_zero_ulp();
+    test_load_unembed_from_fd_tail_and_mtp_0ulp();
+    test_load_unembed_from_fd_env_and_refusal_fallback();
+    test_load_unembed_from_fd_peak_memory_guard();
     test_packed_unembed_projection_and_snapshot_identity();
     test_mxfp8_decode_union_mechanical_gates();
     test_nvfp4_decode_union_mechanical_gates();

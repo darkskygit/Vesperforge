@@ -1,7 +1,8 @@
 use super::*;
-use crate::inkling2_loader::{Inkling2Config, Inkling2Manifest, Inkling2Tensor};
+use crate::inkling2_loader::{Inkling2Config, Inkling2Manifest, Inkling2Mapped, Inkling2Tensor};
 
 const NVFP4_LAYERS: usize = 20;
+const UNEMBED: &str = "model.llm.unembed.weight";
 
 #[repr(C)]
 struct NativeConfig {
@@ -159,6 +160,30 @@ impl<'a> Weight<'a> {
     }
 }
 
+fn load_unembed(
+    native: *mut c_void,
+    mapped: &Inkling2Mapped<'_>,
+    padded: usize,
+    vocab: usize,
+    hidden: usize,
+) -> Result<(), String> {
+    mapped.with_tensor_fd(UNEMBED, false, |tensor, fd| {
+        if tensor.dtype != "BF16"
+            || tensor.shape != [padded, hidden]
+            || vocab > padded
+            || tensor.range.len() != padded * hidden * 2
+        {
+            return Err(format!("invalid Inkling 2 {UNEMBED}"));
+        }
+        native_call(|err, cap| unsafe {
+            vf_inkling2_load_unembed_from_fd(native, fd, tensor.range.start as u64, err, cap)
+        })
+        .map_err(|err| format!("{UNEMBED}: {err}"))
+    })?;
+    record_loaded_bytes((vocab * hidden * 2) as u64);
+    Ok(())
+}
+
 async fn load_weights(
     native: *mut c_void,
     manifest: &Inkling2Manifest,
@@ -169,16 +194,15 @@ async fn load_weights(
     let mapped = manifest.map_tensors(mtp)?;
     mapped
         .stream_steps(|tensor, data, draft| {
-            if tensor.name.contains(".mlp.experts.") || (stream_embedding && tensor.name == "model.llm.embed.weight") {
+            if tensor.name == UNEMBED
+                || tensor.name.contains(".mlp.experts.")
+                || (stream_embedding && tensor.name == "model.llm.embed.weight")
+            {
                 return Ok(());
             }
             let name =
                 std::ffi::CString::new(tensor.name.as_str()).map_err(|err| err.to_string())?;
-            let mut weight = Weight::new(tensor, data)?;
-            if tensor.name == "model.llm.unembed.weight" {
-                weight.data = &data[..cfg.unpadded_vocab_size * cfg.hidden_size * 2];
-                weight.shape[0] = cfg.unpadded_vocab_size as i32;
-            }
+            let weight = Weight::new(tensor, data)?;
             let load = if draft {
                 vf_inkling2_text_load_mtp_tensor
             } else {
@@ -242,6 +266,14 @@ async fn load_weights(
             yield_load_step().await;
         }
     }
+    load_unembed(
+        native,
+        &mapped,
+        cfg.vocab_size,
+        cfg.unpadded_vocab_size,
+        cfg.hidden_size,
+    )?;
+    yield_load_step().await;
     mapped.verify()?;
     native_call(|err, cap| unsafe { vf_inkling2_finish(native, err, cap) })
         .map_err(|err| err.to_string())
@@ -514,6 +546,13 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_inkling2_load_unembed_from_fd(
+        model: *mut c_void,
+        fd: std::os::fd::RawFd,
+        byte_offset: u64,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn vf_inkling2_finish(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     pub(super) fn vf_inkling2_dspark_ready(session: *const c_void) -> bool;
     pub(super) fn vf_inkling2_dspark_step(
@@ -538,6 +577,13 @@ unsafe extern "C" {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy)]
+struct CheckpointUnembed {
+    stream: bool,
+    refuse_pack: bool,
+}
+
+#[cfg(test)]
 impl TextModel {
     /// Builds a tiny 4-layer synthetic Inkling-2 model (MXFP8 experts, non-identity `embed_norm`)
     /// directly through the native C ABI for fast GPU multimodal end-to-end tests on 16 GiB hosts.
@@ -546,6 +592,14 @@ impl TextModel {
     }
 
     pub(super) fn synthetic_inkling2_with_embedding(mtp: bool, fixture: Option<(&Path, StreamMode)>) -> Self {
+        Self::synthetic_inkling2(mtp, fixture, None)
+    }
+
+    fn synthetic_inkling2(
+        mtp: bool,
+        fixture: Option<(&Path, StreamMode)>,
+        checkpoint_unembed: Option<CheckpointUnembed>,
+    ) -> Self {
         let d = 128i32;
         let vocab = 256i32;
         let unpadded = 240i32;
@@ -650,12 +704,32 @@ impl TextModel {
             defers_prefill: false,
         };
         let pending_embed = std::cell::RefCell::new(None);
+        let pending_unembed = std::cell::RefCell::new(None);
         let push_bf16 = |name: &str, shape: &[i32], scale: f32, bias: f32| {
             let elems: usize = shape.iter().map(|&x| x as usize).product();
             let mut bytes = Vec::with_capacity(elems * 2);
             for _ in 0..elems {
                 let v = bias + next_u() * scale;
                 bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            if let Some(checkpoint) = checkpoint_unembed.filter(|_| name == UNEMBED) {
+                for (i, word) in bytes.chunks_exact_mut(2).enumerate() {
+                    let bits = u16::from_le_bytes(word.try_into().unwrap());
+                    let encoded: u16 = if checkpoint.refuse_pack && i < d as usize {
+                        0
+                    } else {
+                        0x3c00 | (bits & 0x81ff)
+                    };
+                    word.copy_from_slice(&encoded.to_le_bytes());
+                }
+                if checkpoint.stream {
+                    // A nonfinite padding sentinel catches accidental inclusion in packing.
+                    for _ in unpadded * d..vocab * d {
+                        bytes.extend_from_slice(&0x7fc0u16.to_le_bytes());
+                    }
+                    pending_unembed.replace(Some(bytes));
+                    return;
+                }
             }
             if let Some((path, mode)) = fixture && name == "model.llm.embed.weight" {
                 let table = synthetic_bf16_embedding(path, name, vocab as usize, d as usize, &bytes, mode);
@@ -824,10 +898,117 @@ impl TextModel {
         if let Some(table) = pending_embed.into_inner() {
             model.install_text_embedding("model.llm.embed", table, model.stream_mode == StreamMode::Always).unwrap();
         }
+        if let Some(bytes) = pending_unembed.into_inner() {
+            crate::inkling2_loader::with_unembed_fixture(
+                [vocab as usize, d as usize],
+                &bytes,
+                |mapped, _| {
+                    load_unembed(
+                        native,
+                        mapped,
+                        vocab as usize,
+                        unpadded as usize,
+                        d as usize,
+                    )
+                },
+            )
+            .expect("stream unembed checkpoint fixture");
+        }
         native_call(|err, cap| unsafe { vf_inkling2_finish(native, err, cap) })
             .expect("vf_inkling2_finish");
 
         model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) } + model.streamed_table_bytes;
         model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inkling2_checkpoint_load_unembed_from_fd_0ulp_and_env_matrix() {
+        const CHILD: &str = "VF_TEST_INKLING2_UNEMBED_CHILD";
+        let Some(mode) = std::env::var_os(CHILD) else {
+            for (mode, flag) in [
+                ("packed", None),
+                ("generic-disabled", Some("VESPERFORGE_PACKED_HEAD")),
+                ("backend-disabled", Some("VESPERFORGE_DSV41_PACKED_HEAD")),
+                ("refused", None),
+            ] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "text::inkling2_runtime::tests::inkling2_checkpoint_load_unembed_from_fd_0ulp_and_env_matrix",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, mode)
+                    .env_remove("VESPERFORGE_PACKED_HEAD")
+                    .env_remove("VESPERFORGE_DSV41_PACKED_HEAD")
+                    .env("VESPERFORGE_SKIP_DECODE_PREWARM", "1")
+                    .env("VESPERFORGE_COPY_DRAFT", "0");
+                if let Some(flag) = flag {
+                    child.env(flag, "0");
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{mode}: {}\n{stdout}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        for mtp in [false, true] {
+            let load = |stream| {
+                TextModel::synthetic_inkling2(
+                    mtp,
+                    None,
+                    Some(CheckpointUnembed {
+                        stream,
+                        refuse_pack: mode == "refused",
+                    }),
+                )
+            };
+            let baseline = load(false);
+            let streamed = load(true);
+            assert_eq!(baseline.loaded_weight_bytes, streamed.loaded_weight_bytes);
+            let mut a = baseline.session(128).unwrap();
+            let mut b = streamed.session(128).unwrap();
+            a.set_plan(Plan::EXACT).unwrap();
+            b.set_plan(Plan::EXACT).unwrap();
+            let prompt = [2, 19, 31, 67, 107, 53, 131, 151];
+            let mut token = a.prefill_capture(&prompt, 0).unwrap();
+            assert_eq!(token, b.prefill_capture(&prompt, 0).unwrap());
+            let compare = |a: &mut TextSession<'_>, b: &mut TextSession<'_>| {
+                let bits = |session: &mut TextSession<'_>| {
+                    session
+                        .take_captured_logits(0)
+                        .unwrap()
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>()
+                };
+                let a = bits(a);
+                assert_eq!(a.len(), baseline.vocab_size);
+                assert_eq!(a, bits(b));
+            };
+            compare(&mut a, &mut b);
+            if mtp {
+                let step = a.copy_step(token, 4).unwrap();
+                assert_eq!(step.committed(), b.copy_step(token, 4).unwrap().committed());
+                assert!(a.dspark_stats().draft_tokens > 0);
+                assert_eq!(a.dspark_stats().draft_tokens, b.dspark_stats().draft_tokens);
+                token = *step.committed().last().unwrap();
+            }
+            assert_eq!(
+                a.decode_greedy_capture(token, 0).unwrap(),
+                b.decode_greedy_capture(token, 0).unwrap()
+            );
+            compare(&mut a, &mut b);
+        }
     }
 }

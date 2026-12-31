@@ -9091,6 +9091,15 @@ extern "C" int vf_inkling2_text_load_mtp_tensor(void* handle, const char* name,
     });
 }
 
+extern "C" int vf_inkling2_load_unembed_from_fd(void* handle, int fd, uint64_t byte_offset,
+                                              char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& model = inkling2_loading_model(handle);
+        model.load_prewarm.join();
+        vf::inkling2::load_unembed_from_fd(*model.inkling2, fd, byte_offset);
+    });
+}
+
 extern "C" int vf_inkling2_finish(void* handle, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& model = inkling2_loading_model(handle);

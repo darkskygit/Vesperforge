@@ -28,10 +28,20 @@ struct PackedUnembed {
     }
 };
 
+inline size_t unembed_sample_size(int n, int k) {
+    return std::min<size_t>({size_t(n) * k * sizeof(uint16_t), size_t(4) * k * sizeof(uint16_t), 4096});
+}
+
+inline size_t unembed_fd_nbytes(uint64_t byte_offset, int n, int k) {
+    if (n <= 0 || k <= 0) throw std::invalid_argument("invalid Inkling2 unembed shape");
+    const size_t bytes = size_t(n) * k * sizeof(uint16_t);
+    if (byte_offset > SIZE_MAX - bytes) throw std::invalid_argument("Inkling2 unembed offset overflow");
+    return bytes;
+}
+
 inline std::optional<PackedUnembed> pack_unembed(const packed_head::Array& dense) {
     // VESPERFORGE_PACKED_HEAD=0 keeps the original Inkling-2 head for A/B.
-    const char* env = std::getenv("VESPERFORGE_PACKED_HEAD");
-    if ((env && std::strcmp(env, "0") == 0) || dense.ndim() != 2 ||
+    if (!packed_head::vocabulary_packing_enabled() || dense.ndim() != 2 ||
         dense.dtype() != packed_head::mx::bfloat16 || !dense.flags().row_contiguous ||
         dense.shape(0) < 32) {
         return std::nullopt;
@@ -45,7 +55,7 @@ inline std::optional<PackedUnembed> pack_unembed(const packed_head::Array& dense
 
     // Copy the tail and prefix sample so neither keeps the dense allocation alive.
     const auto* data = reinterpret_cast<const uint8_t*>(dense.data<void>());
-    const auto sample_size = std::min<size_t>({dense.nbytes(), size_t(4) * k * 2, 4096});
+    const auto sample_size = unembed_sample_size(n, k);
     std::vector<uint8_t> sample(data, data + sample_size);
     std::optional<packed_head::Array> tail;
     if (aligned != n) {
@@ -54,6 +64,39 @@ inline std::optional<PackedUnembed> pack_unembed(const packed_head::Array& dense
     }
     PackedUnembed head{std::move(*weights), std::move(tail), std::move(sample)};
     if (head.nbytes() >= dense.nbytes()) return std::nullopt;
+    return head;
+}
+
+inline std::optional<PackedUnembed> pack_unembed_from_fd(
+    int fd, uint64_t byte_offset, int n, int k, std::string label) {
+    namespace mx = packed_head::mx;
+    const int aligned = n - n % 32;
+    if (!packed_head::vocabulary_packing_enabled() || !packed_head::enabled() ||
+        mx::default_device() != mx::Device::gpu || !packed_head::eligible_geometry(aligned, k)) {
+        return std::nullopt;
+    }
+
+    const size_t dense_bytes = unembed_fd_nbytes(byte_offset, n, k);
+    const size_t row_bytes = size_t(k) * sizeof(uint16_t);
+    PinnedFdReader reader(fd, std::move(label), /*force_nocache=*/true);
+    std::vector<uint8_t> sample;
+    auto weights = packed_head::pack_from_reader(reader, byte_offset, aligned, k,
+        [&](int start, int, const uint16_t* bits) {
+            if (start == 0) {
+                const auto* data = reinterpret_cast<const uint8_t*>(bits);
+                sample.assign(data, data + unembed_sample_size(n, k));
+            }
+        });
+    if (!weights) return std::nullopt;
+
+    std::optional<packed_head::Array> tail;
+    if (aligned != n) {
+        const size_t tail_bytes = size_t(n - aligned) * row_bytes;
+        tail.emplace(mx::allocator::malloc(tail_bytes), mx::Shape{n - aligned, k}, mx::bfloat16);
+        reader.read(tail->data<char>(), tail_bytes, byte_offset + size_t(aligned) * row_bytes);
+    }
+    PackedUnembed head{std::move(*weights), std::move(tail), std::move(sample)};
+    if (head.nbytes() >= dense_bytes) return std::nullopt;
     return head;
 }
 
