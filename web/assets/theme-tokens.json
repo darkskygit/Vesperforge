@@ -1811,332 +1811,289 @@
       }
     }
   },
-  "override_clamp": {
-    "scope": "Applies to every ThemeTokenStore override from any plugin origin.",
-    "locked": {
-      "all_origins": [
-        "host-island-height"
-      ],
-      "project_and_session_origins": [
-        "ok",
-        "warn",
-        "warn-dot",
-        "err",
-        "deny"
-      ],
-      "user_global_hue_band_deg": 20,
-      "note": "A user global theme may retune status colors for color vision needs but must keep the hue within 20 degrees of the default and must pass every contrast constraint. Ring 0 never reads overrides."
-    },
-    "color": {
-      "alpha": "Only separator, hover and selected tokens may carry alpha. Every other token must be fully opaque. Alpha below 1 on another token is rejected with invalid_color.",
-      "gamut": "Values outside sRGB are mapped into sRGB by reducing OKLCH chroma at fixed lightness and hue.",
-      "algorithm": [
-        "Parse the value as hex or oklch. Reject anything else with code invalid_color.",
-        "Evaluate every constraint that names the token as fg or as against.",
-        "If a constraint fails, move OKLCH lightness of the foreground token of that pair away from its background in steps of 0.005 until the ratio meets min + 0.05. Keep hue. Reduce chroma only if the gamut requires it.",
-        "If both tokens of a pair come from the override, adjust the foreground. If only the background comes from the override, adjust the background toward the opposite end instead.",
-        "Apply the adjusted value and emit a diagnostic with code contrast_clamped, the token, the requested value, the applied value, the pair and both ratios."
-      ],
-      "termination": "Black or white always reaches at least 4.58 against any opaque background, so the search always ends.",
-      "constraints": {
-        "ink": [
-          {
-            "against": "canvas",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "paper",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "card",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "card-raised",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "bubble",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "diff-add",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "diff-del",
-            "min": 4.5,
-            "role": "text"
-          }
-        ],
-        "ink-2": [
-          {
-            "against": "canvas",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "paper",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "card",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "card-raised",
-            "min": 4.5,
-            "role": "text"
-          },
-          {
-            "against": "bubble",
-            "min": 4.5,
-            "role": "text"
-          }
-        ],
-        "ink-3": [
-          {
-            "against": "canvas",
-            "min": 2.5,
-            "role": "faint (meta, shortcut hints, placeholders)"
-          },
-          {
-            "against": "paper",
-            "min": 2.5,
-            "role": "faint (meta, shortcut hints, placeholders)"
-          },
-          {
-            "against": "card",
-            "min": 2.5,
-            "role": "faint (meta, shortcut hints, placeholders)"
-          },
-          {
-            "against": "card-raised",
-            "min": 2.5,
-            "role": "faint (meta, shortcut hints, placeholders)"
-          },
-          {
-            "against": "bubble",
-            "min": 2.5,
-            "role": "faint (meta, shortcut hints, placeholders)"
-          }
-        ],
-        "accent-ink": [
-          {
-            "against": "paper",
-            "min": 4.5,
-            "role": "text (accent, links)"
-          },
-          {
-            "against": "card",
-            "min": 4.5,
-            "role": "text (accent, links)"
-          },
-          {
-            "against": "card-raised",
-            "min": 4.5,
-            "role": "text (accent, links)"
-          },
-          {
-            "against": "bubble",
-            "min": 4.5,
-            "role": "text (accent, links)"
-          }
-        ],
-        "accent": [
-          {
-            "against": "paper",
-            "min": 4.5,
-            "role": "text (running status, active branch)"
-          },
-          {
-            "against": "card",
-            "min": 4.5,
-            "role": "text (running status, active branch)"
-          },
-          {
-            "against": "card-raised",
-            "min": 4.5,
-            "role": "text (running status, active branch)"
-          },
-          {
-            "against": "canvas",
-            "min": 3.0,
-            "role": "ui (focus ring, progress line, spine)"
-          },
-          {
-            "against": "bubble",
-            "min": 3.0,
-            "role": "ui (focus ring, progress line, spine)"
-          }
-        ],
-        "on-accent": [
-          {
-            "against": "accent-fill",
-            "min": 4.0,
-            "role": "text (primary button label, weight 500)"
-          }
-        ],
-        "ok": [
-          {
-            "against": "paper",
-            "min": 4.5,
-            "role": "text (status)"
-          },
-          {
-            "against": "card",
-            "min": 4.5,
-            "role": "text (status)"
-          },
-          {
-            "against": "card-raised",
-            "min": 4.5,
-            "role": "text (status)"
-          }
-        ],
-        "warn": [
-          {
-            "against": "paper",
-            "min": 4.5,
-            "role": "text (status)"
-          },
-          {
-            "against": "card",
-            "min": 4.5,
-            "role": "text (status)"
-          },
-          {
-            "against": "card-raised",
-            "min": 4.5,
-            "role": "text (status)"
-          }
-        ],
-        "warn-dot": [
-          {
-            "against": "paper",
-            "min": 3.0,
-            "role": "ui (waiting dot)"
-          },
-          {
-            "against": "card-raised",
-            "min": 3.0,
-            "role": "ui (waiting dot)"
-          },
-          {
-            "against": "canvas",
-            "min": 2.5,
-            "role": "ui (waiting dot in the run rail)"
-          }
-        ],
-        "err": [
-          {
-            "against": "paper",
-            "min": 4.5,
-            "role": "text (status)"
-          },
-          {
-            "against": "card",
-            "min": 4.5,
-            "role": "text (status)"
-          },
-          {
-            "against": "card-raised",
-            "min": 4.5,
-            "role": "text (status)"
-          }
-        ],
-        "deny": [
-          {
-            "against": "paper",
-            "min": 4.5,
-            "role": "text (status)"
-          },
-          {
-            "against": "card",
-            "min": 4.5,
-            "role": "text (status)"
-          },
-          {
-            "against": "card-raised",
-            "min": 4.5,
-            "role": "text (status)"
-          }
-        ],
-        "diff-add-ink": [
-          {
-            "against": "diff-add",
-            "min": 4.5,
-            "role": "text"
-          }
-        ],
-        "diff-del-ink": [
-          {
-            "against": "diff-del",
-            "min": 4.5,
-            "role": "text"
-          }
-        ]
+  "contrast_constraints": {
+    "ink": [
+      {
+        "against": "canvas",
+        "min": 4.5,
+        "role": "text"
+      },
+      {
+        "against": "paper",
+        "min": 4.5,
+        "role": "text"
+      },
+      {
+        "against": "card",
+        "min": 4.5,
+        "role": "text"
+      },
+      {
+        "against": "card-raised",
+        "min": 4.5,
+        "role": "text"
+      },
+      {
+        "against": "bubble",
+        "min": 4.5,
+        "role": "text"
+      },
+      {
+        "against": "diff-add",
+        "min": 4.5,
+        "role": "text"
+      },
+      {
+        "against": "diff-del",
+        "min": 4.5,
+        "role": "text"
       }
-    },
-    "geometry": {
-      "rule": "Numeric values outside [min, max] are clamped to the nearest bound and emit geometry_clamped. Non numeric values are rejected with invalid_value. Locked tokens emit token_locked and keep the default."
-    },
-    "viewspec_props": {
-      "row.gap": {
-        "min": 0,
-        "max": 32,
-        "unit": "px"
+    ],
+    "ink-2": [
+      {
+        "against": "canvas",
+        "min": 4.5,
+        "role": "text"
       },
-      "col.gap": {
-        "min": 0,
-        "max": 32,
-        "unit": "px"
+      {
+        "against": "paper",
+        "min": 4.5,
+        "role": "text"
       },
-      "split.ratio": {
-        "min_pane_px": 160,
-        "note": "The validator already requires 0 < ratio < 1. The host also keeps each pane at least 160 px wide or tall."
+      {
+        "against": "card",
+        "min": 4.5,
+        "role": "text"
       },
-      "scroll.max_height": {
-        "min": 48,
-        "max_expr": "slot height",
-        "unit": "px"
+      {
+        "against": "card-raised",
+        "min": 4.5,
+        "role": "text"
       },
-      "image.max_width": {
-        "min": 16,
-        "max_expr": "slot width",
-        "unit": "px"
-      },
-      "image.max_height": {
-        "min": 16,
-        "max": 1600,
-        "unit": "px"
-      },
-      "surface.height": {
-        "min": 120,
-        "max": 1600,
-        "default": 320,
-        "unit": "px"
+      {
+        "against": "bubble",
+        "min": 4.5,
+        "role": "text"
       }
+    ],
+    "ink-3": [
+      {
+        "against": "canvas",
+        "min": 2.5,
+        "role": "faint (meta, shortcut hints, placeholders)"
+      },
+      {
+        "against": "paper",
+        "min": 2.5,
+        "role": "faint (meta, shortcut hints, placeholders)"
+      },
+      {
+        "against": "card",
+        "min": 2.5,
+        "role": "faint (meta, shortcut hints, placeholders)"
+      },
+      {
+        "against": "card-raised",
+        "min": 2.5,
+        "role": "faint (meta, shortcut hints, placeholders)"
+      },
+      {
+        "against": "bubble",
+        "min": 2.5,
+        "role": "faint (meta, shortcut hints, placeholders)"
+      }
+    ],
+    "accent-ink": [
+      {
+        "against": "paper",
+        "min": 4.5,
+        "role": "text (accent, links)"
+      },
+      {
+        "against": "card",
+        "min": 4.5,
+        "role": "text (accent, links)"
+      },
+      {
+        "against": "card-raised",
+        "min": 4.5,
+        "role": "text (accent, links)"
+      },
+      {
+        "against": "bubble",
+        "min": 4.5,
+        "role": "text (accent, links)"
+      }
+    ],
+    "accent": [
+      {
+        "against": "paper",
+        "min": 4.5,
+        "role": "text (running status, active branch)"
+      },
+      {
+        "against": "card",
+        "min": 4.5,
+        "role": "text (running status, active branch)"
+      },
+      {
+        "against": "card-raised",
+        "min": 4.5,
+        "role": "text (running status, active branch)"
+      },
+      {
+        "against": "canvas",
+        "min": 3.0,
+        "role": "ui (focus ring, progress line, spine)"
+      },
+      {
+        "against": "bubble",
+        "min": 3.0,
+        "role": "ui (focus ring, progress line, spine)"
+      }
+    ],
+    "on-accent": [
+      {
+        "against": "accent-fill",
+        "min": 4.0,
+        "role": "text (primary button label, weight 500)"
+      }
+    ],
+    "ok": [
+      {
+        "against": "paper",
+        "min": 4.5,
+        "role": "text (status)"
+      },
+      {
+        "against": "card",
+        "min": 4.5,
+        "role": "text (status)"
+      },
+      {
+        "against": "card-raised",
+        "min": 4.5,
+        "role": "text (status)"
+      }
+    ],
+    "warn": [
+      {
+        "against": "paper",
+        "min": 4.5,
+        "role": "text (status)"
+      },
+      {
+        "against": "card",
+        "min": 4.5,
+        "role": "text (status)"
+      },
+      {
+        "against": "card-raised",
+        "min": 4.5,
+        "role": "text (status)"
+      }
+    ],
+    "warn-dot": [
+      {
+        "against": "paper",
+        "min": 3.0,
+        "role": "ui (waiting dot)"
+      },
+      {
+        "against": "card-raised",
+        "min": 3.0,
+        "role": "ui (waiting dot)"
+      },
+      {
+        "against": "canvas",
+        "min": 2.5,
+        "role": "ui (waiting dot in the run rail)"
+      }
+    ],
+    "err": [
+      {
+        "against": "paper",
+        "min": 4.5,
+        "role": "text (status)"
+      },
+      {
+        "against": "card",
+        "min": 4.5,
+        "role": "text (status)"
+      },
+      {
+        "against": "card-raised",
+        "min": 4.5,
+        "role": "text (status)"
+      }
+    ],
+    "deny": [
+      {
+        "against": "paper",
+        "min": 4.5,
+        "role": "text (status)"
+      },
+      {
+        "against": "card",
+        "min": 4.5,
+        "role": "text (status)"
+      },
+      {
+        "against": "card-raised",
+        "min": 4.5,
+        "role": "text (status)"
+      }
+    ],
+    "diff-add-ink": [
+      {
+        "against": "diff-add",
+        "min": 4.5,
+        "role": "text"
+      }
+    ],
+    "diff-del-ink": [
+      {
+        "against": "diff-del",
+        "min": 4.5,
+        "role": "text"
+      }
+    ]
+  },
+  "viewspec_props": {
+    "row.gap": {
+      "min": 0,
+      "max": 32,
+      "unit": "px"
     },
-    "diagnostic_shape": {
-      "code": "contrast_clamped",
-      "token": "ink-3",
-      "theme": "dark",
-      "requested": "#4A5056",
-      "applied": "#898E94",
-      "pair": "ink-3 on card",
-      "ratio_before": 2.1,
-      "ratio_after": 4.62,
-      "plugin_id": "example.theme"
+    "col.gap": {
+      "min": 0,
+      "max": 32,
+      "unit": "px"
+    },
+    "split.ratio": {
+      "min_pane_px": 160,
+      "note": "The validator already requires 0 < ratio < 1. The host also keeps each pane at least 160 px wide or tall."
+    },
+    "scroll.max_height": {
+      "min": 48,
+      "max_expr": "slot height",
+      "unit": "px"
+    },
+    "image.max_width": {
+      "min": 16,
+      "max_expr": "slot width",
+      "unit": "px"
+    },
+    "image.max_height": {
+      "min": 16,
+      "max": 1600,
+      "unit": "px"
+    },
+    "surface.height": {
+      "min": 120,
+      "max": 1600,
+      "default": 320,
+      "unit": "px"
     }
   }
 }

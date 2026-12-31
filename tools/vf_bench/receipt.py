@@ -28,14 +28,14 @@ PRIVATE_TEXT = re.compile(
 def _extra_deny_patterns():
     raw = os.environ.get("VF_BENCH_DENY", "")
     patterns = []
-    for line in raw.splitlines():
+    for number, line in enumerate(raw.split("\n"), 1):
         pattern = line.strip()
         if not pattern:
             continue
         try:
             patterns.append(re.compile(pattern, re.IGNORECASE))
-        except re.error as exc:
-            raise ValueError(f"Invalid VF_BENCH_DENY regex {pattern!r}: {exc}") from exc
+        except re.error:
+            raise ValueError(f"Invalid VF_BENCH_DENY regex on line {number}") from None
     return patterns
 
 

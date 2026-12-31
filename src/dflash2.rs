@@ -10,7 +10,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::moss_lora::{Sha256, hex_sha256};
+use crate::moss_lora::hex_sha256;
+use crate::sha256::Sha256;
 use crate::precision::Plan;
 
 const MAX_SAFETENSORS_HEADER: usize = 100_000_000;
@@ -936,50 +937,8 @@ fn validate_safetensors_topology(
     Ok(expected.len())
 }
 
-#[cfg(target_os = "macos")]
-struct FileSha256 {
-    ctx: [u32; 26],
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn CC_SHA256_Init(c: *mut u32) -> i32;
-    fn CC_SHA256_Update(c: *mut u32, data: *const core::ffi::c_void, len: u32) -> i32;
-    fn CC_SHA256_Final(md: *mut u8, c: *mut u32) -> i32;
-}
-
-#[cfg(target_os = "macos")]
-impl FileSha256 {
-    fn new() -> Self {
-        let mut ctx = [0u32; 26];
-        unsafe { CC_SHA256_Init(ctx.as_mut_ptr()) };
-        Self { ctx }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        for chunk in data.chunks(u32::MAX as usize) {
-            unsafe {
-                CC_SHA256_Update(
-                    self.ctx.as_mut_ptr(),
-                    chunk.as_ptr().cast(),
-                    chunk.len() as u32,
-                );
-            }
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        unsafe { CC_SHA256_Final(out.as_mut_ptr(), self.ctx.as_mut_ptr()) };
-        out
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-type FileSha256 = Sha256;
-
 fn sha256_opened_file_hex(file: &File, expected_bytes: u64, path: &Path) -> Result<String, String> {
-    let mut hasher = FileSha256::new();
+    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     let mut total = 0u64;
     loop {
@@ -1776,15 +1735,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sha256_file_hex_matches_software_sha256() {
-        let dir = temp_dir("sha256-hw");
+    fn sha256_file_hex_matches_known_digest() {
+        let dir = temp_dir("sha256-file");
         let path = dir.join("payload.bin");
         let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 137)).map(|i| (i % 251) as u8).collect();
         fs::write(&path, &payload).unwrap();
 
-        let mut sw = Sha256::new();
-        sw.update(&payload);
-        let expected = hex_sha256(&sw.finalize());
+        let expected = "1bb59406b95f296d1ffac9536e3c14a5dfc67c2632ca9ae26d1c85ca8b414fa8";
         assert_eq!(sha256_file_hex(&path).unwrap(), expected);
         fs::remove_dir_all(&dir).unwrap();
     }

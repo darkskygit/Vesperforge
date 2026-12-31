@@ -618,7 +618,7 @@ struct MockImageBackend {
     handoff_frame_bytes: usize,
     fail_upscale: Arc<AtomicBool>,
     gen_steps_before_done: u8,
-    on_gen_step: Option<Arc<dyn Fn() + Send + Sync>>,
+    can_advance_gen: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     peak_handoff_observed: Arc<AtomicUsize>,
     handoff_pool_ref: Arc<Mutex<Option<Arc<Mutex<vf_serve::admission::HandoffPool>>>>>,
 }
@@ -627,7 +627,7 @@ struct MockMossRun {
     steps_left: u8,
     handoff_only: bool,
     frame_bytes: usize,
-    on_step: Option<Arc<dyn Fn() + Send + Sync>>,
+    can_advance: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     _staged_slot: Option<(WiredSlotId, Arc<WiredLimitArbiter<RecordingLimitBackend>>)>,
 }
 
@@ -652,8 +652,8 @@ impl ImageRun for MockMossRun {
     }
 
     fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
-        if let Some(cb) = &self.on_step {
-            cb();
+        if self.can_advance.as_ref().is_some_and(|ready| !ready()) {
+            return Ok(None);
         }
         if self.steps_left > 1 {
             self.steps_left -= 1;
@@ -719,7 +719,7 @@ impl ImageEngineBackend for MockImageBackend {
                 } else {
                     self.handoff_frame_bytes
                 };
-                let on_step = self.on_gen_step.clone();
+                let can_advance = self.can_advance_gen.clone();
                 let prompt_tokens: Vec<u32> = prompt.bytes().map(u32::from).collect();
                 let resolved_model = if model.is_empty() {
                     self.moss_id.clone()
@@ -781,7 +781,7 @@ impl ImageEngineBackend for MockImageBackend {
                             steps_left: steps,
                             handoff_only,
                             frame_bytes: actual_frame_bytes,
-                            on_step,
+                            can_advance,
                             _staged_slot: staged_slot,
                         }))
                     }),
@@ -922,7 +922,7 @@ async fn scenario_1_cross_modal_llm_moss_l1_l2_mutual_eviction() {
         handoff_frame_bytes: 4 * MIB,
         fail_upscale: Arc::new(AtomicBool::new(false)),
         gen_steps_before_done: 1,
-        on_gen_step: None,
+        can_advance_gen: None,
         peak_handoff_observed: Arc::new(AtomicUsize::new(0)),
         handoff_pool_ref: Arc::new(Mutex::new(None)),
     });
@@ -1055,27 +1055,28 @@ async fn scenario_1_cross_modal_llm_moss_l1_l2_mutual_eviction() {
         .await
         .unwrap();
     assert!(matches!(up_load["state"].as_str(), Some("loading" | "loaded")));
-    for _ in 0..40 {
-        if up_load["state"] == "loaded" {
-            break;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while up_load["state"] != "loaded" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let models: Value = client
+                .get(format!("{base}/v1/models"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            up_load = models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == "upscaler-x4")
+                .unwrap()
+                .clone();
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let models: Value = client
-            .get(format!("{base}/v1/models"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        up_load = models["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["id"] == "upscaler-x4")
-            .unwrap()
-            .clone();
-    }
+    })
+    .await
+    .expect("upscaler must finish loading");
     assert_eq!(up_load["state"], "loaded");
     assert_eq!(up_load["kind"], "upscale");
     assert_eq!(up_load["resident_wired_bytes"], 2 * GIB);
@@ -1258,7 +1259,7 @@ async fn scenario_2_resident_dit_vs_staged_streaming_auto_selection() {
         handoff_frame_bytes: 0,
         fail_upscale: Arc::new(AtomicBool::new(false)),
         gen_steps_before_done: 2,
-        on_gen_step: None,
+        can_advance_gen: None,
         peak_handoff_observed: Arc::new(AtomicUsize::new(0)),
         handoff_pool_ref: Arc::new(Mutex::new(None)),
     });
@@ -1575,7 +1576,7 @@ async fn scenario_4_concurrent_gen_to_upscale_handoff_no_deadlock() {
         handoff_frame_bytes: 16 * MIB,
         fail_upscale: fail_upscale.clone(),
         gen_steps_before_done: 3,
-        on_gen_step: None,
+        can_advance_gen: None,
         peak_handoff_observed: peak_handoff_observed.clone(),
         handoff_pool_ref: handoff_pool_ref.clone(),
     });
@@ -1795,7 +1796,7 @@ fn write_min_tokenizer(path: &std::path::Path) {
     .unwrap();
 }
 
-/// 5. `[P0-2]` StagedStreaming MOSS under an active busy LLM must trigger directed draining
+/// StagedStreaming MOSS under an active busy LLM must trigger directed draining
 /// after aging, stay latched while awaiting headroom, and preempt bystander LLM waiters.
 #[test]
 fn scenario_5_staged_moss_anti_starvation_under_busy_64g_llm() {
@@ -1935,7 +1936,7 @@ fn scenario_5_staged_moss_anti_starvation_under_busy_64g_llm() {
     )));
 }
 
-/// 6. `[P0-3, P1-2]` Verify `ModelKind::Image` reports `l1_reclaimable_bytes == 0`, includes
+/// Verify `ModelKind::Image` reports `l1_reclaimable_bytes == 0`, includes
 /// `text_encoder` bytes in peak estimation, never triggers phantom L1 eviction on empty
 /// `MossCondCache`, and rejects oversized `StagedStreaming` models on `POST /load`.
 #[tokio::test]
@@ -2134,7 +2135,7 @@ async fn scenario_6_image_l1_zero_fallback_and_oversized_staged_load_rejects() {
     drop(app);
 }
 
-/// 7. `[P0-4, P1-1]` Verify `/vf/v1/image-jobs` synchronously rejects `queue_full`,
+/// Verify `/vf/v1/image-jobs` synchronously rejects `queue_full`,
 /// `model_too_large`, `request_too_large_for_model`, and `pinned_budget_exceeded` before DB
 /// persistence or returning 202, and verify conservative static & runtime `HandoffPool` bounds.
 #[tokio::test]
@@ -2145,7 +2146,7 @@ async fn scenario_7_async_image_jobs_sync_rejection_and_handoff_bounds() {
     fs::write(&enc, b"e").unwrap();
     write_min_tokenizer(&tok);
 
-    // Build real NativeImages catalog to test `[P1-1]` conservative multi-stage handoff sizing.
+    // Build real NativeImages catalog to test conservative multi-stage handoff sizing.
     let tfm = dir.path().join("tfm.safetensors");
     let vae = dir.path().join("vae.safetensors");
     fs::write(&tfm, b"t").unwrap();
@@ -2293,10 +2294,9 @@ async fn scenario_7_async_image_jobs_sync_rejection_and_handoff_bounds() {
         moss_encode_calls: Arc::new(AtomicUsize::new(0)),
         moss_load_count: Arc::new(AtomicUsize::new(0)),
     });
-    // Use `max_queued = 1` + `max_active_lanes = 1` with cooperative yields so `j1` occupies
-    // the 1 active lane while `j2` stays queued (`queued_count == 1`) and `j3` hits `queue_full`.
-    let gate_hit = Arc::new(AtomicUsize::new(0));
-    let gate_hit_c = gate_hit.clone();
+    let first_step = Arc::new(tokio::sync::Notify::new());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
     let image_backend = Arc::new(MockImageBackend {
         moss_id: "moss-ok".into(),
         moss_lane_memory: Memory {
@@ -2310,10 +2310,16 @@ async fn scenario_7_async_image_jobs_sync_rejection_and_handoff_bounds() {
         },
         handoff_frame_bytes: 8 * MIB,
         fail_upscale: Arc::new(AtomicBool::new(false)),
-        gen_steps_before_done: 60,
-        on_gen_step: Some(Arc::new(move || {
-            gate_hit_c.fetch_add(1, Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(8));
+        gen_steps_before_done: 1,
+        can_advance_gen: Some(Arc::new({
+            let first_step = first_step.clone();
+            move || match released.lock().unwrap().try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    first_step.notify_one();
+                    false
+                }
+                _ => true,
+            }
         })),
         peak_handoff_observed: Arc::new(AtomicUsize::new(0)),
         handoff_pool_ref: Arc::new(Mutex::new(None)),
@@ -2404,13 +2410,9 @@ async fn scenario_7_async_image_jobs_sync_rejection_and_handoff_bounds() {
         .await
         .unwrap();
     assert_eq!(j1.status(), StatusCode::ACCEPTED);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while gate_hit.load(Ordering::Relaxed) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first_step.notified())
+        .await
+        .expect("the first image must hold the active lane");
     let j2 = client
         .post(format!("{base}/vf/v1/image-jobs"))
         .json(&json!({"model": "moss-ok", "prompt": "second", "size": "256x256"}))
@@ -2429,6 +2431,8 @@ async fn scenario_7_async_image_jobs_sync_rejection_and_handoff_bounds() {
         j3.json::<Value>().await.unwrap()["error"]["code"],
         "queue_full"
     );
+
+    drop(release);
 
     // Wait for j1/j2 to drain before checking runtime handoff overflow.
     for row_id in [
@@ -2486,7 +2490,7 @@ async fn scenario_7_async_image_jobs_sync_rejection_and_handoff_bounds() {
     drop(app);
 }
 
-/// 8. `[P1-3, P2-1]` Single-model (`!is_multi_model`) image residency charges `Shared.reserved.resident`
+/// Single-model (`!is_multi_model`) image residency charges `Shared.reserved.resident`
 /// without double-charging subsequent requests, and `NativeImages::sync_spec` propagates updates.
 #[tokio::test]
 async fn scenario_8_single_model_resident_accounting_and_spec_sync() {
@@ -2501,7 +2505,7 @@ async fn scenario_8_single_model_resident_accounting_and_spec_sync() {
     )
     .unwrap();
 
-    // Test `[P2-1]` live_specs updates via `NativeImages::sync_spec`.
+    // Test live_specs updates via `NativeImages::sync_spec`.
     let tfm = dir.path().join("tfm.safetensors");
     let enc = dir.path().join("enc.safetensors");
     let vae = dir.path().join("vae.safetensors");
@@ -2566,7 +2570,7 @@ async fn scenario_8_single_model_resident_accounting_and_spec_sync() {
     assert_eq!(dyn_stage.memory.wired, 24 * GIB);
     assert_eq!(dyn_stage.memory.peak, 33 * GIB);
 
-    // Test `[P1-3]` single-model resident accounting with real Upscaler + Text baseline.
+    // Test single-model resident accounting with real Upscaler + Text baseline.
     let mut upscale_models = BTreeMap::new();
     upscale_models.insert("upscaler".into(), weights_path);
     let single_images = Arc::new(NativeImages::load(None, upscale_models).unwrap());

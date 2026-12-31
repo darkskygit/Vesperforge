@@ -120,7 +120,6 @@ struct DenoiseOptions {
 
 enum class ProjectionMode {
     fp32,
-    bf16_d1c,
     bf16_fused,
 };
 

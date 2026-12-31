@@ -268,9 +268,7 @@ def check_moss_run(record, rows, seeds, profile, used_precision):
     for name in ("cfg", "shift"):
         if record.get(name) != float(flags[f"--{name}"]):
             raise ValueError(f"MOSS run did not use the planned {name}")
-    if (record.get("fast_cache_delta", False) is not None
-            or type(record.get("d1c_fp32_edge_steps")) is not int or record["d1c_fp32_edge_steps"] != 0
-            or record.get("loras")):
+    if record.get("loras"):
         raise ValueError("MOSS run enabled an approximation or adapter")
     precision = {"requested": flags["--precision"], "used": used_precision}
     if record.get("precision") != precision:

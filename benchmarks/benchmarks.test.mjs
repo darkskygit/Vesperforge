@@ -1043,8 +1043,10 @@ test("ingest checks evidence and scans decoded keys and values for private text"
       assert.throws(() => checkPublicData({ [denied]: "safe" }, "fixture"), /private or internal/);
     }
     assert.doesNotThrow(() => checkPublicData({ safe: ["acme public", "codename-xxxx"] }, "fixture"));
-    process.env.VF_BENCH_DENY = "[unclosed";
-    assert.throws(() => checkPublicData({ safe: ["ok"] }, "fixture"), /VF_BENCH_DENY/);
+    process.env.VF_BENCH_DENY = "valid\r\n\r\n[unclosed";
+    assert.throws(() => checkPublicData({ safe: ["ok"] }, "fixture"), {
+      message: "Invalid VF_BENCH_DENY regex on line 3",
+    });
   } finally {
     if (previousDeny === undefined) delete process.env.VF_BENCH_DENY;
     else process.env.VF_BENCH_DENY = previousDeny;

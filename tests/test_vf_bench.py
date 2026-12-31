@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import traceback
 import unittest
 from unittest import mock
 from urllib.parse import urlsplit
@@ -156,7 +157,7 @@ def moss_run(**fields):
 def moss_record(**fields):
     return {
         "model": "moss-image", "width": 1024, "height": 1024, "steps": 50, "seconds": 23.5, "sampler": "euler",
-        "cfg": 3.0, "shift": 5.0, "d1c_fp32_edge_steps": 0, "fast_cache_delta": None,
+        "cfg": 3.0, "shift": 5.0,
         "precision": {"requested": "auto", "used": "auto"},
     } | fields
 
@@ -1120,9 +1121,6 @@ class RunnerTests(unittest.TestCase):
                "planned model, size and steps") for tier, steps in (("fast", 30), ("veryfast", 15))),
             *((f"{tier} at 50 Euler steps", {"precision": {"requested": tier, "used": "auto"}}, "planned precision")
               for tier in ("fast", "veryfast")),
-            ("cache delta", {"fast_cache_delta": 0.1}, "approximation or adapter"),
-            ("missing cache delta", {"fast_cache_delta": ...}, "approximation or adapter"),
-            ("edge steps", {"d1c_fp32_edge_steps": 2}, "approximation or adapter"),
             ("adapter", {"loras": [{"path": "example.safetensors"}]}, "approximation or adapter"),
             ("duration", {"seconds": 0}, "invalid duration"),
         )
@@ -1976,9 +1974,10 @@ class HostAndArchiveTests(unittest.TestCase):
                     with self.subTest(denied=denied), self.assertRaises(ValueError):
                         receipt.check_public(json.loads(json.dumps(payload)))
             receipt.check_public(["acme public", "codename-xxxx"])
-            os.environ["VF_BENCH_DENY"] = "[unclosed"
-            with self.assertRaisesRegex(ValueError, "VF_BENCH_DENY"):
+            os.environ["VF_BENCH_DENY"] = "valid\r\n\r\n[unclosed"
+            with self.assertRaisesRegex(ValueError, r"^Invalid VF_BENCH_DENY regex on line 3$") as err:
                 receipt.check_public(["ok"])
+            self.assertNotIn("[unclosed", "".join(traceback.format_exception(err.exception)))
         finally:
             if previous_deny is None:
                 os.environ.pop("VF_BENCH_DENY", None)

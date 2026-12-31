@@ -2,7 +2,6 @@
 #include "moss_dit.hpp"
 #include "image_projection.hpp"
 #include "metal_kernel.hpp"
-#include "moss_cache.hpp"
 #include "moss_norm_residual.hpp"
 #include "pinned_fd_reader.hpp"
 #include "row_contiguous.hpp"
@@ -2108,61 +2107,6 @@ DitStepOutput finish_dit_step(
     return out;
 }
 
-Array run_predicted_residual_step(
-    const Weights& w,
-    const DitConfig& cfg,
-    int pixels,
-    const DenoiseOptions& options,
-    const Array& latent,
-    float sigma,
-    float next_sigma,
-    float guidance,
-    bool paired,
-    const Array& predicted_pos,
-    const Array* predicted_neg,
-    bool dump_step0,
-    std::optional<Array>* flow_cond_0,
-    std::optional<Array>* flow_uncond_0) {
-    const auto dtype = predicted_pos.dtype();
-    const auto m = compute_modulation(w, sigma, dtype, cfg);
-    const auto image = image_projection(w, latent, pixels, dtype, cfg);
-    if (!paired) {
-        const auto flow_cond = mx::astype(
-            mx::reshape(output_projection(w, cfg, image + predicted_pos, m, options), latent.shape()),
-            mx::float32);
-        Array flow = flow_cond;
-        if (predicted_neg) {
-            const auto flow_uncond = mx::astype(
-                mx::reshape(output_projection(w, cfg, image + *predicted_neg, m, options), latent.shape()),
-                mx::float32);
-            flow = flow_uncond + guidance * (flow_cond - flow_uncond);
-            if (dump_step0 && flow_uncond_0) {
-                flow_uncond_0->emplace(mx::transpose(flow_uncond, {0, 3, 1, 2}));
-            }
-        }
-        if (dump_step0 && flow_cond_0) {
-            flow_cond_0->emplace(mx::transpose(flow_cond, {0, 3, 1, 2}));
-        }
-        return latent + (next_sigma - sigma) * flow;
-    }
-    const auto images = mx::concatenate({image, image}, 0) + predicted_pos;
-    const auto flow_both = output_projection(w, cfg, images, m, options);
-    const auto flow_cond = mx::astype(mx::reshape(rows(flow_both, 0, pixels), latent.shape()), mx::float32);
-    const auto flow_uncond = mx::astype(
-        mx::reshape(rows(flow_both, pixels, 2 * pixels), latent.shape()),
-        mx::float32);
-    const auto flow = flow_uncond + guidance * (flow_cond - flow_uncond);
-    if (dump_step0) {
-        if (flow_cond_0) {
-            flow_cond_0->emplace(mx::transpose(flow_cond, {0, 3, 1, 2}));
-        }
-        if (flow_uncond_0) {
-            flow_uncond_0->emplace(mx::transpose(flow_uncond, {0, 3, 1, 2}));
-        }
-    }
-    return latent + (next_sigma - sigma) * flow;
-}
-
 Denoiser::Denoiser(const Weights& weights, const Array& encoded, int height, int width, DenoiseOptions options)
     : w_(weights), pixels_(height * width), options_(options), cos_(0.0f), sin_(0.0f), text_(0.0f) {
     const auto cfg = DitConfig::from_weights(w_);
@@ -2685,7 +2629,7 @@ void MossModel::compute_config() {
     supports_bf16_ = supports_bf16_projections_for_config(*dit_weights_, cfg_);
 }
 
-void MossModel::finalize_dit_weights(bool use_d1c, bool timing) {
+void MossModel::finalize_dit_weights(bool timing) {
     // Shallow-copy ref-counted mx::array handles into a local candidate map so any
     // failure (invalid env, prepare, split, or eval) leaves dit_weights_ untouched.
     auto next = clone_dit_weights(*dit_weights_);
@@ -2728,7 +2672,7 @@ void MossModel::finalize_dit_weights(bool use_d1c, bool timing) {
         supports_bf16 = false;
     }
     const bool bf16_fused = options_.bf16_fused && supports_bf16_fused_for_config(*next, cfg);
-    const bool exact_fp32 = precast_f32_ && !bf16_fused && !use_d1c && supports_bf16;
+    const bool exact_fp32 = precast_f32_ && !bf16_fused && supports_bf16;
     if (!online_convrot && has_streamable_moss_blocks(*next, cfg)) {
         const size_t act_bytes = stream_activation_bytes_ > 0
             ? stream_activation_bytes_
@@ -3126,11 +3070,7 @@ MossRun::MossRun(
     int height_lat,
     int width_lat,
     float guidance,
-    int skip_unconditional,
     bool paired,
-    bool use_d1c,
-    size_t fp32_edge_steps,
-    float cache_delta,
     bool record_dump,
     bool release_dit_on_finish,
     bool timing,
@@ -3143,14 +3083,8 @@ MossRun::MossRun(
       sigmas_(std::move(sigmas)),
       total_steps_(sigmas_.size() >= 2 ? sigmas_.size() - 1 : 0),
       guidance_(guidance),
-      skip_unconditional_(skip_unconditional),
       paired_cfg_(paired && negative_encoded != nullptr && !model.options().bound_high_resolution(pixels_)),
-      use_d1c_(use_d1c && !exact),
       use_bf16_fused_(model.options().bf16_fused && !exact),
-      fp32_edge_steps_(fp32_edge_steps),
-      cache_delta_(cache_delta),
-      cache_enabled_(use_d1c_ && cache_delta >= 0.0f
-                     && total_steps_ > cache_warmup_steps + cache_cooldown_steps),
       record_dump_(record_dump),
       release_dit_on_finish_(release_dit_on_finish),
       timing_(timing),
@@ -3194,48 +3128,6 @@ MossRun::~MossRun() {
         model_.release_exact_replay();
         holding_exact_replay_ = false;
     }
-}
-
-bool MossRun::residual_ready(size_t step) const {
-    return !residual_samples_.empty()
-        && may_predict(step, total_steps_, residual_samples_.size(), residual_samples_.front().step);
-}
-
-std::pair<Array, std::optional<Array>> MossRun::predict_residual(size_t step) const {
-    const auto& s0 = residual_samples_[0];
-    const auto& s1 = residual_samples_[1];
-    const auto& s2 = residual_samples_[2];
-    auto pos = extrapolate(*s0.pos, *s1.pos, *s2.pos, s0.step, s1.step, s2.step, step);
-    std::optional<Array> neg;
-    if (s0.neg) {
-        neg.emplace(extrapolate(*s0.neg, *s1.neg, *s2.neg, s0.step, s1.step, s2.step, step));
-    }
-    return {std::move(pos), std::move(neg)};
-}
-
-bool MossRun::residual_within_delta(const Array& pred_pos, const std::optional<Array>& pred_neg) const {
-    const auto& last = residual_samples_.front();
-    const auto within = [limit = cache_delta_](const Array& forecast, const Array& reference, int branches) {
-        const auto delta = mx::reshape(forecast - reference, {branches, -1});
-        const auto base = mx::reshape(reference, {branches, -1});
-        const auto relative = mx::sqrt(mx::mean(mx::square(delta), 1))
-            / mx::maximum(mx::sqrt(mx::mean(mx::square(base), 1)), Array(1e-6f));
-        return mx::all(relative <= limit).item<bool>();
-    };
-    return within(pred_pos, *last.pos, paired_cfg_ ? 2 : 1)
-        && (!pred_neg || within(*pred_neg, *last.neg, 1));
-}
-
-void MossRun::record_residual(size_t step, Array pos, std::optional<Array> neg) {
-    if (residual_samples_.size() == cache_samples) {
-        residual_samples_.pop_back();
-    }
-    if (neg) {
-        mx::eval(latent_, pos, *neg);
-    } else {
-        mx::eval(latent_, pos);
-    }
-    residual_samples_.insert(residual_samples_.begin(), ResidualSample{step, std::move(pos), std::move(neg)});
 }
 
 MossRunStepProgress MossRun::progress() const {
@@ -3306,27 +3198,18 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             run_stream_ = model_.dit_stream_snapshot();
         }
         const size_t i = step_index_;
-        const bool edge_ok = i >= fp32_edge_steps_ && total_steps_ - i > fp32_edge_steps_;
-        const bool d1c = use_d1c_ && edge_ok;
-        const bool bf16_fused_step = use_bf16_fused_ && edge_ok;
-        const ProjectionMode proj_mode = bf16_fused_step ? ProjectionMode::bf16_fused
-            : d1c ? ProjectionMode::bf16_d1c : ProjectionMode::fp32;
-        const bool collect = cache_enabled_ && d1c && i >= cache_warmup_steps - cache_samples
-            && total_steps_ - i > cache_cooldown_steps;
+        const bool bf16_fused_step = use_bf16_fused_;
+        const auto proj_mode = bf16_fused_step ? ProjectionMode::bf16_fused : ProjectionMode::fp32;
 
         auto trigger_stock_replay = [&]() {
             stock_replayed_ = true;
             use_bf16_fused_ = false;
-            use_d1c_ = false;
             step_index_ = 0;
             full_steps_ = 0;
-            cached_steps_ = 0;
-            probe_fallbacks_ = 0;
             bf16_steps_ = 0;
             ++nonfinite_fallbacks_;
             step_seconds_.clear();
             current_step_accum_seconds_ = 0.0;
-            residual_samples_.clear();
             sampler_.reset();
             flow_cond_0_.reset();
             flow_uncond_0_.reset();
@@ -3356,7 +3239,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 mx::eval(latent_);
                 run_weights_.reset();
                 run_stream_.reset();
-                residual_samples_.clear();
                 sampler_.reset();
                 release_exact_replay_hold();
                 pause_before_decode_ = false;
@@ -3398,107 +3280,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             const auto step_start = Clock::now();
             const float sigma = sigmas_[i];
             const float next_sigma = sigmas_[i + 1];
-            bool accepted = false;
-            if (collect && residual_ready(i)) {
-                auto [pred_pos, pred_neg] = predict_residual(i);
-                if (cache_delta_ < 0.0f || residual_within_delta(pred_pos, pred_neg)) {
-                    Array next(0.0f);
-                    if (sampler_.kind() == Sampler::euler) {
-                        next = run_predicted_residual_step(
-                            active_weights,
-                            model_.config(),
-                            pixels_,
-                            model_.options(),
-                            latent_,
-                            sigma,
-                            next_sigma,
-                            guidance_,
-                            paired_cfg_,
-                            pred_pos,
-                            pred_neg ? &*pred_neg : nullptr,
-                            record_dump_ && i == 0,
-                            &flow_cond_0_,
-                            &flow_uncond_0_);
-                    } else {
-                        const auto dtype = pred_pos.dtype();
-                        const auto m = compute_modulation(active_weights, sigma, dtype, model_.config());
-                        const auto image = image_projection(
-                            active_weights, latent_, pixels_, dtype, model_.config());
-                        Array flow(0.0f);
-                        if (!paired_cfg_) {
-                            const auto flow_cond = mx::astype(
-                                mx::reshape(
-                                    output_projection(
-                                        active_weights, model_.config(), image + pred_pos, m,
-                                        model_.options()),
-                                    latent_.shape()),
-                                mx::float32);
-                            flow = flow_cond;
-                            if (pred_neg) {
-                                const auto flow_uncond = mx::astype(
-                                    mx::reshape(
-                                        output_projection(
-                                            active_weights, model_.config(), image + *pred_neg, m,
-                                            model_.options()),
-                                        latent_.shape()),
-                                    mx::float32);
-                                flow = flow_uncond + guidance_ * (flow_cond - flow_uncond);
-                                if (record_dump_ && i == 0) {
-                                    flow_uncond_0_.emplace(mx::transpose(flow_uncond, {0, 3, 1, 2}));
-                                }
-                            }
-                            if (record_dump_ && i == 0) {
-                                flow_cond_0_.emplace(mx::transpose(flow_cond, {0, 3, 1, 2}));
-                            }
-                        } else {
-                            const auto images = mx::concatenate({image, image}, 0) + pred_pos;
-                            const auto flow_both = output_projection(
-                                active_weights, model_.config(), images, m, model_.options());
-                            const auto flow_cond = mx::astype(
-                                mx::reshape(rows(flow_both, 0, pixels_), latent_.shape()), mx::float32);
-                            const auto flow_uncond = mx::astype(
-                                mx::reshape(rows(flow_both, pixels_, 2 * pixels_), latent_.shape()),
-                                mx::float32);
-                            flow = flow_uncond + guidance_ * (flow_cond - flow_uncond);
-                            if (record_dump_ && i == 0) {
-                                flow_cond_0_.emplace(mx::transpose(flow_cond, {0, 3, 1, 2}));
-                                flow_uncond_0_.emplace(mx::transpose(flow_uncond, {0, 3, 1, 2}));
-                            }
-                        }
-                        sampler_.begin_step(i);
-                        next = sampler_.step(i, latent_, flow, sigma, next_sigma);
-                    }
-                    if (mx::all(mx::isfinite(next)).item<bool>()) {
-                        latent_ = std::move(next);
-                        sampler_.commit_step();
-                        if (sampler_.kind() == Sampler::unipc) {
-                            eval_moss_sampler_state(sampler_, latent_);
-                        }
-                        ++cached_steps_;
-                        accepted = true;
-                    } else {
-                        sampler_.rollback_step();
-                    }
-                }
-                probe_fallbacks_ += !accepted;
-            }
-            if (accepted) {
-                const double seconds = std::chrono::duration<double>(Clock::now() - step_start).count();
-                step_seconds_.push_back(seconds);
-                if (timing_) {
-                    std::fprintf(stderr, "moss_timing denoise_step %.9f\n", seconds);
-                }
-                std::fprintf(stderr, "MOSS step %zu/%zu\n", i + 1, total_steps_);
-                ++step_index_;
-                if (step_index_ == total_steps_) {
-                    if (!finalize_step_image()) {
-                        continue;
-                    }
-                    break;
-                }
-                continue;
-            }
-
             if (paired_cfg_) {
                 cursor_ = begin_dit_step(
                     active_weights,
@@ -3510,10 +3291,10 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     sigma,
                     next_sigma,
                     guidance_,
-                    skip_unconditional_,
+                    -1,
                     proj_mode,
                     true,
-                    collect,
+                    false,
                     record_dump_ && i == 0);
             } else {
                 cursor_ = begin_dit_step(
@@ -3529,7 +3310,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     -1,
                     proj_mode,
                     false,
-                    collect,
+                    false,
                     record_dump_ && i == 0);
             }
             current_step_accum_seconds_ = std::chrono::duration<double>(Clock::now() - step_start).count();
@@ -3573,10 +3354,10 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     sigmas_[i],
                     sigmas_[i + 1],
                     guidance_,
-                    skip_unconditional_,
+                    -1,
                     proj_mode,
                     false,
-                    collect,
+                    false,
                     false));
                 if (budget == 0) {
                     break;
@@ -3609,8 +3390,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
 
         const auto finish_start = Clock::now();
         Array candidate_latent(0.0f);
-        std::optional<Array> measured_residual;
-        std::optional<Array> neg_measured_residual;
         if (!paired_cfg_ && neg_cursor_) {
             const auto pos_output_rows = rows(cursor_.x, 0, pixels_);
             const auto neg_output_rows = rows(neg_cursor_->x, 0, pixels_);
@@ -3643,10 +3422,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 sampler_.begin_step(i);
                 candidate_latent = sampler_.step(i, latent_, flow, sigmas_[i], sigmas_[i + 1]);
             }
-            if (collect) {
-                measured_residual.emplace(pos_output_rows - cursor_.image);
-                neg_measured_residual.emplace(neg_output_rows - neg_cursor_->image);
-            }
             neg_cursor_.reset();
         } else if (sampler_.kind() == Sampler::euler) {
             DitStepOutput out = finish_dit_step(
@@ -3663,14 +3438,10 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 flow_uncond_0_ = std::move(out.flow_uncond_0);
             }
             candidate_latent = std::move(out.next_latent);
-            measured_residual = std::move(out.measured_residual);
         } else {
             Array flow(0.0f);
             if (!cursor_.paired) {
                 const auto output = rows(cursor_.x, 0, pixels_);
-                if (cursor_.record_residual) {
-                    measured_residual.emplace(output - cursor_.image);
-                }
                 const auto flow_raw = mx::reshape(
                     output_projection(
                         active_weights, model_.config(), output, *cursor_.mod,
@@ -3693,9 +3464,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 const auto images = mx::concatenate(
                     {rows(cursor_.x, 0, pixels_), rows(cursor_.x, cursor_.split, cursor_.split + pixels_)},
                     0);
-                if (cursor_.record_residual) {
-                    measured_residual.emplace(images - mx::concatenate({cursor_.image, cursor_.image}, 0));
-                }
                 const auto flow_both = output_projection(
                     active_weights, model_.config(), images, *cursor_.mod, model_.options());
                 const auto flow_cond = mx::astype(
@@ -3725,19 +3493,14 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
         mixed_ever_used_ = mixed_ever_used_ || bf16_fused_step;
         latent_ = std::move(candidate_latent);
         sampler_.commit_step();
-        if (collect && measured_residual) {
-            record_residual(i, std::move(*measured_residual), std::move(neg_measured_residual));
-            if (sampler_.kind() == Sampler::unipc) {
-                eval_moss_sampler_state(sampler_, latent_);
-            }
-        } else if (sampler_.kind() == Sampler::unipc) {
+        if (sampler_.kind() == Sampler::unipc) {
             eval_moss_sampler_state(sampler_, latent_);
         } else if (!bf16_fused_step) {
             mx::eval(latent_);
         }
 
         ++full_steps_;
-        bf16_steps_ += (bf16_fused_step || d1c);
+        bf16_steps_ += bf16_fused_step;
         current_step_accum_seconds_ += std::chrono::duration<double>(Clock::now() - finish_start).count();
         step_seconds_.push_back(current_step_accum_seconds_);
         if (timing_) {

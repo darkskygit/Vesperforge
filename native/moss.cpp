@@ -1,7 +1,6 @@
 #include "image_projection.hpp"
 #include "stream_sync.hpp"
 #include "moss.hpp"
-#include "moss_cache.hpp"
 #include "moss_dit.hpp"
 #include "pinned_fd_reader.hpp"
 
@@ -78,12 +77,8 @@ struct Request {
     int32_t width;
     int32_t height;
     float guidance;
-    int32_t skip_unconditional;
     DenoiseRoute route;
     Precision precision;
-    size_t fp32_edge_steps;
-    float cache_delta;
-    bool experimental_d1c;
     Sampler sampler;
 };
 
@@ -97,9 +92,6 @@ struct EncodedConditioning {
 struct NativeMossModelHandle {
     MossModel model;
     bool paired;
-    bool use_d1c;
-    size_t fp32_edge_steps;
-    float cache_delta;
     bool timing;
 };
 
@@ -262,16 +254,10 @@ struct ResolvedRouteConfig {
     DenoiseOptions options;
     bool paired = false;
     bool precast_f32 = false;
-    bool use_d1c = false;
     bool timing = false;
 };
 
-ResolvedRouteConfig resolve_route_config(
-    DenoiseRoute route,
-    Precision precision,
-    bool experimental_d1c,
-    size_t fp32_edge_steps,
-    size_t steps) {
+ResolvedRouteConfig resolve_route_config(DenoiseRoute route, Precision precision) {
     ResolvedRouteConfig res;
     res.timing = enabled("VESPERFORGE_MOSS_TIMING");
     const bool env_sequential = enabled("VESPERFORGE_MOSS_SEQUENTIAL", false);
@@ -301,14 +287,9 @@ ResolvedRouteConfig resolve_route_config(
     if (route == DenoiseRoute::staged_environment) {
         res.precast_f32 = false;
     }
-    const bool explicit_precast = route == DenoiseRoute::paired_precast;
-    const size_t max_edge = steps > 0 ? (steps - 1) / 2 : 0;
-    const bool edge_ok = steps == 0 || fp32_edge_steps <= max_edge;
-    const bool allow_mixed = precision != Precision::exact && edge_ok;
-    res.use_d1c = experimental_d1c && precision != Precision::exact && !explicit_precast && edge_ok;
     // Force the stock FP32 block path for A/B with VESPERFORGE_MOSS_BF16_FUSED=0.
     const auto* bf16_fused = std::getenv("VESPERFORGE_MOSS_BF16_FUSED");
-    res.options.bf16_fused = allow_mixed && !res.use_d1c && fp32_edge_steps == 0
+    res.options.bf16_fused = precision != Precision::exact
         && (!bf16_fused || std::string_view(bf16_fused) != "0");
     return res;
 }
@@ -322,12 +303,9 @@ Receipt build_receipt(const MossRun& run, Precision requested_precision, double 
     receipt.steady_p95_seconds = run.steady_percentile(0.95);
     receipt.steady_p99_seconds = run.steady_percentile(0.99);
     receipt.full_steps = run.full_steps();
-    receipt.cached_steps = run.cached_steps();
-    receipt.probe_fallbacks = run.probe_fallbacks();
     receipt.bf16_steps = run.bf16_steps();
     receipt.nonfinite_fallbacks = run.nonfinite_fallbacks();
-    const bool used_fast = receipt.cached_steps > 0
-        || (requested_precision == Precision::fast && receipt.bf16_steps > 0);
+    const bool used_fast = requested_precision == Precision::fast && receipt.bf16_steps > 0;
     const bool used_auto = receipt.bf16_steps > 0;
     receipt.precision_used = used_fast ? Precision::fast
         : used_auto ? Precision::auto_ : Precision::exact;
@@ -348,7 +326,7 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
     using Clock = std::chrono::steady_clock;
     const auto steps = r.sigma_count - 1;
     const auto sampler = sampler_from_raw(static_cast<int32_t>(r.sampler));
-    auto cfg = resolve_route_config(r.route, r.precision, r.experimental_d1c, r.fp32_edge_steps, steps);
+    auto cfg = resolve_route_config(r.route, r.precision);
     const auto report_seconds = [timing = cfg.timing](const char* stage, Clock::time_point start) {
         if (timing) {
             const std::chrono::duration<double> elapsed = Clock::now() - start;
@@ -482,8 +460,7 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
             }
             const bool supports_bf16_fused = supports_bf16_fused_for_config(dit_weights, dit_cfg);
             cfg.options.bf16_fused = cfg.options.bf16_fused && supports_bf16_fused;
-            cfg.use_d1c = cfg.use_d1c && supports_bf16;
-            const bool precast_block_f32 = cfg.precast_f32 && !cfg.options.bf16_fused && !cfg.use_d1c
+            const bool precast_block_f32 = cfg.precast_f32 && !cfg.options.bf16_fused
                 && supports_bf16;
             const int pos_len = positive.shape(0);
             const int neg_len = (r.guidance != 1.0f && negative.ndim() >= 1) ? negative.shape(0) : 0;
@@ -534,11 +511,7 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
             h,
             width,
             r.guidance,
-            r.skip_unconditional,
             cfg.paired,
-            cfg.use_d1c,
-            r.fp32_edge_steps,
-            r.cache_delta,
             output.dump != nullptr,
             r.output_count == 1,
             cfg.timing,
@@ -598,9 +571,6 @@ extern "C" int vf_moss_model_create_empty(
     const char* vae_path,
     int32_t route_raw,
     int32_t precision_raw,
-    bool experimental_d1c,
-    size_t fp32_edge_steps,
-    float cache_delta,
     bool header_online_convrot,
     void** out_model,
     char* error,
@@ -611,15 +581,12 @@ extern "C" int vf_moss_model_create_empty(
         vf::set_default_device(mx::Device::gpu);
         const auto route = static_cast<DenoiseRoute>(route_raw);
         const auto precision = static_cast<Precision>(precision_raw);
-        auto cfg = resolve_route_config(route, precision, experimental_d1c, fp32_edge_steps, 50);
+        auto cfg = resolve_route_config(route, precision);
         std::optional<vf::Weights> vae_weights;
         std::string vae_str = vae_path ? std::string(vae_path) : std::string{};
         auto handle = std::make_unique<NativeMossModelHandle>(NativeMossModelHandle{
             MossModel(std::move(vae_weights), std::move(vae_str), cfg.options, cfg.precast_f32),
             cfg.paired,
-            cfg.use_d1c,
-            fp32_edge_steps,
-            cache_delta,
             cfg.timing,
         });
         if (header_online_convrot) {
@@ -712,7 +679,6 @@ extern "C" int vf_moss_model_finalize(
     void* model,
     bool* out_precast_f32,
     bool* out_supports_bf16,
-    bool* out_use_d1c,
     bool* out_paired,
     char* error,
     size_t capacity) noexcept {
@@ -721,13 +687,10 @@ extern "C" int vf_moss_model_finalize(
         using namespace vf::moss;
         auto* h = static_cast<NativeMossModelHandle*>(model);
         h->model.compute_config();
-        const bool pre_supports_bf16 = h->model.supports_bf16();
-        h->use_d1c = h->use_d1c && pre_supports_bf16;
-        h->model.finalize_dit_weights(h->use_d1c, h->timing);
+        h->model.finalize_dit_weights(h->timing);
         mx::clear_cache();
         if (out_precast_f32) *out_precast_f32 = h->model.resident_block_fp32();
         if (out_supports_bf16) *out_supports_bf16 = h->model.supports_bf16();
-        if (out_use_d1c) *out_use_d1c = h->use_d1c;
         if (out_paired) *out_paired = h->paired;
         return 0;
     } catch (const std::exception& e) {
@@ -1100,10 +1063,7 @@ extern "C" int vf_moss_run_create(
     int32_t width,
     int32_t height,
     float guidance,
-    int32_t skip_unconditional,
     int32_t requested_precision,
-    size_t fp32_edge_steps,
-    float cache_delta,
     bool record_dump,
     bool release_dit_on_finish,
     int32_t sampler_raw,
@@ -1134,11 +1094,7 @@ extern "C" int vf_moss_run_create(
                 h,
                 w,
                 guidance,
-                skip_unconditional,
                 mh->paired,
-                mh->use_d1c,
-                fp32_edge_steps,
-                cache_delta,
                 record_dump,
                 release_dit_on_finish,
                 mh->timing,

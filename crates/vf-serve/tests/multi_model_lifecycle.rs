@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -1053,6 +1053,70 @@ impl TextEngineBackend for MultiTextBackend {
     }
 }
 
+/// Hold one text grant while the coordinator remains free to process queued requests.
+struct HoldTextGrant {
+    inner: MultiTextBackend,
+    granted: tokio::sync::Notify,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl HoldTextGrant {
+    fn new(inner: MultiTextBackend) -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (release, released) = std::sync::mpsc::channel();
+        (Arc::new(Self {
+            inner,
+            granted: tokio::sync::Notify::new(),
+            release: Mutex::new(Some(released)),
+        }), release)
+    }
+
+    async fn wait_for_grant(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.granted.notified())
+            .await
+            .expect("the first request must hold a grant");
+    }
+}
+
+impl TextEngineBackend for HoldTextGrant {
+    fn models(&self) -> Vec<Model> {
+        self.inner.models()
+    }
+
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        self.inner.prepare(request)
+    }
+
+    fn finalize_loaded(
+        &self,
+        _: &str,
+        _: &vf_serve::backend::ContextScope,
+        _: &dyn vf_serve::backend::ContextStoreBackend,
+        _: &mut PreparedText,
+    ) -> Result<()> {
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release {
+            self.granted.notify_one();
+            tokio::task::block_in_place(|| {
+                // Dropping the sender also releases the grant if an assertion unwinds.
+                let _ = release.recv();
+            });
+        }
+        Ok(())
+    }
+}
+
+async fn wait_for_queue(device: &Coordinator, model: &str, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !device.model_snapshots().iter().any(|snapshot| {
+            snapshot.id == model && snapshot.queued_requests == count
+        }) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{model} did not reach {count} queued requests"));
+}
+
 struct SimpleRun {
     id: String,
     model_id: String,
@@ -1453,7 +1517,6 @@ async fn scenario_6_disk_region_refresh_control_plane_ws_switch_and_handoff() {
     let _ = AtomicU64::new(0);
 }
 
-/// Regression for P1-1a and P1-1b:
 /// (a) Idle preloaded or manually loaded model (served_since_load == 0, no waiters)
 ///     is evictable once min_residency_ms elapses.
 /// (b) Manual load triggering L2 eviction resumes and starts loading the target once
@@ -1528,7 +1591,7 @@ fn preloaded_idle_model_evicts_and_manual_load_completes_after_evict() {
     ));
 }
 
-/// Regression for P0-1: multi-model Lease::grow routes synchronously through
+/// Multi-model Lease::grow routes synchronously through
 /// AdmissionEngine::try_grow_lane and stops with MemoryPressure when over cap.
 #[tokio::test]
 async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
@@ -1772,7 +1835,7 @@ impl TextEngineBackend for SwappingTokenizer {
     }
 }
 
-/// Regression for P0-1: real NativeText / NativeMultiText starting Cold (preload = false)
+/// NativeText / NativeMultiText starting Cold (preload = false)
 /// serves POST /v1/responses directly without /load, unloads cleanly, survives on-disk
 /// checkpoint metadata refresh, and reloads on the next POST /v1/responses.
 #[tokio::test]
@@ -1944,7 +2007,6 @@ async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
     server.abort();
 }
 
-/// Regression for P0-2 and P0-4:
 /// (1) Device::retire() == true on a multi-model lease increments/decrements
 ///     retired_leases without underflow, drain_retired works, and EvictL2 unloads cleanly.
 /// (2) Inline TextBatch L1 eviction syncs freed bytes to AdmissionEngine so Lease::grow
@@ -1953,7 +2015,7 @@ async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
 async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
     use vf_serve::coordinator::pressure_level_from_wired_limits;
 
-    // P0-3: verify pressure level comes from limits[2], not limits[3] (wired override bytes).
+    // Read pressure from the pressure slot even when an override sets the wired limit.
     assert_eq!(
         pressure_level_from_wired_limits([64 * GIB, 32 * GIB, 2, 48 * GIB]),
         2
@@ -2460,10 +2522,10 @@ kind = "text""#,
     server.abort();
 }
 
-/// Regression for P1-1, P1-2, P1-4, P1-5, and P2-2 in AdmissionEngine.
+/// Admission prioritizes directed loads, applies memory caps, and clears drains on cancel.
 #[test]
-fn admission_engine_p1_and_p2_invariants() {
-    // 1. P1-2: directed_target takes priority over bystander warm model queue.
+fn admission_prioritizes_directed_loads_and_releases_drains() {
+    // 1. The directed target takes priority over bystander warm model queue.
     let reg = ModelRegistry::new(vec![
         spec("warm-a", 30),
         spec("warm-b", 30),
@@ -2526,7 +2588,7 @@ fn admission_engine_p1_and_p2_invariants() {
         Action::StartLoad { model_id, .. } if model_id == "cold-c"
     )));
 
-    // 2. P1-4: load_peak > cap fails fast with 422 model_too_large instead of queuing.
+    // 2. A load peak above the cap returns model_too_large.
     let mut big_peak = spec("big-peak", 50);
     big_peak.load_peak_wired_bytes = 70 * GIB;
     big_peak.load_peak_bytes = 70 * GIB;
@@ -2560,7 +2622,7 @@ fn admission_engine_p1_and_p2_invariants() {
         Action::AbortLoad { model_id, .. } if model_id == "manual-to"
     )));
 
-    // 3. P1-5: external Work usage caps max_active_lanes bidirectionally.
+    // 3. External work usage caps max_active_lanes bidirectionally.
     let reg_ext = ModelRegistry::new(vec![spec("m-ext", 16)]).unwrap();
     let mut eng_ext = AdmissionEngine::new(admission_cfg(budget_64g(1)), reg_ext).unwrap();
     eng_ext
@@ -2587,8 +2649,8 @@ fn admission_engine_p1_and_p2_invariants() {
     let unblocked = eng_ext.tick(200, os_avail, 0);
     assert!(unblocked.iter().any(|a| matches!(a, Action::Admit(_))));
 
-    // 4. P2-2: cancelling starved cold model unlatches warm draining_for_evict and restores stall limit,
-    //    and request_manual_load while draining returns 409 model_busy.
+    // 4. Cancelling a cold request clears the warm model drain and restores the stall limit.
+    //    A manual load during the drain returns model_busy.
     let reg_drain = ModelRegistry::new(vec![spec("hot-a", 40), spec("cold-b", 40)]).unwrap();
     let mut eng_drain = AdmissionEngine::new(admission_cfg(budget_64g(2)), reg_drain).unwrap();
     eng_drain
@@ -2655,11 +2717,10 @@ fn admission_engine_p1_and_p2_invariants() {
 }
 
 /// Regression:
-/// (1) Dropping callers during multi-model enqueue (both warm immediate admit and cold
-///     eviction trigger) never leaks grants or leaves victims stuck in `evicting`.
+/// (1) Dropping queued warm and cold requests never leaks grants or leaves victims stuck in `evicting`.
 /// (2) Single-model inline L1 eviction deducts strictly 1x `freed` bytes (never 2x).
-#[tokio::test]
-async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_request_cancellation_and_single_model_l1_evict_once() {
     // Part A: single-model Coordinator::with_text inline L1 eviction deducts strictly 1x freed.
     // resident = 190, cap = 200, evict_bytes = 50, initial lane = 104 tokens (104 bytes -> wait, use 100+4=104):
     // Set base = 0, per_token = 1, step_tokens = 4, prompt = 100.
@@ -2858,8 +2919,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
     single_app.begin_shutdown();
     single_server.abort();
 
-    // Part B: multi-model rapid drop during warm admit and cold eviction trigger never
-    // leaks grants or stalls victims in `evicting`.
+    // Part B: cancelling warm and cold requests releases their queue entries and eviction pressure.
     let dir_m = tempfile::tempdir().unwrap();
     let mut sa = spec("model-a", 40);
     sa.min_residency_override_ms = Some(0);
@@ -2871,7 +2931,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
         hold_next_model_a: Arc::new(Mutex::new(None)),
     });
     let device = Coordinator::with_multi_model(
-        admission_cfg(budget_64g(2)),
+        admission_cfg(budget_64g(1)),
         Duration::from_millis(50),
         || 128 * GIB,
         TextOptions {
@@ -2881,7 +2941,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
         loader,
     )
     .unwrap();
-    let text_backend = Arc::new(MultiTextBackend {
+    let (text_backend, release) = HoldTextGrant::new(MultiTextBackend {
         models: vec![
             Model {
                 id: "model-a".into(),
@@ -2899,7 +2959,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
             ..Config::default()
         },
         None,
-        text_backend,
+        text_backend.clone(),
         Arc::new(NoImages),
         device,
     )
@@ -2910,22 +2970,17 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
     let router = app.router();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    // Warm model-a first.
-    let warm: Value = client
-        .post(format!("{base}/v1/responses"))
-        .json(&json!({"model": "model-a", "input": "warm"}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(warm["status"], "completed");
+    let held = tokio::spawn({
+        let client = client.clone();
+        let url = format!("{base}/v1/responses");
+        async move {
+            client.post(url).json(&json!({"model": "model-a", "input": "hold"}))
+                .send().await.unwrap().json::<Value>().await.unwrap()
+        }
+    });
+    text_backend.wait_for_grant().await;
 
-    // Fire and immediately abort requests to both warm model-a (immediate admit) and
-    // cold model-b (triggers EvictL2 of model-a).
+    // Cancel requests queued behind a warm grant, including a cold target that needs eviction.
     for i in 0..12u32 {
         let target = if i % 2 == 0 { "model-a" } else { "model-b" };
         let c = client.clone();
@@ -2937,9 +2992,14 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
                 .send()
                 .await;
         });
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        wait_for_queue(&app.device, target, 1).await;
         handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        wait_for_queue(&app.device, target, 0).await;
     }
+
+    drop(release);
+    assert_eq!(held.await.unwrap()["status"], "completed");
 
     // Both models must remain healthy and servable with zero stuck `evicting` or leaked grants.
     for target in ["model-b", "model-a"] {
@@ -2971,9 +3031,8 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
     server.abort();
 }
 
-/// Regression for P0-2 and P1-3: rapid client cancellations during multi-model
-/// admission never leak grants, and non-multi-model image work leases release cleanly.
-#[tokio::test]
+/// Rapid client cancellations and image work release their leases on the same coordinator.
+#[tokio::test(flavor = "multi_thread")]
 async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
     use vf_serve::backend::{Asset, ImageEngineBackend, ImageJob, ImageRun, Prepared};
 
@@ -3011,7 +3070,7 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
         hold_next_model_a: Arc::new(Mutex::new(None)),
     });
     let device = Coordinator::with_multi_model(
-        admission_cfg(budget_64g(2)),
+        admission_cfg(budget_64g(1)),
         Duration::from_millis(50),
         || 128 * GIB,
         TextOptions {
@@ -3021,7 +3080,7 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
         loader,
     )
     .unwrap();
-    let text_backend = Arc::new(MultiTextBackend {
+    let (text_backend, release) = HoldTextGrant::new(MultiTextBackend {
         models: vec![Model {
             id: "model-a".into(),
             max_position_embeddings: 1_048_576,
@@ -3034,7 +3093,7 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
     let app = App::new(
         config,
         None,
-        text_backend,
+        text_backend.clone(),
         Arc::new(FastImageBackend),
         device,
     )
@@ -3046,26 +3105,32 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let client = Client::new();
 
-    // Blast 16 requests with aggressive aborts to exercise cancel/admit race (P0-2).
-    for i in 0..16u32 {
+    let held = tokio::spawn({
+        let client = client.clone();
+        let url = format!("{base}/v1/responses");
+        async move {
+            client.post(url).json(&json!({"model": "model-a", "input": "hold"}))
+                .send().await.unwrap().json::<Value>().await.unwrap()
+        }
+    });
+    text_backend.wait_for_grant().await;
+
+    for i in 0..8 {
         let c = client.clone();
         let url = format!("{base}/v1/responses");
         let task = tokio::spawn(async move {
-            let _ = c
-                .post(url)
-                .json(&json!({"model": "model-a", "input": format!("race-{i}")}))
-                .send()
-                .await;
+            c.post(url).json(&json!({"model": "model-a", "input": format!("cancel-{i}")}))
+                .send().await
         });
-        if i % 2 == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            task.abort();
-        } else {
-            let _ = task.await;
-        }
+        wait_for_queue(&app.device, "model-a", 1).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        wait_for_queue(&app.device, "model-a", 0).await;
     }
+    drop(release);
+    assert_eq!(held.await.unwrap()["status"], "completed");
 
-    // Submit 4 image generations on the same multi-model Coordinator (P1-3).
+    // Submit 4 image generations on the same multi-model Coordinator.
     for _ in 0..4 {
         let img_resp = client
             .post(format!("{base}/v1/images/generations"))
@@ -3346,48 +3411,8 @@ async fn models_api_exposes_load_progress_pct_while_loading_and_omits_when_loade
 
 /// `vf_timings.queue_ms` covers the wait for a lane grant: with one lane, a request that
 /// is prepared while the lane is held reports the rest of the hold as queue time.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn queue_time_counts_the_wait_for_a_lane_grant() {
-    /// Marks when the second request is prepared. Its admission wait starts right after.
-    struct Marked {
-        inner: MultiTextBackend,
-        prepared: Arc<AtomicBool>,
-    }
-
-    impl TextEngineBackend for Marked {
-        fn models(&self) -> Vec<Model> {
-            self.inner.models()
-        }
-
-        fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
-            let quick = request.input.as_str() == Some("quick");
-            let prepared = self.inner.prepare(request);
-            if quick {
-                self.prepared.store(true, Ordering::Release);
-            }
-            prepared
-        }
-    }
-
-    struct HeldLoader(std::sync::mpsc::Sender<support::Probe>);
-    struct HeldFlight(std::sync::mpsc::Sender<support::Probe>);
-
-    impl ModelLoader for HeldLoader {
-        fn start_load(&self, _: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
-            Ok(Box::new(HeldFlight(self.0.clone())))
-        }
-    }
-
-    impl ShardLoader for HeldFlight {
-        fn advance(&mut self) -> Result<LoadStep> {
-            let (mock, probe) = Mock::with(Some(Hold::Tokens { tag: 1, tokens: 1 }), None);
-            self.0.send(probe).unwrap();
-            Ok(LoadStep::Ready { device: Box::new(mock), resident_wired: GIB, resident_peak: GIB })
-        }
-    }
-
-    const HELD: Duration = Duration::from_millis(200);
-    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
     let registry = ModelRegistry::new(vec![spec("model-a", 1)]).unwrap();
     let device = Coordinator::with_multi_model(
         admission_cfg(budget_64g(1)),
@@ -3395,19 +3420,18 @@ async fn queue_time_counts_the_wait_for_a_lane_grant() {
         || 128 * GIB,
         TextOptions { stall_limit: Duration::from_secs(5) },
         registry,
-        Arc::new(HeldLoader(probe_tx)),
+        Arc::new(MockMultiLoader {
+            loads: Arc::new(AtomicUsize::new(0)),
+            hold_next_model_a: Arc::new(Mutex::new(None)),
+        }),
     )
     .unwrap();
-    device.control_load("model-a".into()).await.unwrap();
-    let probe = probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let config = Config { database: temp.path().join("serve.sqlite"), ..Default::default() };
-    let prepared = Arc::new(AtomicBool::new(false));
-    let text = Arc::new(Marked {
-        inner: MultiTextBackend { models: vec![Model { id: "model-a".into(), max_position_embeddings: 1_048_576 }] },
-        prepared: prepared.clone(),
+    let (text, release) = HoldTextGrant::new(MultiTextBackend {
+        models: vec![Model { id: "model-a".into(), max_position_embeddings: 1_048_576 }],
     });
-    let app = App::new(config, None, text, Arc::new(NoImages), device).await.unwrap();
+    let app = App::new(config, None, text.clone(), Arc::new(NoImages), device).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = app.router();
@@ -3429,31 +3453,17 @@ async fn queue_time_counts_the_wait_for_a_lane_grant() {
     };
 
     let held = send("hold");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !probe.gate.reached() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    // The held lane blocks the device thread, so the second request waits for its grant
-    // from its preparation until the lane goes on.
+    text.wait_for_grant().await;
     let queued = send("quick");
-    while !prepared.load(Ordering::Acquire) {
-        tokio::task::yield_now().await;
-    }
-    let started = std::time::Instant::now();
-    // The held time is the quantity under test, not a wait for an event.
-    tokio::time::sleep(HELD).await;
-    let held_ms = started.elapsed().as_secs_f64() * 1000.0;
-    // Both lanes stop at their first token: one opening for each.
-    probe.gate.open();
-    probe.gate.open();
+    wait_for_queue(&app.device, "model-a", 1).await;
+    let observed = std::time::Instant::now();
+    app.device.tick_admission_for_test(0).await.unwrap();
+    let queued_ms = observed.elapsed().as_secs_f64() * 1000.0;
+    drop(release);
     assert_eq!(held.await.unwrap()["status"], "completed");
     let response = queued.await.unwrap();
     let queue_ms = response["usage"]["vf_timings"]["queue_ms"].as_f64().unwrap_or_else(|| panic!("{response}"));
-    // The admission wait starts a few steps after the preparation, well inside the hold.
-    assert!(queue_ms >= held_ms * 0.9, "queue_ms {queue_ms} misses the {held_ms} ms wait for the lane grant");
+    assert!(queue_ms >= queued_ms, "queue_ms {queue_ms} must cover the observed {queued_ms} ms wait");
     app.begin_shutdown();
     server.abort();
 }

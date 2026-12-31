@@ -645,37 +645,43 @@ fn engram_hash_matches_reference_across_boundaries_and_chunks() {
 }
 
 #[test]
-fn checkpoint_header_and_tokenizer_reference_if_available() {
-    if let Some(path) = std::env::var_os("VF_DEEPSEEK41_HEADER_FIXTURE") {
-        let path = PathBuf::from(path);
-        let without_draft = DeepSeek41Manifest::inspect(&path, false).unwrap();
-        let with_draft = DeepSeek41Manifest::inspect(&path, true).unwrap();
-        assert_eq!(without_draft.resident_bytes(false), 215_197_128_128);
-        assert_eq!(without_draft.woa8_candidate_bytes(), 213_896_893_888);
-        assert_eq!(with_draft.resident_bytes(false), 223_244_614_472);
-        assert_eq!(without_draft.streamable_table_bytes().disk, 202_758_032_400);
-        assert_eq!(
-            without_draft
-                .adopted_files()
-                .iter()
-                .filter(|p| p.parent().unwrap().ends_with("engram"))
-                .count(),
-            2
-        );
-    }
-    if let Some(path) = std::env::var_os("VF_DEEPSEEK41_TOKENIZER_FIXTURE") {
-        let tokenizer = tokenizers::Tokenizer::from_file(path).unwrap();
-        let pieces = (0..VOCAB_SIZE as u32)
-            .map(|id| {
-                (
-                    id,
-                    tokenizer.id_to_token(id).unwrap(),
-                    tokenizer.decode(&[id], false).unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let hasher = DeepSeek41EngramHasher::from_tokenizer_pieces(&pieces).unwrap();
-        assert_eq!(hasher.token_map().len(), VOCAB_SIZE);
-        assert_eq!(hasher.token_map()[PAD_ID as usize], PAD_ID);
-    }
+#[ignore = "requires external weights"]
+fn checkpoint_header_matches_reference() {
+    let path = std::env::var_os("VF_DEEPSEEK41_HEADER_FIXTURE")
+        .expect("set VF_DEEPSEEK41_HEADER_FIXTURE to the checkpoint directory");
+    let path = PathBuf::from(path);
+    let without_draft = DeepSeek41Manifest::inspect(&path, false).unwrap();
+    let with_draft = DeepSeek41Manifest::inspect(&path, true).unwrap();
+    assert_eq!(without_draft.resident_bytes(false), 215_197_128_128);
+    assert_eq!(without_draft.woa8_candidate_bytes(), 213_896_893_888);
+    assert_eq!(with_draft.resident_bytes(false), 223_244_614_472);
+    assert_eq!(without_draft.streamable_table_bytes().disk, 202_758_032_400);
+    assert_eq!(
+        without_draft
+            .adopted_files()
+            .iter()
+            .filter(|p| p.parent().unwrap().ends_with("engram"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+#[ignore = "requires external weights"]
+fn checkpoint_tokenizer_matches_reference() {
+    let path = std::env::var_os("VF_DEEPSEEK41_TOKENIZER_FIXTURE")
+        .expect("set VF_DEEPSEEK41_TOKENIZER_FIXTURE to the tokenizer file");
+    let tokenizer = tokenizers::Tokenizer::from_file(path).unwrap();
+    let pieces = (0..VOCAB_SIZE as u32)
+        .map(|id| {
+            (
+                id,
+                tokenizer.id_to_token(id).unwrap(),
+                tokenizer.decode(&[id], false).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let hasher = DeepSeek41EngramHasher::from_tokenizer_pieces(&pieces).unwrap();
+    assert_eq!(hasher.token_map().len(), VOCAB_SIZE);
+    assert_eq!(hasher.token_map()[PAD_ID as usize], PAD_ID);
 }

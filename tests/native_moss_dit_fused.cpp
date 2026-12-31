@@ -604,7 +604,7 @@ bool test_convrot_w8a8_parity() {
             }
             staged_model.insert_pristine_tensor(name, bytes);
         }
-        staged_model.finalize_dit_weights(false, false);
+        staged_model.finalize_dit_weights(false);
         if (direct_model.supports_bf16() || staged_model.supports_bf16()) {
             std::fprintf(stderr, "FAIL convrot_models: expected supports_bf16 == false\n");
             return false;
@@ -618,8 +618,7 @@ bool test_convrot_w8a8_parity() {
 
         auto run_one_step = [&](MossModel& m, bool ref_mode) {
             ScopedW8A8Ref guard(ref_mode);
-            MossRun run(m, enc_pos, &enc_neg, noise, sigmas, 8, 7, 4.0f, -1, true,
-                        false, 0, -1.0f, false, false, false, Sampler::euler);
+            MossRun run(m, enc_pos, &enc_neg, noise, sigmas, 8, 7, 4.0f, true, false, false, false, Sampler::euler);
             // Advance all blocks of step 0 (2 layers) and stop before VAE decode.
             const auto prog = run.advance(num_layers);
             if (prog.current_step != 1 || prog.done) {
@@ -741,8 +740,7 @@ bool test_convrot_w8a8_parity() {
         const std::vector<float> sigmas = {1.0f, 0.5f, 0.0f};
         auto run_bf16_cond_step = [&](bool ref_mode) {
             ScopedW8A8Ref guard(ref_mode);
-            MossRun run(bf16_cond_model, enc_pos, &enc_neg, noise, sigmas, 5, 5, 4.0f, -1, true,
-                        false, 0, -1.0f, false, false, false, Sampler::euler);
+            MossRun run(bf16_cond_model, enc_pos, &enc_neg, noise, sigmas, 5, 5, 4.0f, true, false, false, false, Sampler::euler);
             const auto prog = run.advance(num_layers);
             if (prog.current_step != 1 || prog.done) {
                 throw std::runtime_error("unexpected BF16-cond MossRun step progress");
@@ -853,8 +851,7 @@ bool test_convrot_w8a8_parity() {
         const std::vector<float> sigmas = {1.0f, 0.5f, 0.0f};
 
         auto run_precast_step = [&](MossModel& m) {
-            MossRun run(m, enc_pos, &enc_neg, noise, sigmas, 5, 5, 4.0f, -1, true,
-                        false, 0, -1.0f, false, false, false, Sampler::euler);
+            MossRun run(m, enc_pos, &enc_neg, noise, sigmas, 5, 5, 4.0f, true, false, false, false, Sampler::euler);
             const auto prog = run.advance(num_layers);
             if (prog.current_step != 1 || prog.done) {
                 throw std::runtime_error("unexpected precast MossRun step progress");
@@ -1647,7 +1644,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
             }
             staged_bf16.insert_pristine_tensor(name, bytes);
         }
-        staged_bf16.finalize_dit_weights(false, false);
+        staged_bf16.finalize_dit_weights(false);
         if (!staged_bf16.options().bf16_fused || staged_bf16.resident_block_fp32() || staged_bf16.supports_bf16()) {
             return fail("convrot_bf16_fused staged model state");
         }
@@ -1664,8 +1661,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
         ScopedEnv vec4_qk("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
         ScopedEnv pair_attn("VESPERFORGE_MOSS_PAIRED_ATTENTION", "1");
 
-        MossRun run_bf16(direct_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
-                         false, 0, -1.0f, false, false, true, Sampler::euler, false);
+        MossRun run_bf16(direct_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, true, false, false, true, Sampler::euler, false);
         const uint64_t qk_before = moss_qk_norm_rope_vec4_dispatch_count();
         const auto prog_bf16 = run_bf16.advance(num_layers);
         const uint64_t qk_dispatches = moss_qk_norm_rope_vec4_dispatch_count() - qk_before;
@@ -1693,8 +1689,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
         }
 
         // Staged model must match direct model at 0-ULP.
-        MossRun run_staged(staged_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
-                           false, 0, -1.0f, false, false, false, Sampler::euler, false);
+        MossRun run_staged(staged_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, true, false, false, false, Sampler::euler, false);
         (void)run_staged.advance(num_layers);
         Array lat_staged = run_staged.latent();
         mx::eval(lat_staged);
@@ -1757,8 +1752,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
 
         // Exact run on the bf16_fused model and bf16_fused=false (VESPERFORGE_MOSS_BF16_FUSED=0) run
         // must both stay on the stock FP32 activation path with bf16_steps == 0 and 0-ULP parity.
-        MossRun run_fp32(direct_fp32, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
-                         false, 0, -1.0f, false, false, false, Sampler::euler, false);
+        MossRun run_fp32(direct_fp32, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, true, false, false, false, Sampler::euler, false);
         (void)run_fp32.advance(num_layers);
         Array lat_fp32 = run_fp32.latent();
         mx::eval(lat_fp32);
@@ -1766,8 +1760,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
             return fail("convrot_fp32_off bf16_steps == 0");
         }
 
-        MossRun run_exact(direct_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
-                          false, 0, -1.0f, false, false, false, Sampler::euler, true);
+        MossRun run_exact(direct_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, true, false, false, false, Sampler::euler, true);
         (void)run_exact.advance(num_layers);
         Array lat_exact = run_exact.latent();
         mx::eval(lat_exact);
@@ -1779,8 +1772,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
         // BF16 fused NAX path must match W8A8 FP32 reference accumulation at 0-ULP.
         {
             ScopedW8A8Ref ref_guard(true);
-            MossRun run_bf16_ref(direct_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
-                                 false, 0, -1.0f, false, false, false, Sampler::euler, false);
+            MossRun run_bf16_ref(direct_bf16, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, true, false, false, false, Sampler::euler, false);
             (void)run_bf16_ref.advance(num_layers);
             Array lat_bf16_ref = run_bf16_ref.latent();
             mx::eval(lat_bf16_ref);
@@ -1903,8 +1895,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
         const std::vector<float> sigmas = {1.0f, 0.5f, 0.0f};
 
         auto run_step = [&](MossModel& m) {
-            MossRun run(m, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
-                        false, 0, -1.0f, false, false, false, Sampler::euler, false);
+            MossRun run(m, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, true, false, false, false, Sampler::euler, false);
             (void)run.advance(num_layers);
             if (run.bf16_steps() != 1) {
                 throw std::runtime_error("online/offline convrot expected bf16_steps == 1");
@@ -1979,7 +1970,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
                     bytes.byte_len = contig.size() * sizeof(mx::bfloat16_t);
                     m.insert_pristine_tensor(name, bytes);
                 }
-                m.finalize_dit_weights(false, false);
+                m.finalize_dit_weights(false);
                 return m;
             };
 
@@ -2026,8 +2017,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
                 MossModel exact_ref = make_staged(dense_bf16, exact_opts);
                 Array lat_exact_ref(0.0f);
                 {
-                    MossRun r(exact_ref, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
-                              false, 0, -1.0f, false, false, false, Sampler::euler, true);
+                    MossRun r(exact_ref, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, true, false, false, false, Sampler::euler, true);
                     (void)r.advance(num_layers);
                     lat_exact_ref = r.latent();
                     mx::eval(lat_exact_ref);
@@ -2042,8 +2032,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
                 // Exact run on resident online_convrot model must request restore, purge .comfy_quant/.weight_scale,
                 // and match pure exact at 0-ULP.
                 {
-                    MossRun r_exact(resident, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
-                                    false, 0, -1.0f, false, false, false, Sampler::euler, true);
+                    MossRun r_exact(resident, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, true, false, false, false, Sampler::euler, true);
                     if (!r_exact.awaits_exact_weights()) {
                         return fail("exact run on online convrot resident must await exact weights");
                     }
@@ -2096,7 +2085,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
                         bytes.byte_len = contig.size() * sizeof(mx::bfloat16_t);
                         m.insert_pristine_tensor(name, bytes);
                     }
-                    m.finalize_dit_weights(false, false);
+                    m.finalize_dit_weights(false);
                     return m;
                 };
 
@@ -2149,8 +2138,7 @@ bool test_convrot_bf16_fused_and_online_quant() {
                     return false;
                 }
                 {
-                    MossRun r_exact(streamed, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, -1, true,
-                                    false, 0, -1.0f, false, false, false, Sampler::euler, true);
+                    MossRun r_exact(streamed, enc_pos, &enc_neg, noise, sigmas, 4, 4, 4.0f, true, false, false, false, Sampler::euler, true);
                     if (!r_exact.awaits_exact_weights()) {
                         return fail("exact run on streamed online convrot must await exact weights");
                     }

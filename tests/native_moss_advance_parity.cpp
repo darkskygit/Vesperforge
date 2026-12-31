@@ -302,7 +302,7 @@ bool test_advance_parity_case(
     // 2. Chunked MossRun::advance(max_blocks)
     MossModel model(std::move(dit), std::move(vae), "", opts, true, true);
     MossRun chunked_run(
-        model, pos, &neg, noise, sigmas, h_lat, w_lat, guidance, -1, paired, false, 0, -1.0f, false, false, false);
+        model, pos, &neg, noise, sigmas, h_lat, w_lat, guidance, paired, false, false, false);
     size_t yields = 0;
     while (true) {
         const auto prog = chunked_run.advance(max_blocks);
@@ -319,7 +319,7 @@ bool test_advance_parity_case(
 
     // 3. Full advance(SIZE_MAX) compatibility wrapper
     MossRun full_run(
-        model, pos, &neg, noise, sigmas, h_lat, w_lat, guidance, -1, paired, false, 0, -1.0f, false, false, false);
+        model, pos, &neg, noise, sigmas, h_lat, w_lat, guidance, paired, false, false, false);
     const auto full_prog = full_run.advance(std::numeric_limits<size_t>::max());
     if (!full_prog.done || !full_prog.vae_decoded) {
         std::fprintf(stderr, "%s full advance(SIZE_MAX) did not complete\n", name);
@@ -853,7 +853,7 @@ bool test_queued_decode_matches_immediate_and_drops_dit(const char* label, bool 
     };
     auto make_run = [&](MossModel& model, size_t i) {
         return std::make_unique<MossRun>(
-            model, pos, &neg, noises[i], sigmas, lat, lat, 3.0f, -1, true, false, 0, -1.0f, dump,
+            model, pos, &neg, noises[i], sigmas, lat, lat, 3.0f, true, dump,
             false, false);
     };
     constexpr size_t all = std::numeric_limits<size_t>::max();
@@ -951,7 +951,7 @@ bool test_queued_decode_replays_nonfinite_image() {
     };
     auto make_run = [&](MossModel& model) {
         return std::make_unique<MossRun>(
-            model, pos, nullptr, noise, sigmas, lat, lat, 1.0f, -1, false, false, 0, -1.0f, false,
+            model, pos, nullptr, noise, sigmas, lat, lat, 1.0f, false, false,
             true, false);
     };
     auto bad_vae = make_synthetic_vae_weights();
@@ -1023,8 +1023,7 @@ bool test_release_before_vae_decode() {
 
     {
         MossModel model(make_dit(), std::nullopt, "", opts, false, true);
-        MossRun run(model, pos, &neg, noise, sigmas, lat, lat, 3.0f, -1, true, false,
-                    0, -1.0f, false, true, false, Sampler::euler);
+        MossRun run(model, pos, &neg, noise, sigmas, lat, lat, 3.0f, true, false, true, false, Sampler::euler);
         bool decode_failed = false;
         try {
             run.advance(all);
@@ -1051,8 +1050,7 @@ bool test_release_before_vae_decode() {
 
     {
         MossModel complete(make_dit(), make_synthetic_vae_weights(), "", opts, false, true);
-        MossRun run(complete, pos, &neg, noise, sigmas, lat, lat, 3.0f, -1, true, false,
-                    0, -1.0f, false, true, false, Sampler::euler);
+        MossRun run(complete, pos, &neg, noise, sigmas, lat, lat, 3.0f, true, false, true, false, Sampler::euler);
         while (!run.advance(3).done) {}
         if (run.nonfinite_fallbacks() != 0 || !complete.dit_weights().tensors.empty()
             || complete.has_exact_dit_weights()) {
@@ -1130,10 +1128,8 @@ struct GenerateFixture {
         request.width = 64;
         request.height = 64;
         request.guidance = 3.0f;
-        request.skip_unconditional = -1;
         request.route = DenoiseRoute::environment;
         request.precision = precision;
-        request.cache_delta = -1.0f;
         request.sampler = Sampler::euler;
         if (budget) {
             try {
@@ -1258,8 +1254,7 @@ bool test_generate_queue_respects_paused_budget() {
         DenoiseOptions options{true, true, true};
         options.bf16_fused = true;
         MossModel model(load(fixture.dit), std::nullopt, fixture.vae, options, false, true);
-        MossRun run(model, dump.at("positive"), &dump.at("negative"), dump.at("noise"), fixture.sigmas, 4, 4, 3.0f, -1,
-                    true, false, 0, -1.0f, false, false, false);
+        MossRun run(model, dump.at("positive"), &dump.at("negative"), dump.at("noise"), fixture.sigmas, 4, 4, 3.0f, true, false, false, false);
         paused = run.paused_bytes(false);
     }
 

@@ -468,10 +468,10 @@ bool test_prequant_convrot_stream_parity(const std::filesystem::path& dir) {
         const std::vector<float> sigmas{1.0f, 0.5f, 0.0f};
         MossRun full_run(
             full_model, pos_enc, &neg_enc, noise, sigmas, h_lat, w_lat,
-            3.5f, -1, true, false, 0, -1.0f, false, false, false, Sampler::euler, true);
+            3.5f, true, false, false, false, Sampler::euler, true);
         MossRun stream_run(
             stream_model, pos_enc, &neg_enc, noise, sigmas, h_lat, w_lat,
-            3.5f, -1, true, false, 0, -1.0f, false, false, false, Sampler::euler, true);
+            3.5f, true, false, false, false, Sampler::euler, true);
         if (full_run.awaits_exact_weights() || stream_run.awaits_exact_weights()) {
             return fail("prequant exact replay must not stall awaiting exact weights");
         }
@@ -935,7 +935,7 @@ bool test_lazy_fd_and_weight_queries(const std::filesystem::path& dir) {
         full_model.load_lazy_dit_fd(fd, st_path.string());
         ::close(fd);
         full_model.compute_config();
-        full_model.finalize_dit_weights(false, false);
+        full_model.finalize_dit_weights(false);
     }
     if (full_model.resident_dit_layers() != num_layers) {
         return fail("full lazy fd model expected resident_dit_layers == num_layers");
@@ -949,7 +949,7 @@ bool test_lazy_fd_and_weight_queries(const std::filesystem::path& dir) {
         stream_model.load_lazy_dit_fd(fd, st_path.string());
         ::close(fd);
         stream_model.compute_config();
-        stream_model.finalize_dit_weights(false, false);
+        stream_model.finalize_dit_weights(false);
     }
     if (stream_model.resident_dit_layers() != 0 || !stream_model.dit_stream_snapshot()
         || !stream_model.dit_stream_snapshot()->active()) {
@@ -1034,10 +1034,10 @@ bool test_lazy_fd_and_weight_queries(const std::filesystem::path& dir) {
 
     MossRun full_run(
         full_model, pos_enc, &neg_enc, noise, sigmas, h_lat, w_lat,
-        3.5f, -1, true, false, 0, -1.0f, false, false, false, Sampler::euler, true);
+        3.5f, true, false, false, false, Sampler::euler, true);
     MossRun stream_run(
         stream_model, pos_enc, &neg_enc, noise, sigmas, h_lat, w_lat,
-        3.5f, -1, true, false, 0, -1.0f, false, false, false, Sampler::euler, true);
+        3.5f, true, false, false, false, Sampler::euler, true);
     full_run.pause_before_decode();
     stream_run.pause_before_decode();
     while (!full_run.awaits_decode()) {
@@ -1091,7 +1091,7 @@ bool test_lazy_fd_and_weight_queries(const std::filesystem::path& dir) {
         {
             ScopedEnv bad_env("VESPERFORGE_MOSS_RESIDENT_LAYERS", "not_a_number");
             try {
-                rollback_model.finalize_dit_weights(false, false);
+                rollback_model.finalize_dit_weights(false);
             } catch (const std::exception&) {
                 threw = true;
             }
@@ -1104,7 +1104,7 @@ bool test_lazy_fd_and_weight_queries(const std::filesystem::path& dir) {
         }
         {
             ScopedEnv good_env("VESPERFORGE_MOSS_RESIDENT_LAYERS", "0");
-            rollback_model.finalize_dit_weights(false, false);
+            rollback_model.finalize_dit_weights(false);
         }
         if (rollback_model.resident_dit_layers() != 0
             || !rollback_model.dit_stream_snapshot()

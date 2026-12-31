@@ -75,12 +75,8 @@ Auto-detects MOSS-Image, MiniMax-H3-Image, Anima and Krea 2 checkpoints from
   --moss-route ROUTE       Select sequential, paired or paired-precast (MOSS-Image)
   --precision MODE         MOSS-Image: exact, auto (default, 50 Euler steps), fast (30 UniPC steps) or
                            veryfast (15 UniPC steps, preview quality)
-  --experimental-d1c-bf16  Opt in to uncertified BF16 block projections (MOSS-Image)
-  --d1c-fp32-edge-steps N  Use FP32 projections for the first and last N steps (default: 0)
-  --fast-cache-delta N     Opt in to experimental Newton step cache when RMS delta <= N (fast only, keeps 50 Euler steps)
   --lora PATH[:SCALE]      Apply a SafeTensors LoRA adapter (MOSS-Image, Anima and Krea 2, repeatable)
   --lora-strict            Require valid LoRA adapters and fail on unknown/unsupported tensor keys
-  --skip-uncond-layer N    Skip one zero-based denoiser block in the negative pass (MOSS-Image)
   -f, --overwrite          Overwrite an existing --output file
   --no-metadata            Omit PNG iTXt generation metadata chunk
   --dry-run                Validate options and return token IDs plus the sigma schedule
@@ -132,15 +128,11 @@ struct Options {
     cfg: Option<f32>,
     shift: Option<f32>,
     seed: Option<u64>,
-    skip: Option<i32>,
     route: Option<DenoiseRoute>,
     precision: Option<ImagePrecision>,
     sampler: Option<CliSampler>,
     schedule: Option<FlowSchedule>,
     variant: Option<Krea2Variant>,
-    fp32_edge_steps: Option<usize>,
-    cache_delta: Option<f32>,
-    experimental_d1c: bool,
     overwrite: bool,
     no_metadata: bool,
     dry_run: bool,
@@ -538,7 +530,6 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
                     raw.parse()?
                 });
             }
-            "--skip-uncond-layer" => options.skip = Some(text()?.parse()?),
             "--moss-route" => {
                 options.route = Some(match text()?.as_str() {
                     "sequential" => DenoiseRoute::Sequential,
@@ -564,12 +555,6 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
                     Krea2Variant::parse(&text()?)
                         .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?,
                 );
-            }
-            "--d1c-fp32-edge-steps" => options.fp32_edge_steps = Some(text()?.parse()?),
-            "--fast-cache-delta" => options.cache_delta = Some(text()?.parse()?),
-            "--experimental-d1c-bf16" => {
-                no_value()?;
-                options.experimental_d1c = true;
             }
             "--sigmas" => options.sigmas_override = Some(parse_sigmas_arg(&text()?)?),
             "--lora" => options.loras.push(parse_lora_arg(&text()?)?),
@@ -816,11 +801,7 @@ fn validate_h3_options(options: &Options) -> Result<()> {
         ("--t5-tokenizer", options.t5_tokenizer.is_some()),
         ("--variant", options.variant.is_some()),
         ("--moss-route", options.route.is_some()),
-        ("--skip-uncond-layer", options.skip.is_some()),
         ("--dump", options.dump.is_some()),
-        ("--experimental-d1c-bf16", options.experimental_d1c),
-        ("--d1c-fp32-edge-steps", options.fp32_edge_steps.is_some()),
-        ("--fast-cache-delta", options.cache_delta.is_some()),
         ("--sigmas", options.sigmas_override.is_some()),
     ];
     for &(flag, present) in unsupported {
@@ -853,17 +834,9 @@ fn validate_moss_options(options: &Options) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the per-image settings. `fast` and `veryfast` fix the sampler and step count, while `exact`, `auto` and
-/// the experimental step cache accept explicit ones.
+/// Fast modes fix the sampler and step count. Exact and auto accept explicit settings.
 fn moss_plan(options: &Options) -> Result<ImagePlan> {
     let precision = options.precision.unwrap_or_default();
-    if options.cache_delta.is_some_and(|delta| {
-        !delta.is_finite() || delta < 0.0 || precision != ImagePrecision::Fast
-    }) {
-        return Err(
-            "--fast-cache-delta requires fast precision and a finite nonnegative value".into(),
-        );
-    }
     let sampler = match options.sampler {
         Some(CliSampler::Euler) => Some(MossSampler::Euler),
         Some(CliSampler::UniPc) => Some(MossSampler::UniPc),
@@ -873,9 +846,7 @@ fn moss_plan(options: &Options) -> Result<ImagePlan> {
         None => None,
     };
     let mut plan = ImagePlan::new(precision);
-    if options.cache_delta.is_some() {
-        plan = ImagePlan { precision, route: DenoisePrecision::Fast, ..ImagePlan::new(ImagePrecision::Auto) };
-    } else if matches!(precision, ImagePrecision::Fast | ImagePrecision::VeryFast) {
+    if matches!(precision, ImagePrecision::Fast | ImagePrecision::VeryFast) {
         for (flag, conflict) in [
             ("--steps", options.steps.is_some_and(|steps| steps != plan.steps)),
             ("--sampler", sampler.is_some_and(|sampler| sampler != plan.sampler)),
@@ -913,11 +884,7 @@ fn validate_anima_options(options: &Options) -> Result<()> {
         ("--queue", options.queue.is_some()),
         ("--variant", options.variant.is_some()),
         ("--moss-route", options.route.is_some()),
-        ("--skip-uncond-layer", options.skip.is_some()),
         ("--dump", options.dump.is_some()),
-        ("--experimental-d1c-bf16", options.experimental_d1c),
-        ("--d1c-fp32-edge-steps", options.fp32_edge_steps.is_some()),
-        ("--fast-cache-delta", options.cache_delta.is_some()),
         ("--sigmas", options.sigmas_override.is_some()),
     ];
     for &(flag, present) in unsupported {
@@ -939,11 +906,7 @@ fn validate_krea2_cli_options(options: &Options) -> Result<()> {
     let unsupported: &[(&str, bool)] = &[
         ("--queue", options.queue.is_some()),
         ("--moss-route", options.route.is_some()),
-        ("--skip-uncond-layer", options.skip.is_some()),
         ("--dump", options.dump.is_some()),
-        ("--experimental-d1c-bf16", options.experimental_d1c),
-        ("--d1c-fp32-edge-steps", options.fp32_edge_steps.is_some()),
-        ("--fast-cache-delta", options.cache_delta.is_some()),
         ("--sigmas", options.sigmas_override.is_some()),
         ("--t5-tokenizer", options.t5_tokenizer.is_some()),
         ("--schedule", options.schedule.is_some()),
@@ -1448,23 +1411,15 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let guidance = options.cfg.unwrap_or(3.0);
     let shift = options.shift.unwrap_or(MOSS_SHIFT);
     let seed = options.seed.unwrap_or(42);
-    let skip = options.skip.unwrap_or(-1);
-    let fp32_edge_steps = options.fp32_edge_steps.unwrap_or(0);
     validate_dimensions("MOSS-Image", width, height, 16, 4096)?;
     if plan.steps == 0 || !shift.is_finite() || shift <= 0.0 || !guidance.is_finite() || guidance < 0.0 {
         return Err("Require positive steps and shift and a finite nonnegative CFG".into());
     }
     let sigma_schedule = moss_sigmas(&options, plan, shift)?;
-    if !(-1..42).contains(&skip) {
-        return Err("The skipped block must be 0 to 41".into());
-    }
     warn_ignored_negative(&options, guidance);
     let denoise = DenoiseOptions {
         route: options.route.unwrap_or(DenoiseRoute::Environment),
         precision: plan.route,
-        fp32_edge_steps,
-        cache_delta: options.cache_delta,
-        experimental_d1c: options.experimental_d1c || options.cache_delta.is_some(),
     };
 
     let tokenizer_path = try_resolve_moss_tokenizer_path(options.tokenizer.clone(), root)
@@ -1511,10 +1466,8 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             "model": ImageModelKind::MossImage.as_str(),
             "positive_ids": positive, "negative_ids": negative, "sigmas": sigma_schedule,
             "width": width, "height": height, "cfg": guidance, "shift": shift, "seed": seed,
-            "skip_uncond_layer": options.skip,
             "precision": {"requested": plan.precision.as_str()},
             "sampler": plan.sampler.as_str(),
-            "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
         });
         if !options.loras.is_empty() {
             let target = match options.transformer.as_deref().filter(|p| p.is_file()) {
@@ -1573,7 +1526,6 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             height,
             seed: first.map_or(seed, |image| image.seed),
             guidance,
-            skip_unconditional: options.skip,
         };
         let followups: Vec<_> = queue[1..]
             .iter()
@@ -1636,7 +1588,6 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             "steps": plan.steps, "sigmas": sigma_schedule, "cfg": guidance, "shift": shift,
             "precision": {"requested": plan.precision.as_str(), "used": used},
             "sampler": plan.sampler.as_str(),
-            "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
         });
         if !options.loras.is_empty() {
             let target = TargetModel::from_header(&SafetensorsHeader::read(&transformer)?)?;
@@ -1664,7 +1615,6 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         height,
         seed,
         guidance,
-        skip_unconditional: options.skip,
     };
     let receipts = generate_with_options_and_loras(&input, &[], denoise, &options.loras)?;
     vesperforge::signal::check()?;
@@ -1693,7 +1643,6 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "width": width, "height": height, "steps": plan.steps, "sigmas": sigma_schedule, "cfg": guidance,
         "shift": shift, "noise": options.noise.as_deref().map(receipt_path), "dump": options.dump.as_deref().map(receipt_path),
         "sampler": plan.sampler.as_str(),
-        "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
     });
     if !options.loras.is_empty() {
         let target = TargetModel::from_header(&SafetensorsHeader::read(&transformer)?)?;
@@ -1808,41 +1757,6 @@ mod tests {
     }
 
     #[test]
-    fn default_auto_and_fast_do_not_enable_experimental_routes() {
-        let auto_opts = parse(["--prompt", "test", "--output", "a.png"].map(OsString::from))
-            .unwrap()
-            .unwrap();
-        assert_eq!(auto_opts.precision, None);
-        assert!(!auto_opts.experimental_d1c);
-        assert!(auto_opts.cache_delta.is_none());
-
-        let fast_opts = parse(
-            ["--prompt", "test", "--output", "a.png", "--precision", "fast"].map(OsString::from),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(fast_opts.precision, Some(ImagePrecision::Fast));
-        assert!(!fast_opts.experimental_d1c);
-        assert!(fast_opts.cache_delta.is_none());
-
-        let exp_opts = parse(
-            [
-                "--prompt",
-                "test",
-                "--output",
-                "a.png",
-                "--precision",
-                "auto",
-                "--experimental-d1c-bf16",
-            ]
-            .map(OsString::from),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(exp_opts.experimental_d1c);
-    }
-
-    #[test]
     fn moss_plan_resolves_each_precision_and_names_conflicting_flags() {
         let plan = |flags: &str| {
             let argv = ["--prompt", "test"].into_iter().chain(flags.split_whitespace());
@@ -1859,11 +1773,6 @@ mod tests {
             ("--precision fast", Tier::Fast, Route::Auto, MossSampler::UniPc, 30),
             ("--precision fast --steps 30 --sampler unipc", Tier::Fast, Route::Auto, MossSampler::UniPc, 30),
             ("--precision veryfast", Tier::VeryFast, Route::Auto, MossSampler::UniPc, 15),
-            ("--precision fast --fast-cache-delta 0.1", Tier::Fast, Route::Fast, MossSampler::Euler, 50),
-            (
-                "--precision fast --fast-cache-delta 0.1 --steps 40 --sampler unipc",
-                Tier::Fast, Route::Fast, MossSampler::UniPc, 40,
-            ),
         ] {
             assert_eq!(plan(flags), Ok(ImagePlan { precision, route, sampler, steps }), "{flags}");
         }
@@ -1873,13 +1782,6 @@ mod tests {
                 let name = flag.split(' ').next().unwrap();
                 assert!(error.starts_with(&format!("{name} conflicts with --precision {precision},")), "{error}");
             }
-        }
-        for flags in [
-            "--precision veryfast --fast-cache-delta 0.1",
-            "--fast-cache-delta 0.1",
-            "--precision fast --fast-cache-delta -1",
-        ] {
-            assert!(plan(flags).unwrap_err().starts_with("--fast-cache-delta requires fast precision"), "{flags}");
         }
         assert!(plan("--sampler er_sde").is_err());
     }
@@ -1897,7 +1799,6 @@ mod tests {
             ("--precision exact --steps 20", sgm_uniform_sigmas(20, 5.0)),
             ("--precision auto --steps 15 --sampler unipc", sgm_uniform_sigmas(15, 5.0)),
             ("--precision fast", sgm_uniform_sigmas(30, 5.0)),
-            ("--precision fast --fast-cache-delta 0.1 --steps 15", sgm_uniform_sigmas(15, 5.0)),
             ("--precision veryfast", veryfast.sigmas(5.0)),
             ("--precision veryfast --shift 3", veryfast.sigmas(3.0)),
             ("--precision veryfast --shift 1", veryfast.sigmas(1.0)),
@@ -2022,11 +1923,7 @@ mod tests {
             &["--t5-tokenizer", "t5.json"],
             &["--variant", "turbo"],
             &["--moss-route", "paired"],
-            &["--skip-uncond-layer", "22"],
             &["--dump", "x.st"],
-            &["--experimental-d1c-bf16"],
-            &["--d1c-fp32-edge-steps", "2"],
-            &["--fast-cache-delta", "0.05"],
             &["--sigmas", "1.0,0.5,0.0"],
             &["--queue", "jobs.json"],
             &["--lora", "style.safetensors"],
@@ -2171,11 +2068,7 @@ mod tests {
             &["--variant", "raw"],
             &["--sampler", "unipc"],
             &["--moss-route", "paired"],
-            &["--skip-uncond-layer", "5"],
             &["--dump", "x.st"],
-            &["--experimental-d1c-bf16"],
-            &["--d1c-fp32-edge-steps", "2"],
-            &["--fast-cache-delta", "0.05"],
             &["--sigmas", "1.0,0.5,0.0"],
         ];
         for extra in rejected_anima_cases {
@@ -2239,11 +2132,7 @@ mod tests {
             &["--precision", "fast"],
             &["--sampler", "unipc"],
             &["--moss-route", "paired"],
-            &["--skip-uncond-layer", "5"],
             &["--dump", "x.st"],
-            &["--experimental-d1c-bf16"],
-            &["--d1c-fp32-edge-steps", "2"],
-            &["--fast-cache-delta", "0.05"],
             &["--sigmas", "1.0,0.5,0.0"],
             &["--t5-tokenizer", "t5.json"],
             &["--schedule", "simple"],

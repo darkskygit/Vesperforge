@@ -212,21 +212,6 @@ DitStepOutput finish_dit_step(
     DenoiseStats* stats,
     DitStepCursor& cursor);
 
-Array run_predicted_residual_step(
-    const Weights& w,
-    const DitConfig& cfg,
-    int pixels,
-    const DenoiseOptions& options,
-    const Array& latent,
-    float sigma,
-    float next_sigma,
-    float guidance,
-    bool paired,
-    const Array& predicted_pos,
-    const Array* predicted_neg,
-    bool dump_step0,
-    std::optional<Array>* flow_cond_0,
-    std::optional<Array>* flow_uncond_0);
 
 enum class NativeDType : int32_t {
     f32 = 0,
@@ -352,7 +337,7 @@ public:
     Array read_dit_weight_f32(const std::string& name) const;
     void insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes);
     void compute_config();
-    void finalize_dit_weights(bool use_d1c, bool timing);
+    void finalize_dit_weights(bool timing);
 
     // True when every block weight is resident in its exact form, which a stock replay reads.
     bool has_exact_dit_weights() const;
@@ -416,11 +401,7 @@ public:
         int height_lat,
         int width_lat,
         float guidance,
-        int skip_unconditional,
         bool paired,
-        bool use_d1c,
-        size_t fp32_edge_steps,
-        float cache_delta,
         bool record_dump,
         bool release_dit_on_finish,
         bool timing,
@@ -454,8 +435,6 @@ public:
     double first_step_seconds() const;
     double steady_percentile(double fraction) const;
     size_t full_steps() const { return full_steps_; }
-    size_t cached_steps() const { return cached_steps_; }
-    size_t probe_fallbacks() const { return probe_fallbacks_; }
     size_t bf16_steps() const { return bf16_steps_; }
     size_t nonfinite_fallbacks() const { return nonfinite_fallbacks_; }
     const DenoiseStats& stats() const { return stats_; }
@@ -470,9 +449,7 @@ private:
     std::vector<float> sigmas_;
     size_t total_steps_;
     float guidance_;
-    int skip_unconditional_;
     bool paired_cfg_;
-    bool use_d1c_;
     bool use_bf16_fused_;
     bool mixed_ever_used_ = false;
     bool stock_replayed_ = false;
@@ -480,9 +457,6 @@ private:
     bool awaiting_exact_weights_ = false;
     bool pause_before_decode_ = false;
     bool awaiting_decode_ = false;
-    size_t fp32_edge_steps_;
-    float cache_delta_;
-    bool cache_enabled_;
     bool record_dump_;
     bool release_dit_on_finish_;
     bool timing_;
@@ -501,26 +475,14 @@ private:
     std::vector<double> step_seconds_;
     double current_step_accum_seconds_ = 0.0;
     size_t full_steps_ = 0;
-    size_t cached_steps_ = 0;
-    size_t probe_fallbacks_ = 0;
     size_t bf16_steps_ = 0;
     size_t nonfinite_fallbacks_ = 0;
     DenoiseStats stats_;
     std::optional<Array> flow_cond_0_;
     std::optional<Array> flow_uncond_0_;
 
-    struct ResidualSample {
-        size_t step;
-        std::optional<Array> pos;
-        std::optional<Array> neg;
-    };
-    std::vector<ResidualSample> residual_samples_;
     MossSampler sampler_;
 
-    bool residual_ready(size_t step) const;
-    std::pair<Array, std::optional<Array>> predict_residual(size_t step) const;
-    bool residual_within_delta(const Array& pred_pos, const std::optional<Array>& pred_neg) const;
-    void record_residual(size_t step, Array pos, std::optional<Array> neg);
 };
 
 } // namespace vf::moss

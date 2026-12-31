@@ -69,7 +69,6 @@ pub struct ImageRequest<'a> {
     pub width: i32,
     pub height: i32,
     pub guidance: f32,
-    pub skip_unconditional: Option<i32>,
 }
 
 pub struct ImageOutput<'a> {
@@ -172,9 +171,6 @@ impl ImagePlan {
 pub struct DenoiseOptions {
     pub route: DenoiseRoute,
     pub precision: DenoisePrecision,
-    pub fp32_edge_steps: usize,
-    pub cache_delta: Option<f32>,
-    pub experimental_d1c: bool,
 }
 
 #[derive(Clone)]
@@ -247,7 +243,6 @@ pub struct MossRunRequest<'a> {
     pub width: i32,
     pub height: i32,
     pub guidance: f32,
-    pub skip_unconditional: Option<i32>,
     pub noise: Option<&'a Path>,
     pub dump: Option<&'a Path>,
     pub loras: &'a [MossLoraLayer],
@@ -376,12 +371,8 @@ struct Request {
     width: i32,
     height: i32,
     guidance: f32,
-    skip_unconditional: i32,
     route: DenoiseRoute,
     precision: DenoisePrecision,
-    fp32_edge_steps: usize,
-    cache_delta: f32,
-    experimental_d1c: bool,
     sampler: MossSampler,
 }
 
@@ -447,9 +438,6 @@ unsafe extern "C" {
         vae_path: *const c_char,
         route: i32,
         precision: i32,
-        experimental_d1c: bool,
-        fp32_edge_steps: usize,
-        cache_delta: f32,
         header_online_convrot: bool,
         out_model: *mut *mut c_void,
         error: *mut c_char,
@@ -488,7 +476,6 @@ unsafe extern "C" {
         model: *mut c_void,
         out_precast_f32: *mut bool,
         out_supports_bf16: *mut bool,
-        out_use_d1c: *mut bool,
         out_paired: *mut bool,
         error: *mut c_char,
         capacity: usize,
@@ -590,10 +577,7 @@ unsafe extern "C" {
         width: i32,
         height: i32,
         guidance: f32,
-        skip_unconditional: i32,
         requested_precision: i32,
-        fp32_edge_steps: usize,
-        cache_delta: f32,
         record_dump: bool,
         release_dit_on_finish: bool,
         sampler: i32,
@@ -802,7 +786,6 @@ pub struct MossModel {
     leases: VariantLeaseManager,
     active_plan: LoraPlan,
     active_lora_sources: Option<HashMap<PathBuf, PristineSource>>,
-    options: DenoiseOptions,
     precast_f32: bool,
     supports_bf16: bool,
     paired: bool,
@@ -817,20 +800,12 @@ impl Drop for MossModel {
 
 impl MossModel {
     pub fn open(transformer: &Path, vae: Option<&Path>, options: DenoiseOptions) -> Result<Self> {
-        if options.cache_delta.is_some_and(|delta| {
-            !delta.is_finite() || delta < 0.0 || options.precision != DenoisePrecision::Fast
-        }) {
-            return Err(
-                "MOSS cache delta requires fast precision and a finite nonnegative value".into(),
-            );
-        }
         let pristine = PristineSource::open(transformer)?;
         let target = TargetModel::from_header(pristine.header())?;
         let c_vae = vae.map(path_arg).transpose()?;
         let mut raw = ptr::null_mut();
         let mut precast_f32 = false;
         let mut supports_bf16 = false;
-        let mut use_d1c = false;
         let mut paired = false;
         let mut error = [0u8; 2048];
         let header_online_convrot = header_supports_online_convrot(pristine.header());
@@ -839,9 +814,6 @@ impl MossModel {
                 optional_ptr(c_vae.as_ref()),
                 options.route as i32,
                 options.precision as i32,
-                options.experimental_d1c,
-                options.fp32_edge_steps,
-                options.cache_delta.unwrap_or(-1.0),
                 header_online_convrot,
                 &mut raw,
                 error.as_mut_ptr().cast(),
@@ -859,7 +831,6 @@ impl MossModel {
             leases: VariantLeaseManager::default(),
             active_plan: LoraPlan::empty(),
             active_lora_sources: None,
-            options,
             precast_f32: false,
             supports_bf16: false,
             paired: false,
@@ -911,7 +882,6 @@ impl MossModel {
                 model.ptr.as_ptr(),
                 &mut precast_f32,
                 &mut supports_bf16,
-                &mut use_d1c,
                 &mut paired,
                 error.as_mut_ptr().cast(),
                 error.len(),
@@ -1410,11 +1380,8 @@ impl MossModel {
             .any(|n| !(16..=4096).contains(&n) || n % 16 != 0)
             || !request.guidance.is_finite()
             || request.guidance < 0.0
-            || request
-                .skip_unconditional
-                .is_some_and(|index| !(0..42).contains(&index))
         {
-            return Err("Invalid MOSS image dimensions, guidance, or skip layer".into());
+            return Err("Invalid MOSS image dimensions or guidance".into());
         }
         let default_schedule;
         let sigmas = match request.sigmas {
@@ -1450,10 +1417,7 @@ impl MossModel {
                 request.width,
                 request.height,
                 request.guidance,
-                request.skip_unconditional.unwrap_or(-1),
                 request.precision as i32,
-                self.options.fp32_edge_steps,
-                self.options.cache_delta.unwrap_or(-1.0),
                 request.dump.is_some(),
                 release_dit_on_finish,
                 request.sampler as i32,
@@ -1746,14 +1710,7 @@ pub fn generate_with_followups(
         .map(|rows| rows.into_iter().map(|row| row.seconds).collect())
 }
 
-fn validate_request(input: &ImageRequest<'_>, options: DenoiseOptions) -> Result<()> {
-    if options.cache_delta.is_some_and(|delta| {
-        !delta.is_finite() || delta < 0.0 || options.precision != DenoisePrecision::Fast
-    }) {
-        return Err(
-            "MOSS cache delta requires fast precision and a finite nonnegative value".into(),
-        );
-    }
+fn validate_request(input: &ImageRequest<'_>) -> Result<()> {
     if [input.width, input.height]
         .into_iter()
         .any(|n| !(16..=4096).contains(&n) || n % 16 != 0)
@@ -1761,11 +1718,8 @@ fn validate_request(input: &ImageRequest<'_>, options: DenoiseOptions) -> Result
         || !input.guidance.is_finite()
         || input.guidance < 0.0
         || (input.guidance != 1.0 && input.negative.is_empty())
-        || input
-            .skip_unconditional
-            .is_some_and(|index| !(0..42).contains(&index))
     {
-        return Err("Invalid MOSS image dimensions, conditioning or skip layer".into());
+        return Err("Invalid MOSS image dimensions or conditioning".into());
     }
     validate_sigmas(input.sigmas)?;
     Ok(())
@@ -1776,7 +1730,7 @@ pub fn generate_with_options(
     followups: &[ImageOutput<'_>],
     options: DenoiseOptions,
 ) -> Result<Vec<ImageReceipt>> {
-    validate_request(input, options)?;
+    validate_request(input)?;
 
     let transformer = path_arg(input.transformer)?;
     let text_encoder = path_arg(input.text_encoder)?;
@@ -1824,12 +1778,8 @@ pub fn generate_with_options(
         width: input.width,
         height: input.height,
         guidance: input.guidance,
-        skip_unconditional: input.skip_unconditional.unwrap_or(-1),
         route: options.route,
         precision: options.precision,
-        fp32_edge_steps: options.fp32_edge_steps,
-        cache_delta: options.cache_delta.unwrap_or(-1.0),
-        experimental_d1c: options.experimental_d1c,
         sampler: input.sampler,
     };
     let mut error = [0u8; 2048];
@@ -1856,7 +1806,7 @@ pub fn generate_with_options_and_loras(
     if loras.is_empty() {
         return generate_with_options(input, followups, options);
     }
-    validate_request(input, options)?;
+    validate_request(input)?;
     // Validate LoRA and VAE paths fail-closed before loading the large text encoder or transformer.
     let pristine = PristineSource::open(input.transformer)?;
     let target = TargetModel::from_header(pristine.header())?;
@@ -1897,7 +1847,6 @@ pub fn generate_with_options_and_loras(
             width: input.width,
             height: input.height,
             guidance: input.guidance,
-            skip_unconditional: input.skip_unconditional,
             noise: item.noise,
             dump: item.dump,
             loras,

@@ -679,7 +679,7 @@ mod tests {
 
         let doc: Value = serde_json::from_str(EMBEDDED_TOKENS_JSON).unwrap();
         let constraints: BTreeMap<String, Vec<ContrastPair>> =
-            serde_json::from_value(doc["override_clamp"]["color"]["constraints"].clone()).unwrap();
+            serde_json::from_value(doc["contrast_constraints"].clone()).unwrap();
         assert!(!constraints.is_empty());
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             for (fg_tok, list) in &constraints {

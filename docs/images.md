@@ -170,9 +170,7 @@ on stdout. Use `--no-metadata` to omit the UTF-8 `vesperforge` PNG
   the [precision table](#precision), and the CLI names the samplers `euler`
   and `unipc`. `exact` and `auto` accept explicit `--steps`, `--sampler` and
   `--sigmas`. `fast` and `veryfast` reject values that differ from the mode.
-  `fast` with `--fast-cache-delta` runs the experimental step cache instead
-  and keeps 50-step Euler unless you set `--steps` or `--sampler`. The receipt
-  reports the requested and used precision, sampler, step counts and sigmas.
+  The receipt reports the requested and used precision, sampler, step counts and sigmas.
   The PNG record also stores the sigmas, so `--sigmas` can replay an image.
 - MiniMax-H3-Image uses the official Diffusers `text_encoder/`,
   `transformer_diffusers/`, `vae_diffusers/` and `tokenizer/` directories.

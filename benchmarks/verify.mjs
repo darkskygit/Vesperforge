@@ -94,13 +94,13 @@ const privateText = /\/(?:Users|home|Volumes)\/|\/(?:private\/var|var\/folders)\
 function extraDenyPatterns() {
   return (process.env.VF_BENCH_DENY ?? "")
     .split(/\r?\n/)
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((pattern) => {
+    .flatMap((entry, index) => {
+      const pattern = entry.trim();
+      if (!pattern) return [];
       try {
-        return new RegExp(pattern, "i");
-      } catch (error) {
-        throw new Error(`Invalid VF_BENCH_DENY regex ${JSON.stringify(pattern)}: ${error.message}`);
+        return [new RegExp(pattern, "i")];
+      } catch {
+        throw new Error(`Invalid VF_BENCH_DENY regex on line ${index + 1}`);
       }
     });
 }

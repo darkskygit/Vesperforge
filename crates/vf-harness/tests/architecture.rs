@@ -697,12 +697,6 @@ fn tests_never_wait_on_the_wall_clock() {
     let mut found = Vec::new();
     let mut scanned = 0;
     let repo = root().join("../..");
-    // Temporarily exempted while concurrent cross-modal pool and multi-model lifecycle changes
-    // are in flight. Remove once those suites use deterministic synchronization.
-    let temp_exempt: [PathBuf; 2] = [
-        repo.join("crates/vf-serve/tests/cross_modal_pool.rs"),
-        repo.join("crates/vf-serve/tests/multi_model_lifecycle.rs"),
-    ];
     let crates = [
         repo.clone(),
         root(),
@@ -724,11 +718,8 @@ fn tests_never_wait_on_the_wall_clock() {
         } else {
             BTreeSet::new()
         };
-        // Skip this file because it names the waits it looks for, plus the temporary exemptions.
-        sources.retain(|(path, _)| {
-            !path.ends_with("crates/vf-harness/tests/architecture.rs")
-                && !temp_exempt.iter().any(|ex| ex == path)
-        });
+        // Skip this file because it names the waits it looks for.
+        sources.retain(|(path, _)| !path.ends_with("crates/vf-harness/tests/architecture.rs"));
         scanned += sources.len();
         // Only a file that names a wait can hold one, and only a file with a `mod name;` line can
         // name a test module in another file, so the others need no parse.
