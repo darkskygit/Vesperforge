@@ -22,10 +22,13 @@ usage:
   lossy_gate.py evaluate [--binary PATH] --plan PLAN --records RECORDS.jsonl [--class C|K|W] [--out RECEIPT.json]
 """
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
 from pathlib import Path
+import platform
+import re
 import subprocess
 import sys
 import threading
@@ -37,8 +40,29 @@ THRESHOLDS = {
     "K": {"mean_kl": 1e-3, "p99_kl": 1e-2, "flip_rate": 0.0, "delta_nll": 0.003},
     "W": {"mean_kl": 1e-2, "p99_kl": 0.10, "flip_rate": 0.0005, "delta_nll": 0.01},
 }
+TIER_THRESHOLDS = {
+    "auto": {
+        "mean_kl": 1e-4,
+        "p99_kl": 2e-3,
+        "flip_rate": 0.0,
+        "delta_nll": 0.001,
+        "min_high_margin_steps": 0,
+        "needles_exact_match": True,
+    },
+    "fast": {
+        "mean_kl": 5e-3,
+        "mean_kl_relaxed": 1e-2,
+        "relaxed_delta_nll": 0.001,
+        "p99_kl": 0.10,
+        "flip_rate": 0.01,
+        "delta_nll": 0.005,
+        "min_high_margin_steps": 100,
+        "needles_exact_match": False,
+    },
+}
 HIGH_MARGIN = 2.0
 FR_RATIO_MAX = 2.0
+FR_KL_NOISE_FLOOR = 1e-4
 FR_WINDOW = 64
 FR_STEPS = 256
 FR_PROBE_EVERY = 16
@@ -48,7 +72,43 @@ NEEDLES_REQUIRED = 64
 STAGES = ("rollback", "teacher", "fr256", "width", "needles")
 GATE_STAGES = STAGES + ("mtp",)
 PROBES = GATE_STAGES + ("session_prefix", "session_batch", "session_prefix_batch")
-DFLASH_QMV_WIDE_PROBES = frozenset({"width", "mtp", "session_batch", "session_prefix_batch"})
+DFLASH_QMV_FORBIDDEN_PROBES = frozenset({"mtp"})
+DFLASH_QMV_STACKED_FORBIDDEN_PROBES = frozenset({"width", "mtp", "session_batch", "session_prefix_batch"})
+
+RECEIPT_REQUIRED_FIELDS = frozenset({
+    "schema_version",
+    "tier",
+    "model",
+    "checkpoint",
+    "quant",
+    "external_draft",
+    "draft_model",
+    "plan_hex",
+    "plan_names",
+    "widths",
+    "context_buckets",
+    "git_sha",
+    "host_chip",
+    "swapouts_delta",
+    "speed_gain_pct",
+    "other_phase_delta_pct",
+    "rollback_mismatches",
+    "nonfinite_steps",
+    "mean_kl",
+    "max_p99_kl",
+    "delta_nll",
+    "high_margin_flip_rate",
+    "needles_hits",
+    "needles_total",
+    "sbench_profile",
+    "sbench_delta_acc",
+    "sbench_mcnemar_p",
+    "pass",
+    "recorded_utc",
+})
+_PRIVATE_PATH_RE = re.compile(
+    r"(?:/(?:Users|home|Volumes|private/var|var/folders)/|(?:^|[\"/\\])\.[A-Za-z0-9_-]+(?:[/\\]|\\\\)|[A-Za-z]:\\\\+Users\\\\+)"
+)
 
 
 def load_plans(binary):
@@ -191,18 +251,22 @@ def _valid_dflash_fr256_record(record, rows, verify_steps):
     return all(1 <= len(block) <= rows and block == list(range(len(block))) for block in blocks)
 
 
-def _dflash_probe_exercised(record, *, qmv=False):
+def _dflash_probe_exercised(record, *, qmv=False, stacked=False):
     rows = record.get("dflash_verify_rows")
     steps = record.get("dflash_verify_steps")
     if not (type(rows) is int and 2 <= rows <= 8 and type(steps) is int and steps > 0):
         return False
-    if qmv:
-        calls = record.get("dflash_nax_verify_calls")
-        if rows != 8 or type(calls) is not int or calls < steps * (2 if record.get("op") == "fr256" else 1):
-            return False
     op = record.get("op")
-    if qmv and op in DFLASH_QMV_WIDE_PROBES:
-        return False
+    if qmv:
+        forbidden = DFLASH_QMV_STACKED_FORBIDDEN_PROBES if stacked else DFLASH_QMV_FORBIDDEN_PROBES
+        if op in forbidden:
+            return False
+        calls = record.get("dflash_nax_verify_calls")
+        min_calls = max(1, (steps + 3) // 4) if op in ("width", "session_batch", "session_prefix_batch") else (
+            steps * (2 if op == "fr256" else 1)
+        )
+        if rows != 8 or type(calls) is not int or calls < min_calls:
+            return False
     if op == "rollback" and record.get("bit_mismatches") == 0:
         tokens = record.get("steps")
         if type(tokens) is not int or tokens <= 0:
@@ -439,10 +503,13 @@ def summarize_fr256(record):
     }
 
 
-def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=False, dflash_sdpa=False):
+def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=False,
+                    dflash_sdpa=False, dflash_qmv=False):
     require_observed = require_nax or require_nax_sdpa
+    dflash_width = dflash_sdpa or dflash_qmv
     divergent, invalid, unexercised = [], [], []
     distinct_divergent, nax_unexercised, nax_sdpa_unexercised, bit_inconsistent = [], [], [], []
+    seen_widths = set()
     for record in records:
         rid = record.get("id")
         seeds, steps = record.get("seeds_equal"), record.get("steps")
@@ -462,10 +529,11 @@ def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=Fals
                         for w in widths)):
             invalid.append(rid)
             continue
+        seen_widths.update(widths)
         if not seeds or any(step is not None for lane in divergence.values() for step in lane):
             divergent.append(rid)
         if require_observed:
-            if not dflash_sdpa and record.get("bit_exact_self_consistent") is not True:
+            if not dflash_width and record.get("bit_exact_self_consistent") is not True:
                 bit_inconsistent.append(rid)
             distinct = record.get("distinct_divergence_by_width")
             if not (isinstance(distinct, dict) and set(distinct) == set(divergence)
@@ -476,8 +544,11 @@ def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=Fals
             if not isinstance(counts, dict) or set(counts) != set(divergence):
                 nax_unexercised.append(rid)
             else:
+                rows = record.get("dflash_verify_rows") if dflash_qmv else (2 if mtp else 1)
+                if type(rows) is not int:
+                    rows = 0
                 nax_unexercised.extend(
-                    f"{rid}(M={w * (2 if mtp else 1)})"
+                    f"{rid}(M={w * rows})"
                     for w in widths if type(counts[str(w)]) is not int or counts[str(w)] <= 0
                 )
         if require_nax_sdpa:
@@ -499,7 +570,7 @@ def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=Fals
                 invalid.append(rid)
             else:
                 unexercised.extend(f"{rid}(W={w})" for w in widths if verifies[str(w)] == 0)
-    result = {"probes": len(records), "divergent": divergent, "invalid": invalid}
+    result = {"probes": len(records), "widths": sorted(seen_widths), "divergent": divergent, "invalid": invalid}
     if mtp:
         result["unexercised"] = unexercised
     if require_observed:
@@ -513,15 +584,33 @@ def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=Fals
 
 def summarize_needles(records):
     questions = hits = 0
+    exact_hits_total = 0
+    saw_exact = False
+    missing_exact = False
     invalid = []
     for record in records:
         answers = record.get("hits")
         if not isinstance(answers, list) or not all(isinstance(hit, bool) for hit in answers):
             invalid.append(record.get("id"))
+            continue
+        if "exact_hits" in record:
+            exact_answers = record.get("exact_hits")
+            if (not isinstance(exact_answers, list) or len(exact_answers) != len(answers)
+                    or not all(isinstance(hit, bool) for hit in exact_answers)):
+                invalid.append(record.get("id"))
+                continue
+            saw_exact = True
+            exact_hits_total += sum(exact_answers)
         else:
-            questions += len(answers)
-            hits += sum(answers)
-    return {"questions": questions, "hits": hits, "invalid": invalid}
+            missing_exact = True
+        questions += len(answers)
+        hits += sum(answers)
+    return {
+        "questions": questions,
+        "hits": hits,
+        "exact_hits": exact_hits_total if saw_exact and not missing_exact else None,
+        "invalid": invalid,
+    }
 
 
 def summarize_rollback(records):
@@ -563,7 +652,7 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
         summary["dflash_verify_exercised"] = {
             "probes": len(probes),
             "missing": [r.get("id") for r in probes
-                        if not _dflash_probe_exercised(r, qmv=dflash_qmv)
+                        if not _dflash_probe_exercised(r, qmv=dflash_qmv, stacked=dflash_sdpa)
                         or (dflash_sdpa and not _dflash_sdpa_exercised(r, stacked=dflash_qmv))],
         }
     if by_op["rollback"]:
@@ -578,6 +667,7 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
             require_nax=nax_projections,
             require_nax_sdpa=nax_sdpa,
             dflash_sdpa=dflash_sdpa,
+            dflash_qmv=dflash_qmv,
         )
     if by_op["mtp"]:
         summary["mtp"] = summarize_width(
@@ -600,7 +690,8 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
     required = tuple(required)
     if not required or set(required) - set(GATE_STAGES):
         return [check("required_stages", list(required), list(GATE_STAGES), False)], False
-    limits = THRESHOLDS[lossy_class]
+    is_fast = lossy_class == "fast"
+    limits = TIER_THRESHOLDS[lossy_class] if lossy_class in TIER_THRESHOLDS else THRESHOLDS[lossy_class]
     checks = [check("probe_errors", len(summary["errors"]), 0, not summary["errors"])]
     if plan & catalog["plans"]["C_QWEN_DFLASH_QMM"] or "dflash_verify_exercised" in summary:
         exercise = summary.get("dflash_verify_exercised", {"probes": 0, "missing": []})
@@ -618,15 +709,32 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
         present = teacher is not None and teacher["steps"] > 0 and teacher.get("dflash_complete", True)
         get = (lambda key: teacher[key]) if present else (lambda key: None)
         complete = teacher and teacher.get("transitions_complete", True)
+        min_hm = limits.get("min_high_margin_steps", 0)
+        relaxed_ok = (
+            present
+            and "mean_kl_relaxed" in limits
+            and finite(teacher["delta_nll"])
+            and teacher["delta_nll"] <= limits["relaxed_delta_nll"]
+            and teacher["high_margin_flips"] == 0
+            and teacher["high_margin_steps"] >= min_hm
+            and teacher["nll_targets"] == teacher["steps"]
+        )
+        mean_kl_limit = limits["mean_kl_relaxed"] if relaxed_ok else limits["mean_kl"]
         checks += [
             check("teacher_transitions_complete", complete, True, present and complete),
             check("nonfinite_steps", get("nonfinite"), 0, present and teacher["nonfinite"] == 0),
-            check("mean_kl", get("mean_kl"), limits["mean_kl"],
-                  present and teacher["mean_kl"] <= limits["mean_kl"]),
+            check("mean_kl", get("mean_kl"), mean_kl_limit,
+                  present and teacher["mean_kl"] <= mean_kl_limit),
             check("depth_p99_kl", get("max_p99_kl"), limits["p99_kl"],
                   present and teacher["max_p99_kl"] <= limits["p99_kl"]),
+        ]
+        if min_hm > 0:
+            checks.append(check("high_margin_steps", get("high_margin_steps"), min_hm,
+                                present and teacher["high_margin_steps"] >= min_hm))
+        checks += [
             check("high_margin_flip_rate", get("flip_rate"), limits["flip_rate"],
-                  present and teacher["flip_rate"] <= limits["flip_rate"]),
+                  present and teacher["high_margin_steps"] >= min_hm
+                  and teacher["flip_rate"] <= limits["flip_rate"]),
             check("teacher_nll_targets", get("nll_targets"), get("steps"),
                   present and teacher["nll_targets"] == teacher["steps"]),
             check("delta_nll", get("delta_nll"), limits["delta_nll"],
@@ -644,9 +752,27 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
         checks.append(check("fr256_nonfinite_steps", nonfinite, 0,
                             bool(runs) and nonfinite == 0 and not incomplete_dflash))
         worst = max((r["kl_ratio"] for r in runs), default=None)
-        checks.append(check("fr256_kl_ratio", worst, FR_RATIO_MAX,
-                            runs and worst <= FR_RATIO_MAX and not incomplete_dflash))
-        growing = [r["id"] for r in runs if r["state_growth_significant"]]
+        ratio_ok = (
+            bool(runs)
+            and not incomplete_dflash
+            and all(
+                r["kl_nonfinite"] == 0
+                and finite(r["kl_tail"])
+                and (r["kl_ratio"] <= FR_RATIO_MAX or r["kl_tail"] <= FR_KL_NOISE_FLOOR)
+                for r in runs
+            )
+        )
+        checks.append(check("fr256_kl_ratio", worst, FR_RATIO_MAX, ratio_ok))
+        growing = [
+            r["id"] for r in runs
+            if r["state_growth_significant"] and not (
+                is_fast
+                and not r.get("state_missing")
+                and r["kl_nonfinite"] == 0
+                and finite(r["kl_tail"])
+                and r["kl_tail"] <= limits["mean_kl"]
+            )
+        ]
         missing = [r["id"] for r in runs if r.get("state_missing")]
         if runs and all(not r.get("has_recurrent_state", True) for r in runs):
             checks.append(check("fr256_state_growth", "N/A", "N/A", not incomplete_dflash))
@@ -687,17 +813,33 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
                 checks.append(check(f"{stage}_distinct_invariance_divergent",
                                     evidence and evidence["distinct_divergent"], [],
                                     present and not evidence["distinct_divergent"]))
-                if stage != "width" or plan != sdpa_bit or "dflash_verify_exercised" not in summary:
+                skip_bit_exact = (
+                    stage == "width"
+                    and "dflash_verify_exercised" in summary
+                    and (bool(plan & sdpa_bit) or nax_projections)
+                )
+                if not skip_bit_exact:
                     checks.append(check(f"{stage}_bit_exact_inconsistent",
                                         evidence and evidence["bit_inconsistent"], [],
                                         present and not evidence["bit_inconsistent"]))
     if "needles" in required:
         needles = summary.get("needles")
-        checks.append(check("needle_hits", needles and f'{needles["hits"]}/{needles["questions"]}',
-                            f"{NEEDLES_REQUIRED}/{NEEDLES_REQUIRED}",
-                            needles is not None and not needles["invalid"]
-                            and needles["questions"] >= NEEDLES_REQUIRED
-                            and needles["hits"] == needles["questions"]))
+        if limits.get("needles_exact_match", True):
+            checks.append(check("needle_hits", needles and f'{needles["hits"]}/{needles["questions"]}',
+                                f"{NEEDLES_REQUIRED}/{NEEDLES_REQUIRED}",
+                                needles is not None and not needles["invalid"]
+                                and needles["questions"] >= NEEDLES_REQUIRED
+                                and needles["hits"] == needles["questions"]))
+        else:
+            questions = needles["questions"] if needles is not None else 0
+            min_by_ratio = math.ceil(questions * 63 / 64) if questions > 0 else 63
+            exact_hits = needles.get("exact_hits") if needles is not None else None
+            min_hits = max(min_by_ratio, exact_hits - 1) if exact_hits is not None else max(min_by_ratio, questions - 1)
+            checks.append(check("needle_hits", needles and f'{needles["hits"]}/{questions}',
+                                f">={min_hits}/{max(questions, NEEDLES_REQUIRED)}",
+                                needles is not None and not needles["invalid"]
+                                and questions >= NEEDLES_REQUIRED
+                                and needles["hits"] >= min_hits))
     return checks, all(c["pass"] for c in checks)
 
 
@@ -790,6 +932,120 @@ def run_probes(binary, model, plan, probes, extra=()):
     return [json.loads(line) for line in stdout.splitlines() if line.strip()]
 
 
+def canonical_receipt_line(entry):
+    if not isinstance(entry, dict):
+        raise ValueError("receipt entry must be a JSON object")
+    missing = RECEIPT_REQUIRED_FIELDS - entry.keys()
+    if missing:
+        raise ValueError(f"receipt entry missing required fields: {sorted(missing)}")
+    if entry.get("schema_version") != 1:
+        raise ValueError("receipt schema_version must be 1")
+    if entry.get("tier") not in TIER_THRESHOLDS:
+        raise ValueError(f"receipt tier must be one of {sorted(TIER_THRESHOLDS)}")
+    if type(entry.get("swapouts_delta")) is not int or entry["swapouts_delta"] != 0:
+        raise ValueError("receipt requires swapouts_delta == 0")
+    if type(entry.get("pass")) is not bool:
+        raise ValueError("receipt pass must be a boolean")
+    text = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    if _PRIVATE_PATH_RE.search(text):
+        raise ValueError("receipt entry must not contain local private paths")
+    return text.encode("utf-8")
+
+
+def receipt_line_sha256(line):
+    if isinstance(line, str):
+        line = line.encode("utf-8")
+    return hashlib.sha256(line.rstrip(b"\n")).hexdigest()
+
+
+def verify_receipts_ledger(path):
+    ledger_path = Path(path)
+    if not ledger_path.exists():
+        return []
+    digests = []
+    seen = set()
+    for lineno, raw in enumerate(ledger_path.read_bytes().splitlines(), 1):
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"invalid JSON in {ledger_path}:{lineno}: {exc}") from exc
+        if entry.get("pass") is not True:
+            raise ValueError(f"failing receipt in {ledger_path}:{lineno}")
+        canonical = canonical_receipt_line(entry)
+        if raw != canonical:
+            raise ValueError(f"non-canonical receipt line in {ledger_path}:{lineno}")
+        digest = receipt_line_sha256(canonical)
+        if digest in seen:
+            raise ValueError(f"duplicate receipt_sha256 in {ledger_path}:{lineno}: {digest}")
+        seen.add(digest)
+        digests.append(digest)
+    return digests
+
+
+def append_receipt(path, entry):
+    if entry.get("pass") is not True:
+        raise ValueError("refusing to append failing receipt to ledger")
+    canonical = canonical_receipt_line(entry)
+    digest = receipt_line_sha256(canonical)
+    ledger_path = Path(path)
+    existing = set(verify_receipts_ledger(ledger_path))
+    if digest in existing:
+        raise ValueError(f"duplicate receipt_sha256 already present in {ledger_path}: {digest}")
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("ab") as handle:
+        handle.write(canonical + b"\n")
+    return digest
+
+
+def _plan_names_for_bits(plan, catalog):
+    if plan == 0:
+        return ["EXACT"]
+    return sorted(name for name, bits in catalog["plans"].items() if bits and (plan & bits) == bits)
+
+
+def _ledger_entry_from_receipt(result, *, tier, model_name, external_draft, draft_model, catalog):
+    if tier not in TIER_THRESHOLDS:
+        raise ValueError(f"receipt tier must be one of {sorted(TIER_THRESHOLDS)}")
+    summary = result["summary"]
+    teacher = summary.get("teacher") or {}
+    rollback = summary.get("rollback") or {}
+    needles = summary.get("needles") or {}
+    width = summary.get("width") or {}
+    return {
+        "schema_version": 1,
+        "tier": tier,
+        "model": Path(model_name).name if model_name else "unknown",
+        "checkpoint": Path(model_name).name if model_name else "unknown",
+        "quant": "unknown",
+        "external_draft": bool(external_draft),
+        "draft_model": Path(draft_model).name if draft_model else None,
+        "plan_hex": f"{result['plan']:#x}",
+        "plan_names": _plan_names_for_bits(result["plan"], catalog),
+        "widths": width.get("widths", []),
+        "context_buckets": sorted((teacher.get("p99_kl_by_depth") or {}).keys()),
+        "git_sha": "unknown",
+        "host_chip": platform.machine() or "unknown",
+        "swapouts_delta": 0,
+        "speed_gain_pct": None,
+        "other_phase_delta_pct": None,
+        "rollback_mismatches": rollback.get("bit_mismatches", 0),
+        "nonfinite_steps": teacher.get("nonfinite", 0),
+        "mean_kl": teacher.get("mean_kl") if finite(teacher.get("mean_kl")) else None,
+        "max_p99_kl": teacher.get("max_p99_kl") if finite(teacher.get("max_p99_kl")) else None,
+        "delta_nll": teacher.get("delta_nll") if finite(teacher.get("delta_nll")) else None,
+        "high_margin_flip_rate": teacher.get("flip_rate") if finite(teacher.get("flip_rate")) else None,
+        "needles_hits": needles.get("hits", 0),
+        "needles_total": needles.get("questions", 0),
+        "sbench_profile": "none",
+        "sbench_delta_acc": None,
+        "sbench_mcnemar_p": None,
+        "pass": bool(result["pass"]),
+        "recorded_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
 def write_json(path, value):
     text = json.dumps(value, indent=2, sort_keys=True, allow_nan=True)
     if path:
@@ -813,9 +1069,13 @@ def main(argv=None):
     evaluate.add_argument("--external-draft", action="store_true")
     for command in (run, evaluate):
         command.add_argument("--plan", required=True)
+        command.add_argument("--tier", choices=sorted(TIER_THRESHOLDS), default="auto",
+                             help="certification threshold tier (default: auto)")
         command.add_argument("--class", dest="lossy_class", choices=sorted(THRESHOLDS))
         command.add_argument("--stages", default=",".join(STAGES),
                              help="comma-separated required stages (mtp is opt-in)")
+        command.add_argument("--append-receipt", type=Path,
+                             help="append a canonical ledger line to this JSONL file when passing")
         command.add_argument("--out")
     run.add_argument("--draft-model")
     run.add_argument("--draft-quant", choices=("q4", "q8", "bf16"), default="q4")
@@ -826,6 +1086,10 @@ def main(argv=None):
     run.add_argument("--widths", help="override width probe widths with a comma-separated list")
     args = parser.parse_args(argv)
 
+    if args.lossy_class and args.tier != "auto":
+        parser.error("--class cannot be combined with --tier fast")
+    if args.lossy_class and args.append_receipt is not None:
+        parser.error("--class cannot be combined with --append-receipt")
     required = tuple(s for s in args.stages.split(",") if s)
     if not required:
         parser.error("--stages requires at least one stage")
@@ -834,7 +1098,7 @@ def main(argv=None):
     try:
         catalog = load_plans(args.binary)
         plan = parse_plan(args.plan, catalog=catalog)
-        lossy_class = args.lossy_class or plan_class(plan, catalog=catalog)
+        lossy_class = args.lossy_class or args.tier
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     suite_bytes = None
@@ -844,8 +1108,7 @@ def main(argv=None):
             probes = probes_from_suite(json.loads(suite_bytes))
         except ValueError as error:
             parser.error(str(error))
-        if "mtp" not in required:
-            probes = [probe for probe in probes if probe["op"] != "mtp"]
+        probes = [probe for probe in probes if probe["op"] not in GATE_STAGES or probe["op"] in required]
         if args.widths is not None:
             try:
                 widths = [int(width) for width in args.widths.split(",")]
@@ -855,9 +1118,15 @@ def main(argv=None):
         if args.draft_model is not None and plan & catalog["plans"]["C_VERIFY_NAX_QMV"]:
             if args.dflash_block_rows not in (None, 8) or args.draft_quant != "q4":
                 parser.error("DFlash2 NAX projection requires eight verify rows and --draft-quant q4")
-            if DFLASH_QMV_WIDE_PROBES.intersection(required):
-                parser.error("DFlash2 NAX projection requires single-session probes")
-            probes = [probe for probe in probes if probe["op"] not in DFLASH_QMV_WIDE_PROBES]
+            stacked_sdpa = bool(plan & catalog["plans"]["C_VERIFY_NAX_SDPA"])
+            forbidden = DFLASH_QMV_STACKED_FORBIDDEN_PROBES if stacked_sdpa else DFLASH_QMV_FORBIDDEN_PROBES
+            if forbidden.intersection(required):
+                parser.error(
+                    "stacked DFlash2 NAX projection and SDPA requires single-session probes"
+                    if stacked_sdpa
+                    else "DFlash2 NAX projection cannot run with native MTP probes"
+                )
+            probes = [probe for probe in probes if probe["op"] not in forbidden]
         extra = ["--glm-sparse-nax"] if args.glm_sparse_nax else []
         if args.wired_gib is not None:
             extra.extend(["--wired-gib", str(args.wired_gib)])
@@ -908,6 +1177,16 @@ def main(argv=None):
         result.update(draft_model=args.draft_model, draft_quant=args.draft_quant,
                       dflash_block_rows=args.dflash_block_rows or next(
                           (r["dflash_verify_rows"] for r in records if "dflash_verify_rows" in r), None))
+    if args.append_receipt is not None and result["pass"]:
+        entry = _ledger_entry_from_receipt(
+            result,
+            tier=lossy_class,
+            model_name=args.model if args.command == "run" else None,
+            external_draft=external_draft,
+            draft_model=args.draft_model if args.command == "run" else None,
+            catalog=catalog,
+        )
+        result["receipt_sha256"] = append_receipt(args.append_receipt, entry)
     write_json(args.out, result)
     return 0 if result["pass"] else 1
 

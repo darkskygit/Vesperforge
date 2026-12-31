@@ -9,7 +9,7 @@ from pathlib import Path
 import random
 import re
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 CATEGORIES = (
@@ -19,6 +19,13 @@ CATEGORIES = (
     "numeric_audit",
     "structured_synth",
 )
+FAST64_CATEGORY_PRIORITY = (
+    "structured_synth",
+    "causal_turn",
+    "bug_loc",
+    "numeric_audit",
+    "constraint_keep",
+)
 DEPTH_BUCKETS = ("8K", "16K", "64K", "200K")
 EVIDENCE_POSITIONS = ("early", "middle", "late")
 
@@ -26,6 +33,8 @@ DEFAULT_OVERALL_CI95_MIN = -0.015
 DEFAULT_STRATUM_CI95_MIN = -0.030
 DEFAULT_MCNEMAR_P_MIN = 0.05
 DEFAULT_FORMAT_PRESERVATION_MIN = 1.0
+FAST64_DELTA_ACC_MIN = -0.02
+FAST20_STOP_NET_LOSS = 3
 
 _THINK_TAG_RE = re.compile(r"<(/?)think>", re.IGNORECASE)
 _LOOP_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]|[^\sA-Za-z0-9_]")
@@ -654,6 +663,101 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
+def load_dataset_or_manifest(path: Path) -> List[Dict[str, Any]]:
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return []
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and isinstance(obj.get("items"), list):
+                return list(obj["items"])
+        except ValueError:
+            pass
+    return load_jsonl(path)
+
+
+def select_fast64_subset(
+    items: Sequence[Dict[str, Any]],
+    *,
+    stage: str = "confirm",
+) -> List[Dict[str, Any]]:
+    """Deterministically select the 64-item (or 20-item fast-stop) blind_holdout subset."""
+    if stage not in ("confirm", "fast20"):
+        raise ValueError(f"Unsupported fast64 stage: {stage}")
+
+    holdout = [it for it in items if it.get("split") == "blind_holdout"]
+    by_depth: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
+        depth: defaultdict(list) for depth in DEPTH_BUCKETS
+    }
+    for it in holdout:
+        depth = it.get("depth_bucket")
+        prefix_id = it.get("prefix_id")
+        if depth in by_depth and isinstance(prefix_id, str) and prefix_id:
+            by_depth[depth][prefix_id].append(it)
+
+    selected_prefixes_by_depth: Dict[str, List[Tuple[str, List[Dict[str, Any]]]]] = {}
+    for depth in DEPTH_BUCKETS:
+        prefix_map = by_depth[depth]
+        prefix_ids = sorted(prefix_map.keys())
+        if len(prefix_ids) < 4:
+            raise ValueError(
+                f"fast64 subset requires at least 4 blind_holdout prefixes in depth {depth}, got {len(prefix_ids)}"
+            )
+        chosen_for_depth: List[Tuple[str, List[Dict[str, Any]]]] = []
+        for pid in prefix_ids[:4]:
+            pool = sorted(prefix_map[pid], key=lambda row: str(row.get("question_id", "")))
+            if len(pool) < 4:
+                raise ValueError(
+                    f"fast64 subset requires at least 4 questions in prefix {pid}, got {len(pool)}"
+                )
+            by_cat: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            for row in pool:
+                by_cat[str(row.get("category", ""))].append(row)
+            picked: List[Dict[str, Any]] = []
+            picked_ids = set()
+            while len(picked) < 4:
+                progressed = False
+                for cat in FAST64_CATEGORY_PRIORITY:
+                    bucket = by_cat.get(cat)
+                    while bucket and bucket[0].get("question_id") in picked_ids:
+                        bucket.pop(0)
+                    if bucket:
+                        row = bucket.pop(0)
+                        picked.append(row)
+                        picked_ids.add(row.get("question_id"))
+                        progressed = True
+                        if len(picked) == 4:
+                            break
+                if not progressed:
+                    for row in pool:
+                        if row.get("question_id") not in picked_ids:
+                            picked.append(row)
+                            picked_ids.add(row.get("question_id"))
+                            if len(picked) == 4:
+                                break
+                    break
+            if len(picked) != 4:
+                raise ValueError(f"failed to select 4 items for prefix {pid}")
+            chosen_for_depth.append((pid, picked))
+        selected_prefixes_by_depth[depth] = chosen_for_depth
+
+    selected: List[Dict[str, Any]] = []
+    if stage == "confirm":
+        for depth in DEPTH_BUCKETS:
+            for _, rows in selected_prefixes_by_depth[depth]:
+                selected.extend(rows)
+        if len(selected) != 64:
+            raise ValueError(f"fast64 confirm subset expected 64 items, got {len(selected)}")
+    else:
+        for depth in DEPTH_BUCKETS:
+            selected.extend(selected_prefixes_by_depth[depth][0][1])
+        selected.extend(selected_prefixes_by_depth["200K"][1][1])
+        if len(selected) != 20:
+            raise ValueError(f"fast64 fast20 subset expected 20 items, got {len(selected)}")
+    return selected
+
+
 def _extract_response_text(row: Dict[str, Any]) -> str:
     for key in ("response", "text", "output", "completion"):
         if key in row and row[key] is not None:
@@ -667,8 +771,14 @@ def evaluate_pair(
     candidate_rows: List[Dict[str, Any]],
     bootstrap_n: int = 5000,
     seed: int = 42,
+    profile: str = "full",
+    stage: str = "confirm",
 ) -> Dict[str, Any]:
     """Run full paired session-bench evaluation across overall, stratified slices, and gates."""
+    if profile not in ("full", "fast64"):
+        raise ValueError(f"Unsupported session-bench profile: {profile}")
+    if stage not in ("confirm", "fast20"):
+        raise ValueError(f"Unsupported session-bench stage: {stage}")
     exact_map = {r["question_id"]: r for r in exact_rows}
     cand_map = {r["question_id"]: r for r in candidate_rows}
 
@@ -687,10 +797,15 @@ def evaluate_pair(
 
         ex_grade = grade_item(item, _extract_response_text(exact_map[qid]))
         lo_grade = grade_item(item, _extract_response_text(cand_map[qid]))
+        is_tool_call = (
+            item["category"] == "structured_synth"
+            and item.get("ground_truth", {}).get("synth_kind") == "tool_call"
+        )
         paired_records.append({
             "question_id": qid,
             "prefix_id": item["prefix_id"],
             "category": item["category"],
+            "is_tool_call": is_tool_call,
             "depth_bucket": item["depth_bucket"],
             "evidence_pos": item["evidence_pos"],
             "exact_correct": ex_grade["correct"],
@@ -753,9 +868,21 @@ def evaluate_pair(
     n_total = len(paired_records)
     ex_think_n = sum(1 for r in paired_records if r["exact_think_present"])
     lo_think_n = sum(1 for r in paired_records if r["lossy_think_present"])
+    new_format_errors = sum(
+        1 for r in paired_records if r["exact_format_valid"] and not r["lossy_format_valid"]
+    )
+    new_tool_call_errors = sum(
+        1 for r in paired_records if r["is_tool_call"] and r["exact_correct"] and not r["lossy_correct"]
+    )
+    new_8gram_loops = sum(
+        1 for r in paired_records if not r["exact_loop"] and r["lossy_loop"]
+    )
     telemetry = {
         "format_preservation_rate": round(fmt_pres, 6),
         "exact_format_valid_count": len(ex_fmt_ok),
+        "new_format_errors": new_format_errors,
+        "new_tool_call_errors": new_tool_call_errors,
+        "new_8gram_loops": new_8gram_loops,
         "exact_think_closed_rate": round(
             (sum(1 for r in paired_records if r["exact_think_present"] and r["exact_think_closed"]) / ex_think_n)
             if ex_think_n else 1.0,
@@ -779,16 +906,44 @@ def evaluate_pair(
             sum(r["lossy_met_ratio"] or 0.0 for r in ck_records) / len(ck_records), 6
         )
 
-    gate_checks = {
-        "overall_ci95_pass": overall["ci95_lower"] >= DEFAULT_OVERALL_CI95_MIN,
-        "category_ci95_pass": all(v["ci95_lower"] >= DEFAULT_STRATUM_CI95_MIN for v in by_category.values()),
-        "depth_ci95_pass": all(v["ci95_lower"] >= DEFAULT_STRATUM_CI95_MIN for v in by_depth.values()),
-        "mcnemar_pass": mcnemar["p_value"] > DEFAULT_MCNEMAR_P_MIN,
-        "format_preservation_pass": telemetry["format_preservation_rate"] >= DEFAULT_FORMAT_PRESERVATION_MIN,
-    }
-    gate_pass = all(gate_checks.values())
+    fast_stop = False
+    if profile == "fast64":
+        if stage == "fast20":
+            fast_stop = (
+                new_format_errors > 0
+                or new_tool_call_errors > 0
+                or new_8gram_loops > 0
+                or (b_count - c_count) >= FAST20_STOP_NET_LOSS
+            )
+            gate_checks = {
+                "zero_new_format_errors": new_format_errors == 0,
+                "zero_new_tool_call_errors": new_tool_call_errors == 0,
+                "zero_new_8gram_loops": new_8gram_loops == 0,
+                "net_loss_within_stop_limit": (b_count - c_count) < FAST20_STOP_NET_LOSS,
+            }
+            gate_pass = not fast_stop
+        else:
+            gate_checks = {
+                "delta_acc_pass": overall["delta_acc"] >= FAST64_DELTA_ACC_MIN,
+                "mcnemar_pass": mcnemar["p_value"] > DEFAULT_MCNEMAR_P_MIN,
+                "zero_new_format_errors": new_format_errors == 0,
+                "zero_new_tool_call_errors": new_tool_call_errors == 0,
+                "zero_new_8gram_loops": new_8gram_loops == 0,
+            }
+            gate_pass = all(gate_checks.values())
+    else:
+        gate_checks = {
+            "overall_ci95_pass": overall["ci95_lower"] >= DEFAULT_OVERALL_CI95_MIN,
+            "category_ci95_pass": all(v["ci95_lower"] >= DEFAULT_STRATUM_CI95_MIN for v in by_category.values()),
+            "depth_ci95_pass": all(v["ci95_lower"] >= DEFAULT_STRATUM_CI95_MIN for v in by_depth.values()),
+            "mcnemar_pass": mcnemar["p_value"] > DEFAULT_MCNEMAR_P_MIN,
+            "format_preservation_pass": telemetry["format_preservation_rate"] >= DEFAULT_FORMAT_PRESERVATION_MIN,
+        }
+        gate_pass = all(gate_checks.values())
 
-    return {
+    report = {
+        "profile": profile,
+        "stage": stage,
         "overall": overall,
         "by_category": by_category,
         "by_depth": by_depth,
@@ -799,6 +954,9 @@ def evaluate_pair(
         "gates": gate_checks,
         "gate_pass": gate_pass,
     }
+    if profile == "fast64" and stage == "fast20":
+        report["fast_stop"] = fast_stop
+    return report
 
 
 def _format_summary(report: Dict[str, Any]) -> str:
@@ -819,25 +977,56 @@ def _format_summary(report: Dict[str, Any]) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate session-bench exact vs candidate paired results.")
-    parser.add_argument("--dataset", required=True, type=Path, help="Path to session-bench dataset JSONL.")
-    parser.add_argument("--exact", required=True, type=Path, help="Path to exact_results.jsonl.")
-    parser.add_argument("--candidate", required=True, type=Path, help="Path to candidate_results.jsonl.")
+    parser.add_argument("--dataset", required=True, type=Path, help="Path to session-bench dataset JSONL or manifest JSON.")
+    parser.add_argument("--exact", type=Path, help="Path to exact_results.jsonl.")
+    parser.add_argument("--candidate", type=Path, help="Path to candidate_results.jsonl.")
     parser.add_argument("--output", type=Path, help="Optional output JSON report path.")
     parser.add_argument("--bootstrap", type=int, default=5000, help="Bootstrap replicates (default: 5000).")
     parser.add_argument("--seed", type=int, default=42, help="Bootstrap RNG seed.")
+    parser.add_argument("--profile", choices=("full", "fast64"), default="full", help="Evaluation gate profile.")
+    parser.add_argument("--stage", choices=("fast20", "confirm"), default="confirm", help="Subset stage for fast64.")
+    parser.add_argument("--emit-subset", type=Path, help="Write the deterministic fast64/fast20 subset JSONL and exit.")
     parser.add_argument("--fail-on-gate", action="store_true", help="Exit with code 1 if non-inferiority gate fails.")
     args = parser.parse_args(argv)
 
-    dataset = load_jsonl(args.dataset)
+    dataset = load_dataset_or_manifest(args.dataset)
+    if args.emit_subset is not None:
+        subset = select_fast64_subset(dataset, stage=args.stage)
+        args.emit_subset.parent.mkdir(parents=True, exist_ok=True)
+        args.emit_subset.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in subset),
+            encoding="utf-8",
+        )
+        return 0
+
+    if args.exact is None or args.candidate is None:
+        parser.error("--exact and --candidate are required unless --emit-subset is set")
+
+    if args.profile == "fast64" and any("split" in row for row in dataset):
+        expected_len = 20 if args.stage == "fast20" else 64
+        has_non_holdout = any(row.get("split") != "blind_holdout" for row in dataset)
+        if len(dataset) != expected_len or has_non_holdout:
+            dataset = select_fast64_subset(dataset, stage=args.stage)
+
     exact_rows = load_jsonl(args.exact)
     cand_rows = load_jsonl(args.candidate)
 
-    report = evaluate_pair(dataset, exact_rows, cand_rows, bootstrap_n=args.bootstrap, seed=args.seed)
+    report = evaluate_pair(
+        dataset,
+        exact_rows,
+        cand_rows,
+        bootstrap_n=args.bootstrap,
+        seed=args.seed,
+        profile=args.profile,
+        stage=args.stage,
+    )
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     print(_format_summary(report))
+    if report.get("fast_stop"):
+        return 1
     if args.fail_on_gate and not report["gate_pass"]:
         return 1
     return 0

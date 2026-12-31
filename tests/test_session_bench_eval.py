@@ -401,5 +401,248 @@ class SessionBenchEvalTests(unittest.TestCase):
         )
 
 
+def _make_fast64_numeric_dataset(count=64):
+    items = []
+    depths = session_bench_eval.DEPTH_BUCKETS
+    for idx in range(count):
+        depth = depths[(idx // 16) % len(depths)]
+        prefix_idx = (idx // 4) % 4
+        items.append({
+            "question_id": f"fq-{idx:03d}",
+            "prefix_id": f"{depth}-p{prefix_idx}",
+            "split": "blind_holdout",
+            "category": "numeric_audit",
+            "depth_bucket": depth,
+            "evidence_pos": "middle",
+            "ground_truth": {"value": float(idx + 1), "unit": "tokens"},
+        })
+    return items
+
+
+def _fast64_good_response(item):
+    return json.dumps({"value": item["ground_truth"]["value"], "unit": "tokens"})
+
+
+def _fast64_wrong_response(item):
+    return json.dumps({"value": item["ground_truth"]["value"] + 100.0, "unit": "tokens"})
+
+
+def _fast64_loop_text():
+    return " ".join(["alpha beta gamma delta epsilon zeta eta theta"] * 10)
+
+
+class SessionBenchFast64Test(unittest.TestCase):
+    def test_select_fast64_and_fast20_from_real_manifest(self):
+        manifest_path = Path(__file__).resolve().parent.parent / "tools" / "session_bench_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        items = manifest["items"]
+
+        fast64 = session_bench_eval.select_fast64_subset(items, stage="confirm")
+        self.assertEqual(len(fast64), 64)
+        self.assertTrue(all(it["split"] == "blind_holdout" for it in fast64))
+        by_depth = {d: set() for d in session_bench_eval.DEPTH_BUCKETS}
+        by_prefix = {}
+        for it in fast64:
+            by_depth[it["depth_bucket"]].add(it["prefix_id"])
+            by_prefix[it["prefix_id"]] = by_prefix.get(it["prefix_id"], 0) + 1
+        for depth in session_bench_eval.DEPTH_BUCKETS:
+            self.assertEqual(len(by_depth[depth]), 4)
+        self.assertEqual(len(by_prefix), 16)
+        self.assertTrue(all(count == 4 for count in by_prefix.values()))
+
+        self.assertEqual(
+            [it["question_id"] for it in fast64],
+            [it["question_id"] for it in session_bench_eval.select_fast64_subset(items, stage="confirm")],
+        )
+
+        fast20 = session_bench_eval.select_fast64_subset(items, stage="fast20")
+        self.assertEqual(len(fast20), 20)
+        self.assertTrue(all(it["split"] == "blind_holdout" for it in fast20))
+        self.assertTrue({it["question_id"] for it in fast20}.issubset({it["question_id"] for it in fast64}))
+        self.assertEqual(len({it["prefix_id"] for it in fast20}), 5)
+
+        with self.assertRaises(ValueError):
+            session_bench_eval.select_fast64_subset([], stage="confirm")
+        with self.assertRaises(ValueError):
+            session_bench_eval.select_fast64_subset(items[:10], stage="confirm")
+
+    def test_fast64_gate_rules_and_error_attribution(self):
+        dataset = _make_fast64_numeric_dataset(64)
+        exact = [{"question_id": it["question_id"], "response": _fast64_good_response(it)} for it in dataset]
+
+        cand_ok = [dict(r) for r in exact]
+        cand_ok[0]["response"] = _fast64_wrong_response(dataset[0])
+        rep_fast = session_bench_eval.evaluate_pair(
+            dataset, exact, cand_ok, bootstrap_n=200, seed=42, profile="fast64"
+        )
+        self.assertTrue(rep_fast["gate_pass"], rep_fast["gates"])
+        self.assertEqual(rep_fast["telemetry"]["new_format_errors"], 0)
+        self.assertEqual(rep_fast["telemetry"]["new_8gram_loops"], 0)
+        self.assertNotIn("category_ci95_pass", rep_fast["gates"])
+        self.assertNotIn("depth_ci95_pass", rep_fast["gates"])
+
+        cand_low = [dict(r) for r in exact]
+        cand_low[0]["response"] = _fast64_wrong_response(dataset[0])
+        cand_low[1]["response"] = _fast64_wrong_response(dataset[1])
+        rep_low = session_bench_eval.evaluate_pair(
+            dataset, exact, cand_low, bootstrap_n=200, seed=42, profile="fast64"
+        )
+        self.assertFalse(rep_low["gate_pass"])
+        self.assertFalse(rep_low["gates"]["delta_acc_pass"])
+
+        cand_fmt = [dict(r) for r in exact]
+        cand_fmt[0]["response"] = "not valid json"
+        rep_fmt = session_bench_eval.evaluate_pair(
+            dataset, exact, cand_fmt, bootstrap_n=200, seed=42, profile="fast64"
+        )
+        self.assertFalse(rep_fmt["gate_pass"])
+        self.assertEqual(rep_fmt["telemetry"]["new_format_errors"], 1)
+        self.assertFalse(rep_fmt["gates"]["zero_new_format_errors"])
+
+        exact_bad_fmt = [dict(r) for r in exact]
+        exact_bad_fmt[0]["response"] = "not valid json"
+        rep_same_fmt = session_bench_eval.evaluate_pair(
+            dataset, exact_bad_fmt, cand_fmt, bootstrap_n=200, seed=42, profile="fast64"
+        )
+        self.assertEqual(rep_same_fmt["telemetry"]["new_format_errors"], 0)
+        self.assertTrue(rep_same_fmt["gate_pass"], rep_same_fmt["gates"])
+
+        cand_loop = [dict(r) for r in exact]
+        cand_loop[0]["response"] = _fast64_loop_text() + " " + _fast64_good_response(dataset[0])
+        rep_loop = session_bench_eval.evaluate_pair(
+            dataset, exact, cand_loop, bootstrap_n=200, seed=42, profile="fast64"
+        )
+        self.assertFalse(rep_loop["gate_pass"])
+        self.assertEqual(rep_loop["telemetry"]["new_8gram_loops"], 1)
+        self.assertFalse(rep_loop["gates"]["zero_new_8gram_loops"])
+
+        exact_loop = [dict(r) for r in exact]
+        exact_loop[0]["response"] = _fast64_loop_text() + " " + _fast64_good_response(dataset[0])
+        rep_same_loop = session_bench_eval.evaluate_pair(
+            dataset, exact_loop, cand_loop, bootstrap_n=200, seed=42, profile="fast64"
+        )
+        self.assertEqual(rep_same_loop["telemetry"]["new_8gram_loops"], 0)
+        self.assertTrue(rep_same_loop["gate_pass"], rep_same_loop["gates"])
+
+    def test_fast20_early_stop_and_emit_subset_cli(self):
+        manifest_path = Path(__file__).resolve().parent.parent / "tools" / "session_bench_manifest.json"
+        dataset = _make_fast64_numeric_dataset(20)
+        exact = [{"question_id": it["question_id"], "response": _fast64_good_response(it)} for it in dataset]
+        cand_stop = [dict(r) for r in exact]
+        for idx in range(3):
+            cand_stop[idx]["response"] = _fast64_wrong_response(dataset[idx])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds_path = root / "ds.jsonl"
+            ex_path = root / "ex.jsonl"
+            ca_path = root / "ca.jsonl"
+            out_path = root / "report.json"
+            sub_path = root / "subset.jsonl"
+
+            ds_path.write_text("".join(json.dumps(r) + "\n" for r in dataset), encoding="utf-8")
+            ex_path.write_text("".join(json.dumps(r) + "\n" for r in exact), encoding="utf-8")
+            ca_path.write_text("".join(json.dumps(r) + "\n" for r in cand_stop), encoding="utf-8")
+
+            rc_stop = session_bench_eval.main([
+                "--dataset", str(ds_path),
+                "--exact", str(ex_path),
+                "--candidate", str(ca_path),
+                "--profile", "fast64",
+                "--stage", "fast20",
+                "--bootstrap", "100",
+                "--output", str(out_path),
+            ])
+            self.assertEqual(rc_stop, 1)
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["fast_stop"])
+            self.assertFalse(report["gate_pass"])
+
+            ca_path.write_text("".join(json.dumps(r) + "\n" for r in exact), encoding="utf-8")
+            rc_ok = session_bench_eval.main([
+                "--dataset", str(ds_path),
+                "--exact", str(ex_path),
+                "--candidate", str(ca_path),
+                "--profile", "fast64",
+                "--stage", "fast20",
+                "--bootstrap", "100",
+                "--fail-on-gate",
+                "--output", str(out_path),
+            ])
+            self.assertEqual(rc_ok, 0)
+            self.assertFalse(json.loads(out_path.read_text(encoding="utf-8"))["fast_stop"])
+
+            # Single-item regression in fast20 (b=1, c=0 => delta_acc=-0.05) still passes fast20 with --fail-on-gate
+            # because fast20 only checks early-stop criteria (b - c < 3, 0 new format/tool/loop errors).
+            cand_one = [dict(r) for r in exact]
+            cand_one[0]["response"] = _fast64_wrong_response(dataset[0])
+            ca_path.write_text("".join(json.dumps(r) + "\n" for r in cand_one), encoding="utf-8")
+            rc_one = session_bench_eval.main([
+                "--dataset", str(ds_path),
+                "--exact", str(ex_path),
+                "--candidate", str(ca_path),
+                "--profile", "fast64",
+                "--stage", "fast20",
+                "--bootstrap", "100",
+                "--fail-on-gate",
+                "--output", str(out_path),
+            ])
+            self.assertEqual(rc_one, 0)
+            rep_one = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertFalse(rep_one["fast_stop"])
+            self.assertTrue(rep_one["gate_pass"])
+
+            # New tool_call error fails fast64 confirm and triggers fast_stop in fast20.
+            tc_ds = _make_fast64_numeric_dataset(20)
+            tc_ds[0]["category"] = "structured_synth"
+            tc_ds[0]["ground_truth"] = {
+                "synth_kind": "tool_call",
+                "tool": "read_file",
+                "required_args": {"path": "foo.rs"},
+                "path_keys": ["path"],
+            }
+            tc_exact = [
+                {
+                    "question_id": it["question_id"],
+                    "response": (
+                        json.dumps({"tool": "read_file", "args": {"path": "foo.rs"}})
+                        if idx == 0
+                        else _fast64_good_response(it)
+                    ),
+                }
+                for idx, it in enumerate(tc_ds)
+            ]
+            tc_cand = [dict(r) for r in tc_exact]
+            tc_cand[0]["response"] = json.dumps({"tool": "read_file", "args": {"path": "bar.rs"}})
+            rep_tc = session_bench_eval.evaluate_pair(
+                tc_ds, tc_exact, tc_cand, bootstrap_n=100, seed=42, profile="fast64", stage="fast20"
+            )
+            self.assertEqual(rep_tc["telemetry"]["new_tool_call_errors"], 1)
+            self.assertTrue(rep_tc["fast_stop"])
+            self.assertFalse(rep_tc["gate_pass"])
+
+            # Non-blind_holdout rows in a 20-item fast20 dataset are rejected fail-closed.
+            cal_ds = [dict(r, split="calibration") for r in dataset]
+            cal_path = root / "cal.jsonl"
+            cal_path.write_text("".join(json.dumps(r) + "\n" for r in cal_ds), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                session_bench_eval.main([
+                    "--dataset", str(cal_path),
+                    "--exact", str(ex_path),
+                    "--candidate", str(ex_path),
+                    "--profile", "fast64",
+                    "--stage", "fast20",
+                ])
+
+            rc_emit = session_bench_eval.main([
+                "--dataset", str(manifest_path),
+                "--stage", "confirm",
+                "--emit-subset", str(sub_path),
+            ])
+            self.assertEqual(rc_emit, 0)
+            emitted = [json.loads(line) for line in sub_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(emitted), 64)
+
+
 if __name__ == "__main__":
     unittest.main()

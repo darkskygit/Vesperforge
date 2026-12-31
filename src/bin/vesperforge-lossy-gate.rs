@@ -37,6 +37,7 @@ use vesperforge::{
     protocol::SamplingSpec,
     text::{MTP_VERIFY_ROWS, TextModel, TextSession,
         nax_verify_qmv_calls_by_width as nax_verify_calls_by_width,
+        nax_verify_qmv_wide_calls,
         nax_verify_sdpa_calls_by_width},
 };
 
@@ -266,14 +267,51 @@ struct Gate {
     model: OnceCell<TextModel>,
     chat: Option<chat::Chat>,
     plan: Plan,
+    draft_kind: Option<ModelKind>,
     draft: Option<(DFlash2Manifest, DraftQuant, TargetArchSpec)>,
     rows: usize,
     verify_steps: Cell<u64>,
 }
 
+fn dflash_plan_supported(kind: ModelKind, plan: Plan) -> bool {
+    matches!(kind, ModelKind::Qwen27 | ModelKind::Qwen4Moe35B | ModelKind::FlashNext)
+        && (plan.allows_single_dflash2(kind) || plan.allows_dflash2(kind))
+}
+
+fn validate_dflash_probe_allowed(
+    probe: &Probe, has_draft: bool, dflash_qmv: bool, wide_allowed: bool,
+) -> Result<()> {
+    if has_draft && matches!(probe, Probe::Mtp { .. }) {
+        return Err("external DFlash2 drafting cannot run with native MTP probes".into());
+    }
+    if dflash_qmv && !wide_allowed && matches!(
+        probe,
+        Probe::Width { .. } | Probe::SessionBatch { .. } | Probe::SessionPrefixBatch { .. }
+    ) {
+        return Err("DFlash2 NAX projection requires single-session probes for this model family".into());
+    }
+    Ok(())
+}
+
 impl Gate {
     fn dflash_qmv(&self) -> bool {
         self.draft.is_some() && self.plan.contains(Plan::C_VERIFY_NAX_QMV)
+    }
+
+    fn dflash_wide_allowed(&self) -> bool {
+        self.draft_kind.is_some_and(|kind| self.plan.allows_dflash2(kind))
+    }
+
+    fn nax_qmv_hits_for_rows(total_rows: usize) -> u64 {
+        if total_rows <= MTP_VERIFY_ROWS {
+            nax_verify_calls_by_width().get(total_rows).copied().unwrap_or_default()
+        } else {
+            nax_verify_qmv_wide_calls()
+        }
+    }
+
+    fn total_dflash_qmv_calls() -> u64 {
+        nax_verify_calls_by_width()[MTP_VERIFY_ROWS] + nax_verify_qmv_wide_calls()
     }
 
     fn with_stacked_dflash_block<T>(&self, verify: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -344,7 +382,13 @@ impl Gate {
                 .iter_mut()
                 .map(|(session, anchor, rows)| (&mut **session, *anchor, *rows, &greedy))
                 .collect();
-            self.model()?.dflash2_verify_qwen27_batch(&mut inputs)?
+            match self.draft_kind {
+                Some(ModelKind::Qwen27) => self.model()?.dflash2_verify_qwen27_batch(&mut inputs)?,
+                Some(ModelKind::Qwen4Moe35B | ModelKind::FlashNext) => {
+                    self.model()?.dflash2_verify_flash_batch(&mut inputs)?
+                }
+                _ => return Err("unsupported model family for batched DFlash2 verification".into()),
+            }
         };
         for ((session, _, _), previous) in lanes.iter().zip(before) {
             let after = session.dflash2_stats();
@@ -690,7 +734,10 @@ impl Gate {
                 let mut divergence = vec![None; width];
                 let mut offset = 0;
                 let bucket = width * self.rows;
-                let sdpa_before = nax_verify_sdpa_calls_by_width()[bucket];
+                let qmv_before = self.plan.contains(Plan::C_VERIFY_NAX_QMV)
+                    .then(|| Self::nax_qmv_hits_for_rows(bucket));
+                let sdpa_before = self.plan.contains(Plan::C_VERIFY_NAX_SDPA)
+                    .then(|| nax_verify_sdpa_calls_by_width().get(bucket).copied().unwrap_or_default());
                 for expected in &plain {
                     let mut inputs: Vec<_> = lanes.iter_mut()
                         .map(|(_, session, token)| (session, *token, self.rows)).collect();
@@ -708,11 +755,22 @@ impl Gate {
                     lanes.rotate_left(1);
                 }
                 first_by_width.insert(width.to_string(), json!(divergence));
-                if self.plan == Plan::C_VERIFY_NAX_SDPA {
-                    let hits = nax_verify_sdpa_calls_by_width()[bucket]
-                        .checked_sub(sdpa_before)
+                if let Some(before) = qmv_before {
+                    let hits = Self::nax_qmv_hits_for_rows(bucket)
+                        .checked_sub(before)
+                        .ok_or("NAX QMV verification counter underflow")?;
+                    calls_by_width.insert(width.to_string(), json!(hits));
+                }
+                if let Some(before) = sdpa_before {
+                    let hits = nax_verify_sdpa_calls_by_width()
+                        .get(bucket)
+                        .copied()
+                        .unwrap_or_default()
+                        .checked_sub(before)
                         .ok_or("NAX SDPA verification counter underflow")?;
                     sdpa_calls_by_width.insert(width.to_string(), json!(hits));
+                }
+                if observed {
                     let specs = shrinking_inputs(prompt, steps, width, true)?;
                     let mut distinct = Vec::with_capacity(width);
                     let mut expected = Vec::with_capacity(width);
@@ -1519,10 +1577,10 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
     if plan.contains(Plan::C_QWEN_DFLASH_QMM) && draft_path.is_none() {
         return Err("the DFlash2 QMM plan requires --draft-model".into());
     }
-    let draft = if let Some(path) = draft_path {
+    let (draft_kind, draft) = if let Some(path) = draft_path {
         let (kind, target) = TextModel::probe_dflash2_target(&model)?;
-        if kind != ModelKind::Qwen27 || !plan.allows_single_dflash2(kind) {
-            return Err("DFlash2 probes require Qwen27 and a compatible precision plan".into());
+        if !dflash_plan_supported(kind, plan) {
+            return Err("DFlash2 probes require a supported model family and precision plan".into());
         }
         let manifest = dflash2::load_and_validate_manifest(&path, true)?;
         dflash2::check_target_compatibility(&manifest.config, &target)?;
@@ -1534,11 +1592,11 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
         if qmv && (quant != DraftQuant::Q4 || rows != MTP_VERIFY_ROWS) {
             return Err("DFlash2 NAX projection requires eight verify rows and a Q4 draft".into());
         }
-        Some((manifest, quant, target))
+        (Some(kind), Some((manifest, quant, target)))
     } else if rows.is_some() {
         return Err("--dflash-block-rows requires --draft-model".into());
     } else {
-        None
+        (None, None)
     };
     let wired_limit = wired_gib.map(|gib| {
         gib.checked_mul(1 << 30).filter(|&bytes| bytes > 0)
@@ -1559,6 +1617,7 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
         model: OnceCell::new(),
         chat: chat_opt,
         plan,
+        draft_kind,
         draft,
         rows: rows.unwrap_or(0),
         verify_steps: Cell::new(0),
@@ -1577,36 +1636,45 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
                 let started = Instant::now();
                 let dflash_sdpa_before = (gate.draft.is_some() && gate.plan.contains(Plan::C_VERIFY_NAX_SDPA))
                     .then(nax_verify_sdpa_calls_by_width);
-                let dflash_qmv_before = gate.dflash_qmv().then(|| nax_verify_calls_by_width()[MTP_VERIFY_ROWS]);
+                let dflash_qmv_before = gate.dflash_qmv().then(Gate::total_dflash_qmv_calls);
                 let log_progress = !matches!(probe, Probe::Encode { teacher_steps: 0, .. });
-                let (id, result) = match &probe {
-                    Probe::Width { id, .. } | Probe::Mtp { id, .. } | Probe::SessionBatch { id, .. }
-                    | Probe::SessionPrefixBatch { id, .. } if gate.dflash_qmv() =>
-                        (id, Err("DFlash2 NAX projection requires single-session probes".into())),
-                    Probe::Rollback { id, prompt_ids, steps } => (id, gate.rollback(id, prompt_ids, *steps)),
-                    Probe::Teacher { id, prompt_ids, targets } => (id, gate.teacher(id, prompt_ids, targets)),
-                    Probe::Fr256 { id, prompt_ids, steps, probe_every } => {
-                        (id, gate.fr256(id, prompt_ids, *steps, *probe_every).map(|mut row| {
-                            row["requested_steps"] = json!(steps);
-                            row
-                        }))
-                    }
-                    Probe::Width { id, prompt_ids, steps, widths } => {
-                        (id, gate.width(id, prompt_ids, *steps, widths.as_deref().unwrap_or(&width_defaults)))
-                    }
-                    Probe::Mtp { id, prompt_ids, steps, widths } => (id, gate.mtp(id, prompt_ids, *steps, widths)),
-                    Probe::Needles { id, prompt_ids, questions } => (id, gate.needles(id, prompt_ids, questions)),
-                    Probe::SessionPrefix { id, prefix, questions, thinking, max_tokens } => {
-                        (id, gate.session_prefix(id, prefix, questions, *thinking, *max_tokens))
-                    }
-                    Probe::SessionBatch { id, items, thinking, max_tokens } => {
-                        (id, gate.session_batch(id, items, *thinking, *max_tokens))
-                    }
-                    Probe::SessionPrefixBatch { id, lanes, thinking, max_tokens } => {
-                        (id, gate.session_prefix_batch(id, lanes, *thinking, *max_tokens))
-                    }
-                    Probe::Encode { id, text, raw, thinking, teacher_steps } => {
-                        (id, gate.encode(id, text, *raw, *thinking, *teacher_steps))
+                let (id, result) = if let Err(err) = validate_dflash_probe_allowed(
+                    &probe, gate.draft.is_some(), gate.dflash_qmv(), gate.dflash_wide_allowed(),
+                ) {
+                    let id = match &probe {
+                        Probe::Rollback { id, .. } | Probe::Teacher { id, .. } | Probe::Fr256 { id, .. }
+                        | Probe::Width { id, .. } | Probe::Mtp { id, .. } | Probe::Needles { id, .. }
+                        | Probe::SessionPrefix { id, .. } | Probe::SessionBatch { id, .. }
+                        | Probe::SessionPrefixBatch { id, .. } | Probe::Encode { id, .. } => id,
+                    };
+                    (id, Err(err))
+                } else {
+                    match &probe {
+                        Probe::Rollback { id, prompt_ids, steps } => (id, gate.rollback(id, prompt_ids, *steps)),
+                        Probe::Teacher { id, prompt_ids, targets } => (id, gate.teacher(id, prompt_ids, targets)),
+                        Probe::Fr256 { id, prompt_ids, steps, probe_every } => {
+                            (id, gate.fr256(id, prompt_ids, *steps, *probe_every).map(|mut row| {
+                                row["requested_steps"] = json!(steps);
+                                row
+                            }))
+                        }
+                        Probe::Width { id, prompt_ids, steps, widths } => {
+                            (id, gate.width(id, prompt_ids, *steps, widths.as_deref().unwrap_or(&width_defaults)))
+                        }
+                        Probe::Mtp { id, prompt_ids, steps, widths } => (id, gate.mtp(id, prompt_ids, *steps, widths)),
+                        Probe::Needles { id, prompt_ids, questions } => (id, gate.needles(id, prompt_ids, questions)),
+                        Probe::SessionPrefix { id, prefix, questions, thinking, max_tokens } => {
+                            (id, gate.session_prefix(id, prefix, questions, *thinking, *max_tokens))
+                        }
+                        Probe::SessionBatch { id, items, thinking, max_tokens } => {
+                            (id, gate.session_batch(id, items, *thinking, *max_tokens))
+                        }
+                        Probe::SessionPrefixBatch { id, lanes, thinking, max_tokens } => {
+                            (id, gate.session_prefix_batch(id, lanes, *thinking, *max_tokens))
+                        }
+                        Probe::Encode { id, text, raw, thinking, teacher_steps } => {
+                            (id, gate.encode(id, text, *raw, *thinking, *teacher_steps))
+                        }
                     }
                 };
                 if log_progress {
@@ -1619,11 +1687,19 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
                         row["dflash_verify_rows"] = json!(gate.rows);
                         row["dflash_verify_steps"] = json!(steps);
                         if let Some(before) = dflash_qmv_before {
-                            let calls = nax_verify_calls_by_width()[MTP_VERIFY_ROWS]
+                            let calls = Gate::total_dflash_qmv_calls()
                                 .checked_sub(before)
                                 .ok_or("NAX QMV verification counter underflow")?;
-                            if calls < steps {
-                                return Err("probe did not exercise the eight-row NAX projection".into());
+                            let min_calls = if matches!(
+                                probe,
+                                Probe::Width { .. } | Probe::SessionBatch { .. } | Probe::SessionPrefixBatch { .. }
+                            ) {
+                                steps.div_ceil(4)
+                            } else {
+                                steps
+                            };
+                            if calls < min_calls {
+                                return Err("probe did not exercise the NAX projection".into());
                             }
                             row["dflash_nax_verify_calls"] = json!(calls);
                         }
@@ -1718,6 +1794,7 @@ mod tests {
             model: OnceCell::new(),
             chat: None,
             plan: Plan::EXACT,
+            draft_kind: None,
             draft: None,
             rows: 0,
             verify_steps: Cell::new(0),
@@ -1787,5 +1864,64 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "unknown option --glm-wired-gib");
+    }
+
+    #[test]
+    fn dflash_plan_and_probe_matrix_gates_wide_batches_by_model_family() {
+        let qmv = Plan::C_VERIFY_NAX_QMV;
+        assert!(dflash_plan_supported(ModelKind::Qwen4Moe35B, qmv));
+        assert!(dflash_plan_supported(ModelKind::FlashNext, qmv));
+        assert!(dflash_plan_supported(ModelKind::Qwen27, qmv));
+        assert!(dflash_plan_supported(ModelKind::Qwen4Moe35B, Plan::EXACT));
+        assert!(!dflash_plan_supported(ModelKind::Glm53, qmv));
+        assert!(!dflash_plan_supported(ModelKind::DeepSeek41, qmv));
+
+        let width_probe = Probe::Width {
+            id: "w".into(),
+            prompt_ids: vec![1],
+            steps: 16,
+            widths: Some(vec![1, 2, 4]),
+        };
+        let batch_probe = Probe::SessionBatch {
+            id: "sb".into(),
+            items: Vec::new(),
+            thinking: false,
+            max_tokens: 16,
+        };
+        let prefix_batch_probe = Probe::SessionPrefixBatch {
+            id: "spb".into(),
+            lanes: Vec::new(),
+            thinking: false,
+            max_tokens: 16,
+        };
+        let mtp_probe = Probe::Mtp {
+            id: "m".into(),
+            prompt_ids: vec![1],
+            steps: 16,
+            widths: vec![1, 2],
+        };
+
+        let qwen4_wide = qmv.allows_dflash2(ModelKind::Qwen4Moe35B);
+        assert!(qwen4_wide);
+        assert!(validate_dflash_probe_allowed(&width_probe, true, true, qwen4_wide).is_ok());
+        assert!(validate_dflash_probe_allowed(&batch_probe, true, true, qwen4_wide).is_ok());
+        assert!(validate_dflash_probe_allowed(&prefix_batch_probe, true, true, qwen4_wide).is_ok());
+        let mtp_err = validate_dflash_probe_allowed(&mtp_probe, true, true, qwen4_wide)
+            .unwrap_err()
+            .to_string();
+        assert!(mtp_err.contains("native MTP"), "{mtp_err}");
+
+        let qwen27_wide = qmv.allows_dflash2(ModelKind::Qwen27);
+        assert!(!qwen27_wide);
+        for wide in [&width_probe, &batch_probe, &prefix_batch_probe] {
+            let err = validate_dflash_probe_allowed(wide, true, true, qwen27_wide)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("single-session probes"), "{err}");
+        }
+        let mtp_err = validate_dflash_probe_allowed(&mtp_probe, true, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(mtp_err.contains("native MTP"), "{mtp_err}");
     }
 }

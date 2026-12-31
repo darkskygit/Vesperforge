@@ -368,6 +368,13 @@ struct FlashDFlash2TapBuffer {
     }
 };
 
+struct FlashDFlash2Mark {
+    dflash2::DFlash2State state;
+    FlashDFlash2Sentinel sentinel;
+    int expected_prompt_tokens;
+    bool valid;
+};
+
 struct FlashDFlash2Session {
     struct Stats {
         uint64_t verify_steps = 0;
@@ -404,6 +411,21 @@ struct FlashDFlash2Session {
         pending_draft.clear();
         pending_position = -1;
         pending_from_copy = false;
+    }
+
+    std::optional<FlashDFlash2Mark> capture(bool preserve) {
+        if (!preserve) return std::nullopt;
+        tap_buffer.flush_to_state(*model, state);
+        return FlashDFlash2Mark{state, sentinel, expected_prompt_tokens, valid};
+    }
+
+    void restore(const FlashDFlash2Mark& mark) {
+        state = mark.state;
+        sentinel = mark.sentinel;
+        expected_prompt_tokens = mark.expected_prompt_tokens;
+        valid = mark.valid;
+        tap_buffer.clear();
+        clear_pending();
     }
 
     void reset() {

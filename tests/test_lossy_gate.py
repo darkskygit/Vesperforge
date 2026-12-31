@@ -876,11 +876,10 @@ class SuiteAndCliTest(unittest.TestCase):
                     replay["dflash_nax_sdpa_calls_by_rows"] = [0] * 8 + [count] + [0] * 24
                 self.assertEqual(receipt_for(plan, "C", [replay], required=("rollback",),
                                               external_draft=True)["pass"], count == 32)
-            for op in ("width", "mtp", "session_batch", "session_prefix_batch"):
-                incompatible = record | {"op": op, "id": "wide"}
-                result = receipt_for(plan, "C", [record, incompatible], required=("rollback",), external_draft=True)
-                self.assertIn("wide", result["summary"]["dflash_verify_exercised"]["missing"])
-                self.assertFalse(result["pass"])
+            incompatible = record | {"op": "mtp", "id": "wide"}
+            result = receipt_for(plan, "C", [record, incompatible], required=("rollback",), external_draft=True)
+            self.assertIn("wide", result["summary"]["dflash_verify_exercised"]["missing"])
+            self.assertFalse(result["pass"])
         self.assertFalse(receipt_for(stack, "C", [row], required=("rollback",), external_draft=True)["pass"])
         counts[7], counts[8] = counts[8], 0
         self.assertFalse(receipt_for(stack, "C", [stacked], required=("rollback",), external_draft=True)["pass"])
@@ -990,7 +989,7 @@ class SuiteAndCliTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             receipt = json.loads(result.stdout)
             self.assertTrue(receipt["pass"])
-            self.assertEqual(receipt["class"], "C")
+            self.assertEqual(receipt["class"], "auto")
             for retired in (
                 "C_QWEN_WIDE_M4", "C_FLASH_WIDE_QMV", "W_HOT_HI6", "W_HOT_HI5", "W_HOT_HI4",
                 "0x2", "0x4", "0x1000", "0x2000", "0x4000",
@@ -1035,9 +1034,13 @@ class SuiteAndCliTest(unittest.TestCase):
                                         "--out", str(out)]), 0)
             receipt = json.loads(out.read_text())
             self.assertTrue(receipt["pass"])
-            self.assertEqual(receipt["class"], "W")
+            self.assertEqual(receipt["class"], "auto")
             self.assertEqual(receipt["stages"], list(gate.STAGES))
             self.assertEqual(len(receipt["records_sha256"]), 64)
+
+            self.assertEqual(gate.main(["evaluate", "--binary", str(fake), "--plan", "0x1000", "--class", "W",
+                                        "--records", str(path), "--out", str(out)]), 0)
+            self.assertEqual(json.loads(out.read_text())["class"], "W")
 
             suite = tmp / "suite.json"
             suite.write_text(json.dumps({stage: [{"prompt_ids": [1]}] for stage in gate.STAGES}))
@@ -1045,9 +1048,277 @@ class SuiteAndCliTest(unittest.TestCase):
                               "--suite", str(suite), "--out", str(out), "--records", str(tmp / "r.jsonl")])
             self.assertEqual(code, 0)
             receipt = json.loads(out.read_text())
-            self.assertEqual(receipt["class"], "K")
+            self.assertEqual(receipt["class"], "auto")
             self.assertEqual(len(receipt["suite_sha256"]), 64)
             self.assertEqual(len((tmp / "r.jsonl").read_text().splitlines()), len(gate.STAGES))
+
+
+class TierAndLedgerTest(unittest.TestCase):
+    def _sample_ledger_entry(self, **overrides):
+        entry = {
+            "schema_version": 1,
+            "tier": "fast",
+            "model": "Qwen4-MoE-35B",
+            "checkpoint": "qwen4-35b-q4",
+            "quant": "q4",
+            "external_draft": True,
+            "draft_model": "dflash2-q4",
+            "plan_hex": "0x100000",
+            "plan_names": ["C_VERIFY_NAX_QMV"],
+            "widths": [1, 2, 4],
+            "context_buckets": ["<4096", "<16384"],
+            "git_sha": "0123456789abcdef0123456789abcdef01234567",
+            "host_chip": "arm64",
+            "swapouts_delta": 0,
+            "speed_gain_pct": 12.5,
+            "other_phase_delta_pct": 0.2,
+            "rollback_mismatches": 0,
+            "nonfinite_steps": 0,
+            "mean_kl": 0.002,
+            "max_p99_kl": 0.02,
+            "delta_nll": 0.0005,
+            "high_margin_flip_rate": 0.0,
+            "needles_hits": 63,
+            "needles_total": 64,
+            "sbench_profile": "fast64",
+            "sbench_delta_acc": -0.01,
+            "sbench_mcnemar_p": 0.5,
+            "pass": True,
+            "recorded_utc": "2026-12-31T00:00:00Z",
+        }
+        entry.update(overrides)
+        return entry
+
+    def test_auto_tier_decoupled_from_k_and_w_masks(self):
+        records = suite_records(kl=5e-4)
+        self.assertTrue(receipt_for(0x400, "K", records)["pass"])
+        self.assertFalse(receipt_for(0x400, "auto", records)["pass"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "records.jsonl"
+            path.write_text("".join(json.dumps(r) + "\n" for r in records))
+            out = Path(tmp) / "receipt.json"
+            self.assertEqual(run_gate(["evaluate", "--plan", "K_DS41_PREFILL_INT8", "--records", str(path),
+                                       "--out", str(out)]), 1)
+            self.assertEqual(json.loads(out.read_text())["class"], "auto")
+            with patch("sys.stderr"), self.assertRaises(SystemExit) as err:
+                run_gate(["evaluate", "--plan", "1", "--tier", "fast", "--class", "C", "--records", str(path)])
+            self.assertEqual(err.exception.code, 2)
+
+    def test_fast_tier_teacher_and_needles_boundaries(self):
+        # mean_kl = 0.0049 passes directly.
+        ok = suite_records(kl=0.0049)
+        self.assertTrue(receipt_for(1, "fast", ok)["pass"])
+
+        # mean_kl = 0.008 passes under relaxed rule when delta_nll <= 0.001 and high_margin_flips == 0.
+        relaxed = suite_records(kl=0.008)
+        relaxed[1] = teacher([0.008] * 512, nll_exact=2.0, nll_cand=2.001)  # delta_nll = 0.0005
+        self.assertTrue(receipt_for(1, "fast", relaxed)["pass"])
+
+        # Fails relaxed rule if high_margin_flips == 1.
+        with_flip = suite_records(kl=0.008)
+        with_flip[1] = teacher([0.008] * 512, nll_exact=2.0, nll_cand=2.001)
+        with_flip[1]["steps"][0]["stats"].update(exact_top1=1, cand_top1=2)
+        res_flip = receipt_for(1, "fast", with_flip)
+        self.assertFalse(res_flip["pass"])
+        self.assertIn("mean_kl", {c["name"] for c in res_flip["checks"] if not c["pass"]})
+
+        # Fails relaxed rule if delta_nll = 0.002 > 0.001.
+        high_nll = suite_records(kl=0.008)
+        high_nll[1] = teacher([0.008] * 512, nll_exact=2.0, nll_cand=2.004)  # delta_nll = 0.002
+        res_nll = receipt_for(1, "fast", high_nll)
+        self.assertFalse(res_nll["pass"])
+        self.assertIn("mean_kl", {c["name"] for c in res_nll["checks"] if not c["pass"]})
+
+        # high_margin_steps: 99 rejected, 100 passes.
+        for hm_count, expected in ((99, False), (100, True)):
+            with self.subTest(hm_count=hm_count):
+                recs = suite_records(kl=0.001)
+                for idx, step in enumerate(recs[1]["steps"]):
+                    step["stats"]["exact_margin"] = 3.0 if idx < hm_count else 0.5
+                res = receipt_for(1, "fast", recs)
+                self.assertEqual(res["pass"], expected, res["checks"])
+
+        # Needles: 63/64 passes, 62/64 rejected.
+        self.assertTrue(receipt_for(1, "fast", suite_records(needle_hits=63))["pass"])
+        self.assertFalse(receipt_for(1, "fast", suite_records(needle_hits=62))["pass"])
+        recs_exact = suite_records(needle_hits=63)
+        recs_exact[-1]["exact_hits"] = [True] * 64
+        self.assertTrue(receipt_for(1, "fast", recs_exact)["pass"])
+        recs_exact_low = suite_records(needle_hits=62)
+        recs_exact_low[-1]["exact_hits"] = [True] * 62 + [False] * 2
+        self.assertFalse(receipt_for(1, "fast", recs_exact_low)["pass"])
+
+    def test_fr256_noise_floor_and_fast_tier_state_slope_exemption(self):
+        # Absolute noise floor: head=1e-7, tail=5e-7 (ratio=5.0, tail<=1e-4) passes.
+        noisy = suite_records(fr_kls=[1e-7] * 128 + [5e-7] * 128)
+        self.assertTrue(receipt_for(1, "auto", noisy)["pass"])
+        self.assertTrue(receipt_for(1, "fast", noisy)["pass"])
+
+        # Real drift: head=1e-3, tail=3e-3 still rejected.
+        drifting = suite_records(fr_kls=[1e-3] * 128 + [3e-3] * 128)
+        self.assertFalse(receipt_for(1, "auto", drifting)["pass"])
+        self.assertFalse(receipt_for(1, "fast", drifting)["pass"])
+
+        # Nonfinite still rejected even with tiny tail.
+        nonfin = suite_records(fr_kls=[1e-7] * 128 + [5e-7] * 128)
+        nonfin[2]["steps"][10]["finite"] = 0
+        self.assertFalse(receipt_for(1, "fast", nonfin)["pass"])
+
+        # Positive recurrent state slope in fast tier: exempted when kl_tail <= 5e-3, rejected at 6e-3.
+        slope_ok = suite_records(fr_kls=[4e-3] * 256, fr_errors=[1e-4 * (i + 1) for i in range(16)])
+        self.assertFalse(receipt_for(1, "auto", slope_ok)["pass"])
+        self.assertTrue(receipt_for(1, "fast", slope_ok)["pass"])
+
+        slope_high = suite_records(fr_kls=[6e-3] * 256, fr_errors=[1e-4 * (i + 1) for i in range(16)])
+        res_high = receipt_for(1, "fast", slope_high)
+        self.assertFalse(res_high["pass"])
+        self.assertIn("fr256_state_growth", {c["name"] for c in res_high["checks"] if not c["pass"]})
+
+        # Missing state is never exempted in fast tier.
+        missing_state = suite_records(fr_kls=[1e-5] * 256, fr_errors=[1e-4] * 5 + [math.nan] + [1e-4] * 10)
+        self.assertFalse(receipt_for(1, "fast", missing_state)["pass"])
+
+    def test_qwen4_dflash2_qmv_width_probe_w1_to_w4(self):
+        row = width_record(
+            "width",
+            widths=(1, 2, 3, 4),
+            dflash_verify_rows=8,
+            dflash_verify_steps=40,
+            dflash_nax_verify_calls=400,
+            distinct_divergence_by_width={str(w): [None] * w for w in (1, 2, 3, 4)},
+            nax_verify_calls_by_width={str(w): 100 for w in (1, 2, 3, 4)},
+        )
+        res = receipt_for(C_VERIFY_NAX_QMV, "fast", [row], required=("width",), external_draft=True)
+        self.assertTrue(res["pass"], res["checks"])
+
+        missing_w4 = row | {"nax_verify_calls_by_width": {"1": 100, "2": 100, "3": 100, "4": 0}}
+        res_bad = receipt_for(C_VERIFY_NAX_QMV, "fast", [missing_w4], required=("width",), external_draft=True)
+        self.assertFalse(res_bad["pass"])
+        failed = {c["name"]: c["value"] for c in res_bad["checks"] if not c["pass"]}
+        self.assertEqual(failed, {"width_nax_verify_exercised": ["width(M=32)"]})
+
+        mtp_row = width_record("mtp", widths=(1, 2), dflash_verify_rows=8, dflash_verify_steps=10,
+                               dflash_nax_verify_calls=100)
+        res_mtp = receipt_for(C_VERIFY_NAX_QMV, "fast", [row, mtp_row], required=("width",), external_draft=True)
+        self.assertFalse(res_mtp["pass"])
+        self.assertIn("mtp", res_mtp["summary"]["dflash_verify_exercised"]["missing"])
+
+    def test_receipts_ledger_canonical_sha256_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "receipts.jsonl"
+            entry = self._sample_ledger_entry()
+            digest = gate.append_receipt(ledger, entry)
+            self.assertEqual(len(digest), 64)
+            raw_lines = ledger.read_bytes().splitlines()
+            self.assertEqual(len(raw_lines), 1)
+            self.assertEqual(gate.receipt_line_sha256(raw_lines[0]), digest)
+            self.assertEqual(gate.verify_receipts_ledger(ledger), [digest])
+
+            # Duplicate SHA-256 rejected.
+            with self.assertRaisesRegex(ValueError, "duplicate receipt_sha256"):
+                gate.append_receipt(ledger, entry)
+
+            # Non-finite float rejected.
+            with self.assertRaises(ValueError):
+                gate.append_receipt(ledger, self._sample_ledger_entry(mean_kl=math.nan, git_sha="1" * 40))
+
+            # Non-zero swapouts_delta rejected.
+            with self.assertRaisesRegex(ValueError, "swapouts_delta == 0"):
+                gate.append_receipt(ledger, self._sample_ledger_entry(swapouts_delta=1, git_sha="2" * 40))
+
+            # Failing receipt rejected.
+            with self.assertRaisesRegex(ValueError, "failing receipt"):
+                gate.append_receipt(ledger, self._sample_ledger_entry(**{"pass": False, "git_sha": "3" * 40}))
+
+            # Private local path rejected (POSIX, Windows escaped backslash, and hidden dot-directories).
+            for bad_path in (
+                "/Users/alice/model",
+                "/Volumes/Data/m",
+                "C:\\Users\\alice\\m",
+                ".cache/local-model",
+                "/tmp/.private/model",
+            ):
+                with self.subTest(bad_path=bad_path), self.assertRaisesRegex(ValueError, "private paths"):
+                    gate.append_receipt(ledger, self._sample_ledger_entry(model=bad_path, git_sha="4" * 40))
+
+            # Benign decimals, versioned model names, and public repo ids must not trigger private-path rejection.
+            benign = self._sample_ledger_entry(
+                model="Qwen3.8-27B",
+                checkpoint="Qwen/Qwen3.8-27B",
+                mean_kl=0.002,
+                git_sha="6" * 40,
+            )
+            self.assertEqual(len(gate.receipt_line_sha256(gate.canonical_receipt_line(benign))), 64)
+
+            # verify_receipts_ledger rejects non-canonical line and pass=False line.
+            non_canon = Path(tmp) / "non_canon.jsonl"
+            non_canon.write_text(json.dumps(entry, indent=None) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "non-canonical"):
+                gate.verify_receipts_ledger(non_canon)
+
+            fail_ledger = Path(tmp) / "fail.jsonl"
+            fail_entry = self._sample_ledger_entry(**{"pass": False, "git_sha": "5" * 40})
+            fail_ledger.write_bytes(gate.canonical_receipt_line(fail_entry) + b"\n")
+            with self.assertRaisesRegex(ValueError, "failing receipt"):
+                gate.verify_receipts_ledger(fail_ledger)
+
+            # --class + --append-receipt rejected by CLI.
+            recs_path = Path(tmp) / "recs.jsonl"
+            recs_path.write_text("".join(json.dumps(r) + "\n" for r in suite_records()), encoding="utf-8")
+            with patch("sys.stderr"), self.assertRaises(SystemExit) as err:
+                run_gate(["evaluate", "--plan", "1", "--class", "C", "--records", str(recs_path),
+                          "--append-receipt", str(ledger)])
+            self.assertEqual(err.exception.code, 2)
+
+            # summarize_width populates widths so ledger entries record tested widths.
+            w_summary = gate.summarize_width([width_record("width", widths=(1, 2, 4))])
+            self.assertEqual(w_summary["widths"], [1, 2, 4])
+
+    def test_stacked_qmv_sdpa_still_forbids_wide_probes_and_stages_filters_suite(self):
+        stack = C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA
+        rollback = dict(id="r", op="rollback", steps=16, bit_mismatches=0,
+                        dflash_verify_rows=8, dflash_verify_steps=4, dflash_nax_verify_calls=4,
+                        dflash_nax_sdpa_calls_by_rows=[0] * 8 + [4] + [0] * 24)
+        wide = rollback | {"op": "width", "id": "w", "widths": [1, 2], "seeds_equal": True,
+                           "first_divergence_by_width": {"1": [None], "2": [None, None]},
+                           "distinct_divergence_by_width": {"1": [None], "2": [None, None]},
+                           "nax_verify_calls_by_width": {"1": 4, "2": 4},
+                           "nax_verify_sdpa_calls_by_width": {"1": 4, "2": 4}}
+        res = receipt_for(stack, "auto", [rollback, wide], required=("rollback",), external_draft=True)
+        self.assertFalse(res["pass"])
+        self.assertIn("w", res["summary"]["dflash_verify_exercised"]["missing"])
+
+        # --stages filters out unrequested GATE_STAGES from suite before invoking probe binary.
+        with tempfile.TemporaryDirectory() as tmp:
+            suite = Path(tmp) / "suite.json"
+            suite.write_text(json.dumps({
+                "rollback": [{"id": "r"}],
+                "width": [{"id": "w"}],
+                "session_prefix": [{"id": "sp"}],
+            }))
+            out = Path(tmp) / "out.json"
+            with patch.object(gate, "run_probes", return_value=[
+                {"op": "rollback", "id": "r", "steps": 4, "bit_mismatches": 0},
+                {"op": "session_prefix", "id": "sp"},
+            ]) as run:
+                self.assertEqual(run_gate(["run", "--binary", "B", "--model", "M", "--plan", "1",
+                                           "--suite", str(suite), "--stages", "rollback", "--out", str(out)]), 0)
+                self.assertEqual([p["op"] for p in run.call_args.args[3]], ["rollback", "session_prefix"])
+
+        # Wide QMV batch probe requires dflash_nax_verify_calls >= ceil(steps / 4).
+        low_calls = width_record(
+            "width",
+            widths=(1, 2, 4),
+            dflash_verify_rows=8,
+            dflash_verify_steps=40,
+            dflash_nax_verify_calls=9,
+            distinct_divergence_by_width={str(w): [None] * w for w in (1, 2, 4)},
+            nax_verify_calls_by_width={str(w): 3 for w in (1, 2, 4)},
+        )
+        self.assertFalse(receipt_for(C_VERIFY_NAX_QMV, "fast", [low_calls], required=("width",),
+                                     external_draft=True)["pass"])
+        self.assertTrue(receipt_for(C_VERIFY_NAX_QMV, "fast", [low_calls | {"dflash_nax_verify_calls": 10}],
+                                    required=("width",), external_draft=True)["pass"])
 
 
 if __name__ == "__main__":

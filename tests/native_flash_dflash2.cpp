@@ -4057,6 +4057,322 @@ void test_dflash2_batch_trunk_32row_and_16row_copy(
     std::cout << "[PASS] test_dflash2_batch_trunk_32row_and_16row_copy\n";
 }
 
+void test_flash_dflash2_dual_block_and_pending_inputs(vf::Model& model,
+                                                      const std::shared_ptr<DFlash2Model>& dflash) {
+    model.dflash2_model = dflash;
+    const auto run_prefill = [](vf::Session& s, const std::vector<uint32_t>& prompt) {
+        const auto pos = positions(0, static_cast<int>(prompt.size()));
+        uint32_t tok = 0;
+        vf::forward(s, prompt, pos.data(), {}, {}, vf::vocabulary, &tok, false);
+        return tok;
+    };
+    const auto run_plain = [](vf::Session& s, uint32_t tok, int pos_val) {
+        const auto pos = positions(pos_val, 1);
+        uint32_t next = 0;
+        vf::forward(s, {&tok, 1}, pos.data(), {}, {}, vf::vocabulary, &next, true);
+        return next;
+    };
+
+    const int prompt_len = 8;
+    const auto prompt = make_prompt(prompt_len, 9911);
+    vf::Session subj(model, 128);
+    vf::Session ref(model, 128);
+    subj.attach_flash_dflash2(dflash);
+    const uint32_t seed = run_prefill(subj, prompt);
+    CHECK(run_prefill(ref, prompt) == seed, "dual_block fixture seed mismatch");
+
+    // 1. bypass_backoff and pending_inputs C ABI on FlashDFlash2Session.
+    CHECK(!subj.flash_dflash2->sentinel.bypass, "sentinel bypass should default to false");
+    vf_text_session_qwen27_dflash2_bypass_backoff(&subj);
+    CHECK(subj.flash_dflash2->sentinel.bypass, "bypass_backoff must enable sentinel bypass on FlashDFlash2Session");
+
+    CHECK(vf::propose_flash_dflash2(subj, seed, prompt_len), "propose_flash_dflash2 failed");
+    std::array<uint32_t, 8> pending_ids{};
+    CHECK(vf_text_session_qwen27_dflash2_pending_inputs(&subj, seed, prompt_len, 8, pending_ids.data()),
+          "pending_inputs must succeed at matching position");
+    CHECK(pending_ids[0] == seed, "pending_inputs[0] must equal anchor");
+    for (size_t i = 1; i < 8; ++i) {
+        CHECK(pending_ids[i] == subj.flash_dflash2->pending_draft[i - 1],
+              "pending_inputs[%zu] mismatch", i);
+    }
+    // Negative cases: position mismatch, rows < 2, insufficient draft length.
+    CHECK(!vf_text_session_qwen27_dflash2_pending_inputs(&subj, seed, prompt_len + 1, 8, pending_ids.data()),
+          "pending_inputs must fail on position mismatch");
+    CHECK(!vf_text_session_qwen27_dflash2_pending_inputs(&subj, seed, prompt_len, 1, pending_ids.data()),
+          "pending_inputs must fail when rows < 2");
+    const auto saved_draft = subj.flash_dflash2->pending_draft;
+    subj.flash_dflash2->pending_draft.resize(3);
+    CHECK(!vf_text_session_qwen27_dflash2_pending_inputs(&subj, seed, prompt_len, 8, pending_ids.data()),
+          "pending_inputs must fail when pending_draft has fewer than rows - 1 tokens");
+    subj.flash_dflash2->pending_draft = saved_draft;
+
+    // 2. Error paths: unsupported candidate plan and odd rows must fail without mutating state.
+    {
+        std::array<uint32_t, 8> targets = pending_ids;
+        std::array<vf::plan_compare::DualStats, 8> stats{};
+        std::array<uint32_t, 8> exact_tokens{};
+        char err[256]{};
+        CHECK(vf_text_session_qwen27_dflash2_dual_block(
+                  &subj, pending_ids.data(), targets.data(), 8, 3, prompt_len,
+                  vf::precision::c_qwen_dflash_qmm, stats.data(), exact_tokens.data(), err, sizeof(err)) != 0,
+              "dual_block must reject c_qwen_dflash_qmm on Flash family");
+        CHECK(err[0] != '\0', "dual_block unsupported plan error message must be non-empty");
+        check_trunk_state(subj, ref);
+
+        err[0] = '\0';
+        CHECK(vf_text_session_qwen27_dflash2_dual_block(
+                  &subj, pending_ids.data(), targets.data(), 3, 2, prompt_len,
+                  vf::precision::exact, stats.data(), exact_tokens.data(), err, sizeof(err)) != 0,
+              "dual_block must reject odd rows on Flash family");
+        CHECK(err[0] != '\0', "dual_block odd rows error message must be non-empty");
+        check_trunk_state(subj, ref);
+    }
+
+    // 3. Exact vs exact with rows=8, commit_rows=3: kl_full==0, exact_tokens match, and
+    //    trunk state + subsequent decode logits match 3 plain decode steps at 0 ULP.
+    {
+        std::array<uint32_t, 8> block_ids = pending_ids;
+        std::array<uint32_t, 3> ref_tokens{};
+        uint32_t cur = seed;
+        for (size_t r = 0; r < 3; ++r) {
+            block_ids[r] = cur;
+            cur = run_plain(ref, cur, prompt_len + static_cast<int>(r));
+            ref_tokens[r] = cur;
+        }
+        std::array<vf::plan_compare::DualStats, 3> stats{};
+        std::array<uint32_t, 3> exact_tokens{};
+        char err[256]{};
+        CHECK(vf_text_session_qwen27_dflash2_dual_block(
+                  &subj, block_ids.data(), ref_tokens.data(), 8, 3, prompt_len,
+                  vf::precision::exact, stats.data(), exact_tokens.data(), err, sizeof(err)) == 0,
+              "dual_block exact vs exact failed: %s", err);
+        for (size_t r = 0; r < 3; ++r) {
+            CHECK(stats[r].finite == 1, "dual_block row %zu must be finite", r);
+            CHECK(stats[r].kl_full == 0.0f, "dual_block exact vs exact row %zu kl_full=%g", r,
+                  static_cast<double>(stats[r].kl_full));
+            CHECK(exact_tokens[r] == ref_tokens[r], "dual_block exact_tokens[%zu] mismatch: %u vs %u",
+                  r, exact_tokens[r], ref_tokens[r]);
+        }
+        check_trunk_state(subj, ref);
+
+        // Continue decoding one more token and verify 0-ULP full-vocabulary logits parity.
+        const auto next_pos = positions(prompt_len + 3, 1);
+        std::vector<float> subj_logits(static_cast<size_t>(vf::vocabulary), 0.0f);
+        std::vector<float> ref_logits(static_cast<size_t>(vf::vocabulary), 0.0f);
+        uint32_t stok = 0, rtok = 0;
+        vf::forward(subj, {&cur, 1}, next_pos.data(), {}, subj_logits, vf::vocabulary, &stok, true);
+        vf::forward(ref, {&cur, 1}, next_pos.data(), {}, ref_logits, vf::vocabulary, &rtok, true);
+        CHECK(stok == rtok &&
+              std::memcmp(subj_logits.data(), ref_logits.data(),
+                          subj_logits.size() * sizeof(float)) == 0,
+              "post-dual_block decode logits differ from reference after partial commit");
+    }
+
+    // 4. Savepoint + rollback with preserve_dflash_on_savepoint keeps FlashDFlash2Session alive
+    //    and reproduces identical propose + verify results at 0 ULP.
+    {
+        vf::Session sp_sess(model, 128);
+        sp_sess.attach_flash_dflash2(dflash);
+        vf_text_session_set_preserve_dflash_on_savepoint(&sp_sess, true);
+        vf_text_session_qwen27_dflash2_bypass_backoff(&sp_sess);
+        const uint32_t sp_seed = run_prefill(sp_sess, prompt);
+        const uint64_t mark = sp_sess.savepoint(false);
+
+        CHECK(vf::propose_flash_dflash2(sp_sess, sp_seed, prompt_len),
+              "first propose before rollback failed");
+        std::array<uint32_t, 8> first_inputs{};
+        CHECK(vf_text_session_qwen27_dflash2_pending_inputs(
+                  &sp_sess, sp_seed, prompt_len, 8, first_inputs.data()),
+              "first pending_inputs before rollback failed");
+        std::vector<uint32_t> first_commit;
+        vf::verify_flash_dflash2_step(sp_sess, sp_seed, prompt_len, 8, first_commit);
+        CHECK(!first_commit.empty(), "first verify_flash_dflash2_step committed 0 tokens");
+
+        sp_sess.rollback(mark);
+        CHECK(sp_sess.flash_dflash2 && sp_sess.flash_dflash2->valid,
+              "rollback with preserve_dflash_on_savepoint must preserve FlashDFlash2Session validity");
+        CHECK(vf::propose_flash_dflash2(sp_sess, sp_seed, prompt_len),
+              "propose after rollback failed");
+        std::array<uint32_t, 8> second_inputs{};
+        CHECK(vf_text_session_qwen27_dflash2_pending_inputs(
+                  &sp_sess, sp_seed, prompt_len, 8, second_inputs.data()),
+              "pending_inputs after rollback failed");
+        CHECK(second_inputs == first_inputs, "draft inputs after rollback diverged from pre-rollback pass");
+        std::vector<uint32_t> second_commit;
+        vf::verify_flash_dflash2_step(sp_sess, sp_seed, prompt_len, 8, second_commit);
+        CHECK(second_commit == first_commit, "committed tokens after rollback diverged from pre-rollback pass");
+    }
+
+    // 5. Positive-control copy-draft test: repeated history hits HistoryCopyDraft without bypass,
+    //    while bypass_backoff blocks pending_from_copy across W=1, W=2, try_copy_next_fn, and pre-armed drafts.
+    {
+        struct CopyDraftEnvGuard {
+            std::optional<std::string> prior;
+            CopyDraftEnvGuard() {
+                if (const char* v = std::getenv("VESPERFORGE_COPY_DRAFT")) {
+                    prior = std::string(v);
+                }
+                setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+            }
+            ~CopyDraftEnvGuard() {
+                if (prior) {
+                    setenv("VESPERFORGE_COPY_DRAFT", prior->c_str(), 1);
+                } else {
+                    unsetenv("VESPERFORGE_COPY_DRAFT");
+                }
+            }
+        } env_guard;
+
+        const std::array<int32_t, 7> cont{301, 302, 303, 304, 305, 306, 307};
+        const auto rep_prompt = repeated_history(cont);
+        const int rep_len = static_cast<int>(rep_prompt.size());
+        constexpr uint32_t known_anchor = 301u;
+
+        // 5a. Positive control (no bypass_backoff): propose_flash_dflash2 must arm pending_from_copy.
+        vf::Session ctrl(model, 256);
+        ctrl.attach_flash_dflash2(dflash);
+        CHECK(ctrl.history_copy.has_value(), "VESPERFORGE_COPY_DRAFT=1 must enable history_copy");
+        run_prefill(ctrl, rep_prompt);
+        CHECK(vf::propose_flash_dflash2(ctrl, known_anchor, rep_len), "control propose failed");
+        CHECK(ctrl.flash_dflash2->pending_from_copy && ctrl.flash_dflash2->stats.propose_calls == 0,
+              "control without bypass_backoff must arm pending_from_copy and skip DFlash2");
+
+        // 5b. Pre-armed copy draft cleanup guard: enabling bypass_backoff invalidates pre-armed copy draft
+        //     for has_draft, pending_inputs, verify_flash_dflash2_step, and verify_flash_batch.
+        vf_text_session_qwen27_dflash2_bypass_backoff(&ctrl);
+        CHECK(!vf_text_session_dflash2_has_draft(&ctrl, rep_len),
+              "has_draft must return false for pre-armed copy draft once bypass_backoff is set");
+        std::array<uint32_t, 8> tmp_ids{};
+        CHECK(!vf_text_session_qwen27_dflash2_pending_inputs(&ctrl, known_anchor, rep_len, 8, tmp_ids.data()),
+              "pending_inputs must return false for pre-armed copy draft once bypass_backoff is set");
+        std::vector<uint32_t> ctrl_commit;
+        vf::verify_flash_dflash2_step(ctrl, known_anchor, rep_len, 8, ctrl_commit);
+        CHECK(!ctrl_commit.empty() && !ctrl.flash_dflash2->pending_from_copy,
+              "verify_flash_dflash2_step must clear pre-armed copy draft under bypass_backoff");
+        uint64_t ctrl_copy_stats[4]{};
+        vf_history_copy_stats(&ctrl, ctrl_copy_stats);
+        CHECK(ctrl_copy_stats[0] == 0,
+              "verify_flash_dflash2_step must not take copy path under bypass_backoff");
+
+        // Pre-armed copy draft + bypass_backoff must also be cleared/rejected by verify_flash_batch.
+        {
+            vf::Session pre0(model, 256);
+            vf::Session pre1(model, 256);
+            pre0.attach_flash_dflash2(dflash);
+            pre1.attach_flash_dflash2(dflash);
+            run_prefill(pre0, rep_prompt);
+            run_prefill(pre1, rep_prompt);
+            CHECK(vf::propose_flash_dflash2(pre0, known_anchor, rep_len) && pre0.flash_dflash2->pending_from_copy,
+                  "pre0 control copy arm failed");
+            CHECK(vf::propose_flash_dflash2(pre1, known_anchor, rep_len) && pre1.flash_dflash2->pending_from_copy,
+                  "pre1 control copy arm failed");
+            vf_text_session_qwen27_dflash2_bypass_backoff(&pre0);
+            vf_text_session_qwen27_dflash2_bypass_backoff(&pre1);
+            vf::sampling::Params greedy{};
+            std::array<vf::DFlash2BatchLane, 2> pre_lanes{{
+                {&pre0, known_anchor, rep_len, 8u, greedy},
+                {&pre1, known_anchor, rep_len, 8u, greedy},
+            }};
+            std::array<vf::DFlash2BatchStep, 2> pre_steps{};
+            char err[256]{};
+            CHECK(vf_text_dflash2_verify_flash_batch(
+                      pre_lanes.data(), pre_lanes.size(), vf::precision::exact,
+                      pre_steps.data(), err, sizeof(err)) != 0,
+                  "verify_flash_batch must reject pre-armed copy draft once bypass_backoff is set");
+            CHECK(!pre0.flash_dflash2->pending_from_copy,
+                  "verify_flash_batch must clear pre-armed pending_from_copy under bypass_backoff");
+        }
+
+        // 5c. W=1 under bypass_backoff: skips copy, runs DFlash2 proposal and verify cleanly.
+        vf::Session lane0(model, 256);
+        lane0.attach_flash_dflash2(dflash);
+        vf_text_session_qwen27_dflash2_bypass_backoff(&lane0);
+        run_prefill(lane0, rep_prompt);
+        CHECK(vf::propose_flash_dflash2(lane0, known_anchor, rep_len), "W=1 propose under bypass_backoff failed");
+        CHECK(!lane0.flash_dflash2->pending_from_copy && lane0.flash_dflash2->stats.propose_calls == 1,
+              "W=1 bypass_backoff must skip copy and run DFlash2 proposal");
+        CHECK(vf_text_session_dflash2_has_draft(&lane0, rep_len), "W=1 has_draft must be true");
+        std::array<uint32_t, 8> w1_ids{};
+        CHECK(vf_text_session_qwen27_dflash2_pending_inputs(&lane0, known_anchor, rep_len, 8, w1_ids.data()),
+              "W=1 pending_inputs under bypass_backoff failed");
+        std::vector<uint32_t> w1_commit;
+        vf::verify_flash_dflash2_step(lane0, known_anchor, rep_len, 8, w1_commit);
+        CHECK(lane0.flash_dflash2->stats.verify_steps == 1 && !lane0.flash_dflash2->pending_from_copy,
+              "W=1 verify under bypass_backoff must increment verify_steps and keep pending_from_copy false");
+        uint64_t w1_copy_stats[4]{};
+        vf_history_copy_stats(&lane0, w1_copy_stats);
+        CHECK(w1_copy_stats[0] == 0, "W=1 bypass_backoff must record zero copy steps");
+
+        // 5d. W=2 under bypass_backoff + try_copy_next_fn positive control:
+        //     Build history whose confirmed 12-token suffix is followed by [committed_ids..., next_anchor, 701..707]
+        //     so step 1's try_copy_next_fn re-arms pending_from_copy on the non-bypass control lane while
+        //     staying false on the bypass lane.
+        vf::Session b_ctrl(model, 256);
+        vf::Session b_bypass(model, 256);
+        b_ctrl.attach_flash_dflash2(dflash);
+        b_bypass.attach_flash_dflash2(dflash);
+        vf_text_session_qwen27_dflash2_bypass_backoff(&b_bypass);
+        run_prefill(b_ctrl, rep_prompt);
+        run_prefill(b_bypass, rep_prompt);
+        CHECK(vf::propose_flash_dflash2(b_bypass, known_anchor, rep_len),
+              "W=2 bypass lane propose failed");
+        CHECK(!b_bypass.flash_dflash2->pending_from_copy && b_bypass.flash_dflash2->stats.propose_calls == 1,
+              "W=2 bypass lane must skip copy and run DFlash2 proposal");
+        // Arm b_ctrl with the exact same DFlash2 draft (not copy) so step 1 runs identical trunk rows,
+        // then test whether try_copy_next_fn re-arms copy after step 1 commits.
+        b_ctrl.flash_dflash2->pending_draft = b_bypass.flash_dflash2->pending_draft;
+        b_ctrl.flash_dflash2->pending_position = rep_len;
+        b_ctrl.flash_dflash2->pending_from_copy = false;
+
+        // Compute the committed prefix and next_anchor from lane0's W=1 verification on identical inputs.
+        const size_t expected_commit = w1_commit.size();
+        const uint32_t expected_next_anchor = w1_commit.back();
+        std::vector<uint32_t> span12(12);
+        for (size_t i = 0; i < 12; ++i) span12[i] = 400u + static_cast<uint32_t>(i);
+        std::vector<uint32_t> next_copy_hist{50, 51, 52, 53};
+        next_copy_hist.insert(next_copy_hist.end(), span12.begin(), span12.end());
+        for (size_t r = 0; r < expected_commit; ++r) {
+            next_copy_hist.push_back(w1_ids[r]);
+        }
+        next_copy_hist.push_back(expected_next_anchor);
+        for (uint32_t tok = 701u; tok <= 707u; ++tok) next_copy_hist.push_back(tok);
+        next_copy_hist.push_back(999u);
+        next_copy_hist.insert(next_copy_hist.end(), span12.begin(), span12.end());
+        b_ctrl.history_copy->restore(next_copy_hist, rep_len);
+        b_bypass.history_copy->restore(next_copy_hist, rep_len);
+
+        vf::sampling::Params greedy{};
+        std::array<vf::DFlash2BatchLane, 2> batch_lanes{{
+            {&b_ctrl, known_anchor, rep_len, 8u, greedy},
+            {&b_bypass, known_anchor, rep_len, 8u, greedy},
+        }};
+        std::array<vf::DFlash2BatchStep, 2> batch_steps{};
+        char err[256]{};
+        CHECK(vf_text_dflash2_verify_flash_batch(
+                  batch_lanes.data(), batch_lanes.size(), vf::precision::exact,
+                  batch_steps.data(), err, sizeof(err)) == 0,
+              "W=2 vf_text_dflash2_verify_flash_batch failed: %s", err);
+        CHECK(b_ctrl.flash_dflash2->stats.verify_steps == 1 && b_bypass.flash_dflash2->stats.verify_steps == 1,
+              "W=2 verify_steps did not increment");
+        CHECK(b_ctrl.flash_dflash2->pending_from_copy,
+              "W=2 non-bypass control lane must re-arm pending_from_copy via try_copy_next_fn");
+        CHECK(!b_bypass.flash_dflash2->pending_from_copy,
+              "W=2 bypass lane must not re-arm pending_from_copy via try_copy_next_fn");
+        if (batch_steps[1].next_armed && batch_steps[1].count > 0) {
+            const int32_t next_p = rep_len + static_cast<int32_t>(batch_steps[1].count);
+            const uint32_t next_a = batch_steps[1].tokens[batch_steps[1].count - 1];
+            CHECK(vf_text_session_dflash2_has_draft(&b_bypass, next_p),
+                  "W=2 bypass lane next has_draft must be true");
+            std::array<uint32_t, 8> next_ids{};
+            CHECK(vf_text_session_qwen27_dflash2_pending_inputs(&b_bypass, next_a, next_p, 8, next_ids.data()),
+                  "W=2 bypass lane next pending_inputs must succeed");
+        }
+    }
+
+    model.dflash2_model.reset();
+    std::cout << "[PASS] test_flash_dflash2_dual_block_and_pending_inputs\n";
+}
+
 }  // namespace
 
 int main() {
@@ -4101,6 +4417,7 @@ int main() {
         test_flash_dflash2_batch_driver_offset4_nan_and_rollback(shared_model, dflash_model);
         test_flash_dflash2_lanes_e2e_parity_w1_to_w4(shared_model, dflash_model);
         test_dflash2_batch_trunk_32row_and_16row_copy(shared_model, dflash_model);
+        test_flash_dflash2_dual_block_and_pending_inputs(shared_model, dflash_model);
         test_dflash2_nocache_load_and_guards(handle);
         test_dflash2_c_ffi_smoke(handle);
 
