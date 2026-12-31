@@ -226,7 +226,7 @@ void test_selector_entry() {
 
 void test_long_selector_tiles() {
     using namespace glm53;
-    constexpr int pools = 4096, capacity_pools = 524288;
+    constexpr int pools = 4096, capacity_pools = 262144;
     constexpr int past = 11000, max_rows = 200;
     constexpr int poison_start = 3072;
     auto offset_by_four_bytes = [](const Array& input) {
@@ -246,7 +246,7 @@ void test_long_selector_tiles() {
         mx::full({512, index_dim}, std::numeric_limits<float>::infinity(), mx::bfloat16),
     }, 0));
 
-    // With this bucket the score buffer reaches exactly 128 MiB at 128 rows.
+    // With this bucket the FP32 score buffer reaches exactly 128 MiB at 128 rows.
     for (const auto [rows, launches] : {std::pair{127, 1}, std::pair{128, 1},
                                        std::pair{129, 3}, std::pair{130, 3},
                                        std::pair{192, 3}, std::pair{200, 4}}) {
@@ -278,6 +278,294 @@ void test_long_selector_tiles() {
     mx::eval(empty);
     check(empty.shape() == mx::Shape{0, glm_prefill_select::output_width} && empty.dtype() == mx::int32,
           "Long selector returned the wrong empty shape or dtype");
+}
+
+void check_selector_f32_bits(const std::vector<uint32_t>& score_bits, int rows, int pools,
+                             int past, int elem_offset, bool check_segmented,
+                             bool check_stock = true) {
+    namespace sel = glm_prefill_select;
+    const int count = rows * pools;
+    std::vector<uint32_t> storage(static_cast<size_t>(elem_offset), 0x7fc00000u);
+    storage.insert(storage.end(), score_bits.begin(), score_bits.end());
+    auto raw = Array(storage.begin(), {count + elem_offset}, mx::uint32);
+    auto data = mx::reshape(
+        mx::view(mx::slice(raw, {elem_offset}, {count + elem_offset}), mx::float32),
+        {rows, pools});
+    mx::eval(data);
+    check(data.offset() == elem_offset * static_cast<int>(sizeof(uint32_t)),
+          "FP32 selector fixture lost its byte offset");
+
+    const int context = past + rows;
+    auto output = sel::try_select(data, past, rows, pools, sel::width, sel::budget, context);
+    check(output.has_value(), "Selector rejected raw FP32 fixture");
+    auto wide_uniform = sel::radix_wide(data, past, context, false);
+    auto wide_refined = sel::radix_wide(data, past, context, true);
+    mx::eval(*output, wide_uniform, wide_refined);
+    check(count_differences(wide_uniform, *output) == 0, "FP32 wide uniform differs from try_select");
+    check(count_differences(wide_refined, *output) == 0, "FP32 wide refined differs from try_select");
+    if (check_stock) {
+        auto stock_ref = sel::stock(data, past, context);
+        mx::eval(stock_ref);
+        check(count_differences(*output, stock_ref) == 0, "FP32 try_select differs from stock");
+    }
+    if (check_segmented) {
+        const int segs = sel::seg_count_for(rows);
+        auto seg_uniform = sel::radix_segmented(data, past, context, segs, std::nullopt, false);
+        auto seg_refined = sel::radix_segmented(data, past, context, segs, std::nullopt, true);
+        mx::eval(seg_uniform, seg_refined);
+        check(count_differences(seg_uniform, *output) == 0,
+              "FP32 segmented uniform differs from try_select");
+        check(count_differences(seg_refined, *output) == 0,
+              "FP32 segmented refined differs from try_select");
+    }
+
+    const auto* actual = output->data<int32_t>();
+    for (int row = 0; row < rows; ++row) {
+        const int end = past + row + 1;
+        const int visible = std::min(end / sel::width, pools);
+        const int top = std::min(visible, sel::budget);
+        const auto score = [&](int pool) {
+            return std::bit_cast<float>(score_bits[static_cast<size_t>(row) * pools + pool]);
+        };
+        std::vector<int> ids(static_cast<size_t>(visible));
+        std::iota(ids.begin(), ids.end(), 0);
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) {
+            const float left = score(a), right = score(b);
+            return !std::isnan(left) && (std::isnan(right) || left < right);
+        });
+        ids.resize(static_cast<size_t>(top));
+        std::sort(ids.begin(), ids.end());
+        for (int slot = 0; slot < sel::budget * sel::width; ++slot) {
+            const int rank = slot / sel::width;
+            const int expected = rank < top ? ids[static_cast<size_t>(rank)] * sel::width +
+                                                  slot % sel::width
+                                            : -1;
+            check(actual[row * sel::output_width + slot] == expected,
+                  "FP32 selector pool differs from exact CPU FP32 order");
+        }
+        for (int tail = 0; tail < sel::width - 1; ++tail) {
+            const int token = (end / sel::width) * sel::width + tail;
+            check(actual[(row + 1) * sel::output_width - (sel::width - 1) + tail] ==
+                      (token < end ? token : -1),
+                  "FP32 selector partial tail differs at visibility boundary");
+        }
+    }
+}
+
+void test_selector_fp32_precision() {
+    using namespace glm53;
+    namespace sel = glm_prefill_select;
+
+    // 1. 16,384 pools covering BF16-colliding boundary, overflow inside one BF16 bucket,
+    //    signed zeros, subnormals, +Inf masking, and distinct NaN payloads.
+    {
+        constexpr int pools = 16384;
+        constexpr int rows = 4;
+        constexpr int past = pools * pool_width - rows;
+        std::vector<uint32_t> bits(static_cast<size_t>(rows) * pools, 0xbf800000u);
+
+        // Row 0: 256 strict winners (-9.0f), 1,024 boundary pools that all round to -8.0f in BF16
+        // (0xc100xxxx) with higher pool IDs strictly more negative in FP32.
+        for (int p = 0; p < pools; ++p) {
+            uint32_t u = 0xbf800000u; // -1.0f
+            if (p < 256) {
+                u = 0xc1100000u; // -9.0f
+            } else if (p < 1280) {
+                // Keep lower 16 bits in [0, 0x7fff] so round-to-nearest-even to BF16 gives -8.0f.
+                u = 0xc1000000u | static_cast<uint32_t>((p - 256) * 24);
+            }
+            bits[static_cast<size_t>(p)] = u;
+        }
+        // Row 1: overflow (> capture_cap) with all visible pools in one BF16 hi16 bucket
+        // (0xc080xxxx) plus exact 32-bit FP32 ties at rank 512.
+        for (int p = 0; p < pools; ++p) {
+            const uint32_t step = static_cast<uint32_t>(p / 8); // groups of 8 exact FP32 ties
+            bits[static_cast<size_t>(pools) + p] = 0xc0800000u | (step * 16u);
+        }
+
+        // Row 2: > 3,072 signed zeros at cutoff with -Inf, tiny normals, +Inf and NaNs.
+        for (int p = 0; p < pools; ++p) {
+            uint32_t u = 0x7f800000u; // +Inf
+            if (p == pools - 2) {
+                u = 0xff800000u; // -Inf
+            } else if (p == pools - 3) {
+                u = 0x80800000u; // -FLT_MIN
+            } else if (p < 4096) {
+                u = (p & 1) ? 0x80000000u : 0x00000000u; // -0.0f / +0.0f tie
+            } else if (p < 5000) {
+                u = 0x00800000u; // +FLT_MIN
+            } else if (p < 6000) {
+                u = (p & 1) ? 0x7fc00001u : 0xff800001u; // qNaN / sNaN
+            }
+            bits[2u * pools + p] = u;
+        }
+
+        // Row 3: all visible pools are distinct NaN payloads.
+        constexpr std::array<uint32_t, 4> nans{
+            0x7fc00000u, 0xffc00005u, 0x7f800001u, 0xff800009u,
+        };
+        for (int p = 0; p < pools; ++p) {
+            bits[3u * pools + p] = nans[p % nans.size()];
+        }
+
+        // Mask future pools to +Inf just as long_negative_scores does.
+        for (int r = 0; r < rows; ++r) {
+            const int visible = std::min((past + r + 1) / pool_width, pools);
+            for (int p = visible; p < pools; ++p) {
+                bits[static_cast<size_t>(r) * pools + p] = 0x7f800000u;
+            }
+        }
+        // Prove BF16 truncation collapses the boundary while FP32 separates it.
+        {
+            auto f32 = mx::view(Array(bits.data(), {1, pools}, mx::uint32), mx::float32);
+            auto bf16 = mx::astype(f32, mx::bfloat16);
+            auto got_f32 = sel::radix(f32, past, past + 1);
+            auto got_bf16 = sel::radix(bf16, past, past + 1);
+            check(count_differences(got_f32, got_bf16) > 0,
+                  "BF16-colliding FP32 fixture did not separate BF16 from FP32");
+        }
+
+        check_selector_f32_bits(bits, rows, pools, past, 1, false);
+
+        // Exact IEEE-754 subnormal ordering check against CPU stable sort (Metal argpartition
+        // flushes FP32 subnormals to zero, whereas the integer key keeps exact IEEE-754 order).
+        std::vector<uint32_t> sub_bits(static_cast<size_t>(pools), 0x00000001u);
+        for (int p = 0; p < 4096; ++p) {
+            sub_bits[static_cast<size_t>(p)] = (p & 1) ? 0x80000000u : 0x00000000u;
+        }
+        sub_bits[static_cast<size_t>(pools - 3)] = 0x80000001u;
+        sub_bits[static_cast<size_t>(pools - 2)] = 0xff800000u;
+        sub_bits[static_cast<size_t>(pools - 1)] = 0x7f800000u;
+        check_selector_f32_bits(sub_bits, 1, pools, past, 1, false, false);
+    }
+
+    // 2. 65,536 pools exercising segmented FP32 capture and segmented FP32 overflow paths.
+    {
+        constexpr int pools = 65536;
+        constexpr int rows = 4;
+        constexpr int past = pools * pool_width - rows;
+        std::vector<uint32_t> bits(static_cast<size_t>(rows) * pools, 0xbf800000u);
+
+        // Row 0: BF16-colliding boundary within segmented capture budget.
+        for (int p = 0; p < pools; ++p) {
+            uint32_t u = 0xbf800000u;
+            if (p < 300) {
+                u = 0xc1200000u; // -10.0f
+            } else if (p < 1800) {
+                u = 0xc1000000u | static_cast<uint32_t>((p - 300) * 16);
+            }
+            bits[static_cast<size_t>(p)] = u;
+        }
+        // Row 1: 65,536 pools all in one BF16 bucket (segmented overflow with FP32 low-bit sort).
+        for (int p = 0; p < pools; ++p) {
+            const uint32_t step = static_cast<uint32_t>(p / 4);
+            bits[static_cast<size_t>(pools) + p] = 0xc0800000u | (step * 2u);
+        }
+        // Row 2: all signed zeros (segmented overflow with exact 32-bit ties).
+        for (int p = 0; p < pools; ++p) {
+            bits[2u * pools + p] = (p & 1) ? 0x80000000u : 0x00000000u;
+        }
+        // Row 3: all distinct NaNs (segmented overflow in top bin).
+        for (int p = 0; p < pools; ++p) {
+            bits[3u * pools + p] = (p & 1) ? 0x7fc00000u : 0xff800007u;
+        }
+        for (int r = 0; r < rows; ++r) {
+            const int visible = std::min((past + r + 1) / pool_width, pools);
+            for (int p = visible; p < pools; ++p) {
+                bits[static_cast<size_t>(r) * pools + p] = 0x7f800000u;
+            }
+        }
+
+        check_selector_f32_bits(bits, rows, pools, past, 1, true);
+    }
+
+    // 3. End-to-end select_long_nax at 16,384 pools (single-tile and multi-tile) where head 1
+    //    adds FP32 deltas smaller than half a BF16 ULP at 4.0f (0.015625f).
+    if (mx::metal::is_nax_available()) {
+        constexpr int pools = 16384;
+        constexpr int rows = 16;
+        constexpr int past = pools * pool_width - rows;
+        constexpr int context = pools * pool_width;
+
+        std::vector<float> q_host(static_cast<size_t>(rows) * index_heads * index_dim, 0.f);
+        std::vector<float> w_host(static_cast<size_t>(rows) * index_heads, 0.f);
+        std::vector<float> k_host(static_cast<size_t>(pools) * index_dim, 0.f);
+        for (int r = 0; r < rows; ++r) {
+            q_host[(static_cast<size_t>(r) * index_heads + 0) * index_dim + 0] = 1.f;
+            q_host[(static_cast<size_t>(r) * index_heads + 1) * index_dim + 1] = 1.f;
+            w_host[static_cast<size_t>(r) * index_heads + 0] = 1.f;
+            w_host[static_cast<size_t>(r) * index_heads + 1] = 1.f / 2048.f;
+        }
+        for (int p = 0; p < pools; ++p) {
+            if (p < 256) {
+                k_host[static_cast<size_t>(p) * index_dim + 0] = 8.f;
+            } else if (p < 1536) {
+                k_host[static_cast<size_t>(p) * index_dim + 0] = 4.f;
+                // Contributes 0.000122f .. 0.0078125f, all below half a BF16 ULP at 4.0f.
+                k_host[static_cast<size_t>(p) * index_dim + 1] =
+                    static_cast<float>((p - 256) / 8 + 1) * 0.125f;
+            } else {
+                k_host[static_cast<size_t>(p) * index_dim + 0] = 1.f;
+            }
+        }
+        auto q = mx::astype(Array(q_host.begin(), {rows, index_heads, index_dim}, mx::float32),
+                            mx::bfloat16);
+        auto w = mx::astype(Array(w_host.begin(), {rows, index_heads}, mx::float32), mx::bfloat16);
+        auto bank = mx::astype(Array(k_host.begin(), {pools, index_dim}, mx::float32), mx::bfloat16);
+        mx::eval(q, w, bank);
+
+        auto scores = glm_sparse_nax::long_negative_scores(q, w, bank, past, pool_width, 0);
+        mx::eval(scores);
+        check(scores.dtype() == mx::float32, "long_negative_scores must output FP32");
+
+        auto got = select_long_nax(q, w, bank, past, context);
+        mx::eval(got);
+        const auto* got_ptr = got.data<int32_t>();
+        const auto* score_ptr = scores.data<float>();
+        for (int row = 0; row < rows; ++row) {
+            const int end = past + row + 1;
+            const int visible = std::min(end / pool_width, pools);
+            std::vector<int> ids(static_cast<size_t>(visible));
+            std::iota(ids.begin(), ids.end(), 0);
+            std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) {
+                const float la = score_ptr[static_cast<size_t>(row) * pools + a];
+                const float lb = score_ptr[static_cast<size_t>(row) * pools + b];
+                return !std::isnan(la) && (std::isnan(lb) || la < lb);
+            });
+            ids.resize(pool_budget);
+            std::sort(ids.begin(), ids.end());
+            // Verify high-ID pools 1280..1535 beat BF16-collapsed 256..511.
+            for (int i = 0; i < 256; ++i) {
+                check(ids[static_cast<size_t>(i)] == i, "Strict winner pool missing");
+                check(ids[static_cast<size_t>(256 + i)] == 1280 + i,
+                      "FP32 boundary pool was collapsed by BF16 truncation");
+            }
+            for (int slot = 0; slot < pool_budget * pool_width; ++slot) {
+                const int expected = ids[static_cast<size_t>(slot / pool_width)] * pool_width +
+                                     slot % pool_width;
+                check(got_ptr[row * sel::output_width + slot] == expected,
+                      "select_long_nax pool differs from exact CPU FP32 order");
+            }
+        }
+
+        // Multi-tile select_long_nax with forced tiling (capacity_pools = 262,144, rows = 192 -> 3 tiles).
+        auto q_tile = mx::repeat(q, 12, 0);
+        auto w_tile = mx::repeat(w, 12, 0);
+        constexpr int tile_rows = rows * 12;
+        constexpr int tile_past = pools * pool_width - tile_rows;
+        mx::eval(q_tile, w_tile);
+        const auto calls_before = sel::calls;
+        auto tiled_ids = select_long_nax(q_tile, w_tile, bank, tile_past, context, 262144);
+        check(sel::calls - calls_before == 3, "FP32 multi-tile select_long_nax wrong launch count");
+        setenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT", "0", 1);
+        auto tiled_stock = select_long_nax(q_tile, w_tile, bank, tile_past, context, 262144);
+        unsetenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
+        mx::eval(tiled_ids, tiled_stock);
+        check(count_differences(tiled_ids, tiled_stock) == 0,
+              "FP32 multi-tile select_long_nax differs from stock FP32 argpartition");
+    }
+    std::cout << "B1 FP32 precision, BF16-collapse separation, overflow and NAX end-to-end OK"
+              << std::endl;
 }
 
 void test_pipeline() {
@@ -596,6 +884,7 @@ int main() {
               << std::endl;
     for (const auto& [name, test] : {std::pair{"B1 scores", &test_selector},
                                     std::pair{"B1 boundaries", &test_selector_boundaries},
+                                    std::pair{"B1 FP32 precision", &test_selector_fp32_precision},
                                     std::pair{"B1 NAX entry", &test_selector_entry},
                                     std::pair{"B1 NAX tiling", &test_long_selector_tiles},
                                     std::pair{"B2", &test_pipeline}, std::pair{"B3", &test_kda},

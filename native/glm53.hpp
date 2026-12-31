@@ -4621,8 +4621,10 @@ inline Array select_long_nax_rows(const Array& q, const Array& weights, const Ar
 
 inline int long_select_tile_rows(int rows, int bucket, int max_tiles) {
     constexpr int row_tile = 64;
-    constexpr int target_bytes = 32 * 1024 * 1024;
-    const int tile_from_bytes = target_bytes / (2 * bucket * row_tile) * row_tile;
+    constexpr int64_t target_bytes = 32LL * 1024 * 1024;
+    constexpr int64_t score_bytes = sizeof(float);
+    const int tile_from_bytes =
+        static_cast<int>(target_bytes / (score_bytes * bucket * row_tile)) * row_tile;
     const int min_tile_rows = (rows + max_tiles * row_tile - 1) / (max_tiles * row_tile) * row_tile;
     return std::max(tile_from_bytes, min_tile_rows);
 }
@@ -4648,14 +4650,15 @@ inline Array select_long_nax_tiled(const Array& q, const Array& weights, const A
 
 inline Array select_long_nax(const Array& q, const Array& weights, const Array& bank,
                             int past, int context, int capacity_pools = 0) {
-    constexpr int threshold_bytes = 128 * 1024 * 1024;
+    constexpr int64_t threshold_bytes = 128LL * 1024 * 1024;
+    constexpr int64_t score_bytes = sizeof(float);
     constexpr int max_tiles = 16;
     const int rows = q.shape(0);
     if (rows == 0) {
         return mx::zeros({0, glm_prefill_select::output_width}, mx::int32);
     }
     const int bucket = long_pool_bucket(bank.shape(0), capacity_pools);
-    if (rows > 64 && 2LL * rows * bucket > threshold_bytes) {
+    if (rows > 64 && score_bytes * rows * bucket > threshold_bytes) {
         // Set VESPERFORGE_GLM_LONG_SELECT_TILE=0 to score all rows in one launch.
         const auto* flag = std::getenv("VESPERFORGE_GLM_LONG_SELECT_TILE");
         if (!flag || std::string_view(flag) != "0") {
@@ -4796,7 +4799,8 @@ inline Array indexed_prefill(const Array& embedded, const Array& latent, const A
         counts.rows += rows;
         const auto pools = static_cast<uint64_t>(pool_bank.shape(0));
         counts.max_pools = std::max(counts.max_pools,pools);
-        counts.max_score_bytes = std::max(counts.max_score_bytes,2 * rows * pools);
+        counts.max_score_bytes =
+            std::max(counts.max_score_bytes, uint64_t{sizeof(float)} * rows * pools);
         auto ids = select_long_nax(index_q, weights, pool_bank, past, latent.shape(0), capacity_pools);
         auto out = glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
         glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);

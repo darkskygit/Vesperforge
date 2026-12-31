@@ -2,11 +2,12 @@
 #pragma once
 
 // From the installed oMLX glm_moe_dsa/indexer_nax.py.
-// Keep GLM's FP32 dot and head accumulation. Store BF16 negative scores for MLX argpartition.
+// Keep GLM's FP32 dot and head accumulation. Store FP32 negative scores for top-k selection.
 // Upstream source SHA-256: 5b5a45321b509485a4ccd00632eabb5fc73e2eb7cc57bca6001829d09f4698b6
-// Adaptation: `indexer_nax_score_staged` stages each 64x128 BF16 pool-key tile once in
-// padded threadgroup memory across all 32 heads while keeping upstream coordinate mapping,
-// cooperative matmul and reduction order bit for bit.
+// Adaptation: both kernels write FP32 negative scores instead of truncating the FP32 accumulator
+// to BF16, and `indexer_nax_score_staged` stages each 64x128 BF16 pool-key tile once in padded
+// threadgroup memory across all 32 heads while keeping upstream coordinate mapping, cooperative
+// matmul and reduction order bit for bit.
 
 namespace vf::omlx_glm {
 inline constexpr auto indexer_nax_header = R"metal(
@@ -124,7 +125,7 @@ inline constexpr auto indexer_nax_score = R"metal(
         }
     }
 
-    const T masked = T(INFINITY);
+    const float masked = INFINITY;
     for (short tm = 0; tm < 2; ++tm) {
         for (short i = 0; i < 2; ++i) {
             const int s = sm + tm * 16 + fm + i * 8;
@@ -139,8 +140,8 @@ inline constexpr auto indexer_nax_score = R"metal(
                     }
                     const bool valid = p < pool_len && (p + 1) * ratio - 1 <= before + s;
                     const float value = acc[tm][tn * 8 + i * 4 + j];
-                    // MLX argpartition takes the lowest ranks. Store the negated score once.
-                    out[ulong(s) * P + p] = valid ? T(-value) : masked;
+                    // MLX argpartition takes the lowest ranks. Store the negated FP32 score once.
+                    out[ulong(s) * P + p] = valid ? -value : masked;
                 }
             }
         }
@@ -269,7 +270,7 @@ inline constexpr auto indexer_nax_score_staged = R"metal(
         }
     }
 
-    const T masked = T(INFINITY);
+    const float masked = INFINITY;
     for (short tm = 0; tm < 2; ++tm) {
         for (short i = 0; i < 2; ++i) {
             const int s = sm + tm * 16 + fm + i * 8;
@@ -280,11 +281,11 @@ inline constexpr auto indexer_nax_score_staged = R"metal(
                 const int p0 = sn + tn * 16 + fn;
                 if ((P & 3) == 0 && p0 + 3 < P && p0 + 3 < pool_len &&
                     (p0 + 4) * ratio - 1 <= before + s) {
-                    vec<T, 4> vals;
+                    float4 vals;
                     for (short j = 0; j < 4; ++j) {
-                        vals[j] = T(-acc[tm][tn * 8 + i * 4 + j]);
+                        vals[j] = -acc[tm][tn * 8 + i * 4 + j];
                     }
-                    *(device vec<T, 4>*)(out + ulong(s) * P + p0) = vals;
+                    *(device float4*)(out + ulong(s) * P + p0) = vals;
                 } else {
                     for (short j = 0; j < 4; ++j) {
                         const int p = p0 + j;
@@ -292,7 +293,7 @@ inline constexpr auto indexer_nax_score_staged = R"metal(
                             continue;
                         }
                         const bool valid = p < pool_len && (p + 1) * ratio - 1 <= before + s;
-                        out[ulong(s) * P + p] = valid ? T(-acc[tm][tn * 8 + i * 4 + j]) : masked;
+                        out[ulong(s) * P + p] = valid ? -acc[tm][tn * 8 + i * 4 + j] : masked;
                     }
                 }
             }

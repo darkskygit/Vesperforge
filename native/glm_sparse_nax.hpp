@@ -18,8 +18,8 @@ inline constexpr int q_heads = 64;
 inline constexpr int min_queries = 9;
 inline constexpr int max_queries = 2048;
 // Banks of up to 512 pools select every visible pool, so a context of 2,049 to 2,051 tokens
-// takes the short selector. Every larger bank scores in one NAX launch that writes BF16
-// scores only, instead of a [32, rows, pools] FP32 intermediate.
+// takes the short selector. Every larger bank scores in one NAX launch that writes FP32
+// scores directly, instead of a [32, rows, pools] FP32 intermediate.
 inline constexpr int max_pools = 512;
 // Bound of the long (compact) prefill selector: the radix pool selector's
 // 1,048,576 pools (4M tokens), past the model's 1M-token context. Larger
@@ -55,7 +55,7 @@ inline Array launch_long_scores(Kernel& kernel, const Array& query, const Array&
         cap_pools = pools;
     }
     const Array params({rows, pools, past, pools, pool_width, index_heads});
-    auto out = kernel({query, bank, weights, params}, {{rows, cap_pools}}, {mx::bfloat16},
+    auto out = kernel({query, bank, weights, params}, {{rows, cap_pools}}, {mx::float32},
                       {((pools + pool_tile - 1) / pool_tile) * threads,
                        (rows + row_tile - 1) / row_tile, 1},
                       {threads, 1, 1}, {{"T", mx::bfloat16}, {"WM", 2}, {"WN", 2}},
@@ -109,8 +109,8 @@ inline bool staged_k_probe() {
                 mx::bfloat16, stream);
             auto ref = long_negative_scores_stock(q, w, bank, past, 4, 0, stream);
             auto got = long_negative_scores_staged(q, w, bank, past, 4, 0, stream);
-            if (!mx::array_equal(mx::view(got, mx::uint16, stream),
-                                 mx::view(ref, mx::uint16, stream), false, stream)
+            if (!mx::array_equal(mx::view(got, mx::uint32, stream),
+                                 mx::view(ref, mx::uint32, stream), false, stream)
                      .item<bool>()) {
                 return false;
             }
@@ -126,7 +126,7 @@ inline bool staged_k_available() {
     return qualified;
 }
 
-// Write one BF16 score per query and pool. MLX owns the subsequent top-k ordering.
+// Write one FP32 negative score per query and pool. The selector owns top-k ordering.
 // When bucket_pools > pools, allocate [rows, cap_pools] to reuse Metal buffers across
 // growing contexts while returning a zero-copy contiguous [rows, pools] prefix view.
 inline Array long_negative_scores(const Array& query, const Array& weights, const Array& bank,
