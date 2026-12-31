@@ -77,6 +77,7 @@ impl Harness {
             tool_choice: json!("auto"),
             parallel_tool_calls: true,
             sampling: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
+            precision: None,
             generate: true,
         };
         let PreparedText { mut lane, .. } = self.native.prepare(request).unwrap();

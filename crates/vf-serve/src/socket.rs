@@ -58,6 +58,7 @@ fn error(fault: Fault) -> Value {
     let (error, _) = crate::fault_error_object(
         fault.code,
         &fault.message,
+        &fault.pointer,
         status,
         fault.retryable,
         fault.retry_after_seconds,
@@ -100,11 +101,13 @@ fn parse(message: Option<std::result::Result<Message, axum::Error>>) -> Input {
                     "Use an active response stream",
                 ));
             }
-            serde_json::from_value(value)
-                .map(Input::Create)
-                .unwrap_or_else(|_| {
-                    Input::Fault(text_api::invalid("Invalid response.create payload"))
-                })
+            match serde_json::from_value::<Create>(value) {
+                Ok(create) => match text_api::parse_text_precision(&create.precision) {
+                    Ok(_) => Input::Create(create),
+                    Err(fault) => Input::Fault(fault),
+                },
+                Err(_) => Input::Fault(text_api::invalid("Invalid response.create payload")),
+            }
         }
         Some("response.interrupt" | "response.cancel") => {
             if !value["mode"].is_null() && value["mode"] != "discard_partial_items" {

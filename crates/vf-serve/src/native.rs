@@ -412,6 +412,7 @@ fn prompt_fingerprint(tokens: &[u32]) -> (u64, u64) {
 struct CachedProbeChains {
     token: u64,
     loaded_gen: u64,
+    mode: PrecisionMode,
     plan: Plan,
     mtp: bool,
     prompt_len: usize,
@@ -591,6 +592,11 @@ impl TextEngineBackend for NativeMultiText {
             .map_or_else(GenerationDefaults::default, |model| {
                 model.generation_defaults(model_id)
             })
+    }
+
+    fn default_precision(&self, model_id: &str) -> PrecisionMode {
+        self.get(model_id)
+            .map_or(PrecisionMode::Auto, |model| model.default_precision(model_id))
     }
 
     fn checkpoint_revision(&self, model_id: &str) -> Option<u64> {
@@ -2652,6 +2658,10 @@ impl TextEngineBackend for NativeText {
             .unwrap_or_default()
     }
 
+    fn default_precision(&self, _model_id: &str) -> PrecisionMode {
+        self.precision
+    }
+
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
         self.prepare_retained(&request)
     }
@@ -2674,8 +2684,14 @@ impl TextEngineBackend for NativeText {
             || (prepared.lane.readout.mask.is_some()
                 && supports_greedy_constrained_spec(layout.kind(), &prepared.lane.readout.spec));
         let has_media = !prepared.lane.open.media.is_empty();
+        let mode = if has_media {
+            PrecisionMode::Exact
+        } else {
+            prepared.lane.open.mode
+        };
+        prepared.lane.open.mode = mode;
         let (plan, mtp, dflash2) =
-            self.lane_plan(layout, width, &prepared.budget, greedy, has_media, dflash2_caps)?;
+            self.lane_plan(layout, mode, width, &prepared.budget, greedy, has_media, dflash2_caps)?;
         prepared.lane.open.plan = plan;
         prepared.lane.open.mtp = mtp;
         prepared.lane.open.dflash2 = dflash2;
@@ -2689,6 +2705,7 @@ impl TextEngineBackend for NativeText {
             let reusable = cached.filter(|entry| {
                 had_snapshots
                     && entry.loaded_gen == loaded_gen
+                    && entry.mode == mode
                     && entry.plan == plan
                     && entry.mtp == mtp
                     && entry.prompt_len == prepared.lane.open.prompt.len()
@@ -2697,6 +2714,7 @@ impl TextEngineBackend for NativeText {
             self.pick_snapshot_reusing(
                 layout,
                 &streaming,
+                mode,
                 plan,
                 mtp,
                 &prepared.lane.open.prompt,
@@ -2766,10 +2784,11 @@ impl TextEngineBackend for NativeText {
         if has_media {
             return Ok(CacheProbe::disabled(rendered.count));
         }
+        let mode = request.precision.unwrap_or(self.precision);
         let budget = self.lane_budget(Some(layout), rendered.size);
-        let (plan, mtp, _) = self.lane_plan(layout, width, &budget, greedy, false, dflash2_caps)?;
+        let (plan, mtp, _) = self.lane_plan(layout, mode, width, &budget, greedy, false, dflash2_caps)?;
         let snapshots =
-            self.pick_snapshot(layout, &streaming, plan, mtp, &rendered.ids, Some(cache.read_only()));
+            self.pick_snapshot(layout, &streaming, mode, plan, mtp, &rendered.ids, Some(cache.read_only()));
         Ok(match snapshots {
             Some(snapshots) => CacheProbe::estimated(
                 rendered.count,
@@ -2841,6 +2860,12 @@ impl NativeText {
             media,
         } = self.render(request)?;
         let has_media = !media.is_empty();
+        let requested_mode = request.precision.unwrap_or(self.precision);
+        let effective_mode = if has_media {
+            PrecisionMode::Exact
+        } else {
+            requested_mode
+        };
 
         let think_ids = (self.chat.tokenizer.token_to_id(THINK_OPEN), self.chat.tokenizer.token_to_id(THINK_CLOSE));
         let generic_thinking = self.dialect.is_none()
@@ -2900,7 +2925,7 @@ impl NativeText {
                     || (grammar.is_some()
                         && supports_greedy_constrained_spec(layout.kind(), &request.sampling));
                 let (plan, mtp, dflash2) =
-                    self.lane_plan(layout, width, &budget, greedy, has_media, dflash2_caps)?;
+                    self.lane_plan(layout, effective_mode, width, &budget, greedy, has_media, dflash2_caps)?;
                 // A changed checkpoint is an error here, never a snapshot miss. Verify weights
                 // before opening any temporary cache scope.
                 streaming.verify().map_err(|error| weights_changed(&error))?;
@@ -2924,6 +2949,7 @@ impl NativeText {
                     let snapshots = self.pick_snapshot_with_chains(
                         layout,
                         &streaming,
+                        effective_mode,
                         plan,
                         mtp,
                         &ids,
@@ -2943,6 +2969,7 @@ impl NativeText {
                             CachedProbeChains {
                                 token,
                                 loaded_gen,
+                                mode: effective_mode,
                                 plan,
                                 mtp,
                                 prompt_len: ids.len(),
@@ -2997,7 +3024,7 @@ impl NativeText {
                     prompt: ids,
                     context: Some(budget.reserve(count) as usize),
                     stop_ids: terminal,
-                    mode: self.precision,
+                    mode: effective_mode,
                     plan,
                     mtp,
                     dflash2,
@@ -3316,9 +3343,11 @@ impl NativeText {
 
     /// Precision plan, native MTP and external DFlash2 selection for a lane.
     /// Media lanes always run on `Plan::EXACT` with `mtp = false` and `dflash2 = false`.
+    #[allow(clippy::too_many_arguments)]
     fn lane_plan(
         &self,
         layout: TextLayout,
+        mode: PrecisionMode,
         width: usize,
         budget: &LaneBudget,
         greedy: bool,
@@ -3328,7 +3357,7 @@ impl NativeText {
         select_lane_plan(
             layout.kind(),
             layout.mtp_loaded(),
-            self.precision,
+            mode,
             width,
             budget,
             greedy,
@@ -3339,10 +3368,12 @@ impl NativeText {
 
     /// Snapshot keys of a lane and the snapshot `cache` holds for its prompt. It reads only the
     /// cache index and checks no weights.
+    #[allow(clippy::too_many_arguments)]
     fn pick_snapshot(
         &self,
         layout: TextLayout,
         streaming: &StreamingWeights,
+        mode: PrecisionMode,
         plan: Plan,
         mtp: bool,
         ids: &[u32],
@@ -3353,6 +3384,7 @@ impl NativeText {
         self.pick_snapshot_with_chains(
             layout,
             streaming,
+            mode,
             plan,
             mtp,
             ids,
@@ -3362,10 +3394,12 @@ impl NativeText {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pick_snapshot_reusing(
         &self,
         layout: TextLayout,
         streaming: &StreamingWeights,
+        mode: PrecisionMode,
         plan: Plan,
         mtp: bool,
         ids: &[u32],
@@ -3375,8 +3409,8 @@ impl NativeText {
         let Some(weights) = layout.source_weight_fingerprint() else {
             return None;
         };
-        let canonical = layout.session_cache_domain_for_mode(weights, plan, self.precision, mtp, false);
-        let ragged = layout.session_cache_domain_for_mode(weights, plan, self.precision, mtp, true);
+        let canonical = layout.session_cache_domain_for_mode(weights, plan, mode, mtp, false);
+        let ragged = layout.session_cache_domain_for_mode(weights, plan, mode, mtp, true);
         let (mut canonical_chain, mut ragged_chain) = match cached {
             Some(entry) if entry.canonical == canonical && entry.ragged == ragged => {
                 (entry.canonical_chain, entry.ragged_chain)
@@ -3386,6 +3420,7 @@ impl NativeText {
         self.pick_snapshot_with_chains(
             layout,
             streaming,
+            mode,
             plan,
             mtp,
             ids,
@@ -3400,6 +3435,7 @@ impl NativeText {
         &self,
         layout: TextLayout,
         streaming: &StreamingWeights,
+        mode: PrecisionMode,
         plan: Plan,
         mtp: bool,
         ids: &[u32],
@@ -3419,11 +3455,11 @@ impl NativeText {
                 } else {
                     scope.with_vision_pad_tokens(vision_pads.clone())
                 };
-                let canonical = layout.session_cache_domain_for_mode(weights, plan, self.precision, mtp, false);
-                let ragged = layout.session_cache_domain_for_mode(weights, plan, self.precision, mtp, true);
+                let canonical = layout.session_cache_domain_for_mode(weights, plan, mode, mtp, false);
+                let ragged = layout.session_cache_domain_for_mode(weights, plan, mode, mtp, true);
                 let boundaries = layout.prefill_boundaries(ids.len());
                 let picked = text_engine::pick_snapshot(
-                    self.precision,
+                    mode,
                     scope.probe_with_chain(&canonical, canonical_chain, ids, &boundaries),
                     || scope.probe_ragged_with_chains(&canonical, &ragged, canonical_chain, ragged_chain, ids, &boundaries),
                     |plan| plan.end,
@@ -7157,6 +7193,7 @@ fn native_bailing_stream_stops_at_the_literal_marker() {
             max_output_tokens: Some(5),
             ..Default::default()
         },
+        precision: None,
         generate: true,
     }).unwrap();
     let opened = device.open(0, prepared.lane.open).unwrap();
@@ -7671,6 +7708,7 @@ mod gguf_tests {
                     temperature,
                     ..Default::default()
                 },
+                precision: None,
                 generate: true,
             }).unwrap()
         };
@@ -9536,6 +9574,7 @@ mod cache_probe_tests {
             tool_choice: json!("auto"),
             parallel_tool_calls: true,
             sampling: SamplingSpec { max_output_tokens: Some(8), ..Default::default() },
+            precision: None,
             generate: true,
         }
     }
@@ -9548,12 +9587,12 @@ mod cache_probe_tests {
         let (layout, width, streaming, dflash2_caps) = native.loaded_lane().unwrap();
         let boundaries = layout.prefill_boundaries(ids.len());
         assert!(boundaries.len() >= 3, "{boundaries:?}");
-        let (plan, mtp, _) = native.lane_plan(layout, width, &prepared.budget, greedy, false, dflash2_caps).unwrap();
+        let (plan, mtp, _) = native.lane_plan(layout, native.precision, width, &prepared.budget, greedy, false, dflash2_caps).unwrap();
         assert_eq!(
-            native.lane_plan(layout, width, &prepared.budget, true, true, dflash2_caps).unwrap(),
+            native.lane_plan(layout, native.precision, width, &prepared.budget, true, true, dflash2_caps).unwrap(),
             (Plan::EXACT, false, false)
         );
-        let snapshots = native.pick_snapshot(layout, &streaming, plan, mtp, &ids, Some(scope))
+        let snapshots = native.pick_snapshot(layout, &streaming, native.precision, plan, mtp, &ids, Some(scope))
             .expect("the checkpoint keys its snapshots");
         (ids, snapshots.canonical, snapshots.ragged, boundaries)
     }
@@ -9610,6 +9649,141 @@ mod cache_probe_tests {
         }
         let response = request.send().await.unwrap();
         (response.status().as_u16(), response.json().await.unwrap())
+    }
+
+    #[test]
+    fn finalize_loaded_preserves_per_request_precision_from_cold_to_loaded() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let store: Arc<dyn ContextStoreBackend> = Arc::new(NoContextStore);
+
+        // Auto server + single request overriding to Exact stays Exact across Cold -> Loaded.
+        let auto_server = load(&fixture.0, PrecisionMode::Auto);
+        let mut exact_req = request(&auto_server, store.clone());
+        exact_req.precision = Some(PrecisionMode::Exact);
+        let mut prepared_exact = auto_server.prepare(exact_req).unwrap();
+        assert_eq!(prepared_exact.lane.open.mode, PrecisionMode::Exact);
+        let _auto_device = auto_server.start_device(None, Some(8 << 20), 1).unwrap();
+        auto_server
+            .finalize_loaded("probe", &ContextScope::Durable, store.as_ref(), &mut prepared_exact)
+            .unwrap();
+        assert_eq!(prepared_exact.lane.open.mode, PrecisionMode::Exact);
+        assert_eq!(prepared_exact.lane.open.plan, Plan::EXACT);
+
+        // Exact server + single request overriding to Auto/Fast preserves requested mode & plan.
+        for override_mode in [PrecisionMode::Auto, PrecisionMode::Fast] {
+            let exact_server = load(&fixture.0, PrecisionMode::Exact);
+            let mut override_req = request(&exact_server, store.clone());
+            override_req.precision = Some(override_mode);
+            let mut prepared = exact_server.prepare(override_req).unwrap();
+            assert_eq!(prepared.lane.open.mode, override_mode);
+            let _exact_device = exact_server.start_device(None, Some(8 << 20), 1).unwrap();
+            exact_server
+                .finalize_loaded("probe", &ContextScope::Durable, store.as_ref(), &mut prepared)
+                .unwrap();
+            let (layout, width, _, dflash2_caps) = exact_server.loaded_lane().unwrap();
+            let (expected_plan, _, _) = exact_server
+                .lane_plan(layout, override_mode, width, &prepared.budget, true, false, dflash2_caps)
+                .unwrap();
+            assert_eq!(prepared.lane.open.mode, override_mode);
+            assert_eq!(prepared.lane.open.plan, expected_plan);
+        }
+    }
+
+    #[test]
+    fn per_request_precision_isolates_snapshot_domains_and_probe_chain_cache() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = load(&fixture.0, PrecisionMode::Auto);
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(NativeContextStore::open(dir.path(), false).unwrap());
+        let store: Arc<dyn ContextStoreBackend> = ctx.clone();
+        let scope = CacheScope::durable(ctx.cache.clone());
+
+        let (ids, auto_canonical, auto_ragged, boundaries) = keys(&native, scope.clone());
+        let auto_canonical_end = boundaries[0];
+        let auto_ragged_end = boundaries[2];
+        assert!(scope.store(&auto_canonical, &ids, auto_canonical_end, export(auto_canonical_end)).is_some());
+        assert!(
+            scope
+                .store_ragged(&auto_canonical, &auto_ragged, auto_canonical_end, &ids, auto_ragged_end, export(auto_ragged_end))
+                .is_some()
+        );
+        settle(&ctx.cache);
+
+        let mut auto_req = request(&native, store.clone());
+        auto_req.precision = Some(PrecisionMode::Auto);
+        let mut exact_req = request(&native, store.clone());
+        exact_req.precision = Some(PrecisionMode::Exact);
+
+        // probe_cache respects per-request precision: Auto sees ragged end, Exact does not.
+        assert_eq!(
+            native.probe_cache(&auto_req).unwrap(),
+            CacheProbe::estimated(ids.len() as u64, auto_ragged_end as u64)
+        );
+        assert_eq!(
+            native.probe_cache(&exact_req).unwrap(),
+            CacheProbe::estimated(ids.len() as u64, 0)
+        );
+
+        // prepare_retained + finalize_loaded keeps Exact isolated from Auto/ragged snapshots.
+        let mut prep_auto = native.prepare_retained(&auto_req).unwrap();
+        native
+            .finalize_loaded("probe", &ContextScope::Durable, store.as_ref(), &mut prep_auto)
+            .unwrap();
+        assert_eq!(
+            prep_auto.lane.open.snapshots.as_ref().unwrap().plan.as_ref().map(|(p, _)| p.end),
+            Some(auto_ragged_end)
+        );
+
+        let mut prep_exact = native.prepare_retained(&exact_req).unwrap();
+        native
+            .finalize_loaded("probe", &ContextScope::Durable, store.as_ref(), &mut prep_exact)
+            .unwrap();
+        assert_eq!(prep_exact.lane.open.mode, PrecisionMode::Exact);
+        assert_eq!(prep_exact.lane.open.plan, Plan::EXACT);
+        assert!(prep_exact.lane.open.snapshots.as_ref().unwrap().plan.is_none());
+
+        // CachedProbeChains.mode mismatch must invalidate the cached entry during finalize_loaded
+        // even when plan, mtp, domains, prompt_len and prompt_fingerprint are all identical.
+        let exact_snapshots = prep_exact.lane.open.snapshots.as_ref().unwrap();
+        let exact_canonical = exact_snapshots.canonical.clone();
+        let exact_ragged = exact_snapshots.ragged.clone();
+        let exact_mtp = prep_exact.lane.open.mtp;
+        let mut alt_ids = ids.clone();
+        for tok in alt_ids.iter_mut().take(32) {
+            *tok = tok.wrapping_add(1);
+        }
+        assert!(scope.store(&exact_canonical, &alt_ids, boundaries[0], export(boundaries[0])).is_some());
+        settle(&ctx.cache);
+        let mut poisoned_chain = BlockChain::default();
+        assert!(
+            scope
+                .probe_with_chain(&exact_canonical, &mut poisoned_chain, &alt_ids, &boundaries)
+                .is_some()
+        );
+
+        let mut mutated = native.prepare_retained(&exact_req).unwrap();
+        let key = mutated.lane.open.prompt.as_ptr() as usize;
+        {
+            let mut cache = native.probe_cache.lock().unwrap();
+            let entry = cache.entries.get_mut(&key).expect("cached probe entry");
+            entry.mode = PrecisionMode::Auto;
+            entry.plan = Plan::EXACT;
+            entry.mtp = exact_mtp;
+            entry.canonical = exact_canonical;
+            entry.ragged = exact_ragged;
+            entry.canonical_chain = poisoned_chain;
+        }
+        native
+            .finalize_loaded("probe", &ContextScope::Durable, store.as_ref(), &mut mutated)
+            .unwrap();
+        assert!(native.probe_cache.lock().unwrap().entries.is_empty());
+        assert_eq!(mutated.lane.open.mode, PrecisionMode::Exact);
+        assert_eq!(mutated.lane.open.plan, Plan::EXACT);
+        assert!(
+            mutated.lane.open.snapshots.as_ref().unwrap().plan.is_none(),
+            "entry.mode == mode must reject a cached Auto chain when finalizing Exact with Plan::EXACT"
+        );
     }
 
     #[test]
@@ -9676,6 +9850,7 @@ mod cache_probe_tests {
             tool_choice: json!("auto"),
             parallel_tool_calls: true,
             sampling: SamplingSpec { max_output_tokens: Some(8), ..Default::default() },
+            precision: None,
             generate: true,
         };
 
@@ -9743,6 +9918,7 @@ mod cache_probe_tests {
             tool_choice: json!("auto"),
             parallel_tool_calls: true,
             sampling: SamplingSpec { max_output_tokens: Some(8), ..Default::default() },
+            precision: None,
             generate: true,
         };
         let req_a = make_req(prompt());
@@ -9797,6 +9973,7 @@ mod cache_probe_tests {
             tool_choice: json!("auto"),
             parallel_tool_calls: true,
             sampling: SamplingSpec { max_output_tokens: Some(8), ..Default::default() },
+            precision: None,
             generate: true,
         };
         let mut prepared = native.prepare(req).unwrap();
@@ -10531,6 +10708,7 @@ mod multimodal_tests {
             parallel_tool_calls: true,
             reasoning: Value::Null,
             sampling: vesperforge::protocol::SamplingSpec::default(),
+            precision: None,
             generate: true,
         };
         let input = json!([{
@@ -10670,6 +10848,7 @@ mod multimodal_tests {
             parallel_tool_calls: true,
             reasoning: Value::Null,
             sampling: vesperforge::protocol::SamplingSpec::default(),
+            precision: None,
             generate: true,
         };
         let rendered = native
@@ -10847,6 +11026,7 @@ mod multimodal_tests {
             parallel_tool_calls: true,
             reasoning: Value::Null,
             sampling: vesperforge::protocol::SamplingSpec::default(),
+            precision: None,
             generate: true,
         };
         let text = native.prepare(request(json!("describe"))).unwrap();
@@ -10861,6 +11041,18 @@ mod multimodal_tests {
         let mut image = native.prepare(image_request()).unwrap();
         assert_eq!(image.vision_bytes, native.vision_cold_bytes);
         assert_eq!(text.vision_bytes, 0);
+
+        // Multimodal request asking for Fast precision must clamp to Exact + Plan::EXACT.
+        let mut fast_image_req = image_request();
+        fast_image_req.precision = Some(PrecisionMode::Fast);
+        let mut fast_image = native.prepare(fast_image_req).unwrap();
+        assert_eq!(fast_image.lane.open.mode, PrecisionMode::Exact);
+        assert_eq!(fast_image.lane.open.plan, Plan::EXACT);
+        native
+            .finalize_loaded("deepseek41-mm-start", &ContextScope::Durable, &NoContextStore, &mut fast_image)
+            .unwrap();
+        assert_eq!(fast_image.lane.open.mode, PrecisionMode::Exact);
+        assert_eq!(fast_image.lane.open.plan, Plan::EXACT);
 
         use crate::admission::{Action, AdmissionConfig, AdmissionEngine, QueueRequest};
         use crate::registry::ModelRegistry;
@@ -10982,6 +11174,7 @@ mod multimodal_tests {
             parallel_tool_calls: true,
             reasoning: json!(false),
             sampling: vesperforge::protocol::SamplingSpec::default(),
+            precision: None,
             generate: true,
         };
 

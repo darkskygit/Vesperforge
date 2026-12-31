@@ -773,6 +773,7 @@ impl IntoResponse for Fault {
         fault_response(
             self.code,
             &self.message,
+            &self.pointer,
             self.status(),
             self.retryable,
             self.retry_after_seconds,
@@ -822,6 +823,7 @@ fn resolve_overload_metadata(
 pub(crate) fn fault_error_object(
     code: &str,
     message: &str,
+    pointer: &str,
     status: StatusCode,
     retryable: Option<bool>,
     retry_after_seconds: Option<u64>,
@@ -833,6 +835,9 @@ pub(crate) fn fault_error_object(
         "invalid_request_error"
     };
     let mut error = json!({"code": code, "message": message, "type": kind});
+    if !pointer.is_empty() {
+        error["param"] = json!(pointer);
+    }
     let retry_after = if let Some((retryable, retry_after, stage)) =
         resolve_overload_metadata(code, status, retryable, retry_after_seconds, stage)
     {
@@ -861,19 +866,21 @@ fn terminal_fault_response(error: &serde_json::Value) -> Response {
     let stage = error
         .get("stage")
         .and_then(|value| serde_json::from_value::<FaultStage>(value.clone()).ok());
-    fault_response(code, message, status, retryable, retry_after_seconds, stage)
+    let pointer = error["param"].as_str().unwrap_or_default();
+    fault_response(code, message, pointer, status, retryable, retry_after_seconds, stage)
 }
 
 fn fault_response(
     code: &str,
     message: &str,
+    pointer: &str,
     status: StatusCode,
     retryable: Option<bool>,
     retry_after_seconds: Option<u64>,
     stage: Option<FaultStage>,
 ) -> Response {
     let (error, retry_after) =
-        fault_error_object(code, message, status, retryable, retry_after_seconds, stage);
+        fault_error_object(code, message, pointer, status, retryable, retry_after_seconds, stage);
     let mut response = (status, Json(json!({"error": error}))).into_response();
     if let Some(secs) = retry_after
         && let Ok(value) = HeaderValue::from_str(&secs.to_string())

@@ -131,7 +131,20 @@ impl TextEngineBackend for Backend {
         let prompt = number("prompt", CHUNK as u64) as usize;
         let limit = request.sampling.max_output_tokens.unwrap_or_else(|| number("limit", 1));
         let has = |flag: &str| input.split_whitespace().any(|word| word == flag);
-        let mode = if word("mode") == Some("exact") { PrecisionMode::Exact } else { PrecisionMode::Auto };
+        let mode = request.precision.unwrap_or_else(|| {
+            if word("mode") == Some("exact") {
+                PrecisionMode::Exact
+            } else {
+                PrecisionMode::Auto
+            }
+        });
+        let precision_plan = if mode == PrecisionMode::Exact {
+            Plan::EXACT
+        } else if has("lossy") {
+            Plan::C_VERIFY_NAX_SDPA
+        } else {
+            Plan::EXACT
+        };
         let spec = SamplingSpec {
             temperature: word("temp").map_or(0.0, |value| value.parse().unwrap()),
             ..SamplingSpec::default()
@@ -164,7 +177,7 @@ impl TextEngineBackend for Backend {
                     context: snapshots.is_some().then_some(prompt + limit as usize),
                     stop_ids: Vec::new(),
                     mode,
-                    plan: Plan::EXACT,
+                    plan: precision_plan,
                     mtp: greedy, dflash2: false,
                     qsa_paging: Default::default(),
                     snapshots, media: Vec::new() },
@@ -1103,4 +1116,157 @@ async fn cancelling_during_drain_retired_releases_lease_without_disk_read() {
     assert_eq!(output(&long.await.unwrap()), text(2, 1..=61));
     assert_eq!(h.cache.store().io_counters().read_bytes, 0);
     h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_precision_batch_isolates_exact_lane_and_reports_vf_precision() {
+    let h = Harness::start(Some(Hold::Rows { tag: 1, rows: CHUNK }), None).await;
+    let send = |input: String, precision: &'static str| {
+        let client = h.client.clone();
+        let url = format!("{}/v1/responses", h.base);
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .json(&json!({"model": "mock", "input": input, "precision": precision}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+
+    // Solo baseline for the exact request (tag 10).
+    let solo = send("tag=10 prompt=512 limit=6".into(), "exact").await.unwrap();
+    let solo_text = output(&solo);
+    assert_eq!(solo_text, text(10, 1..=6));
+    assert_eq!(
+        solo["vf_precision"],
+        json!({"requested": "exact", "used": "exact", "plan": {"mask": "0x0", "names": []}})
+    );
+    h.idle().await;
+
+    // Concurrent exact (tag 10) alongside auto (tag 1) and fast (tag 2).
+    // Stream fast and exact so we observe `response.created` (emitted only after `enqueue_text`)
+    // before opening the gate on auto, guaranteeing all three lanes are enqueued together.
+    let spawn_stream = |input: String, precision: &'static str| {
+        let client = h.client.clone();
+        let url = format!("{}/v1/responses", h.base);
+        let (created_tx, created_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let resp = client
+                .post(url)
+                .json(&json!({"model": "mock", "input": input, "precision": precision, "stream": true}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let mut stream = resp.bytes_stream();
+            let mut buf = String::new();
+            let mut created_tx = Some(created_tx);
+            let mut completed = None;
+            while let Some(chunk) = stream.next().await {
+                buf.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                while let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim_end_matches('\r').to_owned();
+                    buf.drain(..=pos);
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let frame: Value = serde_json::from_str(data).unwrap();
+                        if frame["type"] == "response.created"
+                            && let Some(tx) = created_tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        if matches!(
+                            frame["type"].as_str(),
+                            Some("response.completed" | "response.incomplete")
+                        ) {
+                            completed = Some(frame["response"].clone());
+                        }
+                    }
+                }
+            }
+            completed.expect("stream must emit response.completed")
+        });
+        (created_rx, handle)
+    };
+
+    let baseline_calls = h.probe.calls().len();
+    let auto_req = send("tag=1 prompt=512 limit=6 lossy".into(), "auto");
+    until(|| h.probe.gate.reached()).await;
+    let (fast_created, fast_req) = spawn_stream("tag=2 prompt=512 limit=6 lossy".into(), "fast");
+    let (exact_created, exact_req) = spawn_stream("tag=10 prompt=512 limit=6 lossy".into(), "exact");
+    let created = tokio::time::timeout(Duration::from_secs(4), async {
+        (fast_created.await, exact_created.await)
+    })
+    .await;
+    h.probe.gate.open();
+    let (fast_created, exact_created) = created
+        .expect("fast and exact must both enqueue and emit response.created before opening gate");
+    fast_created.expect("fast stream must emit response.created");
+    exact_created.expect("exact stream must emit response.created");
+
+    let (auto_res, fast_res, exact_res) = (
+        auto_req.await.unwrap(),
+        fast_req.await.unwrap(),
+        exact_req.await.unwrap(),
+    );
+    h.idle().await;
+
+    assert_eq!(output(&exact_res), solo_text);
+    assert_eq!(output(&auto_res), text(1, 1..=6));
+    assert_eq!(output(&fast_res), text(2, 1..=6));
+
+    let lossy_plan = json!({
+        "mask": format!("{:#x}", Plan::C_VERIFY_NAX_SDPA.0),
+        "names": Plan::C_VERIFY_NAX_SDPA.names(),
+    });
+    assert_eq!(
+        exact_res["vf_precision"],
+        json!({"requested": "exact", "used": "exact", "plan": {"mask": "0x0", "names": []}})
+    );
+    assert_eq!(
+        auto_res["vf_precision"],
+        json!({"requested": "auto", "used": "auto", "plan": lossy_plan})
+    );
+    assert_eq!(
+        fast_res["vf_precision"],
+        json!({"requested": "fast", "used": "fast", "plan": lossy_plan})
+    );
+
+    // Verify auto (tag 1) and fast (tag 2) actually shared at least one multi-lane call,
+    // while exact (tag 10) never joined any multi-lane cohort, decode, or verify call.
+    let calls = h.probe.calls();
+    let concurrent_calls = &calls[baseline_calls..];
+    let mut shared_auto_fast = false;
+    for call in concurrent_calls {
+        match call {
+            Call::Cohort(tags) => {
+                assert!(
+                    !tags.contains(&10),
+                    "exact lane must not join ragged prefill cohort: {call:?}"
+                );
+                if tags.contains(&1) && tags.contains(&2) {
+                    shared_auto_fast = true;
+                }
+            }
+            Call::Decode(tags) | Call::Verify(tags) => {
+                if tags.contains(&10) {
+                    assert!(
+                        tags.iter().all(|&t| t == 10),
+                        "exact lane must not share a decode/verify batch with auto/fast lanes: {call:?}"
+                    );
+                }
+                if tags.contains(&1) && tags.contains(&2) {
+                    shared_auto_fast = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        shared_auto_fast,
+        "expected auto and fast lanes to share at least one multi-lane call: {concurrent_calls:?}"
+    );
 }

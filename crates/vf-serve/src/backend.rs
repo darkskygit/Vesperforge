@@ -8,7 +8,7 @@ use vesperforge::{
     chat::GenerationDefaults,
     grammar::TokenMask,
     image_job::ProcessorSpec,
-    precision::ImagePrecision,
+    precision::{ImagePrecision, PrecisionMode},
     text_engine::{LaneSpec, Opened},
 };
 
@@ -158,6 +158,7 @@ pub struct TextRequest {
     pub tool_choice: Value,
     pub parallel_tool_calls: bool,
     pub sampling: SamplingSpec,
+    pub precision: Option<PrecisionMode>,
     pub generate: bool,
 }
 
@@ -484,6 +485,9 @@ pub trait TextEngineBackend: Send + Sync + 'static {
     }
     fn generation_defaults(&self, _model_id: &str) -> GenerationDefaults {
         GenerationDefaults::default()
+    }
+    fn default_precision(&self, _model_id: &str) -> PrecisionMode {
+        PrecisionMode::Auto
     }
     fn prepare(&self, request: TextRequest) -> Result<PreparedText>;
     /// Prepare a request whose input may need to be rendered again after admission.

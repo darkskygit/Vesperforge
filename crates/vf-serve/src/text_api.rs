@@ -28,6 +28,7 @@ use crate::{
 };
 use vesperforge::{
     chat::GenerationDefaults,
+    precision::{Plan, PrecisionMode},
     text_engine::{self, Device, Interrupts, LaneId, Opened, SuspendedLaneState, TextEngine},
 };
 
@@ -65,6 +66,8 @@ pub(crate) struct Create {
     logprobs: Option<bool>,
     #[serde(default)]
     reasoning: Value,
+    #[serde(default)]
+    pub(crate) precision: Value,
     /// Stream `response.vf.progress` events. Set from the `X-Vesperforge-Progress` header.
     #[serde(skip)]
     progress: bool,
@@ -257,6 +260,49 @@ fn json_byte_len<T: serde::Serialize + ?Sized>(
 
 pub(crate) fn invalid(message: impl Into<String>) -> Fault {
     Fault::new("invalid_request", message)
+}
+
+pub(crate) fn parse_text_precision(value: &Value) -> Result<Option<PrecisionMode>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(raw) => match raw.as_str() {
+            "auto" => Ok(Some(PrecisionMode::Auto)),
+            "exact" => Ok(Some(PrecisionMode::Exact)),
+            "fast" => Ok(Some(PrecisionMode::Fast)),
+            _ => Err(invalid("Text precision must be auto, exact or fast").at("/precision")),
+        },
+        _ => Err(invalid("Text precision must be auto, exact or fast").at("/precision")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrecisionReport {
+    requested: PrecisionMode,
+    used: PrecisionMode,
+    plan: Plan,
+}
+
+impl Default for PrecisionReport {
+    fn default() -> Self {
+        Self {
+            requested: PrecisionMode::Auto,
+            used: PrecisionMode::Auto,
+            plan: Plan::EXACT,
+        }
+    }
+}
+
+impl PrecisionReport {
+    fn to_json(self) -> Value {
+        json!({
+            "requested": self.requested.as_str(),
+            "used": self.used.as_str(),
+            "plan": {
+                "mask": format!("{:#x}", self.plan.0),
+                "names": self.plan.names(),
+            }
+        })
+    }
 }
 
 fn contract(format: &Value) -> Result<OutputContract> {
@@ -1450,6 +1496,7 @@ pub(crate) struct Execution {
     app: Arc<App>,
     request: Create,
     sampling: SamplingSpec,
+    precision: PrecisionReport,
     pub id: String,
     weights_digest: Option<String>,
     input: Value,
@@ -1571,6 +1618,7 @@ async fn resolve(
     last: Option<Arc<Ephemeral>>,
     access: HistoryAccess,
 ) -> Result<Resolved> {
+    let precision = parse_text_precision(&request.precision)?;
     let model = match app
         .text
         .models()
@@ -1675,6 +1723,7 @@ async fn resolve(
         input,
         history,
         sampling,
+        precision,
         instructions: request.instructions.clone(),
         reasoning: request.reasoning.clone(),
         tools: request.tools.clone(),
@@ -1693,6 +1742,7 @@ pub(crate) async fn start(
     socket_scope: Option<Arc<crate::EphemeralScope>>,
 ) -> Result<Execution> {
     let (model_id, stops) = select_model(&app, &mut request)?;
+    let requested_override = parse_text_precision(&request.precision)?;
     let guard = CancelOnDrop(token.clone());
     let revision = app.text.checkpoint_revision(&model_id);
     if revision.is_some() {
@@ -1884,6 +1934,11 @@ pub(crate) async fn start(
         drop(lease);
         return Err(Fault::new("request_cancelled", "The request was cancelled"));
     }
+    let precision = PrecisionReport {
+        requested: requested_override.unwrap_or_else(|| app.text.default_precision(&model_id)),
+        used: prepared.lane.open.mode,
+        plan: prepared.lane.open.plan,
+    };
     app.device.enqueue_text(
         model_id,
         lease,
@@ -1913,6 +1968,7 @@ pub(crate) async fn start(
         weights_digest: active_digest,
         request,
         sampling: effective_sampling,
+        precision,
         input,
         events,
         terminal,
@@ -1932,8 +1988,8 @@ pub(crate) struct Frame {
 impl Execution {
     pub(crate) fn frames(self, keep_ephemeral: bool) -> impl Stream<Item = Frame> + Send {
         async_stream::stream! {
-            let Self {app, request, sampling, input, mut events, terminal, id, weights_digest, cancel, previous_ephemeral, history_bytes, scope: _scope} = self;
-            let mut output = Projection::new(id.clone(), &request, &sampling);
+            let Self {app, request, sampling, precision, input, mut events, terminal, id, weights_digest, cancel, previous_ephemeral, history_bytes, scope: _scope} = self;
+            let mut output = Projection::new(id.clone(), &request, &sampling, precision);
             for kind in ["response.created", "response.in_progress"] {
                 let response = output.response.clone();
                 yield Frame { wire: output.event(kind, json!({"response":response})), ephemeral: None, stop_reason: None };
@@ -2068,6 +2124,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
         app: app.clone(),
         request,
         sampling: SamplingSpec::default(),
+        precision: PrecisionReport::default(),
         id: "test".into(),
         weights_digest: None,
         input: json!("prompt"),
@@ -2093,7 +2150,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
 }
 
 impl Projection {
-    fn new(id: String, request: &Create, sampling: &SamplingSpec) -> Self {
+    fn new(id: String, request: &Create, sampling: &SamplingSpec, precision: PrecisionReport) -> Self {
         let response = json!({
             "id":id,"object":"response","created_at":now(),"status":"in_progress",
             "model":request.model,"output":[],"error":null,"incomplete_details":null,
@@ -2102,7 +2159,8 @@ impl Projection {
             "store":request.store,"instructions":request.instructions,"tool_choice":request.tool_choice,
             "max_output_tokens":request.max_output_tokens,"temperature":sampling.temperature,
             "top_p":sampling.top_p,"reasoning":request.reasoning,
-            "text":if request.text.is_null() { json!({"format":{"type":"text"}}) } else { request.text.clone() }
+            "text":if request.text.is_null() { json!({"format":{"type":"text"}}) } else { request.text.clone() },
+            "vf_precision":precision.to_json()
         });
         Self {
             id,
@@ -2118,6 +2176,7 @@ impl Projection {
     fn event(&mut self, kind: &str, mut payload: Value) -> Value {
         payload["type"] = json!(kind);
         payload["sequence_number"] = json!(self.sequence);
+        payload["vf_precision"] = self.response["vf_precision"].clone();
         self.sequence += 1;
         payload
     }
@@ -2156,7 +2215,13 @@ impl Projection {
                 self.cached_tokens = cached_tokens;
             }
             SemanticEvent::PrefillProgress { completed, total } => {
-                frames.push(json!({"type":PROGRESS_EVENT,"stage":"prefilling","completed":completed,"total":total}));
+                frames.push(json!({
+                    "type": PROGRESS_EVENT,
+                    "stage": "prefilling",
+                    "completed": completed,
+                    "total": total,
+                    "vf_precision": self.response["vf_precision"].clone(),
+                }));
             }
             SemanticEvent::ReasoningDelta { item_index, text } => {
                 self.delta(item_index, text, true, &mut frames);
@@ -2470,6 +2535,7 @@ pub(crate) async fn cache_probe(
 /// queueing it.
 async fn probe(app: Arc<App>, mut request: Create) -> Result<CacheProbe> {
     let (model_id, _) = select_model(&app, &mut request)?;
+    let _ = parse_text_precision(&request.precision)?;
     let permit = app.probes.clone().try_acquire_owned()
         .map_err(|_| Fault::new("queue_full", "Too many cache probes are running"))?;
     // A client that leaves cancels the probe before its blocking part starts.
@@ -2541,6 +2607,8 @@ pub(crate) struct Chat {
     enable_thinking: Option<bool>,
     #[serde(default)]
     chat_template_kwargs: Value,
+    #[serde(default)]
+    pub(crate) precision: Value,
 }
 
 impl Chat {
@@ -2790,6 +2858,7 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
         stop_token_ids: chat.stop_token_ids,
         logprobs: chat.logprobs,
         reasoning,
+        precision: chat.precision,
         progress: false,
     })
 }
@@ -2807,6 +2876,7 @@ pub(crate) async fn chat(
     let model = request.model.clone().expect("resolved text model");
     let execution = start(app.clone(), request, None, app.abort_inflight.child_token(), None).await?;
     let id = execution.id.replacen("resp_", "chatcmpl-", 1);
+    let vf_precision = execution.precision.to_json();
     let created = now();
     let frames = execution.frames(false);
     if stream {
@@ -2846,19 +2916,20 @@ pub(crate) async fn chat(
                     }
                     "response.completed" | "response.incomplete" => {
                         let reason = chat_reason(&wire["response"], has_tools, stop_reason);
-                        let frame = chat_chunk(&id, &model, created, json!({}), Some(reason));
+                        let frame = chat_chunk(&id, &model, created, json!({}), Some(reason), &vf_precision);
                         yield Ok(Event::default().data(frame.to_string()));
                         if include_usage {
                             let usage = chat_usage(&wire["response"]["usage"]);
                             yield Ok(Event::default().data(json!({"id":id,"model":model,"created":created,
-                                "object":"chat.completion.chunk","choices":[],"usage":usage}).to_string()));
+                                "object":"chat.completion.chunk","choices":[],"usage":usage,
+                                "vf_precision":vf_precision}).to_string()));
                         }
                         break;
                     }
                     _ => continue,
                 };
                 yield Ok::<_,std::convert::Infallible>(Event::default()
-                    .data(chat_chunk(&id, &model, created, delta, None).to_string()));
+                    .data(chat_chunk(&id, &model, created, delta, None, &vf_precision).to_string()));
             }
             yield Ok(Event::default().data("[DONE]"));
         };
@@ -2905,7 +2976,8 @@ pub(crate) async fn chat(
     Ok(Json(
         json!({"id":id,"object":"chat.completion","created":created,"model":model,
         "choices":[{"index":0,"message":message,"finish_reason":reason}],
-        "usage":chat_usage(&response["usage"])}),
+        "usage":chat_usage(&response["usage"]),
+        "vf_precision":response["vf_precision"].clone()}),
     )
     .into_response())
 }
@@ -2930,9 +3002,17 @@ fn chat_usage(usage: &Value) -> Value {
     chat
 }
 
-fn chat_chunk(id: &str, model: &str, created: i64, delta: Value, reason: Option<&str>) -> Value {
+fn chat_chunk(
+    id: &str,
+    model: &str,
+    created: i64,
+    delta: Value,
+    reason: Option<&str>,
+    vf_precision: &Value,
+) -> Value {
     json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,
-        "choices":[{"index":0,"delta":delta,"finish_reason":reason}]})
+        "choices":[{"index":0,"delta":delta,"finish_reason":reason}],
+        "vf_precision":vf_precision})
 }
 
 #[cfg(test)]
@@ -2964,7 +3044,7 @@ mod tests {
         assert_eq!(timings.usage(0, 1)["decode_tok_s"], 0.0);
 
         let request: Create = serde_json::from_value(json!({"model":"test"})).unwrap();
-        let mut projection = Projection::new("resp".into(), &request, &SamplingSpec::default());
+        let mut projection = Projection::new("resp".into(), &request, &SamplingSpec::default(), PrecisionReport::default());
         projection.apply(SemanticEvent::ResponseStarted { response_id: "resp".into(), input_tokens: 500, cached_tokens: 100 });
         let completed = SemanticEvent::Completed {
             output_tokens: 41,
@@ -3016,9 +3096,18 @@ mod tests {
     #[test]
     fn projection_turns_prefill_progress_into_an_unsequenced_frame() {
         let request: Create = serde_json::from_value(json!({"model":"test"})).unwrap();
-        let mut projection = Projection::new("resp".into(), &request, &SamplingSpec::default());
+        let mut projection = Projection::new("resp".into(), &request, &SamplingSpec::default(), PrecisionReport::default());
         let frames = projection.apply(SemanticEvent::PrefillProgress { completed: 100, total: 350 });
-        assert_eq!(frames, [json!({"type":"response.vf.progress","stage":"prefilling","completed":100,"total":350})]);
+        assert_eq!(
+            frames,
+            [json!({
+                "type": "response.vf.progress",
+                "stage": "prefilling",
+                "completed": 100,
+                "total": 350,
+                "vf_precision": PrecisionReport::default().to_json(),
+            })]
+        );
         assert_eq!(projection.sequence, 0);
     }
 
@@ -3739,7 +3828,7 @@ mod tests {
     #[test]
     fn projection_delta_first_and_subsequent_frames_match_wire_contract() {
         let request: Create = serde_json::from_value(json!({"model":"test","stream":true})).unwrap();
-        let mut proj = Projection::new("resp_1".into(), &request, &SamplingSpec::default());
+        let mut proj = Projection::new("resp_1".into(), &request, &SamplingSpec::default(), PrecisionReport::default());
         let first = proj.apply(SemanticEvent::OutputTextDelta {
             item_index: 0,
             text: "Hel".into(),
@@ -5405,5 +5494,248 @@ mod tests {
         let _reacquired = coord
             .reserve_text(paged_mem)
             .expect("released lease must allow follow-up reserve");
+    }
+
+    #[test]
+    fn parse_text_precision_accepts_valid_and_rejects_invalid_values() {
+        assert_eq!(parse_text_precision(&Value::Null).unwrap(), None);
+        assert_eq!(parse_text_precision(&json!("exact")).unwrap(), Some(PrecisionMode::Exact));
+        assert_eq!(parse_text_precision(&json!("auto")).unwrap(), Some(PrecisionMode::Auto));
+        assert_eq!(parse_text_precision(&json!("fast")).unwrap(), Some(PrecisionMode::Fast));
+
+        for invalid_value in [
+            json!("veryfast"),
+            json!("--precision"),
+            json!("AUTO"),
+            json!("exact "),
+            json!(""),
+            json!("unknown"),
+            json!(1),
+            json!(true),
+            json!({}),
+            json!([]),
+        ] {
+            let fault = parse_text_precision(&invalid_value)
+                .expect_err(&format!("expected invalid_request for {invalid_value}"));
+            assert_eq!(fault.code, "invalid_request", "{invalid_value}");
+            assert_eq!(fault.pointer, "/precision", "{invalid_value}");
+            assert!(
+                fault.message.contains("auto, exact or fast"),
+                "unexpected message for {invalid_value}: {}",
+                fault.message
+            );
+            assert!(
+                !fault.message.contains("--precision"),
+                "CLI flag leaked into HTTP error for {invalid_value}: {}",
+                fault.message
+            );
+        }
+    }
+
+    #[test]
+    fn precision_report_formats_exact_and_non_empty_plans() {
+        let exact = PrecisionReport {
+            requested: PrecisionMode::Fast,
+            used: PrecisionMode::Exact,
+            plan: Plan::EXACT,
+        };
+        assert_eq!(
+            exact.to_json(),
+            json!({
+                "requested": "fast",
+                "used": "exact",
+                "plan": {
+                    "mask": "0x0",
+                    "names": []
+                }
+            })
+        );
+
+        let lossy = Plan::C_DS41_PREFILL.union(Plan::C_VERIFY_NAX_SDPA);
+        let report = PrecisionReport {
+            requested: PrecisionMode::Auto,
+            used: PrecisionMode::Auto,
+            plan: lossy,
+        };
+        assert_eq!(
+            report.to_json(),
+            json!({
+                "requested": "auto",
+                "used": "auto",
+                "plan": {
+                    "mask": format!("{:#x}", lossy.0),
+                    "names": lossy.names()
+                }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn reprepare_on_checkpoint_revision_change_preserves_request_precision() {
+        use crate::{
+            backend::{Model, TextEngineBackend},
+            config::Config,
+            native::NoImages,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct RevisionBackend {
+            revision: Arc<AtomicU64>,
+            seen: Arc<std::sync::Mutex<Vec<Option<PrecisionMode>>>>,
+        }
+
+        struct RevisionRun(u64);
+
+        impl TextRun for RevisionRun {
+            fn checkpoint_revision(&self) -> Option<u64> {
+                Some(self.0)
+            }
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+                Ok(TextStep::Finished {
+                    events: vec![
+                        SemanticEvent::ResponseStarted {
+                            response_id: "rev".into(),
+                            input_tokens: 1,
+                            cached_tokens: 0,
+                        },
+                        SemanticEvent::OutputTextDelta {
+                            item_index: 0,
+                            text: "ok".into(),
+                        },
+                    ],
+                    terminal: SemanticEvent::Completed {
+                        output_tokens: 1,
+                        stop_reason: StopReason::EndTurn,
+                        replay_segments: Vec::new(),
+                        tip_block_key: None,
+                    },
+                })
+            }
+            fn accept(&mut self, _: u32) -> Result<TextStep> {
+                unreachable!()
+            }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+                Err(fault)
+            }
+            fn interrupt(&mut self) -> SemanticEvent {
+                SemanticEvent::Interrupted {
+                    output_tokens: 0,
+                    rolled_back_to_turn_start: true,
+                }
+            }
+        }
+
+        impl TextEngineBackend for RevisionBackend {
+            fn models(&self) -> Vec<Model> {
+                vec![Model {
+                    id: "rev-model".into(),
+                    max_position_embeddings: 4096,
+                }]
+            }
+            fn default_precision(&self, _: &str) -> PrecisionMode {
+                PrecisionMode::Auto
+            }
+            fn checkpoint_revision(&self, _: &str) -> Option<u64> {
+                Some(self.revision.load(Ordering::Acquire))
+            }
+            fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+                self.seen.lock().unwrap().push(request.precision);
+                let rev = self.revision.load(Ordering::Acquire);
+                let mode = request.precision.unwrap_or(PrecisionMode::Auto);
+                let plan = if mode == PrecisionMode::Exact {
+                    Plan::EXACT
+                } else {
+                    Plan::C_DS41_PREFILL
+                };
+                // Bump revision after Phase A prepare_retained so start() triggers reprepare.
+                if rev == 1 {
+                    self.revision.store(2, Ordering::Release);
+                }
+                Ok(PreparedText {
+                    vision_bytes: 0,
+                    lane: LaneSpec {
+                        open: SessionOpen {
+                            prompt: vec![1],
+                            context: None,
+                            stop_ids: Vec::new(),
+                            mode,
+                            plan,
+                            mtp: false,
+                            dflash2: false,
+                            snapshots: None,
+                            media: Vec::new(),
+                            qsa_paging: Default::default(),
+                        },
+                        readout: Readout {
+                            spec: request.sampling,
+                            mask: None,
+                        },
+                        limit: 4,
+                    },
+                    budget: LaneBudget {
+                        base: 1,
+                        per_token: 0,
+                        step_tokens: 8,
+                        max_tokens: 16,
+                        growth_peak_per_token: 0,
+                        deepseek41: None,
+                        qsa_paged: None,
+                    },
+                    run: Box::new(RevisionRun(rev)),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let revision = Arc::new(AtomicU64::new(1));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Arc::new(RevisionBackend {
+            revision: revision.clone(),
+            seen: seen.clone(),
+        });
+        let config = Config {
+            database: dir.path().join("rev.sqlite"),
+            ..Config::default()
+        };
+        let device = Coordinator::with_text(
+            DualGateBudget::for_host_memory(64 << 30),
+            Duration::from_secs(1),
+            || 64 << 30,
+            Memory::default(),
+            Memory::default(),
+            config.text_options(),
+            || Ok(Box::new(SingleShotDevice::default())),
+        )
+        .unwrap();
+        let app = App::new(config, None, backend, Arc::new(NoImages), device)
+            .await
+            .unwrap();
+        let request: Create = serde_json::from_value(json!({
+            "model": "rev-model",
+            "input": "hello",
+            "precision": "exact"
+        }))
+        .unwrap();
+        let execution = start(app, request, None, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let stream = execution.frames(false);
+        pin_mut!(stream);
+        let terminal = stream
+            .fold(None, |_, frame| std::future::ready(Some(frame)))
+            .await
+            .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some(PrecisionMode::Exact), Some(PrecisionMode::Exact)]
+        );
+        assert_eq!(
+            terminal.wire["response"]["vf_precision"],
+            json!({
+                "requested": "exact",
+                "used": "exact",
+                "plan": {"mask": "0x0", "names": []}
+            })
+        );
     }
 }

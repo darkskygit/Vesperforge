@@ -1096,6 +1096,7 @@ fn native_checkpoint_admission_and_tool_result_prefill() {
         tool_choice: json!("auto"),
         parallel_tool_calls: true,
         sampling: SamplingSpec::default(),
+        precision: None,
         generate: true,
     };
     let PreparedText { lane, budget, mut run, .. } = native.prepare(request).unwrap();
@@ -1252,6 +1253,7 @@ fn native_deepseek41_alias_without_jinja_binds_dsml_tools() {
         tool_choice: json!("auto"),
         parallel_tool_calls: true,
         sampling: SamplingSpec::default(),
+        precision: None,
         generate: true,
     };
     let PreparedText { lane, mut run, .. } = native.prepare(request).unwrap();
@@ -1991,6 +1993,7 @@ async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes()
                 tool_choice: json!("auto"),
                 parallel_tool_calls: true,
                 sampling: SamplingSpec { max_output_tokens: Some(1), ..SamplingSpec::default() },
+                precision: None,
                 generate: true,
             })
             .unwrap();
@@ -2271,6 +2274,7 @@ fn native_prepare_fails_after_a_streamed_shard_changes() {
             tool_choice: json!("auto"),
             parallel_tool_calls: true,
             sampling: SamplingSpec { max_output_tokens: Some(1), ..SamplingSpec::default() },
+            precision: None,
             generate: true,
         })
     };

@@ -105,6 +105,13 @@ struct Mock {
     prepare_fault: Mutex<Option<Fault>>,
     numeric_effort: AtomicBool,
     generation_defaults: Mutex<vesperforge::chat::GenerationDefaults>,
+    default_precision: Mutex<PrecisionMode>,
+    recorded_precisions: Mutex<Vec<Option<PrecisionMode>>>,
+    probe_precisions: Mutex<Vec<Option<PrecisionMode>>>,
+    hold_prepare: AtomicBool,
+    prepare_gate: StepGate,
+    hold_probe: AtomicBool,
+    probe_gate: StepGate,
 }
 
 struct Backend(Arc<Mock>);
@@ -152,10 +159,26 @@ impl TextEngineBackend for Backend {
         *self.0.generation_defaults.lock().unwrap()
     }
 
+    fn default_precision(&self, _: &str) -> PrecisionMode {
+        *self.0.default_precision.lock().unwrap()
+    }
+
+    fn probe_cache(&self, request: &TextRequest) -> Result<vf_serve::backend::CacheProbe> {
+        self.0.probe_precisions.lock().unwrap().push(request.precision);
+        if self.0.hold_probe.load(Ordering::Acquire) {
+            self.0.probe_gate.wait_step();
+        }
+        Ok(vf_serve::backend::CacheProbe::estimated(10, 0))
+    }
+
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
         if let Some(fault) = self.0.prepare_fault.lock().unwrap().take() {
             return Err(fault);
         }
+        if self.0.hold_prepare.load(Ordering::Acquire) {
+            self.0.prepare_gate.wait_step();
+        }
+        self.0.recorded_precisions.lock().unwrap().push(request.precision);
         self.0.sampling_requests.lock().unwrap().push((
             request.sampling.seed,
             request.sampling.top_k,
@@ -199,6 +222,17 @@ impl TextEngineBackend for Backend {
         } else {
             request.tools.len().min(1)
         };
+        let default_mode = *self.0.default_precision.lock().unwrap();
+        let mode = if has_image {
+            PrecisionMode::Exact
+        } else {
+            request.precision.unwrap_or(default_mode)
+        };
+        let plan = if mode == PrecisionMode::Exact {
+            Plan::EXACT
+        } else {
+            Plan::C_DS41_PREFILL
+        };
         Ok(PreparedText {
             vision_bytes: 0,
             lane: LaneSpec {
@@ -206,8 +240,8 @@ impl TextEngineBackend for Backend {
                     prompt: vec![1; prompt],
                     context: None,
                     stop_ids: Vec::new(),
-                    mode: PrecisionMode::Auto,
-                    plan: Plan::EXACT,
+                    mode,
+                    plan,
                     mtp: false, dflash2: false,
                     qsa_paging: Default::default(),
                     snapshots: None, media: Vec::new() },
@@ -607,6 +641,8 @@ impl Drop for Harness {
     fn drop(&mut self) {
         self.mock.slow_text.release();
         self.mock.slow_image.release();
+        self.mock.prepare_gate.release();
+        self.mock.probe_gate.release();
         self.app.begin_shutdown();
         self.server.abort();
     }
@@ -2300,4 +2336,527 @@ async fn sampling_inherits_model_defaults_and_honors_explicit_overrides() {
     assert_eq!(sampling.temperature, 0.0);
     assert_eq!(sampling.top_p, 1.0);
     assert_eq!(sampling.top_k, None);
+}
+
+#[tokio::test]
+async fn text_precision_wire_contract_and_reporting() {
+    let h = Harness::start(true, 1000).await;
+    let auto_plan = json!({
+        "mask": format!("{:#x}", Plan::C_DS41_PREFILL.0),
+        "names": Plan::C_DS41_PREFILL.names()
+    });
+    let exact_plan = json!({"mask": "0x0", "names": []});
+    let exact_report = json!({"requested": "exact", "used": "exact", "plan": exact_plan});
+    let fast_report = json!({"requested": "fast", "used": "fast", "plan": auto_plan});
+
+    // 1. Non-Auto model default (Exact): omitted and explicit null inherit Exact.
+    *h.mock.default_precision.lock().unwrap() = PrecisionMode::Exact;
+    for precision_field in [None, Some(Value::Null)] {
+        let mut body = json!({"model": "fixture", "input": "hello", "store": true});
+        if let Some(p) = precision_field {
+            body["precision"] = p;
+        }
+        let created = h.value("/v1/responses", body).await;
+        assert_eq!(created["vf_precision"], exact_report);
+    }
+    *h.mock.default_precision.lock().unwrap() = PrecisionMode::Auto;
+
+    // 2. POST /v1/responses (non-streaming + GET /v1/responses/{id}) for omitted, null, exact, auto, fast.
+    for (precision_field, expected_requested, expected_used, expected_plan) in [
+        (None, "auto", "auto", &auto_plan),
+        (Some(Value::Null), "auto", "auto", &auto_plan),
+        (Some(json!("exact")), "exact", "exact", &exact_plan),
+        (Some(json!("auto")), "auto", "auto", &auto_plan),
+        (Some(json!("fast")), "fast", "fast", &auto_plan),
+    ] {
+        let mut body = json!({"model": "fixture", "input": "hello", "store": true});
+        if let Some(p) = precision_field {
+            body["precision"] = p;
+        }
+        let created = h.value("/v1/responses", body).await;
+        let expected = json!({
+            "requested": expected_requested,
+            "used": expected_used,
+            "plan": expected_plan,
+        });
+        assert_eq!(created["vf_precision"], expected);
+        let id = created["id"].as_str().unwrap();
+        let fetched: Value = h
+            .get(&format!("/v1/responses/{id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fetched["vf_precision"], expected);
+    }
+
+    // Multimodal input requesting "fast" reports requested="fast", used="exact", Plan::EXACT.
+    let mm = h
+        .value(
+            "/v1/responses",
+            json!({
+                "model": "fixture",
+                "precision": "fast",
+                "input": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "look"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+                    ]
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        mm["vf_precision"],
+        json!({"requested": "fast", "used": "exact", "plan": exact_plan})
+    );
+
+    // 3. POST /v1/responses SSE carries vf_precision on progress, created, delta, and terminal frames.
+    let sse = h
+        .post("/v1/responses")
+        .header("X-Vesperforge-Progress", "1")
+        .json(&json!({"model": "fixture", "input": "long prompt", "stream": true, "precision": "exact"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let sse_text = sse.text().await.unwrap();
+    let sse_frames: Vec<Value> = sse_text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let progress_frame = sse_frames
+        .iter()
+        .find(|f| f["type"] == "response.vf.progress")
+        .expect("progress frame");
+    let created_frame = sse_frames.iter().find(|f| f["type"] == "response.created").unwrap();
+    let delta_frame = sse_frames
+        .iter()
+        .find(|f| f["type"] == "response.output_text.delta")
+        .expect("delta frame");
+    let completed_frame = sse_frames.iter().find(|f| f["type"] == "response.completed").unwrap();
+    assert!(progress_frame.get("sequence_number").is_none());
+    assert_eq!(progress_frame["vf_precision"], exact_report);
+    assert_eq!(created_frame["vf_precision"], exact_report);
+    assert_eq!(created_frame["response"]["vf_precision"], exact_report);
+    assert_eq!(delta_frame["vf_precision"], exact_report);
+    assert_eq!(completed_frame["vf_precision"], exact_report);
+    assert_eq!(completed_frame["response"]["vf_precision"], exact_report);
+
+    // 4. Invalid precision values on /v1/responses return 400 invalid_request with error.param == "/precision"
+    //    and never echo user input (including "--precision").
+    for bad in [
+        json!("veryfast"),
+        json!("--precision"),
+        json!("AUTO"),
+        json!("exact "),
+        json!(123),
+        json!(true),
+    ] {
+        let resp = h
+            .post("/v1/responses")
+            .json(&json!({"model": "fixture", "input": "bad", "precision": bad}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request", "{bad}");
+        assert_eq!(body["error"]["param"], "/precision", "{bad}");
+        let msg = body["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("auto, exact or fast"), "{body}");
+        assert!(!msg.contains("--precision"), "{body}");
+    }
+
+    // 5. Fail-fast order: invalid precision is rejected before acquiring preparation/probe permits
+    //    and before resolving previous_response_id history.
+    {
+        let tight = Harness::start_config(
+            true,
+            1000,
+            DualGateBudget {
+                metal_cap_bytes: 64,
+                policy_cap_bytes: 100,
+                os_reserve_bytes: 10,
+                max_active_lanes: 16,
+            },
+            support::Mock::new().0,
+            |config, _| config.max_preparations = 1,
+        )
+        .await;
+
+        // Occupy the single preparation permit inside Backend::prepare.
+        tight.mock.hold_prepare.store(true, Ordering::Release);
+        let holder = tokio::spawn({
+            let req = tight
+                .post("/v1/responses")
+                .json(&json!({"model": "fixture", "input": "hold-prep"}));
+            async move { req.send().await.unwrap().status() }
+        });
+        until(|| tight.mock.prepare_gate.arrivals() > 0).await;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            tight
+                .post("/v1/responses")
+                .json(&json!({
+                    "model": "fixture",
+                    "input": "blocked",
+                    "previous_response_id": "resp_missing_parent",
+                    "precision": "veryfast"
+                }))
+                .send(),
+        )
+        .await
+        .expect("invalid precision must fail before waiting on preparation permit")
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request");
+        assert_eq!(body["error"]["param"], "/precision");
+        tight.mock.hold_prepare.store(false, Ordering::Release);
+        tight.mock.prepare_gate.release();
+        assert_eq!(holder.await.unwrap(), StatusCode::OK);
+
+        // Occupy the single probe permit inside Backend::probe_cache.
+        tight.mock.hold_probe.store(true, Ordering::Release);
+        let probe_holder = tokio::spawn({
+            let req = tight.post("/vf/v1/cache/probe").json(&json!({
+                "api": "responses",
+                "request": {"model": "fixture", "input": "hold-probe"}
+            }));
+            async move { req.send().await.unwrap().status() }
+        });
+        until(|| tight.mock.probe_gate.arrivals() > 0).await;
+        // A valid probe sees 429 queue_full, proving the permit is genuinely occupied.
+        let valid_full = tight
+            .post("/vf/v1/cache/probe")
+            .json(&json!({
+                "api": "responses",
+                "request": {"model": "fixture", "input": "valid-while-full"}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(valid_full.status(), StatusCode::TOO_MANY_REQUESTS);
+        // An invalid precision probe fails fast with 400 invalid_request before touching the permit.
+        let resp = tight
+            .post("/vf/v1/cache/probe")
+            .json(&json!({
+                "api": "responses",
+                "request": {
+                    "model": "fixture",
+                    "input": "blocked",
+                    "previous_response_id": "resp_missing_parent",
+                    "precision": "veryfast"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request");
+        assert_eq!(body["error"]["param"], "/precision");
+        tight.mock.hold_probe.store(false, Ordering::Release);
+        tight.mock.probe_gate.release();
+        assert_eq!(probe_holder.await.unwrap(), StatusCode::OK);
+    }
+
+    // 6. POST /v1/chat/completions (non-streaming, streaming without include_usage, streaming with include_usage).
+    let chat = h
+        .value(
+            "/v1/chat/completions",
+            json!({
+                "model": "fixture",
+                "precision": "fast",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await;
+    assert_eq!(chat["vf_precision"], fast_report);
+
+    for include_usage in [false, true] {
+        let mut req = json!({
+            "model": "fixture",
+            "stream": true,
+            "precision": "exact",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        if include_usage {
+            req["stream_options"] = json!({"include_usage": true});
+        }
+        let resp = h.post("/v1/chat/completions").json(&req).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        let chunks: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert!(
+            chunks.iter().all(|c| c["vf_precision"] == exact_report),
+            "every chat stream chunk must report vf_precision: {chunks:?}"
+        );
+        let finish = chunks
+            .iter()
+            .find(|c| {
+                c["choices"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty() && !arr[0]["finish_reason"].is_null())
+            })
+            .expect("finish chunk");
+        assert_eq!(finish["vf_precision"], exact_report);
+        if include_usage {
+            let usage_chunk = chunks.last().expect("usage chunk");
+            assert_eq!(usage_chunk["choices"], json!([]));
+            assert!(usage_chunk["usage"].is_object());
+            assert_eq!(usage_chunk["vf_precision"], exact_report);
+        }
+    }
+
+    let chat_bad = h
+        .post("/v1/chat/completions")
+        .json(&json!({
+            "model": "fixture",
+            "precision": "veryfast",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_bad.status(), StatusCode::BAD_REQUEST);
+    let chat_bad_body: Value = chat_bad.json().await.unwrap();
+    assert_eq!(chat_bad_body["error"]["code"], "invalid_request");
+    assert_eq!(chat_bad_body["error"]["param"], "/precision");
+
+    // 7. WebSocket /v1/responses: valid returns vf_precision across created, delta, completed;
+    //    invalid precision fails fast with 400 + error.param == "/precision" even while active or queue full.
+    let mut ws = h.ws().await;
+    ws.send(Message::Text(
+        json!({
+            "type": "response.create",
+            "model": "fixture",
+            "input": "ws-ok",
+            "precision": "exact"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut saw_created = false;
+    let mut saw_delta = false;
+    let mut saw_completed = false;
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame["vf_precision"], exact_report, "{frame}");
+        if frame["type"] == "response.created" {
+            assert_eq!(frame["response"]["vf_precision"], exact_report);
+            saw_created = true;
+        }
+        if frame["type"] == "response.output_text.delta" {
+            saw_delta = true;
+        }
+        if frame["type"] == "response.completed" {
+            assert_eq!(frame["response"]["vf_precision"], exact_report);
+            saw_completed = true;
+            break;
+        }
+    }
+    assert!(saw_created && saw_delta && saw_completed);
+
+    // Start a slow active request, verify invalid precision fails immediately without occupying a queue slot,
+    // then fill all 4 waiting slots and verify invalid precision still returns 400 invalid_request (not 429).
+    ws.send(Message::Text(
+        json!({
+            "type": "response.create",
+            "model": "fixture",
+            "input": "slow",
+            "precision": "exact"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        if frame["type"] == "response.output_text.delta" {
+            break;
+        }
+    }
+
+    // Invalid precision while active returns 400 immediately.
+    ws.send(Message::Text(
+        json!({
+            "type": "response.create",
+            "model": "fixture",
+            "input": "ws-bad-active",
+            "precision": "veryfast"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let err_text = match ws.next().await.unwrap().unwrap() {
+        Message::Text(text) => text,
+        other => panic!("expected error text frame, got {other:?}"),
+    };
+    let err_frame: Value = serde_json::from_str(&err_text).unwrap();
+    assert_eq!(err_frame["type"], "error");
+    assert_eq!(err_frame["status"], 400);
+    assert_eq!(err_frame["error"]["code"], "invalid_request");
+    assert_eq!(err_frame["error"]["param"], "/precision");
+    assert!(
+        err_frame["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("auto, exact or fast"),
+        "{err_frame}"
+    );
+
+    // Fill all 4 waiting slots with valid requests.
+    for i in 0..4 {
+        ws.send(Message::Text(
+            json!({
+                "type": "response.create",
+                "model": "fixture",
+                "input": format!("queued-{i}"),
+                "precision": "exact"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    // With queue full, invalid precision must still return 400 invalid_request (not 429 queue_full).
+    ws.send(Message::Text(
+        json!({
+            "type": "response.create",
+            "model": "fixture",
+            "input": "ws-bad-full",
+            "precision": "--precision"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let err_full_text = match ws.next().await.unwrap().unwrap() {
+        Message::Text(text) => text,
+        other => panic!("expected error text frame, got {other:?}"),
+    };
+    let err_full: Value = serde_json::from_str(&err_full_text).unwrap();
+    assert_eq!(err_full["type"], "error");
+    assert_eq!(err_full["status"], 400);
+    assert_eq!(err_full["error"]["code"], "invalid_request");
+    assert_eq!(err_full["error"]["param"], "/precision");
+    assert!(!err_full["error"]["message"].as_str().unwrap().contains("--precision"));
+
+    // Confirm the 4 waiting slots are indeed full by sending one more valid request -> 429 queue_full.
+    ws.send(Message::Text(
+        json!({
+            "type": "response.create",
+            "model": "fixture",
+            "input": "overflow",
+            "precision": "exact"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let overflow_text = match ws.next().await.unwrap().unwrap() {
+        Message::Text(text) => text,
+        other => panic!("expected queue_full error frame, got {other:?}"),
+    };
+    let overflow: Value = serde_json::from_str(&overflow_text).unwrap();
+    assert_eq!(overflow["status"], 429);
+    assert_eq!(overflow["error"]["code"], "queue_full");
+    h.mock.slow_text.release();
+    ws.close(None).await.unwrap();
+
+    // 8. POST /vf/v1/cache/probe forwards valid precision and preserves response shape for both APIs,
+    //    and rejects invalid values with 400 + error.param == "/precision".
+    h.mock.probe_precisions.lock().unwrap().clear();
+    for (precision, expected) in [
+        (None, None),
+        (Some(json!("exact")), Some(PrecisionMode::Exact)),
+        (Some(json!("auto")), Some(PrecisionMode::Auto)),
+        (Some(json!("fast")), Some(PrecisionMode::Fast)),
+    ] {
+        let mut req = json!({"model": "fixture", "input": "probe"});
+        if let Some(p) = precision {
+            req["precision"] = p;
+        }
+        let resp = h
+            .post("/vf/v1/cache/probe")
+            .json(&json!({"api": "responses", "request": req}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let probe_body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            probe_body,
+            json!({"status": "estimated", "input_tokens": 10, "reusable_tokens": 0})
+        );
+        assert_eq!(*h.mock.probe_precisions.lock().unwrap().last().unwrap(), expected);
+    }
+    let chat_probe = h
+        .post("/vf/v1/cache/probe")
+        .json(&json!({
+            "api": "chat_completions",
+            "request": {
+                "model": "fixture",
+                "precision": "fast",
+                "messages": [{"role": "user", "content": "probe"}]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_probe.status(), StatusCode::OK);
+    let chat_probe_body: Value = chat_probe.json().await.unwrap();
+    assert_eq!(
+        chat_probe_body,
+        json!({"status": "estimated", "input_tokens": 10, "reusable_tokens": 0})
+    );
+    assert_eq!(
+        *h.mock.probe_precisions.lock().unwrap().last().unwrap(),
+        Some(PrecisionMode::Fast)
+    );
+
+    for bad_probe in [
+        json!({
+            "api": "responses",
+            "request": {"model": "fixture", "input": "probe", "precision": "veryfast"}
+        }),
+        json!({
+            "api": "responses",
+            "request": {"model": "fixture", "input": "probe", "precision": 42}
+        }),
+        json!({
+            "api": "chat_completions",
+            "request": {
+                "model": "fixture",
+                "precision": "veryfast",
+                "messages": [{"role": "user", "content": "probe"}]
+            }
+        }),
+    ] {
+        let resp = h.post("/vf/v1/cache/probe").json(&bad_probe).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad_probe}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request", "{bad_probe}");
+        assert_eq!(body["error"]["param"], "/precision", "{bad_probe}");
+    }
 }
