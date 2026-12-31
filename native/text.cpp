@@ -3730,7 +3730,6 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
 
     const auto* setting = std::getenv("VESPERFORGE_QWEN27_SHARED_ATTENTION");
     const bool shared_attention = !setting || std::string_view(setting) == "1";
-    const bool stock_m4 = width == 4 && precision::current().has(precision::c_qwen_wide_m4);
     std::array<qwen35::AttentionLane, max_lanes> attention_lanes{};
     qwen35::DecodeEvaluation pending(8, layers, width);
     mtp_guard.armed = true;
@@ -3742,7 +3741,7 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
                     attention_lanes[lane] = {&lanes[lane].session->layers[i].dense, lanes[lane].position};
                 }
                 return qwen35::batch_attention(w, layer.prefix, layer.linear, input,
-                    {attention_lanes.data(), width}, model.rotary, !stock_m4);
+                    {attention_lanes.data(), width}, model.rotary, true);
             }
             return map_lanes(input, [&](size_t lane, const Array& row) {
                 const int32_t position = lanes[lane].position;
@@ -3751,8 +3750,7 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
                 return qwen35::attention_block(w, layer.prefix, layer.linear, row,
                     Array(positions, {1, 3}, mx::int32), cache, model.rotary);
             });
-        }, !stock_m4);
-        qwen35::stock_m4_layers += stock_m4;
+        }, true);
         for (const auto& lane : lanes) {
             pending.keep(lane.session->layers[i].dense);
         }
@@ -3760,7 +3758,7 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
         ++flash_batch_counts.shared_layers_by_width[width];
     }
     auto normed = qwen35::norm(w, x, qwen35::norm_name);
-    auto scores = w.linear(normed, head_name, !stock_m4);
+    auto scores = w.linear(normed, head_name, true);
     const int vocab = w.projection_rows(head_name);
     read_batch_scores(scores, next, margins, [&](const auto&... outputs) {
         pending.finish(outputs...);
@@ -7449,7 +7447,7 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
     const bool fuse_moe = !moe_setting || std::string_view(moe_setting) == "1";
     const auto* hoist = std::getenv("VESPERFORGE_FLASH_BATCH_HOIST");
     const bool share_attention = hoist ? std::string_view(hoist) == "1" : model.scoped_batch_defaults;
-    const bool exact_lanes = !precision::current().has(precision::c_flash_wide_qmv);
+    const bool exact_lanes = true;
     const bool exact_attention = exact_lanes;
     const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
     const bool hc_cross = hc_v2 && flash_hc_v2::cross_write_enabled(model.scoped_batch_defaults);
@@ -12591,7 +12589,14 @@ extern "C" bool vf_text_model_has_qwen27_dflash2_nax_qmv(const void* handle) noe
 }
 
 extern "C" void vf_nax_verify_qmv_counts(uint64_t* out) noexcept {
+    if (!out) {
+        return;
+    }
     std::copy_n(vf::nax_verify_qmv::calls.begin(), vf::nax_verify_qmv::calls.size(), out);
+}
+
+extern "C" uint64_t vf_nax_verify_qmv_wide_calls() noexcept {
+    return vf::nax_verify_qmv::wide_calls;
 }
 
 extern "C" void vf_nax_verify_sdpa_counts(uint64_t* out, size_t len) noexcept {

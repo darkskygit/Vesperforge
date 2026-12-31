@@ -341,21 +341,15 @@ ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES: frozenset[str] = frozenset(
 _SUCCESS_REQUEST_STATUSES: frozenset[str] = frozenset({"completed", "ok", "succeeded"})
 KNOWN_PLAN_BITS: dict[str, int] = {
     "C_TF32_PREFILL": 1 << 0,
-    "C_QWEN_WIDE_M4": 1 << 1,
-    "C_FLASH_WIDE_QMV": 1 << 2,
     "C_BAILING_PREFILL": 1 << 5,
     "C_ERNIE55_PREFILL": 1 << 6,
     "C_QWEN_DFLASH_QMM": 1 << 7,
-    "W_HOT_HI6": 1 << 12,
-    "W_HOT_HI4": 1 << 13,
-    "W_HOT_HI5": 1 << 14,
+    "K_DS41_PREFILL_INT8": 1 << 10,
     "C_VERIFY_NAX_QMV": 1 << 20,
     "C_VERIFY_NAX_SDPA": 1 << 21,
+    "C_DS41_PREFILL": 1 << 22,
 }
 KNOWN_PLAN_MASK: int = sum(KNOWN_PLAN_BITS.values())
-W_HOT_PLAN_MASK: int = (
-    KNOWN_PLAN_BITS["W_HOT_HI6"] | KNOWN_PLAN_BITS["W_HOT_HI4"] | KNOWN_PLAN_BITS["W_HOT_HI5"]
-)
 DFLASH2_LOSSY_VERIFY_PLANS: frozenset[int] = frozenset({
     KNOWN_PLAN_BITS["C_QWEN_DFLASH_QMM"],
     KNOWN_PLAN_BITS["C_VERIFY_NAX_SDPA"],
@@ -1343,12 +1337,6 @@ def _parse_verify_plan(value: Any) -> tuple[bool, int | None, str | None]:
     unknown = bits & ~KNOWN_PLAN_MASK
     if unknown != 0:
         return (False, None, f"verify_plan {value!r} has unknown bits {unknown:#x}")
-    if bin(bits & W_HOT_PLAN_MASK).count("1") > 1:
-        return (False, None, f"verify_plan {value!r} selects multiple W_HOT_HI* overlays")
-    nax_qmv = KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV"]
-    incompatible = KNOWN_PLAN_BITS["C_QWEN_WIDE_M4"] | KNOWN_PLAN_BITS["C_FLASH_WIDE_QMV"] | W_HOT_PLAN_MASK
-    if bits & nax_qmv and bits & incompatible:
-        return (False, None, f"verify_plan {value!r} combines NAX QMV with wide QMV or hot weight overlays")
     return (True, bits, None)
 
 

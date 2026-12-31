@@ -1031,7 +1031,6 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         layer_ms = layer < split ? &profile->totals.encoder_ms : &profile->totals.decoder_ms;
     }
     ProfileTimer layer_timer(layer_ms);
-    const trellis::PrefillInt8Scope trellis_linear_prefill_int8_scope(prefill_int8);
     const trellis_moe::PrefillInt8Scope trellis_moe_prefill_int8_scope(prefill_int8);
 
     if (cfg.has_engram(layer) && engram_inputs != nullptr) {
@@ -3303,8 +3302,6 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_exact_prefill;
     uint64_t saved_trellis_nax_prefill;
     uint64_t saved_trellis_nax_prefill_preunpack;
-    uint64_t saved_trellis_prefill_int8;
-    uint64_t saved_trellis_prefill_int8_preunpack;
     uint64_t saved_trellis_rms_norm_rot512;
     uint64_t saved_trellis_grouped_rotate_8x1024;
     uint64_t saved_moe_w2_union;
@@ -3336,8 +3333,6 @@ struct RestorePrewarmCalls {
           saved_trellis_exact_prefill(trellis::exact_prefill_calls),
           saved_trellis_nax_prefill(trellis::nax_prefill_calls),
           saved_trellis_nax_prefill_preunpack(trellis::nax_prefill_preunpack_calls),
-          saved_trellis_prefill_int8(trellis::prefill_int8_calls),
-          saved_trellis_prefill_int8_preunpack(trellis::prefill_int8_preunpack_calls),
           saved_trellis_rms_norm_rot512(trellis::rms_norm_rot512_hits.load(std::memory_order_relaxed)),
           saved_trellis_grouped_rotate_8x1024(trellis::grouped_rotate_8x1024_hits.load(std::memory_order_relaxed)),
           saved_moe_w2_union(moe_fused::w2_union_calls),
@@ -3371,8 +3366,6 @@ struct RestorePrewarmCalls {
         trellis::exact_prefill_calls = saved_trellis_exact_prefill;
         trellis::nax_prefill_calls = saved_trellis_nax_prefill;
         trellis::nax_prefill_preunpack_calls = saved_trellis_nax_prefill_preunpack;
-        trellis::prefill_int8_calls = saved_trellis_prefill_int8;
-        trellis::prefill_int8_preunpack_calls = saved_trellis_prefill_int8_preunpack;
         trellis::rms_norm_rot512_hits.store(saved_trellis_rms_norm_rot512, std::memory_order_relaxed);
         trellis::grouped_rotate_8x1024_hits.store(saved_trellis_grouped_rotate_8x1024, std::memory_order_relaxed);
         moe_gate_four_row_calls = saved_gate_four_row;
@@ -4170,10 +4163,6 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                             {32, 8192});
                         auto rotated_g = trellis::rotate(*proj, grouped_x);
                         for (auto& out : rotated_g) roots.push_back(std::move(out));
-                        if (trellis::prefill_int8_should_run(*proj)) {
-                            auto quant_g = trellis::rotate_quant_g128(*proj, grouped_x);
-                            for (auto& out : quant_g) roots.push_back(std::move(out));
-                        }
                     }
                 } else {
                     roots.push_back(trellis::dense_prefill_exact(*proj, zeros_for(25, proj->k)));

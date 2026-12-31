@@ -68,16 +68,8 @@ void check_routing() {
                 const precision::Scope exact_scope(exact_ctx);
                 check(true, true, false);
             }
-            {
-                precision::Context lossy_ctx;
-                lossy_ctx.plan = bits == 6 ? precision::w_hot_hi6
-                                           : (bits == 5 ? precision::w_hot_hi5 : precision::w_hot_hi4);
-                lossy_ctx.phase = precision::Phase::decode;
-                const precision::Scope lossy_scope(lossy_ctx);
-                check(true, true, rows <= 4);
-            }
             assert(mx::array_equal(weights.linear(x, "hot"), exact).item<bool>());
-            assert(fast_hot_weight_calls == before + (rows <= 4 ? 2 : 0));
+            assert(fast_hot_weight_calls == before + (rows <= 4 ? 1 : 0));
         }
 
         const auto x = mx::ones({4, 128});

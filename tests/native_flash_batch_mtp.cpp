@@ -861,9 +861,12 @@ int run_spec_draft(const Geo& g) {
         }
         vf::MtpStep expect{}, got{};
         const auto totals = vf::flash_mtp::totals;
-        const auto plan = test == hot ? vf::precision::w_hot_hi6 : vf::precision::exact;
         const auto call = [&](vf::Session& session, vf::MtpStep& step, std::span<float> output) {
-            vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::decode, nullptr, 0));
+            if (test == hot) {
+                vf::verify_flash_mtp2(session, tok0, draft1, ctx + at, step, output);
+                return;
+            }
+            vf::precision::Scope scope(vf::call_context(&model, vf::precision::exact, vf::precision::Phase::decode, nullptr, 0));
             vf::verify_flash_mtp2(session, tok0, draft1, ctx + at, step, output);
         };
         if (test == hot) {

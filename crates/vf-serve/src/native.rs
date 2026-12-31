@@ -783,18 +783,22 @@ fn select_lane_plan(
             true,
         )
         .map_err(crate::text_api::invalid)?;
-        let override_set = vesperforge::precision::candidate_plan_override()
-            .map_err(crate::text_api::invalid)?
-            .is_some();
+        let explicit_bits = if mode == PrecisionMode::Exact {
+            Plan::EXACT
+        } else {
+            vesperforge::precision::candidate_plan_override()
+                .map_err(crate::text_api::invalid)?
+                .unwrap_or(Plan::EXACT)
+        };
         if plan.contains(Plan::C_VERIFY_NAX_QMV) {
             if !plan.allows_single_dflash2(kind) {
                 return Err(crate::text_api::invalid(format!(
                     "external DFlash2 does not support precision plan {plan:?} for {kind:?}"
                 )));
             }
-            plan = vesperforge::precision::admit_dflash2_nax(
+            plan = vesperforge::precision::admit_dflash2_nax_with_explicit(
                 plan,
-                override_set,
+                explicit_bits,
                 (1, false, false),
                 || has_qwen27_dflash2_nax_qmv,
                 || has_nax_sdpa,
@@ -922,7 +926,10 @@ fn request_lane_plan_applies_readout_width_and_candidate_errors() {
             let result = request_lane_plan(model, PrecisionMode::Auto, &budget, width, greedy);
             match &candidate {
                 Ok(plan) => {
-                    let expected = plan.unwrap_or(default_plan);
+                    let expected = match plan {
+                        Some(extra) => default_plan | *extra,
+                        None => default_plan,
+                    };
                     let expected = if greedy { expected } else { expected.for_sampled_decode() };
                     assert_eq!(result.unwrap(), expected, "{model:?} width {width} greedy {greedy}");
                 }

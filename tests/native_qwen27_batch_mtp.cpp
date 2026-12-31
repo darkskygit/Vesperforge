@@ -2692,8 +2692,11 @@ void check_batch_decode_resumes_mtp(vf::Model& model) {
             "resumed W=1 MTP 2*vocab logits mismatch");
     same_state(*batch.lanes[0].session, *serial.lanes[0].session, "resumed W=1 MTP");
 
-    // Verify W=4 with C_QWEN_WIDE_M4 keeps MTP ready and resumes W=1 at 0 ULP across 2*vocab logits.
+    // Verify W=4 with C_VERIFY_NAX_QMV keeps MTP ready and resumes W=1 at 0 ULP across 2*vocab logits.
     {
+        vf_nax_verify_qmv_counts(nullptr);
+        require(vf_nax_verify_qmv_wide_calls() == vf::nax_verify_qmv::wide_calls,
+                "vf_nax_verify_qmv_wide_calls must match thread-local wide_calls");
         Run wide(model, 4, false, 15, false);
         wide.verify(true);
         wide.advance();
@@ -2713,17 +2716,15 @@ void check_batch_decode_resumes_mtp(vf::Model& model) {
             decode_lanes[n] = {wide.lanes[n].session, wide.lanes[n].tok0, wide.lanes[n].position};
             ref_lanes[n] = {wide_ref.lanes[n].session, wide_ref.lanes[n].tok0, wide_ref.lanes[n].position};
         }
-        const auto m4_before = vf::qwen35::stock_m4_layers;
         check(vf_text_decode_batch_p(decode_lanes.data(), 4, next_wide.data(), margins_wide.data(),
-                                     vf::precision::c_qwen_wide_m4, nullptr, error, sizeof error));
-        require(vf::qwen35::stock_m4_layers > m4_before, "W=4 wide decode did not hit stock_m4");
+                                     vf::precision::c_verify_nax_qmv, nullptr, error, sizeof error));
         check(vf_text_decode_batch_p(ref_lanes.data(), 4, next_ref.data(), margins_ref.data(),
-                                     vf::precision::c_qwen_wide_m4, nullptr, error, sizeof error));
+                                     vf::precision::c_verify_nax_qmv, nullptr, error, sizeof error));
         require(next_wide == next_ref &&
                 std::memcmp(margins_wide.data(), margins_ref.data(), sizeof(margins_wide)) == 0,
-                "W=4 wide decode scores mismatch against no-MTP reference");
+                "W=4 NAX QMV decode scores mismatch against no-MTP reference");
         for (int n = 0; n < 4; ++n) {
-            require(vf_text_mtp_ready(wide.lanes[n].session), "W=4 wide decode must keep MTP ready");
+            require(vf_text_mtp_ready(wide.lanes[n].session), "W=4 NAX QMV decode must keep MTP ready");
         }
         uint32_t wide_draft = 0;
         check(vf_text_mtp_draft(wide.lanes[0].session, next_wide[0], &wide_draft, error, sizeof error));
@@ -2733,7 +2734,7 @@ void check_batch_decode_resumes_mtp(vf::Model& model) {
                                   wide.lanes[0].position + 1, 2, &wide_step, wide_logits.data(), vocab,
                                   0, nullptr, error, sizeof error));
         require(wide_step.count >= 1 && vf_text_mtp_ready(wide.lanes[0].session),
-                "W=1 resume after C_QWEN_WIDE_M4 failed");
+                "W=1 resume after C_VERIFY_NAX_QMV failed");
 
         std::vector<float> ref_logits(2 * vocab);
         uint32_t ref_tok0 = 0;
@@ -2747,7 +2748,7 @@ void check_batch_decode_resumes_mtp(vf::Model& model) {
                                 nullptr, 0, ref_logits.data() + vocab, vocab, &ref_tok1,
                                 vf::precision::exact, 0, nullptr, error, sizeof error));
         require(std::memcmp(wide_logits.data(), ref_logits.data(), 2 * vocab * sizeof(float)) == 0,
-                "W=1 resume after C_QWEN_WIDE_M4 2*vocab logits mismatch");
+                "W=1 resume after C_VERIFY_NAX_QMV 2*vocab logits mismatch");
     }
 
     // Verify per-row failure isolation with health and whole-batch invalidation without health.

@@ -1670,14 +1670,6 @@ inline Array moe_forward_routed(const Array& x,
             if (const auto* tr1 = weights.trellis_linear(w1);
                 tr1 != nullptr && x.dtype() == mx::bfloat16) {
                 if (const auto* tr3 = weights.trellis_linear(w3)) {
-                    if (n > trellis::nax_tile_rows) {
-                        if (const auto* tr2 = weights.trellis_linear(sp + ".w2")) {
-                            if (auto fused = trellis::try_project_shared_ffn_prefill_int8(
-                                    *tr1, *tr3, *tr2, x, cfg.swiglu_limit)) {
-                                return std::move(*fused);
-                            }
-                        }
-                    }
                     sh_act = trellis::project_paired_swiglu(*tr1, *tr3, x, cfg.swiglu_limit);
                 }
             }

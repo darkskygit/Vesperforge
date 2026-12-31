@@ -3,7 +3,7 @@
 //   C1  dense MLP gate_proj + up_proj + clamped SwiGLU in one dispatch (glm_proj::gate_up)
 //   C2  MLA multi-QMV: q_a | kv_a | indexer.wk | indexer.weights_proj on x, and
 //       q_b | indexer.wq_b on q_resid (glm_proj::multi_qmv)
-//   C3  packed kv_b_proj head contractions for W_HOT_HI* overlays (unembed_out, embed_q)
+//   C3  packed kv_b_proj head contractions for decode hot weight overlays (unembed_out, embed_q)
 //   C4  cached FP32 hyper-connection weights and the decode prewarm
 //
 // Every comparison is bitwise at rows 1..4 (C2: rows 1..8) on synthetic checkpoint-shaped tensors: rows 1

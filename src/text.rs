@@ -10471,6 +10471,11 @@ pub fn nax_verify_qmv_calls_by_width() -> [u64; 9] {
     calls
 }
 
+/// Read thread-local NAX verify projection launch count for wide batches (9..=32 rows).
+pub fn nax_verify_qmv_wide_calls() -> u64 {
+    unsafe { vf_nax_verify_qmv_wide_calls() }
+}
+
 /// Read thread-local NAX decode SDPA launch counts indexed by total rows (1..=32).
 pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
     let mut calls = [0u64; 33];
@@ -10483,6 +10488,7 @@ unsafe extern "C" {
     fn vf_text_model_has_nax_sdpa(model: *const c_void) -> bool;
     fn vf_text_model_has_qwen27_dflash2_nax_qmv(model: *const c_void) -> bool;
     fn vf_nax_verify_qmv_counts(out: *mut u64);
+    fn vf_nax_verify_qmv_wide_calls() -> u64;
     fn vf_nax_verify_sdpa_counts(out: *mut u64, len: usize);
     fn vf_text_model_has_dflash2(model: *const c_void) -> bool;
     fn vf_text_model_load_dflash2(
@@ -13480,7 +13486,7 @@ mod tests {
         };
         let weights = [7; 32];
         for ragged in [false, true] {
-            for plan in [Plan::C_QWEN_WIDE_M4, Plan::C_VERIFY_NAX_QMV, Plan::C_VERIFY_NAX_SDPA] {
+            for plan in [Plan::C_QWEN_DFLASH_QMM, Plan::C_VERIFY_NAX_QMV, Plan::C_VERIFY_NAX_SDPA] {
                 assert_eq!(
                     layout.session_cache_domain(weights, plan, true, ragged),
                     layout.session_cache_domain(weights, Plan::EXACT, true, ragged),
@@ -13883,7 +13889,7 @@ mod tests {
         assert!(mtp_batch_route(ModelKind::Qwen27, &[]).is_err());
         assert!(mtp_batch_route(ModelKind::Qwen27, &[lane(0, 0, None); 5]).is_err());
         assert!(mtp_batch_route(ModelKind::Qwen27, &[MtpLaneFacts { ready: false, ..lane(0, 0, None) }]).is_err());
-        assert!(mtp_batch_route(ModelKind::FlashNext, &[MtpLaneFacts { plan: Plan::C_FLASH_WIDE_QMV, ..lane(0, 0, None) }]).is_err());
+        assert!(mtp_batch_route(ModelKind::FlashNext, &[MtpLaneFacts { plan: Plan::C_QWEN_DFLASH_QMM, ..lane(0, 0, None) }]).is_err());
         assert!(mtp_batch_route(ModelKind::FlashNext, &[lane(0, i32::MAX - 1, None)]).is_err());
         assert!(mtp_batch_route(ModelKind::Moss, &[lane(0, 0, None)]).is_err());
     }
@@ -13930,14 +13936,14 @@ mod tests {
 
     #[test]
     fn qwen27_mtp_route_uses_effective_decode_plans() {
-        let wide = Plan::C_QWEN_WIDE_M4;
+        let qmv = Plan::C_VERIFY_NAX_QMV;
+        let qmm = Plan::C_QWEN_DFLASH_QMM;
         for (plans, allowed) in [
-            (vec![wide], true),
-            (vec![wide; 2], true),
-            (vec![wide; 3], true),
-            (vec![wide, wide, Plan::EXACT, Plan::EXACT], true),
-            (vec![wide; 4], false),
-            (vec![wide | Plan::C_FLASH_WIDE_QMV], false),
+            (vec![qmv], true),
+            (vec![qmv; 2], true),
+            (vec![qmv; 4], true),
+            (vec![qmm], false),
+            (vec![qmv | qmm], false),
         ] {
             let effective = crate::precision::effective_decode_plans(&plans);
             let lanes: Vec<_> = effective
@@ -13956,7 +13962,7 @@ mod tests {
             if allowed {
                 assert_eq!(
                     route.unwrap(),
-                    (MtpBatchRoute::Qwen27, Plan::EXACT, (0..plans.len() as i32).collect::<Vec<_>>()),
+                    (MtpBatchRoute::Qwen27, effective[0], (0..plans.len() as i32).collect::<Vec<_>>()),
                 );
             } else {
                 assert_eq!(
@@ -14803,48 +14809,41 @@ mod tests {
     }
 
     #[test]
-    fn decode_batch_plan_merges_sub_four_wide_m4_and_rejects_incompatible_bits() {
+    fn decode_batch_plan_keeps_uniform_plans_and_rejects_incompatible_bits() {
         assert_eq!(
-            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4; 4], |_| false).unwrap(),
-            Plan::C_QWEN_WIDE_M4
+            resolve_decode_batch_plan(&[Plan::C_VERIFY_NAX_QMV; 4], |_| false).unwrap(),
+            Plan::C_VERIFY_NAX_QMV
         );
-        for plans in [
-            vec![Plan::C_QWEN_WIDE_M4, Plan::EXACT],
-            vec![Plan::C_QWEN_WIDE_M4; 3],
-            vec![Plan::C_QWEN_WIDE_M4, Plan::C_QWEN_WIDE_M4, Plan::EXACT],
-            vec![Plan::C_QWEN_WIDE_M4, Plan::EXACT, Plan::EXACT],
-            vec![
-                Plan::C_QWEN_WIDE_M4,
-                Plan::C_QWEN_WIDE_M4,
-                Plan::C_QWEN_WIDE_M4,
-                Plan::EXACT,
-            ],
-        ] {
-            assert_eq!(resolve_decode_batch_plan(&plans, |_| false).unwrap(), Plan::EXACT, "{plans:?}");
-        }
+        assert_eq!(
+            resolve_decode_batch_plan(&[Plan::C_VERIFY_NAX_QMV, Plan::EXACT], |_| true).unwrap(),
+            Plan::EXACT
+        );
         assert!(
-            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4 | Plan::C_FLASH_WIDE_QMV, Plan::EXACT], |_| false)
+            resolve_decode_batch_plan(&[Plan::C_VERIFY_NAX_QMV | Plan::C_QWEN_DFLASH_QMM, Plan::EXACT], |_| false)
                 .is_err()
         );
-        assert!(resolve_decode_batch_plan(&[Plan::C_FLASH_WIDE_QMV, Plan::EXACT], |_| false).is_err());
+        assert!(resolve_decode_batch_plan(&[Plan::C_QWEN_DFLASH_QMM, Plan::EXACT], |_| false).is_err());
     }
 
     #[test]
-    fn sampled_decode_batch_plan_strips_wide_m4_for_sampling_and_masks() {
-        let wide = Plan::C_QWEN_WIDE_M4;
+    fn sampled_decode_batch_plan_strips_nax_qmv_for_sampling_and_masks() {
+        let nax = Plan::C_VERIFY_NAX_QMV;
         let greedy = SamplingSpec { temperature: 0.0, ..SamplingSpec::default() };
         let sampled = SamplingSpec { temperature: 0.7, ..SamplingSpec::default() };
         let mask = [1];
         for special in [(&sampled, None), (&greedy, Some(mask.as_slice()))] {
             let sampling = [(&greedy, None), (&greedy, None), (&greedy, None), special];
+            assert!(
+                resolve_sampled_decode_batch_plan(&mut [nax; 4], &sampling, |_| false).is_err()
+            );
             assert_eq!(
-                resolve_sampled_decode_batch_plan(&mut [wide; 4], &sampling, |_| false).unwrap(),
+                resolve_sampled_decode_batch_plan(&mut [nax; 4], &[special; 4], |_| false).unwrap(),
                 Plan::EXACT,
             );
         }
         assert_eq!(
-            resolve_sampled_decode_batch_plan(&mut [wide; 4], &[(&greedy, None); 4], |_| false).unwrap(),
-            wide,
+            resolve_sampled_decode_batch_plan(&mut [nax; 4], &[(&greedy, None); 4], |_| false).unwrap(),
+            nax,
         );
     }
 
@@ -21944,7 +21943,6 @@ mod tests {
                 for bad in [
                     Plan::C_VERIFY_NAX_SDPA,
                     Plan::C_QWEN_DFLASH_QMM,
-                    Plan::C_FLASH_WIDE_QMV,
                     Plan::DFLASH2_NAX_VERIFY,
                 ] {
                     assert!(validate_dflash2_lane_plan(kind, bad, width, false, false, "Flash DFlash2 verification").is_err());

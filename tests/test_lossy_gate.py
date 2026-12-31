@@ -12,22 +12,26 @@ from unittest.mock import patch
 from tools import lossy_gate as gate
 
 
-# Fake probe catalog for testing the judge without building the MLX binary.
+# Fake probe catalog matching the bundled tools/lossy_gate_plans.json active plans.
 C_VERIFY_NAX_QMV = 1 << 20
 C_VERIFY_NAX_SDPA = 1 << 21
+C_DS41_PREFILL = 1 << 22
 CATALOG = {
     "plans": {
+        "EXACT": 0,
         "C_TF32_PREFILL": 0x1,
+        "C_BAILING_PREFILL": 0x20,
+        "C_ERNIE55_PREFILL": 0x40,
         "C_QWEN_DFLASH_QMM": 0x80,
         "K_DS41_PREFILL_INT8": 0x400,
-        "W_HOT_HI6": 0x1000,
         "C_VERIFY_NAX_QMV": C_VERIFY_NAX_QMV,
         "C_VERIFY_NAX_SDPA": C_VERIFY_NAX_SDPA,
+        "C_DS41_PREFILL": C_DS41_PREFILL,
     },
     "masks": {
-        "C": 0xff | C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA,
-        "K": 0x400,
-        "W": 0x1000,
+        "C": 0x0070_00ff,
+        "K": 0x0000_0f00,
+        "W": 0x000f_f000,
     },
 }
 
@@ -145,9 +149,17 @@ class PlanClassTest(unittest.TestCase):
             plan_class(0)
         with self.assertRaises(ValueError):
             plan_class(1 << 24)
-        self.assertEqual(parse_plan("0x1000"), 4096)
-        self.assertEqual(parse_plan("4096"), 4096)
+        for retired in ("W_HOT_HI6", "0x1000", "4096"):
+            with self.subTest(retired=retired), self.assertRaises(ValueError):
+                parse_plan(retired)
+        synthetic_w = {
+            "plans": CATALOG["plans"] | {"W_SYNTH": 0x1000},
+            "masks": CATALOG["masks"],
+        }
+        self.assertEqual(gate.parse_plan("0x1000", catalog=synthetic_w), 4096)
+        self.assertEqual(gate.parse_plan("4096", catalog=synthetic_w), 4096)
         offline = gate.load_plans(None)
+        self.assertEqual(CATALOG, offline)
         for reserved in (1 << 25, 1 << 26, 0x200):
             with self.subTest(reserved=hex(reserved)):
                 with self.assertRaises(ValueError):
@@ -972,13 +984,23 @@ class SuiteAndCliTest(unittest.TestCase):
             records = root / "records.jsonl"
             records.write_text("".join(json.dumps(row) + "\n" for row in suite_records()))
             result = subprocess.run(
-                [sys.executable, "-B", str(script), "evaluate", "--plan", "W_HOT_HI6",
+                [sys.executable, "-B", str(script), "evaluate", "--plan", "C_TF32_PREFILL",
                  "--records", str(records)], cwd=root, capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             receipt = json.loads(result.stdout)
             self.assertTrue(receipt["pass"])
-            self.assertEqual(receipt["class"], "W")
+            self.assertEqual(receipt["class"], "C")
+            for retired in (
+                "C_QWEN_WIDE_M4", "C_FLASH_WIDE_QMV", "W_HOT_HI6", "W_HOT_HI5", "W_HOT_HI4",
+                "0x2", "0x4", "0x1000", "0x2000", "0x4000",
+            ):
+                with self.subTest(retired=retired):
+                    bad = subprocess.run(
+                        [sys.executable, "-B", str(script), "evaluate", "--plan", retired,
+                         "--records", str(records)], cwd=root, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(bad.returncode, 0)
 
     def test_evaluate_and_run_with_a_fake_binary(self):
         records = suite_records()
@@ -994,7 +1016,7 @@ class SuiteAndCliTest(unittest.TestCase):
             canned.write_text(json.dumps(canned_records))
             fake = tmp / "fake-gate"
             catalog = {
-                "plans": CATALOG["plans"] | {"K_TEST": 0x2},
+                "plans": CATALOG["plans"] | {"K_TEST": 0x2, "W_SYNTH": 0x1000},
                 "masks": CATALOG["masks"] | {"C": CATALOG["masks"]["C"] & ~0x2, "K": 0x2},
             }
             fake.write_text(

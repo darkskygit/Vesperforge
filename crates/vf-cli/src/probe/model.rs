@@ -117,6 +117,7 @@ struct Probe {
 
 struct RouteCounters {
     qmv: [u64; 9],
+    qmv_wide: u64,
     sdpa: [u64; 33],
 }
 
@@ -124,6 +125,7 @@ impl RouteCounters {
     fn sample() -> Self {
         Self {
             qmv: text::nax_verify_qmv_calls_by_width(),
+            qmv_wide: text::nax_verify_qmv_wide_calls(),
             sdpa: text::nax_verify_sdpa_calls_by_width(),
         }
     }
@@ -131,6 +133,7 @@ impl RouteCounters {
     fn diff(&self, start: &Self) -> Value {
         json!({
             "nax_verify_qmv_calls_by_rows": counter_diff(start.qmv, self.qmv),
+            "nax_verify_qmv_wide_calls": self.qmv_wide.checked_sub(start.qmv_wide),
             "nax_verify_sdpa_calls_by_rows": counter_diff(start.sdpa, self.sdpa),
         })
     }
@@ -641,11 +644,14 @@ mod tests {
 
     #[test]
     fn counter_diff_and_case_report_compute_exact_metrics_and_exclude_warmup() {
-        let before = RouteCounters { qmv: [1, 2, 0, 0, 0, 0, 0, 0, 0], sdpa: [0; 33] };
-        let after = RouteCounters { qmv: [1, 5, 3, 0, 0, 0, 0, 0, 0], sdpa: [0; 33] };
+        let before = RouteCounters { qmv: [1, 2, 0, 0, 0, 0, 0, 0, 0], qmv_wide: 4, sdpa: [0; 33] };
+        let after = RouteCounters { qmv: [1, 5, 3, 0, 0, 0, 0, 0, 0], qmv_wide: 11, sdpa: [0; 33] };
         let diff = after.diff(&before);
         assert_eq!(diff["nax_verify_qmv_calls_by_rows"][1], 3);
         assert_eq!(diff["nax_verify_qmv_calls_by_rows"][2], 3);
+        assert_eq!(diff["nax_verify_qmv_wide_calls"], 7);
+        let underflow = RouteCounters { qmv_wide: 3, ..before };
+        assert!(underflow.diff(&before)["nax_verify_qmv_wide_calls"].is_null());
         assert!(counter_diff([5], [4]).is_none());
 
         let tokens: Vec<u32> = (10..10 + OUTPUT_TOKENS as u32).collect();

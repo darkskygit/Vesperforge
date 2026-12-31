@@ -5283,6 +5283,7 @@ inline void prewarm_decode(const Weights& w) {
         const uint64_t dense = dense_stock_m4_projection_calls;
         const uint64_t fast_hot = fast_hot_weight_calls;
         const decltype(nax_verify_qmv::calls) nax = nax_verify_qmv::calls;
+        const uint64_t nax_wide = nax_verify_qmv::wide_calls;
         const uint64_t swiglu_calls = clamped_swiglu_kernel_calls;
         uint64_t pool_compress_delta = 0;
 
@@ -5300,6 +5301,7 @@ inline void prewarm_decode(const Weights& w) {
             dense_stock_m4_projection_calls = dense;
             fast_hot_weight_calls = fast_hot;
             nax_verify_qmv::calls = nax;
+            nax_verify_qmv::wide_calls = nax_wide;
             clamped_swiglu_kernel_calls = swiglu_calls;
             if (pool_compress_delta > 0) {
                 pool_compress_fused_hits.fetch_sub(pool_compress_delta, std::memory_order_relaxed);

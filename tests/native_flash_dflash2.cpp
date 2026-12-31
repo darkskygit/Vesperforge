@@ -3815,7 +3815,7 @@ void test_dflash2_batch_trunk_32row_and_16row_copy(
         // Negative checks: unauthorized plans and sampled c_verify_nax_qmv must be rejected.
         for (uint32_t bad_plan : {vf::precision::c_verify_nax_sdpa,
                                   vf::precision::c_qwen_dflash_qmm,
-                                  vf::precision::c_flash_wide_qmv}) {
+                                  1u << 2}) {
             CHECK(vf_text_dflash2_verify_flash_batch(
                       nax_lanes.data(), 4, bad_plan, nax_steps.data(), err, sizeof(err)) != 0,
                   "unauthorized plan 0x%x must be rejected", bad_plan);

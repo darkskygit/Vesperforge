@@ -709,7 +709,9 @@ impl Gate {
                 }
                 first_by_width.insert(width.to_string(), json!(divergence));
                 if self.plan == Plan::C_VERIFY_NAX_SDPA {
-                    let hits = nax_verify_sdpa_calls_by_width()[bucket] - sdpa_before;
+                    let hits = nax_verify_sdpa_calls_by_width()[bucket]
+                        .checked_sub(sdpa_before)
+                        .ok_or("NAX SDPA verification counter underflow")?;
                     sdpa_calls_by_width.insert(width.to_string(), json!(hits));
                     let specs = shrinking_inputs(prompt, steps, width, true)?;
                     let mut distinct = Vec::with_capacity(width);
@@ -741,8 +743,12 @@ impl Gate {
                 let before = qmv_calls();
                 let sdpa_before = sdpa_calls();
                 let traces = self.width_trajectories(&vec![(prompt, steps); width])?;
-                let hits = qmv_calls() - before;
-                let sdpa_hits = sdpa_calls() - sdpa_before;
+                let hits = qmv_calls()
+                    .checked_sub(before)
+                    .ok_or("NAX QMV verification counter underflow")?;
+                let sdpa_hits = sdpa_calls()
+                    .checked_sub(sdpa_before)
+                    .ok_or("NAX SDPA verification counter underflow")?;
                 calls_by_width.insert(width.to_string(), json!(hits));
                 sdpa_calls_by_width.insert(width.to_string(), json!(sdpa_hits));
                 seeds_equal &= traces.iter().all(|trace| trace.seed == reference.seed);
@@ -826,8 +832,12 @@ impl Gate {
                 _ => model.mtp_verify_batch_observed(&mut inputs, probabilities.as_deref_mut())?,
             };
             if submitted == width {
-                hits += nax_verify_calls_by_width()[2 * width] - before;
-                sdpa_hits += nax_verify_sdpa_calls_by_width()[2 * width] - sdpa_before;
+                hits += nax_verify_calls_by_width()[2 * width]
+                    .checked_sub(before)
+                    .ok_or("NAX QMV verification counter underflow")?;
+                sdpa_hits += nax_verify_sdpa_calls_by_width()[2 * width]
+                    .checked_sub(sdpa_before)
+                    .ok_or("NAX SDPA verification counter underflow")?;
                 full_width_steps += 1;
             }
             singleton |= submitted == 1;
@@ -1286,7 +1296,7 @@ impl Gate {
                 }
             }
             // Keep all `n` lanes marching together until every lane has hit EOS or max_tokens,
-            // so width-4 kernels (`C_QWEN_WIDE_M4`, `C_FLASH_WIDE_QMV`) stay active on every step!
+            // so batched decode kernels stay active on every step.
             let mut steps = 1;
             while steps < max_tokens && eos_seen.iter().any(|&done| !done) {
                 if n == 1 {
@@ -1444,7 +1454,6 @@ fn plan_catalog() -> Value {
     json!({
         "masks": {
             "C": Plan::C_MASK.bits(),
-            "FAST": Plan::FAST_MASK.bits(),
             "K": Plan::K_MASK.bits(),
             "W": Plan::W_MASK.bits(),
         },
@@ -1610,7 +1619,9 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
                         row["dflash_verify_rows"] = json!(gate.rows);
                         row["dflash_verify_steps"] = json!(steps);
                         if let Some(before) = dflash_qmv_before {
-                            let calls = nax_verify_calls_by_width()[MTP_VERIFY_ROWS] - before;
+                            let calls = nax_verify_calls_by_width()[MTP_VERIFY_ROWS]
+                                .checked_sub(before)
+                                .ok_or("NAX QMV verification counter underflow")?;
                             if calls < steps {
                                 return Err("probe did not exercise the eight-row NAX projection".into());
                             }
@@ -1618,7 +1629,11 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
                         }
                         if let Some(before) = dflash_sdpa_before {
                             let after = nax_verify_sdpa_calls_by_width();
-                            let deltas: Vec<_> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+                            let deltas: Vec<_> = after
+                                .iter()
+                                .zip(before)
+                                .map(|(a, b)| a.checked_sub(b).ok_or("NAX SDPA verification counter underflow"))
+                                .collect::<std::result::Result<_, _>>()?;
                             if gate.dflash_qmv() && deltas[MTP_VERIFY_ROWS] < steps {
                                 return Err("probe did not exercise eight-row NAX SDPA on every verify step".into());
                             }

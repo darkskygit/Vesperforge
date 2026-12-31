@@ -3499,10 +3499,8 @@ mod tests {
         fn facts(&self, slot: usize) -> Facts {
             let lane = self.lanes[slot].as_ref().unwrap();
             let plan = match lane.mode {
-                PrecisionMode::Auto if self.wide_m4_auto => Plan::C_QWEN_WIDE_M4,
-                PrecisionMode::Fast if self.wide_m4_fast_kv => {
-                    Plan::C_QWEN_WIDE_M4 | Plan::C_FLASH_WIDE_QMV
-                }
+                PrecisionMode::Auto if self.wide_m4_auto => Plan::C_VERIFY_NAX_QMV,
+                PrecisionMode::Fast if self.wide_m4_fast_kv => Plan::C_QWEN_DFLASH_QMM,
                 _ => lane.plan,
             };
             let plain_plan = if plan.contains(Plan::C_VERIFY_NAX_QMV)
@@ -4333,7 +4331,7 @@ mod tests {
         let mut auto_lane = spec(1024, 1, PrecisionMode::Auto, true, false);
         auto_lane.open.plan = Plan::C_BAILING_PREFILL;
         let mut fast_lane = spec(2048, 1, PrecisionMode::Fast, true, false);
-        fast_lane.open.plan = Plan::C_BAILING_PREFILL | Plan::C_FLASH_WIDE_QMV;
+        fast_lane.open.plan = Plan::C_BAILING_PREFILL | Plan::C_QWEN_DFLASH_QMM;
         engine.admit(auto_lane).unwrap();
         engine.admit(fast_lane).unwrap();
         engine.tick();
@@ -4996,38 +4994,8 @@ mod tests {
     }
 
     #[test]
-    fn sub_four_wide_m4_lanes_merge_with_exact_without_mutating_lane_plan() {
-        for modes in [
-            vec![PrecisionMode::Auto, PrecisionMode::Auto, PrecisionMode::Exact],
-            vec![PrecisionMode::Auto, PrecisionMode::Exact, PrecisionMode::Exact],
-            vec![
-                PrecisionMode::Auto,
-                PrecisionMode::Auto,
-                PrecisionMode::Auto,
-                PrecisionMode::Exact,
-            ],
-        ] {
-            let expected_slots: Vec<usize> = (0..modes.len()).collect();
-            let device = Fake { wide_m4_auto: true, ..Fake::default() };
-            let (mut engine, calls) = engine_with(device);
-            let mut events = Vec::new();
-            for (slot, mode) in modes.iter().copied().enumerate() {
-                engine.admit(spec(100, 4, mode, true, false)).unwrap();
-                engine.start(slot, 1, &mut events);
-            }
-            engine.decode_step(&expected_slots, &mut events);
-            assert_eq!(*calls.borrow(), [Call::Decode(expected_slots.clone())]);
-            for (slot, mode) in modes.iter().copied().enumerate() {
-                let expected_plan = if mode == PrecisionMode::Auto {
-                    Plan::C_QWEN_WIDE_M4
-                } else {
-                    Plan::EXACT
-                };
-                assert_eq!(engine.device.facts(slot).plan, expected_plan);
-            }
-        }
-
-        // Four wide lanes still stay in their own width-4 cohort.
+    fn distinct_decode_plans_stay_separated_in_decode_cohorts() {
+        // Four NAX QMV lanes stay in their own width-4 cohort separate from an exact lane.
         let device = Fake { wide_m4_auto: true, ..Fake::default() };
         let (mut engine, calls) = engine_with(device);
         let mut events = Vec::new();
@@ -5041,7 +5009,7 @@ mod tests {
         engine.decode_step(&[0, 1, 2, 3, 4], &mut events);
         assert_eq!(*calls.borrow(), [Call::Decode(vec![4]), Call::Decode(vec![0, 1, 2, 3])]);
 
-        // Incompatible non-wide bits stay separated even below width 4.
+        // Incompatible decode bits stay separated even below width 4.
         let device = Fake { wide_m4_auto: true, wide_m4_fast_kv: true, ..Fake::default() };
         let (mut engine, calls) = engine_with(device);
         let mut events = Vec::new();
@@ -5068,14 +5036,13 @@ mod tests {
     }
 
     #[test]
-    fn qwen27_mtp_verifies_narrow_and_mixed_groups_and_decodes_a_full_wide_group() {
-        let wide = Plan::C_QWEN_WIDE_M4;
+    fn qwen27_mtp_verifies_exact_and_decodes_non_exact_plan_under_default_device() {
+        let nax = Plan::C_VERIFY_NAX_QMV;
         for plans in [
-            vec![wide],
-            vec![wide; 2],
-            vec![wide; 3],
-            vec![wide; 4],
-            vec![wide, wide, Plan::EXACT, Plan::EXACT],
+            vec![Plan::EXACT; 2],
+            vec![nax],
+            vec![nax; 2],
+            vec![nax; 4],
         ] {
             let (mut engine, calls) = engine();
             for &plan in &plans {
@@ -5084,26 +5051,26 @@ mod tests {
             calls.borrow_mut().clear();
             let slots: Vec<_> = (0..plans.len()).collect();
             engine.decode_step(&slots, &mut Vec::new());
-            let expected = if plans == [wide; 4] {
-                vec![Call::Decode(slots)]
-            } else {
+            let expected = if plans[0] == Plan::EXACT {
                 let mut expected: Vec<_> = slots.iter().copied().map(Call::Draft).collect();
                 expected.push(Call::Verify(slots.into_iter().map(|slot| (slot, 11)).collect()));
                 expected
+            } else {
+                vec![Call::Decode(slots)]
             };
             assert_eq!(*calls.borrow(), expected, "plans {plans:?}");
         }
     }
 
     #[test]
-    fn qwen27_sampled_lane_stays_out_of_the_wide_m4_group() {
-        let wide = Plan::C_QWEN_WIDE_M4;
+    fn qwen27_sampled_lane_stays_out_of_the_nax_group() {
+        let nax = Plan::C_VERIFY_NAX_QMV;
         let (mut engine, calls) = engine();
         for _ in 0..3 {
-            start_mtp_lane(&mut engine, PrecisionMode::Auto, wide);
+            start_mtp_lane(&mut engine, PrecisionMode::Auto, nax);
         }
         let mut sampled = spec(100, 12, PrecisionMode::Auto, false, false);
-        sampled.open.plan = wide;
+        sampled.open.plan = nax;
         let readout = sampled.readout.clone();
         let id = engine.admit(sampled).unwrap().0;
         let slot = id.slot as usize;
@@ -5113,21 +5080,19 @@ mod tests {
         calls.borrow_mut().clear();
 
         engine.decode_step(&[0, 1, 2, 3], &mut events);
+        engine.decode_step(&[0, 1, 2, 3], &mut events);
         assert_eq!(*calls.borrow(), [
             Call::SampledBatch(vec![3]),
             Call::Sampled(3),
-            Call::Draft(0),
-            Call::Draft(1),
-            Call::Draft(2),
-            Call::Verify(vec![(0, 11), (1, 11), (2, 11)]),
+            Call::Decode(vec![0, 1, 2]),
         ]);
     }
 
     #[test]
-    fn qwen27_alternates_exact_verification_with_wide_decode() {
+    fn qwen27_alternates_exact_verification_with_nax_decode() {
         let (mut engine, calls) = engine();
         for _ in 0..4 {
-            start_mtp_lane(&mut engine, PrecisionMode::Auto, Plan::C_QWEN_WIDE_M4);
+            start_mtp_lane(&mut engine, PrecisionMode::Auto, Plan::C_VERIFY_NAX_QMV);
         }
         start_mtp_lane(&mut engine, PrecisionMode::Exact, Plan::EXACT);
         calls.borrow_mut().clear();
@@ -5141,44 +5106,6 @@ mod tests {
             Call::Verify(vec![(4, 9)]),
             Call::Decode(vec![0, 1, 2, 3]),
         ]);
-    }
-
-    #[test]
-    fn qwen27_lanes_resume_mtp_after_wide_group_shrinks() {
-        let (mut engine, calls) = engine();
-        let wide = Plan::C_QWEN_WIDE_M4;
-        let lanes: Vec<_> = (0..3)
-            .map(|_| start_mtp_lane(&mut engine, PrecisionMode::Auto, wide))
-            .collect();
-        let mut events = Vec::new();
-        engine.decode_step(&[0, 1, 2], &mut events);
-        assert!((0..3).all(|slot| engine.slot(slot).draft.is_some()));
-        let fourth = start_mtp_lane(&mut engine, PrecisionMode::Auto, wide);
-        calls.borrow_mut().clear();
-        engine.decode_step(&[0, 1, 2, 3], &mut events);
-        assert_eq!(*calls.borrow(), [Call::Decode(vec![0, 1, 2, 3])]);
-        for slot in 0..4 {
-            assert_eq!(engine.slot(slot).draft, None);
-            assert!(engine.device.facts(slot).mtp_ready);
-        }
-
-        // Release the fourth lane and verify that the remaining three resume MTP immediately.
-        assert_eq!(engine.release(fourth), None);
-        calls.borrow_mut().clear();
-        engine.decode_step(&[0, 1, 2], &mut events);
-        assert_eq!(*calls.borrow(), [
-            Call::Draft(0),
-            Call::Draft(1),
-            Call::Draft(2),
-            Call::Verify(vec![(0, 8), (1, 8), (2, 8)]),
-        ]);
-
-        // Drop all the way down to W=1 and confirm the sole lane stays on MTP with its cached draft.
-        assert_eq!(engine.release(lanes[1]), None);
-        assert_eq!(engine.release(lanes[2]), None);
-        calls.borrow_mut().clear();
-        engine.decode_step(&[0], &mut events);
-        assert_eq!(*calls.borrow(), [Call::Verify(vec![(0, 6)])]);
     }
 
     #[test]
@@ -5273,9 +5200,15 @@ mod tests {
     #[test]
     fn mixed_plan_decode_rotates_each_plan_without_starvation() {
         let (mut engine, calls) = engine();
-        let wide = Plan::C_QWEN_WIDE_M4;
+        let non_mtp = Plan::C_QWEN_DFLASH_QMM;
         for _ in 0..5 {
-            start_mtp_lane(&mut engine, PrecisionMode::Auto, wide);
+            let mut lane = spec(100, 12, PrecisionMode::Auto, true, false);
+            lane.open.plan = non_mtp;
+            let readout = lane.readout.clone();
+            let id = engine.admit(lane).unwrap().0;
+            let slot = id.slot as usize;
+            let seed = engine.device.prefill(slot, &readout).unwrap().unwrap();
+            engine.start(slot, seed, &mut Vec::new());
         }
         let sampled = engine
             .admit(spec(1, 20, PrecisionMode::Auto, false, false))

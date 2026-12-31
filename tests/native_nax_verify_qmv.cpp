@@ -334,15 +334,14 @@ void affine_boundaries_and_routing(vf::Quant format) {
     same_bits(got, linear(weights, f.x, "valid", candidate, vf::precision::Phase::decode, false),
               "plain and verify use different projections");
     require(vf::precision::cache_key(candidate) == vf::precision::cache_key(exact), "candidate changed cache key");
-    for (auto conflict : {vf::precision::c_qwen_wide_m4, vf::precision::c_flash_wide_qmv,
-                          vf::precision::w_hot_hi4, vf::precision::w_hot_hi5, vf::precision::w_hot_hi6}) {
+    for (uint32_t retired : {1u << 1, 1u << 2, 1u << 12, 1u << 13, 1u << 14}) {
         bool rejected = false;
         try {
-            vf::precision::check(candidate | conflict);
+            vf::precision::check(candidate | retired);
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
-        require(rejected, "precision validation accepted conflicting routes");
+        require(rejected, "precision validation accepted retired routes");
     }
 }
 

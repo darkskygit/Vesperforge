@@ -3694,13 +3694,11 @@ void test_dspark_fold_tap_and_cohort_preslice_checks() {
     {
         Weights w_tr = build_dspark_only_weights(0, 10400u);
         const uint64_t tr_prefill0 = trellis::nax_prefill_calls;
-        const uint64_t tr_int80 = trellis::prefill_int8_calls;
         const uint64_t tr_rows0 = trellis::nax_rows_calls;
         const auto rq0 = row_exact_qmv::calls;
         const uint64_t dm40 = dense_stock_m4_projection_calls;
         (void)dspark_cohort_tap_preslice_exact_ok(w_tr, pfx, cfg, 256, 128, tap_in, false, true);
         require(trellis::nax_prefill_calls == tr_prefill0 &&
-                trellis::prefill_int8_calls == tr_int80 &&
                 trellis::nax_rows_calls == tr_rows0 &&
                 row_exact_qmv::calls == rq0 &&
                 dense_stock_m4_projection_calls == dm40,

@@ -1811,10 +1811,13 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let plan = precision::try_resolve_for_draft(
         options.precision, model.kind(), plan_context, 1, loaded_dflash2.is_some(),
     )?;
-    let explicit_candidate = options.precision != PrecisionMode::Exact
-        && precision::candidate_plan_override()?.is_some();
+    let explicit_bits = if options.precision == PrecisionMode::Exact {
+        Plan::EXACT
+    } else {
+        precision::candidate_plan_override()?.unwrap_or(Plan::EXACT)
+    };
     let plan = normalize_prompt_plan(plan, model.kind(), loaded_dflash2.is_some(), non_greedy,
-        explicit_candidate, || model.has_qwen27_dflash2_nax_qmv(), || model.has_nax_sdpa())?;
+        explicit_bits, || model.has_qwen27_dflash2_nax_qmv(), || model.has_nax_sdpa())?;
     session.set_precision_mode(options.precision);
     session.set_scheduled_plan(plan)?;
     let plan = session.plan();
@@ -2020,10 +2023,16 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             result["nax_verify_sdpa_calls_by_width"] =
                 json!(vesperforge::text::nax_verify_sdpa_calls_by_width().as_slice());
             let qmv = vesperforge::text::nax_verify_qmv_calls_by_width();
-            if qmv[8] > 0 {
+            let qmv_wide = vesperforge::text::nax_verify_qmv_wide_calls();
+            if qmv[8] > 0 || qmv_wide > 0 {
                 result["max_active_sessions"] = json!(1);
                 result["nax_verify_qmv_calls_by_width"] = json!(qmv);
-                result["nax_verify_qmv_calls_8"] = json!(qmv[8]);
+                if qmv[8] > 0 {
+                    result["nax_verify_qmv_calls_8"] = json!(qmv[8]);
+                }
+                if qmv_wide > 0 {
+                    result["nax_verify_qmv_wide_calls"] = json!(qmv_wide);
+                }
             }
         } else {
             result["output_tokens_sha256"] = json!(vesperforge::dflash2::output_streams_sha256(&[(0, &generated)]));
@@ -2365,8 +2374,7 @@ mod batch_cli_tests {
         use vesperforge::precision::ModelKind::{FlashNext, Qwen4Moe35B};
         use vesperforge::text_engine;
 
-        // The 0x2 candidate is stripped below width four.
-        let plan = Plan::C_QWEN_WIDE_M4;
+        let plan = Plan::C_VERIFY_NAX_QMV;
         for kind in [FlashNext, Qwen4Moe35B] {
             let prefill_mtp = text_engine::session_mtp(kind, true, plan, true);
             assert!(prefill_mtp);
@@ -2375,10 +2383,8 @@ mod batch_cli_tests {
                 let supported = text_engine::lane_mtp(kind, true, effective[0], true);
                 let admission = batch::check_batch_mtp_file(kind, plan, width, prefill_mtp);
                 assert_eq!(admission.is_ok(), supported);
-                if width == 4 {
-                    assert!(admission.unwrap_err().1.contains("width 4"));
-                }
             }
+            assert!(batch::check_batch_mtp_file(kind, Plan::C_QWEN_DFLASH_QMM, 4, true).is_err());
             assert!(batch::check_batch_mtp_file(kind, Plan::EXACT, 4, true).is_ok());
         }
     }
@@ -2658,7 +2664,7 @@ mod batch_cli_tests {
                 precision::ModelKind::Qwen27,
                 false,
                 spec.uses_sampled_readout(false),
-                false,
+                Plan::EXACT,
                 || false,
                 || true,
             )
@@ -3123,7 +3129,7 @@ fn normalize_prompt_plan(
     kind: precision::ModelKind,
     has_dflash2: bool,
     sampling_active: bool,
-    explicit: bool,
+    explicit_bits: Plan,
     has_dflash_qmv: impl FnOnce() -> bool,
     has_sdpa: impl FnOnce() -> bool,
 ) -> Result<Plan, String> {
@@ -3135,7 +3141,7 @@ fn normalize_prompt_plan(
     } else if !plan.allows_single_dflash2(kind) {
         return Err(format!("--draft-model does not support precision plan {plan:?} for {kind:?}"));
     } else {
-        return precision::admit_dflash2_nax(plan, explicit, (1, sampling_active, false),
+        return precision::admit_dflash2_nax_with_explicit(plan, explicit_bits, (1, sampling_active, false),
             has_dflash_qmv, has_sdpa);
     }
     Ok(plan)
@@ -3155,7 +3161,7 @@ fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
     use precision::ModelKind::*;
     let sdpa = Plan::C_VERIFY_NAX_SDPA;
     let combined = Plan::C_VERIFY_NAX_QMV | sdpa;
-    let normalize = |plan, kind, draft, sampled| normalize_prompt_plan(plan, kind, draft, sampled, true, || true, || true);
+    let normalize = |plan, kind, draft, sampled| normalize_prompt_plan(plan, kind, draft, sampled, plan, || true, || true);
     assert_eq!(normalize(sdpa, Qwen27, false, true), Ok(Plan::EXACT));
     assert_eq!(normalize(combined, Qwen27, false, true), Ok(Plan::EXACT));
     assert_eq!(normalize(sdpa, Qwen27, false, false), Ok(sdpa));
@@ -3176,16 +3182,36 @@ fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
     if precision::candidate_plan_override() == Ok(None) {
         let resolved = precision::try_resolve_for_draft(PrecisionMode::Auto, Qwen27, 8192, 1, true).unwrap();
         assert_eq!(resolved, Plan::DFLASH2_NAX_VERIFY);
-        assert_eq!(normalize_prompt_plan(resolved, Qwen27, true, false, false, || true, || true), Ok(resolved));
+        assert_eq!(normalize_prompt_plan(resolved, Qwen27, true, false, Plan::EXACT, || true, || true), Ok(resolved));
+    }
+    // Unset candidate and candidate=0 resolve and admit identically through the real chain.
+    for raw in [None, Some("0")] {
+        let candidate = precision::parse_candidate_plan_override(raw).unwrap();
+        let explicit_bits = candidate.unwrap_or(Plan::EXACT);
+        let resolved = precision::resolve_with_candidate(PrecisionMode::Auto, Qwen27, 8192, 1, true, candidate);
+        assert_eq!(
+            normalize_prompt_plan(resolved, Qwen27, true, false, explicit_bits, || false, || true),
+            Ok(sdpa)
+        );
+    }
+    // Explicit C_QWEN_DFLASH_QMM resolves and admits standalone without incompatible auto NAX bits.
+    {
+        let candidate = precision::parse_candidate_plan_override(Some("0x80")).unwrap();
+        let explicit_bits = candidate.unwrap_or(Plan::EXACT);
+        let resolved = precision::resolve_with_candidate(PrecisionMode::Auto, Qwen27, 8192, 1, true, candidate);
+        assert_eq!(
+            normalize_prompt_plan(resolved, Qwen27, true, false, explicit_bits, || false, || false),
+            Ok(Plan::C_QWEN_DFLASH_QMM)
+        );
     }
     for (sampled, qmv_available, sdpa_available, expected) in [
         (false, true, true, combined), (false, false, true, sdpa),
         (false, true, false, Plan::EXACT), (true, true, true, Plan::EXACT),
     ] {
-        assert_eq!(normalize_prompt_plan(combined, Qwen27, true, sampled, false,
+        assert_eq!(normalize_prompt_plan(combined, Qwen27, true, sampled, Plan::EXACT,
             || qmv_available, || sdpa_available), Ok(expected));
     }
-    assert!(normalize_prompt_plan(combined, Qwen27, true, false, true, || false, || true).is_err());
+    assert!(normalize_prompt_plan(combined, Qwen27, true, false, combined, || false, || true).is_err());
 
     assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, sdpa, Qwen27), MtpMode::Draft);
     assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, combined, Qwen27), MtpMode::Draft);

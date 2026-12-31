@@ -14,8 +14,8 @@
 //                  eight rows run as two threadgroups of at most four rows per weight
 //                  tile, so a thread holds no more registers than at four rows.
 //   C3 head      : the MLA kv_b_proj head contractions on a packed decode hot
-//                  weight overlay (W_HOT_HI*): unembed_out as a 64-head batched
-//                  qmv_fast, embed_q as a 64-head batched qvm. Both index the packed
+//                  weight overlay: unembed_out as a 64-head batched qmv_fast,
+//                  embed_q as a 64-head batched qvm. Both index the packed
 //                  [heads * 512, rank] weights in place.
 //
 // Arithmetic: rows == 1 follows MLX qmv_fast (two simdgroups x four rows per

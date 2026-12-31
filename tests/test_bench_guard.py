@@ -135,23 +135,34 @@ class BenchGuardTest(unittest.TestCase):
             kill.assert_not_called()
             killpg.assert_not_called()
 
-    def test_verify_plan_matches_nax_qmv_route_conflicts(self) -> None:
-        for incompatible in ("C_QWEN_WIDE_M4", "C_FLASH_WIDE_QMV", "W_HOT_HI6", "W_HOT_HI5", "W_HOT_HI4"):
-            with self.subTest(incompatible=incompatible):
-                ok, bits, reason = bench_guard._parse_verify_plan(
-                    f"C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA|{incompatible}",
-                )
+    def test_verify_plan_rejects_retired_plans_and_accepts_active_plans(self) -> None:
+        for retired in (
+            "C_QWEN_WIDE_M4",
+            "C_FLASH_WIDE_QMV",
+            "W_HOT_HI6",
+            "W_HOT_HI5",
+            "W_HOT_HI4",
+            "C_VERIFY_NAX_QMV|C_QWEN_WIDE_M4",
+            "C_VERIFY_NAX_SDPA|W_HOT_HI6",
+            "0x2",
+            "0x4",
+            "0x1000",
+            "0x2000",
+            "0x4000",
+            "0x10_0004",
+        ):
+            with self.subTest(retired=retired):
+                ok, bits, reason = bench_guard._parse_verify_plan(retired)
                 self.assertFalse(ok)
                 self.assertIsNone(bits)
-                self.assertIn("combines NAX QMV", reason)
+                self.assertTrue(reason)
         for plan, bits in (
             ("C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA", 0x30_0000),
             ("Plan(0x30_0000: C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA)", 0x30_0000),
-            ("0x10_0004", None),
-            ("C_VERIFY_NAX_SDPA|W_HOT_HI6", 0x20_1000),
+            ("C_DS41_PREFILL|K_DS41_PREFILL_INT8", 0x40_0400),
         ):
             with self.subTest(plan=plan):
-                self.assertEqual(bench_guard._parse_verify_plan(plan)[:2], (bits is not None, bits))
+                self.assertEqual(bench_guard._parse_verify_plan(plan)[:2], (True, bits))
 
     def test_swap_uses_the_system_sysctl(self) -> None:
         with mock.patch.object(bench_guard.subprocess, "run", return_value=mock.Mock(stdout="used = 2G")) as run:

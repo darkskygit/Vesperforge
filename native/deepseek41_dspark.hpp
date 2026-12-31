@@ -1464,9 +1464,7 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
     struct RestoreProbeCounters {
         uint64_t trellis_nax_rows = trellis::nax_rows_calls;
         uint64_t trellis_nax_prefill = trellis::nax_prefill_calls;
-        uint64_t trellis_prefill_int8 = trellis::prefill_int8_calls;
         uint64_t trellis_nax_prefill_preunpack = trellis::nax_prefill_preunpack_calls;
-        uint64_t trellis_int8_preunpack = trellis::prefill_int8_preunpack_calls;
         std::array<uint64_t, 33> row_exact_calls = row_exact_qmv::calls;
         uint64_t row_exact_paired_four = row_exact_qmv::paired_four_calls;
         uint64_t row_exact_register_tile = row_exact_qmv::register_tile_calls;
@@ -1482,9 +1480,7 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
         ~RestoreProbeCounters() noexcept {
             trellis::nax_rows_calls = trellis_nax_rows;
             trellis::nax_prefill_calls = trellis_nax_prefill;
-            trellis::prefill_int8_calls = trellis_prefill_int8;
             trellis::nax_prefill_preunpack_calls = trellis_nax_prefill_preunpack;
-            trellis::prefill_int8_preunpack_calls = trellis_int8_preunpack;
             row_exact_qmv::calls = row_exact_calls;
             row_exact_qmv::paired_four_calls = row_exact_paired_four;
             row_exact_qmv::register_tile_calls = row_exact_register_tile;
