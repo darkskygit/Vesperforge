@@ -30,7 +30,18 @@ The complete manual lives in `docs/`. Read the relevant section before changing 
 - `native/vendor/`: adapted third-party Metal kernels. Each file keeps its upstream license.
 - `tests/`: `native_*.cpp` operator parity suites, Rust integration tests and Python harness tests.
   `crates/vf-serve/tests/` holds daemon library tests. `crates/vf-cli/tests/` holds CLI integration tests.
-- `tools/`: validation, benchmark and lossy-gate harnesses, and `tools/release.sh`.
+- `web/`: the independent Rust workspace (`vf-gpui`, `vf-web`, `vf-desktop`) for the browser Wasm client and native
+  macOS desktop shell.
+- `plugins/`: bundled harness plugins and their manifests.
+- `benchmarks/`: `catalog.json`, `schema.json`, `results/` and the verification and ingestion scripts (`verify.mjs`,
+  `ingest.mjs`, `view.mjs`).
+- `tools/`: validation, benchmark and lossy-gate harnesses, and `tools/release.sh`. Six manual operator tools also live
+  here: `curate_1m_harness_fixtures.py` (builds local 1M `--requests` JSONL from local sessions with `tokenizers` and a
+  checkpoint), `session_bench_curate.py` (mines and redacts local transcripts into session-bench manifests),
+  `moss_compare.py` (creates matched CPU noise or compares Comfy workflows against MOSS-Image), `validate.py` (runs
+  end-to-end text and image checks against a live model), `package-macos-app.sh` (assembles an unsigned
+  `Vesperforge.app` bundle or DMG from built binaries) and `wasm_frame_bench.mjs` (times built Wasm frames in headless
+  Chromium).
 - `site/`: the `vesperforge.dev` page and its Cloudflare Worker. `site/README.md` holds its rules.
 - `Formula/vesperforge.rb` and `.github/workflows/release.yml`: the Homebrew formula and the tagged release build.
 
@@ -113,12 +124,11 @@ DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test --workspace --lib --bins --tests --
 python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
-- A change in `native/` runs the `tests/native_*.cpp` suites for the operators it touches. The build command is in the
-  header of each file.
-- `tools/run_native_tests.py` builds suites with `-Werror`. Use `--suite NAME` to select by name. To run synthetic
-  modes and only compile suites that require external weights, use `--all-synthetic` for all suites or repeat
-  `--affected PATH` with existing source paths relative to the repository root to select by dependency.
-  Use `--compile-only` to build any selection without running it.
+- A change in `native/` runs the `tests/native_*.cpp` suites for the operators it touches through
+  `tools/run_native_tests.py`, which compiles suites with `-Werror`. Use `--list` to inspect available suites,
+  `--suite NAME` to select by name, `--all-synthetic` to run synthetic modes across all suites (compiling suites that
+  require external weights), `--affected PATH` (repeatable with existing repository-relative source paths) to select
+  suites by dependency, and `--compile-only` to build any selection without running it.
 - A new native translation unit goes into the file list in `build.rs`.
 - Keep tests deterministic with fixed seeds and synthetic weights. Never add sleeps, retries or longer timeouts to hide
   a flaky result. Find the uncontrolled input and remove it.

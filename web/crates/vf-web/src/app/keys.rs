@@ -204,10 +204,10 @@ impl VfWebApp {
             return (true, intents);
         }
 
-        if let Some(phase_two) =
-            self.route_phase_two_key(mod_primary, ctrl, alt, shift, &key, repeat)
+        if let Some(routed) =
+            self.route_dialog_and_changes_key(mod_primary, ctrl, alt, shift, &key, repeat)
         {
-            intents.extend(phase_two);
+            intents.extend(routed);
             return (true, intents);
         }
 
@@ -1063,7 +1063,7 @@ impl VfWebApp {
     /// Keys for the rollback dialog, apply/archive dialogs, Changes drawer, and `z` rewind/rollback.
     /// Returns `None` when the key is not theirs.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn route_phase_two_key(
+    pub(super) fn route_dialog_and_changes_key(
         &mut self,
         mod_primary: bool,
         ctrl: bool,
@@ -1083,7 +1083,7 @@ impl VfWebApp {
                 RollbackKeyOutcome::Cancel => self.close_rollback(),
                 RollbackKeyOutcome::Apply => self.apply_rollback(&mut intents),
                 RollbackKeyOutcome::CheckAgain => {
-                    self.handle_phase_two_hit("rollback:check_again", "", &mut intents);
+                    self.handle_overlay_and_rollback_hit("rollback:check_again", "", &mut intents);
                 }
             }
             return Some(intents);

@@ -616,7 +616,7 @@ zero desktop FS I/O and require a 15 s in-window confirmation toast before openi
 
 ## 12. Distribution and Source Builds
 
-Starting with v0.0.56, `brew install vesperforge` installs the harness and inference binaries together on Apple silicon with macOS 26.2
+`brew install vesperforge` installs the harness and inference binaries together on Apple silicon with macOS 26.2
 or newer. You can also download `vesperforge-<version>-aarch64-apple-darwin.tar.gz` and its `.tar.gz.sha256` from the GitHub release,
 verify with `shasum -a 256 -c`, unpack and run `bin/vesperforge-harness`. The executable embeds the Web client and runs independently of
 the MLX libraries.

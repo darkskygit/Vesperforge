@@ -1030,11 +1030,25 @@ test("ingest checks evidence and scans decoded keys and values for private text"
     mutate(item);
     await assert.rejects(ingestReceipt(item, { root }), pattern);
   }
-  for (const value of ["/\u0055sers/example", "/home/example", "/Volumes/example", "/private/var/run/log", "/var/folders/xy/test", ".stillfail", "lin@example.com", "Resilio Sync", "abliterated", "·", "a;b", "a—b", "a–b", "a•b", "a⋅b", "192.168.0.2", "172.31.0.2", "100.64.0.10", "[fc00::1]", "[::ffff:0a00:0001]"]) {
+  for (const value of ["/\u0055sers/example", "/home/example", "/Volumes/example", "/private/var/run/log", "/var/folders/xy/test", "lin@example.com", "Uncensored", "abliterated", "·", "a;b", "a—b", "a–b", "a•b", "a⋅b", "192.168.0.2", "172.31.0.2", "100.64.0.10", "[fc00::1]", "[::ffff:0a00:0001]"]) {
     assert.throws(() => checkPublicData({ safe: [value] }, "fixture"), /private or internal|disallowed punctuation/);
     assert.throws(() => checkPublicData({ [value]: "safe" }, "fixture"), /private or internal|disallowed punctuation/);
   }
-  assert.doesNotThrow(() => checkPublicData({ software: "0.0.35 and 8.8.8.8", missing: "—" }, "fixture"));
+  assert.doesNotThrow(() => checkPublicData({ software: "0.0.35 and 8.8.8.8", note: "session handoff", missing: "—" }, "fixture"));
+  const previousDeny = process.env.VF_BENCH_DENY;
+  process.env.VF_BENCH_DENY = "acme_secret\ncodename-x{1,3}\\b";
+  try {
+    for (const denied of ["ACME_SECRET tag", "codename-xx build"]) {
+      assert.throws(() => checkPublicData({ safe: [denied] }, "fixture"), /private or internal/);
+      assert.throws(() => checkPublicData({ [denied]: "safe" }, "fixture"), /private or internal/);
+    }
+    assert.doesNotThrow(() => checkPublicData({ safe: ["acme public", "codename-xxxx"] }, "fixture"));
+    process.env.VF_BENCH_DENY = "[unclosed";
+    assert.throws(() => checkPublicData({ safe: ["ok"] }, "fixture"), /VF_BENCH_DENY/);
+  } finally {
+    if (previousDeny === undefined) delete process.env.VF_BENCH_DENY;
+    else process.env.VF_BENCH_DENY = previousDeny;
+  }
   assert.throws(() => checkPublicData({ methodologyNotes: ["Each cohort uses NAX."] }, "fixture"), /internal benchmark terminology/);
   assert.throws(() => checkPublicData({ contextNote: "–" }, "fixture"), /disallowed punctuation/);
 });

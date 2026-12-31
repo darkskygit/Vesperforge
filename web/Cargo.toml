@@ -9,12 +9,6 @@ rust-version = "1.92"
 license = "AGPL-3.0-only"
 publish = false
 
-[profile.wasm-release-size]
-inherits = "release"
-opt-level = "z"
-lto = true
-codegen-units = 1
-
 [profile.desktop-release]
 inherits = "release"
 opt-level = "z"

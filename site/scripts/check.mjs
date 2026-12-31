@@ -90,6 +90,43 @@ for (const source of files("public", [])) {
   }
 }
 
+// Static benchmark result imports in src/data/index.js must match every JSON file in benchmarks/results/.
+const resultsDir = join(root, "../benchmarks/results");
+const diskResults = new Set();
+const walkResults = (dir) => {
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) walkResults(full);
+    else if (name.endsWith(".json")) diskResults.add(relative(resultsDir, full).replace(/\\/g, "/"));
+  }
+};
+walkResults(resultsDir);
+const indexSource = read("src/data/index.js");
+const importedResults = new Set(
+  [...indexSource.matchAll(/^\s*import\s+[\w$]+\s+from\s+["']\.\.\/\.\.\/\.\.\/benchmarks\/results\/([^"']+\.json)["']/gm)]
+    .map((m) => m[1]),
+);
+for (const file of [...diskResults].sort()) {
+  if (!importedResults.has(file)) fail(`src/data/index.js: missing static import for benchmarks/results/${file}`);
+}
+for (const file of [...importedResults].sort()) {
+  if (!diskResults.has(file)) fail(`src/data/index.js: static import benchmarks/results/${file} does not exist on disk`);
+}
+const resultsMapBlock = indexSource.match(/const\s+results\s*=\s*new\s+Map\(\[([\s\S]*?)\]\);/);
+if (!resultsMapBlock) {
+  fail("src/data/index.js: missing results Map");
+} else {
+  const mappedResults = new Set(
+    [...resultsMapBlock[1].matchAll(/\[\s*["']([^"']+)["']\s*,/g)].map((m) => `${m[1]}.json`),
+  );
+  for (const file of [...diskResults].sort()) {
+    if (!mappedResults.has(file)) fail(`src/data/index.js: missing results Map entry for ${file.slice(0, -5)}`);
+  }
+  for (const file of [...mappedResults].sort()) {
+    if (!diskResults.has(file)) fail(`src/data/index.js: results Map entry ${file.slice(0, -5)} has no benchmarks/results/${file}`);
+  }
+}
+
 // ---------------------------------------------------------------- link preview and icons
 // Chat apps and social sites read og:image and the touch icon; a missing one is an empty card.
 const meta = (attr, name) => index.match(new RegExp(`<meta ${attr}="${name}" content="([^"]*)"`))?.[1];

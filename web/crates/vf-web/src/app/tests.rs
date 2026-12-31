@@ -2749,7 +2749,7 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
     assert!(app.dialogs.is_open());
 }
 
-fn phase_two_app() -> VfWebApp {
+fn branch_and_edit_app() -> VfWebApp {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     let snap: PathSnapshot = serde_json::from_value(json!({
         "addr": {"session": "s2", "branch": "main"},
@@ -2777,7 +2777,7 @@ fn phase_two_app() -> VfWebApp {
 #[test]
 fn the_run_spinner_requests_frames_only_while_running() {
     use vf_harness_proto::events::ServerEvent;
-    let mut app = phase_two_app();
+    let mut app = branch_and_edit_app();
     let event = |seq, phase| ServerEventEnvelope {
         seq,
         event: ServerEvent::RunState {
@@ -3248,7 +3248,7 @@ fn prefill_counts_require_positive_reported_total_and_completed_tokens() {
     use vf_gpui::scene::DrawCommand;
     use vf_harness_proto::events::{RunProgressStage, ServerEvent};
 
-    let mut app = phase_two_app();
+    let mut app = branch_and_edit_app();
     app.ingest_server_event(ServerEventEnvelope {
         seq: 10,
         event: ServerEvent::RunState {
@@ -3291,7 +3291,7 @@ fn prefill_counts_require_positive_reported_total_and_completed_tokens() {
 #[test]
 fn usage_counts_cache_reads_and_writes_in_the_prompt_total() {
     use vf_harness_proto::events::ServerEvent;
-    let mut app = phase_two_app();
+    let mut app = branch_and_edit_app();
     for (seq, input, cached, written, percent) in [
         (10, Some(1000), Some(9000), None, Some(90)),
         (11, Some(1000), Some(3000), Some(2000), Some(50)),
@@ -3376,7 +3376,7 @@ fn the_cached_line_follows_the_probe_and_whether_a_call_ran() {
         (None, Some(probe(CacheProbeStatus::Unknown, None)), None),
     ];
     for (read, probe, line) in cases {
-        let mut app = phase_two_app();
+        let mut app = branch_and_edit_app();
         app.state.usage_detail = read.map(usage);
         app.state.context_probe = probe;
         let pop = crate::deck_vm::build_context_popover(&app, 0.1, false);
@@ -3716,7 +3716,7 @@ fn key(app: &mut VfWebApp, mod_primary: bool, alt: bool, k: &str) -> Vec<ClientI
 #[test]
 fn rollback_opens_from_a_card_arms_applies_once_and_settles_the_record_after_the_toast_expires()
 {
-    let mut app = phase_two_app();
+    let mut app = branch_and_edit_app();
     app.now_ms = 1000;
     let mut intents = Vec::new();
     app.handle_hit_action("rollback:open", "2", &mut intents);
@@ -3813,7 +3813,7 @@ fn rollback_opens_from_a_card_arms_applies_once_and_settles_the_record_after_the
 
 #[test]
 fn late_deltas_never_revive_a_finished_run() {
-    let mut app = phase_two_app();
+    let mut app = branch_and_edit_app();
     let ev = |seq: u64, event| ServerEventEnvelope { seq, event };
     use vf_harness_proto::events::ServerEvent;
     app.ingest_server_event(ev(
@@ -4233,12 +4233,12 @@ fn worktree_launchpad_applies_the_patch_and_archives() {
         &mut intents,
     );
     // Bare Enter never confirms; Mod+Enter before 500ms arming delay does not confirm
-    let out_bare = app.route_phase_two_key(false, false, false, false, "Enter", false);
+    let out_bare = app.route_dialog_and_changes_key(false, false, false, false, "Enter", false);
     assert!(out_bare.is_some_and(|v| v.is_empty()));
-    let out_early = app.route_phase_two_key(true, false, false, false, "Enter", false);
+    let out_early = app.route_dialog_and_changes_key(true, false, false, false, "Enter", false);
     assert!(out_early.is_some_and(|v| v.is_empty()));
     app.set_now_ms(1_600);
-    let out_armed = app.route_phase_two_key(true, false, false, false, "Enter", false);
+    let out_armed = app.route_dialog_and_changes_key(true, false, false, false, "Enter", false);
     assert!(out_armed.is_some_and(|v| v.iter().any(|i| matches!(i, ClientIntent::ApplyWorktree { dry_run: false, .. }))));
 
     app.handle_apply_patch_result(
@@ -5743,7 +5743,7 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
         "Ship this build?",
     ];
 
-    // Strict per-screen whitelists matching the wave2 design copy budget.
+    // Strict per-screen whitelists matching the design copy budget.
     let drawer_tabs: &[&str] = &["Details", "Changes", "Team"];
     let narrow_drawer_cases: &[(&str, &[&str])] = &[
         ("drawer-narrow-changes", drawer_tabs),
@@ -7267,7 +7267,7 @@ fn narrow_drawer_stays_below_host_menu_and_modal_scrim() {
 
 #[test]
 fn the_host_menu_and_its_button_stay_above_a_security_dialog() {
-    let mut app = phase_two_app();
+    let mut app = branch_and_edit_app();
     app.set_reduced_motion(true);
     app.dialogs.enqueue_trust(
         crate::state::TrustRequest {
@@ -7319,7 +7319,7 @@ fn the_host_menu_and_its_button_stay_above_a_security_dialog() {
 #[test]
 fn a_tool_step_restarts_the_live_rates_of_the_run() {
     use vf_harness_proto::events::{RunProgressStage, ServerEvent};
-    let mut app = phase_two_app();
+    let mut app = branch_and_edit_app();
     let mut seq = 10;
     let mut send = |app: &mut VfWebApp, event: ServerEvent| {
         seq += 1;
@@ -8285,7 +8285,7 @@ fn every_overlay_blocks_changes_drawer_single_keys() {
         let mut app = drawer_app();
         assert!(!app.has_drawer_blocking_overlay());
         assert!(
-            app.route_phase_two_key(false, false, false, false, key, false).is_some(),
+            app.route_dialog_and_changes_key(false, false, false, false, key, false).is_some(),
             "{key} must reach the Changes drawer with no overlay open"
         );
     }
@@ -8295,7 +8295,7 @@ fn every_overlay_blocks_changes_drawer_single_keys() {
             open(&mut app);
             assert!(app.has_drawer_blocking_overlay(), "{name} must block the drawer");
             assert!(
-                app.route_phase_two_key(false, false, false, false, key, false).is_none(),
+                app.route_dialog_and_changes_key(false, false, false, false, key, false).is_none(),
                 "{key} leaked through {name} into the Changes drawer"
             );
         }
@@ -8546,7 +8546,7 @@ fn every_surface_opens_closes_and_blocks_the_drawer() {
         if spec.layer == LayerKind::ComposerPopover || surface == SurfaceId::Processes {
             app.right_stage = crate::inspector::RightStageMode::Changes;
             assert!(
-                app.route_phase_two_key(false, false, false, false, "r", false).is_none(),
+                app.route_dialog_and_changes_key(false, false, false, false, "r", false).is_none(),
                 "r leaked through {surface:?} into the Changes drawer"
             );
         }
@@ -10243,7 +10243,7 @@ fn a_fresh_or_reopened_stream_reveals_each_prefix_once() {
     }
 
     for reconnect in [false, true] {
-        let mut app = phase_two_app();
+        let mut app = branch_and_edit_app();
         app.ingest_server_event(ServerEventEnvelope { seq: 10, event: ServerEvent::RunState {
             session_uid: "s2".into(), branch_id: "main".into(), run_id: 7, epoch: 1,
             phase: RunPhase::Running, turn_key: None, resume_turn_key: None,

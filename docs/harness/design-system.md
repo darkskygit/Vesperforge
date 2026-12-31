@@ -129,8 +129,8 @@ text.
   when a docked Right Stage leaves < 352 px. Later sections state only exceptions to these rules.
 - **Universal coarse-pointer target rule**: With a coarse pointer, interactive targets expand around their center to at least **44 by 44 CSS
   px** (stacked rows, buttons, tabs, chips, headers, controls), clipped by covering surfaces or closer neighbors.
-  `pg8_coarse_pointer_targets` enforces zero undersized visible targets at 390x844, 640x844 and 1024x768 with two exceptions: Run Rail group
-  headers (34x200 px min) and unified diff code rows (19x160 px min).
+  `pg10_coarse_pointer_targets` enforces zero undersized visible targets at 390x844, 640x844 and 1024x768 with three exceptions: Run Rail
+  group headers and Team drawer `retired` / `activity` group headers (34x200 px min), and unified diff code rows (19x160 px min).
 - **Stream rhythm**: Turns sit 24 px apart. Prose/cards/images start 12 px below a prompt (step rows 6 px). Cards keep 12 px vertical
   margin, neighbors 8 px, consecutive rows 0 px. Team stage uses 24 px above user messages, 12 px above author switches/events, 8 px for
   same-author continuations. Right drawer content starts 16 px below the top edge, cards sit 12 px apart, bottom padding 16 px.

@@ -668,7 +668,7 @@ impl VfWebApp {
 
         if self.rollback.is_some() {
             if action.starts_with("rollback:") {
-                self.handle_phase_two_hit(action, payload, intents);
+                self.handle_overlay_and_rollback_hit(action, payload, intents);
                 return true;
             }
             if !action.starts_with("ring0:") {
@@ -679,7 +679,7 @@ impl VfWebApp {
         {
             return true;
         }
-        if self.handle_phase_two_hit(action, payload, intents) {
+        if self.handle_overlay_and_rollback_hit(action, payload, intents) {
             return true;
         }
 
@@ -2481,7 +2481,7 @@ impl VfWebApp {
     }
 
     /// Handles toast, card menu and rollback hit actions. Returns whether it did.
-    pub(super) fn handle_phase_two_hit(
+    pub(super) fn handle_overlay_and_rollback_hit(
         &mut self,
         action: &str,
         payload: &str,

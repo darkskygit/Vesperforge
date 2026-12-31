@@ -1953,19 +1953,34 @@ class HostAndArchiveTests(unittest.TestCase):
             assert_selected("uv")
 
     def test_package_prose_and_decoded_receipt_values_pass_redaction_rules(self):
-        private = re.compile(r"/(?:Users|home|Volumes)/|Resilio Sync|uncensored|abliterated|[;·]", re.IGNORECASE)
+        private = re.compile(r"/(?:Users|home|Volumes)/|uncensored|abliterated|[;·]", re.IGNORECASE)
         for path in (cli.ROOT / "tools/vf_bench").glob("*.py"):
             with self.subTest(path=path.name):
                 self.assertIsNone(private.search(path.read_text()))
         for hidden in (
             "/Users/example/a", "/home/example/a", "/Volumes/example", "/private/var/example",
-            "/var/folders/example", ".stillfail/example", "Resilio\u00a0Sync", "Uncensored", "Abliterated",
-            "RFD", "Codex", "Claude", "Antigravity", "chat_create", "station_task", "subagent", "handoff",
-            "scratchpad", "council", "lin@example.com", "\u00b7", "\u2022", "\u22c5", "a—b", "a–b", ";",
+            "/var/folders/example", "Uncensored", "Abliterated", "lin@example.com",
+            "\u00b7", "\u2022", "\u22c5", "a—b", "a–b", ";",
             "0.1.2.3", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.0.1", "172.31.0.1", "192.168.0.1",
             "[::]", "[::1]", "[fd00::1]", "[fe80::1]", "[::ffff:c0a8:1]",
         ):
             for payload in ({hidden: "x"}, {"text": [hidden]}):
                 with self.subTest(hidden=hidden), self.assertRaises(ValueError):
                     receipt.check_public(json.loads(json.dumps(payload)))
-        receipt.check_public(["8.8.8.8", "[2001:db8::1]", "v99.0.0", "—", "–"])
+        receipt.check_public(["8.8.8.8", "[2001:db8::1]", "v99.0.0", "session handoff", "—", "–"])
+        previous_deny = os.environ.get("VF_BENCH_DENY")
+        os.environ["VF_BENCH_DENY"] = "acme_secret\ncodename-x{1,3}\\b"
+        try:
+            for denied in ("ACME_SECRET tag", "codename-xx build"):
+                for payload in ({denied: "x"}, {"text": [denied]}):
+                    with self.subTest(denied=denied), self.assertRaises(ValueError):
+                        receipt.check_public(json.loads(json.dumps(payload)))
+            receipt.check_public(["acme public", "codename-xxxx"])
+            os.environ["VF_BENCH_DENY"] = "[unclosed"
+            with self.assertRaisesRegex(ValueError, "VF_BENCH_DENY"):
+                receipt.check_public(["ok"])
+        finally:
+            if previous_deny is None:
+                os.environ.pop("VF_BENCH_DENY", None)
+            else:
+                os.environ["VF_BENCH_DENY"] = previous_deny

@@ -1360,7 +1360,7 @@ pub fn all_demo_images() -> impl Iterator<Item = (&'static str, [u32; 2])> {
 }
 
 const DEMO_NAMES: [&str; 5] = [
-    "m5u-session-light.png",
+    "dev-session-light.png",
     "phone-table-selection.png",
     "glass-depth-grid.png",
     "截图-宽屏面板-2026-12-14-最终版本.png",

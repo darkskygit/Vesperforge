@@ -75,8 +75,10 @@ spans, and explicit `×` stop markers where a runtime halted.
 Each panel opens at `defaultAt(scaling)` (the configured
 `defaultStop` when finished, or the last stop measured across available streams), and `runs` pulls
 each stream's headline row from that stop (falling back to the last measured stop when a format
-stops earlier). Nothing in the code names a model or counts stops: fill in `scaling` for another
-model and rebuild.
+stops earlier). The chart and table views do not hardcode model names or stop counts. When you add
+a new machine or model file under `benchmarks/results/`, add its static import and `results` map
+entry in `src/data/index.js` before rebuilding (`scripts/check.mjs` verifies that the static
+imports match every JSON file in `benchmarks/results/`).
 
 A chart caption uses `note.summary` for its takeaway and `note.details`
 for the optional list under Run notes. Every metric and stop is in the built page. React switches `data-show`,
@@ -134,3 +136,4 @@ and `www.vesperforge.dev` as custom domains.
 - an animation or a transition outside the reduced-motion gate
 - a CSP, `/healthz`, redirect, `wrangler.jsonc` or 404 that differs from the above
 - a missing or stale `og:image`, `twitter:image`, touch icon or favicon
+- a `benchmarks/results/` JSON file missing from or extra in `src/data/index.js`

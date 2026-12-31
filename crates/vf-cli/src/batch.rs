@@ -5470,7 +5470,7 @@ mod tests {
         core.grammar = Some(Arc::new(grammar));
         assert!(!core.supports_dflash2());
 
-        // Regression [P0-R2-1]: constrained lane under non-MTP plan (e.g. C_QWEN_WIDE_M4) must
+        // Regression: a constrained lane under a non-MTP plan (for example C_QWEN_WIDE_M4) must
         // not be treated as MTP-eligible and must be stripped out of `ready` to `decode_sampled`
         // before unconstrained copy/plain decode.
         let wide_m4 = Plan::C_QWEN_WIDE_M4;

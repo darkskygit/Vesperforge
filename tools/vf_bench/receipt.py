@@ -16,12 +16,29 @@ from tools.vf_bench.release import sha256_file
 
 PUBLIC_ID = re.compile(r"[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*")
 UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
+# Generic leak checks for public receipts. Maintainers can add private
+# regex patterns without committing them via newline-separated VF_BENCH_DENY.
 PRIVATE_TEXT = re.compile(
     r"/(?:\x55sers|\x68ome|\x56olumes)/|/(?:\x70rivate/\x76ar|\x76ar/\x66olders)/"
-    r"|\x2e\x73tillfail\b|\x52esilio(?u:\s+)\x53ync|\x75ncensored|\x61bliterated"
-    r"|\b(?:RFD|Codex|Claude|Antigravity|chat_create|station_task|subagent|handoff|scratchpad|council)\b",
+    r"|\x75ncensored|\x61bliterated",
     re.IGNORECASE | re.ASCII,
 )
+
+
+def _extra_deny_patterns():
+    raw = os.environ.get("VF_BENCH_DENY", "")
+    patterns = []
+    for line in raw.splitlines():
+        pattern = line.strip()
+        if not pattern:
+            continue
+        try:
+            patterns.append(re.compile(pattern, re.IGNORECASE))
+        except re.error as exc:
+            raise ValueError(f"Invalid VF_BENCH_DENY regex {pattern!r}: {exc}") from exc
+    return patterns
+
+
 EMAIL = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+", re.ASCII)
 PUNCTUATION = re.compile(r"[\x3b\u2014\u2013\xb7\u2022\u22c5]")
 ADDRESS4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", re.ASCII)
@@ -65,7 +82,12 @@ def private_ip(text):
 
 def check_public(value):
     if isinstance(value, str):
-        if PRIVATE_TEXT.search(value) or EMAIL.search(value) or private_ip(value):
+        if (
+            PRIVATE_TEXT.search(value)
+            or EMAIL.search(value)
+            or private_ip(value)
+            or any(pattern.search(value) for pattern in _extra_deny_patterns())
+        ):
             raise ValueError("Receipt contains private or internal text")
         if PUNCTUATION.search(value) and value not in ("\u2014", "\u2013"):
             raise ValueError("Receipt contains disallowed punctuation")

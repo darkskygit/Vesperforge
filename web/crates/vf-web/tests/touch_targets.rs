@@ -231,7 +231,7 @@ fn open_process_popover(app: &mut VfWebApp, w: f32, h: f32) {
 }
 
 #[test]
-fn pg8_coarse_pointer_targets() {
+fn pg10_coarse_pointer_targets() {
     const VIEWPORTS: [(f32, f32); 3] = [(390.0, 844.0), (640.0, 844.0), (1024.0, 768.0)];
     const SCENES: &[&str] = &[
         "active",
@@ -420,7 +420,7 @@ fn pg8_coarse_pointer_targets() {
                 if let Some(cover) = covering_surface(regions, index, visible) {
                     assert_surface_blocks(regions, cover, visible, target);
                     eprintln!(
-                        "pg8-covered\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
+                        "pg10-covered\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
                         target.id, target.action, r.x, r.y, r.w, r.h, regions[cover].id,
                     );
                     covered += 1;
@@ -439,7 +439,7 @@ fn pg8_coarse_pointer_targets() {
                         target,
                     );
                     eprintln!(
-                        "pg8-partial\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
+                        "pg10-partial\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
                         target.id, target.action, r.x, r.y, r.w, r.h, regions[cover].id,
                     );
                     partially_occluded += 1;
@@ -455,7 +455,7 @@ fn pg8_coarse_pointer_targets() {
                         target,
                     );
                     eprintln!(
-                        "pg8-partial\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
+                        "pg10-partial\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
                         target.id, target.action, r.x, r.y, r.w, r.h, regions[cover].id,
                     );
                     partially_occluded += 1;
@@ -465,7 +465,7 @@ fn pg8_coarse_pointer_targets() {
                     floating_deck_bottom_gap_cover(regions, index, visible, viewport, width, height)
                 {
                     eprintln!(
-                        "pg8-partial\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
+                        "pg10-partial\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
                         target.id, target.action, r.x, r.y, r.w, r.h, regions[cover].id,
                     );
                     partially_occluded += 1;
@@ -475,14 +475,14 @@ fn pg8_coarse_pointer_targets() {
                 if width < 44.0 || height < 44.0 {
                     if is_named_touch_exception(target, width, height) {
                         eprintln!(
-                            "pg8-allow\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{width:.1}×{height:.1}",
+                            "pg10-allow\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{width:.1}×{height:.1}",
                             target.id, target.action, r.x, r.y, r.w, r.h,
                         );
                         allowed += 1;
                         continue;
                     }
                     eprintln!(
-                        "pg8\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{width:.1}×{height:.1}",
+                        "pg10\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{width:.1}×{height:.1}",
                         target.id, target.action, r.x, r.y, r.w, r.h,
                     );
                     count += 1;
@@ -490,7 +490,7 @@ fn pg8_coarse_pointer_targets() {
             }
             assert!(total > 0, "{scene} {w}×{h} has no visible touch targets");
             eprintln!(
-                "pg8-total\t{scene}\t{w}×{h}\t{count}\t{total}\t{covered}\t{partially_occluded}\t{allowed}"
+                "pg10-total\t{scene}\t{w}×{h}\t{count}\t{total}\t{covered}\t{partially_occluded}\t{allowed}"
             );
             if count > 0 {
                 regressions.push(format!("{scene} {w}×{h}: {count} undersized targets"));

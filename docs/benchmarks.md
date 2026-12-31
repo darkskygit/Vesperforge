@@ -319,7 +319,8 @@ vesperforge image \
 
 ### Native operator parity and memory-streaming checks
 
-Each `tests/native_*.cpp` file has its `clang++` build line in its top comment. Fused kernels on the `exact` and
+Build and run `tests/native_*.cpp` operator parity suites with `python3 tools/run_native_tests.py` (`--list`,
+`--suite NAME`, `--affected PATH`, `--all-synthetic` or `--compile-only`). Fused kernels on the `exact` and
 `auto` paths must match the stock MLX graph at `0 ULP`, except for the approved exceptions listed in the
 [architecture guide](architecture.md). Those are checked against their reference within a tolerance. Run the full Rust
 and Python test suites with:

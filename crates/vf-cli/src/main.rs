@@ -65,7 +65,8 @@ Options:
       --raw              Encode the prompt without applying a chat template
       --hide-thinking    Hide reasoning tokens on stdout in --prompt runs
   -q, --quiet            Suppress non-error status and note lines on stderr
-      --glm-sparse-nax   Enable GLM long indexed NAX prefill (default for GLM under --precision auto and fast)
+      --glm-sparse-nax   Force GLM long indexed NAX prefill on (overrides VESPERFORGE_GLM_SPARSE_NAX=0
+                         and --precision exact, enabled automatically for GLM under auto/fast with 1024/2048 chunks)
       --wired-gib N      Process-local Metal wired limit in GiB
       --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
       --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
@@ -2268,7 +2269,7 @@ mod batch_cli_tests {
     }
 
     #[test]
-    fn glm_sparse_nax_requires_explicit_opt_in() {
+    fn glm_sparse_nax_flag_defaults_false_and_parses_explicitly() {
         let Command::Run(default) = parse(&["--prompt", "hello"]).unwrap() else {
             panic!("expected single chat");
         };

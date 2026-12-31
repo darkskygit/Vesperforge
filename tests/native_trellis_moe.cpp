@@ -1574,7 +1574,7 @@ void check_folded_t6_shared() {
         }
     }
 
-    // Cover topk above 6 for the general Wave 5 multi-expert reduction loop and 32-row folding.
+    // Cover topk above 6 for the general multi-expert reduction loop and 32-row folding.
     run_geometry(512, 256, 256, 256, 128, 512, 128, 16, 8, true, true,
                  {1, 4, 12, 18, 24, 32, 33}, false);
 

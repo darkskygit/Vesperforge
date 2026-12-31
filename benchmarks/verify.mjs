@@ -88,7 +88,22 @@ export function validateShape(value, definition, path) {
   validate(value, schema.$defs[definition], path);
 }
 
-const privateText = /\/(?:Users|home|Volumes)\/|\/(?:private\/var|var\/folders)\/|\.stillfail\b|Resilio\s+Sync|uncensored|abliterated|\b(?:RFD|Codex|Claude|Antigravity|chat_create|station_task|subagent|handoff|scratchpad|council)\b/i;
+// Generic leak checks for public benchmark files. Maintainers can add private
+// regex patterns without committing them via newline-separated VF_BENCH_DENY.
+const privateText = /\/(?:Users|home|Volumes)\/|\/(?:private\/var|var\/folders)\/|uncensored|abliterated/i;
+function extraDenyPatterns() {
+  return (process.env.VF_BENCH_DENY ?? "")
+    .split(/\r?\n/)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((pattern) => {
+      try {
+        return new RegExp(pattern, "i");
+      } catch (error) {
+        throw new Error(`Invalid VF_BENCH_DENY regex ${JSON.stringify(pattern)}: ${error.message}`);
+      }
+    });
+}
 const email = /[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+/;
 const punctuation = /[;—–·•⋅]/;
 const jargon = /(?:^|[^\w-])(?:Sinkhorn|seg_nax|HC_BULK|row_exact_qmv|ULP|KDA|QSA|GDN|MLA|F_NOCACHE|NOCACHE|MTP|NAX|Gumbel|DiT|SessionTransaction|cohort|QMV|PLE|minijinja|oQ4e|oQ4|int8_convrot|u32)(?:[^\w-]|$)/i;
@@ -115,6 +130,7 @@ function privateIPv6(address) {
 
 export function checkPublicData(value, path, { note = false } = {}) {
   if (typeof value === "string" && (privateText.test(value) || email.test(value)
+    || extraDenyPatterns().some((pattern) => pattern.test(value))
     || [...value.matchAll(addresses4)].some(([address]) => privateIPv4(address))
     || [...value.matchAll(addresses6)].some(([address]) => privateIPv6(address)))) {
     reject(path, "contains private or internal text");

@@ -98,8 +98,6 @@ fn installed_mlx() -> Option<PathBuf> {
     const BUNDLE: &str = "oMLX.app/Contents/Resources/Python/framework-mlx-base/lib";
     let home = env::var_os("HOME").map(PathBuf::from);
     let apps = [
-        home.as_ref()
-            .map(|home| home.join("Source/oMLX").join(BUNDLE)),
         Some(PathBuf::from("/Applications").join(BUNDLE)),
         home.map(|home| home.join("Applications").join(BUNDLE)),
     ];
