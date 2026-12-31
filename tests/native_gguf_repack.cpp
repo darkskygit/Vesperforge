@@ -47,6 +47,72 @@ gguf::Packed load(const std::vector<uint8_t>& bytes, mx::Shape input, Encoding t
     return gguf::repack(fileno(file.get()), 0, input, output, type, head, transform);
 }
 
+void embedding_stream_rows() {
+    constexpr int rows = 7, width = 512;
+    constexpr auto encodings = std::array{
+        Encoding::bf16, Encoding::f16, Encoding::iq4_nl, Encoding::q4_0, Encoding::q4_1,
+        Encoding::q5_0, Encoding::q5_1, Encoding::q8_0, Encoding::q4_k, Encoding::q5_k, Encoding::q6_k,
+    };
+    struct RawTable {
+        std::vector<uint8_t> bytes;
+        size_t row_bytes;
+    };
+    for (const auto encoding : encodings) {
+        const auto format = gguf::layout(encoding);
+        const size_t row_bytes = width / format.columns * format.bytes;
+        RawTable table{std::vector<uint8_t>(rows * row_bytes), row_bytes};
+        for (size_t i = 0; i < table.bytes.size() / format.bytes; ++i) {
+            auto* block = table.bytes.data() + i * format.bytes;
+            for (int j = 0; j < format.bytes; ++j) {
+                block[j] = static_cast<uint8_t>(i * 17 + j * 13 + i / 7);
+            }
+            const auto half = [&](int offset, uint16_t base) {
+                const uint16_t bits = base + i % 127;
+                block[offset] = static_cast<uint8_t>(bits);
+                block[offset + 1] = static_cast<uint8_t>(bits >> 8);
+            };
+            switch (encoding) {
+            case Encoding::bf16: half(0, 0x3c00); break;
+            case Encoding::f16: half(0, 0x2800); break;
+            case Encoding::q6_k: half(208, 0x2800); break;
+            case Encoding::q4_1: case Encoding::q5_1: case Encoding::q4_k: case Encoding::q5_k:
+                half(2, 0x2800);
+                [[fallthrough]];
+            default: half(0, 0x2c00); break;
+            }
+        }
+
+        vf::Weights resident;
+        gguf::insert(resident, "embedding.weight", load(table.bytes, {rows, width}, encoding));
+        vf::glm_mmap_embed::Source stream;
+        stream.stream_tables = &table;
+        stream.stream_lookup = [](const void* context, const uint32_t* ids, size_t count,
+                                  uint8_t* out, uint8_t* scales, uint8_t* biases) {
+            if (scales || biases) return false;
+            const auto& raw = *static_cast<const RawTable*>(context);
+            for (size_t i = 0; i < count; ++i) {
+                std::memcpy(out + i * raw.row_bytes, raw.bytes.data() + ids[i] * raw.row_bytes, raw.row_bytes);
+            }
+            return true;
+        };
+        stream.vocab_size = rows;
+        stream.hidden_size = width;
+        stream.gguf_encoding = static_cast<uint32_t>(encoding);
+        stream.raw_row_bytes = static_cast<int>(row_bytes);
+        stream.raw_decode = &gguf::decode_embedding_rows;
+        const std::array<uint32_t, 1> first{0}, last{rows - 1};
+        const std::array<uint32_t, 5> repeated{rows - 1, 1, 0, rows - 1, 3};
+        for (const std::span<const uint32_t> ids : {
+                std::span<const uint32_t>(first), std::span<const uint32_t>(last),
+                std::span<const uint32_t>(repeated)}) {
+            require(same(resident.embedding(ids, "embedding"), vf::glm_mmap_embed::lookup(stream, ids, rows)),
+                    "streamed GGUF embedding rows at 0 ULP, encoding " +
+                    std::to_string(static_cast<uint32_t>(encoding)) + ", first row " +
+                    std::to_string(ids.front()) + ", count " + std::to_string(ids.size()));
+        }
+    }
+}
+
 unsigned code(const Array& packed, size_t index, unsigned bits) {
     const auto* words = packed.data<uint32_t>();
     const auto offset = index * bits;
@@ -568,7 +634,7 @@ int vf_gguf_load_tensor(void*, int, uint64_t, uint32_t, const int32_t*, size_t,
                         const int32_t*, size_t, const gguf::Transform*, const char*,
                         char*, size_t) noexcept;
 int vf_gguf_cache_save(void*, const char*, char*, size_t) noexcept;
-int vf_gguf_cache_load_open(const char*, bool, void**, char*, size_t) noexcept;
+int vf_gguf_cache_load_open(const char*, bool, bool, void**, char*, size_t) noexcept;
 int vf_gguf_cache_load_step(void*, void*, bool*, uint64_t*, char*, size_t) noexcept;
 void vf_gguf_cache_load_free(void*, bool) noexcept;
 }
@@ -647,7 +713,7 @@ void abi_cache() {
     check(vf_gguf_cache_save(model.get(), cache.path.c_str(), error.data(), error.size()));
     auto second = make_model();
     void* raw_load = nullptr;
-    check(vf_gguf_cache_load_open(cache.path.c_str(), false, &raw_load, error.data(), error.size()));
+    check(vf_gguf_cache_load_open(cache.path.c_str(), false, false, &raw_load, error.data(), error.size()));
     bool done = false;
     const auto release = [&done](void* load) { vf_gguf_cache_load_free(load, done); };
     std::unique_ptr<void, decltype(release)> load(raw_load, release);
@@ -893,22 +959,22 @@ void pinned_fd_aligned_nocache_parity() {
                 "direct read with an unaligned short read returns the exact bytes through the bounce path");
     }
 
-    // A forced uncached reader refuses a descriptor that cannot turn the cache off.
+    // Checkpoint readers reject pipes under both cache policies.
     {
         int pipe_fds[2];
         if (::pipe(pipe_fds) != 0) throw std::runtime_error("could not create pipe");
-        bool threw = false;
-        try {
-            vf::PinnedFdReader forced(pipe_fds[0], "pipe", true);
-        } catch (const std::runtime_error&) {
-            threw = true;
+        bool rejected = true;
+        for (const bool force_nocache : {false, true}) {
+            try {
+                vf::PinnedFdReader reader(pipe_fds[0], "pipe", force_nocache);
+                rejected = false;
+            } catch (const std::runtime_error& error) {
+                rejected &= std::string_view(error.what()) == "pipe is not a regular file";
+            }
         }
-        vf::PinnedFdReader optional(pipe_fds[0], "pipe");
-        const bool optional_cloexec = optional.has_cloexec();
         ::close(pipe_fds[0]);
         ::close(pipe_fds[1]);
-        require(threw && optional.is_open() && optional_cloexec,
-                "forced F_NOCACHE failure throws instead of reading through the cache and sets FD_CLOEXEC");
+        require(rejected, "PinnedFdReader rejects non-regular files with either cache policy");
     }
     require(true, "PinnedFdReader aligned F_NOCACHE bounce parity");
 }
@@ -1271,6 +1337,7 @@ int main(int argc, char**) {
         row_layouts();
         iq4_nl_lookup();
         iq4_nl_dequant_vec4_guards();
+        embedding_stream_rows();
 #ifdef VF_GGUF_TEST_ABI
         abi_cache();
 #endif

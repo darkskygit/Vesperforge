@@ -134,7 +134,8 @@ weights, or use `--no-mtp` for the CLI. The CLI uses `--mtp` to enable NextN in 
 ### Table streaming and memory
 
 GGUF BF16, F16, IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables
-can stream their original rows. `VESPERFORGE_ENGRAM_STREAM=auto` chooses
+can stream their original rows. Untied GGUF token embedding tables support
+the same encodings plus Q4_K, Q5_K and Q6_K. `VESPERFORGE_ENGRAM_STREAM=auto` chooses
 placement using host memory, Metal limits and lane count. `always` (or `1`)
 streams supported tables at load time and `never` (or `0`) keeps them
 resident. A GGUF conversion cache built in streaming mode holds the trunk
@@ -150,7 +151,8 @@ The loader checks the cache against host memory before stream activation.
 Startup checks resident weights plus the new cache. A switch from resident
 tables checks the expected headroom after eviction and releases the tables
 before allocating the cache. GLM embedding streaming keeps its separate
-64 MiB default.
+64 MiB default. Other token embedding caches default to 32 MiB on hosts
+with up to 16 GiB of RAM and 64 MiB on larger hosts.
 
 For PLE models, prompt JSON and the batch summary include `ple_stream`.
 `mode` names the selected policy and `active` marks streaming in use.

@@ -216,6 +216,31 @@ int main() {
         assert(glm_g6::same_bits(res.embedding(sample_arr, "emb"), str.embedding(sample_arr, "emb")));
     }
 
+    {
+        std::vector<uint8_t> bytes(vocabulary * 2);
+        for (int id = 0; id < vocabulary; ++id) {
+            bytes[2 * id] = id;
+            bytes[2 * id + 1] = id + 1;
+        }
+        StreamCtx ctx{bytes.data(), nullptr, nullptr, 2, 0};
+        glm_mmap_embed::Source raw;
+        raw.stream_tables = &ctx;
+        raw.stream_lookup = stream_fn;
+        raw.vocab_size = vocabulary;
+        raw.hidden_size = 2;
+        raw.gguf_encoding = 42;
+        raw.raw_row_bytes = 2;
+        raw.raw_decode = [](const Array& rows, int count, int width, uint32_t encoding) {
+            assert(count == 4 && width == 2 && encoding == 42);
+            assert(rows.shape() == mx::Shape({count, width}));
+            return mx::astype(rows, mx::bfloat16);
+        };
+        const auto result = glm_mmap_embed::lookup(raw, sample_ids, vocabulary);
+        const std::array<uint8_t, 10> expected{0, 1, 17, 18, 66, 67, 17, 18, 3, 4};
+        assert(glm_g6::same_bits(result,
+            mx::astype(Array(expected.data(), {5, 2}, mx::uint8), mx::bfloat16)));
+    }
+
     // Callback failure throws std::runtime_error.
     {
         auto fail_fn = [](const void*, const uint32_t*, size_t, uint8_t*, uint8_t*, uint8_t*) -> bool {

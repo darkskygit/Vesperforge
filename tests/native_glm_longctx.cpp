@@ -329,9 +329,10 @@ void bench_embed() {
         scales[i] = 0x3c00u + (rng() & 0xffu);  // small positive BF16
         biases[i] = 0xbc00u + (rng() & 0xffu);
     }
-    vf::glm_mmap_embed::Source source{reinterpret_cast<const uint8_t*>(weight.data()),
-                                      reinterpret_cast<const uint8_t*>(scales.data()),
-                                      reinterpret_cast<const uint8_t*>(biases.data())};
+    vf::glm_mmap_embed::Source source;
+    source.weight = reinterpret_cast<const uint8_t*>(weight.data());
+    source.scales = reinterpret_cast<const uint8_t*>(scales.data());
+    source.biases = reinterpret_cast<const uint8_t*>(biases.data());
     const Array w(weight.begin(), {vocabulary, packed}, mx::uint32);
     const auto s = mx::view(Array(scales.begin(), {vocabulary, groups}, mx::uint16), mx::bfloat16);
     const auto b = mx::view(Array(biases.begin(), {vocabulary, groups}, mx::uint16), mx::bfloat16);

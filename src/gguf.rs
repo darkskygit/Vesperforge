@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     deepseek41_loader::PinnedShard,
-    engram_stream::{EngramStreamBuilder, EngramStreamEngine, StreamableTableBytes, TensorRange},
+    engram_stream::{EngramStreamBuilder, EngramStreamEngine, FilePool, StreamEmbed, StreamableTableBytes, TensorRange},
     ple::{self, Layout},
     text::TextError,
 };
 
+const EMBED_TENSOR: &str = "token_embd.weight";
 const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 
 pub fn is_gguf(path: &Path) -> bool {
@@ -713,7 +714,7 @@ impl Checkpoint {
             let name = tensor.name.as_str();
             let shared = matches!(
                 name,
-                "token_embd.weight" | "output.weight" | "output_norm.weight"
+                EMBED_TENSOR | "output.weight" | "output_norm.weight"
             );
             if !names.insert(name) || (!shared && main_shapes.contains_key(name)) {
                 return Err(TextError::other(format!(
@@ -722,7 +723,7 @@ impl Checkpoint {
             }
             if shared {
                 let main_shape = match main_shapes.get(name) {
-                    None if name == "output.weight" => main_shapes.get("token_embd.weight"),
+                    None if name == "output.weight" => main_shapes.get(EMBED_TENSOR),
                     shape => shape,
                 }
                 .ok_or_else(|| {
@@ -1351,11 +1352,56 @@ impl Checkpoint {
         }))
     }
 
+    pub(crate) fn streamable_embed(&self) -> Option<StreamableEmbed<'_>> {
+        if !self.has("output.weight") {
+            return None;
+        }
+        let (shard, tensor) = self.shards.iter().find_map(|shard| {
+            shard.tensors.iter().find(|tensor| tensor.name == EMBED_TENSOR)
+                .map(|tensor| (shard, tensor))
+        })?;
+        let [rows, width] = tensor.dims.as_slice() else {
+            return None;
+        };
+        let (cols, bytes) = tensor.encoding.block();
+        if *rows <= 0 || *width <= 0 || !(*width as u64).is_multiple_of(cols)
+            || matches!(tensor.encoding, Encoding::Mxfp4 | Encoding::F32 | Encoding::I32)
+        {
+            return None;
+        }
+        let row_bytes = i32::try_from((*width as u64 / cols) * bytes).ok()? as usize;
+        Some(StreamableEmbed { shard, tensor, rows: *rows as usize, width: *width as usize, row_bytes })
+    }
+
+    pub(crate) fn streamable_table_breakdown(
+        &self,
+    ) -> Result<(StreamableTableBytes, StreamableTableBytes), TextError> {
+        Ok((
+            self.streamable_ple()?.map_or_else(StreamableTableBytes::default, |ple| ple.bytes()),
+            self.streamable_embed().map_or_else(StreamableTableBytes::default, |embed| embed.bytes()),
+        ))
+    }
+
     pub(crate) fn streamable_table_bytes(&self) -> StreamableTableBytes {
-        self.streamable_ple()
-            .ok()
-            .flatten()
-            .map_or(StreamableTableBytes::default(), |ple| ple.bytes())
+        let (ple, embed) = self.streamable_table_breakdown().unwrap_or_default();
+        StreamableTableBytes {
+            disk: ple.disk.saturating_add(embed.disk),
+            resident: ple.resident.saturating_add(embed.resident),
+        }
+    }
+}
+
+pub(crate) struct StreamableEmbed<'a> {
+    shard: &'a Shard,
+    tensor: &'a Tensor,
+    rows: usize,
+    width: usize,
+    row_bytes: usize,
+}
+
+impl StreamableEmbed<'_> {
+    fn bytes(&self) -> StreamableTableBytes {
+        StreamableTableBytes { disk: self.tensor.bytes, resident: self.tensor.resident_bytes() }
     }
 }
 
@@ -1499,7 +1545,7 @@ impl Checkpoint {
             && tensor.encoding == Encoding::Iq4Nl
             && !matches!(
                 tensor.name.as_str(),
-                "token_embd.weight" | PLE_TENSOR
+                EMBED_TENSOR | PLE_TENSOR
             )
         {
             return Err(TextError::other(format!(
@@ -1530,7 +1576,7 @@ impl Checkpoint {
             "language_model.lm_head.weight"
         };
         let mut root = match tensor.name.as_str() {
-            "token_embd.weight" => {
+            EMBED_TENSOR => {
                 vec![Import::new(format!("{trunk}.embed_tokens.weight"), tensor)]
             }
             "output.weight" => vec![Import::new(head, tensor)],
@@ -2000,7 +2046,8 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vf_gguf_cache_load_open(
-        path: *const c_char, skip_ple: bool, output: *mut *mut c_void, error: *mut c_char, capacity: usize,
+        path: *const c_char, skip_ple: bool, skip_embed: bool, output: *mut *mut c_void,
+        error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_gguf_cache_load_step(
         model: *mut c_void, handle: *mut c_void, done: *mut bool, bytes: *mut u64,
@@ -2053,6 +2100,26 @@ impl Checkpoint {
         Ok(builder.finish().map(|engine| (engine, bytes)))
     }
 
+    pub(crate) fn prepare_embed_stream(
+        &self, cache_bytes: usize,
+    ) -> Result<Option<Box<StreamEmbed>>, TextError> {
+        let Some(embed) = self.streamable_embed() else {
+            return Ok(None);
+        };
+        let pin = &embed.shard.pin;
+        let mut files = FilePool::default();
+        let file = usize::try_from(pin.identity.size)
+            .map_err(|_| invalid("GGUF shard is too large"))
+            .and_then(|len| files.open(pin, len))
+            .map_err(|err| TextError::other(format!("open GGUF embedding table: {err}")))?;
+        let range = TensorRange {
+            file, start: embed.tensor.offset as usize, row_bytes: embed.row_bytes, rows: embed.rows,
+        };
+        Ok(Some(StreamEmbed::new_gguf(
+            files, embed.tensor.encoding, embed.width, range, embed.bytes().resident, cache_bytes,
+        )))
+    }
+
     #[cfg(test)]
     pub(crate) fn load_weights(
         &self,
@@ -2060,7 +2127,7 @@ impl Checkpoint {
         mtp: bool,
         stream_ple: bool,
     ) -> Result<(), TextError> {
-        crate::text::finish_steps(self.load_weight_steps(model, mtp, stream_ple))
+        crate::text::finish_steps(self.load_weight_steps(model, mtp, stream_ple, false))
     }
 
     pub(crate) async fn load_weight_steps(
@@ -2068,6 +2135,7 @@ impl Checkpoint {
         model: *mut c_void,
         mtp: bool,
         stream_ple: bool,
+        stream_embed: bool,
     ) -> Result<(), TextError> {
         use crate::text::{LOAD_TENSORS_PER_STEP, native_call, yield_load_step};
         let layers = self.trunk_layers()?;
@@ -2102,7 +2170,9 @@ impl Checkpoint {
             for batch in shard.tensors.chunks(LOAD_TENSORS_PER_STEP) {
                 crate::signal::check().map_err(|_| TextError::interrupted())?;
                 for tensor in batch {
-                    if stream_ple && tensor.name == PLE_TENSOR {
+                    if (stream_ple && tensor.name == PLE_TENSOR)
+                        || (stream_embed && tensor.name == EMBED_TENSOR)
+                    {
                         continue;
                     }
                     for spec in self.import_specs(tensor, layers, mtp)? {
@@ -2303,6 +2373,7 @@ pub(crate) async fn load_cache_steps(
     model: *mut c_void,
     path: &Path,
     skip_ple: bool,
+    skip_embed: bool,
 ) -> Result<(), CacheLoadError> {
     use crate::text::{record_loaded_bytes, yield_load_step};
 
@@ -2320,7 +2391,7 @@ pub(crate) async fn load_cache_steps(
     let path = cache_filename(path).map_err(CacheLoadError::Fatal)?;
     let mut handle = std::ptr::null_mut();
     cache_load_call(|error, cap| unsafe {
-        vf_gguf_cache_load_open(path.as_ptr(), skip_ple, &mut handle, error, cap)
+        vf_gguf_cache_load_open(path.as_ptr(), skip_ple, skip_embed, &mut handle, error, cap)
     })?;
     let mut load = CacheLoad { handle, done: false };
     loop {
@@ -3101,6 +3172,31 @@ mod tests {
     }
 
     #[test]
+    fn gguf_embedding_stream_falls_back_for_tied_or_ineligible_layouts() {
+        let fixture = mtp_tests::Fixture::new();
+        let pin = PinnedShard::open(&fixture.main).unwrap();
+        for (encoding, width, untied) in [
+            (Encoding::Bf16, 256, false),
+            (Encoding::Mxfp4, 256, true),
+            (Encoding::F32, 256, true),
+            (Encoding::I32, 256, true),
+            (Encoding::Q4K, 128, true),
+        ] {
+            let mut cp = mock_checkpoint("qwen35");
+            let mut tensors = vec![Tensor {
+                encoding,
+                ..mock_tensor(EMBED_TENSOR, &[2, width])
+            }];
+            if untied {
+                tensors.push(mock_tensor("output.weight", &[2, width]));
+            }
+            cp.shards.push(Shard { pin: pin.clone(), tensors, data_offset: 0 });
+            assert!(cp.prepare_embed_stream(1024).unwrap().is_none(), "{encoding:?}");
+            assert_eq!(cp.streamable_table_bytes(), StreamableTableBytes::default());
+        }
+    }
+
+    #[test]
     fn streamable_ple_checks_layout_and_tracks_disk_vs_resident() {
         let path = std::env::temp_dir().join(format!("vf-gguf-ple-policy-{}", std::process::id()));
         let max_bytes = 256 * 320usize;
@@ -3319,13 +3415,13 @@ mod tests {
         file.extend([0; 130]);
         fs::write(&staged_path, file).unwrap();
         let staged_model = new_model();
-        let mut load = Box::pin(load_cache_steps(staged_model, &staged_path, false));
+        let mut load = Box::pin(load_cache_steps(staged_model, &staged_path, false, false));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::future::Future::poll(load.as_mut(), &mut context).is_pending());
         assert_eq!(unsafe { vf_text_model_weight_bytes(staged_model) }, 0);
         drop(load);
         assert_eq!(unsafe { vf_text_model_weight_bytes(staged_model) }, 0);
-        crate::text::finish_steps(load_cache_steps(staged_model, &staged_path, false)).unwrap();
+        crate::text::finish_steps(load_cache_steps(staged_model, &staged_path, false, false)).unwrap();
         assert_eq!(unsafe { vf_text_model_weight_bytes(staged_model) }, 130);
         unsafe { vf_text_model_free(staged_model) };
 
@@ -3406,7 +3502,7 @@ mod tests {
             unsafe { vf_text_model_free(m) };
 
             let cached_m = new_model();
-            crate::text::finish_steps(load_cache_steps(cached_m, &cache_file, false)).unwrap();
+            crate::text::finish_steps(load_cache_steps(cached_m, &cache_file, false, false)).unwrap();
             let cached_nbytes = unsafe { vf_text_model_weight_bytes(cached_m) };
             assert_eq!(cached_nbytes, want, "cached native nbytes mismatch for mtp={mtp}");
             unsafe { vf_text_model_free(cached_m) };

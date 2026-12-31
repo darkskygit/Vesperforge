@@ -8760,6 +8760,7 @@ void vf_glm_set_stream_embedding(void* handle, const void* stream_tables,
 void vf_text_set_stream_embedding(void* handle, const char* prefix,
                                   int vocab_size, int hidden_size,
                                   int bits, int group_size, bool f16_data,
+                                  uint32_t gguf_encoding, int raw_row_bytes,
                                   const void* stream_tables,
                                   vf::glm_mmap_embed::StreamLookup stream_lookup,
                                   bool active) noexcept {
@@ -8773,6 +8774,9 @@ void vf_text_set_stream_embedding(void* handle, const char* prefix,
     src.bits = bits;
     src.group_size = group_size;
     src.f16_data = f16_data;
+    src.gguf_encoding = gguf_encoding;
+    src.raw_row_bytes = raw_row_bytes;
+    src.raw_decode = gguf_encoding == UINT32_MAX ? nullptr : &vf::gguf::decode_embedding_rows;
     m.weights.streamed_embed_standby = src;
     if (active) {
         m.weights.streamed_embed = std::move(src);
@@ -8814,7 +8818,7 @@ uint64_t vf_text_resident_table_bytes(const void* handle) noexcept {
             total += static_cast<uint64_t>(it->second.nbytes());
         }
     };
-    if (model.glm) {
+    if (model.glm && (model.glm_embedding_standby || model.weights.streamed_embed_standby)) {
         const auto base = std::string(vf::glm53::trunk) + "embed_tokens";
         for (const char* comp : {".weight", ".scales", ".biases"}) {
             add_if_present(base + comp);
@@ -8903,6 +8907,9 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
             for (const char* comp : {".weight", ".scales", ".biases"}) {
                 erase_if_present(base + comp);
             }
+            model.weights.iq4_nl.erase(base);
+            model.weights.overrides.erase(base);
+            model.weights.modes.erase(base);
         }
         if (evicted_bytes) {
             *evicted_bytes = freed;
@@ -9715,10 +9722,10 @@ int vf_gguf_load_i64(void* handle, const char* name, const int64_t* values,
     });
 }
 
-int vf_gguf_cache_load_open(const char* path, bool skip_ple, void** output, char* error,
-                            size_t capacity) noexcept {
+int vf_gguf_cache_load_open(const char* path, bool skip_ple, bool skip_embed,
+                            void** output, char* error, size_t capacity) noexcept {
     return vf::call_cache_load(error, capacity, [&] {
-        *output = new vf::gguf::CacheLoad(path, skip_ple);
+        *output = new vf::gguf::CacheLoad(path, skip_ple, skip_embed);
     });
 }
 
@@ -10029,9 +10036,14 @@ static int check_text_model(void* handle, bool prepare_head, char* error, size_t
             [](const auto& entry) { return entry.first.ends_with(".fast.weight"); });
         if (model.glm) {
             const auto prefix = std::string(vf::glm53::trunk);
-            if (!model.glm_embedding) {
-                vf::check_projection(weights, prefix + "embed_tokens", vf::glm53::hidden,
-                                     vf::glm53::vocabulary, 0, true);
+            const auto embed = prefix + "embed_tokens";
+            if (weights.has_streamed_embedding(embed)) {
+                if (weights.streamed_embed.vocab_size != vf::glm53::vocabulary ||
+                    weights.streamed_embed.hidden_size != vf::glm53::hidden) {
+                    throw std::runtime_error("streamed embedding shape does not match model geometry");
+                }
+            } else if (!model.glm_embedding) {
+                vf::check_projection(weights, embed, vf::glm53::hidden, vf::glm53::vocabulary, 0, true);
             }
             vf::check_projection(weights, "lm_head", vf::glm53::hidden, vf::glm53::vocabulary);
             vf::check_shape(weights, prefix + "norm.weight", {vf::glm53::hidden});

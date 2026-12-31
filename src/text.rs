@@ -1426,6 +1426,19 @@ fn dflash2_batch_plan(mut plans: impl Iterator<Item = Plan>) -> Plan {
     if plans.all(|other| other == plan) { plan } else { Plan::EXACT }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct GgufTestMemory {
+    host: u64,
+    limits: [u64; 4],
+    cache_bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static GGUF_TEST_MEMORY: std::cell::Cell<Option<GgufTestMemory>> = const { std::cell::Cell::new(None) };
+}
+
 impl TextModel {
     /// Load the indexed MLX safetensors checkpoint and its affine quantization settings.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, TextError> {
@@ -3340,46 +3353,76 @@ impl TextModel {
         unsafe { vf_text_model_set_routing(model, &self.routing) };
         let total_weight_bytes = checkpoint.resident_bytes_for(self.mtp)?;
         let table = checkpoint.ple_tensor();
-        let streamable = checkpoint.streamable_ple()?.map(|ple| ple.bytes()).unwrap_or_default();
-        let limits = crate::bench_memory::wired_limits();
-        let host = host_memory_bytes().unwrap_or(0);
-        let wired = crate::governor::current_wired_limit();
+        let (ple_bytes, embed_bytes) = if self.stream_mode == StreamMode::Never {
+            Default::default()
+        } else {
+            checkpoint.streamable_table_breakdown()?
+        };
+        let streamable = ple_bytes.resident.saturating_add(embed_bytes.resident);
+        let memory = || (
+            crate::bench_memory::wired_limits(),
+            host_memory_bytes().unwrap_or(0),
+            crate::governor::current_wired_limit(),
+        );
+        #[cfg(not(test))]
+        let (limits, host, wired) = memory();
+        #[cfg(test)]
+        let (limits, host, wired) = GGUF_TEST_MEMORY.with(|fixture| {
+            fixture.get().map_or_else(memory, |m| (Some(m.limits), m.host, m.limits[0]))
+        });
         let expected = load_policy::resident_after_streaming(
-            total_weight_bytes, streamable.resident, self.stream_mode, self.streams, limits,
+            total_weight_bytes, streamable, self.stream_mode, self.streams, limits,
             model_limit.unwrap_or(wired),
         );
         let stream_at_load = expected < total_weight_bytes;
         if let Some(tensor) = table {
             let repacked = tensor.ple_resident_bytes();
             self.ple_table_meta = record_ple_load(
-                self.stream_mode, repacked, tensor.bytes, streamable.resident, total_weight_bytes,
-                stream_at_load, tensor.encoding.name(),
+                self.stream_mode, repacked, tensor.bytes, ple_bytes.resident, total_weight_bytes,
+                stream_at_load && ple_bytes.resident > 0, tensor.encoding.name(),
             );
         }
-        let standby = if streamable.resident > 0 && self.stream_mode != StreamMode::Never {
-            checkpoint.prepare_ple_stream()?
+        let ple_standby = if ple_bytes.resident > 0 { checkpoint.prepare_ple_stream()? } else { None };
+        if let Some((engine, _)) = &ple_standby {
+            let cache_limit = load_policy::ple_cache_limit_bytes(
+                host, wired, total_weight_bytes.saturating_sub(streamable),
+            );
+            #[cfg(test)]
+            let cache_limit = GGUF_TEST_MEMORY.with(|fixture| fixture.get().map_or(cache_limit, |m| m.cache_bytes));
+            engine.set_cache_limit(cache_limit);
+        }
+        let embed_cache_limit = if checkpoint.is_glm() {
+            load_policy::glm_cache_limit_bytes()
+        } else {
+            engram_stream::embed_cache_limit_for_host(host)
+        };
+        #[cfg(test)]
+        let embed_cache_limit = GGUF_TEST_MEMORY.with(|fixture| fixture.get().map_or(embed_cache_limit, |m| m.cache_bytes));
+        let embed_standby = if embed_bytes.resident > 0 {
+            checkpoint.prepare_embed_stream(embed_cache_limit)?
         } else {
             None
         };
-        if let Some((engine, ple_bytes)) = &standby {
-            engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
-                host, wired, total_weight_bytes.saturating_sub(ple_bytes.resident),
-            ));
-        }
-        let cache_limit = standby.as_ref().map_or(0, |(engine, _)| engine.cache_limit() as u64);
+        let stream_ple = stream_at_load && ple_standby.is_some();
+        let stream_embed = stream_at_load && embed_standby.is_some();
+        let cache_limit = ple_standby.as_ref().map_or(0, |(engine, _)| engine.cache_limit() as u64)
+            .saturating_add(embed_standby.as_deref().map_or(0, |table| table.cache_limit() as u64));
         check_startup_weights(expected, if stream_at_load { cache_limit } else { 0 }, host, limits, model_limit)?;
 
         let full_cache = match dir {
             Some(dir) => Some(checkpoint.cache_path_steps(dir, self.mtp).await?),
             None => None,
         };
+        let stream_cache = full_cache.as_ref().map(|path| path.with_extension(
+            if stream_embed { "stream-v2.safetensors" } else { "stream.safetensors" },
+        ));
         let mut hit_cache: Option<PathBuf> = None;
         if let Some(full_cache) = full_cache.as_deref() {
-            let stream_cache = stream_at_load.then(|| full_cache.with_extension("stream.safetensors"));
-            for path in std::iter::once(full_cache).chain(stream_cache.as_deref()) {
+            let streamed = stream_cache.as_deref().filter(|_| stream_at_load);
+            for path in std::iter::once(full_cache).chain(streamed) {
                 if path.is_file() {
                     yield_load_step().await;
-                    match gguf::load_cache_steps(model, path, stream_at_load).await {
+                    match gguf::load_cache_steps(model, path, stream_ple, stream_embed).await {
                         Ok(()) => {
                             hit_cache = Some(path.to_path_buf());
                         }
@@ -3406,17 +3449,27 @@ impl TextModel {
         }
         if hit_cache.is_none() {
             checkpoint
-                .load_weight_steps(model, self.mtp, stream_at_load)
+                .load_weight_steps(model, self.mtp, stream_ple, stream_embed)
                 .await?;
         }
         self.loaded_weight_bytes = total_weight_bytes;
-        if let Some((engine, ple_bytes)) = standby {
-            if stream_at_load {
+        if let Some((engine, _)) = ple_standby {
+            if stream_ple {
                 self.streamed_table_bytes = ple_bytes.resident;
                 engine.activate();
             }
-            self.set_engram_stream(engine, stream_at_load);
-            self.has_standby_tables = !stream_at_load;
+            self.set_engram_stream(engine, stream_ple);
+            self.has_standby_tables = !stream_ple;
+        }
+        let embed_prefix = if checkpoint.is_glm() { "model.language_model.embed_tokens" } else { TEXT_EMBED_PREFIX };
+        if let Some(table) = embed_standby {
+            if stream_embed {
+                self.streamed_table_bytes = self.streamed_table_bytes.saturating_add(embed_bytes.resident);
+                table.activate();
+            }
+            self.set_text_embed_source(embed_prefix, &table, stream_embed)?;
+            self.text_embedding = Some(table);
+            self.has_standby_tables |= !stream_embed;
         }
         self.resident_tables_evicted
             .store(!self.has_standby_tables, Ordering::Release);
@@ -3436,8 +3489,11 @@ impl TextModel {
                     let _ = fs::remove_file(&bad_cache);
                     loaded = false;
                     checkpoint
-                        .load_weight_steps(model, self.mtp, stream_at_load)
+                        .load_weight_steps(model, self.mtp, stream_ple, stream_embed)
                         .await?;
+                    if let Some(table) = self.text_embedding.as_deref() {
+                        self.set_text_embed_source(embed_prefix, table, stream_embed)?;
+                    }
                     self.apply_flash_draft_head_policy();
                     native_call(|err, cap| unsafe { vf_text_model_check_gguf(model, err, cap) })?;
                 } else {
@@ -3447,16 +3503,16 @@ impl TextModel {
         }
         let source = Arc::new(source);
         if !loaded
-            && let (Some(dir), Some(full_cache)) = (dir, full_cache)
+            && let (Some(dir), Some(full_cache), Some(stream_cache)) = (dir, full_cache, stream_cache)
             && checkpoint.cache_path_steps(dir, self.mtp).await? == full_cache
         {
             // A shard written after its header was read must not reach the persistent cache.
-            let stream_cache = full_cache.with_extension("stream.safetensors");
             let path = if stream_at_load { &stream_cache } else { &full_cache };
             let source_check = source.clone();
             gguf::save_cache_steps(model, path, move || verify_unchanged(&source_check)).await?;
             if !stream_at_load {
                 let _ = fs::remove_file(&stream_cache);
+                let _ = fs::remove_file(full_cache.with_extension("stream-v2.safetensors"));
             }
         }
         verify_unchanged(&source)?;
@@ -3932,24 +3988,30 @@ impl TextModel {
             self.has_standby_tables = true;
             None
         };
-        let prefix = cstring(spec.prefix.as_bytes())?;
-        let (bits, group_size, f16_data) = match loaded.table.encoding() {
-            EmbedEncoding::Dense { f16 } => (0, 0, f16),
+        self.set_text_embed_source(spec.prefix, &loaded.table, stream_at_load)?;
+        self.text_embedding = Some(loaded.table);
+        Ok(strip)
+    }
+
+    fn set_text_embed_source(&self, prefix: &str, table: &StreamEmbed, active: bool) -> Result<(), TextError> {
+        let prefix = cstring(prefix.as_bytes())?;
+        let (bits, group_size, f16_data, encoding, row_bytes) = match table.encoding() {
+            EmbedEncoding::Dense { f16 } => (0, 0, f16, u32::MAX, 0),
             EmbedEncoding::Affine { group_size, bits, f16_scales } => {
-                (bits as i32, group_size as i32, f16_scales)
+                (bits as i32, group_size as i32, f16_scales, u32::MAX, 0)
             }
+            EmbedEncoding::Gguf { encoding, row_bytes } => (0, 0, false, encoding as u32, row_bytes as i32),
         };
         // SAFETY: The boxed StreamEmbed stays pinned until after vf_text_model_free in Drop.
         unsafe {
             vf_text_set_stream_embedding(
                 self.native.as_ptr(), prefix.as_ptr(),
-                loaded.table.vocab_size() as i32, loaded.table.hidden_size() as i32,
-                bits, group_size, f16_data,
-                (&*loaded.table as *const StreamEmbed).cast(), StreamEmbed::lookup_fn(), stream_at_load,
+                table.vocab_size() as i32, table.hidden_size() as i32,
+                bits, group_size, f16_data, encoding, row_bytes,
+                (table as *const StreamEmbed).cast(), StreamEmbed::lookup_fn(), active,
             );
         }
-        self.text_embedding = Some(loaded.table);
-        Ok(strip)
+        Ok(())
     }
 
     pub fn ple_stream_summary(&self) -> Option<PleStreamSummary> {
@@ -4196,10 +4258,18 @@ impl TextModel {
             )
             .saturating_add(self.glm_embedding.as_deref().map_or(0, GlmStreamEmbed::table_bytes))
             .saturating_add(self.text_embedding.as_deref().map_or(0, StreamEmbed::table_bytes));
-            let available = crate::bench_memory::live_memory_pressure().map(|(reclaimable, _)| reclaimable);
+            let pressure = || (
+                host_memory_bytes().unwrap_or(0),
+                crate::bench_memory::live_memory_pressure().map(|(reclaimable, _)| reclaimable),
+            );
+            #[cfg(not(test))]
+            let (host, available) = pressure();
+            #[cfg(test)]
+            let (host, available) = GGUF_TEST_MEMORY.with(|fixture| {
+                fixture.get().map_or_else(pressure, |m| (m.host, Some(m.limits[1])))
+            });
             check_standby_stream_cache_fits_host(
-                self.loaded_weight_bytes, evictable_bytes, cache_limit as u64,
-                host_memory_bytes().unwrap_or(0), available,
+                self.loaded_weight_bytes, evictable_bytes, cache_limit as u64, host, available,
             )?;
         }
         if self.resident_tables_evicted.swap(true, Ordering::AcqRel) {
@@ -9029,7 +9099,7 @@ pub(crate) fn weight_stream_plan(
         let mtp = resolves_mtp(path, &checkpoint.config()?, load, Some(checkpoint));
         return Ok((
             checkpoint.resident_bytes_for(mtp)?,
-            checkpoint.streamable_table_bytes().resident,
+            if mode == StreamMode::Never { 0 } else { checkpoint.streamable_table_bytes().resident },
             mode,
         ));
     }
@@ -9056,9 +9126,9 @@ fn record_ple_load(
     }
     if !quant_convert::is_quiet() {
         let (decision, reason) = match (mode, active, streamable) {
+            (StreamMode::Never, _, _) => ("resident", "mode never"),
             (_, _, 0) => ("resident", "streaming unsupported"),
             (StreamMode::Always, true, _) => ("streaming", "mode always"),
-            (StreamMode::Never, _, _) => ("resident", "mode never"),
             (_, true, _) => ("streaming", "insufficient memory headroom"),
             _ => ("resident", "sufficient memory headroom"),
         };
@@ -9187,7 +9257,13 @@ fn streamable_table_breakdown(path: &Path, mode: StreamMode) -> (u64, u64, u64) 
         return (0, 0, 0);
     }
     if gguf::is_gguf(path) {
-        return (gguf::Checkpoint::open(path).map_or(0, |c| c.streamable_table_bytes().resident), 0, 0);
+        let Ok(checkpoint) = gguf::Checkpoint::open(path) else { return (0, 0, 0); };
+        let (ple, embed) = checkpoint.streamable_table_breakdown().unwrap_or_default();
+        return if checkpoint.is_glm() {
+            (0, embed.resident, 0)
+        } else {
+            (ple.resident, 0, embed.resident)
+        };
     }
     let Ok(raw) = read_json::<serde_json::Value>(&path.join("config.json")) else { return (0, 0, 0); };
     let Ok(quant) = Quantization::from_config(&raw) else { return (0, 0, 0); };
@@ -10379,6 +10455,8 @@ unsafe extern "C" {
         bits: c_int,
         group_size: c_int,
         f16_data: bool,
+        gguf_encoding: u32,
+        raw_row_bytes: c_int,
         stream_tables: *const c_void,
         stream_lookup: engram_stream::GlmStreamLookup,
         active: bool,
@@ -15599,6 +15677,13 @@ mod tests {
             return;
         }
         use crate::bench_memory::Memory;
+        let ample_memory = GgufTestMemory {
+            host: 16 << 30,
+            limits: [12 << 30, 12 << 30, 1, 0],
+            cache_bytes: 1 << 20,
+        };
+        let tight_memory = GgufTestMemory { limits: [12 << 30, 128 << 20, 2, 0], ..ample_memory };
+        GGUF_TEST_MEMORY.set(Some(ample_memory));
 
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
@@ -15674,7 +15759,7 @@ mod tests {
         }
 
         let gguf_path = dir.join("stream-test.gguf");
-        {
+        let write_checkpoint = |path: &Path, encoding: u32, embedding: &[u8], include_ple: bool, split: Option<u32>| {
             let mut bytes = b"GGUF".to_vec();
             let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
             let push_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
@@ -15702,18 +15787,30 @@ mod tests {
                 }
             };
 
-            let tensors: Vec<(&str, &[u64], u32, &[u8])> = vec![
-                ("token_embd.weight", &[HIDDEN as u64, VOCAB as u64], 2, &embd_q4),
+            let mut tensors: Vec<(&str, &[u64], u32, &[u8])> = vec![
+                ("token_embd.weight", &[HIDDEN as u64, VOCAB as u64], encoding, embedding),
                 ("output_hc_norm.weight", &[HC_WIDTH as u64], 30, &hc_norm),
                 ("output_hc_down.weight", &[HC_WIDTH as u64, HC_LOWRANK as u64], 30, &hc_down),
                 ("output_hc_up.weight", &[HC_LOWRANK as u64, HC_WIDTH as u64], 30, &hc_up),
                 ("output.weight", &[HIDDEN as u64, VOCAB as u64], 14, &out_q6k),
-                ("per_layer_token_embd.weight", &[PLE_WIDTH as u64, PLE_ROWS as u64], 20, &ple_iq4),
             ];
+            if include_ple {
+                tensors.push(("per_layer_token_embd.weight", &[PLE_WIDTH as u64, PLE_ROWS as u64], 20, &ple_iq4));
+            }
 
+            if split == Some(1) {
+                tensors.retain(|(name, ..)| *name == "per_layer_token_embd.weight");
+            }
             push_u32(&mut bytes, 3);
             push_u64(&mut bytes, tensors.len() as u64);
-            push_u64(&mut bytes, 9);
+            push_u64(&mut bytes, if split.is_some() { 11 } else { 9 });
+            if let Some(index) = split {
+                for (key, value) in [("split.no", index), ("split.count", 2)] {
+                    push_str(&mut bytes, key);
+                    push_u32(&mut bytes, 4);
+                    push_u32(&mut bytes, value);
+                }
+            }
 
             push_str(&mut bytes, "general.architecture");
             push_u32(&mut bytes, 8);
@@ -15753,9 +15850,9 @@ mod tests {
                 bytes.extend_from_slice(data);
                 bytes.resize(bytes.len().next_multiple_of(32), 0);
             }
-            fs::write(&gguf_path, bytes).unwrap();
-        }
-        drop(ple_iq4);
+            fs::write(path, bytes).unwrap();
+        };
+        write_checkpoint(&gguf_path, 2, &embd_q4, true, None);
 
         let make_shell = |stream_mode: StreamMode| -> TextModel {
             let mut native = std::ptr::null_mut();
@@ -15850,11 +15947,17 @@ mod tests {
             (next_token, logits.into_iter().map(f32::to_bits).collect())
         };
 
+        let cache_header = |path: &Path| -> serde_json::Value {
+            use std::io::Read as _;
+            let mut file = fs::File::open(path).unwrap();
+            let mut length = [0; 8];
+            file.read_exact(&mut length).unwrap();
+            let mut header = vec![0; u64::from_le_bytes(length) as usize];
+            file.read_exact(&mut header).unwrap();
+            serde_json::from_slice(&header).unwrap()
+        };
         let count_ple_shards = |path: &Path| -> usize {
-            let raw = fs::read(path).unwrap();
-            let header_len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
-            let header: serde_json::Value = serde_json::from_slice(&raw[8..8 + header_len]).unwrap();
-            header
+            cache_header(path)
                 .as_object()
                 .unwrap()
                 .keys()
@@ -15870,9 +15973,12 @@ mod tests {
         };
 
         let cp = gguf::Checkpoint::open(&gguf_path).unwrap();
-        assert_eq!(cp.streamable_table_bytes().resident, PLE_BYTES);
+        let embed_bytes = (VOCAB * HIDDEN / 32 * 20) as u64;
+        let both_bytes = PLE_BYTES + embed_bytes;
+        assert_eq!(cp.streamable_table_bytes().resident, both_bytes);
         let full_cache = cp.cache_path(&cache_dir, false).unwrap();
-        let stream_cache = full_cache.with_extension("stream.safetensors");
+        let stream_cache = full_cache.with_extension("stream-v2.safetensors");
+        let legacy_cache = full_cache.with_extension("stream.safetensors");
 
         // 1. Populate only the full GGUF cache containing all 128 PLE shards.
         reset_mlx();
@@ -15895,15 +16001,10 @@ mod tests {
         assert_eq!(summary.resident_table_bytes, PLE_BYTES);
         assert_eq!(summary.streamed_table_bytes, 0);
         assert_eq!(summary.cache_allocated_bytes, 0);
+        assert!(cache_header(&full_cache).get("language_model.model.embed_tokens.weight").is_some());
+        let (direct_token, direct_logits) = eval_backbone_logits(&full_model);
         drop(full_model);
-
-        // 2. Direct streaming import baseline without any cache directory.
-        let direct_model = make_shell(StreamMode::Always);
-        cp.load_weights(direct_model.native.as_ptr(), false, true).unwrap();
-        let direct_weight_bytes = unsafe { vf_text_model_weight_bytes(direct_model.native.as_ptr()) };
-        assert_eq!(full_weight_bytes - direct_weight_bytes, PLE_BYTES);
-        let (direct_token, direct_logits) = eval_backbone_logits(&direct_model);
-        drop(direct_model);
+        let direct_weight_bytes = full_weight_bytes - both_bytes;
 
         use std::os::unix::fs::MetadataExt;
         let load = |mode| {
@@ -15925,7 +16026,7 @@ mod tests {
             assert!(summary.cache_allocated_bytes <= summary.cache_limit_bytes);
             assert!(peak < PLE_BYTES / 2, "stream load peak {peak} vs PLE {PLE_BYTES}");
             assert_eq!(unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) }, direct_weight_bytes);
-            assert_eq!(model.streamed_table_bytes, PLE_BYTES);
+            assert_eq!(model.streamed_table_bytes, both_bytes);
             assert_eq!(model.loaded_weight_bytes, full_weight_bytes);
             let (token, logits) = eval_backbone_logits(model);
             assert_eq!(token, direct_token);
@@ -15938,10 +16039,15 @@ mod tests {
         drop(full_hit);
         fs::remove_file(&full_cache).unwrap();
 
+        fs::write(&legacy_cache, b"unused legacy streaming cache").unwrap();
         let (stream_miss, stream_miss_peak) = load(StreamMode::Always);
         assert!(!full_cache.exists(), "streaming cache miss published a full cache");
+        assert_eq!(fs::read(&legacy_cache).unwrap(), b"unused legacy streaming cache");
         let stream_inode = fs::metadata(&stream_cache).unwrap().ino();
         assert_eq!(count_ple_shards(&stream_cache), 0);
+        let header = cache_header(&stream_cache);
+        assert!(!header.as_object().unwrap().keys().any(|key| key.contains("embed_tokens")));
+        assert!(!header["__metadata__"]["vesperforge_affine"].as_str().unwrap().contains("embed_tokens"));
         check_streamed(&stream_miss, stream_miss_peak);
         drop(stream_miss);
 
@@ -15961,6 +16067,92 @@ mod tests {
         let (full_hit, full_hit_peak) = load(StreamMode::Never);
         assert_eq!(unsafe { vf_text_model_weight_bytes(full_hit.native.as_ptr()) }, full_weight_bytes);
         assert!(full_hit_peak >= PLE_BYTES);
+        drop(full_hit);
+
+        for changed in 0..2 {
+            use std::os::unix::fs::FileExt as _;
+            let paths = [dir.join("tamper-00001-of-00002.gguf"), dir.join("tamper-00002-of-00002.gguf")];
+            write_checkpoint(&paths[0], 2, &embd_q4, false, Some(0));
+            write_checkpoint(&paths[1], 2, &embd_q4, true, Some(1));
+            let cp = gguf::Checkpoint::open(&paths[0]).unwrap();
+            let source = PinnedSource::gguf(&paths[0], Some(&cp)).unwrap();
+            let model = make_shell(StreamMode::Always)
+                .finish_gguf_with_check(source, &cp, None, false).unwrap();
+            let guards = [
+                model.text_embedding.as_ref().unwrap().guard(),
+                model.ple_tables.as_ref().unwrap().guard(),
+            ];
+            model.verify_streaming_weights().unwrap();
+            let name = ["token_embd.weight", "per_layer_token_embd.weight"][changed];
+            let offset = cp.shards[changed].tensors.iter().find(|tensor| tensor.name == name).unwrap().offset;
+            let file = fs::OpenOptions::new().write(true).open(&paths[changed]).unwrap();
+            file.write_all_at(&[0xff], offset).unwrap();
+            assert!(guards[changed].verify_all().is_err(), "{name}");
+            assert!(model.verify_streaming_weights().is_err(), "{name}");
+            guards[1 - changed].verify_all().unwrap();
+        }
+
+        use gguf::Encoding::*;
+        for encoding in [Bf16, F16, Iq4Nl, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4K, Q5K, Q6K] {
+            let (cols, block_bytes) = encoding.block();
+            let mut embedding = vec![0; VOCAB * HIDDEN / cols as usize * block_bytes as usize];
+            for (i, block) in embedding.chunks_exact_mut(block_bytes as usize).enumerate() {
+                for (j, byte) in block.iter_mut().enumerate() {
+                    *byte = (i * 17 + j * 13 + i / 7) as u8;
+                }
+                let half = |block: &mut [u8], offset, value: u16| {
+                    block[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+                };
+                let variation = (i % 127) as u16;
+                match encoding {
+                    Bf16 => half(block, 0, 0x3c00 + variation),
+                    F16 => half(block, 0, 0x2800 + variation),
+                    Q6K => half(block, 208, 0x2800 + variation),
+                    Q4_1 | Q5_1 | Q4K | Q5K => {
+                        half(block, 0, 0x2c00 + variation);
+                        half(block, 2, 0x2800 + variation);
+                    }
+                    _ => half(block, 0, 0x2c00 + variation),
+                }
+            }
+            let path = dir.join("encoding.gguf");
+            write_checkpoint(&path, encoding as u32, &embedding, false, None);
+            let cp = gguf::Checkpoint::open(&path).unwrap();
+            let load = |mode| {
+                let source = PinnedSource::gguf(&path, Some(&cp)).unwrap();
+                make_shell(mode).finish_gguf_with_check(source, &cp, None, false).unwrap()
+            };
+            let resident = load(StreamMode::Never);
+            assert!(resident.text_embedding.is_none());
+            let expected = eval_backbone_logits(&resident);
+            let streamed = load(StreamMode::Always);
+            assert!(streamed.text_embedding.is_some(), "{}", encoding.name());
+            assert_eq!(streamed.resident_table_bytes(), 0);
+            assert_eq!(eval_backbone_logits(&streamed), expected, "{}", encoding.name());
+
+            let auto = load(StreamMode::Auto);
+            let table = auto.text_embedding.as_ref().unwrap();
+            assert_eq!(auto.host_cache_memory(), Some((0, 0)));
+            assert_eq!(auto.resident_table_bytes(), table.table_bytes());
+            assert_eq!(eval_backbone_logits(&auto), expected, "{}", encoding.name());
+            assert_eq!(auto.evict_resident_tables_bytes().unwrap(), table.table_bytes());
+            assert_eq!(auto.resident_table_bytes(), 0);
+            assert_eq!(auto.evict_resident_tables_bytes().unwrap(), 0);
+            assert_eq!(eval_backbone_logits(&auto), expected, "{}", encoding.name());
+            let (limit, allocated) = auto.host_cache_memory().unwrap();
+            assert_eq!(limit, table.cache_limit() as u64);
+            assert!(allocated > 0 && allocated <= limit);
+
+            GGUF_TEST_MEMORY.set(Some(tight_memory));
+            let startup_streamed = load(StreamMode::Auto);
+            GGUF_TEST_MEMORY.set(Some(ample_memory));
+            assert!(startup_streamed.text_embedding.is_some(), "{}", encoding.name());
+            assert!(!startup_streamed.has_standby_tables);
+            assert_eq!(startup_streamed.resident_table_bytes(), 0);
+            assert_eq!(startup_streamed.host_cache_memory().unwrap().0, tight_memory.cache_bytes as u64);
+            assert_eq!(eval_backbone_logits(&startup_streamed), expected, "{}", encoding.name());
+        }
+
         eprintln!(
             "gguf_streaming_peak ple={PLE_BYTES} backbone={direct_weight_bytes} full_build={full_peak_delta} stream_full_hit={stream_full_peak} stream_miss={stream_miss_peak} stream_hit={stream_hit_peak} full_rebuild={full_rebuild_peak} full_hit={full_hit_peak} token={direct_token}"
         );

@@ -2828,6 +2828,7 @@ pub(crate) type GlmStreamLookup = unsafe extern "C" fn(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EmbedEncoding {
+    Gguf { encoding: crate::gguf::Encoding, row_bytes: usize },
     Dense { f16: bool },
     Affine { group_size: usize, bits: usize, f16_scales: bool },
 }
@@ -2844,6 +2845,7 @@ pub(crate) struct StreamEmbed {
     row_bytes: usize,
     weight: TensorRange,
     affine: Option<[TensorRange; 2]>,
+    resident_bytes: u64,
     cache: Arc<LazyHotCache>,
     counters: StreamCounters,
 }
@@ -2862,6 +2864,16 @@ impl StreamEmbed {
         )
     }
 
+    pub(crate) fn new_gguf(
+        files: FilePool, encoding: crate::gguf::Encoding, hidden_size: usize,
+        weight: TensorRange, resident_bytes: u64, cache_bytes: usize,
+    ) -> Box<Self> {
+        let encoding = EmbedEncoding::Gguf { encoding, row_bytes: weight.row_bytes };
+        let mut table = Self::new_general(files, encoding, weight.rows, hidden_size, weight, None, None, cache_bytes);
+        table.resident_bytes = resident_bytes;
+        table
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_general(
         files: FilePool, encoding: EmbedEncoding, vocab_size: usize, hidden_size: usize,
@@ -2875,10 +2887,12 @@ impl StreamEmbed {
         let w_bytes = weight.row_bytes;
         let g_bytes = affine.as_ref().map_or(0, |[s, _]| s.row_bytes);
         let row_bytes = w_bytes + 2 * g_bytes;
+        let resident_bytes = weight.byte_len()
+            + affine.as_ref().map_or(0, |[s, b]| s.byte_len() + b.byte_len());
         let cache = Arc::new(LazyHotCache::new(cache_bytes, row_bytes));
         Box::new(Self {
             guard: StreamGuard::new(cache.changed.clone(), files.into_files(), cache.clone()),
-            encoding, vocab_size, hidden_size, w_bytes, g_bytes, row_bytes, weight, affine, cache,
+            encoding, vocab_size, hidden_size, w_bytes, g_bytes, row_bytes, weight, affine, resident_bytes, cache,
             counters: StreamCounters::default(),
         })
     }
@@ -2894,8 +2908,7 @@ impl StreamEmbed {
     pub(crate) fn cache_limit(&self) -> usize { self.cache.max_bytes.load(Ordering::Relaxed) }
 
     pub(crate) fn table_bytes(&self) -> u64 {
-        self.weight.byte_len()
-            + self.affine.as_ref().map_or(0, |[s, b]| s.byte_len() + b.byte_len())
+        self.resident_bytes
     }
 
     #[cfg(test)]

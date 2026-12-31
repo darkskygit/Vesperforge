@@ -448,6 +448,30 @@ inline void insert(Weights& weights, std::string name, Packed packed) {
     }
 }
 
+inline Array decode_embedding_rows(const Array& raw_rows, int rows, int width,
+                                   uint32_t encoding_code) {
+    const auto encoding = static_cast<Encoding>(encoding_code);
+    if (encoding == Encoding::bf16) {
+        return mx::reshape(mx::view(raw_rows, mx::bfloat16), {rows, width});
+    }
+    if (encoding == Encoding::iq4_nl) {
+        return vf::iq4_nl::dequantize_rows(raw_rows);
+    }
+    const auto raw = mx::flatten(raw_rows);
+    if (encoding == Encoding::f16 || encoding == Encoding::q6_k) {
+        auto d = dense(raw, rows, width, encoding, false, mx::bfloat16);
+        if (encoding == Encoding::f16) return d;
+        const auto q = mx::quantize(d, 64, 8);
+        return mx::dequantize(q[0], q[1], q[2], 64, 8);
+    }
+    const auto format = layout(encoding);
+    const int groups = width / 32;
+    const auto q = affine(raw, rows * groups, encoding, format);
+    return mx::dequantize(mx::reshape(q[0], {rows, groups * format.bits}),
+                          mx::reshape(q[1], {rows, groups}),
+                          mx::reshape(q[2], {rows, groups}), 32, format.bits);
+}
+
 inline Array as_dense(const Weights& weights, const std::string& base) {
     if (weights.is_iq4_nl(base)) {
         throw std::runtime_error("cannot densify IQ4_NL tensor " + base);
@@ -859,7 +883,7 @@ class CacheLoad {
     decltype(tensors)::const_iterator next;
 
 public:
-    explicit CacheLoad(const char* path, bool skip_ple = false) {
+    explicit CacheLoad(const char* path, bool skip_ple = false, bool skip_embed = false) {
         const int cache_fd = ::open(path, O_RDONLY);
         if (cache_fd < 0) {
             const int err = errno;
@@ -930,6 +954,17 @@ public:
             std::erase_if(overrides, is_ple_entry);
             std::erase_if(modes, is_ple_entry);
             std::erase_if(iq4_nl, is_ple_shard);
+        }
+        if (skip_embed) {
+            for (const std::string base : {"language_model.model.embed_tokens",
+                                           "model.language_model.embed_tokens"}) {
+                for (const char* suffix : {".weight", ".scales", ".biases"}) {
+                    tensors.erase(base + suffix);
+                }
+                overrides.erase(base);
+                modes.erase(base);
+                iq4_nl.erase(base);
+            }
         }
         next = tensors.cbegin();
     }

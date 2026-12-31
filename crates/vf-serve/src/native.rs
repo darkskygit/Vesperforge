@@ -6961,10 +6961,11 @@ mod gguf_tests {
         bytes.extend(1u64.to_le_bytes());
         bytes.extend(12u32.to_le_bytes());
         bytes.extend(0u64.to_le_bytes());
-        bytes.resize(bytes.len().next_multiple_of(32) + 144, 0);
+        let header_end = bytes.len();
+        bytes.resize(header_end.next_multiple_of(32) + 144, 0);
         let dir = tempfile::tempdir().unwrap();
         let checkpoint = dir.path().join("test.gguf");
-        std::fs::write(&checkpoint, bytes).unwrap();
+        std::fs::write(&checkpoint, &bytes).unwrap();
         let model = NativeText::load(TextModelConfig {
             id: "test".to_owned(),
             checkpoint,
@@ -6979,6 +6980,44 @@ mod gguf_tests {
         assert_eq!(model.resident_memory().wired, 160);
         assert_eq!(model.minimum_resident_memory().wired, 160);
         assert!(model.dialect.is_some());
+        assert_eq!(model.streamable_table_bytes(), 0);
+
+        bytes.truncate(header_end);
+        bytes[8..16].copy_from_slice(&2u64.to_le_bytes());
+        string(&mut bytes, "output.weight");
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(256u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(30u32.to_le_bytes());
+        bytes.extend(160u64.to_le_bytes());
+        bytes.resize(bytes.len().next_multiple_of(32) + 160 + 512, 0);
+        let untied = dir.path().join("untied.gguf");
+        std::fs::write(&untied, bytes).unwrap();
+
+        let gib = 1u64 << 30;
+        for (host, wired, cache) in [(16 * gib, 12 * gib, 32 << 20), (32 * gib, 24 * gib, 64 << 20)] {
+            assert_eq!(vesperforge::text::streamable_table_budget(&untied, host, wired, 672), (160, cache));
+            assert_eq!(vesperforge::text::streamable_table_budget(&model.checkpoint, host, wired, 160), (0, 0));
+        }
+        let untied = NativeText::load_with_host(TextModelConfig {
+            id: "untied".to_owned(),
+            checkpoint: untied,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
+            lane_reserve_tokens: 4096,
+            precision: PrecisionMode::Auto,
+            convert_target: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
+        }, Some(512), Some(512), 1, || None).unwrap();
+        assert!(untied.startup_streamed_tables);
+        assert_eq!(untied.streamable_table_bytes(), 160);
+        let startup = untied.startup_preflight_memory();
+        assert_eq!(startup.wired, 512);
+        let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
+        let expected_cache = if (1..=16 * gib).contains(&host) { 32 << 20 } else { 64 << 20 };
+        assert_eq!(untied.host_cache_bytes, expected_cache);
+        assert_eq!(startup.peak, 512 + expected_cache);
+        assert_eq!(untied.minimum_resident_memory(), startup);
         let messages = [json!({"role": "user", "content": "a"})];
         assert_eq!(model.chat.transcript(&messages, false).unwrap(), [0, 1]);
 
@@ -7026,6 +7065,121 @@ mod gguf_tests {
             },
             TextStep::Decode(_) => panic!("expected Finished"),
         }
+    }
+
+    #[test]
+    fn gguf_dual_table_admission_sums_ple_and_embedding_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dual.gguf");
+        fn string(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.as_bytes());
+        }
+
+        let numbers = [
+            ("qwen4exp.block_count", 1u32), ("qwen4exp.embedding_length", 2048),
+            ("qwen4exp.context_length", 4096), ("qwen4exp.attention.head_count", 16),
+            ("qwen4exp.attention.head_count_kv", 2), ("qwen4exp.attention.key_length", 256),
+            ("qwen4exp.rope.dimension_count", 64), ("qwen4exp.ssm.time_step_rank", 16),
+            ("qwen4exp.ssm.group_count", 4), ("qwen4exp.ssm.state_size", 128),
+            ("qwen4exp.ssm.inner_size", 2048), ("qwen4exp.ssm.conv_kernel", 4),
+            ("qwen4exp.hyper_connection.count", 4), ("qwen4exp.hyper_connection.low_rank", 64),
+            ("qwen4exp.expert_count", 16), ("qwen4exp.expert_used_count", 2),
+            ("qwen4exp.expert_feed_forward_length", 256), ("qwen4exp.ple.ngram_size", 3),
+            ("qwen4exp.ple.heads_per_ngram", 8), ("qwen4exp.ple.conv_kernel", 4),
+            ("qwen4exp.attention.indexer.top_k", 16), ("qwen4exp.attention.indexer.key_length", 64),
+            ("qwen4exp.attention.indexer.head_count", 4), ("tokenizer.ggml.eos_token_id", 1),
+        ];
+        let strings = [
+            ("general.architecture", "qwen4exp"), ("tokenizer.ggml.model", "gpt2"),
+            ("tokenizer.chat_template", "{{ messages[0].content }}{{ eos_token }}"),
+        ];
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        bytes.extend(((numbers.len() + strings.len() + 5) as u64).to_le_bytes());
+        for (key, value) in numbers {
+            string(&mut bytes, key);
+            bytes.extend(4u32.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        for (key, value) in strings {
+            string(&mut bytes, key);
+            bytes.extend(8u32.to_le_bytes());
+            string(&mut bytes, value);
+        }
+        string(&mut bytes, "qwen4exp.attention.layer_norm_rms_epsilon");
+        bytes.extend(6u32.to_le_bytes());
+        bytes.extend(1e-6f32.to_le_bytes());
+        for (key, items) in [
+            ("qwen4exp.ple.layers", &[0u32][..]),
+            ("tokenizer.ggml.token_type", &[1u32, 3][..]),
+        ] {
+            string(&mut bytes, key);
+            bytes.extend(9u32.to_le_bytes());
+            bytes.extend(4u32.to_le_bytes());
+            bytes.extend((items.len() as u64).to_le_bytes());
+            for item in items { bytes.extend(item.to_le_bytes()); }
+        }
+        for (key, items) in [
+            ("tokenizer.ggml.tokens", &["a", "<eos>"][..]),
+            ("tokenizer.ggml.merges", &[][..]),
+        ] {
+            string(&mut bytes, key);
+            bytes.extend(9u32.to_le_bytes());
+            bytes.extend(8u32.to_le_bytes());
+            bytes.extend((items.len() as u64).to_le_bytes());
+            for item in items { string(&mut bytes, item); }
+        }
+
+        let embedding = 2048 * 2u64;
+        let ple = 128 * 128 * 2u64;
+        for (name, width, rows, offset) in [
+            ("token_embd.weight", 2048u64, 1u64, 0u64),
+            ("per_layer_token_embd.weight", 128, 128, embedding),
+            ("output.weight", 2048, 1, embedding + ple),
+        ] {
+            string(&mut bytes, name);
+            bytes.extend(2u32.to_le_bytes());
+            bytes.extend(width.to_le_bytes());
+            bytes.extend(rows.to_le_bytes());
+            bytes.extend(30u32.to_le_bytes());
+            bytes.extend(offset.to_le_bytes());
+        }
+        let total = 2 * embedding + ple;
+        bytes.resize(bytes.len().next_multiple_of(32) + total as usize, 0);
+        std::fs::write(&path, bytes).unwrap();
+        let gib = 1u64 << 30;
+        for (host, wired, cache_mib) in [(16 * gib, 12 * gib, 288), (32 * gib, 24 * gib, 320)] {
+            assert_eq!(
+                vesperforge::text::streamable_table_budget(&path, host, wired, total),
+                (embedding + ple, cache_mib << 20),
+            );
+        }
+
+        let model = NativeText::load_with_host(TextModelConfig {
+            id: "dual".to_owned(),
+            checkpoint: path,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
+            lane_reserve_tokens: 4096,
+            precision: PrecisionMode::Auto,
+            convert_target: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
+        }, Some(embedding), Some(embedding), 1, || None).unwrap();
+        let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
+        let expected_cache_mib = if (1..=16 * gib).contains(&host) {
+            288
+        } else if host >= 96 * gib {
+            1088
+        } else {
+            320
+        };
+        let expected_cache = expected_cache_mib << 20;
+        assert!(model.startup_streamed_tables);
+        assert_eq!(model.streamable_table_bytes(), embedding + ple);
+        assert_eq!(model.host_cache_bytes, expected_cache);
+        assert_eq!(model.startup_preflight_memory(), Memory { wired: embedding, peak: embedding + expected_cache });
     }
 
     struct CalibrationDummyDevice(Option<u64>);

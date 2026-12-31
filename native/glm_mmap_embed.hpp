@@ -2,6 +2,7 @@
 
 #include <mlx/mlx.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <span>
 #include <stdexcept>
@@ -19,6 +20,7 @@ namespace vf::glm_mmap_embed {
 namespace mx = mlx::core;
 using Array = mx::array;
 using StreamLookup = VfGlmStreamLookup;
+using RawDecodeFn = Array (*)(const Array&, int rows, int width, uint32_t gguf_encoding);
 
 struct Source {
     const uint8_t* weight = nullptr;
@@ -32,6 +34,9 @@ struct Source {
     int bits = 8;
     int group_size = 64;
     bool f16_data = false;
+    uint32_t gguf_encoding = UINT32_MAX;
+    int raw_row_bytes = 0;
+    RawDecodeFn raw_decode = nullptr;
 
     explicit operator bool() const {
         return (weight && scales && biases) || (stream_tables && stream_lookup);
@@ -52,6 +57,15 @@ inline Array lookup(const Source& source, std::span<const uint32_t> tokens, int 
             }
         }
         if (source.stream_lookup) {
+            if (source.gguf_encoding != UINT32_MAX) {
+                const auto bytes = ids.size() * source.raw_row_bytes;
+                Array raw(mx::allocator::malloc(bytes), {rows, source.raw_row_bytes}, mx::uint8);
+                if (!source.stream_lookup(source.stream_tables, ids.data(), ids.size(),
+                                          raw.data<uint8_t>(), nullptr, nullptr)) {
+                    throw std::runtime_error("could not stream embedding rows");
+                }
+                return source.raw_decode(raw, rows, width, source.gguf_encoding);
+            }
             if (source.bits == 0) {
                 const auto dtype = source.f16_data ? mx::float16 : mx::bfloat16;
                 const size_t w_bytes = static_cast<size_t>(width) * dtype.size();
