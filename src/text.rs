@@ -11190,6 +11190,70 @@ mod tests {
     }
 
     #[test]
+    fn ernie55_dspark_streamed_and_evicted_embedding_matches_resident_single_and_batch() {
+        const CHILD: &str = "VESPERFORGE_TEST_ERNIE55_DSPARK_EMBEDDING";
+        if env::var_os(CHILD).is_none() {
+            for batch in ["0", "1"] {
+                let output = std::process::Command::new(env::current_exe().unwrap())
+                    .args(["--exact", concat!("text::tests::",
+                        "ernie55_dspark_streamed_and_evicted_embedding_matches_resident_single_and_batch")])
+                    .env(CHILD, batch)
+                    .env("VESPERFORGE_ERNIE55_BATCH_PROPOSE", batch)
+                    .env("VESPERFORGE_COPY_DRAFT", "0")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+            }
+            return;
+        }
+
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let load = |name, mode| {
+            TextModel::synthetic_ernie55_with_embedding(
+                true, Some((&fixture.0.join(name), mode)),
+            )
+        };
+        let resident = load("resident.safetensors", StreamMode::Never);
+        let streamed = load("streamed.safetensors", StreamMode::Always);
+        let bits = |out: TextOutput| {
+            assert!(out.logits.iter().all(|v| v.is_finite()));
+            (out.token_id, out.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+        };
+        let run = |model: &TextModel, width, evict| {
+            let mut sessions = (0..width).map(|_| model.session(128).unwrap()).collect::<Vec<_>>();
+            let prefill = sessions.iter_mut().enumerate().map(|(lane, session)| {
+                bits(session.prefill(&[4, 11, 3, 11, 7 + lane as u32]).unwrap())
+            }).collect::<Vec<_>>();
+            if evict {
+                let bytes = model.resident_table_bytes();
+                assert!(bytes > 0);
+                assert_eq!(model.evict_resident_tables_bytes().unwrap(), bytes);
+                assert_eq!(model.resident_table_bytes(), 0);
+            }
+            let first = prefill.iter().map(|out| out.0).collect::<Vec<_>>();
+            let drafted = draft_run(model, &mut sessions, &first, 8);
+            let expect_dspark = width == 1 || env::var_os(CHILD).unwrap() == "1";
+            assert!(sessions.iter().all(|s| (s.dspark_stats().steps > 0) == expect_dspark));
+            let decode = sessions.iter_mut().zip(&drafted.tokens).map(|(session, tokens)| {
+                bits(session.decode(*tokens.last().unwrap()).unwrap())
+            }).collect::<Vec<_>>();
+            (prefill, drafted.tokens, decode)
+        };
+        for width in 1..=3 {
+            let auto = load("standby.safetensors", StreamMode::Auto);
+            let expected = run(&resident, width, false);
+            assert_eq!(run(&auto, width, false), expected);
+            assert_eq!(run(&auto, width, true), expected);
+            assert_eq!(run(&streamed, width, false), expected);
+        }
+        for token in [u32::MAX, streamed.vocab_size as u32] {
+            assert!(streamed.session(128).unwrap().prefill(&[token]).is_err());
+        }
+    }
+
+    #[test]
     fn dual_decode_restores_the_nax_width_guard_on_error() {
         let fixture = bailing_fixture::session_fixture("dual-decode-guard", false, false);
         let model = TextModel::load(fixture.root()).unwrap();

@@ -11097,7 +11097,7 @@ static void ernie55_draft_step(std::span<const vf::CopyBatchLane> lanes, uint32_
                 const auto draft = vf::ernie55::propose_dspark_block(
                     model.config, *model.dspark, model.embed_tokens, model.lm_head,
                     model.config.use_multimax ? &model.multimax : nullptr,
-                    *session.dspark_state, lanes[i].token, opts);
+                    *session.dspark_state, lanes[i].token, opts, &model.streamed_embed);
                 for (const uint32_t next : draft.draft_tokens) {
                     if (row_counts[i] > static_cast<size_t>(draft_limit) || state.stops(next)) break;
                     tokens[i][row_counts[i]++] = static_cast<int32_t>(next);
@@ -11113,7 +11113,8 @@ static void ernie55_draft_step(std::span<const vf::CopyBatchLane> lanes, uint32_
     if (!propose_lanes.empty()) {
         const auto drafts = vf::ernie55::propose_dspark_block_batch(
             model.config, *model.dspark, model.embed_tokens, model.lm_head,
-            model.config.use_multimax ? &model.multimax : nullptr, propose_lanes);
+            model.config.use_multimax ? &model.multimax : nullptr, propose_lanes,
+            &model.streamed_embed);
         for (size_t p = 0; p < propose_indices.size(); ++p) {
             const size_t i = propose_indices[p];
             const auto& state = *lanes[i].session;

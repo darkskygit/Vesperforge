@@ -6,6 +6,7 @@
 
 #include "ernie55_attn.hpp"
 #include "ernie55_blocks.hpp"
+#include "glm_mmap_embed.hpp"
 #include "row_contiguous.hpp"
 #include "text_readout.hpp"
 
@@ -2235,6 +2236,24 @@ inline uint32_t sample_categorical(const std::vector<double>& probs, std::mt1993
 
 }  // namespace detail
 
+inline Array lookup_embed_tokens(const Array& embed_tokens,
+                                 const glm_mmap_embed::Source* streamed_embed,
+                                 std::span<const int32_t> tokens, int vocab_size) {
+    if (std::any_of(tokens.begin(), tokens.end(),
+                    [vocab_size](int32_t id) { return id < 0 || id >= vocab_size; })) {
+        throw std::out_of_range("ERNIE 5.5 token is outside the vocabulary");
+    }
+    if (streamed_embed && *streamed_embed) {
+        return glm_mmap_embed::lookup(
+            *streamed_embed, std::vector<uint32_t>(tokens.begin(), tokens.end()), vocab_size);
+    }
+    if (embed_tokens.ndim() != 2) {
+        throw std::logic_error("ERNIE 5.5 embedding table is unavailable");
+    }
+    return mx::take(embed_tokens,
+                    detail::make_int32_array(tokens.data(), {static_cast<int>(tokens.size())}), 0);
+}
+
 // Run the 3-stage DSpark drafter without mutating committed context rings.
 // Draft tokens sit at [state.total_tokens .. state.total_tokens + gamma - 1]
 // with input IDs [anchor_token, noise_token_id, ..., noise_token_id].
@@ -2245,7 +2264,8 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
                                            const MultiMaxWeights* multimax,
                                            const Ernie55DsparkState& state,
                                            uint32_t anchor_token,
-                                           const DsparkProposeOptions& opts = {}) {
+                                           const DsparkProposeOptions& opts = {},
+                                           const glm_mmap_embed::Source* streamed_embed = nullptr) {
     DsparkProposal proposal;
     if (cfg.dspark_num_stages <= 0) {
         return proposal;
@@ -2288,8 +2308,7 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
     // 1. Construct draft block input [anchor, noise, ..., noise] and expand to 4 streams.
     std::vector<int32_t> block_ids(static_cast<size_t>(gamma), cfg.dspark_noise_token_id);
     block_ids[0] = static_cast<int32_t>(anchor_token);
-    Array tok_arr = detail::make_int32_array(block_ids.data(), {gamma});
-    Array emb = mx::take(embed_tokens, tok_arr, 0);
+    Array emb = lookup_embed_tokens(embed_tokens, streamed_embed, block_ids, cfg.vocab_size);
     if (emb.dtype() != mx::bfloat16) {
         emb = mx::astype(emb, mx::bfloat16);
     }
@@ -2609,7 +2628,8 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
     const Array& embed_tokens,
     const LmHead& lm_head,
     const MultiMaxWeights* multimax,
-    std::span<const DsparkProposeLane> lanes) {
+    std::span<const DsparkProposeLane> lanes,
+    const glm_mmap_embed::Source* streamed_embed = nullptr) {
     std::vector<DsparkProposal> proposals(lanes.size());
     if (lanes.empty() || cfg.dspark_num_stages <= 0) {
         return proposals;
@@ -2691,7 +2711,7 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
         for (size_t i = 0; i < num_lanes; ++i) {
             proposals[i] = propose_dspark_block(
                 cfg, w, embed_tokens, lm_head, multimax,
-                *lanes[i].state, lanes[i].anchor_token, lanes[i].opts);
+                *lanes[i].state, lanes[i].anchor_token, lanes[i].opts, streamed_embed);
         }
         return proposals;
     }
@@ -2709,8 +2729,7 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
             block_positions[static_cast<size_t>(base_row + j)] = start_pos + j;
         }
     }
-    Array tok_arr = detail::make_int32_array(block_ids.data(), {total_rows});
-    Array emb = mx::take(embed_tokens, tok_arr, 0);
+    Array emb = lookup_embed_tokens(embed_tokens, streamed_embed, block_ids, cfg.vocab_size);
     if (emb.dtype() != mx::bfloat16) {
         emb = mx::astype(emb, mx::bfloat16);
     }

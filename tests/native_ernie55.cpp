@@ -511,6 +511,115 @@ uint32_t greedy_id(const Array& logits_row) {
     return ptr[1];
 }
 
+void test_dspark_streamed_and_evicted_embedding() {
+    const auto resident = fixture(true);
+    const auto table = mx::contiguous(resident.embed_tokens);
+    mx::eval(table);
+    auto streamed = resident;
+    vf::glm_mmap_embed::Source source;
+    source.vocab_size = resident.config.vocab_size;
+    source.hidden_size = resident.config.hidden_size;
+    source.bits = 0;
+    source.stream_tables = &table;
+    source.stream_lookup = [](const void* context, const uint32_t* ids, size_t count,
+                              uint8_t* weights, uint8_t*, uint8_t*) {
+        const auto& table = *static_cast<const Array*>(context);
+        const size_t row_bytes = table.shape(1) * sizeof(uint16_t);
+        for (size_t i = 0; i < count; ++i) {
+            std::memcpy(weights + i * row_bytes,
+                        table.data<uint8_t>() + ids[i] * row_bytes, row_bytes);
+        }
+        return true;
+    };
+    streamed.streamed_embed = source;
+    streamed.embed_tokens = Array(0.0f);
+
+    const auto run = [&](auto& model, size_t width, float temperature, bool evict) {
+        std::vector<Ernie55Session> sessions;
+        sessions.reserve(width);
+        std::vector<Array> logits;
+        std::vector<DsparkProposeLane> drafts;
+        std::vector<std::vector<int32_t>> inputs(width);
+        DsparkProposeOptions opts;
+        opts.gamma = 2;
+        opts.return_step_logits = true;
+        opts.eval_confidence = false;
+        opts.temperature = temperature;
+        opts.sample_seed = 81;
+        for (size_t lane = 0; lane < width; ++lane) {
+            auto& session = sessions.emplace_back(model);
+            const int32_t prompt[]{1, 7, static_cast<int32_t>(18 + lane), 42};
+            logits.push_back(forward_prefill(model, session, prompt, vf::precision::exact, false, true));
+            drafts.push_back({&*session.dspark_state, greedy_id(logits.back()), opts});
+        }
+        if (evict) {
+            model.streamed_embed_standby = source;
+            check(model.evict_embedding() == table.nbytes(), "evict the resident embedding after prefill");
+        }
+
+        if (evict && width == 1) {
+            bool rejected = false;
+            try {
+                (void)propose_dspark_block(
+                    model.config, *model.dspark, model.embed_tokens, model.lm_head,
+                    &model.multimax, *drafts[0].state, drafts[0].anchor_token, opts);
+            } catch (const std::logic_error& error) {
+                rejected = std::string_view(error.what()) == "ERNIE 5.5 embedding table is unavailable";
+            }
+            check(rejected, "missing embedding source must fail closed");
+        }
+
+        std::vector<DsparkProposal> proposals;
+        const auto hits = dspark_batch_propose_hit_count();
+        if (width == 1) {
+            proposals.push_back(propose_dspark_block(
+                model.config, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax,
+                *drafts[0].state, drafts[0].anchor_token, opts, &model.streamed_embed));
+        } else {
+            proposals = propose_dspark_block_batch(
+                model.config, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax,
+                drafts, &model.streamed_embed);
+            const bool batched = temperature == 0 && ernie55_batch_propose_enabled();
+            check(dspark_batch_propose_hit_count() == hits + batched, "exercise batch and fallback dispatch");
+        }
+
+        std::vector<VerifyLane> verify;
+        std::vector<std::vector<uint32_t>> tokens;
+        for (size_t lane = 0; lane < width; ++lane) {
+            const auto& proposal = proposals[lane];
+            check(proposal.step_logits.has_value() && !proposal.draft_tokens.empty(), "DSpark produced drafts and logits");
+            logits.push_back(*proposal.step_logits);
+            tokens.push_back(proposal.draft_tokens);
+            inputs[lane].push_back(static_cast<int32_t>(drafts[lane].anchor_token));
+            inputs[lane].insert(inputs[lane].end(), proposal.draft_tokens.begin(), proposal.draft_tokens.end());
+            verify.push_back({&sessions[lane], inputs[lane]});
+        }
+        const auto verified = forward_dspark_verify(model, verify);
+        for (size_t lane = 0; lane < width; ++lane) {
+            tokens.push_back(verified[lane].emitted_tokens);
+            Ernie55Session* session = &sessions[lane];
+            const auto next = static_cast<int32_t>(verified[lane].next_anchor);
+            logits.push_back(forward_decode_batch(model, {&session, 1}, {&next, 1}));
+        }
+        return std::pair{std::move(tokens), std::move(logits)};
+    };
+
+    for (size_t width : {1, 2, 3}) {
+        for (float temperature : {0.0f, 0.8f}) {
+            auto reference = resident;
+            const auto [tokens, logits] = run(reference, width, temperature, false);
+            for (bool evict : {false, true}) {
+                auto evicted = resident;
+                const auto [got_tokens, got_logits] = run(evict ? evicted : streamed, width, temperature, evict);
+                check(tokens == got_tokens, "streamed DSpark drafts and verify tokens match at 0 bit diff");
+                for (size_t i = 0; i < logits.size(); ++i) {
+                    identical(got_logits[i], logits[i], "streamed DSpark prefill, draft and decode logits");
+                }
+            }
+        }
+    }
+}
+
 void test_nax_prefill_parity() {
     auto model = fixture();
     std::array<int32_t, 134> sequence{};
@@ -1544,6 +1653,7 @@ int main() {
         test_trunk();
         test_nax_prefill_parity();
         test_dspark_end_to_end();
+        test_dspark_streamed_and_evicted_embedding();
         test_small_batch_async_eval_parity();
         test_want_readout_parity();
         test_copy_cap_keeps_a_cohort_within_eight_rows();

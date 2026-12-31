@@ -748,14 +748,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     const bool defer_last_combine = !full_logits && !last_layer_captured && !exact_mhc &&
                                     ernie55_mhc_chain_enabled();
 
-    if (std::any_of(tokens.begin(), tokens.end(),
-                    [&](int32_t id) { return id < 0 || id >= cfg.vocab_size; })) {
-        throw std::out_of_range("ERNIE 5.5 token is outside the vocabulary");
-    }
-    auto emb = model.streamed_embed
-        ? glm_mmap_embed::lookup(model.streamed_embed,
-              std::vector<uint32_t>(tokens.begin(), tokens.end()), cfg.vocab_size)
-        : mx::take(model.embed_tokens, Array(tokens.data(), {rows}, mx::int32), 0);
+    auto emb = lookup_embed_tokens(model.embed_tokens, &model.streamed_embed, tokens, cfg.vocab_size);
     auto x = mhc_expand_streams(emb, cfg.hc_mult);
     std::optional<MhcBranch> attn_mix;
     std::vector<std::optional<Array>> captures(cfg.dspark_target_layer_ids.size());
