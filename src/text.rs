@@ -140,6 +140,51 @@ pub(crate) async fn yield_load_step() {
     .await;
 }
 
+/// Bounded MLX buffer-cache ceiling held while loading non-GLM text checkpoints.
+const NON_GLM_LOAD_CACHE_CEILING_BYTES: u64 = 512 << 20;
+
+fn non_glm_load_cache_lease<B: crate::governor::LimitBackend>(
+    arbiter: &crate::governor::WiredLimitArbiter<B>,
+    glm: bool,
+) -> Result<Option<crate::governor::WiredLease<'_, B>>, TextError> {
+    if glm {
+        return Ok(None);
+    }
+    arbiter
+        .cache_ceiling_lease(NON_GLM_LOAD_CACHE_CEILING_BYTES)
+        .map(Some)
+        .map_err(TextError::other)
+}
+
+fn finish_load_cache_lease<B: crate::governor::LimitBackend>(
+    cache: &mut Option<crate::governor::WiredLease<'_, B>>,
+) -> Result<(), TextError> {
+    if let Some(lease) = cache.as_mut() {
+        lease.finish().map_err(TextError::other)?;
+        *cache = None;
+    }
+    Ok(())
+}
+
+async fn yield_with_load_cache<'a, B: crate::governor::LimitBackend>(
+    arbiter: &'a crate::governor::WiredLimitArbiter<B>,
+    cache: &mut Option<crate::governor::WiredLease<'a, B>>,
+    cooperative: bool,
+) -> Result<(), TextError> {
+    if cooperative && cache.is_some() {
+        finish_load_cache_lease(cache)?;
+        yield_load_step().await;
+        *cache = Some(
+            arbiter
+                .cache_ceiling_lease(NON_GLM_LOAD_CACHE_CEILING_BYTES)
+                .map_err(TextError::other)?,
+        );
+    } else {
+        yield_load_step().await;
+    }
+    Ok(())
+}
+
 // An abandoned load leaves only a CPU worker with owned descriptors. It stops at the next
 // chunk boundary and closes the descriptors without making the device thread wait.
 pub(crate) async fn load_io<T: Send + 'static>(
@@ -3760,7 +3805,12 @@ impl TextModel {
                 );
                 model.send_layouts(&layouts, defaults)?;
                 model.apply_flash_draft_head_policy();
+                let mut load_cache = non_glm_load_cache_lease(
+                    crate::governor::WiredLimitArbiter::global(),
+                    model.glm_prefill_width.is_some(),
+                )?;
                 native_call(|err, cap| unsafe { vf_text_model_check(model.native.as_ptr(), err, cap) })?;
+                finish_load_cache_lease(&mut load_cache)?;
                 let actual_resident = unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) };
                 model.loaded_weight_bytes = if actual_resident > 0 { actual_resident } else { loaded_bytes };
                 source.verify().map_err(changed)?;
@@ -3796,6 +3846,11 @@ impl TextModel {
         let host = host_memory_bytes().unwrap_or(0);
         let wired = crate::governor::current_wired_limit();
         let glm = model.glm_prefill_width.is_some();
+        let cooperative = cooperative_load();
+        let mut load_cache = non_glm_load_cache_lease(
+            crate::governor::WiredLimitArbiter::global(),
+            glm,
+        )?;
         let head_key = if glm { "lm_head" } else { "language_model.lm_head" };
         let tied_head = text_embed.is_some_and(|embed| embed.tie_word_embeddings);
         // The GLM NextN layer is a trunk-named layer that loads only with the head.
@@ -3918,7 +3973,7 @@ impl TextModel {
                 .resident_tables_evicted
                 .store(stream_at_load || !model.has_standby_tables, Ordering::Release);
             if model.try_pack_safetensors_head(head_key, tied_head, &mut shards, pinned)? {
-                yield_load_step().await;
+                yield_with_load_cache(crate::governor::WiredLimitArbiter::global(), &mut load_cache, cooperative).await?;
             }
             let single_shard = shards.len() == 1;
             for (shard, names) in shards {
@@ -3934,7 +3989,7 @@ impl TextModel {
                 let mut loading = TextShardLoad::open(&file, &shard)?;
                 for batch in names.chunks(width) {
                     loading.step(&model, batch)?;
-                    yield_load_step().await;
+                    yield_with_load_cache(crate::governor::WiredLimitArbiter::global(), &mut load_cache, cooperative).await?;
                 }
             }
         } else {
@@ -4036,13 +4091,13 @@ impl TextModel {
             let packed_head = model.try_pack_safetensors_head(head_key, tied_head, &mut shards, pinned)?;
             let [(shard, names)] = shards;
             if packed_head {
-                yield_load_step().await;
+                yield_with_load_cache(crate::governor::WiredLimitArbiter::global(), &mut load_cache, cooperative).await?;
             }
             if !names.is_empty() {
                 let mut loading = TextShardLoad::open(&file, &shard)?;
                 for batch in names.chunks(LOAD_TENSORS_PER_STEP) {
                     loading.step(&model, batch)?;
-                    yield_load_step().await;
+                    yield_with_load_cache(crate::governor::WiredLimitArbiter::global(), &mut load_cache, cooperative).await?;
                 }
             } else if !packed_head {
                 return Err(file_error(&shard, "missing text tensors"));
@@ -4050,6 +4105,7 @@ impl TextModel {
         }
         model.apply_flash_draft_head_policy();
         native_call(|err, cap| unsafe { vf_text_model_check(model.native.as_ptr(), err, cap) })?;
+        finish_load_cache_lease(&mut load_cache)?;
         let actual_resident = unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) };
         if actual_resident > 0 {
             model.loaded_weight_bytes = actual_resident.saturating_add(model.streamed_table_bytes);
@@ -21618,5 +21674,199 @@ mod tests {
         assert_eq!(streamable_table_bytes_with_mode(&dir, StreamMode::Auto), 0);
         assert_eq!(streamable_table_budget_with_mode(&dir, StreamMode::Auto, 16 * gib, 12 * gib, 16 * gib), (0, 0));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_glm_load_cache_lease_clamps_nests_and_restores_on_exit() {
+        use std::sync::Mutex;
+        use crate::governor::{LimitBackend, UnloadBarrierSnapshot, WiredLimitArbiter};
+
+        struct MockBackend {
+            cache_limit: Arc<Mutex<u64>>,
+            wired_limit: Mutex<u64>,
+            fail_next_restore: Arc<AtomicBool>,
+        }
+
+        impl MockBackend {
+            fn new(initial_cache: u64) -> (Self, Arc<Mutex<u64>>, Arc<AtomicBool>) {
+                let cache_limit = Arc::new(Mutex::new(initial_cache));
+                let fail_next_restore = Arc::new(AtomicBool::new(false));
+                (
+                    Self {
+                        cache_limit: Arc::clone(&cache_limit),
+                        wired_limit: Mutex::new(16 << 30),
+                        fail_next_restore: Arc::clone(&fail_next_restore),
+                    },
+                    cache_limit,
+                    fail_next_restore,
+                )
+            }
+        }
+
+        impl LimitBackend for MockBackend {
+            fn exchange_wired_limit(&self, requested: u64) -> Result<u64, String> {
+                let mut cur = self.wired_limit.lock().unwrap();
+                let prev = *cur;
+                *cur = requested;
+                Ok(prev)
+            }
+
+            fn exchange_cache_limit(&self, requested: u64) -> Result<u64, String> {
+                let mut cur = self.cache_limit.lock().unwrap();
+                if requested > *cur && self.fail_next_restore.swap(false, Ordering::AcqRel) {
+                    return Err("injected restore cache limit failure".into());
+                }
+                let prev = *cur;
+                *cur = requested;
+                Ok(prev)
+            }
+
+            fn purge_tls_caches(&self) {}
+            fn sync_all_streams(&self) -> Result<(), String> { Ok(()) }
+            fn clear_cache(&self) -> Result<(), String> { Ok(()) }
+            fn memory_counters(&self) -> Option<UnloadBarrierSnapshot> { None }
+        }
+
+        const GIB: u64 = 1 << 30;
+        const CEILING: u64 = NON_GLM_LOAD_CACHE_CEILING_BYTES;
+
+        // 1. Normal exit clamps from initial 8 GiB to 512 MiB and restores 8 GiB via finish().
+        {
+            let (backend, live_cache, _) = MockBackend::new(8 * GIB);
+            let arbiter = WiredLimitArbiter::with_backend(backend, None, None);
+            let mut lease = non_glm_load_cache_lease(&arbiter, false).unwrap();
+            assert!(lease.is_some());
+            assert_eq!(arbiter.current_limits().1, Some(CEILING));
+            assert_eq!(*live_cache.lock().unwrap(), CEILING);
+            finish_load_cache_lease(&mut lease).unwrap();
+            assert!(lease.is_none());
+            assert_eq!(arbiter.current_limits().1, None);
+            assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
+            assert_eq!(arbiter.active_slot_count(), 0);
+        }
+
+        // 2. Early error exit restores the original cache limit via RAII.
+        {
+            let (backend, live_cache, _) = MockBackend::new(8 * GIB);
+            let arbiter = WiredLimitArbiter::with_backend(backend, None, None);
+            let err: Result<(), TextError> = (|| {
+                let _lease = non_glm_load_cache_lease(&arbiter, false)?;
+                assert_eq!(*live_cache.lock().unwrap(), CEILING);
+                Err(TextError::other("simulated load failure".into()))
+            })();
+            assert!(err.is_err());
+            assert_eq!(arbiter.current_limits().1, None);
+            assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
+            assert_eq!(arbiter.active_slot_count(), 0);
+        }
+
+        // 3. Explicit smaller mlx_cache_limit_bytes (256 MiB) is never raised.
+        {
+            let explicit = 256 << 20;
+            let (backend, live_cache, _) = MockBackend::new(8 * GIB);
+            let arbiter = WiredLimitArbiter::with_backend(backend, None, Some(explicit));
+            arbiter.configure(None, Some(explicit)).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), explicit);
+            let mut lease = non_glm_load_cache_lease(&arbiter, false).unwrap();
+            assert_eq!(arbiter.current_limits().1, Some(explicit));
+            assert_eq!(*live_cache.lock().unwrap(), explicit);
+            finish_load_cache_lease(&mut lease).unwrap();
+            assert_eq!(arbiter.current_limits().1, Some(explicit));
+            assert_eq!(*live_cache.lock().unwrap(), explicit);
+        }
+
+        // 4. Nested leases: looser outer (1 GiB) tightens to 512 MiB then restores 1 GiB;
+        //    tighter outer (256 MiB) stays at 256 MiB.
+        {
+            let (backend, live_cache, _) = MockBackend::new(8 * GIB);
+            let arbiter = WiredLimitArbiter::with_backend(backend, None, None);
+            let outer = arbiter.cache_ceiling_lease(GIB).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), GIB);
+            let mut inner = non_glm_load_cache_lease(&arbiter, false).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), CEILING);
+            finish_load_cache_lease(&mut inner).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), GIB);
+            drop(outer);
+            assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
+
+            let tight_outer = arbiter.cache_ceiling_lease(256 << 20).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), 256 << 20);
+            let mut inner = non_glm_load_cache_lease(&arbiter, false).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), 256 << 20);
+            finish_load_cache_lease(&mut inner).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), 256 << 20);
+            drop(tight_outer);
+            assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
+        }
+
+        // 5. GLM path returns None and does not acquire a slot.
+        {
+            let (backend, live_cache, _) = MockBackend::new(8 * GIB);
+            let arbiter = WiredLimitArbiter::with_backend(backend, None, None);
+            let lease = non_glm_load_cache_lease(&arbiter, true).unwrap();
+            assert!(lease.is_none());
+            assert_eq!(arbiter.active_slot_count(), 0);
+            assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
+        }
+
+        // 6. Cooperative yield releases cache limit before returning Pending, then re-clamps on resume.
+        {
+            use std::future::Future;
+            use std::task::{Context, Poll, Waker};
+            let (backend, live_cache, _) = MockBackend::new(8 * GIB);
+            let arbiter = WiredLimitArbiter::with_backend(backend, None, None);
+            let mut lease = non_glm_load_cache_lease(&arbiter, false).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), CEILING);
+            {
+                let mut fut = std::pin::pin!(yield_with_load_cache(&arbiter, &mut lease, true));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+                assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
+                assert_eq!(arbiter.active_slot_count(), 0);
+                assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+                assert_eq!(*live_cache.lock().unwrap(), CEILING);
+                assert_eq!(arbiter.active_slot_count(), 1);
+            }
+            finish_load_cache_lease(&mut lease).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
+            assert_eq!(arbiter.active_slot_count(), 0);
+        }
+
+        // 7. Injected restore failure propagates from finish() and cooperative yield without yielding,
+        //    leaving the lease recoverable on retry and Drop.
+        {
+            use std::future::Future;
+            use std::task::{Context, Poll, Waker};
+            let (backend, live_cache, fail_restore) = MockBackend::new(8 * GIB);
+            let arbiter = WiredLimitArbiter::with_backend(backend, None, None);
+            let mut lease = non_glm_load_cache_lease(&arbiter, false).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), CEILING);
+
+            // Exit finish() propagates restore error and stays retryable.
+            fail_restore.store(true, Ordering::Release);
+            assert!(finish_load_cache_lease(&mut lease).is_err());
+            assert!(lease.is_some());
+            assert_eq!(*live_cache.lock().unwrap(), CEILING);
+            assert_eq!(arbiter.active_slot_count(), 1);
+            finish_load_cache_lease(&mut lease).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
+            assert_eq!(arbiter.active_slot_count(), 0);
+
+            // Cooperative yield propagates restore error immediately without returning Pending,
+            // and Drop restores the original cache limit.
+            let mut lease = non_glm_load_cache_lease(&arbiter, false).unwrap();
+            assert_eq!(*live_cache.lock().unwrap(), CEILING);
+            fail_restore.store(true, Ordering::Release);
+            {
+                let mut fut = std::pin::pin!(yield_with_load_cache(&arbiter, &mut lease, true));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            }
+            assert!(lease.is_some());
+            assert_eq!(*live_cache.lock().unwrap(), CEILING);
+            drop(lease);
+            assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
+            assert_eq!(arbiter.active_slot_count(), 0);
+        }
     }
 }

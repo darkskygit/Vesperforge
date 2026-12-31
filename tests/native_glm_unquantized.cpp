@@ -102,6 +102,42 @@ bool mla_weights() {
         same(*affine_value, mx::slice(restored, {0, q_dim, 0}, {heads, 2 * q_dim, rank}));
 }
 
+bool stack_experts_clears_cache_zero_ulp() {
+    mx::synchronize();
+    mx::clear_cache();
+    Weights w;
+    const int layer = 5;
+    const auto prefix = layer_name(layer) + ".mlp.";
+    std::vector<Array> expected;
+    expected.reserve(routed);
+    for (int e = 0; e < routed; ++e) {
+        auto ref = expert_value(e, 16, 64);
+        mx::eval(ref);
+        expected.push_back(ref);
+        for (const auto* projection : {"gate_proj", "up_proj", "down_proj"}) {
+            auto t = expert_value(e, 16, 64);
+            mx::eval(t);
+            w.tensors.emplace(prefix + "experts." + std::to_string(e) + "." + projection + ".weight",
+                              std::move(t));
+        }
+    }
+    auto stacked = mx::stack(expected, 0);
+    mx::eval(stacked);
+    expected.clear();
+    mx::synchronize();
+    mx::clear_cache();
+
+    stack_experts(w, layer);
+    const size_t cached_after = mx::get_cache_memory();
+    bool ok = cached_after == 0;
+    for (const auto* projection : {"gate_proj", "up_proj", "down_proj"}) {
+        const auto bank = prefix + "switch_mlp." + projection;
+        ok = ok && same(w.get(bank + ".weight"), stacked) &&
+            !w.has(prefix + "experts.0." + projection + ".weight");
+    }
+    return ok;
+}
+
 int failures = 0;
 
 void report(const char* name, bool passed) {
@@ -116,6 +152,7 @@ int main() {
         report("U1 unquantized experts stack only .weight", unquantized_experts());
         report("U2 affine experts stack weight, scales and biases", affine_experts());
         report("U3 kv_b_proj BF16 and affine MLA weight preparation", mla_weights());
+        report("U4 stack_experts clears cache with 0-ULP parity", stack_experts_clears_cache_zero_ulp());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "native_glm_unquantized: %s\n", error.what());
         return 2;

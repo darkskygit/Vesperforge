@@ -416,6 +416,59 @@ bool hf_qwen_layout_normalization() {
     return ok && same_bits(w.get("language_model.model.layers.0.input_layernorm.weight"), norm_once);
 }
 
+// Multi-layer stack_expert_banks (both per-expert stack and 3D fused gate_up_proj split)
+// preserves strict 0-ULP bit parity and releases freed staging buffers from MLX Metal cache.
+bool stack_expert_banks_clears_cache_zero_ulp() {
+    mx::synchronize();
+    mx::clear_cache();
+    Weights w;
+    std::vector<Array> expected_stacked;
+    std::vector<Array> expected_gate;
+    std::vector<Array> expected_up;
+    constexpr int layers = 4;
+    constexpr int experts = 4;
+    for (int l = 0; l < layers; ++l) {
+        const auto p = "language_model.model.layers." + std::to_string(l) + ".mlp.";
+        std::vector<Array> per_expert;
+        for (int e = 0; e < experts; ++e) {
+            auto t = mx::astype(
+                mx::add(mx::reshape(mx::arange(64 * 128, mx::float32), {64, 128}),
+                        Array(float(l * 16 + e) * 0.125f)),
+                mx::bfloat16);
+            mx::eval(t);
+            per_expert.push_back(t);
+            insert_tensor(w, p + "experts." + std::to_string(e) + ".down_proj.weight", std::move(t));
+        }
+        auto ref_stack = mx::stack(per_expert, 0);
+        mx::eval(ref_stack);
+        expected_stacked.push_back(std::move(ref_stack));
+
+        auto gate = mx::astype(mx::full({experts, 64, 128}, float(l) + 0.5f), mx::bfloat16);
+        auto up = mx::astype(mx::full({experts, 64, 128}, -float(l) - 0.25f), mx::bfloat16);
+        auto fused = mx::concatenate({gate, up}, 1);
+        mx::eval({gate, up, fused});
+        expected_gate.push_back(std::move(gate));
+        expected_up.push_back(std::move(up));
+        insert_tensor(w, p + "experts.gate_up_proj", std::move(fused));
+    }
+    mx::synchronize();
+    mx::clear_cache();
+
+    stack_expert_banks(w);
+    const size_t cached_after = mx::get_cache_memory();
+
+    bool ok = cached_after == 0;
+    for (int l = 0; l < layers; ++l) {
+        const auto p = "language_model.model.layers." + std::to_string(l) + ".mlp.";
+        ok = ok && !w.has(p + "experts.0.down_proj.weight") &&
+            !w.has(p + "experts.gate_up_proj") &&
+            same_bits(w.get(p + "switch_mlp.down_proj.weight"), expected_stacked[l]) &&
+            same_bits(w.get(p + "switch_mlp.gate_proj.weight"), expected_gate[l]) &&
+            same_bits(w.get(p + "switch_mlp.up_proj.weight"), expected_up[l]);
+    }
+    return ok;
+}
+
 struct SaveDirectory {
     std::filesystem::path path;
 
@@ -547,6 +600,7 @@ int main() {
         report("fp8 experts to affine q4 g64", fp8_case(2, 128, 256, 1, 2, 128, 128, 4));
         report("hugging face expert banks and float16 ingest", expert_banks_and_float16());
         report("hf 3d experts, conv1d [C,1,4], and dense27b norms", hf_qwen_layout_normalization());
+        report("stack_expert_banks clears cache with 0-ULP parity", stack_expert_banks_clears_cache_zero_ulp());
         report("mxfp4 byte view (E8M0 scales, g32)", fp4_case("mxfp4", 32, false));
         report("nvfp4 byte view (E4M3 scales, g16)", fp4_case("nvfp4", 16, true));
     } catch (const std::exception& error) {

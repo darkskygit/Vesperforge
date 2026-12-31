@@ -1149,6 +1149,8 @@ inline void stack_expert_banks(Weights& weights) {
         if (!weights.tensors.emplace(packed, std::move(stacked)).second) {
             throw std::runtime_error("duplicate text tensor " + packed);
         }
+        mx::synchronize();
+        mx::clear_cache();
     }
 
     // Also unpack 3D Hugging Face fused expert tensors:
@@ -1212,6 +1214,8 @@ inline void stack_expert_banks(Weights& weights) {
         if (!weights.tensors.emplace(op.up_out, std::move(up)).second) {
             throw std::runtime_error("duplicate text tensor " + op.up_out);
         }
+        mx::synchronize();
+        mx::clear_cache();
     }
     for (const auto& op : renames) {
         auto tensor = std::move(weights.tensors.at(op.source));

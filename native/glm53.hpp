@@ -929,6 +929,8 @@ inline void stack_experts(Weights& w, int layer) {
             for (const auto& key : keys) {
                 w.tensors.erase(key);
             }
+            mx::synchronize();
+            mx::clear_cache();
         }
     }
 }
