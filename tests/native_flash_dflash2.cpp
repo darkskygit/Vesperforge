@@ -4373,6 +4373,420 @@ void test_flash_dflash2_dual_block_and_pending_inputs(vf::Model& model,
     std::cout << "[PASS] test_flash_dflash2_dual_block_and_pending_inputs\n";
 }
 
+void test_moe_shared_expert_width_parity_under_nax_scope(vf::Model& model) {
+    const auto prefix = model.layers[0].prefix + ".mlp";
+    const int hidden = qwen4_geo.hidden;
+    const Array x16 = normal({16, hidden}, 41001, 0.2f);
+    const Array x8_lo = mx::slice(x16, {0, 0}, {8, hidden});
+    const Array x8_hi = mx::slice(x16, {8, 0}, {16, hidden});
+    vf::flash_decode_moe::State decode_state;
+
+    // Ensure NAX verification tables are prevalidated so unguarded shared_expert
+    // projections would dispatch to nax_verify_qmv under c_verify_nax_qmv.
+    const bool nax_ready = model.weights.ensure_nax_verify_qmv_ready();
+
+    // Baseline without an active precision scope must stay unchanged.
+    CHECK(vf::precision::detail::active == nullptr, "expected no active precision scope");
+    const Array y16_noscope = vf::moe(model, prefix, x16, &decode_state, true);
+    mx::eval(y16_noscope);
+
+    vf::precision::Context exact_ctx{};
+    exact_ctx.plan = vf::precision::exact;
+    exact_ctx.phase = vf::precision::Phase::decode;
+    exact_ctx.default_row_exact_qmv = true;
+    Array y16_exact = mx::zeros({1}, mx::bfloat16);
+    Array y8_lo_exact = mx::zeros({1}, mx::bfloat16);
+    Array y8_hi_exact = mx::zeros({1}, mx::bfloat16);
+    {
+        const vf::precision::Scope exact_scope(exact_ctx);
+        y16_exact = vf::moe(model, prefix, x16, &decode_state, true);
+        y8_lo_exact = vf::moe(model, prefix, x8_lo, &decode_state, true);
+        y8_hi_exact = vf::moe(model, prefix, x8_hi, &decode_state, true);
+        mx::eval(y16_exact, y8_lo_exact, y8_hi_exact);
+    }
+    CHECK(mismatches(y16_noscope, y16_exact) == 0,
+          "no-scope moe rows=16 must match exact decode scope at 0 bits");
+
+    // Under c_verify_nax_qmv, compute_shared must clear c_verify_nax_qmv without dropping
+    // scores, health or routing from the outer context.
+    std::optional<Array> captured_scores;
+    vf::precision::Health health_slot{};
+    vf::precision::Context nax_ctx{};
+    nax_ctx.plan = vf::precision::c_verify_nax_qmv;
+    nax_ctx.phase = vf::precision::Phase::decode;
+    nax_ctx.default_row_exact_qmv = true;
+    nax_ctx.scores = &captured_scores;
+    nax_ctx.health = &health_slot;
+    nax_ctx.health_lanes = 1;
+    nax_ctx.routing.row_exact_qmv = vf::precision::Override::enabled;
+    {
+        const vf::precision::Scope nax_scope(nax_ctx);
+        const uint64_t wide_before = vf::nax_verify_qmv::wide_calls;
+        const auto calls_before = vf::nax_verify_qmv::calls;
+        const Array y16_nax = vf::moe(model, prefix, x16, &decode_state, true);
+        const Array y8_lo_nax = vf::moe(model, prefix, x8_lo, &decode_state, true);
+        const Array y8_hi_nax = vf::moe(model, prefix, x8_hi, &decode_state, true);
+        mx::eval(y16_nax, y8_lo_nax, y8_hi_nax);
+        CHECK(vf::nax_verify_qmv::wide_calls == wide_before &&
+              vf::nax_verify_qmv::calls == calls_before,
+              "moe shared_expert must not invoke nax_verify_qmv under c_verify_nax_qmv");
+        CHECK(mismatches(y16_nax, y16_exact) == 0,
+              "c_verify_nax_qmv moe rows=16 must match exact rows=16 at 0 bits");
+        CHECK(mismatches(mx::slice(y16_nax, {0, 0}, {8, hidden}), y8_lo_exact) == 0 &&
+              mismatches(mx::slice(y16_nax, {8, 0}, {16, hidden}), y8_hi_exact) == 0,
+              "c_verify_nax_qmv moe rows=16 must match exact rows=8 slice by slice at 0 bits");
+        CHECK(mismatches(y8_lo_nax, y8_lo_exact) == 0 &&
+              mismatches(y8_hi_nax, y8_hi_exact) == 0,
+              "c_verify_nax_qmv moe rows=8 must match exact rows=8 at 0 bits");
+        CHECK(vf::precision::current().plan == vf::precision::c_verify_nax_qmv &&
+              vf::precision::current().scores == &captured_scores &&
+              vf::precision::current().health == &health_slot &&
+              vf::precision::current().health_lanes == 1 &&
+              vf::precision::current().routing.row_exact_qmv == vf::precision::Override::enabled,
+              "outer precision context fields must stay intact after moe");
+
+        // Positive control: direct linear() on shared_expert.up_proj under c_verify_nax_qmv
+        // uses nax_verify_qmv on a NAX GPU, confirming the guard in compute_shared is active.
+        if (nax_ready) {
+            const uint64_t ctrl_before = vf::nax_verify_qmv::wide_calls;
+            const Array direct_up = model.weights.linear(x16, prefix + ".shared_expert.up_proj", true);
+            mx::eval(direct_up);
+            CHECK(vf::nax_verify_qmv::wide_calls > ctrl_before,
+                  "positive control direct shared_expert linear must hit nax_verify_qmv");
+        }
+    }
+    mx::synchronize();
+    mx::clear_cache();
+    std::cout << "[PASS] test_moe_shared_expert_width_parity_under_nax_scope\n";
+}
+
+void test_dflash2_repropose_exact_scope_and_width_parity(
+    vf::Model& model, const std::shared_ptr<DFlash2Model>& dflash) {
+    model.dflash2_model = dflash;
+    const int prompt_len = 8;
+    const auto prompt = make_prompt(prompt_len, 42001);
+    const auto run_prefill = [](vf::Session& s, std::span<const uint32_t> ids) {
+        const auto pos = positions(0, static_cast<int>(ids.size()));
+        uint32_t tok = 0;
+        vf::forward(s, ids, pos.data(), {}, {}, vf::vocabulary, &tok, false);
+        return tok;
+    };
+
+    // 1. propose_flash_dflash2 under c_verify_nax_qmv runs draft forward and lm_head in exact scope
+    //    (zero nax_verify_qmv calls) and matches exact scope bit for bit.
+    vf::Session prop_exact(model, 128);
+    vf::Session prop_nax(model, 128);
+    prop_exact.attach_flash_dflash2(dflash);
+    prop_nax.attach_flash_dflash2(dflash);
+    const uint32_t seed = run_prefill(prop_exact, prompt);
+    CHECK(run_prefill(prop_nax, prompt) == seed, "prefill seed mismatch");
+    CHECK(model.weights.ensure_nax_verify_qmv_ready() || !vf::nax_verify_qmv::available(),
+          "nax_verify_qmv prevalidation failed");
+
+    vf::precision::Context exact_ctx{};
+    exact_ctx.plan = vf::precision::exact;
+    exact_ctx.phase = vf::precision::Phase::decode;
+    exact_ctx.default_row_exact_qmv = true;
+    {
+        const vf::precision::Scope exact_scope(exact_ctx);
+        CHECK(vf::propose_flash_dflash2(prop_exact, seed, prompt_len),
+              "exact propose_flash_dflash2 failed");
+    }
+
+    vf::precision::Context nax_ctx{};
+    nax_ctx.plan = vf::precision::c_verify_nax_qmv;
+    nax_ctx.phase = vf::precision::Phase::decode;
+    nax_ctx.default_row_exact_qmv = true;
+    {
+        const vf::precision::Scope nax_scope(nax_ctx);
+        const auto calls_before = vf::nax_verify_qmv::calls;
+        const uint64_t wide_before = vf::nax_verify_qmv::wide_calls;
+        CHECK(vf::propose_flash_dflash2(prop_nax, seed, prompt_len),
+              "nax-scoped propose_flash_dflash2 failed");
+        CHECK(vf::nax_verify_qmv::calls == calls_before &&
+              vf::nax_verify_qmv::wide_calls == wide_before,
+              "propose_flash_dflash2 must isolate draft lm_head in exact precision scope");
+        CHECK(vf::precision::current().plan == vf::precision::c_verify_nax_qmv,
+              "propose_flash_dflash2 must restore outer precision scope");
+    }
+    CHECK(prop_nax.flash_dflash2->pending_draft == prop_exact.flash_dflash2->pending_draft,
+          "propose_flash_dflash2 draft tokens diverged between c_verify_nax_qmv and exact");
+
+    // 2. verify_flash_dflash2_lanes under c_verify_nax_qmv:
+    //    - W=1 and W=2 with identical inputs produce bit-identical committed tokens, trunk caches,
+    //      and DFlash2State, and W=2 lanes match each other and W=3 bit for bit.
+    //    - Draft reproposal inside verify_flash_dflash2_lanes adds zero nax_verify_qmv calls
+    //      compared to a verify-only call (remaining_budget=count), proving exact scope isolation.
+    vf::Session s_w1(model, 128);
+    vf::Session s_w1_noreprop(model, 128);
+    vf::Session s_w2_a(model, 128);
+    vf::Session s_w2_b(model, 128);
+    vf::Session s_w2_nr_a(model, 128);
+    vf::Session s_w2_nr_b(model, 128);
+    for (vf::Session* s : {&s_w1, &s_w1_noreprop, &s_w2_a, &s_w2_b, &s_w2_nr_a, &s_w2_nr_b}) {
+        s->attach_flash_dflash2(dflash);
+        CHECK(run_prefill(*s, prompt) == seed, "W=1/W=2 prefill seed mismatch");
+        s->flash_dflash2->pending_draft = prop_exact.flash_dflash2->pending_draft;
+        s->flash_dflash2->pending_position = prompt_len;
+        s->flash_dflash2->pending_from_copy = false;
+    }
+
+    std::array<vf::DFlash2BatchLane, 1> lanes_w1{{{&s_w1, seed, prompt_len, 8u, {}}}};
+    std::array<vf::DFlash2BatchStep, 1> steps_w1{};
+    std::array<vf::DFlash2BatchLane, 2> lanes_w2{{
+        {&s_w2_a, seed, prompt_len, 8u, {}},
+        {&s_w2_b, seed, prompt_len, 8u, {}},
+    }};
+    std::array<vf::DFlash2BatchStep, 2> steps_w2{};
+    std::array<uint64_t, 9> w1_calls_delta{};
+    uint64_t w1_wide_delta = 0;
+    std::array<uint64_t, 9> w2_calls_delta{};
+    uint64_t w2_wide_delta = 0;
+    {
+        const vf::precision::Scope nax_scope(nax_ctx);
+        const auto c1_before = vf::nax_verify_qmv::calls;
+        const uint64_t w1_before = vf::nax_verify_qmv::wide_calls;
+        vf::verify_flash_dflash2_lanes(lanes_w1, steps_w1);
+        for (size_t i = 0; i < w1_calls_delta.size(); ++i) {
+            w1_calls_delta[i] = vf::nax_verify_qmv::calls[i] - c1_before[i];
+        }
+        w1_wide_delta = vf::nax_verify_qmv::wide_calls - w1_before;
+        CHECK(vf::precision::current().plan == vf::precision::c_verify_nax_qmv,
+              "W=1 verify_flash_dflash2_lanes must restore outer precision scope");
+
+        const auto c2_before = vf::nax_verify_qmv::calls;
+        const uint64_t w2_before = vf::nax_verify_qmv::wide_calls;
+        vf::verify_flash_dflash2_lanes(lanes_w2, steps_w2);
+        for (size_t i = 0; i < w2_calls_delta.size(); ++i) {
+            w2_calls_delta[i] = vf::nax_verify_qmv::calls[i] - c2_before[i];
+        }
+        w2_wide_delta = vf::nax_verify_qmv::wide_calls - w2_before;
+        CHECK(vf::precision::current().plan == vf::precision::c_verify_nax_qmv,
+              "W=2 verify_flash_dflash2_lanes must restore outer precision scope");
+    }
+    CHECK(!steps_w1[0].nonfinite && steps_w1[0].count >= 1u && steps_w1[0].next_armed,
+          "W=1 verify_flash_dflash2_lanes failed to commit and arm next draft");
+    CHECK(!steps_w2[0].nonfinite && !steps_w2[1].nonfinite &&
+          steps_w2[0].count == steps_w1[0].count && steps_w2[1].count == steps_w1[0].count &&
+          steps_w2[0].next_armed && steps_w2[1].next_armed,
+          "W=2 verify_flash_dflash2_lanes count or next_armed diverged from W=1");
+    for (uint32_t i = 0; i < steps_w1[0].count; ++i) {
+        CHECK(steps_w2[0].tokens[i] == steps_w1[0].tokens[i] &&
+              steps_w2[1].tokens[i] == steps_w1[0].tokens[i],
+              "W=1 vs W=2 committed token %u diverged under c_verify_nax_qmv", i);
+    }
+    check_trunk_state(s_w1, s_w2_a);
+    check_trunk_state(s_w1, s_w2_b);
+    check_dflash_state_equal(s_w1.flash_dflash2->state, s_w2_a.flash_dflash2->state, "W=1 vs W=2 lane0");
+    check_dflash_state_equal(s_w1.flash_dflash2->state, s_w2_b.flash_dflash2->state, "W=1 vs W=2 lane1");
+    CHECK(s_w2_a.flash_dflash2->pending_draft == s_w2_b.flash_dflash2->pending_draft,
+          "W=2 identical lanes diverged in reproposed draft tokens");
+
+    // Verify zero extra nax_verify_qmv calls from draft reproposal by running identical 8-row
+    // trunk verification with a tight max_position_embeddings that skips only post-commit reproposal.
+    {
+        auto limited_cfg = dflash->config;
+        limited_cfg.max_position_embeddings = prompt_len + static_cast<int>(steps_w1[0].count) + 1;
+        auto limited_dflash = std::make_shared<DFlash2Model>(*dflash);
+        limited_dflash->config = limited_cfg;
+        model.dflash2_model = limited_dflash;
+        s_w1_noreprop.flash_dflash2->model = limited_dflash;
+        s_w2_nr_a.flash_dflash2->model = limited_dflash;
+        s_w2_nr_b.flash_dflash2->model = limited_dflash;
+
+        std::array<vf::DFlash2BatchLane, 1> nr_w1{{{&s_w1_noreprop, seed, prompt_len, 8u, {}}}};
+        std::array<vf::DFlash2BatchStep, 1> nr_steps_w1{};
+        std::array<vf::DFlash2BatchLane, 2> nr_w2{{
+            {&s_w2_nr_a, seed, prompt_len, 8u, {}},
+            {&s_w2_nr_b, seed, prompt_len, 8u, {}},
+        }};
+        std::array<vf::DFlash2BatchStep, 2> nr_steps_w2{};
+        const vf::precision::Scope nax_scope(nax_ctx);
+        const auto nr_c1_before = vf::nax_verify_qmv::calls;
+        const uint64_t nr_w1_before = vf::nax_verify_qmv::wide_calls;
+        vf::verify_flash_dflash2_lanes(nr_w1, nr_steps_w1);
+        std::array<uint64_t, 9> nr_w1_calls_delta{};
+        for (size_t i = 0; i < nr_w1_calls_delta.size(); ++i) {
+            nr_w1_calls_delta[i] = vf::nax_verify_qmv::calls[i] - nr_c1_before[i];
+        }
+        const uint64_t nr_w1_wide_delta = vf::nax_verify_qmv::wide_calls - nr_w1_before;
+
+        const auto nr_c2_before = vf::nax_verify_qmv::calls;
+        const uint64_t nr_w2_before = vf::nax_verify_qmv::wide_calls;
+        vf::verify_flash_dflash2_lanes(nr_w2, nr_steps_w2);
+        std::array<uint64_t, 9> nr_w2_calls_delta{};
+        for (size_t i = 0; i < nr_w2_calls_delta.size(); ++i) {
+            nr_w2_calls_delta[i] = vf::nax_verify_qmv::calls[i] - nr_c2_before[i];
+        }
+        const uint64_t nr_w2_wide_delta = vf::nax_verify_qmv::wide_calls - nr_w2_before;
+        model.dflash2_model = dflash;
+        CHECK(!nr_steps_w1[0].next_armed && !nr_steps_w2[0].next_armed && !nr_steps_w2[1].next_armed,
+              "control runs must skip post-commit draft reproposal");
+        CHECK(w1_calls_delta == nr_w1_calls_delta && w1_wide_delta == nr_w1_wide_delta,
+              "W=1 draft reproposal in verify_flash_dflash2_lanes must not call nax_verify_qmv");
+        CHECK(w2_calls_delta == nr_w2_calls_delta && w2_wide_delta == nr_w2_wide_delta,
+              "W=2 draft reproposal in verify_flash_dflash2_lanes must not call nax_verify_qmv");
+    }
+
+    // Verify directly that exact-scoped W=1 and W=2 draft lm_head projections on identical
+    // draft hidden states match at 0 bits, and that reproposal observes precision::exact.
+    const int block_size = dflash->config.block_size;
+    const uint32_t next_anchor = steps_w1[0].tokens[steps_w1[0].count - 1];
+    const int32_t next_pos = prompt_len + static_cast<int32_t>(steps_w1[0].count);
+    std::vector<uint32_t> blk_ids(static_cast<size_t>(block_size),
+                                  static_cast<uint32_t>(dflash->config.mask_token_id));
+    blk_ids[0] = next_anchor;
+    Array blk_embeds = model.weights.embedding(
+        Array(blk_ids.data(), {block_size}, mx::uint32), vf::embedding_name);
+    std::optional<Array> h_prop_w1;
+    std::optional<Array> logits_w1;
+    std::optional<Array> logits_w2_batched_head;
+    {
+        const vf::precision::Scope nax_scope(nax_ctx);
+        auto inner_ctx = vf::precision::current();
+        inner_ctx.plan = vf::precision::exact;
+        const vf::precision::Scope inner_exact(inner_ctx);
+        const auto calls_before = vf::nax_verify_qmv::calls;
+        const uint64_t wide_before = vf::nax_verify_qmv::wide_calls;
+        std::vector<Array> deferred;
+        auto p1 = dflash->propose_block_with_embeddings(
+            s_w1.flash_dflash2->state, next_anchor, blk_embeds,
+            [&](const Array& h_prop) {
+                CHECK(vf::precision::current().plan == vf::precision::exact,
+                      "W=1 draft lm_head must observe precision::exact");
+                h_prop_w1 = h_prop;
+                Array out = model.weights.linear(h_prop, vf::head_name, true);
+                logits_w1 = out;
+                return out;
+            },
+            {}, next_pos, deferred);
+        CHECK(h_prop_w1.has_value() && logits_w1.has_value(), "expected captured W=1 draft hidden and logits");
+        const Array h_prop_w2 = mx::concatenate({*h_prop_w1, *h_prop_w1}, 0);
+        logits_w2_batched_head = model.weights.linear(h_prop_w2, vf::head_name, true);
+        mx::eval(*logits_w1, *logits_w2_batched_head);
+        std::array<DFlash2Model::ProposeItem, 2> items{{
+            {&s_w2_a.flash_dflash2->state, next_anchor, blk_embeds, {}, next_pos},
+            {&s_w2_b.flash_dflash2->state, next_anchor, blk_embeds, {}, next_pos},
+        }};
+        auto p2 = dflash->propose_blocks_with_embeddings_batch(
+            items,
+            [&](const Array& h_prop) {
+                CHECK(vf::precision::current().plan == vf::precision::exact,
+                      "W=2 draft lm_head must observe precision::exact");
+                return model.weights.linear(h_prop, vf::head_name, true);
+            },
+            deferred, true);
+        CHECK(vf::nax_verify_qmv::calls == calls_before &&
+              vf::nax_verify_qmv::wide_calls == wide_before,
+              "exact-scoped draft reproposal must not hit nax_verify_qmv");
+        CHECK(p1.draft_tokens == s_w1.flash_dflash2->pending_draft,
+              "exact-scoped W=1 draft tokens must match verify_flash_dflash2_lanes");
+        CHECK(p2[0].draft_tokens == s_w2_a.flash_dflash2->pending_draft &&
+              p2[1].draft_tokens == s_w2_b.flash_dflash2->pending_draft,
+              "exact-scoped W=2 draft tokens must match verify_flash_dflash2_lanes");
+        const int draft_rows = logits_w1->shape(0);
+        const int vocab = logits_w1->shape(1);
+        CHECK(mismatches(mx::slice(*logits_w2_batched_head, {0, 0}, {draft_rows, vocab}), *logits_w1) == 0 &&
+              mismatches(mx::slice(*logits_w2_batched_head, {draft_rows, 0}, {2 * draft_rows, vocab}), *logits_w1) == 0,
+              "W=1 vs W=2 draft lm_head logits on identical hidden states must be bit-identical");
+    }
+
+    model.dflash2_model.reset();
+    mx::synchronize();
+    mx::clear_cache();
+    std::cout << "[PASS] test_dflash2_repropose_exact_scope_and_width_parity\n";
+}
+
+void test_has_flash_dflash2_nax_projections_cases() {
+    constexpr int d = 128;
+    auto make_model = [&](bool with_valid_core, bool with_ple,
+                          const std::string& bad_projection = {},
+                          bool only_shared_affine = false) {
+        auto m = std::make_unique<vf::Model>(false, false);
+        m->layers.push_back(vf::Layer{"model.layers.0", false, with_ple});
+        m->layers.push_back(vf::Layer{"model.layers.1", true, false});
+        auto& w = m->weights;
+        auto add_proj = [&](const std::string& name, uint64_t seed) {
+            if (name == bad_projection) {
+                // 3-bit affine is unsupported by nax_verify_qmv::supported_bits.
+                affine(w, name, {d, d}, 64, 3, seed);
+                return;
+            }
+            if (with_valid_core && !only_shared_affine) {
+                affine(w, name, {d, d}, 64, 4, seed);
+            } else {
+                dense(w, name + ".weight", normal({d, d}, seed, 0.02f));
+            }
+        };
+        add_proj(vf::head_name, 51001);
+        for (const char* suffix : {".self_attn.q_proj", ".self_attn.k_proj",
+                                   ".self_attn.v_proj", ".self_attn.o_proj",
+                                   ".self_attn.indexer.index_qk_proj"}) {
+            add_proj("model.layers.0" + std::string(suffix), 51010);
+        }
+        if (with_ple) {
+            add_proj("model.layers.0.ple.key_proj", 51020);
+            add_proj("model.layers.0.ple.value_proj", 51021);
+        }
+        for (const char* suffix : {".linear_attn.in_proj_qkv", ".linear_attn.in_proj_z",
+                                   ".linear_attn.in_proj_a", ".linear_attn.in_proj_b",
+                                   ".linear_attn.out_proj"}) {
+            add_proj("model.layers.1" + std::string(suffix), 51030);
+        }
+        if (only_shared_affine) {
+            for (const char* suffix : {".mlp.shared_expert.gate_proj",
+                                       ".mlp.shared_expert.up_proj",
+                                       ".mlp.shared_expert.down_proj"}) {
+                affine(w, "model.layers.0" + std::string(suffix), {d, d}, 64, 4, 51040);
+                affine(w, "model.layers.1" + std::string(suffix), {d, d}, 64, 4, 51041);
+            }
+        } else {
+            // Dense shared_expert must not reject an otherwise valid NAX model.
+            for (const char* suffix : {".mlp.shared_expert.gate_proj",
+                                       ".mlp.shared_expert.up_proj",
+                                       ".mlp.shared_expert.down_proj"}) {
+                dense(w, "model.layers.0" + std::string(suffix) + ".weight", normal({d, d}, 51050, 0.02f));
+            }
+        }
+        return m;
+    };
+
+    const bool nax_hw = vf::nax_verify_qmv::available();
+    // Valid full set (with dense shared_expert) -> true on NAX GPU.
+    {
+        auto m = make_model(true, true);
+        CHECK(m->has_flash_dflash2_nax_projections() == nax_hw,
+              "valid full NAX projection set returned unexpected result");
+    }
+    // Illegal .self_attn.indexer.index_qk_proj -> false.
+    {
+        auto m = make_model(true, true, "model.layers.0.self_attn.indexer.index_qk_proj");
+        CHECK(!m->has_flash_dflash2_nax_projections(),
+              "illegal indexer.index_qk_proj must return false");
+    }
+    // has_ple=true with illegal .ple.key_proj -> false.
+    {
+        auto m = make_model(true, true, "model.layers.0.ple.key_proj");
+        CHECK(!m->has_flash_dflash2_nax_projections(),
+              "illegal ple.key_proj must return false");
+    }
+    // has_ple=true with illegal .ple.value_proj -> false.
+    {
+        auto m = make_model(true, true, "model.layers.0.ple.value_proj");
+        CHECK(!m->has_flash_dflash2_nax_projections(),
+              "illegal ple.value_proj must return false");
+    }
+    // Only shared_expert is affine while all other checked projections are dense -> false.
+    {
+        auto m = make_model(false, true, {}, true);
+        CHECK(!m->has_flash_dflash2_nax_projections(),
+              "shared_expert-only affine model must return false");
+    }
+    mx::synchronize();
+    mx::clear_cache();
+    std::cout << "[PASS] test_has_flash_dflash2_nax_projections_cases\n";
+}
+
 }  // namespace
 
 int main() {
@@ -4418,6 +4832,9 @@ int main() {
         test_flash_dflash2_lanes_e2e_parity_w1_to_w4(shared_model, dflash_model);
         test_dflash2_batch_trunk_32row_and_16row_copy(shared_model, dflash_model);
         test_flash_dflash2_dual_block_and_pending_inputs(shared_model, dflash_model);
+        test_moe_shared_expert_width_parity_under_nax_scope(shared_model);
+        test_dflash2_repropose_exact_scope_and_width_parity(shared_model, dflash_model);
+        test_has_flash_dflash2_nax_projections_cases();
         test_dflash2_nocache_load_and_guards(handle);
         test_dflash2_c_ffi_smoke(handle);
 

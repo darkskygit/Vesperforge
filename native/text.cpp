@@ -283,13 +283,15 @@ struct Model {
                 }
             } else {
                 for (const char* suffix : {".self_attn.q_proj", ".self_attn.k_proj",
-                                           ".self_attn.v_proj", ".self_attn.o_proj"}) {
+                                           ".self_attn.v_proj", ".self_attn.o_proj",
+                                           ".self_attn.indexer.index_qk_proj"}) {
                     if (!accepts(layer.prefix + suffix)) return false;
                 }
             }
-            for (const char* suffix : {".mlp.shared_expert.gate_proj", ".mlp.shared_expert.up_proj",
-                                       ".mlp.shared_expert.down_proj"}) {
-                if (!accepts(layer.prefix + suffix)) return false;
+            if (layer.has_ple) {
+                for (const char* suffix : {".ple.key_proj", ".ple.value_proj"}) {
+                    if (!accepts(layer.prefix + suffix)) return false;
+                }
             }
         }
         return eligible;
@@ -1315,6 +1317,14 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
     const auto shared = prefix + ".shared_expert";
     const bool fuse_shared = !w.has_fast_mlp(shared);
     const auto compute_shared = [&] {
+        std::optional<precision::Scope> exact_shared;
+        if (precision::detail::active != nullptr &&
+            precision::current().phase == precision::Phase::decode &&
+            precision::current().has(precision::c_verify_nax_qmv)) {
+            auto ctx = precision::current();
+            ctx.plan &= ~precision::c_verify_nax_qmv;
+            exact_shared.emplace(ctx);
+        }
         auto up = w.linear(x, shared + ".up_proj", exact_lanes);
         auto gate = w.linear(x, shared + ".gate_proj", exact_lanes);
         auto activated = !decode && rows >= 16 ? flash_decode_moe::prefill_swiglu(gate, up)
@@ -5153,9 +5163,12 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
     blk_ids[0] = anchor_token;
     Array blk_embeds = session.model.weights.embedding(
         Array(blk_ids.data(), {block_size}, mx::uint32), embedding_name);
+    auto exact_ctx = precision::current();
+    exact_ctx.plan = precision::exact;
+    const precision::Scope exact_scope(exact_ctx);
     auto proposal = dmodel.propose_block_with_embeddings(
         df.state, anchor_token, blk_embeds,
-        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, false); },
+        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, true); },
         sample, position, extra_eval);
     ++df.stats.propose_calls;
     df.pending_draft = std::move(proposal.draft_tokens);
@@ -6069,6 +6082,9 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
     try {
         std::vector<Array> deferred_eval;
         flash_dflash2::FlashDFlash2BatchDriver driver(dmodel);
+        auto exact_ctx = precision::current();
+        exact_ctx.plan = precision::exact;
+        const precision::Scope exact_scope(exact_ctx);
         outcomes = driver.commit_and_propose(
             driver_inputs,
             [&](std::span<const uint32_t> blk_ids) {
