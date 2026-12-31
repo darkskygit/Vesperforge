@@ -1,0 +1,94 @@
+name: Tools CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/**'
+      - 'tests/test_*.py'
+      - 'benchmarks/**'
+      - 'README.md'
+      - 'site/**'
+      - '.github/workflows/tools-ci.yml'
+  pull_request:
+    paths:
+      - 'tools/**'
+      - 'tests/test_*.py'
+      - 'benchmarks/**'
+      - 'README.md'
+      - 'site/**'
+      - '.github/workflows/tools-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tools-ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  python-tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --disable-pip-version-check numpy pillow
+
+      - name: Run Python tool tests
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py'
+
+  benchmarks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Test and verify benchmarks
+        run: |
+          node --test benchmarks/benchmarks.test.mjs
+          node benchmarks/verify.mjs
+
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install site dependencies
+        run: npm ci
+
+      - name: Build, test and check the site
+        run: |
+          npm run build
+          npm test
+          npm run check

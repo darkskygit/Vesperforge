@@ -14,17 +14,6 @@ MLX_WHEEL=mlx_metal-${MLX_VERSION}-py3-none-macosx_26_0_arm64.whl
 MLX_WHEEL_SHA256=b63657c86bcdce634536717b2415464da7b944ef09134cb96e90b3dc8ad043eb
 TARGET=aarch64-apple-darwin
 ENGINE_BINARIES=(vesperforge)
-# Reject stale development binaries from older build directories as well.
-DEVELOPMENT_BINARIES=(
-  vesperforge-serve
-  vesperforge-bench
-  vesperforge-check
-  vesperforge-quality
-  vesperforge-glm-teacher
-  vesperforge-lossy-gate
-  vesperforge-image
-  vesperforge-upscale
-)
 RUNTIME_METAL_HEADERS=(
   include/mlx/backend/metal/kernels/steel/gemm/nax.h
   include/mlx/backend/metal/kernels/unary_ops.h
@@ -158,8 +147,17 @@ smoke() {
     "$root/bin/$binary" --help >/dev/null || die "$binary --help failed"
     "$root/bin/$binary" --version >/dev/null || die "$binary --version failed"
   done
-  for binary in "${DEVELOPMENT_BINARIES[@]}"; do
-    [[ ! -e $root/bin/$binary && ! -L $root/bin/$binary ]] || die "unexpected development binary $binary"
+  local expected_bins actual_bins bin_dir
+  expected_bins=$'vesperforge\nvesperforge-harness'
+  for bin_dir in "$root/bin" "$root/libexec/bin"; do
+    [[ $bin_dir == "$root/bin" || -d $bin_dir ]] || continue
+    [[ -d $bin_dir ]] || die "missing binary directory $bin_dir"
+    actual_bins=$(find "$bin_dir" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort)
+    [[ $actual_bins == "$expected_bins" ]] \
+      || die "$bin_dir must contain only vesperforge and vesperforge-harness, got: ${actual_bins//$'\n'/, }"
+    for binary in vesperforge vesperforge-harness; do
+      [[ -x $bin_dir/$binary ]] || die "$bin_dir/$binary is not executable"
+    done
   done
   for subcommand in serve image upscale; do
     "$root/bin/vesperforge" "$subcommand" --help >/dev/null || die "vesperforge $subcommand --help failed"

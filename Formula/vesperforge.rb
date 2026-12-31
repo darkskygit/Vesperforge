@@ -55,18 +55,10 @@ class Vesperforge < Formula
       assert_match "vesperforge #{subcommand}", shell_output("#{bin}/vesperforge #{subcommand} --help")
     end
 
-    %w[
-      vesperforge-serve
-      vesperforge-image
-      vesperforge-upscale
-      vesperforge-bench
-      vesperforge-check
-      vesperforge-quality
-      vesperforge-glm-teacher
-      vesperforge-lossy-gate
-    ].each do |binary|
-      refute_path_exists bin/binary
-      refute_path_exists libexec/"bin"/binary
+    expected_bins = %w[vesperforge vesperforge-harness]
+    [bin, libexec/"bin"].each do |dir|
+      assert_equal expected_bins, dir.children.map { |p| p.basename.to_s }.sort
+      dir.children.each { |p| assert_predicate p, :executable? }
     end
   end
 end

@@ -93,30 +93,49 @@ class CatalogTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "checks release scope through the Node verifier")
     def test_release_scope_pass_through_and_exit_codes(self):
-        def verify(*options):
-            return subprocess.run(
-                [sys.executable, "-B", str(Path(cli.__file__)), *options, "--repo", str(cli.ROOT)],
-                capture_output=True, text=True, timeout=15,
-            )
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            for rel in ("benchmarks", "README.md", "site/public/og.png", "site/src/brand.js"):
+                source, destination = cli.ROOT / rel, repo / rel
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                if source.is_dir():
+                    shutil.copytree(source, destination, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(source, destination)
 
-        scope = ("--machine", "m5-ultra", "--model", "qwen4", "--series", "vf_gguf")
-        passing = verify("status", "--release", "v0.0.29", *scope)
-        self.assertEqual(passing.returncode, 0, passing.stderr)
-        self.assertIn("v0.0.29 has 0 benchmark gaps", passing.stdout)
-        for command, code in (("status", 1), ("verify", 0)):
-            with self.subTest(command=command):
-                missing = verify(command, "--release", "v0.0.35", *scope)
-                self.assertEqual(missing.returncode, code, missing.stderr)
-                gaps = [line for line in missing.stdout.splitlines() if "/W=" in line]
-                self.assertEqual(len(gaps), 6)
-                self.assertTrue(all(line.startswith("m5-ultra/qwen4/vf_gguf/") for line in gaps))
-                for unknown in (("--machine", "unknown"), ("--model", "unknown"), ("--series", "unknown"),
-                                ("--machine", "m5-ultra", "--model", "moss", "--series", "vf_gguf")):
-                    rejected = verify(command, "--release", "v0.0.35", *unknown)
-                    self.assertEqual(rejected.returncode, 1, rejected.stdout)
-                    self.assertIn("matches no benchmark series", rejected.stderr)
-                self.assertEqual(verify(command, *scope).returncode, 1)
-                self.assertEqual(verify(command, "--release", "", *scope).returncode, 1)
+            snapshot_path = repo / "benchmarks/results/m5-ultra/qwen4.json"
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            for stream in snapshot["series"]["vf_gguf"]["streams"].values():
+                for cell in stream.values():
+                    cell["engineVersion"] = "0.0.29"
+                    cell["provenance"] = {"source": "legacy_imported_0065b411"}
+                    cell.pop("checkpoint", None)
+            snapshot_path.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
+
+            def verify(*options):
+                return subprocess.run(
+                    [sys.executable, "-B", str(Path(cli.__file__)), *options, "--repo", str(repo)],
+                    capture_output=True, text=True, timeout=15,
+                )
+
+            scope = ("--machine", "m5-ultra", "--model", "qwen4", "--series", "vf_gguf")
+            passing = verify("status", "--release", "v0.0.29", *scope)
+            self.assertEqual(passing.returncode, 0, passing.stderr)
+            self.assertIn("v0.0.29 has 0 benchmark gaps", passing.stdout)
+            for command, code in (("status", 1), ("verify", 0)):
+                with self.subTest(command=command):
+                    missing = verify(command, "--release", "v0.0.35", *scope)
+                    self.assertEqual(missing.returncode, code, missing.stderr)
+                    gaps = [line for line in missing.stdout.splitlines() if "/W=" in line]
+                    self.assertEqual(len(gaps), 6)
+                    self.assertTrue(all(line.startswith("m5-ultra/qwen4/vf_gguf/") for line in gaps))
+                    for unknown in (("--machine", "unknown"), ("--model", "unknown"), ("--series", "unknown"),
+                                    ("--machine", "m5-ultra", "--model", "moss", "--series", "vf_gguf")):
+                        rejected = verify(command, "--release", "v0.0.35", *unknown)
+                        self.assertEqual(rejected.returncode, 1, rejected.stdout)
+                        self.assertIn("matches no benchmark series", rejected.stderr)
+                    self.assertEqual(verify(command, *scope).returncode, 1)
+                    self.assertEqual(verify(command, "--release", "", *scope).returncode, 1)
 
 
 PROMPT_TOKEN_RANGES = {
