@@ -87,6 +87,7 @@ struct DecodedImage {
 };
 DecodedImage clip_decoded_image(const Array& unclipped);
 DecodedImage decode_image(const Weights& w, const Array& latent);
+uint64_t vae_tiled_decode_count() noexcept;
 Array vae_upsample_2x(const Array& x);
 uint64_t vae_fused_upsample_count() noexcept;
 Array vae_bias_add_shortcut(const Array& y, const Array& bias, const Array& shortcut);

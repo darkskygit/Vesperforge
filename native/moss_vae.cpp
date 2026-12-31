@@ -3,6 +3,7 @@
 #include "stream_sync.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -12,9 +13,56 @@
 namespace vf::moss {
 namespace {
 
+constexpr int kSpatialCompression = 16;
+constexpr int kDefaultTileSize = 512;
+constexpr int kDefaultTileOverlap = 64;
+constexpr int64_t kUntiledPixelThreshold = 1024LL * 1024LL;
+
 thread_local uint64_t g_moss_vae_pipe_steps = 0;
 thread_local uint64_t g_moss_vae_fused_upsample_calls = 0;
 thread_local uint64_t g_moss_vae_fused_residual_calls = 0;
+thread_local uint64_t g_moss_vae_tiled_decode_calls = 0;
+
+struct VaeTileConfig {
+    int tile_size;
+    int tile_overlap;
+};
+
+int parse_tile_option(const char* name, int fallback) {
+    const char* raw = std::getenv(name);
+    const std::string_view value = raw ? raw : "";
+    if (value.empty()) {
+        return fallback;
+    }
+    int parsed = 0;
+    const auto* end = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
+    if (ec != std::errc{} || ptr != end || value.front() == '-') {
+        throw std::invalid_argument(std::string("invalid ") + name + " (expected a nonnegative decimal integer)");
+    }
+    return parsed;
+}
+
+VaeTileConfig resolve_moss_vae_tile_config(int64_t out_h, int64_t out_w) {
+    // Set the size in output pixels or set it to 0 to force full-image decoding.
+    const int tile_size = parse_tile_option("VESPERFORGE_MOSS_VAE_TILE_SIZE",
+        out_h * out_w <= kUntiledPixelThreshold ? 0 : kDefaultTileSize);
+    if (tile_size == 0) {
+        return {0, 0};
+    }
+    if (tile_size < 32 || tile_size % kSpatialCompression != 0) {
+        throw std::invalid_argument("invalid VESPERFORGE_MOSS_VAE_TILE_SIZE (expected 0 or a multiple of 16 at least 32)");
+    }
+
+    // Set the overlap in output pixels when tiling is enabled.
+    const int default_overlap = tile_size > kDefaultTileOverlap
+        ? kDefaultTileOverlap : (tile_size / 2 / kSpatialCompression) * kSpatialCompression;
+    const int overlap = parse_tile_option("VESPERFORGE_MOSS_VAE_TILE_OVERLAP", default_overlap);
+    if (overlap % kSpatialCompression != 0 || overlap >= tile_size) {
+        throw std::invalid_argument("invalid VESPERFORGE_MOSS_VAE_TILE_OVERLAP (expected a multiple of 16 below the tile size)");
+    }
+    return {tile_size, overlap};
+}
 
 // Set VESPERFORGE_MOSS_VAE_FUSED_RESIDUAL=0 to select stock bias and shortcut adds.
 bool moss_vae_fused_residual_enabled() {
@@ -129,9 +177,12 @@ Array middle_attention(const Weights& w, const Array& x, const std::string& key,
     return x + conv(w, mx::reshape(attended, x.shape()), key + (diffusers ? ".to_out.0" : ".proj_out"));
 }
 
-DecodedImage decode_image_impl(const Weights& w, const Array& latent, std::vector<Array>* pipe_prev) {
+Array decode_tile_unclipped(const Weights& w, const Array& latent, std::vector<Array>* pipe_prev) {
     const int h = latent.shape(1);
     const int width = latent.shape(2);
+    if (int64_t{h} * width * kSpatialCompression * kSpatialCompression > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("MOSS VAE latent shape exceeds the decoder spatial dimension limit");
+    }
     const bool diffusers = !w.has("decoder.post_quant_conv.weight") && w.has("post_quant_conv.weight");
     const std::string dec = !diffusers || w.has("decoder.mid_block.resnets.0.conv1.weight") ? "decoder." : "";
     const auto unnormalized = mx::astype(latent, mx::float32)
@@ -170,7 +221,106 @@ DecodedImage decode_image_impl(const Weights& w, const Array& latent, std::vecto
         }
     }
     const auto y = group_norm_silu(w, x, dec + (diffusers ? "conv_norm_out" : "norm_out"));
-    return clip_decoded_image((conv(w, y, dec + "conv_out") + 1.0f) / 2.0f);
+    return (conv(w, y, dec + "conv_out") + 1.0f) / 2.0f;
+}
+
+Array slice_nhwc_axis(const Array& a, int axis, int begin, int end) {
+    mx::Shape start{0, 0, 0, 0};
+    auto stop = a.shape();
+    start[axis] = begin;
+    stop[axis] = end;
+    return mx::slice(a, start, stop);
+}
+
+Array blend_nhwc_axis(const Array& a, const Array& b, int blend_extent, int axis) {
+    const int ext = std::min({a.shape(axis), b.shape(axis), blend_extent});
+    if (ext <= 0) {
+        return b;
+    }
+
+    std::vector<float> wa(ext), wb(ext);
+    for (int k = 0; k < ext; ++k) {
+        const float t = static_cast<float>(k) / static_cast<float>(ext);
+        wa[k] = 1.0f - t;
+        wb[k] = t;
+    }
+    mx::Shape w_shape{1, 1, 1, 1};
+    w_shape[axis] = ext;
+    const auto slice_a = slice_nhwc_axis(a, axis, a.shape(axis) - ext, a.shape(axis));
+    const auto slice_b = slice_nhwc_axis(b, axis, 0, ext);
+    const auto blended = slice_a * Array(wa.data(), w_shape, mx::float32)
+        + slice_b * Array(wb.data(), w_shape, mx::float32);
+    if (ext == b.shape(axis)) {
+        return blended;
+    }
+    return mx::concatenate({blended, slice_nhwc_axis(b, axis, ext, b.shape(axis))}, axis);
+}
+
+Array copy_nhwc_axis(const Array& a, int axis, int begin, int end) {
+    // Gather into separate storage so the band releases the original tile or row.
+    return mx::take(a, mx::arange(begin, end), axis);
+}
+
+template <typename DecodeTile>
+Array stitch_decoded_tiles(int h_lat, int w_lat, const VaeTileConfig& cfg, const DecodeTile& decode_tile) {
+    const int tile_lat = cfg.tile_size / kSpatialCompression;
+    const int overlap = cfg.tile_overlap;
+    const int stride_lat = tile_lat - overlap / kSpatialCompression;
+    const int stride_px = cfg.tile_size - overlap;
+    std::optional<Array> prev_bottom;
+    std::vector<Array> stitched_rows;
+    for (int i = 0; i < h_lat; i += stride_lat) {
+        const int i_end = std::min(i + tile_lat, h_lat);
+        const bool last_row = i_end == h_lat;
+        std::vector<Array> stitched_cols;
+        std::optional<Array> prev_right;
+        for (int j = 0; j < w_lat; j += stride_lat) {
+            const int j_end = std::min(j + tile_lat, w_lat);
+            const bool last_col = j_end == w_lat;
+            auto tile = decode_tile(i, j, i_end, j_end);
+            mx::eval(tile);
+            if (prev_right) {
+                tile = blend_nhwc_axis(*prev_right, tile, overlap, 2);
+            }
+            if (last_col) {
+                stitched_cols.push_back(std::move(tile));
+                break;
+            }
+
+            auto kept_col = copy_nhwc_axis(tile, 2, 0, stride_px);
+            if (overlap > 0) {
+                prev_right = copy_nhwc_axis(tile, 2, tile.shape(2) - overlap, tile.shape(2));
+                mx::eval(kept_col, *prev_right);
+            } else {
+                mx::eval(kept_col);
+            }
+            stitched_cols.push_back(std::move(kept_col));
+        }
+
+        auto full_row = mx::concatenate(stitched_cols, 2);
+        mx::eval(full_row);
+        stitched_cols.clear();
+        prev_right.reset();
+        // Blend rows after committing the horizontal ramps so each crossing
+        // applies one horizontal and one vertical blend.
+        if (prev_bottom) {
+            full_row = blend_nhwc_axis(*prev_bottom, full_row, overlap, 1);
+        }
+        if (last_row) {
+            mx::eval(full_row);
+            stitched_rows.push_back(std::move(full_row));
+            break;
+        }
+        auto kept_row = copy_nhwc_axis(full_row, 1, 0, stride_px);
+        if (overlap > 0) {
+            prev_bottom = copy_nhwc_axis(full_row, 1, full_row.shape(1) - overlap, full_row.shape(1));
+            mx::eval(kept_row, *prev_bottom);
+        } else {
+            mx::eval(kept_row);
+        }
+        stitched_rows.push_back(std::move(kept_row));
+    }
+    return mx::concatenate(stitched_rows, 1);
 }
 
 } // namespace
@@ -185,6 +335,10 @@ uint64_t vae_fused_upsample_count() noexcept {
 
 uint64_t vae_fused_residual_count() noexcept {
     return g_moss_vae_fused_residual_calls;
+}
+
+uint64_t vae_tiled_decode_count() noexcept {
+    return g_moss_vae_tiled_decode_calls;
 }
 
 Array vae_bias_add_shortcut(const Array& y, const Array& bias, const Array& shortcut) {
@@ -254,15 +408,39 @@ DecodedImage clip_decoded_image(const Array& unclipped) {
 }
 
 DecodedImage decode_image(const Weights& w, const Array& latent) {
-    if (moss_vae_pipe_enabled()) {
+    if (latent.ndim() != 4 || latent.shape(0) != 1 || latent.shape(1) <= 0 ||
+        latent.shape(2) <= 0 || latent.shape(3) != 128) {
+        throw std::invalid_argument("MOSS VAE latent shape must be [1, H, W, 128] with positive H and W");
+    }
+    const int h_lat = latent.shape(1);
+    const int w_lat = latent.shape(2);
+    const int64_t out_h = int64_t{h_lat} * kSpatialCompression;
+    const int64_t out_w = int64_t{w_lat} * kSpatialCompression;
+    constexpr int64_t max_dim = std::numeric_limits<mx::ShapeElem>::max();
+    constexpr int64_t bytes_per_pixel = 3 * sizeof(float);
+    if (out_h > max_dim || out_w > max_dim ||
+        out_h * out_w > std::numeric_limits<int64_t>::max() / bytes_per_pixel) {
+        throw std::invalid_argument("MOSS VAE latent shape exceeds the output size limit");
+    }
+    const auto cfg = resolve_moss_vae_tile_config(out_h, out_w);
+    const bool use_pipe = moss_vae_pipe_enabled();
+    const auto decode_tile = [&](const Array& input) {
         std::vector<Array> prev_roots;
-        auto decoded = decode_image_impl(w, latent, &prev_roots);
+        auto tile = decode_tile_unclipped(w, input, use_pipe ? &prev_roots : nullptr);
         if (!prev_roots.empty()) {
             mx::eval(prev_roots);
         }
-        return decoded;
+        return tile;
+    };
+    if (cfg.tile_size == 0 || (out_h <= cfg.tile_size && out_w <= cfg.tile_size)) {
+        return clip_decoded_image(decode_tile(latent));
     }
-    return decode_image_impl(w, latent, nullptr);
+
+    ++g_moss_vae_tiled_decode_calls;
+    const auto stitched = stitch_decoded_tiles(h_lat, w_lat, cfg, [&](int i, int j, int i_end, int j_end) {
+        return decode_tile(mx::slice(latent, {0, i, j, 0}, {1, i_end, j_end, 128}));
+    });
+    return clip_decoded_image(stitched);
 }
 
 } // namespace vf::moss

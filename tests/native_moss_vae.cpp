@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -421,6 +422,250 @@ Weights build_compact_diffusers_vae(mx::Dtype dtype) {
     return std::move(f.diffusers);
 }
 
+constexpr const char* kTileSizeEnv = "VESPERFORGE_MOSS_VAE_TILE_SIZE";
+constexpr const char* kTileOverlapEnv = "VESPERFORGE_MOSS_VAE_TILE_OVERLAP";
+constexpr const char* kPipeEnv = "VESPERFORGE_MOSS_VAE_PIPE";
+
+bool valid_decoded_image(const vf::moss::DecodedImage& decoded, const mx::Shape& shape) {
+    mx::eval(decoded.image, decoded.finite);
+    return decoded.image.shape() == shape && decoded.image.dtype() == mx::float32 &&
+        decoded.finite.item<bool>() && mx::min(decoded.image).item<float>() >= 0.0f &&
+        mx::max(decoded.image).item<float>() <= 1.0f;
+}
+
+bool check_vae_tiled_modes(const Weights& w) {
+    using vf::moss::decode_image;
+    using vf::moss::vae_tiled_decode_count;
+    ScopedEnvVar pipe(kPipeEnv, "1");
+    ScopedEnvVar default_size(kTileSizeEnv, nullptr);
+    ScopedEnvVar default_overlap(kTileOverlapEnv, "");
+
+    const auto boundary = mx::random::normal({1, 64, 64, 128}, mx::float32, mx::random::key(71));
+    const auto before = vae_tiled_decode_count();
+    const auto default_decode = decode_image(w, boundary);
+    mx::eval(default_decode.image, default_decode.finite);
+    {
+        ScopedEnvVar untiled(kTileSizeEnv, "0");
+        ScopedEnvVar ignored_overlap(kTileOverlapEnv, "invalid");
+        const auto forced = decode_image(w, boundary);
+        mx::eval(forced.image, forced.finite);
+        if (vae_tiled_decode_count() != before || !valid_decoded_image(default_decode, {1, 1024, 1024, 3}) ||
+            !forced.finite.item<bool>() || !same_image_bits(default_decode.image, forced.image)) {
+            std::fputs("Default 1024x1024 decode differs from forced untiled decode\n", stderr);
+            return false;
+        }
+    }
+    std::puts("Default 1024x1024 decode stays untiled and matches forced untiled decode at 0 ULP");
+
+    const auto above = mx::random::normal({1, 64, 65, 128}, mx::float32, mx::random::key(72));
+    const auto tiled = decode_image(w, above);
+    if (vae_tiled_decode_count() != before + 1 || !valid_decoded_image(tiled, {1, 1024, 1040, 3})) {
+        std::fputs("Default 1024x1040 decode failed to tile\n", stderr);
+        return false;
+    }
+    std::puts("Default 1024x1040 decode tiles and produces finite RGB pixels");
+
+    struct Case {
+        int h;
+        int w;
+        const char* overlap;
+    };
+    const ScopedEnvVar size(kTileSizeEnv, "64");
+    for (const auto& [h, width, overlap] : std::array<Case, 6>{{
+             {8, 8, nullptr}, {5, 7, nullptr}, {3, 7, nullptr}, {5, 7, "0"}, {4, 4, "16"}, {5, 7, "48"},
+         }}) {
+        const ScopedEnvVar tile_overlap(kTileOverlapEnv, overlap);
+        const auto latent = mx::random::normal({1, h, width, 128}, mx::float32, mx::random::key(73));
+        mx::eval(latent);
+        const auto start = vae_tiled_decode_count();
+        const auto piped = decode_image(w, latent);
+        mx::eval(piped.image, piped.finite);
+        const uint64_t calls = h > 4 || width > 4 ? 1 : 0;
+        if (vae_tiled_decode_count() != start + calls) {
+            std::fputs("Unexpected tiled decode counter in pipelined mode\n", stderr);
+            return false;
+        }
+        const ScopedEnvVar sync(kPipeEnv, "0");
+        const auto serial = decode_image(w, latent);
+        mx::eval(serial.image, serial.finite);
+        const mx::Shape expected{1, h * 16, width * 16, 3};
+        if (vae_tiled_decode_count() != start + 2 * calls || !valid_decoded_image(piped, expected) ||
+            !valid_decoded_image(serial, expected) || !same_image_bits(piped.image, serial.image)) {
+            std::fprintf(stderr, "Tiled pipe parity failed on %dx%d latent\n", h, width);
+            return false;
+        }
+        std::printf("%dx%d latent with overlap %s matches across pipeline modes at 0 ULP (%s)\n",
+                    h, width, overlap ? overlap : "default", calls ? "tiled" : "single tile");
+    }
+    return true;
+}
+
+bool check_vae_tile_crossings() {
+    using vf::moss::VaeTileConfig;
+    for (const auto cfg : {VaeTileConfig{512, 64}, VaeTileConfig{64, 48}}) {
+        const int stride = cfg.tile_size - cfg.tile_overlap;
+        const int side = cfg.tile_size + stride;
+        const auto stitched = vf::moss::stitch_decoded_tiles(side / 16, side / 16, cfg,
+            [](int i, int j, int i_end, int j_end) {
+                return mx::full({1, (i_end - i) * 16, (j_end - j) * 16, 3},
+                                j == 0 ? 0.0f : 1.0f, mx::float32);
+            });
+        mx::eval(stitched);
+        if (stitched.shape() != mx::Shape{1, side, side, 3}) {
+            std::fputs("Unexpected VAE crossing image shape\n", stderr);
+            return false;
+        }
+        const int x = stride + cfg.tile_overlap / 2;
+        const auto* pixels = stitched.data<float>();
+        const float above = pixels[((stride - 1) * side + x) * 3];
+        const float below = pixels[(stride * side + x) * 3];
+        if (above != 0.5f || below != 0.5f) {
+            std::fprintf(stderr, "VAE crossing with tile %d overlap %d jumped from %g to %g\n",
+                         cfg.tile_size, cfg.tile_overlap, above, below);
+            return false;
+        }
+        std::printf("VAE crossing with tile %d overlap %d stays at exactly 0.5\n",
+                    cfg.tile_size, cfg.tile_overlap);
+    }
+
+    const auto tile = mx::reshape(mx::arange(64 * 64 * 3, mx::float32), {1, 64, 64, 3});
+    for (const int axis : {1, 2}) {
+        const auto edge = vf::moss::copy_nhwc_axis(tile, axis, 16, 64);
+        mx::eval(tile, edge);
+        if (edge.shape(axis) != 48 || edge.buffer().raw_ptr() == tile.buffer().raw_ptr()) {
+            std::fprintf(stderr, "VAE overlap on axis %d retains the full tile buffer\n", axis);
+            return false;
+        }
+    }
+    std::puts("VAE right and bottom overlap bands own separate buffers");
+    return true;
+}
+
+bool check_vae_tiled_nonfinite(const Weights& w) {
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    for (const int axis : {1, 2}) {
+        mx::Shape shape{1, 1, 1, 1};
+        shape[axis] = 4;
+        const auto a = mx::full(shape, 0.25f, mx::float32);
+        for (const float bad : {inf, -inf, nan}) {
+            for (const int index : {0, 3}) {
+                std::array<float, 4> values{0.5f, 0.5f, 0.5f, 0.5f};
+                values[index] = bad;
+                const auto blend = vf::moss::blend_nhwc_axis(a, Array(values.data(), shape, mx::float32), 2, axis);
+                const auto decoded = vf::moss::clip_decoded_image(blend);
+                mx::eval(blend, decoded.image, decoded.finite);
+                if (decoded.finite.item<bool>() || (index == 0 && !std::isnan(blend.data<float>()[0]))) {
+                    std::fprintf(stderr, "VAE blend lost a non-finite pixel at axis %d index %d\n", axis, index);
+                    return false;
+                }
+            }
+        }
+    }
+
+    const ScopedEnvVar size(kTileSizeEnv, "64");
+    const ScopedEnvVar overlap(kTileOverlapEnv, nullptr);
+    const auto latent = mx::random::normal({1, 5, 7, 128}, mx::float32, mx::random::key(74));
+    for (const float bad : {inf, -inf, nan}) {
+        const auto stitched = vf::moss::stitch_decoded_tiles(6, 6, {64, 32},
+            [&](int i, int j, int i_end, int j_end) {
+                const mx::Shape shape{1, (i_end - i) * 16, (j_end - j) * 16, 3};
+                if (i == 0 || j == 0) {
+                    return mx::full(shape, 0.5f, mx::float32);
+                }
+                std::vector<float> pixels(shape[1] * shape[2] * 3, 0.5f);
+                pixels[16 * 3] = bad;
+                return Array(pixels.data(), shape, mx::float32);
+            });
+        const auto crossing = vf::moss::clip_decoded_image(stitched);
+        mx::eval(stitched, crossing.finite);
+        const auto bad_count = mx::sum(mx::logical_not(mx::isfinite(stitched))).item<int>();
+        if (crossing.finite.item<bool>() || bad_count != 1 ||
+            !std::isnan(stitched.data<float>()[(32 * 96 + 48) * 3])) {
+            std::fputs("Tiled stitch lost a single non-finite sample at a crossing\n", stderr);
+            return false;
+        }
+
+        Weights poisoned;
+        poisoned.tensors = w.tensors;
+        poisoned.tensors.at("decoder.conv_out.bias") = mx::full({3}, bad, mx::float32);
+        const auto decoded = vf::moss::decode_image(poisoned, latent);
+        mx::eval(decoded.image, decoded.finite);
+        if (decoded.finite.item<bool>()) {
+            std::fputs("Tiled decode lost a non-finite value from the output convolution\n", stderr);
+            return false;
+        }
+    }
+    std::puts("Tiled decode detects +inf, -inf, and NaN at single-pixel crossings and inside tiles");
+    return true;
+}
+
+bool check_vae_tiled_invalid_inputs() {
+    const auto latent = mx::zeros({1, 3, 7, 128}, mx::float32);
+    const auto rejects = [](const Array& input, const char* message) {
+        try {
+            vf::moss::decode_image(Weights{}, input);
+        } catch (const std::invalid_argument& error) {
+            if (std::string_view(error.what()).find(message) != std::string_view::npos) {
+                return true;
+            }
+            std::fprintf(stderr, "VAE expected '%s' in '%s'\n", message, error.what());
+            return false;
+        }
+        std::fprintf(stderr, "VAE did not reject invalid %s\n", message);
+        return false;
+    };
+    for (const auto* bad : {"abc", "-16", "-0", "16", "50", "64px", " 64", "+64", "99999999999999999999"}) {
+        const ScopedEnvVar size(kTileSizeEnv, bad);
+        if (!rejects(latent, kTileSizeEnv)) return false;
+    }
+    const ScopedEnvVar size(kTileSizeEnv, "64");
+    for (const auto* bad : {"-16", "24", "64", "16px", "99999999999999999999"}) {
+        const ScopedEnvVar overlap(kTileOverlapEnv, bad);
+        if (!rejects(latent, kTileOverlapEnv)) return false;
+    }
+    for (const auto& shape : {mx::Shape{2, 3, 7, 128}, mx::Shape{1, 3, 7, 64}, mx::Shape{1, 0, 7, 128},
+                              mx::Shape{3, 7, 128}, mx::Shape{1, 1, 134217728, 128}}) {
+        if (!rejects(mx::zeros(shape, mx::float32), "latent shape")) return false;
+    }
+    std::puts("VAE rejects invalid tile and overlap settings and invalid latent shapes");
+    return true;
+}
+
+bool check_vae_tiled_peak(const Weights& w) {
+    const ScopedEnvVar pipe(kPipeEnv, "1");
+    const auto peak = [&](const Array& latent, const char* size) {
+        const ScopedEnvVar tile_size(kTileSizeEnv, size);
+        mx::synchronize();
+        mx::clear_cache();
+        const auto active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        const auto decoded = vf::moss::decode_image(w, latent);
+        mx::eval(decoded.image, decoded.finite);
+        mx::synchronize();
+        return mx::get_peak_memory() - active;
+    };
+    struct Case {
+        int h;
+        int w;
+        const char* overlap;
+    };
+    for (const auto& [h, width, overlap] : std::array<Case, 2>{{{16, 16, "32"}, {5, 128, "48"}}}) {
+        const ScopedEnvVar tile_overlap(kTileOverlapEnv, overlap);
+        const auto latent = mx::random::normal({1, h, width, 128}, mx::float32, mx::random::key(75));
+        mx::eval(latent);
+        const auto untiled = peak(latent, "0");
+        const auto tiled = peak(latent, "64");
+        std::printf("%dx%d VAE MLX peak above live inputs at tile 64 overlap %s: %zu -> %zu bytes\n",
+                    h * 16, width * 16, overlap, untiled, tiled);
+        if (tiled >= untiled / 2) {
+            std::fputs("Tiled VAE peak did not shrink by at least half\n", stderr);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool check_vae_pipeline_modes() {
     const auto w = build_compact_diffusers_vae(mx::float32);
     const auto lat_small = mx::random::normal({1, 2, 3, 128}, mx::float32, mx::random::key(101));
@@ -777,6 +1022,9 @@ int main() {
     if (!check_vae_upsample_2x()) return 1;
     if (!check_vae_bias_add_shortcut()) return 1;
     if (!check_vae_pipeline_modes()) return 1;
+    const auto tiled_weights = build_compact_diffusers_vae(mx::float32);
+    if (!check_vae_tiled_invalid_inputs() || !check_vae_tiled_modes(tiled_weights) || !check_vae_tile_crossings() ||
+        !check_vae_tiled_nonfinite(tiled_weights) || !check_vae_tiled_peak(tiled_weights)) return 1;
     for (const auto dtype : {mx::bfloat16, mx::float32}) {
         for (const auto* prefix : {"", "decoder."}) {
             if (!check(dtype, prefix)) {
