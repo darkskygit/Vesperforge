@@ -469,7 +469,7 @@ impl StreamingReveal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vf_gpui::scene::{FontWeight, IconId, SceneBuilder};
+    use vf_gpui::scene::{FontWeight, SceneBuilder};
     use vf_gpui::text::TypeMetrics;
     use vf_gpui::theme::Color;
 
@@ -541,45 +541,6 @@ mod tests {
         assert_eq!(scene.hit_count(), 1);
         let frame = scene.finish();
         assert!(!frame.tooltips.contains_key("test:inert"));
-    }
-
-    #[test]
-    fn all_icon_ids_match_boot_js_icons_map() {
-        let boot_js = include_str!("../../../boot.js");
-        let Some(start) = boot_js.find("const ICON_PATHS = {") else {
-            panic!("ICON_PATHS not found in web/boot.js");
-        };
-        let rest = &boot_js[start..];
-        let Some(end) = rest.find("};") else {
-            panic!("ICON_PATHS closing brace not found in web/boot.js");
-        };
-        let block = &rest[..end];
-        let js_keys: std::collections::BTreeSet<&str> = block
-            .lines()
-            .filter_map(|line| {
-                let trimmed = line.trim();
-                let (key, _) = trimmed.split_once(':')?;
-                if key.starts_with("const ") {
-                    None
-                } else {
-                    Some(key.trim())
-                }
-            })
-            .collect();
-
-        for &id in IconId::ALL {
-            let name = id.as_str();
-            assert_eq!(
-                serde_json::to_value(id)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned)),
-                Some(name.to_owned())
-            );
-            assert!(
-                js_keys.contains(name),
-                "IconId::{id:?} ({name}) missing from web/boot.js ICON_PATHS"
-            );
-        }
     }
 
     #[test]

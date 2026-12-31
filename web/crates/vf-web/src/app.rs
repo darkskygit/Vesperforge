@@ -585,76 +585,13 @@ where
     S: serde::Serializer,
 {
     use serde::ser::SerializeSeq;
-    use vf_harness_proto::events::{ContentPart, KernelCommand};
-    use vf_harness_proto::tree::{OpId, SessionAddr};
 
     let mut seq = serializer.serialize_seq(Some(intents.len()))?;
     for intent in intents {
-        match intent {
-            ClientIntent::Submit {
-                session_uid,
-                branch_id,
-                submit,
-                turn_key,
-                head_node_id,
-                text,
-                attachment_blobs,
-                op_id,
-            } => {
-                let addr = SessionAddr {
-                    session: session_uid.clone(),
-                    branch: branch_id.clone(),
-                };
-                let mut content = Vec::new();
-                if !text.is_empty() {
-                    content.push(ContentPart::Text { text: text.clone() });
-                }
-                content.extend(attachment_blobs.iter().map(|blob| ContentPart::Blob {
-                    hash: blob.hash.clone(),
-                    mime: blob.mime.clone(),
-                }));
-                let op = OpId(op_id.clone());
-                let command = match submit {
-                    SubmitKind::Prompt | SubmitKind::PlanImplement => KernelCommand::Prompt {
-                        addr,
-                        op,
-                        content,
-                        expected_head: *head_node_id,
-                        turn_key: Some(turn_key.clone()),
-                        plan_implement: *submit == SubmitKind::PlanImplement,
-                    },
-                    SubmitKind::Steer => KernelCommand::Steer {
-                        addr,
-                        op,
-                        turn_key: turn_key.clone(),
-                        content,
-                    },
-                };
-                seq.serialize_element(&json!({ "kind": "submit", "command": command }))?;
-            }
-            ClientIntent::AnswerUser {
-                session_uid,
-                branch_id,
-                op_id,
-                call_node_id,
-                fingerprint,
-                answer,
-                skipped,
-            } => {
-                let command = KernelCommand::AnswerUser {
-                    addr: SessionAddr {
-                        session: session_uid.clone(),
-                        branch: branch_id.clone(),
-                    },
-                    op: OpId(op_id.clone()),
-                    call_node_id: *call_node_id,
-                    fingerprint: fingerprint.clone(),
-                    answer: answer.clone(),
-                    skipped: *skipped,
-                };
-                seq.serialize_element(&json!({ "kind": "answer_user", "command": command }))?;
-            }
-            other => seq.serialize_element(other)?,
+        if let Some(command) = intent.project_command() {
+            seq.serialize_element(&command)?;
+        } else {
+            seq.serialize_element(intent)?;
         }
     }
     seq.end()
@@ -3477,7 +3414,6 @@ impl VfWebApp {
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.snap_motion();
         self.mode = mode;
-        self.theme.replay_overrides_for_mode(mode);
     }
 
     /// Sets the global reading font scale and invalidates layout caches when `text_base` changes.

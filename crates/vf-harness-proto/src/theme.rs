@@ -1,6 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use crate::ext::Origin;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -194,64 +193,19 @@ impl GeometryTokens {
     }
 }
 
-/// Structured theme override diagnostic.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ThemeDiagnostic {
-    pub code: String,
-    pub token: String,
-    pub theme: String,
-    pub requested: String,
-    pub applied: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pair: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ratio_before: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ratio_after: Option<f64>,
-    pub plugin_id: String,
-}
-
-/// Override payload submitted by a plugin or user theme.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ThemeOverrideRequest {
-    pub plugin_id: String,
-    #[serde(default)]
-    pub colors: BTreeMap<String, String>,
-    #[serde(default)]
-    pub geometry: BTreeMap<String, f32>,
-}
-
 /// Semantic color and geometry token store initialized from embedded `theme-tokens.json`.
 #[derive(Clone, Debug)]
 pub struct ThemeTokenStore {
     semantic_order: Vec<String>,
     defaults_light: BTreeMap<String, Color>,
     defaults_dark: BTreeMap<String, Color>,
-    active_light: BTreeMap<String, Color>,
-    active_dark: BTreeMap<String, Color>,
     syntax_light: BTreeMap<String, Color>,
     syntax_dark: BTreeMap<String, Color>,
     scrim_light: Color,
     scrim_dark: Color,
-    default_geometry: GeometryTokens,
-    active_geometry: GeometryTokens,
-    /// `active_geometry` with `text_base` multiplied by `font_scale`. Frames lay out with it.
+    default_text_base: f32,
     frame_geometry: GeometryTokens,
-    font_scale: f32,
     geometry_count: usize,
-    geometry_bounds: BTreeMap<String, (f32, Option<f32>)>,
-    locked_all: BTreeSet<String>,
-    locked_project_session: BTreeSet<String>,
-    user_global_hue_band_deg: f64,
-    constraints: BTreeMap<String, Vec<ContrastConstraint>>,
-    cached_overrides: Vec<(Origin, f32, ThemeOverrideRequest)>,
-    pub diagnostics: Vec<ThemeDiagnostic>,
-}
-
-#[derive(Clone, Debug)]
-struct ContrastConstraint {
-    against: String,
-    min: f64,
 }
 
 impl Default for ThemeTokenStore {
@@ -299,13 +253,6 @@ impl ThemeTokenStore {
         let scrim_light = parse_raw_color_entry(&doc.materials.scrim.light, true)?;
         let scrim_dark = parse_raw_color_entry(&doc.materials.scrim.dark, true)?;
 
-        let mut geometry_bounds = BTreeMap::new();
-        for (k, g) in &doc.geometry {
-            if let Some(min_v) = g.min {
-                geometry_bounds.insert(k.clone(), (min_v, g.max));
-            }
-        }
-
         let geom_num = |name: &str, fallback: f32| -> f32 {
             doc.geometry
                 .get(name)
@@ -333,45 +280,17 @@ impl ThemeTokenStore {
             panel_bottom_height: geom_num("panel-bottom-height", 220.0),
         };
 
-        let mut constraints = BTreeMap::new();
-        for (fg, list) in doc.override_clamp.color.constraints {
-            let mapped = list
-                .into_iter()
-                .map(|c| ContrastConstraint {
-                    against: c.against,
-                    min: c.min,
-                })
-                .collect();
-            constraints.insert(fg, mapped);
-        }
-
         Ok(Self {
             semantic_order: doc.semantic_order,
-            active_light: defaults_light.clone(),
-            active_dark: defaults_dark.clone(),
             defaults_light,
             defaults_dark,
             syntax_light,
             syntax_dark,
             scrim_light,
             scrim_dark,
-            active_geometry: default_geometry.clone(),
-            frame_geometry: default_geometry.clone(),
-            font_scale: 1.0,
-            default_geometry,
+            default_text_base: default_geometry.text_base,
+            frame_geometry: default_geometry,
             geometry_count: doc.geometry.len(),
-            geometry_bounds,
-            locked_all: doc.override_clamp.locked.all_origins.into_iter().collect(),
-            locked_project_session: doc
-                .override_clamp
-                .locked
-                .project_and_session_origins
-                .into_iter()
-                .collect(),
-            user_global_hue_band_deg: doc.override_clamp.locked.user_global_hue_band_deg,
-            constraints,
-            cached_overrides: Vec::new(),
-            diagnostics: Vec::new(),
         })
     }
 
@@ -388,32 +307,19 @@ impl ThemeTokenStore {
         &self.frame_geometry
     }
 
-    /// Multiplies `text_base` after the override clamp, so a larger reading size reaches every
-    /// layout without lifting the cap on theme overrides. The scale is clamped to
-    /// `FONT_SCALE_RANGE` and survives override changes. Returns the scale in effect.
+    /// Scales the built-in text size within `FONT_SCALE_RANGE`.
     pub fn set_font_scale(&mut self, scale: f32) -> f32 {
-        self.font_scale = if scale.is_finite() {
+        let scale = if scale.is_finite() {
             scale.clamp(*FONT_SCALE_RANGE.start(), *FONT_SCALE_RANGE.end())
         } else {
             1.0
         };
-        self.sync_frame_geometry();
-        self.font_scale
-    }
-
-    fn sync_frame_geometry(&mut self) {
-        self.frame_geometry = self.active_geometry.clone();
-        self.frame_geometry.text_base *= self.font_scale;
+        self.frame_geometry.text_base = self.default_text_base * scale;
+        scale
     }
 
     pub fn color(&self, mode: ThemeMode, token: &str) -> Color {
-        let map = match mode {
-            ThemeMode::Light => &self.active_light,
-            ThemeMode::Dark => &self.active_dark,
-        };
-        map.get(token)
-            .copied()
-            .unwrap_or_else(|| Color::rgb(128, 128, 128))
+        self.default_color(mode, token)
     }
 
     pub fn syntax_color(&self, mode: ThemeMode, role: &str) -> Color {
@@ -426,7 +332,7 @@ impl ThemeTokenStore {
             .unwrap_or_else(|| self.color(mode, "ink"))
     }
 
-    /// Translucent fill that dims the stage under a modal. Host only, so overrides never reach it.
+    /// Translucent fill that dims the stage under a modal.
     pub fn scrim(&self, mode: ThemeMode) -> Color {
         match mode {
             ThemeMode::Light => self.scrim_light,
@@ -434,221 +340,7 @@ impl ThemeTokenStore {
         }
     }
 
-
-    /// Resets active tokens back to the built-in Light and Dark defaults.
-    pub fn reset_overrides(&mut self) {
-        self.active_light = self.defaults_light.clone();
-        self.active_dark = self.defaults_dark.clone();
-        self.active_geometry = self.default_geometry.clone();
-        self.sync_frame_geometry();
-        self.cached_overrides.clear();
-        self.diagnostics.clear();
-    }
-
-    /// Replays cached overrides onto `mode` after switching Light or Dark theme.
-    pub fn replay_overrides_for_mode(&mut self, mode: ThemeMode) {
-        self.diagnostics.clear();
-        match mode {
-            ThemeMode::Light => self.active_light = self.defaults_light.clone(),
-            ThemeMode::Dark => self.active_dark = self.defaults_dark.clone(),
-        }
-        self.active_geometry = self.default_geometry.clone();
-        let cached = self.cached_overrides.clone();
-        for (origin, viewport_h, req) in &cached {
-            self.apply_overrides_inner(*origin, mode, *viewport_h, req);
-        }
-        self.sync_frame_geometry();
-    }
-
-    /// Applies color and geometry overrides in one deterministic clamping pass.
-    pub fn apply_overrides(
-        &mut self,
-        origin: Origin,
-        mode: ThemeMode,
-        viewport_height: f32,
-        req: &ThemeOverrideRequest,
-    ) {
-        self.cached_overrides
-            .push((origin, viewport_height, req.clone()));
-        self.apply_overrides_inner(origin, mode, viewport_height, req);
-        self.sync_frame_geometry();
-    }
-
-    fn apply_overrides_inner(
-        &mut self,
-        origin: Origin,
-        mode: ThemeMode,
-        viewport_height: f32,
-        req: &ThemeOverrideRequest,
-    ) {
-        let mut requested_tokens = BTreeSet::new();
-        for (token, raw_val) in &req.colors {
-            if !self.defaults_light.contains_key(token) && !self.defaults_dark.contains_key(token) {
-                self.record_unknown_token(mode, req, token, raw_val.clone());
-                continue;
-            }
-            if self.is_token_locked(origin, token) {
-                self.diagnostics.push(ThemeDiagnostic {
-                    code: "token_locked".to_owned(),
-                    token: token.clone(),
-                    theme: mode.as_str().to_owned(),
-                    requested: raw_val.clone(),
-                    applied: self.color(mode, token).to_css(),
-                    pair: None,
-                    ratio_before: None,
-                    ratio_after: None,
-                    plugin_id: req.plugin_id.clone(),
-                });
-                continue;
-            }
-            let parsed = match parse_override_color(raw_val, token_allows_alpha(token)) {
-                Ok(c) => c,
-                Err(code) => {
-                    self.diagnostics.push(ThemeDiagnostic {
-                        code: code.to_owned(),
-                        token: token.clone(),
-                        theme: mode.as_str().to_owned(),
-                        requested: raw_val.clone(),
-                        applied: self.color(mode, token).to_css(),
-                        pair: None,
-                        ratio_before: None,
-                        ratio_after: None,
-                        plugin_id: req.plugin_id.clone(),
-                    });
-                    continue;
-                }
-            };
-
-            if origin == Origin::UserGlobal && self.locked_project_session.contains(token) {
-                let default_color = self.default_color(mode, token);
-                let parsed_ok = parsed.to_oklch();
-                let hue_diff = angular_diff_deg(parsed_ok.h, default_color.to_oklch().h);
-                if parsed_ok.c < 0.02 || hue_diff > self.user_global_hue_band_deg {
-                    self.diagnostics.push(ThemeDiagnostic {
-                        code: "token_locked".to_owned(),
-                        token: token.clone(),
-                        theme: mode.as_str().to_owned(),
-                        requested: raw_val.clone(),
-                        applied: default_color.to_css(),
-                        pair: None,
-                        ratio_before: None,
-                        ratio_after: None,
-                        plugin_id: req.plugin_id.clone(),
-                    });
-                    continue;
-                }
-            }
-
-            if self.set_active_color(mode, token, parsed) {
-                requested_tokens.insert(token.clone());
-            }
-        }
-
-        self.clamp_contrast_for_overrides(mode, &req.plugin_id, &requested_tokens, &req.colors);
-
-        for (token, &raw_num) in &req.geometry {
-            if self.geometry_current_value(token).is_none() {
-                self.record_unknown_token(mode, req, token, raw_num.to_string());
-                continue;
-            }
-            if self.is_token_locked(origin, token) {
-                let current_val = self
-                    .geometry_current_value(token)
-                    .map_or_else(|| "locked".to_owned(), |v| format!("{v}"));
-                self.diagnostics.push(ThemeDiagnostic {
-                    code: "token_locked".to_owned(),
-                    token: token.clone(),
-                    theme: mode.as_str().to_owned(),
-                    requested: format!("{raw_num}"),
-                    applied: current_val,
-                    pair: None,
-                    ratio_before: None,
-                    ratio_after: None,
-                    plugin_id: req.plugin_id.clone(),
-                });
-                continue;
-            }
-            if !raw_num.is_finite() {
-                self.diagnostics.push(ThemeDiagnostic {
-                    code: "invalid_value".to_owned(),
-                    token: token.clone(),
-                    theme: mode.as_str().to_owned(),
-                    requested: format!("{raw_num}"),
-                    applied: "default".to_owned(),
-                    pair: None,
-                    ratio_before: None,
-                    ratio_after: None,
-                    plugin_id: req.plugin_id.clone(),
-                });
-                continue;
-            }
-            let (min_v, max_v) = if token == "panel-bottom-height" {
-                let max_panel = (0.6 * (viewport_height - HOST_SAFE_BOTTOM)).max(120.0);
-                (120.0, max_panel)
-            } else if let Some(&(lo, Some(hi))) = self.geometry_bounds.get(token) {
-                (lo, hi)
-            } else {
-                continue;
-            };
-            let clamped = raw_num.clamp(min_v, max_v);
-            if (clamped - raw_num).abs() > f32::EPSILON {
-                self.diagnostics.push(ThemeDiagnostic {
-                    code: "geometry_clamped".to_owned(),
-                    token: token.clone(),
-                    theme: mode.as_str().to_owned(),
-                    requested: format!("{raw_num}"),
-                    applied: format!("{clamped}"),
-                    pair: None,
-                    ratio_before: None,
-                    ratio_after: None,
-                    plugin_id: req.plugin_id.clone(),
-                });
-            }
-            match token.as_str() {
-                "radius-overlay" => self.active_geometry.radius_overlay = clamped,
-                "radius-card" => self.active_geometry.radius_card = clamped,
-                "radius-block" => self.active_geometry.radius_block = clamped,
-                "space-unit" => self.active_geometry.space_unit = clamped,
-                "text-base" => self.active_geometry.text_base = clamped,
-                "sidebar-left-width" => self.active_geometry.sidebar_left_width = clamped,
-                "sidebar-right-width" => self.active_geometry.sidebar_right_width = clamped,
-                "panel-bottom-height" => self.active_geometry.panel_bottom_height = clamped,
-                _ => {}
-            }
-        }
-    }
-
-    fn is_token_locked(&self, origin: Origin, token: &str) -> bool {
-        if self.locked_all.contains(token) {
-            return true;
-        }
-        if origin >= Origin::Project && self.locked_project_session.contains(token) {
-            return true;
-        }
-        false
-    }
-
-    fn record_unknown_token(
-        &mut self,
-        mode: ThemeMode,
-        req: &ThemeOverrideRequest,
-        token: &str,
-        requested: String,
-    ) {
-        self.diagnostics.push(ThemeDiagnostic {
-            code: "unknown_token".to_owned(),
-            token: token.to_owned(),
-            theme: mode.as_str().to_owned(),
-            requested,
-            applied: String::new(),
-            pair: None,
-            ratio_before: None,
-            ratio_after: None,
-            plugin_id: req.plugin_id.clone(),
-        });
-    }
-
-    /// Built-in value of `token` in `mode`. Overrides never reach it, so the host islands read it.
+    /// Built-in value of `token` in `mode`.
     pub fn default_color(&self, mode: ThemeMode, token: &str) -> Color {
         let map = match mode {
             ThemeMode::Light => &self.defaults_light,
@@ -657,117 +349,6 @@ impl ThemeTokenStore {
         map.get(token)
             .copied()
             .unwrap_or_else(|| Color::rgb(128, 128, 128))
-    }
-
-    fn set_active_color(&mut self, mode: ThemeMode, token: &str, color: Color) -> bool {
-        let map = match mode {
-            ThemeMode::Light => &mut self.active_light,
-            ThemeMode::Dark => &mut self.active_dark,
-        };
-        if let Some(slot) = map.get_mut(token) {
-            *slot = color;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn geometry_current_value(&self, token: &str) -> Option<f32> {
-        match token {
-            "radius-overlay" => Some(self.active_geometry.radius_overlay),
-            "radius-card" => Some(self.active_geometry.radius_card),
-            "radius-block" => Some(self.active_geometry.radius_block),
-            "space-unit" => Some(self.active_geometry.space_unit),
-            "text-base" => Some(self.active_geometry.text_base),
-            "host-island-height" => Some(self.active_geometry.host_island_height),
-            "sidebar-left-width" => Some(self.active_geometry.sidebar_left_width),
-            "sidebar-right-width" => Some(self.active_geometry.sidebar_right_width),
-            "panel-bottom-height" => Some(self.active_geometry.panel_bottom_height),
-            _ => None,
-        }
-    }
-
-    fn clamp_contrast_for_overrides(
-        &mut self,
-        mode: ThemeMode,
-        plugin_id: &str,
-        overridden: &BTreeSet<String>,
-        requested_raw: &BTreeMap<String, String>,
-    ) {
-        let pairs: Vec<(String, String, f64)> = self
-            .constraints
-            .iter()
-            .flat_map(|(fg, items)| {
-                items
-                    .iter()
-                    .map(|c| (fg.clone(), c.against.clone(), c.min))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        let mut active_overridden = overridden.clone();
-        for pass in 0..3 {
-            let mut changed = false;
-            for (fg_tok, bg_tok, min_ratio) in &pairs {
-                let fg_overridden = active_overridden.contains(fg_tok);
-                let bg_overridden = active_overridden.contains(bg_tok);
-                if !fg_overridden && !bg_overridden {
-                    continue;
-                }
-                let fg = self.color(mode, fg_tok);
-                let bg = self.color(mode, bg_tok);
-                let ratio_before = fg.contrast_ratio(bg);
-                if ratio_before >= *min_ratio {
-                    continue;
-                }
-
-                let target_ratio = *min_ratio + 0.05;
-                if pass == 0 && !fg_overridden && bg_overridden {
-                    let adjusted_bg = adjust_lightness_for_contrast(bg, fg, target_ratio);
-                    self.set_active_color(mode, bg_tok, adjusted_bg);
-                    active_overridden.insert(bg_tok.clone());
-                    changed = true;
-                    let ratio_after = fg.contrast_ratio(adjusted_bg);
-                    self.diagnostics.push(ThemeDiagnostic {
-                        code: "contrast_clamped".to_owned(),
-                        token: bg_tok.clone(),
-                        theme: mode.as_str().to_owned(),
-                        requested: requested_raw
-                            .get(bg_tok)
-                            .cloned()
-                            .unwrap_or_else(|| bg.to_hex()),
-                        applied: adjusted_bg.to_hex(),
-                        pair: Some(format!("{fg_tok} on {bg_tok}")),
-                        ratio_before: Some(round2(ratio_before)),
-                        ratio_after: Some(round2(ratio_after)),
-                        plugin_id: plugin_id.to_owned(),
-                    });
-                } else {
-                    let adjusted_fg = adjust_lightness_for_contrast(fg, bg, target_ratio);
-                    self.set_active_color(mode, fg_tok, adjusted_fg);
-                    active_overridden.insert(fg_tok.clone());
-                    changed = true;
-                    let ratio_after = adjusted_fg.contrast_ratio(bg);
-                    self.diagnostics.push(ThemeDiagnostic {
-                        code: "contrast_clamped".to_owned(),
-                        token: fg_tok.clone(),
-                        theme: mode.as_str().to_owned(),
-                        requested: requested_raw
-                            .get(fg_tok)
-                            .cloned()
-                            .unwrap_or_else(|| fg.to_hex()),
-                        applied: adjusted_fg.to_hex(),
-                        pair: Some(format!("{fg_tok} on {bg_tok}")),
-                        ratio_before: Some(round2(ratio_before)),
-                        ratio_after: Some(round2(ratio_after)),
-                        plugin_id: plugin_id.to_owned(),
-                    });
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
     }
 
     fn minimal_fallback() -> Self {
@@ -794,88 +375,17 @@ impl ThemeTokenStore {
         };
         Self {
             semantic_order: Vec::new(),
-            defaults_light: light.clone(),
-            defaults_dark: dark.clone(),
-            active_light: light,
-            active_dark: dark,
+            defaults_light: light,
+            defaults_dark: dark,
             syntax_light: BTreeMap::new(),
             syntax_dark: BTreeMap::new(),
             scrim_light: Color::rgba(0, 0, 0, 18),
             scrim_dark: Color::rgba(0, 0, 0, 82),
-            default_geometry: geometry.clone(),
-            frame_geometry: geometry.clone(),
-            font_scale: 1.0,
-            active_geometry: geometry,
+            default_text_base: geometry.text_base,
+            frame_geometry: geometry,
             geometry_count: 0,
-            geometry_bounds: BTreeMap::new(),
-            locked_all: BTreeSet::new(),
-            locked_project_session: BTreeSet::new(),
-            user_global_hue_band_deg: 20.0,
-            constraints: BTreeMap::new(),
-            cached_overrides: Vec::new(),
-            diagnostics: Vec::new(),
         }
     }
-}
-
-fn adjust_lightness_for_contrast(moving: Color, fixed: Color, target_ratio: f64) -> Color {
-    let base_ok = moving.to_oklch();
-    let fixed_lum = fixed.relative_luminance();
-    let preferred_dir = if fixed_lum > 0.179 { -1.0 } else { 1.0 };
-
-    if let Some(found) = walk_lightness(base_ok, fixed, target_ratio, preferred_dir) {
-        return found;
-    }
-    if let Some(found) = walk_lightness(base_ok, fixed, target_ratio, -preferred_dir) {
-        return found;
-    }
-
-    let black = Color::rgb(0, 0, 0);
-    let white = Color::rgb(255, 255, 255);
-    if black.contrast_ratio(fixed) >= white.contrast_ratio(fixed) {
-        black
-    } else {
-        white
-    }
-}
-
-fn walk_lightness(base: Oklch, fixed: Color, target_ratio: f64, dir: f64) -> Option<Color> {
-    let mut l = base.l;
-    for _ in 0..=220 {
-        let candidate = Oklch {
-            l: l.clamp(0.0, 1.0),
-            c: base.c,
-            h: base.h,
-        }
-        .to_srgb_gamut();
-        if candidate.contrast_ratio(fixed) >= target_ratio {
-            return Some(candidate);
-        }
-        let next = l + dir * 0.005;
-        if !(0.0..=1.0).contains(&next) {
-            let edge = Oklch {
-                l: if dir > 0.0 { 1.0 } else { 0.0 },
-                c: 0.0,
-                h: base.h,
-            }
-            .to_srgb_gamut();
-            if edge.contrast_ratio(fixed) >= target_ratio {
-                return Some(edge);
-            }
-            return None;
-        }
-        l = next;
-    }
-    None
-}
-
-fn angular_diff_deg(a: f64, b: f64) -> f64 {
-    let diff = (a - b).rem_euclid(360.0);
-    if diff > 180.0 { 360.0 - diff } else { diff }
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
 }
 
 fn srgb_u8_to_linear(v: u8) -> f64 {
@@ -942,17 +452,6 @@ fn token_allows_alpha(token: &str) -> bool {
     token == "sep"
         || token.starts_with("sep-")
         || matches!(token, "hover" | "selected")
-}
-
-fn parse_override_color(raw: &str, allow_alpha: bool) -> Result<Color, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('#') {
-        parse_hex(trimmed, allow_alpha)
-    } else if trimmed.starts_with("oklch(") {
-        parse_oklch(trimmed, allow_alpha)
-    } else {
-        Err("invalid_color")
-    }
 }
 
 fn parse_hex(raw: &str, allow_alpha: bool) -> Result<Color, &'static str> {
@@ -1064,7 +563,6 @@ struct RawThemeFile {
     materials: RawMaterials,
     syntax: RawThemes,
     geometry: BTreeMap<String, RawGeometryEntry>,
-    override_clamp: RawOverrideClamp,
 }
 
 #[derive(Deserialize)]
@@ -1094,65 +592,14 @@ struct RawModeColor {
 #[derive(Deserialize)]
 struct RawGeometryEntry {
     default: Value,
-    min: Option<f32>,
-    max: Option<f32>,
-}
-
-#[derive(Deserialize)]
-struct RawOverrideClamp {
-    locked: RawLocked,
-    color: RawColorClamp,
-}
-
-#[derive(Deserialize)]
-struct RawLocked {
-    all_origins: Vec<String>,
-    project_and_session_origins: Vec<String>,
-    user_global_hue_band_deg: f64,
-}
-
-#[derive(Deserialize)]
-struct RawColorClamp {
-    constraints: BTreeMap<String, Vec<RawConstraint>>,
-}
-
-#[derive(Deserialize)]
-struct RawConstraint {
-    against: String,
-    min: f64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn request(
-        plugin_id: &str,
-        colors: &[(&str, &str)],
-        geometry: &[(&str, f32)],
-    ) -> ThemeOverrideRequest {
-        ThemeOverrideRequest {
-            plugin_id: plugin_id.to_owned(),
-            colors: colors
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
-            geometry: geometry
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), *v))
-                .collect(),
-        }
-    }
-
-    fn has_diag(store: &ThemeTokenStore, code: &str, token: &str) -> bool {
-        store
-            .diagnostics
-            .iter()
-            .any(|d| d.code == code && d.token == token)
-    }
-
     #[test]
-    fn font_scale_multiplies_text_base_after_the_override_clamp() {
+    fn font_scale_multiplies_the_builtin_text_base() {
         let mut store = ThemeTokenStore::from_embedded();
         let defaults = store.geometry().clone();
         assert_eq!(store.set_font_scale(1.0), 1.0);
@@ -1164,15 +611,6 @@ mod tests {
         store.set_font_scale(1.3);
         assert!((store.geometry().text_base - 16.9).abs() < 1e-4);
         assert_eq!(store.geometry().space_unit, defaults.space_unit);
-        // An override stays under its own cap and the scale applies on top of it.
-        let big = request("example.theme", &[], &[("text-base", 40.0)]);
-        store.apply_overrides(Origin::Project, ThemeMode::Light, 900.0, &big);
-        assert!(has_diag(&store, "geometry_clamped", "text-base"));
-        assert!((store.geometry().text_base - 16.0 * 1.3).abs() < 1e-4);
-        store.replay_overrides_for_mode(ThemeMode::Dark);
-        assert!((store.geometry().text_base - 16.0 * 1.3).abs() < 1e-4);
-        store.reset_overrides();
-        assert!((store.geometry().text_base - 16.9).abs() < 1e-4);
         store.set_font_scale(1.0);
         assert_eq!(store.geometry(), &defaults);
     }
@@ -1233,9 +671,18 @@ mod tests {
     #[test]
     fn all_default_contrast_constraints_pass_in_both_themes() {
         let store = ThemeTokenStore::from_embedded();
-        assert!(!store.constraints.is_empty());
+        #[derive(Deserialize)]
+        struct ContrastPair {
+            against: String,
+            min: f64,
+        }
+
+        let doc: Value = serde_json::from_str(EMBEDDED_TOKENS_JSON).unwrap();
+        let constraints: BTreeMap<String, Vec<ContrastPair>> =
+            serde_json::from_value(doc["override_clamp"]["color"]["constraints"].clone()).unwrap();
+        assert!(!constraints.is_empty());
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            for (fg_tok, list) in &store.constraints {
+            for (fg_tok, list) in &constraints {
                 let fg = store.color(mode, fg_tok);
                 for c in list {
                     let bg = store.color(mode, &c.against);
@@ -1250,120 +697,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn theme_semantic_tokens_clamp_both_modes() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            let mut store = ThemeTokenStore::from_embedded();
-            let host_ink = store.default_color(mode, "ink");
-            let faint = match mode {
-                ThemeMode::Light => "#E4E4E0",
-                ThemeMode::Dark => "#26272A",
-            };
-            store.apply_overrides(
-                Origin::Project,
-                mode,
-                900.0,
-                &request(
-                    "example.theme",
-                    &[
-                        ("ink", "#7F7F7F"),
-                        ("ink-3", faint),
-                        ("err", "#00FF00"),
-                        ("paper", "#FCFDFE80"),
-                        ("sep", "#11223340"),
-                        ("background", "#FFFFFF"),
-                    ],
-                    &[
-                        ("host-island-height", 64.0),
-                        ("radius-overlay", 4.0),
-                        ("radius-card", 40.0),
-                        ("radius-block", 8.0),
-                        ("sidebar-left-width", 999.0),
-                    ],
-                ),
-            );
-            let m = mode.as_str();
-            for bg in ["canvas", "paper", "card", "card-raised"] {
-                for (fg, min) in [("ink", 4.5), ("ink-3", 2.5)] {
-                    let ratio = store.color(mode, fg).contrast_ratio(store.color(mode, bg));
-                    assert!(ratio >= min, "{m} {fg} on {bg} got {ratio:.2}");
-                }
-            }
-            assert!(has_diag(&store, "contrast_clamped", "ink"), "{m}");
-            assert!(has_diag(&store, "contrast_clamped", "ink-3"), "{m}");
-            assert!(has_diag(&store, "token_locked", "err"), "{m}");
-            assert!(has_diag(&store, "invalid_color", "paper"), "{m}");
-            assert!(has_diag(&store, "unknown_token", "background"), "{m}");
-            assert!(
-                has_diag(&store, "token_locked", "host-island-height"),
-                "{m}"
-            );
-            assert_eq!(store.color(mode, "err"), store.default_color(mode, "err"));
-            assert_eq!(
-                store.color(mode, "paper"),
-                store.default_color(mode, "paper")
-            );
-            assert_eq!(
-                store.color(mode, "sep"),
-                Color::rgba(0x11, 0x22, 0x33, 0x40)
-            );
-            assert_eq!(store.default_color(mode, "ink"), host_ink);
-            let geom = store.geometry();
-            assert_eq!(
-                (
-                    geom.radius_overlay,
-                    geom.radius_card,
-                    geom.radius_block,
-                    geom.host_island_height,
-                    geom.sidebar_left_width
-                ),
-                (12.0, 12.0, 8.0, 40.0, 420.0),
-                "{m}"
-            );
-        }
-    }
-
-    #[test]
-    fn user_global_rejects_achromatic_status_override_and_replays_on_mode_switch() {
-        let mut store = ThemeTokenStore::from_embedded();
-        store.apply_overrides(
-            Origin::UserGlobal,
-            ThemeMode::Light,
-            800.0,
-            &request(
-                "user.custom",
-                &[("err", "#808080"), ("accent", "#1A4A76")],
-                &[],
-            ),
-        );
-        assert_eq!(store.color(ThemeMode::Light, "err").to_hex(), "#C62828");
-        assert!(has_diag(&store, "token_locked", "err"));
-        assert_eq!(store.color(ThemeMode::Light, "accent").to_hex(), "#1A4A76");
-
-        store.replay_overrides_for_mode(ThemeMode::Dark);
-        let dark_accent = store.color(ThemeMode::Dark, "accent");
-        let dark_paper = store.color(ThemeMode::Dark, "paper");
-        assert!(dark_accent.contrast_ratio(dark_paper) >= 4.5);
-    }
-
-    #[test]
-    fn background_contrast_adjustment_rechecks_other_foregrounds_on_same_bg() {
-        let mut store = ThemeTokenStore::from_embedded();
-        store.apply_overrides(
-            Origin::Project,
-            ThemeMode::Light,
-            800.0,
-            &request("bg.theme", &[("card", "#7A7E85")], &[]),
-        );
-        let card = store.color(ThemeMode::Light, "card");
-        for (fg, min) in [("ink", 4.5), ("ink-2", 4.5), ("ink-3", 2.5), ("accent-ink", 4.5)] {
-            assert!(
-                store.color(ThemeMode::Light, fg).contrast_ratio(card) >= min,
-                "{fg}"
-            );
         }
     }
 

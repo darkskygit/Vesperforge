@@ -145,17 +145,6 @@ text.
   switches, reconnects, resizes and `prefers-reduced-motion` settle immediately. `RenderedAppFrame.composer_clip` is currently `None`.
   Shadows: `SHADOW_XS` (1/3 px), `SHADOW_MENU` (2/8 px), `SHADOW_PANEL` (6/20 px), Light black 28/255 alpha.
 
-## 5. Theme override safety clamp
-
-Only user themes can override tokens through `ThemeTokenStore`. Plugins and project manifests cannot override themes.
-
-- `host-island-height` is locked. Status tokens (`ok`, `warn`, `warn-dot`, `err`, `deny`) may shift hue by at most 20 degrees in a user
-  theme and must pass all contrast constraints.
-- Color overrides accept `#RRGGBB` or `oklch(L C H)` (`invalid_color` otherwise). Only `sep`, `sep-strong`, `hover` and `selected` accept
-  alpha below 1. Out-of-sRGB colors lower OKLCH chroma.
-- Failing contrast pairs move foreground OKLCH lightness away from background in 0.005 steps until ratio >= minimum + 0.05 and emit
-  `contrast_clamped`. Geometry values outside section 4 ranges clamp and emit `geometry_clamped`.
-
 ## 6. Shell layout and slots
 
 ### 6.1 Frame
@@ -185,7 +174,7 @@ inputs positioned each frame.
 | Topbar | 40 px (44 px coarse). Breadcrumb, branch chip (tree), `+A -D` chip (Changes), `⌘K`, drawer toggle, host menu. Archived sessions show a 12 px `Box`. When title < 120 px, drops `⌘K`, worktree label, branch name, `+A -D` counts and workspace name in order before compacting. Below 480 px, title keeps >= 40% at 390 px, and blocking dialogs yield drawer close to host menu. |
 | Work Stream | Centered column matching Command Deck width, scrolling under the Deck's 150 px top fade (section 9.2). |
 | Command Deck | Floats 16 px above bottom (10 px narrow), radius 14. Pulse Bar and tray grow upward so the text area stays steady (section 9.5). |
-| Right Stage | `Details`, `Changes` and `Team` tabs following the 712 px dock/overlay rule (section 9.7). `PathSnapshot.stage_layout` stays on the wire for compatibility. |
+| Right Stage | `Details`, `Changes` and `Team` tabs following the 712 px dock/overlay rule (section 9.7). |
 | Toasts | Right-aligned with Deck, 8 px above Deck or `/btw` card (16 px above bottom without Deck, 12 px above plugin footer). Stream keeps 48 px reserve. Actionable toasts take precedence. Archive toast shows `Archived` with `Undo` for 6 s. |
 | Hidden page | Tab title prefixes `● ` (waiting) or `✓ ` (done) with a 6 px amber/green favicon dot until return (section 9.8). |
 
@@ -305,7 +294,7 @@ Sections rendered by `front/web/recovery.rs`:
   /recovery/sessions/revoke-all`).
 - **Project plugins**: Lists installed project plugins for the target session with disable controls (or `No project plugins installed`).
 - **Safe mode**: Form submitting `GET /?safe=1` with hidden session/branch inputs to open the app with plugin UI contributions ignored.
-- **Stage layouts & Diagnostics**: Layout reset controls when present, plus `Download diagnostics` (`GET /recovery/diagnostics`).
+- **Diagnostics**: `Download diagnostics` (`GET /recovery/diagnostics`).
 
 Keyboard navigation uses native tab order with a 2 px `accent` focus ring and no custom shortcuts.
 

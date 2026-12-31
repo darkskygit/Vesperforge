@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use vf_harness_proto::tree::ExecClass;
 
-use crate::kernel::{KernelError, SessionKernel, layout, lock};
+use crate::kernel::{KernelError, SessionKernel, lock, normalized_workspace};
 
 /// Whether a call of `class` takes the writer lease. Only built-in reads stay out. A shell command
 /// counts as a write because the harness does not guess what it does.
@@ -56,7 +56,7 @@ impl SessionKernel {
 
     /// The lock files of a lease on `workspace`, from the top down, and whether each is shared.
     fn lease_chain(&self, workspace: &Path) -> Result<Vec<(PathBuf, bool)>, KernelError> {
-        let root = layout::normalized_workspace(workspace)?;
+        let root = normalized_workspace(workspace)?;
         let dir = self.inner.file_locks_dir.with_file_name("writer-locks");
         let mut chain: Vec<&Path> = root.ancestors().collect();
         chain.reverse();

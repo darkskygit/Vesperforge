@@ -1,7 +1,5 @@
 use std::f32::consts::PI;
 
-use vf_gpui::scene::IconId;
-
 /// Flattened vector path command produced from SVG path data.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PathOp {
@@ -10,173 +8,6 @@ pub enum PathOp {
     QuadTo(f32, f32, f32, f32),
     CubicTo(f32, f32, f32, f32, f32, f32),
     Close,
-}
-
-/// Optional fill geometry carried by a built-in 16 px icon.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum IconFill {
-    None,
-    Path(&'static str),
-    Circle(f32, f32, f32),
-}
-
-/// Stroke and fill definition of one built-in 16 px icon.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IconSpec {
-    pub stroke: &'static str,
-    pub fill: IconFill,
-}
-
-/// Returns the 16 px grid stroke and fill geometry for every `IconId`.
-pub const fn icon_spec(id: IconId) -> IconSpec {
-    const fn s(stroke: &'static str) -> IconSpec {
-        IconSpec {
-            stroke,
-            fill: IconFill::None,
-        }
-    }
-    match id {
-        IconId::Sidebar => s(
-            "M5 3h6a2.75 2.75 0 0 1 2.75 2.75v4.5a2.75 2.75 0 0 1-2.75 2.75h-6a2.75 2.75 0 0 1-2.75-2.75v-4.5a2.75 2.75 0 0 1 2.75-2.75zM6.25 3v10",
-        ),
-        IconId::Inspector => s(
-            "M5 3h6a2.75 2.75 0 0 1 2.75 2.75v4.5a2.75 2.75 0 0 1-2.75 2.75h-6a2.75 2.75 0 0 1-2.75-2.75v-4.5a2.75 2.75 0 0 1 2.75-2.75zM9.75 3v10",
-        ),
-        IconId::Plus => s("M8 3.5v9M3.5 8h9"),
-        IconId::Compose => s(
-            "M13 8.75v2.5A1.75 1.75 0 0 1 11.25 13h-6.5A1.75 1.75 0 0 1 3 11.25v-6.5A1.75 1.75 0 0 1 4.75 3h2.5M10.9 2.6l2.5 2.5-4.9 4.9-2.8.3.3-2.8z",
-        ),
-        IconId::ChevDown => s("M4.5 6.25 8 9.75l3.5-3.5"),
-        IconId::ChevRight => s("M6.25 4.5 9.75 8l-3.5 3.5"),
-        IconId::ChevLeft => s("M9.75 4.5 6.25 8l3.5 3.5"),
-        IconId::Branch => s(
-            "M3.25 3.75a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM3.25 12.25a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM9.75 5.25a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM4.75 5.25v5.5M11.25 6.75c0 2.75-6.5 1.25-6.5 4",
-        ),
-        IconId::Fork => s(
-            "M3 3.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM10 3.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM6.5 12.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM4.5 5v1c0 2 3.5 1.75 3.5 3.75V11M11.5 5v1c0 2-3.5 1.75-3.5 3.75",
-        ),
-        IconId::Check => s("M3.5 8.5l3 3 6-7"),
-        IconId::CheckCircle => {
-            s("M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM5.5 8.25l1.75 1.75L10.6 6.2")
-        }
-        IconId::X => s("M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"),
-        IconId::Shield => {
-            s("M8 2.25l4.75 1.75v3.75c0 2.9-2 4.9-4.75 6-2.75-1.1-4.75-3.1-4.75-6V4z")
-        }
-        IconId::ShieldCheck => s(
-            "M8 2.25l4.75 1.75v3.75c0 2.9-2 4.9-4.75 6-2.75-1.1-4.75-3.1-4.75-6V4zM5.9 8l1.5 1.5 2.8-3",
-        ),
-        IconId::Lifebuoy => s(
-            "M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM5.75 8a2.25 2.25 0 1 0 4.5 0a2.25 2.25 0 1 0-4.5 0zM4 4l2.4 2.4M12 4 9.6 6.4M4 12l2.4-2.4M12 12 9.6 9.6",
-        ),
-        IconId::Plugins => s(
-            "M3.75 2.5h2a1.25 1.25 0 0 1 1.25 1.25v2a1.25 1.25 0 0 1-1.25 1.25h-2a1.25 1.25 0 0 1-1.25-1.25v-2a1.25 1.25 0 0 1 1.25-1.25zM3.75 9h2a1.25 1.25 0 0 1 1.25 1.25v2a1.25 1.25 0 0 1-1.25 1.25h-2a1.25 1.25 0 0 1-1.25-1.25v-2a1.25 1.25 0 0 1 1.25-1.25zM10.25 9h2a1.25 1.25 0 0 1 1.25 1.25v2a1.25 1.25 0 0 1-1.25 1.25h-2a1.25 1.25 0 0 1-1.25-1.25v-2a1.25 1.25 0 0 1 1.25-1.25zM11.25 2.1l2.65 2.65-2.65 2.65L8.6 4.75z",
-        ),
-        IconId::ArrowDown => s("M8 3.25v9.5M4 8.75l4 4 4-4"),
-        IconId::Stop => IconSpec {
-            stroke: "",
-            fill: IconFill::Path(
-                "M6.25 4.5h3.5a1.75 1.75 0 0 1 1.75 1.75v3.5a1.75 1.75 0 0 1-1.75 1.75h-3.5a1.75 1.75 0 0 1-1.75-1.75v-3.5a1.75 1.75 0 0 1 1.75-1.75z",
-            ),
-        },
-        IconId::Terminal => s(
-            "M4.5 3h7a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-2.5 2.5h-7a2.5 2.5 0 0 1-2.5-2.5v-5a2.5 2.5 0 0 1 2.5-2.5zM5 6.5 7 8l-2 1.5M8.75 10h2.25",
-        ),
-        IconId::File => s(
-            "M4 3.75A1.25 1.25 0 0 1 5.25 2.5H9l3 3v6.75a1.25 1.25 0 0 1-1.25 1.25h-5.5A1.25 1.25 0 0 1 4 12.25zM9 2.5v3h3",
-        ),
-        IconId::FilePlus => s(
-            "M4 3.75A1.25 1.25 0 0 1 5.25 2.5H9l3 3v6.75a1.25 1.25 0 0 1-1.25 1.25h-5.5A1.25 1.25 0 0 1 4 12.25zM9 2.5v3h3M8 7.75v3.5M6.25 9.5h3.5",
-        ),
-        IconId::Pencil => s("M10.6 2.9l2.5 2.5-7.1 7.1-3 .5.5-3zM9.2 4.3l2.5 2.5"),
-        IconId::Eye => s(
-            "M1.75 8S4.1 3.75 8 3.75 14.25 8 14.25 8 11.9 12.25 8 12.25 1.75 8 1.75 8zM6.1 8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0-3.8 0z",
-        ),
-        IconId::Undo => s("M5.5 3.25 2.75 6l2.75 2.75M2.75 6h6.5a3.5 3.5 0 0 1 0 7h-3"),
-        IconId::Copy => s(
-            "M7.5 5.5h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2zM3 10.25v-6A1.25 1.25 0 0 1 4.25 3h6",
-        ),
-        IconId::More => IconSpec {
-            stroke: "",
-            fill: IconFill::Path(
-                "M2.4 8a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0zM6.9 8a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0zM11.4 8a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0z",
-            ),
-        },
-        IconId::Spark => s(
-            "M7.25 2.5l1.3 3.45L12 7.25 8.55 8.55 7.25 12 5.95 8.55 2.5 7.25l3.45-1.3zM12.25 10.5v3M10.75 12h3",
-        ),
-        IconId::Chip => s(
-            "M6 4h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2zM6.25 1.75V4M9.75 1.75V4M6.25 12v2.25M9.75 12v2.25M1.75 6.25H4M1.75 9.75H4M12 6.25h2.25M12 9.75h2.25",
-        ),
-        IconId::Logout => s(
-            "M6.5 13H4.25A1.25 1.25 0 0 1 3 11.75v-7.5A1.25 1.25 0 0 1 4.25 3H6.5M10 5l3 3-3 3M13 8H6.5",
-        ),
-        IconId::Warning => IconSpec {
-            stroke: "M8 2.6 14 13H2zM8 6.5v3.25",
-            fill: IconFill::Circle(8.0, 11.25, 0.6),
-        },
-        IconId::Clock => {
-            s("M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM8 4.75V8l2.1 1.5")
-        }
-        IconId::Sliders => s(
-            "M2.5 5h4M9.5 5h4M2.5 11h2M7.5 11h6M6.5 5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM4.5 11a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z",
-        ),
-        IconId::Image => s(
-            "M4.75 3h6.5a2.25 2.25 0 0 1 2.25 2.25v5.5a2.25 2.25 0 0 1-2.25 2.25h-6.5a2.25 2.25 0 0 1-2.25-2.25v-5.5a2.25 2.25 0 0 1 2.25-2.25zM5 6.5a1 1 0 1 0 2 0a1 1 0 1 0-2 0zM3 11.5l3.25-3 2.5 2 2-1.5 2.5 2.25",
-        ),
-        IconId::User => s(
-            "M5.5 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0zM3 13.25c.6-2.4 2.6-3.6 5-3.6s4.4 1.2 5 3.6",
-        ),
-        IconId::Globe => s(
-            "M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM2.25 8h11.5M8 2.25c2 2 2 9.5 0 11.5M8 2.25c-2 2-2 9.5 0 11.5",
-        ),
-        IconId::Box => {
-            s("M8 2.25l5.25 2.9v5.7L8 13.75l-5.25-2.9v-5.7zM2.75 5.15 8 8l5.25-2.85M8 8v5.75")
-        }
-        IconId::Pause => s("M5.75 4v8M10.25 4v8"),
-        IconId::Diff => s("M8 3v6M5 6h6M5 13h6"),
-        IconId::Retry => s("M13 8a5 5 0 1 1-1.5-3.5M13 3v2.5h-2.5"),
-        IconId::Team => s(
-            "M3.75 5.25a2.25 2.25 0 1 0 4.5 0a2.25 2.25 0 1 0-4.5 0zM1.75 12.75c.5-2.15 2-3.5 4.25-3.5s3.75 1.35 4.25 3.5M10.5 3.25a2 2 0 0 1 0 4M11.25 9.5c1.55.35 2.6 1.5 3 3.25",
-        ),
-        IconId::Chat => s(
-            "M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v5a1.5 1.5 0 0 1-1.5 1.5H7l-3 2.5V11h-.5A1.5 1.5 0 0 1 3 9.5z",
-        ),
-        IconId::Star => {
-            s("M8 2.5l1.7 3.4 3.8.6-2.7 2.7.6 3.8L8 11.2 4.6 13l.6-3.8L2.5 6.5l3.8-.6z")
-        }
-        IconId::Agent => s(
-            "M3.5 6A1.5 1.5 0 0 1 5 4.5h6A1.5 1.5 0 0 1 12.5 6v5.5A1.5 1.5 0 0 1 11 13H5a1.5 1.5 0 0 1-1.5-1.5zM8 4.5V2.5M6.25 8.5v1M9.75 8.5v1",
-        ),
-        IconId::External => s("M5.5 10.5l5-5M6.5 5.5h4v4"),
-        IconId::Reply => s("M7 4.5L3.5 8 7 11.5M4 8h5a3.5 3.5 0 0 1 3.5 3.5v1"),
-        IconId::Maximize => s("M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9"),
-        IconId::Steps => IconSpec {
-            stroke: "M4 3.2V12.8M8 3.6h5.5M8 8h5.5M8 12.4h5.5",
-            fill: IconFill::Path(
-                "M2.7 3.6a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0zM2.7 8a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0zM2.7 12.4a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0z",
-            ),
-        },
-        IconId::Unload => s("M8 3.5l4.25 5H3.75zM3.5 11.75h9"),
-        IconId::Handoff => s("M3 8h7.5M7.5 4.75L10.75 8 7.5 11.25M13 3.5v9"),
-        IconId::ArrowUp => s("M8 12.75v-9.5M4 7.25l4-4 4 4"),
-        IconId::At => s(
-            "M10.25 8a2.25 2.25 0 1 1-4.5 0a2.25 2.25 0 1 1 4.5 0zM10.25 8v1.25a1.5 1.5 0 0 0 3 0V8a5.25 5.25 0 1 0-2.1 4.2",
-        ),
-        IconId::Folder => s(
-            "M2.5 4.5A1.25 1.25 0 0 1 3.75 3.25h2.6l1.4 1.5h4.5A1.25 1.25 0 0 1 13.5 6v5.75A1.25 1.25 0 0 1 12.25 13h-8.5A1.25 1.25 0 0 1 2.5 11.75z",
-        ),
-        IconId::Checklist => s(
-            "M2.75 4.75l1.25 1.25 2.25-2.25M8.5 5h4.75M2.75 10.75l1.25 1.25 2.25-2.25M8.5 11h4.75",
-        ),
-        IconId::Lock => s(
-            "M4.5 6.75h7A1.5 1.5 0 0 1 13 8.25v4A1.5 1.5 0 0 1 11.5 13.75h-7A1.5 1.5 0 0 1 3 12.25v-4A1.5 1.5 0 0 1 4.5 6.75zM5.5 6.75V4.5a2.5 2.5 0 0 1 5 0v2.25M8 9.75v1",
-        ),
-        IconId::Sun => s(
-            "M5.25 8a2.75 2.75 0 1 0 5.5 0a2.75 2.75 0 1 0-5.5 0zM8 1.75V3M8 13v1.25M1.75 8H3M13 8h1.25M3.6 3.6l.9.9m7 7 .9.9m0-8.8-.9.9m-7 7-.9.9",
-        ),
-        IconId::Power => s("M8 2v5.5M4.25 4.5a5.25 5.25 0 1 0 7.5 0"),
-    }
 }
 
 struct Cursor<'a> {
@@ -428,9 +259,8 @@ fn arc_to_cubics(
 
 #[cfg(test)]
 mod tests {
-    use vf_gpui::scene::IconId;
-
-    use super::{IconFill, PathOp, icon_spec, parse_svg_path};
+    use super::{PathOp, parse_svg_path};
+    use vf_gpui::scene::{IconFill, IconId, icon_spec};
 
     #[test]
     fn all_56_icons_parse_into_non_empty_geometry() {

@@ -366,7 +366,6 @@ pub fn render_workbench_frame(
     app.launchpad_deck_y.advance(app.now_ms as f64);
     app.advance_scroll();
     app.scroll_router_regions.clear();
-    app.state.boundary.begin_pass();
     app.needs_rerender = false;
     app.tick_timers();
 
@@ -1558,7 +1557,6 @@ pub fn render_workbench_frame(
     }
 
     render_rename(app, &mut scene, panes.rail != PanePlacement::Closed);
-    app.state.boundary.end_pass(app.local_clock_ms);
     let tail = scene.finish();
     let mut frame = if let (Some(mut prefix), Some(stream)) = (prefix, stream_frame) {
         append_frame(&mut prefix, stream);

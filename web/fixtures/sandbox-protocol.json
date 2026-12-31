@@ -122,10 +122,6 @@
     "run": null,
     "selection": null,
     "session_rules": [],
-    "stage_layout": {
-      "source": "builtin",
-      "template_id": "default"
-    },
     "steer": [],
     "title": "",
     "turn_summaries": [
@@ -328,10 +324,6 @@
     },
     "selection": null,
     "session_rules": [],
-    "stage_layout": {
-      "source": "builtin",
-      "template_id": "default"
-    },
     "steer": [],
     "title": "",
     "turn_summaries": [
@@ -743,10 +735,6 @@
     "run": null,
     "selection": null,
     "session_rules": [],
-    "stage_layout": {
-      "source": "builtin",
-      "template_id": "default"
-    },
     "steer": [],
     "title": "",
     "turn_summaries": [
@@ -940,10 +928,6 @@
     },
     "selection": null,
     "session_rules": [],
-    "stage_layout": {
-      "source": "builtin",
-      "template_id": "default"
-    },
     "steer": [],
     "title": "",
     "turn_summaries": [

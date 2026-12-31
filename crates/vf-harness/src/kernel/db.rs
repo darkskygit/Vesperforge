@@ -267,14 +267,6 @@ CREATE INDEX IF NOT EXISTS idx_file_rollback_intent
 CREATE INDEX IF NOT EXISTS idx_file_rollback_workspace_intent
     ON file_rollback_file(workspace_root) WHERE state = 'intent';
 
-CREATE TABLE IF NOT EXISTS stage_layout (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    workspace_root  TEXT NOT NULL UNIQUE,
-    layout_json     TEXT NOT NULL,
-    title           TEXT NOT NULL,
-    updated_ms      INTEGER NOT NULL
-) STRICT;
-
 CREATE TABLE IF NOT EXISTS plugin_state_patch (
     node_id         INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
     plugin_id       TEXT NOT NULL,

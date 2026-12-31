@@ -1,6 +1,64 @@
 use super::*;
 use crate::tokens::{Palette2026, RectExt, TypeRole};
 
+#[test]
+fn command_intents_keep_the_same_wire_fields_in_events_and_frames() -> serde_json::Result<()> {
+    use vf_harness_proto::plan::AskUserAnswer;
+
+    let submit = |submit, text: &str| ClientIntent::Submit {
+        session_uid: "s1".to_owned(),
+        branch_id: "main".to_owned(),
+        submit,
+        turn_key: "turn-1".to_owned(),
+        head_node_id: Some(12),
+        text: text.to_owned(),
+        attachment_blobs: vec![AttachmentBlobRef {
+            hash: "abcdef".to_owned(),
+            mime: "image/png".to_owned(),
+        }],
+        op_id: "send-1".to_owned(),
+    };
+    let intents = [
+        submit(SubmitKind::Prompt, "hello"),
+        submit(SubmitKind::PlanImplement, ""),
+        submit(SubmitKind::Steer, "follow up"),
+        ClientIntent::AnswerUser {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            op_id: "answer-1".to_owned(),
+            call_node_id: 42,
+            fingerprint: "question-1".to_owned(),
+            answer: AskUserAnswer {
+                selected: vec!["yes".to_owned()],
+                custom_text: Some("details".to_owned()),
+            },
+            skipped: false,
+        },
+    ];
+    let addr = json!({"session": "s1", "branch": "main"});
+    let blob = json!({"type": "blob", "hash": "abcdef", "mime": "image/png"});
+    let expected = json!([
+        {"kind": "submit", "command": {"type": "prompt", "addr": addr, "op": "send-1",
+            "turn_key": "turn-1", "expected_head": 12,
+            "content": [{"type": "text", "text": "hello"}, blob]}},
+        {"kind": "submit", "command": {"type": "prompt", "addr": addr, "op": "send-1",
+            "turn_key": "turn-1", "expected_head": 12, "plan_implement": true, "content": [blob]}},
+        {"kind": "submit", "command": {"type": "steer", "addr": addr, "op": "send-1",
+            "turn_key": "turn-1", "content": [{"type": "text", "text": "follow up"}, blob]}},
+        {"kind": "answer_user", "command": {"type": "answer_user", "addr": addr, "op": "answer-1",
+            "call_node_id": 42, "fingerprint": "question-1", "selected": ["yes"],
+            "custom_text": "details", "skipped": false}}
+    ]);
+    assert_eq!(serialize_frame_intents(&intents, serde_json::value::Serializer)?, expected);
+    let mut state = ClientState::new(false);
+    let events = intents
+        .iter()
+        .map(|intent| intent.project(&mut state))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(Value::Array(events), expected);
+    Ok(())
+}
+
 #[cfg(feature = "visual-fixture")]
 #[test]
 fn image_error_recovery_wraps_above_the_primary_touch_target() {
@@ -2116,7 +2174,6 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
     single_agent(&mut app);
     assert_eq!(app.theme.color(app.mode, "err"), error_color);
     assert_eq!(app.theme.geometry().radius_card, radius);
-    assert!(app.theme.diagnostics.is_empty());
     assert!(
         app.key_router
             .conflicts
@@ -2313,7 +2370,6 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
-        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
         permissions: None,
@@ -2563,7 +2619,6 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
             ..PluginRegistration::default()
         }],
         branches: Vec::new(),
-        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
         permissions: None,
@@ -2670,7 +2725,6 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
             ..PluginRegistration::default()
         }],
         branches: Vec::new(),
-        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
         permissions: None,
@@ -4307,7 +4361,6 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
         questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
-        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
         permissions: None,
@@ -6131,7 +6184,6 @@ fn plan_card_projection_implement_and_rewind_restoration() {
         questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
-        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
         permissions: Some(crate::state::PermissionsView {
@@ -6324,7 +6376,6 @@ fn ask_user_keyboard_and_slash_plan_flows() {
         }],
         plugins: Vec::new(),
         branches: Vec::new(),
-        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
         permissions: Some(crate::state::PermissionsView {
@@ -6448,7 +6499,6 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
         }],
         plugins: Vec::new(),
         branches: Vec::new(),
-        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
         permissions: Some(crate::state::PermissionsView {
@@ -9137,7 +9187,6 @@ fn memory_slash_command_icons_approval_preview_and_changes_isolation() {
         questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
-        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
         permissions: None,
@@ -9294,7 +9343,7 @@ fn memory_write_approval_card_renders_full_wrapped_text_without_truncation() {
             ],
             run: None, failure: None, approvals: Vec::new(), session_rules: Vec::new(),
             wait_for: Vec::new(), plan: None, questions: Vec::new(), plugins: Vec::new(),
-            branches: Vec::new(), stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            branches: Vec::new(),
             file_rollback_files: Vec::new(), usage: None, permissions: None, models: Vec::new(),
             wired_limit_bytes: None, selection: None, context: None, can_sign_out: None, steer: Vec::new(), branch_map: Vec::new(),
             workspace: None, member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(), session_speed: None,
@@ -9564,7 +9613,7 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
             ],
             run: None, failure: None, approvals: Vec::new(), session_rules: Vec::new(),
             wait_for: Vec::new(), plan: None, questions: Vec::new(), plugins: Vec::new(),
-            branches: Vec::new(), stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            branches: Vec::new(),
             file_rollback_files: Vec::new(), usage: None, permissions: None, models: Vec::new(),
             wired_limit_bytes: None, selection: None, context: None, can_sign_out: None, steer: Vec::new(), branch_map: Vec::new(),
             workspace: ws.map(str::to_owned), member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(), session_speed: None,
@@ -11760,7 +11809,6 @@ fn error_retry_on_first_turn_auto_submits_in_new_session_with_blobs() {
         questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
-        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
         permissions: None,

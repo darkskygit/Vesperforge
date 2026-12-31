@@ -16,7 +16,7 @@ use vf_harness_proto::tree::{Node, NodeKind, OpId, SessionAddr};
 use crate::builtin::fs_write::{self, FileImage, Image, Replacement, Target};
 
 use super::{
-    Ack, KernelError, SessionKernel, blob, branch_moved, db, duplicate_ack, layout, lock,
+    Ack, KernelError, SessionKernel, blob, branch_moved, db, duplicate_ack, lock, normalized_workspace,
     op_fingerprint, tree,
 };
 
@@ -204,7 +204,7 @@ fn plan_file(path: &str, range: &FileRange, current: &SavedImage) -> FileRollbac
 }
 
 fn overlapping_workspace(root: &Path, other: &str) -> bool {
-    layout::normalized_workspace(Path::new(other))
+    normalized_workspace(Path::new(other))
         .is_ok_and(|other| root.starts_with(&other) || other.starts_with(root))
 }
 
@@ -413,7 +413,7 @@ fn relative_to(root: &Path, target: &Path) -> Option<String> {
 }
 
 pub(super) fn begin_capture(workspace: &Path, target: &Path) -> Option<WriteCapture> {
-    let root = layout::normalized_workspace(workspace).ok()?;
+    let root = normalized_workspace(workspace).ok()?;
     let relative = relative_to(&root, target)?;
     let before = fs_write::capture(&root, Path::new(&relative));
     let before_existing_file = if matches!(before, Image::Unavailable) {
@@ -815,7 +815,7 @@ impl SessionKernel {
         guard: &FileWriteGuard,
     ) -> Result<bool, KernelError> {
         let identity = &guard.identities[0];
-        let root = layout::normalized_workspace(workspace)?;
+        let root = normalized_workspace(workspace)?;
         let updated = tx.execute(
             "UPDATE exec SET write_target = ?2, write_inode = ?3
              WHERE call_node_id = ?1 AND state = 'intent'",
@@ -1115,7 +1115,7 @@ impl SessionKernel {
             let session = tree::session(&tx, &addr.session)?;
             super::team::admit_write(&tx, session.id)?;
             let branch = tree::branch(&tx, session.id, addr)?;
-            let root = layout::normalized_workspace(Path::new(&session.workspace_root))?;
+            let root = normalized_workspace(Path::new(&session.workspace_root))?;
             branch_tip(&tx, addr, session.id, branch.head, query.tip)?;
             let path = tree::path(&tx, &addr.session, Some(query.tip))?;
             let start = match query.anchor {
@@ -1177,7 +1177,7 @@ impl SessionKernel {
             let session = tree::session(&tx, &addr.session)?;
             super::team::admit_write(&tx, session.id)?;
             let branch = tree::branch(&tx, session.id, addr)?;
-            let root = layout::normalized_workspace(Path::new(&session.workspace_root))?;
+            let root = normalized_workspace(Path::new(&session.workspace_root))?;
             let path = tree::path(&tx, &addr.session, branch.head)?;
             let index = path.iter().position(|node| node.id == query.record && node.kind == NodeKind::FileRollback)
                 .ok_or_else(|| KernelError::NotFound("rollback record is not on this path".to_owned()))?;
@@ -1533,7 +1533,7 @@ impl SessionKernel {
                 return Ok((initial_ack(tx, &env)?, Vec::new()));
             }
             let branch = tree::branch(tx, session.id, addr)?;
-            if branch.head != cached.head || layout::normalized_workspace(Path::new(&session.workspace_root))? != cached.workspace {
+            if branch.head != cached.head || normalized_workspace(Path::new(&session.workspace_root))? != cached.workspace {
                 return Err(plan_mismatch());
             }
             let targets = rollback_targets(&cached.workspace, cached.originals.keys());

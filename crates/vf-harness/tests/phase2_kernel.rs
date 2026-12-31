@@ -25,7 +25,6 @@ use vf_harness::kernel::model::{
 use vf_harness::kernel::plugin_store::PluginStore;
 use vf_harness::kernel::{Ack, Cursor, HostInjection, KernelConfig, KernelError, SessionKernel, db};
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
-use vf_harness_proto::layout::{BuiltinStageLayout, StageLayoutRef};
 use vf_harness_proto::rollback::*;
 use vf_harness_proto::tree::{ExecClass, NodeKind, OpId, SessionAddr};
 
@@ -2130,135 +2129,6 @@ async fn workspace_run_and_rollback_intents_exclude_each_other_and_recover_dead_
         .unwrap();
 }
 
-#[tokio::test]
-async fn stage_layout_is_shared_and_recovery_validates_origin_and_nonce() {
-    let f = Fixture::new().await;
-    use vf_harness_proto::layout::BuiltinStageLayout;
-    let conn = f.conn();
-    conn.execute(
-        "INSERT INTO stage_layout (workspace_root, layout_json, title, updated_ms) VALUES (?1, ?2, ?3, 0)",
-        params![f.root.canonicalize().unwrap().to_string_lossy(), r#"{"source":"plugin","template_id":"review","plugin_id":"repo.layouts","content_hash":"old"}"#, "Old layout"],
-    ).unwrap();
-    assert_eq!(f.kernel.snapshot(&f.addr).unwrap().stage_layout, StageLayoutRef::default());
-    assert_eq!(f.kernel.saved_stage_layouts().unwrap()[0].layout, StageLayoutRef::default());
-    drop(conn);
-    let set = |op: &str, layout| KernelCommand::SetStageLayout {
-        addr: f.addr.clone(),
-        op: OpId(op.into()),
-        layout,
-    };
-    let alias = f.data.path().join("alias");
-    symlink(&f.root, &alias).unwrap();
-    let other = f
-        .kernel
-        .open(alias, HostInjection::default())
-        .await
-        .unwrap();
-    let mut events = f.kernel.subscribe(&other, Cursor::Live).unwrap();
-    let saved = StageLayoutRef::Builtin { template_id: BuiltinStageLayout::Focused };
-    let first = f
-        .kernel
-        .dispatch(set("review", saved.clone()))
-        .await
-        .unwrap();
-    assert_eq!(first.result, Some(json!(saved)));
-    assert_eq!(
-        f.kernel
-            .dispatch(set("review", saved.clone()))
-            .await
-            .unwrap()
-            .result,
-        first.result
-    );
-    assert_eq!(f.kernel.snapshot(&other).unwrap().stage_layout, saved);
-    let event = tokio::time::timeout(Duration::from_secs(5), events.next())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(event.ev, ServerEvent::DocPatch { scope, key: Some(key), .. } if scope == "stage_layout" && key == "saved")
-    );
-
-    let (base, client) = serve(f.kernel.clone()).await;
-    let listing = client
-        .get(format!("{base}/recovery"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(listing.contains("Focused transcript"));
-    assert!(!listing.contains("<script") && !listing.contains(".wasm"));
-    let layout_form = listing
-        .split_once(r#"action="/recovery/stage-layout/reset""#)
-        .unwrap()
-        .1;
-    let read_form = |field: &str| {
-        layout_form
-            .split_once(&format!("name=\"{field}\" value=\""))
-            .unwrap()
-            .1
-            .split('"')
-            .next()
-            .unwrap()
-    };
-    let fields = format!(
-        "row_id={}&nonce={}",
-        read_form("row_id"),
-        read_form("nonce")
-    );
-    let reset = || {
-        client
-            .post(format!("{base}/recovery/stage-layout/reset"))
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(fields.clone())
-    };
-    assert_eq!(
-        reset()
-            .header("sec-fetch-site", "cross-site")
-            .header("origin", &base)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
-    );
-    assert_eq!(
-        reset()
-            .header("origin", "http://elsewhere.example")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
-    );
-    let response = reset().header("origin", &base).send().await.unwrap();
-    assert_eq!(response.status(), 303);
-    assert_eq!(response.headers()["location"], "/recovery");
-    assert_eq!(
-        reset()
-            .header("sec-fetch-site", "same-origin")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
-    );
-    assert_eq!(
-        f.kernel.snapshot(&other).unwrap().stage_layout,
-        StageLayoutRef::default()
-    );
-    assert_eq!(
-        f.kernel
-            .dispatch(set("review", saved))
-            .await
-            .unwrap()
-            .result,
-        first.result
-    );
-}
-
 async fn serve(kernel: SessionKernel) -> (String, reqwest::Client) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2345,21 +2215,6 @@ async fn rollback_http_queries_do_not_write_and_commands_return_protocol_results
     .await;
     assert_eq!(undo.files[0].status, FileRollbackStatus::Clean);
     assert_eq!(counts(), previous);
-    let layout = StageLayoutRef::Builtin {
-        template_id: BuiltinStageLayout::Focused,
-    };
-    let saved: StageLayoutRef = response_json(
-        post(KernelCommand::SetStageLayout {
-            addr: f.addr.clone(),
-            op: OpId("layout".into()),
-            layout: layout.clone(),
-        })
-        .send()
-        .await
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(layout, saved);
 }
 
 #[tokio::test]

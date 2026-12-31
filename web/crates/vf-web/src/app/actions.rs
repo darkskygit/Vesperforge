@@ -1533,22 +1533,9 @@ impl VfWebApp {
                     .into_iter()
                     .find(|r| r.plugin_id == payload)
                 {
-                    let theme_diagnostics: Vec<_> = self
-                        .theme
-                        .diagnostics
-                        .iter()
-                        .filter(|diag| diag.plugin_id == rec.plugin_id)
-                        .collect();
                     let text = if rec.service_health.is_some() {
-                        serde_json::to_string_pretty(&json!({"service":rec.service_health,"theme":theme_diagnostics,
+                        serde_json::to_string_pretty(&json!({"service":rec.service_health,
                             "reload":rec.reload_report,"slot":rec.last_diagnostic})).unwrap_or_default()
-                    } else if !theme_diagnostics.is_empty() {
-                        serde_json::to_string_pretty(&json!({
-                            "theme": theme_diagnostics,
-                            "reload": rec.reload_report,
-                            "slot": rec.last_diagnostic,
-                        }))
-                        .unwrap_or_default()
                     } else if let Some(rep) = &rec.reload_report {
                         serde_json::to_string_pretty(rep).unwrap_or_default()
                     } else if let Some(d) = &rec.last_diagnostic {

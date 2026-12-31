@@ -7,7 +7,6 @@ use serde_json::Value;
 
 use crate::events::{ApprovalId, ApprovalSource, SessionRuleView, WaitFor};
 use crate::ext::SandboxMode;
-use crate::layout::StageLayoutRef;
 use crate::models::{Effort, ModelStatus};
 use crate::plan::{AskUserRequest, PermissionMode, PlanSnapshot};
 use crate::rollback::FileRollbackFileRow;
@@ -617,8 +616,6 @@ pub struct PathSnapshot<P = Value> {
     pub plugins: Vec<P>,
     #[serde(default)]
     pub branches: Vec<Branch>,
-    #[serde(default)]
-    pub stage_layout: StageLayoutRef,
     #[serde(default)]
     pub file_rollback_files: Vec<FileRollbackFileRow>,
     pub usage: Option<UsageView>,

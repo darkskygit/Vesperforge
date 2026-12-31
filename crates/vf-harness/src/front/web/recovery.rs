@@ -21,7 +21,6 @@ const MAX_NONCES: usize = 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Purpose {
-    Layout,
     Plugins,
     Sessions(Identity),
 }
@@ -206,7 +205,6 @@ pub(super) async fn page(
         ),
     };
     let sessions = browser_sessions(&state, auth);
-    let layouts = stage_layouts(&state, &target);
     let projects = project_plugins(&state, &target);
     let open_app = escape(&target.url("/"));
     let safe_app = escape(&target.url("/?safe=1"));
@@ -238,7 +236,6 @@ pub(super) async fn page(
 <p>Open the app with every plugin UI contribution ignored.</p>
 <form method="get" action="/"><input type="hidden" name="safe" value="1">{session_inputs}<button type="submit">Open in safe mode</button></form>
 </section>
-{layouts}
 <section>
 <h2>Diagnostics</h2>
 <form method="get" action="/recovery/diagnostics"><button type="submit">Download diagnostics</button></form>
@@ -295,41 +292,6 @@ fn project_plugin(entry: &Value) -> String {
     format!(r#"<li>{id} <span class="muted">{status}</span></li>"#)
 }
 
-fn layout_form(target: &Target, row_id: &str, nonce: &str, title: &str) -> String {
-    let action = escape(&target.url("/recovery/stage-layout/reset"));
-    format!(
-        r#"<form method="post" action="{action}"><input type="hidden" name="row_id" value="{row_id}"><input type="hidden" name="nonce" value="{nonce}"><button type="submit">{title}</button></form>"#
-    )
-}
-
-fn stage_layouts(state: &AppState, target: &Target) -> String {
-    let content = match state.kernel.saved_stage_layouts() {
-        Ok(rows) if rows.is_empty() => "<p>No saved stage layouts.</p>".to_owned(),
-        Ok(rows) => {
-            let nonce = issue_nonce(state, Purpose::Layout);
-            let mut content = String::new();
-            for row in rows {
-                content.push_str(&format!(
-                    r#"<div class="row"><span>{}</span><span>{}</span>{}</div>"#,
-                    escape(&row.workspace_root),
-                    escape(&row.title),
-                    layout_form(target, &row.id.to_string(), &nonce, "Reset")
-                ));
-            }
-            content.push_str(&layout_form(target, "all", &nonce, "Reset all"));
-            content
-        }
-        Err(err) => format!(r#"<p class="err">{}</p>"#, escape(&err.to_string())),
-    };
-    format!("<section><h2>Stage layouts</h2>{content}</section>")
-}
-
-#[derive(Deserialize)]
-pub(super) struct ResetForm {
-    row_id: String,
-    nonce: String,
-}
-
 pub(super) fn same_origin(uri: &Uri, headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return site.as_bytes() == b"same-origin";
@@ -347,44 +309,6 @@ pub(super) fn same_origin(uri: &Uri, headers: &HeaderMap) -> bool {
     };
     let expected = format!("{}://{authority}", uri.scheme_str().unwrap_or("http"));
     origin.as_bytes() == expected.as_bytes()
-}
-
-pub(super) async fn reset_layout(
-    State(state): State<AppState>,
-    OriginalUri(uri): OriginalUri,
-    Query(target): Query<Target>,
-    headers: HeaderMap,
-    form: Result<Form<ResetForm>, axum::extract::rejection::FormRejection>,
-) -> Response {
-    let forbidden = || StatusCode::FORBIDDEN.into_response();
-    let Ok(Form(form)) = form else {
-        return forbidden();
-    };
-    if !valid_form(
-        &state.recovery_nonces,
-        &uri,
-        &headers,
-        &form.nonce,
-        Purpose::Layout,
-        Instant::now(),
-    ) {
-        return forbidden();
-    }
-    let id = if form.row_id == "all" {
-        None
-    } else {
-        let Ok(id) = form.row_id.parse::<i64>() else {
-            return forbidden();
-        };
-        if id <= 0 {
-            return forbidden();
-        }
-        Some(id)
-    };
-    match state.kernel.reset_stage_layouts(id) {
-        Ok(()) => redirect(&target),
-        Err(err) => error(err),
-    }
 }
 
 #[derive(Deserialize)]
@@ -512,19 +436,19 @@ mod tests {
     fn nonce_expires_after_ten_minutes_and_can_only_be_consumed_once() {
         let start = Instant::now();
         let mut nonces = Nonces::default();
-        let valid = nonces.issue(Purpose::Layout, start);
-        let expired = nonces.issue(Purpose::Layout, start);
+        let valid = nonces.issue(Purpose::Plugins, start);
+        let expired = nonces.issue(Purpose::Plugins, start);
         assert!(nonces.consume(
             &valid,
-            Purpose::Layout,
+            Purpose::Plugins,
             start + NONCE_TTL - Duration::from_secs(1)
         ));
         assert!(!nonces.consume(
             &valid,
-            Purpose::Layout,
+            Purpose::Plugins,
             start + NONCE_TTL - Duration::from_secs(1)
         ));
-        assert!(!nonces.consume(&expired, Purpose::Layout, start + NONCE_TTL));
+        assert!(!nonces.consume(&expired, Purpose::Plugins, start + NONCE_TTL));
     }
 
     #[test]
@@ -561,7 +485,6 @@ mod tests {
         assert!(!valid_form(&nonces, &uri, &headers, &nonce, purpose, now));
         headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
         for wrong in [
-            Purpose::Layout,
             Purpose::Plugins,
             Purpose::Sessions(Identity::Bearer),
         ] {

@@ -6,6 +6,11 @@ use wasm_bindgen::prelude::*;
 use crate::app::{UiEvent, VfWebApp};
 use crate::state::{ClientIntent, ConnectionStatus, PathSnapshot, SessionSnapshot, ToastMessage, ToastTone, UnavailableTarget};
 
+#[wasm_bindgen]
+pub fn icon_specs_json() -> Result<String, JsValue> {
+    vf_gpui::scene::icon_specs_json().map_err(|err| JsValue::from_str(&err.to_string()))
+}
+
 /// Wasm-exported client facade bridging browser events and Canvas/DOM rendering.
 #[wasm_bindgen]
 pub struct WasmClient {
@@ -114,7 +119,7 @@ impl WasmClient {
     }
 
 
-    /// Multiplies every type step except the host islands, after the theme override clamp, so
+    /// Multiplies every type step except the host islands, so
     /// layout, wrapping and hit regions follow a larger reading size. Returns the scale in effect,
     /// clamped to `vf_gpui::theme::FONT_SCALE_RANGE`.
     pub fn set_font_scale(&mut self, scale: f32) -> f32 {
@@ -564,27 +569,6 @@ impl WasmClient {
             resp.run_id,
         );
         Ok(())
-    }
-
-    pub fn apply_theme_override_json(
-        &mut self,
-        origin: &str,
-        raw_req: &str,
-        viewport_h: f32,
-    ) -> Result<String, JsValue> {
-        let parsed_origin = match origin {
-            "core" => vf_harness_proto::ext::Origin::Core,
-            "user_global" => vf_harness_proto::ext::Origin::UserGlobal,
-            _ => return Err(JsValue::from_str("theme overrides require a host or user origin")),
-        };
-        let req = serde_json::from_str(raw_req)
-            .map_err(|err| JsValue::from_str(&format!("invalid theme override: {err}")))?;
-        self.app
-            .theme
-            .apply_overrides(parsed_origin, self.app.mode, viewport_h, &req);
-        self.app.snap_motion();
-        serde_json::to_string(&self.app.theme.diagnostics)
-            .map_err(|err| JsValue::from_str(&format!("serialize diagnostics: {err}")))
     }
 
     pub fn active_session_uid(&self) -> String {

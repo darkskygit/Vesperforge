@@ -4,7 +4,6 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::events::{KernelCommand, ServerEvent};
-use crate::layout::StageLayoutRef;
 use crate::rollback::{
     FileRollbackDiff, FileRollbackDiffRequest, FileRollbackFileRow, FileRollbackMeta,
     FileRollbackPlan, FileRollbackPreflight, FileRollbackResult, FileRollbackUndoPreflight,
@@ -27,31 +26,13 @@ where
 }
 
 #[test]
-fn stage_layout_references_and_state_match_the_contract() {
-    for template in ["default", "focused", "split_compare", "workbench"] {
-        check_wire::<StageLayoutRef>(json!({"source": "builtin", "template_id": template}));
-    }
-    assert!(serde_json::from_value::<StageLayoutRef>(json!({
-        "source": "plugin", "template_id": "review", "plugin_id": "repo.layouts", "content_hash": "3f9a1c2b"
-    })).is_err());
-}
-
-#[test]
 fn new_commands_and_event_match_the_contract() {
     let addr = json!({"session": "s1", "branch": "main"});
-    for wire in [
-        json!({
-            "type": "set_stage_layout", "addr": addr.clone(), "op": "layout-1",
-            "layout": {"source": "builtin", "template_id": "default"}
-        }),
-        json!({
-            "type": "file_rollback", "addr": addr, "op": "rollback-1",
-            "plan_id": "rbp_1", "plan_fp": "c2d4",
-            "choices": [{"path": "src/lib.rs", "choice": "restore_before"}]
-        }),
-    ] {
-        check_wire::<KernelCommand>(wire);
-    }
+    check_wire::<KernelCommand>(json!({
+        "type": "file_rollback", "addr": addr, "op": "rollback-1",
+        "plan_id": "rbp_1", "plan_fp": "c2d4",
+        "choices": [{"path": "src/lib.rs", "choice": "restore_before"}]
+    }));
     let outcomes = json!([
         {"path": "src/lib.rs", "outcome": "restored", "saved_blob_hash": "a41d"},
         {"path": "src/net.rs", "outcome": "failed", "error": "symlink"}

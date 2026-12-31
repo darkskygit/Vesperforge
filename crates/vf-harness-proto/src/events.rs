@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::jobs::JobView;
-use crate::layout::StageLayoutRef;
 use crate::plan::{AskUserAnswer, AskUserRequest, PlanSnapshot};
 use crate::review::ReviewView;
 use crate::session::SpeedTotals;
@@ -539,11 +538,6 @@ pub enum KernelCommand {
         op: OpId,
         to: i64,
         expected_rev: u64,
-    },
-    SetStageLayout {
-        addr: SessionAddr,
-        op: OpId,
-        layout: StageLayoutRef,
     },
     FileRollback {
         addr: SessionAddr,

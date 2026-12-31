@@ -2,11 +2,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{DrawCommand, FontWeight, IconId, TextAlign};
+use vf_gpui::scene::{DrawCommand, FontWeight, IconFill, IconId, TextAlign, icon_spec};
 
 use crate::color::parse_css_color;
 use crate::core_text::{CoreTextMeasurer, optical_baseline};
-use crate::svg_path::{IconFill, PathOp, icon_spec, parse_svg_path};
+use crate::svg_path::{PathOp, parse_svg_path};
 
 use super::mask::{render_cg_mask, split_subpaths, subpaths_disjoint};
 use super::{GradStop, MaskEntry, MetalRenderer, Prim, Scope};

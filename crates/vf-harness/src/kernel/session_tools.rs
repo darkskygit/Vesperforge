@@ -13,7 +13,7 @@ use vf_harness_proto::workspace::IsolationKind;
 use super::driver::RunStart;
 use super::sessions;
 use super::{
-    BRANCH_SUMMARY_TURN_KEY, KernelError, SessionKernel, active_run, db, layout, lock, team, tree,
+    BRANCH_SUMMARY_TURN_KEY, KernelError, SessionKernel, active_run, db, lock, normalized_workspace, team, tree,
     workspace_git,
 };
 use crate::builtin::guard::PermissionMode;
@@ -334,8 +334,8 @@ fn same_workspace(candidate: &str, filter: &str) -> bool {
         return true;
     }
     match (
-        layout::normalized_workspace(Path::new(candidate)),
-        layout::normalized_workspace(Path::new(filter)),
+        normalized_workspace(Path::new(candidate)),
+        normalized_workspace(Path::new(filter)),
     ) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,

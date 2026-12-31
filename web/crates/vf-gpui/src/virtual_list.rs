@@ -1,21 +1,8 @@
-use serde::{Deserialize, Serialize};
-
 /// Height and stable identity of a single row in a virtualized list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VirtualItemMetrics {
     pub id: String,
     pub height: f32,
-}
-
-/// Slice of items currently visible inside the viewport plus layout offsets.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct VisibleWindow {
-    pub start_idx: usize,
-    pub end_idx: usize,
-    pub total_height: f32,
-    pub scroll_y: f32,
-    pub item_tops: Vec<f32>,
-    pub show_jump_to_latest: bool,
 }
 
 /// Scroll and tail-anchoring state for a variable-height virtualized list.
@@ -97,54 +84,6 @@ impl VirtualListState {
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
     }
 
-    /// Computes the visible index range `[start_idx, end_idx)` with `overscan_px` padding.
-    pub fn visible_window(
-        &mut self,
-        items: &[VirtualItemMetrics],
-        viewport_h: f32,
-        overscan_px: f32,
-    ) -> VisibleWindow {
-        self.reconcile(items, viewport_h);
-        let vh = viewport_h.max(0.0);
-        let overscan = overscan_px.max(0.0);
-
-        let mut tops = Vec::with_capacity(items.len());
-        let mut cursor = 0.0_f32;
-        for it in items {
-            tops.push(cursor);
-            cursor += it.height.max(0.0);
-        }
-        let total_height = cursor;
-        let max_scroll = (total_height - vh).max(0.0);
-        let win_top = (self.scroll_y - overscan).max(0.0);
-        let win_bottom = self.scroll_y + vh + overscan;
-
-        let mut start_idx = items.len();
-        let mut end_idx = 0_usize;
-        for (idx, (it, &top)) in items.iter().zip(tops.iter()).enumerate() {
-            let bottom = top + it.height.max(0.0);
-            if bottom >= win_top && top <= win_bottom {
-                if start_idx == items.len() {
-                    start_idx = idx;
-                }
-                end_idx = idx + 1;
-            }
-        }
-        if start_idx > end_idx {
-            start_idx = 0;
-            end_idx = 0;
-        }
-
-        VisibleWindow {
-            start_idx,
-            end_idx,
-            total_height,
-            scroll_y: self.scroll_y,
-            item_tops: tops,
-            show_jump_to_latest: !self.follow_tail && self.scroll_y + 2.0 < max_scroll,
-        }
-    }
-
     fn capture_anchor(&mut self, items: &[VirtualItemMetrics]) {
         let mut y = 0.0_f32;
         for it in items {
@@ -177,9 +116,8 @@ mod tests {
     fn tail_follow_and_upward_anchor_prevent_scroll_jump() {
         let mut state = VirtualListState::new();
         let mut items = make_items(100, 40.0);
-        let w1 = state.visible_window(&items, 400.0, 40.0);
-        assert_eq!(w1.scroll_y, 3600.0);
-        assert!(!w1.show_jump_to_latest);
+        state.reconcile(&items, 400.0);
+        assert_eq!(state.scroll_y, 3600.0);
 
         state.scroll_by(-400.0, &items, 400.0);
         assert!(!state.follow_tail);
@@ -192,23 +130,13 @@ mod tests {
                 height: 120.0,
             },
         );
-        let w2 = state.visible_window(&items, 400.0, 40.0);
-        assert_eq!(w2.scroll_y, 3320.0);
-        assert!(w2.show_jump_to_latest);
+        state.reconcile(&items, 400.0);
+        assert_eq!(state.scroll_y, 3320.0);
 
         state.jump_to_latest(&items, 400.0);
-        let w3 = state.visible_window(&items, 400.0, 40.0);
+        state.reconcile(&items, 400.0);
         assert!(state.follow_tail);
-        assert!(!w3.show_jump_to_latest);
-        assert_eq!(w3.scroll_y, 3720.0);
-    }
-
-    #[test]
-    fn large_list_virtualizes_only_visible_window() {
-        let mut state = VirtualListState::new();
-        let items = make_items(2000, 28.0);
-        let win = state.visible_window(&items, 280.0, 56.0);
-        assert!(win.end_idx - win.start_idx <= 16);
+        assert_eq!(state.scroll_y, 3720.0);
     }
 
     #[test]

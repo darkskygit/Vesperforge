@@ -390,7 +390,6 @@ fn router_with_assets(
         .route("/recovery", get(recovery::page))
         .route("/recovery/theme.css", get(recovery::theme))
         .route("/recovery/diagnostics", get(recovery::diagnostics))
-        .route("/recovery/stage-layout/reset", post(recovery::reset_layout))
         .route(
             "/recovery/plugins/disable-all",
             post(recovery::disable_plugins),

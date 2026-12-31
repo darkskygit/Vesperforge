@@ -24,7 +24,7 @@ use crate::sandbox::{SandboxBackend, default_backend, effective_run_policy, prep
 
 use super::driver::RunStart;
 use super::model::Progress;
-use super::{BusEvent, KernelError, SessionKernel, db, layout, lock, team, tree};
+use super::{BusEvent, KernelError, SessionKernel, db, lock, normalized_workspace, team, tree};
 
 /// Maximum concurrent running background jobs per session.
 pub const MAX_JOBS_PER_SESSION: usize = 4;
@@ -574,7 +574,7 @@ impl SessionKernel {
         let mut own = 0u32;
         let mut other = 0u32;
         for (job_session, raw) in rows {
-            let root = layout::normalized_workspace(Path::new(&raw))
+            let root = normalized_workspace(Path::new(&raw))
                 .unwrap_or_else(|_| PathBuf::from(&raw));
             if workspaces_overlap(&root, canonical_root) {
                 if job_session == session_id {

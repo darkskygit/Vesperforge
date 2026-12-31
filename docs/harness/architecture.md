@@ -93,9 +93,9 @@ steer preemption raises `epoch`, signaling clients to clear volatile drafts and 
 | `delivery` | Per-member post delivery | Links post to recipient session and adopted node. Posts to a person create no delivery row. |
 | `writer_protocol` | Active write transaction protocol marker | Inserted by `write_tx` at start and deleted before commit to guard protocol compatibility. |
 
-Additional `harness.sqlite` tables (44 total): file/rollback/job/review (`fs_write_file`, `file_rollback_file`, `background_job`,
+Additional `harness.sqlite` tables (43 total): file/rollback/job/review (`fs_write_file`, `file_rollback_file`, `background_job`,
 `branch_review`, `branch_review_finding`), blob/receipt/idempotency (`blob_meta`, `blob_pin`, `blob_variant`, `op_receipt`,
-`host_action_pending`, `plugin_receipt_index`, `backend_task`), UI/plugin state (`stage_layout`, `session_plugin_disabled`), and team
+`host_action_pending`, `plugin_receipt_index`, `backend_task`), plugin state (`session_plugin_disabled`), and team
 metadata (`team_creation`, `team_member_profile`, `team_question`, `team_retirement`, `team_start_receipt`).
 
 `plugin_store.sqlite` holds

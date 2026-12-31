@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use vf_harness_proto::tree::{Branch, Node, SessionAddr};
 
 use super::{Prepared, prepare, save};
-use crate::kernel::{KernelError, LIVE, SessionKernel, db, layout, tree};
+use crate::kernel::{KernelError, LIVE, SessionKernel, db, normalized_workspace, tree};
 
 const MAGIC: &[u8; 8] = b"VFSESS\0\x01";
 const MAX_ARCHIVE: usize = 512 * 1024 * 1024;
@@ -158,7 +158,7 @@ impl SessionKernel {
         if !payload.is_empty() {
             return Err(invalid("unexpected file data"));
         }
-        let cwd = layout::normalized_workspace(&cwd)?;
+        let cwd = normalized_workspace(&cwd)?;
         let root = cwd
             .to_str()
             .ok_or_else(|| invalid("workspace is not UTF-8"))?;
@@ -176,7 +176,7 @@ impl SessionKernel {
         node: i64,
         cwd: PathBuf,
     ) -> Result<SessionAddr, KernelError> {
-        let cwd = layout::normalized_workspace(&cwd)?;
+        let cwd = normalized_workspace(&cwd)?;
         let root = cwd
             .to_str()
             .ok_or_else(|| invalid("workspace is not UTF-8"))?;

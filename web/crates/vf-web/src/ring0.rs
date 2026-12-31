@@ -8,83 +8,15 @@ use vf_gpui::boundary::{PluginHealthRecord, PluginHealthState, ReloadReport, Rel
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{
-    FontWeight, HOST_ISLAND_TOP, ICON_STROKE, IconId,
+    FontWeight, ICON_STROKE, IconId,
     SceneBuilder, TextAlign,
 };
 use vf_gpui::text::{TextMeasurer, TypeMetrics, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
-use vf_harness_proto::events::{RunPhase, ServiceHealthView};
-use vf_harness_proto::ext::SandboxMode;
+use vf_harness_proto::events::ServiceHealthView;
 use vf_harness_proto::tree::NodeKind;
 
-use crate::state::{ClientState, ConnectionStatus, PermissionMode};
-
-/// Islands keep their size when a plugin overrides `text-base`.
-const ISLAND_TEXT_BASE: f32 = 13.0;
-const ISLAND_PAD: f32 = 4.0;
-const CONTROL_H: f32 = 28.0;
-const ICON_BUTTON_W: f32 = 28.0;
-const ITEM_GAP: f32 = 2.0;
-const SEPARATOR_W: f32 = 8.5;
-
-/// Width of the narrowest viewport that shows every island item.
-pub const COMPACT_ISLANDS_BELOW: f32 = 640.0;
-
-/// One control of a host island.
-#[derive(Clone, Debug, PartialEq)]
-pub enum IslandItem {
-    Sidebar {
-        open: bool,
-    },
-    Title {
-        text: String,
-        placeholder: bool,
-    },
-    Branch {
-        id: String,
-        name: String,
-    },
-    Running {
-        branch_id: String,
-        name: String,
-    },
-    Reconnecting {
-        retry_in_s: u32,
-    },
-    Permissions {
-        mode: PermissionMode,
-        sandbox: SandboxMode,
-        network: bool,
-    },
-    SafeMode,
-    Inspector {
-        open: bool,
-    },
-    Menu {
-        open: bool,
-        issue: Option<&'static str>,
-    },
-}
-
-/// Placed island controls. The left island starts at the stage's left edge and the right island
-/// ends at its right edge. Both are capsules drawn after every other layer.
-#[derive(Clone, Debug, PartialEq)]
-pub struct IslandLayout {
-    pub left: Rect,
-    pub right: Rect,
-    pub items: Vec<(IslandItem, Rect)>,
-    pub compact: bool,
-}
-
-/// Inputs the shell owns.
-pub struct IslandInput {
-    pub title: (String, bool),
-    pub stage: Rect,
-    pub viewport_w: f32,
-    pub sidebar_open: bool,
-    pub inspector_open: bool,
-    pub menu_open: bool,
-}
+use crate::state::{ClientState, ConnectionStatus};
 
 /// Title shown for a session: its own title, else the first line of `first_message`, else a
 /// muted `New session`. A title equal to the session id is not a title. The second value is
@@ -140,210 +72,6 @@ pub fn plugin_issue(state: &ClientState) -> Option<&'static str> {
     }
 }
 
-fn island_text() -> vf_gpui::text::TypeMetrics {
-    type_metrics(ISLAND_TEXT_BASE, TypeStep::Base)
-}
-
-pub(crate) fn pill_width(measurer: &dyn TextMeasurer, text: &str, icon: bool) -> f32 {
-    let tm = island_text();
-    let text_w = if text.is_empty() {
-        0.0
-    } else {
-        measurer.measure_width(text, tm.size, false, FontWeight::Medium)
-    };
-    let icon_w = if icon { 16.0 } else { 0.0 };
-    let gap = if icon && !text.is_empty() { 6.0 } else { 0.0 };
-    if text.is_empty() {
-        CONTROL_H
-    } else {
-        (8.0 + icon_w + gap + text_w + 10.0).ceil()
-    }
-}
-
-fn permission_label(mode: PermissionMode, sandbox: SandboxMode) -> &'static str {
-    match (mode, sandbox) {
-        (PermissionMode::Ask | PermissionMode::SandboxAuto, SandboxMode::ReadOnly) => "Read only",
-        (mode, _) => crate::state::permission_label(mode),
-    }
-}
-
-/// Measures and places both islands inside `input.stage`.
-pub fn layout_host_islands(
-    state: &ClientState,
-    input: &IslandInput,
-    theme: &ThemeTokenStore,
-    measurer: &dyn TextMeasurer,
-) -> IslandLayout {
-    let island_h = theme.geometry().host_island_height;
-    let compact = input.viewport_w < COMPACT_ISLANDS_BELOW;
-    let inset = if compact { 10.0 } else { 16.0 };
-    let tm = island_text();
-
-    let mut right_items = Vec::new();
-    if state.safe_mode {
-        right_items.push(IslandItem::SafeMode);
-    } else if let Some(perm) = state.permissions {
-        let (sandbox, network) = perm.effective_boundary();
-        right_items.push(IslandItem::Permissions {
-            mode: perm.mode,
-            sandbox,
-            network,
-        });
-    }
-    right_items.push(IslandItem::Inspector {
-        open: input.inspector_open,
-    });
-    right_items.push(IslandItem::Menu {
-        open: input.menu_open,
-        issue: (!state.safe_mode)
-            .then(|| plugin_issue(state))
-            .flatten(),
-    });
-    let right_widths: Vec<f32> = right_items
-        .iter()
-        .map(|item| match item {
-            IslandItem::SafeMode => {
-                pill_width(measurer, if compact { "" } else { "Safe mode" }, true)
-            }
-            IslandItem::Permissions {
-                mode,
-                sandbox,
-                network,
-            } => {
-                if compact {
-                    CONTROL_H
-                } else {
-                    pill_width(measurer, permission_label(*mode, *sandbox), true)
-                        + if *network { 20.0 } else { 0.0 }
-                }
-            }
-            _ => ICON_BUTTON_W,
-        })
-        .collect();
-    let right_w = 2.0 * ISLAND_PAD
-        + right_widths.iter().sum::<f32>()
-        + ITEM_GAP * (right_widths.len().saturating_sub(1)) as f32;
-    let right = Rect::new(
-        input.stage.x + input.stage.w - inset - right_w,
-        HOST_ISLAND_TOP,
-        right_w,
-        island_h,
-    );
-
-    let (title, placeholder) = input.title.clone();
-    let mut left_items = vec![IslandItem::Sidebar {
-        open: input.sidebar_open,
-    }];
-    left_items.push(IslandItem::Title {
-        text: title,
-        placeholder,
-    });
-    if !compact {
-        if let ConnectionStatus::Reconnecting { retry_in_s } = state.connection {
-            left_items.push(IslandItem::Reconnecting { retry_in_s });
-        } else if state.branches.len() > 1
-            && let Some(branch) = state.active_branch()
-        {
-            left_items.push(IslandItem::Branch {
-                id: branch.id.clone(),
-                name: branch.name.clone(),
-            });
-        }
-        let active = state.active_branch_id().unwrap_or("");
-        if let Some((bid, _)) = state
-            .active_runs
-            .iter()
-            .find(|(bid, run)| run.phase == RunPhase::Running && bid.as_str() != active)
-        {
-            let name = state
-                .branches
-                .get(bid)
-                .map_or(bid.as_str(), |b| b.name.as_str());
-            left_items.push(IslandItem::Running {
-                branch_id: bid.clone(),
-                name: format!("{} running", truncate_middle(name, 18)),
-            });
-        }
-    }
-    let left_x = input.stage.x + inset;
-    let max_left_w = (right.x - 8.0 - left_x).max(ICON_BUTTON_W + 2.0 * ISLAND_PAD);
-    let fixed: f32 = left_items
-        .iter()
-        .map(|item| match item {
-            IslandItem::Sidebar { .. } => ICON_BUTTON_W,
-            IslandItem::Title { .. } => 0.0,
-            IslandItem::Branch { name, .. } => {
-                SEPARATOR_W + pill_width(measurer, &truncate_middle(name, 22), true)
-            }
-            IslandItem::Running { name, .. } => SEPARATOR_W + pill_width(measurer, name, true),
-            IslandItem::Reconnecting { retry_in_s } => {
-                SEPARATOR_W + pill_width(measurer, &format!("Reconnecting in {retry_in_s} s"), true)
-            }
-            _ => 0.0,
-        })
-        .sum::<f32>()
-        + ITEM_GAP * (left_items.len().saturating_sub(1)) as f32;
-    let title_cap: f32 = if compact {
-        if input.viewport_w < 360.0 {
-            110.0
-        } else {
-            150.0
-        }
-    } else {
-        300.0
-    };
-    let title_room = (max_left_w - 2.0 * ISLAND_PAD - fixed).clamp(0.0, title_cap);
-
-    let mut items = Vec::new();
-    let mut x = left_x + ISLAND_PAD;
-    let item_y = HOST_ISLAND_TOP + (island_h - CONTROL_H) * 0.5;
-    for item in left_items {
-        let w = match &item {
-            IslandItem::Sidebar { .. } => ICON_BUTTON_W,
-            IslandItem::Title { text, .. } => {
-                let text_w = measurer.measure_width(text, tm.size, false, FontWeight::Medium);
-                (text_w + 14.0).ceil().min(title_room.floor())
-            }
-            IslandItem::Branch { name, .. } => {
-                x += SEPARATOR_W;
-                pill_width(measurer, &truncate_middle(name, 22), true)
-            }
-            IslandItem::Running { name, .. } => {
-                x += SEPARATOR_W;
-                pill_width(measurer, name, true)
-            }
-            IslandItem::Reconnecting { retry_in_s } => {
-                x += SEPARATOR_W;
-                pill_width(measurer, &format!("Reconnecting in {retry_in_s} s"), true)
-            }
-            _ => 0.0,
-        };
-        if w <= 0.0 {
-            continue;
-        }
-        items.push((item, Rect::new(x, item_y, w, CONTROL_H)));
-        x += w + ITEM_GAP;
-    }
-    let left = Rect::new(
-        left_x,
-        HOST_ISLAND_TOP,
-        x - ITEM_GAP + ISLAND_PAD - left_x,
-        island_h,
-    );
-
-    let mut rx = right.x + ISLAND_PAD;
-    for (item, w) in right_items.into_iter().zip(right_widths) {
-        items.push((item, Rect::new(rx, item_y, w, CONTROL_H)));
-        rx += w + ITEM_GAP;
-    }
-    IslandLayout {
-        left,
-        right,
-        items,
-        compact,
-    }
-}
-
 /// Slides of the host menu controls: the segmented thumbs and the switch knobs.
 #[derive(Clone, Debug)]
 pub struct HostMenuControls {
@@ -394,7 +122,7 @@ fn connection_issue(state: &ClientState) -> Option<(StatusDot, &str, Option<(&st
 
 /// Renders the host menu under its button: appearance, notifications, Safe mode and
 /// Recovery, then a connection problem, Sign out and plugin health when there are any. It uses
-/// the built-in palette, so no theme override reaches the escape routes. `with_plugins` is
+/// the built-in palette. `with_plugins` is
 /// false in Safe mode and while a security dialog is open.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_host_menu(
@@ -936,8 +664,7 @@ fn render_popover_row(
         }
         rec.last_diagnostic.as_ref().map(|diag| {
             let ptr = diag.pointer.as_deref().map_or_else(String::new, |ptr| format!(" at {ptr}"));
-            let span = rec.strike_span_s.map_or_else(String::new, |s| format!("   {} times in {s} s", rec.strikes));
-            format!("{}  {}{ptr}{span}", diag.stage, diag.code)
+            format!("{}  {}{ptr}", diag.stage, diag.code)
         })
     });
     if let Some(line) = subtitle {

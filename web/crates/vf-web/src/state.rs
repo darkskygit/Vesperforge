@@ -10,7 +10,6 @@ use vf_harness_proto::events::{
     RunProgressStage, ServerEvent, ServerEventEnvelope, SessionRuleView, WaitFor, WaitKind,
 };
 use vf_harness_proto::ext::{Origin, SandboxMode, SandboxPolicy};
-use vf_harness_proto::layout::StageLayoutRef;
 pub use vf_harness_proto::plan::PermissionMode;
 use vf_harness_proto::plan::{AskUserAnswer, AskUserRequest, PlanSnapshot};
 use vf_harness_proto::models::Effort;
@@ -354,12 +353,16 @@ pub struct AttachmentBlobRef {
     pub mime: String,
 }
 
-/// The uploaded files of a team brief or post, as the kernel command carries them.
-fn blob_parts(attachments: &[AttachmentBlobRef]) -> Vec<vf_harness_proto::events::ContentPart> {
+/// Uploaded files as the kernel command carries them.
+fn blob_parts(
+    attachments: &[AttachmentBlobRef],
+) -> impl Iterator<Item = vf_harness_proto::events::ContentPart> + '_ {
     attachments
         .iter()
-        .map(|blob| vf_harness_proto::events::ContentPart::Blob { hash: blob.hash.clone(), mime: blob.mime.clone() })
-        .collect()
+        .map(|blob| vf_harness_proto::events::ContentPart::Blob {
+            hash: blob.hash.clone(),
+            mime: blob.mime.clone(),
+        })
 }
 
 /// Plugin metadata and declared views loaded from the harness registry.
@@ -956,12 +959,18 @@ pub struct ContextProbeFence {
     pub model: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct ProjectedCommand {
+    kind: &'static str,
+    command: vf_harness_proto::events::KernelCommand,
+}
+
 impl ClientIntent {
-    pub fn project(&self, state: &mut ClientState) -> serde_json::Result<Value> {
-        use vf_harness_proto::events::{ContentPart, HostAction, KernelCommand};
+    pub(crate) fn project_command(&self) -> Option<ProjectedCommand> {
+        use vf_harness_proto::events::{ContentPart, KernelCommand};
         use vf_harness_proto::tree::OpId;
 
-        let (action, target, op) = match self {
+        match self {
             Self::Submit {
                 session_uid,
                 branch_id,
@@ -980,10 +989,7 @@ impl ClientIntent {
                 if !text.is_empty() {
                     content.push(ContentPart::Text { text: text.clone() });
                 }
-                content.extend(attachment_blobs.iter().map(|blob| ContentPart::Blob {
-                    hash: blob.hash.clone(),
-                    mime: blob.mime.clone(),
-                }));
+                content.extend(blob_parts(attachment_blobs));
                 let op = OpId(op_id.clone());
                 let command = match submit {
                     SubmitKind::Prompt | SubmitKind::PlanImplement => KernelCommand::Prompt {
@@ -1001,7 +1007,7 @@ impl ClientIntent {
                         content,
                     },
                 };
-                return Ok(json!({ "kind": "submit", "command": command }));
+                Some(ProjectedCommand { kind: "submit", command })
             }
             Self::AnswerUser {
                 session_uid,
@@ -1023,7 +1029,19 @@ impl ClientIntent {
                     answer: answer.clone(),
                     skipped: *skipped,
                 };
-                return Ok(json!({ "kind": "answer_user", "command": command }));
+                Some(ProjectedCommand { kind: "answer_user", command })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn project(&self, state: &mut ClientState) -> serde_json::Result<Value> {
+        use vf_harness_proto::events::{HostAction, KernelCommand};
+        use vf_harness_proto::tree::OpId;
+
+        let (action, target, op) = match self {
+            Self::Submit { .. } | Self::AnswerUser { .. } => {
+                return serde_json::to_value(self.project_command());
             }
             Self::SelectModel {
                 session_uid,
@@ -1130,7 +1148,7 @@ impl ClientIntent {
                     brief: brief.clone(),
                     selection: selection.clone(),
                     session_uid: session_uid.clone(),
-                    attachments: blob_parts(attachments),
+                    attachments: blob_parts(attachments).collect(),
                 };
                 return Ok(json!({
                     "kind": "create_team",
@@ -1155,7 +1173,7 @@ impl ClientIntent {
                     reply_to: *reply_to,
                     needs_reply: *needs_reply,
                     selected_ids: selected_ids.clone(),
-                    attachments: blob_parts(attachments),
+                    attachments: blob_parts(attachments).collect(),
                 };
                 return Ok(json!({
                     "kind": "team_post",
@@ -1454,7 +1472,6 @@ pub struct ClientState {
     pub pending_trust_op: Option<(String, String, String)>,
     pub last_trust_error: Option<(String, String, String)>,
     pub pending_reload_ops: BTreeMap<String, (String, String)>,
-    pub stage_layout_saved: StageLayoutRef,
     pub rollback_rows: BTreeMap<i64, Vec<FileRollbackFileRow>>,
     pub compare_shared: Option<(i64, usize)>,
     pub card_menu_open: Option<i64>,
@@ -1584,7 +1601,6 @@ impl ClientState {
             pending_trust_op: None,
             last_trust_error: None,
             pending_reload_ops: BTreeMap::new(),
-            stage_layout_saved: StageLayoutRef::default(),
             rollback_rows: BTreeMap::new(),
             compare_shared: None,
             card_menu_open: None,
@@ -2095,7 +2111,6 @@ impl ClientState {
             .cloned()
             .collect();
         branches.insert(0, active);
-        let stage_layout = snap.stage_layout;
         let rollback_files = snap.file_rollback_files;
         let usage = snap.usage;
         let context = snap.context;
@@ -2138,7 +2153,6 @@ impl ClientState {
         self.turn_summaries = turn_summaries.into_iter().map(|s| (s.turn_node_id, s)).collect();
         self.session_speed = session_speed;
         self.jobs = snap.jobs.into_iter().map(|job| (job.job_id.clone(), job)).collect();
-        self.stage_layout_saved = stage_layout;
         self.usage = context
             .as_ref()
             .and_then(|ctx| ctx.used.map(|used| (used, ctx.window)))
@@ -2419,14 +2433,6 @@ impl ClientState {
                 }
                 if scope == "plugin_reload" {
                     self.apply_plugin_reload_patch(&plugin_id, &value, 0);
-                    return;
-                }
-                if scope == "stage_layout" {
-                    if key.as_deref() == Some("saved")
-                        && let Ok(layout) = serde_json::from_value::<StageLayoutRef>(value)
-                    {
-                        self.stage_layout_saved = layout;
-                    }
                     return;
                 }
                 self.plugin_docs
@@ -3236,69 +3242,12 @@ impl ClientState {
         true
     }
 
-    /// Returns the cached probe result only when it is still valid for the current fence and
-    /// carries an explicit `Estimated` reusable token count (unknown/disabled results are omitted).
-    pub fn visible_context_probe(&self) -> Option<&ContextProbeResult> {
-        if self.stream_fenced {
-            return None;
-        }
-        let (fence, probe) = self.context_probe.as_ref()?;
-        if self.current_probe_fence().as_ref() != Some(fence) {
-            return None;
-        }
-        if probe.status != CacheProbeStatus::Estimated || probe.reusable_tokens.is_none() {
-            return None;
-        }
-        Some(probe)
-    }
-
     /// Marks the hand off in flight as failed. The branch keeps its context, and the stream row
     /// shows `reason` with `Retry`. Returns false when no hand off was waiting.
     fn fail_handoff(&mut self, reason: &str) -> bool {
         let Some(request) = self.handoff.as_mut().filter(|request| request.failed.is_none()) else { return false };
         request.failed = Some(if reason.trim().is_empty() { "Hand off failed".to_owned() } else { reason.trim().to_owned() });
         true
-    }
-
-    /// Returns true when the ancestor prefix up to `parent_node_id` already reaches or exceeds
-    /// the resolved hard context line, so fork-and-edit can warn before submitting.
-    pub fn prefix_exceeds_hard_line(&self, parent_node_id: Option<i64>) -> bool {
-        let Some(ctx) = &self.context else {
-            return false;
-        };
-        let Some(hard) = ctx.hard.filter(|&h| h > 0) else {
-            return false;
-        };
-        let Some(target) = parent_node_id else {
-            return false;
-        };
-        let active_head = self
-            .active_branch_id()
-            .and_then(|bid| self.branches.get(bid))
-            .and_then(|b| b.head_node_id);
-        if active_head == Some(target) {
-            if let Some(used) = ctx.used {
-                return used >= hard;
-            }
-        }
-        let mut cursor = Some(target);
-        let mut bytes: u64 = 0;
-        let mut hops = 0usize;
-        while let Some(id) = cursor {
-            if hops > 4096 {
-                break;
-            }
-            hops += 1;
-            let Some(node) = self.nodes.get(&id) else {
-                break;
-            };
-            bytes = bytes.saturating_add(node.body.len() as u64);
-            if node.kind == NodeKind::Compaction {
-                break;
-            }
-            cursor = node.parent_id;
-        }
-        bytes.div_ceil(4) >= hard
     }
 
     /// Updates a `$local` key for `instance_id` at zero network round-trip latency.
@@ -3326,16 +3275,6 @@ impl ClientState {
         self.set_local_value(instance_id, key, json!(!cur));
     }
 
-    /// Notes one failed instance in the open render pass.
-    pub fn record_slot_failure(
-        &mut self,
-        plugin_id: &str,
-        content_hash: &str,
-        diag: SlotDiagnostic,
-    ) {
-        self.boundary.note_failure(plugin_id, content_hash, diag);
-    }
-
     /// Remembers a run that reached a terminal state. Late volatile deltas for it are dropped.
     pub fn mark_run_terminal(&mut self, run_id: i64) {
         self.terminal_runs.insert(run_id);
@@ -3345,11 +3284,6 @@ impl ClientState {
             };
             self.terminal_runs.remove(&oldest);
         }
-    }
-
-    /// Notes one evaluated instance in the open render pass.
-    pub fn note_slot_evaluated(&mut self, plugin_id: &str, content_hash: &str) {
-        self.boundary.note_evaluated(plugin_id, content_hash);
     }
 
     /// Merges kernel outcomes into the projected rows of one rollback record.
@@ -3398,32 +3332,6 @@ impl ClientState {
         serde_json::from_value(node.meta.clone()?).ok()
     }
 
-    /// Maps each step on the active path that a rollback record covers to that record.
-    pub fn rolled_back_steps(&self) -> BTreeMap<i64, i64> {
-        let path = self.active_branch_path();
-        let mut out = BTreeMap::new();
-        for node in &path {
-            if node.kind != NodeKind::FileRollback {
-                continue;
-            }
-            let Some(meta) = self.rollback_meta(node.id) else {
-                continue;
-            };
-            let start = meta
-                .range
-                .anchor_node_id
-                .and_then(|a| path.iter().position(|n| n.id == a))
-                .map_or(0, |p| p + 1);
-            let Some(end) = path.iter().position(|n| n.id == meta.range.tip_node_id) else {
-                continue;
-            };
-            for step in path.iter().take(end + 1).skip(start) {
-                out.insert(step.id, node.id);
-            }
-        }
-        out
-    }
-
     /// Step number of a node on the active path, counting from 1.
     pub fn step_index(&self, node_id: i64) -> Option<u64> {
         self.active_branch_path()
@@ -3447,23 +3355,6 @@ impl ClientState {
                     .get(&n.id)
                     .is_some_and(|e| e.record.class == ExecClass::FsWrite)
         })
-    }
-
-    /// Distinct files that `fs_write` calls after `node_id` up to `tip` changed.
-    pub fn files_changed_between(&self, node_id: i64, tip: i64) -> usize {
-        let path = self.path_to_node(tip);
-        let Some(pos) = path.iter().position(|n| n.id == node_id) else {
-            return 0;
-        };
-        let files: BTreeSet<String> = path
-            .iter()
-            .skip(pos + 1)
-            .filter(|n| n.kind == NodeKind::ToolCall)
-            .filter_map(|n| self.execs.get(&n.id))
-            .filter(|e| e.record.class == ExecClass::FsWrite)
-            .filter_map(|e| e.record.file_path.clone())
-            .collect();
-        files.len()
     }
 
     /// Whether any run of this workspace is running or parked, so a rollback must wait.
@@ -3837,14 +3728,6 @@ impl ClientState {
             }
         }
         open.filter(|branch| !done.contains(branch))
-    }
-
-    /// Whether `branch_id`'s head has no child nodes in the loaded tree.
-    pub fn head_is_at_tip(&self, branch_id: &str) -> bool {
-        let Some(head_id) = self.branches.get(branch_id).and_then(|b| b.head_node_id) else {
-            return true;
-        };
-        !self.nodes.values().any(|n| n.parent_id == Some(head_id))
     }
 
     pub fn resume_turn_key(&self, branch_id: &str) -> Option<&str> {
@@ -4965,7 +4848,6 @@ mod tests {
             questions: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
-            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
             permissions: None,
@@ -5207,7 +5089,6 @@ mod tests {
             questions: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
-            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
             permissions: None,
@@ -5404,7 +5285,6 @@ mod tests {
             questions: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
-            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
             permissions: None,

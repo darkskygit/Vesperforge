@@ -566,8 +566,16 @@ mod tests {
         }
     }
 
+    fn assert_wire<T>(value: &T, wire: Value)
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(must(serde_json::to_value(value)), wire);
+        assert_eq!(&must(serde_json::from_value::<T>(wire)), value);
+    }
+
     #[test]
-    fn tree_dtos_roundtrip_json() {
+    fn tree_dtos_match_the_wire_format() {
         let meta = SessionMeta {
             uid: "0194f000-0000-7000-8000-000000000001".to_owned(),
             workspace_root: "/workspace/repo".to_owned(),
@@ -576,9 +584,14 @@ mod tests {
             created_ms: 1_700_000_000_000,
             archived: false,
         };
-        let meta_back: SessionMeta =
-            must(serde_json::from_str(&must(serde_json::to_string(&meta))));
-        assert_eq!(meta, meta_back);
+        assert_wire(&meta, json!({
+            "uid": "0194f000-0000-7000-8000-000000000001",
+            "workspace_root": "/workspace/repo",
+            "title": "Harness prototype",
+            "active_branch": "main",
+            "created_ms": 1_700_000_000_000i64,
+            "archived": false
+        }));
 
         let branch = Branch {
             session_uid: meta.uid.clone(),
@@ -588,8 +601,11 @@ mod tests {
             rev: 7,
             updated_ms: 1_700_000_001_000,
         };
-        let branch_back: Branch = must(serde_json::from_str(&must(serde_json::to_string(&branch))));
-        assert_eq!(branch, branch_back);
+        assert_wire(&branch, json!({
+            "session_uid": "0194f000-0000-7000-8000-000000000001",
+            "id": "main", "name": "Main", "head_node_id": 42, "rev": 7,
+            "updated_ms": 1_700_000_001_000i64
+        }));
 
         let node = Node {
             id: 42,
@@ -614,21 +630,27 @@ mod tests {
             }],
             created_ms: 1_700_000_002_000,
         };
-        let node_back: Node = must(serde_json::from_str(&must(serde_json::to_string(&node))));
-        assert_eq!(node, node_back);
-        // A blob without a size leaves the field out, and JSON from before the field reads as
-        // no size.
+        let mut blob_wire = json!({
+            "slot": "attachment:0",
+            "recipe_hash": "aa".repeat(32),
+            "content_hash": "bb".repeat(32),
+            "mime": "image/png",
+            "byte_len": 1024,
+            "image_size": [640, 480]
+        });
+        assert_wire(&node, json!({
+            "id": 42, "session_uid": "0194f000-0000-7000-8000-000000000001",
+            "parent_id": 41, "gen_id": 9, "kind": "skipped_tool_result",
+            "call_node_id": 40, "call_id": "call_c",
+            "body": "[Skipped: user branched before execution]",
+            "meta": {"is_error": true}, "blobs": [blob_wire],
+            "created_ms": 1_700_000_002_000i64
+        }));
+        // Snapshots written before image dimensions omit the field.
+        blob_wire.as_object_mut().unwrap().remove("image_size");
         let mut sizeless = node.blobs[0].clone();
         sizeless.image_size = None;
-        let wire = must(serde_json::to_value(&sizeless));
-        assert!(wire.get("image_size").is_none(), "{wire}");
-        assert_eq!(wire["byte_len"], 1024);
-        let old: BlobRef = must(serde_json::from_value(wire));
-        assert_eq!(old, sizeless);
-        assert_eq!(
-            must(serde_json::to_value(&node.blobs[0]))["image_size"],
-            json!([640, 480])
-        );
+        assert_wire(&sizeless, blob_wire);
 
         let exec = ExecRecord {
             call_node_id: 40,
@@ -641,20 +663,21 @@ mod tests {
             after_recipe: Some("dd".repeat(32)),
             receipt_recipe: None,
         };
-        let exec_back: ExecRecord = must(serde_json::from_str(&must(serde_json::to_string(&exec))));
-        assert_eq!(exec, exec_back);
+        assert_wire(&exec, json!({
+            "call_node_id": 40, "run_id": 3, "class": "fs_write", "status": "done",
+            "final_args": {"path": "src/main.rs"}, "file_path": "src/main.rs",
+            "before_recipe": "cc".repeat(32), "after_recipe": "dd".repeat(32),
+            "receipt_recipe": null
+        }));
 
         let addr = SessionAddr {
             session: "0194f000-0000-7000-8000-000000000001".to_owned(),
             branch: "alt1".to_owned(),
         };
-        let addr_back: SessionAddr =
-            must(serde_json::from_str(&must(serde_json::to_string(&addr))));
-        assert_eq!(addr, addr_back);
-        assert_eq!(
-            must(serde_json::to_string(&OpId("op-1".to_owned()))),
-            "\"op-1\""
-        );
+        assert_wire(&addr, json!({
+            "session": "0194f000-0000-7000-8000-000000000001", "branch": "alt1"
+        }));
+        assert_wire(&OpId("op-1".to_owned()), json!("op-1"));
         for kind in NodeKind::ALL {
             assert_eq!(
                 must(serde_json::to_string(&kind)),

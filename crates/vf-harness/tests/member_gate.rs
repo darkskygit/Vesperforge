@@ -14,7 +14,6 @@ use vf_harness::kernel::{Cursor, HostInjection, KernelConfig, SessionKernel, db}
 use vf_harness_proto::events::{
     ApprovalDecision, ApprovalId, ContentPart, KernelCommand, RunPhase, ServerEvent,
 };
-use vf_harness_proto::layout::{BuiltinStageLayout, StageLayoutRef};
 use vf_harness_proto::rollback::{FileRollbackPreflight, FileRollbackUndoPreflight};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
@@ -46,17 +45,16 @@ fn session_id(conn: &Connection, addr: &SessionAddr) -> i64 {
 /// Everything a direct change to `session` could touch.
 fn state(conn: &Connection, session: i64) -> Value {
     conn.query_row(
-        "SELECT json_array(
-            (SELECT count(*) FROM node WHERE session_id = ?1),
-            (SELECT json_group_array(json_array(id, head_node_id, rev)) FROM branch WHERE session_id = ?1),
-            (SELECT count(*) FROM change_log WHERE session_id = ?1),
-            (SELECT count(*) FROM op_receipt WHERE session_id = ?1),
-            (SELECT count(*) FROM steer_queue WHERE session_id = ?1),
-            (SELECT count(*) FROM host_action_pending WHERE session_id = ?1),
-            (SELECT count(*) FROM session_plugin_disabled WHERE session_id = ?1),
-            (SELECT count(*) FROM stage_layout),
-            (SELECT json_group_array(json_array(status, epoch)) FROM run WHERE session_id = ?1),
-            (SELECT json_group_array(state) FROM exec JOIN run ON run.id = exec.run_id WHERE run.session_id = ?1))",
+        "SELECT json_object(
+            'nodes', (SELECT count(*) FROM node WHERE session_id = ?1),
+            'branches', (SELECT json_group_array(json_array(id, head_node_id, rev)) FROM branch WHERE session_id = ?1),
+            'changes', (SELECT count(*) FROM change_log WHERE session_id = ?1),
+            'receipts', (SELECT count(*) FROM op_receipt WHERE session_id = ?1),
+            'steers', (SELECT count(*) FROM steer_queue WHERE session_id = ?1),
+            'actions', (SELECT count(*) FROM host_action_pending WHERE session_id = ?1),
+            'disabled_plugins', (SELECT count(*) FROM session_plugin_disabled WHERE session_id = ?1),
+            'runs', (SELECT json_group_array(json_array(status, epoch)) FROM run WHERE session_id = ?1),
+            'exec_states', (SELECT json_group_array(state) FROM exec JOIN run ON run.id = exec.run_id WHERE run.session_id = ?1))",
         [session],
         |row| row.get::<_, String>(0),
     )
@@ -121,13 +119,6 @@ fn commands(addr: &SessionAddr, call: i64, at: i64) -> Vec<KernelCommand> {
             op: op("move"),
             to: at,
             expected_rev: 1,
-        },
-        KernelCommand::SetStageLayout {
-            addr: addr.clone(),
-            op: op("layout"),
-            layout: StageLayoutRef::Builtin {
-                template_id: BuiltinStageLayout::Focused,
-            },
         },
         KernelCommand::FileRollback {
             addr: addr.clone(),
@@ -406,7 +397,7 @@ async fn all_fronts_reject_member_mutation() {
     // Nothing changed in either member session, and the approval still waits.
     assert_eq!(state(&conn, member_id), before);
     assert_eq!(state(&conn, lead_id), lead_before);
-    assert_eq!(before[9], json!(["awaiting"]));
+    assert_eq!(before["exec_states"], json!(["awaiting"]));
 
     // Members stay readable, and a fine-grained session still takes the same commands.
     assert_eq!(kernel.snapshot(&member).unwrap().head, Some(member_call));

@@ -173,35 +173,11 @@ fn parse_open_link(path_raw: &str, query: Option<&str>) -> Result<DeepLink, Stri
         return Err("deep link route 'open' does not accept path segments".to_owned());
     }
 
-    let mut path: Option<String> = None;
-    let mut new_window: Option<bool> = None;
-    for_each_query_pair(query, |k, v| match k {
-        "path" => {
-            if path.is_some() {
-                return Err("duplicate deep link query key: path".to_owned());
-            }
-            let decoded = percent_decode(v)?;
-            path = Some(validate_abs_dir_path(&decoded)?);
-            Ok(())
-        }
-        "window" => {
-            if new_window.is_some() {
-                return Err("duplicate deep link query key: window".to_owned());
-            }
-            let decoded = percent_decode(v)?;
-            new_window = Some(parse_window_param(&decoded)?);
-            Ok(())
-        }
-        _ => Err(format!("unsupported deep link query key: {k}")),
-    })?;
-
+    let (path, new_window) = parse_workspace_query(query)?;
     let Some(path) = path else {
         return Err("deep link route 'open' requires a path query parameter".to_owned());
     };
-    Ok(DeepLink::OpenWorkspace {
-        path,
-        new_window: new_window.unwrap_or(false),
-    })
+    Ok(DeepLink::OpenWorkspace { path, new_window })
 }
 
 fn parse_new_link(path_raw: &str, query: Option<&str>) -> Result<DeepLink, String> {
@@ -209,6 +185,11 @@ fn parse_new_link(path_raw: &str, query: Option<&str>) -> Result<DeepLink, Strin
         return Err("deep link route 'new' does not accept path segments".to_owned());
     }
 
+    let (path, new_window) = parse_workspace_query(query)?;
+    Ok(DeepLink::NewSession { path, new_window })
+}
+
+fn parse_workspace_query(query: Option<&str>) -> Result<(Option<String>, bool), String> {
     let mut path: Option<String> = None;
     let mut new_window: Option<bool> = None;
     for_each_query_pair(query, |k, v| match k {
@@ -231,10 +212,7 @@ fn parse_new_link(path_raw: &str, query: Option<&str>) -> Result<DeepLink, Strin
         _ => Err(format!("unsupported deep link query key: {k}")),
     })?;
 
-    Ok(DeepLink::NewSession {
-        path,
-        new_window: new_window.unwrap_or(false),
-    })
+    Ok((path, new_window.unwrap_or(false)))
 }
 
 fn for_each_query_pair(

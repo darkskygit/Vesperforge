@@ -14,7 +14,7 @@ fn root() -> PathBuf {
 
 #[test]
 fn craft_ratchet_boot_js_lines() {
-    const MAX_BOOT_JS_LINES: usize = 3_779;
+    const MAX_BOOT_JS_LINES: usize = 3_710;
     let lines = include_str!("../../../web/boot.js").lines().count();
     assert!(lines <= MAX_BOOT_JS_LINES, "web/boot.js has {lines} lines, limit is {MAX_BOOT_JS_LINES}");
 }
@@ -1552,7 +1552,7 @@ fn craft_ratchet_component_boundaries() {
             ("rail.rs", 2),
             ("review_card.rs", 7),
             ("ring0.rs", 8),
-            ("rollback.rs", 8),
+            ("rollback.rs", 6),
             ("stream.rs", 31),
             ("team_feed.rs", 5),
             ("team_strip.rs", 2),
@@ -1645,7 +1645,7 @@ fn craft_ratchet_monospace_uses() {
             ("rail.rs", 1),
             ("review_card.rs", 3),
             ("ring0.rs", 3),
-            ("rollback.rs", 19),
+            ("rollback.rs", 17),
             ("stream.rs", 48),
             ("team_feed.rs", 9),
             ("team_strip.rs", 4),

@@ -99,14 +99,6 @@ const ROUTES: &[ExpectedRoute] = routes![
     (
         "mod",
         "POST",
-        "/recovery/stage-layout/reset",
-        "recovery::reset_layout",
-        "/recovery/stage-layout/reset",
-        Always
-    ),
-    (
-        "mod",
-        "POST",
         "/recovery/plugins/disable-all",
         "recovery::disable_plugins",
         "/recovery/plugins/disable-all",
@@ -994,7 +986,6 @@ fn command_variant(command: &KernelCommand) -> &'static str {
         KernelCommand::Compact { .. } => "Compact",
         KernelCommand::Fork { .. } => "Fork",
         KernelCommand::MoveHead { .. } => "MoveHead",
-        KernelCommand::SetStageLayout { .. } => "SetStageLayout",
         KernelCommand::FileRollback { .. } => "FileRollback",
         KernelCommand::Action { .. } => "Action",
         KernelCommand::CreateTeam { .. } => "CreateTeam",
@@ -1057,11 +1048,6 @@ fn command_examples_cover_every_kernel_variant_and_wire_name() {
             "MoveHead",
             "move_head",
             json!({"addr": addr, "op": "m", "to": 1, "expected_rev": 2}),
-        ),
-        (
-            "SetStageLayout",
-            "set_stage_layout",
-            json!({"addr": addr, "op": "l", "layout": {"source": "builtin", "template_id": "focused"}}),
         ),
         (
             "FileRollback",

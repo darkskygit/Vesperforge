@@ -25,7 +25,6 @@ pub mod plugin_views;
 mod plugin_state;
 mod review;
 pub use driver::loop_driver;
-mod layout;
 pub mod lock;
 pub(crate) mod memory;
 pub mod model;
@@ -304,8 +303,6 @@ pub struct Ack {
     #[serde(skip)]
     pub result: Option<Value>,
 }
-
-pub use layout::SavedStageLayout;
 
 /// Response returned after setting or clearing a node bookmark label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1776,10 +1773,6 @@ impl SessionKernel {
                 to,
                 expected_rev,
             } => self.move_head(&addr, &op, to, expected_rev),
-            KernelCommand::SetStageLayout { addr, op, layout } => {
-                self.admit(&addr)?;
-                self.set_stage_layout(&addr, &op, layout)
-            }
             KernelCommand::FileRollback {
                 addr,
                 op,
@@ -1900,7 +1893,7 @@ impl SessionKernel {
                 "workspace {cwd} is not an absolute directory"
             )));
         }
-        let root = layout::normalized_workspace(dir)?;
+        let root = normalized_workspace(dir)?;
         let root = root
             .to_str()
             .ok_or_else(|| KernelError::Invalid("workspace is not UTF-8".to_owned()))?;
@@ -1949,11 +1942,6 @@ impl SessionKernel {
             result: Some(json!({ "session": copy, "branch": "main" })),
             ..Ack::default()
         })
-    }
-
-    /// Admits a command whose handler lives outside the kernel's member rules.
-    fn admit(&self, addr: &SessionAddr) -> Result<(), KernelError> {
-        self.with_db(|conn| team::admit_write(conn, tree::session(conn, &addr.session)?.id))
     }
 
     /// Reads the immutable member identity of a session again, for a run that started before.
@@ -2139,7 +2127,7 @@ impl SessionKernel {
                 workspace.display()
             )));
         }
-        let workspace_key = layout::normalized_workspace(&workspace)?;
+        let workspace_key = normalized_workspace(&workspace)?;
         if rollback::workspace_has_intent(tx, &workspace_key)? {
             return Err(KernelError::Rejected {
                 code: "rollback_active",
@@ -3284,7 +3272,7 @@ impl SessionKernel {
                     |row| row.get::<_, String>(0),
                 )?,
             };
-            let root = layout::normalized_workspace(Path::new(&s.workspace_root))?;
+            let root = normalized_workspace(Path::new(&s.workspace_root))?;
             let (running_jobs, other_jobs) = self.running_jobs_in_workspace(&tx, s.id, &root)?;
             tree::tree_preview(
                 &tx,
@@ -3375,7 +3363,7 @@ impl SessionKernel {
                     .rposition(|n| target_ancestors.contains(&n.id));
                 let start = lca_idx.map_or(0, |idx| idx + 1);
                 let abandoned_slice = &current_path[start..];
-                let workspace = layout::normalized_workspace(Path::new(&s.workspace_root))?;
+                let workspace = normalized_workspace(Path::new(&s.workspace_root))?;
                 let (originals, _) = rollback::tracked_range(&tx, &workspace, abandoned_slice)?;
                 let range = FileRollbackRange {
                     anchor_node_id: lca_idx.map(|idx| current_path[idx].id),
@@ -4265,7 +4253,6 @@ impl SessionKernel {
             let branches = tree::branches(conn, s.id, &addr.session)?;
             let on_path: std::collections::HashSet<i64> = nodes.iter().map(|n| n.id).collect();
             let branch_map = tree::branch_summaries(conn, &branches, &on_path)?;
-            let stage_layout = layout::saved_layout(conn, &s.workspace_root)?;
             let file_rollback_files = rollback::file_rows(conn, &nodes)?;
             let usage = tree::latest_usage(conn, s.id, &addr.branch)?;
             let selection = self.model_selection(&nodes).ok().flatten();
@@ -4337,7 +4324,6 @@ impl SessionKernel {
                     plugins,
                     branches,
                     branch_map,
-                    stage_layout,
                     file_rollback_files,
                     usage,
                     context: None,
@@ -5103,6 +5089,16 @@ impl Blobs {
     pub fn collect_garbage(&self) -> Result<assetpack::GcReport, KernelError> {
         self.kernel.inner.writer.call(blob::collect_garbage)
     }
+}
+
+fn normalized_workspace(path: &Path) -> Result<PathBuf, KernelError> {
+    let absolute = std::path::absolute(path)?;
+    if let Ok(root) = absolute.canonicalize() {
+        return Ok(root);
+    }
+    crate::sandbox::resolve_existing_or_lexical(&absolute)
+        .map(|(_, canonical)| canonical)
+        .map_err(|err| KernelError::Invalid(format!("invalid workspace: {err}")))
 }
 
 #[cfg(test)]
