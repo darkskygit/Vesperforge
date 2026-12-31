@@ -13,7 +13,7 @@ use std::{
     panic::{AssertUnwindSafe, RefUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -1293,9 +1293,67 @@ impl RowRequest {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct EngramLaneSnapshot {
+    pub(crate) tokens: Box<[u32]>,
+    pub(crate) history: [Option<u32>; 3],
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct EngramKey {
+    pub(crate) lanes: Box<[EngramLaneSnapshot]>,
+}
+
+pub(crate) type RowResolver = Arc<dyn Fn(&EngramKey) -> io::Result<Vec<u64>> + Send + Sync>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeferredStart {
+    Started,
+    AlreadyRunning,
+    Absent,
+    NoPool,
+}
+
+#[derive(Clone)]
+enum PrefetchTarget {
+    Rows(Vec<u64>),
+    Lazy {
+        key: Arc<EngramKey>,
+        resolve: RowResolver,
+        #[cfg(test)]
+        resolved: Arc<Mutex<Option<Vec<u64>>>>,
+    },
+}
+
 struct RowPrefetch {
-    rows: Vec<u64>,
+    target: PrefetchTarget,
     slot: Option<Arc<PrefetchSlot<Vec<u8>>>>,
+    completion: Arc<Mutex<PrefetchCompletion>>,
+}
+
+#[derive(Default)]
+enum PrefetchCompletion {
+    #[default]
+    Running,
+    Chained(ChainNext),
+    Finished(bool),
+}
+
+#[derive(Clone)]
+struct ChainNext {
+    next_table: Weak<OpenRowTable>,
+    generation: u64,
+    cache: Arc<RowCache>,
+    guard: Arc<StreamGuard>,
+    counters: Arc<StreamCounters>,
+}
+
+impl ChainNext {
+    fn start(self, cancelled: &AtomicBool) {
+        if let Some(table) = self.next_table.upgrade() {
+            let _ = RowTableReader::start_deferred_on_table(&table, self.generation, &self, None, cancelled);
+        }
+    }
 }
 
 struct RowCache {
@@ -1526,81 +1584,158 @@ impl RowTableReader {
 
     fn table_for_rows(&self, table_id: u32, rows: &[u64]) -> io::Result<&Arc<OpenRowTable>> {
         let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
-        if rows.len().checked_mul(table.width).is_none()
-            || rows.iter().any(|&row| row >= table.spec.rows)
-        {
-            return Err(invalid_rows());
-        }
+        validate_table_rows(table, rows)?;
         Ok(table)
     }
 
+    pub(crate) fn has_table(&self, table_id: u32) -> bool {
+        self.tables.contains_key(&table_id)
+    }
+
     /// Record the next chunk's rows without launching I/O.
-    pub fn prefetch_deferred(
-        &self,
-        table_id: u32,
-        generation: u64,
-        rows: &[u64],
-    ) -> io::Result<()> {
+    pub fn prefetch_deferred(&self, table_id: u32, generation: u64, rows: &[u64]) -> io::Result<()> {
         let table = self.table_for_rows(table_id, rows)?;
+        Self::defer(table, generation, PrefetchTarget::Rows(rows.to_vec()))
+    }
+
+    fn defer(table: &OpenRowTable, generation: u64, target: PrefetchTarget) -> io::Result<()> {
         let mut request = table.request.lock().unwrap();
         request.select(generation)?;
         if let Some(pending) = &request.pending {
-            if pending.rows != rows {
-                return Err(invalid_rows());
-            }
-        } else {
-            request.pending = Some(RowPrefetch {
-                rows: rows.to_vec(),
-                slot: None,
-            });
+            let same = match (&pending.target, &target) {
+                (PrefetchTarget::Rows(a), PrefetchTarget::Rows(b)) => a == b,
+                (PrefetchTarget::Lazy { key: a, .. }, PrefetchTarget::Lazy { key: b, .. }) => a == b,
+                _ => false,
+            };
+            return same.then_some(()).ok_or_else(invalid_rows);
         }
+        request.pending = Some(RowPrefetch { target, slot: None, completion: Arc::default() });
         Ok(())
     }
 
     /// Launch the recorded prefetch for this table and generation.
     pub fn start_deferred(&self, table_id: u32, generation: u64) -> io::Result<()> {
         let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
-        let pool = PrefetchPool::global();
+        Self::start_deferred_on_table(
+            table, generation, &self.chain_context(generation, None), None, &AtomicBool::new(false),
+        ).map(drop)
+    }
+
+    fn chain_context(&self, generation: u64, next: Option<u32>) -> ChainNext {
+        ChainNext {
+            next_table: next.and_then(|id| self.tables.get(&id)).map(Arc::downgrade).unwrap_or_default(),
+            generation, cache: self.cache.clone(), guard: self.guard.clone(), counters: self.counters.clone(),
+        }
+    }
+
+    // Serialize the same-generation handoff for matching keys. A mismatched fetch can read immediately.
+    pub(crate) fn start_deferred_if_pending(&self, table_id: u32, generation: u64, next: Option<u32>) -> DeferredStart {
+        let Some(table) = self.tables.get(&table_id) else { return DeferredStart::Absent };
+        let context = self.chain_context(generation, next);
+        Self::start_deferred_on_table(
+            table, generation, &context, next.map(|_| context.clone()), &AtomicBool::new(false),
+        ).unwrap_or(DeferredStart::Absent)
+    }
+
+    fn start_deferred_on_table(
+        table: &Arc<OpenRowTable>, generation: u64, context: &ChainNext,
+        chain: Option<ChainNext>, source_cancelled: &AtomicBool,
+    ) -> io::Result<DeferredStart> {
+        use DeferredStart::*;
         let mut request = table.request.lock().unwrap();
-        if request.generation != Some(generation) {
+        if request.generation != Some(generation) || source_cancelled.load(Ordering::Acquire) {
             return Err(stale_rows());
         }
         let cancelled = request.select(generation)?;
-        if let Some(pool) = pool
-            && let Some(pending) = &mut request.pending
-            && pending.slot.is_none()
-        {
-            self.launch_prefetch(pool, table, pending, cancelled);
+        let Some(pending) = &mut request.pending else { return Ok(Absent) };
+        if pending.slot.is_some() {
+            let completion = pending.completion.clone();
+            drop(request);
+            if let Some(chain) = chain {
+                let mut state = completion.lock().unwrap();
+                match &*state {
+                    PrefetchCompletion::Finished(true) => {
+                        drop(state);
+                        chain.start(&cancelled);
+                    }
+                    PrefetchCompletion::Finished(false) => {}
+                    _ => *state = PrefetchCompletion::Chained(chain),
+                }
+            }
+            return Ok(AlreadyRunning);
         }
-        Ok(())
+        let Some(pool) = PrefetchPool::global() else { return Ok(NoPool) };
+        Self::launch_prefetch_on_table(pool, table, context, pending, cancelled, chain);
+        Ok(Started)
     }
 
-    fn launch_prefetch(
-        &self,
-        pool: &PrefetchPool,
-        table: &Arc<OpenRowTable>,
-        pending: &mut RowPrefetch,
-        cancelled: Arc<AtomicBool>,
+    fn launch_prefetch_on_table(
+        pool: &PrefetchPool, table: &Arc<OpenRowTable>, context: &ChainNext,
+        pending: &mut RowPrefetch, cancelled: Arc<AtomicBool>, chain: Option<ChainNext>,
     ) {
         let slot = Arc::new(PrefetchSlot::new());
-        let rows = pending.rows.clone();
-        let (table, cache, guard, counters) =
-            (table.clone(), self.cache.clone(), self.guard.clone(), self.counters.clone());
+        let target = pending.target.clone();
+        let completion = chain.map_or_else(PrefetchCompletion::default, PrefetchCompletion::Chained);
+        pending.completion = Arc::new(Mutex::new(completion));
+        let completion = pending.completion.clone();
+        let (table, resources) = (table.clone(), context.clone());
         pool.spawn(slot.clone(), move || {
-            read_table_rows(&table, &cache, &guard, &counters, &rows, &cancelled)
+            let result = (|| {
+                if cancelled.load(Ordering::Acquire) { return Err(stale_rows()); }
+                let rows = match target {
+                    PrefetchTarget::Rows(rows) => rows,
+                    PrefetchTarget::Lazy { key, resolve, #[cfg(test)] resolved } => {
+                        let rows = resolve(&key)?;
+                        validate_table_rows(&table, &rows)?;
+                        #[cfg(test)]
+                        { *resolved.lock().unwrap() = Some(rows.clone()); }
+                        rows
+                    }
+                };
+                read_table_rows(&table, &resources.cache, &resources.guard, &resources.counters, &rows, &cancelled)
+            })();
+            let success = result.is_ok() && !cancelled.load(Ordering::Acquire);
+            let previous = std::mem::replace(&mut *completion.lock().unwrap(), PrefetchCompletion::Finished(success));
+            if success && let PrefetchCompletion::Chained(chain) = previous {
+                chain.start(&cancelled);
+            }
+            result
         });
         #[cfg(test)]
-        self.counters.prefetches_launched.fetch_add(1, Ordering::Relaxed);
+        context.counters.prefetches_launched.fetch_add(1, Ordering::Relaxed);
         pending.slot = Some(slot);
     }
 
-    /// Return whether this call queued a prefetch for the table and generation.
-    pub(crate) fn prefetch_if_idle(
-        &self, table_id: u32, generation: u64, rows: impl FnOnce() -> Vec<u64>,
-    ) -> bool {
-        self.prefetch_if_idle_with(PrefetchPool::global(), table_id, generation, rows)
+    pub(crate) fn prefetch_key_deferred(
+        &self, table: u32, generation: u64, key: Arc<EngramKey>, resolve: RowResolver,
+    ) -> io::Result<()> {
+        Self::defer(self.tables.get(&table).ok_or_else(invalid_rows)?, generation,
+            PrefetchTarget::Lazy { key, resolve, #[cfg(test)] resolved: Arc::default() })
     }
 
+    pub(crate) fn prefetch_key(
+        &self, table: u32, generation: u64, key: Arc<EngramKey>, resolve: RowResolver,
+    ) -> io::Result<()> {
+        self.prefetch_key_deferred(table, generation, key, resolve)?;
+        self.start_deferred(table, generation)
+    }
+
+    pub(crate) fn prefetch_key_if_idle(
+        &self, table_id: u32, generation: u64, key: Arc<EngramKey>, resolve: RowResolver,
+    ) -> bool {
+        let Some(table) = self.tables.get(&table_id) else { return false };
+        let mut request = table.request.lock().unwrap();
+        let Ok(cancelled) = request.select(generation) else { return false };
+        if request.pending.as_ref().is_some_and(|pending| pending.slot.is_some()) { return false; }
+        let Some(pool) = PrefetchPool::global() else { return false };
+        let target = PrefetchTarget::Lazy { key, resolve, #[cfg(test)] resolved: Arc::default() };
+        let mut pending = RowPrefetch { target, slot: None, completion: Arc::default() };
+        Self::launch_prefetch_on_table(pool, table, &self.chain_context(generation, None), &mut pending, cancelled, None);
+        request.pending = Some(pending);
+        true
+    }
+
+    #[cfg(test)]
     fn prefetch_if_idle_with(
         &self, pool: Option<&PrefetchPool>, table_id: u32, generation: u64,
         rows: impl FnOnce() -> Vec<u64>,
@@ -1621,8 +1756,8 @@ impl RowTableReader {
             return false;
         }
         let Ok(cancelled) = request.select(generation) else { return false };
-        let mut pending = RowPrefetch { rows, slot: None };
-        self.launch_prefetch(pool, table, &mut pending, cancelled);
+        let mut pending = RowPrefetch { target: PrefetchTarget::Rows(rows), slot: None, completion: Arc::default() };
+        Self::launch_prefetch_on_table(pool, table, &self.chain_context(generation, None), &mut pending, cancelled, None);
         request.pending = Some(pending);
         true
     }
@@ -1640,29 +1775,41 @@ impl RowTableReader {
     /// Wait until no queued prefetch reads. The results stay queued.
     #[cfg(test)]
     pub(crate) fn wait_for_queued_prefetches(&self) {
-        for table in self.tables.values() {
-            let slot = table.request.lock().unwrap().pending.as_ref().and_then(|pending| pending.slot.clone());
-            if let Some(slot) = slot {
+        let mut waited = Vec::new();
+        loop {
+            let slots: Vec<_> = self.tables.values().filter_map(|table| {
+                table.request.lock().unwrap().pending.as_ref()?.slot.clone()
+            }).filter(|slot| !waited.iter().any(|old| Arc::ptr_eq(old, slot))).collect();
+            if slots.is_empty() { break; }
+            for slot in slots {
                 slot.wait_cloned().unwrap();
+                waited.push(slot);
             }
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn wait_for_row_prefetch(&self, table_id: u32, generation: u64, rows: &[u64]) -> bool {
-        let Some(table) = self.tables.get(&table_id) else {
-            return false;
-        };
-        let slot = {
+    pub(crate) fn has_deferred_prefetch(&self, table_id: u32, generation: u64) -> bool {
+        self.tables.get(&table_id).is_some_and(|table| {
             let request = table.request.lock().unwrap();
-            if request.generation != Some(generation) {
-                return false;
-            }
-            request.pending.as_ref()
-                .filter(|pending| pending.rows == rows)
-                .and_then(|pending| pending.slot.clone())
+            request.generation == Some(generation) && request.pending.as_ref().is_some_and(|p| p.slot.is_none())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_row_prefetch(&self, table_id: u32, generation: u64, rows: &[u64]) -> bool {
+        let Some(table) = self.tables.get(&table_id) else { return false };
+        let (target, slot) = {
+            let request = table.request.lock().unwrap();
+            let Some(pending) = request.pending.as_ref().filter(|_| request.generation == Some(generation))
+                else { return false };
+            (pending.target.clone(), pending.slot.clone())
         };
-        slot.is_some_and(|slot| slot.wait_cloned().is_ok())
+        if !slot.is_some_and(|slot| slot.wait_cloned().is_ok()) { return false; }
+        match target {
+            PrefetchTarget::Rows(candidate) => candidate == rows,
+            PrefetchTarget::Lazy { resolved, .. } => resolved.lock().unwrap().as_deref() == Some(rows),
+        }
     }
 
     pub fn prefetch(&self, table_id: u32, generation: u64, rows: &[u64]) -> io::Result<()> {
@@ -1693,10 +1840,35 @@ impl RowTableReader {
         rows: &[u64],
     ) -> io::Result<Vec<u8>> {
         let table = self.table_for_rows(table_id, rows)?;
+        self.fetch_ordered(table, generation,
+            |target| matches!(target, PrefetchTarget::Rows(candidate) if candidate == rows),
+            |cancelled| read_table_rows(table, &self.cache, &self.guard, &self.counters, rows, cancelled))
+    }
+
+    pub(crate) fn fetch_key_ordered(
+        &self, table_id: u32, generation: u64, key: &EngramKey, resolve: &RowResolver,
+    ) -> io::Result<Vec<u8>> {
+        let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
+        let rows = std::cell::OnceCell::new();
+        let resolve_rows = || rows.get_or_init(|| resolve(key));
+        self.fetch_ordered(table, generation, |target| match target {
+            PrefetchTarget::Lazy { key: candidate, .. } => candidate.as_ref() == key,
+            PrefetchTarget::Rows(candidate) => resolve_rows().as_ref().is_ok_and(|rows| rows == candidate),
+        }, |cancelled| {
+            let rows = resolve_rows().as_ref().map_err(|err| io::Error::new(err.kind(), err.to_string()))?;
+            validate_table_rows(table, rows)?;
+            read_table_rows(table, &self.cache, &self.guard, &self.counters, rows, cancelled)
+        })
+    }
+
+    fn fetch_ordered(
+        &self, table: &OpenRowTable, generation: u64, matches: impl FnOnce(&PrefetchTarget) -> bool,
+        read: impl FnOnce(&AtomicBool) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
         let (cancelled, slot) = {
             let mut request = table.request.lock().unwrap();
             if request.generation == Some(generation)
-                && request.pending.as_ref().is_some_and(|pending| pending.rows != rows)
+                && request.pending.as_ref().is_some_and(|pending| !matches(&pending.target))
             {
                 request.discard_pending();
             }
@@ -1712,7 +1884,7 @@ impl RowTableReader {
                 self.counters.prefetches_hit.fetch_add(1, Ordering::Relaxed);
                 Ok(bytes)
             }),
-            None => read_table_rows(table, &self.cache, &self.guard, &self.counters, rows, &cancelled),
+            None => read(&cancelled),
         };
         if cancelled.load(Ordering::Acquire) {
             return Err(stale_rows());
@@ -1732,6 +1904,13 @@ impl Drop for RowTableReader {
                 .store(true, Ordering::Release);
         }
     }
+}
+
+fn validate_table_rows(table: &OpenRowTable, rows: &[u64]) -> io::Result<()> {
+    if rows.len().checked_mul(table.width).is_none() || rows.iter().any(|&row| row >= table.spec.rows) {
+        return Err(invalid_rows());
+    }
+    Ok(())
 }
 
 fn read_table_rows(
@@ -3405,14 +3584,25 @@ mod tests {
         }
 
         fn reader(&self) -> RowTableReader {
+            self.tables(1)
+        }
+
+        fn two_tables(&self) -> RowTableReader {
+            self.tables(2)
+        }
+
+        fn tables(&self, count: u32) -> RowTableReader {
             let extents = EXTENTS.into_iter().enumerate().map(|(extent, bytes)| RowExtent {
                 path: self.path(extent),
                 base: 0,
                 stride: bytes as u64,
                 bytes,
             });
-            let spec = RowTableSpec { table_id: 0, rows: ROWS, extents: extents.collect() };
-            RowTableReader::with_cache_budget_with_opener(&[spec], 4 << 20, fingerprinted).unwrap()
+            let extents: Vec<_> = extents.collect();
+            let specs: Vec<_> = (0..count).map(|table_id| RowTableSpec {
+                table_id, rows: ROWS, extents: extents.clone(),
+            }).collect();
+            RowTableReader::with_cache_budget_with_opener(&specs, 4 << 20, fingerprinted).unwrap()
         }
     }
 
@@ -3445,6 +3635,129 @@ mod tests {
         reader.guard.files.iter().map(|file| file.checks.load(Ordering::Relaxed)).sum()
     }
 
+    fn stagger_key(token: u32) -> Arc<EngramKey> {
+        Arc::new(EngramKey { lanes: Box::new([EngramLaneSnapshot {
+            tokens: Box::new([token]), history: [None; 3],
+        }]) })
+    }
+
+    #[test]
+    fn stagger_deferred_and_chained_launch_order() {
+        let files = RowFiles::new("stagger-order");
+        let reader = files.two_tables();
+        let key = stagger_key(7);
+        let (entered, at_worker) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        let first: RowResolver = Arc::new(move |_| {
+            entered.send(()).unwrap();
+            resume.lock().unwrap().recv().unwrap();
+            Ok(vec![7])
+        });
+        let original_reads = reader.pread_calls();
+        let reader_ref = Arc::new(reader);
+        let weak_reader = Arc::downgrade(&reader_ref);
+        let second: RowResolver = Arc::new(move |_| {
+            assert!(weak_reader.upgrade().unwrap().pread_calls() > original_reads);
+            Ok(vec![9])
+        });
+        reader_ref.prefetch_key_deferred(0, 1, key.clone(), first).unwrap();
+        reader_ref.prefetch_key_deferred(1, 1, key.clone(), second).unwrap();
+        assert_eq!(reader_ref.stats().prefetches_launched, 0);
+        assert_eq!(reader_ref.start_deferred_if_pending(0, 1, None), DeferredStart::Started);
+        at_worker.recv().unwrap();
+        // Attach the second table while the first worker is still in its resolver.
+        assert_eq!(reader_ref.start_deferred_if_pending(0, 1, Some(1)), DeferredStart::AlreadyRunning);
+        assert!(reader_ref.has_deferred_prefetch(1, 1));
+        release.send(()).unwrap();
+        let no_caller_hash: RowResolver = Arc::new(|_| panic!("unexpected hash on caller"));
+        reader_ref.fetch_key_ordered(0, 1, &key, &no_caller_hash).unwrap();
+        reader_ref.fetch_key_ordered(1, 1, &key, &no_caller_hash).unwrap();
+        assert_eq!(reader_ref.stats().prefetches_hit, 2);
+    }
+
+    #[test]
+    fn stagger_cancel_and_error_do_not_chain_second_table() {
+        for cancel in [true, false] {
+            let files = RowFiles::new(if cancel { "stagger-cancel" } else { "stagger-invalid" });
+            let reader = files.two_tables();
+            let key = stagger_key(7);
+            let (entered, at_worker) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let resume = Mutex::new(resume);
+            let first: RowResolver = Arc::new(move |_| {
+                entered.send(()).unwrap();
+                resume.lock().unwrap().recv().unwrap();
+                Ok(vec![if cancel { 7 } else { ROWS }])
+            });
+            reader.prefetch_key_deferred(0, 1, key.clone(), first).unwrap();
+            reader.prefetch_key_deferred(1, 1, key.clone(), Arc::new(|_| Ok(vec![9]))).unwrap();
+            assert_eq!(reader.start_deferred_if_pending(0, 1, Some(1)), DeferredStart::Started);
+            at_worker.recv().unwrap();
+            let slot = reader.tables[&0].request.lock().unwrap().pending.as_ref().unwrap().slot.clone().unwrap();
+            if cancel {
+                reader.cancel(0, 1);
+            }
+            release.send(()).unwrap();
+            let expected = if cancel { "row generation expired" } else { "invalid row table or range" };
+            assert!(slot.wait_cloned().unwrap_err().to_string().contains(expected));
+            let no_caller_hash: RowResolver = Arc::new(|_| panic!("unexpected hash on caller"));
+            let error = reader.fetch_key_ordered(0, 1, &key, &no_caller_hash).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(reader.has_deferred_prefetch(1, 1));
+            assert_eq!(reader.stats().prefetches_launched, 1);
+            for table in 0..2 {
+                reader.cancel(table, 1);
+                assert!(reader.tables[&table].request.lock().unwrap().pending.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn stagger_lazy_resolver_panic_skips_chain_and_recovers_next_generation() {
+        let files = RowFiles::new("stagger-resolver-panic");
+        let reader = files.two_tables();
+        let key = stagger_key(7);
+        let resolve: RowResolver = Arc::new(|_| Ok(vec![7]));
+        let expected = [0, 1].map(|table| reader.fetch_rows_ordered(table, 0, &[7]).unwrap());
+
+        let panic: RowResolver = Arc::new(|_| panic!("injected lazy Engram hash panic"));
+        reader.prefetch_key_deferred(0, 1, key.clone(), panic).unwrap();
+        reader.prefetch_key_deferred(1, 1, key.clone(), resolve.clone()).unwrap();
+        assert_eq!(reader.start_deferred_if_pending(0, 1, Some(1)), DeferredStart::Started);
+        let error = reader.fetch_key_ordered(0, 1, &key, &resolve).unwrap_err();
+        assert!(error.to_string().contains("engram prefetch worker panicked"), "{error}");
+        assert!(reader.has_deferred_prefetch(1, 1));
+        assert_eq!(reader.stats().prefetches_launched, 1);
+        for table in 0..2 {
+            reader.cancel(table, 1);
+            assert!(reader.tables[&table].request.lock().unwrap().pending.is_none());
+            reader.prefetch_key_deferred(table, 2, key.clone(), resolve.clone()).unwrap();
+        }
+
+        assert_eq!(reader.start_deferred_if_pending(0, 2, Some(1)), DeferredStart::Started);
+        for (table, expected) in (0..2).zip(expected) {
+            assert_eq!(reader.fetch_key_ordered(table, 2, &key, &resolve).unwrap(), expected);
+        }
+        assert_eq!(reader.stats().prefetches_hit, 2);
+    }
+
+    #[test]
+    fn prefetch_key_if_idle_promotes_unlaunched_deferred() {
+        let files = RowFiles::new("stagger-promote");
+        let reader = files.reader();
+        let resolve: RowResolver = Arc::new(|key| Ok(vec![key.lanes[0].tokens[0].into()]));
+        for (generation, token) in [(1, 7), (2, 9)] {
+            let key = stagger_key(token);
+            reader.prefetch_key_deferred(0, generation, stagger_key(7), resolve.clone()).unwrap();
+            assert!(reader.has_deferred_prefetch(0, generation));
+            assert!(reader.prefetch_key_if_idle(0, generation, key.clone(), resolve.clone()));
+            assert!(reader.wait_for_row_prefetch(0, generation, &[token.into()]));
+            reader.fetch_key_ordered(0, generation, &key, &resolve).unwrap();
+        }
+        assert_eq!(reader.stats().prefetches_hit, 2);
+    }
+
     #[test]
     fn engram_row_prefetch_hash_panic_leaves_the_request_usable() {
         let files = RowFiles::new("row-hash-panic");
@@ -3473,8 +3786,8 @@ mod tests {
             let mut request = reader.tables[&0].request.lock().unwrap();
             request.select(1).unwrap();
             request.pending = Some(RowPrefetch {
-                rows: rows.to_vec(),
-                slot: Some(slot.clone()),
+                target: PrefetchTarget::Rows(rows.to_vec()),
+                slot: Some(slot.clone()), completion: Arc::default(),
             });
         }
 
@@ -3529,8 +3842,8 @@ mod tests {
                 let cancelled = request.select(generation).unwrap();
                 // Leave the producer unfinished. None of these paths may wait for it.
                 request.pending = Some(RowPrefetch {
-                    rows: pending_rows.to_vec(),
-                    slot: Some(Arc::new(PrefetchSlot::new())),
+                    target: PrefetchTarget::Rows(pending_rows.to_vec()),
+                    slot: Some(Arc::new(PrefetchSlot::new())), completion: Arc::default(),
                 });
                 cancelled
             };
