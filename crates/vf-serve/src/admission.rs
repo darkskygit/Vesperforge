@@ -129,6 +129,7 @@ pub struct ModelSlot {
     pub manual_load_pending: bool,
     pub pending_l1_op: Option<u64>,
     pub live_l1_bytes: u64,
+    pub live_vision_bytes: u64,
     /// What blocked this model's queue for memory in the latest scheduling round, if
     /// memory blocked it.
     pub blocked_shortfall: Option<Shortfall>,
@@ -161,6 +162,7 @@ impl ModelSlot {
             manual_load_pending: false,
             pending_l1_op: None,
             live_l1_bytes: 0,
+            live_vision_bytes: 0,
             blocked_shortfall: None,
             last_unsatisfied_spill_ticket: None,
             last_unsatisfied_cross_spill_ticket: None,
@@ -256,6 +258,7 @@ pub struct QueueEntry {
     pub ticket_id: u64,
     pub model_id: String,
     pub lane_memory: Memory,
+    vision_bytes: u64,
     pub payload_bytes: usize,
     pub enqueued_at_ms: u64,
     pub aging_at_ms: u64,
@@ -302,6 +305,7 @@ pub enum Action {
         model_id: String,
         generation: u64,
         op_id: u64,
+        preserve_vision: bool,
     },
     EvictL2 {
         model_id: String,
@@ -569,6 +573,8 @@ struct ActiveGrant {
     model_id: String,
     generation: u64,
     memory: Memory,
+    vision_bytes: u64,
+    may_load_vision: bool,
     active_on_device: bool,
     enqueued_at_ms: u64,
 }
@@ -860,25 +866,34 @@ impl AdmissionEngine {
 
     /// Synchronize live L1 conditioning cache residency for a loaded image model.
     pub fn sync_l1_cache_bytes(&mut self, model_id: &str, l1_bytes: u64) {
+        self.sync_live_bytes(model_id, l1_bytes, |slot| &mut slot.live_l1_bytes);
+    }
+
+    pub fn sync_vision_bytes(&mut self, model_id: &str, vision_bytes: u64) {
+        self.sync_live_bytes(model_id, vision_bytes, |slot| &mut slot.live_vision_bytes);
+    }
+
+    fn sync_live_bytes(&mut self, model_id: &str, bytes: u64, field: fn(&mut ModelSlot) -> &mut u64) {
         let Some(slot) = self.slots.get_mut(model_id) else {
             return;
         };
+        let previous = *field(slot);
         if let SlotState::Loaded {
             resident_wired,
             resident_peak,
             ..
         } = &mut slot.state
         {
-            if l1_bytes >= slot.live_l1_bytes {
-                let delta = l1_bytes - slot.live_l1_bytes;
+            if bytes >= previous {
+                let delta = bytes - previous;
                 *resident_wired = resident_wired.saturating_add(delta);
                 *resident_peak = resident_peak.saturating_add(delta);
             } else {
-                let delta = slot.live_l1_bytes - l1_bytes;
+                let delta = previous - bytes;
                 *resident_wired = resident_wired.saturating_sub(delta);
                 *resident_peak = resident_peak.saturating_sub(delta);
             }
-            slot.live_l1_bytes = l1_bytes;
+            *field(slot) = bytes;
         }
     }
 
@@ -1110,10 +1125,21 @@ impl AdmissionEngine {
         request: QueueRequest,
         aging_at_ms: u64,
         now_ms: u64,
+        os_available_bytes: u64,
+    ) -> Result<(u64, Vec<Action>)> {
+        self.enqueue_with_vision(request, 0, aging_at_ms, now_ms, os_available_bytes)
+    }
+
+    pub(crate) fn enqueue_with_vision(
+        &mut self,
+        request: QueueRequest,
+        vision_bytes: u64,
+        aging_at_ms: u64,
+        now_ms: u64,
         mut os_available_bytes: u64,
     ) -> Result<(u64, Vec<Action>)> {
         let lane_memory = self.request_lane_memory(&request.model_id, request.lane_memory);
-        self.validate_request_envelope(&request.model_id, lane_memory)?;
+        self.validate_request_envelope(&request.model_id, Self::with_vision_memory(lane_memory, vision_bytes))?;
         if self.queued_count >= self.config.max_queued
             || self.queued_bytes.saturating_add(request.payload_bytes) > self.config.max_queue_bytes
         {
@@ -1129,6 +1155,7 @@ impl AdmissionEngine {
             ticket_id,
             model_id: request.model_id.clone(),
             lane_memory,
+            vision_bytes,
             payload_bytes: request.payload_bytes,
             enqueued_at_ms: request.enqueued_at_ms,
             aging_at_ms,
@@ -1290,7 +1317,7 @@ impl AdmissionEngine {
             now_ms,
             ignore_residency,
         ) {
-            self.dispatch_evictions(l1_ids, l2_ids, None, &mut actions);
+            self.dispatch_evictions(l1_ids, l2_ids, None, false, &mut actions);
         }
         (
             Err(Fault::new(
@@ -1311,6 +1338,100 @@ impl AdmissionEngine {
         }
     }
 
+    fn with_vision_memory(memory: Memory, vision_bytes: u64) -> Memory {
+        Memory {
+            wired: memory.wired.saturating_add(vision_bytes),
+            peak: memory.peak.saturating_add(vision_bytes),
+        }
+    }
+
+    fn queued_vision_bytes(&self, entry: &QueueEntry) -> u64 {
+        let slot = &self.slots[&entry.model_id];
+        if entry.vision_bytes == 0 || slot.live_vision_bytes > 0 {
+            return 0;
+        }
+        let reserved = self.grants.values().any(|grant| {
+            grant.vision_bytes > 0 && grant.model_id == entry.model_id && grant.generation == slot.generation
+        });
+        if reserved { 0 } else { entry.vision_bytes }
+    }
+
+    fn queued_memory(&self, entry: &QueueEntry) -> Memory {
+        Self::with_vision_memory(entry.lane_memory, self.queued_vision_bytes(entry))
+    }
+
+    pub(crate) fn vision_reservation(&self, grant_id: u64, needs_vision: bool) -> Option<(u64, u64)> {
+        let grant = self.grants.get(&grant_id)?;
+        if grant.vision_bytes > 0 {
+            return Some((grant_id, grant.vision_bytes));
+        }
+        // Any media lane for this generation can be the first to reach open.
+        if !needs_vision {
+            return None;
+        }
+        self.grants.iter().find_map(|(&id, owner)| {
+            (owner.vision_bytes > 0 && owner.model_id == grant.model_id && owner.generation == grant.generation)
+                .then_some((id, owner.vision_bytes))
+        })
+    }
+
+    pub(crate) fn settle_grant_vision(
+        &mut self, grant_id: u64, reservation: Option<(u64, u64)>, extra: u64, vision_resident: bool,
+    ) {
+        if let Some(grant) = self.grants.get_mut(&grant_id) {
+            grant.may_load_vision = false;
+        }
+        if let Some((owner, bytes)) = reservation {
+            let successor = self.grants.get(&owner)
+                .filter(|_| !vision_resident)
+                .and_then(|grant| self.vision_successor(grant));
+            match successor {
+                Some(id) if id == owner => {}
+                Some(id) => {
+                    let grant = self.grants.get_mut(&owner).unwrap();
+                    grant.vision_bytes = 0;
+                    grant.memory.wired -= bytes;
+                    grant.memory.peak -= bytes;
+                    self.assign_vision(id, bytes);
+                }
+                None => {
+                    if let Some(grant) = self.grants.get_mut(&owner) {
+                        grant.vision_bytes = 0;
+                    }
+                    self.shrink_grant_memory(owner, Memory { wired: bytes, peak: bytes });
+                }
+            }
+        }
+        if extra > 0 {
+            self.shrink_grant_memory(grant_id, Memory { wired: extra, peak: extra });
+        }
+    }
+
+    fn vision_successor(&self, grant: &ActiveGrant) -> Option<u64> {
+        self.grants.iter().find_map(|(&id, next)| {
+            (next.may_load_vision && next.model_id == grant.model_id && next.generation == grant.generation)
+                .then_some(id)
+        })
+    }
+
+    fn assign_vision(&mut self, grant_id: u64, bytes: u64) {
+        let grant = self.grants.get_mut(&grant_id).unwrap();
+        grant.vision_bytes = bytes;
+        grant.memory.wired += bytes;
+        grant.memory.peak += bytes;
+    }
+
+    pub fn shrink_grant_memory(&mut self, grant_id: u64, reduce: Memory) {
+        if let Some(grant) = self.grants.get_mut(&grant_id) {
+            let wired = reduce.wired.min(grant.memory.wired);
+            let peak = reduce.peak.min(grant.memory.peak);
+            grant.memory.wired -= wired;
+            grant.memory.peak -= peak;
+            self.reserved_lane_wired -= wired;
+            self.reserved_lane_peak -= peak;
+        }
+    }
+
     /// Release an admitted or active grant when a request finishes or is cancelled.
     pub fn release_grant(
         &mut self,
@@ -1320,9 +1441,15 @@ impl AdmissionEngine {
         mut os_available_bytes: u64,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
-        let Some(grant) = self.grants.remove(&grant_id) else {
+        let Some(mut grant) = self.grants.remove(&grant_id) else {
             return actions;
         };
+        if grant.vision_bytes > 0 && let Some(next) = self.vision_successor(&grant) {
+            let bytes = grant.vision_bytes;
+            self.assign_vision(next, bytes);
+            grant.memory.wired -= bytes;
+            grant.memory.peak -= bytes;
+        }
         self.last_device_cache_reclaim_ms = None;
         for slot in self.slots.values_mut() {
             slot.last_unsatisfied_spill_ticket = None;
@@ -1459,7 +1586,8 @@ impl AdmissionEngine {
         let Some(front) = self.queues.get(model_id).and_then(VecDeque::front) else {
             return false;
         };
-        let lane_mem = front.lane_memory;
+        let vision_bytes = self.queued_vision_bytes(front);
+        let lane_mem = Self::with_vision_memory(front.lane_memory, vision_bytes);
         if !self.can_allocate_reclaiming(lane_mem.wired, lane_mem.peak, lane_mem.peak, now_ms, os) {
             self.record_shortfall(model_id, lane_mem, os.available);
             return false;
@@ -1472,7 +1600,7 @@ impl AdmissionEngine {
         self.clear_cross_model_yield_for(model_id);
         self.queued_count -= 1;
         self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
-        os.commit(entry.lane_memory.peak);
+        os.commit(lane_mem.peak);
         self.os_available_bytes = os.available;
         let slot = self.slots.get_mut(model_id).unwrap();
         let generation = slot.generation;
@@ -1481,14 +1609,16 @@ impl AdmissionEngine {
         slot.last_used_ms = now_ms;
         self.next_grant_id += 1;
         let grant_id = self.next_grant_id;
-        self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(entry.lane_memory.wired);
-        self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(entry.lane_memory.peak);
+        self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(lane_mem.wired);
+        self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(lane_mem.peak);
         self.grants.insert(
             grant_id,
             ActiveGrant {
                 model_id: model_id.to_owned(),
                 generation,
-                memory: entry.lane_memory,
+                memory: lane_mem,
+                vision_bytes,
+                may_load_vision: entry.vision_bytes > 0,
                 active_on_device: false,
                 enqueued_at_ms: entry.enqueued_at_ms,
             },
@@ -1791,6 +1921,8 @@ impl AdmissionEngine {
                 model_id: model_id.to_owned(),
                 generation,
                 memory,
+                vision_bytes: 0,
+                may_load_vision: false,
                 active_on_device: true,
                 enqueued_at_ms: origin_ms,
             },
@@ -1980,7 +2112,7 @@ impl AdmissionEngine {
         let queue = self.queues.entry(model_id.to_owned()).or_default();
         let mut i = 0;
         while i < queue.len() {
-            match envelopes.check(model_id, queue[i].lane_memory) {
+            match envelopes.check(model_id, Self::with_vision_memory(queue[i].lane_memory, queue[i].vision_bytes)) {
                 Ok(()) => i += 1,
                 Err(denied) if denied.permanent => return Err(denied.fault),
                 Err(denied) => {
@@ -2136,6 +2268,7 @@ impl AdmissionEngine {
         slot.load_count += 1;
         slot.served_since_load = 0;
         slot.live_l1_bytes = 0;
+        slot.live_vision_bytes = 0;
         slot.last_used_ms = now_ms;
         slot.last_used_unix_ms = unix_ms;
         slot.state = SlotState::Loaded {
@@ -2224,6 +2357,15 @@ impl AdmissionEngine {
     }
 
     /// Completion callback for L1 light eviction (streaming tables / cond cache).
+    pub(crate) fn cancel_l1(&mut self, model_id: &str, generation: u64, op_id: u64) {
+        if let Some(slot) = self.slots.get_mut(model_id)
+            && slot.generation == generation
+            && slot.pending_l1_op == Some(op_id)
+        {
+            slot.pending_l1_op = None;
+        }
+    }
+
     pub fn on_l1_complete(
         &mut self,
         model_id: &str,
@@ -2335,6 +2477,7 @@ impl AdmissionEngine {
         slot.served_since_load = 0;
         slot.pending_l1_op = None;
         slot.live_l1_bytes = 0;
+        slot.live_vision_bytes = 0;
         slot.manual_unload_drain = false;
         slot.state = SlotState::Cold;
         self.last_device_cache_reclaim_ms = None;
@@ -2777,7 +2920,7 @@ impl AdmissionEngine {
                     let Some(front) = self.queues.get(model_id).and_then(VecDeque::front) else {
                         continue;
                     };
-                    front.lane_memory
+                    self.queued_memory(front)
                 }
                 SlotState::Cold | SlotState::FailedTransient { .. } => {
                     self.load_envelope(&slot.spec)
@@ -2854,7 +2997,7 @@ impl AdmissionEngine {
         let (l1_ids, l2_ids) = self.plan_passive_pressure_reclaim(short, now_ms);
         if !l1_ids.is_empty() || !l2_ids.is_empty() {
             self.passive_evictions += (l1_ids.len() + l2_ids.len()) as u64;
-            self.dispatch_evictions(l1_ids, l2_ids, None, actions);
+            self.dispatch_evictions(l1_ids, l2_ids, None, false, actions);
         }
     }
 
@@ -2865,14 +3008,13 @@ impl AdmissionEngine {
             .slots
             .iter()
             .filter_map(|(id, slot)| {
-                let l1_bytes = Self::reclaimable_l1_bytes(slot);
-                if let SlotState::Loaded {
-                    tier: LoadedTier::Full,
-                    ..
-                } = slot.state
+                if let SlotState::Loaded { tier, .. } = slot.state
                     && slot.pending_l1_op.is_none()
-                    && l1_bytes > 0
                 {
+                    let l1_bytes = Self::reclaimable_l1_bytes(slot, tier, false);
+                    if l1_bytes == 0 {
+                        return None;
+                    }
                     Some((id, !slot.is_idle(), slot.last_used_ms, l1_bytes))
                 } else {
                     None
@@ -2943,7 +3085,7 @@ impl AdmissionEngine {
                 }
             })
             .collect();
-        self.dispatch_evictions(Vec::new(), expired, None, actions);
+        self.dispatch_evictions(Vec::new(), expired, None, false, actions);
     }
 
     fn unlatch_obsolete_drains(
@@ -2970,12 +3112,10 @@ impl AdmissionEngine {
                 SlotState::Loaded {
                     draining_for_evict: false,
                     ..
-                } => !self.can_allocate(
-                    head.lane_memory.wired,
-                    head.lane_memory.peak,
-                    head.lane_memory.peak,
-                    os_available_bytes,
-                ),
+                } => {
+                    let memory = self.queued_memory(head);
+                    !self.can_allocate(memory.wired, memory.peak, memory.peak, os_available_bytes)
+                }
                 _ => false,
             }
         });
@@ -3210,6 +3350,7 @@ impl AdmissionEngine {
                 now_ms,
                 ignore_residency,
                 true,
+                false,
             ) && (!l1.is_empty() || !l2.is_empty())
             {
                 if !l2.is_empty() {
@@ -3218,7 +3359,7 @@ impl AdmissionEngine {
                         now_ms.saturating_add(CROSS_MODEL_YIELD_LEASE_MS),
                     ));
                 }
-                self.dispatch_evictions(l1, l2, None, actions);
+                self.dispatch_evictions(l1, l2, None, false, actions);
                 break;
             }
         }
@@ -3344,7 +3485,9 @@ impl AdmissionEngine {
                     break;
                 };
                 let ticket_id = front.ticket_id;
-                let lane_mem = front.lane_memory;
+                let keep_target_vision = front.vision_bytes > 0;
+                let vision_bytes = self.queued_vision_bytes(front);
+                let lane_mem = Self::with_vision_memory(front.lane_memory, vision_bytes);
                 let enqueued_at_ms = front.enqueued_at_ms;
                 let aging_at_ms = front.aging_at_ms;
                 // Newer arrivals on the same model yield to older suspended lanes.
@@ -3376,17 +3519,19 @@ impl AdmissionEngine {
                             os.available,
                         );
                         let ignore_residency = self.waiter_aged_for(&model_id, now_ms);
-                        if let Some((l1, l2)) = self.plan_evictions(
+                        if let Some((l1, l2)) = self.plan_evictions_inner(
                             Some(&model_id),
                             nw,
                             np,
                             nos,
                             now_ms,
                             ignore_residency,
+                            false,
+                            keep_target_vision,
                         ) {
                             self.os_unsolvable_watch.remove(&model_id);
                             self.directed_target = Some(model_id.clone());
-                            self.dispatch_evictions(l1, l2, Some(model_id.clone()), actions);
+                            self.dispatch_evictions(l1, l2, Some(model_id.clone()), keep_target_vision, actions);
                         } else {
                             let aging = self.slots[&model_id].spec.switch_aging_ms;
                             if now_ms.saturating_sub(aging_at_ms) >= aging {
@@ -3457,7 +3602,7 @@ impl AdmissionEngine {
                 self.clear_cross_model_yield_for(&model_id);
                 self.queued_count -= 1;
                 self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
-                os.commit(entry.lane_memory.peak);
+                os.commit(lane_mem.peak);
                 self.os_available_bytes = os.available;
                 let slot = self.slots.get_mut(&model_id).unwrap();
                 let generation = slot.generation;
@@ -3467,14 +3612,16 @@ impl AdmissionEngine {
 
                 self.next_grant_id += 1;
                 let grant_id = self.next_grant_id;
-                self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(entry.lane_memory.wired);
-                self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(entry.lane_memory.peak);
+                self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(lane_mem.wired);
+                self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(lane_mem.peak);
                 self.grants.insert(
                     grant_id,
                     ActiveGrant {
                         model_id: model_id.clone(),
                         generation,
-                        memory: entry.lane_memory,
+                        memory: lane_mem,
+                        vision_bytes,
+                        may_load_vision: entry.vision_bytes > 0,
                         active_on_device: false,
                         enqueued_at_ms: entry.enqueued_at_ms,
                     },
@@ -3564,7 +3711,7 @@ impl AdmissionEngine {
                 slot.manual_load_pending = true;
             }
             self.directed_target = Some(model_id.to_owned());
-            self.dispatch_evictions(l1_ids, l2_ids, Some(model_id.to_owned()), actions);
+            self.dispatch_evictions(l1_ids, l2_ids, Some(model_id.to_owned()), false, actions);
             return Ok(());
         }
         Err(Fault::new(
@@ -3650,6 +3797,8 @@ impl AdmissionEngine {
         }) {
             return false;
         }
+        let keep_target_vision = self.queues.get(model_id).and_then(VecDeque::front)
+            .is_some_and(|head| head.vision_bytes > 0);
         // 4. L0a + L0b already attempted in this round (can_allocate_reclaiming ran before this).
         // When a hard wired or policy-cap shortfall exceeds the maximum globally reclaimable
         // capacity across all L1 caches and all other non-pinned models (ignoring min_residency),
@@ -3665,8 +3814,8 @@ impl AdmissionEngine {
                     ..
                 } = slot.state
                 {
-                    let l1 = if tier == LoadedTier::Full && slot.pending_l1_op.is_none() {
-                        Self::reclaimable_l1_bytes(slot)
+                    let l1 = if slot.pending_l1_op.is_none() {
+                        Self::reclaimable_l1_bytes(slot, tier, keep_target_vision && id == model_id)
                     } else {
                         0
                     };
@@ -3684,15 +3833,9 @@ impl AdmissionEngine {
             }
         }
         // 5. L1 completely empty across all loaded models.
-        let any_l1 = self.slots.values().any(|slot| {
-            matches!(
-                slot.state,
-                SlotState::Loaded {
-                    tier: LoadedTier::Full,
-                    ..
-                }
-            ) && slot.pending_l1_op.is_none()
-                && Self::reclaimable_l1_bytes(slot) > 0
+        let any_l1 = self.slots.iter().any(|(id, slot)| {
+            matches!(slot.state, SlotState::Loaded { tier, .. }
+                if slot.pending_l1_op.is_none() && Self::reclaimable_l1_bytes(slot, tier, keep_target_vision && id == model_id) > 0)
         });
         if any_l1 {
             return false;
@@ -3957,16 +4100,13 @@ impl AdmissionEngine {
         }
     }
 
-    fn reclaimable_l1_bytes(slot: &ModelSlot) -> u64 {
-        if slot.spec.l1_reclaimable_bytes > 0 {
-            if slot.live_l1_bytes > 0 {
-                slot.live_l1_bytes
-            } else {
-                slot.spec.l1_reclaimable_bytes
-            }
+    fn reclaimable_l1_bytes(slot: &ModelSlot, tier: LoadedTier, preserve_vision: bool) -> u64 {
+        let other_l1 = if tier == LoadedTier::Full {
+            if slot.live_l1_bytes > 0 { slot.live_l1_bytes } else { slot.spec.l1_reclaimable_bytes }
         } else {
-            slot.live_l1_bytes
-        }
+            0
+        };
+        other_l1.saturating_add(if preserve_vision { 0 } else { slot.live_vision_bytes })
     }
 
     /// All-or-Nothing L1 -> L2 eviction planner with reverse redundancy pruning.
@@ -3987,6 +4127,7 @@ impl AdmissionEngine {
             now_ms,
             ignore_residency,
             false,
+            false,
         )
     }
 
@@ -4000,6 +4141,7 @@ impl AdmissionEngine {
         now_ms: u64,
         ignore_residency: bool,
         protect_zero_service_grace: bool,
+        keep_target_vision: bool,
     ) -> Option<(Vec<String>, Vec<String>)> {
         if need_wired == 0 && need_peak == 0 && need_os == 0 {
             return Some((Vec::new(), Vec::new()));
@@ -4009,16 +4151,16 @@ impl AdmissionEngine {
             .slots
             .iter()
             .filter_map(|(id, slot)| {
-                let l1_bytes = Self::reclaimable_l1_bytes(slot);
-                if let SlotState::Loaded {
-                    tier: LoadedTier::Full,
-                    ..
-                } = slot.state
+                if let SlotState::Loaded { tier, .. } = slot.state
                     && slot.pending_l1_op.is_none()
-                    && l1_bytes > 0
                 {
+                    let is_target = exclude_model == Some(id.as_str());
+                    let l1_bytes = Self::reclaimable_l1_bytes(slot, tier, keep_target_vision && is_target);
+                    if l1_bytes == 0 {
+                        return None;
+                    }
                     Some((
-                        exclude_model == Some(id.as_str()),
+                        is_target,
                         !slot.is_idle(),
                         slot.last_used_ms,
                         id.clone(),
@@ -4150,12 +4292,15 @@ impl AdmissionEngine {
         l1_ids: Vec<String>,
         l2_ids: Vec<String>,
         target_model: Option<String>,
+        preserve_target_vision: bool,
         actions: &mut Vec<Action>,
     ) {
         for id in l1_ids {
+            let preserve_vision = preserve_target_vision && target_model.as_ref() == Some(&id);
             if let Some(slot) = self.slots.get_mut(&id)
-                && let SlotState::Loaded { generation, .. } = slot.state
+                && let SlotState::Loaded { generation, tier, .. } = slot.state
                 && slot.pending_l1_op.is_none()
+                && Self::reclaimable_l1_bytes(slot, tier, preserve_vision) > 0
             {
                 self.next_op_id += 1;
                 let op_id = self.next_op_id;
@@ -4164,6 +4309,7 @@ impl AdmissionEngine {
                     model_id: id,
                     generation,
                     op_id,
+                    preserve_vision,
                 });
             }
         }
@@ -4322,6 +4468,82 @@ impl AdmissionEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_reservation_becomes_resident_and_can_be_evicted_after_tables() {
+        let config = crate::config::Config::parse_toml(
+            "[models.alpha]\npath = \"/example/alpha\"\nkind = \"text\"\n",
+        ).unwrap();
+        let registry = ModelRegistry::from_config(&config).unwrap();
+        let mut spec = (**registry.specs().next().unwrap()).clone();
+        spec.pinned = true;
+        spec.estimate_available = true;
+        spec.full_wired_bytes = 1024;
+        spec.min_wired_bytes = 768;
+        spec.full_peak_bytes = 1024;
+        spec.min_peak_bytes = 768;
+        spec.load_peak_wired_bytes = 1024;
+        spec.load_peak_bytes = 1024;
+        spec.l1_reclaimable_bytes = 256;
+        let available = 1 << 30;
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 4096,
+                    policy_cap_bytes: 4096,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 4, max_queue_bytes: 1024, max_stall_ms: 1000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![spec]).unwrap(),
+        ).unwrap();
+        engine.mark_preloaded("alpha", 1024, 1024, 0, 0, 0).unwrap();
+        let reclaim = |engine: &mut AdmissionEngine| {
+            let (l1, l2) = engine.plan_passive_pressure_reclaim(1, 0);
+            let mut actions = Vec::new();
+            engine.dispatch_evictions(l1, l2, None, false, &mut actions);
+            actions
+        };
+        let first = reclaim(&mut engine);
+        let [Action::EvictL1 { generation, op_id, .. }] = first.as_slice() else {
+            panic!("expected table eviction: {first:?}");
+        };
+        assert!(engine.on_l1_complete("alpha", *generation, *op_id, 256, 1, available).0);
+        assert_eq!(engine.stats().reserved_model_wired, 768);
+
+        let mut grants = Vec::new();
+        for _ in 0..4 {
+            let (_, actions) = engine.enqueue(QueueRequest {
+                model_id: "alpha".into(), lane_memory: Memory { wired: 192, peak: 192 },
+                payload_bytes: 1, enqueued_at_ms: 2,
+            }, 2, available).unwrap();
+            let [Action::Admit(grant)] = actions.as_slice() else {
+                panic!("expected media grant: {actions:?}");
+            };
+            grants.push(grant.grant_id);
+        }
+        for id in grants {
+            engine.sync_vision_bytes("alpha", 128);
+            engine.shrink_grant_memory(id, Memory { wired: 128, peak: 128 });
+        }
+        let stats = engine.stats();
+        assert_eq!((stats.reserved_model_wired, stats.reserved_model_peak), (896, 896));
+        assert_eq!((stats.reserved_lane_wired, stats.reserved_lane_peak), (256, 256));
+        let second = reclaim(&mut engine);
+        let [Action::EvictL1 { generation, op_id, .. }] = second.as_slice() else {
+            panic!("expected vision eviction: {second:?}");
+        };
+        engine.sync_vision_bytes("alpha", 0);
+        assert!(engine.on_l1_complete("alpha", *generation, *op_id, 0, 3, available).0);
+        assert_eq!(engine.slot("alpha").unwrap().live_vision_bytes, 0);
+        assert_eq!(engine.stats().reserved_model_wired, 768);
+        engine.sync_vision_bytes("alpha", 128);
+        assert_eq!(engine.stats().reserved_model_wired, 896);
+        engine.sync_vision_bytes("alpha", 0);
+        assert_eq!(engine.stats().reserved_model_wired, 768);
+    }
 
     #[test]
     fn failed_unload_preserves_reservation_until_a_successful_retry() {

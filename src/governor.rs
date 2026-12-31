@@ -450,6 +450,21 @@ impl<B: LimitBackend> WiredLimitArbiter<B> {
         Ok(())
     }
 
+    /// Reconcile the actual wired limit after rolling back a temporary increase.
+    pub fn settle_wired_limit(&self) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let (desired, _) = state.aggregated();
+        if let Some(target) = desired.or(state.initial_wired_limit)
+            && state.current_wired_limit.is_some_and(|current| target < current)
+        {
+            self.backend.sync_all_streams()?;
+            self.backend.clear_cache()?;
+            self.backend.exchange_wired_limit(target)?;
+            state.current_wired_limit = desired;
+        }
+        Ok(())
+    }
+
     /// Finish unloading a model that can retry a failed fence.
     pub fn complete_unload_barrier(&self, id: WiredSlotId) -> Result<UnloadBarrierSnapshot, String> {
         self.release_slot(id, true)
@@ -774,6 +789,27 @@ mod tests {
             self.events.lock().unwrap().push("sample".into());
             Some(UnloadBarrierSnapshot::default())
         }
+    }
+
+    #[test]
+    fn temporary_vision_demand_settles_to_other_live_slots_after_a_fence() {
+        let arbiter = WiredLimitArbiter::with_backend(MockBackend::new(10, 4), None, None);
+        let demand = |bytes| WiredDemand {
+            resident_wired_bytes: bytes,
+            ..WiredDemand::default()
+        };
+        let text = arbiter.acquire_slot(demand(20)).unwrap();
+        let _other = arbiter.acquire_slot(demand(30)).unwrap();
+        arbiter.update_slot(text, demand(84)).unwrap();
+        assert_eq!(arbiter.current_limits().0, Some(114));
+        arbiter.update_slot(text, demand(20)).unwrap();
+        assert_eq!(arbiter.current_limits().0, Some(114));
+        arbiter.settle_wired_limit().unwrap();
+        assert_eq!(arbiter.current_limits().0, Some(50));
+        assert_eq!(*arbiter.backend.wired.lock().unwrap(), 50);
+        assert!(arbiter.backend.events.lock().unwrap().ends_with(&[
+            "sync_all".to_owned(), "clear_cache".to_owned(), "wired:50".to_owned(),
+        ]));
     }
 
     #[test]

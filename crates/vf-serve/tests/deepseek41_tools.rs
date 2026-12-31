@@ -364,6 +364,8 @@ impl TextEngineBackend for DsServeBackend {
         let limit = request.sampling.max_output_tokens.unwrap_or(2048);
 
         Ok(PreparedText {
+
+            vision_bytes: 0,
             lane: LaneSpec {
                 open: SessionOpen {
                     prompt: plan.ids,
@@ -1096,7 +1098,7 @@ fn native_checkpoint_admission_and_tool_result_prefill() {
         sampling: SamplingSpec::default(),
         generate: true,
     };
-    let PreparedText { lane, budget, mut run } = native.prepare(request).unwrap();
+    let PreparedText { lane, budget, mut run, .. } = native.prepare(request).unwrap();
     assert_eq!(budget.per_token, 105);
     let lane_memory = vesperforge::load_policy::deepseek41_lane_memory(
         &manifest.config, vesperforge::load_policy::deepseek41_cone_enabled(), 1,

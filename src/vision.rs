@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::NonNull;
@@ -9,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::deepseek41_loader::FileIdentity;
 use crate::dialect::{BAILING_VISION_CONTROL_IDS, QWEN_VISION_CONTROL_IDS};
 use crate::moss_lora::Sha256;
 use crate::text::VisionSpan;
@@ -165,6 +168,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn vf_vision_weight_bytes(vision: *const c_void) -> u64;
     fn vf_vision_free(vision: *mut c_void);
+    fn vf_vision_try_free(vision: *mut c_void) -> bool;
     fn vf_vision_read_rgb(
         path: *const c_char,
         view: *mut RgbView,
@@ -856,6 +860,7 @@ pub struct VisionSpec {
     output_width: usize,
     weight_prefix: String,
     shards: Vec<PathBuf>,
+    shard_identities: Option<Result<Vec<FileIdentity>, String>>,
     control_tokens: VisionControlTokens,
     inkling2: Option<Inkling2VisionParams>,
     deepseek41: Option<DeepSeek41VisionParams>,
@@ -908,6 +913,7 @@ impl VisionSpec {
                 output_width: 4096,
                 weight_prefix,
                 shards,
+                shard_identities: None,
                 control_tokens: VisionFlavor::Glm.default_control_tokens(),
                 inkling2: None,
                 deepseek41: None,
@@ -982,6 +988,7 @@ impl VisionSpec {
                 output_width: out_hidden,
                 weight_prefix: "model.visual.".to_string(),
                 shards,
+                shard_identities: None,
                 control_tokens,
                 inkling2: None,
                 deepseek41: None,
@@ -1067,6 +1074,7 @@ impl VisionSpec {
                 output_width: out_hidden as usize,
                 weight_prefix: "model.visual.".to_string(),
                 shards,
+                shard_identities: None,
                 control_tokens,
                 inkling2: Some(Inkling2VisionParams {
                     num_hidden_layers: num_hidden_layers as u32,
@@ -1137,6 +1145,7 @@ impl VisionSpec {
                 output_width: out_hidden as usize,
                 weight_prefix: "vision.".to_string(),
                 shards,
+                shard_identities: None,
                 control_tokens,
                 inkling2: None,
                 deepseek41: Some(DeepSeek41VisionParams {
@@ -1191,10 +1200,59 @@ impl VisionSpec {
             output_width: out_hidden,
             weight_prefix,
             shards,
+            shard_identities: None,
             control_tokens: VisionFlavor::Qwen.default_control_tokens(),
             inkling2: None,
             deepseek41: None,
         })
+    }
+
+    pub fn pin_shard_identities(mut self) -> Self {
+        self.shard_identities = Some(self.shards.iter().map(|path| {
+            File::open(path).and_then(|file| FileIdentity::of(&file))
+                .map_err(|error| format!("Vision shard {}: {error}", path.display()))
+        }).collect());
+        self
+    }
+
+    fn open_verified_shards(&self) -> Result<Option<Vec<File>>, String> {
+        let Some(identities) = self.shard_identities.as_ref() else { return Ok(None); };
+        let identities = identities.as_ref().map_err(Clone::clone)?;
+        self.shards.iter().zip(identities).map(|(path, &expected)| {
+            let file = File::open(path).map_err(|error| format!("Vision shard {}: {error}", path.display()))?;
+            if FileIdentity::of(&file).map_err(|error| error.to_string())? != expected {
+                return Err(format!("Vision shard {} changed after checkpoint inspection", path.display()));
+            }
+            Ok(file)
+        }).collect::<Result<Vec<_>, _>>().map(Some)
+    }
+
+    /// Sum the payload of the Qwen tower selected by the native shard loader.
+    pub fn qwen_weight_bytes(&self) -> Result<u64, String> {
+        let files = self.open_verified_shards()?;
+        let mut tower = std::collections::BTreeMap::new();
+        let mut visual = std::collections::BTreeMap::new();
+        let mut projector = std::collections::BTreeMap::new();
+        for (idx, path) in self.shards.iter().enumerate() {
+            let header = match &files {
+                Some(files) => crate::moss_lora::SafetensorsHeader::read_from_fd(&files[idx], path),
+                None => crate::moss_lora::SafetensorsHeader::read(path),
+            }.map_err(|error| error.to_string())?;
+            for (name, tensor) in header.tensors {
+                let target = if name.starts_with("linear_proj.") {
+                    &mut projector
+                } else if name.starts_with("vision_tower.") && self.weight_prefix != "model.visual." {
+                    &mut tower
+                } else if name.starts_with("model.visual.") && self.weight_prefix != "vision_tower." {
+                    &mut visual
+                } else {
+                    continue;
+                };
+                target.entry(name).or_insert(tensor.file_offset_end - tensor.file_offset_start);
+            }
+        }
+        let weights = if tower.is_empty() { visual } else { tower };
+        Ok(weights.values().chain(projector.values()).fold(0u64, |sum, bytes| sum.saturating_add(*bytes)))
     }
 
     pub fn flavor(&self) -> VisionFlavor {
@@ -1580,7 +1638,7 @@ impl VisionSpec {
 
 /// The BF16 vision tower loaded onto the device from a checkpoint.
 pub struct VisionEncoder {
-    handle: NonNull<c_void>,
+    handle: Option<NonNull<c_void>>,
     spec: VisionSpec,
 }
 
@@ -1594,11 +1652,12 @@ impl VisionEncoder {
     }
 
     pub fn from_spec(spec: &VisionSpec) -> Result<Self, String> {
-        let paths = spec
-            .shards
-            .iter()
-            .map(|path| c_path(path))
-            .collect::<Result<Vec<_>, _>>()?;
+        let pinned = spec.open_verified_shards()?;
+        let paths = if let Some(files) = &pinned {
+            files.iter().map(|file| CString::new(format!("/dev/fd/{}", file.as_raw_fd())).unwrap()).collect()
+        } else {
+            spec.shards.iter().map(|path| c_path(path)).collect::<Result<Vec<_>, _>>()?
+        };
         let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
         let mut error = [0; ERROR_CAPACITY];
         let handle = match spec.flavor {
@@ -1666,10 +1725,12 @@ impl VisionEncoder {
                 }
             }
         };
-        Ok(Self {
-            handle: NonNull::new(handle).ok_or_else(|| native_error(&error))?,
+        let encoder = Self {
+            handle: Some(NonNull::new(handle).ok_or_else(|| native_error(&error))?),
             spec: spec.clone(),
-        })
+        };
+        spec.open_verified_shards()?;
+        Ok(encoder)
     }
 
     pub fn spec(&self) -> &VisionSpec {
@@ -1678,7 +1739,7 @@ impl VisionEncoder {
 
     /// Exact resident weight bytes held by the native vision tower.
     pub fn weight_bytes(&self) -> u64 {
-        unsafe { vf_vision_weight_bytes(self.handle.as_ptr()) }
+        unsafe { vf_vision_weight_bytes(self.handle.expect("live vision encoder").as_ptr()) }
     }
 
     pub fn encode_prepared(&self, prepared: &PreparedImage) -> Result<ImageEmbedding, String> {
@@ -1690,7 +1751,7 @@ impl VisionEncoder {
             let cell_cols = (width / MERGE_SIZE) as u32;
             unsafe {
                 vf_inkling2_vision_encode(
-                    self.handle.as_ptr(),
+                    self.handle.expect("live vision encoder").as_ptr(),
                     prepared.patches.as_ptr(),
                     prepared.patches.len(),
                     cell_rows,
@@ -1702,7 +1763,7 @@ impl VisionEncoder {
         } else if self.spec.flavor == VisionFlavor::DeepSeek41 {
             unsafe {
                 vf_deepseek41_vision_encode(
-                    self.handle.as_ptr(),
+                    self.handle.expect("live vision encoder").as_ptr(),
                     prepared.patches.as_ptr(),
                     prepared.patches.len(),
                     height as u32,
@@ -1714,7 +1775,7 @@ impl VisionEncoder {
         } else {
             unsafe {
                 vf_vision_encode_coords_thw(
-                    self.handle.as_ptr(),
+                    self.handle.expect("live vision encoder").as_ptr(),
                     prepared.patches.as_ptr(),
                     prepared.patches.len(),
                     prepared.y.as_ptr(),
@@ -1762,9 +1823,22 @@ impl VisionEncoder {
     }
 }
 
+impl VisionEncoder {
+    pub(crate) fn try_release(mut self) -> Result<(), Self> {
+        if unsafe { vf_vision_try_free(self.handle.expect("live vision encoder").as_ptr()) } {
+            self.handle = None;
+            Ok(())
+        } else {
+            Err(self)
+        }
+    }
+}
+
 impl Drop for VisionEncoder {
     fn drop(&mut self) {
-        unsafe { vf_vision_free(self.handle.as_ptr()) }
+        if let Some(handle) = self.handle {
+            unsafe { vf_vision_free(handle.as_ptr()) }
+        }
     }
 }
 
@@ -1885,6 +1959,38 @@ mod tests {
     use super::*;
 
     fn assert_send_sync_clone<T: Clone + Send + Sync>() {}
+
+    #[test]
+    fn qwen_separate_unindexed_vision_shard_is_counted_and_replacement_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("vf-vision-unindexed-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.as_path();
+        let config = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "vision_config": {"depth": 27, "hidden_size": 1152, "intermediate_size": 4304,
+                              "num_heads": 16, "out_hidden_size": 2048}
+        });
+        std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+        std::fs::write(root.join("preprocessor_config.json"), r#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"size":{"shortest_edge":1024,"longest_edge":65536},"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}"#).unwrap();
+        let write = |path: &Path, name: &str, count: usize| {
+            let header = format!(r#"{{"{name}":{{"dtype":"BF16","shape":[{count}],"data_offsets":[0,{}]}}}}"#, count * 2);
+            let mut data = (header.len() as u64).to_le_bytes().to_vec();
+            data.extend(header.as_bytes());
+            data.resize(data.len() + count * 2, 0);
+            std::fs::write(path, data).unwrap();
+        };
+        write(&root.join("model.safetensors"), "model.embed_tokens.weight", 32);
+        let shard = root.join("vision.safetensors");
+        write(&shard, "model.visual.patch_embed.proj.weight", 8);
+        let spec = VisionSpec::load(root).unwrap().pin_shard_identities();
+        assert_eq!(spec.qwen_weight_bytes().unwrap(), 16);
+        let replacement = root.join("replacement");
+        write(&replacement, "model.visual.patch_embed.proj.weight", 8);
+        std::fs::rename(replacement, shard).unwrap();
+        let error = VisionEncoder::from_spec(&spec).err().expect("replacement must fail before native load");
+        assert!(error.contains("changed after checkpoint inspection"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn vision_spec_is_clone_send_sync_and_loads_generalized_checkpoints() {

@@ -2055,8 +2055,25 @@ uint64_t vf_vision_weight_bytes(const VfVision* vision) {
     return vision ? vision->weight_bytes() : 0;
 }
 
-void vf_vision_free(VfVision* vision) {
+bool vf_vision_try_free(VfVision* vision) noexcept {
+    try {
+        vf::sync_current_thread_streams();
+    } catch (...) {
+        return false;
+    }
     delete vision;
+    try {
+        mx::clear_cache();
+    } catch (...) {
+        std::fputs("Vision allocator cache clear failed\n", stderr);
+    }
+    return true;
+}
+
+void vf_vision_free(VfVision* vision) noexcept {
+    if (!vf_vision_try_free(vision)) {
+        std::fputs("Vision stream synchronization failed during release\n", stderr);
+    }
 }
 
 VfRgbImage* vf_vision_read_rgb(

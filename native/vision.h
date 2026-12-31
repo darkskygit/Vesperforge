@@ -43,7 +43,8 @@ VfVision* vf_deepseek41_vision_load(
     char* error,
     size_t error_capacity);
 uint64_t vf_vision_weight_bytes(const VfVision* vision);
-void vf_vision_free(VfVision* vision);
+bool vf_vision_try_free(VfVision* vision) noexcept;
+void vf_vision_free(VfVision* vision) noexcept;
 
 // The view borrows pixels until the returned image is freed.
 VfRgbImage* vf_vision_read_rgb(const char* path, VfRgbView* view, char* error, size_t error_capacity);

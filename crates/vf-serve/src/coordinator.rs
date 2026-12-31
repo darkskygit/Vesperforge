@@ -9,7 +9,7 @@ use vesperforge::text_engine::Device;
 
 use crate::admission::{
     Action, AdmissionConfig, AdmissionEngine, AdmittedGrant, HostMemory, ModelSlot, QueueRequest,
-    RequestEnvelopes, Shortfall,
+    RequestEnvelopes, Shortfall, SlotState,
 };
 use crate::backend::{Fault, ImageDevice, Memory, Result};
 use crate::governor::{DualGateBudget, WorkClass};
@@ -87,6 +87,7 @@ enum Submission {
     DrainRetired(oneshot::Sender<()>),
     Enqueue {
         request: QueueRequest,
+        vision_bytes: u64,
         aging_at_ms: Option<u64>,
         cancel: CancellationToken,
         grant_tx: oneshot::Sender<Result<AdmittedGrant>>,
@@ -796,6 +797,25 @@ impl Lease {
         Ok(())
     }
 
+    pub(crate) fn settle_vision(&mut self, released: u64, resident: u64) {
+        if released == 0 && resident == 0 {
+            return;
+        }
+        self.memory.wired -= released;
+        self.memory.peak -= released;
+        if !self.is_multi {
+            let mut reserved = self.shared.reserved.lock().unwrap();
+            reserved.wired -= released;
+            reserved.peak -= released;
+            reserved.active_peak -= released;
+            reserved.resident.wired = reserved.resident.wired.saturating_add(resident);
+            reserved.resident.peak = reserved.resident.peak.saturating_add(resident);
+            if let Some(baseline) = &mut reserved.baseline_process_memory {
+                *baseline = baseline.map(|bytes| bytes.saturating_add(resident));
+            }
+        }
+    }
+
     pub(crate) fn update_host_cache_memory(&self, memory: Option<(u64, u64)>) -> bool {
         memory.is_some_and(|memory| self.shared.set_host_cache_memory(memory))
     }
@@ -1320,16 +1340,33 @@ impl Coordinator {
         &self,
         model_id: String,
         memory: Memory,
+        vision_bytes: u64,
         payload_bytes: usize,
         cancel: CancellationToken,
     ) -> Result<Lease> {
-        self.admit_model(model_id, memory, payload_bytes, None, cancel).await
+        if !self.shared.multi_model {
+            return self.reserve_text_async(memory).await;
+        }
+        self.enqueue_model_with_vision(model_id, memory, vision_bytes, payload_bytes, None, cancel)
+            .await?.wait().await
     }
 
     pub(crate) async fn enqueue_model(
         &self,
         model_id: String,
         memory: Memory,
+        payload_bytes: usize,
+        aging_at_ms: Option<u64>,
+        cancel: CancellationToken,
+    ) -> Result<PendingAdmission> {
+        self.enqueue_model_with_vision(model_id, memory, 0, payload_bytes, aging_at_ms, cancel).await
+    }
+
+    pub(crate) async fn enqueue_model_with_vision(
+        &self,
+        model_id: String,
+        memory: Memory,
+        vision_bytes: u64,
         payload_bytes: usize,
         aging_at_ms: Option<u64>,
         cancel: CancellationToken,
@@ -1381,6 +1418,7 @@ impl Coordinator {
                 payload_bytes,
                 enqueued_at_ms,
             },
+            vision_bytes,
             aging_at_ms,
             cancel: cancel.clone(),
             grant_tx,
@@ -1477,6 +1515,13 @@ impl Coordinator {
         let (tx, rx) = oneshot::channel();
         self.send(Submission::DrainRetired(tx))?;
         rx.await.map_err(|_| device_unavailable())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn device_barrier(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.send(Submission::DrainRetired(tx)).unwrap();
+        rx.await.unwrap();
     }
 
     /// Drive one deterministic admission tick on the device thread for tests.
@@ -1664,6 +1709,9 @@ fn run_single(
     let mut image_devices: BTreeMap<String, Box<dyn ImageDevice>> = BTreeMap::new();
     let mut text_since = Instant::now();
     let mut closed = false;
+    let vision_idle = vision_idle_timeout();
+    let vision_poll = Duration::from_secs(1);
+    let mut last_vision_poll = Instant::now();
     let accept = |submission, entries: &mut Vec<Entry>, batches: &mut BTreeMap<String, TextBatch>| {
         match submission {
             Submission::Work(factory, lease) => entries.push(Entry {
@@ -1674,10 +1722,19 @@ fn run_single(
             Submission::Text {
                 model_id,
                 lane,
-                lease,
+                mut lease,
             } => match batches.get_mut(&model_id) {
                 Some(batch) => {
-                    let (evicted, _) = batch.join(*lane, lease);
+                    if lane.cancelled() {
+                        lane.reject(request_cancelled());
+                        return;
+                    }
+                    let vision = batch.unloaded_vision_bytes(&lane);
+                    if vision > 0 && let Err(fault) = lease.grow(Memory { wired: vision, peak: vision }) {
+                        lane.reject(fault);
+                        return;
+                    }
+                    let (evicted, _, _) = batch.join(*lane, lease, vision);
                     shared.release_resident(evicted);
                     if let Some(memory) = batch.host_cache_memory() {
                         shared.set_host_cache_memory(memory);
@@ -1778,6 +1835,12 @@ fn run_single(
         shared.set_spillable_paused_lanes(batches.values().any(TextBatch::has_spillable_paused_lane));
     };
     loop {
+        if let Some(timeout) = vision_idle && last_vision_poll.elapsed() >= vision_poll {
+            last_vision_poll = Instant::now();
+            for batch in batches.values_mut() {
+                shared.release_resident(batch.evict_idle_vision(timeout));
+            }
+        }
         loop {
             match rx.try_recv() {
                 Ok(submission) => accept(submission, &mut entries, &mut batches),
@@ -1839,8 +1902,8 @@ fn run_single(
             let batch = batches.get_mut(&id).unwrap();
             shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
             batch.tick(|| rx.waiting(), |event| match event {
-                BatchEvent::ReleaseResident { wired, .. } => {
-                    shared.release_resident(wired);
+                BatchEvent::ReleaseResident { wired, vision, .. } => {
+                    shared.release_resident(wired.saturating_add(vision));
                     Ok(())
                 }
                 BatchEvent::TryGrow { .. } => Err(memory_fault()),
@@ -1914,7 +1977,11 @@ fn run_single(
             return;
         } else {
             let message = if entries.is_empty() && text_idle {
-                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                if vision_idle.is_some() && batches.values().any(|batch| batch.vision_resident_bytes() > 0) {
+                    rx.recv_timeout(vision_poll.saturating_sub(last_vision_poll.elapsed()))
+                } else {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                }
             } else {
                 rx.recv_timeout(Duration::from_millis(2))
             };
@@ -1956,6 +2023,31 @@ fn unload_text_batch(
     Ok(true)
 }
 
+fn sweep_idle_text_batches(
+    batches: &mut BTreeMap<String, TextBatch>,
+    engine: &mut AdmissionEngine,
+    timeout: Duration,
+) -> bool {
+    let mut reclaimed = false;
+    for (id, batch) in batches {
+        if matches!(engine.slot(id).map(|slot| &slot.state), Some(SlotState::Loaded { .. }))
+            && batch.evict_idle_vision(timeout) > 0
+        {
+            engine.sync_vision_bytes(id, 0);
+            reclaimed = true;
+        }
+    }
+    reclaimed
+}
+
+fn vision_idle_timeout() -> Option<Duration> {
+    let seconds = std::env::var("VESPERFORGE_VISION_IDLE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(60);
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
 fn run_multi(
     rx: Inbox,
     resume_tx: Weak<Outbox>,
@@ -1984,6 +2076,8 @@ fn run_multi(
         waiters: HashMap<u64, Waiter>,
         suspend_min_tokens: Option<u64>,
         resume_timeout: Option<Duration>,
+        ticking_text: Option<String>,
+        deferred_l1: Vec<Action>,
     }
 
     let mut entries: Vec<Entry> = Vec::new();
@@ -1993,10 +2087,13 @@ fn run_multi(
         waiters: HashMap::new(),
         suspend_min_tokens: None,
         resume_timeout: None,
+        ticking_text: None,
+        deferred_l1: Vec::new(),
     };
     let mut rr_cursor: Option<String> = None;
     let mut text_since = Instant::now();
     let mut last_pressure_poll = Instant::now();
+    let vision_idle = vision_idle_timeout();
     let mut last_pressure_suspend_ms: Option<u64> = None;
     let mut closed = false;
 
@@ -2165,27 +2262,46 @@ fn run_multi(
                     model_id,
                     generation,
                     op_id,
+                    preserve_vision,
                 } => {
+                    if state.ticking_text.as_deref() == Some(&model_id) {
+                        state.deferred_l1.push(Action::EvictL1 { model_id, generation, op_id, preserve_vision });
+                        continue;
+                    }
                     let reclaimed = MULTI_DEVICE_BATCHES.with(|cell| {
                         let mut batches = cell.borrow_mut();
                         if let Some(batch) = batches.get_mut(&model_id) {
                             let before_cache =
                                 batch.host_cache_memory().map_or(0, |(limit, _)| limit);
-                            let evicted = batch.evict_streamable();
+                            let (evicted, retained_vision) = if preserve_vision {
+                                (batch.evict_tables_only(), false)
+                            } else {
+                                let before_vision = batch.vision_resident_bytes();
+                                let evicted = batch.evict_streamable();
+                                let vision = batch.vision_resident_bytes();
+                                engine.sync_vision_bytes(&model_id, vision);
+                                let evicted = evicted.saturating_sub(before_vision.saturating_sub(vision));
+                                (evicted, vision > 0 && evicted == 0)
+                            };
                             let after_cache =
                                 batch.host_cache_memory().map_or(0, |(limit, _)| limit);
-                            Some((evicted, after_cache.saturating_sub(before_cache)))
+                            Some((evicted, after_cache.saturating_sub(before_cache), retained_vision))
                         } else {
                             None
                         }
                     });
-                    let (reclaimed, added_host_cache) = if let Some(pair) = reclaimed {
-                        pair
+                    let (reclaimed, added_host_cache, retained_vision) = if let Some(measurement) = reclaimed {
+                        measurement
                     } else if let Some(img_dev) = state.image_devices.get_mut(&model_id) {
-                        (img_dev.evict_l1(), 0)
+                        (img_dev.evict_l1(), 0, false)
                     } else {
-                        (0, 0)
+                        engine.cancel_l1(&model_id, generation, op_id);
+                        continue;
                     };
+                    if retained_vision && added_host_cache == 0 {
+                        engine.cancel_l1(&model_id, generation, op_id);
+                        continue;
+                    }
                     if reclaimed > 0 {
                         vesperforge::context_store::memory::relief_host_allocator();
                     }
@@ -2310,29 +2426,59 @@ fn run_multi(
                 work: factory(),
                 admitted: Instant::now(),
             }),
-            Submission::Text {
-                model_id,
-                lane,
-                lease,
-            } => {
-                let joined = MULTI_DEVICE_BATCHES.with(|cell| {
-                    let mut batches = cell.borrow_mut();
-                    match batches.get_mut(&model_id) {
-                        Some(batch) => Some(batch.join(*lane, lease)),
-                        None => {
-                            lane.reject(Fault::new("device_unavailable", "Text model is not resident"));
-                            None
-                        }
-                    }
+            Submission::Text { model_id, lane, mut lease } => {
+                let finish_grant = |id, engine: &mut AdmissionEngine, state: &mut DeviceState| {
+                    let actions = engine.release_grant(id, now_ms, unix_ms_now(), (shared.available)());
+                    process_actions(actions, engine, state);
+                };
+                let grant_id = lease.multi_grant_id().expect("multi-model text grant");
+                if lane.cancelled() {
+                    lease.take_multi_grant();
+                    finish_grant(grant_id, engine, state);
+                    lane.reject(request_cancelled());
+                    return;
+                }
+                let needed = MULTI_DEVICE_BATCHES.with(|cell| {
+                    cell.borrow().get(&model_id).map(|batch| batch.unloaded_vision_bytes(&lane))
                 });
-                if let Some((evicted, added_host_cache)) = joined
-                    && (evicted > 0 || added_host_cache > 0)
-                {
-                    engine.record_internal_l1_eviction_with_host_cache(
-                        &model_id,
-                        evicted,
-                        added_host_cache,
-                    );
+                let Some(needed) = needed else {
+                    lease.take_multi_grant();
+                    finish_grant(grant_id, engine, state);
+                    lane.reject(Fault::new("device_unavailable", "Text model is not resident"));
+                    return;
+                };
+                let reservation = engine.vision_reservation(grant_id, needed > 0);
+                let extra = needed.saturating_sub(reservation.map_or(0, |(_, bytes)| bytes));
+                if extra > 0 {
+                    let more = Memory { wired: extra, peak: extra };
+                    let (mut result, actions) = engine.try_grow_lane(grant_id, more, now_ms, (shared.available)());
+                    if !actions.is_empty() {
+                        process_actions(actions, engine, state);
+                        let (retry, actions) = engine.try_grow_lane(grant_id, more, now_ms, (shared.available)());
+                        process_actions(actions, engine, state);
+                        result = retry;
+                    }
+                    if let Err(fault) = result {
+                        lease.take_multi_grant();
+                        finish_grant(grant_id, engine, state);
+                        lane.reject(fault);
+                        return;
+                    }
+                    refresh_shared(engine);
+                }
+                let (evicted, added_host_cache, before, vision, failed_grant) = MULTI_DEVICE_BATCHES.with(|cell| {
+                    let mut batches = cell.borrow_mut();
+                    let batch = batches.get_mut(&model_id).expect("granted text model");
+                    let before = batch.vision_resident_bytes();
+                    let (evicted, cache, failed_grant) = batch.join(*lane, lease, 0);
+                    (evicted, cache, before, batch.vision_resident_bytes(), failed_grant)
+                });
+                engine.record_internal_l1_eviction_with_host_cache(&model_id, evicted, added_host_cache);
+                engine.sync_vision_bytes(&model_id, vision);
+                engine.settle_grant_vision(grant_id, reservation, extra, vision > 0);
+                if let Some(id) = failed_grant {
+                    finish_grant(id, engine, state);
+                } else if evicted > 0 || added_host_cache > 0 || before != vision || reservation.is_some() || extra > 0 {
                     refresh_shared(engine);
                 }
             }
@@ -2346,6 +2492,7 @@ fn run_multi(
             }
             Submission::Enqueue {
                 request,
+                vision_bytes,
                 aging_at_ms,
                 cancel,
                 grant_tx,
@@ -2360,7 +2507,7 @@ fn run_multi(
                 }
                 let aging = aging_at_ms.unwrap_or(request.enqueued_at_ms);
                 let result = refresh_unloaded(engine, state, &request.model_id).and_then(|()| {
-                    engine.enqueue_with_aging(request, aging, now_ms, (shared.available)())
+                    engine.enqueue_with_vision(request, vision_bytes, aging, now_ms, (shared.available)())
                 });
                 match result {
                     Ok((ticket_id, actions)) => {
@@ -2533,9 +2680,11 @@ fn run_multi(
         batch.poll_suspended_ids_now(spilled_ids, &mut |event| match event {
             BatchEvent::ReleaseResident {
                 wired,
+                vision,
                 added_host_cache,
             } => {
-                if wired > 0 || added_host_cache > 0 {
+                if wired > 0 || vision > 0 || added_host_cache > 0 {
+                    if vision > 0 { engine.sync_vision_bytes(model_id, 0); }
                     engine.record_internal_l1_eviction_with_host_cache(
                         model_id,
                         wired,
@@ -2629,6 +2778,11 @@ fn run_multi(
         };
         if last_pressure_poll.elapsed() >= poll_interval {
             last_pressure_poll = Instant::now();
+            if let Some(timeout) = vision_idle
+                && MULTI_DEVICE_BATCHES.with(|cell| sweep_idle_text_batches(&mut cell.borrow_mut(), &mut engine, timeout))
+            {
+                refresh_shared(&engine);
+            }
             let (el, ew, ep) = shared.external_usage();
             engine.set_external_usage(el, ew, ep);
             let now_ms = (clock)();
@@ -2933,14 +3087,18 @@ fn run_multi(
                 shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
                 let (el, ew, ep) = shared.external_usage();
                 engine.set_external_usage(el, ew, ep);
+                let before_vision = batch.vision_resident_bytes();
                 let mut suspended_any = false;
                 let mut dropped_suspended = Vec::new();
+                state.ticking_text = Some(id.clone());
                 batch.tick(|| rx.waiting(), |event| match event {
                     BatchEvent::ReleaseResident {
                         wired,
+                        vision,
                         added_host_cache,
                     } => {
-                        if wired > 0 || added_host_cache > 0 {
+                        if wired > 0 || vision > 0 || added_host_cache > 0 {
+                            if vision > 0 { engine.sync_vision_bytes(&id, 0); }
                             engine.record_internal_l1_eviction_with_host_cache(
                                 &id,
                                 wired,
@@ -3030,9 +3188,19 @@ fn run_multi(
                         }
                     }
                 });
+                let vision = batch.vision_resident_bytes();
+                if vision != before_vision {
+                    engine.sync_vision_bytes(&id, vision);
+                    refresh_shared(&engine);
+                }
                 MULTI_DEVICE_BATCHES.with(|cell| {
                     cell.borrow_mut().insert(id.clone(), batch);
                 });
+                state.ticking_text = None;
+                let deferred_l1 = std::mem::take(&mut state.deferred_l1);
+                if !deferred_l1.is_empty() {
+                    process_actions(deferred_l1, &mut engine, &mut state);
+                }
                 if !dropped_suspended.is_empty() {
                     let actions = engine.drop_suspended_lanes(
                         &id,
@@ -3804,14 +3972,16 @@ mod tests {
             events: Mutex<Vec<String>>,
             wired: Mutex<u64>,
             cache: Mutex<u64>,
+            fail_next_sync: Arc<AtomicBool>,
         }
 
         impl RecordingBackend {
-            fn new(wired: u64, cache: u64) -> Self {
+            fn new(wired: u64, cache: u64, fail_next_sync: Arc<AtomicBool>) -> Self {
                 Self {
                     events: Mutex::new(Vec::new()),
                     wired: Mutex::new(wired),
                     cache: Mutex::new(cache),
+                    fail_next_sync,
                 }
             }
         }
@@ -3844,6 +4014,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(format!("sync_all@{name}"));
+                if self.fail_next_sync.swap(false, Ordering::Relaxed) {
+                    return Err("Metal unload fence failed".into());
+                }
                 Ok(())
             }
             fn clear_cache(&self) -> std::result::Result<(), String> {
@@ -3860,6 +4033,9 @@ mod tests {
             slot: Option<WiredSlotId>,
             drop_thread: Arc<Mutex<Option<String>>>,
             fail_first_unload: bool,
+            fail_next_sync: Arc<AtomicBool>,
+            inner_live: bool,
+            idle_sweeps: Arc<AtomicUsize>,
         }
 
         impl Drop for DroppingDevice {
@@ -3877,10 +4053,12 @@ mod tests {
                 false
             }
             fn unload(&mut self) -> std::result::Result<(), String> {
-                if std::mem::take(&mut self.fail_first_unload) {
-                    return Err("Metal unload fence failed".into());
-                }
                 if let Some(slot) = self.slot {
+                    self.arbiter.sync_before_unload()?;
+                    self.inner_live = false;
+                    if std::mem::take(&mut self.fail_first_unload) {
+                        self.fail_next_sync.store(true, Ordering::Relaxed);
+                    }
                     self.arbiter.complete_unload_barrier(slot)?;
                     self.slot = None;
                 }
@@ -3975,6 +4153,11 @@ mod tests {
             ) -> std::result::Result<Option<[u8; 32]>, TextError> {
                 Ok(None)
             }
+            fn evict_idle_vision(&mut self, _: Duration) -> u64 {
+                assert!(self.inner_live);
+                self.idle_sweeps.fetch_add(1, Ordering::Relaxed);
+                0
+            }
             fn evict(&mut self) -> u64 {
                 0
             }
@@ -3984,8 +4167,9 @@ mod tests {
         }
 
         const GIB: u64 = 1_u64 << 30;
+        let fail_next_sync = Arc::new(AtomicBool::new(false));
         let arbiter = Arc::new(WiredLimitArbiter::with_backend(
-            RecordingBackend::new(8 * GIB, 8 * GIB),
+            RecordingBackend::new(8 * GIB, 8 * GIB, fail_next_sync.clone()),
             Some(64 * GIB),
             None,
         ));
@@ -3997,22 +4181,68 @@ mod tests {
             })
             .unwrap();
         let drop_thread = Arc::new(Mutex::new(None));
+        let idle_sweeps = Arc::new(AtomicUsize::new(0));
         let device = DroppingDevice {
             arbiter: arbiter.clone(),
             slot: Some(slot),
             drop_thread: drop_thread.clone(),
             fail_first_unload,
+            fail_next_sync: fail_next_sync.clone(),
+            inner_live: true,
+            idle_sweeps: idle_sweeps.clone(),
         };
         if fail_first_unload {
-            let mut batches = BTreeMap::from([(
-                "alpha".to_owned(),
-                TextBatch::new(Box::new(device), Duration::from_secs(5)),
-            )]);
-            assert_eq!(unload_text_batch(&mut batches, "alpha").unwrap_err(), "Metal unload fence failed");
+            let config = crate::config::Config::parse_toml(
+                "[models.alpha]\npath = \"/example/alpha\"\nkind = \"text\"\n[models.beta]\npath = \"/example/beta\"\nkind = \"text\"\n",
+            ).unwrap();
+            let available = 64 * GIB;
+            let mut engine = AdmissionEngine::new(
+                AdmissionConfig {
+                    budget: DualGateBudget {
+                        metal_cap_bytes: available, policy_cap_bytes: available, os_reserve_bytes: 0,
+                        max_active_lanes: 2,
+                    },
+                    max_queued: 4, max_queue_bytes: 1024, max_stall_ms: 1000,
+                    native_working_set_bytes: None,
+                },
+                ModelRegistry::from_config(&config).unwrap(),
+            ).unwrap();
+            engine.mark_preloaded("alpha", 20 * GIB, 20 * GIB, 0, 0, 0).unwrap();
+            engine.mark_preloaded("beta", GIB, GIB, 0, 0, 0).unwrap();
+            engine.sync_vision_bytes("alpha", GIB);
+            let other = DroppingDevice {
+                arbiter: arbiter.clone(), slot: None, drop_thread: Arc::default(),
+                fail_first_unload: false, fail_next_sync, inner_live: true, idle_sweeps: idle_sweeps.clone(),
+            };
+            let mut batches = BTreeMap::from([
+                ("alpha".to_owned(), TextBatch::new(Box::new(device), Duration::from_secs(5))),
+                ("beta".to_owned(), TextBatch::new(Box::new(other), Duration::from_secs(5))),
+            ]);
+            let actions = engine.request_manual_unload("alpha", true, 1, available).unwrap();
+            let [Action::EvictL2 { generation, op_id, .. }] = actions.as_slice() else {
+                panic!("expected model eviction");
+            };
+            let error = unload_text_batch(&mut batches, "alpha").unwrap_err();
+            assert_eq!(error, "Metal unload fence failed");
+            engine.on_evict_failed("alpha", *generation, *op_id, error, 1, available);
             assert!(batches.contains_key("alpha"));
             assert_eq!(arbiter.active_slot_count(), 1);
+            assert!(!sweep_idle_text_batches(&mut batches, &mut engine, Duration::from_secs(60)));
+            assert_eq!(idle_sweeps.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.stats().reserved_model_wired, 22 * GIB);
+            assert_eq!(engine.slot("alpha").unwrap().live_vision_bytes, GIB);
+            let (_, actions) = engine.enqueue(QueueRequest {
+                model_id: "beta".into(), lane_memory: Memory { wired: 16, peak: 16 },
+                payload_bytes: 1, enqueued_at_ms: 2,
+            }, 2, available).unwrap();
+            assert!(actions.iter().any(|action| matches!(action, Action::Admit(grant) if grant.model_id == "beta")));
+
+            let retry = engine.tick(3, available, 0);
+            assert!(retry.iter().any(|action| matches!(action, Action::EvictL2 { model_id, .. } if model_id == "alpha")));
             assert!(unload_text_batch(&mut batches, "alpha").unwrap());
-            assert!(batches.is_empty());
+            assert!(engine.on_evict_complete("alpha", *generation, *op_id, 3, available).0);
+            assert!(!batches.contains_key("alpha"));
+            assert_eq!(engine.stats().reserved_model_wired, GIB);
             assert_eq!(arbiter.active_slot_count(), 0);
             return;
         }

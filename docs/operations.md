@@ -203,6 +203,18 @@ and includes the external DFlash2 weights, ring KV cache and tap buffers in the 
 memory budgets. Configuring `draft_model` skips native MTP heads on that model. `draft_quant` accepts
 `q4` (default), `q8` or `bf16` and requires `draft_model`.
 
+For multimodal text models, the server loads the vision encoder on the first image or video
+that needs encoding. The device reserves the encoder once when it opens a request that needs it.
+Text requests do not load it. Memory pressure can evict the encoder
+while the text model stays resident. Encoded media remains available in the model's media
+cache. A reload rejects vision shards that changed after checkpoint inspection. The server evicts
+an unused encoder after 60 seconds by default.
+Set `VESPERFORGE_VISION_IDLE_SECS` to change this interval. Use `0` to disable idle
+eviction and keep pressure eviction.
+A multi-model server reserves the cold encoder once per loaded model generation and queues
+additional requests when their lanes exceed the remaining budget. A waiting media request can
+reclaim its model's streamable tables while keeping that model's encoder resident.
+
 ## Admission
 
 The device gate compares projected wired usage with `metal_cap_bytes`. The host gate takes the smaller margin

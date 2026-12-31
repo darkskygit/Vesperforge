@@ -150,6 +150,7 @@ impl TextEngineBackend for Backend {
             request.tools.len().min(1)
         };
         Ok(PreparedText {
+            vision_bytes: 0,
             lane: LaneSpec {
                 open: SessionOpen {
                     prompt: vec![1; prompt],

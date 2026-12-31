@@ -157,6 +157,7 @@ impl TextEngineBackend for Backend {
             weights: Default::default(),
         });
         Ok(PreparedText {
+            vision_bytes: 0,
             lane: LaneSpec {
                 open: SessionOpen {
                     prompt: prompt_tokens,

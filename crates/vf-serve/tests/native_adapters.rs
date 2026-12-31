@@ -137,6 +137,8 @@ impl TextEngineBackend for ContextProbeBackend {
             .push((request.scope.clone(), record_id.key.0));
 
         Ok(PreparedText {
+
+            vision_bytes: 0,
             lane: LaneSpec {
                 open: SessionOpen {
                     prompt: vec![1; 256],

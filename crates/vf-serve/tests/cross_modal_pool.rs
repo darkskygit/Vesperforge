@@ -192,6 +192,7 @@ impl TextEngineBackend for MockTextBackend {
 
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
         Ok(PreparedText {
+            vision_bytes: 0,
             lane: LaneSpec {
                 open: SessionOpen {
                     prompt: vec![1; CHUNK],

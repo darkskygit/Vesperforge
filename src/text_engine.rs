@@ -54,7 +54,7 @@ use crate::{
         OwnedVisionSpan, PrefillPause, PrefillUntil, SNAPSHOT_BLOCK, SavepointId, StreamingWeights,
         TextError, TextModel, TextSession,
     },
-    vision::{DecodedImageInput, ImageEmbedding, VisionEncoder},
+    vision::{DecodedImageInput, ImageEmbedding, VisionEncoder, VisionSpec},
 };
 
 /// Lanes that one batched device call takes.
@@ -518,8 +518,25 @@ pub trait Device {
     fn take_evicted_table_bytes(&mut self) -> u64 {
         0
     }
+    fn vision_resident_bytes(&self) -> u64 {
+        0
+    }
+    fn needs_vision_load(&self, _open: &SessionOpen) -> bool {
+        false
+    }
+    fn unloaded_vision_bytes(&self, _open: &SessionOpen) -> u64 {
+        0
+    }
+    fn evict_idle_vision(&mut self, _idle_for: Duration) -> u64 {
+        0
+    }
     /// Release streamable tables and take all eviction bytes since the last synchronization.
     fn evict(&mut self) -> u64;
+    /// Release streamable tables while keeping a resident vision encoder.
+    fn evict_tables_only(&mut self) -> u64 {
+        self.evict()
+    }
+
     /// Monotonic time that the scheduler charges each step with.
     fn now(&self) -> Duration;
 }
@@ -891,10 +908,27 @@ impl TextEngine {
         self.device.take_evicted_table_bytes()
     }
 
-    /// Release streamable resident tables. Call between ticks.
+    pub fn vision_resident_bytes(&self) -> u64 {
+        self.device.vision_resident_bytes()
+    }
+
+    pub fn unloaded_vision_bytes(&self, open: &SessionOpen) -> u64 {
+        self.device.unloaded_vision_bytes(open)
+    }
+
+    pub fn evict_idle_vision(&mut self, idle_for: Duration) -> u64 {
+        self.device.evict_idle_vision(idle_for)
+    }
+
+    /// Release streamable resident tables and lazy vision weights. Call between ticks.
     pub fn evict(&mut self) -> u64 {
         self.release_retired("memory");
         self.device.evict()
+    }
+
+    pub fn evict_tables_only(&mut self) -> u64 {
+        self.release_retired("memory");
+        self.device.evict_tables_only()
     }
 
     /// Number of currently open lanes in the engine.
@@ -2095,6 +2129,10 @@ impl<V: Clone> MediaLruCache<V> {
 pub struct ModelDevice<'m> {
     model: &'m TextModel,
     vision: Option<VisionEncoder>,
+    vision_spec: Option<Arc<VisionSpec>>,
+    vision_last_used: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) vision_load_count: usize,
     media_cache: MediaLruCache<Arc<ImageEmbedding>>,
     lanes: Vec<Option<ModelLane<'m>>>,
     retired: Retired<TextSession<'m>>,
@@ -2115,12 +2153,60 @@ impl<'m> ModelDevice<'m> {
         Self {
             model,
             vision,
+            vision_spec: None,
+            vision_last_used: None,
+            #[cfg(test)]
+            vision_load_count: 0,
             media_cache: MediaLruCache::new(Self::MEDIA_CACHE_MAX_ENTRIES, Self::MEDIA_CACHE_MAX_BYTES),
             lanes: Vec::new(),
             retired: Retired::default(),
             paused: Vec::new(),
             origin: Instant::now(),
         }
+    }
+
+    pub fn with_lazy_vision(model: &'m TextModel, vision_spec: Option<Arc<VisionSpec>>) -> Self {
+        Self { vision_spec, ..Self::new(model) }
+    }
+
+    fn encode_media(&mut self, input: &DecodedImageInput) -> Result<Arc<ImageEmbedding>, TextError> {
+        if self.vision.is_none()
+            && let Some(spec) = &self.vision_spec
+        {
+            self.vision = Some(VisionEncoder::from_spec(spec).map_err(TextError::other)?);
+            #[cfg(test)]
+            {
+                self.vision_load_count += 1;
+            }
+        }
+        let vision = self.vision.as_ref().ok_or_else(|| {
+            TextError::other("vision encoder is not available on this device".into())
+        })?;
+        let prepared = vision.spec().preprocess_resized(input).map_err(TextError::other)?;
+        let encoded = vision.encode_prepared(&prepared).map_err(TextError::other)?;
+        self.vision_last_used = Some(Instant::now());
+        Ok(Arc::new(encoded))
+    }
+
+    pub fn needs_vision_load(&self, open: &SessionOpen) -> bool {
+        self.vision.is_none() && open.media.iter().any(|media| {
+            !self.media_cache.entries.contains_key(&(media.input.sha256, media.input.grid_thw))
+        })
+    }
+
+    fn evict_vision(&mut self) -> u64 {
+        if self.vision_spec.is_none() {
+            return 0;
+        }
+        let Some(encoder) = self.vision.take() else { return 0; };
+        let bytes = encoder.weight_bytes();
+        if let Err(encoder) = encoder.try_release() {
+            self.vision_last_used.get_or_insert_with(Instant::now);
+            self.vision = Some(encoder);
+            return 0;
+        }
+        self.vision_last_used = None;
+        bytes
     }
 
     fn lane(&self, slot: usize) -> &ModelLane<'m> {
@@ -2404,10 +2490,7 @@ impl Device for ModelDevice<'_> {
             }
         };
         if has_media {
-            let vision = self
-                .vision
-                .as_ref()
-                .ok_or_else(|| TextError::other("vision encoder is not loaded on this device".into()))?;
+            let was_resident = self.vision.is_some();
             let mut spans = Vec::with_capacity(open.media.len());
             let mut encoded_in_open: std::collections::HashMap<([u8; 32], [usize; 3]), Arc<ImageEmbedding>> =
                 std::collections::HashMap::new();
@@ -2419,13 +2502,11 @@ impl Device for ModelDevice<'_> {
                     encoded_in_open.insert(key, Arc::clone(&cached));
                     cached
                 } else {
-                    let prepared = vision
-                        .spec()
-                        .preprocess_resized(&attachment.input)
-                        .map_err(TextError::other)?;
-                    let encoded = Arc::new(
-                        vision.encode_prepared(&prepared).map_err(TextError::other)?,
-                    );
+                    let encoded = self.encode_media(&attachment.input).inspect_err(|_| {
+                        if !was_resident {
+                            self.evict_vision();
+                        }
+                    })?;
                     self.media_cache.insert(key, Arc::clone(&encoded), encoded.byte_size());
                     encoded_in_open.insert(key, Arc::clone(&encoded));
                     encoded
@@ -2438,7 +2519,11 @@ impl Device for ModelDevice<'_> {
                     embedding,
                 });
             }
-            session.start_multimodal_prefill(open.prompt.clone(), spans)?;
+            session.start_multimodal_prefill(open.prompt.clone(), spans).inspect_err(|_| {
+                if !was_resident {
+                    self.evict_vision();
+                }
+            })?;
         } else if opened.cached_tokens == 0 {
             session.start_text_prefill(open.prompt.clone())?;
             match open.qsa_paging {
@@ -3041,7 +3126,22 @@ impl Device for ModelDevice<'_> {
         self.model.take_evicted_table_bytes()
     }
 
+    fn vision_resident_bytes(&self) -> u64 {
+        self.vision.as_ref().map_or(0, VisionEncoder::weight_bytes)
+    }
+
+    fn evict_idle_vision(&mut self, idle_for: Duration) -> u64 {
+        if self.vision_last_used.is_some_and(|last| last.elapsed() >= idle_for) {
+            return self.evict_vision();
+        }
+        0
+    }
+
     fn evict(&mut self) -> u64 {
+        self.evict_tables_only().saturating_add(self.evict_vision())
+    }
+
+    fn evict_tables_only(&mut self) -> u64 {
         // In-memory snapshots are the cheapest memory, so they go before the tables.
         crate::context_store::memory::clear_all();
         let _ = self.model.evict_resident_tables_bytes();

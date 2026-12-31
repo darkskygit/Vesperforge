@@ -427,6 +427,8 @@ impl LaneBudget {
 /// A text request ready for the device thread. Preparation renders and tokenizes the input,
 /// compiles grammars and reads any prompt snapshot on a worker thread.
 pub struct PreparedText {
+    /// Cold encoder weights, priced separately from the lane budget at admission.
+    pub vision_bytes: u64,
     pub lane: LaneSpec,
     pub budget: LaneBudget,
     pub run: Box<dyn TextRun>,

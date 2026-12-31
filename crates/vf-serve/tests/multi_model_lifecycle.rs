@@ -920,6 +920,7 @@ fn scenario_5_random_cancel_grow_race_and_external_os_pressure() {
                     model_id,
                     generation,
                     op_id,
+                    ..
                 } => {
                     let (_, follow) =
                         engine.on_l1_complete(&model_id, generation, op_id, 4 * GIB, now, os_avail);
@@ -976,6 +977,7 @@ fn scenario_5_random_cancel_grow_race_and_external_os_pressure() {
                 model_id,
                 generation,
                 op_id,
+                ..
             } => {
                 engine.on_l1_complete(&model_id, generation, op_id, 4 * GIB, now, os_avail);
             }
@@ -1015,6 +1017,7 @@ impl TextEngineBackend for MultiTextBackend {
         let tag = if request.model.id == "model-a" { 1 } else { 2 };
         let limit = if slow { 8 } else { 1 };
         Ok(PreparedText {
+            vision_bytes: 0,
             lane: LaneSpec {
                 open: SessionOpen {
                     prompt: vec![tag; CHUNK],
@@ -1607,6 +1610,7 @@ async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
         fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
             let limit = request.sampling.max_output_tokens.unwrap_or(10);
             Ok(PreparedText {
+                vision_bytes: 0,
                 lane: LaneSpec {
                     open: SessionOpen {
                         prompt: vec![1; CHUNK],
@@ -2051,6 +2055,7 @@ async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
         fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
             let limit = request.sampling.max_output_tokens.unwrap_or(20);
             Ok(PreparedText {
+                vision_bytes: 0,
                 lane: LaneSpec {
                     open: SessionOpen {
                         prompt: vec![1; CHUNK],
@@ -2742,6 +2747,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
         fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
             let limit = 20;
             Ok(PreparedText {
+                vision_bytes: 0,
                 lane: LaneSpec {
                     open: SessionOpen {
                         prompt: vec![1; CHUNK],

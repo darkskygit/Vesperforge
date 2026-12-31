@@ -532,6 +532,7 @@ impl TextEngineBackend for SpillBackend {
             prompt.push(((tag as usize) * 31 + i) as u32);
         }
         Ok(PreparedText {
+            vision_bytes: 0,
             lane: LaneSpec {
                 open: SessionOpen {
                     prompt,

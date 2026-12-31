@@ -430,6 +430,10 @@ pub(crate) struct TextLane {
 }
 
 impl TextLane {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.link.cancelled()
+    }
+
     pub(crate) fn reject(mut self, fault: Fault) {
         let event = failed(&fault);
         self.link.finish(event, Some(fault), 0, None);
@@ -513,7 +517,7 @@ pub(crate) struct TextBatch {
 }
 
 pub(crate) enum BatchEvent<'a> {
-    ReleaseResident { wired: u64, added_host_cache: u64 },
+    ReleaseResident { wired: u64, vision: u64, added_host_cache: u64 },
     TryGrow { grant_id: u64, more: Memory },
     /// A paused long prefill lane was spilled to disk and its lease released (or detached for handoff).
     LaneSuspended {
@@ -790,6 +794,7 @@ impl TextBatch {
         let added_host_cache = after_cache.saturating_sub(before_cache);
         if evicted > 0 || added_host_cache > 0 {
             let _ = on_event(BatchEvent::ReleaseResident {
+                vision: 0,
                 wired: evicted,
                 added_host_cache,
             });
@@ -863,21 +868,40 @@ impl TextBatch {
         self.engine.unload()
     }
 
+    pub(crate) fn vision_resident_bytes(&self) -> u64 {
+        self.engine.vision_resident_bytes()
+    }
+
+    pub(crate) fn unloaded_vision_bytes(&self, lane: &TextLane) -> u64 {
+        self.engine.unloaded_vision_bytes(&lane.prepared.lane.open)
+    }
+
+    pub(crate) fn evict_idle_vision(&mut self, idle_for: Duration) -> u64 {
+        self.engine.evict_idle_vision(idle_for)
+    }
+
+    pub(crate) fn evict_tables_only(&mut self) -> u64 {
+        self.engine.evict_tables_only()
+    }
+
     pub(crate) fn evict_streamable(&mut self) -> u64 {
         self.engine.evict()
     }
 
-    pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease) -> (u64, u64) {
-        let TextLane { prepared: PreparedText { lane, budget, run }, reserved, mut link } = lane;
+    pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease, vision_reserve: u64) -> (u64, u64, Option<u64>) {
+        let TextLane { prepared: PreparedText { lane, budget, run, .. }, reserved, mut link } = lane;
         let initial_constraint = run.constraint();
         lease.activate();
         let before_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
+        let before_vision = self.engine.vision_resident_bytes();
         let outcome = self.engine.admit(lane);
+        let added_vision = self.engine.vision_resident_bytes().saturating_sub(before_vision);
+        lease.settle_vision(vision_reserve, added_vision);
         self.drop_retired_leases();
         let evicted = self.engine.take_evicted_table_bytes();
         let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
         let added_host_cache = after_cache.saturating_sub(before_cache);
-        match outcome {
+        let failed_grant = match outcome {
             Ok((id, opened)) => {
                 let engine_constraint = initial_constraint.is_some();
                 if let Some(constraint) = initial_constraint {
@@ -901,14 +925,16 @@ impl TextBatch {
                     finished_at: None,
                 };
                 self.hosts.insert(id, host);
+                None
             }
             Err(error) => {
                 let fault = text_fault(error);
                 let event = failed(&fault);
                 link.finish(event, Some(fault), 0, None);
+                lease.take_multi_grant()
             }
-        }
-        (evicted, added_host_cache)
+        };
+        (evicted, added_host_cache, failed_grant)
     }
 
     pub(crate) fn class(&self) -> WorkClass {
@@ -969,6 +995,7 @@ impl TextBatch {
         }
         let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
         let _ = on_event(BatchEvent::ReleaseResident {
+            vision: 0,
             wired: self.engine.take_evicted_table_bytes(),
             added_host_cache: after_cache.saturating_sub(before_cache),
         });
@@ -1154,7 +1181,9 @@ impl TextBatch {
         }
         if grown.is_err() {
             let before_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
+            let before_vision = self.engine.vision_resident_bytes();
             let freed = self.engine.evict();
+            let vision = before_vision.saturating_sub(self.engine.vision_resident_bytes());
             let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
             let added_host_cache = after_cache.saturating_sub(before_cache);
             let released_host = self
@@ -1165,7 +1194,8 @@ impl TextBatch {
                 .update_host_cache_memory(self.engine.host_cache_memory());
             if freed > 0 || added_host_cache > 0 {
                 let _ = on_event(BatchEvent::ReleaseResident {
-                    wired: freed,
+                    wired: freed.saturating_sub(vision),
+                    vision,
                     added_host_cache,
                 });
             }
@@ -1716,8 +1746,7 @@ pub(crate) async fn start(
     let (term_tx, terminal) = oneshot::channel();
     let lane_budget = prepared.budget;
     let mut reserved = lane_budget.reserve(prepared.lane.open.prompt.len() as u64);
-    let mut memory = lane_budget
-        .memory(reserved)
+    let mut memory = prepared.budget.memory(reserved)
         .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
     prepared.lane.open.context = Some(reserved as usize);
     let payload_bytes = history_bytes.saturating_add(input_bytes);
@@ -1726,7 +1755,7 @@ pub(crate) async fn start(
     let queued_at = Instant::now();
     let mut lease = app
         .device
-        .admit_text(model_id.clone(), memory, payload_bytes, token.clone())
+        .admit_text(model_id.clone(), memory, prepared.vision_bytes, payload_bytes, token.clone())
         .await?;
     let active_digest = app
         .device
@@ -1778,8 +1807,7 @@ pub(crate) async fn start(
             .reserve(prepared.lane.open.prompt.len() as u64);
         prepared.lane.open.context = Some(reserved as usize);
         let updated = prepared
-            .budget
-            .memory(reserved)
+            .budget.memory(reserved)
             .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
         app.device
             .grow_text_grant(
@@ -1806,8 +1834,7 @@ pub(crate) async fn start(
         return Err(fault);
     }
     let finalized_memory = prepared
-        .budget
-        .memory(reserved)
+        .budget.memory(reserved)
         .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
     if finalized_memory.wired > memory.wired || finalized_memory.peak > memory.peak {
         let more = Memory {
@@ -2995,14 +3022,65 @@ mod tests {
         assert_eq!(projection.sequence, 0);
     }
 
-    struct SingleShotDevice;
+    #[derive(Default)]
+    struct SingleShotDevice {
+        fixture: Option<VisionFixture>,
+        vision: u64,
+        tables: u64,
+    }
+
+    struct VisionFixture {
+        loads: Arc<std::sync::atomic::AtomicUsize>,
+        idle_ready: Arc<std::sync::atomic::AtomicBool>,
+        idle: Option<oneshot::Sender<Duration>>,
+        opening: Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    }
+
+    const TEST_VISION_BYTES: u64 = 64;
+
 
     impl Device for SingleShotDevice {
         fn defers_prefill(&self) -> bool {
             false
         }
-        fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+        fn open(&mut self, _: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+            if open.prompt == [98] {
+                return Err(TextError::from("synthetic failure before vision residency"));
+            }
+            if self.unloaded_vision_bytes(&open) > 0 {
+                self.vision = TEST_VISION_BYTES;
+                let fixture = self.fixture.as_mut().unwrap();
+                fixture.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some((started, release)) = fixture.opening.take() {
+                    let _ = started.send(());
+                    release.recv().unwrap();
+                }
+            }
+            if open.prompt == [99] {
+                return Err(TextError::from("synthetic open failure"));
+            }
             Ok(Opened::default())
+        }
+        fn vision_resident_bytes(&self) -> u64 {
+            self.vision
+        }
+        fn unloaded_vision_bytes(&self, open: &SessionOpen) -> u64 {
+            if self.fixture.is_some() && !open.media.is_empty() && self.vision == 0 && open.prompt != [97] {
+                TEST_VISION_BYTES
+            } else {
+                0
+            }
+        }
+        fn evict_idle_vision(&mut self, idle_for: Duration) -> u64 {
+            if self.vision > 0 && let Some(fixture) = &mut self.fixture
+                && fixture.idle_ready.load(std::sync::atomic::Ordering::Acquire)
+            {
+                if let Some(tx) = fixture.idle.take() {
+                    let _ = tx.send(idle_for);
+                }
+                return std::mem::take(&mut self.vision);
+            }
+            0
         }
         fn close(&mut self, _: usize) {}
         fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
@@ -3036,8 +3114,8 @@ mod tests {
         ) -> Vec<std::result::Result<CohortPrefill, TextError>> {
             unreachable!()
         }
-        fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
-            unreachable!()
+        fn decode(&mut self, batch: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+            batch.iter().map(|_| Ok(8)).collect()
         }
         fn decode_one(
             &mut self,
@@ -3045,7 +3123,7 @@ mod tests {
             _: u32,
             _: &Readout,
         ) -> std::result::Result<u32, TextError> {
-            unreachable!()
+            Ok(8)
         }
         fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> {
             unreachable!()
@@ -3087,8 +3165,11 @@ mod tests {
         fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
             Ok(None)
         }
+        fn evict_tables_only(&mut self) -> u64 {
+            std::mem::take(&mut self.tables)
+        }
         fn evict(&mut self) -> u64 {
-            0
+            std::mem::take(&mut self.tables) + std::mem::take(&mut self.vision)
         }
         fn now(&self) -> Duration {
             Duration::ZERO
@@ -3129,6 +3210,410 @@ mod tests {
         }
     }
 
+    struct VisionTestLoader(std::sync::Mutex<Option<SingleShotDevice>>);
+
+    impl crate::coordinator::ModelLoader for VisionTestLoader {
+        fn start_load(&self, _: &crate::registry::ModelSpec) -> Result<Box<dyn crate::coordinator::ShardLoader>> {
+            Ok(Box::new(VisionTestLoader(std::sync::Mutex::new(self.0.lock().unwrap().take()))))
+        }
+    }
+
+    impl crate::coordinator::ShardLoader for VisionTestLoader {
+        fn advance(&mut self) -> Result<crate::coordinator::LoadStep> {
+            let device = self.0.get_mut().unwrap().take().unwrap();
+            let resident = 100 + device.tables;
+            Ok(crate::coordinator::LoadStep::Ready {
+                device: Box::new(device), resident_wired: resident, resident_peak: resident,
+            })
+        }
+    }
+
+    fn vision_test_coordinator(multi: bool, cap: u64, device: SingleShotDevice) -> Coordinator {
+        let budget = DualGateBudget {
+            metal_cap_bytes: cap, policy_cap_bytes: cap, os_reserve_bytes: 0, max_active_lanes: 4,
+        };
+        let options = crate::coordinator::TextOptions { stall_limit: Duration::from_secs(5) };
+        let available = || 1 << 30;
+        let timeout = Duration::from_secs(5);
+        let tables = device.tables;
+        let resident = Memory { wired: 100 + tables, peak: 100 + tables };
+        if !multi {
+            return Coordinator::with_text(
+                budget, timeout, available, resident, resident, options, move || Ok(Box::new(device)),
+            ).unwrap();
+        }
+        let config = crate::config::Config::parse_toml(
+            "[models.alpha]\npath = \"/example/alpha\"\nkind = \"text\"\n",
+        ).unwrap();
+        let registry = crate::registry::ModelRegistry::from_config(&config).unwrap();
+        let mut spec = (**registry.specs().next().unwrap()).clone();
+        spec.estimate_available = true;
+        spec.full_wired_bytes = resident.wired;
+        spec.full_peak_bytes = resident.peak;
+        spec.min_wired_bytes = 100;
+        spec.min_peak_bytes = 100;
+        spec.load_peak_wired_bytes = resident.wired;
+        spec.load_peak_bytes = resident.peak;
+        spec.l1_reclaimable_bytes = tables;
+        spec.pinned = true;
+        Coordinator::with_multi_model(
+            crate::admission::AdmissionConfig {
+                budget, max_queued: 8, max_queue_bytes: 4096, max_stall_ms: 5000,
+                native_working_set_bytes: None,
+            },
+            timeout, available, options, crate::registry::ModelRegistry::new(vec![spec]).unwrap(),
+            Arc::new(VisionTestLoader(std::sync::Mutex::new(Some(device)))),
+        ).unwrap()
+    }
+
+    fn vision_test_lane(
+        token: u32, media: bool, base: u64, per_token: u64, reserved: u64, max_tokens: u64,
+    ) -> (TextLane, mpsc::Receiver<(SemanticEvent, OwnedSemaphorePermit)>, oneshot::Receiver<Terminal>) {
+        let (events, events_rx) = mpsc::channel(8);
+        let (terminal, terminal_rx) = oneshot::channel();
+        let vision_bytes = if media { TEST_VISION_BYTES } else { 0 };
+        let media = media.then(|| vesperforge::text_engine::MediaAttachment {
+            offset: 0, first_row: 0, rows: 1,
+            input: Arc::new(vesperforge::vision::DecodedImageInput {
+                width: 1, height: 1, rgb: Arc::from([0; 3]), sha256: [token as u8; 32],
+                grid_thw: [1, 1, 1], rows: 1, is_video: false,
+            }),
+        });
+        let lane = TextLane {
+            prepared: PreparedText {
+                vision_bytes,
+                lane: LaneSpec {
+                    open: SessionOpen {
+                        prompt: vec![token], context: Some(reserved as usize), stop_ids: Vec::new(),
+                        mode: PrecisionMode::Exact, plan: Plan::EXACT, mtp: false, dflash2: false,
+                        snapshots: None, media: media.into_iter().collect(), qsa_paging: text_engine::QsaPagingPolicy::Disabled,
+                    },
+                    readout: Readout { spec: SamplingSpec::default(), mask: None },
+                    limit: 1,
+                },
+                budget: LaneBudget {
+                    base, per_token, step_tokens: 0, max_tokens,
+                    growth_peak_per_token: 0, deepseek41: None, qsa_paged: None,
+                },
+                run: Box::new(FinalBatchBackpressureRun),
+            },
+            reserved,
+            link: Link {
+                cancel: CancellationToken::new(), events, terminal: Some(terminal),
+                bytes: Arc::new(Semaphore::new(4096)), max_bytes: 4096,
+                pending: VecDeque::new(), pending_terminal: None, output_bytes: 0,
+                output_cap: 4096, stop: None, progress: false, queued_at: Instant::now(), _scope: None,
+            },
+        };
+        (lane, events_rx, terminal_rx)
+    }
+
+    async fn vision_test_lease(coord: &Coordinator, lane: &TextLane) -> Lease {
+        coord.admit_text(
+            "alpha".into(), lane.prepared.budget.memory(lane.reserved).unwrap(),
+            lane.prepared.vision_bytes, 1, lane.link.cancel.clone(),
+        ).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_media_joins_share_one_vision_reservation_and_release_on_idle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for multi in [false, true] {
+            let loads = Arc::new(AtomicUsize::new(0));
+            let idle_ready = Arc::new(AtomicBool::new(false));
+            let (idle, swept) = oneshot::channel();
+            let (opening, opened) = oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let device = SingleShotDevice {
+                fixture: Some(VisionFixture {
+                    loads: loads.clone(), idle_ready: idle_ready.clone(), idle: Some(idle),
+                    opening: Some((opening, wait)),
+                }),
+                ..SingleShotDevice::default()
+            };
+            let coord = vision_test_coordinator(multi, 100 + TEST_VISION_BYTES + 4 * 16, device);
+            let mut requests = Vec::new();
+            for token in [10, 99, 11, 12] {
+                let (lane, events, done) = vision_test_lane(token, true, 16, 0, 4, 4);
+                let lease = vision_test_lease(&coord, &lane).await;
+                if token == 12 {
+                    lane.link.cancel.cancel();
+                }
+                requests.push((token, lane, lease, events, done));
+            }
+            assert_eq!(coord.reserved_lane_wired(), 64 + if multi { TEST_VISION_BYTES } else { 0 });
+            let mut replies = Vec::new();
+            if multi {
+                // Open an admitted follower while the first grant still holds the encoder allowance.
+                requests.swap(0, 2);
+            }
+            for (token, lane, lease, events, done) in requests {
+                coord.enqueue_text("alpha".into(), lease, lane).unwrap();
+                replies.push((token, events, done));
+            }
+            opened.await.unwrap();
+            let peak = coord.reserved_lane_wired() + coord.resident_memory().wired;
+            release.send(()).unwrap();
+            assert_eq!(peak, 100 + TEST_VISION_BYTES + 4 * 16);
+            for (token, _events, done) in replies {
+                let reply = done.await.unwrap();
+                assert_eq!(reply.fault.is_some(), matches!(token, 99 | 12));
+            }
+            coord.device_barrier().await;
+            coord.device_barrier().await;
+            assert_eq!(coord.active_lanes(), 0);
+            assert_eq!(coord.reserved_lane_wired(), 0);
+            assert_eq!(coord.resident_memory().wired, 100 + TEST_VISION_BYTES);
+            assert_eq!(loads.load(Ordering::Acquire), 1);
+
+            idle_ready.store(true, Ordering::Release);
+            tokio::time::timeout(Duration::from_secs(5), swept).await.unwrap().unwrap();
+            coord.device_barrier().await;
+            assert_eq!(coord.resident_memory(), Memory { wired: 100, peak: 100 });
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_media_queue_progresses_with_one_encoder_and_one_lane() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for cancel_at in [None, Some("before_submit"), Some("before_open")] {
+            let loads = Arc::new(AtomicUsize::new(0));
+            let (opening, started) = oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let device = SingleShotDevice {
+                fixture: Some(VisionFixture {
+                    loads: loads.clone(), idle_ready: Arc::default(), idle: None,
+                    opening: Some((opening, wait)),
+                }),
+                ..SingleShotDevice::default()
+            };
+            let coord = vision_test_coordinator(true, 180, device);
+            let (first, _first_events, first_done) = vision_test_lane(10, true, 16, 0, 4, 4);
+            let (second, _second_events, second_done) = vision_test_lane(11, true, 16, 0, 4, 4);
+            let first_lease = vision_test_lease(&coord, &first).await;
+            let pending_second = coord.enqueue_model_with_vision(
+                "alpha".into(), Memory { wired: 16, peak: 16 }, TEST_VISION_BYTES, 1, None, second.link.cancel.clone(),
+            ).await.unwrap();
+            assert_eq!(coord.active_lanes(), 1);
+            assert_eq!(coord.resident_memory().wired + coord.reserved_lane_wired(), 180);
+
+            if cancel_at == Some("before_submit") {
+                first.link.cancel.cancel();
+                drop(first_lease);
+                drop(first);
+            } else {
+                if cancel_at == Some("before_open") {
+                    first.link.cancel.cancel();
+                }
+                coord.enqueue_text("alpha".into(), first_lease, first).unwrap();
+            }
+            let mut second = Some(second);
+            let mut pending_second = Some(pending_second);
+            if cancel_at.is_some() {
+                let lease = tokio::time::timeout(Duration::from_secs(5), pending_second.take().unwrap().wait()).await.unwrap().unwrap();
+                coord.enqueue_text("alpha".into(), lease, second.take().unwrap()).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(5), started).await.unwrap().unwrap();
+            let peak = coord.resident_memory().wired + coord.reserved_lane_wired();
+            release.send(()).unwrap();
+            assert_eq!(peak, 180);
+            if let Some(pending) = pending_second {
+                assert!(first_done.await.unwrap().fault.is_none());
+                let lease = tokio::time::timeout(Duration::from_secs(5), pending.wait()).await.unwrap().unwrap();
+                coord.enqueue_text("alpha".into(), lease, second.take().unwrap()).unwrap();
+            }
+            assert!(second_done.await.unwrap().fault.is_none());
+            assert_eq!(loads.load(Ordering::Acquire), 1);
+            coord.device_barrier().await;
+            coord.device_barrier().await;
+            assert_eq!(coord.active_lanes(), 0);
+            assert_eq!(coord.reserved_lane_wired(), 0);
+            assert_eq!(coord.resident_memory(), Memory { wired: 164, peak: 164 });
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_vision_budget_survives_a_failed_open_or_cache_hit() {
+        use std::sync::atomic::Ordering;
+        for token in [97, 98] {
+            let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let device = SingleShotDevice {
+                fixture: Some(VisionFixture {
+                    loads: loads.clone(), idle_ready: Arc::default(), idle: None, opening: None,
+                }),
+                ..SingleShotDevice::default()
+            };
+            let coord = vision_test_coordinator(true, 196, device);
+            let (first, _first_events, first_done) = vision_test_lane(token, true, 16, 0, 4, 4);
+            let (second, _second_events, second_done) = vision_test_lane(10, true, 16, 0, 4, 4);
+            let (text, _text_events, text_done) = vision_test_lane(11, false, 32, 0, 4, 4);
+            let first_lease = vision_test_lease(&coord, &first).await;
+            let second_lease = vision_test_lease(&coord, &second).await;
+            let pending_text = coord.enqueue_model(
+                "alpha".into(), Memory { wired: 32, peak: 32 }, 1, None, text.link.cancel.clone(),
+            ).await.unwrap();
+            assert_eq!(coord.reserved_lane_wired(), 96);
+
+            coord.enqueue_text("alpha".into(), first_lease, first).unwrap();
+            assert_eq!(first_done.await.unwrap().fault.is_some(), token == 98);
+            coord.device_barrier().await;
+            coord.device_barrier().await;
+            assert_eq!(coord.resident_memory().wired, 100);
+            assert_eq!(coord.active_lanes(), 1);
+            assert_eq!(coord.reserved_lane_wired(), 80);
+
+            coord.enqueue_text("alpha".into(), second_lease, second).unwrap();
+            assert!(second_done.await.unwrap().fault.is_none());
+            let lease = tokio::time::timeout(Duration::from_secs(5), pending_text.wait()).await.unwrap().unwrap();
+            coord.enqueue_text("alpha".into(), lease, text).unwrap();
+            assert!(text_done.await.unwrap().fault.is_none());
+            assert_eq!(loads.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_media_lane_preserves_its_resident_encoder() {
+        use std::sync::atomic::Ordering;
+        struct HoldOutputRun;
+        impl TextRun for HoldOutputRun {
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+                Ok(TextStep::Decode(vec![SemanticEvent::OutputTextDelta { item_index: 0, text: "a".into() }]))
+            }
+            fn accept(&mut self, token: u32) -> Result<TextStep> {
+                FinalBatchBackpressureRun.start(Opened::default(), token)
+            }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+                Err(fault)
+            }
+            fn interrupt(&mut self) -> SemanticEvent {
+                FinalBatchBackpressureRun.interrupt()
+            }
+        }
+
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let device = SingleShotDevice {
+            fixture: Some(VisionFixture {
+                loads: loads.clone(), idle_ready: Arc::default(), idle: None, opening: None,
+            }),
+            ..SingleShotDevice::default()
+        };
+        let coord = vision_test_coordinator(true, 180, device);
+        let (mut first, _first_events, first_done) = vision_test_lane(10, true, 16, 0, 4, 4);
+        first.prepared.lane.limit = 2;
+        first.prepared.run = Box::new(HoldOutputRun);
+        let held_credit = first.link.bytes.clone().try_acquire_many_owned(4096).unwrap();
+        let lease = vision_test_lease(&coord, &first).await;
+        coord.enqueue_text("alpha".into(), lease, first).unwrap();
+        coord.device_barrier().await;
+        assert_eq!(coord.resident_memory().wired, 164);
+        assert_eq!(coord.reserved_lane_wired(), 16);
+
+        let (second, _second_events, second_done) = vision_test_lane(11, true, 16, 0, 4, 4);
+        let pending = coord.enqueue_model_with_vision(
+            "alpha".into(), Memory { wired: 16, peak: 16 }, second.prepared.vision_bytes, 1, None,
+            second.link.cancel.clone(),
+        ).await.unwrap();
+        coord.device_barrier().await;
+        assert_eq!(coord.resident_memory().wired, 164);
+        assert_eq!(coord.active_lanes(), 1);
+        assert_eq!(coord.reserved_lane_wired(), 16);
+        drop(held_credit);
+        coord.device_barrier().await;
+
+        assert!(tokio::time::timeout(Duration::from_secs(5), first_done).await.unwrap().unwrap().fault.is_none());
+        let lease = tokio::time::timeout(Duration::from_secs(5), pending.wait()).await.unwrap().unwrap();
+        coord.enqueue_text("alpha".into(), lease, second).unwrap();
+        assert!(second_done.await.unwrap().fault.is_none());
+        assert_eq!(loads.load(Ordering::Acquire), 1);
+    }
+
+    async fn warm_vision_with_tables(
+        cap: u64, tables: u64,
+    ) -> (Coordinator, Arc<std::sync::atomic::AtomicUsize>) {
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let device = SingleShotDevice {
+            fixture: Some(VisionFixture {
+                loads: loads.clone(), idle_ready: Arc::default(), idle: None, opening: None,
+            }),
+            tables,
+            ..SingleShotDevice::default()
+        };
+        let coord = vision_test_coordinator(true, cap, device);
+        let (warmup, _events, done) = vision_test_lane(10, true, 16, 0, 4, 4);
+        let lease = vision_test_lease(&coord, &warmup).await;
+        coord.enqueue_text("alpha".into(), lease, warmup).unwrap();
+        assert!(done.await.unwrap().fault.is_none());
+        coord.device_barrier().await;
+        coord.device_barrier().await;
+        assert_eq!(coord.reserved_lane_wired(), 0);
+        assert_eq!(coord.resident_memory().wired, 100 + tables + TEST_VISION_BYTES);
+        (coord, loads)
+    }
+
+    #[tokio::test]
+    async fn warm_media_request_reclaims_tables_and_reuses_vision() {
+        let (coord, loads) = warm_vision_with_tables(212, 32).await;
+        let (lane, _events, done) = vision_test_lane(11, true, 32, 0, 4, 4);
+        let lease = tokio::time::timeout(Duration::from_secs(5), vision_test_lease(&coord, &lane))
+            .await.unwrap();
+        assert_eq!(coord.resident_memory().wired, 164);
+        assert_eq!(coord.reserved_lane_wired(), 32);
+        coord.enqueue_text("alpha".into(), lease, lane).unwrap();
+        assert!(done.await.unwrap().fault.is_none());
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn warm_media_request_above_the_static_floor_is_rejected_at_enqueue() {
+        let (coord, loads) = warm_vision_with_tables(180, 0).await;
+        let error = match coord.enqueue_model_with_vision(
+            "alpha".into(), Memory { wired: 32, peak: 32 }, TEST_VISION_BYTES, 1, None,
+            CancellationToken::new(),
+        ).await {
+            Ok(_) => panic!("oversized media request entered the queue"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "request_too_large_for_model");
+        assert_eq!(coord.resident_memory().wired, 164);
+        assert_eq!(coord.reserved_lane_wired(), 0);
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn inline_growth_reclaims_vision_once_while_its_batch_is_ticking() {
+        for per_token in [16, 96] {
+            let device = SingleShotDevice {
+                fixture: Some(VisionFixture {
+                    loads: Arc::default(), idle_ready: Arc::default(), idle: None, opening: None,
+                }),
+                tables: 8,
+                ..SingleShotDevice::default()
+            };
+            let cap = 100 + TEST_VISION_BYTES + per_token;
+            let coord = vision_test_coordinator(true, cap, device);
+
+            // First force a table eviction, leaving the model in its degraded tier.
+            let (text, _events, done) = vision_test_lane(10, false, cap - 108 - 4, 4, 1, 3);
+            let lease = vision_test_lease(&coord, &text).await;
+            coord.enqueue_text("alpha".into(), lease, text).unwrap();
+            assert!(done.await.unwrap().fault.is_none());
+            coord.device_barrier().await;
+            coord.device_barrier().await;
+            assert_eq!(coord.resident_memory().wired, 100);
+
+            // The smaller growth can target its own in-tick batch. The larger growth
+            // cannot fit even after reclaiming two copies of the encoder.
+            let (image, _events, done) = vision_test_lane(11, true, 0, per_token, 1, 3);
+            let lease = vision_test_lease(&coord, &image).await;
+            coord.enqueue_text("alpha".into(), lease, image).unwrap();
+            assert_eq!(done.await.unwrap().fault.is_some(), per_token == 96);
+            coord.device_barrier().await;
+            coord.device_barrier().await;
+            assert_eq!(coord.resident_memory(), Memory { wired: 100, peak: 100 });
+            assert_eq!(coord.reserved_lane_wired(), 0);
+        }
+    }
+
     #[test]
     fn final_batch_backpressure_stamps_stall_and_unlocks_on_tighten() {
         let coord = Coordinator::new(
@@ -3161,6 +3646,7 @@ mod tests {
         let (terminal_tx, mut terminal_rx) = oneshot::channel();
         let lane = TextLane {
             prepared: PreparedText {
+                vision_bytes: 0,
                 lane: LaneSpec {
                     open: SessionOpen {
                         prompt: vec![1],
@@ -3206,8 +3692,8 @@ mod tests {
             },
         };
 
-        let mut batch = TextBatch::new(Box::new(SingleShotDevice), Duration::from_secs(60));
-        batch.join(lane, lease);
+        let mut batch = TextBatch::new(Box::new(SingleShotDevice::default()), Duration::from_secs(60));
+        batch.join(lane, lease, 0);
         assert!(batch.runnable());
 
         batch.tick(|| false, |_| Ok(()));
@@ -3570,6 +4056,7 @@ mod tests {
                 let limit = 2;
                 let lane = TextLane {
                     prepared: PreparedText {
+                        vision_bytes: 0,
                         lane: LaneSpec {
                             open: SessionOpen {
                                 prompt,
@@ -3636,11 +4123,11 @@ mod tests {
             batch.set_suspend_min_tokens(0);
 
             if grower_first {
-                batch.join(grower_lane, lease_a);
-                batch.join(victim_lane, lease_b);
+                batch.join(grower_lane, lease_a, 0);
+                batch.join(victim_lane, lease_b, 0);
             } else {
-                batch.join(victim_lane, lease_a);
-                batch.join(grower_lane, lease_b);
+                batch.join(victim_lane, lease_a, 0);
+                batch.join(grower_lane, lease_b, 0);
             }
 
             let mut suspended_events = 0usize;
@@ -3873,6 +4360,7 @@ mod tests {
             let (terminal_tx, terminal_rx) = oneshot::channel();
             let lane = TextLane {
                 prepared: PreparedText {
+                    vision_bytes: 0,
                     lane: LaneSpec {
                         open: SessionOpen {
                             prompt: vec![1u32; prompt_len],
@@ -3952,8 +4440,8 @@ mod tests {
         );
         batch.set_suspend_min_tokens(0);
         batch.set_resume_timeout(Duration::from_millis(50));
-        batch.join(lane_a, lease_a);
-        batch.join(lane_b, lease_b);
+        batch.join(lane_a, lease_a, 0);
+        batch.join(lane_b, lease_b, 0);
 
         // Tick 1: A prefills to SNAPSHOT_BLOCK and pauses.
         // Tick 2: B finishes prefill and pushes one 64 B delta into pending (channel full).
@@ -4312,6 +4800,7 @@ mod tests {
             let (terminal_tx, terminal_rx) = oneshot::channel();
             let lane = TextLane {
                 prepared: PreparedText {
+                    vision_bytes: 0,
                     lane: LaneSpec {
                         open: SessionOpen {
                             prompt: vec![1u32; SNAPSHOT_BLOCK * 4],
@@ -4373,7 +4862,7 @@ mod tests {
         let newer = Instant::now();
         let lease_a = dummy_coord.reserve_text(lane_2g).unwrap();
         let (lane_a, _ev_a, _term_a) = make_lane(older);
-        batch.join(lane_a, lease_a);
+        batch.join(lane_a, lease_a, 0);
         batch.tick(|| false, |_| Ok(()));
         let mut id_a = 0u64;
         assert_eq!(
@@ -4395,7 +4884,7 @@ mod tests {
         // Now join active lane B (1 GiB), advance to boundary, and spill B in this round.
         let lease_b = dummy_coord.reserve_text(lane_1g).unwrap();
         let (lane_b, _ev_b, _term_b) = make_lane(newer);
-        batch.join(lane_b, lease_b);
+        batch.join(lane_b, lease_b, 0);
         batch.tick(|| false, |_| Ok(()));
         let mut spilled_ids = Vec::new();
         assert_eq!(
@@ -4637,6 +5126,7 @@ mod tests {
             batch.join(
                 TextLane {
                     prepared: PreparedText {
+                        vision_bytes: 0,
                         lane: LaneSpec {
                             open: SessionOpen {
                                 prompt: vec![1; SNAPSHOT_BLOCK],
@@ -4677,6 +5167,7 @@ mod tests {
                     },
                 },
                 lease,
+                0,
             );
 
             // Tick 1: hits SnapshotFault -> emits RestartRequiresMonolithic -> top-up runs.

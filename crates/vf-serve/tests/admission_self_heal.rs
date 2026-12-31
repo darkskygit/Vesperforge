@@ -568,6 +568,7 @@ impl TextEngineBackend for NoopTextBackend {
     }
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
         Ok(PreparedText {
+            vision_bytes: 0,
             lane: LaneSpec {
                 open: SessionOpen {
                     prompt: vec![1, 2, 3, 4],
@@ -1166,6 +1167,7 @@ async fn phase_c_finalize_loaded_qsa_downgrade_tops_up_or_rejects_without_grant_
                 QsaPagingPolicy::Disabled
             };
             Ok(PreparedText {
+                vision_bytes: 0,
                 lane: LaneSpec {
                     open: SessionOpen {
                         prompt: vec![1, 2, 3, 4],

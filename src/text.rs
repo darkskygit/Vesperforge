@@ -19195,6 +19195,77 @@ mod tests {
     }
 
     #[test]
+    fn lazy_vision_matches_eager_after_idle_and_pressure_eviction() {
+        use crate::text_engine::{Device, MediaAttachment, ModelDevice, SessionOpen};
+
+        let DeepSeekVisionFixture { fixture, image_token_id, vision, img_input, .. } =
+            deepseek41_vision_fixture();
+        let model = TextModel::load_deepseek41(&fixture.0, 4, None).unwrap();
+        let spec = Arc::new(vision.spec().clone());
+        let mut eager = ModelDevice::with_vision(&model, Some(vision));
+        let mut lazy = ModelDevice::with_lazy_vision(&model, Some(spec));
+        let image = Arc::new(img_input);
+        let open = |input: Arc<crate::vision::DecodedImageInput>| SessionOpen {
+            prompt: [vec![9], vec![image_token_id; input.rows], vec![10]].concat(),
+            context: Some(256),
+            mode: PrecisionMode::Exact,
+            plan: Plan::EXACT,
+            mtp: false,
+            dflash2: false,
+            stop_ids: Vec::new(),
+            snapshots: None,
+            media: vec![MediaAttachment { offset: 1, first_row: 0, rows: input.rows, input }],
+            qsa_paging: Default::default(),
+        };
+        let logits = |device: &mut ModelDevice<'_>, slot| {
+            let session = device.lane_session_mut(slot);
+            let seed = loop {
+                if let Some(token) = session.prefill_step_greedy().unwrap() {
+                    break token;
+                }
+            };
+            let output = session.decode(seed).unwrap();
+            let bits = output.logits.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            device.close(slot);
+            (seed, output.token_id, bits)
+        };
+        let weight = eager.vision_resident_bytes();
+        assert!(weight > 0);
+        assert_eq!(lazy.vision_resident_bytes(), 0);
+        eager.open(0, open(image.clone())).unwrap();
+        let expected = logits(&mut eager, 0);
+        for slot in 0..4 {
+            lazy.open(slot, open(image.clone())).unwrap();
+        }
+        assert_eq!(lazy.vision_load_count, 1);
+        assert_eq!(lazy.vision_resident_bytes(), weight);
+        assert_eq!(lazy.evict_idle_vision(std::time::Duration::ZERO), weight);
+        assert_eq!(eager.evict_idle_vision(std::time::Duration::ZERO), 0);
+        for slot in 0..4 {
+            assert_eq!(logits(&mut lazy, slot), expected);
+        }
+        lazy.open(0, open(image.clone())).unwrap();
+        assert_eq!(lazy.vision_resident_bytes(), 0);
+        assert_eq!(logits(&mut lazy, 0), expected);
+
+        let mut other = (*image).clone();
+        let mut rgb = other.rgb.to_vec();
+        rgb[0] ^= 255;
+        other.rgb = Arc::from(rgb);
+        other.sha256 = [0xA5; 32];
+        let other = Arc::new(other);
+        eager.open(0, open(other.clone())).unwrap();
+        lazy.open(0, open(other.clone())).unwrap();
+        assert_eq!(lazy.vision_load_count, 2);
+        assert!(lazy.evict() >= weight);
+        assert_eq!(lazy.vision_resident_bytes(), 0);
+        assert_eq!(logits(&mut lazy, 0), logits(&mut eager, 0));
+        lazy.open(0, open(other)).unwrap();
+        assert_eq!(lazy.vision_load_count, 2);
+        lazy.close(0);
+    }
+
+    #[test]
     fn deepseek41_text_before_an_image_keeps_four_deferred_lanes() {
         let DeepSeekVisionFixture { fixture, image_token_id, img_emb, .. } = deepseek41_vision_fixture();
         let model = TextModel::load_deepseek41(&fixture.0, 4, None).unwrap();

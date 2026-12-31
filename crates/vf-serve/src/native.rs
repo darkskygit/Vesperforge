@@ -60,7 +60,7 @@ use vesperforge::{
     },
     upscale::{self, RunOptions, Tiling},
     vision::{
-        DEFAULT_MAX_IMAGE_PIXELS, DecodedImageInput, VisionEncoder, VisionFlavor, VisionSpec,
+        DEFAULT_MAX_IMAGE_PIXELS, DecodedImageInput, VisionFlavor, VisionSpec,
         decode_data_url,
     },
 };
@@ -451,8 +451,9 @@ pub struct NativeText {
     chat: Arc<Chat>,
     dialect: Option<Dialect>,
     vision_spec: Option<Arc<VisionSpec>>,
-    /// Cleared if the vision tower fails to initialize on device, degrading cleanly to text-only.
+    /// Whether this checkpoint supports multimodal input.
     vision_active: Arc<AtomicBool>,
+    vision_resident_bytes: Arc<AtomicU64>,
     decode_gate: Arc<ImageDecodeGate>,
     decoded_cache: Arc<Mutex<DecodedInputCache>>,
     probe_cache: Arc<Mutex<ProbeChainCache>>,
@@ -1105,7 +1106,7 @@ impl NativeText {
                                 | VisionFlavor::DeepSeek41
                         )
                     })
-                    .map(Arc::new)
+                    .map(|spec| Arc::new(spec.pin_shard_identities()))
             })
             .flatten();
         let mut dialect = dialect;
@@ -1136,13 +1137,9 @@ impl NativeText {
         let inkling2_budget = inkling2.as_ref().map(|manifest| {
             let limits = hardware_limits().ok_or_else(unavailable)?;
             let cap = policy_cap_bytes.into_iter().chain(metal_cap_bytes).min();
-            let inkling2_vision_bytes = vision_spec
-                .as_ref()
-                .filter(|spec| spec.flavor() == VisionFlavor::Inkling2)
-                .map_or(0, |_| manifest.vision_bytes());
             load_policy::inkling2_preflight_with_extras(
                 manifest,
-                inkling2_vision_bytes,
+                0,
                 draft_weights_bytes,
                 draft_lane_base_bytes,
                 lanes.clamp(1, text_engine::MAX_BATCH),
@@ -1165,13 +1162,8 @@ impl NativeText {
             let q8 = load_policy::bailing_kv_q8();
             let (base, _) = load_policy::bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
             let streams = lanes.clamp(1, text_engine::MAX_BATCH);
-            let bailing_vision_bytes = vision_spec
-                .as_ref()
-                .filter(|spec| spec.flavor() == VisionFlavor::Bailing)
-                .map_or(0, |_| manifest.vision_bytes());
             let floor = manifest
                 .resident_bytes()
-                .saturating_add(bailing_vision_bytes)
                 .saturating_add(base.saturating_mul(streams as u64));
             if policy_cap_bytes.is_some_and(|cap| floor > cap)
                 || metal_cap_bytes.is_some_and(|cap| floor > cap)
@@ -1195,10 +1187,6 @@ impl NativeText {
                 eprintln!("Checkpoint resident weight estimation failed: {error}");
                 unavailable()
             })?;
-            let deepseek_vision_bytes = vision_spec
-                .as_ref()
-                .filter(|spec| spec.flavor() == VisionFlavor::DeepSeek41)
-                .map_or(0, |_| manifest.vision_bytes());
             let memory = load_policy::deepseek41_lane_memory_for_manifest(
                 &manifest, load_policy::deepseek41_cone_enabled(), streams,
             );
@@ -1210,9 +1198,8 @@ impl NativeText {
             if policy_cap_bytes.is_some_and(|cap| cap < shared_cone) {
                 manifest.drop_mtp();
             } else {
-                load_policy::select_deepseek41_dspark_with_vision(
+                load_policy::select_deepseek41_dspark(
                     &mut manifest,
-                    deepseek_vision_bytes,
                     hardware_limits().map(static_limits),
                     streams,
                     policy_cap_bytes.map(|cap| cap - shared_cone),
@@ -1223,41 +1210,13 @@ impl NativeText {
         } else {
             (None, None, 0)
         };
-        let vision_cold_bytes = vision_spec
-            .as_ref()
-            .and_then(|spec| {
-                if spec.flavor() == VisionFlavor::DeepSeek41 {
-                    if let Some(manifest) = &deepseek {
-                        return Some(manifest.vision_bytes());
-                    }
-                    let matcher = |name: &str| {
-                        name.starts_with("vision.")
-                            || name.starts_with("vision_tower.")
-                            || name.starts_with("aligner.")
-                            || matches!(name, "image_start" | "image_end" | "image_newline")
-                    };
-                    return vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &matcher).ok();
-                }
-                if spec.flavor() == VisionFlavor::Bailing {
-                    if let Some(manifest) = &bailing {
-                        return Some(manifest.vision_bytes());
-                    }
-                    let matcher = |name: &str| {
-                        name.starts_with("model.visual.") || name.starts_with("linear_proj.")
-                    };
-                    return vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &matcher).ok();
-                }
-                let prefix = spec.weight_prefix();
-                let matcher = |name: &str| {
-                    if prefix.is_empty() {
-                        name.starts_with("vision_tower.") || name.starts_with("model.visual.")
-                    } else {
-                        name.starts_with(prefix)
-                    }
-                };
-                vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &matcher).ok()
-            })
-            .unwrap_or(0);
+        let vision_cold_bytes = vision_spec.as_ref().map_or(0, |spec| match spec.flavor() {
+            VisionFlavor::Inkling2 => inkling2.as_ref().map_or(0, |manifest| manifest.vision_bytes()),
+            VisionFlavor::DeepSeek41 => deepseek.as_ref().map_or(0, |manifest| manifest.vision_bytes()),
+            VisionFlavor::Bailing => bailing.as_ref().map_or(0, |manifest| manifest.vision_bytes()),
+            VisionFlavor::Qwen => spec.qwen_weight_bytes().unwrap_or(0),
+            VisionFlavor::Glm => 0,
+        });
         let ernie55_mtp = ernie55.is_some() && matches!(policy.load, load_policy::ModelLoad::Mtp);
         let mut planned_mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, policy.load, gguf.as_ref());
         let mut direct_conversion = false;
@@ -1312,7 +1271,6 @@ impl NativeText {
                     }
                 }
             })
-            .saturating_add(vision_cold_bytes)
             .saturating_add(draft_weights_bytes)
         };
         if checkpoint_bytes == 0 {
@@ -1420,7 +1378,7 @@ impl NativeText {
                         .saturating_add(deepseek41_shared_cone_bytes).saturating_add(deepseek41_step_surplus_bytes);
                     let force = policy_cap_bytes.is_some_and(|cap| peak > cap);
                     let plan = load_policy::plan_deepseek41_embedding(
-                        manifest, vision_cold_bytes, limits, streams, metal_cap_bytes, force,
+                        manifest, 0, limits, streams, metal_cap_bytes, force,
                     );
                     if let Ok((_, streamed)) = plan
                         && streamed && policy_cap_bytes.is_some_and(|cap|
@@ -1462,7 +1420,7 @@ impl NativeText {
         } else if let Some(manifest) = &bailing {
             Memory {
                 wired: checkpoint_bytes,
-                peak: manifest.load_peak_bytes().saturating_add(vision_cold_bytes),
+                peak: manifest.load_peak_bytes(),
             }
         } else {
             let cache = if startup_streamed_tables { host_cache_bytes } else { engram_cache };
@@ -1484,6 +1442,7 @@ impl NativeText {
             dialect,
             vision_spec,
             vision_active,
+            vision_resident_bytes: Arc::new(AtomicU64::new(0)),
             decode_gate: Arc::new(ImageDecodeGate::new(4, 64 * 1024 * 1024)),
             decoded_cache: Arc::new(Mutex::new(DecodedInputCache::new(32))),
             probe_cache: Arc::new(Mutex::new(ProbeChainCache::default())),
@@ -1681,18 +1640,13 @@ impl NativeText {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
             let manifest = vesperforge::inkling2_loader::Inkling2Manifest::inspect(&self.checkpoint)
                 .map_err(|err| Fault::new("invalid_config", &err))?;
-            let inkling2_vision_bytes = self
-                .vision_spec
-                .as_ref()
-                .filter(|spec| spec.flavor() == VisionFlavor::Inkling2)
-                .map_or(0, |_| manifest.vision_bytes());
             let draft_lane_base_bytes = self
                 .draft
                 .as_ref()
                 .map_or(0, |d| d.budget.ring_kv_bytes_per_stream.saturating_add(d.budget.tap_buf_bytes));
             let (wired, budget) = load_policy::plan_inkling2_wired_with_extras(
                 &manifest,
-                inkling2_vision_bytes,
+                0,
                 draft_weights_bytes,
                 draft_lane_base_bytes,
                 limits,
@@ -1718,14 +1672,8 @@ impl NativeText {
                 .config
                 .apply_runtime_context(0)
                 .map_err(|err| Fault::new("invalid_config", &err))?;
-            let bailing_vision_bytes = self
-                .vision_spec
-                .as_ref()
-                .filter(|spec| spec.flavor() == VisionFlavor::Bailing)
-                .map_or(0, |_| manifest.vision_bytes());
-            let wired = load_policy::plan_bailing_wired_with_vision(
+            let wired = load_policy::plan_bailing_wired(
                 &manifest,
-                bailing_vision_bytes,
                 limits,
                 streams,
                 load_policy::bailing_kv_q8(),
@@ -1739,7 +1687,7 @@ impl NativeText {
                 &self.checkpoint, self.deepseek41_dspark,
             ).map_err(|_| unavailable())?;
             let (wired, streamed) = load_policy::plan_deepseek41_embedding(
-                &manifest, self.vision_cold_bytes, limits, streams,
+                &manifest, 0, limits, streams,
                 wired_limit.into_iter().chain(self.metal_cap_bytes).min(), force_stream_tables,
             ).map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
             force_stream_tables = streamed;
@@ -1802,8 +1750,8 @@ impl NativeText {
                     &self.checkpoint,
                     streams,
                     self.deepseek41_dspark,
-                    self.checkpoint_bytes.saturating_sub(self.vision_cold_bytes),
-                    self.vision_cold_bytes,
+                    self.checkpoint_bytes,
+                    0,
                     force_stream_tables,
                 )
             } else {
@@ -1874,23 +1822,7 @@ impl NativeText {
             Ok(None) => {}
             Err(error) => eprintln!("Flash MoE route summary unavailable ({error})"),
         }
-        let vision_encoder = if let Some(spec) = &self.vision_spec {
-            match VisionEncoder::from_spec(spec) {
-                Ok(enc) => {
-                    self.vision_active.store(true, Ordering::Relaxed);
-                    Some(enc)
-                }
-                Err(error) => {
-                    eprintln!("vesperforge: vision tower load failed ({error}), degrading to text-only mode");
-                    self.vision_active.store(false, Ordering::Relaxed);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let vision_weight_bytes = vision_encoder.as_ref().map_or(0, VisionEncoder::weight_bytes);
-        let resident = model.resident_weight_bytes().saturating_add(vision_weight_bytes);
+        let resident = model.resident_weight_bytes();
         let actual_wired = if loaded_tier != policy.load
             && wired_limit.is_none()
             && !checkpoint.ernie55
@@ -1972,6 +1904,7 @@ impl NativeText {
             let mut guard = self.loaded.write().unwrap();
             guard.0 = guard.0.saturating_add(1);
             let next_gen = guard.0;
+            self.vision_resident_bytes.store(0, Ordering::Release);
             guard.1 = Some(LoadedMeta {
                 resident: Memory {
                     wired: resident,
@@ -1987,14 +1920,19 @@ impl NativeText {
             });
             next_gen
         };
+        let vision_spec = self.vision_spec.clone();
         Ok(Box::new(ArbiterDevice {
             inner: Some(OwnedDevice::new(Rc::new(model), move |model| {
-                ModelDevice::with_vision(model, vision_encoder)
+                ModelDevice::with_lazy_vision(model, vision_spec)
             })),
             slot: slot.0.take(),
             loaded: Arc::clone(&self.loaded),
             generation,
-            extra_resident_bytes: vision_weight_bytes.saturating_add(self.deepseek41_shared_cone_bytes),
+            extra_resident_bytes: self.deepseek41_shared_cone_bytes,
+            vision_cold_bytes: self.vision_cold_bytes,
+            vision_resident_bytes: Arc::clone(&self.vision_resident_bytes),
+            wired_target: actual_wired,
+            cache_limit,
             extra_peak_bytes: self.deepseek41_step_surplus_bytes,
         }))
     }
@@ -2941,6 +2879,7 @@ impl NativeText {
                 .unwrap_or(0);
             budget.base = budget.base.saturating_add(vit_scratch);
         }
+        let vision_bytes = if has_media { self.vision_cold_bytes } else { 0 };
         let mut probe_guard = None;
         let (plan, mtp, dflash2, snapshots, qsa_paging) =
             if let Some((loaded_gen, layout, width, streaming, dflash2_caps)) = loaded_snapshot {
@@ -3057,6 +2996,7 @@ impl NativeText {
                 limit,
             },
             budget,
+            vision_bytes,
             run: Box::new(NativeRun {
                 revision: self.revision,
                 chat,
@@ -3663,6 +3603,18 @@ impl Device for OwnedDevice {
     fn take_evicted_table_bytes(&mut self) -> u64 {
         self.with_dependent_mut(|_, device| device.take_evicted_table_bytes())
     }
+    fn needs_vision_load(&self, open: &SessionOpen) -> bool {
+        self.with_dependent(|_, device| device.needs_vision_load(open))
+    }
+    fn vision_resident_bytes(&self) -> u64 {
+        self.with_dependent(|_, device| device.vision_resident_bytes())
+    }
+    fn evict_idle_vision(&mut self, idle_for: Duration) -> u64 {
+        self.with_dependent_mut(|_, device| device.evict_idle_vision(idle_for))
+    }
+    fn evict_tables_only(&mut self) -> u64 {
+        self.with_dependent_mut(|_, device| device.evict_tables_only())
+    }
     fn evict(&mut self) -> u64 {
         self.with_dependent_mut(|_, device| device.evict())
     }
@@ -3690,6 +3642,10 @@ struct ArbiterDevice<D: Device = OwnedDevice> {
     generation: u64,
     extra_resident_bytes: u64,
     extra_peak_bytes: u64,
+    vision_cold_bytes: u64,
+    vision_resident_bytes: Arc<AtomicU64>,
+    wired_target: Option<u64>,
+    cache_limit: Option<u64>,
 }
 
 impl<D: Device> ArbiterDevice<D> {
@@ -3700,6 +3656,35 @@ impl<D: Device> ArbiterDevice<D> {
     fn inner_mut(&mut self) -> &mut D {
         self.inner.as_mut().expect("active arbiter device")
     }
+
+    fn update_vision_demand(&self, vision: u64) -> std::result::Result<(), String> {
+        let slot = self.slot.ok_or("missing text allocator slot")?;
+        let resident = self.inner().resident_weight_bytes().unwrap_or(0);
+        vesperforge::governor::WiredLimitArbiter::global().update_slot(
+            slot,
+            vesperforge::governor::WiredDemand {
+                resident_wired_bytes: resident.saturating_add(self.extra_resident_bytes).saturating_add(vision),
+                target_wired_bytes: self.wired_target.map(|target| target.saturating_add(vision)),
+                cache_limit_bytes: self.cache_limit,
+            },
+        )
+    }
+
+    fn sync_vision_demand(&self, previous: u64) {
+        let actual = self.vision_resident_bytes();
+        if let Err(error) = self.update_vision_demand(actual).and_then(|()| {
+            vesperforge::governor::WiredLimitArbiter::global().settle_wired_limit()
+        }) {
+            eprintln!("vesperforge: vision allocator demand update failed: {error}");
+        }
+        let mut guard = self.loaded.write().unwrap();
+        if guard.0 == self.generation && let Some(meta) = &mut guard.1 {
+            meta.resident.wired = meta.resident.wired.saturating_sub(previous).saturating_add(actual);
+            meta.resident.peak = meta.resident.peak.saturating_sub(previous).saturating_add(actual);
+            self.vision_resident_bytes.store(actual, Ordering::Release);
+        }
+    }
+
 }
 
 impl<D: Device> Drop for ArbiterDevice<D> {
@@ -3730,6 +3715,7 @@ impl<D: Device> Device for ArbiterDevice<D> {
                         vesperforge::context_store::memory::clear_weights_all(weights);
                     }
                     guard.1 = None;
+                    self.vision_resident_bytes.store(0, Ordering::Release);
                 }
             }
             arbiter.complete_unload_barrier(slot)?;
@@ -3747,7 +3733,16 @@ impl<D: Device> Device for ArbiterDevice<D> {
     }
 
     fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
-        self.inner_mut().open(slot, open)
+        if !self.inner().needs_vision_load(&open) {
+            return self.inner_mut().open(slot, open);
+        }
+        if self.vision_cold_bytes == 0 {
+            return Err(TextError::wired_admission("Vision weight size is unavailable".into()));
+        }
+        self.update_vision_demand(self.vision_cold_bytes).map_err(TextError::wired_admission)?;
+        let result = self.inner_mut().open(slot, open);
+        self.sync_vision_demand(0);
+        result
     }
     fn close(&mut self, slot: usize) {
         self.inner_mut().close(slot)
@@ -3883,7 +3878,7 @@ impl<D: Device> Device for ArbiterDevice<D> {
     }
     fn resident_weight_bytes(&self) -> Option<u64> {
         self.inner().resident_weight_bytes()
-            .map(|weight_bytes| weight_bytes.saturating_add(self.extra_resident_bytes))
+            .map(|weight_bytes| weight_bytes.saturating_add(self.extra_resident_bytes).saturating_add(self.vision_resident_bytes()))
     }
     fn streamed_table_bytes(&self) -> u64 {
         self.inner().streamed_table_bytes()
@@ -3891,8 +3886,33 @@ impl<D: Device> Device for ArbiterDevice<D> {
     fn take_evicted_table_bytes(&mut self) -> u64 {
         self.inner_mut().take_evicted_table_bytes()
     }
+    fn vision_resident_bytes(&self) -> u64 {
+        self.inner.as_ref().map_or(0, Device::vision_resident_bytes)
+    }
+    fn unloaded_vision_bytes(&self, open: &SessionOpen) -> u64 {
+        if self.inner.as_ref().is_some_and(|device| device.needs_vision_load(open)) {
+            self.vision_cold_bytes
+        } else {
+            0
+        }
+    }
+    fn evict_idle_vision(&mut self, idle_for: Duration) -> u64 {
+        let freed = self.inner.as_mut().map_or(0, |device| device.evict_idle_vision(idle_for));
+        if freed > 0 {
+            self.sync_vision_demand(freed);
+        }
+        freed
+    }
+    fn evict_tables_only(&mut self) -> u64 {
+        self.inner.as_mut().map_or(0, Device::evict_tables_only)
+    }
     fn evict(&mut self) -> u64 {
-        self.inner_mut().evict()
+        let previous = self.vision_resident_bytes();
+        let freed = self.inner.as_mut().map_or(0, Device::evict);
+        if previous != self.vision_resident_bytes() {
+            self.sync_vision_demand(previous);
+        }
+        freed
     }
     fn now(&self) -> Duration {
         self.inner().now()
@@ -9983,6 +10003,16 @@ mod multimodal_tests {
         tok["model"]["vocab"]["<|content_image|>"] = json!(200016);
         std::fs::write(fixture.0.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
 
+        let original_vision = vesperforge::inkling2_loader::Inkling2Manifest::inspect(&fixture.0)
+            .unwrap().vision_bytes();
+        let mut text = inkling2_fixture::text_tensors();
+        text.add("model.visual.probe.weight".into(), &[48], "BF16", Some("BF16"));
+        text.write(&fixture.0.join(inkling2_fixture::MAIN));
+        fixture.json("hf_quant_config.json", &json!({
+            "quant_method": "inkling2",
+            "model": {"parameter_groups": text.groups()},
+            "mtp": {"parameter_groups": inkling2_fixture::mtp_tensors().groups()},
+        }));
         let config = TextModelConfig {
             id: "inkling2-mm-test".into(),
             checkpoint: fixture.0.clone(),
@@ -10022,15 +10052,17 @@ mod multimodal_tests {
             sampling: vesperforge::protocol::SamplingSpec::default(),
             generate: true,
         };
-        let rendered = native
-            .render(&req(json!([{
+        let input = json!([{
                 "role": "user",
                 "content": [
                     {"type": "input_text", "text": "describe"},
                     {"type": "input_image", "image_url": png_url}
                 ]
-            }])))
-            .unwrap();
+            }]);
+        let prepared = native.prepare(req(input.clone())).unwrap();
+        assert_eq!(native.vision_cold_bytes, original_vision + 96);
+        assert_eq!(prepared.vision_bytes, original_vision + 96);
+        let rendered = native.render(&req(input)).unwrap();
         assert_eq!(rendered.media.len(), 1);
         let m = &rendered.media[0];
         assert_eq!(rendered.ids[m.offset - 1], 200016);
@@ -10216,7 +10248,7 @@ mod multimodal_tests {
     }
 
     #[test]
-    fn native_deepseek41_multimodal_start_device_admits_vision_cold_bytes() {
+    fn native_deepseek41_multimodal_start_device_defers_vision_cold_bytes() {
         use std::io::Write;
 
         let (fixture, _) = deepseek41_fixture::Fixture::new();
@@ -10308,16 +10340,126 @@ mod multimodal_tests {
         };
         let native = NativeText::load_with_limits(config, None, None, 1).unwrap();
         assert!(native.vision_cold_bytes > 0);
-        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let mut device = native.start_device(None, Some(8 << 20), 1).unwrap();
         let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(root, false).unwrap();
-        let expected_wired = manifest.woa8_candidate_bytes() + native.vision_cold_bytes;
+        let expected_wired = manifest.woa8_candidate_bytes();
         let (mem, source) =
             <NativeText as TextEngineBackend>::resident_memory(&native, "deepseek41-mm-start");
         assert_eq!(source, "measured");
         assert_eq!(mem.wired, expected_wired);
-        assert!(mem.wired <= native.checkpoint_bytes && mem.wired > native.vision_cold_bytes);
+        assert!(mem.wired <= native.checkpoint_bytes);
+        assert_eq!(device.vision_resident_bytes(), 0);
+        assert_eq!(native.vision_resident_bytes.load(Ordering::Acquire), 0);
         assert_eq!(native.resident_memory().wired, mem.wired);
         assert_eq!(native.input_modalities("deepseek41-mm-start"), vec!["text", "image"]);
+
+        let request = |input| TextRequest {
+            scope: ContextScope::Durable,
+            context_store: Arc::new(NoContextStore),
+            id: "deepseek41-mm-request".into(),
+            model: native.models().remove(0),
+            input,
+            instructions: None,
+            history: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            parallel_tool_calls: true,
+            reasoning: Value::Null,
+            sampling: vesperforge::protocol::SamplingSpec::default(),
+            generate: true,
+        };
+        let text = native.prepare(request(json!("describe"))).unwrap();
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let image_request = || request(json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "describe"},
+                {"type": "input_image", "image_url": png}
+            ]
+        }]));
+        let mut image = native.prepare(image_request()).unwrap();
+        assert_eq!(image.vision_bytes, native.vision_cold_bytes);
+        assert_eq!(text.vision_bytes, 0);
+
+        use crate::admission::{Action, AdmissionConfig, AdmissionEngine, QueueRequest};
+        use crate::registry::ModelRegistry;
+        use vesperforge::governor::DualGateBudget;
+        let conf = crate::config::Config::parse_toml(
+            "[models.deepseek41-mm-start]\npath = \"/example/deepseek\"\nkind = \"text\"\n",
+        ).unwrap();
+        let registry = ModelRegistry::from_config(&conf).unwrap();
+        let mut spec = (**registry.specs().next().unwrap()).clone();
+        spec.estimate_available = true;
+        spec.full_wired_bytes = mem.wired;
+        spec.min_wired_bytes = mem.wired;
+        spec.full_peak_bytes = mem.peak;
+        spec.min_peak_bytes = mem.peak;
+        spec.load_peak_wired_bytes = mem.wired;
+        spec.load_peak_bytes = mem.peak;
+        let request_memory = |prepared: &PreparedText| {
+            prepared.budget.memory(prepared.budget.reserve(prepared.lane.open.prompt.len() as u64)).unwrap()
+        };
+        let text_memory = request_memory(&text);
+        let available = 1 << 30;
+        let mut admission = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: mem.wired + text_memory.wired,
+                    policy_cap_bytes: available,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 2,
+                },
+                max_queued: 2, max_queue_bytes: 1024, max_stall_ms: 1000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![spec]).unwrap(),
+        ).unwrap();
+        admission.mark_preloaded("deepseek41-mm-start", mem.wired, mem.peak, 0, 0, 0).unwrap();
+        let enqueue = |engine: &mut AdmissionEngine, lane_memory, vision_bytes| {
+            engine.enqueue_with_vision(QueueRequest {
+                model_id: "deepseek41-mm-start".into(), lane_memory, payload_bytes: 1, enqueued_at_ms: 0,
+            }, vision_bytes, 0, 0, available)
+        };
+        assert!(enqueue(&mut admission, request_memory(&image), image.vision_bytes).is_err());
+        assert!(matches!(enqueue(&mut admission, text_memory, 0).unwrap().1.as_slice(), [Action::Admit(_)]));
+        device.open(0, text.lane.open).unwrap();
+        device.close(0);
+        assert_eq!(device.vision_resident_bytes(), 0);
+
+        // A failed media open must discard the newly loaded encoder and the temporary demand.
+        Arc::make_mut(&mut image.lane.open.media[0].input).rgb = Arc::from([]);
+        assert!(device.open(0, image.lane.open).is_err());
+        assert_eq!(device.vision_resident_bytes(), 0);
+        assert_eq!(native.resident_memory(), mem);
+
+        let image = native.prepare(image_request()).unwrap();
+        device.open(0, image.lane.open).unwrap();
+        device.close(0);
+        let resident = device.vision_resident_bytes();
+        assert!(resident > 0 && resident <= native.vision_cold_bytes);
+        assert_eq!(native.resident_memory().wired, mem.wired + resident);
+        assert_eq!(native.vision_resident_bytes.load(Ordering::Acquire), resident);
+        let cached = native.prepare(image_request()).unwrap();
+        assert_eq!(cached.vision_bytes, native.vision_cold_bytes);
+        assert_eq!(device.evict_idle_vision(Duration::ZERO), resident);
+        assert_eq!(native.resident_memory(), mem);
+        device.open(0, cached.lane.open).unwrap();
+        device.close(0);
+        assert_eq!(device.vision_resident_bytes(), 0);
+        assert_eq!(native.input_modalities("deepseek41-mm-start"), vec!["text", "image"]);
+
+        let replacement = root.join("replacement");
+        std::fs::copy(&shard, &replacement).unwrap();
+        std::fs::rename(replacement, &shard).unwrap();
+        let mut miss = native.prepare(image_request()).unwrap();
+        Arc::make_mut(&mut miss.lane.open.media[0].input).sha256[0] ^= 1;
+        let error = device.open(0, miss.lane.open).unwrap_err();
+        assert!(error.to_string().contains("changed after checkpoint inspection"), "{error}");
+        assert_eq!(device.vision_resident_bytes(), 0);
+        device.open(0, native.prepare(image_request()).unwrap().lane.open).unwrap();
+        assert_eq!(device.vision_resident_bytes(), 0);
+        device.close(0);
+
     }
 
     #[test]
@@ -10490,7 +10632,7 @@ mod multimodal_tests {
     }
 
     #[test]
-    fn arbiter_device_forwards_suspend_and_resume_methods() {
+    fn arbiter_device_rejects_vision_with_a_retired_slot_and_forwards_suspend_resume() {
         use vesperforge::context_store::memory::MemoryStore;
         use vesperforge::session_cache::{CacheScope, Domain};
         use vesperforge::text::{SnapshotRecord, SNAPSHOT_BLOCK};
@@ -10502,6 +10644,9 @@ mod multimodal_tests {
         }
 
         impl Device for SpyDevice {
+            fn needs_vision_load(&self, open: &SessionOpen) -> bool {
+                !open.media.is_empty()
+            }
             fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
                 Ok(Opened::default())
             }
@@ -10654,7 +10799,39 @@ mod multimodal_tests {
             generation: 1,
             extra_resident_bytes: 0,
             extra_peak_bytes: 0,
+            vision_cold_bytes: 0,
+            vision_resident_bytes: Arc::default(),
+            wired_target: None,
+            cache_limit: None,
         };
+        let global = vesperforge::governor::WiredLimitArbiter::global();
+        let retired = global.acquire_slot(vesperforge::governor::WiredDemand::default()).unwrap();
+        global.retire_slot(retired).unwrap();
+        arbiter.slot = Some(retired);
+        arbiter.vision_cold_bytes = 1024;
+        let media_open = || SessionOpen {
+            prompt: vec![250],
+            context: Some(16),
+            mode: PrecisionMode::Exact,
+            plan: Plan::EXACT,
+            mtp: false,
+            dflash2: false,
+            stop_ids: Vec::new(),
+            snapshots: None,
+            media: vec![MediaAttachment {
+                offset: 0, first_row: 0, rows: 1,
+                input: Arc::new(DecodedImageInput {
+                    width: 1, height: 1, rgb: Arc::from([0; 3]), sha256: [0; 32],
+                    grid_thw: [1, 1, 1], rows: 1, is_video: false,
+                }),
+            }],
+            qsa_paging: QsaPagingPolicy::Disabled,
+        };
+        let error = arbiter.open(0, media_open()).unwrap_err();
+        assert!(error.is_wired_admission());
+        assert!(error.to_string().contains("unknown wired arbiter slot"));
+        assert_eq!(arbiter.vision_resident_bytes.load(Ordering::Acquire), 0);
+        arbiter.slot = None;
         assert!(arbiter.can_suspend_slot(7));
         assert!(!arbiter.can_suspend_slot(2));
         let state = arbiter
@@ -10666,6 +10843,15 @@ mod multimodal_tests {
         assert_eq!(opened.cached_tokens, SNAPSHOT_BLOCK);
         assert_eq!(arbiter.inner().suspend_calls, 1);
         assert_eq!(arbiter.inner().resume_calls, 1);
+
+        arbiter.slot = Some(retired);
+        assert_eq!(arbiter.unload().unwrap_err(), "unknown wired arbiter slot");
+        assert!(arbiter.inner.is_none());
+        assert_eq!(arbiter.vision_resident_bytes(), 0);
+        assert_eq!(arbiter.unloaded_vision_bytes(&media_open()), 0);
+        assert_eq!(arbiter.evict_idle_vision(Duration::from_secs(60)), 0);
+        assert_eq!(arbiter.evict(), 0);
+        arbiter.slot = None;
     }
 
     #[test]
