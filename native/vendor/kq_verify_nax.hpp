@@ -37,7 +37,11 @@ using namespace metal;
 
 inline half2 vf_nax_verify_qpair(uint q) {
     uint packed = (q & 0xfu) | ((q & 0xf00u) << 8);
-    return as_type<half2>(0x64006400u | packed) - half2(1024.0h);
+    return as_type<half2>(0x64006400u | packed) - half2(1032.0h);
+}
+
+inline half2 vf_nax_verify_centered_pair(uint lo, uint hi, half offset) {
+    return as_type<half2>(0x64006400u | lo | (hi << 16)) - half2(offset);
 }
 
 template <int Bits, int GroupSize>
@@ -104,6 +108,7 @@ inline constexpr auto grid_split_source = R"metal(
 
     float accum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float accum1[DUAL_ROW ? 8 : 1] = {0};
+    constexpr float q_mid = float(1u << (BITS - 1));
 
     for (uint kb = split * PART; kb < (split + 1) * PART; kb += GS) {
         #pragma unroll
@@ -144,21 +149,21 @@ inline constexpr auto grid_split_source = R"metal(
                 } else if constexpr (BITS == 8) {
                     const device uchar4* packed = reinterpret_cast<const device uchar4*>(w);
                     const uchar4 v = packed[size_t(row) * (K / 4) + k / 4];
-                    q_even = half2(half(v.x), half(v.z));
-                    q_odd = half2(half(v.y), half(v.w));
+                    q_even = vf_nax_verify_centered_pair(uint(v.x), uint(v.z), 1152.0h);
+                    q_odd = vf_nax_verify_centered_pair(uint(v.y), uint(v.w), 1152.0h);
                 } else if constexpr (BITS == 6) {
                     const device uchar* bytes = reinterpret_cast<const device uchar*>(w);
                     const device uchar* p = bytes + size_t(row) * ((K / 4) * 3) + (k / 4) * 3;
                     const uint lo = p[0], mid = p[1], hi = p[2];
-                    q_even = half2(half(lo & 63u), half(((mid >> 4) | (hi << 4)) & 63u));
-                    q_odd = half2(half(((lo >> 6) | (mid << 2)) & 63u), half(hi >> 2));
+                    q_even = vf_nax_verify_centered_pair(lo & 63u, ((mid >> 4) | (hi << 4)) & 63u, 1056.0h);
+                    q_odd = vf_nax_verify_centered_pair(((lo >> 6) | (mid << 2)) & 63u, hi >> 2, 1056.0h);
                 } else {
                     const device uchar* bytes = reinterpret_cast<const device uchar*>(w);
                     const uint upper = q & 1u;
                     const device uchar* p = bytes + size_t(row) * ((K / 8) * 5) + (k / 8) * 5 + 2 * upper;
                     const uint v = (uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16)) >> (4 * upper);
-                    q_even = half2(half(v & 31u), half((v >> 10) & 31u));
-                    q_odd = half2(half((v >> 5) & 31u), half((v >> 15) & 31u));
+                    q_even = vf_nax_verify_centered_pair(v & 31u, (v >> 10) & 31u, 1040.0h);
+                    q_odd = vf_nax_verify_centered_pair((v >> 5) & 31u, (v >> 15) & 31u, 1040.0h);
                 }
                 b[4 * r]     = q_even.x;
                 b[4 * r + 1] = q_even.y;
@@ -185,7 +190,7 @@ inline constexpr auto grid_split_source = R"metal(
                     const uint n = first_n + 16 * f + 4 * q + j;
                     const size_t affine = size_t(n) * k_groups + g;
                     const float s = float(scales[affine]);
-                    const float bi = float(biases[affine]);
+                    const float bi = fma(s, q_mid, float(biases[affine]));
                     accum[4 * f + j] += fma(s, g_acc[8 * f + j], xsum * bi);
                     if constexpr (DUAL_ROW) {
                         if (xrow1) {

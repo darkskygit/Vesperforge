@@ -547,6 +547,257 @@ void wide_row_invariance(int n, int k, vf::Quant format) {
     }
 }
 
+void centered_affine_cancellation_accuracy() {
+    constexpr vf::Quant formats[]{
+        {64, 4}, {128, 4}, {64, 5}, {64, 6}, {64, 8}, {128, 8},
+    };
+    constexpr int m = 8, n = 256, k = 2048;
+    const auto decode_bf16 = [](mx::bfloat16_t value) {
+        return std::bit_cast<float>(uint32_t(std::bit_cast<uint16_t>(value)) << 16);
+    };
+
+    for (const auto format : formats) {
+        const auto [group, bits] = format;
+        const int words = k * bits / 32;
+        const int groups = k / group;
+        const uint32_t qmax = (1u << bits) - 1u;
+        const int splits = nax::grid_splits(n, k, group);
+        const int groups_per_split = groups / splits;
+
+        std::mt19937 rng(202604u + uint32_t(group) * 17u + uint32_t(bits));
+        std::normal_distribution<float> input_dist(4.0f, 1.0f);
+
+        std::vector<float> xv(size_t(m) * k);
+        for (float& v : xv) {
+            v = input_dist(rng);
+        }
+        const auto x = array(xv.data(), {m, k}, mx::bfloat16);
+
+        // Construct symmetric zero-mean quantized weights with b = -s * q_mid and small
+        // centered codes around q_mid = 2^(bits - 1).
+        const uint32_t q_mid = 1u << (bits - 1);
+        std::uniform_int_distribution<int> delta_dist(0, 1);
+        std::uniform_real_distribution<float> scale_dist(0.01f, 0.05f);
+        std::vector<uint32_t> packed_host(size_t(n) * words, 0);
+        std::vector<float> scales_host(size_t(n) * groups);
+        std::vector<float> biases_host(size_t(n) * groups);
+        for (int col = 0; col < n; ++col) {
+            for (int g = 0; g < groups; ++g) {
+                const float s_raw = scale_dist(rng);
+                const float s_bf16 = decode_bf16(static_cast<mx::bfloat16_t>(s_raw));
+                const size_t idx = size_t(col) * groups + g;
+                scales_host[idx] = s_bf16;
+                biases_host[idx] = -s_bf16 * float(q_mid);
+                for (int t = 0; t < group; t += 2) {
+                    const uint32_t d = static_cast<uint32_t>(delta_dist(rng));
+                    const uint32_t q0 = q_mid + d;
+                    const uint32_t q1 = q_mid - d;
+                    const int i0 = g * group + t;
+                    const int i1 = i0 + 1;
+                    for (const auto [pos, code] : std::array<std::pair<int, uint32_t>, 2>{{{i0, q0}, {i1, q1}}}) {
+                        const int bit = pos * bits;
+                        const int shift = bit % 32;
+                        const size_t widx = size_t(col) * words + bit / 32;
+                        packed_host[widx] |= code << shift;
+                        if (shift + bits > 32) {
+                            packed_host[widx + 1] |= code >> (32 - shift);
+                        }
+                    }
+                }
+            }
+        }
+        const auto packed = array(packed_host.data(), {n, words}, mx::uint32);
+        const auto scales = array(scales_host.data(), {n, groups}, mx::bfloat16);
+        const auto biases = array(biases_host.data(), {n, groups}, mx::bfloat16);
+
+        auto centered_f32 = nax::detail::launch(x, packed, scales, biases, group, bits, splits, mx::float32);
+        auto centered_bf16 = nax::detail::launch(x, packed, scales, biases, group, bits, splits, mx::bfloat16);
+        mx::eval(x, packed, scales, biases, centered_f32, centered_bf16);
+
+        const auto* raw_x = x.data<mx::bfloat16_t>();
+        const auto* raw_s = scales.data<mx::bfloat16_t>();
+        const auto* raw_b = biases.data<mx::bfloat16_t>();
+        const auto* codes = packed.data<uint32_t>();
+        const auto* got_f32 = centered_f32.data<float>();
+        const auto* got_bf16 = centered_bf16.data<mx::bfloat16_t>();
+
+        for (size_t i = 0; i < xv.size(); ++i) {
+            xv[i] = decode_bf16(raw_x[i]);
+        }
+
+        double ref_norm_sq = 0.0;
+        double centered_err_sq = 0.0, uncentered_err_sq = 0.0;
+        double centered_max_abs = 0.0, uncentered_max_abs = 0.0;
+        int centered_bf16_mismatch = 0, uncentered_bf16_mismatch = 0;
+        uint64_t centered_bf16_ulp_sum = 0, uncentered_bf16_ulp_sum = 0;
+
+        std::vector<uint32_t> col_codes(k);
+        std::vector<float> col_scales(groups), col_biases(groups);
+        for (int col = 0; col < n; ++col) {
+            for (int g = 0; g < groups; ++g) {
+                const size_t idx = size_t(col) * groups + g;
+                col_scales[g] = decode_bf16(raw_s[idx]);
+                col_biases[g] = decode_bf16(raw_b[idx]);
+            }
+            for (int i = 0; i < k; ++i) {
+                const int bit = i * bits;
+                const int shift = bit % 32;
+                const size_t word = size_t(col) * words + bit / 32;
+                uint32_t code = codes[word] >> shift;
+                if (shift + bits > 32) {
+                    code |= codes[word + 1] << (32 - shift);
+                }
+                col_codes[i] = code & qmax;
+            }
+            for (int r = 0; r < m; ++r) {
+                const float* xr = xv.data() + size_t(r) * k;
+                double ref = 0.0;
+                float uncentered = 0.0f;
+                for (int sp = 0; sp < splits; ++sp) {
+                    float split_acc = 0.0f;
+                    const int g_begin = sp * groups_per_split;
+                    const int g_end = g_begin + groups_per_split;
+                    for (int g = g_begin; g < g_end; ++g) {
+                        float g_acc = 0.0f;
+                        float xsum = 0.0f;
+                        const int base = g * group;
+                        for (int t = 0; t < group; ++t) {
+                            const float xi = xr[base + t];
+                            const uint32_t q = col_codes[base + t];
+                            ref += double(xi) * (double(col_scales[g]) * double(q) + double(col_biases[g]));
+                            g_acc += xi * float(q);
+                            xsum += xi;
+                        }
+                        split_acc += std::fma(col_scales[g], g_acc, xsum * col_biases[g]);
+                    }
+                    uncentered += split_acc;
+                }
+
+                const size_t out_idx = size_t(r) * n + col;
+                const float c_f32 = got_f32[out_idx];
+                require(std::isfinite(c_f32), "centered FP32 output is non-finite");
+
+                const double c_err = std::abs(double(c_f32) - ref);
+                const double u_err = std::abs(double(uncentered) - ref);
+                ref_norm_sq += ref * ref;
+                centered_err_sq += c_err * c_err;
+                uncentered_err_sq += u_err * u_err;
+                centered_max_abs = std::max(centered_max_abs, c_err);
+                uncentered_max_abs = std::max(uncentered_max_abs, u_err);
+
+                const auto exact_bf16 = static_cast<mx::bfloat16_t>(static_cast<float>(ref));
+                const auto u_bf16 = static_cast<mx::bfloat16_t>(uncentered);
+                const auto c_bf16 = got_bf16[out_idx];
+                const uint16_t exact_bits = std::bit_cast<uint16_t>(exact_bf16);
+                const uint16_t c_bits = std::bit_cast<uint16_t>(c_bf16);
+                const uint16_t u_bits = std::bit_cast<uint16_t>(u_bf16);
+                if (c_bits != exact_bits) {
+                    ++centered_bf16_mismatch;
+                    centered_bf16_ulp_sum += static_cast<uint64_t>(std::abs(int(c_bits) - int(exact_bits)));
+                }
+                if (u_bits != exact_bits) {
+                    ++uncentered_bf16_mismatch;
+                    uncentered_bf16_ulp_sum += static_cast<uint64_t>(std::abs(int(u_bits) - int(exact_bits)));
+                }
+            }
+        }
+
+        const double c_rel_l2 = std::sqrt(centered_err_sq / ref_norm_sq);
+        const double u_rel_l2 = std::sqrt(uncentered_err_sq / ref_norm_sq);
+        const double rel_l2_gain = u_rel_l2 / c_rel_l2;
+        const double max_abs_gain = uncentered_max_abs / centered_max_abs;
+        std::printf(
+            "  centered Q%d g=%d: rel_L2 %.3e vs %.3e (%.2fx), max_abs %.3e vs %.3e (%.2fx), "
+            "bf16_diff %d vs %d (ulp %llu vs %llu)\n",
+            bits, group, c_rel_l2, u_rel_l2, rel_l2_gain, centered_max_abs, uncentered_max_abs,
+            max_abs_gain, centered_bf16_mismatch, uncentered_bf16_mismatch,
+            static_cast<unsigned long long>(centered_bf16_ulp_sum),
+            static_cast<unsigned long long>(uncentered_bf16_ulp_sum));
+
+        const std::string tag = "centered Q" + std::to_string(bits) + " g=" + std::to_string(group);
+        require(c_rel_l2 < 5e-6, tag + " FP32 rel_L2 exceeded 5e-6");
+        require(c_rel_l2 < u_rel_l2, tag + " FP32 rel_L2 did not beat uncentered baseline");
+        require(centered_max_abs < uncentered_max_abs, tag + " FP32 max_abs did not beat uncentered baseline");
+        const double min_gain = bits >= 8 ? 10.0 : (bits >= 6 ? 5.0 : 2.0);
+        require(rel_l2_gain >= min_gain, tag + " FP32 rel_L2 improvement below threshold");
+        require(max_abs_gain >= min_gain, tag + " FP32 max_abs improvement below threshold");
+        require(centered_bf16_mismatch < uncentered_bf16_mismatch &&
+                    centered_bf16_ulp_sum < uncentered_bf16_ulp_sum,
+                tag + " BF16 output did not beat uncentered baseline");
+    }
+}
+
+void centered_offset_overflow_and_zero_sum_recovery() {
+    constexpr int m = 16, n = 128, group = 64;
+    constexpr int k = 2 * group;
+    constexpr std::array<int, 4> bit_widths{4, 5, 6, 8};
+
+    // Upper half (rows 0..7) and lower half (rows 8..15, DUAL_ROW accum1) each test
+    // all-positive activations and zero-sum alternating activations.
+    std::vector<float> xv(size_t(m) * k, 1.0f);
+    for (int r = 0; r < m; ++r) {
+        const bool alternating = (r % 8) >= 4;
+        if (alternating) {
+            for (int i = 0; i < k; ++i) {
+                xv[size_t(r) * k + i] = (i & 1) == 0 ? 1.0f : -1.0f;
+            }
+        }
+    }
+    const auto x = array(xv.data(), {m, k}, mx::bfloat16);
+
+    struct ScaleCase {
+        float scale, bias;
+        const char* name;
+    };
+    const ScaleCase cases[]{
+        {0x1p122f, -0x1p122f, "2^122"},
+        {0x1p126f, -0x1p126f, "2^126"},
+    };
+
+    for (const int bits : bit_widths) {
+        const int words = k * bits / 32;
+        // Pack code=2 at index 0 of each group and code=1 elsewhere so the true sum is
+        // non-zero (2 * scale) while centered bias overflows and xsum==0 forces 0*inf=NaN.
+        std::vector<uint32_t> codes(words, 0);
+        for (int i = 0; i < k; ++i) {
+            const uint32_t code = (i % group == 0) ? 2u : 1u;
+            const int bit = i * bits;
+            const int shift = bit % 32;
+            codes[bit / 32] |= code << shift;
+            if (shift + bits > 32) {
+                codes[bit / 32 + 1] |= code >> (32 - shift);
+            }
+        }
+        const auto w = mx::broadcast_to(array(codes.data(), {1, words}, mx::uint32), {n, words});
+
+        for (const auto [scale, bias, case_name] : cases) {
+            const auto scales = mx::full({n, 2}, scale, mx::bfloat16);
+            const auto biases = mx::full({n, 2}, bias, mx::bfloat16);
+            require(nax::finite_affine(scales, biases, bits),
+                    "centered overflow test finite affine rejected");
+
+            // Exact FP64 reference per row: both all-positive and alternating x have x[g*group] == +1
+            // and fma(scale, 1, bias) == 0 on all other elements, so every row sums to 2 * scale.
+            const double ref_val = 2.0 * std::fma(double(scale), 2.0, double(bias));
+            const auto expected_f32 = mx::full({m, n}, static_cast<float>(ref_val), mx::float32);
+            const auto expected_bf16 = mx::full({m, n}, static_cast<float>(ref_val), mx::bfloat16);
+
+            for (const int splits : {1, 2}) {
+                const std::string tag = "centered overflow Q" + std::to_string(bits) +
+                                        " scale=" + case_name + " splits=" + std::to_string(splits);
+                const auto out_f32 = nax::detail::launch(x, w, scales, biases, group, bits, splits, mx::float32);
+                const auto out_bf16 = nax::detail::launch(x, w, scales, biases, group, bits, splits, mx::bfloat16);
+                same_bits(out_f32, expected_f32, tag + " FP32");
+                same_bits(out_bf16, expected_bf16, tag + " BF16");
+            }
+            const auto projected = nax::project(x, w, scales, biases, group, bits);
+            require(projected.has_value(), "centered overflow project rejected");
+            same_bits(*projected, expected_bf16,
+                      "centered overflow Q" + std::to_string(bits) + " scale=" + case_name + " project");
+        }
+    }
+}
+
 void fail_closed_geometry() {
     struct Geometry {
         int m, n, k, group, bits;
@@ -618,6 +869,8 @@ int main() {
             recover_affine_cancellation(format);
         }
         recover_cross_split_cancellation();
+        centered_affine_cancellation_accuracy();
+        centered_offset_overflow_and_zero_sum_recovery();
         fail_closed_geometry();
         std::puts("NAX verify QMV parity and routing passed");
         return 0;
