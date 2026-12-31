@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace vf::anima {
@@ -68,6 +69,16 @@ struct AnimaLoraBypasses {
     }
 
     bool empty() const { return layers.empty(); }
+};
+
+using AnimaDeferredDenseLoraMap =
+    std::unordered_map<std::string, std::vector<vf::image_proj::LoraBypass>>;
+
+struct AnimaDitLayerStream {
+    int resident_layers = 0;
+    mx::Dtype trunk_dtype = mx::bfloat16;
+    std::vector<std::vector<std::pair<std::string, Array>>> sources;
+    std::vector<AnimaDeferredDenseLoraMap> block_dense_loras;
 };
 
 struct Rope3DTable {
@@ -131,11 +142,45 @@ void normalize_anima_tensors(
 // lora_A/B and lora_down/up, defaults alpha to rank when .alpha is absent,
 // and fails closed on unknown or unsupported keys.
 void apply_lora_file(Weights& weights, const std::filesystem::path& path, float scale,
-                     LoraDomain domain, AnimaLoraBypasses* bypasses = nullptr);
+                     LoraDomain domain, AnimaLoraBypasses* bypasses = nullptr,
+                     AnimaDeferredDenseLoraMap* deferred_dense = nullptr);
 void apply_lora_tensors(Weights& weights,
                         const std::unordered_map<std::string, Array>& lora_tensors,
                         float scale, LoraDomain domain,
-                        AnimaLoraBypasses* bypasses = nullptr);
+                        AnimaLoraBypasses* bypasses = nullptr,
+                        AnimaDeferredDenseLoraMap* deferred_dense = nullptr);
+
+// Estimates pure denoise activation bytes for one Anima DiT forward pass.
+size_t anima_dit_activation_bytes(int seq_rows, const DitConfig& cfg);
+
+// Returns the target DiT resident memory budget for a given GPU working set size.
+size_t anima_dit_resident_budget_bytes(size_t working_set);
+
+// Selects how many leading DiT blocks remain resident within budget_bytes,
+// accounting for extra_resident_bytes during both prepare and denoise phases,
+// a two-block sliding window, and deferred dense LoRA FP32 merge scratch.
+// Returns std::nullopt when no feasible resident count fits within budget_bytes.
+std::optional<int> anima_dit_resident_layers(
+    const Weights& w, const DitConfig& cfg,
+    size_t activation_bytes, size_t budget_bytes,
+    const AnimaDeferredDenseLoraMap* deferred_dense = nullptr,
+    const AnimaLoraBypasses* bypasses = nullptr,
+    size_t extra_resident_bytes = 0);
+
+// Resolves the DiT resident layer count from VESPERFORGE_ANIMA_RESIDENT_LAYERS
+// when set, or from the active GPU working set otherwise. Throws when auto
+// planning finds no feasible resident layer count within budget.
+int resolve_anima_resident_layers(const Weights& w, const DitConfig& cfg,
+                                  size_t activation_bytes,
+                                  const AnimaDeferredDenseLoraMap* deferred_dense = nullptr,
+                                  const AnimaLoraBypasses* bypasses = nullptr,
+                                  size_t extra_resident_bytes = 0);
+
+// Moves streamable block weights for layers [resident_layers, cfg.num_layers) out
+// of `w` into an AnimaDitLayerStream and merges resident deferred dense LoRAs.
+AnimaDitLayerStream split_anima_streamed_layers(
+    Weights& w, const DitConfig& cfg, int resident_layers,
+    AnimaDeferredDenseLoraMap* deferred_dense = nullptr);
 
 // Exact erf GELU: 0.5 * x * (1 + erf(x / sqrt(2))).
 Array exact_gelu(const Array& x);
@@ -210,7 +255,8 @@ CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
 Array dit_forward_step(const Weights& w, const Array& latent_nchw,
                        const CrossKvCache& cross_kv, const Rope3DTable& rope,
                        float sigma, const DitConfig& cfg,
-                       const AnimaLoraBypasses* bypasses = nullptr);
+                       const AnimaLoraBypasses* bypasses = nullptr,
+                       const AnimaDitLayerStream* stream = nullptr);
 
 // Runs paired conditional and unconditional forward passes sharing timestep
 // embedding (t_lora and e_t) computation. Returns {v_cond, v_uncond}.
@@ -219,7 +265,8 @@ std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_n
                                          const CrossKvCache& uncond_kv,
                                          const Rope3DTable& rope, float sigma,
                                          const DitConfig& cfg,
-                                         const AnimaLoraBypasses* bypasses = nullptr);
+                                         const AnimaLoraBypasses* bypasses = nullptr,
+                                         const AnimaDitLayerStream* stream = nullptr);
 
 // Euler step in FP32: x_next = x + (sigma_next - sigma) * velocity.
 Array euler_step(const Array& x, const Array& velocity, float sigma, float sigma_next);

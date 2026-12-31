@@ -3263,6 +3263,823 @@ void test_anima_fused_quant_h256_0ulp_and_guards() {
     }
 }
 
+void test_anima_dit_streaming_0ulp_and_guards() {
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         ("vf_anima_stream_test_" + std::to_string(getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tmp_dir};
+
+    auto assert_throws_substr = [&](auto&& fn, const char* expected_substr, const char* label) {
+        bool caught = false;
+        std::string msg;
+        try {
+            fn();
+        } catch (const std::exception& ex) {
+            caught = true;
+            msg = ex.what();
+        }
+        check(caught && msg.find(expected_substr) != std::string::npos, label);
+    };
+
+    // Key parser strictness: 8 streamable weights only, strict decimal without leading zeros.
+    {
+        check(parse_streamable_anima_block_weight("blocks.0.self_attn.q_proj.weight", 4) == 0 &&
+                  parse_streamable_anima_block_weight("blocks.3.self_attn.k_proj.weight", 4) == 3 &&
+                  parse_streamable_anima_block_weight("blocks.1.self_attn.v_proj.weight", 4) == 1 &&
+                  parse_streamable_anima_block_weight("blocks.2.self_attn.output_proj.weight", 4) == 2 &&
+                  parse_streamable_anima_block_weight("blocks.0.cross_attn.q_proj.weight", 4) == 0 &&
+                  parse_streamable_anima_block_weight("blocks.0.cross_attn.output_proj.weight", 4) == 0 &&
+                  parse_streamable_anima_block_weight("blocks.1.mlp.layer1.weight", 4) == 1 &&
+                  parse_streamable_anima_block_weight("blocks.2.mlp.layer2.weight", 4) == 2,
+              "anima_stream_key_parser_accepts_8_block_weights");
+        check(parse_streamable_anima_block_weight("blocks.00.self_attn.q_proj.weight", 4) == -1 &&
+                  parse_streamable_anima_block_weight("blocks.01.self_attn.q_proj.weight", 4) == -1 &&
+                  parse_streamable_anima_block_weight("blocks.4.self_attn.q_proj.weight", 4) == -1 &&
+                  parse_streamable_anima_block_weight("blocks.-1.self_attn.q_proj.weight", 4) == -1 &&
+                  parse_streamable_anima_block_weight("blocks.0.adaln_modulation_self_attn.1.weight", 4) == -1 &&
+                  parse_streamable_anima_block_weight("blocks.0.cross_attn.k_proj.weight", 4) == -1 &&
+                  parse_streamable_anima_block_weight("blocks.0.cross_attn.v_proj.weight", 4) == -1 &&
+                  parse_streamable_anima_block_weight("blocks.0.self_attn.q_norm.weight", 4) == -1 &&
+                  parse_streamable_anima_block_weight("blocks.0.self_attn.q_proj.weight_scale", 4) == -1 &&
+                  parse_streamable_anima_block_weight("blocks.0.self_attn.q_proj.comfy_quant", 4) == -1 &&
+                  parse_streamable_anima_block_weight("x_embedder.proj.1.weight", 4) == -1,
+              "anima_stream_key_parser_rejects_excluded_and_malformed_keys");
+    }
+
+    auto save_eval_safetensors = [&](const std::filesystem::path& path,
+                                     std::unordered_map<std::string, Array> raw) {
+        std::vector<Array> vals;
+        vals.reserve(raw.size());
+        for (auto& [k, v] : raw) {
+            (void)k;
+            vals.push_back(v);
+        }
+        mx::eval(vals);
+        mx::save_safetensors(path.string(), raw);
+    };
+
+    // 1. BF16 streaming 0-ULP: resident=0 / partial / full, single + CFG + empty step_modulations fallback.
+    {
+        DitConfig cfg{};
+        cfg.num_layers = 3;
+        cfg.hidden_size = 256;
+        cfg.num_heads = 4;
+        cfg.head_dim = 64;
+        cfg.text_dim = 256;
+        cfg.ffn_size = 512;
+        cfg.adaln_rank = 256;
+        cfg.context_pad_len = 32;
+
+        const auto st_path = tmp_dir / "dit_bf16_3l.safetensors";
+        save_eval_safetensors(st_path, build_raw_dit_single(cfg, "net.", true, false, 8100));
+
+        const Array latent = synth_f32({1, 16, 4, 4}, 8150, 0.3f);
+        const Array pos_ctx = synth_f32({7, 256}, 8151, 0.25f);
+        const Array neg_ctx = synth_f32({4, 256}, 8152, 0.25f);
+        const auto rope = build_3d_ntk_rope(2, 2, cfg);
+        mx::eval(latent, pos_ctx, neg_ctx, rope.cos, rope.sin);
+
+        DitConfig ref_cfg{};
+        ref_cfg.context_pad_len = cfg.context_pad_len;
+        Weights w_ref = load_dit_weights(st_path, ref_cfg);
+        check(is_unevaluated_load(w_ref.get("blocks.0.self_attn.q_proj.weight")),
+              "anima_stream_bf16_load_dit_weights_produces_real_load_primitive");
+
+        const auto kv_pos = precompute_cross_kv(w_ref, pos_ctx, ref_cfg, true);
+        const auto kv_neg = precompute_cross_kv(w_ref, neg_ctx, ref_cfg, true);
+        AnimaLoraBypasses ref_bp;
+        const std::vector<float> sigmas{0.75f, 0.35f};
+        Weights w_ref_mod = vf::test::make_weights_variant(w_ref);
+        const auto mods = precompute_step_modulations(w_ref_mod, sigmas, ref_cfg, ref_bp);
+        check(mods.size() == sigmas.size(), "anima_stream_bf16_precomputed_mods_nonempty");
+
+        const Array ref_single_mod =
+            dit_forward_modulated(w_ref_mod, latent, kv_pos, rope, mods[0], ref_cfg, nullptr, nullptr);
+        const auto [ref_pair_c_mod, ref_pair_u_mod] = dit_forward_pair_modulated(
+            w_ref_mod, latent, kv_pos, kv_neg, rope, mods[0], ref_cfg, nullptr, nullptr);
+        const Array ref_single_fb =
+            dit_forward_step(w_ref, latent, kv_pos, rope, 0.75f, ref_cfg, nullptr, nullptr);
+        const auto [ref_pair_c_fb, ref_pair_u_fb] =
+            dit_forward_pair(w_ref, latent, kv_pos, kv_neg, rope, 0.75f, ref_cfg, nullptr, nullptr);
+        mx::eval(ref_single_mod, ref_pair_c_mod, ref_pair_u_mod,
+                 ref_single_fb, ref_pair_c_fb, ref_pair_u_fb);
+
+        for (int resident : {0, 1, 2, 3}) {
+            DitConfig c{};
+            c.context_pad_len = cfg.context_pad_len;
+            Weights w = load_dit_weights(st_path, c);
+            AnimaLoraBypasses bp;
+            auto [p_kv, n_kv] = precompute_cross_kv_and_release(w, bp, pos_ctx, &neg_ctx, c, true);
+            const auto stream = split_anima_streamed_layers(w, c, resident);
+
+            // Verify fallback path (no precomputed step_modulations_).
+            const Array s_fb = dit_forward_step(w, latent, p_kv, rope, 0.75f, c, nullptr, &stream);
+            const auto [pc_fb, pu_fb] =
+                dit_forward_pair(w, latent, p_kv, *n_kv, rope, 0.75f, c, nullptr, &stream);
+            mx::eval(s_fb, pc_fb, pu_fb);
+
+            // Verify precomputed modulation path.
+            const Array s_mod = dit_forward_modulated(w, latent, p_kv, rope, mods[0], c, nullptr, &stream);
+            const auto [pc_mod, pu_mod] =
+                dit_forward_pair_modulated(w, latent, p_kv, *n_kv, rope, mods[0], c, nullptr, &stream);
+            mx::eval(s_mod, pc_mod, pu_mod);
+
+            const bool ok = bit_equal_raw(s_fb, ref_single_fb) &&
+                            bit_equal_raw(pc_fb, ref_pair_c_fb) &&
+                            bit_equal_raw(pu_fb, ref_pair_u_fb) &&
+                            bit_equal_raw(s_mod, ref_single_mod) &&
+                            bit_equal_raw(pc_mod, ref_pair_c_mod) &&
+                            bit_equal_raw(pu_mod, ref_pair_u_mod);
+            const std::string label = "anima_stream_bf16_0ulp_resident_" + std::to_string(resident);
+            check(ok, label.c_str());
+        }
+    }
+
+    // 2. int8_convrot streaming 0-ULP: covers can_skip_h1(0), can_skip_h1(i+1), and all 7 sites.
+    {
+        DitConfig cfg{};
+        cfg.num_layers = 3;
+        cfg.hidden_size = 256;
+        cfg.num_heads = 4;
+        cfg.head_dim = 64;
+        cfg.text_dim = 256;
+        cfg.ffn_size = 512;
+        cfg.adaln_rank = 256;
+        cfg.context_pad_len = 32;
+
+        auto raw = build_raw_dit_single(cfg, "net.", true, false, 8200);
+        const char* block_projs[] = {
+            "self_attn.q_proj.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.v_proj.weight",
+            "self_attn.output_proj.weight",
+            "cross_attn.q_proj.weight",
+            "cross_attn.k_proj.weight",
+            "cross_attn.v_proj.weight",
+            "cross_attn.output_proj.weight",
+            "mlp.layer1.weight",
+            "mlp.layer2.weight",
+        };
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            for (const char* proj : block_projs) {
+                quantize_convrot_entry(
+                    raw, "net.blocks." + std::to_string(i) + "." + proj, (i % 2) == 1);
+            }
+        }
+        const auto st_path = tmp_dir / "dit_i8_convrot_3l.safetensors";
+        save_eval_safetensors(st_path, std::move(raw));
+
+        const Array latent = synth_f32({1, 16, 4, 4}, 8250, 0.3f);
+        const Array pos_ctx = synth_f32({6, 256}, 8251, 0.25f);
+        const Array neg_ctx = synth_f32({5, 256}, 8252, 0.25f);
+        const auto rope = build_3d_ntk_rope(2, 2, cfg);
+        mx::eval(latent, pos_ctx, neg_ctx, rope.cos, rope.sin);
+
+        DitConfig ref_cfg{};
+        ref_cfg.context_pad_len = cfg.context_pad_len;
+        Weights w_ref = load_dit_weights(st_path, ref_cfg);
+        const auto kv_pos = precompute_cross_kv(w_ref, pos_ctx, ref_cfg, true);
+        const auto kv_neg = precompute_cross_kv(w_ref, neg_ctx, ref_cfg, true);
+
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_QUANT", "1");
+        const uint64_t ref_l0 = layernorm_adaln_rotate_quantize_h256_hit_count();
+        const uint64_t ref_r0 = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count();
+        const uint64_t ref_c0 = cross_attn_cast_rotate_quantize_h256_hit_count();
+        const uint64_t ref_g0 = exact_gelu_rotate_quantize_h256_hit_count();
+        const Array ref_v = dit_forward_step(w_ref, latent, kv_pos, rope, 0.6f, ref_cfg);
+        mx::eval(ref_v);
+        const uint64_t exp_l = layernorm_adaln_rotate_quantize_h256_hit_count() - ref_l0;
+        const uint64_t exp_r = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() - ref_r0;
+        const uint64_t exp_c = cross_attn_cast_rotate_quantize_h256_hit_count() - ref_c0;
+        const uint64_t exp_g = exact_gelu_rotate_quantize_h256_hit_count() - ref_g0;
+        check(exp_l == 1ULL && exp_r == 8ULL && exp_c == 3ULL && exp_g == 3ULL,
+              "anima_stream_i8_convrot_ref_fused_hit_counts");
+
+        const auto [ref_pc, ref_pu] =
+            dit_forward_pair(w_ref, latent, kv_pos, kv_neg, rope, 0.6f, ref_cfg);
+        mx::eval(ref_pc, ref_pu);
+
+        for (int resident : {0, 1, 3}) {
+            DitConfig c{};
+            c.context_pad_len = cfg.context_pad_len;
+            Weights w = load_dit_weights(st_path, c);
+            AnimaLoraBypasses bp;
+            auto [p_kv, n_kv] = precompute_cross_kv_and_release(w, bp, pos_ctx, &neg_ctx, c, true);
+            const auto stream = split_anima_streamed_layers(w, c, resident);
+
+            const uint64_t l0 = layernorm_adaln_rotate_quantize_h256_hit_count();
+            const uint64_t r0 = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count();
+            const uint64_t c0 = cross_attn_cast_rotate_quantize_h256_hit_count();
+            const uint64_t g0 = exact_gelu_rotate_quantize_h256_hit_count();
+            const Array v = dit_forward_step(w, latent, p_kv, rope, 0.6f, c, nullptr, &stream);
+            mx::eval(v);
+            const bool hits_ok =
+                (layernorm_adaln_rotate_quantize_h256_hit_count() - l0 == exp_l) &&
+                (gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() - r0 == exp_r) &&
+                (cross_attn_cast_rotate_quantize_h256_hit_count() - c0 == exp_c) &&
+                (exact_gelu_rotate_quantize_h256_hit_count() - g0 == exp_g);
+
+            const auto [pc, pu] =
+                dit_forward_pair(w, latent, p_kv, *n_kv, rope, 0.6f, c, nullptr, &stream);
+            mx::eval(pc, pu);
+
+            const std::string label =
+                "anima_stream_i8_convrot_0ulp_and_hits_resident_" + std::to_string(resident);
+            check(hits_ok && bit_equal_raw(v, ref_v) &&
+                      bit_equal_raw(pc, ref_pc) && bit_equal_raw(pu, ref_pu),
+                  label.c_str());
+        }
+    }
+
+    // 3. LoRA streaming 0-ULP: 2-chain deferred dense LoRA order + non-block target + bypass LoRA.
+    {
+        DitConfig cfg{};
+        cfg.num_layers = 3;
+        cfg.hidden_size = 256;
+        cfg.num_heads = 4;
+        cfg.head_dim = 64;
+        cfg.text_dim = 256;
+        cfg.ffn_size = 512;
+        cfg.adaln_rank = 256;
+        cfg.context_pad_len = 32;
+
+        auto raw = build_raw_dit_single(cfg, "net.", true, false, 8300);
+        // Quantize one projection in block 0 (resident in partial) and block 2 (streamed) for bypass LoRA.
+        quantize_convrot_entry(raw, "net.blocks.0.self_attn.v_proj.weight", false);
+        quantize_convrot_entry(raw, "net.blocks.2.mlp.layer1.weight", true);
+        quantize_convrot_entry(raw, "net.blocks.1.cross_attn.k_proj.weight", false);
+        const auto st_path = tmp_dir / "dit_mixed_lora_3l.safetensors";
+        save_eval_safetensors(st_path, std::move(raw));
+
+        auto build_lora_map = [&](uint32_t seed_base, int rank) {
+            uint32_t s = seed_base;
+            std::unordered_map<std::string, Array> m;
+            auto add = [&](const std::string& target, int out_n, int in_k) {
+                m.emplace(target + ".lora_A.weight", synth_bf16({rank, in_k}, s++, 0.08f));
+                m.emplace(target + ".lora_B.weight", synth_bf16({out_n, rank}, s++, 0.08f));
+                m.emplace(target + ".alpha", Array(static_cast<float>(rank) * 0.5f, mx::float32));
+            };
+            // Streamable dense block targets (resident + streamed).
+            add("diffusion_model.blocks.0.self_attn.q_proj", 256, 256);
+            add("diffusion_model.blocks.1.self_attn.q_proj", 256, 256);
+            add("diffusion_model.blocks.1.mlp.layer2", 256, 512);
+            add("diffusion_model.blocks.2.cross_attn.output_proj", 256, 256);
+            // Non-block and cross_kv targets (must merge immediately, never deferred).
+            add("diffusion_model.x_embedder.proj.1", 256, 64);
+            add("diffusion_model.final_layer.linear", 64, 256);
+            add("diffusion_model.blocks.0.cross_attn.k_proj", 256, 256);
+            // int8_convrot bypass targets (both resident and streamed, plus cross_kv bypass).
+            add("diffusion_model.blocks.0.self_attn.v_proj", 256, 256);
+            add("diffusion_model.blocks.2.mlp.layer1", 512, 256);
+            add("diffusion_model.blocks.1.cross_attn.k_proj", 256, 256);
+            return m;
+        };
+
+        const auto lora1_path = tmp_dir / "lora_chain_1.safetensors";
+        const auto lora2_path = tmp_dir / "lora_chain_2.safetensors";
+        save_eval_safetensors(lora1_path, build_lora_map(8320, 4));
+        save_eval_safetensors(lora2_path, build_lora_map(8360, 8));
+
+        const Array latent = synth_f32({1, 16, 4, 4}, 8390, 0.3f);
+        const Array pos_ctx = synth_f32({6, 256}, 8391, 0.25f);
+        const Array neg_ctx = synth_f32({4, 256}, 8392, 0.25f);
+        const auto rope = build_3d_ntk_rope(2, 2, cfg);
+        mx::eval(latent, pos_ctx, neg_ctx, rope.cos, rope.sin);
+
+        // Eager reference (no deferred_dense).
+        DitConfig ref_cfg{};
+        ref_cfg.context_pad_len = cfg.context_pad_len;
+        Weights w_ref = load_dit_weights(st_path, ref_cfg);
+        AnimaLoraBypasses ref_bp;
+        apply_lora_file(w_ref, lora1_path, 0.8f, LoraDomain::Dit, &ref_bp, nullptr);
+        apply_lora_file(w_ref, lora2_path, 0.45f, LoraDomain::Dit, &ref_bp, nullptr);
+        const auto ref_kv_p = precompute_cross_kv(w_ref, pos_ctx, ref_cfg, true, &ref_bp);
+        const auto ref_kv_n = precompute_cross_kv(w_ref, neg_ctx, ref_cfg, true, &ref_bp);
+        const Array ref_single = dit_forward_step(w_ref, latent, ref_kv_p, rope, 0.55f, ref_cfg, &ref_bp);
+        const auto [ref_pc, ref_pu] =
+            dit_forward_pair(w_ref, latent, ref_kv_p, ref_kv_n, rope, 0.55f, ref_cfg, &ref_bp);
+        mx::eval(ref_single, ref_pc, ref_pu);
+
+        for (int resident : {0, 1, 3}) {
+            DitConfig c{};
+            c.context_pad_len = cfg.context_pad_len;
+            Weights w = load_dit_weights(st_path, c);
+            AnimaLoraBypasses bp;
+            AnimaDeferredDenseLoraMap deferred;
+            apply_lora_file(w, lora1_path, 0.8f, LoraDomain::Dit, &bp, &deferred);
+            apply_lora_file(w, lora2_path, 0.45f, LoraDomain::Dit, &bp, &deferred);
+
+            // Streamable dense block targets stayed unevaluated Load with 2-entry chain.
+            const bool deferred_ok =
+                is_unevaluated_load(w.get("blocks.1.self_attn.q_proj.weight")) &&
+                deferred.count("blocks.1.self_attn.q_proj.weight") == 1 &&
+                deferred.at("blocks.1.self_attn.q_proj.weight").size() == 2 &&
+                deferred.count("x_embedder.proj.1.weight") == 0 &&
+                deferred.count("blocks.0.cross_attn.k_proj.weight") == 0 &&
+                bp.find("blocks.0.self_attn.v_proj").size() == 2 &&
+                bp.find("blocks.2.mlp.layer1").size() == 2 &&
+                bp.find("blocks.1.cross_attn.k_proj").size() == 2;
+
+            auto [p_kv, n_kv] = precompute_cross_kv_and_release(w, bp, pos_ctx, &neg_ctx, c, true);
+            const bool cross_kv_erased =
+                !w.has("blocks.1.cross_attn.k_proj.weight") &&
+                !w.has("blocks.1.cross_attn.v_proj.weight") &&
+                !w.has("blocks.1.cross_attn.k_norm.weight") &&
+                w.validated_convrot_prefixes.count("blocks.1.cross_attn.k_proj") == 0 &&
+                bp.find("blocks.1.cross_attn.k_proj").empty();
+
+            const auto stream = split_anima_streamed_layers(w, c, resident, &deferred);
+            const bool split_ok = deferred.empty();
+
+            const Array single =
+                dit_forward_step(w, latent, p_kv, rope, 0.55f, c, &bp, &stream);
+            const auto [pc, pu] =
+                dit_forward_pair(w, latent, p_kv, *n_kv, rope, 0.55f, c, &bp, &stream);
+            mx::eval(single, pc, pu);
+
+            const std::string label =
+                "anima_stream_lora_chain_and_bypass_0ulp_resident_" + std::to_string(resident);
+            check(deferred_ok && cross_kv_erased && split_ok &&
+                      bit_equal_raw(single, ref_single) &&
+                      bit_equal_raw(pc, ref_pc) && bit_equal_raw(pu, ref_pu),
+                  label.c_str());
+        }
+    }
+
+    // 4. AnimaRun end-to-end CFG + LoRA 0-ULP + cross_kv release + final-step dit_stream_ release.
+    {
+        const SynthAnimaFixture f = create_synth_anima_fixture();
+        DirCleanup fixture_cleanup{f.dir};
+        const std::string te_s = f.text_encoder.string();
+        const std::string tf_s = f.transformer.string();
+        const std::string vae_s = f.vae.string();
+        const std::string lora_s = f.lora.string();
+        const char* lora_paths[1] = {lora_s.c_str()};
+        const float lora_scales[1] = {0.75f};
+        const std::vector<float> sigmas{1.0f, 0.6f, 0.25f, 0.0f};
+        const std::vector<ErSde3StepCoeffs> no_coeffs;
+
+        auto run_with_resident = [&](const char* env_val, bool expect_stream) -> std::vector<uint8_t> {
+            ScopedEnvVar env("VESPERFORGE_ANIMA_RESIDENT_LAYERS", env_val);
+            const VfAnimaRequest req = make_run_request(
+                f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
+                lora_paths, lora_scales, 1, sigmas, no_coeffs,
+                0, 3.5f, 32, 32, 54321ULL);
+            void* raw_run = nullptr;
+            char err[512] = {};
+            const int new_rc = vf_anima_run_new(&req, &raw_run, err, sizeof(err));
+            if (new_rc != 0 || raw_run == nullptr) {
+                std::printf("anima_stream_run_new error: %s\n", err);
+                check(false, "anima_stream_run_new_ok");
+                return {};
+            }
+            check(true, "anima_stream_run_new_ok");
+            std::unique_ptr<void, decltype(&vf_anima_run_free)> run_guard(
+                raw_run, &vf_anima_run_free);
+            void* run = run_guard.get();
+            const auto* r = static_cast<const AnimaRun*>(run);
+            VfAnimaRunStep step{};
+            bool checked_prepare = false;
+            bool checked_final_denoise = false;
+            bool step_failed = false;
+            while (!step.done) {
+                const int step_rc = vf_anima_run_step(run, &step, err, sizeof(err));
+                if (step_rc != 0) {
+                    std::printf("anima_stream_run_step error: %s\n", err);
+                    check(false, "anima_stream_run_step_ok");
+                    step_failed = true;
+                    break;
+                }
+                check(true, "anima_stream_run_step_ok");
+                if (step.stage == VF_ANIMA_STAGE_PREPARE_DIT) {
+                    checked_prepare = true;
+                    const bool weights_present = r->dit_weights().has_value();
+                    bool no_cross_kv_left = weights_present;
+                    if (weights_present) {
+                        for (const auto& [k, _] : r->dit_weights()->tensors) {
+                            if (k.find(".cross_attn.k_proj") != std::string::npos ||
+                                k.find(".cross_attn.v_proj") != std::string::npos ||
+                                k.find(".cross_attn.k_norm") != std::string::npos) {
+                                no_cross_kv_left = false;
+                            }
+                        }
+                    }
+                    const bool stream_state_ok = expect_stream
+                        ? (r->dit_stream().has_value() && r->dit_stream()->resident_layers == 0)
+                        : !r->dit_stream().has_value();
+                    check(no_cross_kv_left && stream_state_ok,
+                          expect_stream
+                              ? "anima_stream_run_prepare_dit_erased_cross_kv_and_armed_stream"
+                              : "anima_stream_run_prepare_dit_erased_cross_kv_full_resident");
+                }
+                if (step.stage == VF_ANIMA_STAGE_DENOISE_STEP &&
+                    step.step_index + 1 == step.total_steps) {
+                    checked_final_denoise = true;
+                    check(!r->dit_stream().has_value() && !r->dit_weights().has_value(),
+                          "anima_stream_run_final_denoise_releases_dit_stream_and_weights");
+                }
+            }
+            check(!step_failed && checked_prepare && checked_final_denoise,
+                  "anima_stream_run_observed_stages");
+            if (step_failed) {
+                return {};
+            }
+            uint32_t w = 0, h = 0;
+            size_t len = 0;
+            uint8_t* rgb = vf_anima_run_take_rgb8(run, &w, &h, &len, err, sizeof(err));
+            std::vector<uint8_t> out;
+            if (rgb) {
+                out.assign(rgb, rgb + len);
+                vf_anima_free_u8_buf(rgb);
+            }
+            return out;
+        };
+
+        const auto rgb_full = run_with_resident("2", false);
+        const auto rgb_stream0 = run_with_resident("0", true);
+        check(!rgb_full.empty() && rgb_full.size() == rgb_stream0.size() &&
+                  max_abs_diff_u8(rgb_full, rgb_stream0.data(), rgb_stream0.size()) == 0,
+              "anima_stream_run_e2e_cfg_lora_0_pixel_diff");
+    }
+
+    // 5. Budget curve, high-rank deferred_dense transient scratch, env & stream metadata fail-closed.
+    {
+        constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        auto pct128 = [](size_t x, size_t num, size_t den) -> size_t {
+            return static_cast<size_t>((static_cast<__uint128_t>(x) * num) / den);
+        };
+        const size_t b10 = anima_dit_resident_budget_bytes(10ULL * kGiB);
+        const size_t b12 = anima_dit_resident_budget_bytes(12ULL * kGiB);
+        const size_t b16 = anima_dit_resident_budget_bytes(16ULL * kGiB);
+        const size_t b21 = anima_dit_resident_budget_bytes(21ULL * kGiB);
+        check(anima_dit_resident_budget_bytes(0) == 0 &&
+                  anima_dit_resident_budget_bytes(8ULL * kGiB) == 6ULL * kGiB &&
+                  b10 == pct128(10ULL * kGiB, 75u, 100u) &&
+                  b12 == pct128(12ULL * kGiB, 7u, 10u) &&
+                  b16 == 12ULL * kGiB &&
+                  b21 == pct128(21ULL * kGiB, 88u, 100u) &&
+                  anima_dit_resident_budget_bytes(32ULL * kGiB) == pct128(32ULL * kGiB, 88u, 100u) &&
+                  anima_dit_resident_budget_bytes(10ULL * kGiB + 1) >= b10 &&
+                  anima_dit_resident_budget_bytes(12ULL * kGiB + 1) >= b12 &&
+                  anima_dit_resident_budget_bytes(16ULL * kGiB + 1) >= b16 &&
+                  anima_dit_resident_budget_bytes(21ULL * kGiB - 1) <= b21 &&
+                  anima_dit_resident_budget_bytes(std::numeric_limits<size_t>::max()) ==
+                      pct128(std::numeric_limits<size_t>::max(), 88u, 100u),
+              "anima_stream_budget_curve_exact_piecewise_and_no_overflow");
+
+        DitConfig cfg{};
+        cfg.num_layers = 4;
+        cfg.hidden_size = 256;
+        cfg.num_heads = 4;
+        cfg.head_dim = 64;
+        cfg.text_dim = 256;
+        cfg.ffn_size = 512;
+        cfg.adaln_rank = 256;
+
+        check(anima_dit_activation_bytes(-10, cfg) == (512ULL << 20) &&
+                  anima_dit_activation_bytes(std::numeric_limits<int>::max(), cfg) > (512ULL << 20),
+              "anima_stream_activation_bytes_saturates");
+
+        const auto st_path = tmp_dir / "dit_budget_4l.safetensors";
+        save_eval_safetensors(st_path, build_raw_dit_single(cfg, "net.", true, false, 8400));
+        DitConfig loaded_cfg{};
+        Weights w = load_dit_weights(st_path, loaded_cfg);
+
+        check(!anima_dit_resident_layers(w, loaded_cfg, 0, 0).has_value(),
+              "anima_stream_zero_budget_returns_nullopt");
+        {
+            ScopedEnvVar e_empty("VESPERFORGE_ANIMA_RESIDENT_LAYERS", "");
+            assert_throws_substr(
+                [&]() {
+                    (void)resolve_anima_resident_layers(
+                        w, loaded_cfg, std::numeric_limits<size_t>::max(), nullptr, nullptr, 0);
+                },
+                "does not fit within resident memory budget",
+                "anima_stream_resolve_infeasible_throws");
+        }
+
+        // Measure per-layer streamable bytes and non-streamable bytes.
+        size_t non_streamable = 0;
+        size_t layer_bytes = 0;
+        for (const auto& [k, t] : w.tensors) {
+            const int layer = parse_streamable_anima_block_weight(k, loaded_cfg.num_layers);
+            if (layer == 0 && t.ndim() == 2 && is_unevaluated_load(t)) {
+                layer_bytes += t.nbytes();
+            } else if (layer < 0) {
+                non_streamable += t.nbytes();
+            }
+        }
+
+        // Non-streamable (already evaluated) weights still enforce budget_bytes via std::nullopt.
+        {
+            DitConfig eval_cfg{};
+            Weights w_eval = load_dit_weights(st_path, eval_cfg);
+            std::vector<Array> all_vals;
+            all_vals.reserve(w_eval.tensors.size());
+            size_t total_eval_bytes = 0;
+            for (auto& [k, v] : w_eval.tensors) {
+                (void)k;
+                all_vals.push_back(v);
+                total_eval_bytes += v.nbytes();
+            }
+            mx::eval(all_vals);
+            check(!anima_dit_resident_layers(w_eval, eval_cfg, 0, total_eval_bytes - 1).has_value() &&
+                      anima_dit_resident_layers(w_eval, eval_cfg, 0, total_eval_bytes) ==
+                          std::optional<int>(eval_cfg.num_layers),
+                  "anima_stream_non_streamable_enforces_budget_nullopt");
+        }
+
+        // 5a. Single-layer full-resident prepare-time merge peak + extra_resident_bytes exact boundary:
+        // raw weight + raw BF16 rank-256 A/B + extra_resident_bytes fit without scratch,
+        // so only FP32 merge scratch pushes prepare_peak over budget (returns nullopt when infeasible).
+        {
+            DitConfig cfg1 = cfg;
+            cfg1.num_layers = 1;
+            const auto st1_path = tmp_dir / "dit_budget_1l.safetensors";
+            save_eval_safetensors(st1_path, build_raw_dit_single(cfg1, "net.", true, false, 8410));
+            DitConfig c1{};
+            Weights w1 = load_dit_weights(st1_path, c1);
+            size_t non_stream_1 = 0;
+            size_t layer0_bytes = 0;
+            for (const auto& [k, t] : w1.tensors) {
+                const int layer = parse_streamable_anima_block_weight(k, c1.num_layers);
+                if (layer == 0 && t.ndim() == 2 && is_unevaluated_load(t)) {
+                    layer0_bytes += t.nbytes();
+                } else {
+                    non_stream_1 += t.nbytes();
+                }
+            }
+            AnimaDeferredDenseLoraMap d1;
+            constexpr int kRank = 256;
+            Array down = synth_bf16({kRank, 256}, 8420, 0.05f);
+            Array up = synth_bf16({256, kRank}, 8421, 0.05f);
+            mx::eval(down, up);
+            const size_t raw_lora_bytes = down.nbytes() + up.nbytes();
+            const size_t down_f32 = down.size() * sizeof(float);
+            const size_t up_f32 = up.size() * sizeof(float);
+            const size_t q_base_bytes = 256u * 256u * sizeof(uint16_t);
+            const size_t q_f32_bytes = 256u * 256u * sizeof(float);
+            const size_t expected_merge_scratch =
+                down_f32 + up_f32 + 3u * q_f32_bytes + q_base_bytes;
+            d1["blocks.0.self_attn.q_proj.weight"].emplace_back(
+                std::move(down), std::move(up), 1.0f);
+
+            constexpr size_t kExtraResident = 256ULL << 20; // 256 MiB precomputed KV/mod/rope
+            const size_t raw_total = non_stream_1 + kExtraResident + layer0_bytes + raw_lora_bytes;
+            const size_t exact_prepare_peak = raw_total + expected_merge_scratch;
+            // With activation_bytes = 0, prepare_peak (raw_total + scratch) > denoise_peak (W).
+            check(!anima_dit_resident_layers(w1, c1, 0, raw_total, &d1, nullptr, kExtraResident).has_value() &&
+                      !anima_dit_resident_layers(w1, c1, 0, exact_prepare_peak - 1, &d1, nullptr, kExtraResident).has_value() &&
+                      anima_dit_resident_layers(w1, c1, 0, exact_prepare_peak, &d1, nullptr, kExtraResident) ==
+                          std::optional<int>(1),
+                  "anima_stream_single_layer_resident_prepare_peak_with_extra_resident_exact_boundary");
+
+            // When activation_bytes dominates (512 MiB), denoise_peak for full-resident r=1 excludes
+            // merged-and-cleared resident LoRA A/B: budget == W + 512 MiB fits r=1, -1B is nullopt.
+            constexpr size_t kAct512M = 512ULL << 20;
+            const size_t w_plus_extra = non_stream_1 + kExtraResident + layer0_bytes;
+            const size_t full_res_denoise_budget = w_plus_extra + kAct512M;
+            check(anima_dit_resident_layers(w1, c1, kAct512M, full_res_denoise_budget, &d1, nullptr, kExtraResident) ==
+                          std::optional<int>(1) &&
+                      !anima_dit_resident_layers(w1, c1, kAct512M, full_res_denoise_budget - 1, &d1, nullptr, kExtraResident).has_value(),
+                  "anima_stream_full_resident_denoise_excludes_cleared_resident_lora_ab");
+        }
+
+        // 5c. Unequal block sizes (S, S, 2S via int8_convrot on blocks 0..1 and BF16 on block 2):
+        // adjacent 2-block window is S + 2S = 3S (not 2 * 2S = 4S); budget 3S picks r=0, 3S-1 is nullopt.
+        {
+            DitConfig cfg3 = cfg;
+            cfg3.num_layers = 3;
+            auto raw3 = build_raw_dit_single(cfg3, "net.", true, false, 8430);
+            const char* stream_projs[] = {
+                "self_attn.q_proj.weight",
+                "self_attn.k_proj.weight",
+                "self_attn.v_proj.weight",
+                "self_attn.output_proj.weight",
+                "cross_attn.q_proj.weight",
+                "cross_attn.output_proj.weight",
+                "mlp.layer1.weight",
+                "mlp.layer2.weight",
+            };
+            for (int b = 0; b < 2; ++b) {
+                for (const char* proj : stream_projs) {
+                    quantize_convrot_entry(
+                        raw3, "net.blocks." + std::to_string(b) + "." + proj, false);
+                }
+            }
+            const auto st3_path = tmp_dir / "dit_budget_unequal_3l.safetensors";
+            save_eval_safetensors(st3_path, std::move(raw3));
+            DitConfig c3{};
+            Weights w3 = load_dit_weights(st3_path, c3);
+            size_t non_stream_3 = 0;
+            size_t s_bytes[3] = {0, 0, 0};
+            for (const auto& [k, t] : w3.tensors) {
+                const int layer = parse_streamable_anima_block_weight(k, c3.num_layers);
+                if (layer >= 0 && t.ndim() == 2 && is_unevaluated_load(t)) {
+                    s_bytes[layer] += t.nbytes();
+                } else {
+                    non_stream_3 += t.nbytes();
+                }
+            }
+            const size_t adj_window_3s = s_bytes[1] + s_bytes[2];
+            check(s_bytes[0] == s_bytes[1] && s_bytes[2] == 2u * s_bytes[0] &&
+                      anima_dit_resident_layers(w3, c3, 0, non_stream_3 + adj_window_3s) ==
+                          std::optional<int>(0) &&
+                      !anima_dit_resident_layers(w3, c3, 0, non_stream_3 + adj_window_3s - 1).has_value(),
+                  "anima_stream_unequal_block_adjacent_window_3s_exact_boundary");
+        }
+
+        // 5b. Multi-layer mixed resident/streamed exact boundary:
+        // (i) High-rank LoRA on streamed layer 3 only: distinguishes feasible r=0, feasible r=1,
+        //     and infeasible std::nullopt, with only FP32 merge scratch crossing the r=1 threshold.
+        // (ii) High-rank LoRA on resident layer 1 only + extra_resident_bytes > 0:
+        //      prepare_peak > denoise_peak governs exact r=2 vs infeasible/downgrade boundary.
+        {
+            constexpr int kHighRank = 256;
+            const size_t m1_base_bytes = 512u * 256u * sizeof(uint16_t);
+            const size_t m1_f32_bytes = 512u * 256u * sizeof(float);
+            const size_t down_f32 = static_cast<size_t>(kHighRank) * 256u * sizeof(float);
+            const size_t up_f32 = 512u * static_cast<size_t>(kHighRank) * sizeof(float);
+            const size_t expected_m1_scratch =
+                down_f32 + up_f32 + 3u * m1_f32_bytes + m1_base_bytes;
+
+            // (i) Streamed suffix FP32 merge scratch boundary (layer 3 only).
+            AnimaDeferredDenseLoraMap d_stream;
+            Array ds_down = synth_bf16({kHighRank, 256}, 8450, 0.05f);
+            Array ds_up = synth_bf16({512, kHighRank}, 8451, 0.05f);
+            mx::eval(ds_down, ds_up);
+            const size_t raw_ab = ds_down.nbytes() + ds_up.nbytes();
+            d_stream["blocks.3.mlp.layer1.weight"].emplace_back(
+                std::move(ds_down), std::move(ds_up), 1.0f);
+
+            const size_t act_bytes = 64u * 1024u;
+            const size_t raw_r1_no_scratch =
+                non_streamable + raw_ab + 1u * layer_bytes + 2u * layer_bytes + act_bytes;
+            const size_t exact_r0_denoise_peak =
+                non_streamable + raw_ab + 2u * layer_bytes + act_bytes + expected_m1_scratch;
+            const size_t exact_r1_denoise_peak = raw_r1_no_scratch + expected_m1_scratch;
+            check(!anima_dit_resident_layers(w, loaded_cfg, act_bytes, exact_r0_denoise_peak - 1, &d_stream, nullptr).has_value() &&
+                      anima_dit_resident_layers(w, loaded_cfg, act_bytes, exact_r0_denoise_peak, &d_stream, nullptr) ==
+                          std::optional<int>(0) &&
+                      !anima_dit_resident_layers(w, loaded_cfg, act_bytes, raw_r1_no_scratch, &d_stream, nullptr).has_value() &&
+                      anima_dit_resident_layers(w, loaded_cfg, act_bytes, exact_r1_denoise_peak - 1, &d_stream, nullptr) ==
+                          std::optional<int>(0) &&
+                      anima_dit_resident_layers(w, loaded_cfg, act_bytes, exact_r1_denoise_peak, &d_stream, nullptr) ==
+                          std::optional<int>(1),
+                  "anima_stream_high_rank_deferred_dense_denoise_peak_exact_boundary");
+
+            // (ii) Mixed resident-prefix prepare_peak boundary with extra_resident_bytes (layer 1 only).
+            constexpr int kPrefixRank = 384;
+            constexpr size_t kExtraRes = 256ULL << 20;
+            const size_t p_down_f32 = static_cast<size_t>(kPrefixRank) * 256u * sizeof(float);
+            const size_t p_up_f32 = 512u * static_cast<size_t>(kPrefixRank) * sizeof(float);
+            const size_t expected_prefix_scratch =
+                p_down_f32 + p_up_f32 + 3u * m1_f32_bytes + m1_base_bytes;
+            AnimaDeferredDenseLoraMap d_prefix;
+            Array dp_down = synth_bf16({kPrefixRank, 256}, 8452, 0.05f);
+            Array dp_up = synth_bf16({512, kPrefixRank}, 8453, 0.05f);
+            mx::eval(dp_down, dp_up);
+            const size_t p_raw_ab = dp_down.nbytes() + dp_up.nbytes();
+            d_prefix["blocks.1.mlp.layer1.weight"].emplace_back(
+                std::move(dp_down), std::move(dp_up), 1.0f);
+
+            const size_t r2_prepare_peak =
+                non_streamable + kExtraRes + p_raw_ab + 2u * layer_bytes + expected_prefix_scratch;
+            const size_t r2_denoise_peak =
+                non_streamable + kExtraRes + p_raw_ab + 2u * layer_bytes + 2u * layer_bytes;
+            const size_t exact_r2_mixed_peak = std::max(r2_prepare_peak, r2_denoise_peak);
+            check(r2_prepare_peak > r2_denoise_peak &&
+                      !anima_dit_resident_layers(w, loaded_cfg, 0, exact_r2_mixed_peak - 1, &d_prefix, nullptr, kExtraRes).has_value() &&
+                      anima_dit_resident_layers(w, loaded_cfg, 0, exact_r2_mixed_peak, &d_prefix, nullptr, kExtraRes) ==
+                          std::optional<int>(2),
+                  "anima_stream_mixed_resident_prefix_prepare_peak_exact_boundary");
+        }
+
+        // VESPERFORGE_ANIMA_RESIDENT_LAYERS valid & fail-closed invalid cases.
+        {
+            ScopedEnvVar e_empty("VESPERFORGE_ANIMA_RESIDENT_LAYERS", "");
+            const int auto_r = resolve_anima_resident_layers(w, loaded_cfg, 0);
+            check(auto_r >= 0 && auto_r <= loaded_cfg.num_layers,
+                  "anima_stream_env_empty_uses_auto_plan");
+        }
+        {
+            ScopedEnvVar e0("VESPERFORGE_ANIMA_RESIDENT_LAYERS", "0");
+            check(resolve_anima_resident_layers(w, loaded_cfg, 0) == 0,
+                  "anima_stream_env_valid_zero");
+        }
+        {
+            ScopedEnvVar e2("VESPERFORGE_ANIMA_RESIDENT_LAYERS", "2");
+            check(resolve_anima_resident_layers(w, loaded_cfg, 0) == 2,
+                  "anima_stream_env_valid_partial");
+        }
+        for (const char* bad_val : {"-1", " 1", "1 ", "1a", "1234567", "5"}) {
+            ScopedEnvVar eb("VESPERFORGE_ANIMA_RESIDENT_LAYERS", bad_val);
+            assert_throws_substr(
+                [&]() { (void)resolve_anima_resident_layers(w, loaded_cfg, 0); },
+                "VESPERFORGE_ANIMA_RESIDENT_LAYERS",
+                "anima_stream_env_invalid_fail_closed");
+        }
+
+        // split_anima_streamed_layers out-of-range fail-closed.
+        assert_throws_substr(
+            [&]() { (void)split_anima_streamed_layers(w, loaded_cfg, -1); },
+            "out of range",
+            "anima_stream_split_negative_fail_closed");
+        assert_throws_substr(
+            [&]() { (void)split_anima_streamed_layers(w, loaded_cfg, loaded_cfg.num_layers + 1); },
+            "out of range",
+            "anima_stream_split_exceeds_layers_fail_closed");
+
+        // Invalid AnimaDitLayerStream metadata fail-closed on forward entry.
+        const Array lat = synth_f32({1, 16, 4, 4}, 8490, 0.2f);
+        const Array ctx = synth_f32({4, 256}, 8491, 0.2f);
+        const auto kv = precompute_cross_kv(w, ctx, loaded_cfg, true);
+        const auto rope = build_3d_ntk_rope(2, 2, loaded_cfg);
+
+        AnimaDitLayerStream bad_neg;
+        bad_neg.resident_layers = -1;
+        bad_neg.sources.resize(4);
+        bad_neg.block_dense_loras.resize(4);
+        assert_throws_substr(
+            [&]() { (void)dit_forward_step(w, lat, kv, rope, 0.5f, loaded_cfg, nullptr, &bad_neg); },
+            "layer stream metadata",
+            "anima_stream_invalid_resident_neg_fail_closed");
+
+        AnimaDitLayerStream bad_sources;
+        bad_sources.resident_layers = 0;
+        bad_sources.sources.resize(2);
+        bad_sources.block_dense_loras.resize(4);
+        assert_throws_substr(
+            [&]() { (void)dit_forward_pair(w, lat, kv, kv, rope, 0.5f, loaded_cfg, nullptr, &bad_sources); },
+            "layer stream metadata",
+            "anima_stream_invalid_sources_size_fail_closed");
+
+        AnimaDitLayerStream bad_loras;
+        bad_loras.resident_layers = 0;
+        bad_loras.sources.resize(4);
+        bad_loras.block_dense_loras.resize(1);
+        assert_throws_substr(
+            [&]() { (void)dit_forward_step(w, lat, kv, rope, 0.5f, loaded_cfg, nullptr, &bad_loras); },
+            "layer stream metadata",
+            "anima_stream_invalid_loras_size_fail_closed");
+
+        // Cross-layer misplaced deferred dense LoRA, resident-layer LoRA, and duplicate source key fail closed.
+        {
+            DitConfig c_dup{};
+            Weights w_dup = load_dit_weights(st_path, c_dup);
+            auto valid_stream = split_anima_streamed_layers(w_dup, c_dup, 0);
+
+            AnimaDitLayerStream misplaced = valid_stream;
+            misplaced.block_dense_loras[0]["blocks.1.self_attn.q_proj.weight"].emplace_back(
+                synth_bf16({4, 256}, 8495, 0.05f), synth_bf16({256, 4}, 8496, 0.05f), 1.0f);
+            assert_throws_substr(
+                [&]() { (void)dit_forward_step(w_dup, lat, kv, rope, 0.5f, c_dup, nullptr, &misplaced); },
+                "missing from layer 0 sources",
+                "anima_stream_misplaced_cross_layer_lora_fail_closed");
+
+            AnimaDitLayerStream dup_src = valid_stream;
+            dup_src.sources[0].push_back(dup_src.sources[0].front());
+            assert_throws_substr(
+                [&]() { (void)dit_forward_step(w_dup, lat, kv, rope, 0.5f, c_dup, nullptr, &dup_src); },
+                "duplicate source key",
+                "anima_stream_duplicate_source_key_fail_closed");
+
+            AnimaDitLayerStream resident_lora = valid_stream;
+            resident_lora.resident_layers = 1;
+            resident_lora.block_dense_loras[0]["blocks.0.self_attn.q_proj.weight"].emplace_back(
+                synth_bf16({4, 256}, 8497, 0.05f), synth_bf16({256, 4}, 8498, 0.05f), 1.0f);
+            assert_throws_substr(
+                [&]() { (void)dit_forward_step(w_dup, lat, kv, rope, 0.5f, c_dup, nullptr, &resident_lora); },
+                "resident layer 0",
+                "anima_stream_deferred_lora_on_resident_layer_fail_closed");
+
+            // Copy block 1 source into sources[0] and move its LoRA to bucket 0 -> must fail closed.
+            AnimaDitLayerStream cross_bucket_src = valid_stream;
+            auto blk1_q = std::find_if(
+                cross_bucket_src.sources[1].begin(), cross_bucket_src.sources[1].end(),
+                [](const auto& kv_pair) { return kv_pair.first == "blocks.1.self_attn.q_proj.weight"; });
+            check(blk1_q != cross_bucket_src.sources[1].end(),
+                  "anima_stream_found_block1_q_proj_source");
+            if (blk1_q != cross_bucket_src.sources[1].end()) {
+                cross_bucket_src.sources[0].push_back(*blk1_q);
+                cross_bucket_src.block_dense_loras[0]["blocks.1.self_attn.q_proj.weight"].emplace_back(
+                    synth_bf16({4, 256}, 8499, 0.05f), synth_bf16({256, 4}, 8500, 0.05f), 1.0f);
+                assert_throws_substr(
+                    [&]() { (void)dit_forward_step(w_dup, lat, kv, rope, 0.5f, c_dup, nullptr, &cross_bucket_src); },
+                    "misplaced source key on layer 0",
+                    "anima_stream_cross_bucket_source_and_lora_fail_closed");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3286,6 +4103,7 @@ int main() {
     test_anima_fused_layernorm_adaln_0ulp_and_guards();
     test_anima_fused_exact_gelu_0ulp_and_guards();
     test_anima_fused_quant_h256_0ulp_and_guards();
+    test_anima_dit_streaming_0ulp_and_guards();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

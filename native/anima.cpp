@@ -950,7 +950,278 @@ void erase_projection(Weights& w, AnimaLoraBypasses& bypasses, const std::string
     for (const char* suffix : {".weight", ".bias", ".weight_scale", ".comfy_quant"}) {
         w.tensors.erase(prefix + suffix);
     }
+    w.validated_convrot_prefixes.erase(prefix);
     bypasses.layers.erase(prefix);
+}
+
+size_t sat_add(size_t a, size_t b) noexcept {
+    return a > std::numeric_limits<size_t>::max() - b
+        ? std::numeric_limits<size_t>::max()
+        : (a + b);
+}
+
+size_t sat_mul(size_t a, size_t b) noexcept {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    return a > std::numeric_limits<size_t>::max() / b
+        ? std::numeric_limits<size_t>::max()
+        : (a * b);
+}
+
+Array fresh_load(const Array& source) {
+    return Array(source.shape(), source.dtype(), source.primitive_ptr(), source.inputs());
+}
+
+bool is_unevaluated_load(const Array& a) {
+    return a.has_primitive() && !a.is_available() && a.inputs().empty() &&
+           std::string_view(a.primitive().name()) == "Load";
+}
+
+int parse_streamable_anima_block_weight(std::string_view key, int num_layers) {
+    if (num_layers <= 0 || !starts_with(key, "blocks.")) {
+        return -1;
+    }
+    std::string_view rest = key.substr(7);
+    const size_t dot = rest.find('.');
+    if (dot == std::string_view::npos || dot == 0 || dot > 6) {
+        return -1;
+    }
+    const std::string_view idx_sv = rest.substr(0, dot);
+    if (idx_sv.size() > 1 && idx_sv[0] == '0') {
+        return -1;
+    }
+    int layer = -1;
+    if (!parse_nonneg_int(idx_sv, layer) || layer < 0 || layer >= num_layers) {
+        return -1;
+    }
+    const std::string_view sub = rest.substr(dot + 1);
+    if (sub == "self_attn.q_proj.weight" ||
+        sub == "self_attn.k_proj.weight" ||
+        sub == "self_attn.v_proj.weight" ||
+        sub == "self_attn.output_proj.weight" ||
+        sub == "cross_attn.q_proj.weight" ||
+        sub == "cross_attn.output_proj.weight" ||
+        sub == "mlp.layer1.weight" ||
+        sub == "mlp.layer2.weight") {
+        return layer;
+    }
+    return -1;
+}
+
+Array apply_dense_lora_chain(Array base, const std::vector<vf::image_proj::LoraBypass>& entries) {
+    const mx::Dtype base_dtype = base.dtype();
+    for (const auto& entry : entries) {
+        const Array down =
+            entry.down.dtype() == mx::float32 ? entry.down : mx::astype(entry.down, mx::float32);
+        const Array up =
+            entry.up.dtype() == mx::float32 ? entry.up : mx::astype(entry.up, mx::float32);
+        const auto delta = Array(entry.coeff, mx::float32) * mx::matmul(up, down);
+        const auto sum_f32 = mx::astype(base, mx::float32) + delta;
+        base = base_dtype == mx::float32 ? sum_f32 : mx::astype(sum_f32, base_dtype);
+    }
+    return base;
+}
+
+void async_eval_weights(const Weights& w) {
+    std::vector<Array> pending;
+    pending.reserve(w.tensors.size());
+    for (const auto& [key, value] : w.tensors) {
+        (void)key;
+        if (!value.is_available()) {
+            pending.push_back(value);
+        }
+    }
+    if (!pending.empty()) {
+        vf::async_eval(std::move(pending));
+    }
+}
+
+void validate_dit_layer_stream(const AnimaDitLayerStream* stream, const DitConfig& cfg) {
+    if (stream == nullptr) {
+        return;
+    }
+    if (cfg.num_layers < 0 ||
+        stream->resident_layers < 0 ||
+        stream->resident_layers > cfg.num_layers ||
+        stream->sources.size() != static_cast<size_t>(cfg.num_layers) ||
+        stream->block_dense_loras.size() != static_cast<size_t>(cfg.num_layers)) {
+        throw std::invalid_argument(
+            "Anima DiT layer stream metadata does not match DitConfig num_layers");
+    }
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const auto idx = static_cast<size_t>(i);
+        std::set<std::string_view> source_keys;
+        for (const auto& [key, _] : stream->sources[idx]) {
+            const int key_layer = parse_streamable_anima_block_weight(key, cfg.num_layers);
+            if (key_layer != i) {
+                throw std::invalid_argument(
+                    "Anima DiT layer stream metadata has invalid or misplaced source key on layer " +
+                    std::to_string(i) + ": " + key);
+            }
+            if (!source_keys.insert(key).second) {
+                throw std::invalid_argument(
+                    "Anima DiT layer stream metadata contains duplicate source key on layer " +
+                    std::to_string(i) + ": " + key);
+            }
+        }
+        const auto& loras = stream->block_dense_loras[idx];
+        if (i < stream->resident_layers) {
+            if (!loras.empty()) {
+                throw std::invalid_argument(
+                    "Anima DiT layer stream metadata has deferred dense LoRA on resident layer " +
+                    std::to_string(i));
+            }
+            continue;
+        }
+        for (const auto& [key, entries] : loras) {
+            (void)entries;
+            if (source_keys.find(key) == source_keys.end()) {
+                throw std::invalid_argument(
+                    "Anima DiT layer stream metadata has deferred dense LoRA target missing from layer " +
+                    std::to_string(i) + " sources: " + key);
+            }
+        }
+    }
+}
+
+mx::Dtype resolve_trunk_dtype(const Weights& w, const DitConfig& cfg,
+                              const AnimaDitLayerStream* stream) {
+    if (stream != nullptr) {
+        return stream->trunk_dtype;
+    }
+    if (cfg.num_layers > 0 && w.has("blocks.0.self_attn.q_proj.weight")) {
+        return vf::image_proj::infer_activation_dtype(w.get("blocks.0.self_attn.q_proj.weight"));
+    }
+    if (w.has("x_embedder.proj.1.weight")) {
+        return vf::image_proj::infer_activation_dtype(w.get("x_embedder.proj.1.weight"));
+    }
+    return mx::bfloat16;
+}
+
+Weights materialize_anima_streamed_block(const Weights& base_w,
+                                         const AnimaDitLayerStream& stream,
+                                         int layer) {
+    const std::string prefix = "blocks." + std::to_string(layer) + ".";
+    Weights lw;
+    for (const auto& [key, value] : base_w.tensors) {
+        if (starts_with(key, prefix)) {
+            lw.tensors.emplace(key, value);
+        }
+    }
+    for (const auto& [key, value] : base_w.validated_convrot_prefixes) {
+        if (starts_with(key, prefix)) {
+            lw.validated_convrot_prefixes.emplace(key, value);
+        }
+    }
+    const auto& dense_loras = stream.block_dense_loras[static_cast<size_t>(layer)];
+    for (const auto& [key, source] : stream.sources[static_cast<size_t>(layer)]) {
+        Array loaded = fresh_load(source);
+        if (const auto it = dense_loras.find(key); it != dense_loras.end() && !it->second.empty()) {
+            loaded = apply_dense_lora_chain(std::move(loaded), it->second);
+        }
+        lw.tensors.insert_or_assign(key, std::move(loaded));
+    }
+    return lw;
+}
+
+std::pair<CrossKvCache, std::optional<CrossKvCache>> precompute_cross_kv_and_release(
+    Weights& w, AnimaLoraBypasses& bypasses,
+    const Array& pos_cond, const Array* neg_cond,
+    const DitConfig& cfg, bool use_sink) {
+    const int h = cfg.num_heads;
+    const int dh = cfg.head_dim;
+    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
+        w.get("blocks.0.cross_attn.k_proj.weight"));
+
+    auto prepare_ctx = [&](const Array& context_valid, CrossKvCache& cache) -> Array {
+        const int t_valid = context_valid.shape(0);
+        cache.valid_tokens = t_valid;
+        cache.use_sink = use_sink;
+        Array ctx = context_valid.dtype() == trunk_dtype
+            ? context_valid
+            : mx::astype(context_valid, trunk_dtype);
+        const int pad_needed = std::max(0, cfg.context_pad_len - t_valid);
+        if (use_sink) {
+            cache.pad_tokens = pad_needed;
+        } else {
+            cache.pad_tokens = 0;
+            if (pad_needed > 0) {
+                const auto zeros = mx::zeros({pad_needed, context_valid.shape(1)}, trunk_dtype);
+                ctx = mx::concatenate({ctx, zeros}, 0);
+            }
+        }
+        cache.layers.resize(static_cast<size_t>(cfg.num_layers));
+        return ctx;
+    };
+
+    CrossKvCache pos_kv;
+    const Array pos_ctx = prepare_ctx(pos_cond, pos_kv);
+    std::optional<CrossKvCache> neg_kv;
+    std::optional<Array> neg_ctx;
+    if (neg_cond != nullptr) {
+        neg_kv.emplace();
+        neg_ctx.emplace(prepare_ctx(*neg_cond, *neg_kv));
+    }
+
+    bool any_convrot = false;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        if (vf::image_proj::is_int8_convrot_layer(w, blk + ".cross_attn.k_proj") ||
+            vf::image_proj::is_int8_convrot_layer(w, blk + ".cross_attn.v_proj")) {
+            any_convrot = true;
+            break;
+        }
+    }
+    std::optional<vf::image_proj::RotatedQuantActivation> pos_ctx_qx;
+    std::optional<vf::image_proj::RotatedQuantActivation> neg_ctx_qx;
+    if (any_convrot) {
+        pos_ctx_qx = vf::image_proj::rotate_quantize_h256(pos_ctx);
+        if (neg_ctx.has_value()) {
+            neg_ctx_qx = vf::image_proj::rotate_quantize_h256(*neg_ctx);
+        }
+    }
+    const auto* pos_qx_ptr = pos_ctx_qx ? &*pos_ctx_qx : nullptr;
+    const auto* neg_qx_ptr = neg_ctx_qx ? &*neg_ctx_qx : nullptr;
+
+    const auto* bp_ptr = bypasses.empty() ? nullptr : &bypasses;
+    const int pos_t_ctx = pos_ctx.shape(0);
+    const int neg_t_ctx = neg_ctx.has_value() ? neg_ctx->shape(0) : 0;
+
+    auto project_layer = [&](const Array& ctx, const vf::image_proj::RotatedQuantActivation* qx,
+                             int t_ctx, const std::string& blk, CrossKvLayer& out) {
+        const std::string k_key = blk + ".cross_attn.k_proj";
+        const std::string v_key = blk + ".cross_attn.v_proj";
+        auto k = mx::reshape(
+            vf::image_proj::linear_auto_shared(ctx, qx, w, k_key, bypasses_for(bp_ptr, k_key)),
+            {t_ctx, h, dh});
+        k = mx::fast::rms_norm(k, w.get(blk + ".cross_attn.k_norm.weight"), cfg.norm_eps);
+        const auto v = mx::reshape(
+            vf::image_proj::linear_auto_shared(ctx, qx, w, v_key, bypasses_for(bp_ptr, v_key)),
+            {t_ctx, h, dh});
+        auto k_t = mx::transpose(mx::expand_dims(k, 0), {0, 2, 1, 3});
+        auto v_t = mx::transpose(mx::expand_dims(v, 0), {0, 2, 1, 3});
+        out.k = k_t.dtype() == mx::float32 ? std::move(k_t) : mx::astype(k_t, mx::float32);
+        out.v = v_t.dtype() == mx::float32 ? std::move(v_t) : mx::astype(v_t, mx::float32);
+    };
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        auto& pos_layer = pos_kv.layers[static_cast<size_t>(i)];
+        project_layer(pos_ctx, pos_qx_ptr, pos_t_ctx, blk, pos_layer);
+        if (neg_kv.has_value()) {
+            auto& neg_layer = neg_kv->layers[static_cast<size_t>(i)];
+            project_layer(*neg_ctx, neg_qx_ptr, neg_t_ctx, blk, neg_layer);
+            mx::eval(pos_layer.k, pos_layer.v, neg_layer.k, neg_layer.v);
+        } else {
+            mx::eval(pos_layer.k, pos_layer.v);
+        }
+        erase_projection(w, bypasses, blk + ".cross_attn.k_proj");
+        erase_projection(w, bypasses, blk + ".cross_attn.v_proj");
+        w.tensors.erase(blk + ".cross_attn.k_norm.weight");
+    }
+    mx::clear_cache();
+    return {std::move(pos_kv), std::move(neg_kv)};
 }
 
 // Computes the modulation of every denoise step and drops the timestep embedder and AdaLN
@@ -1025,15 +1296,16 @@ Array add_gated(const Array& x, const Array& gate, const Array& update) {
 Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                             const CrossKvCache& cross_kv, const Rope3DTable& rope,
                             const StepModulation& modulation, const DitConfig& cfg,
-                            const AnimaLoraBypasses* bypasses = nullptr) {
+                            const AnimaLoraBypasses* bypasses = nullptr,
+                            const AnimaDitLayerStream* stream = nullptr) {
+    validate_dit_layer_stream(stream, cfg);
     const int lat_h = latent_nchw.shape(2);
     const int lat_w = latent_nchw.shape(3);
     const int h = cfg.num_heads;
     const int dh = cfg.head_dim;
     const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
 
-    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
-        w.get("blocks.0.self_attn.q_proj.weight"));
+    const auto trunk_dtype = resolve_trunk_dtype(w, cfg, stream);
     const auto patches = patchify_latent_64(latent_nchw, cfg.patch_h, cfg.patch_w);
     const auto patches_typed = patches.dtype() == trunk_dtype ? patches : mx::astype(patches, trunk_dtype);
     Array x = vf::image_proj::linear_auto(
@@ -1050,23 +1322,35 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
         h_final = layernorm_adaln_fused(
             x, modulation.final_scale, modulation.final_shift, cfg.norm_eps, trunk_dtype);
     } else {
-        auto can_skip_h1 = [&](int layer_idx) {
+        const bool has_streamed = stream != nullptr && stream->resident_layers < cfg.num_layers;
+        const auto is_streamed = [&](int layer) {
+            return has_streamed && layer >= stream->resident_layers && layer < cfg.num_layers;
+        };
+        std::optional<Weights> streamed_block;
+        std::optional<Weights> next_block;
+        if (is_streamed(0)) {
+            streamed_block.emplace(materialize_anima_streamed_block(w, *stream, 0));
+            async_eval_weights(*streamed_block);
+        }
+
+        auto can_skip_h1 = [&](int layer_idx, const Weights& layer_w) {
             if (!anima_fused_quant_enabled()) {
                 return false;
             }
             const std::string p = "blocks." + std::to_string(layer_idx) + ".self_attn.";
-            return vf::image_proj::is_int8_convrot_layer(w, p + "q_proj") &&
-                   vf::image_proj::is_int8_convrot_layer(w, p + "k_proj") &&
-                   vf::image_proj::is_int8_convrot_layer(w, p + "v_proj") &&
+            return vf::image_proj::is_int8_convrot_layer(layer_w, p + "q_proj") &&
+                   vf::image_proj::is_int8_convrot_layer(layer_w, p + "k_proj") &&
+                   vf::image_proj::is_int8_convrot_layer(layer_w, p + "v_proj") &&
                    bypasses_for(bypasses, p + "q_proj").empty() &&
                    bypasses_for(bypasses, p + "k_proj").empty() &&
                    bypasses_for(bypasses, p + "v_proj").empty();
         };
 
+        const Weights& block0_w = streamed_block ? *streamed_block : w;
         const auto& first = modulation.blocks.front().self_attn;
         Array h1(0.0f);
         std::optional<vf::image_proj::RotatedQuantActivation> h1_qx;
-        if (can_skip_h1(0)) {
+        if (can_skip_h1(0, block0_w)) {
             h1_qx = layernorm_adaln_rotate_quantize_h256(
                 x, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
         } else {
@@ -1075,6 +1359,27 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
 
         std::vector<Array> prev_eval;
         for (int i = 0; i < cfg.num_layers; ++i) {
+            if (has_streamed) {
+                if (is_streamed(i)) {
+                    if (next_block) {
+                        streamed_block = std::move(next_block);
+                        next_block.reset();
+                    } else if (!streamed_block) {
+                        streamed_block.emplace(materialize_anima_streamed_block(w, *stream, i));
+                    }
+                } else {
+                    streamed_block.reset();
+                }
+                if (is_streamed(i + 1)) {
+                    if (!prev_eval.empty()) {
+                        mx::eval(prev_eval);
+                        prev_eval.clear();
+                    }
+                    next_block.emplace(materialize_anima_streamed_block(w, *stream, i + 1));
+                    async_eval_weights(*next_block);
+                }
+            }
+            const Weights& bw = streamed_block ? *streamed_block : w;
             const std::string blk = "blocks." + std::to_string(i);
             const auto& mod = modulation.blocks[static_cast<size_t>(i)];
 
@@ -1088,34 +1393,34 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                 Array k(0.0f);
                 Array v(0.0f);
                 if (h1_qx.has_value()) {
-                    q = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, w, q_key, trunk_dtype, {}),
+                    q = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, bw, q_key, trunk_dtype, {}),
                                     {l_img, h, dh});
-                    k = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, w, k_key, trunk_dtype, {}),
+                    k = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, bw, k_key, trunk_dtype, {}),
                                     {l_img, h, dh});
-                    v = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, w, v_key, trunk_dtype, {}),
+                    v = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, bw, v_key, trunk_dtype, {}),
                                     {l_img, h, dh});
                     h1_qx.reset();
                 } else {
                     std::optional<vf::image_proj::RotatedQuantActivation> local_h1_qx;
-                    if (vf::image_proj::is_int8_convrot_layer(w, q_key) ||
-                        vf::image_proj::is_int8_convrot_layer(w, k_key) ||
-                        vf::image_proj::is_int8_convrot_layer(w, v_key)) {
+                    if (vf::image_proj::is_int8_convrot_layer(bw, q_key) ||
+                        vf::image_proj::is_int8_convrot_layer(bw, k_key) ||
+                        vf::image_proj::is_int8_convrot_layer(bw, v_key)) {
                         local_h1_qx = vf::image_proj::rotate_quantize_h256(h1);
                     }
                     const auto* h1_qx_ptr = local_h1_qx ? &*local_h1_qx : nullptr;
                     q = mx::reshape(
-                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, q_key, bypasses_for(bypasses, q_key)),
+                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, bw, q_key, bypasses_for(bypasses, q_key)),
                         {l_img, h, dh});
                     k = mx::reshape(
-                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, k_key, bypasses_for(bypasses, k_key)),
+                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, bw, k_key, bypasses_for(bypasses, k_key)),
                         {l_img, h, dh});
                     v = mx::reshape(
-                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, v_key, bypasses_for(bypasses, v_key)),
+                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, bw, v_key, bypasses_for(bypasses, v_key)),
                         {l_img, h, dh});
                 }
 
-                const auto& q_norm_w = w.get(blk + ".self_attn.q_norm.weight");
-                const auto& k_norm_w = w.get(blk + ".self_attn.k_norm.weight");
+                const auto& q_norm_w = bw.get(blk + ".self_attn.q_norm.weight");
+                const auto& k_norm_w = bw.get(blk + ".self_attn.k_norm.weight");
                 const auto pack = [](const Array& a) {
                     return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
                 };
@@ -1141,7 +1446,7 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                     q_packed, k_packed, pack(v), scale, -1, "", std::nullopt, std::nullopt);
                 const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
                 const std::string o_key = blk + ".self_attn.output_proj";
-                sa_out = vf::image_proj::linear_auto(attn_flat, w, o_key, bypasses_for(bypasses, o_key));
+                sa_out = vf::image_proj::linear_auto(attn_flat, bw, o_key, bypasses_for(bypasses, o_key));
             }
 
             // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
@@ -1150,7 +1455,7 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                 const std::string cq_key = blk + ".cross_attn.q_proj";
                 const bool skip_h2 =
                     anima_fused_quant_enabled() &&
-                    vf::image_proj::is_int8_convrot_layer(w, cq_key) &&
+                    vf::image_proj::is_int8_convrot_layer(bw, cq_key) &&
                     bypasses_for(bypasses, cq_key).empty();
                 Array q(0.0f);
                 if (skip_h2) {
@@ -1159,7 +1464,7 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                         cfg.norm_eps, trunk_dtype);
                     x = std::move(x_after_sa);
                     sa_out = Array(0.0f);
-                    q = mx::reshape(vf::image_proj::linear_w8a8(h2_qx, w, cq_key, trunk_dtype, {}),
+                    q = mx::reshape(vf::image_proj::linear_w8a8(h2_qx, bw, cq_key, trunk_dtype, {}),
                                     {l_img, h, dh});
                 } else {
                     auto [x_after_sa, h2] = gated_residual_layernorm_adaln_fused(
@@ -1168,10 +1473,10 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                     x = std::move(x_after_sa);
                     sa_out = Array(0.0f);
                     q = mx::reshape(
-                        vf::image_proj::linear_auto(h2, w, cq_key, bypasses_for(bypasses, cq_key)),
+                        vf::image_proj::linear_auto(h2, bw, cq_key, bypasses_for(bypasses, cq_key)),
                         {l_img, h, dh});
                 }
-                const auto& cq_norm_w = w.get(blk + ".cross_attn.q_norm.weight");
+                const auto& cq_norm_w = bw.get(blk + ".cross_attn.q_norm.weight");
                 const auto& kv = cross_kv.layers[static_cast<size_t>(i)];
                 Array q32(0.0f);
                 if (anima_fused_rope_enabled() &&
@@ -1188,18 +1493,18 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                 const std::string co_key = blk + ".cross_attn.output_proj";
                 if (anima_fused_quant_enabled() &&
                     attn.dtype() != trunk_dtype &&
-                    vf::image_proj::is_int8_convrot_layer(w, co_key) &&
+                    vf::image_proj::is_int8_convrot_layer(bw, co_key) &&
                     bypasses_for(bypasses, co_key).empty()) {
                     const auto attn_flat_f32 =
                         mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
                     const auto co_qx = cross_attn_cast_rotate_quantize_h256(attn_flat_f32, trunk_dtype);
-                    ca_out = vf::image_proj::linear_w8a8(co_qx, w, co_key, trunk_dtype, {});
+                    ca_out = vf::image_proj::linear_w8a8(co_qx, bw, co_key, trunk_dtype, {});
                 } else {
                     if (attn.dtype() != trunk_dtype) {
                         attn = mx::astype(attn, trunk_dtype);
                     }
                     const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
-                    ca_out = vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key));
+                    ca_out = vf::image_proj::linear_auto(attn_flat, bw, co_key, bypasses_for(bypasses, co_key));
                 }
             }
 
@@ -1209,7 +1514,7 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                 const std::string m2_key = blk + ".mlp.layer2";
                 const bool skip_h3 =
                     anima_fused_quant_enabled() &&
-                    vf::image_proj::is_int8_convrot_layer(w, m1_key) &&
+                    vf::image_proj::is_int8_convrot_layer(bw, m1_key) &&
                     bypasses_for(bypasses, m1_key).empty();
                 Array m1_out(0.0f);
                 if (skip_h3) {
@@ -1218,31 +1523,32 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                         cfg.norm_eps, trunk_dtype);
                     x = std::move(x_after_ca);
                     ca_out = Array(0.0f);
-                    m1_out = vf::image_proj::linear_w8a8(h3_qx, w, m1_key, trunk_dtype, {});
+                    m1_out = vf::image_proj::linear_w8a8(h3_qx, bw, m1_key, trunk_dtype, {});
                 } else {
                     auto [x_after_ca, h3] = gated_residual_layernorm_adaln_fused(
                         x, mod.cross_attn.gate, ca_out, mod.mlp.scale, mod.mlp.shift,
                         cfg.norm_eps, trunk_dtype);
                     x = std::move(x_after_ca);
                     ca_out = Array(0.0f);
-                    m1_out = vf::image_proj::linear_auto(h3, w, m1_key, bypasses_for(bypasses, m1_key));
+                    m1_out = vf::image_proj::linear_auto(h3, bw, m1_key, bypasses_for(bypasses, m1_key));
                 }
                 Array ff(0.0f);
                 if (anima_fused_quant_enabled() &&
-                    vf::image_proj::is_int8_convrot_layer(w, m2_key) &&
+                    vf::image_proj::is_int8_convrot_layer(bw, m2_key) &&
                     bypasses_for(bypasses, m2_key).empty()) {
                     const auto ff_qx = exact_gelu_rotate_quantize_h256(m1_out);
                     m1_out = Array(0.0f);
-                    ff = vf::image_proj::linear_w8a8(ff_qx, w, m2_key, trunk_dtype, {});
+                    ff = vf::image_proj::linear_w8a8(ff_qx, bw, m2_key, trunk_dtype, {});
                 } else {
                     const auto ff_mid = exact_gelu(m1_out);
                     m1_out = Array(0.0f);
-                    ff = vf::image_proj::linear_auto(ff_mid, w, m2_key, bypasses_for(bypasses, m2_key));
+                    ff = vf::image_proj::linear_auto(ff_mid, bw, m2_key, bypasses_for(bypasses, m2_key));
                 }
                 if (i + 1 < cfg.num_layers) {
                     const auto& next = modulation.blocks[static_cast<size_t>(i) + 1].self_attn;
+                    const Weights& next_w = next_block ? *next_block : w;
                     std::vector<Array> cur_eval;
-                    if (can_skip_h1(i + 1)) {
+                    if (can_skip_h1(i + 1, next_w)) {
                         auto [x_next, h1_next_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
                             x, mod.mlp.gate, ff, next.scale, next.shift, cfg.norm_eps, trunk_dtype);
                         x = std::move(x_next);
@@ -1268,6 +1574,10 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                         cfg.norm_eps, trunk_dtype);
                     x = std::move(x_final);
                     h_final = std::move(h_out);
+                    if (has_streamed) {
+                        mx::eval(h_final);
+                        streamed_block.reset();
+                    }
                 }
             }
         }
@@ -1285,10 +1595,17 @@ std::pair<Array, Array> dit_forward_pair_modulated(const Weights& w, const Array
                                                    const Rope3DTable& rope,
                                                    const StepModulation& modulation,
                                                    const DitConfig& cfg,
-                                                   const AnimaLoraBypasses* bypasses = nullptr) {
-    auto v_cond = dit_forward_modulated(w, latent_nchw, cond_kv, rope, modulation, cfg, bypasses);
-    vf::async_eval(v_cond);
-    auto v_uncond = dit_forward_modulated(w, latent_nchw, uncond_kv, rope, modulation, cfg, bypasses);
+                                                   const AnimaLoraBypasses* bypasses = nullptr,
+                                                   const AnimaDitLayerStream* stream = nullptr) {
+    auto v_cond = dit_forward_modulated(
+        w, latent_nchw, cond_kv, rope, modulation, cfg, bypasses, stream);
+    if (stream != nullptr && stream->resident_layers < cfg.num_layers) {
+        mx::eval(v_cond);
+    } else {
+        vf::async_eval(v_cond);
+    }
+    auto v_uncond = dit_forward_modulated(
+        w, latent_nchw, uncond_kv, rope, modulation, cfg, bypasses, stream);
     return {std::move(v_cond), std::move(v_uncond)};
 }
 
@@ -1456,6 +1773,7 @@ public:
         pos_cond_.reset();
         neg_cond_.reset();
         latents_.reset();
+        dit_stream_.reset();
         dit_weights_.reset();
         dit_bypasses_.layers.clear();
         step_modulations_.clear();
@@ -1544,6 +1862,18 @@ public:
 
     const VfAnimaReceipt& receipt() const noexcept {
         return receipt_;
+    }
+
+    const std::optional<Weights>& dit_weights() const noexcept {
+        return dit_weights_;
+    }
+
+    const std::optional<AnimaDitLayerStream>& dit_stream() const noexcept {
+        return dit_stream_;
+    }
+
+    const AnimaLoraBypasses& dit_bypasses() const noexcept {
+        return dit_bypasses_;
     }
 
 private:
@@ -1656,23 +1986,65 @@ private:
         Weights dw = load_dit_weights(transformer_.check(), dit_cfg_);
         receipt_.dit_layers = dit_cfg_.num_layers;
         dit_bypasses_.layers.clear();
+        dit_stream_.reset();
+        AnimaDeferredDenseLoraMap deferred_dense;
         for (const auto& [lora, scale] : loras_) {
-            apply_lora_file(dw, lora.check(), scale, LoraDomain::Dit, &dit_bypasses_);
+            apply_lora_file(dw, lora.check(), scale, LoraDomain::Dit,
+                            &dit_bypasses_, &deferred_dense);
         }
         step_modulations_ = precompute_step_modulations(
             dw, std::span(sigmas_).first(num_steps_), dit_cfg_, dit_bypasses_);
-        const auto* dit_bp = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
 
         const bool use_sink = anima_sink_enabled();
-        pos_kv_.emplace(precompute_cross_kv(dw, *pos_cond_, dit_cfg_, use_sink, dit_bp));
-        if (use_cfg_) {
-            neg_kv_.emplace(precompute_cross_kv(dw, *neg_cond_, dit_cfg_, use_sink, dit_bp));
+        auto [pos_kv, neg_kv] = precompute_cross_kv_and_release(
+            dw, dit_bypasses_, *pos_cond_, use_cfg_ ? &*neg_cond_ : nullptr, dit_cfg_, use_sink);
+        pos_kv_.emplace(std::move(pos_kv));
+        if (neg_kv.has_value()) {
+            neg_kv_.emplace(std::move(*neg_kv));
+        } else {
+            neg_kv_.reset();
         }
         pos_cond_.reset();
         neg_cond_.reset();
 
-        rope_.emplace(build_3d_ntk_rope(lat_h / dit_cfg_.patch_h, lat_w / dit_cfg_.patch_w, dit_cfg_));
+        const int hp = lat_h / dit_cfg_.patch_h;
+        const int wp = lat_w / dit_cfg_.patch_w;
+        rope_.emplace(build_3d_ntk_rope(hp, wp, dit_cfg_));
         mx::eval(rope_->cos, rope_->sin);
+
+        size_t extra_resident_bytes = sat_add(rope_->cos.nbytes(), rope_->sin.nbytes());
+        auto add_kv_bytes = [&](const CrossKvCache& kv) {
+            for (const auto& layer : kv.layers) {
+                extra_resident_bytes = sat_add(
+                    extra_resident_bytes, sat_add(layer.k.nbytes(), layer.v.nbytes()));
+            }
+        };
+        add_kv_bytes(*pos_kv_);
+        if (neg_kv_.has_value()) {
+            add_kv_bytes(*neg_kv_);
+        }
+        for (const auto& sm : step_modulations_) {
+            extra_resident_bytes = sat_add(
+                extra_resident_bytes, sat_add(sm.final_scale.nbytes(), sm.final_shift.nbytes()));
+            for (const auto& bm : sm.blocks) {
+                for (const auto* triple : {&bm.self_attn, &bm.cross_attn, &bm.mlp}) {
+                    extra_resident_bytes = sat_add(
+                        extra_resident_bytes,
+                        sat_add(triple->shift.nbytes(),
+                                sat_add(triple->scale.nbytes(), triple->gate.nbytes())));
+                }
+            }
+        }
+        const size_t act_bytes = anima_dit_activation_bytes(hp * wp, dit_cfg_);
+        const auto* dit_bp = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
+        const auto* def_ptr = deferred_dense.empty() ? nullptr : &deferred_dense;
+        const int resident_layers = resolve_anima_resident_layers(
+            dw, dit_cfg_, act_bytes, def_ptr, dit_bp, extra_resident_bytes);
+        auto stream = split_anima_streamed_layers(dw, dit_cfg_, resident_layers, &deferred_dense);
+        if (stream.resident_layers < dit_cfg_.num_layers) {
+            dit_stream_.emplace(std::move(stream));
+        }
+
         transformer_.check();
         for (const auto& [lora, scale] : loras_) {
             lora.check();
@@ -1697,6 +2069,7 @@ private:
         const float sigma = sigmas_[k];
         const float sigma_next = sigmas_[k + 1];
         const auto* dit_bp = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
+        const auto* dit_stream = dit_stream_ ? &*dit_stream_ : nullptr;
 
         const auto& weights = *dit_weights_;
         const auto* modulation = step_modulations_.empty() ? nullptr : &step_modulations_[k];
@@ -1705,13 +2078,20 @@ private:
         if (use_cfg_) {
             auto [v_cond, v_uncond] = modulation
                 ? dit_forward_pair_modulated(
-                      weights, *latents_, *pos_kv_, *neg_kv_, *rope_, *modulation, dit_cfg_, dit_bp)
-                : dit_forward_pair(weights, *latents_, *pos_kv_, *neg_kv_, *rope_, sigma, dit_cfg_, dit_bp);
+                      weights, *latents_, *pos_kv_, *neg_kv_, *rope_, *modulation,
+                      dit_cfg_, dit_bp, dit_stream)
+                : dit_forward_pair(
+                      weights, *latents_, *pos_kv_, *neg_kv_, *rope_, sigma,
+                      dit_cfg_, dit_bp, dit_stream);
             vel = v_uncond + Array(cfg_scale_, mx::float32) * (v_cond - v_uncond);
         } else {
             vel = modulation
-                ? dit_forward_modulated(weights, *latents_, *pos_kv_, *rope_, *modulation, dit_cfg_, dit_bp)
-                : dit_forward_step(weights, *latents_, *pos_kv_, *rope_, sigma, dit_cfg_, dit_bp);
+                ? dit_forward_modulated(
+                      weights, *latents_, *pos_kv_, *rope_, *modulation,
+                      dit_cfg_, dit_bp, dit_stream)
+                : dit_forward_step(
+                      weights, *latents_, *pos_kv_, *rope_, sigma,
+                      dit_cfg_, dit_bp, dit_stream);
         }
 
         if (sampler_kind_ == 1) {
@@ -1747,6 +2127,8 @@ private:
 
         ++denoise_step_index_;
         if (denoise_step_index_ == num_steps_) {
+            transformer_.check();
+            dit_stream_.reset();
             dit_weights_.reset();
             dit_bypasses_.layers.clear();
             step_modulations_.clear();
@@ -1873,6 +2255,7 @@ private:
     std::optional<Array> latents_;
     DitConfig dit_cfg_{};
     std::optional<Weights> dit_weights_;
+    std::optional<AnimaDitLayerStream> dit_stream_;
     AnimaLoraBypasses dit_bypasses_;
     std::vector<StepModulation> step_modulations_;
     std::optional<CrossKvCache> pos_kv_;
@@ -2011,7 +2394,8 @@ Weights load_dit_weights(const std::filesystem::path& path, DitConfig& cfg) {
 void apply_lora_tensors(Weights& weights,
                         const std::unordered_map<std::string, Array>& lora_tensors,
                         float scale, LoraDomain domain,
-                        AnimaLoraBypasses* bypasses) {
+                        AnimaLoraBypasses* bypasses,
+                        AnimaDeferredDenseLoraMap* deferred_dense) {
     struct LoraPair {
         std::optional<Array> down;
         std::optional<Array> up;
@@ -2117,14 +2501,31 @@ void apply_lora_tensors(Weights& weights,
             continue;
         }
 
-        const Array down = down_raw.dtype() == mx::float32 ? down_raw : mx::astype(down_raw, mx::float32);
-        const Array up = up_raw.dtype() == mx::float32 ? up_raw : mx::astype(up_raw, mx::float32);
-        const auto delta = Array(coeff, mx::float32) * mx::matmul(up, down);
-        const auto sum_f32 = mx::astype(base, mx::float32) + delta;
-        // Keep llm_adapter fused weights in FP32 to match FP32 conditioner execution.
-        const auto merged = (domain == LoraDomain::LlmAdapter)
-                                ? sum_f32
-                                : mx::astype(sum_f32, base.dtype());
+        if (domain == LoraDomain::Dit &&
+            deferred_dense != nullptr &&
+            parse_streamable_anima_block_weight(canonical_key, std::numeric_limits<int>::max()) >= 0 &&
+            base.ndim() == 2 &&
+            is_unevaluated_load(base)) {
+            mx::eval(down_raw, up_raw);
+            (*deferred_dense)[canonical_key].emplace_back(
+                std::move(down_raw), std::move(up_raw), coeff);
+            continue;
+        }
+
+        Array merged(0.0f);
+        if (domain == LoraDomain::LlmAdapter) {
+            const Array down =
+                down_raw.dtype() == mx::float32 ? down_raw : mx::astype(down_raw, mx::float32);
+            const Array up =
+                up_raw.dtype() == mx::float32 ? up_raw : mx::astype(up_raw, mx::float32);
+            const auto delta = Array(coeff, mx::float32) * mx::matmul(up, down);
+            // Keep llm_adapter fused weights in FP32 to match FP32 conditioner execution.
+            merged = mx::astype(base, mx::float32) + delta;
+        } else {
+            merged = apply_dense_lora_chain(
+                std::move(base),
+                {vf::image_proj::LoraBypass(std::move(down_raw), std::move(up_raw), coeff)});
+        }
         mx::eval(merged);
         weights.tensors.insert_or_assign(canonical_key, merged);
     }
@@ -2132,10 +2533,277 @@ void apply_lora_tensors(Weights& weights,
 }
 
 void apply_lora_file(Weights& weights, const std::filesystem::path& path, float scale,
-                     LoraDomain domain, AnimaLoraBypasses* bypasses) {
+                     LoraDomain domain, AnimaLoraBypasses* bypasses,
+                     AnimaDeferredDenseLoraMap* deferred_dense) {
     auto [tensors, metadata] = vf::load_safetensors_nocache(path, "Anima LoRA");
     (void)metadata;
-    apply_lora_tensors(weights, tensors, scale, domain, bypasses);
+    apply_lora_tensors(weights, tensors, scale, domain, bypasses, deferred_dense);
+}
+
+size_t anima_dit_activation_bytes(int seq_rows, const DitConfig& cfg) {
+    const size_t rows = static_cast<size_t>(std::max(seq_rows, 0));
+    const size_t hidden = sat_mul(static_cast<size_t>(std::max(cfg.hidden_size, 0)), 10u * 2u);
+    const size_t ffn = sat_mul(static_cast<size_t>(std::max(cfg.ffn_size, 0)), 3u * 2u);
+    const size_t per_row = sat_add(hidden, ffn);
+    return sat_add(sat_mul(rows, per_row), 512ULL << 20);
+}
+
+size_t anima_dit_resident_budget_bytes(size_t working_set) {
+    if (working_set == 0) {
+        return 0;
+    }
+    constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    constexpr size_t kWs10 = 10ULL * kGiB;
+    constexpr size_t kWs12 = 12ULL * kGiB;
+    constexpr size_t kWs16 = 16ULL * kGiB;
+    constexpr size_t kWs21 = 21ULL * kGiB;
+
+    auto pct = [](size_t x, size_t num, size_t den) -> size_t {
+        return static_cast<size_t>((static_cast<__uint128_t>(x) * num) / den);
+    };
+
+    const size_t kBudget10 = pct(kWs10, 75u, 100u);
+    const size_t kBudget12 = pct(kWs12, 7u, 10u);
+    const size_t kBudget16 = pct(kWs16, 3u, 4u);
+    const size_t kBudget21 = pct(kWs21, 88u, 100u);
+
+    auto interp = [](size_t x, size_t x0, size_t x1, size_t y0, size_t y1) -> size_t {
+        const __uint128_t dx = static_cast<__uint128_t>(x - x0);
+        const __uint128_t dy = static_cast<__uint128_t>(y1 - y0);
+        const __uint128_t span = static_cast<__uint128_t>(x1 - x0);
+        return y0 + static_cast<size_t>((dx * dy) / span);
+    };
+
+    if (working_set <= kWs10) {
+        return pct(working_set, 75u, 100u);
+    }
+    if (working_set <= kWs12) {
+        return interp(working_set, kWs10, kWs12, kBudget10, kBudget12);
+    }
+    if (working_set <= kWs16) {
+        return interp(working_set, kWs12, kWs16, kBudget12, kBudget16);
+    }
+    if (working_set < kWs21) {
+        return interp(working_set, kWs16, kWs21, kBudget16, kBudget21);
+    }
+    return pct(working_set, 88u, 100u);
+}
+
+std::optional<int> anima_dit_resident_layers(
+    const Weights& w, const DitConfig& cfg,
+    size_t activation_bytes, size_t budget_bytes,
+    const AnimaDeferredDenseLoraMap* deferred_dense,
+    const AnimaLoraBypasses* bypasses,
+    size_t extra_resident_bytes) {
+    if (cfg.num_layers < 0 || budget_bytes == 0) {
+        return std::nullopt;
+    }
+    const size_t n_layers = static_cast<size_t>(cfg.num_layers);
+    size_t non_stream_bytes = 0;
+    std::vector<size_t> streamable(n_layers, 0);
+    bool any_streamable = false;
+
+    for (const auto& [key, tensor] : w.tensors) {
+        const int layer = parse_streamable_anima_block_weight(key, cfg.num_layers);
+        if (layer >= 0 && tensor.ndim() == 2 && is_unevaluated_load(tensor)) {
+            streamable[static_cast<size_t>(layer)] =
+                sat_add(streamable[static_cast<size_t>(layer)], tensor.nbytes());
+            any_streamable = true;
+        } else {
+            non_stream_bytes = sat_add(non_stream_bytes, tensor.nbytes());
+        }
+    }
+
+    size_t bypass_bytes = 0;
+    if (bypasses != nullptr) {
+        for (const auto& [prefix, list] : bypasses->layers) {
+            (void)prefix;
+            for (const auto& entry : list) {
+                bypass_bytes = sat_add(
+                    bypass_bytes, sat_add(entry.down.nbytes(), entry.up.nbytes()));
+            }
+        }
+    }
+
+    size_t all_deferred_dense_bytes = 0;
+    size_t non_stream_merge_scratch = 0;
+    std::vector<size_t> stream_layer_deferred_bytes(n_layers, 0);
+    std::vector<size_t> resident_layer_merge_scratch(n_layers, 0);
+    std::vector<size_t> stream_block_merge_scratch(n_layers, 0);
+    if (deferred_dense != nullptr) {
+        for (const auto& [key, list] : *deferred_dense) {
+            size_t key_raw_bytes = 0;
+            for (const auto& entry : list) {
+                key_raw_bytes = sat_add(
+                    key_raw_bytes, sat_add(entry.down.nbytes(), entry.up.nbytes()));
+            }
+            all_deferred_dense_bytes = sat_add(all_deferred_dense_bytes, key_raw_bytes);
+            if (list.empty() || !w.has(key)) {
+                continue;
+            }
+            const auto& base_tensor = w.get(key);
+            const size_t weight_f32 = sat_mul(base_tensor.size(), sizeof(float));
+            const size_t weight_merge_scratch = sat_add(sat_mul(weight_f32, 3u), base_tensor.nbytes());
+            size_t max_entry_scratch = 0;
+            for (const auto& entry : list) {
+                const size_t down_f32 = entry.down.dtype() == mx::float32
+                    ? 0
+                    : sat_mul(entry.down.size(), sizeof(float));
+                const size_t up_f32 = entry.up.dtype() == mx::float32
+                    ? 0
+                    : sat_mul(entry.up.size(), sizeof(float));
+                const size_t entry_scratch = sat_add(sat_add(down_f32, up_f32), weight_merge_scratch);
+                max_entry_scratch = std::max(max_entry_scratch, entry_scratch);
+            }
+            const int layer = parse_streamable_anima_block_weight(key, cfg.num_layers);
+            if (layer >= 0 && base_tensor.ndim() == 2 && is_unevaluated_load(base_tensor)) {
+                const auto idx = static_cast<size_t>(layer);
+                stream_layer_deferred_bytes[idx] =
+                    sat_add(stream_layer_deferred_bytes[idx], key_raw_bytes);
+                resident_layer_merge_scratch[idx] =
+                    std::max(resident_layer_merge_scratch[idx], max_entry_scratch);
+                stream_block_merge_scratch[idx] =
+                    sat_add(stream_block_merge_scratch[idx], max_entry_scratch);
+            } else {
+                non_stream_merge_scratch = std::max(non_stream_merge_scratch, max_entry_scratch);
+            }
+        }
+    }
+
+    const size_t common_base = sat_add(
+        sat_add(non_stream_bytes, extra_resident_bytes),
+        bypass_bytes);
+
+    if (!any_streamable) {
+        const size_t prepare_peak = sat_add(
+            sat_add(common_base, all_deferred_dense_bytes),
+            non_stream_merge_scratch);
+        const size_t denoise_peak = sat_add(common_base, activation_bytes);
+        if (std::max(prepare_peak, denoise_peak) <= budget_bytes) {
+            return cfg.num_layers;
+        }
+        return std::nullopt;
+    }
+
+    std::vector<size_t> prefix_streamable(n_layers + 1, 0);
+    std::vector<size_t> prefix_merge_scratch(n_layers + 1, non_stream_merge_scratch);
+    for (size_t i = 0; i < n_layers; ++i) {
+        prefix_streamable[i + 1] = sat_add(prefix_streamable[i], streamable[i]);
+        prefix_merge_scratch[i + 1] =
+            std::max(prefix_merge_scratch[i], resident_layer_merge_scratch[i]);
+    }
+
+    size_t suffix_window = 0;
+    size_t suffix_deferred_bytes = 0;
+    size_t suffix_max_merge_scratch = 0;
+    for (int r = cfg.num_layers; r >= 0; --r) {
+        const auto ur = static_cast<size_t>(r);
+        if (r < cfg.num_layers) {
+            if (r + 1 == cfg.num_layers) {
+                suffix_window = streamable[ur];
+            } else {
+                suffix_window = std::max(
+                    suffix_window, sat_add(streamable[ur], streamable[ur + 1]));
+            }
+            suffix_deferred_bytes =
+                sat_add(suffix_deferred_bytes, stream_layer_deferred_bytes[ur]);
+            suffix_max_merge_scratch =
+                std::max(suffix_max_merge_scratch, stream_block_merge_scratch[ur]);
+        }
+        const size_t resident_prefix = sat_add(common_base, prefix_streamable[ur]);
+        const size_t prepare_peak = sat_add(
+            sat_add(resident_prefix, all_deferred_dense_bytes),
+            prefix_merge_scratch[ur]);
+        const size_t denoise_peak = sat_add(
+            sat_add(resident_prefix, suffix_window),
+            sat_add(suffix_deferred_bytes, sat_add(activation_bytes, suffix_max_merge_scratch)));
+        if (std::max(prepare_peak, denoise_peak) <= budget_bytes) {
+            return r;
+        }
+    }
+    return std::nullopt;
+}
+
+int resolve_anima_resident_layers(const Weights& w, const DitConfig& cfg,
+                                  size_t activation_bytes,
+                                  const AnimaDeferredDenseLoraMap* deferred_dense,
+                                  const AnimaLoraBypasses* bypasses,
+                                  size_t extra_resident_bytes) {
+    // Set VESPERFORGE_ANIMA_RESIDENT_LAYERS=0..num_layers for A/B runs.
+    if (const char* forced = std::getenv("VESPERFORGE_ANIMA_RESIDENT_LAYERS");
+        forced != nullptr && forced[0] != '\0') {
+        const std::string_view sv(forced);
+        int value = -1;
+        if (sv.size() > 6 || !parse_nonneg_int(sv, value) || value < 0 || value > cfg.num_layers) {
+            throw std::invalid_argument(
+                "VESPERFORGE_ANIMA_RESIDENT_LAYERS must be an integer from 0 to " +
+                std::to_string(cfg.num_layers) + ", got '" + std::string(sv) + "'");
+        }
+        return value;
+    }
+    const size_t working_set = static_cast<size_t>(vf::gpu_working_set_bytes());
+    if (working_set == 0) {
+        return cfg.num_layers;
+    }
+    const size_t budget = anima_dit_resident_budget_bytes(working_set);
+    const auto planned = anima_dit_resident_layers(
+        w, cfg, activation_bytes, budget, deferred_dense, bypasses, extra_resident_bytes);
+    if (!planned.has_value()) {
+        throw std::runtime_error(
+            "Anima DiT does not fit within resident memory budget (" +
+            std::to_string(budget) + " bytes) even with all blocks streamed");
+    }
+    return *planned;
+}
+
+AnimaDitLayerStream split_anima_streamed_layers(
+    Weights& w, const DitConfig& cfg, int resident_layers,
+    AnimaDeferredDenseLoraMap* deferred_dense) {
+    if (cfg.num_layers < 0 || resident_layers < 0 || resident_layers > cfg.num_layers) {
+        throw std::invalid_argument("Anima resident DiT layer count out of range");
+    }
+    AnimaDitLayerStream stream;
+    stream.resident_layers = resident_layers;
+    stream.trunk_dtype = resolve_trunk_dtype(w, cfg, nullptr);
+    stream.sources.resize(static_cast<size_t>(cfg.num_layers));
+    stream.block_dense_loras.resize(static_cast<size_t>(cfg.num_layers));
+
+    for (auto it = w.tensors.begin(); it != w.tensors.end();) {
+        const int layer = parse_streamable_anima_block_weight(it->first, cfg.num_layers);
+        if (layer >= resident_layers && layer < cfg.num_layers &&
+            it->second.ndim() == 2 && is_unevaluated_load(it->second)) {
+            stream.sources[static_cast<size_t>(layer)].emplace_back(
+                it->first, std::move(it->second));
+            it = w.tensors.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto& layer_sources : stream.sources) {
+        std::sort(layer_sources.begin(), layer_sources.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+
+    if (deferred_dense != nullptr) {
+        for (auto& [key, entries] : *deferred_dense) {
+            if (entries.empty()) {
+                continue;
+            }
+            const int layer = parse_streamable_anima_block_weight(key, cfg.num_layers);
+            if (layer >= resident_layers && layer < cfg.num_layers && !w.has(key)) {
+                stream.block_dense_loras[static_cast<size_t>(layer)].emplace(
+                    key, std::move(entries));
+            } else if (w.has(key)) {
+                Array merged = apply_dense_lora_chain(w.get(key), entries);
+                mx::eval(merged);
+                w.tensors.insert_or_assign(key, std::move(merged));
+            }
+        }
+        deferred_dense->clear();
+    }
+
+    mx::clear_cache();
+    return stream;
 }
 
 const std::string& anima_exact_gelu_erf_header() {
@@ -3707,12 +4375,14 @@ CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
 Array dit_forward_step(const Weights& w, const Array& latent_nchw,
                        const CrossKvCache& cross_kv, const Rope3DTable& rope,
                        float sigma, const DitConfig& cfg,
-                       const AnimaLoraBypasses* bypasses) {
-    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
-        w.get("blocks.0.self_attn.q_proj.weight"));
+                       const AnimaLoraBypasses* bypasses,
+                       const AnimaDitLayerStream* stream) {
+    validate_dit_layer_stream(stream, cfg);
+    const auto trunk_dtype = resolve_trunk_dtype(w, cfg, stream);
     const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype, bypasses);
     return dit_forward_modulated(w, latent_nchw, cross_kv, rope,
-                                 compute_step_modulation(w, tc, cfg, bypasses), cfg, bypasses);
+                                 compute_step_modulation(w, tc, cfg, bypasses),
+                                 cfg, bypasses, stream);
 }
 
 std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_nchw,
@@ -3720,12 +4390,14 @@ std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_n
                                          const CrossKvCache& uncond_kv,
                                          const Rope3DTable& rope, float sigma,
                                          const DitConfig& cfg,
-                                         const AnimaLoraBypasses* bypasses) {
-    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
-        w.get("blocks.0.self_attn.q_proj.weight"));
+                                         const AnimaLoraBypasses* bypasses,
+                                         const AnimaDitLayerStream* stream) {
+    validate_dit_layer_stream(stream, cfg);
+    const auto trunk_dtype = resolve_trunk_dtype(w, cfg, stream);
     const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype, bypasses);
     return dit_forward_pair_modulated(w, latent_nchw, cond_kv, uncond_kv, rope,
-                                      compute_step_modulation(w, tc, cfg, bypasses), cfg, bypasses);
+                                      compute_step_modulation(w, tc, cfg, bypasses),
+                                      cfg, bypasses, stream);
 }
 
 Array euler_step(const Array& x, const Array& velocity, float sigma, float sigma_next) {
