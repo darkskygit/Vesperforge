@@ -1009,6 +1009,19 @@ fn lane_plan(
     Ok((plan_for_batch_lane(plan, use_external_draft), use_external_draft))
 }
 
+fn apply_default_glm_sparse_nax(
+    plan: Plan,
+    mode: PrecisionMode,
+    use_external_draft: bool,
+    default_glm_sparse_nax: bool,
+) -> Plan {
+    if mode != PrecisionMode::Exact && !use_external_draft && default_glm_sparse_nax {
+        plan | Plan::C_GLM_SPARSE_NAX
+    } else {
+        plan
+    }
+}
+
 pub(crate) fn check_batch_mtp_file(
     kind: precision::ModelKind,
     plan: Plan,
@@ -1185,6 +1198,12 @@ fn admit<'model>(
         || model.has_qwen27_dflash2_nax_qmv(),
         || model.has_nax_sdpa(),
     )?;
+    let plan = apply_default_glm_sparse_nax(
+        plan,
+        mode,
+        use_external_draft,
+        model.default_glm_sparse_nax(),
+    );
     let mut session = model
         .session(context)
         .map_err(|err| ("context_limit", err.to_string()))?;
@@ -4825,6 +4844,7 @@ mod tests {
         for (kind, plan, external_draft, expected) in [
             (Bailing, Plan::C_BAILING_PREFILL, false, true),
             (Ernie55, Plan::C_ERNIE55_PREFILL, false, true),
+            (Glm53, Plan::EXACT, false, true),
             (Glm53, Plan::C_GLM_SPARSE_NAX, false, true),
             (Inkling2, Plan::EXACT, false, true),
             (Bailing, Plan::C_VERIFY_NAX_QMV, false, false),
@@ -4868,6 +4888,58 @@ mod tests {
             err.to_string(),
             "--glm-sparse-nax cannot be combined with --precision exact"
         );
+    }
+
+    #[test]
+    fn batch_glm53_auto_and_fast_resolve_to_exact_without_candidate_override() {
+        if precision::candidate_plan_override() != Ok(None) {
+            return;
+        }
+        for mode in [PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::Exact] {
+            for context in [(8_192, 128), (65_536, 128), (262_144, 128)] {
+                for width in 1..=4 {
+                    for special in [false, true] {
+                        let (base, external_draft) = lane_plan(
+                            precision::ModelKind::Glm53,
+                            mode,
+                            context,
+                            width,
+                            special,
+                            false,
+                            true,
+                            false,
+                            || true,
+                            || false,
+                            || true,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            (base, external_draft),
+                            (Plan::EXACT, false),
+                            "mode {mode:?} context {context:?} width {width} special {special}"
+                        );
+                        assert_eq!(
+                            apply_default_glm_sparse_nax(base, mode, external_draft, false),
+                            Plan::EXACT
+                        );
+                        let opted = apply_default_glm_sparse_nax(base, mode, external_draft, true);
+                        let expected = if mode == PrecisionMode::Exact {
+                            Plan::EXACT
+                        } else {
+                            Plan::C_GLM_SPARSE_NAX
+                        };
+                        assert_eq!(
+                            opted, expected,
+                            "opt-in mode {mode:?} context {context:?} width {width} special {special}"
+                        );
+                        assert_eq!(
+                            apply_default_glm_sparse_nax(base, mode, true, true),
+                            Plan::EXACT
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

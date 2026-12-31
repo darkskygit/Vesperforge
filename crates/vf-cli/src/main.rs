@@ -65,8 +65,9 @@ Options:
       --raw              Encode the prompt without applying a chat template
       --hide-thinking    Hide reasoning tokens on stdout in --prompt runs
   -q, --quiet            Suppress non-error status and note lines on stderr
-      --glm-sparse-nax   Force GLM long indexed NAX prefill on (overrides VESPERFORGE_GLM_SPARSE_NAX=0
-                         and --precision exact, enabled automatically for GLM under auto/fast with 1024/2048 chunks)
+      --glm-sparse-nax   Enable GLM long indexed NAX prefill on non-exact runs (overrides
+                         VESPERFORGE_GLM_SPARSE_NAX=0, requires 1024 or 2048 chunk, cannot be
+                         combined with --precision exact)
       --wired-gib N      Process-local Metal wired limit in GiB
       --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
       --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
@@ -1572,8 +1573,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         return Ok(());
     }
 
-    // Under `auto` and `fast`, GLM defaults to long indexed NAX prefill, a host-admitted wired
-    // budget and a 2 GiB MLX cache; explicit flags and `--precision exact` keep their meaning.
+    // Under `auto` and `fast`, GLM defaults to a host-admitted wired budget and a 2 GiB MLX
+    // cache. Explicit flags and `--precision exact` keep their meaning.
 
     let requested_temp = options.temperature.unwrap_or(0.0);
     let top_p = options.top_p.unwrap_or(1.0);
@@ -1821,6 +1822,13 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     };
     let plan = normalize_prompt_plan(plan, model.kind(), loaded_dflash2.is_some(), non_greedy,
         explicit_bits, || model.has_qwen27_dflash2_nax_qmv(), || model.has_nax_sdpa())?;
+    let plan = apply_default_glm_sparse_nax(
+        plan,
+        options.precision,
+        multimodal.is_some(),
+        loaded_dflash2.is_some(),
+        model.default_glm_sparse_nax(),
+    );
     session.set_precision_mode(options.precision);
     session.set_scheduled_plan(plan)?;
     let plan = session.plan();
@@ -3164,6 +3172,20 @@ fn normalize_prompt_plan(
     Ok(plan)
 }
 
+fn apply_default_glm_sparse_nax(
+    plan: Plan,
+    mode: PrecisionMode,
+    has_media: bool,
+    has_dflash2: bool,
+    default_glm_sparse_nax: bool,
+) -> Plan {
+    if mode != PrecisionMode::Exact && !has_media && !has_dflash2 && default_glm_sparse_nax {
+        plan | Plan::C_GLM_SPARSE_NAX
+    } else {
+        plan
+    }
+}
+
 fn prompt_mtp_for_plan(mtp: MtpMode, plan: Plan, kind: precision::ModelKind) -> MtpMode {
     if mtp != MtpMode::Off && !plan.for_decode_width(1).allows_mtp(kind) {
         MtpMode::Off
@@ -3200,6 +3222,17 @@ fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
         let resolved = precision::try_resolve_for_draft(PrecisionMode::Auto, Qwen27, 8192, 1, true).unwrap();
         assert_eq!(resolved, Plan::DFLASH2_NAX_VERIFY);
         assert_eq!(normalize_prompt_plan(resolved, Qwen27, true, false, Plan::EXACT, || true, || true), Ok(resolved));
+        for mode in [PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::Exact] {
+            let base = precision::try_resolve_for_draft(mode, Glm53, 8192, 1, false).unwrap();
+            assert_eq!(base, Plan::EXACT);
+            assert_eq!(apply_default_glm_sparse_nax(base, mode, false, false, false), Plan::EXACT);
+            let opted = apply_default_glm_sparse_nax(base, mode, false, false, true);
+            let expected = if mode == PrecisionMode::Exact { Plan::EXACT } else { Plan::C_GLM_SPARSE_NAX };
+            assert_eq!(opted, expected);
+            assert_eq!(apply_default_glm_sparse_nax(base, mode, true, false, true), Plan::EXACT);
+            assert_eq!(apply_default_glm_sparse_nax(base, mode, false, true, true), Plan::EXACT);
+            assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, opted, Glm53), MtpMode::Draft);
+        }
     }
     // Unset candidate and candidate=0 resolve and admit identically through the real chain.
     for raw in [None, Some("0")] {

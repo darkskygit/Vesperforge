@@ -95,10 +95,11 @@ Results are JSON lines in completion order. A failed line has `"status": "error"
 While an `exact` request is active, new `auto` requests also run exact. Section 4 of the
 [architecture guide](architecture.md) describes the certified paths.
 
-`--glm-sparse-nax` forces GLM long indexed NAX prefill on (including under `--precision exact` or when
-`VESPERFORGE_GLM_SPARSE_NAX=0`). Without the flag, `VESPERFORGE_GLM_SPARSE_NAX=0|1` overrides the policy default, and
-the load policy turns it on automatically for GLM checkpoints under `--precision auto` and `fast` when the prefill
-chunk is 1024 or 2048.
+Under `--precision auto` and `fast`, GLM defaults to `Plan::EXACT`. Pass `--glm-sparse-nax`, set
+`VESPERFORGE_GLM_SPARSE_NAX=1`, or set `VESPERFORGE_CANDIDATE_PLAN=C_GLM_SPARSE_NAX` (or `0x10`) to enable
+`C_GLM_SPARSE_NAX` on non-exact runs. `--glm-sparse-nax` overrides `VESPERFORGE_GLM_SPARSE_NAX=0`, requires a 1024 or
+2048 prefill chunk, and cannot be combined with `--precision exact`. Per-request `"precision": "exact"` stays on
+`Plan::EXACT`.
 
 `--sentinel` watches batch requests for invalid numbers, repeated tokens and broken output contracts. `shadow`
 (default) only counts them. `active` can replay a request once with exact kernels if nothing was streamed yet, and

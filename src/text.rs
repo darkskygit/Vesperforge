@@ -1668,6 +1668,11 @@ impl TextModel {
             && crate::session_cache::is_nax_available()
     }
 
+    /// Check whether this model opted into `Plan::C_GLM_SPARSE_NAX` for non-exact requests.
+    pub fn default_glm_sparse_nax(&self) -> bool {
+        self.default_glm_sparse_nax && self.has_glm_sparse_nax()
+    }
+
     /// Check whether this model can use the NAX verify projection.
     pub fn has_nax_verify(&self) -> bool {
         unsafe { vf_text_model_has_nax_verify(self.native.as_ptr()) }
@@ -5697,6 +5702,7 @@ impl TextModel {
             source_weights: self.source_weight_fingerprint(),
             effective_weights: self.effective_weight_fingerprint,
             bos_sink_guard: self.has_bos_sink_guard,
+            default_glm_sparse_nax: self.default_glm_sparse_nax(),
         }
     }
 
@@ -5774,7 +5780,7 @@ impl TextModel {
     fn default_session_plan(&self) -> Plan {
         if self.kind == ModelKind::Bailing {
             Plan::C_BAILING_PREFILL
-        } else if self.default_glm_sparse_nax && self.has_glm_sparse_nax() {
+        } else if self.default_glm_sparse_nax() {
             Plan::C_GLM_SPARSE_NAX
         } else {
             Plan::EXACT
@@ -5836,6 +5842,7 @@ pub struct TextLayout {
     source_weights: Option<[u8; 32]>,
     effective_weights: [u8; 32],
     bos_sink_guard: bool,
+    default_glm_sparse_nax: bool,
 }
 
 impl TextLayout {
@@ -5846,6 +5853,11 @@ impl TextLayout {
     /// Whether the model loaded its MTP head.
     pub fn mtp_loaded(&self) -> bool {
         self.mtp
+    }
+
+    /// Whether this model opted into `Plan::C_GLM_SPARSE_NAX` for non-exact requests.
+    pub fn default_glm_sparse_nax(&self) -> bool {
+        self.default_glm_sparse_nax
     }
 
     /// Number of trunk QSA layers that participate in paged KV snapshots.
@@ -13510,6 +13522,7 @@ mod tests {
             source_weights: None,
             effective_weights: [0xAB; 32],
             bos_sink_guard: false,
+            default_glm_sparse_nax: false,
         };
         let weights = [7; 32];
         for ragged in [false, true] {
@@ -13531,6 +13544,7 @@ mod tests {
             source_weights: None,
             effective_weights: [0xAB; 32],
             bos_sink_guard: false,
+            default_glm_sparse_nax: false,
         };
         let mut canonical = Plan::EXACT.bits().to_le_bytes().to_vec();
         canonical.push(1);
@@ -19230,6 +19244,7 @@ mod tests {
             source_weights: Some(weights),
             effective_weights: weights,
             bos_sink_guard: false,
+            default_glm_sparse_nax: false,
         };
         let layout_2048 = TextLayout {
             schedule: PrefillChunks::Full(2048),
@@ -19371,6 +19386,7 @@ mod tests {
             source_weights: Some(weights),
             effective_weights: weights,
             bos_sink_guard: false,
+            default_glm_sparse_nax: false,
         };
         let layout_2048 = TextLayout { schedule: PrefillChunks::Full(2048), ..layout_1024 };
         let layout_4096 = TextLayout { schedule: PrefillChunks::Full(4096), ..layout_1024 };
@@ -19398,6 +19414,7 @@ mod tests {
             source_weights: Some(weights),
             effective_weights: weights,
             bos_sink_guard: true,
+            default_glm_sparse_nax: false,
         };
         let unguarded = TextLayout { bos_sink_guard: false, ..guarded };
 
@@ -19597,6 +19614,7 @@ mod tests {
             source_weights: Some(weights),
             effective_weights: weights,
             bos_sink_guard: false,
+            default_glm_sparse_nax: false,
         };
         let bailing = TextLayout { kind: ModelKind::Bailing, ..legacy_no_version };
         let legacy_ragged = legacy_no_version.snapshot_identity_with_qsa_override(Plan::EXACT, true, true, None);
@@ -19618,6 +19636,7 @@ mod tests {
             source_weights: Some(weights),
             effective_weights: weights,
             bos_sink_guard: false,
+            default_glm_sparse_nax: false,
         };
         let inkling = TextLayout { kind: ModelKind::Inkling2, ..base };
         let base_id = base.snapshot_identity_with_qsa_override(Plan::EXACT, true, false, None);
@@ -21993,16 +22012,34 @@ mod tests {
         let mut model = head_test_model(ModelKind::Glm53);
         model.mtp = true;
 
-        model.default_glm_sparse_nax = true;
-        model.glm_sparse_nax_capable = false;
-        assert_eq!(model.default_session_plan(), Plan::EXACT);
+        model.default_glm_sparse_nax = false;
         model.glm_sparse_nax_capable = true;
-        let expected_default = if crate::session_cache::is_nax_available() {
+        assert!(!model.default_glm_sparse_nax());
+        assert!(!model.layout().default_glm_sparse_nax());
+        assert_eq!(model.default_session_plan(), Plan::EXACT);
+        let expected_admitted = if crate::session_cache::is_nax_available() {
             Plan::C_GLM_SPARSE_NAX
         } else {
             Plan::EXACT
         };
-        assert_eq!(model.default_session_plan(), expected_default);
+        {
+            let mut default_session = model.session(16).unwrap();
+            assert_eq!(default_session.plan(), Plan::EXACT);
+            default_session.set_scheduled_plan(Plan::EXACT).unwrap();
+            assert_eq!(default_session.plan(), Plan::EXACT);
+            default_session.set_scheduled_plan(Plan::C_GLM_SPARSE_NAX).unwrap();
+            assert_eq!(default_session.plan(), expected_admitted);
+        }
+
+        model.default_glm_sparse_nax = true;
+        model.glm_sparse_nax_capable = false;
+        assert!(!model.default_glm_sparse_nax());
+        assert!(!model.layout().default_glm_sparse_nax());
+        assert_eq!(model.default_session_plan(), Plan::EXACT);
+        model.glm_sparse_nax_capable = true;
+        assert_eq!(model.default_glm_sparse_nax(), crate::session_cache::is_nax_available());
+        assert_eq!(model.layout().default_glm_sparse_nax(), crate::session_cache::is_nax_available());
+        assert_eq!(model.default_session_plan(), expected_admitted);
 
         let mut session = model.session(16).unwrap();
         for allowed in [Plan::EXACT, Plan::C_GLM_SPARSE_NAX] {

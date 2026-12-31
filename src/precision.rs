@@ -34,7 +34,7 @@ impl PrecisionMode {
         }
     }
 
-    /// True when the mode inherits certified `auto` defaults (MTP, GLM sparse NAX, ragged cohort
+    /// True when the mode inherits certified `auto` defaults (MTP, ragged cohort
     /// prefill and certified plans). `Exact` keeps bit-exact paths only.
     pub const fn allows_certified_defaults(self) -> bool {
         matches!(self, Self::Auto | Self::Fast)
@@ -478,9 +478,6 @@ pub fn auto_plan_for_draft(model: ModelKind, context_len: usize, max_width: usiz
     } else if !external_draft && model == ModelKind::Ernie55 {
         // Preserve the existing wide prefill route.
         Plan::C_ERNIE55_PREFILL
-    } else if !external_draft && model == ModelKind::Glm53 {
-        // GLM-5.3 sparse NAX prefill is enabled per session in auto mode.
-        Plan::C_GLM_SPARSE_NAX
     } else {
         lookup(AUTO_CERTIFIED, model, context_len, max_width, external_draft)
     }
@@ -1265,7 +1262,6 @@ mod tests {
                         (Qwen27, 1) => Plan::C_VERIFY_NAX_SDPA,
                         (Qwen27, 2..=4) => Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA,
                         (Qwen4Moe35B, 2..=4) => Plan::C_VERIFY_NAX_QMV,
-                        (Glm53, _) => Plan::C_GLM_SPARSE_NAX,
                         _ => Plan::EXACT,
                     };
                     assert_eq!(auto_plan_for(model, context, width), expected);
@@ -1460,15 +1456,35 @@ mod tests {
             Ok(Some(plan))
         );
         assert_eq!(parse_candidate_plan_override(Some("0x10")), Ok(Some(plan)));
-        assert_eq!(auto_plan_for(ModelKind::Glm53, 8192, 1), plan);
-        assert_eq!(auto_plan_for_draft(ModelKind::Glm53, 8192, 1, true), Plan::EXACT);
-        assert_eq!(
-            resolve_with_candidate(PrecisionMode::Exact, ModelKind::Glm53, 8192, 1, false, None),
-            Plan::EXACT
-        );
-        assert_eq!(
-            resolve_with_candidate(PrecisionMode::Auto, ModelKind::Glm53, 8192, 1, false, None),
-            plan
-        );
+        for context in [8192, 65_536, 1_048_576] {
+            for width in 1..=4 {
+                assert_eq!(auto_plan_for(ModelKind::Glm53, context, width), Plan::EXACT);
+                assert_eq!(auto_plan_for_draft(ModelKind::Glm53, context, width, true), Plan::EXACT);
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::Exact, ModelKind::Glm53, context, width, false, None),
+                    Plan::EXACT
+                );
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::Exact, ModelKind::Glm53, context, width, false, Some(plan)),
+                    Plan::EXACT
+                );
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::Auto, ModelKind::Glm53, context, width, false, None),
+                    Plan::EXACT
+                );
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::Fast, ModelKind::Glm53, context, width, false, None),
+                    Plan::EXACT
+                );
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::Auto, ModelKind::Glm53, context, width, false, Some(plan)),
+                    plan
+                );
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::Fast, ModelKind::Glm53, context, width, false, Some(plan)),
+                    plan
+                );
+            }
+        }
     }
 }
