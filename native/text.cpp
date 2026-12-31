@@ -6583,7 +6583,6 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
     }
     const auto& dmodel = *model.dflash2_model;
     if (precision::current().has(precision::c_verify_nax_qmv)) {
-        if (width != 1) throw std::invalid_argument("DFlash2 NAX projection requires one lane");
         model.validate_qwen27_dflash2_nax();
     }
     const auto vocab = static_cast<uint32_t>(dmodel.config.vocab_size);
@@ -6595,6 +6594,9 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
         const auto& lane = lanes[n];
         const bool has_grammar = !grammars.empty() && static_cast<bool>(grammars[n]);
         validate_dflash2_sampling(lane.sample, has_grammar);
+        if (has_grammar && precision::current().has(precision::c_verify_nax_qmv)) {
+            throw std::invalid_argument("unsupported precision plan for constrained DFlash2 verification");
+        }
         if ((precision::current().effective() & dflash2_nax_verify) && lane.sample.temperature > 0.0f) {
             throw std::invalid_argument("DFlash2 NAX verification requires greedy decoding");
         }
@@ -13295,8 +13297,10 @@ extern "C" int vf_text_dflash2_verify_qwen27_batch_constrained(
         const auto* model = &lanes[0].session->model;
         if (plan != vf::precision::exact &&
             (!model->dense_27b ||
-             (plan != vf::precision::c_qwen_dflash_qmm && plan != vf::precision::c_verify_nax_sdpa &&
-              (count != 1 || (plan != vf::precision::c_verify_nax_qmv && plan != vf::dflash2_nax_verify))))) {
+             (plan != vf::precision::c_qwen_dflash_qmm &&
+              plan != vf::precision::c_verify_nax_sdpa &&
+              plan != vf::precision::c_verify_nax_qmv &&
+              plan != vf::dflash2_nax_verify))) {
             throw std::invalid_argument("unsupported precision plan for Qwen27 DFlash2 verification");
         }
         vf::precision::Scope scope(vf::call_context(model, plan,

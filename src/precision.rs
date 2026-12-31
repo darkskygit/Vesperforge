@@ -199,11 +199,17 @@ impl Plan {
         }
     }
 
-    /// DFlash2 accepts exact verification, isolated Qwen27 candidates, Inkling2 NAX SDPA, and Flash-Next/Qwen4 NAX QMV.
+    /// DFlash2 accepts exact verification, Qwen27 NAX and QMM candidates, Inkling2 NAX SDPA, and Flash-Next/Qwen4 NAX QMV.
     pub fn allows_dflash2(self, kind: ModelKind) -> bool {
         self.is_exact()
             || (kind == ModelKind::Qwen27
-                && matches!(self, Self::C_QWEN_DFLASH_QMM | Self::C_VERIFY_NAX_SDPA))
+                && matches!(
+                    self,
+                    Self::C_QWEN_DFLASH_QMM
+                        | Self::C_VERIFY_NAX_SDPA
+                        | Self::C_VERIFY_NAX_QMV
+                        | Self::DFLASH2_NAX_VERIFY
+                ))
             || (kind == ModelKind::Inkling2 && self == Self::C_VERIFY_NAX_SDPA)
             || (matches!(kind, ModelKind::FlashNext | ModelKind::Qwen4Moe35B)
                 && self == Self::C_VERIFY_NAX_QMV)
@@ -211,11 +217,9 @@ impl Plan {
 
     pub const DFLASH2_NAX_VERIFY: Self = Self::C_VERIFY_NAX_QMV.union(Self::C_VERIFY_NAX_SDPA);
 
-    /// The projection candidate accepts a single greedy Qwen27 lane or greedy Flash-Next/Qwen4 lanes.
+    /// Single-lane DFlash2 uses the same model allowlist as batched DFlash2.
     pub fn allows_single_dflash2(self, kind: ModelKind) -> bool {
         self.allows_dflash2(kind)
-            || (kind == ModelKind::Qwen27
-                && matches!(self, Self::C_VERIFY_NAX_QMV | Self::DFLASH2_NAX_VERIFY))
     }
 
     /// Attribute the projection bit only to committed blocks that launched the eight-row kernel.
@@ -490,7 +494,7 @@ pub fn admit_dflash2_nax_with_explicit(
     }
     let qmv = plan.contains(Plan::C_VERIFY_NAX_QMV);
     let explicit_qmv = explicit_bits.contains(Plan::C_VERIFY_NAX_QMV);
-    let qmv_width_ok = width == 1 || (width >= 1 && width <= 4 && plan == Plan::C_VERIFY_NAX_QMV);
+    let qmv_width_ok = (1..=4).contains(&width);
     if explicit_qmv && qmv && (!qmv_width_ok || special || observe_margins) {
         return Err("DFlash2 NAX projection requires greedy unconstrained lanes within supported width without margin capture".into());
     }
@@ -982,7 +986,7 @@ mod tests {
         for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
             assert_eq!(plan.allows_mtp(kind), matches!(kind, Qwen27 | Qwen4Moe35B | FlashNext));
             assert!(Plan::EXACT.allows_mtp(kind));
-            assert_eq!(plan.allows_dflash2(kind), matches!(kind, Qwen4Moe35B | FlashNext));
+            assert_eq!(plan.allows_dflash2(kind), matches!(kind, Qwen27 | Qwen4Moe35B | FlashNext));
             assert!(!(plan | Plan::C_QWEN_DFLASH_QMM).allows_mtp(kind));
         }
         for retired in [1u32 << 1, 1 << 2, 1 << 12, 1 << 13, 1 << 14] {
@@ -1034,7 +1038,7 @@ mod tests {
             assert_eq!(sdpa.allows_mtp(kind), matches!(kind, Qwen27 | Inkling2));
             assert_eq!(combined.allows_mtp(kind), kind == Qwen27);
             assert_eq!(sdpa.allows_dflash2(kind), matches!(kind, Qwen27 | Inkling2));
-            assert!(!combined.allows_dflash2(kind));
+            assert_eq!(combined.allows_dflash2(kind), kind == Qwen27);
         }
         assert!(!Plan::C_VERIFY_NAX_QMV.allows_dflash2(Inkling2));
         assert!(!Plan::C_VERIFY_NAX_QMV.allows_single_dflash2(Inkling2));
@@ -1073,13 +1077,38 @@ mod tests {
                 admit_dflash2_nax_with_explicit(qmv, qmv, (width, false, false), || true, || false),
                 Ok(qmv)
             );
+            assert_eq!(
+                admit_dflash2_nax_with_explicit(
+                    Plan::DFLASH2_NAX_VERIFY,
+                    Plan::DFLASH2_NAX_VERIFY,
+                    (width, false, false),
+                    || true,
+                    || true,
+                ),
+                Ok(Plan::DFLASH2_NAX_VERIFY)
+            );
         }
         assert!(admit_dflash2_nax_with_explicit(qmv, qmv, (0, false, false), || true, || false).is_err());
         assert!(admit_dflash2_nax_with_explicit(qmv, qmv, (5, false, false), || true, || false).is_err());
         assert!(admit_dflash2_nax_with_explicit(qmv, qmv, (4, true, false), || true, || false).is_err());
         assert!(admit_dflash2_nax_with_explicit(qmv, qmv, (4, false, true), || true, || false).is_err());
         assert!(admit_dflash2_nax_with_explicit(qmv, qmv, (4, false, false), || false, || false).is_err());
-        assert!(admit_dflash2_nax_with_explicit(Plan::DFLASH2_NAX_VERIFY, Plan::DFLASH2_NAX_VERIFY, (2, false, false), || true, || true).is_err());
+        assert!(admit_dflash2_nax_with_explicit(Plan::DFLASH2_NAX_VERIFY, Plan::DFLASH2_NAX_VERIFY, (0, false, false), || true, || true).is_err());
+        assert!(admit_dflash2_nax_with_explicit(Plan::DFLASH2_NAX_VERIFY, Plan::DFLASH2_NAX_VERIFY, (5, false, false), || true, || true).is_err());
+        assert!(admit_dflash2_nax_with_explicit(Plan::DFLASH2_NAX_VERIFY, Plan::DFLASH2_NAX_VERIFY, (4, true, false), || true, || true).is_err());
+        assert!(admit_dflash2_nax_with_explicit(Plan::DFLASH2_NAX_VERIFY, Plan::DFLASH2_NAX_VERIFY, (4, false, true), || true, || true).is_err());
+        assert!(admit_dflash2_nax_with_explicit(Plan::DFLASH2_NAX_VERIFY, Plan::DFLASH2_NAX_VERIFY, (4, false, false), || false, || true).is_err());
+        assert!(admit_dflash2_nax_with_explicit(Plan::DFLASH2_NAX_VERIFY, Plan::DFLASH2_NAX_VERIFY, (4, false, false), || true, || false).is_err());
+        for bad in [
+            Plan::C_QWEN_DFLASH_QMM | Plan::C_VERIFY_NAX_QMV,
+            Plan::C_QWEN_DFLASH_QMM | Plan::C_VERIFY_NAX_SDPA,
+            Plan::C_QWEN_DFLASH_QMM | Plan::DFLASH2_NAX_VERIFY,
+            Plan::C_TF32_PREFILL | Plan::C_VERIFY_NAX_QMV,
+            Plan::C_TF32_PREFILL | Plan::DFLASH2_NAX_VERIFY,
+        ] {
+            assert!(!bad.allows_dflash2(Qwen27));
+            assert!(!bad.allows_single_dflash2(Qwen27));
+        }
         // Zero explicit candidate on Qwen27 + DFlash2 keeps automatic fallback to SDPA when QMV is unavailable.
         let resolved_zero = resolve_with_candidate(PrecisionMode::Auto, Qwen27, 8192, 1, true, Some(Plan::EXACT));
         assert_eq!(resolved_zero, Plan::DFLASH2_NAX_VERIFY);

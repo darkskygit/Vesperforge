@@ -21951,9 +21951,13 @@ mod tests {
         }
         assert_eq!(dflash2_batch_plan([qmv; 4].into_iter()), qmv);
         assert_eq!(dflash2_batch_plan([qmv, Plan::EXACT, qmv, qmv].into_iter()), Plan::EXACT);
-        assert!(validate_dflash2_lane_plan(ModelKind::Qwen27, qmv, 1, false, false, "Qwen27 DFlash2 verification").is_ok());
-        assert!(validate_dflash2_lane_plan(ModelKind::Qwen27, qmv, 1, false, true, "Qwen27 DFlash2 verification").is_err());
-        assert!(validate_dflash2_lane_plan(ModelKind::Qwen27, qmv, 4, false, false, "Qwen27 DFlash2 verification").is_err());
+        for plan in [qmv, Plan::DFLASH2_NAX_VERIFY] {
+            for width in [1usize, 4usize] {
+                assert!(validate_dflash2_lane_plan(ModelKind::Qwen27, plan, width, false, false, "Qwen27 DFlash2 verification").is_ok());
+                assert!(validate_dflash2_lane_plan(ModelKind::Qwen27, plan, width, true, false, "Qwen27 DFlash2 verification").is_err());
+                assert!(validate_dflash2_lane_plan(ModelKind::Qwen27, plan, width, false, true, "Qwen27 DFlash2 verification").is_err());
+            }
+        }
         assert!(validate_dflash2_lane_plan(ModelKind::Inkling2, qmv, 1, false, false, "Inkling2 DFlash2 verification").is_err());
     }
 }

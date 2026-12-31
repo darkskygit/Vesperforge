@@ -2410,6 +2410,18 @@ fn committed_dflash2_plan(plan: Plan, qmv_before: Option<u64>, qmv_after: impl F
     plan.exercised_dflash2(qmv_before.is_some_and(|before| qmv_after() > before))
 }
 
+fn select_dflash2_qmv_verify_calls(width: usize, narrow_8: u64, wide: u64) -> u64 {
+    if width <= 1 { narrow_8 } else { wide }
+}
+
+fn dflash2_qmv_verify_calls(width: usize) -> u64 {
+    select_dflash2_qmv_verify_calls(
+        width,
+        vesperforge::text::nax_verify_qmv_calls_by_width()[8],
+        vesperforge::text::nax_verify_qmv_wide_calls(),
+    )
+}
+
 fn decode_dflash2_qwen27_batch<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
@@ -2436,7 +2448,7 @@ fn decode_dflash2_qwen27_batch<'model>(
     let start = Instant::now();
     let mut plan = plan;
     let qmv_before = plan.contains(Plan::C_VERIFY_NAX_QMV)
-        .then(|| vesperforge::text::nax_verify_qmv_calls_by_width()[8]);
+        .then(|| dflash2_qmv_verify_calls(width));
     let mut result = model.dflash2_verify_qwen27_batch(&mut inputs);
     let retry_exact = plan.intersects(Plan::DFLASH2_NAX_VERIFY)
         && result.as_ref().is_err_and(|err| err.is_nonfinite_mtp_logits());
@@ -2461,7 +2473,7 @@ fn decode_dflash2_qwen27_batch<'model>(
     match result {
         Ok(steps) => {
             let committed_plan = committed_dflash2_plan(plan, qmv_before,
-                || vesperforge::text::nax_verify_qmv_calls_by_width()[8]);
+                || dflash2_qmv_verify_calls(width));
             let timed = batch_slots
                 .iter()
                 .any(|&slot| !slots[slot].as_ref().expect("ready slot").warmup);
@@ -3627,6 +3639,58 @@ fn batch_decode_tick_keeps_certified_dflash2_nax_verify_and_receipt() {
     let replay = committed_dflash2_plan(Plan::EXACT, before, || 11);
     assert_eq!(replay, Plan::EXACT);
     assert_eq!(committed | replay, combined);
+
+    assert_eq!(select_dflash2_qmv_verify_calls(1, 10, 20), 10);
+    for width in 2..=4 {
+        assert_eq!(select_dflash2_qmv_verify_calls(width, 10, 20), 20);
+        let wide_before = Some(select_dflash2_qmv_verify_calls(width, 10, 20));
+        assert_eq!(
+            committed_dflash2_plan(combined, wide_before, || select_dflash2_qmv_verify_calls(width, 10, 21)),
+            combined
+        );
+        assert_eq!(
+            committed_dflash2_plan(combined, wide_before, || select_dflash2_qmv_verify_calls(width, 11, 20)),
+            sdpa
+        );
+        assert_eq!(
+            committed_dflash2_plan(Plan::C_VERIFY_NAX_QMV, wide_before, || select_dflash2_qmv_verify_calls(width, 10, 21)),
+            Plan::C_VERIFY_NAX_QMV
+        );
+        assert_eq!(
+            committed_dflash2_plan(Plan::C_VERIFY_NAX_QMV, wide_before, || select_dflash2_qmv_verify_calls(width, 11, 20)),
+            Plan::EXACT
+        );
+        assert_eq!(
+            committed_dflash2_plan(Plan::EXACT, wide_before, || select_dflash2_qmv_verify_calls(width, 10, 21)),
+            Plan::EXACT
+        );
+    }
+    let explicit_quad = [
+        (0, combined, false),
+        (1, combined, false),
+        (2, combined, false),
+        (3, combined, false),
+    ];
+    let (explicit_plan, explicit_sampled, explicit_ready) = select_decode_tick_slots(
+        &explicit_quad,
+        &mut Rotation::default(),
+        (4, false),
+        |_| false,
+        |_| (true, true),
+    ).unwrap();
+    assert_eq!(explicit_plan, combined);
+    assert!(explicit_sampled.is_empty());
+    assert_eq!(explicit_ready, [0, 1, 2, 3]);
+    assert_eq!(
+        select_decode_tick_slots(
+            &[(0, combined, false)],
+            &mut Rotation::default(),
+            (4, false),
+            |_| false,
+            |_| (true, true),
+        ),
+        Some((combined, vec![], vec![0]))
+    );
 }
 
 #[cfg(test)]
@@ -5669,9 +5733,12 @@ mod tests {
         let plan = precision::parse_candidate_plan_override(Some("0x300000")).unwrap().unwrap();
         for (q4, sdpa, width, special, margins, expected) in [
             (true, true, 1, false, false, true),
+            (true, true, 2, false, false, true),
+            (true, true, 4, false, false, true),
+            (true, true, 0, false, false, false),
+            (true, true, 5, false, false, false),
             (false, true, 1, false, false, false),
             (true, false, 1, false, false, false),
-            (true, true, 2, false, false, false),
             (true, true, 1, true, false, false),
             (true, true, 1, false, true, false),
         ] {

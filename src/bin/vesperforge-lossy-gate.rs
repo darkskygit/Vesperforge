@@ -293,6 +293,18 @@ fn validate_dflash_probe_allowed(
     Ok(())
 }
 
+fn dflash_sdpa_covered_lanes(deltas: &[u64]) -> u64 {
+    (1usize..=4).fold(0u64, |acc, lanes| {
+        acc.saturating_add(
+            deltas
+                .get(MTP_VERIFY_ROWS * lanes)
+                .copied()
+                .unwrap_or_default()
+                .saturating_mul(lanes as u64),
+        )
+    })
+}
+
 impl Gate {
     fn dflash_qmv(&self) -> bool {
         self.draft.is_some() && self.plan.contains(Plan::C_VERIFY_NAX_QMV)
@@ -1710,7 +1722,15 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
                                 .zip(before)
                                 .map(|(a, b)| a.checked_sub(b).ok_or("NAX SDPA verification counter underflow"))
                                 .collect::<std::result::Result<_, _>>()?;
-                            if gate.dflash_qmv() && deltas[MTP_VERIFY_ROWS] < steps {
+                            let covered_lanes = if matches!(
+                                probe,
+                                Probe::Width { .. } | Probe::SessionBatch { .. } | Probe::SessionPrefixBatch { .. }
+                            ) {
+                                dflash_sdpa_covered_lanes(&deltas)
+                            } else {
+                                deltas[MTP_VERIFY_ROWS]
+                            };
+                            if gate.dflash_qmv() && covered_lanes < steps {
                                 return Err("probe did not exercise eight-row NAX SDPA on every verify step".into());
                             }
                             row["dflash_nax_sdpa_calls_by_rows"] = json!(deltas);
@@ -1911,10 +1931,19 @@ mod tests {
             .to_string();
         assert!(mtp_err.contains("native MTP"), "{mtp_err}");
 
-        let qwen27_wide = qmv.allows_dflash2(ModelKind::Qwen27);
-        assert!(!qwen27_wide);
+        for plan in [qmv, Plan::DFLASH2_NAX_VERIFY] {
+            let qwen27_wide = plan.allows_dflash2(ModelKind::Qwen27);
+            assert!(qwen27_wide);
+            for wide in [&width_probe, &batch_probe, &prefix_batch_probe] {
+                assert!(validate_dflash_probe_allowed(wide, true, true, qwen27_wide).is_ok());
+            }
+            let mtp_err = validate_dflash_probe_allowed(&mtp_probe, true, true, qwen27_wide)
+                .unwrap_err()
+                .to_string();
+            assert!(mtp_err.contains("native MTP"), "{mtp_err}");
+        }
         for wide in [&width_probe, &batch_probe, &prefix_batch_probe] {
-            let err = validate_dflash_probe_allowed(wide, true, true, qwen27_wide)
+            let err = validate_dflash_probe_allowed(wide, true, true, false)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("single-session probes"), "{err}");
@@ -1923,5 +1952,34 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(mtp_err.contains("native MTP"), "{mtp_err}");
+    }
+
+    #[test]
+    fn dflash_sdpa_covered_lanes_counts_single_and_wide_verify_batches() {
+        let mut single = [0u64; 33];
+        single[MTP_VERIFY_ROWS] = 5;
+        assert_eq!(dflash_sdpa_covered_lanes(&single), 5);
+        assert!(dflash_sdpa_covered_lanes(&single) >= 5);
+        assert!(dflash_sdpa_covered_lanes(&single) < 6);
+
+        let mut pair = [0u64; 33];
+        pair[MTP_VERIFY_ROWS * 2] = 3;
+        assert_eq!(dflash_sdpa_covered_lanes(&pair), 6);
+        assert!(dflash_sdpa_covered_lanes(&pair) >= 6);
+        assert!(dflash_sdpa_covered_lanes(&pair) < 7);
+
+        let mut quad = [0u64; 33];
+        quad[MTP_VERIFY_ROWS * 4] = 4;
+        assert_eq!(dflash_sdpa_covered_lanes(&quad), 16);
+        assert!(dflash_sdpa_covered_lanes(&quad) >= 16);
+        assert!(dflash_sdpa_covered_lanes(&quad) < 17);
+
+        let mut mixed = [0u64; 33];
+        mixed[MTP_VERIFY_ROWS] = 1;
+        mixed[MTP_VERIFY_ROWS * 2] = 1;
+        mixed[MTP_VERIFY_ROWS * 3] = 1;
+        mixed[MTP_VERIFY_ROWS * 4] = 2;
+        assert_eq!(dflash_sdpa_covered_lanes(&mixed), 14);
+        assert!(dflash_sdpa_covered_lanes(&mixed) < 15);
     }
 }
