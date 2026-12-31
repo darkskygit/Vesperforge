@@ -67,6 +67,8 @@ struct LoraBypass {
 // format == "int8_tensorwise", convrot == true, and convrot_groupsize == 256.
 // Throws std::runtime_error on malformed JSON or unsupported quantization specs.
 ConvRotSpec parse_comfy_quant(const Array& comfy_quant_u8, const std::string& key_ctx);
+bool parse_int8_comfy_quant_kind(const Array& comfy_quant_u8, const std::string& key_ctx,
+                                 bool allow_plain_tensorwise = false);
 
 // Normalizes raw .weight_scale to 1D float32 [out_features], accepting [N, 1],
 // [N], or scalar []/[1] broadcast to [N]. Throws std::runtime_error otherwise.

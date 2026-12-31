@@ -1714,8 +1714,8 @@ bool is_embed_tokens_prefix(std::string_view prefix) {
 // Parses an int8 .comfy_quant UTF-8 uint8 tensor. Returns true when convrot
 // (H_256) is enabled, or false for plain non-rotated int8_tensorwise when
 // allow_plain_tensorwise is true. Throws std::runtime_error otherwise.
-bool parse_int8_comfy_quant_kind(const Array& comfy_quant_u8, const std::string& key_ctx,
-                                 bool allow_plain_tensorwise) {
+bool parse_int8_comfy_quant_kind_impl(const Array& comfy_quant_u8, const std::string& key_ctx,
+                                      bool allow_plain_tensorwise) {
     if (comfy_quant_u8.dtype() != mx::uint8 || comfy_quant_u8.ndim() != 1 ||
         comfy_quant_u8.size() == 0) {
         throw std::runtime_error("Invalid .comfy_quant tensor dtype/shape for " + key_ctx);
@@ -2104,6 +2104,11 @@ bool w8a8_nax_available(mx::Device device) {
         it->second = probe_w8a8_nax(device);
     }
     return it->second;
+}
+
+bool parse_int8_comfy_quant_kind(const Array& comfy_quant_u8, const std::string& key_ctx,
+                                 bool allow_plain_tensorwise) {
+    return parse_int8_comfy_quant_kind_impl(comfy_quant_u8, key_ctx, allow_plain_tensorwise);
 }
 
 ConvRotSpec parse_comfy_quant(const Array& comfy_quant_u8, const std::string& key_ctx) {

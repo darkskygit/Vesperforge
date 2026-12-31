@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -2050,6 +2051,32 @@ void test_batch_cfg_streaming_and_nocache() {
     }
 }
 
+bool embed_memcmp_equal(Array a, Array b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    a = mx::contiguous(a);
+    b = mx::contiguous(b);
+    mx::eval(a, b);
+    return std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+}
+
+bool embed_rejects(auto&& run, std::string_view message) {
+    if (message.empty()) {
+        throw std::logic_error("Expected a specific embedding error");
+    }
+    try {
+        run();
+    } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find(message) != std::string_view::npos) {
+            return true;
+        }
+        std::printf("Expected error containing %.*s, got %s\n",
+                    static_cast<int>(message.size()), message.data(), error.what());
+    }
+    return false;
+}
+
 void test_qwen3_disk_embed_streaming() {
     const auto dir = std::filesystem::temp_directory_path() /
         ("vf_qwen3_disk_embed_" + std::to_string(getpid()));
@@ -2061,24 +2088,6 @@ void test_qwen3_disk_embed_streaming() {
             std::filesystem::remove_all(path, error);
         }
     } cleanup{dir};
-
-    auto equal = [](Array a, Array b) {
-        if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
-            return false;
-        }
-        a = mx::contiguous(a);
-        b = mx::contiguous(b);
-        mx::eval(a, b);
-        return std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
-    };
-    auto rejects = [](auto&& run, std::string_view message) {
-        try {
-            run();
-        } catch (const std::exception& error) {
-            return std::string_view(error.what()).find(message) != std::string_view::npos;
-        }
-        return false;
-    };
 
     constexpr int vocab = 9;
     constexpr int hidden = 2051;
@@ -2131,7 +2140,8 @@ void test_qwen3_disk_embed_streaming() {
                         check(image_text_embed_disk_hit_count() == static_cast<uint64_t>(embed_mode[0] == '1'),
                               "disk_embed_dense_dispatch");
                         for (size_t i = 0; i < requests.size(); ++i) {
-                            check(equal(actual[i].front(), encode_qwen3_text(oracle, requests[i].token_ids, cfg)),
+                            check(embed_memcmp_equal(actual[i].front(),
+                                                     encode_qwen3_text(oracle, requests[i].token_ids, cfg)),
                                   "disk_embed_dense_cfg_memcmp");
                         }
                     }
@@ -2161,11 +2171,11 @@ void test_qwen3_disk_embed_streaming() {
         ScopedEnvVar stream("VESPERFORGE_IMAGE_TEXT_STREAM", mode);
         for (const char* embed_mode : {"0", "1"}) {
             ScopedEnvVar disk("VESPERFORGE_IMAGE_TEXT_EMBED_STREAM", embed_mode);
-            check(rejects([&] { encode_qwen3_text_from_path(invalid_prefixes, positive, cfg); },
+            check(embed_rejects([&] { encode_qwen3_text_from_path(invalid_prefixes, positive, cfg); },
                           std::string(missing_scale) + lower_embed),
                   "disk_embed_checks_unused_prefix_quantization");
             reset_image_text_embed_disk_hit_count();
-            check(equal(encode_qwen3_text_from_path(valid_prefixes, positive, cfg), expected),
+            check(embed_memcmp_equal(encode_qwen3_text_from_path(valid_prefixes, positive, cfg), expected),
                   "disk_embed_uses_high_priority_prefix_memcmp");
             check(image_text_embed_disk_hit_count() == static_cast<uint64_t>(embed_mode[0] == '1'),
                   "disk_embed_high_priority_prefix_dispatch");
@@ -2179,12 +2189,20 @@ void test_qwen3_disk_embed_streaming() {
     std::ofstream(short_file, std::ios::binary).put('\0');
     const auto large_header = dir / "large-header.safetensors";
     {
+        std::ifstream in(truncated, std::ios::binary);
+        uint64_t original_size = 0;
+        in.read(reinterpret_cast<char*>(&original_size), sizeof(original_size));
+        std::string header(static_cast<size_t>(original_size), ' ');
+        in.read(header.data(), header.size());
         const uint64_t header_bytes = (64ULL << 20) + 1;
+        header.resize(static_cast<size_t>(header_bytes), ' ');
         std::ofstream out(large_header, std::ios::binary);
         out.write(reinterpret_cast<const char*>(&header_bytes), sizeof(header_bytes));
+        out.write(header.data(), header.size());
+        // Supply the full payload so the length cap alone can reject this file.
+        const std::vector<char> payload(dense.nbytes(), 0);
+        out.write(payload.data(), payload.size());
     }
-
-    std::filesystem::resize_file(large_header, 8 + (64ULL << 20) + 16);
 
     ScopedEnvVar disk("VESPERFORGE_IMAGE_TEXT_EMBED_STREAM", "1");
     const std::array<uint32_t, 1> first{0};
@@ -2193,54 +2211,339 @@ void test_qwen3_disk_embed_streaming() {
         reset_image_text_embed_disk_hit_count();
         for (uint32_t id : {static_cast<uint32_t>(vocab), UINT32_MAX}) {
             const std::array invalid{id};
-            check(rejects([&] { encode_qwen3_text_from_path(single, invalid, cfg); },
+            check(embed_rejects([&] { encode_qwen3_text_from_path(single, invalid, cfg); },
                           "Qwen3 token id out of range"),
                   "disk_embed_rejects_out_of_range");
         }
-        check(rejects([&] { encode_qwen3_text_from_path(single, {}, cfg); }, "at least one token"),
+        check(embed_rejects([&] { encode_qwen3_text_from_path(single, {}, cfg); }, "at least one token"),
               "disk_embed_rejects_empty_prompt");
-        check(rejects([&] { encode_qwen3_text_from_path(truncated, first, cfg); }, "dense embed_tokens.weight bounds"),
-              "disk_embed_rejects_truncated_table_for_first_row");
-        check(rejects([&] { encode_qwen3_text_from_path(short_file, first, cfg); }, "Truncated"),
+        check(embed_rejects([&] { encode_qwen3_text_from_path(short_file, first, cfg); },
+                            "Truncated Qwen3 SafeTensors file"),
               "disk_embed_rejects_short_file");
-        check(rejects([&] { encode_qwen3_text_from_path(large_header, first, cfg); }, "header length"),
+        check(embed_rejects([&] { encode_qwen3_text_from_path(large_header, first, cfg); },
+                            "Invalid Qwen3 SafeTensors header length"),
               "disk_embed_rejects_oversized_header");
         check(image_text_embed_disk_hit_count() == 0, "disk_embed_rejected_requests_have_no_hit");
 
-        for (const auto format : {"tensorwise", "convrot", "unscaled_u8", "dense_companion"}) {
-            std::unordered_map<std::string, Array> tensors;
-            uint32_t seed = 791;
-            add_int8_convrot(tensors, embed, vocab, 256, seed);
+        for (const char* embed_mode : {"0", "1"}) {
+            ScopedEnvVar truncated_disk("VESPERFORGE_IMAGE_TEXT_EMBED_STREAM", embed_mode);
+            const auto label = std::string("disk_embed_dense_truncated_stream_") + mode + "_embed_" + embed_mode;
+            reset_image_text_embed_disk_hit_count();
+            check(embed_rejects([&] { encode_qwen3_text_from_path(truncated, first, cfg); },
+                                "Invalid Qwen3 dense embed_tokens.weight bounds"),
+                  label.c_str());
+            check(image_text_embed_disk_hit_count() == 0, (label + "_no_hit").c_str());
+        }
+
+        for (const auto format : {"unscaled_u8", "dense_companion", "mlx_affine"}) {
+            std::unordered_map<std::string, Array> tensors{{embed + ".weight", dense}};
             const std::string_view name(format);
-            if (name == "tensorwise") {
-                const std::string tag = R"({"format":"int8_tensorwise"})";
-                const std::vector<uint8_t> bytes(tag.begin(), tag.end());
-                tensors.insert_or_assign(embed + ".comfy_quant",
-                    Array(bytes.data(), {static_cast<int>(bytes.size())}, mx::uint8));
-            } else if (name == "unscaled_u8") {
-                tensors.clear();
-                tensors.emplace(embed + ".weight", u8);
+            if (name == "unscaled_u8") {
+                tensors.insert_or_assign(embed + ".weight", u8);
             } else if (name == "dense_companion") {
-                tensors.erase(embed + ".comfy_quant");
-                tensors.insert_or_assign(embed + ".weight", dense);
+                tensors.emplace(embed + ".weight_scale", mx::ones({vocab}, mx::float32));
+            } else {
+                const auto affine = mx::quantize(synth_bf16({vocab, 256}, 791), 64, 4);
+                tensors.insert_or_assign(embed + ".weight", affine[0]);
+                tensors.emplace(embed + ".scales", affine[1]);
+                tensors.emplace(embed + ".biases", affine[2]);
             }
             const auto weight = tensors.extract(embed + ".weight");
             mx::save_safetensors(table_shard.string(), {{weight.key(), weight.mapped()}}, {});
             mx::save_safetensors(companion_shard.string(), tensors.empty()
                 ? std::unordered_map<std::string, Array>{{"visual.weight", dense}} : tensors, {});
             if (name == "unscaled_u8") {
-                check(rejects([&] { encode_qwen3_text_from_path(shards, positive, cfg); },
+                check(embed_rejects([&] { encode_qwen3_text_from_path(shards, positive, cfg); },
                               std::string(missing_scale) + embed),
                       "disk_embed_rejects_unscaled_u8");
             } else {
                 const auto actual = encode_qwen3_text_from_path(shards, positive, cfg);
                 ScopedEnvVar off("VESPERFORGE_IMAGE_TEXT_EMBED_STREAM", "0");
-                check(equal(actual, encode_qwen3_text_from_path(shards, positive, cfg)),
+                check(embed_memcmp_equal(actual, encode_qwen3_text_from_path(shards, positive, cfg)),
                       "disk_embed_companion_fallback_memcmp");
             }
             check(image_text_embed_disk_hit_count() == 0, "disk_embed_companion_fallback_has_no_hit");
         }
     }
+}
+
+void test_qwen3_disk_int8_embed_streaming() {
+    namespace fs = std::filesystem;
+    using Tensors = std::unordered_map<std::string, Array>;
+    const auto dir = fs::temp_directory_path() /
+        ("vf_qwen3_disk_int8_embed_" + std::to_string(getpid()));
+    fs::create_directory(dir);
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    } cleanup{dir};
+    const auto path = dir / "model.safetensors";
+    const auto shards = dir / "shards";
+    fs::create_directory(shards);
+    const auto index = shards / "model.safetensors.index.json";
+
+    constexpr int vocab = 9;
+    const std::array<uint32_t, 5> positive{8, 3, 4, 3, 0};
+    const std::array<uint32_t, 3> negative{5, 4, 1};
+    const std::array requests{
+        Qwen3EncodeRequest{.token_ids = positive, .positions = std::nullopt},
+        Qwen3EncodeRequest{.token_ids = negative, .positions = std::nullopt},
+    };
+    const std::array embed_tap{0};
+    const std::array layer_taps{0, 1};
+    const auto quant_tag = [](std::string_view json) {
+        const std::vector<uint8_t> bytes(json.begin(), json.end());
+        return Array(bytes.data(), {static_cast<int>(bytes.size())}, mx::uint8);
+    };
+    const auto tensorwise = quant_tag(R"({"format":"int8_tensorwise"})");
+    const auto convrot = quant_tag(
+        R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})");
+    const auto unsupported = quant_tag(R"({"format":"unsupported"})");
+    const std::string root = "model.language_model.";
+    const auto embed = root + "embed_tokens";
+
+    auto make_table = [&](const std::string& prefix, int width, bool rotated) {
+        Tensors tensors;
+        uint32_t seed = 791;
+        add_int8_convrot(tensors, prefix, vocab, width, seed);
+        if (!rotated) {
+            tensors.insert_or_assign(prefix + ".comfy_quant", tensorwise);
+        }
+        return tensors;
+    };
+
+    auto verify = [&](const fs::path& checkpoint, const Tensors& tensors, const Qwen3TextConfig& cfg,
+                      std::span<const int> taps, mx::Dtype dtype, const std::string& name) {
+        Weights oracle;
+        oracle.tensors = tensors;
+        image_proj::prepare_convrot_weights(oracle);
+        std::vector<std::vector<Array>> expected;
+        for (const auto& request : requests) {
+            const auto p = mx::arange(static_cast<int>(request.token_ids.size()), mx::int32);
+            expected.push_back(encode_qwen3_taps(
+                oracle, request.token_ids, mx::stack({p, p, p}, 1), taps, cfg));
+        }
+        for (const char* mode : {"0", "1"}) {
+            ScopedEnvVar stream("VESPERFORGE_IMAGE_TEXT_STREAM", mode);
+            std::vector<std::vector<Array>> resident;
+            for (const char* embed_mode : {"0", "1"}) {
+                const std::string context = name + "_stream_" + mode + "_embed_" + embed_mode;
+                const bool disk_on = embed_mode[0] == '1';
+                ScopedEnvVar disk("VESPERFORGE_IMAGE_TEXT_EMBED_STREAM", embed_mode);
+                reset_image_text_embed_disk_hit_count();
+                Qwen3EncodeStats stats;
+                auto actual = encode_qwen3_taps_batch_from_path(checkpoint, requests, taps, cfg, 0, &stats);
+                check(image_text_embed_disk_hit_count() == static_cast<uint64_t>(disk_on) &&
+                          stats.streamed == (mode[0] == '1'),
+                      (context + "_dispatch").c_str());
+                bool same = true;
+                for (size_t r = 0; r < requests.size(); ++r) {
+                    same &= actual[r].front().dtype() == dtype;
+                    for (size_t t = 0; t < taps.size(); ++t) {
+                        same &= embed_memcmp_equal(actual[r][t], expected[r][t]);
+                        if (disk_on) {
+                            same &= embed_memcmp_equal(actual[r][t], resident[r][t]);
+                        }
+                    }
+                }
+                check(same, (context + "_memcmp").c_str());
+                if (!disk_on) {
+                    resident = std::move(actual);
+                }
+            }
+        }
+    };
+
+    for (bool rotated : {false, true}) {
+        const int hidden = rotated ? 256 : 2051;
+        const std::string format = rotated ? "int8_convrot" : "int8_tensorwise";
+        const auto tensors = make_table(embed, hidden, rotated);
+        const Qwen3TextConfig cfg{.num_layers = 0, .hidden_size = hidden, .apply_final_norm = false};
+        mx::save_safetensors(path.string(), tensors, {});
+        verify(path, tensors, cfg, embed_tap, mx::bfloat16, format + "_single");
+
+        // The three winning tensors are in different shards. Later duplicate
+        // weights and scales must not override the tensors from earlier shards.
+        const auto weight_key = embed + ".weight";
+        const auto scale_key = embed + ".weight_scale";
+        const auto cq_key = embed + ".comfy_quant";
+        const std::string lower_key = "model.embed_tokens.weight";
+        const auto last_shard = shards / "03.safetensors";
+        mx::save_safetensors((shards / "01.safetensors").string(),
+                             {{weight_key, tensors.at(weight_key)}}, {});
+        mx::save_safetensors((shards / "02.safetensors").string(),
+                             {{scale_key, tensors.at(scale_key)}}, {});
+        Tensors last{{cq_key, tensors.at(cq_key)}, {weight_key, mx::zeros({vocab, hidden}, mx::int8)},
+                     {scale_key, mx::zeros({vocab}, mx::float32)},
+                     {lower_key, mx::zeros({vocab, hidden}, mx::bfloat16)}};
+        mx::save_safetensors(last_shard.string(), last, {});
+        fs::remove(index);
+        verify(shards, tensors, cfg, embed_tap, mx::bfloat16, format + "_shards");
+        {
+            std::ofstream out(index);
+            out << "{\"weight_map\":{\"" << weight_key << "\":\"01.safetensors\",\""
+                << scale_key << "\":\"02.safetensors\",\"" << cq_key << "\":\"03.safetensors\",\""
+                << lower_key << "\":\"03.safetensors\"}}";
+        }
+        verify(shards, tensors, cfg, embed_tap, mx::bfloat16, format + "_indexed_shards");
+        mx::save_safetensors((shards / "02.safetensors").string(),
+                             {{scale_key, tensors.at(scale_key)}, {cq_key, tensors.at(cq_key)}}, {});
+        last.insert_or_assign(cq_key, unsupported);
+        mx::save_safetensors(last_shard.string(), last, {});
+        verify(shards, tensors, cfg, embed_tap, mx::bfloat16, format + "_duplicate_quant_tag");
+
+        const Qwen3TextConfig layer_cfg{
+            .num_layers = 1, .hidden_size = hidden, .num_heads = 2, .num_kv_heads = 1,
+            .head_dim = 16, .ffn_size = 32, .mrope_section = {4, 2, 2}, .apply_final_norm = false,
+        };
+        Tensors layer;
+        build_sentinel_checkpoint(root, 1, layer_cfg, layer);
+        for (const auto dtype : {mx::bfloat16, mx::float16, mx::float32}) {
+            auto layered = tensors;
+            for (const auto& [key, value] : layer) {
+                if (key.starts_with(root + "layers.0.")) {
+                    layered.emplace(key, mx::astype(value, dtype));
+                }
+            }
+            for (const auto scale_dtype : {mx::float32, mx::float16, mx::bfloat16}) {
+                const std::array<mx::Shape, 4> scale_shapes{{{}, {1}, {vocab}, {vocab, 1}}};
+                for (size_t s = 0; s < scale_shapes.size(); ++s) {
+                    const std::array<float, vocab> scales{
+                        rotated ? -0.03f : 0.03f, 0.02f, 0.0f, 0.012f, 0.0125f,
+                        0.013f, 0.015f, 0.01f, 0.005f,
+                    };
+                    // Row 0 is requested, so convrot parity covers a negative scale.
+                    layered.insert_or_assign(scale_key, Array(scales.data(), scale_shapes[s], scale_dtype));
+                    mx::save_safetensors(path.string(), layered, {});
+                    const auto tag = format + "_scale_shape_" + std::to_string(s) +
+                        "_scale_" + std::to_string(static_cast<int>(scale_dtype.val())) +
+                        "_out_" + std::to_string(static_cast<int>(dtype.val()));
+                    verify(path, layered, layer_cfg, layer_taps, dtype, tag);
+                }
+            }
+        }
+    }
+
+    // Compare each winning prefix against a checkpoint with every lower prefix present.
+    const std::array<std::string, 5> prefixes{
+        "model.language_model.", "language_model.model.", "language_model.", "model.", "",
+    };
+    const Qwen3TextConfig cfg{.num_layers = 0, .hidden_size = 2051, .apply_final_norm = false};
+    for (size_t i = 0; i < prefixes.size(); ++i) {
+        const auto winner = make_table(prefixes[i] + "embed_tokens", cfg.hidden_size, false);
+        auto mixed = winner;
+        for (size_t j = i + 1; j < prefixes.size(); ++j) {
+            mixed.emplace(prefixes[j] + "embed_tokens.weight", mx::zeros({vocab, cfg.hidden_size}, mx::bfloat16));
+        }
+        mx::save_safetensors(path.string(), mixed, {});
+        verify(path, winner, cfg, embed_tap, mx::bfloat16, "int8_embed_prefix_" + std::to_string(i));
+    }
+    const auto good = make_table(embed, cfg.hidden_size, false);
+    const auto weight_key = embed + ".weight";
+    const auto scale_key = embed + ".weight_scale";
+    const auto cq_key = embed + ".comfy_quant";
+    const std::string lower = "model.embed_tokens";
+    for (const bool orphan : {false, true}) {
+        auto mixed = good;
+        if (orphan) {
+            mixed.emplace(lower + ".comfy_quant", tensorwise);
+        } else {
+            mixed.emplace(lower + ".weight", mx::zeros({vocab, cfg.hidden_size}, mx::uint8));
+        }
+        mx::save_safetensors(path.string(), mixed, {});
+        const auto expected = (orphan ? "Orphan or non-int8 .comfy_quant tensor for "
+                                      : "Missing .weight_scale or .weight_scale_inv for quantized uint8 layer ") + lower;
+        for (const char* mode : {"0", "1"}) {
+            ScopedEnvVar stream("VESPERFORGE_IMAGE_TEXT_STREAM", mode);
+            for (const char* embed_mode : {"0", "1"}) {
+                ScopedEnvVar disk("VESPERFORGE_IMAGE_TEXT_EMBED_STREAM", embed_mode);
+                const std::string label = std::string(orphan ? "int8_embed_lower_prefix_orphan"
+                                                           : "int8_embed_lower_prefix_unscaled_u8") +
+                    "_stream_" + mode + "_embed_" + embed_mode;
+                reset_image_text_embed_disk_hit_count();
+                check(embed_rejects([&] { encode_qwen3_taps_batch_from_path(path, requests, embed_tap, cfg); },
+                                    expected),
+                      label.c_str());
+                check(image_text_embed_disk_hit_count() == static_cast<uint64_t>(embed_mode[0] == '1'),
+                      (label + "_winner_dispatch").c_str());
+            }
+        }
+    }
+
+    auto require_rejection = [&](const fs::path& checkpoint, std::span<const Qwen3EncodeRequest> batch,
+                                 const char* name, const std::string& message, const char* embed_mode = "1") {
+        ScopedEnvVar disk("VESPERFORGE_IMAGE_TEXT_EMBED_STREAM", embed_mode);
+        for (const char* mode : {"0", "1"}) {
+            ScopedEnvVar stream("VESPERFORGE_IMAGE_TEXT_STREAM", mode);
+            const std::string label = std::string(name) + "_stream_" + mode + "_embed_" + embed_mode;
+            reset_image_text_embed_disk_hit_count();
+            check(embed_rejects([&] { encode_qwen3_taps_batch_from_path(checkpoint, batch, embed_tap, cfg); },
+                                message),
+                  label.c_str());
+            check(image_text_embed_disk_hit_count() == 0, (label + "_no_hit").c_str());
+        }
+    };
+    auto reject_one = [&](const std::string& key, std::optional<Array> value, const char* name,
+                          const std::string& message) {
+        auto bad = good;
+        if (value) {
+            bad.insert_or_assign(key, *value);
+        } else {
+            bad.erase(key);
+        }
+        mx::save_safetensors(path.string(), bad, {});
+        require_rejection(path, requests, name, message);
+    };
+
+    const auto truncated = dir / "truncated";
+    fs::create_directory(truncated);
+    const auto truncated_weight = truncated / "01.safetensors";
+    mx::save_safetensors(truncated_weight.string(), {{weight_key, good.at(weight_key)}}, {});
+    mx::save_safetensors((truncated / "02.safetensors").string(),
+                         {{scale_key, good.at(scale_key)}, {cq_key, good.at(cq_key)}}, {});
+    fs::resize_file(truncated_weight, fs::file_size(truncated_weight) - 16);
+    const std::array<uint32_t, 1> first{0};
+    const std::array first_request{Qwen3EncodeRequest{.token_ids = first, .positions = std::nullopt}};
+    const std::string bounds_error = "Invalid Qwen3 int8 embed_tokens.weight bounds";
+    for (const char* embed_mode : {"0", "1"}) {
+        require_rejection(truncated, first_request, "int8_embed_truncated_weight", bounds_error, embed_mode);
+    }
+    reject_one(weight_key, mx::reshape(good.at(weight_key), {-1}), "int8_embed_rank_one", bounds_error);
+    reject_one(cq_key, quant_tag("invalid JSON"), "int8_embed_malformed_json",
+               "Malformed .comfy_quant JSON for " + embed);
+    reject_one(cq_key, unsupported, "int8_embed_unsupported_spec", "Unsupported .comfy_quant spec for " + embed);
+    reject_one(cq_key, convrot, "int8_embed_invalid_convrot_width", "Invalid int8_convrot weight shape for " + embed);
+    reject_one(scale_key, mx::astype(good.at(scale_key), mx::int32), "int8_embed_scale_dtype",
+               "Unsupported .weight_scale dtype for " + embed);
+    reject_one(scale_key, mx::ones({vocab, 2}, mx::float32), "int8_embed_scale_shape",
+               "Unsupported .weight_scale shape for " + embed);
+    constexpr uint32_t unrequested = 2;
+    check(std::find(positive.begin(), positive.end(), unrequested) == positive.end() &&
+              std::find(negative.begin(), negative.end(), unrequested) == negative.end(),
+          "int8_embed_invalid_scale_row_is_unrequested");
+    for (const auto& [name, value] : std::array{
+             std::pair{"int8_embed_unrequested_nan_scale", std::numeric_limits<float>::quiet_NaN()},
+             std::pair{"int8_embed_unrequested_inf_scale", std::numeric_limits<float>::infinity()},
+             std::pair{"int8_embed_unrequested_negative_scale", -0.02f},
+         }) {
+        std::array<float, vocab> scale;
+        scale.fill(0.02f);
+        scale[unrequested] = value;
+        reject_one(scale_key, Array(scale.data(), {vocab}, mx::float32), name,
+                   "int8_tensorwise embed weight_scale must be finite and non-negative for " + embed);
+    }
+    reject_one(scale_key, std::nullopt, "int8_embed_missing_scale", ".weight_scale for int8 layer " + embed);
+    reject_one(cq_key, std::nullopt, "int8_embed_missing_quant_tag",
+               "Missing .comfy_quant or .weight_scale for int8 layer " + embed);
+    mx::save_safetensors(path.string(), good, {});
+    const std::array<uint32_t, 3> invalid_negative{5, 4, vocab};
+    auto invalid_requests = requests;
+    invalid_requests[1].token_ids = invalid_negative;
+    require_rejection(path, invalid_requests, "int8_embed_out_of_range",
+                      "Qwen3 token id out of range (check --tokenizer): 9 >= 9");
 }
 
 } // namespace
@@ -2261,5 +2564,6 @@ int main() {
     test_streaming_0_ulp_and_budget_table();
     test_batch_cfg_streaming_and_nocache();
     test_qwen3_disk_embed_streaming();
+    test_qwen3_disk_int8_embed_streaming();
     return failures == 0 ? 0 : 1;
 }

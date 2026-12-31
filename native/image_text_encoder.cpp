@@ -416,9 +416,12 @@ struct DiskEmbed {
 
 struct EmbedCandidate {
     bool has_weight = false;
-    bool has_quant_companion = false;
-    bool malformed_dense_bounds = false;
-    std::optional<DiskEmbed> dense;
+    bool is_int8_weight = false;
+    bool has_weight_scale = false;
+    bool has_comfy_quant = false;
+    bool has_mlx_affine_companion = false;
+    bool malformed_bounds = false;
+    std::optional<DiskEmbed> disk;
 };
 
 void scan_embed_shard(const std::shared_ptr<PinnedFdReader>& reader,
@@ -451,8 +454,12 @@ void scan_embed_shard(const std::shared_ptr<PinnedFdReader>& reader,
         if (tail == "embed_tokens.weight") {
             // Match the JSON loader's last member within a shard.
             weights[i] = value;
+        } else if (tail == "embed_tokens.weight_scale") {
+            candidates[i].has_weight_scale = true;
+        } else if (tail == "embed_tokens.comfy_quant") {
+            candidates[i].has_comfy_quant = true;
         } else {
-            candidates[i].has_quant_companion = true;
+            candidates[i].has_mlx_affine_companion = true;
         }
     });
     for (size_t i = 0; i < weights.size(); ++i) {
@@ -472,11 +479,13 @@ void scan_embed_shard(const std::shared_ptr<PinnedFdReader>& reader,
                 offsets = header_size_pair(value);
             }
         });
-        if (dtype != "BF16" && dtype != "F16" && dtype != "F32") {
+        candidate.is_int8_weight = dtype == "I8";
+        if (dtype != "BF16" && dtype != "F16" && dtype != "F32" && !candidate.is_int8_weight) {
             continue;
         }
-        candidate.malformed_dense_bounds = true;
-        const auto dt = dtype == "BF16" ? mx::bfloat16 : dtype == "F16" ? mx::float16 : mx::float32;
+        candidate.malformed_bounds = true;
+        const auto dt = dtype == "BF16" ? mx::bfloat16 : dtype == "F16" ? mx::float16
+                                      : dtype == "F32" ? mx::float32 : mx::int8;
         const size_t elem_bytes = mx::size_of(dt);
         constexpr size_t max_size = std::numeric_limits<size_t>::max();
         if (!shape || !offsets) {
@@ -493,9 +502,9 @@ void scan_embed_shard(const std::shared_ptr<PinnedFdReader>& reader,
             end > file_size - data_base || end - begin != vocab * row_bytes) {
             continue;
         }
-        candidate.dense = DiskEmbed{reader, dt, static_cast<int>(vocab), static_cast<int>(hidden),
-                                    row_bytes, data_base + begin};
-        candidate.malformed_dense_bounds = false;
+        candidate.disk = DiskEmbed{reader, dt, static_cast<int>(vocab), static_cast<int>(hidden),
+                                   row_bytes, data_base + begin};
+        candidate.malformed_bounds = false;
     }
     reader->seek(0, std::ios_base::beg);
 }
@@ -510,16 +519,33 @@ void validate_token_ids(std::span<const uint32_t> ids, int64_t vocab) {
     }
 }
 
-std::vector<Array> read_dense_embed_rows_nocache(const DiskEmbed& meta,
-                                                std::span<const Qwen3EncodeRequest> requests) {
+struct UniqueEmbedRows {
     std::vector<uint32_t> ids;
+    std::vector<char> bytes;
+
+    template<typename T>
+    Array scatter(const DiskEmbed& meta, std::span<const uint32_t> tokens) const {
+        std::vector<T> rows(tokens.size() * static_cast<size_t>(meta.hidden));
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const auto src = std::lower_bound(ids.begin(), ids.end(), tokens[i]) - ids.begin();
+            std::memcpy(rows.data() + i * meta.hidden, bytes.data() + src * meta.row_bytes,
+                        meta.row_bytes);
+        }
+        return Array(rows.data(), {static_cast<int>(tokens.size()), meta.hidden}, meta.dtype);
+    }
+};
+
+UniqueEmbedRows read_unique_embed_rows_nocache(const DiskEmbed& meta,
+                                               std::span<const Qwen3EncodeRequest> requests) {
+    UniqueEmbedRows unique;
+    auto& [ids, bytes] = unique;
     for (const auto& request : requests) {
         validate_token_ids(request.token_ids, meta.vocab);
         ids.insert(ids.end(), request.token_ids.begin(), request.token_ids.end());
     }
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    std::vector<char> bytes(ids.size() * meta.row_bytes);
+    bytes.resize(ids.size() * meta.row_bytes);
     constexpr size_t max_read = 4u << 20;
     for (size_t begin = 0; begin < ids.size();) {
         size_t end = begin + 1;
@@ -537,19 +563,17 @@ std::vector<Array> read_dense_embed_rows_nocache(const DiskEmbed& meta,
         begin = end;
     }
 
+    return unique;
+}
+
+std::vector<Array> read_dense_embed_rows_nocache(const DiskEmbed& meta,
+                                                std::span<const Qwen3EncodeRequest> requests) {
+    const auto unique = read_unique_embed_rows_nocache(meta, requests);
     const auto make_arrays = [&]<typename T>() {
         std::vector<Array> out;
         out.reserve(requests.size());
         for (const auto& request : requests) {
-            const auto tokens = request.token_ids;
-            std::vector<T> rows(tokens.size() * static_cast<size_t>(meta.hidden));
-            for (size_t i = 0; i < tokens.size(); ++i) {
-                const auto src = std::lower_bound(ids.begin(), ids.end(), tokens[i]) - ids.begin();
-                std::memcpy(rows.data() + i * meta.hidden, bytes.data() + src * meta.row_bytes,
-                            meta.row_bytes);
-            }
-            out.emplace_back(rows.data(), mx::Shape{static_cast<int>(tokens.size()), meta.hidden},
-                             meta.dtype);
+            out.push_back(unique.scatter<T>(meta, request.token_ids));
         }
         return out;
     };
@@ -560,6 +584,42 @@ std::vector<Array> read_dense_embed_rows_nocache(const DiskEmbed& meta,
         return make_arrays.template operator()<mx::float16_t>();
     }
     return make_arrays.template operator()<float>();
+}
+
+std::vector<Array> read_int8_embed_rows_nocache(
+    const DiskEmbed& meta, const std::string& embed_prefix, const Array& raw_scale,
+    const Array& comfy_quant, std::span<const Qwen3EncodeRequest> requests, mx::Dtype out_dtype) {
+    const bool is_convrot = vf::image_proj::parse_int8_comfy_quant_kind(
+        comfy_quant, embed_prefix, /*allow_plain_tensorwise=*/true);
+    if (is_convrot && meta.hidden % 256 != 0) {
+        throw std::runtime_error("Invalid int8_convrot weight shape for " + embed_prefix);
+    }
+    const auto norm_sc = mx::contiguous(
+        vf::image_proj::normalize_weight_scale(raw_scale, meta.vocab, embed_prefix));
+    if (is_convrot) {
+        mx::eval(norm_sc);
+    } else if (!mx::all(mx::logical_and(mx::isfinite(norm_sc),
+                                       mx::greater_equal(norm_sc, Array(0.0f, mx::float32))))
+                    .item<bool>()) {
+        throw std::runtime_error(
+            "int8_tensorwise embed weight_scale must be finite and non-negative for " + embed_prefix);
+    }
+
+    const auto unique = read_unique_embed_rows_nocache(meta, requests);
+    std::vector<Array> out;
+    out.reserve(requests.size());
+    for (const auto& request : requests) {
+        const auto tokens = request.token_ids;
+        const auto rows_i8 = unique.scatter<int8_t>(meta, tokens);
+        const Array token_arr(tokens.data(), {static_cast<int>(tokens.size())}, mx::uint32);
+        const auto rows_sc = mx::take(norm_sc, token_arr, 0);
+        auto deq = mx::astype(rows_i8, mx::float32) * mx::expand_dims(rows_sc, -1);
+        if (is_convrot) {
+            deq = vf::image_proj::apply_conference_h256(deq);
+        }
+        out.push_back(deq.dtype() == out_dtype ? std::move(deq) : mx::astype(deq, out_dtype));
+    }
+    return out;
 }
 
 bool parse_layer_index(std::string_view tail, int& index_out) {
@@ -1083,19 +1143,32 @@ std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
             throw std::runtime_error("Qwen3 checkpoint lacks embed_tokens.weight");
         }
         root = kLanguagePrefixes[static_cast<size_t>(winner - candidates.begin())];
-        if (!winner->has_quant_companion) {
-            if (winner->malformed_dense_bounds) {
-                throw std::runtime_error("Invalid Qwen3 dense embed_tokens.weight bounds");
+        const bool has_any_companion = winner->has_weight_scale || winner->has_comfy_quant ||
+                                       winner->has_mlx_affine_companion;
+        const bool is_dense_embed = !has_any_companion && !winner->is_int8_weight;
+        const bool is_int8_embed = winner->is_int8_weight && winner->has_weight_scale &&
+                                   winner->has_comfy_quant && !winner->has_mlx_affine_companion;
+        if (is_dense_embed || is_int8_embed) {
+            if (winner->malformed_bounds) {
+                throw std::runtime_error(is_int8_embed
+                    ? "Invalid Qwen3 int8 embed_tokens.weight bounds"
+                    : "Invalid Qwen3 dense embed_tokens.weight bounds");
             }
             // Set VESPERFORGE_IMAGE_TEXT_EMBED_STREAM=0 to load the whole table for A/B runs.
             const char* value = std::getenv("VESPERFORGE_IMAGE_TEXT_EMBED_STREAM");
             if (!(value && std::string_view(value) == "0")) {
-                disk_embed = std::move(winner->dense);
+                disk_embed = std::move(winner->disk);
             }
         }
     }
     const bool use_disk_embed = disk_embed.has_value();
-    const std::string embed_key = root + "embed_tokens.weight";
+    const bool use_disk_int8_embed = use_disk_embed && disk_embed->dtype == mx::int8;
+    const std::string embed_prefix = root + "embed_tokens";
+    const std::string embed_key = embed_prefix + ".weight";
+    const std::string embed_scale_key = embed_prefix + ".weight_scale";
+    const std::string embed_cq_key = embed_prefix + ".comfy_quant";
+    std::optional<Array> disk_embed_scale;
+    std::optional<Array> disk_embed_cq;
     std::unordered_map<std::string, Array> kept;
     size_t kept_weight_bytes = 0;
     for (auto& reader : readers) {
@@ -1103,6 +1176,18 @@ std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
         (void)metadata;
         for (auto& [name, tensor] : tensors) {
             if (use_disk_embed && name == embed_key) {
+                continue;
+            }
+            if (use_disk_int8_embed && name == embed_scale_key) {
+                if (!disk_embed_scale) {
+                    disk_embed_scale.emplace(std::move(tensor));
+                }
+                continue;
+            }
+            if (use_disk_int8_embed && name == embed_cq_key) {
+                if (!disk_embed_cq) {
+                    disk_embed_cq.emplace(std::move(tensor));
+                }
                 continue;
             }
             if (should_keep_qwen3_tensor(name, cfg.num_layers, cfg.apply_final_norm)) {
@@ -1114,10 +1199,23 @@ std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
 
     std::vector<Array> disk_xs;
     if (use_disk_embed) {
-        disk_xs = read_dense_embed_rows_nocache(*disk_embed, requests);
+        if (use_disk_int8_embed) {
+            auto embed_dtype = mx::bfloat16;
+            const auto it = kept.find(root + "layers.0.input_layernorm.weight");
+            if (cfg.num_layers > 0 && it != kept.end()) {
+                embed_dtype = vf::image_proj::infer_activation_dtype(it->second);
+            }
+            disk_xs = read_int8_embed_rows_nocache(
+                *disk_embed, embed_prefix, disk_embed_scale.value(), disk_embed_cq.value(),
+                requests, embed_dtype);
+        } else {
+            disk_xs = read_dense_embed_rows_nocache(*disk_embed, requests);
+        }
         mx::eval(disk_xs);
         g_image_text_embed_disk_hits.fetch_add(1, std::memory_order_relaxed);
         disk_embed.reset();
+        disk_embed_scale.reset();
+        disk_embed_cq.reset();
     }
 
     const bool stream = should_stream_qwen3_text_encoder(
