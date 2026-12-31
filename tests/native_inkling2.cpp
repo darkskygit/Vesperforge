@@ -929,7 +929,7 @@ void test_sorted_indices_prefill_parity() {
     Inkling2Session sess_fast(cfg);
     Array logits_exact = forward_prefill(model, sess_exact, prompt, vf::precision::exact, true);
     Array logits_fast = forward_prefill(
-        model, sess_fast, prompt, vf::precision::c_tf32_prefill, true);
+        model, sess_fast, prompt, vf::precision::c_verify_nax_sdpa, true);
     Array finite = mx::all(mx::isfinite(logits_fast));
     Array nonzero = mx::any(mx::not_equal(logits_fast, Array(0.0f, mx::float32)));
     Array abs_diff = mx::abs(logits_exact - logits_fast);
@@ -5270,7 +5270,7 @@ void test_mtp_prefill_tail_window_pruning_and_boundaries() {
     }
 
     // 34d. Ragged W=3 cohort with mixed remaining_after (exact_lanes=true and false).
-    for (const vf::precision::Plan plan : {vf::precision::exact, vf::precision::c_tf32_prefill}) {
+    for (const vf::precision::Plan plan : {vf::precision::exact, vf::precision::c_verify_nax_sdpa}) {
         std::vector<int32_t> t0(16), t1(20), t2(12);
         for (int i = 0; i < 16; ++i) t0[static_cast<size_t>(i)] = (i * 5 + 2) % cfg.unpadded_vocab_size;
         for (int i = 0; i < 20; ++i) t1[static_cast<size_t>(i)] = (i * 9 + 4) % cfg.unpadded_vocab_size;
@@ -5318,8 +5318,8 @@ void test_mtp_prefill_tail_window_pruning_and_boundaries() {
     }
 
     // 34e. Large chunk (s_len = 2048 > 32) partial tail clamp (>= 1088, 64-aligned) 0-ULP
-    //      under both exact and c_tf32_prefill plans.
-    for (const vf::precision::Plan plan : {vf::precision::exact, vf::precision::c_tf32_prefill}) {
+    //      under both exact and non-exact plans.
+    for (const vf::precision::Plan plan : {vf::precision::exact, vf::precision::c_verify_nax_sdpa}) {
         std::vector<int32_t> chunk2048(2048);
         for (int i = 0; i < 2048; ++i) {
             chunk2048[static_cast<size_t>(i)] = (i * 11 + 5) % cfg.unpadded_vocab_size;

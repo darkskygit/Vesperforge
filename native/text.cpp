@@ -170,12 +170,9 @@ struct LoadPrewarm {
 };
 
 // Keep the qualified FP32 selector arithmetic through GPU graph encoding unless MLX TF32
-// was set explicitly (Rust routing) or a certified plan enables TF32 for this prefill.
-void glm_tf32_scope(std::optional<mx::config::ScopedUpdate>& scope) {
-    const auto& context = precision::current();
-    if (context.tf32_prefill()) {
-        scope.emplace(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 1}});
-    } else if (context.routing.tf32 == precision::Override::automatic) {
+// was set explicitly (Rust routing).
+void glm_exact_fp32_scope(std::optional<mx::config::ScopedUpdate>& scope) {
+    if (precision::current().routing.tf32 == precision::Override::automatic) {
         scope.emplace(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     }
 }
@@ -1734,7 +1731,7 @@ std::vector<uint8_t> deepseek_image_mask(const Model& model, std::span<const int
 }
 
 inline bool deepseek_plan_supported(precision::Plan plan, bool prefill = false) {
-    const auto allowed = prefill ? precision::ds41_prefill_nax : precision::exact;
+    const auto allowed = prefill ? precision::c_ds41_prefill : precision::exact;
     return (plan & ~allowed) == precision::exact;
 }
 
@@ -2049,7 +2046,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
     const DecodeHotWeightsScope hot(weights, decoding && !model.dense_27b, rows, use_fast_weights);
     if (model.glm) {
         std::optional<mx::config::ScopedUpdate> tf32;
-        glm_tf32_scope(tf32);
+        glm_exact_fp32_scope(tf32);
         auto input = glm_embedding(model, tokens, vision);
         std::optional<Array> raw;
         auto* head = session.glm_mtp_state && session.glm_mtp_state->valid && !session.fold_suppressed
@@ -3349,7 +3346,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     std::optional<Array> glm_embedded;
     std::vector<std::optional<Array>> glm_raw;
     if (model.glm) {
-        glm_tf32_scope(tf32);
+        glm_exact_fp32_scope(tf32);
         glm_embedded.emplace(glm_embedding(model, tokens));
         glm_raw.resize(views.size());
         std::vector<glm53::GlmSegmentView> glm_views;
@@ -3626,7 +3623,7 @@ void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> nex
         }
     } mtp_guard{lanes, false};
     std::optional<mx::config::ScopedUpdate> tf32;
-    glm_tf32_scope(tf32);
+    glm_exact_fp32_scope(tf32);
     auto x = glm_embedding(model, {tokens.data(), width});
     glm_schedule::Decode schedule(flags, async_interval);
     const bool use_fast_weights = precision::detail::active
@@ -12710,7 +12707,7 @@ extern "C" int vf_glm_mtp_draft_p(void* handle, uint32_t token, uint32_t* output
                                                     vf::precision::Phase::decode,
                                                     nullptr, 1, &session));
         std::optional<vf::mx::config::ScopedUpdate> tf32;
-        vf::glm_tf32_scope(tf32);
+        vf::glm_exact_fp32_scope(tf32);
         const vf::DecodeHotWeightsScope hot(model.weights, true, 1, false);
         const vf::glm_schedule::Decode schedule(flags, interval);
         *output = vf::glm_mtp::draft(model.weights, *model.glm_nextn, *session.glm_mtp_state,
@@ -12731,7 +12728,7 @@ extern "C" int vf_glm_verify_mtp2_p(void* handle, uint32_t tok0, uint32_t draft1
                                                     vf::precision::Phase::decode,
                                                     nullptr, 1, &session));
         std::optional<vf::mx::config::ScopedUpdate> tf32;
-        vf::glm_tf32_scope(tf32);
+        vf::glm_exact_fp32_scope(tf32);
         const vf::DecodeHotWeightsScope hot(model.weights, true, 2, false);
         vf::glm_schedule::Decode schedule(flags, interval);
         std::vector<uint32_t> stops = model.glm_mtp_eos;
@@ -12771,7 +12768,7 @@ extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count
                                                     vf::precision::Phase::decode,
                                                     nullptr, count, lanes[0].session));
         std::optional<vf::mx::config::ScopedUpdate> tf32;
-        vf::glm_tf32_scope(tf32);
+        vf::glm_exact_fp32_scope(tf32);
         const vf::DecodeHotWeightsScope hot(model.weights, true, 2 * count, false);
         vf::glm_schedule::Decode schedule(flags, interval);
         std::vector<vf::glm_mtp::BatchVerifyLane> batch_lanes;

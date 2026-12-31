@@ -1381,8 +1381,7 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
     const auto& prec = precision::current();
     const precision::Plan nax_verify_bits =
         prec.plan & precision::c_verify_nax_qmv;
-    const precision::Plan plan_bits =
-        nax_verify_bits | (prec.plan & precision::k_ds41_prefill_int8);
+    const precision::Plan plan_bits = nax_verify_bits;
     const bool crosses_nax_verify_qmv =
         prec.phase == precision::Phase::decode && nax_verify_bits != 0 &&
         kept_rows <= 8 && total_rows > 8;

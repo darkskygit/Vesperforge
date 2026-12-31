@@ -340,11 +340,10 @@ ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES: frozenset[str] = frozenset(
 )
 _SUCCESS_REQUEST_STATUSES: frozenset[str] = frozenset({"completed", "ok", "succeeded"})
 KNOWN_PLAN_BITS: dict[str, int] = {
-    "C_TF32_PREFILL": 1 << 0,
+    "C_GLM_SPARSE_NAX": 1 << 4,
     "C_BAILING_PREFILL": 1 << 5,
     "C_ERNIE55_PREFILL": 1 << 6,
     "C_QWEN_DFLASH_QMM": 1 << 7,
-    "K_DS41_PREFILL_INT8": 1 << 10,
     "C_VERIFY_NAX_QMV": 1 << 20,
     "C_VERIFY_NAX_SDPA": 1 << 21,
     "C_DS41_PREFILL": 1 << 22,

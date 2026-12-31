@@ -408,15 +408,14 @@ struct ConeCohort {
         bool all_non_bos;
     };
 
-    ConeCohort(uint64_t id, size_t width, bool nax_sparse_prefill, bool shard_prefill, bool prefill_int8 = false)
+    ConeCohort(uint64_t id, size_t width, bool nax_sparse_prefill, bool shard_prefill)
         : id(id), nax_sparse_prefill(nax_sparse_prefill),
-          shard_prefill(shard_prefill), prefill_int8(prefill_int8), lanes(width) {}
+          shard_prefill(shard_prefill), lanes(width) {}
 
     // Nonzero and unique in the process, so a caller can tell a new cohort from a flushed one.
     uint64_t id;
     const bool nax_sparse_prefill;
     const bool shard_prefill;
-    const bool prefill_int8;
     std::vector<Lane> lanes;
     std::deque<std::vector<LaneChunk>> chunks;
 };
@@ -1010,7 +1009,6 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          bool all_non_bos = false,
                                          std::span<const int> original_lengths = {},
                                          bool capture_raw_tap = false,
-                                         bool prefill_int8 = false,
                                          const FfnPostInput* ffn_post_in = nullptr,
                                          FfnPostInput* deferred_ffn_post_out = nullptr) {
     const Config& cfg = model.config;
@@ -1031,7 +1029,6 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         layer_ms = layer < split ? &profile->totals.encoder_ms : &profile->totals.decoder_ms;
     }
     ProfileTimer layer_timer(layer_ms);
-    const trellis_moe::PrefillInt8Scope trellis_moe_prefill_int8_scope(prefill_int8);
 
     if (cfg.has_engram(layer) && engram_inputs != nullptr) {
         const int eng_idx = cfg.engram_layer_index(layer);
@@ -1547,10 +1544,10 @@ bool async_eval_before_engram(const Config& cfg, const EngramBatchInput* engram_
 }
 
 std::shared_ptr<ConeCohort> start_cone(const Config& cfg, const std::vector<Session*>& sessions,
-                                       bool nax_sparse_prefill, bool shard_prefill, bool prefill_int8 = false) {
+                                       bool nax_sparse_prefill, bool shard_prefill) {
     static std::atomic<uint64_t> next_id{1};
     auto cohort = std::make_shared<ConeCohort>(next_id.fetch_add(1, std::memory_order_relaxed),
-                                                sessions.size(), nax_sparse_prefill, shard_prefill, prefill_int8);
+                                                sessions.size(), nax_sparse_prefill, shard_prefill);
     const int mid = cfg.candidate_source_layer;
     for (size_t i = 0; i < sessions.size(); ++i) {
         auto& lane = cohort->lanes[i];
@@ -1880,7 +1877,7 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                                                        cohort.nax_sparse_prefill, cohort.shard_prefill,
                                                        nullptr, nullptr,
                                                        chunk_all_non_bos, original_lengths,
-                                                       false, cohort.prefill_int8,
+                                                       false,
                                                        pending_ffn_post ? &*pending_ffn_post : nullptr,
                                                        can_defer_next ? &deferred_slot : nullptr);
             pending_ffn_post.reset();
@@ -1996,8 +1993,7 @@ std::pair<Array, Array> forward_prefill_layer(const Model& model,
     auto out = run_layer_cohort(model, layer, inv_freqs, h, pre_mix, sessions, starts, lengths, masks, shared_attns,
                                 engram_inputs, false, false, 0, false, {}, false, nullptr,
                                 (plan & vf::precision::c_ds41_prefill) != 0, !stock_indexer_control(),
-                                tap, nullptr, false, {}, false,
-                                (plan & vf::precision::k_ds41_prefill_int8) != 0);
+                                tap, nullptr, false, {}, false);
     shared = std::move(shared_attns[0]);
     return out;
 }
@@ -2080,7 +2076,7 @@ Array forward_prefill_multimodal(const Model& model,
                 start_positions, lane_lengths, route_masks.lane_masks, shared_attns,
                 engram_inputs, false, false, 0, false,
                 caller_by_lane, false, nullptr, false, shard_prefill, nullptr, nullptr,
-                route_masks.all_non_bos, {}, false, false,
+                route_masks.all_non_bos, {}, false,
                 pending_ffn_post ? &*pending_ffn_post : nullptr,
                 can_defer_next ? &deferred_slot : nullptr);
             pending_ffn_post.reset();
@@ -2176,7 +2172,6 @@ bool forward_prefill_cohort(const Model& model,
 
     const Config& cfg = model.config;
     const bool nax_sparse_prefill = (plan & vf::precision::c_ds41_prefill) != 0;
-    const bool prefill_int8 = (plan & vf::precision::k_ds41_prefill_int8) != 0;
     PrefillTrunk trunk;
     if (resuming) {
         trunk = std::move(*pause->trunk);
@@ -2249,8 +2244,7 @@ bool forward_prefill_cohort(const Model& model,
         if (reuse_cohort) {
             reuse_cohort = !cohort || (cohort->lanes.size() == width &&
                                        cohort->nax_sparse_prefill == nax_sparse_prefill &&
-                                       cohort->shard_prefill == shard_prefill &&
-                                       cohort->prefill_int8 == prefill_int8);
+                                       cohort->shard_prefill == shard_prefill);
             if (cohort) caller_by_lane.resize(width, width);
             std::vector<int> heads(width);
             for (size_t caller = 0; reuse_cohort && caller < width; ++caller) {
@@ -2347,7 +2341,7 @@ bool forward_prefill_cohort(const Model& model,
                                                        engram_inputs, false, false, 0, false,
                                                        caller_by_lane, false, tap_ptr, nax_sparse_prefill, shard_prefill,
                                                        nullptr, nullptr,
-                                                       route_masks.all_non_bos, {}, false, prefill_int8,
+                                                       route_masks.all_non_bos, {}, false,
                                                        pending_ffn_post ? &*pending_ffn_post : nullptr,
                                                        can_defer_next ? &deferred_slot : nullptr);
             pending_ffn_post.reset();
@@ -2491,7 +2485,7 @@ bool forward_prefill_cohort(const Model& model,
                 const auto live = entry.lock();
                 return !live || live->chunks.empty();
             });
-            cohort = start_cone(cfg, sessions, nax_sparse_prefill, shard_prefill, prefill_int8);
+            cohort = start_cone(cfg, sessions, nax_sparse_prefill, shard_prefill);
             *free = cohort;
         }
         for (size_t dropped = 0; dropped < *expired; ++dropped) {
@@ -3292,7 +3286,6 @@ struct RestorePrewarmCalls {
     uint64_t saved_shared;
     uint64_t saved_moe_fused;
     uint64_t saved_trellis_moe_nax;
-    uint64_t saved_trellis_moe_prefill_int8;
     uint64_t saved_trellis_moe_exact_prefill;
     uint64_t saved_trellis_moe_folded;
     uint64_t saved_trellis_rows;
@@ -3323,7 +3316,6 @@ struct RestorePrewarmCalls {
           saved_shared(shared_ffn::calls),
           saved_moe_fused(moe_fused::calls),
           saved_trellis_moe_nax(trellis_moe::nax_launches),
-          saved_trellis_moe_prefill_int8(trellis_moe::prefill_int8_calls),
           saved_trellis_moe_exact_prefill(trellis_moe::exact_prefill_calls),
           saved_trellis_moe_folded(trellis_moe::folded_calls),
           saved_trellis_rows(trellis::nax_rows_calls),
@@ -3356,7 +3348,6 @@ struct RestorePrewarmCalls {
         moe_fused::w2_union_calls = saved_moe_w2_union;
         moe_fused::w2_compact_calls = saved_moe_w2_compact;
         trellis_moe::nax_launches = saved_trellis_moe_nax;
-        trellis_moe::prefill_int8_calls = saved_trellis_moe_prefill_int8;
         trellis_moe::exact_prefill_calls = saved_trellis_moe_exact_prefill;
         trellis_moe::folded_calls = saved_trellis_moe_folded;
         trellis::nax_rows_calls = saved_trellis_rows;

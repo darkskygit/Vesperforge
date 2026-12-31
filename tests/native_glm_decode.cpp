@@ -2907,7 +2907,7 @@ int main(int argc, char** argv) {
     }
     try {
         mx::set_default_device(mx::Device::gpu);
-        // GLM keeps FP32 matrix products (text.cpp glm_tf32_scope) under the exact plan.
+        // GLM keeps FP32 matrix products (text.cpp glm_exact_fp32_scope) under the exact plan.
         const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
         if (bench_sparse_mla_only) {
             bench_sparse_mla_batch();

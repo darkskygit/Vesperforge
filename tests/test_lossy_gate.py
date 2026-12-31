@@ -19,12 +19,10 @@ C_DS41_PREFILL = 1 << 22
 CATALOG = {
     "plans": {
         "EXACT": 0,
-        "C_TF32_PREFILL": 0x1,
         "C_GLM_SPARSE_NAX": 0x10,
         "C_BAILING_PREFILL": 0x20,
         "C_ERNIE55_PREFILL": 0x40,
         "C_QWEN_DFLASH_QMM": 0x80,
-        "K_DS41_PREFILL_INT8": 0x400,
         "C_VERIFY_NAX_QMV": C_VERIFY_NAX_QMV,
         "C_VERIFY_NAX_SDPA": C_VERIFY_NAX_SDPA,
         "C_DS41_PREFILL": C_DS41_PREFILL,
@@ -142,15 +140,15 @@ def dflash_suite_records(rows=8, teacher_blocks=64, fr_committed=None):
 
 class PlanClassTest(unittest.TestCase):
     def test_loosest_class_decides(self):
-        self.assertEqual(plan_class(0x1), "C")
+        self.assertEqual(plan_class(0x10), "C")
         self.assertEqual(plan_class(0x400), "K")
-        self.assertEqual(plan_class(0x1000 | 0x1), "W")
-        self.assertEqual(plan_class(0x401), "K")
+        self.assertEqual(plan_class(0x1000 | 0x10), "W")
+        self.assertEqual(plan_class(0x410), "K")
         with self.assertRaises(ValueError):
             plan_class(0)
         with self.assertRaises(ValueError):
             plan_class(1 << 24)
-        for retired in ("W_HOT_HI6", "0x1000", "4096"):
+        for retired in ("W_HOT_HI6", "0x1", "0x400", "0x1000", "4096"):
             with self.subTest(retired=retired), self.assertRaises(ValueError):
                 parse_plan(retired)
         synthetic_w = {
@@ -210,7 +208,7 @@ class SummaryTest(unittest.TestCase):
         for counts, ordinary_pass, dflash_pass in cases:
             with self.subTest(counts=counts):
                 for plan, records, expected in (
-                    (1, [teacher([0.0] * 8)], ordinary_pass),
+                    (0x20, [teacher([0.0] * 8)], ordinary_pass),
                     (0x80, dflash_suite_records(teacher_blocks=1), dflash_pass),
                 ):
                     record = next(row for row in records if row["op"] == "teacher")
@@ -227,7 +225,7 @@ class SummaryTest(unittest.TestCase):
 
     def test_dflash_rejects_unexercised_probes(self):
         records = suite_records()
-        self.assertTrue(receipt_for(1, "C", records)["pass"])
+        self.assertTrue(receipt_for(0x20, "C", records)["pass"])
         self.assertFalse(receipt_for(0x80, "C", records)["pass"])
         dflash_records = dflash_suite_records()
         self.assertTrue(receipt_for(0x80, "C", dflash_records)["pass"])
@@ -447,7 +445,7 @@ class VerdictTest(unittest.TestCase):
         for last, expected in ((3, True), (256, False), (2, False), (-1, False), (3.0, False)):
             with self.subTest(last=last):
                 record["states"][-1]["step"] = last
-                self.assertEqual(receipt_for(1, "C", [record], required=("fr256",))["pass"], expected)
+                self.assertEqual(receipt_for(0x20, "C", [record], required=("fr256",))["pass"], expected)
 
     def test_rejects_malformed_stage_evidence(self):
         for scenario, values, failed_check in (
@@ -467,14 +465,14 @@ class VerdictTest(unittest.TestCase):
                         records[0]["steps"] = value
                     else:
                         records[-1]["hits"] = [value] * 64
-                    result = receipt_for(1, "C", records)
+                    result = receipt_for(0x20, "C", records)
                     self.assertFalse(result["pass"])
                     self.assertIn(failed_check, {c["name"] for c in result["checks"] if not c["pass"]})
 
     def test_fr256_state_samples_follow_decode_and_draft_boundaries(self):
         ordinary = fr256([0.0] * 55, [0.0] * 3)
         ordinary["requested_steps"] = 55
-        self.assertTrue(receipt_for(1, "C", [ordinary], required=("fr256",))["pass"])
+        self.assertTrue(receipt_for(0x20, "C", [ordinary], required=("fr256",))["pass"])
 
         records = dflash_suite_records(fr_committed=[7] * 37)
         self.assertEqual(records[2]["states"][-1]["step"], 259)
@@ -488,7 +486,7 @@ class VerdictTest(unittest.TestCase):
         checks, passed = verdict("C", summarize([]), required=())
         self.assertFalse(passed)
         self.assertEqual([c["name"] for c in checks if not c["pass"]], ["required_stages"])
-        result = receipt_for(1, "C", [], required=[])
+        result = receipt_for(0x20, "C", [], required=[])
         self.assertFalse(result["pass"])
         self.assertEqual(result["stages"], [])
 
@@ -503,7 +501,7 @@ class VerdictTest(unittest.TestCase):
             with self.subTest(divergence=divergence):
                 record = width_record("width", widths=(2,))
                 record["first_divergence_by_width"]["2"][1] = divergence
-                result = receipt_for(1, "C", [record], required=("width",))
+                result = receipt_for(0x20, "C", [record], required=("width",))
                 self.assertEqual(result["summary"]["width"]["invalid"], [])
                 self.assertEqual(result["summary"]["width"]["divergent"], [] if divergence is None else ["width"])
                 self.assertEqual(result["pass"], divergence is None)
@@ -518,7 +516,7 @@ class VerdictTest(unittest.TestCase):
         ):
             with self.subTest(op=op, widths=widths):
                 record = width_record(op, widths)
-                result = receipt_for(1, "C", [record], required=(op,))
+                result = receipt_for(0x20, "C", [record], required=(op,))
                 self.assertEqual(result["pass"], passed)
                 self.assertEqual(result["summary"][op]["invalid"], [] if passed else [op])
 
@@ -528,7 +526,7 @@ class VerdictTest(unittest.TestCase):
                 with self.subTest(op=op, step=step):
                     record = width_record(op, widths=(2,))
                     record["first_divergence_by_width"]["2"][1] = step
-                    result = receipt_for(1, "C", [record], required=(op,))
+                    result = receipt_for(0x20, "C", [record], required=(op,))
                     self.assertFalse(result["pass"])
                     self.assertEqual(result["summary"][op]["invalid"], [] if valid else [op])
                     self.assertEqual(result["summary"][op]["divergent"], [op] if valid else [])
@@ -536,7 +534,7 @@ class VerdictTest(unittest.TestCase):
     def test_width_rejects_legacy_only_lane_evidence(self):
         record = {"id": "w", "op": "width", "steps": 256, "seeds_equal": True,
                   "first_divergence": [None, None]}
-        result = receipt_for(1, "C", [record], required=("width",))
+        result = receipt_for(0x20, "C", [record], required=("width",))
         self.assertFalse(result["pass"])
         self.assertEqual(result["summary"]["width"]["invalid"], ["w"])
 
@@ -564,8 +562,8 @@ class VerdictTest(unittest.TestCase):
 
     def test_mtp_is_opt_in_and_requires_parity_and_verification_at_each_width(self):
         record = width_record("mtp", widths=(1, 2, 3, 4))
-        self.assertTrue(receipt_for(1, "C", [record], required=("mtp",))["pass"])
-        self.assertFalse(receipt_for(1, "C", [], required=("mtp",))["pass"])
+        self.assertTrue(receipt_for(0x20, "C", [record], required=("mtp",))["pass"])
+        self.assertFalse(receipt_for(0x20, "C", [], required=("mtp",))["pass"])
         for width in record["widths"]:
             for change, check in (
                 ({"mtp_verify_steps_by_width": record["mtp_verify_steps_by_width"] | {str(width): 0}},
@@ -575,20 +573,20 @@ class VerdictTest(unittest.TestCase):
             ):
                 with self.subTest(width=width, check=check):
                     changed = record | change
-                    result = receipt_for(1, "C", [changed], required=("mtp",))
+                    result = receipt_for(0x20, "C", [changed], required=("mtp",))
                     self.assertFalse(result["pass"])
                     self.assertIn(check, {c["name"] for c in result["checks"] if not c["pass"]})
-                    self.assertTrue(receipt_for(1, "C", suite_records() + [changed])["pass"])
+                    self.assertTrue(receipt_for(0x20, "C", suite_records() + [changed])["pass"])
 
     def test_width_and_mtp_reject_missing_or_malformed_lane_evidence(self):
         for op in ("width", "mtp"):
             good = width_record(op)
-            self.assertTrue(receipt_for(1, "C", [good], required=(op,))["pass"])
+            self.assertTrue(receipt_for(0x20, "C", [good], required=(op,))["pass"])
             for field in ("widths", "first_divergence_by_width"):
                 with self.subTest(op=op, missing=field):
                     record = good.copy()
                     del record[field]
-                    result = receipt_for(1, "C", [record], required=(op,))
+                    result = receipt_for(0x20, "C", [record], required=(op,))
                     self.assertFalse(result["pass"])
                     self.assertEqual(result["summary"][op]["invalid"], [op])
             for change in (
@@ -599,13 +597,13 @@ class VerdictTest(unittest.TestCase):
                 {"first_divergence_by_width": good["first_divergence_by_width"] | {"1": [False]}},
             ):
                 with self.subTest(op=op, change=change):
-                    result = receipt_for(1, "C", [good | change], required=(op,))
+                    result = receipt_for(0x20, "C", [good | change], required=(op,))
                     self.assertFalse(result["pass"])
                     self.assertEqual(result["summary"][op]["invalid"], [op])
         mtp = width_record("mtp")
         for verifies in ({}, {"1": 32, "2": 32, "4": True}, {"1": 32, "2": 32, "4": -1}):
             self.assertFalse(receipt_for(
-                1, "C", [mtp | {"mtp_verify_steps_by_width": verifies}], required=("mtp",)
+                0x20, "C", [mtp | {"mtp_verify_steps_by_width": verifies}], required=("mtp",)
             )["pass"])
 
     def test_fr256_rejects_invalid_kl_steps(self):
@@ -637,7 +635,7 @@ class VerdictTest(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 records = suite_records()
                 mutate(records)
-                result = receipt_for(1, "C", records)
+                result = receipt_for(0x20, "C", records)
                 self.assertFalse(result["pass"])
                 self.assertIn(failed_check, {c["name"] for c in result["checks"] if not c["pass"]})
 
@@ -645,7 +643,7 @@ class VerdictTest(unittest.TestCase):
         records = suite_records()
         records[1]["steps"][0]["stats"]["kl_full"] = -1e-7
         records[2]["steps"][0]["kl_full"] = -1e-7
-        self.assertTrue(receipt_for(1, "C", records)["pass"])
+        self.assertTrue(receipt_for(0x20, "C", records)["pass"])
 
     def test_recurrent_missing_state_samples_fail(self):
         records = suite_records(fr_errors=[])
@@ -682,7 +680,7 @@ class SuiteAndCliTest(unittest.TestCase):
             with self.subTest(stages=stages):
                 result = subprocess.run(
                     [sys.executable, "-B", gate.__file__, "evaluate", "--records", "/dev/null",
-                     "--plan", "1", "--stages", stages],
+                     "--plan", "0x20", "--stages", stages],
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(result.returncode, 2)
@@ -707,7 +705,7 @@ class SuiteAndCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             suite = Path(directory) / "suite.json"
             suite.write_text(json.dumps(duplicate))
-            args = ["run", "--binary", "B", "--model", "M", "--suite", str(suite), "--plan", "1"]
+            args = ["run", "--binary", "B", "--model", "M", "--suite", str(suite), "--plan", "0x20"]
             with patch.object(gate, "run_probes") as run, patch("sys.stderr"), self.assertRaises(SystemExit) as error:
                 run_gate(args)
             self.assertEqual(error.exception.code, 2)
@@ -720,7 +718,7 @@ class SuiteAndCliTest(unittest.TestCase):
             suite = tmp / "suite.json"
             suite.write_text(json.dumps({"rollback": [{"id": "r1"}, {"id": "r2"}]}))
             out = tmp / "receipt.json"
-            args = ["run", "--binary", "B", "--model", "M", "--suite", str(suite), "--plan", "1",
+            args = ["run", "--binary", "B", "--model", "M", "--suite", str(suite), "--plan", "0x20",
                     "--stages", "rollback", "--out", str(out)]
             rows = [{"op": "rollback", "id": rid, "steps": 4, "bit_mismatches": 0} for rid in ("r1", "r2")]
             for dropped in rows:
@@ -733,13 +731,13 @@ class SuiteAndCliTest(unittest.TestCase):
     def test_evaluate_cannot_count_duplicate_needles_twice(self):
         first = {"op": "needles", "id": "half", "hits": [True] * 32}
         records = [first, first.copy()]
-        self.assertTrue(receipt_for(1, "C", [first, first | {"id": "other"}], required=("needles",))["pass"])
+        self.assertTrue(receipt_for(0x20, "C", [first, first | {"id": "other"}], required=("needles",))["pass"])
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             log = tmp / "records.jsonl"
             log.write_text("".join(json.dumps(row) + "\n" for row in records))
             out = tmp / "receipt.json"
-            self.assertEqual(run_gate(["evaluate", "--records", str(log), "--plan", "1",
+            self.assertEqual(run_gate(["evaluate", "--records", str(log), "--plan", "0x20",
                                         "--stages", "needles", "--out", str(out)]), 1)
             result = json.loads(out.read_text())
             self.assertEqual(result["summary"]["errors"], ["duplicate needles response: half"])
@@ -755,7 +753,7 @@ class SuiteAndCliTest(unittest.TestCase):
             error = {"op": "width", "id": "w", "error": "probe failed"}
             with patch.object(gate, "run_probes", return_value=[error]):
                 self.assertEqual(run_gate(["run", "--binary", "B", "--model", "M", "--suite", str(suite),
-                                            "--plan", "1", "--stages", "width", "--records", str(log),
+                                            "--plan", "0x20", "--stages", "width", "--records", str(log),
                                             "--out", str(out)]), 1)
             self.assertEqual(json.loads(out.read_text())["summary"]["errors"], ["w"])
             self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [error])
@@ -791,7 +789,7 @@ class SuiteAndCliTest(unittest.TestCase):
             suite = tmp / "suite.json"
             suite.write_text(json.dumps({"width": [{"prompt_ids": [1]}, {"prompt_ids": [2]}]}))
             out = tmp / "receipt.json"
-            args = ["run", "--binary", "B", "--model", "M", "--plan", "1", "--class", "C",
+            args = ["run", "--binary", "B", "--model", "M", "--plan", "0x20", "--class", "C",
                     "--suite", str(suite), "--stages", "width", "--out", str(out)]
             first = width_record("width", widths=(1, 2), id="width-0", steps=256)
             second = first | {"id": "width-1"}
@@ -959,7 +957,7 @@ class SuiteAndCliTest(unittest.TestCase):
             del row["probe_every"]  # The native probe only reports the requested step count.
             row.update(requested_steps=4, trajectory=[1, 2, 3, 4, 5])
             run = ["run", "--binary", "B", "--model", "M", "--suite", str(suite)]
-            options = ["--plan", "1", "--stages", "fr256", "--records", str(records), "--out", str(out)]
+            options = ["--plan", "0x20", "--stages", "fr256", "--records", str(records), "--out", str(out)]
             with patch.object(gate, "run_probes", return_value=[row]):
                 self.assertEqual(run_gate(run + options), 0)
                 self.assertEqual(run_gate(["evaluate"] + options), 0)
@@ -984,7 +982,7 @@ class SuiteAndCliTest(unittest.TestCase):
             records = root / "records.jsonl"
             records.write_text("".join(json.dumps(row) + "\n" for row in suite_records()))
             result = subprocess.run(
-                [sys.executable, "-B", str(script), "evaluate", "--plan", "C_TF32_PREFILL",
+                [sys.executable, "-B", str(script), "evaluate", "--plan", "C_BAILING_PREFILL",
                  "--records", str(records)], cwd=root, capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -993,7 +991,7 @@ class SuiteAndCliTest(unittest.TestCase):
             self.assertEqual(receipt["class"], "auto")
             for retired in (
                 "C_QWEN_WIDE_M4", "C_FLASH_WIDE_QMV", "W_HOT_HI6", "W_HOT_HI5", "W_HOT_HI4",
-                "0x2", "0x4", "0x1000", "0x2000", "0x4000",
+                "0x1", "0x2", "0x4", "0x400", "0x1000", "0x2000", "0x4000",
             ):
                 with self.subTest(retired=retired):
                     bad = subprocess.run(
@@ -1092,41 +1090,46 @@ class TierAndLedgerTest(unittest.TestCase):
 
     def test_auto_tier_decoupled_from_k_and_w_masks(self):
         records = suite_records(kl=5e-4)
-        self.assertTrue(receipt_for(0x400, "K", records)["pass"])
-        self.assertFalse(receipt_for(0x400, "auto", records)["pass"])
+        synthetic_k = {
+            "plans": CATALOG["plans"] | {"K_SYNTH": 0x400},
+            "masks": CATALOG["masks"],
+        }
+        self.assertTrue(gate.receipt(0x400, "K", records, catalog=synthetic_k)["pass"])
+        self.assertFalse(gate.receipt(0x400, "auto", records, catalog=synthetic_k)["pass"])
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "records.jsonl"
             path.write_text("".join(json.dumps(r) + "\n" for r in records))
             out = Path(tmp) / "receipt.json"
-            self.assertEqual(run_gate(["evaluate", "--plan", "K_DS41_PREFILL_INT8", "--records", str(path),
-                                       "--out", str(out)]), 1)
+            with patch.object(gate, "load_plans", return_value=synthetic_k):
+                self.assertEqual(gate.main(["evaluate", "--plan", "K_SYNTH", "--records", str(path),
+                                            "--out", str(out)]), 1)
             self.assertEqual(json.loads(out.read_text())["class"], "auto")
             with patch("sys.stderr"), self.assertRaises(SystemExit) as err:
-                run_gate(["evaluate", "--plan", "1", "--tier", "fast", "--class", "C", "--records", str(path)])
+                run_gate(["evaluate", "--plan", "0x20", "--tier", "fast", "--class", "C", "--records", str(path)])
             self.assertEqual(err.exception.code, 2)
 
     def test_fast_tier_teacher_and_needles_boundaries(self):
         # mean_kl = 0.0049 passes directly.
         ok = suite_records(kl=0.0049)
-        self.assertTrue(receipt_for(1, "fast", ok)["pass"])
+        self.assertTrue(receipt_for(0x20, "fast", ok)["pass"])
 
         # mean_kl = 0.008 passes under relaxed rule when delta_nll <= 0.001 and high_margin_flips == 0.
         relaxed = suite_records(kl=0.008)
         relaxed[1] = teacher([0.008] * 512, nll_exact=2.0, nll_cand=2.001)  # delta_nll = 0.0005
-        self.assertTrue(receipt_for(1, "fast", relaxed)["pass"])
+        self.assertTrue(receipt_for(0x20, "fast", relaxed)["pass"])
 
         # Fails relaxed rule if high_margin_flips == 1.
         with_flip = suite_records(kl=0.008)
         with_flip[1] = teacher([0.008] * 512, nll_exact=2.0, nll_cand=2.001)
         with_flip[1]["steps"][0]["stats"].update(exact_top1=1, cand_top1=2)
-        res_flip = receipt_for(1, "fast", with_flip)
+        res_flip = receipt_for(0x20, "fast", with_flip)
         self.assertFalse(res_flip["pass"])
         self.assertIn("mean_kl", {c["name"] for c in res_flip["checks"] if not c["pass"]})
 
         # Fails relaxed rule if delta_nll = 0.002 > 0.001.
         high_nll = suite_records(kl=0.008)
         high_nll[1] = teacher([0.008] * 512, nll_exact=2.0, nll_cand=2.004)  # delta_nll = 0.002
-        res_nll = receipt_for(1, "fast", high_nll)
+        res_nll = receipt_for(0x20, "fast", high_nll)
         self.assertFalse(res_nll["pass"])
         self.assertIn("mean_kl", {c["name"] for c in res_nll["checks"] if not c["pass"]})
 
@@ -1136,48 +1139,48 @@ class TierAndLedgerTest(unittest.TestCase):
                 recs = suite_records(kl=0.001)
                 for idx, step in enumerate(recs[1]["steps"]):
                     step["stats"]["exact_margin"] = 3.0 if idx < hm_count else 0.5
-                res = receipt_for(1, "fast", recs)
+                res = receipt_for(0x20, "fast", recs)
                 self.assertEqual(res["pass"], expected, res["checks"])
 
         # Needles: 63/64 passes, 62/64 rejected.
-        self.assertTrue(receipt_for(1, "fast", suite_records(needle_hits=63))["pass"])
-        self.assertFalse(receipt_for(1, "fast", suite_records(needle_hits=62))["pass"])
+        self.assertTrue(receipt_for(0x20, "fast", suite_records(needle_hits=63))["pass"])
+        self.assertFalse(receipt_for(0x20, "fast", suite_records(needle_hits=62))["pass"])
         recs_exact = suite_records(needle_hits=63)
         recs_exact[-1]["exact_hits"] = [True] * 64
-        self.assertTrue(receipt_for(1, "fast", recs_exact)["pass"])
+        self.assertTrue(receipt_for(0x20, "fast", recs_exact)["pass"])
         recs_exact_low = suite_records(needle_hits=62)
         recs_exact_low[-1]["exact_hits"] = [True] * 62 + [False] * 2
-        self.assertFalse(receipt_for(1, "fast", recs_exact_low)["pass"])
+        self.assertFalse(receipt_for(0x20, "fast", recs_exact_low)["pass"])
 
     def test_fr256_noise_floor_and_fast_tier_state_slope_exemption(self):
         # Absolute noise floor: head=1e-7, tail=5e-7 (ratio=5.0, tail<=1e-4) passes.
         noisy = suite_records(fr_kls=[1e-7] * 128 + [5e-7] * 128)
-        self.assertTrue(receipt_for(1, "auto", noisy)["pass"])
-        self.assertTrue(receipt_for(1, "fast", noisy)["pass"])
+        self.assertTrue(receipt_for(0x20, "auto", noisy)["pass"])
+        self.assertTrue(receipt_for(0x20, "fast", noisy)["pass"])
 
         # Real drift: head=1e-3, tail=3e-3 still rejected.
         drifting = suite_records(fr_kls=[1e-3] * 128 + [3e-3] * 128)
-        self.assertFalse(receipt_for(1, "auto", drifting)["pass"])
-        self.assertFalse(receipt_for(1, "fast", drifting)["pass"])
+        self.assertFalse(receipt_for(0x20, "auto", drifting)["pass"])
+        self.assertFalse(receipt_for(0x20, "fast", drifting)["pass"])
 
         # Nonfinite still rejected even with tiny tail.
         nonfin = suite_records(fr_kls=[1e-7] * 128 + [5e-7] * 128)
         nonfin[2]["steps"][10]["finite"] = 0
-        self.assertFalse(receipt_for(1, "fast", nonfin)["pass"])
+        self.assertFalse(receipt_for(0x20, "fast", nonfin)["pass"])
 
         # Positive recurrent state slope in fast tier: exempted when kl_tail <= 5e-3, rejected at 6e-3.
         slope_ok = suite_records(fr_kls=[4e-3] * 256, fr_errors=[1e-4 * (i + 1) for i in range(16)])
-        self.assertFalse(receipt_for(1, "auto", slope_ok)["pass"])
-        self.assertTrue(receipt_for(1, "fast", slope_ok)["pass"])
+        self.assertFalse(receipt_for(0x20, "auto", slope_ok)["pass"])
+        self.assertTrue(receipt_for(0x20, "fast", slope_ok)["pass"])
 
         slope_high = suite_records(fr_kls=[6e-3] * 256, fr_errors=[1e-4 * (i + 1) for i in range(16)])
-        res_high = receipt_for(1, "fast", slope_high)
+        res_high = receipt_for(0x20, "fast", slope_high)
         self.assertFalse(res_high["pass"])
         self.assertIn("fr256_state_growth", {c["name"] for c in res_high["checks"] if not c["pass"]})
 
         # Missing state is never exempted in fast tier.
         missing_state = suite_records(fr_kls=[1e-5] * 256, fr_errors=[1e-4] * 5 + [math.nan] + [1e-4] * 10)
-        self.assertFalse(receipt_for(1, "fast", missing_state)["pass"])
+        self.assertFalse(receipt_for(0x20, "fast", missing_state)["pass"])
 
     def test_qwen4_dflash2_qmv_width_probe_w1_to_w4(self):
         row = width_record(
@@ -1267,7 +1270,7 @@ class TierAndLedgerTest(unittest.TestCase):
             recs_path = Path(tmp) / "recs.jsonl"
             recs_path.write_text("".join(json.dumps(r) + "\n" for r in suite_records()), encoding="utf-8")
             with patch("sys.stderr"), self.assertRaises(SystemExit) as err:
-                run_gate(["evaluate", "--plan", "1", "--class", "C", "--records", str(recs_path),
+                run_gate(["evaluate", "--plan", "0x20", "--class", "C", "--records", str(recs_path),
                           "--append-receipt", str(ledger)])
             self.assertEqual(err.exception.code, 2)
 
@@ -1302,7 +1305,7 @@ class TierAndLedgerTest(unittest.TestCase):
                 {"op": "rollback", "id": "r", "steps": 4, "bit_mismatches": 0},
                 {"op": "session_prefix", "id": "sp"},
             ]) as run:
-                self.assertEqual(run_gate(["run", "--binary", "B", "--model", "M", "--plan", "1",
+                self.assertEqual(run_gate(["run", "--binary", "B", "--model", "M", "--plan", "0x20",
                                            "--suite", str(suite), "--stages", "rollback", "--out", str(out)]), 0)
                 self.assertEqual([p["op"] for p in run.call_args.args[3]], ["rollback", "session_prefix"])
 

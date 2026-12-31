@@ -151,7 +151,7 @@ inline bool is_known_row_contiguous(const mlx::core::array& a, int depth = 0) {
     }
     return op == "TrellisFoldedMoE" || op == "TrellisNaxRowsGroup" ||
            op == "TrellisNaxPairedSwiglu" || op == "TrellisMoePrefillNax" ||
-           op == "TrellisMoePrefillInt8Nax" || op == "Metal41NAXMatmul" ||
+           op == "Metal41NAXMatmul" ||
            op == "Metal41NAXFp8Scaled" || op == "Metal41NAXFp8Block128" ||
            op == "Metal41NAXMxfp4Block32";
 }

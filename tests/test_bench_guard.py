@@ -144,12 +144,15 @@ class BenchGuardTest(unittest.TestCase):
             "W_HOT_HI4",
             "C_VERIFY_NAX_QMV|C_QWEN_WIDE_M4",
             "C_VERIFY_NAX_SDPA|W_HOT_HI6",
+            "0x1",
             "0x2",
             "0x4",
+            "0x400",
             "0x1000",
             "0x2000",
             "0x4000",
             "0x10_0004",
+            "0x40_0400",
         ):
             with self.subTest(retired=retired):
                 ok, bits, reason = bench_guard._parse_verify_plan(retired)
@@ -157,12 +160,17 @@ class BenchGuardTest(unittest.TestCase):
                 self.assertIsNone(bits)
                 self.assertTrue(reason)
         for plan, bits in (
+            ("C_GLM_SPARSE_NAX", 0x10),
             ("C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA", 0x30_0000),
             ("Plan(0x30_0000: C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA)", 0x30_0000),
-            ("C_DS41_PREFILL|K_DS41_PREFILL_INT8", 0x40_0400),
+            ("C_DS41_PREFILL", 0x40_0000),
         ):
             with self.subTest(plan=plan):
                 self.assertEqual(bench_guard._parse_verify_plan(plan)[:2], (True, bits))
+        catalog_path = Path(__file__).resolve().parent.parent / "tools" / "lossy_gate_plans.json"
+        with catalog_path.open(encoding="utf-8") as handle:
+            active_plans = {k: v for k, v in json.load(handle)["plans"].items() if v != 0}
+        self.assertEqual(bench_guard.KNOWN_PLAN_BITS, active_plans)
 
     def test_swap_uses_the_system_sysctl(self) -> None:
         with mock.patch.object(bench_guard.subprocess, "run", return_value=mock.Mock(stdout="used = 2G")) as run:
@@ -1197,8 +1205,8 @@ class ReceiptGuardrailTest(unittest.TestCase):
             None, 0x80, "", "   ", "exact", "Plan::EXACT", "0x000 (EXACT)", "0",
             "Plan(0x0)", "Plan(0x0:EXACT)", "0x80 (EXACT)", "0x80 (0x0)", "Plan(0x00_00)",
             "0x_", "Plan(0x_)", "0x_ (EXACT)", "0x80 (C_QWEN_DFLASH_QMM|C_QWEN_DFLASH_QMM)",
-            "unknown", "N/A", "0x80 (UNKNOWN_PLAN)", "0x80 (C_TF32_PREFILL)",
-            "0x200", "0x1 (C_TF32_PREFILL)", "0x81 (C_TF32_PREFILL|C_QWEN_DFLASH_QMM)",
+            "unknown", "N/A", "0x80 (UNKNOWN_PLAN)", "0x80 (C_BAILING_PREFILL)",
+            "0x1", "0x200", "0x20 (C_BAILING_PREFILL)", "0xa0 (C_BAILING_PREFILL|C_QWEN_DFLASH_QMM)",
         ):
             with self.subTest(verify_plan=bad_plan):
                 ok, violations = bench_guard.check_external_draft(

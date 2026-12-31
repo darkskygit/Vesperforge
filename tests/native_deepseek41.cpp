@@ -4638,7 +4638,7 @@ void test_woa8_model_lifecycle() {
             for (int width : {1, 2, 3, 4}) {
                 const auto expected = run_eval(ref_model, width).second;
                 const auto before = bf16_gemv::woa8_calls;
-                const auto actual = run_eval(loaded, width, vf::precision::c_tf32_prefill).second;
+                const auto actual = run_eval(loaded, width, vf::precision::c_ds41_prefill).second;
                 require_true(compare_exact_f32(expected, actual, "woa8_auto_decode").equal,
                              "a non-exact plan changed row-exact WOA8 decode");
                 require_true(bf16_gemv::woa8_calls == before + static_cast<uint64_t>(cfg.num_layers),

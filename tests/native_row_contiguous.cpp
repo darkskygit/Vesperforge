@@ -144,7 +144,6 @@ int main() {
         "TrellisNaxRowsGroup",
         "TrellisNaxPairedSwiglu",
         "TrellisMoePrefillNax",
-        "TrellisMoePrefillInt8Nax",
         "Metal41NAXMatmul",
         "Metal41NAXFp8Scaled",
         "Metal41NAXFp8Block128",
