@@ -4787,6 +4787,129 @@ void test_has_flash_dflash2_nax_projections_cases() {
     std::cout << "[PASS] test_has_flash_dflash2_nax_projections_cases\n";
 }
 
+void test_multi_qmv_narrow_exact_and_wide_nax_yield() {
+    using namespace vf::attention_detail;
+    constexpr int k = 2048;
+    constexpr int rows = 8;
+
+    Weights w;
+    affine(w, "narrow.k_proj", {512, k}, 64, 4, 52001);
+    affine(w, "narrow.v_proj", {512, k}, 64, 4, 52002);
+    affine(w, "narrow.indexer.index_qk_proj", {512, k}, 64, 4, 52003);
+
+    affine(w, "qsa.q_proj", {4096, k}, 64, 4, 52010);
+    affine(w, "qsa.k_proj", {512, k}, 64, 4, 52011);
+    affine(w, "qsa.v_proj", {512, k}, 64, 4, 52012);
+    affine(w, "qsa.indexer.index_qk_proj", {640, k}, 64, 4, 52013);
+
+    affine(w, "wide1k.a", {1024, k}, 64, 4, 52020);
+    affine(w, "wide1k.b", {512, k}, 64, 4, 52021);
+    affine(w, "wide4k.a", {4096, k}, 64, 4, 52030);
+    affine(w, "wide4k.b", {512, k}, 64, 4, 52031);
+
+    const Array x8 = normal({rows, k}, 52100, 1.0f);
+    const Array x16 = mx::concatenate({x8, x8}, 0);
+    mx::eval(x16);
+    CHECK(w.ensure_nax_verify_qmv_ready() || !vf::nax_verify_qmv::available(),
+          "nax_verify_qmv prevalidation failed for synthetic multi_qmv weights");
+
+    const std::array<std::string, 3> narrow_prefixes{
+        "narrow.k_proj", "narrow.v_proj", "narrow.indexer.index_qk_proj"};
+    const std::array<std::string, 2> wide1k_prefixes{"wide1k.a", "wide1k.b"};
+    const std::array<std::string, 2> wide4k_prefixes{"wide4k.a", "wide4k.b"};
+
+    vf::precision::Context nax_ctx{};
+    nax_ctx.plan = vf::precision::c_verify_nax_qmv;
+    nax_ctx.phase = vf::precision::Phase::decode;
+    nax_ctx.default_row_exact_qmv = true;
+
+    vf::precision::Context exact_ctx{};
+    exact_ctx.plan = vf::precision::exact;
+    exact_ctx.phase = vf::precision::Phase::decode;
+    exact_ctx.default_row_exact_qmv = true;
+
+    // Run cold under c_verify_nax_qmv before any exact call so qualification must stay NAX-free.
+    std::optional<std::vector<Array>> narrow_nax;
+    std::optional<FullInputs> qsa_nax8;
+    std::optional<FullInputs> qsa_nax16;
+    {
+        const vf::precision::Scope nax_scope(nax_ctx);
+        const uint64_t mq_before = multi_qmv::counts.calls[rows];
+        const auto nax_before = vf::nax_verify_qmv::calls;
+        const uint64_t wide_before = vf::nax_verify_qmv::wide_calls;
+        narrow_nax = multi_qmv::try_affine(w, x8, true, narrow_prefixes);
+        CHECK(narrow_nax.has_value() && narrow_nax->size() == 3,
+              "narrow 512x3 group must stay on multi_qmv under c_verify_nax_qmv");
+        mx::eval((*narrow_nax)[0], (*narrow_nax)[1], (*narrow_nax)[2]);
+        CHECK(multi_qmv::counts.calls[rows] == mq_before + 1,
+              "narrow 512x3 group must increment multi_qmv calls by 1");
+        CHECK(vf::nax_verify_qmv::calls == nax_before &&
+              vf::nax_verify_qmv::wide_calls == wide_before,
+              "narrow 512x3 group must add zero nax_verify_qmv calls");
+
+        const uint64_t qsa_mq_before = multi_qmv::counts.calls[rows];
+        const uint64_t qsa_nax_before = vf::nax_verify_qmv::calls[rows];
+        qsa_nax8.emplace(full_inputs(w, "qsa", x8, true));
+        mx::eval(qsa_nax8->q, qsa_nax8->k, qsa_nax8->v, qsa_nax8->index);
+        CHECK(multi_qmv::counts.calls[rows] == qsa_mq_before + 1,
+              "QSA full_inputs rows=8 must fuse k/v/index_qk_proj via multi_qmv under c_verify_nax_qmv");
+        if (vf::nax_verify_qmv::available()) {
+            CHECK(vf::nax_verify_qmv::calls[rows] == qsa_nax_before + 1,
+                  "QSA full_inputs rows=8 must dispatch nax_verify_qmv only for wide q_proj");
+        }
+
+        const uint64_t qsa_wide_before = vf::nax_verify_qmv::wide_calls;
+        qsa_nax16.emplace(full_inputs(w, "qsa", x16, true));
+        mx::eval(qsa_nax16->q, qsa_nax16->k, qsa_nax16->v, qsa_nax16->index);
+        if (vf::nax_verify_qmv::available()) {
+            CHECK(vf::nax_verify_qmv::wide_calls == qsa_wide_before + 1,
+                  "QSA full_inputs rows=16 must dispatch nax_verify_qmv only for wide q_proj");
+        }
+
+        if (vf::nax_verify_qmv::available()) {
+            const auto check_wide_yield = [&](std::span<const std::string> prefixes, const char* tag) {
+                const uint64_t mq_w = multi_qmv::counts.calls[rows];
+                const uint64_t nax_w = vf::nax_verify_qmv::calls[rows];
+                auto fused = multi_qmv::try_affine(w, x8, true, prefixes);
+                CHECK(!fused.has_value(), "%s must yield to nax_verify_qmv under c_verify_nax_qmv", tag);
+                CHECK(multi_qmv::counts.calls[rows] == mq_w, "%s must not increment multi_qmv calls", tag);
+                Array y0 = w.linear(x8, prefixes[0], true);
+                Array y1 = w.linear(x8, prefixes[1], true);
+                mx::eval(y0, y1);
+                CHECK(vf::nax_verify_qmv::calls[rows] == nax_w + 2,
+                      "%s fallback linear must dispatch nax_verify_qmv", tag);
+            };
+            check_wide_yield(wide1k_prefixes, "wide N=1024 group");
+            check_wide_yield(wide4k_prefixes, "wide N=4096 group");
+        }
+    }
+
+    {
+        const vf::precision::Scope exact_scope(exact_ctx);
+        for (size_t i = 0; i < narrow_prefixes.size(); ++i) {
+            const Array ref = w.linear(x8, narrow_prefixes[i], true);
+            CHECK(mismatches((*narrow_nax)[i], ref) == 0,
+                  "narrow 512x3 multi_qmv output %zu diverged from Plan::EXACT", i);
+        }
+        const FullInputs qsa_exact8 = full_inputs(w, "qsa", x8, true);
+        CHECK(mismatches(qsa_nax8->k, qsa_exact8.k) == 0 &&
+              mismatches(qsa_nax8->v, qsa_exact8.v) == 0 &&
+              mismatches(qsa_nax8->index, qsa_exact8.index) == 0,
+              "QSA full_inputs rows=8 narrow outputs diverged from Plan::EXACT");
+        CHECK(mismatches(mx::slice(qsa_nax16->k, {0, 0}, {rows, 512}), qsa_exact8.k) == 0 &&
+              mismatches(mx::slice(qsa_nax16->k, {rows, 0}, {2 * rows, 512}), qsa_exact8.k) == 0 &&
+              mismatches(mx::slice(qsa_nax16->v, {0, 0}, {rows, 512}), qsa_exact8.v) == 0 &&
+              mismatches(mx::slice(qsa_nax16->v, {rows, 0}, {2 * rows, 512}), qsa_exact8.v) == 0 &&
+              mismatches(mx::slice(qsa_nax16->index, {0, 0}, {rows, 640}), qsa_exact8.index) == 0 &&
+              mismatches(mx::slice(qsa_nax16->index, {rows, 0}, {2 * rows, 640}), qsa_exact8.index) == 0,
+              "QSA full_inputs rows=16 narrow outputs diverged from rows=8 Plan::EXACT");
+    }
+
+    mx::synchronize();
+    mx::clear_cache();
+    std::cout << "[PASS] test_multi_qmv_narrow_exact_and_wide_nax_yield\n";
+}
+
 }  // namespace
 
 int main() {
@@ -4835,6 +4958,7 @@ int main() {
         test_moe_shared_expert_width_parity_under_nax_scope(shared_model);
         test_dflash2_repropose_exact_scope_and_width_parity(shared_model, dflash_model);
         test_has_flash_dflash2_nax_projections_cases();
+        test_multi_qmv_narrow_exact_and_wide_nax_yield();
         test_dflash2_nocache_load_and_guards(handle);
         test_dflash2_c_ffi_smoke(handle);
 

@@ -1138,7 +1138,8 @@ inline std::optional<std::vector<Array>> try_affine(const Weights& weights, cons
             return std::nullopt;
         }
         const int n = bound->weight.shape(0);
-        if (n >= 128 && n % 128 == 0) {
+        // Keep narrow projections under 1024 on fused row-exact multi-QMV to avoid extra NAX dispatches and keep KV and indexer outputs exact.
+        if (n >= 1024 && n % 128 == 0) {
             any_wide = true;
         }
         key.ns[i] = n;
@@ -1173,6 +1174,14 @@ inline std::optional<std::vector<Array>> try_affine(const Weights& weights, cons
     };
     const bool ok = qualified(key, [&] {
         const RestoreRowExactCounters restore(rows);
+        std::optional<precision::Scope> exact_probe;
+        if (precision::detail::active != nullptr &&
+            precision::current().phase == precision::Phase::decode &&
+            precision::current().has(precision::c_verify_nax_qmv)) {
+            auto exact_ctx = precision::current();
+            exact_ctx.plan &= ~precision::c_verify_nax_qmv;
+            exact_probe.emplace(exact_ctx);
+        }
         const auto probe_x = mx::astype(
             mx::random::normal({rows, k}, mx::float32, 0.0f, 1.0f,
                                mx::random::key(0x6174746eu + k + rows)),
@@ -3016,7 +3025,26 @@ inline FullInputs full_inputs(const Weights& weights, const std::string& prefix,
                     std::move((*fused)[0]), std::move((*fused)[1]), std::move((*fused)[2])};
         }
     }
-    return {weights.linear(x, p_q, exact_lanes),
+    Array q = weights.linear(x, p_q, exact_lanes);
+    std::optional<precision::Scope> exact_kvi;
+    if (precision::detail::active != nullptr &&
+        precision::current().phase == precision::Phase::decode &&
+        precision::current().has(precision::c_verify_nax_qmv)) {
+        const auto is_wide = [&](const std::string& p) {
+            if (!weights.has(p + ".weight")) return false;
+            const auto& w = weights.get(p + ".weight");
+            if (w.ndim() != 2) return false;
+            const int n = w.shape(0);
+            return n >= 1024 && n % 128 == 0;
+        };
+        // Keep narrow KV and indexer outputs exact across every batch width so multi-lane decode matches row-exact multi-QMV at 0 ULP.
+        if (!is_wide(p_k) && !is_wide(p_v) && !is_wide(p_idx)) {
+            auto exact_ctx = precision::current();
+            exact_ctx.plan &= ~precision::c_verify_nax_qmv;
+            exact_kvi.emplace(exact_ctx);
+        }
+    }
+    return {std::move(q),
             weights.linear(x, p_k, exact_lanes),
             weights.linear(x, p_v, exact_lanes),
             weights.linear(x, p_idx, exact_lanes)};

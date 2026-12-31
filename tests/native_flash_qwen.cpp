@@ -785,12 +785,56 @@ static void test_attn_multi_qmv() {
             mx::eval(d.qkv, d.z, d.a, d.b, f.q, f.k, f.v, f.index);
             const uint64_t nax_delta = vf::nax_verify_qmv::calls[4] - nax_before;
             const uint64_t mq_delta = multi_qmv::counts.calls[4] - mq_before;
-            CHECK(nax_delta == 6,
-                  "expected 6 NAX calls (qkv,z,q,k,v,idx), got %llu",
+            CHECK(nax_delta == 3,
+                  "expected 3 NAX calls (qkv,z,q), got %llu",
                   (unsigned long long)nax_delta);
-            CHECK(mq_delta == 1,
-                  "expected 1 multi_qmv call ({a,b}) under NAX, got %llu",
+            CHECK(mq_delta == 2,
+                  "expected 2 multi_qmv calls ({a,b} and narrow {k,v,idx}) under NAX, got %llu",
                   (unsigned long long)mq_delta);
+
+            // Narrow N=512 group stays on multi_qmv at rows=8 with 0 NAX calls, while N>=1024 yields.
+            vf::Weights wn;
+            add_affine_weight(wn, "narrow.k_proj", 512, k, 64, 4, 3121u);
+            add_affine_weight(wn, "narrow.v_proj", 512, k, 64, 4, 3122u);
+            add_affine_weight(wn, "narrow.indexer.index_qk_proj", 512, k, 64, 4, 3123u);
+            add_affine_weight(wn, "wide.a", 1024, k, 64, 4, 3124u);
+            add_affine_weight(wn, "wide.b", 512, k, 64, 4, 3125u);
+            auto x8 = mx::astype(
+                mx::random::normal({8, k}, mx::float32, 0.0f, 1.0f, mx::random::key(3126u)),
+                mx::bfloat16);
+            mx::eval(x8);
+            const std::array<std::string, 3> narrow_p{
+                "narrow.k_proj", "narrow.v_proj", "narrow.indexer.index_qk_proj"};
+            const std::array<std::string, 2> wide_p{"wide.a", "wide.b"};
+            const uint64_t nax8_before = vf::nax_verify_qmv::calls[8];
+            const uint64_t mq8_before = multi_qmv::counts.calls[8];
+            auto fused_narrow = multi_qmv::try_affine(wn, x8, true, narrow_p);
+            CHECK(fused_narrow.has_value() && fused_narrow->size() == 3,
+                  "narrow N=512 group must stay on multi_qmv at rows=8 under NAX");
+            mx::eval((*fused_narrow)[0], (*fused_narrow)[1], (*fused_narrow)[2]);
+            CHECK(multi_qmv::counts.calls[8] - mq8_before == 1,
+                  "narrow N=512 group expected 1 multi_qmv call at rows=8");
+            CHECK(vf::nax_verify_qmv::calls[8] == nax8_before,
+                  "narrow N=512 group must not dispatch nax_verify_qmv at rows=8");
+            const uint64_t mq8_wide_before = multi_qmv::counts.calls[8];
+            auto fused_wide = multi_qmv::try_affine(wn, x8, true, wide_p);
+            CHECK(!fused_wide.has_value() && multi_qmv::counts.calls[8] == mq8_wide_before,
+                  "wide N=1024 group must yield to nax_verify_qmv at rows=8");
+            auto wy0 = wn.linear(x8, wide_p[0], true);
+            auto wy1 = wn.linear(x8, wide_p[1], true);
+            mx::eval(wy0, wy1);
+            CHECK(vf::nax_verify_qmv::calls[8] - nax8_before == 2,
+                  "wide N=1024 fallback expected 2 NAX calls at rows=8");
+            {
+                vf::precision::Context exact_ctx;
+                exact_ctx.plan = vf::precision::exact;
+                exact_ctx.phase = vf::precision::Phase::decode;
+                vf::precision::Scope exact_scope{exact_ctx};
+                for (size_t i = 0; i < narrow_p.size(); ++i) {
+                    CHECK(equal_bits_cpu((*fused_narrow)[i], wn.linear(x8, narrow_p[i], true)),
+                          "narrow N=512 multi_qmv output %zu mismatch vs Plan::EXACT", i);
+                }
+            }
         }
     }
     if (failures == fail_vram) {
