@@ -713,6 +713,26 @@ fn spill_model_spec(id: &str, resident_bytes: u64, lane_bytes: u64, queue_timeou
     }
 }
 
+async fn wait_for_lanes_settled(device: &Coordinator) {
+    // The terminal response can reach the client before the device processes lease releases.
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            device.tick_admission_for_test(0).await.unwrap();
+            if device.active_lanes() == 0 && device.reserved_lane_wired() == 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        settled.is_ok(),
+        "timed out waiting for lane release (active_lanes={}, reserved_lane_wired={})",
+        device.active_lanes(),
+        device.reserved_lane_wired()
+    );
+}
+
 async fn spawn_spill_server(
     scope: Option<CacheScope>,
     probe: SpillProbe,
@@ -820,8 +840,7 @@ async fn paused_long_prefill_spills_to_disk_and_resumes_bit_exact() {
     assert_eq!(base_resp["status"], "completed");
     let baseline_text = response_output_text(&base_resp);
     assert!(!baseline_text.is_empty());
-    assert_eq!(base_coord.device.active_lanes(), 0);
-    assert_eq!(base_coord.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&base_coord.device).await;
     drop(base_coord);
 
     // 2. Pressured run with real disk ContextStore in TempDir.
@@ -902,10 +921,7 @@ async fn paused_long_prefill_spills_to_disk_and_resumes_bit_exact() {
         "resumed A output must match unpressured baseline token-for-token"
     );
 
-    // Wait briefly via admission tick for final release_grant accounting to settle.
-    let _ = coord.device.tick_admission_for_test(0).await;
-    assert_eq!(coord.device.active_lanes(), 0);
-    assert_eq!(coord.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&coord.device).await;
 }
 
 
@@ -969,9 +985,7 @@ async fn memory_and_no_store_never_spill_and_keep_memory_pressure() {
         probe.hold_tag_a_at_boundary.store(false, Ordering::Release);
         let resp_a: Value = task_a.await.unwrap().json().await.unwrap();
         assert_eq!(resp_a["status"], "completed");
-        let _ = coord.device.tick_admission_for_test(0).await;
-        assert_eq!(coord.device.active_lanes(), 0);
-        assert_eq!(coord.device.reserved_lane_wired(), 0);
+        wait_for_lanes_settled(&coord.device).await;
     }
 }
 
@@ -1036,9 +1050,7 @@ async fn disk_write_or_verify_failure_preserves_slot_and_lease() {
     let resp_a = task_a.await.unwrap();
     assert_eq!(resp_a["status"], "completed");
     assert_eq!(probe.disk_loads.load(Ordering::Acquire), 0);
-    let _ = coord.device.tick_admission_for_test(0).await;
-    assert_eq!(coord.device.active_lanes(), 0);
-    assert_eq!(coord.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&coord.device).await;
 }
 
 
@@ -1106,15 +1118,12 @@ async fn cancelled_suspended_lane_cleans_up_without_disk_read() {
     let resp_b = task_b.await.unwrap();
     assert_eq!(resp_b["status"], "completed");
 
-    // Settle via admission tick and confirm A never read disk and all leases are zero.
-    let _ = coord.device.tick_admission_for_test(0).await;
+    wait_for_lanes_settled(&coord.device).await;
     assert_eq!(
         probe.disk_loads.load(Ordering::Acquire),
         0,
         "cancelled suspended lane must not read from disk"
     );
-    assert_eq!(coord.device.active_lanes(), 0);
-    assert_eq!(coord.device.reserved_lane_wired(), 0);
 }
 
 /// An older suspended lane must resume before a newer queued arrival once headroom frees up,
@@ -1221,9 +1230,7 @@ async fn suspended_lane_resumes_before_newer_arrival_without_ping_pong() {
         pos_resume_a < pos_open_c,
         "older suspended A must resume before newer arrival C, got order {log:?}"
     );
-    let _ = coord.device.tick_admission_for_test(0).await;
-    assert_eq!(coord.device.active_lanes(), 0);
-    assert_eq!(coord.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&coord.device).await;
 }
 
 /// Same-model `control_unload(drain=false)` rejects while a lane is suspended,
@@ -1322,8 +1329,7 @@ async fn same_model_manual_unload_and_resume_timeout() {
         assert!(std::time::Instant::now() < deadline, "model-spill did not finish unloading");
         tokio::task::yield_now().await;
     }
-    assert_eq!(coord.device.active_lanes(), 0);
-    assert_eq!(coord.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&coord.device).await;
 }
 
 /// Corrupted disk state on resume falls back cleanly from zero and completes bit-exact.
@@ -1396,9 +1402,7 @@ async fn corrupted_disk_block_falls_back_cleanly_on_resume() {
     assert_eq!(resp_a["status"], "completed");
     assert_eq!(probe.restored_tokens.load(Ordering::Acquire), 0);
     assert_eq!(response_output_text(&resp_a), baseline_text);
-    let _ = coord.device.tick_admission_for_test(0).await;
-    assert_eq!(coord.device.active_lanes(), 0);
-    assert_eq!(coord.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&coord.device).await;
 }
 
 /// Single-model `run_single` spills multiple small paused victims in one `SuspendAndReserve`
@@ -1538,8 +1542,7 @@ async fn single_model_multi_victim_spill_and_anti_starvation() {
     assert_eq!(resp_a1["status"], "completed");
     assert_eq!(resp_a2["status"], "completed");
     assert_eq!(probe.disk_loads.load(Ordering::Acquire), 2);
-    assert_eq!(app.device.active_lanes(), 0);
-    assert_eq!(app.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&app.device).await;
 }
 
 /// Cross-model spill main path:
@@ -1720,9 +1723,7 @@ async fn cross_model_spill_frees_memory_for_cold_model_and_resumes_bit_exact() {
     assert!(probe.payload_bit_exact.load(Ordering::Acquire));
     assert_eq!(probe.restored_tokens.load(Ordering::Acquire), SNAPSHOT_BLOCK * 2);
     assert_eq!(response_output_text(&resp_a), baseline_text);
-    let _ = app.device.tick_admission_for_test(0).await;
-    assert_eq!(app.device.active_lanes(), 0);
-    assert_eq!(app.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&app.device).await;
 }
 
 /// Concurrent `control_unload(drain=true)` on two loaded models holding active/paused lanes
@@ -1867,8 +1868,7 @@ async fn multi_model_concurrent_manual_unload_drain_has_no_deadlock() {
         );
         tokio::task::yield_now().await;
     }
-    assert_eq!(app.device.active_lanes(), 0);
-    assert_eq!(app.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&app.device).await;
 }
 
 /// Three-model 6 GiB cap dual-drain test:
@@ -2062,7 +2062,6 @@ async fn dual_drain_three_models_evicts_idle_resident_b_and_drains_a_c() {
         );
         tokio::task::yield_now().await;
     }
-    assert_eq!(app.device.active_lanes(), 0);
-    assert_eq!(app.device.reserved_lane_wired(), 0);
+    wait_for_lanes_settled(&app.device).await;
 }
 
