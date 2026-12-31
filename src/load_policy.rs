@@ -1266,6 +1266,7 @@ pub fn text_lane_growth_peak_per_token(raw: &Value) -> u64 {
         qsa_index_f32_mirror_mode(raw),
         glm_index_f32_bank_env(),
         kv_eager_release_enabled_env(),
+        glm_kv_eager_release_enabled_env(),
     )
 }
 
@@ -1362,15 +1363,20 @@ fn kv_eager_release_enabled_env() -> bool {
     std::env::var_os("VESPERFORGE_KV_FUSED_GROW").is_none_or(|value| value != "0")
 }
 
+fn glm_kv_eager_release_enabled_env() -> bool {
+    std::env::var_os("VESPERFORGE_GLM_FUSED_KV_GROW").is_none_or(|value| value != "0")
+}
+
 fn text_lane_growth_peak_per_token_with_policy(
     raw: &Value,
     qsa_mirror: QsaF32MirrorMode,
     glm_f32_bank: bool,
-    eager_release: bool,
+    qwen_eager_release: bool,
+    glm_eager_release: bool,
 ) -> u64 {
-    qwen_dense_growth_peak_per_token(raw, eager_release)
+    qwen_dense_growth_peak_per_token(raw, qwen_eager_release)
         .or_else(|| qwen4_qsa_per_layer_per_token(raw, qsa_mirror))
-        .or_else(|| glm53_per_layer_per_token(raw, glm_f32_bank))
+        .or_else(|| glm53_growth_peak_per_token(raw, glm_f32_bank, glm_eager_release))
         .unwrap_or(0)
 }
 
@@ -1604,7 +1610,14 @@ fn qwen4_qsa_lane_memory_with_policy(
     Some((geometry.base, per_token))
 }
 
-fn glm53_per_layer_per_token(raw: &Value, glm_f32_bank: bool) -> Option<u64> {
+struct Glm53Geometry<'a> {
+    text: &'a Value,
+    sparse_layers: u64,
+    linear_layers: u64,
+    per_layer_per_token: u64,
+}
+
+fn glm53_geometry(raw: &Value, glm_f32_bank: bool) -> Option<Glm53Geometry<'_>> {
     let text = raw.get("text_config")?;
     if raw["model_type"] != "glm5_next" || text["model_type"] != "glm5_next_text"
         || !is_bf16_or_default_dtype(raw, text)
@@ -1618,13 +1631,7 @@ fn glm53_per_layer_per_token(raw: &Value, glm_f32_bank: bool) -> Option<u64> {
     let index_pool = positive(text, "index_head_dim")?
         .checked_mul(index_elem_bytes)?
         .div_ceil(positive(text, "index_kpool")?);
-    mla_kv.checked_add(index_pool)
-}
-
-fn glm53_lane_memory_with_policy(raw: &Value, with_mtp: bool, glm_f32_bank: bool) -> Option<(u64, u64)> {
-    let per_layer = glm53_per_layer_per_token(raw, glm_f32_bank)?;
-    let text = raw.get("text_config")?;
-    let positive = |obj: &Value, key: &str| obj[key].as_u64().filter(|&value| value > 0);
+    let per_layer_per_token = mla_kv.checked_add(index_pool)?;
     let layers = text["layer_types"].as_array()?;
     if u64::try_from(layers.len()).ok()? != positive(text, "num_hidden_layers")? {
         return None;
@@ -1640,8 +1647,28 @@ fn glm53_lane_memory_with_policy(raw: &Value, with_mtp: bool, glm_f32_bank: bool
     if sparse == 0 || linear == 0 {
         return None;
     }
-    let per_token = sparse.checked_add(u64::from(with_mtp))?.checked_mul(per_layer)?;
+    Some(Glm53Geometry {
+        text,
+        sparse_layers: sparse,
+        linear_layers: linear,
+        per_layer_per_token,
+    })
+}
 
+fn glm53_growth_peak_per_token(raw: &Value, glm_f32_bank: bool, eager_release: bool) -> Option<u64> {
+    let geometry = glm53_geometry(raw, glm_f32_bank)?;
+    if eager_release {
+        return Some(geometry.per_layer_per_token);
+    }
+    // Lazy growth can retain the old slabs of every sparse layer, including MTP.
+    geometry.sparse_layers.checked_add(1)?.checked_mul(geometry.per_layer_per_token)
+}
+
+fn glm53_lane_memory_with_policy(raw: &Value, with_mtp: bool, glm_f32_bank: bool) -> Option<(u64, u64)> {
+    let Glm53Geometry { text, sparse_layers, linear_layers, per_layer_per_token } =
+        glm53_geometry(raw, glm_f32_bank)?;
+    let per_token = sparse_layers.checked_add(u64::from(with_mtp))?.checked_mul(per_layer_per_token)?;
+    let positive = |obj: &Value, key: &str| obj[key].as_u64().filter(|&value| value > 0);
     let linear_cfg = text.get("linear_attn_config")?;
     let num_heads = positive(linear_cfg, "num_heads")?;
     let head_dim = positive(linear_cfg, "head_dim")?;
@@ -1649,7 +1676,7 @@ fn glm53_lane_memory_with_policy(raw: &Value, with_mtp: bool, glm_f32_bank: bool
     let width = num_heads.checked_mul(head_dim)?;
     let matrix = width.checked_mul(head_dim)?.checked_mul(4)?;
     let conv_state = width.checked_mul(conv_tail)?.checked_mul(6)?;
-    let linear_state = linear.checked_mul(matrix.checked_add(conv_state)?)?;
+    let linear_state = linear_layers.checked_mul(matrix.checked_add(conv_state)?)?;
     let copies = if with_mtp { 3 } else { 2 };
     let base = linear_state.checked_mul(copies)?.checked_add(64 << 20)?;
     Some((base, per_token))
@@ -2597,6 +2624,23 @@ mod tests {
         })
     }
 
+    fn glm53_config() -> Value {
+        let glm_layers: Vec<_> = (0..45).map(|index| {
+            if index % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }
+        }).collect();
+        serde_json::json!({
+            "model_type": "glm5_next",
+            "text_config": {
+                "model_type": "glm5_next_text", "dtype": "bfloat16",
+                "num_hidden_layers": 45, "layer_types": glm_layers,
+                "kv_lora_rank": 512, "index_head_dim": 128, "index_kpool": 4,
+                "linear_attn_config": {
+                    "num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4
+                }
+            }
+        })
+    }
+
     #[test]
     fn qwen_dense_lane_memory_geometry_and_convolution_lifetimes() {
         let raw = qwen_dense_config();
@@ -2628,11 +2672,86 @@ mod tests {
         for (eager_release, growth) in [(true, 4_096), (false, 69_632)] {
             assert_eq!(
                 text_lane_growth_peak_per_token_with_policy(
-                    &raw, QsaF32MirrorMode::Disabled, false, eager_release,
+                    &raw, QsaF32MirrorMode::Disabled, false, eager_release, true,
                 ),
                 growth,
             );
         }
+    }
+
+    #[test]
+    fn glm53_growth_peak_and_fused_grow_fallback() {
+        const EXPECTED: &str = "VF_TEST_GLM_GROWTH_DISABLED";
+        const QWEN: &str = "VESPERFORGE_KV_FUSED_GROW";
+        const GLM: &str = "VESPERFORGE_GLM_FUSED_KV_GROW";
+        let raw = glm53_config();
+        if let Ok(disabled) = std::env::var(EXPECTED) {
+            assert_eq!(text_lane_growth_peak_per_token(&raw), if disabled == GLM { 13_056 } else { 1_088 });
+            assert_eq!(
+                text_lane_growth_peak_per_token(&qwen_dense_config()),
+                if disabled == QWEN { 69_632 } else { 4_096 },
+            );
+            return;
+        }
+
+        for (f32_bank, eager_release, expected) in [
+            (false, true, 1_088),
+            (true, true, 1_152),
+            (false, false, 13_056),
+            (true, false, 13_824),
+        ] {
+            assert_eq!(
+                text_lane_growth_peak_per_token_with_policy(
+                    &raw, QsaF32MirrorMode::Disabled, f32_bank, true, eager_release,
+                ),
+                expected,
+            );
+        }
+
+        // Run the public entry point with process-local switches while other tests run in parallel.
+        for (disabled, enabled, value) in [(QWEN, GLM, None), (GLM, QWEN, Some("1"))] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "load_policy::tests::glm53_growth_peak_and_fused_grow_fallback"])
+                .env(EXPECTED, disabled)
+                .env(disabled, "0")
+                .env_remove("VESPERFORGE_GLM_DECODE_BF16_BANK");
+            if let Some(value) = value {
+                command.env(enabled, value);
+            } else {
+                command.env_remove(enabled);
+            }
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("running 1 test"),
+                "{disabled}=0: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+
+    #[test]
+    fn glm53_admission_accounts_for_mode0_full_layer_growth_peak() {
+        use crate::governor::{AdmissionDeny, DualGateBudget};
+
+        const GIB: u64 = 1 << 30;
+        let (host, resident, tokens, lanes) = (128 * GIB, 104 * GIB, 200_000, 4);
+        let budget = DualGateBudget::for_host_memory(host);
+        let raw = glm53_config();
+        let (base, slope) = glm53_lane_memory_with_policy(&raw, true, false).unwrap();
+        let lane_wired = base + tokens * slope;
+        let admit = |eager_release| {
+            let growth = text_lane_growth_peak_per_token_with_policy(
+                &raw, QsaF32MirrorMode::Disabled, false, true, eager_release,
+            );
+            let pending = lanes * (lane_wired + tokens * growth);
+            budget.check_admission(
+                resident + lanes * lane_wired, resident + pending, pending, host - resident,
+            )
+        };
+        assert!(admit(true).is_ok());
+        assert!(matches!(admit(false), Err(AdmissionDeny::PolicyPeakExceeded { .. })));
     }
 
     #[test]
@@ -2723,11 +2842,11 @@ mod tests {
         let qwen4_mtp = text_lane_memory_with_policy(&qwen4, true, false, Linear, false).unwrap();
         assert_eq!(qwen4_plain.1, 22_400);
         assert_eq!(qwen4_mtp.1, 24_640);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, Linear, false, true), 2_240);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, Linear, false, true, true), 2_240);
         // Disabling the FP32 index mirror recovers exact BF16-only index bytes (21,120 / 23,232).
         assert_eq!(text_lane_memory_with_policy(&qwen4, false, false, Disabled, false).unwrap().1, 21_120);
         assert_eq!(text_lane_memory_with_policy(&qwen4, true, false, Disabled, false).unwrap().1, 23_232);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, Disabled, false, true), 2_112);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, Disabled, false, true, true), 2_112);
         // 1M tokens with conservative FP32 mirror stays around 24.06 GiB instead of 256 GiB.
         assert_eq!(qwen4_mtp.1 * 1_048_576, 25_836_912_640);
         let qwen4_linear = 30u64 * (32 * 128 * 128 * 4 + 3 * ((16 * 128 * 2 + 32 * 128) * 2));
@@ -2743,7 +2862,7 @@ mod tests {
             );
         }
         assert_eq!(
-            text_lane_growth_peak_per_token_with_policy(&qwen4, CappedShortPrefix, false, true),
+            text_lane_growth_peak_per_token_with_policy(&qwen4, CappedShortPrefix, false, true, true),
             2_112,
         );
 
@@ -2763,7 +2882,7 @@ mod tests {
         });
         assert_eq!(text_lane_memory_with_policy(&flash, false, false, Linear, false).unwrap().1, 26_880);
         assert_eq!(text_lane_memory_with_policy(&flash, true, false, Linear, false).unwrap().1, 29_120);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&flash, Linear, false, true), 2_240);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&flash, Linear, false, true, true), 2_240);
         assert_eq!(text_lane_memory_with_policy(&flash, false, false, Disabled, false).unwrap().1, 25_344);
         assert_eq!(text_lane_memory_with_policy(&flash, true, false, Disabled, false).unwrap().1, 27_456);
         for (with_mtp, per_token, mirror_layers) in [(false, 25_344, 12), (true, 27_456, 13)] {
@@ -2774,35 +2893,22 @@ mod tests {
             );
         }
 
-        let glm_layers: Vec<_> = (0..45).map(|index| {
-            if index % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }
-        }).collect();
-        let glm = serde_json::json!({
-            "model_type": "glm5_next",
-            "text_config": {
-                "model_type": "glm5_next_text", "dtype": "bfloat16",
-                "num_hidden_layers": 45, "layer_types": glm_layers,
-                "kv_lora_rank": 512, "index_head_dim": 128, "index_kpool": 4,
-                "linear_attn_config": {
-                    "num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4
-                }
-            }
-        });
+        let glm = glm53_config();
         let glm_plain = text_lane_memory_with_policy(&glm, false, false, Disabled, false).unwrap();
         let glm_mtp = text_lane_memory_with_policy(&glm, true, false, Disabled, false).unwrap();
         assert_eq!(glm_plain.1, 11_968);
         assert_eq!(glm_mtp.1, 13_056);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, Disabled, false, true), 1_088);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, Disabled, false, true, true), 1_088);
         // FP32 index bank promotion adds 64 B/tok/layer.
         assert_eq!(text_lane_memory_with_policy(&glm, true, false, Disabled, true).unwrap().1, 13_056 + 12 * 64);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, Disabled, true, true), 1_088 + 64);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, Disabled, true, true, true), 1_088 + 64);
         let glm_linear = 34u64 * (64 * 128 * 128 * 4 + 64 * 128 * 3 * 6);
         assert_eq!(glm_plain.0, glm_linear * 2 + (64 << 20));
         assert_eq!(glm_mtp.0, glm_linear * 3 + (64 << 20));
 
         // Unknown architecture or non-BF16 dtype returns None so callers fall back safely.
         assert_eq!(text_lane_memory_with_policy(&serde_json::json!({"model_type": "unknown"}), true, false, Disabled, false), None);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&serde_json::json!({"model_type": "unknown"}), Disabled, false, true), 0);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&serde_json::json!({"model_type": "unknown"}), Disabled, false, true, true), 0);
         let mut bad_dtype = qwen4.clone();
         bad_dtype["text_config"]["dtype"] = "float32".into();
         assert_eq!(text_lane_memory_with_policy(&bad_dtype, true, false, Disabled, false), None);

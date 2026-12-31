@@ -640,7 +640,8 @@ int main(int argc, char** argv) {
             std::optional<std::string> prev;
             ScopedEnv(const char* k, const char* val) : key(k) {
                 if (const char* p = std::getenv(k)) prev = p;
-                setenv(k, val, 1);
+                if (val) setenv(k, val, 1);
+                else unsetenv(k);
             }
             ~ScopedEnv() {
                 if (prev) setenv(key, prev->c_str(), 1);
@@ -777,6 +778,16 @@ int main(int argc, char** argv) {
         // non-contiguous/+4B offset views, <8 fallback, truncate rollback, zero tail,
         // CPU fallback, and >=64K per-layer immediate release checks.
         {
+            auto prefix_parity = [&](const Array& old, int past, int capacity, bool expect_fused) {
+                glm::rows_grow_fused_hits.store(0, std::memory_order_relaxed);
+                auto actual = glm::rows_grow_prefix(old, past, capacity, -1);
+                const auto hits = glm::rows_grow_fused_hits.load(std::memory_order_relaxed);
+                auto expected = glm::rows_grow_prefix(old, past, capacity, 0);
+                auto tail = mx::slice(actual, {past, 0}, {capacity, old.shape(1)});
+                check_pool(hits == (expect_fused ? 1u : 0u) && bit_eq(actual, expected) &&
+                               bit_eq(tail, mx::zeros(tail.shape(), tail.dtype())),
+                           "glm_rows_grow_prefix_bit_parity_0ulp");
+            };
             for (int dim : {8, 6}) {
                 constexpr int old_rows = 12, past = 7, add = 3, capacity = 16;
                 const int src_cols = dim + 2;  // col 2 -> +4B byte offset for BF16
@@ -798,6 +809,16 @@ int main(int argc, char** argv) {
                     {1, 0});
                 mx::eval(old_off, old_strided, add_t);
                 check_pool(old_off.offset() == 4, "glm_rows_grow_bf16_plus4b_offset");
+                prefix_parity(old_off, past, capacity, true);
+                prefix_parity(old_strided, 5, capacity, true);
+                if (dim == 8) {
+                    auto wide_base = mx::concatenate({base, base}, 1);
+                    auto old_column_strided = mx::slice(wide_base, {0, 2}, {old_rows, 18}, {1, 2});
+                    mx::eval(old_column_strided);
+                    check_pool(old_column_strided.strides()[1] == 2, "glm_rows_grow_prefix_col_stride");
+                    prefix_parity(old_column_strided, past, capacity, true);
+                }
+                prefix_parity(old_off, 0, capacity, true);
 
                 Array fused(0.f), stock(0.f);
                 {
@@ -844,6 +865,7 @@ int main(int argc, char** argv) {
                 auto add_rows = mx::slice(base, {2, 1}, {2 + add, 1 + dim});
                 mx::eval(old_off, add_rows);
                 check_pool(old_off.offset() == 4, "glm_rows_grow_fp32_plus4b_offset");
+                prefix_parity(old_off, past, capacity, true);
 
                 Array fused(0.f), stock(0.f);
                 {
@@ -863,6 +885,8 @@ int main(int argc, char** argv) {
                 auto old_small = mx::ones({1, 4}, mx::bfloat16);
                 auto add_small = mx::full({1, 4}, Array(2.0f), mx::bfloat16);
                 mx::eval(old_small, add_small);
+                prefix_parity(old_small, 1, 8, false);
+                prefix_parity(old_small, 0, 8, false);
                 Array fused(0.f), stock(0.f);
                 {
                     ScopedEnv on("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
@@ -895,6 +919,7 @@ int main(int argc, char** argv) {
                 auto old_cpu = mx::ones({8, 8}, mx::bfloat16);
                 auto add_cpu = mx::full({4, 8}, Array(3.0f), mx::bfloat16);
                 mx::eval(old_cpu, add_cpu);
+                prefix_parity(old_cpu, 6, 16, false);
                 Array fused(0.f), stock(0.f);
                 {
                     ScopedEnv on("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
@@ -935,42 +960,108 @@ int main(int argc, char** argv) {
                 check_pool(bit_eq(*a.storage(), *b.storage()),
                            "glm_rows_truncate_promote_grow_0ulp");
             }
-            // >=64K per-layer immediate release: satisfies Decode::check_cache invariant
-            // (is_available() && !has_primitive()) and lowers layered growth peak memory.
-            {
-                auto measure_peak = [&](bool fused) -> size_t {
-                    ScopedEnv env("VESPERFORGE_GLM_FUSED_KV_GROW", fused ? "1" : "0");
-                    constexpr int layers = 8, past = 65536, dim = 64;
-                    std::vector<glm::Rows> banks;
-                    banks.reserve(layers);
-                    for (int i = 0; i < layers; ++i) {
-                        banks.emplace_back(131072);
-                        auto seed = mx::contiguous(mx::full({past, dim}, Array(float(i + 1)),
-                                                            mx::bfloat16));
-                        mx::eval(seed);
-                        banks.back().assign(seed, past, false);
-                    }
+            auto check_auto_growth = [&](int past, int capacity, const char* label) {
+                constexpr int dim = 16;
+                auto run = [&](const char* mode) {
+                    ScopedEnv env("VESPERFORGE_GLM_FUSED_KV_GROW", mode);
+                    glm::Rows bank(capacity);
+                    auto seed = make_bf16({past, dim}, 73);
+                    std::weak_ptr old_weak = seed.data_shared_ptr();
+                    bank.assign(std::move(seed), past, false);
+                    auto rows = mx::negative(make_bf16({1, dim}, 79));
+                    bank.append(rows);
                     mx::synchronize();
-                    mx::reset_peak_memory();
-                    auto row = mx::ones({1, dim}, mx::bfloat16);
-                    mx::eval(row);
-                    std::vector<Array> roots;
-                    for (auto& bank : banks) {
-                        bank.append(row);
-                        if (fused) {
-                            const auto& buf = *bank.storage();
-                            check_pool(buf.is_available() && !buf.has_primitive(),
-                                       "glm_rows_grow_64k_immediate_eval_invariant");
-                        }
-                        roots.push_back(*bank.storage());
+                    if (!mode) {
+                        check_pool(rows.has_primitive() && old_weak.use_count() == 0 &&
+                                       bank.storage()->shape(0) == capacity,
+                                   label);
                     }
-                    mx::eval(roots);
-                    mx::synchronize();
-                    return mx::get_peak_memory();
+                    return *bank.storage();
                 };
-                const size_t peak_off = measure_peak(false);
-                const size_t peak_on = measure_peak(true);
-                check_pool(peak_on < peak_off, "glm_rows_grow_64k_layered_peak_drop");
+                auto actual = run(nullptr);
+                check_pool(bit_eq(actual, run("0")), label);
+            };
+            for (const auto& [past, capacity] : {std::pair{256, 512}, {32768, 50000}, {65536, 131072}}) {
+                check_auto_growth(past, capacity, "glm_rows_append_auto_decoupled_lazy_rows");
+            }
+            mx::set_default_device(mx::Device::cpu);
+            check_auto_growth(256, 512, "glm_rows_append_auto_cpu_retires_old_slab");
+            mx::set_default_device(mx::Device::gpu);
+
+            for (int retained : {0, 100}) {
+                constexpr const char* label = "glm_rows_append_truncate_zero_and_fp32_promote_auto";
+                auto run = [&](const char* mode) {
+                    ScopedEnv env("VESPERFORGE_GLM_FUSED_KV_GROW", mode);
+                    glm::Rows bank(1024);
+                    bank.append(make_bf16({256, 16}, 83));
+                    check_pool(bank.storage()->shape(0) == 256, label);
+                    bank.truncate(retained);
+                    mx::eval(*bank.storage());
+                    std::weak_ptr old_weak = bank.storage()->data_shared_ptr();
+                    auto replaced_weak = old_weak;
+                    if (retained != 0) {
+                        (void)bank.float32_active(true);
+                        mx::synchronize();
+                        if (!mode) check_pool(old_weak.use_count() == 0, label);
+                        replaced_weak = bank.storage()->data_shared_ptr();
+                    }
+                    auto rows = mx::negative(make_bf16({257, 16}, 89));
+                    bank.append(rows);
+                    mx::synchronize();
+                    check_pool(bank.storage()->shape(0) == 512, label);
+                    if (!mode) {
+                        check_pool(rows.has_primitive() && replaced_weak.use_count() == 0 &&
+                                       bank.size() == retained + 257 &&
+                                       bank.storage()->dtype() == (retained ? mx::float32 : mx::bfloat16),
+                                   label);
+                    }
+                    return *bank.storage();
+                };
+                auto actual = run(nullptr);
+                check_pool(bit_eq(actual, run("0")), label);
+            }
+
+            // Forced mode evaluates each replacement immediately. Auto leaves the write lazy.
+            auto measure_peak = [&](const char* mode, int past, int capacity) {
+                ScopedEnv env("VESPERFORGE_GLM_FUSED_KV_GROW", mode);
+                constexpr int layers = 8, dim = 64;
+                std::vector<glm::Rows> banks;
+                banks.reserve(layers);
+                for (int i = 0; i < layers; ++i) {
+                    banks.emplace_back(capacity);
+                    auto seed = mx::contiguous(mx::full({past, dim}, Array(float(i + 1)),
+                                                        mx::bfloat16));
+                    mx::eval(seed);
+                    banks.back().assign(std::move(seed), past, false);
+                }
+                auto row = mx::ones({1, dim}, mx::bfloat16);
+                mx::eval(row);
+                mx::synchronize();
+                mx::reset_peak_memory();
+                std::vector<Array> roots;
+                for (auto& bank : banks) {
+                    bank.append(row);
+                    if (mode && mode[0] == '1') {
+                        const auto& buf = *bank.storage();
+                        check_pool(buf.is_available() && !buf.has_primitive(),
+                                   "glm_rows_grow_64k_immediate_eval_invariant");
+                    }
+                    roots.push_back(*bank.storage());
+                }
+                mx::eval(roots);
+                mx::synchronize();
+                return mx::get_peak_memory();
+            };
+            for (const auto& [past, capacity] : {std::pair{32768, 50000}, {65536, 131072}}) {
+                const auto peak_off = measure_peak("0", past, capacity);
+                const auto peak_auto = measure_peak(nullptr, past, capacity);
+                std::printf("GLM rows %d to %d peak bytes: auto=%zu off=%zu\n",
+                            past, capacity, peak_auto, peak_off);
+                check_pool(peak_auto < peak_off, "glm_rows_append_auto_layered_peak_drop");
+                if (past == 65536) {
+                    check_pool(measure_peak("1", past, capacity) < peak_off,
+                               "glm_rows_grow_64k_layered_peak_drop");
+                }
             }
         }
     }
@@ -1436,12 +1527,11 @@ int main(int argc, char** argv) {
                 const char* label;
                 int past;
                 int max_cap;
-                bool expect_auto_fused;
             };
             const std::array<GrowCase, 3> cases{{
-                {"200k_below_262144", 131072, 200000, false},
-                {"256k_exact_262144", 196608, 262144, true},
-                {"320k_above_262144", 262144, 327680, true},
+                {"200k_below_262144", 131072, 200000},
+                {"256k_exact_262144", 196608, 262144},
+                {"320k_above_262144", 262144, 327680},
             }};
             constexpr int dim = 8;
             for (const auto& c : cases) {
@@ -1449,7 +1539,7 @@ int main(int argc, char** argv) {
                 auto row = mx::contiguous(mx::full({1, dim}, Array(-2.5f), mx::bfloat16));
                 mx::eval(seed, row);
 
-                auto run_mode = [&](const char* env_val, bool expect_fused) {
+                auto run_mode = [&](const char* env_val, bool expect_fused, bool expect_eager) {
                     ScopedOptEnv env("VESPERFORGE_GLM_FUSED_KV_GROW", env_val);
                     glm::Rows bank(c.max_cap);
                     bank.assign(seed, c.past, false);
@@ -1462,15 +1552,15 @@ int main(int argc, char** argv) {
                     const std::string tag = std::string("rows_append_3state ") + c.label + " env=" +
                                             (env_val ? env_val : "unset");
                     check(hits == (expect_fused ? 1u : 0u), tag + " fused hit count");
-                    check(eager == expect_fused, tag + " eager eval state");
+                    check(eager == expect_eager, tag + " eager eval state");
                     Array out = *bank.storage();
                     mx::eval(out);
                     return out;
                 };
 
-                auto out_0 = run_mode("0", false);
-                auto out_1 = run_mode("1", true);
-                auto out_auto = run_mode(nullptr, c.expect_auto_fused);
+                auto out_0 = run_mode("0", false, false);
+                auto out_1 = run_mode("1", true, true);
+                auto out_auto = run_mode(nullptr, true, false);
                 check(bit_eq(out_1, out_0) && bit_eq(out_auto, out_0),
                       std::string("rows_append_3state ") + c.label + " 0-ULP parity");
             }
