@@ -513,21 +513,29 @@ struct Weights {
                 return;
             }
         }
-        namespace packing = dsv41::packed_head;
-        if (auto packed = packing::pack(head)) {
-            if (text_head) {
-                mx::eval(packing::simt(*packed, mx::zeros({1, packed->k}, mx::bfloat16)));
-                if (mx::metal::is_nax_available()) {
-                    mx::eval(packing::nax(*packed, mx::zeros({16, packed->k}, mx::bfloat16), mx::bfloat16));
-                    mx::eval(packing::nax(*packed, mx::zeros({32, packed->k}, mx::bfloat16), mx::bfloat16));
-                }
-            }
-            mx::synchronize();
-            packed_head_key = key;
-            packed_head = std::move(packed);
-            text_packed_head = text_head;
+        if (auto packed = dsv41::packed_head::pack(head)) {
+            install_packed_head(key, std::move(*packed), text_head);
             tensors.erase(weight);
         }
+    }
+
+    bool prepare_text_packed_head_from_fd(const std::string& key, int fd, uint64_t byte_offset,
+                                         int n, int k, const std::string& label) {
+        return dsv41::packed_head::vocabulary_packing_enabled() &&
+            prepare_packed_head_from_fd(key, fd, byte_offset, n, k, label, true);
+    }
+
+    bool prepare_packed_head_from_fd(const std::string& key, int fd, uint64_t byte_offset,
+                                    int n, int k, const std::string& label, bool text_head = false) {
+        if (packed_head || mx::default_device() != mx::Device::gpu || has(key + ".weight") ||
+            has(key + ".scales") || has_trellis_projection(key) || has(key + ".fast.weight") || is_iq4_nl(key)) {
+            return false;
+        }
+        if (auto packed = dsv41::packed_head::pack_from_fd(fd, byte_offset, n, k, label)) {
+            install_packed_head(key, std::move(*packed), text_head);
+            return true;
+        }
+        return false;
     }
 
     const Array& get(const std::string& name) const {
@@ -733,6 +741,22 @@ struct Weights {
     }
 
 private:
+    void install_packed_head(const std::string& key, dsv41::packed_head::PackedHead packed, bool text_head) {
+        namespace packing = dsv41::packed_head;
+        if (text_head) {
+            mx::eval(packing::simt(packed, mx::zeros({1, packed.k}, mx::bfloat16)));
+            if (mx::metal::is_nax_available()) {
+                mx::eval(packing::nax(packed, mx::zeros({16, packed.k}, mx::bfloat16), mx::bfloat16));
+                mx::eval(packing::nax(packed, mx::zeros({32, packed.k}, mx::bfloat16), mx::bfloat16));
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        packed_head_key = key;
+        packed_head = std::move(packed);
+        text_packed_head = text_head;
+    }
+
     std::unordered_map<std::string, TrellisCode> trellis_codes_;
     std::unordered_map<std::string, TrellisLinearEntry> trellis_linears_;
     std::unordered_map<std::string, TrellisExpertBank> trellis_banks_;

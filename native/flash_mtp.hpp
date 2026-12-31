@@ -211,21 +211,20 @@ inline std::optional<DraftHead> build_draft_head(const Weights& weights, const s
     if (weights.is_iq4_nl(head_name)) {
         return std::nullopt;
     }
-    const auto& full_w = weights.get(head_name + ".weight");
-    if (full_w.ndim() != 2 || full_w.shape(0) <= 0 || full_w.shape(1) <= 0) {
+    const auto* packed_head = weights.packed_projection(head_name);
+    const auto* full_w = packed_head ? nullptr : &weights.get(head_name + ".weight");
+    if (full_w && (full_w->ndim() != 2 || full_w->shape(0) <= 0 || full_w->shape(1) <= 0)) {
         throw std::runtime_error("invalid lm_head weight shape for MTP draft head");
     }
-    const int vocab = full_w.shape(0);
-    const bool has_scales = weights.has(head_name + ".scales");
-    if (!has_scales) {
-        const auto dt = full_w.dtype();
-        if (dt != mx::bfloat16 && dt != mx::float16 && dt != mx::float32) {
-            return std::nullopt;
-        }
+    const int vocab = packed_head ? packed_head->n : full_w->shape(0);
+    const bool has_scales = full_w && weights.has(head_name + ".scales");
+    const auto dtype = packed_head ? mx::bfloat16 : full_w->dtype();
+    if (!has_scales && dtype != mx::bfloat16 && dtype != mx::float16 && dtype != mx::float32) {
+        return std::nullopt;
     }
-    const int hidden_dim = has_scales
+    const int hidden_dim = packed_head ? packed_head->k : has_scales
         ? weights.get(head_name + ".scales").shape(1) * weights.quant(head_name).group_size
-        : full_w.shape(1);
+        : full_w->shape(1);
     if (expected_hidden > 0 && hidden_dim != expected_hidden) {
         return std::nullopt;
     }
@@ -234,7 +233,7 @@ inline std::optional<DraftHead> build_draft_head(const Weights& weights, const s
     const bool aligned = hidden_dim % group_size == 0 && (hidden_dim * bits) % 32 == 0;
     if (!bits_opt) {
         const int source_bits = has_scales ? weights.quant(head_name).bits
-                                           : static_cast<int>(full_w.dtype().size() * 8);
+                                           : static_cast<int>(dtype.size() * 8);
         if (!allow_default || source_bits <= 4 || !aligned) {
             return std::nullopt;
         }
@@ -242,7 +241,7 @@ inline std::optional<DraftHead> build_draft_head(const Weights& weights, const s
         throw std::invalid_argument("lm_head width does not align with 64-group draft quantization");
     }
 
-    constexpr int chunk_rows = 16384;
+    const int chunk_rows = packed_head ? std::min(vocab, dsv41::packed_head::kPackTileRows) : 16384;
     std::vector<Array> w_chunks;
     std::vector<Array> s_chunks;
     std::vector<Array> b_chunks;
@@ -253,8 +252,10 @@ inline std::optional<DraftHead> build_draft_head(const Weights& weights, const s
     for (int r0 = 0; r0 < vocab; r0 += chunk_rows) {
         const int r1 = std::min(vocab, r0 + chunk_rows);
         Array dense(0.0f);
-        if (!has_scales) {
-            dense = slice_rows(full_w, r0, r1);
+        if (packed_head) {
+            dense = dsv41::packed_head::unpack_rows(*packed_head, r0, r1);
+        } else if (!has_scales) {
+            dense = slice_rows(*full_w, r0, r1);
             if (dense.dtype() != mx::bfloat16) {
                 dense = mx::astype(std::move(dense), mx::bfloat16);
             }
@@ -263,10 +264,10 @@ inline std::optional<DraftHead> build_draft_head(const Weights& weights, const s
             const auto& s = weights.get(head_name + ".scales");
             if (weights.affine(head_name)) {
                 const auto& b = weights.get(head_name + ".biases");
-                dense = mx::dequantize(slice_rows(full_w, r0, r1), slice_rows(s, r0, r1),
+                dense = mx::dequantize(slice_rows(*full_w, r0, r1), slice_rows(s, r0, r1),
                                        slice_rows(b, r0, r1), q.group_size, q.bits);
             } else {
-                dense = mx::dequantize(slice_rows(full_w, r0, r1), slice_rows(s, r0, r1),
+                dense = mx::dequantize(slice_rows(*full_w, r0, r1), slice_rows(s, r0, r1),
                                        std::nullopt, q.group_size, q.bits,
                                        mode_name(weights.mode(head_name)),
                                        weights.global_scale(head_name), mx::bfloat16);

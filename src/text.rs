@@ -2992,6 +2992,10 @@ impl TextModel {
             model.install_text_embedding(prefix, loaded.table, stream)?;
             if stream { strip = loaded.matched_names; }
         }
+        if model.try_pack_deepseek_head(&manifest, &pinned_files)? {
+            strip.push(manifest.tensors()["head.weight"].name.clone());
+            yield_load_step().await;
+        }
         let mut shards = BTreeMap::<PathBuf, Vec<(String, String)>>::new();
         for (key, tensor) in manifest.tensors() {
             if strip.contains(&tensor.name) { continue; }
@@ -3681,6 +3685,8 @@ impl TextModel {
         let host = host_memory_bytes().unwrap_or(0);
         let wired = crate::governor::current_wired_limit();
         let glm = model.glm_prefill_width.is_some();
+        let head_key = if glm { "lm_head" } else { "language_model.lm_head" };
+        let tied_head = text_embed.is_some_and(|embed| embed.tie_word_embeddings);
         // The GLM NextN layer is a trunk-named layer that loads only with the head.
         let oqh_heads: &[&str] = if glm { &crate::glm53::NEXTN_PREFIXES } else { &[] };
         if glm && let Some(index) = loading.index() {
@@ -3800,6 +3806,9 @@ impl TextModel {
             model
                 .resident_tables_evicted
                 .store(stream_at_load || !model.has_standby_tables, Ordering::Release);
+            if model.try_pack_safetensors_head(head_key, tied_head, &mut shards, pinned)? {
+                yield_load_step().await;
+            }
             let single_shard = shards.len() == 1;
             for (shard, names) in shards {
                 if names.is_empty() {
@@ -3912,13 +3921,20 @@ impl TextModel {
             if names.is_empty() && !rotated[0].1.is_empty() {
                 names = rotated.remove(0).1;
             }
-            if names.is_empty() {
-                return Err(file_error(&shard, "missing text tensors"));
-            }
-            let mut loading = TextShardLoad::open(&file, &shard)?;
-            for batch in names.chunks(LOAD_TENSORS_PER_STEP) {
-                loading.step(&model, batch)?;
+            let mut shards = [(shard, names)];
+            let packed_head = model.try_pack_safetensors_head(head_key, tied_head, &mut shards, pinned)?;
+            let [(shard, names)] = shards;
+            if packed_head {
                 yield_load_step().await;
+            }
+            if !names.is_empty() {
+                let mut loading = TextShardLoad::open(&file, &shard)?;
+                for batch in names.chunks(LOAD_TENSORS_PER_STEP) {
+                    loading.step(&model, batch)?;
+                    yield_load_step().await;
+                }
+            } else if !packed_head {
+                return Err(file_error(&shard, "missing text tensors"));
             }
         }
         model.apply_flash_draft_head_policy();
@@ -3931,6 +3947,108 @@ impl TextModel {
         source.verify().map_err(changed)?;
         model.source = Some(Arc::new(source));
         Ok(model)
+    }
+
+    fn try_pack_safetensors_head(
+        &self,
+        head_key: &str,
+        tie_word_embeddings: bool,
+        shards: &mut [(PathBuf, Vec<String>)],
+        pinned: impl Fn(&Path) -> std::io::Result<PinnedShard>,
+    ) -> Result<bool, TextError> {
+        // VESPERFORGE_PACKED_HEAD=0 keeps generic heads dense.
+        // VESPERFORGE_DSV41_PACKED_HEAD=0 disables both packed-head routes.
+        if tie_word_embeddings
+            || env::var_os("VESPERFORGE_PACKED_HEAD").is_some_and(|v| v == "0")
+            || env::var_os("VESPERFORGE_DSV41_PACKED_HEAD").is_some_and(|v| v == "0")
+        {
+            return Ok(false);
+        }
+        let mut candidate = None;
+        for (shard, (_, names)) in shards.iter().enumerate() {
+            for (index, name) in names.iter().enumerate() {
+                let renamed = oqh::model_name(name);
+                let key = self.model_key(renamed.as_deref().unwrap_or(name));
+                match key.strip_prefix(head_key) {
+                    Some(".weight") => {
+                        if renamed.is_some() || candidate.replace((shard, index)).is_some() {
+                            return Ok(false);
+                        }
+                    }
+                    Some(suffix) if is_head_companion(suffix) => return Ok(false),
+                    _ => {}
+                }
+            }
+        }
+        let Some((shard, index)) = candidate else { return Ok(false); };
+        let (path, names) = &mut shards[shard];
+        let file = pinned(path).map_err(|err| file_error(path, err))?;
+        if self.try_load_packed_head_from_fd(head_key, &file, path, &names[index])? {
+            names.remove(index);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn try_pack_deepseek_head(
+        &self,
+        manifest: &DeepSeek41Manifest,
+        pinned: &BTreeMap<PathBuf, PinnedShard>,
+    ) -> Result<bool, TextError> {
+        // DeepSeek keeps its own VESPERFORGE_DSV41_PACKED_HEAD=0 control.
+        let tensors = manifest.tensors();
+        if env::var_os("VESPERFORGE_DSV41_PACKED_HEAD").is_some_and(|v| v == "0")
+            || manifest.quantization("head").is_some()
+            || manifest.oqh_masks().iter().any(|mask| mask.prefix == "head")
+            || tensors.keys().any(|key| key.strip_prefix("head").is_some_and(is_head_companion))
+        {
+            return Ok(false);
+        }
+        let Some(head) = tensors.get("head.weight") else { return Ok(false); };
+        self.try_load_packed_head_from_fd("head", &pinned[&head.path], &head.path, &head.name)
+    }
+
+    fn try_load_packed_head_from_fd(
+        &self, key: &str, shard: &PinnedShard, path: &Path, stored_name: &str,
+    ) -> Result<bool, TextError> {
+        shard.verify().map_err(|err| file_error(path, err))?;
+        let header = StHeader::read(&shard.file).map_err(|err| file_error(path, err))?;
+        let Some(value) = header.entries.get(stored_name) else { return Ok(false); };
+        let entry: StEntry = Deserialize::deserialize(value).map_err(|err| file_error(path, err))?;
+        let [rows, cols] = entry.shape.as_slice() else { return Ok(false); };
+        let (Ok(rows), Ok(cols)) = (i32::try_from(*rows), i32::try_from(*cols)) else { return Ok(false); };
+        let elements = rows as u64 * cols as u64;
+        if entry.dtype != "BF16" || rows < 32 || rows % 32 != 0 || cols < 128 || cols % 128 != 0
+            || cols > u16::MAX as i32 || elements > u32::MAX as u64
+        {
+            return Ok(false);
+        }
+        let Ok(range) = header.range(&entry, elements as usize * 2) else { return Ok(false); };
+        for (name, value) in &header.entries {
+            if name != stored_name {
+                let other = Deserialize::deserialize(value).ok()
+                    .and_then(|entry| header.byte_range(&entry).ok());
+                if other.is_none_or(|other| other.start < range.end && range.start < other.end
+                    && !other.is_empty())
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let key = cstring(key.as_bytes())?;
+        let label = cstring(path.as_os_str().as_bytes())?;
+        let mut packed = false;
+        native_call(|err, cap| unsafe {
+            vf_text_load_packed_head(
+                self.native.as_ptr(), key.as_ptr(), shard.file.as_raw_fd(), range.start as u64,
+                rows, cols, label.as_ptr(), &mut packed, err, cap,
+            )
+        })?;
+        shard.verify().map_err(|err| file_error(path, err))?;
+        if packed {
+            record_loaded_bytes(range.len() as u64);
+        }
+        Ok(packed)
     }
 
     /// The name under which the model reads the stored tensor or module `name`. A GLM model
@@ -8976,6 +9094,10 @@ fn single_shard_names<'a>(names: impl Iterator<Item = &'a String>, accepts: &dyn
     names.filter(|name| accepts(name) && *name != "language_model.lm_head").cloned().collect()
 }
 
+fn is_head_companion(suffix: &str) -> bool {
+    matches!(suffix, ".scales" | ".biases" | ".fast.weight" | ".tq_words" | ".oqh_signs")
+}
+
 /// The names under which the model reads `names` (rotated groups lose their `oqh_` prefix).
 /// GLM names then take the canonical layout ([`TextModel::model_key`]).
 fn loaded_names<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
@@ -10576,6 +10698,11 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_text_load_packed_head(
+        model: *mut c_void, key: *const c_char, fd: c_int, byte_offset: u64,
+        rows: i32, cols: i32, path: *const c_char, packed: *mut bool,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
     fn vf_text_shard_load_open(
         fd: c_int, path: *const c_char, output: *mut *mut c_void,
         error: *mut c_char, capacity: usize,
@@ -10742,6 +10869,205 @@ mod tests {
             "{context}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status
         );
+    }
+
+    fn head_test_model(kind: ModelKind) -> TextModel {
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            match kind {
+                ModelKind::Glm53 => vf_glm_model_new(64, 4, 0, &mut native, err, cap),
+                ModelKind::DeepSeek41 => vf_dsv41_model_new(
+                    2048, [0, 2, 1, 1].as_ptr(), 4, false, -1, 0, 64, &mut native, err, cap,
+                ),
+                _ => vf_text_model_new(
+                    [0].as_ptr(), 1, 0, 1, false, 64, 4, 0, false, false, &mut native, err, cap,
+                ),
+            }
+        }).unwrap();
+        TextModel {
+            native: NonNull::new(native).unwrap(), kind,
+            routing: KernelRouting::from_env(), vocab_size: 4128, max_context: 64,
+            spatial_merge_size: 2, ple_tables: None, ple_table_meta: None, glm_embedding: None,
+            text_embedding: None, deepseek_engram: None, stream_mode: StreamMode::Never,
+            low_watermark_bytes: 0, ignore_live_host_pressure: true, has_standby_tables: false,
+            resident_tables_evicted: Arc::new(AtomicBool::new(true)), loaded_weight_bytes: 0,
+            streamed_table_bytes: 0, evicted_table_bytes: AtomicU64::new(0),
+            last_memory_probe_ns: AtomicU64::new(0), last_kv_probe_bucket: AtomicU64::new(0),
+            glm_prefill_width: (kind == ModelKind::Glm53).then_some(128),
+            streams: 1, mtp: false, policy_cap_bytes: None, source_weight_fingerprint: None,
+            _allocator_lease: None, source: None, effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false, defers_prefill: false,
+        }
+    }
+
+    fn write_head_test_shard(path: &Path, header: serde_json::Value, bytes: &[u8]) {
+        use std::io::Write;
+        let mut header = serde_json::to_vec(&header).unwrap();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut out = fs::File::create(path).unwrap();
+        out.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        out.write_all(&header).unwrap();
+        out.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn streamed_head_safetensors_selection_and_fallbacks() {
+        use serde_json::json;
+        const HEAD: &str = "language_model.lm_head";
+        const WEIGHT: &str = "language_model.lm_head.weight";
+        const CHILD: &str = "VESPERFORGE_TEST_STREAMED_HEAD";
+        if env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", "text::tests::streamed_head_safetensors_selection_and_fallbacks", "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("VESPERFORGE_PACKED_HEAD")
+                .env_remove("VESPERFORGE_DSV41_PACKED_HEAD")
+                .output().unwrap();
+            assert_child_passed(&output, "SafeTensors head selection");
+            return;
+        }
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let path = fixture.0.join("head-test.safetensors");
+        let other = fixture.0.join("other-test.safetensors");
+        let shape = [4128, 128];
+        let bits: Vec<_> = (0..shape[0] * shape[1])
+            .flat_map(|i| (0x3e00 + ((i * 13 + i / 128) % 127) as u16).to_le_bytes()).collect();
+        let entry = |dtype, shape, len| json!({"dtype":dtype,"shape":shape,"data_offsets":[0,len]});
+        let refresh = || write_head_test_shard(&path, json!({WEIGHT: entry("BF16", shape, bits.len())}), &bits);
+        refresh();
+
+        for (kind, head, indexed) in [
+            (ModelKind::Qwen27, HEAD, false),
+            (ModelKind::Qwen4Moe35B, HEAD, true),
+            (ModelKind::Glm53, "lm_head", true),
+        ] {
+            let mut model = head_test_model(kind);
+            let mut shards = vec![(path.clone(), vec![WEIGHT.into()])];
+            if indexed {
+                let name = "model.norm.weight";
+                write_head_test_shard(&other, json!({name: entry("BF16", [1, 1], 2)}), &[0x80, 0x3f]);
+                shards.insert(0, (other.clone(), vec![name.into()]));
+            }
+            LOAD_STEP_BYTES.with(|step| step.set(Some(0)));
+            assert!(model.try_pack_safetensors_head(head, false, &mut shards, PinnedShard::open).unwrap());
+            assert!(shards.last().unwrap().1.is_empty());
+            for (path, names) in shards.iter().filter(|(_, names)| !names.is_empty()) {
+                model.load_shard(&PinnedShard::open(path).unwrap(), path, names).unwrap();
+            }
+            assert_eq!(LOAD_STEP_BYTES.with(|step| step.replace(None)), Some(bits.len() as u64 + u64::from(indexed) * 2));
+            let mut heads = 0;
+            assert!(model.visit_weight_layout(|name, encoding, dims, bytes, _, _| {
+                if name == format!("{head}.weight") {
+                    assert_eq!(encoding, "PACKED_BF16");
+                    assert_eq!(dims, shape.map(|dim| dim as i32));
+                    assert_eq!(bytes as usize, bits.len() * 3 / 4 + (shape[0] + 1) * 4 + 64);
+                    heads += 1;
+                }
+            }));
+            assert_eq!(heads, 1);
+            model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) };
+            assert_eq!(model.loaded_weight_bytes as usize, bits.len() * 3 / 4 + (shape[0] + 1) * 4 + 64 + usize::from(indexed) * 2);
+        }
+
+        let model = head_test_model(ModelKind::Qwen27);
+        let mut shards = vec![(path.clone(), vec![WEIGHT.into()])];
+        let rejects = |shards: &mut Vec<(PathBuf, Vec<String>)>, tied| {
+            let original = shards.clone();
+            assert!(!model.try_pack_safetensors_head(HEAD, tied, shards, PinnedShard::open).unwrap());
+            assert_eq!(*shards, original);
+            assert_eq!(unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) }, 0);
+        };
+        rejects(&mut shards, true);
+        for suffix in [".scales", ".biases", ".fast.weight", ".tq_words", ".oqh_scales", ".oqh_signs", ".weight"] {
+            shards.push((other.clone(), vec![format!("{HEAD}{suffix}")]));
+            rejects(&mut shards, false);
+            shards.pop();
+        }
+        for dtype in ["F8_E4M3", "F16", "F32"] {
+            write_head_test_shard(&path, json!({WEIGHT: entry(dtype, shape, bits.len())}), &bits);
+            rejects(&mut shards, false);
+        }
+        write_head_test_shard(&path, json!({WEIGHT: entry("BF16", [4128, 127], bits.len())}), &bits);
+        rejects(&mut shards, false);
+        write_head_test_shard(&path, json!({
+            WEIGHT: entry("BF16", shape, bits.len()),
+            "ignored.weight": {"dtype":"BF16","shape":[1,1],"data_offsets":[2,4]},
+        }), &bits);
+        rejects(&mut shards, false);
+        for invalid in [0x7f80u16, 0x7fc0] {
+            let mut poisoned = bits.clone();
+            let end = poisoned.len();
+            poisoned[end - 2..].copy_from_slice(&invalid.to_le_bytes());
+            write_head_test_shard(&path, json!({WEIGHT: entry("BF16", shape, bits.len())}), &poisoned);
+            rejects(&mut shards, false);
+        }
+
+        // The NaN rejects the FD pack after reading. The ordinary loader still adopts the
+        // whole tensor and reports its bytes once.
+        LOAD_STEP_BYTES.with(|step| step.set(Some(0)));
+        rejects(&mut shards, false);
+        assert_eq!(LOAD_STEP_BYTES.with(|step| step.get()), Some(0));
+        model.load_shard(&PinnedShard::open(&path).unwrap(), &path, &shards[0].1).unwrap();
+        assert_eq!(LOAD_STEP_BYTES.with(|step| step.replace(None)), Some(bits.len() as u64));
+        assert_eq!(unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) }, bits.len() as u64);
+
+        // Appending preserves the head payload and offsets, so the pin must reject the
+        // changed descriptor before the native reader can install the packed head.
+        use std::io::Write;
+        refresh();
+        let pinned = PinnedShard::open(&path).unwrap();
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0]).unwrap();
+        let model = head_test_model(ModelKind::Qwen27);
+        let error = model.try_pack_safetensors_head(HEAD, false, &mut shards, |_| Ok(pinned.clone()))
+            .unwrap_err();
+        assert!(error.to_string().contains("a weight file changed"), "{error}");
+        assert_eq!(shards[0].1, [WEIGHT]);
+        assert_eq!(unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) }, 0);
+    }
+
+    #[test]
+    fn streamed_deepseek_head_respects_its_own_control() {
+        const CHILD: &str = "VESPERFORGE_TEST_DSV41_STREAMED_HEAD";
+        if env::var_os(CHILD).is_none() {
+            for enabled in ["0", "1"] {
+                let output = std::process::Command::new(env::current_exe().unwrap())
+                    .args(["--exact", "text::tests::streamed_deepseek_head_respects_its_own_control", "--nocapture"])
+                    .env(CHILD, enabled)
+                    .env("VESPERFORGE_PACKED_HEAD", "0")
+                    .env("VESPERFORGE_DSV41_PACKED_HEAD", enabled)
+                    .output().unwrap();
+                assert_child_passed(&output, "DeepSeek head controls");
+            }
+            return;
+        }
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let pinned = DeepSeek41Manifest::inspect_pinned(&fixture.0, false).unwrap();
+        let head = &pinned.manifest.tensors()["head.weight"];
+        let shard = &pinned.files[&head.path];
+        let path = &head.path;
+        let raw = StHeader::read(&shard.file).unwrap();
+        let mut entries = raw.entries;
+        let first = raw.file_len - entries.values().map(|value| value["data_offsets"][1].as_u64().unwrap() as usize).max().unwrap();
+        let mut bytes = fs::read(path).unwrap().split_off(first);
+        let offset = bytes.len();
+        bytes.extend([0x80, 0x3e].into_iter().cycle().take(256 * 128 * 2));
+        entries.insert(head.name.clone(), serde_json::json!({
+            "dtype":"BF16", "shape":[256,128], "data_offsets":[offset,bytes.len()]
+        }));
+        write_head_test_shard(path, serde_json::to_value(entries).unwrap(), &bytes);
+        let pinned = DeepSeek41Manifest::inspect_pinned(&fixture.0, false).unwrap();
+
+        let model = head_test_model(ModelKind::DeepSeek41);
+        let enabled = env::var_os(CHILD).unwrap() == "1";
+        assert_eq!(model.try_pack_deepseek_head(&pinned.manifest, &pinned.files).unwrap(), enabled);
+        let mut found = false;
+        assert!(model.visit_weight_layout(|name, encoding, shape, _, _, _| {
+            assert_eq!(name, "head.weight");
+            assert_eq!(encoding, "PACKED_BF16");
+            assert_eq!(shape, [256, 128]);
+            found = true;
+        }));
+        assert_eq!(found, enabled);
     }
 
     #[test]

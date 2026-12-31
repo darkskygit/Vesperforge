@@ -668,6 +668,109 @@ void check_spec_state(const vf::Session& a, const vf::Session& b) {
     check_attention(ha.attention, hb.attention);
 }
 
+void check_streamed_draft_head(const Geo& g) {
+    namespace packing = vf::dsv41::packed_head;
+    const std::string key(vf::head_name);
+    const int vocab = vf::vocabulary;
+    const size_t bytes = size_t(vocab) * g.hidden * sizeof(uint16_t);
+    const std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+    if (!file) throw std::runtime_error("could not create vocabulary head fixture");
+    const int fd = fileno(file.get());
+    {
+        std::vector<uint16_t> tile(size_t(packing::kPackTileRows) * g.hidden);
+        for (int row = 0; row < vocab; row += packing::kPackTileRows) {
+            const size_t count = size_t(std::min(packing::kPackTileRows, vocab - row)) * g.hidden;
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t seed = uint32_t(i + size_t(row) * g.hidden) * 2654435761u;
+                tile[i] = uint16_t(0x3c00 + ((seed >> 20) & 0x1ff)) | ((seed >> 16) & 0x8000);
+            }
+            if (std::fwrite(tile.data(), sizeof(uint16_t), count, file.get()) != count) {
+                throw std::runtime_error("could not write vocabulary head fixture");
+            }
+        }
+        if (std::fflush(file.get()) != 0) throw std::runtime_error("could not flush vocabulary head fixture");
+    }
+
+    struct Trace {
+        uint64_t bytes;
+        uint32_t seed;
+        uint32_t proposed;
+        vf::MtpStep step{};
+        std::vector<float> logits;
+    };
+    const auto run = [&](bool streamed) {
+        void* handle = nullptr;
+        const uint8_t layer = 1;
+        ok(vf_text_model_new(&layer, 1, eos_token, g.top_k, true, 64, 8, 0, false, false, &handle,
+                             error_buffer, sizeof(error_buffer)), "model");
+        const std::unique_ptr<void, decltype(&vf_text_model_free)> owner(handle, vf_text_model_free);
+        auto& model = *static_cast<vf::Model*>(handle);
+        build_flash_model(model, g, 1, "G", -1);
+        for (const auto* part : {".weight", ".scales", ".biases"}) {
+            model.weights.tensors.erase(key + part);
+        }
+        model.weights.overrides.erase(key);
+        ok(vf_text_mtp_request(handle, error_buffer, sizeof(error_buffer)), "request MTP");
+        vf_flash_mtp_draft_head_policy(handle, true);
+        if (streamed) {
+            bool packed = false;
+            ok(vf_text_load_packed_head(handle, key.c_str(), fd, 0, vocab, g.hidden, "vocab fixture",
+                                       &packed, error_buffer, sizeof(error_buffer)), "load packed head");
+            if (!packed) throw std::runtime_error("fixture did not pack from descriptor");
+        } else {
+            Array dense_head(mx::allocator::malloc(bytes), {vocab, g.hidden}, mx::bfloat16);
+            vf::PinnedFdReader reader(fd, "vocab fixture");
+            reader.read(reinterpret_cast<char*>(dense_head.data<uint16_t>()), bytes, 0);
+            model.weights.tensors.emplace(key + ".weight", std::move(dense_head));
+        }
+        ok(vf_text_model_check(handle, error_buffer, sizeof(error_buffer)), "check MTP model");
+        if (!model.flash_mtp || !model.flash_mtp->draft_head ||
+            model.flash_mtp->draft_head->bits != 3 || !model.weights.packed_projection(key)) {
+            throw std::runtime_error("model check did not install the packed head and Q3 draft");
+        }
+
+        void* session = nullptr;
+        ok(vf_text_session_new_bounded(handle, 64, &session, error_buffer, sizeof(error_buffer)), "session");
+        std::unique_ptr<void, decltype(&vf_text_session_free)> lane(session, vf_text_session_free);
+        ok(vf_text_mtp_enable(session, error_buffer, sizeof(error_buffer)), "enable MTP");
+        const auto ids = prompt(15, 111);
+        Trace trace{vf_text_model_weight_bytes(handle), 0, 0, {}, std::vector<float>(2 * vocab)};
+        std::vector<float> prefill_logits(vocab);
+        trace.seed = prefill(session, ids, prefill_logits);
+        ok(vf_text_mtp_draft(session, trace.seed, &trace.proposed, error_buffer, sizeof(error_buffer)), "draft");
+        ok(vf_text_verify_mtp2(session, trace.seed, trace.proposed, ids.size(), 2, &trace.step,
+                               trace.logits.data(), vocab, vf::precision::exact, nullptr,
+                               error_buffer, sizeof(error_buffer)), "verify");
+        trace.logits.insert(trace.logits.end(), prefill_logits.begin(), prefill_logits.end());
+        if (streamed) {
+            lane.reset();
+            setenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS", "4", 1);
+            ok(vf_text_model_check(handle, error_buffer, sizeof(error_buffer)), "recheck with Q4 draft");
+            CHECK(model.flash_mtp->draft_head && model.flash_mtp->draft_head->bits == 4,
+                  "recheck must use the new draft bit width");
+            unsetenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+            vf_flash_mtp_draft_head_policy(handle, false);
+            ok(vf_text_model_check(handle, error_buffer, sizeof(error_buffer)), "recheck without Q3 draft");
+            CHECK(model.flash_mtp && !model.flash_mtp->draft_head && model.weights.packed_projection(key),
+                  "recheck must drop the draft and keep packed vocabulary weights");
+        }
+        return trace;
+    };
+    setenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS", "3", 1);
+    const auto reference = run(false);
+    const auto streamed = run(true);
+    unsetenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+    CHECK(streamed.bytes == reference.bytes && streamed.seed == reference.seed &&
+          streamed.proposed == reference.proposed, "streamed MTP changed resident bytes or draft");
+    CHECK(streamed.step.count == reference.step.count && streamed.step.draft == reference.step.draft &&
+          std::equal(streamed.step.tokens, streamed.step.tokens + streamed.step.count, reference.step.tokens),
+          "streamed MTP changed verified tokens");
+    CHECK(std::memcmp(streamed.logits.data(), reference.logits.data(),
+                      reference.logits.size() * sizeof(float)) == 0,
+          "streamed MTP changed prefill or verify logits");
+    std::printf("streamed Flash MTP head, %llu resident bytes\n", static_cast<unsigned long long>(streamed.bytes));
+}
+
 int run_spec_draft(const Geo& g) {
     mx::set_cache_limit(size_t{512} << 20);
     auto* handle = make_model(g, true);
@@ -3117,6 +3220,7 @@ int main(int argc, char** argv) {
             (void)pipeline_counter::take();
             check_centered_norm_cohort();
             check_fuse_batch();
+            check_streamed_draft_head(g);
             run_spec_draft(g);
             run_wide_spec(g);
             run_wide_qsa(g);
@@ -3130,6 +3234,8 @@ int main(int argc, char** argv) {
             run_qsa(g, ctx);
             run_seg(g);
             run_qmv(ticks);
+        } else if (command == "streamed-head") {
+            check_streamed_draft_head(g);
         } else if (command == "spec-draft") {
             run_spec_draft(g);
         } else if (command == "wide-spec") {

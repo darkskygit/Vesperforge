@@ -7835,11 +7835,7 @@ void check_flash_mtp(Model& model) {
     check_hc(w, layout->layer + ".mlp_hyper_connection", true, g);
     check_attention(w, Layer{layout->layer, false, false}, g.hidden_size, false, g);
     check_flash_moe(w, layout->layer, model.flash_mtp_experts, g);
-    if (w.packed_projection(head_name)) {
-        if (model.flash_mtp) layout->draft_head = model.flash_mtp->draft_head;
-    } else {
-        layout->draft_head = flash_mtp::build_draft_head(w, head_name, model.flash_draft_head_allowed, g.hidden_size);
-    }
+    layout->draft_head = flash_mtp::build_draft_head(w, head_name, model.flash_draft_head_allowed, g.hidden_size);
     layout->shortlist = !layout->draft_head && flash_mtp::shortlist_weights(w, head_name);
     model.flash_mtp = std::move(layout);
 }
@@ -9706,6 +9702,20 @@ void vf_text_shard_load_free(void* handle) noexcept {
     delete static_cast<TextShardLoad*>(handle);
 }
 
+extern "C" int vf_text_load_packed_head(void* handle, const char* key, int fd, uint64_t byte_offset,
+                                        int32_t rows, int32_t cols, const char* path, bool* packed,
+                                        char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !key || fd < 0 || !path || !packed || rows <= 0 || cols <= 0) {
+            throw std::invalid_argument("invalid packed head load parameters");
+        }
+        auto& model = *static_cast<vf::Model*>(handle);
+        *packed = model.deepseek
+            ? model.deepseek->weights.prepare_packed_head_from_fd(key, fd, byte_offset, rows, cols, path)
+            : model.weights.prepare_text_packed_head_from_fd(key, fd, byte_offset, rows, cols, path);
+    });
+}
+
 int vf_text_load_shard(void* model, int fd, const char* path, const char* const* names,
                        size_t count, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
@@ -9981,7 +9991,7 @@ static int check_text_model(void* handle, bool prepare_head, char* error, size_t
                        weights.streamed_embed.hidden_size != cfg.hidden_size) {
                 throw std::runtime_error("invalid DeepSeek embedding shape");
             }
-            if (const auto& head = weights.packed_head) {
+            if (const auto* head = weights.packed_projection(deepseek.key("head"))) {
                 if (head->k != cfg.hidden_size || head->n != cfg.vocab_size) {
                     throw std::runtime_error("invalid packed DeepSeek head shape");
                 }

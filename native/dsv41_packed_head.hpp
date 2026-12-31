@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -196,16 +197,18 @@ std::optional<PackedHead> pack_from_fd(int fd, uint64_t byte_offset, int n, int 
     return pack_from_reader(reader, byte_offset, n, k, std::move(on_pass1), std::move(on_pass2));
 }
 
-inline Array unpack(const PackedHead& packed) {
-    Array result(mx::allocator::malloc(size_t(packed.n) * packed.k * 2),
-                 {packed.n, packed.k}, mx::bfloat16);
+inline Array unpack_rows(const PackedHead& packed, int row_begin, int row_end) {
+    assert(0 <= row_begin && row_begin <= row_end && row_end <= packed.n);
+    const int rows = row_end - row_begin;
+    Array result(mx::allocator::malloc(size_t(rows) * packed.k * 2),
+                 {rows, packed.k}, mx::bfloat16);
     const auto* blocks = packed.blocks.data<uint8_t>();
     const auto* at = packed.rare_at.data<uint32_t>();
     const auto* cols = packed.rare_col.data<uint16_t>();
     const auto* rare = packed.rare_bits.data<uint16_t>();
     auto* dst = result.data<uint16_t>();
-    for (int row = 0; row < packed.n; ++row) {
-        auto* out = dst + size_t(row) * packed.k;
+    for (int row = row_begin; row < row_end; ++row) {
+        auto* out = dst + size_t(row - row_begin) * packed.k;
         for (int col = 0; col < packed.k; col += 128) {
             const auto* block = blocks + block_for(row, col, packed.k);
             const auto* high = block + (row % 32) * 128;
@@ -218,6 +221,10 @@ inline Array unpack(const PackedHead& packed) {
         for (uint32_t j = at[row]; j < at[row + 1]; ++j) out[cols[j]] = rare[j];
     }
     return result;
+}
+
+inline Array unpack(const PackedHead& packed) {
+    return unpack_rows(packed, 0, packed.n);
 }
 
 inline constexpr auto decode_header = R"metal(

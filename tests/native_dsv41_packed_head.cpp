@@ -86,17 +86,82 @@ void streamed_pack_parity() {
         [&](int start, int rows, const uint16_t* data) { check_tile(pass1, start, rows, data); },
         [&](int start, int rows, const uint16_t* data) { check_tile(pass2, start, rows, data); });
     require(streamed && pass1 == n && pass2 == n && streamed->base == full->base, "both passes and base");
-    same_bits(streamed->blocks, full->blocks, "streamed blocks");
-    same_bits(streamed->rare_at, full->rare_at, "streamed rare row offsets");
-    same_bits(streamed->rare_col, full->rare_col, "streamed rare columns");
-    same_bits(streamed->rare_bits, full->rare_bits, "streamed rare bits");
-    same_bits(streamed->params, full->params, "streamed params");
-    same_bits(head::unpack(*streamed), weight, "streamed head exact reconstruction");
+    const auto same_pack = [&](const head::PackedHead& candidate) {
+        same_bits(candidate.blocks, full->blocks, "streamed blocks");
+        same_bits(candidate.rare_at, full->rare_at, "streamed rare row offsets");
+        same_bits(candidate.rare_col, full->rare_col, "streamed rare columns");
+        same_bits(candidate.rare_bits, full->rare_bits, "streamed rare bits");
+        same_bits(candidate.params, full->params, "streamed params");
+    };
+    same_pack(*streamed);
+    const auto unpacked = head::unpack(*streamed);
+    same_bits(unpacked, weight, "streamed head exact reconstruction");
+    constexpr int lo = head::kPackTileRows - 3, hi = head::kPackTileRows + 9;
+    same_bits(head::unpack_rows(*streamed, lo, hi), mx::slice(unpacked, {lo, 0}, {hi, k}),
+              "unpack rows spanning two tiles");
+    require(head::unpack_rows(*streamed, n, n).size() == 0, "empty row slice");
+
+    const std::string key = "lm_head";
+    for (const auto* generic : {"0", "1"}) {
+        for (const auto* deepseek : {"0", "1"}) {
+            setenv("VESPERFORGE_PACKED_HEAD", generic, 1);
+            setenv("VESPERFORGE_DSV41_PACKED_HEAD", deepseek, 1);
+            vf::Weights text_weights, deepseek_weights;
+            const bool text = text_weights.prepare_text_packed_head_from_fd(key, fd, offset, n, k, "text");
+            const bool ds = deepseek_weights.prepare_packed_head_from_fd(key, fd, offset, n, k, "DeepSeek");
+            require(text == (*generic == '1' && *deepseek == '1') && ds == (*deepseek == '1'),
+                    "fd head environment isolation");
+            if (text) {
+                require(text_weights.text_packed_head && !text_weights.has(key + ".weight"),
+                        "text head must only have packed storage");
+                same_pack(*text_weights.packed_projection(key));
+                vf::Weights dense;
+                dense.tensors.emplace(key + ".weight", weight);
+                const auto input = fixture(1, k, false);
+                for (const auto* bits : {"3", "4"}) {
+                    setenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS", bits, 1);
+                    const auto expected = vf::flash_mtp::build_draft_head(dense, key, false, k);
+                    const auto actual = vf::flash_mtp::build_draft_head(text_weights, key, false, k);
+                    require(expected && actual && actual->bits == *bits - '0',
+                            "both sources must build the requested draft head");
+                    same_bits(actual->weight, expected->weight, "draft words");
+                    same_bits(actual->scales, expected->scales, "draft scales");
+                    same_bits(actual->biases, expected->biases, "draft biases");
+                    same_bits(vf::flash_mtp::project_draft_head(*actual, input, false, false),
+                              vf::flash_mtp::project_draft_head(*expected, input, false, false),
+                              "draft logits");
+                }
+                unsetenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+            }
+            if (ds) {
+                require(!deepseek_weights.text_packed_head && !deepseek_weights.has(key + ".weight"),
+                        "DeepSeek head must only have packed storage");
+                same_pack(*deepseek_weights.packed_projection(key));
+            }
+        }
+    }
+    unsetenv("VESPERFORGE_PACKED_HEAD");
+    unsetenv("VESPERFORGE_DSV41_PACKED_HEAD");
+
+    vf::Weights fallback;
+    fallback.tensors.emplace(key + ".scales", mx::ones({n, k / 64}, mx::bfloat16));
+    require(!fallback.prepare_text_packed_head_from_fd(key, fd, offset, n, k, "affine head"),
+            "existing scales must block fd packing");
+    fallback.tensors.clear();
+    fallback.tensors.emplace(key + ".fast.weight", weight);
+    require(!fallback.prepare_packed_head_from_fd(key, fd, offset, n, k, "fast head"),
+            "stored fast weights must block fd packing during load");
+    fallback.tensors.clear();
+    fallback.tensors.emplace(key + ".weight", weight);
+    require(!fallback.prepare_packed_head_from_fd(key, fd, offset, n, k, "resident head"),
+            "existing weights must block fd packing");
+    fallback.tensors.clear();
 
     for (uint16_t bits : {0x7fc0, 0x7f80, 0xff80}) {
         require(pwrite(fd, &bits, sizeof(bits), offset + off_t(head::kPackTileRows) * k * 2) ==
                     sizeof(bits), "write nonfinite value in tail tile");
-        require(!head::pack_from_fd(fd, offset, n, k, "nonfinite head"), "nonfinite head must fall back");
+        require(!fallback.prepare_packed_head_from_fd(key, fd, offset, n, k, "nonfinite head"),
+                "nonfinite head must fall back");
     }
     bool rejected = false;
     try {
@@ -110,7 +175,34 @@ void streamed_pack_parity() {
     mx::eval(zeros);
     write(zeros);
     require(!head::pack_from_fd(fd, offset, n, k, "zero head"), "all-zero head must fall back");
-    std::puts("PASS streamed_pack_parity (five arrays and base bit-exact)");
+    constexpr uint16_t one = 0x3f80;
+    require(pwrite(fd, &one, sizeof(one), offset) == sizeof(one), "write regular exponent");
+    require(!fallback.prepare_text_packed_head_from_fd(key, fd, offset, n, k, "rare head"),
+            "too many rare values must fall back");
+    require(!fallback.packed_head, "fallback must leave packed storage empty");
+    std::puts("PASS streamed_pack_parity (five arrays, row slices, fd fallbacks and Q3/Q4 drafts bit-exact)");
+}
+
+void streamed_pack_peak() {
+    constexpr int n = 65536, k = 1024;
+    const std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+    require(bool(file), "create peak fixture");
+    {
+        const std::vector<uint16_t> tile(head::kPackTileRows * k, 0x3e80);
+        for (int row = 0; row < n; row += head::kPackTileRows) {
+            require(std::fwrite(tile.data(), sizeof(uint16_t), tile.size(), file.get()) == tile.size(),
+                    "write peak fixture tile");
+        }
+        require(std::fflush(file.get()) == 0, "flush peak fixture");
+    }
+    mx::synchronize();
+    const size_t resident = mx::get_active_memory();
+    mx::reset_peak_memory();
+    const auto packed = head::pack_from_fd(fileno(file.get()), 0, n, k, "peak fixture");
+    require(packed.has_value(), "peak fixture must pack");
+    const size_t delta = mx::get_peak_memory() - resident;
+    require(delta < packed->nbytes() + (24 << 20), "streamed pack exceeded its Metal peak budget");
+    std::printf("PASS streamed_pack_peak packed=%zu peak_delta=%zu bytes\n", packed->nbytes(), delta);
 }
 
 array stock_project(const array& x, const array& weight) {
@@ -623,6 +715,7 @@ int main(int argc, char** argv) {
         else if (argc == 2 && std::string_view(argv[1]) == "--bench-simt") bench_simt();
         else {
             streamed_pack_parity();
+            streamed_pack_peak();
             parity();
             non_trellis();
             text_head();
