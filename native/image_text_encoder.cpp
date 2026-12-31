@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
@@ -37,6 +39,7 @@ namespace {
 thread_local uint64_t g_image_text_pipe_steps = 0;
 std::atomic<uint64_t> g_qk_norm_mrope_pack_hits{0};
 std::atomic<uint64_t> g_image_text_stream_runs{0};
+std::atomic<uint64_t> g_image_text_embed_disk_hits{0};
 
 uint64_t host_memory_bytes() {
 #ifdef __APPLE__
@@ -243,24 +246,320 @@ Array apply_mrope_trig(const Array& x, const Array& cosine, const Array& sine) {
     return mx::concatenate({rots[0], rots[1]}, -1);
 }
 
+constexpr std::array kLanguagePrefixes{
+    std::string_view("model.language_model."), std::string_view("language_model.model."),
+    std::string_view("language_model."), std::string_view("model."), std::string_view("")};
+
 std::string detect_language_prefix(const Weights& w) {
-    for (const char* candidate :
-         {"model.language_model.", "language_model.model.", "language_model.", "model.", ""}) {
+    for (auto candidate : kLanguagePrefixes) {
         if (w.has(std::string(candidate) + "embed_tokens.weight")) {
-            return candidate;
+            return std::string(candidate);
         }
     }
     throw std::runtime_error("Qwen3 checkpoint lacks embed_tokens.weight");
 }
 
 std::string_view strip_language_prefix(std::string_view name) {
-    for (std::string_view prefix :
-         {"model.language_model.", "language_model.model.", "language_model.", "model."}) {
+    for (auto prefix : kLanguagePrefixes) {
         if (name.starts_with(prefix)) {
             return name.substr(prefix.size());
         }
     }
     return name;
+}
+
+bool is_embed_quant_companion(std::string_view tail) {
+    return tail == "embed_tokens.scales" || tail == "embed_tokens.biases" ||
+           tail == "embed_tokens.weight_scale" || tail == "embed_tokens.comfy_quant";
+}
+
+std::shared_ptr<PinnedFdReader> open_pinned_shard_nocache(const std::filesystem::path& path,
+                                                        const char* context_label) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        const int error = errno;
+        throw std::runtime_error(std::string("Cannot open ") + context_label + ": " +
+                                 path.string() + " (" + std::strerror(error) + ")");
+    }
+    try {
+        auto reader = std::make_shared<PinnedFdReader>(fd, path.string(), true);
+        ::close(fd);
+        return reader;
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+}
+
+void skip_json_space(std::string_view& input) {
+    const auto first = input.find_first_not_of(" \t\r\n");
+    input.remove_prefix(std::min(first, input.size()));
+}
+
+bool consume_json(std::string_view& input, char c) {
+    skip_json_space(input);
+    if (input.empty() || input.front() != c) {
+        return false;
+    }
+    input.remove_prefix(1);
+    return true;
+}
+
+// The keys and dtype names we match are ASCII. Decode escaped ASCII for
+// matching and keep non-ASCII escapes distinct from any of those names.
+std::string read_header_string(std::string_view& input, bool decode = true) {
+    if (consume_json(input, '"')) {
+        std::string value;
+        for (size_t i = 0; i < input.size(); ++i) {
+            const char c = input[i];
+            if (c == '"') {
+                input.remove_prefix(i + 1);
+                return value;
+            }
+            if (c == '\\') {
+                if (++i == input.size()) {
+                    break;
+                }
+                if (decode && input[i] == 'u' && input.size() - i > 4) {
+                    unsigned code = 0;
+                    const char* first = input.data() + i + 1;
+                    const auto parsed = std::from_chars(first, first + 4, code, 16);
+                    if (parsed.ec == std::errc{} && parsed.ptr == first + 4) {
+                        value += code <= 0x7f ? static_cast<char>(code) : '\xff';
+                        i += 4;
+                        continue;
+                    }
+                }
+                if (decode) {
+                    // Short escapes cannot appear in an embedding key or dtype.
+                    value += '\xff';
+                }
+            } else if (decode) {
+                value += c;
+            }
+        }
+    }
+    throw std::runtime_error("Invalid Qwen3 SafeTensors header string");
+}
+
+// Visit direct object members only. MLX validates the complete JSON document.
+template <typename Visit>
+void scan_header_object(std::string_view input, Visit visit) {
+    if (!consume_json(input, '{')) {
+        throw std::runtime_error("Expected Qwen3 SafeTensors header object");
+    }
+    if (consume_json(input, '}')) {
+        return;
+    }
+    do {
+        const auto key = read_header_string(input);
+        if (!consume_json(input, ':')) {
+            throw std::runtime_error("Missing Qwen3 SafeTensors header value");
+        }
+        skip_json_space(input);
+        const auto start = input;
+        size_t depth = 0;
+        while (!input.empty()) {
+            const char c = input.front();
+            if (depth == 0 && (c == ',' || c == '}')) {
+                break;
+            }
+            if (c == '"') {
+                read_header_string(input, false);
+                continue;
+            }
+            if (c == '{' || c == '[') {
+                ++depth;
+            } else if (c == '}' || c == ']') {
+                if (depth == 0) {
+                    throw std::runtime_error("Invalid Qwen3 SafeTensors header value");
+                }
+                --depth;
+            }
+            input.remove_prefix(1);
+        }
+        visit(key, start.substr(0, start.size() - input.size()));
+    } while (consume_json(input, ','));
+    if (!consume_json(input, '}')) {
+        throw std::runtime_error("Unclosed Qwen3 SafeTensors header object");
+    }
+}
+
+std::optional<std::array<size_t, 2>> header_size_pair(std::string_view input) {
+    if (!consume_json(input, '[')) {
+        return std::nullopt;
+    }
+    std::array<size_t, 2> values{};
+    for (size_t i = 0; i < values.size(); ++i) {
+        skip_json_space(input);
+        const auto parsed = std::from_chars(input.data(), input.data() + input.size(), values[i]);
+        if (parsed.ec != std::errc{}) {
+            return std::nullopt;
+        }
+        input.remove_prefix(static_cast<size_t>(parsed.ptr - input.data()));
+        if (!consume_json(input, i == 0 ? ',' : ']')) {
+            return std::nullopt;
+        }
+    }
+    skip_json_space(input);
+    return input.empty() ? std::optional{values} : std::nullopt;
+}
+
+struct DiskEmbed {
+    std::shared_ptr<PinnedFdReader> reader;
+    mx::Dtype dtype;
+    int vocab;
+    int hidden;
+    size_t row_bytes;
+    size_t data_offset;
+};
+
+struct EmbedCandidate {
+    bool has_weight = false;
+    bool has_quant_companion = false;
+    bool malformed_dense_bounds = false;
+    std::optional<DiskEmbed> dense;
+};
+
+void scan_embed_shard(const std::shared_ptr<PinnedFdReader>& reader,
+                      std::array<EmbedCandidate, kLanguagePrefixes.size()>& candidates) {
+    reader->seek(0, std::ios_base::end);
+    const size_t file_size = reader->tell();
+    uint64_t header_len = 0;
+    if (file_size < sizeof(header_len)) {
+        throw std::runtime_error("Truncated Qwen3 SafeTensors file");
+    }
+    reader->read(reinterpret_cast<char*>(&header_len), sizeof(header_len), 0);
+    if (header_len == 0 || header_len > (64ULL << 20) ||
+        header_len > file_size - sizeof(header_len)) {
+        throw std::runtime_error("Invalid Qwen3 SafeTensors header length");
+    }
+    std::string header(static_cast<size_t>(header_len), '\0');
+    reader->read(header.data(), header.size(), sizeof(header_len));
+    const size_t data_base = sizeof(header_len) + header.size();
+
+    std::array<std::optional<std::string_view>, kLanguagePrefixes.size()> weights;
+    scan_header_object(header, [&](std::string_view key, std::string_view value) {
+        const auto tail = strip_language_prefix(key);
+        if (tail != "embed_tokens.weight" && !is_embed_quant_companion(tail)) {
+            return;
+        }
+        const auto prefix = key.substr(0, key.size() - tail.size());
+        const auto i = static_cast<size_t>(
+            std::find(kLanguagePrefixes.begin(), kLanguagePrefixes.end(), prefix) -
+            kLanguagePrefixes.begin());
+        if (tail == "embed_tokens.weight") {
+            // Match the JSON loader's last member within a shard.
+            weights[i] = value;
+        } else {
+            candidates[i].has_quant_companion = true;
+        }
+    });
+    for (size_t i = 0; i < weights.size(); ++i) {
+        auto& candidate = candidates[i];
+        if (!weights[i] || candidate.has_weight) {
+            continue;
+        }
+        candidate.has_weight = true;
+        std::string dtype;
+        std::optional<std::array<size_t, 2>> shape, offsets;
+        scan_header_object(*weights[i], [&](std::string_view key, std::string_view value) {
+            if (key == "dtype") {
+                dtype = read_header_string(value);
+            } else if (key == "shape") {
+                shape = header_size_pair(value);
+            } else if (key == "data_offsets") {
+                offsets = header_size_pair(value);
+            }
+        });
+        if (dtype != "BF16" && dtype != "F16" && dtype != "F32") {
+            continue;
+        }
+        candidate.malformed_dense_bounds = true;
+        const auto dt = dtype == "BF16" ? mx::bfloat16 : dtype == "F16" ? mx::float16 : mx::float32;
+        const size_t elem_bytes = mx::size_of(dt);
+        constexpr size_t max_size = std::numeric_limits<size_t>::max();
+        if (!shape || !offsets) {
+            continue;
+        }
+        const auto [vocab, hidden] = *shape;
+        const auto [begin, end] = *offsets;
+        if (vocab == 0 || vocab > INT32_MAX || hidden == 0 || hidden > INT32_MAX ||
+            hidden > max_size / elem_bytes) {
+            continue;
+        }
+        const size_t row_bytes = hidden * elem_bytes;
+        if (vocab > max_size / row_bytes || begin > end ||
+            end > file_size - data_base || end - begin != vocab * row_bytes) {
+            continue;
+        }
+        candidate.dense = DiskEmbed{reader, dt, static_cast<int>(vocab), static_cast<int>(hidden),
+                                    row_bytes, data_base + begin};
+        candidate.malformed_dense_bounds = false;
+    }
+    reader->seek(0, std::ios_base::beg);
+}
+
+void validate_token_ids(std::span<const uint32_t> ids, int64_t vocab) {
+    for (const uint32_t id : ids) {
+        if (vocab <= 0 || id >= static_cast<uint64_t>(vocab)) {
+            throw std::runtime_error(
+                "Qwen3 token id out of range (check --tokenizer): " +
+                std::to_string(id) + " >= " + std::to_string(vocab));
+        }
+    }
+}
+
+std::vector<Array> read_dense_embed_rows_nocache(const DiskEmbed& meta,
+                                                std::span<const Qwen3EncodeRequest> requests) {
+    std::vector<uint32_t> ids;
+    for (const auto& request : requests) {
+        validate_token_ids(request.token_ids, meta.vocab);
+        ids.insert(ids.end(), request.token_ids.begin(), request.token_ids.end());
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    std::vector<char> bytes(ids.size() * meta.row_bytes);
+    constexpr size_t max_read = 4u << 20;
+    for (size_t begin = 0; begin < ids.size();) {
+        size_t end = begin + 1;
+        while (end < ids.size() && end - begin < max_read / meta.row_bytes &&
+               ids[end] == ids[end - 1] + 1) {
+            ++end;
+        }
+        const size_t run_bytes = (end - begin) * meta.row_bytes;
+        const size_t offset = meta.data_offset + ids[begin] * meta.row_bytes;
+        for (size_t done = 0; done < run_bytes;) {
+            const size_t count = std::min(max_read, run_bytes - done);
+            meta.reader->read(bytes.data() + begin * meta.row_bytes + done, count, offset + done);
+            done += count;
+        }
+        begin = end;
+    }
+
+    const auto make_arrays = [&]<typename T>() {
+        std::vector<Array> out;
+        out.reserve(requests.size());
+        for (const auto& request : requests) {
+            const auto tokens = request.token_ids;
+            std::vector<T> rows(tokens.size() * static_cast<size_t>(meta.hidden));
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                const auto src = std::lower_bound(ids.begin(), ids.end(), tokens[i]) - ids.begin();
+                std::memcpy(rows.data() + i * meta.hidden, bytes.data() + src * meta.row_bytes,
+                            meta.row_bytes);
+            }
+            out.emplace_back(rows.data(), mx::Shape{static_cast<int>(tokens.size()), meta.hidden},
+                             meta.dtype);
+        }
+        return out;
+    };
+    if (meta.dtype == mx::bfloat16) {
+        return make_arrays.template operator()<mx::bfloat16_t>();
+    }
+    if (meta.dtype == mx::float16) {
+        return make_arrays.template operator()<mx::float16_t>();
+    }
+    return make_arrays.template operator()<float>();
 }
 
 bool parse_layer_index(std::string_view tail, int& index_out) {
@@ -387,6 +686,14 @@ void reset_image_text_stream_run_count() noexcept {
     g_image_text_stream_runs.store(0, std::memory_order_relaxed);
 }
 
+uint64_t image_text_embed_disk_hit_count() noexcept {
+    return g_image_text_embed_disk_hits.load(std::memory_order_relaxed);
+}
+
+void reset_image_text_embed_disk_hit_count() noexcept {
+    g_image_text_embed_disk_hits.store(0, std::memory_order_relaxed);
+}
+
 bool should_stream_qwen3_text_encoder(size_t kept_weight_bytes,
                                       size_t working_set_bytes,
                                       uint64_t host_memory_bytes,
@@ -474,9 +781,7 @@ bool should_keep_qwen3_tensor(std::string_view name, int keep_layers, bool keep_
         return false;
     }
     const auto tail = strip_language_prefix(name);
-    if (tail == "embed_tokens.weight" || tail == "embed_tokens.scales" ||
-        tail == "embed_tokens.biases" || tail == "embed_tokens.weight_scale" ||
-        tail == "embed_tokens.comfy_quant") {
+    if (tail == "embed_tokens.weight" || is_embed_quant_companion(tail)) {
         return true;
     }
     if (tail == "norm.weight" || tail.starts_with("norm.")) {
@@ -556,13 +861,7 @@ Array embed_qwen3_tokens(const Weights& embed_w, const std::string& root,
     const std::string embed_prefix = root + "embed_tokens";
     const auto& weight = embed_w.get(embed_prefix + ".weight");
     const int64_t vocab_size = weight.ndim() == 2 ? weight.shape(0) : 0;
-    for (uint32_t id : token_ids) {
-        if (vocab_size <= 0 || static_cast<int64_t>(id) >= vocab_size) {
-            throw std::runtime_error(
-                "Qwen3 token id out of range (check --tokenizer): " +
-                std::to_string(id) + " >= " + std::to_string(vocab_size));
-        }
-    }
+    validate_token_ids(token_ids, vocab_size);
     const int rows = static_cast<int>(token_ids.size());
     const Array token_arr(token_ids.data(), {rows}, mx::uint32);
     if (vf::image_proj::is_int8_convrot_layer(embed_w, embed_prefix)) {
@@ -660,21 +959,19 @@ bool layer_has_int8_convrot(const Weights& w, const std::string& root, int layer
            vf::image_proj::is_int8_convrot_layer(w, l + ".mlp.down_proj");
 }
 
-} // namespace
-
-std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t> token_ids,
-                                     const Array& positions, std::span<const int> tap_indices,
-                                     const Qwen3TextConfig& cfg) {
-    const auto wanted_taps = validate_qwen3_taps_and_positions(token_ids, positions, tap_indices, cfg);
-    const std::string root = detect_language_prefix(w);
-
+Array embed_qwen3_resident(const Weights& w, const std::string& root,
+                          std::span<const uint32_t> token_ids, const Qwen3TextConfig& cfg) {
     mx::Dtype embed_dtype = mx::bfloat16;
     if (cfg.num_layers > 0 && w.has(root + "layers.0.input_layernorm.weight")) {
         embed_dtype = vf::image_proj::infer_activation_dtype(
             w.get(root + "layers.0.input_layernorm.weight"));
     }
-    Array x = embed_qwen3_tokens(w, root, token_ids, embed_dtype);
+    return embed_qwen3_tokens(w, root, token_ids, embed_dtype);
+}
 
+std::vector<Array> encode_qwen3_taps_from_embedded(
+    const Weights& w, const std::string& root, Array x, const Array& positions,
+    std::span<const int> tap_indices, const std::set<int>& wanted_taps, const Qwen3TextConfig& cfg) {
     std::unordered_map<int, Array> captured;
     if (wanted_taps.contains(0)) {
         mx::eval(x);
@@ -730,6 +1027,18 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
     return out;
 }
 
+} // namespace
+
+std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t> token_ids,
+                                     const Array& positions, std::span<const int> tap_indices,
+                                     const Qwen3TextConfig& cfg) {
+    const auto wanted_taps = validate_qwen3_taps_and_positions(token_ids, positions, tap_indices, cfg);
+    const std::string root = detect_language_prefix(w);
+
+    return encode_qwen3_taps_from_embedded(
+        w, root, embed_qwen3_resident(w, root, token_ids, cfg), positions, tap_indices, wanted_taps, cfg);
+}
+
 std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
     const std::filesystem::path& path,
     std::span<const Qwen3EncodeRequest> requests,
@@ -758,17 +1067,57 @@ std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
             req.token_ids, resolved_positions.back(), tap_indices, cfg);
     }
 
+    std::vector<std::shared_ptr<PinnedFdReader>> readers;
+    std::optional<DiskEmbed> disk_embed;
+    std::string root;
+    {
+        std::array<EmbedCandidate, kLanguagePrefixes.size()> candidates{};
+        for (const auto& shard : select_safetensors_shards(path, cfg.num_layers, cfg.apply_final_norm)) {
+            auto reader = open_pinned_shard_nocache(shard, "Qwen3 weight shard");
+            scan_embed_shard(reader, candidates);
+            readers.push_back(std::move(reader));
+        }
+        const auto winner = std::find_if(candidates.begin(), candidates.end(),
+                                         [](const auto& candidate) { return candidate.has_weight; });
+        if (winner == candidates.end()) {
+            throw std::runtime_error("Qwen3 checkpoint lacks embed_tokens.weight");
+        }
+        root = kLanguagePrefixes[static_cast<size_t>(winner - candidates.begin())];
+        if (!winner->has_quant_companion) {
+            if (winner->malformed_dense_bounds) {
+                throw std::runtime_error("Invalid Qwen3 dense embed_tokens.weight bounds");
+            }
+            // Set VESPERFORGE_IMAGE_TEXT_EMBED_STREAM=0 to load the whole table for A/B runs.
+            const char* value = std::getenv("VESPERFORGE_IMAGE_TEXT_EMBED_STREAM");
+            if (!(value && std::string_view(value) == "0")) {
+                disk_embed = std::move(winner->dense);
+            }
+        }
+    }
+    const bool use_disk_embed = disk_embed.has_value();
+    const std::string embed_key = root + "embed_tokens.weight";
     std::unordered_map<std::string, Array> kept;
     size_t kept_weight_bytes = 0;
-    for (const auto& shard : select_safetensors_shards(path, cfg.num_layers, cfg.apply_final_norm)) {
-        auto [tensors, metadata] = vf::load_safetensors_nocache(shard, "Qwen3 weight shard");
+    for (auto& reader : readers) {
+        auto [tensors, metadata] = mx::load_safetensors(std::move(reader), mx::Device::cpu);
         (void)metadata;
         for (auto& [name, tensor] : tensors) {
+            if (use_disk_embed && name == embed_key) {
+                continue;
+            }
             if (should_keep_qwen3_tensor(name, cfg.num_layers, cfg.apply_final_norm)) {
                 kept_weight_bytes += tensor.nbytes();
                 kept.emplace(name, std::move(tensor));
             }
         }
+    }
+
+    std::vector<Array> disk_xs;
+    if (use_disk_embed) {
+        disk_xs = read_dense_embed_rows_nocache(*disk_embed, requests);
+        mx::eval(disk_xs);
+        g_image_text_embed_disk_hits.fetch_add(1, std::memory_order_relaxed);
+        disk_embed.reset();
     }
 
     const bool stream = should_stream_qwen3_text_encoder(
@@ -780,7 +1129,6 @@ std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
         Weights w;
         w.tensors = std::move(kept);
         prepare_qwen3_bucket(w, /*finalize_nvfp4=*/true);
-        const std::string root = detect_language_prefix(w);
         int quantized_layers = 0;
         for (int i = 0; i < cfg.num_layers; ++i) {
             if (layer_has_int8_convrot(w, root, i)) {
@@ -790,8 +1138,10 @@ std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
         std::vector<std::vector<Array>> results;
         results.reserve(num_reqs);
         for (size_t r = 0; r < num_reqs; ++r) {
-            results.push_back(
-                encode_qwen3_taps(w, requests[r].token_ids, resolved_positions[r], tap_indices, cfg));
+            auto x = use_disk_embed ? std::move(disk_xs[r])
+                                    : embed_qwen3_resident(w, root, requests[r].token_ids, cfg);
+            results.push_back(encode_qwen3_taps_from_embedded(
+                w, root, std::move(x), resolved_positions[r], tap_indices, wanted_taps, cfg));
         }
         if (stats_out) {
             stats_out->quantized_layers = quantized_layers;
@@ -818,21 +1168,22 @@ std::vector<std::vector<Array>> encode_qwen3_taps_batch_from_path(
     }
     kept.clear();
 
-    const std::string root = detect_language_prefix(embed_w);
-    mx::Dtype embed_dtype = mx::bfloat16;
-    if (cfg.num_layers > 0 &&
-        layers[0].has(root + "layers.0.input_layernorm.weight")) {
-        embed_dtype = vf::image_proj::infer_activation_dtype(
-            layers[0].get(root + "layers.0.input_layernorm.weight"));
+    if (!embed_w.tensors.empty()) {
+        prepare_qwen3_bucket(embed_w, /*finalize_nvfp4=*/false);
     }
-
-    prepare_qwen3_bucket(embed_w, /*finalize_nvfp4=*/false);
-    std::vector<Array> xs;
-    xs.reserve(num_reqs);
-    for (size_t r = 0; r < num_reqs; ++r) {
-        xs.push_back(embed_qwen3_tokens(embed_w, root, requests[r].token_ids, embed_dtype));
+    std::vector<Array> xs = std::move(disk_xs);
+    if (!use_disk_embed) {
+        mx::Dtype embed_dtype = mx::bfloat16;
+        if (cfg.num_layers > 0 && layers[0].has(root + "layers.0.input_layernorm.weight")) {
+            embed_dtype = vf::image_proj::infer_activation_dtype(
+                layers[0].get(root + "layers.0.input_layernorm.weight"));
+        }
+        xs.reserve(num_reqs);
+        for (const auto& request : requests) {
+            xs.push_back(embed_qwen3_tokens(embed_w, root, request.token_ids, embed_dtype));
+        }
+        mx::eval(xs);
     }
-    mx::eval(xs);
     std::vector<std::unordered_map<int, Array>> captured(num_reqs);
     if (wanted_taps.contains(0)) {
         for (size_t r = 0; r < num_reqs; ++r) {

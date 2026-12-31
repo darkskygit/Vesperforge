@@ -60,6 +60,10 @@ void reset_qk_norm_mrope_pack_hit_count() noexcept;
 uint64_t image_text_stream_run_count() noexcept;
 void reset_image_text_stream_run_count() noexcept;
 
+// Set VESPERFORGE_IMAGE_TEXT_EMBED_STREAM=0 to disable row-only F_NOCACHE lookup for A/B runs.
+uint64_t image_text_embed_disk_hit_count() noexcept;
+void reset_image_text_embed_disk_hit_count() noexcept;
+
 // Returns true when kept text-encoder weights plus resident weights and 1 GiB
 // of activation headroom exceed the device memory budget. Set
 // VESPERFORGE_IMAGE_TEXT_STREAM=1 or 0 to force streaming or resident loading.
