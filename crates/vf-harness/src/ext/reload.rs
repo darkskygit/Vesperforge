@@ -80,11 +80,6 @@ impl PluginHost {
         }
     }
 
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.clamp(Duration::from_millis(1), Duration::from_secs(10));
-        self
-    }
-
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = Some(timeout.clamp(Duration::from_millis(1), Duration::from_secs(30)));
         self

@@ -4,26 +4,16 @@ use std::sync::Arc;
 
 use serde_json::json;
 use vf_harness::builtin::{self, guard::PermissionMode};
-use vf_harness::ext::{BoxFuture, Registry};
-use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+use vf_harness::ext::Registry;
 use vf_harness::kernel::{HostInjection, KernelConfig, PermissionsView, SessionKernel};
 use vf_harness_proto::events::KernelCommand;
 use vf_harness_proto::tree::OpId;
 
-struct Idle;
+mod support;
+use support::IdleModel;
 
-impl Model for Idle {
-    fn family(&self) -> &str {
-        "idle"
-    }
-
-    fn complete<'a>(
-        &'a self,
-        _: ModelRequest,
-        _: &'a (dyn Fn(Delta) + Send + Sync),
-    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
-        panic!("reading permissions must not call the model")
-    }
+fn idle() -> Arc<IdleModel> {
+    Arc::new(IdleModel::unused("reading permissions must not call the model").with_family("idle"))
 }
 
 #[tokio::test]
@@ -37,7 +27,7 @@ async fn snapshot_reports_effective_policy() {
         (PermissionMode::FullAccess, "full-access"),
     ] {
         let kernel =
-            builtin::start_kernel(dir.path().join(wire_mode), Arc::new(Idle), mode, None).unwrap();
+            builtin::start_kernel(dir.path().join(wire_mode), idle(), mode, None).unwrap();
         let addr = kernel
             .open(workspace.clone(), HostInjection::default())
             .await
@@ -76,7 +66,7 @@ async fn snapshot_reports_effective_policy() {
 
     let kernel = SessionKernel::start(KernelConfig {
         data_dir: dir.path().join("embedded"),
-        model: Arc::new(Idle),
+        model: idle(),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
         log_poll: None,
@@ -115,7 +105,7 @@ decision = "allow"
 
     let kernel = builtin::start_kernel(
         dir.path().join("data"),
-        Arc::new(Idle),
+        idle(),
         PermissionMode::Ask,
         None,
     )
@@ -141,7 +131,7 @@ async fn a_switched_approval_mode_survives_a_restart_and_is_broadcast() {
     std::fs::create_dir(&workspace).unwrap();
     let data = dir.path().join("data");
     let kernel =
-        builtin::start_kernel(data.clone(), Arc::new(Idle), PermissionMode::Ask, None).unwrap();
+        builtin::start_kernel(data.clone(), idle(), PermissionMode::Ask, None).unwrap();
     let addr = kernel
         .open(workspace.clone(), HostInjection::default())
         .await
@@ -177,7 +167,7 @@ async fn a_switched_approval_mode_survives_a_restart_and_is_broadcast() {
     drop(events);
     drop(kernel);
 
-    let kernel = builtin::start_kernel(data, Arc::new(Idle), PermissionMode::Ask, None).unwrap();
+    let kernel = builtin::start_kernel(data, idle(), PermissionMode::Ask, None).unwrap();
     assert_eq!(mode(&kernel, &addr), PermissionMode::FullAccess);
     kernel
         .set_permission_mode(&addr.session, PermissionMode::Ask)
@@ -186,7 +176,7 @@ async fn a_switched_approval_mode_survives_a_restart_and_is_broadcast() {
 
     let embedded = SessionKernel::start(KernelConfig {
         data_dir: dir.path().join("embedded"),
-        model: Arc::new(Idle),
+        model: idle(),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
         log_poll: None,

@@ -5,30 +5,16 @@ use std::sync::Arc;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use vf_harness::ext::{BoxFuture, Registry};
+use vf_harness::ext::Registry;
 use vf_harness::front::web::router;
-use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
 use vf_harness::kernel::sessions::{SessionQuery, SessionStatus, SessionSummary, TeamListing};
 use vf_harness::kernel::{Cursor, HostInjection, KernelConfig, SessionKernel, db};
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 use vf_harness_proto::workspace::IsolationKind;
 
-struct Idle;
-
-impl Model for Idle {
-    fn family(&self) -> &str {
-        "idle"
-    }
-
-    fn complete<'a>(
-        &'a self,
-        _: ModelRequest,
-        _: &'a (dyn Fn(Delta) + Send + Sync),
-    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
-        Box::pin(std::future::pending())
-    }
-}
+mod support;
+use support::IdleModel;
 
 struct Fixture {
     data: TempDir,
@@ -46,7 +32,7 @@ impl Fixture {
     async fn on(data: TempDir) -> Self {
         let kernel = SessionKernel::start(KernelConfig {
             data_dir: data.path().join("data"),
-            model: Arc::new(Idle),
+            model: Arc::new(IdleModel::pending()),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
             log_poll: None,

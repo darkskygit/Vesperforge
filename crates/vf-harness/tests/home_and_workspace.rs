@@ -24,6 +24,9 @@ use vf_harness::kernel::{Cursor, HostInjection, KernelConfig, KernelError, Secre
 use vf_harness_proto::events::{ContentPart, KernelCommand, ServerEvent};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
+mod support;
+use support::post_json;
+
 struct StaticEcho;
 
 impl Model for StaticEcho {
@@ -56,20 +59,6 @@ async fn spawn_router(app: Router) -> (String, tokio::task::JoinHandle<()>) {
         axum::serve(listener, app).await.unwrap();
     });
     (format!("http://{addr}"), handle)
-}
-
-async fn post_json<T: Serialize>(
-    client: &reqwest::Client,
-    url: &str,
-    body: &T,
-) -> reqwest::Response {
-    client
-        .post(url)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_string(body).unwrap())
-        .send()
-        .await
-        .unwrap()
 }
 
 async fn patch_json<T: Serialize>(

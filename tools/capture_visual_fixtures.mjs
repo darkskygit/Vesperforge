@@ -229,7 +229,7 @@ async function main() {
   const dpr = Number(values.dpr ?? 2);
   const input = values.input ?? "desktop";
   assert(["desktop", "touch", "auto"].includes(input), "--input must be desktop, touch or auto");
-  const inputMode = width => input === "auto" ? (width < 900 ? "touch" : "desktop") : input;
+  const inputMode = width => input === "auto" ? (width < 600 ? "touch" : "desktop") : input;
   assert(Number.isFinite(dpr) && dpr > 0 && dpr <= 4, "--dpr must be greater than 0 and at most 4");
   const concurrency = Number(values.concurrency ?? 4);
   assert(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 16,

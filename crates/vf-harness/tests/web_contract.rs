@@ -9,11 +9,13 @@ use axum::http::{Method, StatusCode, header};
 use serde_json::json;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprMethodCall, Lit};
-use vf_harness::ext::{BoxFuture, Registry};
+use vf_harness::ext::Registry;
 use vf_harness::front::web::{AccessToken, guard, router_with_web_dir};
-use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
 use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
 use vf_harness_proto::events::KernelCommand;
+
+mod support;
+use support::IdleModel;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Route<'a> {
@@ -820,22 +822,6 @@ fn web_router_declarations_match_the_contract_in_both_directions() {
     );
 }
 
-struct UnusedModel;
-
-impl Model for UnusedModel {
-    fn family(&self) -> &str {
-        "test"
-    }
-
-    fn complete<'a>(
-        &'a self,
-        _: ModelRequest,
-        _: &'a (dyn Fn(Delta) + Send + Sync),
-    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
-        panic!("route checks do not run a model")
-    }
-}
-
 const TOKEN: &str = "route-contract-test";
 
 async fn check_allowed_methods(
@@ -911,7 +897,7 @@ async fn configured_routes_report_their_allowed_methods() {
     let kernel = SessionKernel::start(KernelConfig {
         data_dir: store.path().to_path_buf(),
         registry: Arc::new(Registry::new(Vec::new())),
-        model: Arc::new(UnusedModel),
+        model: Arc::new(IdleModel::unused("route checks do not run a model")),
         streams: None,
         log_poll: None,
     })

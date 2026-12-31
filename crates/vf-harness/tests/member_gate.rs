@@ -17,21 +17,8 @@ use vf_harness_proto::events::{
 use vf_harness_proto::rollback::{FileRollbackPreflight, FileRollbackUndoPreflight};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
-struct Idle;
-
-impl Model for Idle {
-    fn family(&self) -> &str {
-        "idle"
-    }
-
-    fn complete<'a>(
-        &'a self,
-        _: ModelRequest,
-        _: &'a (dyn Fn(Delta) + Send + Sync),
-    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
-        Box::pin(async { Ok(ModelTurn::default()) })
-    }
-}
+mod support;
+use support::IdleModel;
 
 fn session_id(conn: &Connection, addr: &SessionAddr) -> i64 {
     conn.query_row(
@@ -201,7 +188,7 @@ async fn all_fronts_reject_member_mutation() {
     std::fs::create_dir_all(&workspace).unwrap();
     let kernel = SessionKernel::start(KernelConfig {
         data_dir: dir.path().join("data"),
-        model: Arc::new(Idle),
+        model: Arc::new(IdleModel::ok()),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
         log_poll: None,
@@ -486,7 +473,7 @@ async fn recovery_keeps_members_linear() {
     std::fs::create_dir_all(&workspace).unwrap();
     let kernel = SessionKernel::start(KernelConfig {
         data_dir: dir.path().join("data"),
-        model: Arc::new(Idle),
+        model: Arc::new(IdleModel::ok()),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
         log_poll: None,
@@ -699,7 +686,7 @@ async fn member_runs_never_branch_or_park() {
         let (open, gate) = watch::channel(false);
         let kernel = SessionKernel::start(KernelConfig {
             data_dir: dir.path().join("data"),
-            model: Arc::new(Idle),
+            model: Arc::new(IdleModel::ok()),
             registry: Arc::new(Registry::new(vec![Contribution {
                 origin: Origin::UserGlobal,
                 plugin_id: "gated".to_owned(),

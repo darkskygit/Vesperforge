@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rusqlite::params;
-use vf_harness::ext::{BoxFuture, Registry};
-use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+use vf_harness::ext::Registry;
 use vf_harness::kernel::sessions::SessionUpdate;
 use vf_harness::kernel::{HostInjection, KernelConfig, SessionKernel, db};
 use vf_harness_proto::events::KernelCommand;
@@ -15,27 +14,14 @@ use vf_harness_proto::search::{
 };
 use vf_harness_proto::tree::{NodeKind, OpId, SessionAddr};
 
-struct UnusedModel;
-
-impl Model for UnusedModel {
-    fn family(&self) -> &str {
-        "test"
-    }
-
-    fn complete<'a>(
-        &'a self,
-        _: ModelRequest,
-        _: &'a (dyn Fn(Delta) + Send + Sync),
-    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
-        panic!("search tests do not run a model")
-    }
-}
+mod support;
+use support::IdleModel;
 
 fn start(dir: &Path) -> SessionKernel {
     SessionKernel::start(KernelConfig {
         data_dir: dir.join("data"),
         registry: Arc::new(Registry::new(Vec::new())),
-        model: Arc::new(UnusedModel),
+        model: Arc::new(IdleModel::unused("search tests do not run a model")),
         streams: None,
         log_poll: None,
     })

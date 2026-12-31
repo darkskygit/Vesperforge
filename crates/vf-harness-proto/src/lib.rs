@@ -17,7 +17,7 @@ pub mod view;
 pub mod workspace;
 
 #[cfg(test)]
-mod phase_two_tests;
+mod rollback_wire_tests;
 
 pub mod fold;
 pub mod limits;

@@ -1,0 +1,62 @@
+name: Architecture CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'native/**'
+      - 'crates/**'
+      - 'web/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'docs/**'
+      - 'AGENTS.md'
+      - 'README.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/architecture-ci.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'native/**'
+      - 'crates/**'
+      - 'web/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'docs/**'
+      - 'AGENTS.md'
+      - 'README.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/architecture-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: architecture-ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  architecture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: '-D warnings'
+      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: harness
+
+      - name: Test repository architecture gates
+        run: cargo test -p vf-harness --test architecture --locked

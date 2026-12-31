@@ -112,16 +112,6 @@ export async function pressKey(cdp, key, windowsVirtualKeyCode) {
   await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
 }
 
-// Presses Mod+Alt+key. Mod is Meta on macOS and Control elsewhere.
-async function pressChord(cdp, key, windowsVirtualKeyCode) {
-  const mac = (await cdp.send("Runtime.evaluate", {
-    expression: '(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent))', returnByValue: true,
-  })).result.value;
-  const event = { key, code: `Key${key.toUpperCase()}`, modifiers: mac ? 5 : 3, windowsVirtualKeyCode };
-  await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...event });
-  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-}
-
 export async function configureReplay(cdp, { width, height, dpr, theme, clockMs, spinnerPhase }) {
   await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
   await cdp.send("Emulation.setEmulatedMedia", {
@@ -1687,6 +1677,8 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
   await until("topbar shows the generated title", () => evaluate("harnessObservations.frame.title === 'Fixture title'"));
   assert.equal(titles.length, 1, "one title request");
   assert.equal(await readFile(join(workspace, "fixture.txt"), "utf8"), "after\n");
+  await assertBuiltinCardIcon();
+  await checkSessionList();
 
   // Verify Recovery session revocation flow.
   await navigate(recoveryPath);

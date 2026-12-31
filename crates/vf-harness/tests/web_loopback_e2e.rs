@@ -1,4 +1,7 @@
-//! Phase 0 end to end tests over real loopback HTTP, SSE, SQLite and built-in tools.
+//! End to end tests over real loopback HTTP, SSE, SQLite and built-in tools.
+
+mod support;
+use support::post_json;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -215,16 +218,6 @@ async fn spawn_server(app: axum::Router) -> SocketAddr {
         let _ = axum::serve(listener, app).await;
     });
     addr
-}
-
-async fn post_json(client: &reqwest::Client, url: String, body: Value) -> reqwest::Response {
-    client
-        .post(url)
-        .header("content-type", "application/json")
-        .body(body.to_string())
-        .send()
-        .await
-        .unwrap()
 }
 
 async fn raw_http_status(addr: SocketAddr, path: &str) -> u16 {

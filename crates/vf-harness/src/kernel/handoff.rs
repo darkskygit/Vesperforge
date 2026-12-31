@@ -312,11 +312,6 @@ pub fn normalize_note(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Accepts a note that normalizes cleanly within `MAX_NOTE_BYTES`.
-pub fn validate_note(note: &str) -> Result<(), String> {
-    normalize_note(note).map(|_| ())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

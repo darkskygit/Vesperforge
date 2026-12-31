@@ -24,10 +24,11 @@ use vf_harness::ext::services::{
 };
 use vf_harness::ext::trust::TrustStore;
 use vf_harness::ext::{BoxFuture, Registry, ToolCtx};
-use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
 use vf_harness::kernel::{HostInjection, KernelConfig, SessionKernel};
 use vf_harness::sandbox::{RunPolicy, SandboxMode};
 use vf_harness_proto::ext::{NetworkSpec, RpcError, RpcRequest};
+
+use support::IdleModel;
 
 const ID: &str = "fixture.service";
 const MANIFEST: &str = r#"
@@ -45,18 +46,6 @@ tools = [{ name = "inspect", class = "write", description = "Inspect the service
 fn with_tools(tools: &str) -> String {
     let (header, _) = MANIFEST.rsplit_once("\ntools = ").unwrap();
     format!("{header}\n{tools}")
-}
-
-struct IdleModel;
-
-impl Model for IdleModel {
-    fn family(&self) -> &str { "fixture" }
-
-    fn complete<'a>(&'a self, _: ModelRequest, _: &'a (dyn Fn(Delta) + Send + Sync))
-        -> BoxFuture<'a, Result<ModelTurn, ModelError>>
-    {
-        Box::pin(std::future::pending())
-    }
 }
 
 struct Signals(mpsc::UnboundedSender<Value>);
@@ -102,7 +91,7 @@ impl Fixture {
     fn kernel(&self) -> SessionKernel {
         SessionKernel::start_with_plugin_host(KernelConfig {
             data_dir: self.directory.path().join("data"),
-            model: Arc::new(IdleModel),
+            model: Arc::new(IdleModel::pending().with_family("fixture")),
             registry: self.registry.clone(),
             streams: None,
             log_poll: None,

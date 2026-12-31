@@ -1544,30 +1544,47 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     }
 }
 
-const STUDIO_MODULES: &[(&str, &str)] = &[
-    ("src/01_core.js", include_str!("../../../plugins/image-studio/src/01_core.js")),
-    ("src/02_compose.js", include_str!("../../../plugins/image-studio/src/02_compose.js")),
-    ("src/03_catalog.js", include_str!("../../../plugins/image-studio/src/03_catalog.js")),
-    ("src/04_projections.js", include_str!("../../../plugins/image-studio/src/04_projections.js")),
-    ("src/05_mutations.js", include_str!("../../../plugins/image-studio/src/05_mutations.js")),
-    ("src/06_tools.js", include_str!("../../../plugins/image-studio/src/06_tools.js")),
-    ("src/07_service.js", include_str!("../../../plugins/image-studio/src/07_service.js")),
-    ("src/08_stage.js", include_str!("../../../plugins/image-studio/src/08_stage.js")),
-    ("src/09_blocks.js", include_str!("../../../plugins/image-studio/src/09_blocks.js")),
-    ("src/10_subjects.js", include_str!("../../../plugins/image-studio/src/10_subjects.js")),
-    ("src/11_layout.js", include_str!("../../../plugins/image-studio/src/11_layout.js")),
-    ("src/12_index.js", include_str!("../../../plugins/image-studio/src/12_index.js")),
-    ("src/13_v2_domain.js", include_str!("../../../plugins/image-studio/src/13_v2_domain.js")),
-];
+fn studio_modules() -> Vec<(String, String)> {
+    let studio_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/image-studio");
+    let manifest_text = std::fs::read_to_string(studio_dir.join("plugin.toml")).unwrap();
+    let manifest: toml::Value = toml::from_str(&manifest_text).unwrap();
+    let entries: Vec<String> = manifest["entries"]
+        .as_array()
+        .expect("image-studio plugin.toml must list entries")
+        .iter()
+        .map(|value| value.as_str().expect("entry path must be a string").to_owned())
+        .collect();
+    let mut on_disk: std::collections::BTreeSet<String> = std::fs::read_dir(studio_dir.join("src"))
+        .unwrap()
+        .map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            format!("src/{name}")
+        })
+        .filter(|path| path.ends_with(".js"))
+        .collect();
+    let listed: std::collections::BTreeSet<String> = entries.iter().cloned().collect();
+    assert_eq!(
+        listed, on_disk,
+        "plugins/image-studio/plugin.toml entries must match plugins/image-studio/src/*.js"
+    );
+    on_disk.clear();
+    entries
+        .into_iter()
+        .map(|rel| {
+            let body = std::fs::read_to_string(studio_dir.join(&rel)).unwrap();
+            (rel, body)
+        })
+        .collect()
+}
 
 fn write_studio_plugin(dir: &Path, prefix_first: &str) {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(dir.join("plugin.toml"), include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
-    for (index, (rel, body)) in STUDIO_MODULES.iter().enumerate() {
+    for (index, (rel, body)) in studio_modules().into_iter().enumerate() {
         let text = if index == 0 && !prefix_first.is_empty() {
             format!("{prefix_first}{body}")
         } else {
-            (*body).to_owned()
+            body
         };
         std::fs::write(dir.join(rel), text).unwrap();
     }
@@ -2325,7 +2342,11 @@ fn image_studio_worker_passes_the_domain_contract_in_quickjs() {
                 return () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296
             })()
         "#;
-        let worker: String = STUDIO_MODULES.iter().map(|(_, body)| *body).collect::<Vec<_>>().join("\n");
+        let worker: String = studio_modules()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>()
+            .join("\n");
         let tests = include_str!("../../../plugins/image-studio/worker.test.js");
         let result = ctx.eval::<(), _>(format!("{setup}\n{worker}\n{tests}"));
         let reports = ctx.eval::<String, _>("reportsOut.join('\\n')").unwrap();

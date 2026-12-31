@@ -11,6 +11,7 @@ use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
 use vf_harness_proto::events::{Envelope, RunPhase, ServerEvent};
 
 mod support;
+use support::post_json;
 
 struct Echo;
 
@@ -32,16 +33,6 @@ impl Model for Echo {
             })
         })
     }
-}
-
-async fn post_json(client: &reqwest::Client, url: String, body: Value) -> reqwest::Response {
-    client
-        .post(url)
-        .header("content-type", "application/json")
-        .body(body.to_string())
-        .send()
-        .await
-        .unwrap()
 }
 
 fn run_finished(event: &ServerEvent) -> bool {

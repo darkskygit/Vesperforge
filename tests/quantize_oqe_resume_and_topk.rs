@@ -18,7 +18,7 @@ use mini::*;
 
 
 #[test]
-fn quantize_s2_resume_and_topk() {
+fn quantize_oqe_resume_and_topk() {
     let dir = TempDir::new("oqe");
     let source = dir.0.join("src");
     fs::create_dir_all(&source).unwrap();

@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -38,12 +38,62 @@ use vf_serve::{
 mod support;
 
 #[derive(Default)]
+struct StepState {
+    arrivals: usize,
+    permits: usize,
+    open: bool,
+}
+
+#[derive(Default)]
+struct StepGate {
+    state: Mutex<StepState>,
+    changed: Condvar,
+}
+
+impl StepGate {
+    fn wait_step(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.arrivals += 1;
+        self.changed.notify_all();
+        while !state.open && state.permits == 0 {
+            state = self.changed.wait(state).unwrap();
+        }
+        if !state.open {
+            state.permits -= 1;
+        }
+    }
+
+    fn arrivals(&self) -> usize {
+        self.state.lock().unwrap().arrivals
+    }
+
+    fn step(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.permits += 1;
+        self.changed.notify_all();
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.open = true;
+        self.changed.notify_all();
+    }
+
+    fn reset(&self) {
+        let mut state = self.state.lock().unwrap();
+        *state = StepState::default();
+    }
+}
+
+#[derive(Default)]
 struct Mock {
     rolled_back: AtomicUsize,
     cancelled: AtomicUsize,
     image_groups: AtomicUsize,
     preheated: AtomicUsize,
     sampled: AtomicUsize,
+    slow_text: StepGate,
+    slow_image: StepGate,
     captured_schema: Mutex<Option<String>>,
     last_sampling: Mutex<Option<vesperforge::protocol::SamplingSpec>>,
     trace: Mutex<Vec<&'static str>>,
@@ -265,12 +315,16 @@ impl TextFixture {
         }
         self.mock.trace.lock().unwrap().push("decode");
         self.mock.sampled.fetch_add(1, Ordering::Relaxed);
-        if self.input == "slow" && self.step < 300 {
-            std::thread::sleep(Duration::from_millis(4));
-            return Ok(TextStep::Decode(vec![E::OutputTextDelta {
-                item_index: 0,
-                text: ".".into(),
-            }]));
+        if self.input == "slow" {
+            if self.step == 2 {
+                return Ok(TextStep::Decode(vec![E::OutputTextDelta {
+                    item_index: 0,
+                    text: ".".into(),
+                }]));
+            }
+            self.mock.slow_text.wait_step();
+            std::thread::yield_now();
+            return Ok(TextStep::Decode(Vec::new()));
         }
         if self.calls != 0 {
             let mut terminal = end(12);
@@ -366,7 +420,7 @@ impl TextFixture {
 
 impl ImageEngineBackend for Backend {
     fn prepare(&self, request: ImageJob) -> Result<Prepared<dyn ImageRun>> {
-        let groups = match request {
+        let (groups, slow) = match request {
             ImageJob::Generate {
                 prompt, base, mask, seed, size, ..
             } => {
@@ -376,40 +430,54 @@ impl ImageEngineBackend for Backend {
                     assert_eq!(base.as_deref(), Some("data:image/png;base64,AAEC"));
                     assert_eq!(mask.as_deref(), Some("data:image/png;base64,AwQF"));
                 }
-                if prompt == "slow" { 180 } else { 3 }
+                match prompt.as_str() {
+                    "slow" => (Some(180), true),
+                    "cancel-only" => (None, true),
+                    _ => (Some(3), false),
+                }
             }
             ImageJob::Upscale { input, scale, .. } => {
                 assert!(input.starts_with("data:image/png;base64,"));
                 assert_eq!(scale, Some(2));
-                2
+                (Some(2), false)
             }
         };
         let mock = self.0.clone();
         Ok(Prepared {
             memory: Memory { wired: 3, peak: 7 },
-            start: Box::new(move || Ok(Box::new(ImageFixture { mock, groups }))),
+            start: Box::new(move || Ok(Box::new(ImageFixture { mock, groups, slow, step: 0 }))),
         })
     }
 }
 
 struct ImageFixture {
     mock: Arc<Mock>,
-    groups: usize,
+    groups: Option<usize>,
+    slow: bool,
+    step: usize,
 }
 
 impl ImageRun for ImageFixture {
     fn advance(&mut self) -> Result<Option<Asset>> {
         self.mock.trace.lock().unwrap().push("image");
         self.mock.image_groups.fetch_add(1, Ordering::Relaxed);
-        self.groups -= 1;
-        if self.groups == 0 {
-            self.mock.trace.lock().unwrap().push("image_done");
-            return Ok(Some(Asset {
-                media_type: "image/png",
-                bytes: vec![137, 80, 78, 71],
-            }));
+        if self.slow {
+            self.step += 1;
+            if self.step > 2 {
+                self.mock.slow_image.wait_step();
+                std::thread::yield_now();
+            }
         }
-        std::thread::sleep(Duration::from_millis(7));
+        if let Some(remaining) = self.groups.as_mut() {
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.mock.trace.lock().unwrap().push("image_done");
+                return Ok(Some(Asset {
+                    media_type: "image/png",
+                    bytes: vec![137, 80, 78, 71],
+                }));
+            }
+        }
         Ok(None)
     }
     fn cancel(&mut self) {
@@ -537,6 +605,8 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        self.mock.slow_text.release();
+        self.mock.slow_image.release();
         self.app.begin_shutdown();
         self.server.abort();
     }
@@ -894,6 +964,7 @@ async fn websocket_is_idle_free_and_supports_private_prewarm_and_rollback() {
             json!({"type":kind,"response_id":id,"mode":"discard_partial_items"}),
         )
         .await;
+        h.mock.slow_text.release();
         loop {
             let frame = ws_next(&mut ws).await;
             if frame["type"] == "response.interrupt.accepted" {
@@ -986,13 +1057,18 @@ async fn image_jobs_edits_upscale_and_text_priority() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let location = response.headers()["location"].to_str().unwrap().to_owned();
-    until(|| h.mock.image_groups.load(Ordering::Relaxed) >= 2).await;
-    let text = h
-        .value(
+    until(|| h.mock.slow_image.arrivals() >= 1).await;
+    let lanes_before = h.app.device.active_lanes();
+    let (text, ()) = tokio::join!(
+        h.value(
             "/v1/responses",
             json!({"model":"fixture","input":"foreground"}),
-        )
-        .await;
+        ),
+        async {
+            until(|| h.app.device.active_lanes() > lanes_before).await;
+            h.mock.slow_image.step();
+        }
+    );
     assert_eq!(text["status"], "completed");
     {
         let trace = h.mock.trace.lock().unwrap();
@@ -1017,6 +1093,7 @@ async fn image_jobs_edits_upscale_and_text_priority() {
         .await
         .unwrap();
     assert_eq!(cancelled["status"], "cancelled");
+    h.mock.slow_image.release();
     until(|| h.mock.cancelled.load(Ordering::Relaxed) == 1).await;
 
     let upload = |bytes| {
@@ -1076,6 +1153,7 @@ async fn dropping_clients_cancels_running_http_work() {
     let _ = stream.next().await.unwrap().unwrap();
     until(|| h.mock.sampled.load(Ordering::Relaxed) > 0).await;
     drop(stream);
+    h.mock.slow_text.release();
     until(|| h.mock.rolled_back.load(Ordering::Relaxed) == 1 && h.app.device.active_lanes() == 0)
         .await;
 
@@ -1083,12 +1161,14 @@ async fn dropping_clients_cancels_running_http_work() {
         .into_iter()
         .enumerate()
     {
-        let input = r#"{"prompt":"slow","base":"data:image/png;base64,AAEC"}"#;
+        h.mock.slow_image.reset();
+        let input = r#"{"prompt":"cancel-only","base":"data:image/png;base64,AAEC"}"#;
         let mut stream = TcpStream::connect(&h.base[7..]).await.unwrap();
         stream.write_all(format!("POST {route} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{input}", input.len()).as_bytes()).await.unwrap();
         let groups = h.mock.image_groups.load(Ordering::Relaxed);
         until(|| h.mock.image_groups.load(Ordering::Relaxed) > groups).await;
         drop(stream);
+        h.mock.slow_image.release();
         until(|| {
             h.mock.cancelled.load(Ordering::Relaxed) == i + 1 && h.app.device.active_lanes() == 0
         })
@@ -1128,6 +1208,7 @@ async fn websocket_queue_is_bounded_and_drains_fifo() {
         json!({"type":"response.cancel","response_id":id}),
     )
     .await;
+    h.mock.slow_text.release();
     assert_eq!(
         ws_terminal(&mut socket).await["type"],
         "response.incomplete"
@@ -1197,7 +1278,7 @@ async fn cancellation_reaches_the_device_while_metadata_is_busy() {
     let h = Harness::start(true, 1000).await;
     let accepted = h
         .post("/vf/v1/image-jobs")
-        .json(&json!({"prompt":"slow"}))
+        .json(&json!({"prompt":"cancel-only"}))
         .send()
         .await
         .unwrap();
@@ -1210,6 +1291,7 @@ async fn cancellation_reaches_the_device_while_metadata_is_busy() {
     let mut client = TcpStream::connect(&h.base[7..]).await.unwrap();
     client.write_all(format!("DELETE {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture-token\r\n\r\n").as_bytes())
         .await.unwrap();
+    h.mock.slow_image.release();
     until(|| h.mock.cancelled.load(Ordering::Relaxed) == 1).await;
     drop(client);
     db.execute_batch("ROLLBACK").unwrap();
@@ -1278,6 +1360,7 @@ async fn admission_checks_wired_and_process_caps_and_releases_saturated_lanes() 
     assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(denied.headers()["retry-after"], "1");
     drop(occupied);
+    h.mock.slow_text.release();
     until(|| h.app.device.active_lanes() == 0).await;
     assert_eq!(
         h.value("/v1/responses", json!({"model":"fixture","input":"retry"}))

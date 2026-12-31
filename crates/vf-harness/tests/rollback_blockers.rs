@@ -11,28 +11,14 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::TempDir;
 use vf_harness::builtin::{self, guard::PermissionMode};
-use vf_harness::ext::{BoxFuture, Registry};
-use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+use vf_harness::ext::Registry;
 use vf_harness::kernel::{Cursor, HostInjection, KernelConfig, SessionKernel, db};
 use vf_harness_proto::events::{KernelCommand, ServerEvent};
 use vf_harness_proto::rollback::*;
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
-struct Idle;
-
-impl Model for Idle {
-    fn family(&self) -> &str {
-        "idle"
-    }
-
-    fn complete<'a>(
-        &'a self,
-        _: ModelRequest,
-        _: &'a (dyn Fn(Delta) + Send + Sync),
-    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
-        Box::pin(async { Ok(ModelTurn::default()) })
-    }
-}
+mod support;
+use support::IdleModel;
 
 struct Fixture {
     data: TempDir,
@@ -48,7 +34,7 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         let kernel = SessionKernel::start(KernelConfig {
             data_dir: data.path().join("data"),
-            model: Arc::new(Idle),
+            model: Arc::new(IdleModel::ok()),
             registry: Arc::new(Registry::new(builtin::core_contributions(
                 PermissionMode::Ask,
             ))),

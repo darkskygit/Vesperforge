@@ -9,9 +9,8 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use vf_harness::builtin::{self, guard::PermissionMode, tools::core_tools_with_sandbox_backend};
-use vf_harness::ext::{BoxFuture, Registry, ToolCtx};
+use vf_harness::ext::{Registry, ToolCtx};
 use vf_harness::front::web::router;
-use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
 use vf_harness::kernel::{HostInjection, KernelConfig, SessionKernel};
 use vf_harness::sandbox::{RunPolicy, SandboxKind, SandboxMode, default_backend};
 use vf_harness_proto::workspace::{
@@ -20,22 +19,7 @@ use vf_harness_proto::workspace::{
 };
 
 mod support;
-
-struct NoopModel;
-
-impl Model for NoopModel {
-    fn family(&self) -> &str {
-        "noop"
-    }
-
-    fn complete<'a>(
-        &'a self,
-        _req: ModelRequest,
-        _sink: &'a (dyn Fn(Delta) + Send + Sync),
-    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
-        Box::pin(async move { Ok(ModelTurn::default()) })
-    }
-}
+use support::IdleModel;
 
 fn start_kernel(data_dir: &Path) -> SessionKernel {
     let registry = Arc::new(Registry::new(builtin::core_contributions(
@@ -43,7 +27,7 @@ fn start_kernel(data_dir: &Path) -> SessionKernel {
     )));
     SessionKernel::start(KernelConfig {
         data_dir: data_dir.to_path_buf(),
-        model: Arc::new(NoopModel),
+        model: Arc::new(IdleModel::ok().with_family("noop")),
         registry,
         streams: None,
         log_poll: None,
@@ -121,13 +105,7 @@ async fn get_json(base: &str, path: &str) -> (StatusCode, Value) {
 }
 
 async fn post_json(base: &str, path: &str, body: Value) -> (StatusCode, Value) {
-    let resp = reqwest::Client::new()
-        .post(format!("{base}{path}"))
-        .header("content-type", "application/json")
-        .body(body.to_string())
-        .send()
-        .await
-        .unwrap();
+    let resp = support::post_json(&reqwest::Client::new(), format!("{base}{path}"), body).await;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
     let bytes = resp.bytes().await.unwrap();
     let json = serde_json::from_slice(&bytes).unwrap_or_else(|err| {
