@@ -388,6 +388,10 @@ pub struct CalibrationEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageComponentProfile {
     pub text_encoder_bytes: u64,
+    /// Bytes in the total that native inference can read as token rows from disk.
+    pub text_encoder_embed_bytes: u64,
+    /// Lower bound on the bytes native counts when deciding whether to stream layers.
+    pub text_encoder_layer_bytes: u64,
     pub text_encoder_streamable: bool,
     pub transformer_bytes: u64,
     pub transformer_streamable: bool,
@@ -401,17 +405,26 @@ pub struct ImageComponentProfile {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StreamingEnvOverrides {
     pub te_force_resident: bool,
+    pub te_embed_force_resident: bool,
     pub dit_force_resident: bool,
 }
 
 impl StreamingEnvOverrides {
     fn from_env(family: &str, profile: &ImageComponentProfile) -> Self {
-        let te_env = if profile.vae_coresident_with_transformer {
-            "VESPERFORGE_MOSS_TEXT_STREAM"
+        // Set the corresponding embed control to 0 to load the full token table.
+        let (te_env, te_embed_env) = if profile.vae_coresident_with_transformer {
+            (
+                "VESPERFORGE_MOSS_TEXT_STREAM",
+                "VESPERFORGE_MOSS_TEXT_EMBED_STREAM",
+            )
         } else {
-            "VESPERFORGE_IMAGE_TEXT_STREAM"
+            (
+                "VESPERFORGE_IMAGE_TEXT_STREAM",
+                "VESPERFORGE_IMAGE_TEXT_EMBED_STREAM",
+            )
         };
         let te_force_resident = std::env::var(te_env).ok().as_deref() == Some("0");
+        let te_embed_force_resident = std::env::var(te_embed_env).ok().as_deref() == Some("0");
         let dit_env = match family {
             "h3-image" => Some("VESPERFORGE_H3_RESIDENT_LAYERS"),
             "krea2" => Some("VESPERFORGE_KREA2_RESIDENT_LAYERS"),
@@ -424,6 +437,7 @@ impl StreamingEnvOverrides {
         });
         Self {
             te_force_resident,
+            te_embed_force_resident,
             dit_force_resident,
         }
     }
@@ -506,13 +520,17 @@ pub(crate) fn staged_image_streaming_memory_with_overrides(
     let mut peak = 0u64;
 
     // Stage 1: Qwen3 text encoder (layer-streamable when safetensors header is verified).
-    if profile.text_encoder_bytes > 0 {
-        let te = profile.text_encoder_bytes;
+    let te = if disable_streaming || overrides.te_embed_force_resident {
+        profile.text_encoder_bytes
+    } else {
+        profile.text_encoder_bytes.saturating_sub(profile.text_encoder_embed_bytes)
+    };
+    if te > 0 {
         let te_floor = te.min((te / 8).saturating_add(GIB));
         let te_wired = if profile.text_encoder_streamable
             && !disable_streaming
             && !overrides.te_force_resident
-            && te.saturating_add(GIB) > te_budget
+            && profile.text_encoder_layer_bytes.saturating_add(GIB) > te_budget
         {
             te_floor
         } else {
@@ -1090,15 +1108,33 @@ fn inspect_header_estimates(
         let wired = entry.lane_wired_bytes.unwrap_or(weights.max(64 << 20));
         let margin = (wired / 3).max(64 << 20);
         let peak = entry.lane_peak_bytes.unwrap_or_else(|| wired.saturating_add(margin));
-        let (text_encoder_bytes, text_encoder_streamable) = match text_encoder_filter {
-            Some(filter) => match text_encoder_kept_weight_bytes(text_encoder_path, filter)? {
-                Some(kept) => (kept, true),
-                None => (text_encoder_disk_bytes, false),
+        let (
+            text_encoder_bytes,
+            text_encoder_embed_bytes,
+            text_encoder_layer_bytes,
+            text_encoder_streamable,
+        ) = match text_encoder_filter {
+            Some(filter) => match inspect_text_encoder_weights(text_encoder_path, filter)? {
+                Some(scan) => (
+                    scan.kept,
+                    scan.streamable_embed_bytes,
+                    scan.layer_bytes,
+                    true,
+                ),
+                None => (text_encoder_disk_bytes, 0, 0, false),
             },
-            None => (text_encoder_disk_bytes, false),
+            None => (
+                text_encoder_disk_bytes,
+                inspect_anima_streamable_embed_bytes(text_encoder_path)?
+                    .min(text_encoder_disk_bytes),
+                0,
+                false,
+            ),
         };
         let image_profile = (disk_bytes > 0).then_some(ImageComponentProfile {
             text_encoder_bytes,
+            text_encoder_embed_bytes,
+            text_encoder_layer_bytes,
             text_encoder_streamable,
             transformer_bytes,
             transformer_streamable,
@@ -1151,16 +1187,28 @@ fn inspect_header_estimates(
                 .saturating_sub(wired)
                 .max(text_enc_bytes)
                 .max((64 << 20).min(wired));
-            let (profile_text_enc_bytes, text_encoder_streamable) = if disk_bytes > 0 {
-                match text_encoder_kept_weight_bytes(&paths.text_encoder, TextEncoderFilter::Moss)? {
-                    Some(kept) => (kept, true),
-                    None => (text_enc_bytes, false),
+            let (
+                text_encoder_bytes,
+                text_encoder_embed_bytes,
+                text_encoder_layer_bytes,
+                text_encoder_streamable,
+            ) = if disk_bytes > 0 {
+                match inspect_text_encoder_weights(&paths.text_encoder, TextEncoderFilter::Moss)? {
+                    Some(scan) => (
+                        scan.kept,
+                        scan.streamable_embed_bytes,
+                        scan.layer_bytes,
+                        true,
+                    ),
+                    None => (text_enc_bytes, 0, 0, false),
                 }
             } else {
-                (0, false)
+                (0, 0, 0, false)
             };
             let image_profile = (disk_bytes > 0).then_some(ImageComponentProfile {
-                text_encoder_bytes: profile_text_enc_bytes,
+                text_encoder_bytes,
+                text_encoder_embed_bytes,
+                text_encoder_layer_bytes,
                 text_encoder_streamable,
                 transformer_bytes,
                 transformer_streamable: false,
@@ -1321,6 +1369,7 @@ fn directory_weight_bytes(path: &Path) -> io::Result<u64> {
 #[derive(Clone, Copy)]
 enum TextEncoderFilter {
     Moss,
+    Anima,
     Qwen3 {
         keep_layers: u32,
         keep_final_norm: bool,
@@ -1330,52 +1379,308 @@ enum TextEncoderFilter {
 fn should_keep_text_encoder_tensor(name: &str, filter: TextEncoderFilter) -> bool {
     match filter {
         TextEncoderFilter::Moss => name.starts_with("model.language_model."),
+        TextEncoderFilter::Anima => true,
         TextEncoderFilter::Qwen3 {
             keep_layers,
             keep_final_norm,
         } => {
-            if name.starts_with("visual.")
-                || name.starts_with("model.visual.")
-                || name.starts_with("lm_head.")
-                || name == "lm_head.weight"
-            {
+            let Some((_, tail)) = qwen3_language_tensor(name) else {
                 return false;
-            }
-            let tail = [
-                "model.language_model.",
-                "language_model.model.",
-                "language_model.",
-                "model.",
-            ]
-            .into_iter()
-            .find_map(|prefix| name.strip_prefix(prefix))
-            .unwrap_or(name);
-            if matches!(
-                tail,
-                "embed_tokens.weight"
-                    | "embed_tokens.scales"
-                    | "embed_tokens.biases"
-                    | "embed_tokens.weight_scale"
-                    | "embed_tokens.comfy_quant"
-            ) {
+            };
+            if is_qwen3_embed_tensor(tail) {
                 return true;
             }
             if tail == "norm.weight" || tail.starts_with("norm.") {
                 return keep_final_norm && tail == "norm.weight";
             }
             tail.strip_prefix("layers.")
-                .and_then(|rest| rest.split('.').next())
-                .and_then(|idx| idx.parse::<u32>().ok())
+                .and_then(|rest| rest.split_once('.'))
+                .filter(|(idx, _)| idx.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|(idx, _)| idx.parse::<u32>().ok())
                 .is_some_and(|idx| idx < keep_layers)
         }
     }
 }
 
-fn safetensors_kept_weight_bytes(
+// Keep this priority in sync with the native image text encoder.
+const QWEN3_LANGUAGE_PREFIXES: [&str; 5] = [
+    "model.language_model.",
+    "language_model.model.",
+    "language_model.",
+    "model.",
+    "",
+];
+
+fn qwen3_language_tensor(name: &str) -> Option<(usize, &str)> {
+    if name == "__metadata__"
+        || name.starts_with("visual.")
+        || name.starts_with("model.visual.")
+        || name.starts_with("lm_head.")
+    {
+        return None;
+    }
+    QWEN3_LANGUAGE_PREFIXES
+        .iter()
+        .enumerate()
+        .find_map(|(idx, prefix)| name.strip_prefix(prefix).map(|tail| (idx, tail)))
+}
+
+fn is_qwen3_embed_tensor(tail: &str) -> bool {
+    matches!(
+        tail,
+        "embed_tokens.weight"
+            | "embed_tokens.scales"
+            | "embed_tokens.biases"
+            | "embed_tokens.weight_scale"
+            | "embed_tokens.comfy_quant"
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmbedDtype {
+    Bf16,
+    F16,
+    F32,
+    I8,
+    U32,
+}
+
+impl EmbedDtype {
+    fn is_dense(self) -> bool {
+        matches!(self, Self::Bf16 | Self::F16 | Self::F32)
+    }
+}
+
+struct EmbedTensor2d {
+    dtype: EmbedDtype,
+    rows: u64,
+    cols: u64,
+    bytes: u64,
+}
+
+fn parse_valid_embed_tensor_2d(value: &serde_json::Value, byte_len: u64) -> Option<EmbedTensor2d> {
+    let (dtype, elem_bytes) = match value.get("dtype")?.as_str()? {
+        "BF16" => (EmbedDtype::Bf16, 2),
+        "F16" => (EmbedDtype::F16, 2),
+        "F32" => (EmbedDtype::F32, 4),
+        "I8" => (EmbedDtype::I8, 1),
+        "U32" => (EmbedDtype::U32, 4),
+        _ => return None,
+    };
+    let [rows, cols] = value.get("shape")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let rows = rows.as_u64()?;
+    let cols = cols.as_u64()?;
+    let dim = 1..=i32::MAX as u64;
+    if !dim.contains(&rows)
+        || !dim.contains(&cols)
+        || rows.checked_mul(cols)?.checked_mul(elem_bytes)? != byte_len
+    {
+        return None;
+    }
+    Some(EmbedTensor2d {
+        dtype,
+        rows,
+        cols,
+        bytes: byte_len,
+    })
+}
+
+fn int8_embed_scale_rows(value: &serde_json::Value, bytes: u64) -> Option<u64> {
+    let elem_bytes = match value.get("dtype")?.as_str()? {
+        "BF16" | "F16" => 2,
+        "F32" => 4,
+        _ => return None,
+    };
+    let (rows, broadcast) = match value.get("shape")?.as_array()?.as_slice() {
+        [] => (1, true),
+        [rows] => {
+            let rows = rows.as_u64()?;
+            (rows, rows == 1)
+        }
+        [rows, cols] if cols.as_u64() == Some(1) => (rows.as_u64()?, false),
+        _ => return None,
+    };
+    (rows > 0 && rows.checked_mul(elem_bytes)? == bytes).then_some(if broadcast { 0 } else { rows })
+}
+
+fn is_int8_embed_quant_metadata(value: &serde_json::Value, bytes: u64) -> bool {
+    bytes > 0
+        && bytes <= i32::MAX as u64
+        && value.get("dtype").and_then(|v| v.as_str()) == Some("U8")
+        && value
+            .get("shape")
+            .and_then(|v| v.as_array())
+            .is_some_and(|shape| matches!(shape.as_slice(), [n] if n.as_u64() == Some(bytes)))
+}
+
+#[derive(Default)]
+struct EmbedCandidate {
+    has_weight: bool,
+    moss_norm_width: Option<u64>,
+    weight: Option<EmbedTensor2d>,
+    scales: Option<EmbedTensor2d>,
+    biases: Option<EmbedTensor2d>,
+    weight_scale_rows: Option<u64>,
+    has_comfy_quant: bool,
+    has_mlx_affine_companion: bool,
+    blocked: bool,
+}
+
+impl EmbedCandidate {
+    fn record(&mut self, tail: &str, value: &serde_json::Value, bytes: u64, moss: bool) {
+        match tail {
+            "weight" => {
+                self.blocked |= self.has_weight;
+                self.has_weight = true;
+                self.weight = parse_valid_embed_tensor_2d(value, bytes);
+            }
+            "scales" | "biases" => {
+                self.has_mlx_affine_companion = true;
+                if moss {
+                    let tensor = parse_valid_embed_tensor_2d(value, bytes);
+                    let field = if tail == "scales" {
+                        &mut self.scales
+                    } else {
+                        &mut self.biases
+                    };
+                    self.blocked |= field.is_some() || tensor.is_none();
+                    *field = tensor;
+                }
+            }
+            "weight_scale" if !moss => {
+                let rows = int8_embed_scale_rows(value, bytes);
+                self.blocked |= self.weight_scale_rows.is_some() || rows.is_none();
+                self.weight_scale_rows = rows;
+            }
+            "comfy_quant" if !moss => {
+                self.blocked |= self.has_comfy_quant || !is_int8_embed_quant_metadata(value, bytes);
+                self.has_comfy_quant = true;
+            }
+            _ => self.blocked = true,
+        }
+    }
+
+    fn streamable_bytes(&self, moss: bool) -> Option<u64> {
+        let w = self.weight.as_ref()?;
+        if self.blocked {
+            return None;
+        }
+        if w.dtype.is_dense()
+            && (!moss || self.moss_norm_width == Some(w.cols))
+            && !self.has_mlx_affine_companion
+            && self.weight_scale_rows.is_none()
+            && !self.has_comfy_quant
+        {
+            return Some(w.bytes);
+        }
+        if moss && w.dtype == EmbedDtype::U32 {
+            let s = self.scales.as_ref()?;
+            let b = self.biases.as_ref()?;
+            if s.dtype.is_dense()
+                && s.dtype == b.dtype
+                && w.rows == s.rows
+                && w.rows == b.rows
+                && s.cols == b.cols
+                && s.cols <= i32::MAX as u64 / 64
+                && s.cols * 8 == w.cols
+                && self.moss_norm_width == Some(s.cols * 64)
+            {
+                return Some(w.bytes.saturating_add(s.bytes).saturating_add(b.bytes));
+            }
+        }
+        if !moss
+            && w.dtype == EmbedDtype::I8
+            && self
+                .weight_scale_rows
+                .is_some_and(|rows| rows == 0 || rows == w.rows)
+            && self.has_comfy_quant
+            && !self.has_mlx_affine_companion
+        {
+            // Keep the scale and quantization metadata in the resident estimate.
+            return Some(w.bytes);
+        }
+        None
+    }
+}
+
+type EmbedCandidates = [EmbedCandidate; QWEN3_LANGUAGE_PREFIXES.len()];
+
+fn embed_tensor(name: &str, moss: bool) -> Option<(usize, &str)> {
+    let (slot, tail) = qwen3_language_tensor(name)?;
+    if moss && slot != 0 {
+        return None;
+    }
+    Some((slot, tail.strip_prefix("embed_tokens.")?))
+}
+
+// Preserve the native loader's ambiguity checks before converting objects to maps.
+struct UniqueJson(serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use serde_json::Value;
+
+        struct UniqueVisitor;
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueJson;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON with unique object keys")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<UniqueJson, M::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, UniqueJson(value))) = map.next_entry::<String, UniqueJson>()? {
+                    if values.insert(key, value).is_some() {
+                        return Err(M::Error::custom("duplicate JSON key"));
+                    }
+                }
+                Ok(UniqueJson(Value::Object(values)))
+            }
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<UniqueJson, S::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(UniqueJson(Value::Array(values)))
+            }
+            fn visit_bool<E: Error>(self, value: bool) -> std::result::Result<UniqueJson, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+            fn visit_u64<E: Error>(self, value: u64) -> std::result::Result<UniqueJson, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+            fn visit_i64<E: Error>(self, value: i64) -> std::result::Result<UniqueJson, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+            fn visit_f64<E: Error>(self, value: f64) -> std::result::Result<UniqueJson, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+            fn visit_str<E: Error>(self, value: &str) -> std::result::Result<UniqueJson, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+            fn visit_unit<E: Error>(self) -> std::result::Result<UniqueJson, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+        }
+        de.deserialize_any(UniqueVisitor)
+    }
+}
+
+struct TextEncoderScan {
+    kept: u64,
+    layer_bytes: u64,
+    streamable_embed_bytes: u64,
+}
+
+fn inspect_text_encoder_shard(
     path: &Path,
     file_len: u64,
     filter: TextEncoderFilter,
-) -> io::Result<Option<u64>> {
+    embed: Option<(&mut EmbedCandidates, bool)>,
+) -> io::Result<Option<(u64, u64)>> {
     const MAX_HEADER_BYTES: u64 = 64 << 20;
     let mut file = File::open(path).map_err(|err| path_error(path, err))?;
     let mut len_buf = [0u8; 8];
@@ -1390,12 +1695,17 @@ fn safetensors_kept_weight_bytes(
     if file.read_exact(&mut header_buf).is_err() {
         return Ok(None);
     }
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&header_buf)
+    let Ok(UniqueJson(serde_json::Value::Object(map))) =
+        serde_json::from_slice::<UniqueJson>(&header_buf)
     else {
         return Ok(None);
     };
+    let moss = matches!(filter, TextEncoderFilter::Moss);
+    // The native MOSS scanner compares header keys and dtypes without unescaping.
+    let mut embed = embed.filter(|_| !moss || !header_buf.contains(&b'\\'));
     let mut saw_tensor = false;
     let mut kept = 0u64;
+    let mut layer_bytes = 0u64;
     for (key, value) in &map {
         if key == "__metadata__" {
             continue;
@@ -1418,22 +1728,64 @@ fn safetensors_kept_weight_bytes(
         {
             return Ok(None);
         }
+        let bytes = end - start;
+        let embed_tensor = embed_tensor(key, moss);
+        if let Some((candidates, native_selects_shard)) = &mut embed {
+            if let Some((slot, tail)) = embed_tensor {
+                let candidate = &mut candidates[slot];
+                candidate.blocked |= !*native_selects_shard;
+                candidate.record(tail, value, bytes, moss);
+            } else if moss && key == "model.language_model.norm.weight" {
+                candidates[0].moss_norm_width = value
+                    .get("shape")
+                    .and_then(|shape| shape.as_array())
+                    .and_then(|shape| match shape.as_slice() {
+                        [width] => width.as_u64(),
+                        _ => None,
+                    });
+            }
+        }
         if should_keep_text_encoder_tensor(key, filter) {
-            kept = kept.saturating_add(end - start);
+            kept = kept.saturating_add(bytes);
+            // Native can remove the entire embedding group before deciding
+            // whether to stream layers, even when admission keeps it charged.
+            if embed_tensor.is_none() {
+                layer_bytes = layer_bytes.saturating_add(bytes);
+            }
         }
     }
-    Ok(saw_tensor.then_some(kept))
+    Ok(saw_tensor.then_some((kept, layer_bytes)))
 }
 
 fn indexed_text_encoder_shards(
     dir: &Path,
     index_path: &Path,
     filter: TextEncoderFilter,
-) -> Option<Vec<PathBuf>> {
-    let raw = fs::read(index_path).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    candidates: &mut EmbedCandidates,
+) -> Option<Vec<(PathBuf, bool)>> {
+    let raw = fs::read_to_string(index_path).ok()?;
+    let UniqueJson(val) = serde_json::from_str(&raw).ok()?;
     let weight_map = val.get("weight_map")?.as_object()?;
-    let mut shards = std::collections::BTreeSet::new();
+    let anima = matches!(filter, TextEncoderFilter::Anima);
+    let moss = matches!(filter, TextEncoderFilter::Moss);
+    if !moss {
+        // Native takes the first literal match and stops at the first closing brace.
+        let mut matches = raw.match_indices(r#""weight_map""#);
+        let (start, key) = matches.next()?;
+        if raw.contains('\\') || matches.next().is_some() {
+            return None;
+        }
+        let object = raw[start + key.len()..]
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start();
+        let end = object.find('}')?;
+        let UniqueJson(literal_map) = serde_json::from_str(&object[..=end]).ok()?;
+        if literal_map.as_object()? != weight_map {
+            return None;
+        }
+    }
+    let mut shards = std::collections::BTreeMap::new();
     for (key, shard_val) in weight_map {
         let name = shard_val.as_str()?;
         let sp = Path::new(name);
@@ -1448,71 +1800,121 @@ fn indexed_text_encoder_shards(
         {
             return None;
         }
+        let language_tensor = qwen3_language_tensor(key);
+        if !moss
+            && let Some((slot, tail)) = language_tensor
+            && tail.starts_with("embed_tokens.")
+            && !is_qwen3_embed_tensor(tail)
+        {
+            candidates[slot].blocked = true;
+        }
         if should_keep_text_encoder_tensor(key, filter) {
-            shards.insert(name.to_owned());
+            // Anima's layer count can vary. Include all indexed shards in the check,
+            // but only trust embedding tensors on shards native always selects.
+            let native_selects_shard = !anima
+                || language_tensor
+                    .is_some_and(|(_, tail)| is_qwen3_embed_tensor(tail) || tail == "norm.weight");
+            *shards.entry(name).or_default() |= native_selects_shard;
         }
     }
     if shards.is_empty() {
         return None;
     }
-    let mut paths = Vec::with_capacity(shards.len());
-    for name in shards {
-        let shard_path = dir.join(name);
-        let meta = optional_metadata(&shard_path).ok()??;
-        if !meta.is_file() {
-            return None;
-        }
-        paths.push(shard_path);
-    }
-    Some(paths)
+    shards
+        .into_iter()
+        .map(|(name, native_selects_shard)| {
+            let shard_path = dir.join(name);
+            let meta = optional_metadata(&shard_path).ok()??;
+            meta.is_file().then_some((shard_path, native_selects_shard))
+        })
+        .collect()
 }
 
-fn text_encoder_kept_weight_bytes(
+fn inspect_text_encoder_weights(
     path: &Path,
     filter: TextEncoderFilter,
-) -> io::Result<Option<u64>> {
+) -> io::Result<Option<TextEncoderScan>> {
     let Some(meta) = optional_metadata(path)? else {
         return Ok(None);
     };
+    let moss = matches!(filter, TextEncoderFilter::Moss);
+    let inspect_embed = meta.is_file() || !moss;
+    let mut candidates = EmbedCandidates::default();
+    let mut kept = 0u64;
+    let mut layer_bytes = 0u64;
     if meta.is_file() {
-        return Ok(safetensors_kept_weight_bytes(path, meta.len(), filter)?.filter(|&b| b > 0));
-    }
-    let index_path = path.join("model.safetensors.index.json");
-    if let Some(index_meta) = optional_metadata(&index_path)?
-        && index_meta.is_file()
-    {
-        let Some(shards) = indexed_text_encoder_shards(path, &index_path, filter) else {
+        if path.extension().is_some_and(|ext| ext == "gguf") {
+            return Ok(None);
+        }
+        let Some((bytes, layers)) =
+            inspect_text_encoder_shard(path, meta.len(), filter, Some((&mut candidates, true)))?
+        else {
             return Ok(None);
         };
-        let mut sum = 0u64;
-        for shard_path in shards {
-            let file_len = file_metadata(&shard_path)?.len();
-            let Some(kept) = safetensors_kept_weight_bytes(&shard_path, file_len, filter)? else {
+        kept = bytes;
+        layer_bytes = layers;
+    } else {
+        let mut shards = Vec::new();
+        for entry in fs::read_dir(path).map_err(|err| path_error(path, err))? {
+            let file_path = entry?.path();
+            match file_path.extension().and_then(|ext| ext.to_str()) {
+                Some("safetensors") => shards.push((file_path, true)),
+                Some("gguf") => return Ok(None),
+                _ => {}
+            }
+        }
+        let index_path = path.join("model.safetensors.index.json");
+        if let Some(index_meta) = optional_metadata(&index_path)? {
+            if !index_meta.is_file() {
+                return Ok(None);
+            }
+            let Some(indexed) =
+                indexed_text_encoder_shards(path, &index_path, filter, &mut candidates)
+            else {
                 return Ok(None);
             };
-            sum = sum.saturating_add(kept);
+            shards = indexed;
+        } else {
+            shards.sort();
         }
-        return Ok((sum > 0).then_some(sum));
-    }
-    let mut sum = 0u64;
-    let mut saw_safetensors = false;
-    for entry in fs::read_dir(path).map_err(|err| path_error(path, err))? {
-        let file_path = entry?.path();
-        match file_path.extension().and_then(|ext| ext.to_str()) {
-            Some("safetensors") => {
-                saw_safetensors = true;
-                let file_len = file_metadata(&file_path)?.len();
-                let Some(kept) = safetensors_kept_weight_bytes(&file_path, file_len, filter)?
-                else {
-                    return Ok(None);
-                };
-                sum = sum.saturating_add(kept);
-            }
-            Some("gguf") => return Ok(None),
-            _ => {}
+        for (shard_path, native_selects_shard) in shards {
+            let file_len = file_metadata(&shard_path)?.len();
+            let embed = inspect_embed.then_some((&mut candidates, native_selects_shard));
+            let Some((bytes, layers)) =
+                inspect_text_encoder_shard(&shard_path, file_len, filter, embed)?
+            else {
+                return Ok(None);
+            };
+            kept = kept.saturating_add(bytes);
+            layer_bytes = layer_bytes.saturating_add(layers);
         }
     }
-    Ok((saw_safetensors && sum > 0).then_some(sum))
+    let streamable_embed_bytes = candidates
+        .iter()
+        .find(|candidate| candidate.has_weight)
+        .and_then(|candidate| candidate.streamable_bytes(moss))
+        .unwrap_or(0)
+        .min(kept);
+    Ok((kept > 0).then_some(TextEncoderScan {
+        kept,
+        layer_bytes,
+        streamable_embed_bytes,
+    }))
+}
+
+fn inspect_anima_streamable_embed_bytes(path: &Path) -> io::Result<u64> {
+    match inspect_text_encoder_weights(path, TextEncoderFilter::Anima) {
+        Ok(scan) => Ok(scan.map_or(0, |scan| scan.streamable_embed_bytes)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(0)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Consistent read-only snapshot of a single model returned by `GET /v1/models` and `/metrics`.
@@ -2262,6 +2664,474 @@ mod tests {
         }
     }
 
+    fn write_embed_test_shard(path: &Path, tensors: &[(&str, &str, &[u64], u64)]) {
+        let mut offset = 0;
+        let mut header = serde_json::Map::new();
+        for &(name, dtype, shape, bytes) in tensors {
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes],
+                }),
+            );
+            offset += bytes;
+        }
+        let header = serde_json::Value::Object(header).to_string();
+        sparse_weight(path, 8 + header.len() as u64 + offset, &header);
+    }
+
+    #[test]
+    fn embed_admission_qwen3_uses_indexed_shards_and_prefix_priority() {
+        const WEIGHT: &str = "model.language_model.embed_tokens.weight";
+        const SCALE: &str = "model.language_model.embed_tokens.weight_scale";
+        const QUANT: &str = "model.language_model.embed_tokens.comfy_quant";
+        const LAYER: &str = "model.language_model.layers.0.weight";
+        const LOWER_WEIGHT: &str = "embed_tokens.weight";
+        type Tensor = (&'static str, &'static str, &'static [u64], u64);
+        let dense: Tensor = (WEIGHT, "BF16", &[8, 16], 256);
+        let int8: Tensor = (WEIGHT, "I8", &[8, 16], 128);
+        let scale: Tensor = (SCALE, "F32", &[8], 32);
+        let quant: Tensor = (QUANT, "U8", &[16], 16);
+        let layer_bytes = 128 << 20;
+        let other: Tensor = (LAYER, "F16", &[16384, 4096], 128 << 20);
+        let lower: Tensor = (LOWER_WEIGHT, "F16", &[8, 16], 256);
+        let cases: &[(&str, Tensor, &[Tensor], u64)] = &[
+            ("dense", dense, &[], 256),
+            ("int8", int8, &[scale, quant], 128),
+            ("bare int8", int8, &[], 0),
+            ("int8 with only scales", int8, &[scale], 0),
+            ("int8 with only quant metadata", int8, &[quant], 0),
+            (
+                "invalid int8 scale",
+                int8,
+                &[(SCALE, "F32", &[2], 8), quant],
+                0,
+            ),
+            (
+                "invalid int8 metadata",
+                int8,
+                &[scale, (QUANT, "I8", &[16], 16)],
+                0,
+            ),
+            (
+                "affine",
+                dense,
+                &[(
+                    "model.language_model.embed_tokens.scales",
+                    "BF16",
+                    &[8, 1],
+                    16,
+                )],
+                0,
+            ),
+            ("duplicate", dense, &[dense], 0),
+            (
+                "unknown",
+                dense,
+                &[(
+                    "model.language_model.embed_tokens.global_scale",
+                    "F32",
+                    &[1],
+                    4,
+                )],
+                0,
+            ),
+            ("lower priority", dense, &[lower], 256),
+            ("invalid rank", (WEIGHT, "BF16", &[128], 256), &[lower], 0),
+            ("invalid byte count", (WEIGHT, "F16", &[8, 16], 255), &[], 0),
+            (
+                "invalid dimension",
+                (WEIGHT, "F16", &[1, i32::MAX as u64 + 1], 256),
+                &[],
+                0,
+            ),
+            ("unsupported dtype", (WEIGHT, "U32", &[8, 8], 256), &[], 0),
+        ];
+        for (name, weight, extras, expected) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let te = root.join("text_encoder");
+            let dit = root.join("transformer.safetensors");
+            let vae = root.join("vae.safetensors");
+            let tokenizer = root.join("tokenizer.json");
+            write_embed_test_shard(&te.join("a.safetensors"), &[*weight]);
+            let second = [other]
+                .into_iter()
+                .chain(extras.iter().copied())
+                .collect::<Vec<_>>();
+            write_embed_test_shard(&te.join("b.safetensors"), &second);
+            let mut weight_map = serde_json::Map::new();
+            weight_map.insert(WEIGHT.into(), "a.safetensors".into());
+            for &(key, ..) in &second {
+                if key != WEIGHT {
+                    weight_map.insert(key.into(), "b.safetensors".into());
+                }
+            }
+            fs::write(
+                te.join("model.safetensors.index.json"),
+                serde_json::json!({
+                    "weight_map": weight_map,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            // An unreferenced shard must not change the selected prefix or become a duplicate.
+            write_embed_test_shard(&te.join("stale.safetensors"), &[dense]);
+            sparse_weight(
+                &dit,
+                128,
+                r#"{"model.diffusion_model.txtfusion.layerwise_blocks.0.weight": {}}"#,
+            );
+            sparse_weight(&vae, 128, "{}");
+            fs::write(&tokenizer, "{}").unwrap();
+            // H3's manifest checks INT8 companions per file and rejects duplicate
+            // keys even in unreferenced shards. Exercise the admission estimate
+            // with resolved paths so these cases reach its cross-shard scanner.
+            let h3 = StagedImagePaths::H3(H3CheckpointPaths {
+                transformer: dit.clone(),
+                text_encoder: te.clone(),
+                vae: vae.clone(),
+                tokenizer: tokenizer.clone(),
+            });
+            let h3_profile = inspect_header_estimates(
+                root,
+                ModelKind::Image,
+                &ModelEntryConfig::default(),
+                Some(&h3),
+                None,
+            )
+            .unwrap()
+            .image_profile
+            .unwrap();
+            let krea = ModelEntryConfig {
+                path: Some(dit),
+                kind: crate::config::ModelKindConfig::Krea2,
+                text_encoder: Some(te),
+                vae: Some(vae),
+                tokenizer: Some(tokenizer),
+                ..Default::default()
+            };
+            let krea_profile = ModelSpec::from_config_entry("krea2", &krea, &Config::default())
+                .unwrap()
+                .image_profile
+                .unwrap();
+            for (family, profile) in [("h3-image", h3_profile), ("krea2", krea_profile)] {
+                assert!(profile.text_encoder_streamable);
+                assert_eq!(
+                    profile.text_encoder_embed_bytes, *expected,
+                    "{family} {name}"
+                );
+                let budget = DualGateBudget::for_host_memory(16 << 30);
+                let memory = staged_image_streaming_memory_with_overrides(
+                    &profile,
+                    &budget,
+                    None,
+                    StreamingEnvOverrides::default(),
+                );
+                assert_eq!(
+                    memory.wired,
+                    profile.text_encoder_bytes - expected,
+                    "{family} {name}"
+                );
+                if *name == "int8" {
+                    assert_eq!(memory.wired, layer_bytes + 32 + 16);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn embed_admission_moss_requires_single_file_and_valid_dense_or_q4() {
+        const W: &str = "model.language_model.embed_tokens.weight";
+        const S: &str = "model.language_model.embed_tokens.scales";
+        const B: &str = "model.language_model.embed_tokens.biases";
+        const CQ: &str = "model.language_model.embed_tokens.comfy_quant";
+        let dense = (W, "BF16", &[8, 64][..], 1024);
+        let q4 = (W, "U32", &[8, 8][..], 256);
+        let q8 = (W, "U32", &[8, 16][..], 512);
+        let scale = (S, "BF16", &[8, 1][..], 16);
+        let bias = (B, "BF16", &[8, 1][..], 16);
+        let norm = ("model.language_model.norm.weight", "BF16", &[64][..], 128);
+        let other = (
+            "model.language_model.layers.0.weight",
+            "BF16",
+            &[16384, 4096][..],
+            128 << 20,
+        );
+        for (name, tensors, expected) in [
+            ("dense", vec![dense], 1024),
+            ("q4", vec![q4, scale, bias], 288),
+            ("q8", vec![q8, scale, bias], 0),
+            (
+                "group 32 q8",
+                vec![q8, (S, "BF16", &[8, 2], 32), (B, "BF16", &[8, 2], 32)],
+                0,
+            ),
+            ("dense width mismatch", vec![(W, "BF16", &[8, 32], 512)], 0),
+            ("missing bias", vec![q4, scale], 0),
+            (
+                "different dtype",
+                vec![q4, scale, (B, "F16", &[8, 1], 16)],
+                0,
+            ),
+            (
+                "different row count",
+                vec![q4, scale, (B, "BF16", &[4, 1], 8)],
+                0,
+            ),
+            ("unknown", vec![dense, (CQ, "U8", &[1], 1)], 0),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let shard = temp.path().join("text.safetensors");
+            let tensors = [other, norm].into_iter().chain(tensors).collect::<Vec<_>>();
+            write_embed_test_shard(&shard, &tensors);
+            let scan = inspect_text_encoder_weights(&shard, TextEncoderFilter::Moss)
+                .unwrap()
+                .unwrap();
+            assert_eq!(scan.streamable_embed_bytes, expected, "{name}");
+            let dir_scan = inspect_text_encoder_weights(temp.path(), TextEncoderFilter::Moss)
+                .unwrap()
+                .unwrap();
+            assert_eq!(dir_scan.kept, scan.kept);
+            assert_eq!(dir_scan.streamable_embed_bytes, 0, "{name}");
+
+            let profile = ImageComponentProfile {
+                text_encoder_bytes: scan.kept,
+                text_encoder_embed_bytes: scan.streamable_embed_bytes,
+                text_encoder_layer_bytes: scan.layer_bytes,
+                text_encoder_streamable: true,
+                transformer_bytes: 0,
+                transformer_streamable: false,
+                vae_bytes: 0,
+                aux_stage_bytes: 0,
+                vae_coresident_with_transformer: true,
+                explicit_lane_override: false,
+                explicit_lane_base: false,
+            };
+            let budget = DualGateBudget::for_host_memory(16 << 30);
+            for (working_set, force_resident, deducted) in [
+                (None, false, expected),
+                (None, true, 0),
+                (Some(0), false, 0),
+            ] {
+                let memory = staged_image_streaming_memory_with_overrides(
+                    &profile,
+                    &budget,
+                    working_set,
+                    StreamingEnvOverrides {
+                        te_embed_force_resident: force_resident,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(memory.wired, scan.kept - deducted, "{name}");
+                assert_eq!(memory.peak, memory.wired + (64 << 20), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn embed_admission_layer_streaming_uses_native_byte_lower_bound() {
+        const GIB: u64 = 1 << 30;
+        let temp = tempfile::tempdir().unwrap();
+        let shard = temp.path().join("text.safetensors");
+        let layer_end = 9 * GIB - 8192;
+        let embedding_end = 11 * GIB;
+        let header = format!(
+            r#"{{"\u006dodel.language_model.layers.0.weight":{{"dtype":"BF16","shape":[1179647,4096],"data_offsets":[0,{layer_end}]}},"model.language_model.norm.weight":{{"dtype":"BF16","shape":[4096],"data_offsets":[{layer_end},{}]}},"model.language_model.embed_tokens.weight":{{"dtype":"BF16","shape":[262144,4096],"data_offsets":[{},{embedding_end}]}}}}"#,
+            9 * GIB,
+            9 * GIB,
+        );
+        sparse_weight(&shard, 8 + header.len() as u64 + embedding_end, &header);
+        let moss = inspect_text_encoder_weights(&shard, TextEncoderFilter::Moss)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moss.streamable_embed_bytes, 0);
+        assert_eq!(moss.layer_bytes, 9 * GIB);
+
+        write_embed_test_shard(
+            &shard,
+            &[
+                (
+                    "model.layers.0.weight",
+                    "BF16",
+                    &[969900, 4096],
+                    969900 * 8192,
+                ),
+                ("model.embed_tokens.weight", "I8", &[262144, 4096], GIB),
+                ("model.embed_tokens.weight_scale", "F32", &[262144], 1 << 20),
+                ("model.embed_tokens.comfy_quant", "U8", &[64], 64),
+            ],
+        );
+        let qwen = inspect_text_encoder_weights(
+            &shard,
+            TextEncoderFilter::Qwen3 {
+                keep_layers: 35,
+                keep_final_norm: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(qwen.streamable_embed_bytes, GIB);
+        assert_eq!(qwen.layer_bytes, 969900 * 8192);
+
+        let budget = DualGateBudget::for_host_memory(16 * GIB);
+        for (moss, scan) in [(true, moss), (false, qwen)] {
+            let profile = ImageComponentProfile {
+                text_encoder_bytes: scan.kept,
+                text_encoder_embed_bytes: scan.streamable_embed_bytes,
+                text_encoder_layer_bytes: scan.layer_bytes,
+                text_encoder_streamable: true,
+                transformer_bytes: 0,
+                transformer_streamable: false,
+                vae_bytes: 0,
+                aux_stage_bytes: 0,
+                vae_coresident_with_transformer: moss,
+                explicit_lane_override: false,
+                explicit_lane_base: false,
+            };
+            let resident = staged_image_streaming_memory_with_overrides(
+                &profile,
+                &budget,
+                Some(12 * GIB),
+                StreamingEnvOverrides::default(),
+            );
+            assert_eq!(resident.wired, scan.kept - scan.streamable_embed_bytes);
+        }
+    }
+
+    #[test]
+    fn embed_admission_rejects_duplicate_keys_in_moss_headers() {
+        let temp = tempfile::tempdir().unwrap();
+        let shard = temp.path().join("text.safetensors");
+        let norm = r#""model.language_model.norm.weight":{"dtype":"BF16","shape":[2],"data_offsets":[16,20]}"#;
+        let weight = r#""model.language_model.embed_tokens.weight":{"dtype":"BF16","shape":[4,2],"data_offsets":[0,16]}"#;
+        let duplicate_dtype =
+            weight.replace(r#""dtype":"BF16""#, r#""dtype":"BF16","dtype":"BF16""#);
+        for weights in [
+            weight.to_owned(),
+            duplicate_dtype,
+            format!("{weight},{weight}"),
+        ] {
+            let header = format!("{{{weights},{norm}}}");
+            sparse_weight(&shard, 8 + header.len() as u64 + 20, &header);
+            let scan = inspect_text_encoder_weights(&shard, TextEncoderFilter::Moss).unwrap();
+            if weights == weight {
+                assert_eq!(scan.unwrap().streamable_embed_bytes, 16);
+            } else {
+                assert!(scan.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn embed_admission_rejects_ambiguous_qwen3_indexes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        write_embed_test_shard(
+            &dir.join("a.safetensors"),
+            &[("model.embed_tokens.weight", "F16", &[4, 2], 16)],
+        );
+        write_embed_test_shard(
+            &dir.join("b.safetensors"),
+            &[("model.embed_tokens.weight", "U32", &[4, 2], 32)],
+        );
+        let index = dir.join("model.safetensors.index.json");
+        let filter = TextEncoderFilter::Qwen3 {
+            keep_layers: 35,
+            keep_final_norm: false,
+        };
+        for raw in [
+            r#"{"metadata":{"weight_map":{"model.embed_tokens.weight":"b.safetensors"}},"weight_map":{"model.embed_tokens.weight":"a.safetensors"}}"#,
+            r#"{"weight_map":{"model.embed_tokens.weight":"b.safetensors","model.embed_tokens.weight":"a.safetensors"}}"#,
+            r#"{"weight_map":{"model.embed_tokens.weight":"\u0061.safetensors"}}"#,
+            r#"{"weight_map":{"model.embed_tokens.weight":"}.safetensors"}}"#,
+        ] {
+            fs::write(&index, raw).unwrap();
+            assert!(
+                inspect_text_encoder_weights(dir, filter).unwrap().is_none(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn embed_admission_anima_preserves_encoder_disk_total() {
+        const EMBED: &str = "model.embed_tokens.weight";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dit = root.join("transformer.safetensors");
+        let te = root.join("text_encoder");
+        let shard = te.join("model.safetensors");
+        let index = te.join("model.safetensors.index.json");
+        let vae = root.join("vae.safetensors");
+        let tokenizer = root.join("tokenizer.json");
+        let t5_tokenizer = root.join("t5_tokenizer.json");
+        sparse_weight(&dit, 128, r#"{"net.llm_adapter.weight": {}}"#);
+        sparse_weight(&vae, 128, "{}");
+        fs::write(&tokenizer, "{}").unwrap();
+        fs::write(&t5_tokenizer, "{}").unwrap();
+        write_embed_test_shard(
+            &shard,
+            &[
+                (EMBED, "F16", &[16, 64], 2048),
+                ("model.layers.35.weight", "BF16", &[16384, 4096], 128 << 20),
+            ],
+        );
+        let bytes = fs::metadata(&shard).unwrap().len();
+        for path in [&shard, &te] {
+            let entry = ModelEntryConfig {
+                path: Some(dit.clone()),
+                text_encoder: Some(path.clone()),
+                vae: Some(vae.clone()),
+                tokenizer: Some(tokenizer.clone()),
+                t5_tokenizer: Some(t5_tokenizer.clone()),
+                ..Default::default()
+            };
+            let spec = ModelSpec::from_config_entry("anima", &entry, &Config::default()).unwrap();
+            let profile = spec.image_profile.unwrap();
+            assert_eq!(profile.text_encoder_bytes, bytes);
+            assert_eq!(profile.text_encoder_embed_bytes, 2048);
+            assert!(!profile.text_encoder_streamable);
+            let budget = DualGateBudget::for_host_memory(16 << 30);
+            let memory = staged_image_streaming_memory_with_overrides(
+                &profile,
+                &budget,
+                None,
+                StreamingEnvOverrides::default(),
+            );
+            assert_eq!(memory.wired, bytes - 2048);
+        }
+
+        for (index_contents, expected) in [
+            (
+                r#"{"weight_map":{"model.embed_tokens.weight":"model.safetensors"}}"#,
+                2048,
+            ),
+            (
+                r#"{"weight_map":{"model.embed_tokens.weight":"../model.safetensors"}}"#,
+                0,
+            ),
+            (
+                r#"{"weight_map":{"model.embed_tokens.weight":"missing.safetensors"}}"#,
+                0,
+            ),
+            (
+                r#"{"weight_map":{"model.layers.35.weight":"model.safetensors"}}"#,
+                0,
+            ),
+            ("{", 0),
+        ] {
+            fs::write(&index, index_contents).unwrap();
+            assert_eq!(inspect_anima_streamable_embed_bytes(&te).unwrap(), expected);
+        }
+        fs::remove_file(index).unwrap();
+        fs::write(te.join("model.gguf"), "GGUF").unwrap();
+        assert_eq!(inspect_anima_streamable_embed_bytes(&te).unwrap(), 0);
+        fs::remove_file(te.join("model.gguf")).unwrap();
+        fs::write(te.join("broken.safetensors"), "bad").unwrap();
+        assert_eq!(inspect_anima_streamable_embed_bytes(&te).unwrap(), 0);
+    }
+
     #[test]
     fn h3_and_krea2_streaming_envelopes_unlock_16g_and_32g() {
         const GIB: u64 = 1 << 30;
@@ -2459,6 +3329,8 @@ mod tests {
         oversized_vae_spec.family = "h3-image".into();
         oversized_vae_spec.image_profile = Some(ImageComponentProfile {
             text_encoder_bytes: 8 * GIB,
+            text_encoder_embed_bytes: 0,
+            text_encoder_layer_bytes: 8 * GIB,
             text_encoder_streamable: true,
             transformer_bytes: 12 * GIB,
             transformer_streamable: true,

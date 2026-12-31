@@ -7482,6 +7482,127 @@ mod tests {
     }
 
     #[test]
+    fn embed_admission_keeps_idle_text_resident_when_image_embed_streams() {
+        use crate::registry::{
+            StreamingEnvOverrides, staged_image_streaming_memory_with_overrides,
+        };
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("moss");
+        let encoder = root.join("text_encoder/model.safetensors");
+        let embed_end = 2 * GIB;
+        let encoder_end = 8 * GIB;
+        let norm_start = encoder_end - 8192;
+        let header = format!(
+            r#"{{"model.language_model.embed_tokens.weight":{{"dtype":"BF16","shape":[262144,4096],"data_offsets":[0,{embed_end}]}},"model.language_model.layers.0.weight":{{"dtype":"BF16","shape":[786431,4096],"data_offsets":[{embed_end},{norm_start}]}},"model.language_model.norm.weight":{{"dtype":"BF16","shape":[4096],"data_offsets":[{norm_start},{encoder_end}]}}}}"#
+        );
+        write_sparse_weight(&encoder, encoder_end + 8 + header.len() as u64, &header);
+        write_sparse_weight(&root.join("transformer/model.safetensors"), 4 * GIB, "{}");
+        write_sparse_weight(&root.join("vae/model.safetensors"), 512 * MIB, "{}");
+        std::fs::create_dir_all(root.join("tokenizer")).unwrap();
+        std::fs::write(root.join("tokenizer/tokenizer.json"), "{}").unwrap();
+        let config = crate::config::Config::default();
+        let image = ModelSpec::from_config_entry(
+            "moss",
+            &crate::config::ModelEntryConfig {
+                path: Some(root),
+                kind: crate::config::ModelKindConfig::MossImage,
+                text_encoder: Some(encoder),
+                ..Default::default()
+            },
+            &config,
+        )
+        .unwrap();
+        let profile = image.image_profile.unwrap();
+        assert_eq!(profile.text_encoder_bytes, 8 * GIB);
+        assert_eq!(profile.text_encoder_embed_bytes, 2 * GIB);
+
+        let text_dir = temp.path().join("text");
+        write_sparse_weight(&text_dir.join("model.safetensors"), 4 * GIB, "{}");
+        let text = ModelSpec::from_config_entry(
+            "text",
+            &crate::config::ModelEntryConfig {
+                path: Some(text_dir),
+                kind: crate::config::ModelKindConfig::Text,
+                min_residency_ms: Some(0),
+                ..Default::default()
+            },
+            &config,
+        )
+        .unwrap();
+
+        let budget = DualGateBudget::for_host_memory(16 * GIB);
+        for force_resident in [false, true] {
+            let working_set = Some(budget.metal_cap_bytes);
+            let lane_memory = staged_image_streaming_memory_with_overrides(
+                &profile,
+                &budget,
+                working_set,
+                StreamingEnvOverrides {
+                    te_embed_force_resident: force_resident,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                lane_memory.wired,
+                if force_resident { 8 * GIB } else { 6 * GIB }
+            );
+            let mut engine = AdmissionEngine::new(
+                AdmissionConfig {
+                    budget,
+                    max_queued: 8,
+                    max_queue_bytes: 4096,
+                    max_stall_ms: 60_000,
+                    native_working_set_bytes: working_set,
+                },
+                ModelRegistry::new(vec![text.clone(), image.clone()]).unwrap(),
+            )
+            .unwrap();
+            engine
+                .mark_preloaded("text", 4 * GIB, 4 * GIB, 1, 0, 0)
+                .unwrap();
+            let (_, actions) = engine
+                .enqueue(
+                    QueueRequest {
+                        model_id: "moss".into(),
+                        lane_memory,
+                        payload_bytes: 1,
+                        enqueued_at_ms: 100,
+                    },
+                    100,
+                    16 * GIB,
+                )
+                .unwrap();
+            assert!(!actions.iter().any(|a| matches!(a, Action::EvictL2 { .. })));
+            let Some(Action::StartLoad {
+                generation, op_id, ..
+            }) = actions
+                .into_iter()
+                .find(|a| matches!(a, Action::StartLoad { .. }))
+            else {
+                panic!("expected staged load");
+            };
+            let (ok, actions) =
+                engine.on_load_complete("moss", generation, op_id, 0, 0, 110, 110, 16 * GIB);
+            assert!(ok);
+            assert_eq!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, Action::EvictL2 { model_id, .. } if model_id == "text")),
+                force_resident,
+            );
+            assert_eq!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Admit(grant) if grant.model_id == "moss")),
+                !force_resident,
+            );
+        }
+    }
+
+    #[test]
     fn forced_resident_env_disables_streaming_reduction() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
@@ -7498,6 +7619,7 @@ mod tests {
             None,
             crate::registry::StreamingEnvOverrides {
                 te_force_resident: false,
+                te_embed_force_resident: false,
                 dit_force_resident: true,
             },
         );
@@ -7507,6 +7629,7 @@ mod tests {
         // Forced resident TE override disables TE streaming for 12 GiB TE on 16G.
         let te_heavy_profile = crate::registry::ImageComponentProfile {
             text_encoder_bytes: 12 * GIB,
+            text_encoder_layer_bytes: 12 * GIB,
             ..profile
         };
         let te_forced = crate::registry::staged_image_streaming_memory_with_overrides(
@@ -7515,6 +7638,7 @@ mod tests {
             None,
             crate::registry::StreamingEnvOverrides {
                 te_force_resident: true,
+                te_embed_force_resident: false,
                 dit_force_resident: false,
             },
         );
