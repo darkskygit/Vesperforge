@@ -60,6 +60,59 @@ array fixture(int rows, int k, bool weights) {
     return a;
 }
 
+void streamed_pack_parity() {
+    constexpr int n = head::kPackTileRows + 32;
+    constexpr int k = 384;
+    constexpr off_t offset = 37;
+    const auto weight = fixture(n, k, true);
+    const auto full = head::pack(weight);
+    require(full.has_value(), "fixture must pack");
+    const std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+    require(bool(file), "create packed head fixture file");
+    const int fd = fileno(file.get());
+    const auto write = [&](const array& value) {
+        require(pwrite(fd, value.data<uint16_t>(), value.nbytes(), offset) ==
+                    static_cast<ssize_t>(value.nbytes()), "write unaligned head fixture");
+    };
+    write(weight);
+    int pass1 = 0, pass2 = 0;
+    const auto check_tile = [&](int& next, int start, int rows, const uint16_t* data) {
+        require(start == next && rows == std::min(n - start, head::kPackTileRows), "tile geometry");
+        require(std::memcmp(data, weight.data<uint16_t>() + size_t(start) * k,
+                            size_t(rows) * k * sizeof(uint16_t)) == 0, "tile bytes");
+        next += rows;
+    };
+    const auto streamed = head::pack_from_fd(fd, offset, n, k, "head fixture",
+        [&](int start, int rows, const uint16_t* data) { check_tile(pass1, start, rows, data); },
+        [&](int start, int rows, const uint16_t* data) { check_tile(pass2, start, rows, data); });
+    require(streamed && pass1 == n && pass2 == n && streamed->base == full->base, "both passes and base");
+    same_bits(streamed->blocks, full->blocks, "streamed blocks");
+    same_bits(streamed->rare_at, full->rare_at, "streamed rare row offsets");
+    same_bits(streamed->rare_col, full->rare_col, "streamed rare columns");
+    same_bits(streamed->rare_bits, full->rare_bits, "streamed rare bits");
+    same_bits(streamed->params, full->params, "streamed params");
+    same_bits(head::unpack(*streamed), weight, "streamed head exact reconstruction");
+
+    for (uint16_t bits : {0x7fc0, 0x7f80, 0xff80}) {
+        require(pwrite(fd, &bits, sizeof(bits), offset + off_t(head::kPackTileRows) * k * 2) ==
+                    sizeof(bits), "write nonfinite value in tail tile");
+        require(!head::pack_from_fd(fd, offset, n, k, "nonfinite head"), "nonfinite head must fall back");
+    }
+    bool rejected = false;
+    try {
+        (void)head::pack_from_fd(fd, SIZE_MAX - weight.nbytes() + 1, n, k, "overflowing head");
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "packed head offset overflow must be rejected before reading");
+
+    const auto zeros = mx::zeros({n, k}, mx::bfloat16);
+    mx::eval(zeros);
+    write(zeros);
+    require(!head::pack_from_fd(fd, offset, n, k, "zero head"), "all-zero head must fall back");
+    std::puts("PASS streamed_pack_parity (five arrays and base bit-exact)");
+}
+
 array stock_project(const array& x, const array& weight) {
     if (auto out = stock::project(x, weight)) return *out;
     return mx::matmul(x, mx::transpose(weight));
@@ -569,6 +622,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--bench") bench();
         else if (argc == 2 && std::string_view(argv[1]) == "--bench-simt") bench_simt();
         else {
+            streamed_pack_parity();
             parity();
             non_trellis();
             text_head();

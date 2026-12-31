@@ -234,6 +234,10 @@ template <typename T>
 inline constexpr bool linear_slot = std::is_same_v<T, LinearWeight>
                                     || std::is_same_v<T, std::optional<LinearWeight>>;
 
+inline size_t lm_head_sample_size(int k) {
+    return std::min<size_t>(4 * size_t(k) * sizeof(uint16_t), 4096);
+}
+
 inline LinearWeight make_q3_draft_head(const LinearWeight& head);
 
 inline void load_lm_head(BailingModel& model, const TensorView& tensor, const TensorView* scales) {
@@ -245,12 +249,10 @@ inline void load_lm_head(BailingModel& model, const TensorView& tensor, const Te
 
     // TensorView::copy gives the head independent storage, even when the input file shares bytes.
     auto value = unpack_tensor(tensor.copy(), {model.config.vocab_size, model.config.hidden_size}, name, true);
-    // VESPERFORGE_PACKED_HEAD=0 keeps the stock Bailing vocabulary head.
-    const char* packed_head = std::getenv("VESPERFORGE_PACKED_HEAD");
-    if (!model.tie_word_embeddings && !scales && (!packed_head || std::string_view(packed_head) != "0")) {
+    if (!model.tie_word_embeddings && !scales && dsv41::packed_head::vocabulary_packing_enabled()) {
         if (auto packed = dsv41::packed_head::pack(value)) {
             const auto* bytes = value.data<uint8_t>();
-            const size_t sample_size = std::min<size_t>(4 * size_t(packed->k) * sizeof(uint16_t), 4096);
+            const size_t sample_size = lm_head_sample_size(packed->k);
             std::vector<uint8_t> sample(bytes, bytes + sample_size);
             if (model.build_q3_draft_head && model.mtp) {
                 model.draft_lm_head = make_q3_draft_head(LinearWeight::make_dense(value));
@@ -322,33 +324,99 @@ inline void load_expert_bank(BailingModel& model, int layer, int projection, int
     throw std::invalid_argument("invalid Bailing expert bank layout");
 }
 
-inline LinearWeight make_q3_draft_head(const LinearWeight& head) {
-    constexpr int group = 64;
-    constexpr int bits = 3;
-    const int rows = head.out_dim;
-    const int cols = head.in_dim;
-    const auto allocate = [rows](int width, mx::Dtype dtype) {
-        return Array(mx::allocator::malloc(size_t(rows) * width * dtype.size()), {rows, width}, dtype);
-    };
-    auto weight = allocate(cols / 32 * bits, mx::uint32);
-    auto scales = allocate(cols / group, mx::bfloat16);
-    auto biases = allocate(cols / group, mx::bfloat16);
-    // Quantize whole rows in tiles to bound scratch while keeping the full vocabulary.
-    const int tile = std::max(1, (2 * 1024 * 1024) / cols);
-    for (int row = 0; row < rows;) {
-        const int end = row + std::min(tile, rows - row);
-        auto src = mx::slice(head.weight, {row, 0}, {end, cols});
-        auto packed = mx::quantize(src, group, bits, "affine");
-        mx::eval(packed);
-        mx::synchronize();
-        for (auto [dst, index] : {std::pair{&weight, 0}, {&scales, 1}, {&biases, 2}}) {
-            const size_t row_bytes = size_t(dst->shape(1)) * dst->dtype().size();
-            std::memcpy(dst->data<uint8_t>() + size_t(row) * row_bytes,
-                        packed[index].data<uint8_t>(), packed[index].nbytes());
-        }
-        row = end;
+struct Q3DraftBuilder {
+    static constexpr int group = 64, bits = 3;
+    Array weight;
+    Array scales;
+    Array biases;
+    int tile;
+
+    static Q3DraftBuilder init(int rows, int k) {
+        const auto allocate = [rows](int width, mx::Dtype dtype) {
+            return Array(mx::allocator::malloc(size_t(rows) * width * dtype.size()), {rows, width}, dtype);
+        };
+        return {allocate(k / 32 * bits, mx::uint32), allocate(k / group, mx::bfloat16),
+                allocate(k / group, mx::bfloat16), std::max(1, (2 * 1024 * 1024) / k)};
     }
-    return LinearWeight::make_affine(weight, scales, biases, bits, group);
+
+    template <class RowSlice>
+    void push_rows(int start, int rows, RowSlice slice) {
+        // Each affine group is within one row, so an I/O tile may split a quantize tile.
+        for (int row = start; row < start + rows;) {
+            const int end = row + std::min(tile - row % tile, start + rows - row);
+            auto packed = mx::quantize(Array(slice(row, end)), group, bits, "affine");
+            mx::eval(packed);
+            mx::synchronize();
+            for (auto [dst, index] : {std::pair{&weight, 0}, {&scales, 1}, {&biases, 2}}) {
+                const size_t row_bytes = size_t(dst->shape(1)) * dst->dtype().size();
+                std::memcpy(dst->data<uint8_t>() + size_t(row) * row_bytes,
+                            packed[index].data<uint8_t>(), packed[index].nbytes());
+            }
+            row = end;
+        }
+    }
+
+    LinearWeight finish() const { return LinearWeight::make_affine(weight, scales, biases, bits, group); }
+};
+
+inline LinearWeight make_q3_draft_head(const LinearWeight& head) {
+    auto draft = Q3DraftBuilder::init(head.out_dim, head.in_dim);
+    draft.push_rows(0, head.out_dim, [&](int row, int end) {
+        return mx::slice(head.weight, {row, 0}, {end, head.in_dim});
+    });
+    return draft.finish();
+}
+
+inline bool try_load_packed_lm_head(BailingModel& model, int fd, uint64_t byte_offset) {
+    namespace head = dsv41::packed_head;
+    const auto* stock = std::get_if<LinearWeight>(&model.lm_head);
+    if (model.weights_finished || !stock || stock->weight.ndim() != 0) {
+        throw std::invalid_argument("Bailing model cannot accept another lm_head.weight");
+    }
+    const auto [n, k] = std::pair{model.config.vocab_size, model.config.hidden_size};
+    if (model.tie_word_embeddings || !head::vocabulary_packing_enabled() ||
+        !head::enabled() || !head::eligible_geometry(n, k)) return false;
+    const bool build_draft = model.build_q3_draft_head && model.mtp;
+    std::vector<uint8_t> sample;
+    std::optional<Q3DraftBuilder> draft;
+    auto packed = head::pack_from_fd(fd, byte_offset, n, k, "lm_head.weight",
+        [&](int start, int, const uint16_t* tile) {
+            if (start == 0) {
+                const auto* bytes = reinterpret_cast<const uint8_t*>(tile);
+                sample.assign(bytes, bytes + lm_head_sample_size(k));
+            }
+        },
+        [&](int start, int rows, const uint16_t* tile) {
+            if (!build_draft) return;
+            if (!draft) draft.emplace(Q3DraftBuilder::init(n, k));
+            draft->push_rows(start, rows, [&](int row, int end) {
+                return mx::view(Array(tile + size_t(row - start) * k, {end - row, k}, mx::uint16),
+                                mx::bfloat16);
+            });
+            mx::clear_cache();
+        });
+    if (packed) {
+        if (draft) model.draft_lm_head = draft->finish();
+        model.lm_head = PackedLmHead{std::move(*packed), std::move(sample)};
+        return true;
+    }
+
+    // Admission already accounts for the resident dense head and bounded read scratch.
+    draft.reset();
+    mx::clear_cache();
+    const size_t row_bytes = size_t(k) * sizeof(uint16_t);
+    if (byte_offset > SIZE_MAX - size_t(n) * row_bytes) {
+        throw std::invalid_argument("Bailing head offset overflow");
+    }
+    PinnedFdReader reader(fd, "lm_head.weight", /*force_nocache=*/true);
+    Array dense(mx::allocator::malloc(size_t(n) * row_bytes), {n, k}, mx::bfloat16);
+    auto* dest = reinterpret_cast<char*>(dense.data<uint16_t>());
+    for (int row = 0; row < n; row += head::kPackTileRows) {
+        const size_t start = size_t(row) * row_bytes;
+        reader.read(dest + start, std::min(head::kPackTileRows, n - row) * row_bytes, byte_offset + start);
+    }
+    model.lm_head = LinearWeight::make_dense(std::move(dense));
+    return true;
 }
 
 inline void finish_weights(BailingModel& model, int shared_size) {

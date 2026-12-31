@@ -2886,6 +2886,9 @@ void test_bailing_fused_ops_parity() {
         Array moe_ref = moe_weighted_sum_add(r_d, r_w, s_d);
         mx::eval({h_ref, n_ref, sw_ref, moe_ref});
 
+        // Drop cached buffers from earlier tests before seeding the poisoned pool.
+        mx::synchronize();
+        mx::clear_cache();
         std::set<const void*> poisoned;
         {
             std::vector<Array> trash;
@@ -3168,6 +3171,116 @@ void test_packed_lm_head() {
     check(bits_equal(head_project(good, packed.lm_head, true), head_project(good, cpu.lm_head, true)),
           "packed head CPU fallback matches stock CPU projection");
     std::cout << "PASS test_packed_lm_head\n";
+}
+
+void test_streamed_packed_lm_head() {
+    if (mx::default_device() != mx::Device::gpu) return;
+    ScopedEnv pack("VESPERFORGE_PACKED_HEAD");
+    ScopedEnv shared("VESPERFORGE_DSV41_PACKED_HEAD");
+    pack.set("1");
+    shared.set("1");
+
+    auto cfg = BailingV3Config::mini_air();
+    cfg.vocab_size = 8224;
+    cfg.hidden_size = 384;
+    const int32_t dims[]{cfg.vocab_size, cfg.hidden_size};
+    std::vector<uint16_t> weights(size_t(dims[0]) * dims[1]);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = uint16_t(0x3e00u | (i % 127) | (i % 3 == 0 ? 0x8000u : 0u));
+    }
+    weights[129] = 1;
+    const std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+    check(bool(file), "create Bailing head fixture file");
+    constexpr off_t offset = 37;
+    const int fd = fileno(file.get());
+    const auto bytes = weights.size() * sizeof(uint16_t);
+    check(pwrite(fd, weights.data(), bytes, offset) == static_cast<ssize_t>(bytes), "write Bailing head");
+
+    auto fixture = build_synth_model(cfg, 20619, false);
+    fixture.lm_head = LinearWeight{};
+    fixture.build_q3_draft_head = true;
+    auto streamed = fixture;
+    auto stock = fixture;
+    pack.set("0");
+    check(!try_load_packed_lm_head(stock, fd, offset), "Bailing control disables streamed packing");
+    const TensorView view{weights.data(), bytes, dims, 2, 0};
+    load_tensor(stock, -1, 0, "lm_head.weight", view, nullptr);
+    finish_weights(stock, cfg.moe_inter_size);
+    pack.set("1");
+    check(try_load_packed_lm_head(streamed, fd, offset), "Bailing stream must pack head");
+    finish_weights(streamed, cfg.moe_inter_size);
+    check(streamed.draft_lm_head && stock.draft_lm_head &&
+          bits_equal(streamed.draft_lm_head->weight, stock.draft_lm_head->weight) &&
+          bits_equal(streamed.draft_lm_head->scales, stock.draft_lm_head->scales) &&
+          bits_equal(streamed.draft_lm_head->biases, stock.draft_lm_head->biases),
+          "streamed Q3 must match stock across both I/O and quantize tile boundaries");
+    check(compute_identity(streamed, LatentKvMode::bf16).weight_digest ==
+          compute_identity(stock, LatentKvMode::bf16).weight_digest, "streamed head snapshot digest");
+
+    BailingSession live(cfg), control(cfg);
+    live.mtp_enabled = control.mtp_enabled = true;
+    const int32_t prompt[]{1, 7, 19, 33, 51};
+    check(bits_equal(forward_prefill(streamed, live, prompt), forward_prefill(stock, control, prompt)),
+          "streamed Bailing prefill logits");
+    const int32_t next[]{42};
+    std::vector<BailingSession*> live_lanes{&live}, control_lanes{&control};
+    check(bits_equal(forward_decode_batch(streamed, live_lanes, next),
+                     forward_decode_batch(stock, control_lanes, next)), "streamed Bailing decode logits");
+    const auto draft_logits = [&](const BailingModel& model, const BailingSession& session) {
+        const auto& mtp = *model.mtp;
+        auto kv = session.mla_kv(cfg.num_hidden_layers);
+        const int pos = session.position() - 1;
+        if (kv.length() > pos) kv.truncate(pos);
+        const auto x = mtp_embed_fuse(model.embedding_table(), next[0], session.last_hidden(), mtp, cfg);
+        const auto u = rms_norm(x, mtp.input_layernorm, cfg.rms_norm_eps);
+        const auto attn = mla_layer_forward(u, mtp.mla, kv, pos, cfg, true);
+        const auto [h, v] = residual_rms_norm(x, attn, mtp.post_attention_layernorm, cfg.rms_norm_eps);
+        const auto ff = moe_layer_forward(v, mtp.moe, cfg, cfg.num_hidden_layers, true);
+        const auto normed = residual_rms_norm(h, ff, mtp.final_layernorm, cfg.rms_norm_eps).second;
+        return draft_head_project(normed, model.lm_head, model.draft_lm_head);
+    };
+    check(bits_equal(draft_logits(streamed, live), draft_logits(stock, control)), "streamed Bailing MTP logits");
+    const auto draft = forward_mtp_draft(streamed, live, live.last_hidden(), next[0], live.position() - 1);
+    const auto ref = forward_mtp_draft(stock, control, control.last_hidden(), next[0], control.position() - 1);
+    check(draft.draft_token == ref.draft_token, "streamed Bailing MTP token");
+
+    const auto untouched = [](const BailingModel& model) {
+        const auto* head = std::get_if<LinearWeight>(&model.lm_head);
+        return head && head->weight.ndim() == 0 && !model.draft_lm_head;
+    };
+    shared.set("0");
+    check(!try_load_packed_lm_head(fixture, fd, offset) && untouched(fixture), "shared control falls back");
+    shared.set("1");
+    fixture.tie_word_embeddings = true;
+    check(!try_load_packed_lm_head(fixture, fd, offset) && untouched(fixture), "tied head falls back");
+    fixture.tie_word_embeddings = false;
+    const auto dense_fallback = [&](const std::vector<uint16_t>& expected, const char* label) {
+        auto model = fixture;
+        check(pwrite(fd, expected.data(), bytes, offset) == static_cast<ssize_t>(bytes), label);
+        check(try_load_packed_lm_head(model, fd, offset), label);
+        const auto* dense = std::get_if<LinearWeight>(&model.lm_head);
+        check(dense && dense->weight.dtype() == mx::bfloat16 &&
+              dense->weight.shape() == mx::Shape{dims[0], dims[1]} &&
+              std::memcmp(dense->weight.data<uint16_t>(), expected.data(), bytes) == 0 &&
+              !model.draft_lm_head, label);
+        finish_weights(model, cfg.moe_inter_size);
+        check(model.draft_lm_head.has_value(), "finish builds the draft from the dense head");
+    };
+    dense_fallback(std::vector<uint16_t>(weights.size(), 0), "zero head streams directly into dense storage");
+    // A complete first tile produces Q3 rows before the second tile exceeds the rare limit.
+    const auto later = size_t(dsv41::packed_head::kPackTileRows) * cfg.hidden_size;
+    std::fill_n(weights.begin() + later, weights.size() / 1000 + 1, 0);
+    dense_fallback(weights, "rare limit discards partial draft and streams exact dense weights");
+    weights[later] = 0x7fc0;
+    dense_fallback(weights, "nonfinite head streams its original BF16 bits");
+    bool rejected = false;
+    try {
+        try_load_packed_lm_head(stock, fd, offset);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "finished Bailing model rejects another head");
+    std::puts("PASS test_streamed_packed_lm_head (snapshot, Q3, prefill, decode and MTP bit-exact)");
 }
 
 void test_fp8_shared_swiglu() {
@@ -7604,6 +7717,7 @@ int main(int argc, char** argv) {
     test_mtp_logit_readout();
     test_q3_draft_head();
     test_packed_lm_head();
+    test_streamed_packed_lm_head();
     test_streamed_embedding_identity_and_bounds();
     test_kda_c16_wy_and_rs_replay();
     test_mla_yarn_and_absorbed_prefill();

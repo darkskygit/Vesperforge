@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal_kernel.hpp"
+#include "pinned_fd_reader.hpp"
 
 #include <mlx/mlx.h>
 
@@ -50,39 +51,48 @@ inline size_t block_for(int row, int col, int k) {
     return (size_t(row / 32) * (k / 128) + col / 128) * 6144;
 }
 
-inline std::optional<PackedHead> pack(const Array& weight) {
-    if (!enabled() || mx::default_device() != mx::Device::gpu ||
-        weight.ndim() != 2 || weight.dtype() != mx::bfloat16 ||
-        !weight.flags().row_contiguous || weight.shape(0) < 32 ||
-        weight.shape(0) % 32 != 0 || weight.shape(1) < 128 ||
-        weight.shape(1) % 128 != 0 || weight.shape(1) > UINT16_MAX ||
-        weight.size() > UINT32_MAX) {
-        return std::nullopt;
-    }
-    mx::eval(weight);
-    const int n = weight.shape(0);
-    const int k = weight.shape(1);
-    const auto* bits = weight.data<uint16_t>();
-    int max_exp = 0;
-    for (size_t i = 0; i < weight.size(); ++i) {
+inline bool eligible_geometry(int n, int k) {
+    return n >= 32 && n % 32 == 0 && k >= 128 && k % 128 == 0 &&
+        k <= UINT16_MAX && size_t(n) * k <= UINT32_MAX;
+}
+
+// VESPERFORGE_PACKED_HEAD=0 keeps the ERNIE and Bailing heads in their original format.
+inline bool vocabulary_packing_enabled() {
+    const char* env = std::getenv("VESPERFORGE_PACKED_HEAD");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline bool scan_max_exponent(const uint16_t* bits, size_t count, int& max_exp) {
+    for (size_t i = 0; i < count; ++i) {
         const int exp = (bits[i] >> 7) & 255;
-        if (exp == 255) return std::nullopt;
+        if (exp == 255) return false;
         max_exp = std::max(max_exp, exp);
     }
-    if (max_exp == 0) return std::nullopt;
-    const auto base = static_cast<uint16_t>(std::max(max_exp - 15, 0) << 7);
-    Array blocks(mx::allocator::malloc(weight.size() * 3 / 2),
-                 {n / 32, k / 128, 6144}, mx::uint8);
-    auto* packed = blocks.data<uint8_t>();
+    return true;
+}
+
+struct PackStorage {
+    int n;
+    int k;
+    uint16_t base;
+    Array blocks;
     std::vector<uint32_t> at;
     std::vector<uint16_t> columns;
     std::vector<uint16_t> rare;
-    at.reserve(size_t(n) + 1);
-    const size_t rare_limit = weight.size() / 1000;
-    for (int chunk = 0; chunk < n; chunk += 8192) {
-        for (int row = chunk; row < std::min(chunk + 8192, n); ++row) {
+
+    PackStorage(int n, int k, int max_exp)
+        : n(n), k(k), base(static_cast<uint16_t>(std::max(max_exp - 15, 0) << 7)),
+          blocks(mx::allocator::malloc(size_t(n) * k * 3 / 2),
+                 {n / 32, k / 128, 6144}, mx::uint8) {
+        at.reserve(size_t(n) + 1);
+    }
+
+    bool pack_rows_into(const uint16_t* bits, int start, int rows) {
+        const size_t rare_limit = size_t(n) * k / 1000;
+        auto* packed = blocks.data<uint8_t>();
+        for (int row = start; row < start + rows; ++row) {
             at.push_back(static_cast<uint32_t>(rare.size()));
-            const auto* source = bits + size_t(row) * k;
+            const auto* source = bits + size_t(row - start) * k;
             for (int first = 0; first < k; first += 128) {
                 auto* block = packed + block_for(row, first, k);
                 auto* high = block + (row % 32) * 128;
@@ -94,7 +104,7 @@ inline std::optional<PackedHead> pack(const Array& weight) {
                         const int magnitude = (original & 0x7fff) - base;
                         int code = magnitude | ((original & 0x8000) >> 4);
                         if (magnitude < 0 || code == 0) {
-                            if (rare.size() == rare_limit) return std::nullopt;
+                            if (rare.size() == rare_limit) return false;
                             columns.push_back(static_cast<uint16_t>(first + col + j));
                             rare.push_back(original);
                             code = 0;
@@ -106,7 +116,13 @@ inline std::optional<PackedHead> pack(const Array& weight) {
                 }
             }
         }
+        return true;
     }
+
+    PackedHead finish();
+};
+
+inline PackedHead PackStorage::finish() {
     at.push_back(static_cast<uint32_t>(rare.size()));
     columns.resize(std::max<size_t>(columns.size(), 8));
     rare.resize(std::max<size_t>(rare.size(), 8));
@@ -118,6 +134,66 @@ inline std::optional<PackedHead> pack(const Array& weight) {
                       make(rare, mx::uint16), make(params, mx::uint32), n, k, base};
     mx::eval(result.blocks, result.rare_at, result.rare_col, result.rare_bits, result.params);
     return result;
+}
+
+inline std::optional<PackedHead> pack(const Array& weight) {
+    if (!enabled() || mx::default_device() != mx::Device::gpu ||
+        weight.ndim() != 2 || weight.dtype() != mx::bfloat16 ||
+        !weight.flags().row_contiguous || !eligible_geometry(weight.shape(0), weight.shape(1))) {
+        return std::nullopt;
+    }
+    mx::eval(weight);
+    const auto* bits = weight.data<uint16_t>();
+    int max_exp = 0;
+    if (!scan_max_exponent(bits, weight.size(), max_exp) || max_exp == 0) return std::nullopt;
+    PackStorage packed(weight.shape(0), weight.shape(1), max_exp);
+    if (!packed.pack_rows_into(bits, 0, packed.n)) return std::nullopt;
+    return packed.finish();
+}
+
+inline constexpr int kPackTileRows = 4096;
+using IgnorePackTile = decltype([](int, int, const uint16_t*) {});
+
+template <class Pass1 = IgnorePackTile, class Pass2 = IgnorePackTile>
+std::optional<PackedHead> pack_from_reader(mx::io::Reader& reader, size_t byte_offset, int n, int k,
+                                          Pass1 on_pass1 = {}, Pass2 on_pass2 = {}) {
+    if (!enabled() || mx::default_device() != mx::Device::gpu || !eligible_geometry(n, k)) {
+        return std::nullopt;
+    }
+    if (byte_offset > SIZE_MAX - size_t(n) * k * sizeof(uint16_t)) {
+        throw std::invalid_argument("packed head offset overflow");
+    }
+    std::vector<uint16_t> tile(size_t(std::min(kPackTileRows, n)) * k);
+    const auto read = [&](int start) {
+        const int rows = std::min(kPackTileRows, n - start);
+        reader.read(reinterpret_cast<char*>(tile.data()), size_t(rows) * k * sizeof(uint16_t),
+                    byte_offset + size_t(start) * k * sizeof(uint16_t));
+        return rows;
+    };
+    int max_exp = 0;
+    for (int start = 0; start < n; start += kPackTileRows) {
+        const int rows = read(start);
+        if (!scan_max_exponent(tile.data(), size_t(rows) * k, max_exp)) return std::nullopt;
+        on_pass1(start, rows, tile.data());
+    }
+    if (max_exp == 0) return std::nullopt;
+    PackStorage packed(n, k, max_exp);
+    for (int start = 0; start < n; start += kPackTileRows) {
+        const int rows = read(start);
+        if (!packed.pack_rows_into(tile.data(), start, rows)) return std::nullopt;
+        on_pass2(start, rows, tile.data());
+    }
+    return packed.finish();
+}
+
+template <class Pass1 = IgnorePackTile, class Pass2 = IgnorePackTile>
+std::optional<PackedHead> pack_from_fd(int fd, uint64_t byte_offset, int n, int k, std::string label,
+                                      Pass1 on_pass1 = {}, Pass2 on_pass2 = {}) {
+    if (!enabled() || mx::default_device() != mx::Device::gpu || !eligible_geometry(n, k)) {
+        return std::nullopt;
+    }
+    PinnedFdReader reader(fd, std::move(label), /*force_nocache=*/true);
+    return pack_from_reader(reader, byte_offset, n, k, std::move(on_pass1), std::move(on_pass2));
 }
 
 inline Array unpack(const PackedHead& packed) {

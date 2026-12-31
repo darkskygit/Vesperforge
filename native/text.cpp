@@ -8972,6 +8972,14 @@ static vf::Model& ernie55_loading_model(void* handle) {
     return model;
 }
 
+extern "C" int vf_ernie55_load_packed_lm_head(void* handle, int fd, uint64_t byte_offset,
+                                            bool* packed, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!packed) throw std::invalid_argument("missing ERNIE 5.5 packed head result");
+        *packed = ernie55_loading_model(handle).ernie55->try_load_packed_lm_head(fd, byte_offset);
+    });
+}
+
 extern "C" int vf_ernie55_load_tensor(void* handle, const char* name,
                                       const vf::bailing::TensorView* tensor,
                                       char* error, size_t capacity) noexcept {
@@ -9123,6 +9131,18 @@ int vf_bailing_model_new(const vf::bailing::NativeConfig* config, uint32_t kv_mo
             });
         }
         *output = model.release();
+    });
+}
+
+extern "C" int vf_bailing_load_packed_lm_head(void* handle, int fd, uint64_t byte_offset,
+                                            bool* loaded, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !loaded) throw std::invalid_argument("invalid Bailing packed head arguments");
+        auto& model = *static_cast<vf::Model*>(handle);
+        if (!model.bailing || model.bailing_finished) {
+            throw std::invalid_argument("Bailing model cannot accept more weights");
+        }
+        *loaded = vf::bailing::try_load_packed_lm_head(*model.bailing, fd, byte_offset);
     });
 }
 

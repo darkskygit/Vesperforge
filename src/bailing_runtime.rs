@@ -167,6 +167,11 @@ impl<'a> TensorView<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LM_HEAD_HOST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct HostTensor {
     data: Vec<u8>,
     shape: Vec<i32>,
@@ -175,6 +180,10 @@ struct HostTensor {
 
 impl HostTensor {
     fn read(tensor: &BailingTensor, file: &mut ShardReader) -> Result<Self, String> {
+        #[cfg(test)]
+        if tensor.name.rsplit('.').nth(1) == Some("lm_head") && tensor.name.ends_with(".weight") {
+            LM_HEAD_HOST_READS.set(LM_HEAD_HOST_READS.get() + 1);
+        }
         let dtype = match tensor.dtype.as_str() {
             "BF16" => 0,
             "F32" => 1,
@@ -232,6 +241,7 @@ fn projection_id(projection: ExpertProjection) -> i32 {
 async fn load_weights(
     handle: *mut c_void, manifest: &BailingManifest, source: &PinnedSource, streamed: bool,
 ) -> Result<(), String> {
+    let packed_head = manifest.lm_head_packed_eligible();
     let paired_scales: std::collections::BTreeSet<_> = manifest
         .tensors
         .iter()
@@ -321,6 +331,20 @@ async fn load_weights(
                 .map_err(|e| format!("{key}: {e}"))?;
                 record_loaded_bytes((value.data.len() + scales.data.len() + biases.data.len()) as u64);
                 continue;
+            }
+            if packed_head && layer == -1 && name == "lm_head.weight" {
+                let mut loaded = false;
+                let result = native_call(|err, cap| unsafe {
+                    vf_bailing_load_packed_lm_head(
+                        handle, file.as_raw_fd(), tensor.range.start, &mut loaded, err, cap,
+                    )
+                });
+                file.verify_unchanged()?;
+                result.map_err(|err| format!("{key}: {err}"))?;
+                if loaded {
+                    record_loaded_bytes(tensor.bytes());
+                    continue;
+                }
             }
             let value = read(tensor, &mut file)?;
             let scale = fp8_scale_name(&manifest.tensors, key)
@@ -647,6 +671,9 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_bailing_load_packed_lm_head(
+        model: *mut c_void, fd: i32, offset: u64, loaded: *mut bool, err: *mut c_char, cap: usize,
+    ) -> i32;
     fn vf_bailing_load_tensor(
         model: *mut c_void,
         layer: i32,
@@ -711,6 +738,72 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_loader_stream_packs_bailing_head_with_q3() {
+        const CONTROL: &str = "VESPERFORGE_PACKED_HEAD";
+        const CHILD: &str = "VF_TEST_BAILING_PACKED_CHECKPOINT";
+        const N: usize = 32;
+        const K: usize = 128;
+        if std::env::var_os(CHILD).is_none() {
+            let bytes = |mode, input| {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "text::bailing_runtime::tests::checkpoint_loader_stream_packs_bailing_head_with_q3", "--nocapture"])
+                    .envs([(CONTROL, mode), ("VESPERFORGE_DSV41_PACKED_HEAD", "1"), (CHILD, input)])
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+                stdout.lines().find_map(|line| line.strip_prefix("weight bytes = "))
+                    .unwrap().parse::<u64>().unwrap()
+            };
+            let sample = (4 * K * 2).min(4096);
+            let packed = N * K * 3 / 2 + (N + 1) * 4 + 2 * 8 * 2 + 8 * 4 + sample;
+            assert_eq!(bytes("0", "packable") - bytes("1", "packable"), (N * K * 2 - packed) as u64);
+            for input in ["zero", "rare", "nan", "inf"] {
+                assert_eq!(bytes("0", input), bytes("1", input), "dense fallback for {input}");
+            }
+            return;
+        }
+
+        use std::os::unix::fs::FileExt;
+        let fixture = super::super::bailing_fixture::session_fixture("packed-checkpoint", true, false);
+        let manifest = BailingManifest::inspect(fixture.root(), true).unwrap();
+        let head = &manifest.tensors["lm_head.weight"];
+        assert_eq!(head.shape, [N, K]);
+        let input = std::env::var(CHILD).unwrap();
+        let mut data: Vec<_> = (0..N * K).flat_map(|i| (0x3e00 | (i % 127) as u16).to_le_bytes()).collect();
+        match input.as_str() {
+            "packable" => {}
+            "zero" => data.fill(0),
+            "rare" => data[..2 * (N * K / 1000 + 1)].fill(0),
+            "nan" => data[..2].copy_from_slice(&0x7fc0u16.to_le_bytes()),
+            "inf" => data[..2].copy_from_slice(&0x7f80u16.to_le_bytes()),
+            _ => panic!("unknown test input {input}"),
+        }
+        std::fs::File::options().write(true).open(&head.path).unwrap()
+            .write_all_at(&data, head.range.start).unwrap();
+        let manifest = BailingManifest::inspect(fixture.root(), true).unwrap();
+        assert!(manifest.has_mtp_weights());
+        let mut config = NativeConfig::new(&manifest.config).unwrap();
+        config.q3_draft_head = 1;
+        let source = PinnedSource::open(fixture.root()).unwrap();
+        manifest.verify_source(&source).unwrap();
+
+        struct Model(*mut c_void);
+        impl Drop for Model {
+            fn drop(&mut self) {
+                unsafe { vf_text_model_free(self.0) };
+            }
+        }
+        let mut model = Model(std::ptr::null_mut());
+        native_call(|err, cap| unsafe { vf_bailing_model_new(&config, 0, &mut model.0, err, cap) }).unwrap();
+        LM_HEAD_HOST_READS.set(0);
+        finish_steps(load_weights(model.0, &manifest, &source, false)).unwrap();
+        assert_eq!(LM_HEAD_HOST_READS.get(), usize::from(std::env::var(CONTROL).unwrap() == "0"));
+        println!("weight bytes = {}", unsafe { vf_text_model_weight_bytes(model.0) });
+    }
 
     #[test]
     fn bailing_native_config_error_names_mismatched_field_and_values() {

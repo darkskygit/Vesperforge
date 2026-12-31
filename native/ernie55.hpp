@@ -27,6 +27,7 @@ struct Ernie55BlockWeights {
 
 struct Ernie55Model {
     explicit Ernie55Model(Ernie55Config config, bool with_dspark = false);
+    bool try_load_packed_lm_head(int fd, uint64_t byte_offset);
     void load_tensor(std::string name, Array tensor);
     void load_expert_bank(int layer, int projection, const Array& packed, const Array& scales,
                           bool draft = false);
@@ -46,6 +47,7 @@ struct Ernie55Model {
     std::optional<Ernie55DsparkWeights> dspark;
 
 private:
+    void check_lm_head_unloaded() const;
     std::map<std::string, Array, std::less<>> tensors_;
     size_t loaded_bytes_ = 0;
 };

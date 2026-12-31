@@ -13,6 +13,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -83,7 +84,8 @@ Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100, int n
 }
 
 Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100, int num_layers = 4,
-                     bool packable_head = false, bool tied_head = false, int compress_ratio = 128) {
+                     bool packable_head = false, bool tied_head = false, int compress_ratio = 128,
+                     bool stream_head = false) {
     auto config = fixture_config(with_dspark, max_pos, num_layers, compress_ratio);
     if (packable_head) config.hidden_size = 128;
     config.tie_word_embeddings = tied_head;
@@ -115,7 +117,27 @@ Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100, int num_layer
             bits[i] = static_cast<uint16_t>(0x3d00 + rng() % 1024);
         }
         bits[13] = 0x8000;
-        model.load_tensor("lm_head.weight", std::move(head));
+        if (stream_head) {
+            const std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+            check(bool(file), "create ERNIE head fixture file");
+            const int fd = fileno(file.get());
+            constexpr off_t offset = 37;
+            check(pwrite(fd, bits, head.nbytes(), offset) == static_cast<ssize_t>(head.nbytes()),
+                  "write ERNIE head fixture");
+            const auto before = model.weight_bytes();
+            check(model.try_load_packed_lm_head(fd, offset), "ERNIE load from fd must pack");
+            const auto& packed = std::get<vf::dsv41::packed_head::PackedHead>(model.lm_head);
+            check(model.weight_bytes() - before == packed.nbytes(), "ERNIE count actual packed bytes");
+            bool duplicate = false;
+            try {
+                model.try_load_packed_lm_head(fd, offset);
+            } catch (const std::invalid_argument&) {
+                duplicate = true;
+            }
+            check(duplicate, "ERNIE fd loader rejects duplicate head");
+        } else {
+            model.load_tensor("lm_head.weight", std::move(head));
+        }
     } else {
         load("lm_head.weight", {cfg.vocab_size, d});
     }
@@ -298,6 +320,33 @@ void test_packed_head() {
               std::get<LinearWeight>(stock.lm_head).nbytes() -
                   std::get<head::PackedHead>(packed.lm_head).nbytes(),
           "model must account for exactly the packed head saving");
+
+    const auto stock_bytes = stock.weight_bytes();
+    const auto& stock_weight = std::get<LinearWeight>(stock.lm_head).weight;
+    for (const bool from_fd : {false, true}) {
+        bool rejected = false;
+        try {
+            if (from_fd) stock.try_load_packed_lm_head(-1, 0);
+            else stock.load_tensor("lm_head.weight", stock_weight);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected && std::holds_alternative<LinearWeight>(stock.lm_head) &&
+              stock.weight_bytes() == stock_bytes, "finished dense head cannot be replaced");
+    }
+
+    auto streamed = fixture(false, 1100, 4, true, false, 128, true);
+    const int32_t prompt[]{1, 7, 18, 42};
+    const int32_t next = 23;
+    Ernie55Session streamed_session(streamed), stock_session(stock);
+    identical(forward_prefill(streamed, streamed_session, prompt, vf::precision::exact, true),
+              forward_prefill(stock, stock_session, prompt, vf::precision::exact, true),
+              "streamed ERNIE prefill");
+    Ernie55Session* streamed_lane = &streamed_session;
+    Ernie55Session* stock_lane = &stock_session;
+    identical(forward_decode_batch(streamed, {&streamed_lane, 1}, {&next, 1}),
+              forward_decode_batch(stock, {&stock_lane, 1}, {&next, 1}),
+              "streamed ERNIE decode");
 
     const int k = packed.config.hidden_size;
     const int n = packed.config.vocab_size;

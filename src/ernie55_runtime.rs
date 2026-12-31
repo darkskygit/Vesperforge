@@ -1,4 +1,5 @@
 use super::*;
+use std::os::fd::AsRawFd;
 use crate::ernie55_loader::{DType, Ernie55Config, Ernie55Manifest, Owner, Projection};
 
 #[repr(C)]
@@ -133,6 +134,21 @@ async fn load_weights(
             DType::Fp8 => 2,
             _ => return Err(format!("unexpected ERNIE 5.5 tensor dtype in {name}")),
         };
+        if name == "lm_head.weight" && spec.dtype == DType::Bf16 && !manifest.config.tie_word_embeddings {
+            let mut packed = false;
+            manifest.with_tensor_file(tensor, |file| {
+                native_call(|err, cap| unsafe {
+                    vf_ernie55_load_packed_lm_head(
+                        native, file.as_raw_fd(), tensor.range.start, &mut packed, err, cap,
+                    )
+                })
+                .map_err(|err| format!("{name}: {err}"))
+            })?;
+            if packed {
+                record_loaded_bytes(spec.bytes() as u64);
+                continue;
+            }
+        }
         data.resize(spec.bytes(), 0);
         manifest.read_tensor_into(name, &mut data)?;
         let dims: Vec<_> = spec.shape.iter().map(|&dim| dim as i32).collect();
@@ -347,6 +363,9 @@ unsafe extern "C" {
         out: *mut *mut c_void,
         error: *mut c_char,
         cap: usize,
+    ) -> i32;
+    fn vf_ernie55_load_packed_lm_head(
+        model: *mut c_void, fd: i32, offset: u64, packed: *mut bool, err: *mut c_char, cap: usize,
     ) -> i32;
     fn vf_ernie55_load_tensor(
         model: *mut c_void,

@@ -84,17 +84,31 @@ Ernie55Model::Ernie55Model(Ernie55Config cfg, bool with_dspark) : config(std::mo
     }
 }
 
+void Ernie55Model::check_lm_head_unloaded() const {
+    const auto* dense = std::get_if<LinearWeight>(&lm_head);
+    if (!dense || dense->weight.ndim() != 0 || tensors_.contains("lm_head.weight")) {
+        throw std::invalid_argument("duplicate ERNIE 5.5 tensor lm_head.weight");
+    }
+}
+
+bool Ernie55Model::try_load_packed_lm_head(int fd, uint64_t byte_offset) {
+    namespace head = dsv41::packed_head;
+    check_lm_head_unloaded();
+    if (config.tie_word_embeddings || !head::vocabulary_packing_enabled()) return false;
+    auto packed = head::pack_from_fd(fd, byte_offset, config.vocab_size, config.hidden_size, "lm_head.weight");
+    if (!packed) return false;
+    loaded_bytes_ += packed->nbytes();
+    lm_head = std::move(*packed);
+    return true;
+}
+
 void Ernie55Model::load_tensor(std::string name, Array tensor) {
     if (name == "lm_head.weight") {
-        if (std::holds_alternative<dsv41::packed_head::PackedHead>(lm_head)) {
-            throw std::invalid_argument("duplicate ERNIE 5.5 tensor");
-        }
-        // VESPERFORGE_PACKED_HEAD=0 keeps the ERNIE head in its original format.
-        const char* packed_head = std::getenv("VESPERFORGE_PACKED_HEAD");
-        if (!config.tie_word_embeddings && !tensors_.contains(name) &&
+        check_lm_head_unloaded();
+        if (!config.tie_word_embeddings &&
             tensor.ndim() == 2 && tensor.shape(0) == config.vocab_size &&
             tensor.shape(1) == config.hidden_size &&
-            (!packed_head || std::string_view(packed_head) != "0")) {
+            dsv41::packed_head::vocabulary_packing_enabled()) {
             if (auto packed = dsv41::packed_head::pack(tensor)) {
                 loaded_bytes_ += packed->nbytes();
                 lm_head = std::move(*packed);

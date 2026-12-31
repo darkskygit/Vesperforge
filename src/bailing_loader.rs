@@ -934,6 +934,10 @@ impl ShardReader {
         })
     }
 
+    pub(crate) fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.pinned.file.as_raw_fd()
+    }
+
     pub(crate) fn read(&mut self, tensor: &BailingTensor, bytes: &mut Vec<u8>) -> Result<(), String> {
         let len = self.tensor_len(tensor)?;
         bytes.clear();
@@ -1327,11 +1331,29 @@ impl BailingManifest {
             .saturating_add(self.staging_bytes_for(streamed))
     }
 
+    pub(crate) fn lm_head_packed_eligible(&self) -> bool {
+        let cfg = &self.config;
+        let (n, k) = (cfg.vocab_size, cfg.hidden_size);
+        let mut heads = ["model.lm_head.weight", "lm_head.weight"].into_iter()
+            .filter_map(|key| self.tensors.get_key_value(key));
+        let Some((key, head)) = heads.next() else { return false };
+        heads.next().is_none() && !cfg.tie_word_embeddings
+            && n >= 32 && n.is_multiple_of(32)
+            && k >= 128 && k.is_multiple_of(128) && k <= u16::MAX as usize
+            && n <= u32::MAX as usize / k
+            && head.dtype == "BF16" && head.shape == [n, k]
+            && fp8_scale_name(&self.tensors, key).is_none()
+            && ["VESPERFORGE_PACKED_HEAD", "VESPERFORGE_DSV41_PACKED_HEAD"]
+                .iter()
+                .all(|name| std::env::var_os(name).as_deref() != Some(std::ffi::OsStr::new("0")))
+    }
+
     fn staging_bytes_for(&self, streamed: bool) -> u64 {
         let mut banks = BTreeMap::<_, (u64, usize)>::new();
         let mut by_shard = vec![Vec::new(); self.shards.len()];
         let mut peak = 0;
         let streamed = streamed && self.embedding_tensor().is_some();
+        let packed_head = self.lm_head_packed_eligible();
         for (key, tensor) in &self.tensors {
             if streamed && is_embedding(key) {
                 continue;
@@ -1347,7 +1369,12 @@ impl BailingManifest {
                 "word_embeddings.weight" | "embed_tokens.weight" | "norm.weight" | "lm_head.weight"
             ) {
                 // A single spine weight or packed bank and its metadata may be live on the host.
-                peak = peak.max(tensor.bytes().saturating_mul(2));
+                let staged = if packed_head && matches!(key.as_str(), "lm_head.weight" | "model.lm_head.weight") {
+                    self.config.vocab_size.min(4096) as u64 * self.config.hidden_size as u64 * 2
+                } else {
+                    tensor.bytes().saturating_mul(2)
+                };
+                peak = peak.max(staged);
             }
         }
         let mut active = 0_u64;
@@ -1613,6 +1640,62 @@ pub fn read_tensor_bytes(tensor: &BailingTensor) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(dead_code)]
+    mod fixtures {
+        include!("../tests/support/bailing.rs");
+    }
+
+    #[test]
+    fn packed_head_budget_matches_tile_or_dense_staging() {
+        const ENABLED: &str = "VESPERFORGE_PACKED_HEAD";
+        const SHARED: &str = "VESPERFORGE_DSV41_PACKED_HEAD";
+        const CHILD: &str = "VF_BAILING_BUDGET_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // The packing controls are process-wide and other tests load models concurrently.
+            for (head, shared) in [("1", "1"), ("0", "1"), ("1", "0")] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "bailing_loader::tests::packed_head_budget_matches_tile_or_dense_staging", "--nocapture"])
+                    .envs([(ENABLED, head), (SHARED, shared), (CHILD, "1")])
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            }
+            return;
+        }
+
+        let fixture = fixtures::BailingFixture::new("packed-head-budget");
+        let mut config = fixtures::mini_streaming_config(3, 4, 3, 1, 4);
+        const N: usize = 4128;
+        const K: usize = 256;
+        config["text_config"]["vocab_size"] = N.into();
+        fixture.write_config(&config);
+        let mut shard = fixtures::SyntheticShard::new("model.safetensors");
+        shard.push_bf16_zeros("lm_head.weight", &[N, K]);
+        shard.push_bf16_zeros("model.word_embeddings.weight", &[N, K]);
+        fixture.write_single_shard(&shard);
+        let mut manifest = BailingManifest::inspect(fixture.root(), false).unwrap();
+
+        let on = [ENABLED, SHARED].iter().all(|name| std::env::var(name).unwrap() == "1");
+        let head_bytes = (N * K * 2) as u64;
+        let tile_bytes = (4096 * K * 2) as u64;
+        for tied in [false, true] {
+            manifest.config.tie_word_embeddings = tied;
+            let packed = on && !tied;
+            assert_eq!(manifest.lm_head_packed_eligible(), packed);
+            let staging = if packed { tile_bytes } else { 2 * head_bytes };
+            let resident = manifest.resident_bytes();
+            let embed = manifest.embed_table_bytes();
+            assert_eq!(manifest.staging_bytes_for(false), 2 * head_bytes);
+            assert_eq!(manifest.load_peak_bytes_for(false), resident + 2 * head_bytes);
+            // Tied embeddings cannot stream, so they determine the peak even in streamed mode.
+            let (staging, embed) = if tied { (2 * head_bytes, 0) } else { (staging, embed) };
+            assert_eq!(manifest.staging_bytes_for(true), staging);
+            assert_eq!(manifest.load_peak_bytes_for(true), resident - embed + staging);
+        }
+    }
 
     #[test]
     fn shard_reader_preserves_unaligned_ranges_across_chunks_and_rejects_short_files() {

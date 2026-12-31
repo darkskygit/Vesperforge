@@ -926,11 +926,20 @@ impl Ernie55Manifest {
                 tensor.spec.bytes()
             ));
         }
+        self.with_tensor_file(tensor, |file| {
+            file.read_exact_at(output, tensor.range.start)
+                .map_err(|err| format!("{name}: {err}"))
+        })
+    }
+
+    pub(crate) fn with_tensor_file<T>(
+        &self, tensor: &Tensor, read: impl FnOnce(&File) -> Result<T, String>,
+    ) -> Result<T, String> {
         let shard = &self.shards[tensor.shard];
         let file = shard.open()?;
-        file.read_exact_at(output, tensor.range.start)
-            .map_err(|err| format!("{name}: {err}"))?;
-        shard.verify(&file)
+        let result = read(&file);
+        shard.verify(&file)?;
+        result
     }
 
     /// Stage one complete projection at a time and move its only buffers to the callback.
@@ -1313,4 +1322,44 @@ pub fn estimate_memory_bytes(
         .and_then(|cache| cache.checked_add(weights))
         .and_then(|total| u64::try_from(total).ok())
         .ok_or_else(|| "ERNIE 5.5 memory budget overflow".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod fixture {
+        use crate as vesperforge;
+        include!("../tests/support/ernie55.rs");
+    }
+
+    #[test]
+    fn tensor_file_rejects_mutation_during_the_read() {
+        let fixture = fixture::Fixture::new();
+        let path = fixture.path().join("weights.safetensors");
+        fs::write(&path, [7u8; 64]).unwrap();
+        let writer = File::options().write(true).open(&path).unwrap();
+        let manifest = Ernie55Manifest {
+            config: Ernie55Config::parse(fixture::CONFIG.as_bytes()).unwrap(),
+            tensors: BTreeMap::new(),
+            shards: vec![Shard { path, identity: FileIdentity::of(&writer).unwrap() }],
+        };
+        let tensor = Tensor {
+            spec: TensorSpec { owner: Owner::TrunkGlobal, dtype: DType::Bf16, shape: vec![32], expert: None },
+            range: 0..64,
+            shard: 0,
+        };
+        let read = |file: &File| {
+            let mut data = [0; 64];
+            file.read_exact_at(&mut data, tensor.range.start).unwrap();
+            Ok(data)
+        };
+        assert_eq!(manifest.with_tensor_file(&tensor, read).unwrap(), [7; 64]);
+        let error = manifest.with_tensor_file(&tensor, |file| {
+            let data = read(file)?;
+            writer.set_len(63).unwrap();
+            Ok(data)
+        }).unwrap_err();
+        assert!(error.contains("checkpoint shard changed"));
+    }
 }
