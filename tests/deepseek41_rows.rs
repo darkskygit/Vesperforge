@@ -136,10 +136,6 @@ fn high_rows_cross_pages_in_both_extents_and_scatter_in_order() {
     );
     assert_eq!(reader.pread_calls(), table_one_calls * 3);
     assert_eq!(reader.cache_bytes(), 0);
-    reader.prefetch(0, 5, &rows).unwrap();
-    reader.cancel(0, 5);
-    assert!(reader.fetch_rows_ordered(0, 5, &rows).is_err());
-    assert!(reader.fetch_rows_ordered(0, 6, &[TABLE_ROWS[0]]).is_err());
     reader.prefetch_deferred(1, 7, &rows).unwrap();
     assert_eq!(reader.pread_calls(), table_one_calls * 3);
     reader.start_deferred(1, 7).unwrap();
@@ -148,6 +144,10 @@ fn high_rows_cross_pages_in_both_extents_and_scatter_in_order() {
         reference(&specs[1])
     );
     assert_eq!(reader.pread_calls(), table_one_calls * 4);
+    reader.prefetch(0, 5, &rows).unwrap();
+    reader.cancel(0, 5);
+    assert!(reader.fetch_rows_ordered(0, 5, &rows).is_err());
+    assert!(reader.fetch_rows_ordered(0, 6, &[TABLE_ROWS[0]]).is_err());
 
     let mut malformed = specs[0].clone();
     malformed.extents[0].base = u64::MAX - 8;
