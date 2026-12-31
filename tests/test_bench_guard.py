@@ -99,6 +99,7 @@ class BenchGuardTest(unittest.TestCase):
         }
         return bench_guard.run_guarded([sys.executable, "-c", code], **(options | overrides))
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS libproc")
     def test_watchdog_reports_a_clean_cell_and_its_exit_code(self) -> None:
         report = self.run_cell("pass")
         self.assertTrue(report.ok)
@@ -157,6 +158,7 @@ class BenchGuardTest(unittest.TestCase):
             self.assertEqual(bench_guard.swap_used_mib(), 2048.0)
         self.assertEqual(run.call_args.args[0], ["/usr/sbin/sysctl", "-n", "vm.swapusage"])
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS libproc")
     def test_watchdog_stops_a_running_cell_at_the_first_violation(self) -> None:
         def sequence(values):
             remaining = list(values)
@@ -176,6 +178,7 @@ class BenchGuardTest(unittest.TestCase):
                 self.assertFalse(report.ok)
                 self.assertIn(message, report.violations[0])
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS libproc")
     def test_watchdog_kills_a_cell_that_ignores_sigterm(self) -> None:
         read_end, write_end = os.pipe()
         try:
@@ -205,6 +208,7 @@ class BenchGuardTest(unittest.TestCase):
             f"subprocess.Popen([sys.executable, '-c', {child!r}, str(os.getpid())])\n"
         )
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS libproc")
     def test_watchdog_waits_for_children_that_outlive_the_leader(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             marker = os.path.join(tmp, "child-done")
@@ -220,6 +224,7 @@ class BenchGuardTest(unittest.TestCase):
             self.assertTrue(os.path.exists(marker))
             self.assertFalse(bench_guard.group_alive(pids[0]))
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS libproc")
     def test_watchdog_stops_children_that_outlive_the_leader_or_a_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             orphaned = os.path.join(tmp, "orphaned")

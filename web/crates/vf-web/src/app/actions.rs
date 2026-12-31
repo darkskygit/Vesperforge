@@ -870,11 +870,6 @@ impl VfWebApp {
                     if let Some((list, _)) = batch { self.clear_query_selection(list); }
                 }
             }
-            "card:focus" => {
-                if let Ok(cid) = payload.parse::<i64>() {
-                    self.set_focused_node(Some(cid));
-                }
-            }
             "sandbox:copy_details" => {
                 if let Ok(cid) = payload.parse::<i64>()
                     && let Some(text) = crate::bridge::sandbox_copy_text(&self.state, cid)
@@ -2550,22 +2545,6 @@ impl VfWebApp {
                     self.transcript_scroll.follow_tail = false;
                     self.transcript_scroll.anchor_id = Some(format!("rb-{record}"));
                     self.transcript_scroll.anchor_offset_in_item = 0.0;
-                }
-            }
-            "rollback:save_menu" => {
-                if let Ok(record) = payload.parse::<i64>()
-                    && !self.state.rollback_save_open.remove(&record)
-                {
-                    self.state.rollback_save_open.insert(record);
-                }
-            }
-            "rollback:save_blob" => {
-                if let Some((hash, path)) = payload.split_once('|') {
-                    let file_name = path.rsplit('/').next().unwrap_or(path).to_owned();
-                    intents.push(ClientIntent::DownloadBlob {
-                        hash: hash.to_owned(),
-                        file_name,
-                    });
                 }
             }
             "rollback:cancel" => {

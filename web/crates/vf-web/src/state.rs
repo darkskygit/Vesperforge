@@ -1476,7 +1476,6 @@ pub struct ClientState {
     pub compare_shared: Option<(i64, usize)>,
     pub card_menu_open: Option<i64>,
     pub rollback_checking: Option<i64>,
-    pub rollback_save_open: BTreeSet<i64>,
     pub clock_offset_ms: i64,
     pub terminal_runs: BTreeSet<i64>,
     /// Why the last run of a branch failed, as `branch -> (run_id, message)`. The failure card
@@ -1605,7 +1604,6 @@ impl ClientState {
             compare_shared: None,
             card_menu_open: None,
             rollback_checking: None,
-            rollback_save_open: BTreeSet::new(),
             clock_offset_ms: 0,
             terminal_runs: BTreeSet::new(),
             run_failures: BTreeMap::new(),
@@ -1844,7 +1842,6 @@ impl ClientState {
         self.compare_shared = None;
         self.card_menu_open = None;
         self.rollback_checking = None;
-        self.rollback_save_open.clear();
 
         for node in snap.nodes {
             self.ingest_node_metadata(&node);

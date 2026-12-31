@@ -64,7 +64,7 @@ function viewportBrowser({ innerHeight = 844, height = innerHeight, onScheduleRe
   });
   vm.runInContext([
     source("let stageViewport", "let lastDpr"),
-    source("function syncViewport(", "// Icon outlines"),
+    source("function syncViewport(", "const icons = new Map();"),
     source("function renderFrame(", "function paintLayer("),
     source("const CLICK_SLOP_PX", "function isPrimaryChord("),
     source("function wireDomListeners(", "let attachmentInput"),

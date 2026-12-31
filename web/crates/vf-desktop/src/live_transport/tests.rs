@@ -932,12 +932,16 @@ fn real_harness_daemon_dual_clients_sync_over_http_sse() {
         return;
     };
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    let data_dir = std::env::temp_dir().join(format!(
+    let root_dir = std::env::temp_dir().join(format!(
         "vf-real-daemon-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
+    let data_dir = root_dir.join("data");
+    let ws_dir = root_dir.join("ws");
     let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&ws_dir);
+    let ws_str = ws_dir.to_string_lossy().into_owned();
     let cfg = crate::endpoint::EndpointConfig {
         connect: None,
         data_dir: Some(data_dir.clone()),
@@ -974,7 +978,7 @@ fn real_harness_daemon_dual_clients_sync_over_http_sse() {
     }
     let _guard = DaemonGuard {
         pid: info.pid,
-        dir: data_dir,
+        dir: root_dir,
     };
 
     let ((tx_a, rx_a), (tx_b, rx_b)) = (mpsc::channel(), mpsc::channel());
@@ -999,7 +1003,7 @@ fn real_harness_daemon_dual_clients_sync_over_http_sse() {
         VfWebApp::new(ThemeMode::Light, false),
     );
 
-    client_a.boot(&mut app_a, Some("/tmp"));
+    client_a.boot(&mut app_a, Some(&ws_str));
     pump_until(&rx_a, &mut client_a, &mut app_a, |a, _| {
         a.state.session.is_some() && matches!(a.state.connection, ConnectionStatus::Connected)
     });
