@@ -441,7 +441,11 @@ void check_union_route_table() {
         const auto& route = moe::union_routes[i];
         CHECK(route.first_row >= 2 && route.first_row <= route.last_row,
               "invalid union route at index %zu", i);
-        if (i >= legacy_routes) {
+        const bool continuous_qwen4_decode =
+            std::tie(route.hidden, route.group, route.gate_bits, route.down_bits,
+                     route.decode, route.first_row, route.last_row) ==
+            std::tuple{2048, 64, 4, 4, true, 9, 32};
+        if (i >= legacy_routes && !continuous_qwen4_decode) {
             CHECK(route.last_row <= moe::ds::kSmallMaxRows || route.first_row > moe::ds::kSmallMaxRows,
                   "union route at index %zu crosses the small-kernel cutoff", i);
         }
@@ -798,7 +802,7 @@ int check_union_dispatch() {
     return fixture::failures != 0;
 }
 
-int check_heavy_expert_first_and_m8_gate() {
+int check_heavy_expert_first_and_qwen4_decode_union() {
     const char* heavy_flag = "VESPERFORGE_MOE_HEAVY_FIRST";
     const char* prev_heavy = std::getenv(heavy_flag);
     const auto saved_heavy = prev_heavy ? std::optional<std::string>(prev_heavy) : std::nullopt;
@@ -914,13 +918,15 @@ int check_heavy_expert_first_and_m8_gate() {
         for (uint32_t c : seen_routes) CHECK(c == 1, "expert_union_compact must cover every route once");
     }
 
-    // 3. Bit-exact parity between HEAVY_FIRST=1, HEAVY_FIRST=0, and stock MLX on Qwen4 decode rows=8,16,32,
-    //    plus VESPERFORGE_FLASH_UNION_M8=1 vs default=0 dispatch gate check.
+    // 3. Bit-exact parity between HEAVY_FIRST=1, HEAVY_FIRST=0, and stock MLX on Qwen4 decode rows=9..32,
+    //    plus dead-toggle, out-of-range, and kill-switch negative checks.
     {
         constexpr int hidden = 2048;
         const std::string prefix = "model.layers.0.mlp";
         vf::Model model(false, false);
         fill_union_model(model, prefix, hidden, 4, 4, 64);
+        const auto plan = moe::make_routed_plan(model.weights, prefix);
+        CHECK(plan.has_value(), "Qwen4 routed plan must be available");
         const auto union_calls = [] { return moe::ds::w2_union_calls + moe::ds::w2_compact_calls; };
         const char* m8_flag = "VESPERFORGE_FLASH_UNION_M8";
         const char* prev_m8 = std::getenv(m8_flag);
@@ -934,79 +940,70 @@ int check_heavy_expert_first_and_m8_gate() {
         const vf::precision::Scope scope(context);
         moe::State decode;
 
-        for (const int rows : {8, 16, 32}) {
-            const auto x = fixture::normal({rows, hidden}, 900 + rows, 0.4f);
-            if (rows == 8) {
-                unsetenv(m8_flag);
-                setenv(union_flag, "1", 1);
-                const auto u0 = union_calls();
-                const auto f0 = moe::counts.layers;
-                const auto default_m8 = vf::moe(model, prefix, x, &decode, true);
-                mx::eval(default_m8);
-                CHECK(union_calls() == u0 && moe::counts.layers == f0 + 1,
-                      "default rows=8 decode must keep flash_decode_moe");
-                setenv(m8_flag, "1", 1);
-                setenv(heavy_flag, "1", 1);
-                const auto u1 = union_calls();
-                const auto f1 = moe::counts.layers;
-                const auto union_on = vf::moe(model, prefix, x, &decode, true);
-                mx::eval(union_on);
-                CHECK(union_calls() == u1 + 1 && moe::counts.layers == f1,
-                      "VESPERFORGE_FLASH_UNION_M8=1 must route rows=8 through union MoE");
-                setenv(heavy_flag, "0", 1);
-                const auto union_off = vf::moe(model, prefix, x, &decode, true);
-                mx::eval(union_off);
-                CHECK(comparison(union_on, default_m8) == 0,
-                      "rows=8 union HEAVY_FIRST=1 must match default decode bitwise");
-                CHECK(comparison(union_on, union_off) == 0,
-                      "rows=8 union HEAVY_FIRST=1 must match HEAVY_FIRST=0 bitwise");
-                // Negative case (b): qualified Qwen4 with M8=1 and UNION_MOE=0 must keep flash_decode_moe.
-                setenv(m8_flag, "1", 1);
-                setenv(union_flag, "0", 1);
-                const auto u2 = union_calls();
-                const auto f2 = moe::counts.layers;
-                const auto m8_union_off = vf::moe(model, prefix, x, &decode, true);
-                mx::eval(m8_union_off);
-                CHECK(moe::counts.layers == f2 + 1 && union_calls() == u2,
-                      "M8=1 with UNION_MOE=0 must keep flash_decode_moe");
-                CHECK(comparison(m8_union_off, default_m8) == 0,
-                      "M8=1 with UNION_MOE=0 must match default decode bitwise");
-                unsetenv(m8_flag);
-            } else {
-                setenv(union_flag, "1", 1);
-                setenv(heavy_flag, "1", 1);
-                const auto u1 = union_calls();
-                const auto out_on = vf::moe(model, prefix, x, &decode, true);
-                mx::eval(out_on);
-                CHECK(union_calls() == u1 + 1, "Qwen4 decode rows=%d must route through union MoE", rows);
-                setenv(heavy_flag, "0", 1);
-                const auto out_off = vf::moe(model, prefix, x, &decode, true);
-                mx::eval(out_off);
-                setenv(union_flag, "0", 1);
-                const auto stock = vf::moe(model, prefix, x, &decode, true);
-                mx::eval(stock);
-                CHECK(comparison(out_on, out_off) == 0,
-                      "Qwen4 decode rows=%d HEAVY_FIRST=1 must match HEAVY_FIRST=0 bitwise", rows);
-                CHECK(comparison(out_on, stock) == 0,
-                      "Qwen4 decode rows=%d HEAVY_FIRST=1 must match stock bitwise", rows);
-            }
-        }
-        // Negative case (a): Flash (H=2560, E=512, K=10, Q4/Q4, G64) rows=8 with M8=1 must keep flash_decode_moe.
+        // Dead toggle negative case: setting VESPERFORGE_FLASH_UNION_M8=1 must not route rows=8 to union MoE.
         {
-            vf::Model flash_model(false, false);
-            fill_union_model(flash_model, prefix, 2560, 4, 4, 64);
-            moe::State flash_decode;
-            const auto fx = fixture::normal({8, 2560}, 955, 0.4f);
+            const auto x8 = fixture::normal({8, hidden}, 908, 0.4f);
             setenv(m8_flag, "1", 1);
             setenv(union_flag, "1", 1);
+            if (plan) {
+                CHECK(!moe::union_qualified(*plan, 8, 8, true),
+                      "Qwen4 decode rows=8 must not qualify for union MoE even when dead toggle is set");
+            }
             const auto u0 = union_calls();
             const auto f0 = moe::counts.layers;
-            const auto out = vf::moe(flash_model, prefix, fx, &flash_decode, true);
-            mx::eval(out);
+            const auto out8 = vf::moe(model, prefix, x8, &decode, true);
+            mx::eval(out8);
             CHECK(moe::counts.layers == f0 + 1 && union_calls() == u0,
-                  "Flash rows=8 with M8=1 must keep flash_decode_moe");
+                  "Qwen4 decode rows=8 must keep flash_decode_moe when dead toggle is set");
             unsetenv(m8_flag);
         }
+
+        // Full 0-ULP coverage across Qwen4 decode rows in 9..32 (small <= 16, compact >= 17).
+        for (const int rows : {9, 10, 12, 14, 15, 16, 17, 32}) {
+            const auto x = fixture::normal({rows, hidden}, 900 + rows, 0.4f);
+            setenv(union_flag, "1", 1);
+            setenv(heavy_flag, "1", 1);
+            const auto small0 = moe::ds::w2_union_calls;
+            const auto compact0 = moe::ds::w2_compact_calls;
+            const auto f0 = moe::counts.layers;
+            const auto out_on = vf::moe(model, prefix, x, &decode, true);
+            mx::eval(out_on);
+            if (rows <= moe::ds::kSmallMaxRows) {
+                CHECK(moe::ds::w2_union_calls == small0 + 1 &&
+                          moe::ds::w2_compact_calls == compact0 &&
+                          moe::counts.layers == f0,
+                      "Qwen4 decode rows=%d must route through small union MoE", rows);
+            } else {
+                CHECK(moe::ds::w2_compact_calls == compact0 + 1 &&
+                          moe::ds::w2_union_calls == small0 &&
+                          moe::counts.layers == f0,
+                      "Qwen4 decode rows=%d must route through compact union MoE", rows);
+            }
+            setenv(heavy_flag, "0", 1);
+            const auto out_off = vf::moe(model, prefix, x, &decode, true);
+            mx::eval(out_off);
+            setenv(union_flag, "0", 1);
+            const auto u_stock = union_calls();
+            const auto stock = vf::moe(model, prefix, x, &decode, true);
+            mx::eval(stock);
+            if (rows == 12) {
+                CHECK(union_calls() == u_stock,
+                      "Qwen4 decode rows=12 with VESPERFORGE_FLASH_UNION_MOE=0 must use stock path");
+            }
+            CHECK(comparison(out_on, out_off) == 0,
+                  "Qwen4 decode rows=%d HEAVY_FIRST=1 must match HEAVY_FIRST=0 bitwise", rows);
+            CHECK(comparison(out_on, stock) == 0,
+                  "Qwen4 decode rows=%d HEAVY_FIRST=1 must match stock bitwise", rows);
+            CHECK(comparison(out_off, stock) == 0,
+                  "Qwen4 decode rows=%d HEAVY_FIRST=0 must match stock bitwise", rows);
+        }
+
+        // Out-of-range negative case: rows=33 must not qualify for Qwen4 decode union MoE.
+        if (plan) {
+            CHECK(!moe::union_qualified(*plan, 8, 33, true),
+                  "Qwen4 decode rows=33 must not qualify for union MoE");
+        }
+
         if (saved_m8) setenv(m8_flag, saved_m8->c_str(), 1);
         else unsetenv(m8_flag);
         if (saved_union) setenv(union_flag, saved_union->c_str(), 1);
@@ -1015,7 +1012,7 @@ int check_heavy_expert_first_and_m8_gate() {
 
     if (saved_heavy) setenv(heavy_flag, saved_heavy->c_str(), 1);
     else unsetenv(heavy_flag);
-    std::cout << "heavy-expert-first and Qwen4 M=8/16/32 union gate failures: "
+    std::cout << "heavy-expert-first and Qwen4 9..32 decode union failures: "
               << fixture::failures << '\n';
     return fixture::failures != 0;
 }
@@ -1057,7 +1054,7 @@ int main(int argc, char** argv) {
         const int union_dispatch = check_union_dispatch();
         check_added_union_dispatch(true);
         const int unsorted_combine = check_unsorted_combine();
-        const int heavy_first = check_heavy_expert_first_and_m8_gate();
+        const int heavy_first = check_heavy_expert_first_and_qwen4_decode_union();
         const int wide_router = check_router_logits_wide_rows();
         return check_dense_shared_selector() || q8 || variable || minimum || low_bit ||
                union_moe || union_dispatch || unsorted_combine || heavy_first || wide_router ||
