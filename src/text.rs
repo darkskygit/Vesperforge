@@ -4044,12 +4044,19 @@ impl TextModel {
         } else {
             memory_pressure
         };
+        let metal_headroom = crate::bench_memory::live_metal_headroom;
+        #[cfg(test)]
+        let metal_headroom: fn() -> Option<(u64, u64)> = if self.ignore_live_host_pressure {
+            || None
+        } else {
+            metal_headroom
+        };
         self.probe_resident_tables_with_reclaim(
             force_probe,
             projected_tokens,
             projected_kv_growth,
             memory_pressure,
-            crate::bench_memory::live_metal_headroom,
+            metal_headroom,
             // In-memory snapshots are the cheapest memory, so they go before the tables.
             || {
                 crate::context_store::memory::clear_all();
@@ -4111,7 +4118,8 @@ impl TextModel {
             self.last_kv_probe_bucket.store(bucket, Ordering::Relaxed);
         }
         let table_bytes = self.ple_tables.as_ref().map_or(0, |p| p.table_bytes())
-            + self.glm_embedding.as_ref().map_or(0, |g| g.table_bytes());
+            + self.glm_embedding.as_ref().map_or(0, |g| g.table_bytes())
+            + self.text_embedding.as_ref().map_or(0, |e| e.table_bytes());
         let metal_margin = table_bytes.clamp(8 << 30, 24 << 30);
         let mut sample_pressure = || {
             let host_tight = memory_pressure().is_some_and(|(reclaimable, pressure)| {
