@@ -105,6 +105,7 @@ async fn load_weights(
     with_dspark: bool,
     stream_embedding: bool,
 ) -> Result<(), String> {
+    let mut scratch = crate::aligned_io::AlignedScratch::new();
     let mut data = Vec::new();
     let mut tensors: Vec<_> = manifest.tensors().iter().collect();
     tensors.sort_by_key(|(_, tensor)| tensor.shard);
@@ -150,7 +151,7 @@ async fn load_weights(
             }
         }
         data.resize(spec.bytes(), 0);
-        manifest.read_tensor_into(name, &mut data)?;
+        manifest.read_tensor_into_with_scratch(name, &mut data, &mut scratch)?;
         let dims: Vec<_> = spec.shape.iter().map(|&dim| dim as i32).collect();
         let view = TensorView {
             data: data.as_ptr(),
@@ -202,10 +203,10 @@ async fn load_weights(
                     format!("{scope} {layer} projection {projection}: {err}")
                 })?;
                 // The native loader lends two disjoint, model-owned MLX allocations until
-                // this callback returns. Pass them as MaybeUninit slices so pread fills
-                // every byte directly without zeroing the full bank first.
+                // this callback returns. Pass them as MaybeUninit slices so the reader
+                // can fill every byte without zeroing the full bank first.
                 unsafe {
-                    bank.fill(
+                    bank.fill_with_scratch(
                         std::slice::from_raw_parts_mut(
                             weight.cast::<std::mem::MaybeUninit<u32>>(),
                             words,
@@ -214,6 +215,7 @@ async fn load_weights(
                             scale.cast::<std::mem::MaybeUninit<u8>>(),
                             bytes,
                         ),
+                        &mut scratch,
                     )
                     .await?;
                 }

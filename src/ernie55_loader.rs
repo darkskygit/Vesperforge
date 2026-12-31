@@ -1,5 +1,6 @@
 //! Checkpoint layout and bounded host streaming for ERNIE 5.5 Flash Preview.
 
+use crate::aligned_io::{AlignedScratch, enable_nocache, pread_aligned, pread_aligned_uninit};
 use crate::deepseek41_loader::FileIdentity;
 use serde::{Deserialize, Deserializer, de};
 use std::{
@@ -793,19 +794,7 @@ impl Shard {
     fn open(&self) -> Result<File, String> {
         let file = open_file(&self.path)?;
         self.verify(&file)?;
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::fd::AsRawFd;
-
-            // SAFETY: this is a live file descriptor and the flag takes an integer argument.
-            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
-                return Err(format!(
-                    "{}: F_NOCACHE: {}",
-                    self.path.display(),
-                    std::io::Error::last_os_error()
-                ));
-            }
-        }
+        enable_nocache(&file, &self.path)?;
         Ok(file)
     }
 
@@ -916,6 +905,15 @@ impl Ernie55Manifest {
 
     /// Read any tensor, including ordinary FP8 blocks and their F32 scales, into caller storage.
     pub fn read_tensor_into(&self, name: &str, output: &mut [u8]) -> Result<(), String> {
+        self.read_tensor_into_with_scratch(name, output, &mut AlignedScratch::new())
+    }
+
+    pub(crate) fn read_tensor_into_with_scratch(
+        &self,
+        name: &str,
+        output: &mut [u8],
+        scratch: &mut AlignedScratch,
+    ) -> Result<(), String> {
         let tensor = self
             .tensors
             .get(name)
@@ -927,8 +925,14 @@ impl Ernie55Manifest {
             ));
         }
         self.with_tensor_file(tensor, |file| {
-            file.read_exact_at(output, tensor.range.start)
-                .map_err(|err| format!("{name}: {err}"))
+            pread_aligned(
+                file,
+                self.shards[tensor.shard].identity.size,
+                tensor.range.start,
+                output,
+                scratch,
+            )
+            .map_err(|err| format!("{name}: {err}"))
         })
     }
 
@@ -948,8 +952,9 @@ impl Ernie55Manifest {
         mut on_trunk: impl FnMut(ExpertBank) -> Result<(), String>,
         mut on_draft: Option<&mut dyn FnMut(ExpertBank) -> Result<(), String>>,
     ) -> Result<(), String> {
+        let mut scratch = AlignedScratch::new();
         self.walk_expert_banks(on_draft.is_some(), |owner, projection, parts| {
-            let bank = assemble_bank(&self.shards, owner, projection, parts)?;
+            let bank = assemble_bank(&self.shards, owner, projection, parts, &mut scratch)?;
             match owner {
                 Owner::Trunk(_) => on_trunk(bank),
                 Owner::Draft(_) => on_draft.as_mut().expect("draft callback was selected")(bank),
@@ -1123,12 +1128,13 @@ pub(crate) struct ExpertBankSource<'a> {
 }
 
 impl ExpertBankSource<'_> {
-    pub(crate) async fn fill(
+    pub(crate) async fn fill_with_scratch(
         self,
         weights: &mut [MaybeUninit<u32>],
         scales: &mut [MaybeUninit<u8>],
+        scratch: &mut AlignedScratch,
     ) -> Result<(), String> {
-        fill_bank_steps(self.shards, self.parts, weights, scales).await
+        fill_bank_steps(self.shards, self.parts, weights, scales, scratch).await
     }
 }
 
@@ -1171,16 +1177,18 @@ fn assemble_bank(
     owner: Owner,
     projection: Projection,
     parts: &[BankPart<'_>],
+    scratch: &mut AlignedScratch,
 ) -> Result<ExpertBank, String> {
     validate_bank(owner, projection, parts)?;
     let mut weights = Vec::with_capacity(WEIGHT_WORDS);
     let mut scales = Vec::with_capacity(SCALE_BYTES);
-    fill_bank(
+    crate::text::finish_steps(fill_bank_steps(
         shards,
         parts,
         weights.spare_capacity_mut(),
         scales.spare_capacity_mut(),
-    )?;
+        scratch,
+    ))?;
     // SAFETY: validate_bank verified every expert slot is present so fill_bank initialized every byte.
     unsafe {
         weights.set_len(WEIGHT_WORDS);
@@ -1196,63 +1204,12 @@ fn assemble_bank(
     })
 }
 
-fn read_exact_at_uninit(
-    file: &File,
-    dst: &mut [MaybeUninit<u8>],
-    mut offset: u64,
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let mut done = 0usize;
-    while done < dst.len() {
-        // macOS pread rejects counts above INT_MAX, so cap each call at 1 GiB.
-        let chunk = (dst.len() - done).min(1 << 30);
-        let off = libc::off_t::try_from(offset).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "file offset overflow")
-        })?;
-        // SAFETY: the descriptor is live and dst has at least chunk writable bytes from done.
-        let n = unsafe {
-            libc::pread(
-                file.as_raw_fd(),
-                dst.as_mut_ptr().add(done).cast::<libc::c_void>(),
-                chunk,
-                off,
-            )
-        };
-        if n > 0 {
-            let count = n as usize;
-            done += count;
-            offset += count as u64;
-        } else if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer",
-            ));
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-    }
-    Ok(())
-}
-
-fn fill_bank(
-    shards: &[Shard],
-    parts: &[BankPart<'_>],
-    weights: &mut [MaybeUninit<u32>],
-    scales: &mut [MaybeUninit<u8>],
-) -> Result<(), String> {
-    crate::text::finish_steps(fill_bank_steps(shards, parts, weights, scales))
-}
-
 async fn fill_bank_steps(
     shards: &[Shard],
     parts: &[BankPart<'_>],
     weights: &mut [MaybeUninit<u32>],
     scales: &mut [MaybeUninit<u8>],
+    scratch: &mut AlignedScratch,
 ) -> Result<(), String> {
     if weights.len() != WEIGHT_WORDS || scales.len() != SCALE_BYTES {
         return Err("invalid ERNIE 5.5 bank storage length".into());
@@ -1278,8 +1235,16 @@ async fn fill_bank_steps(
                     )
                 }
             };
-            read_exact_at_uninit(&file, output, tensor.range.start)
-                .map_err(|err| format!("{name}: {err}"))?;
+            if let Err(err) = pread_aligned_uninit(
+                &file,
+                shard.identity.size,
+                tensor.range.start,
+                output,
+                scratch,
+            ) {
+                shard.verify(&file)?;
+                return Err(format!("{name}: {err}"));
+            }
         }
         shard.verify(&file)?;
         crate::text::yield_load_step().await;
@@ -1334,32 +1299,96 @@ mod tests {
     }
 
     #[test]
-    fn tensor_file_rejects_mutation_during_the_read() {
+    fn dense_tensor_reads_unaligned_bytes_and_rejects_in_flight_truncation() {
         let fixture = fixture::Fixture::new();
         let path = fixture.path().join("weights.safetensors");
-        fs::write(&path, [7u8; 64]).unwrap();
+        let data: Vec<u8> = (0..83).collect();
+        fs::write(&path, &data).unwrap();
         let writer = File::options().write(true).open(&path).unwrap();
-        let manifest = Ernie55Manifest {
-            config: Ernie55Config::parse(fixture::CONFIG.as_bytes()).unwrap(),
-            tensors: BTreeMap::new(),
-            shards: vec![Shard { path, identity: FileIdentity::of(&writer).unwrap() }],
-        };
         let tensor = Tensor {
             spec: TensorSpec { owner: Owner::TrunkGlobal, dtype: DType::Bf16, shape: vec![32], expert: None },
-            range: 0..64,
+            range: 3..67,
             shard: 0,
         };
-        let read = |file: &File| {
-            let mut data = [0; 64];
-            file.read_exact_at(&mut data, tensor.range.start).unwrap();
-            Ok(data)
+        let manifest = Ernie55Manifest {
+            config: Ernie55Config::parse(fixture::CONFIG.as_bytes()).unwrap(),
+            tensors: BTreeMap::from([("dense".into(), tensor)]),
+            shards: vec![Shard { path, identity: FileIdentity::of(&writer).unwrap() }],
         };
-        assert_eq!(manifest.with_tensor_file(&tensor, read).unwrap(), [7; 64]);
-        let error = manifest.with_tensor_file(&tensor, |file| {
-            let data = read(file)?;
-            writer.set_len(63).unwrap();
-            Ok(data)
+        let mut scratch = AlignedScratch::new();
+        let mut output = [0; 64];
+        manifest.read_tensor_into_with_scratch("dense", &mut output, &mut scratch).unwrap();
+        assert_eq!(output, data[3..67]);
+
+        let tensor = &manifest.tensors["dense"];
+        let error = manifest.with_tensor_file(tensor, |file| {
+            pread_aligned(file, data.len() as u64, tensor.range.start, &mut output, &mut scratch).unwrap();
+            writer.set_len(66).unwrap();
+            Ok(())
         }).unwrap_err();
         assert!(error.contains("checkpoint shard changed"));
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn expert_bank_reads_unaligned_bytes_and_rejects_shard_changes_between_steps() {
+        use std::{future::Future, task::{Context, Waker}};
+
+        let fixture = fixture::Fixture::new();
+        let expert = 3;
+        let projection = Projection::Gate;
+        let mut shards = Vec::new();
+        let mut tensors = Vec::new();
+        let mut payloads = Vec::new();
+        for (shard, (dtype, cols)) in [(DType::I8, PACKED_COLS * 4), (DType::E8m0, SCALE_COLS)]
+            .into_iter().enumerate()
+        {
+            let path = fixture.path().join(format!("shard-{shard}"));
+            let writer = File::options().create_new(true).write(true).open(&path).unwrap();
+            let payload: Vec<_> = (0..EXPERT_ROWS * cols)
+                .map(|i| (i ^ (i >> 8) ^ shard) as u8)
+                .collect();
+            let start = 47;
+            writer.write_all_at(&payload, start).unwrap();
+            let end = start + payload.len() as u64;
+            shards.push(Shard { path, identity: FileIdentity::of(&writer).unwrap() });
+            tensors.push(Tensor {
+                spec: TensorSpec { owner: Owner::Trunk(1), dtype, shape: vec![EXPERT_ROWS, cols], expert: None },
+                range: start..end,
+                shard,
+            });
+            payloads.push(payload);
+        }
+        let parts = [
+            ("weight", &tensors[0], ExpertPart { projection, expert, scale: false }),
+            ("scale", &tensors[1], ExpertPart { projection, expert, scale: true }),
+        ];
+        let source = || ExpertBankSource { shards: &shards, parts: &parts };
+        // Reserve the bank's real geometry, touching only the two slices written by this fixture.
+        let mut weights = Vec::with_capacity(WEIGHT_WORDS);
+        let mut scales = Vec::with_capacity(SCALE_BYTES);
+        let weights = &mut weights.spare_capacity_mut()[..WEIGHT_WORDS];
+        let scales = &mut scales.spare_capacity_mut()[..SCALE_BYTES];
+        let mut scratch = AlignedScratch::new();
+        crate::text::finish_steps(source().fill_with_scratch(weights, scales, &mut scratch)).unwrap();
+        let words = EXPERT_ROWS * PACKED_COLS;
+        let bytes = EXPERT_ROWS * SCALE_COLS;
+        // SAFETY: the successful fill initialized exactly these two fixture ranges.
+        unsafe {
+            let weight = std::slice::from_raw_parts(weights[expert * words..].as_ptr().cast::<u8>(), words * 4);
+            let scale = std::slice::from_raw_parts(scales[expert * bytes..].as_ptr().cast::<u8>(), bytes);
+            assert_eq!(weight, payloads[0]);
+            assert_eq!(scale, payloads[1]);
+        }
+
+        let mut fill = std::pin::pin!(source().fill_with_scratch(weights, scales, &mut scratch));
+        let mut ctx = Context::from_waker(Waker::noop());
+        assert!(fill.as_mut().poll(&mut ctx).is_pending());
+        let writer = File::options().write(true).open(&shards[1].path).unwrap();
+        writer.set_len(tensors[1].range.end - 1).unwrap();
+        let std::task::Poll::Ready(Err(error)) = fill.as_mut().poll(&mut ctx) else {
+            panic!("changed shard was accepted");
+        };
+        assert!(error.contains("checkpoint shard changed"), "{error}");
     }
 }

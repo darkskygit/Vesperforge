@@ -1,3 +1,4 @@
+pub(crate) mod aligned_io;
 pub mod anima;
 pub mod bailing_loader;
 pub mod bailing_quant;
