@@ -3,7 +3,7 @@
 // Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
 //   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
-//     native/deepseek41.cpp native/deepseek41_calib.cpp native/deepseek41_gptq.cpp \
+//     native/deepseek41.cpp native/deepseek41_gptq.cpp \
 //     tests/native_dsv41_calib_stepper.cpp -framework Accelerate \
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_dsv41_calib_stepper
 //   /tmp/native_dsv41_calib_stepper
@@ -22,6 +22,8 @@
 //       top_k, and the taps leave the forward unchanged (P2 runs tapped)
 //   F1  window files: no `.part` file stays behind, and a truncated file, a file with extra
 //       bytes and a file whose token count passes the end are refused
+//   F2  aligned state and teacher writes match reference bytes across bounce boundaries,
+//       and the aligned read refill handles interrupted reads, short reads and truncation
 //   E1  an Engram layer without Engram inputs throws std::invalid_argument
 //   G1  grouped Gram accumulation over two expert groups equals the per expert Gram
 //       matrices of the same taps, with the same sample counts
@@ -42,14 +44,17 @@
 //       its sum keeps both bounds finite and ordered.
 
 #include "deepseek41.hpp"
-#include "deepseek41_calib.hpp"
+#include "deepseek41_calib.cpp"  // Exercise the private reader with deterministic file changes.
 #include "deepseek41_gptq.hpp"
+#include "gguf_repack.hpp"
 
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <functional>
 #include <tuple>
 #include <unistd.h>
@@ -516,6 +521,178 @@ bool throws_any(const std::function<void()>& f) {
     return false;
 }
 
+std::vector<uint8_t> file_bytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read test file " + path);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void aligned_file_checks(const std::filesystem::path& dir) {
+    std::printf("== F2 aligned calibration I/O\n");
+    constexpr size_t page = 16u << 10;
+    constexpr size_t bounce = 4u << 20;
+    cal::CalibWindowState state;
+    state.next_layer = 3;
+    state.tokens = {1, 255, 17};
+    auto& pool = state.pools.emplace_back();
+    pool.rows = 4;
+    pool.main.resize(2 * bounce + page + 113);
+    pool.index = {0xfe, 0x15, 0xff, 0x7a, 0x55};
+    for (size_t i = 0; i < pool.main.size(); ++i) {
+        pool.main[i] = uint8_t(i ^ (i >> 13) ^ (i >> 22));
+    }
+
+    std::vector<uint8_t> reference{'V', 'F', 'D', 'S', 'C', 'A', 'L', '1'};
+    const auto append = [&](auto value) {
+        const auto* data = reinterpret_cast<const uint8_t*>(&value);
+        reference.insert(reference.end(), data, data + sizeof(value));
+    };
+    append(int32_t(3));
+    append(uint64_t(3));
+    for (const auto token : state.tokens) append(token);
+    append(uint64_t(0));  // No chunks.
+    append(uint64_t(1));  // One pool.
+    append(int32_t(4));
+    append(uint64_t(pool.main.size()));
+    const size_t payload_offset = reference.size();
+    reference.insert(reference.end(), pool.main.begin(), pool.main.end());
+    append(uint64_t(pool.index.size()));
+    reference.insert(reference.end(), pool.index.begin(), pool.index.end());
+
+    const auto window = (dir / "aligned-window.bin").string();
+    cal::write_window(state, window);
+    CHECK(file_bytes(window) == reference, "window differs from the reference byte stream");
+    CHECK(!std::filesystem::exists(window + ".part"), "window left a temporary file");
+    const auto actual = cal::read_window(window);
+    CHECK(actual.next_layer == 3 && actual.tokens == state.tokens && actual.chunks.empty() &&
+              actual.pools.size() == 1 && actual.pools.front().rows == pool.rows &&
+              actual.pools.front().main == pool.main && actual.pools.front().index == pool.index,
+          "window data changed across the aligned read and write");
+    std::filesystem::resize_file(window, reference.size() - 1);
+    CHECK(throws_any([&] { cal::read_window(window); }), "truncated final field was accepted");
+
+    const auto top = (dir / "aligned-top.bin").string();
+    cal::write_top_records(pool.main, top);
+    CHECK(file_bytes(top) == pool.main, "teacher record bytes changed");
+    cal::write_top_records(pool.index, top);
+    CHECK(file_bytes(top) == pool.index, "shorter teacher output left an old file tail");
+    const auto blocked = (dir / "blocked-top").string();
+    std::filesystem::create_directory(blocked);
+    CHECK(throws_any([&] { cal::write_top_records(pool.index, blocked); }), "failed rename succeeded");
+    CHECK(std::filesystem::is_directory(blocked) && !std::filesystem::exists(blocked + ".part"),
+          "failed rename damaged the destination or left a temporary file");
+
+    // Drive the refill used by the sequential reader with reproducible syscall results.
+    gguf::AlignedReadScratch scratch;
+    int calls = 0;
+    auto pread = [&](uint8_t* dst, size_t len, uint64_t at) -> ssize_t {
+        CHECK(reinterpret_cast<uintptr_t>(dst) % page == 0 && at % page == 0 &&
+                  (len % page == 0 || at + len == reference.size()) && len <= bounce,
+              "unaligned read or a short request away from EOF");
+        switch (++calls) {
+        case 1: errno = EINTR; return -1;
+        case 2: len = payload_offset; break;  // No progress. Retry one page.
+        case 3:
+            CHECK(len == page, "no-progress retry did not use one page");
+            len = page - 11;
+            break;
+        }
+        std::memcpy(dst, reference.data() + at, len);
+        return ssize_t(len);
+    };
+    auto current_size = [&] { return std::optional<uint64_t>(reference.size()); };
+    size_t at = payload_offset;
+    while (at < reference.size()) {
+        const auto block = gguf::read_aligned_block(at, reference.size() - at, reference.size(),
+                                                    scratch, pread, current_size, "calibration state");
+        CHECK(std::equal(block.begin(), block.end(), reference.begin() + at), "refill returned wrong bytes");
+        at += block.size();
+    }
+    CHECK(calls >= 6, "refill missed interrupted, short or cross-boundary reads");
+
+    int stalled = 0;
+    auto no_progress = [&](uint8_t*, size_t, uint64_t) -> ssize_t { ++stalled; return payload_offset; };
+    auto shrunk = [&] { return std::optional<uint64_t>(payload_offset); };
+    CHECK(throws_any([&] {
+        gguf::read_aligned_block(payload_offset, 1, reference.size(), scratch,
+                                 no_progress, shrunk, "calibration state");
+    }) && stalled == 1, "file that shrank after stat was accepted");
+    stalled = 0;
+    CHECK(throws_any([&] {
+        gguf::read_aligned_block(payload_offset, 1, reference.size(), scratch,
+                                 no_progress, current_size, "calibration state");
+    }) && stalled == 2, "repeated short reads failed to stop after the one-page retry");
+}
+
+void file_lifecycle_checks(const std::filesystem::path& dir) {
+    std::printf("== F3 calibration file lifecycle\n");
+    const auto window = (dir / "empty-window.bin").string();
+    constexpr size_t empty_size = 36;
+    for (const size_t changed_size : {empty_size - 1, empty_size + 1}) {
+        cal::write_window({}, window);
+        CHECK(std::filesystem::file_size(window) == empty_size, "empty window has the wrong size");
+        const auto empty = cal::read_window(window);
+        CHECK(empty.tokens.empty() && empty.chunks.empty() && empty.pools.empty(), "empty window changed");
+        cal::Reader in(window);
+        std::array<uint8_t, empty_size> bytes{};
+        in.bytes(bytes.data(), 8);
+        std::filesystem::resize_file(window, changed_size);
+        in.bytes(bytes.data() + 8, empty_size - 8);
+        bool rejected = false;
+        try {
+            in.verify_size();
+        } catch (const std::runtime_error& error) {
+            rejected = error.what() == "calibration state changed while reading " + window;
+        }
+        CHECK(in.left() == 0 && rejected, "size change to %zu escaped the final size check", changed_size);
+    }
+    cal::write_window({}, window);
+    {
+        cal::Reader in(window);
+        std::array<uint8_t, empty_size> bytes{};
+        in.bytes(bytes.data(), 8);
+        cal::CalibWindowState replacement;
+        replacement.tokens = {7};
+        cal::write_window(replacement, window);
+        in.bytes(bytes.data() + 8, empty_size - 8);
+        in.verify_size();
+        CHECK(cal::read_window(window).tokens == replacement.tokens, "replacement window was not published");
+    }
+
+    using File = gguf::UncachedFileWriter;
+    for (const char* path : {"", static_cast<const char*>(nullptr)}) {
+        bool rejected = false;
+        try {
+            File out(path, File::Publish::atomic);
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string_view(error.what()) == "empty atomic output path";
+        }
+        CHECK(rejected && !std::filesystem::exists(".part"), "empty target created a temporary file");
+    }
+
+    const auto top = (dir / "atomic-top.bin").string();
+    const std::vector<uint8_t> old{'o', 'l', 'd'};
+    const std::vector<uint8_t> replacement{'n', 'e', 'w'};
+    cal::write_top_records(old, top);
+    {
+        File out(top.c_str(), File::Publish::atomic);
+        out.write("new", 3);
+        CHECK(file_bytes(top) == old, "staged bytes reached the old file before finish");
+    }
+    CHECK(file_bytes(top) == old && !std::filesystem::exists(top + ".part"),
+          "abandoned write changed the old file or left a temporary file");
+    {
+        File out(top.c_str(), File::Publish::atomic);
+        out.write("new", 3);
+        out.finish();
+    }
+    CHECK(file_bytes(top) == replacement && !std::filesystem::exists(top + ".part"),
+          "finished write did not replace the old file");
+    cal::write_top_records({}, top);
+    CHECK(file_bytes(top).empty() && !std::filesystem::exists(top + ".part"),
+          "empty atomic write did not publish an empty file");
+}
+
 void calibration_checks(const Model& model, const std::vector<std::vector<int32_t>>& tokens,
                         const std::vector<std::vector<EngramBatchInput>>& engram, vf::precision::Plan plan,
                         const std::filesystem::path& dir) {
@@ -802,6 +979,8 @@ int main() {
         std::printf("== P2 layer by layer with disk round trips, T1 Hessian taps\n");
         const auto dir = std::filesystem::temp_directory_path() / ("vf-dsv41-calib-" + std::to_string(::getpid()));
         std::filesystem::create_directories(dir);
+        aligned_file_checks(dir);
+        file_lifecycle_checks(dir);
         auto file = [&](int w) { return (dir / ("window_" + std::to_string(w) + ".bin")).string(); };
         {
             auto embed = cal::subset(model, {model.key("embed.")}, -1);

@@ -3,6 +3,7 @@
 #include "deepseek41_calib.hpp"
 
 #include "deepseek41_gptq.hpp"
+#include "gguf_repack.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -31,10 +32,12 @@ void sync_parent(const std::string& path) {
     if (fd < 0) {
         throw std::runtime_error("cannot open " + parent.string() + ": " + std::strerror(errno));
     }
-    const int status = ::fsync(fd);
+    int status;
+    do { status = ::fsync(fd); } while (status < 0 && errno == EINTR);
+    const int error = errno;
     ::close(fd);
     if (status != 0) {
-        throw std::runtime_error("cannot sync " + parent.string() + ": " + std::strerror(errno));
+        throw std::system_error(error, std::generic_category(), "cannot sync " + parent.string());
     }
 }
 
@@ -62,41 +65,15 @@ mx::Dtype dtype_of(int code) {
     throw std::runtime_error("calibration state file holds an unknown dtype");
 }
 
-std::string os_error(const std::string& what, const std::string& path) {
-    return what + " " + path + ": " + std::strerror(errno);
-}
-
-// Buffered writes to `path.part`, bypassing the page cache. `commit` makes the file durable
-// and renames it over `path`.
 class Writer {
 public:
-    explicit Writer(std::string path) : path_(std::move(path)), part_(path_ + ".part") {
-        fd_ = ::open(part_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd_ < 0) {
-            throw std::runtime_error(os_error("cannot write calibration state", part_));
-        }
-        ::fcntl(fd_, F_NOCACHE, 1);
-        buffer_.reserve(kBuffer);
-    }
+    explicit Writer(const std::string& path)
+        : path_(path), file_(path.c_str(), gguf::UncachedFileWriter::Publish::atomic) {}
     Writer(const Writer&) = delete;
     Writer& operator=(const Writer&) = delete;
-    ~Writer() {
-        if (fd_ >= 0) {
-            ::close(fd_);
-            ::unlink(part_.c_str());
-        }
-    }
+
     void bytes(const void* data, size_t size) {
-        const auto* p = static_cast<const uint8_t*>(data);
-        while (size > 0) {
-            const size_t take = std::min(size, kBuffer - buffer_.size());
-            buffer_.insert(buffer_.end(), p, p + take);
-            p += take;
-            size -= take;
-            if (buffer_.size() == kBuffer) {
-                flush();
-            }
-        }
+        file_.write(static_cast<const char*>(data), size);
     }
     void u64(uint64_t value) { bytes(&value, sizeof(value)); }
     void i32(int32_t value) { bytes(&value, sizeof(value)); }
@@ -123,46 +100,14 @@ public:
             array(a);
         }
     }
-    void commit() {
-        flush();
-        if (::fcntl(fd_, F_FULLFSYNC) != 0 && ::fsync(fd_) != 0) {
-            throw std::runtime_error(os_error("cannot sync calibration state", part_));
-        }
-        const int fd = fd_;
-        fd_ = -1;
-        if (::close(fd) != 0) {
-            ::unlink(part_.c_str());
-            throw std::runtime_error(os_error("cannot close calibration state", part_));
-        }
-        if (::rename(part_.c_str(), path_.c_str()) != 0) {
-            ::unlink(part_.c_str());
-            throw std::runtime_error(os_error("cannot rename calibration state", path_));
-        }
+    void commit_window() {
+        file_.finish(gguf::UncachedFileWriter::Sync::full_or_normal);
         sync_parent(path_);
     }
 
 private:
-    static constexpr size_t kBuffer = size_t(8) << 20;
-
-    void flush() {
-        size_t done = 0;
-        while (done < buffer_.size()) {
-            const ssize_t n = ::write(fd_, buffer_.data() + done, buffer_.size() - done);
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            if (n <= 0) {
-                throw std::runtime_error(os_error("short write of calibration state", part_));
-            }
-            done += size_t(n);
-        }
-        buffer_.clear();
-    }
-
-    std::string path_;
-    std::string part_;
-    int fd_ = -1;
-    std::vector<uint8_t> buffer_;
+    const std::string& path_;
+    gguf::UncachedFileWriter file_;
 };
 
 // Reads that never pass the end of the file: every count and size is checked against the
@@ -172,50 +117,59 @@ public:
     explicit Reader(const std::string& path) : path_(path) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) {
-            throw std::runtime_error(os_error("cannot read calibration state", path));
+            throw std::system_error(errno, std::generic_category(), "cannot read calibration state " + path);
         }
-        struct stat info {};
-        if (::fstat(fd_, &info) != 0) {
+        const auto size = gguf::regular_file_size(fd_);
+        if (!size || ::fcntl(fd_, F_NOCACHE, 1) < 0) {
+            const int error = size ? errno : EINVAL;
             ::close(fd_);
-            throw std::runtime_error(os_error("cannot stat calibration state", path));
+            throw std::system_error(error, std::generic_category(), "cannot open uncached calibration state " + path);
         }
-        ::fcntl(fd_, F_NOCACHE, 1);
-        left_ = uint64_t(info.st_size);
+        size_ = *size;
     }
     Reader(const Reader&) = delete;
     Reader& operator=(const Reader&) = delete;
     ~Reader() { ::close(fd_); }
 
-    uint64_t left() const { return left_; }
+    uint64_t left() const { return size_ - offset_; }
+
+    void verify_size() const {
+        const auto now = gguf::regular_file_size(fd_);
+        if (!now || *now != size_) {
+            throw std::runtime_error("calibration state changed while reading " + path_);
+        }
+    }
 
     void bytes(void* data, uint64_t size) {
         need(size);
-        auto* p = static_cast<uint8_t*>(data);
+        auto* dst = static_cast<uint8_t*>(data);
         while (size > 0) {
-            const size_t take = size_t(std::min<uint64_t>(size, uint64_t(1) << 30));
-            const ssize_t n = ::pread(fd_, p, take, off_t(offset_));
-            if (n < 0 && errno == EINTR) {
-                continue;
+            if (available_.empty()) {
+                auto pread = [this](uint8_t* buffer, size_t len, uint64_t at) {
+                    return ::pread(fd_, buffer, len, off_t(at));
+                };
+                auto current_size = [this] { return gguf::regular_file_size(fd_); };
+                available_ = gguf::read_aligned_block(offset_, left(), size_, scratch_, pread,
+                                                      current_size, path_.c_str());
             }
-            if (n <= 0) {
-                throw std::runtime_error(os_error("cannot read calibration state", path_));
-            }
-            p += n;
-            size -= uint64_t(n);
-            offset_ += uint64_t(n);
-            left_ -= uint64_t(n);
+            const size_t take = std::min<uint64_t>(size, available_.size());
+            std::memcpy(dst, available_.data(), take);
+            available_ = available_.subspan(take);
+            dst += take;
+            size -= take;
+            offset_ += take;
         }
     }
     // Fail unless `size` bytes remain.
     void need(uint64_t size) const {
-        if (size > left_) {
+        if (size > left()) {
             throw std::runtime_error("truncated calibration state " + path_);
         }
     }
     // A count of items that take at least `min_bytes` each.
     uint64_t count(uint64_t min_bytes) {
         const uint64_t n = u64();
-        if (min_bytes > 0 && n > left_ / min_bytes) {
+        if (min_bytes > 0 && n > left() / min_bytes) {
             throw std::runtime_error("calibration state count passes the end of " + path_);
         }
         return n;
@@ -284,7 +238,9 @@ private:
     std::string path_;
     int fd_ = -1;
     uint64_t offset_ = 0;
-    uint64_t left_ = 0;
+    uint64_t size_ = 0;
+    gguf::AlignedReadScratch scratch_;
+    std::span<const uint8_t> available_;
 };
 
 // copy_planar_rows_into writes the main bytes, then the index bytes.
@@ -447,7 +403,7 @@ void write_window(const CalibWindowState& state, const std::string& path) {
         out.u64(pool.index.size());
         out.bytes(pool.index.data(), pool.index.size());
     }
-    out.commit();
+    out.commit_window();
 }
 
 CalibWindowState read_window(const std::string& path) {
@@ -493,6 +449,7 @@ CalibWindowState read_window(const std::string& path) {
     if (in.left() != 0) {
         throw std::runtime_error(path + " has bytes after the calibration state");
     }
+    in.verify_size();
     return state;
 }
 
@@ -930,6 +887,13 @@ Array log_probs(const Model& model, const ChunkState& chunk) {
 }
 
 }  // namespace
+
+void write_top_records(std::span<const uint8_t> records, const std::string& path) {
+    using File = gguf::UncachedFileWriter;
+    File out(path.c_str(), File::Publish::atomic);
+    out.write(reinterpret_cast<const char*>(records.data()), records.size());
+    out.finish(File::Sync::full);
+}
 
 std::vector<uint8_t> top_records(const Model& model, const CalibWindowState& state) {
     if (state.next_layer != model.config.num_layers) {

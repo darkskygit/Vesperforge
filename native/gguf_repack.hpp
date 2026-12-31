@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -17,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <span>
 #include <sstream>
 #include <system_error>
 #include <unistd.h>
@@ -198,44 +200,49 @@ inline std::optional<uint64_t> regular_file_size(int fd) {
 }
 
 template <typename Pread>
-size_t read_some(Pread& pread, uint8_t* dst, size_t len, uint64_t offset) {
+size_t read_some(Pread& pread, uint8_t* dst, size_t len, uint64_t offset,
+                 const char* label = "GGUF tensor") {
     ssize_t got;
     do { got = pread(dst, len, offset); } while (got < 0 && errno == EINTR);
-    if (got < 0) throw std::system_error(errno, std::generic_category(), "read GGUF tensor");
-    if (got == 0) throw std::runtime_error("truncated GGUF tensor");
+    if (got < 0) throw std::system_error(errno, std::generic_category(), std::string("read ") + label);
+    if (got == 0) throw std::runtime_error(std::string("truncated ") + label);
     return size_t(got);
+}
+
+// Return the requested bytes available after the leading bytes of the aligned read.
+template <typename Pread, typename FileSize>
+std::span<const uint8_t> read_aligned_block(uint64_t offset, uint64_t total, uint64_t file_size,
+                                           AlignedReadScratch& scratch, Pread& pread,
+                                           FileSize& current_size, const char* label) {
+    constexpr auto mask = AlignedReadScratch::kPage - 1;
+    const auto aligned = offset & ~uint64_t(mask);
+    const size_t lead = offset - aligned;
+    auto* buffer = scratch.data();
+    for (size_t limit : {AlignedReadScratch::kBounce, AlignedReadScratch::kPage}) {
+        const size_t take = std::min<uint64_t>(total, limit - lead);
+        const size_t len = std::min<uint64_t>((lead + take + mask) & ~mask, file_size - aligned);
+        const auto got = read_some(pread, buffer, len, aligned, label);
+        if (got > lead) return {buffer + lead, std::min(take, got - lead)};
+        if (current_size().value_or(file_size) < offset + total) {
+            throw std::runtime_error(std::string("truncated ") + label);
+        }
+    }
+    throw std::system_error(EIO, std::generic_category(), std::string("read ") + label);
 }
 
 template <typename Pread, typename FileSize>
 void read_bounce_aligned_loop(uint64_t offset, uint8_t* dst, size_t total, uint64_t file_size,
                               AlignedReadScratch& scratch, Pread pread, FileSize current_size) {
-    constexpr auto mask = AlignedReadScratch::kPage - 1;
     if (offset > file_size || total > file_size - offset) {
         throw std::runtime_error("truncated GGUF tensor");
     }
-    bool retry_page = false;
     while (total) {
-        const auto aligned = offset & ~uint64_t(mask);
-        const size_t lead = offset - aligned;
-        const size_t limit = retry_page ? AlignedReadScratch::kPage : AlignedReadScratch::kBounce;
-        const size_t take = std::min(total, limit - lead);
-        const size_t len = std::min<uint64_t>((lead + take + mask) & ~mask, file_size - aligned);
-        auto* buffer = scratch.data();
-        const auto got = read_some(pread, buffer, len, aligned);
-        if (got <= lead) {
-            if (current_size().value_or(file_size) < offset + total) {
-                throw std::runtime_error("truncated GGUF tensor");
-            }
-            if (retry_page) throw std::system_error(EIO, std::generic_category(), "read GGUF tensor");
-            retry_page = true;
-            continue;
-        }
-        const size_t copied = std::min(take, got - lead);
-        std::memcpy(dst, buffer + lead, copied);
-        dst += copied;
-        offset += copied;
-        total -= copied;
-        retry_page = false;
+        const auto block = read_aligned_block(offset, total, file_size, scratch, pread, current_size,
+                                              "GGUF tensor");
+        std::memcpy(dst, block.data(), block.size());
+        dst += block.size();
+        offset += block.size();
+        total -= block.size();
     }
 }
 
@@ -634,11 +641,14 @@ inline void tie_output(Weights& weights, const std::string& head, const std::str
 class UncachedFileWriter final : public mx::io::Writer {
 public:
     using CancelFn = bool (*)(const void*);
+    enum class Sync { normal, full, full_or_normal };
+    enum class Publish { direct, atomic };
 
 private:
     static constexpr size_t capacity = 4u << 20;
     static constexpr size_t page = vf::PinnedFdReader::kPage;
     std::string path_;
+    std::string destination_;
     std::unique_ptr<void, decltype(&std::free)> buffer_{nullptr, &std::free};
     int fd_ = -1;
     size_t written_ = 0, buffered_ = 0;
@@ -665,7 +675,10 @@ private:
             if (const size_t tail = done % page; tail && done < buffered_ && written_ % page == 0) {
                 if (done <= furthest) fail("write ", EIO);
                 furthest = done;
-                if (::lseek(fd_, -static_cast<off_t>(tail), SEEK_CUR) < 0) fail("seek ", errno);
+                off_t pos;
+                do { pos = ::lseek(fd_, -static_cast<off_t>(tail), SEEK_CUR); }
+                while (pos < 0 && errno == EINTR);
+                if (pos < 0) fail("seek ", errno);
                 done -= tail;
             }
         }
@@ -678,21 +691,37 @@ private:
 public:
     explicit UncachedFileWriter(const char* path, CancelFn cancel = nullptr,
                                 const void* cancel_ctx = nullptr)
-        : path_(path), cancel_(cancel), cancel_ctx_(cancel_ctx) {
+        : UncachedFileWriter(path, Publish::direct, cancel, cancel_ctx) {}
+
+    UncachedFileWriter(const char* path, Publish publish, CancelFn cancel = nullptr,
+                       const void* cancel_ctx = nullptr)
+        : cancel_(cancel), cancel_ctx_(cancel_ctx) {
+        if (publish == Publish::atomic && (!path || *path == '\0')) {
+            throw std::invalid_argument("empty atomic output path");
+        }
+        path_ = path;
+        if (publish == Publish::atomic) {
+            destination_ = path_;
+            path_ += ".part";
+        }
         void* buffer = nullptr;
         if (::posix_memalign(&buffer, page, capacity) != 0) throw std::bad_alloc();
         buffer_.reset(buffer);
-        fd_ = ::open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        fd_ = ::open(path_.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
         if (fd_ < 0) fail("open ", errno);
 #ifdef __APPLE__
         if (::fcntl(fd_, F_NOCACHE, 1) < 0) {
             const int error = errno;
             ::close(fd_);
+            if (!destination_.empty()) ::unlink(path_.c_str());
             fail("disable cache for ", error);
         }
 #endif
     }
-    ~UncachedFileWriter() override { if (is_open()) ::close(fd_); }
+    ~UncachedFileWriter() override {
+        if (is_open()) ::close(fd_);
+        if (!destination_.empty()) ::unlink(path_.c_str());
+    }
     bool is_open() const override { return fd_ >= 0; }
     bool good() const override { return is_open(); }
     size_t tell() override { return written_ + buffered_; }
@@ -718,11 +747,27 @@ public:
             if (buffered_ == capacity) flush();
         }
     }
-    void finish() {
+    void finish(Sync sync = Sync::normal) {
         flush();
         check_cancelled();
-        if (::fsync(fd_) != 0) fail("sync ", errno);
+        int status = -1;
+#ifdef __APPLE__
+        if (sync != Sync::normal) {
+            do { status = ::fcntl(fd_, F_FULLFSYNC); } while (status < 0 && errno == EINTR);
+            if (status < 0 && sync == Sync::full) fail("sync ", errno);
+        }
+#else
+        (void)sync;
+#endif
+        if (status < 0) {
+            do { status = ::fsync(fd_); } while (status < 0 && errno == EINTR);
+            if (status < 0) fail("sync ", errno);
+        }
         if (::close(std::exchange(fd_, -1)) != 0) fail("close ", errno);
+        if (!destination_.empty()) {
+            if (::rename(path_.c_str(), destination_.c_str()) != 0) fail("rename ", errno);
+            destination_.clear();
+        }
     }
 };
 

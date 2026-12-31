@@ -9597,17 +9597,7 @@ int vf_dsv41_calib_advance(void* handle, int layer, const char* input, const cha
         }
         if (top) {
             const auto records = vf::dsv41::calib::top_records(model, state);
-            const std::string part = std::string(top) + ".part";
-            FILE* file = std::fopen(part.c_str(), "wb");
-            if (!file) {
-                throw std::runtime_error("cannot write " + part);
-            }
-            const bool written = std::fwrite(records.data(), 1, records.size(), file) == records.size();
-            const bool synced = std::fflush(file) == 0 && ::fcntl(fileno(file), F_FULLFSYNC) == 0;
-            if (std::fclose(file) != 0 || !written || !synced || std::rename(part.c_str(), top) != 0) {
-                std::remove(part.c_str());
-                throw std::runtime_error(std::string("cannot write ") + top);
-            }
+            vf::dsv41::calib::write_top_records(records, top);
         }
         vf::dsv41::calib::write_window(state, output);
         vf::mx::clear_cache();

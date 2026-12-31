@@ -162,6 +162,7 @@ void advance(const Model& model, int layer, CalibWindowState& state, const Engra
 inline constexpr int kTopTokens = 128;
 inline constexpr size_t kTopRecordBytes = kTopTokens * 8 + 8;
 std::vector<uint8_t> top_records(const Model& model, const CalibWindowState& state);
+void write_top_records(std::span<const uint8_t> records, const std::string& path);
 
 // Student scores against the teacher records of the same rows.
 //   bucket: KL over the 128 teacher tokens and one bucket for the rest, a lower bound of
