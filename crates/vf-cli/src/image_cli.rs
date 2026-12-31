@@ -1762,7 +1762,7 @@ mod tests {
             let argv = ["--prompt", "test"].into_iter().chain(flags.split_whitespace());
             moss_plan(&parse(argv.map(OsString::from)).unwrap().unwrap()).map_err(|e| e.to_string())
         };
-        use vesperforge::DenoisePrecision as Route;
+        use vesperforge::moss::DenoisePrecision as Route;
         use ImagePrecision as Tier;
         for (flags, precision, route, sampler, steps) in [
             ("", Tier::Auto, Route::Auto, MossSampler::Euler, 50),
