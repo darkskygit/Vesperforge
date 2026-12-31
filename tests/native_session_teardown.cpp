@@ -7,6 +7,7 @@
 #include "text.cpp"
 
 #include <cstdio>
+#include <cstdlib>
 
 // text.cpp reads image rows through the vision library. This test feeds text only.
 const mlx::core::array& vf_vision_embedding_array(const void*) {
@@ -56,10 +57,18 @@ void fill(vf::AttentionCache& cache, int length, int capacity, bool mirror) {
 
 int main() {
     try {
+        // This suite models padded banks with the FP32 mirror enabled.
+        if (setenv("VESPERFORGE_FLASH_QSA_INDEX_BANK", "1", 1) != 0 ||
+            setenv("VESPERFORGE_FLASH_QSA_F32_BANK", "1", 1) != 0) {
+            throw std::runtime_error("cannot configure QSA bank switches");
+        }
         const uint8_t plan[] = {1, 0};  // One GDN layer and one QSA layer.
         void* model = nullptr;
         ok(vf_text_model_new(plan, 2, 0, 8, true, 64, 8, 0, false, false, &model, error, sizeof error));
         mx::set_cache_limit(0);
+        // Qualification retains device-wide scorer constants outside the session.
+        (void)vf_qsa_fused_scorer_qualified();
+        mx::synchronize(vf::qsa_block_keys::probe_stream());
         const auto before = mx::get_active_memory();
         struct Case {
             const char* name;
@@ -82,15 +91,18 @@ int main() {
             auto& session = *static_cast<vf::Session*>(handle);
             check(!vf_text_session_decode_room(handle, 8), "an empty session must report no room");
             fill(session.layers[1].attention, c.length, c.capacity, c.mirror);
-            check(vf_text_session_decode_room(handle, 8) == c.room, c.name);
+            const bool room = c.room && (c.mirror || !vf::attention_detail::index_f32_enabled() ||
+                (vf::attention_detail::index_fused_capable(mx::bfloat16) &&
+                 vf::attention_detail::index_fused_select(c.length / 4)));
+            check(vf_text_session_decode_room(handle, 8) == room, c.name);
             // The head cache counts while its timeline follows the trunk.
             session.flash_mtp.emplace(c.context);
             check(!vf_text_session_decode_room(handle, 8), "an empty head cache must report no room");
             fill(session.flash_mtp->attention, c.length - 1, c.capacity, c.mirror);
-            check(vf_text_session_decode_room(handle, 7) == c.room, c.name);
+            check(vf_text_session_decode_room(handle, 7) == room, c.name);
             session.flash_mtp->invalidate();
             session.flash_mtp->attention.keys.reset();
-            check(vf_text_session_decode_room(handle, 8) == c.room, "a head off its timeline must not count");
+            check(vf_text_session_decode_room(handle, 8) == room, "a head off its timeline must not count");
             vf_text_session_free(handle);
             check(mx::get_active_memory() == before, "the release must return all device memory");
         }
@@ -109,6 +121,15 @@ int main() {
                                                 {vf::qsa_block_keys::decode_max_blocks + 4, 128});
             check(!vf_text_session_decode_room(handle, 8),
                   "crossing decode_max_blocks without an f32 mirror must report no room");
+            cache.index_keys_f32 = mx::astype(*cache.index_keys, mx::float32);
+            const bool drops_mirror = vf::attention_detail::index_fused_capable(mx::bfloat16) &&
+                                      vf::attention_detail::index_fused_select(cache.index_bank_rows);
+            check(vf_text_session_decode_room(handle, 8) == !drops_mirror,
+                  "crossing decode_max_blocks must detect a mirror dropped by fused scoring");
+            cache.index_keys = std::move(cache.index_keys_f32);
+            cache.index_keys_f32.reset();
+            check(vf_text_session_decode_room(handle, 8),
+                  "crossing decode_max_blocks with an FP32 bank must have room");
             vf_text_session_free(handle);
             check(mx::get_active_memory() == before, "the 2M boundary check must release all memory");
         }

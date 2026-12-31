@@ -947,9 +947,21 @@ bool decode_room(const Session& session, int rows) {
         const bool kv_room = cache.paged
             ? cache.paged->decode_room(end, rows * attention_detail::block_budget)
             : cache.keys && cache.values && cache.keys->shape(1) >= end && cache.values->shape(1) >= end;
-        return kv_room && cache.index_keys->shape(0) >= blocks &&
-               (!cache.index_keys_f32 ? (blocks <= qsa_block_keys::decode_max_blocks)
-                                      : (cache.index_keys_f32->shape(0) >= blocks));
+        if (!kv_room || cache.index_keys->shape(0) < blocks) return false;
+        if (!qsa_singleton::bank_enabled()) return blocks <= cache.index_bank_rows;
+        const auto dtype = cache.index_keys->dtype();
+        if (dtype == mx::float32 || !attention_detail::index_f32_enabled()) return true;
+        int mirror_capacity = cache.index_keys_f32 ? cache.index_keys_f32->shape(0) : 0;
+        const int last = std::max(cache.index_bank_rows, blocks);
+        if (!attention_detail::index_fused_capable(dtype)) return mirror_capacity >= last;
+        for (int active = cache.index_bank_rows; active <= last; ++active) {
+            if (attention_detail::index_fused_select(active)) {
+                mirror_capacity = 0;
+            } else if (mirror_capacity < active) {
+                return false;
+            }
+        }
+        return true;
     };
     for (size_t i = 0; i < session.layers.size(); ++i) {
         if (!session.model.layers[i].linear && !fits(session.layers[i].attention)) {
@@ -10376,7 +10388,11 @@ void vf_dsv41_finish_generation_profile(void* handle) noexcept {
 }
 
 bool vf_text_session_decode_room(const void* session, size_t rows) noexcept {
-    return vf::decode_room(*static_cast<const vf::Session*>(session), static_cast<int>(rows));
+    try {
+        return vf::decode_room(*static_cast<const vf::Session*>(session), static_cast<int>(rows));
+    } catch (...) {
+        return false;
+    }
 }
 
 int vf_text_session_reset(void* handle, char* error, size_t capacity) noexcept {
@@ -13626,5 +13642,22 @@ extern "C" void vf_text_session_qsa_paged_stats(const void* handle, VfQsaPagedSt
         out_stats->slot_capacity += static_cast<uint64_t>(paged->slot_capacity());
         out_stats->allocated_bytes += static_cast<uint64_t>(paged->allocated_bytes());
         ++out_stats->paged_layers;
+    }
+}
+
+extern "C" bool vf_qsa_fused_scorer_qualified() noexcept {
+    try {
+        namespace keys = vf::qsa_block_keys;
+        if (!vf::qsa_singleton::selector_enabled() || !keys::enabled() || !keys::qualified() ||
+            !keys::select_qualified(513)) {
+            return false;
+        }
+        // Select rounds both the single-stage width and the merge width to powers of two.
+        for (int blocks = 2048; blocks <= keys::decode_max_blocks; blocks *= 2) {
+            if (!keys::select_qualified(blocks)) return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
     }
 }

@@ -7653,9 +7653,13 @@ mod gguf_tests {
             }
         });
 
-        let qsa_f32 = std::env::var_os("VESPERFORGE_FLASH_QSA_F32_BANK")
-            .is_none_or(|value| value != "0");
-        let qsa_extra = if qsa_f32 { 128u64 } else { 0 };
+        let env_on = |name: &str| std::env::var_os(name).is_none_or(|value| value != "0");
+        let qsa_linear_f32 = env_on("VESPERFORGE_FLASH_QSA_F32_BANK")
+            && env_on("VESPERFORGE_FLASH_QSA_INDEX_BANK")
+            && (!env_on("VESPERFORGE_QSA_FUSED_KEYS")
+                || !env_on("VESPERFORGE_FLASH_QSA_SINGLETON")
+                || !load_policy::qsa_fused_scorer_qualified());
+        let qsa_extra = if qsa_linear_f32 { 128u64 } else { 0 };
         for (name, cfg, tensor, expected_per_token_no_mtp, expected_per_token_mtp) in [
             ("qwen4", &qwen4_config, "model.language_model.embed_tokens.weight", 21_120u64 + 10 * qsa_extra, 23_232u64 + 11 * qsa_extra),
             ("flash", &flash_config, "model.language_model.embed_tokens.weight", 25_344u64 + 12 * qsa_extra, 27_456u64 + 13 * qsa_extra),

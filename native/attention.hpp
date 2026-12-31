@@ -2486,10 +2486,19 @@ inline bool index_f32_enabled() {
 inline thread_local uint64_t index_f32_builds = 0;
 inline thread_local uint64_t index_f32_rows_converted = 0;
 
+inline bool index_fused_capable(mx::Dtype dtype) {
+    return dtype == mx::bfloat16 && qsa_singleton::selector_enabled() &&
+           qsa_block_keys::enabled() && qsa_block_keys::qualified();
+}
+
+inline bool index_fused_select(int rows) {
+    return qsa_singleton::supported(rows, 0) && qsa_block_keys::select_qualified(rows);
+}
+
 // Index keys for decode scoring: the first `rows` bank rows (all active rows when
 // negative). A BF16 bank is read in place by the fused scorer (no mirror). Otherwise
-// decode keeps an FP32 mirror of the padded bank and converts only the
-// rows appended since the last read, instead of casting the whole bank per token.
+// decode converts only the rows appended since the last read into an FP32 mirror.
+// If fused scoring qualifies, the mirror only needs room for the short prefix.
 // The mirror is a pure function of the bank rows, so scores stay bit identical.
 // Append-only rules match the bank: rollback only lowers `index_bank_rows`, every
 // append clamps `index_f32_rows` to its first row, and reads slice a prefix.
@@ -2497,11 +2506,12 @@ inline Array index_score_keys(AttentionCache& cache, int rows = -1) {
     const auto bank = index_prefix(cache);
     const int active = bank.shape(0);
     rows = rows < 0 ? active : rows;
-    const bool fused = bank.dtype() == mx::bfloat16 && qsa_singleton::selector_enabled() &&
-                       qsa_singleton::supported(rows, 0) && qsa_block_keys::enabled() &&
-                       qsa_block_keys::qualified() && qsa_block_keys::select_qualified(rows);
-    if (!cache.index_bank_rows || rows > active || !index_f32_enabled() || fused) {
-        if (fused) {
+    constexpr int kFusedMinBlocks = 512;
+    const bool fused_capable = index_fused_capable(bank.dtype());
+    const bool reuse_bank = !qsa_singleton::bank_enabled() || bank.dtype() == mx::float32 ||
+                            (fused_capable && index_fused_select(rows));
+    if (reuse_bank || !cache.index_bank_rows || rows > active || !index_f32_enabled()) {
+        if (reuse_bank) {
             cache.index_keys_f32.reset();
             cache.index_f32_rows = 0;
         }
@@ -2509,8 +2519,9 @@ inline Array index_score_keys(AttentionCache& cache, int rows = -1) {
     }
     const int capacity = cache.index_keys->shape(0);
     if (!cache.index_keys_f32 || cache.index_keys_f32->shape(0) < active) {
-        // Reallocated when the index bank grows (for example when a server lease expands).
-        cache.index_keys_f32 = mx::zeros({capacity, index_head_dim}, mx::float32);
+        const int target_cap = fused_capable && active <= kFusedMinBlocks
+            ? std::min(capacity, kFusedMinBlocks) : capacity;
+        cache.index_keys_f32 = mx::zeros({target_cap, index_head_dim}, mx::float32);
         cache.index_f32_rows = 0;
         ++index_f32_builds;
     }

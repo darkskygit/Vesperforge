@@ -101,7 +101,7 @@ inline void restore(AttentionCache& cache, const AttentionMark& mark) {
         // a later array. Dropping the handle copies nothing.
         cache.index_keys.reset();
         cache.index_bank_rows = 0;
-    } else if (rows != mark.index.length || mark.index_bank_rows != 0) {
+    } else if (cache.index_keys->shape(0) > mark.index.length || mark.index_bank_rows != 0) {
         // Address the active prefix of the current array, padded bank or not.
         cache.index_bank_rows = mark.index.length;
     } else {
