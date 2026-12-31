@@ -2088,6 +2088,11 @@ pub(crate) struct PinnedSource {
 }
 
 impl PinnedSource {
+    pub(crate) fn safetensors(root: &Path, config: Vec<u8>, index: Vec<u8>, files: Vec<(PathBuf, PinnedShard)>) -> Self {
+        Self { root: root.to_owned(), config, index: Some(index), quant_config: None,
+            files, gguf: false, fingerprint: OnceLock::new() }
+    }
+
     /// Pin `config.json`, `model.safetensors.index.json` when present, optional Inkling 2
     /// `hf_quant_config.json` and `mtp.safetensors`, and the shards of `dir` that the index names,
     /// or the single default shard without an index. Other files in `dir`, such as adapters or

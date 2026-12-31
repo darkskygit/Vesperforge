@@ -4,6 +4,7 @@
 
 #include "ernie55.hpp"
 #include "ernie55_blocks.hpp"
+#include "ernie55_snapshot.hpp"
 #include "history_copy.hpp"
 #include "history_copy_fixture.hpp"
 
@@ -336,6 +337,13 @@ void test_packed_head() {
     }
 
     auto streamed = fixture(false, 1100, 4, true, false, 128, true);
+    const auto identity = compute_identity(stock);
+    check(compute_identity(packed) == identity && compute_identity(streamed) == identity,
+          "snapshot identity across dense, packed and file-packed heads");
+    streamed.streamed_embed_standby.stream_tables = &streamed;
+    streamed.streamed_embed_standby.stream_lookup = +[](const void*, const uint32_t*, size_t, uint8_t*, uint8_t*, uint8_t*) {
+        return false;
+    };
     const int32_t prompt[]{1, 7, 18, 42};
     const int32_t next = 23;
     Ernie55Session streamed_session(streamed), stock_session(stock);
@@ -347,6 +355,9 @@ void test_packed_head() {
     identical(forward_decode_batch(streamed, {&streamed_lane, 1}, {&next, 1}),
               forward_decode_batch(stock, {&stock_lane, 1}, {&next, 1}),
               "streamed ERNIE decode");
+
+    check(streamed.evict_embedding() > 0 && compute_identity(streamed) == identity,
+          "snapshot identity after switching to streamed embeddings");
 
     const int k = packed.config.hidden_size;
     const int n = packed.config.vocab_size;
@@ -1422,12 +1433,114 @@ void test_incremental_roots_parity_and_rollback() {
     }
 }
 
+void test_snapshot_roundtrip_and_prefix_reuse() {
+    std::vector<int32_t> prompt(650);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 19 + 3) % 91;
+    const std::span<const int32_t> tokens(prompt);
+    for (const bool draft : {false, true}) {
+        // A 127-token compressor window straddles the 256-token block boundary.
+        auto model = fixture(draft, 1100, 4, false, false, draft ? 128 : 127);
+        const auto id = compute_identity(model);
+        Ernie55Session long_session(model);
+        forward_prefill(model, long_session, tokens.first(256), vf::precision::exact, false, true);
+        forward_prefill(model, long_session, tokens.subspan(256, 264), vf::precision::exact, false, true);
+        const auto block0 = export_block(long_session, id, 256);
+        const auto block1 = export_block(long_session, id, 512);
+        check(!block1.empty(), "second complete block is exported");
+
+        for (int length : {0, 256, 263, 520}) {
+            Ernie55Session ref(model, true), restored(model, true);
+            if (length > 0) {
+                const int first = std::min(256, length);
+                forward_prefill(model, ref, tokens.first(first), vf::precision::exact, false, true);
+                if (length > first) {
+                    auto suffix = std::vector<int32_t>(tokens.begin() + first, tokens.begin() + length);
+                    if (length == 263) suffix.back() = (suffix.back() + 1) % 91;
+                    forward_prefill(model, ref, suffix, vf::precision::exact, false, true);
+                }
+            }
+            const auto anchor = export_anchor(ref, id);
+            SnapshotImporter importer(restored, anchor, id, length);
+            if (length >= 256) importer.stage_block(0, block0);
+            if (length >= 512) importer.stage_block(1, block1);
+            importer.finish();
+            check(restored.position() == length && !restored.capture, "restored cursor and discarded capture");
+            check(export_anchor(restored, id) == anchor, "anchor bytes round trip");
+            for (int end = 256; end <= length; end += 256) {
+                check(export_block(restored, id, end) == export_block(ref, id, end), "prefix block bytes round trip");
+            }
+            const int count = length == 520 ? 120 : 137;
+            identical(forward_prefill(model, restored, tokens.subspan(length, count),
+                                      vf::precision::exact, true, true),
+                      forward_prefill(model, ref, tokens.subspan(length, count),
+                                      vf::precision::exact, true, true),
+                      "snapshot continuation across HCA boundary");
+            check(restored.dspark_ready() == draft, "restored DSpark readiness");
+        }
+    }
+}
+
+void test_snapshot_rejects_corrupt_records() {
+    auto model = fixture(true);
+    const auto id = compute_identity(model);
+    Ernie55Session source(model), target(model);
+    std::vector<int32_t> prompt(263, 7);
+    forward_prefill(model, source, prompt, vf::precision::exact, false, true);
+    const auto anchor = export_anchor(source, id);
+    const auto block = export_block(source, id, 256);
+    const auto reject = [&](auto action) {
+        bool rejected = false;
+        try { action(); } catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected && target.position() == 0, "malformed snapshot must leave the target reset");
+    };
+    for (size_t offset : {0u, 4u, 8u, 16u, 24u, 28u}) {
+        auto bad = anchor;
+        bad[offset] ^= 1;
+        reject([&] { SnapshotImporter importer(target, bad, id, 263); });
+    }
+    auto bad = anchor;
+    const int32_t late_cursor = source.position() - 1;
+    size_t ring_bytes = 0;
+    for (const auto& ring : source.dspark_state->stage_rings) {
+        ring_bytes += size_t(std::min(source.position(), ring.ring_size())) * ring.head_dim() * sizeof(uint16_t);
+    }
+    std::memcpy(bad.data() + bad.size() - ring_bytes - sizeof(late_cursor), &late_cursor, sizeof(late_cursor));
+    reject([&] { SnapshotImporter importer(target, bad, id, 263); });
+    source.dspark_state->total_tokens = late_cursor;
+    reject([&] { (void)export_anchor(source, id); });
+    bad = anchor;
+    bad.push_back(0);
+    reject([&] { SnapshotImporter importer(target, bad, id, 263); });
+    bad.resize(anchor.size() - 1);
+    reject([&] { SnapshotImporter importer(target, bad, id, 263); });
+    {
+        SnapshotImporter importer(target, anchor, id, 263);
+        reject([&] { importer.finish(); });
+        reject([&] { importer.stage_block(1, block); });
+        reject([&] { importer.stage_block(0, block); });
+    }
+    {
+        SnapshotImporter importer(target, anchor, id, 263);
+        bad = block;
+        bad.push_back(0);
+        reject([&] { importer.stage_block(0, bad); });
+        reject([&] { importer.finish(); });
+    }
+    {
+        SnapshotImporter importer(target, anchor, id, 263);
+        importer.stage_block(0, block);
+    }
+    check(target.position() == 0, "abandoned import leaves target reset");
+}
+
 }  // namespace
 
 int main() {
     mx::set_default_device(mx::Device::gpu);
     try {
         test_packed_head();
+        test_snapshot_roundtrip_and_prefix_reuse();
+        test_snapshot_rejects_corrupt_records();
         test_trunk();
         test_nax_prefill_parity();
         test_dspark_end_to_end();

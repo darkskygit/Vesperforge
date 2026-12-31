@@ -40,6 +40,7 @@
 #include "flash_decode_eval.hpp"
 #include "precision.hpp"
 #include "session_transaction.hpp"
+#include "ernie55_snapshot.hpp"
 #include "session_snapshot.hpp"
 #include "plan_compare.hpp"
 #include "pinned_fd_reader.hpp"
@@ -215,6 +216,7 @@ struct Model {
     bool ernie55_finished = false;
     bailing::LatentKvMode bailing_kv_mode = bailing::LatentKvMode::bf16;
     bailing::SnapshotIdentity bailing_identity;
+    ernie55::SnapshotIdentity ernie55_identity{};
     int bailing_shared_size = 0;
     bool bailing_finished = false;
     const void* deepseek_reader = nullptr;
@@ -9016,6 +9018,7 @@ extern "C" int vf_ernie55_finish(void* handle, char* error, size_t capacity) noe
     return vf::call(error, capacity, [&] {
         auto& model = ernie55_loading_model(handle);
         model.ernie55->finish_weights();
+        model.ernie55_identity = vf::ernie55::compute_identity(*model.ernie55);
         model.ernie55_finished = true;
     });
 }
@@ -13253,7 +13256,6 @@ extern "C" int vf_text_session_snapshot_export(
             throw std::invalid_argument("invalid snapshot export arguments");
         }
         auto& session = *static_cast<vf::Session*>(handle);
-        if (session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
         const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record, uint32_t cells) {
             return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size(), cells);
         };
@@ -13270,6 +13272,8 @@ extern "C" int vf_text_session_snapshot_export(
         } else if (session.inkling2) {
             vf::snapshot::export_inkling2(*session.inkling2, session.model.inkling2_identity,
                 length, {ends, count}, anchor, write);
+        } else if (session.ernie55) {
+            vf::snapshot::export_ernie55(*session.ernie55, session.model.ernie55_identity, length, {ends, count}, anchor, write);
         } else {
             vf::snapshot::export_session(session, static_cast<int64_t>(length), {ends, count}, anchor, write);
         }
@@ -13283,6 +13287,7 @@ struct SnapshotImporterHandle {
     std::unique_ptr<vf::bailing::SnapshotImporter> bailing;
     std::unique_ptr<vf::inkling2::SnapshotImporter> inkling2;
     std::unique_ptr<vf::snapshot::Importer<vf::Session>> regular;
+    std::unique_ptr<vf::ernie55::SnapshotImporter> ernie55;
 };
 
 // Begin an incremental snapshot import at `length` tokens from `anchor`. Callers then feed
@@ -13306,8 +13311,7 @@ extern "C" int vf_text_session_snapshot_begin(
         if (session.active_snapshot_importer) {
             throw std::invalid_argument("another snapshot import is already active on this session");
         }
-        if (session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
-        auto importer = std::make_unique<SnapshotImporterHandle>(SnapshotImporterHandle{session, length, {}, {}, {}, {}});
+        auto importer = std::make_unique<SnapshotImporterHandle>(SnapshotImporterHandle{session, length, {}, {}, {}, {}, {}});
         if (session.deepseek) {
             if (fault) throw std::invalid_argument("DeepSeek snapshots have no QSA cells");
             auto& state = *session.deepseek;
@@ -13339,6 +13343,15 @@ extern "C" int vf_text_session_snapshot_begin(
             importer->inkling2 = std::make_unique<vf::inkling2::SnapshotImporter>(
                 *session.inkling2, std::span<const uint8_t>{anchor, anchor_size},
                 session.model.inkling2_identity, static_cast<int>(length));
+        } else if (session.ernie55) {
+            session.reset();
+            const uint64_t limit = session.context_len > 0 ? session.context_len : session.model.max_context;
+            if (fault || length > limit) {
+                throw std::invalid_argument("ERNIE 5.5 snapshot does not fit this session");
+            }
+            importer->ernie55 = std::make_unique<vf::ernie55::SnapshotImporter>(
+                *session.ernie55, std::span<const uint8_t>{anchor, anchor_size},
+                session.model.ernie55_identity, static_cast<int>(length));
         } else {
             session.reset();
             const int limit = session.limit_snapshot_capacity ? session.context_len : 0;
@@ -13370,6 +13383,8 @@ extern "C" int vf_text_session_snapshot_block(
             importer.bailing->stage_block(index, record);
         } else if (importer.inkling2) {
             importer.inkling2->stage_block(index, record);
+        } else if (importer.ernie55) {
+            importer.ernie55->stage_block(index, record);
         } else {
             importer.regular->stage_block(index, record);
         }
@@ -13424,14 +13439,15 @@ extern "C" int vf_text_session_snapshot_finish(
             }
             return;
         }
-        if (importer->inkling2) {
+        if (importer->inkling2 || importer->ernie55) {
             try {
-                importer->inkling2->finish();
+                if (importer->ernie55) importer->ernie55->finish();
+                else importer->inkling2->finish();
                 if (session.history_copy) {
                     session.history_copy->restore({tokens, tokens ? static_cast<size_t>(length) : 0},
-                                                   session.inkling2->position());
+                                                   static_cast<int64_t>(length));
                 }
-                if (session.inkling2_dflash2) {
+                if (importer->inkling2 && session.inkling2_dflash2) {
                     session.inkling2_dflash2->reset();
                     session.inkling2_dflash2->state.next_pos = session.inkling2->position();
                     session.inkling2->set_external_taps(session.inkling2_dflash2->tap_spec());
@@ -13479,27 +13495,13 @@ extern "C" int vf_text_session_snapshot_finish(
 extern "C" void vf_text_session_snapshot_abort(void* importer_handle) noexcept {
     if (!importer_handle) return;
     std::unique_ptr<SnapshotImporterHandle> importer(static_cast<SnapshotImporterHandle*>(importer_handle));
-    const bool active = importer->session.active_snapshot_importer == importer_handle;
-    if (active) {
-        importer->session.active_snapshot_importer = nullptr;
-    }
-    if (importer->regular) {
-        importer->regular.reset();
-        if (active) {
-            importer->session.reset();
+    auto& session = importer->session;
+    if (session.active_snapshot_importer == importer_handle) {
+        session.active_snapshot_importer = nullptr;
+        if (!importer->deepseek && !importer->ernie55) {
+            importer.reset();
+            session.reset();
         }
-    } else if (importer->bailing) {
-        importer->bailing.reset();
-        if (active) {
-            importer->session.reset();
-        }
-    } else if (importer->inkling2) {
-        importer->inkling2.reset();
-        if (active) {
-            importer->session.reset();
-        }
-    } else {
-        importer->deepseek.reset();
     }
 }
 

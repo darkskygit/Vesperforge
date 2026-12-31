@@ -648,6 +648,33 @@ public:
         length_ = end;
     }
 
+    void copy_raw_rows_into(int start, int count, auto& writer) const {
+        if (count == 0) return;
+        const auto rows = read_rows(start, count);
+        writer.bytes(rows.data<uint8_t>(), rows.nbytes());
+    }
+
+    // The importer owns these pages until it installs the restored state.
+    void append_raw_bf16(int count, const uint8_t* bytes) {
+        if (count < 0 || count > max_rows_ - length_) throw std::out_of_range("invalid snapshot row count");
+        const size_t stride = size_t(dim_) * sizeof(uint16_t);
+        for (int end = length_ + count; length_ < end;) {
+            const int offset = length_ % page_rows_;
+            if (offset == 0) {
+                const int capacity = std::min(page_rows_, max_rows_ - length_);
+                auto buffer = mx::allocator::malloc(capacity * stride);
+                std::memset(buffer.buffer().raw_ptr(), 0, capacity * stride);
+                pages_.push_back(std::make_shared<PagedBf16Page>(
+                    capacity, Array(std::move(buffer), {capacity, dim_}, mx::bfloat16)));
+            }
+            auto& page = *pages_.back();
+            const int take = std::min(end - length_, page.capacity_rows - offset);
+            std::memcpy(page.rows.data<uint8_t>() + offset * stride, bytes, take * stride);
+            bytes += take * stride;
+            length_ += take;
+        }
+    }
+
     void truncate(int new_length) {
         if (new_length < 0 || new_length > length_) {
             throw std::logic_error("paged pool truncate past current length");
@@ -671,24 +698,19 @@ public:
         }
     }
 
-    // Materialize [0, count) on host/GPU for test verification only.
-    Array read_prefix_eval(int count) const {
-        if (count <= 0) {
-            return mx::zeros({0, dim_}, mx::bfloat16);
-        }
-        if (count > length_) {
-            throw std::out_of_range("paged pool read exceeds length");
-        }
+    Array read_prefix_eval(int count) const { return read_rows(0, count); }
+
+    Array read_rows(int start, int count) const {
+        if (start < 0 || count < 0 || count > length_ - start) throw std::out_of_range("invalid paged pool rows");
+        if (count == 0) return mx::zeros({0, dim_}, mx::bfloat16);
         std::vector<Array> parts;
-        for (size_t i = 0; i < pages_.size(); ++i) {
-            const int take = page_valid_rows(i, count);
-            if (take <= 0) {
-                break;
-            }
-            parts.push_back(mx::slice(pages_[i]->rows, {0, 0}, {take, dim_}));
+        for (int end = start + count; start < end;) {
+            const auto& page = *pages_[start / page_rows_];
+            const int offset = start % page_rows_, take = std::min(end - start, page.capacity_rows - offset);
+            parts.push_back(mx::slice(page.rows, {offset, 0}, {offset + take, dim_}));
+            start += take;
         }
-        Array out = parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
-        out = mx::contiguous(out);
+        Array out = mx::contiguous(parts.size() == 1 ? parts.front() : mx::concatenate(parts, 0));
         mx::eval(out);
         return out;
     }
@@ -734,6 +756,12 @@ public:
     int window_size() const { return window_size_; }
     int head_dim() const { return head_dim_; }
     int length() const { return length_; }
+
+    const Array& raw_rows() const { return page_->rows; }
+    void restore_raw(Array rows, int length) {
+        page_->rows = std::move(rows);
+        length_ = length;
+    }
 
     Array ring_array() const {
         if (!page_) {

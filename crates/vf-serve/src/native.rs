@@ -1903,12 +1903,10 @@ impl NativeText {
             return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
         }
         // Snapshots name the weights by the files this model loaded, never by the paths.
-        if !checkpoint.ernie55 {
-            if let Err(error) = model.fingerprint_source_weights_steps(self.digest_cache.as_deref(), cooperative).await {
-                eprintln!("Checkpoint weights changed during startup: {error}");
-                drop(model);
-                return Err(unavailable());
-            }
+        if let Err(error) = model.fingerprint_source_weights_steps(self.digest_cache.as_deref(), cooperative).await {
+            eprintln!("Checkpoint weights changed during startup: {error}");
+            drop(model);
+            return Err(unavailable());
         }
         progress.store(self.checkpoint_bytes, Ordering::Relaxed);
         let host_cache = model.host_cache_memory().map_or(0, |(limit, _)| limit);

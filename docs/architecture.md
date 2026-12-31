@@ -193,8 +193,8 @@ Four mHC streams feed a dense first layer and a latent MoE trunk.
 Compressed-attention layers keep a sliding window, unfinished compressor
 blocks and paged compressed rows. Other attention layers use paged MLA
 latents and Lightning Indexer caches. The three-stage DSpark drafter loads
-by default and keeps its target captures in session memory. Disk prompt
-snapshots are unavailable for this family.
+by default. Disk prompt snapshots store the attention caches and DSpark
+rings so a restored prefill can resume from the saved boundary.
 
 ### DeepSeek-V4.1-Flash
 

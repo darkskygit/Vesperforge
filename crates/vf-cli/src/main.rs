@@ -1570,9 +1570,6 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
 
     // Under `auto` and `fast`, GLM defaults to long indexed NAX prefill, a host-admitted wired
     // budget and a 2 GiB MLX cache; explicit flags and `--precision exact` keep their meaning.
-    if checkpoint.ernie55 && options.context_cache.is_some() {
-        return Err("This checkpoint does not support disk snapshots".into());
-    }
 
     let requested_temp = options.temperature.unwrap_or(0.0);
     let top_p = options.top_p.unwrap_or(1.0);

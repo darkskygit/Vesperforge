@@ -192,6 +192,7 @@ const DEEPSEEK_PREFILL_CHUNK_MIN: usize = 1024;
 const DEEPSEEK_PREFILL_VERSION: u8 = 6;
 const INKLING2_SNAPSHOT_VERSION: u8 = 5;
 const BAILING_SNAPSHOT_VERSION: u8 = 2;
+const ERNIE55_SNAPSHOT_VERSION: u8 = 1;
 
 // An explicit bounded schedule (`512` / `1024`) narrows chunks after this prefix.
 const FLASH_WIDE_PREFILL_PREFIX: usize = 8 * 1024;
@@ -5743,6 +5744,8 @@ impl TextLayout {
             bytes.push(INKLING2_SNAPSHOT_VERSION);
         } else if self.kind == ModelKind::Bailing {
             bytes.push(BAILING_SNAPSHOT_VERSION);
+        } else if self.kind == ModelKind::Ernie55 {
+            bytes.push(ERNIE55_SNAPSHOT_VERSION);
         }
         if ragged {
             bytes.push(1);
@@ -15776,6 +15779,110 @@ mod tests {
     }
 
     #[test]
+    fn ernie55_disk_snapshot_restores_and_resumes_a_prefill() {
+        use crate::session_cache::{CacheScope, SessionCache};
+        use crate::text_engine::{Device, ModelDevice, Readout, SessionOpen, Snapshots};
+
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let root = &fixture.0;
+        let weights_path = root.join("ernie-identity");
+        fs::create_dir(&weights_path).unwrap();
+        fs::write(weights_path.join("config.json"), b"{}").unwrap();
+        let header = br#"{"fixture":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+        let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+        shard.extend(header);
+        shard.push(31);
+        fs::write(weights_path.join("model.safetensors"), shard).unwrap();
+        let mut model = TextModel::synthetic_ernie55_for_test(true);
+        model.source = Some(Arc::new(PinnedSource::open(&weights_path).unwrap()));
+        let weights = model.fingerprint_source_weights(None).unwrap();
+        assert_ne!(weights, [0; 32]);
+        assert_eq!(model.source_weight_fingerprint(), Some(weights));
+
+        let layout = model.layout();
+        let domain = layout.session_cache_domain(weights, Plan::EXACT, true, false);
+        let ragged = layout.session_cache_domain(weights, Plan::EXACT, true, true);
+        let plain = layout.session_cache_domain(weights, Plan::EXACT, false, false);
+        let prompt: Vec<u32> = (0..1031).map(|i| 7 + i * 13 % 80).collect();
+        let scope = CacheScope::durable(Arc::new(SessionCache::open(&root.join("ernie-kv")).unwrap()));
+        let open = |context, snapshots| SessionOpen {
+            prompt: prompt.clone(),
+            context,
+            stop_ids: Vec::new(),
+            mode: PrecisionMode::Exact,
+            plan: Plan::EXACT,
+            mtp: true,
+            dflash2: false,
+            snapshots,
+            media: Vec::new(),
+            qsa_paging: Default::default(),
+        };
+        let snapshots = |plan| Snapshots {
+            scope: scope.clone(),
+            canonical: domain.clone(),
+            ragged: ragged.clone(),
+            plan,
+            restored: None,
+            weights: model.streaming_weights(),
+        };
+        let readout = Readout {
+            spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
+            mask: None,
+        };
+        let mut device = ModelDevice::new(&model);
+        device.open(0, open(Some(2048), Some(snapshots(None)))).unwrap();
+        assert_eq!(device.prefill(0, &readout).unwrap(), None);
+        assert!(device.can_suspend_slot(0));
+        let deadline = std::time::Instant::now() + crate::text_engine::SUSPEND_DURABLE_TIMEOUT;
+        let suspended = device.suspend_slot(0, false, deadline).unwrap().expect("disk spill");
+        assert!(!device.can_suspend_slot(0));
+        assert_eq!(device.resume_slot(0, suspended, None).unwrap().cached_tokens, 1024);
+        let seed = device.prefill(0, &readout).unwrap().unwrap();
+
+        let plan = scope.probe(&domain, &prompt, &[1024]).unwrap();
+        assert!(scope.verify_durable_plan(&plan));
+        assert!(scope.probe(&plain, &prompt, &[1024]).is_none());
+        let mut from_disk = snapshots(Some((plan, false)));
+        from_disk.load_restored().unwrap();
+        assert_eq!(device.open(1, open(None, Some(from_disk))).unwrap().cached_tokens, 1024);
+        assert_eq!(device.prefill(1, &readout).unwrap(), Some(seed));
+
+        let mut reference = model.session(2048).unwrap();
+        reference.set_precision_mode(PrecisionMode::Exact);
+        reference.enable_mtp().unwrap();
+        let expected = reference.prefill(&prompt).unwrap();
+        assert_eq!(seed, expected.token_id);
+        let expected = reference.decode(seed).unwrap();
+        let snapshot = scope.probe(&domain, &prompt, &[1024]).unwrap();
+        let snapshot = scope.load(&snapshot).unwrap();
+        let bounded = model.session(1023).unwrap();
+        let mut importer = std::ptr::null_mut();
+        let anchor = snapshot.anchor();
+        // Exercise the native context check directly. Rust rejects the oversized prompt first.
+        let error = native_call(|err, cap| unsafe {
+            vf_text_session_snapshot_begin(
+                bounded.native.as_ptr(), 1024, anchor.as_ptr(), anchor.len(), 0, None,
+                std::ptr::null_mut(), None, &mut importer, err, cap,
+            )
+        }).unwrap_err();
+        assert!(error.to_string().contains("ERNIE 5.5 snapshot does not fit this session"));
+        assert!(importer.is_null());
+
+        let mut restored = model.session_unbounded().unwrap();
+        restored.set_precision_mode(PrecisionMode::Exact);
+        restored.enable_mtp().unwrap();
+        let first = snapshot.read_block(0).unwrap();
+        let bad_blocks: &[&[u8]] = &[(*first).as_ref(), &[]];
+        assert!(restored.start_text_prefill_restored(prompt.clone(), 1024, bad_blocks, snapshot.anchor()).is_err());
+        assert_eq!(restored.consumed(), 0);
+        snapshot.start(&mut restored, prompt).unwrap();
+        assert!(unsafe { ernie55_runtime::vf_ernie55_dspark_ready(restored.native.as_ptr()) });
+        assert_eq!(restored.prefill_step_greedy().unwrap(), Some(seed));
+        assert!(restored.decode(seed).unwrap().logits.into_iter().map(f32::to_bits)
+            .eq(expected.logits.into_iter().map(f32::to_bits)));
+    }
+
+    #[test]
     fn deepseek41_snapshot_export_withholds_the_anchor_when_weights_change_midway() {
         let (fixture, _) = super::deepseek41_fixture::Fixture::new();
         let root = &fixture.0;
@@ -18932,7 +19039,7 @@ mod tests {
     fn bailing_snapshot_identity_includes_version_byte_2_without_ragged_collision() {
         let weights = [0x55_u8; 32];
         let legacy_no_version = TextLayout {
-            kind: ModelKind::Ernie55,
+            kind: ModelKind::Qwen27,
             mtp: true,
             schedule: PrefillChunks::Full(1024),
             source_weights: Some(weights),
@@ -18953,7 +19060,7 @@ mod tests {
     fn inkling2_snapshot_identity_includes_format_version_byte() {
         let weights = [0x33_u8; 32];
         let base = TextLayout {
-            kind: ModelKind::Ernie55,
+            kind: ModelKind::Qwen27,
             mtp: true,
             schedule: PrefillChunks::Full(1024),
             source_weights: Some(weights),

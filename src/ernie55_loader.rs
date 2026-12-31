@@ -820,6 +820,7 @@ pub struct Tensor {
 /// A manifest holds only validated headers and file identities.
 pub struct Ernie55Manifest {
     pub config: Ernie55Config,
+    metadata: (Vec<u8>, Vec<u8>),
     tensors: BTreeMap<String, Tensor>,
     shards: Vec<Shard>,
 }
@@ -827,8 +828,9 @@ pub struct Ernie55Manifest {
 impl Ernie55Manifest {
     pub fn inspect(directory: &Path) -> Result<Self, String> {
         let json = |name| fs::read(directory.join(name)).map_err(|err| format!("{name}: {err}"));
-        let config = Ernie55Config::parse(&json("config.json")?)?;
-        let index: Index = serde_json::from_slice(&json("model.safetensors.index.json")?)
+        let metadata = (json("config.json")?, json("model.safetensors.index.json")?);
+        let config = Ernie55Config::parse(&metadata.0)?;
+        let index: Index = serde_json::from_slice(&metadata.1)
             .map_err(|err| format!("ERNIE 5.5 weight index: {err}"))?;
         if index.metadata.total_size != TRUNK_WEIGHT_BYTES + DSPARK_WEIGHT_BYTES {
             return Err(format!(
@@ -885,9 +887,20 @@ impl Ernie55Manifest {
         }
         Ok(Self {
             config,
+            metadata,
             tensors,
             shards,
         })
+    }
+
+    pub(crate) fn pin_source(&self, root: &Path) -> Result<crate::session_cache::PinnedSource, String> {
+        let files = self.shards[..SHARD_COUNT].iter().map(|shard| {
+            let pinned = crate::deepseek41_loader::PinnedShard::new(shard.open()?).map_err(|e| e.to_string())?;
+            shard.verify(&pinned.file)?;
+            Ok((shard.path.file_name().unwrap().into(), pinned))
+        }).collect::<Result<_, String>>()?;
+        let (config, index) = self.metadata.clone();
+        Ok(crate::session_cache::PinnedSource::safetensors(root, config, index, files))
     }
 
     pub(crate) fn open_embedding(&self, cache_bytes: usize) -> Result<Box<crate::engram_stream::StreamEmbed>, String> {
@@ -1312,6 +1325,7 @@ mod tests {
         };
         let manifest = Ernie55Manifest {
             config: Ernie55Config::parse(fixture::CONFIG.as_bytes()).unwrap(),
+            metadata: Default::default(),
             tensors: BTreeMap::from([("dense".into(), tensor)]),
             shards: vec![Shard { path, identity: FileIdentity::of(&writer).unwrap() }],
         };

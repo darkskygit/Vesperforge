@@ -3882,9 +3882,6 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     let swap_before = Memory::sample().system_swap_used_bytes;
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
-    if options.context_cache.is_some() && checkpoint.ernie55 {
-        return Err("This checkpoint does not support disk snapshots".into());
-    }
     crate::warn_unused_convert_options(
         &options.convert,
         options.quant_cache_from_cli,

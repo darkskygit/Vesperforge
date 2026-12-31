@@ -311,6 +311,12 @@ impl TextModel {
                 vf_ernie55_model_new(&config, with_dspark, &mut native, err, cap)
             })?;
         }
+        let mut effective = crate::moss_lora::Sha256::new();
+        effective.update(b"vesperforge/ernie55/effective-weights/v1");
+        effective.update(&[u8::from(with_dspark)]);
+        for ratio in &cfg.compress_ratios {
+            effective.update(&ratio.to_le_bytes());
+        }
         let mut model = Self {
             native: NonNull::new(native).expect("successful native ERNIE 5.5 model creation"),
             routing: KernelRouting::from_env(),
@@ -340,11 +346,12 @@ impl TextModel {
             source_weight_fingerprint: None,
             _allocator_lease: lease,
             source: None,
-            effective_weight_fingerprint: [0; 32],
+            effective_weight_fingerprint: effective.finalize(),
             has_bos_sink_guard: false,
             defers_prefill: false,
             policy_cap_bytes: None,
         };
+        model.source = Some(Arc::new(manifest.pin_source(path).map_err(|err| file_error(path, err))?));
         if model.stream_mode != StreamMode::Never {
             let table = manifest.open_embedding(load_policy::embed_cache_limit_bytes())
                 .map_err(|err| file_error(path, err))?;
@@ -420,7 +427,7 @@ impl TextModel {
     pub(super) fn synthetic_ernie55_with_embedding(with_dspark: bool, fixture: Option<(&Path, StreamMode)>) -> Self {
         const D: i32 = 64;
         const VOCAB: i32 = 96;
-        const CONTEXT: i32 = 256;
+        const CONTEXT: i32 = 2048;
         const RATIOS: [i32; 4] = [128, 128, 128, -2];
         let cfg = NativeConfig {
             vocab_size: VOCAB,
