@@ -629,9 +629,16 @@ private:
         const size_t marks_per_layer = lanes.size() * (rows - 1);
         const bool exact_lanes = !precision::current().has(precision::c_qwen_dflash_qmm);
         auto context = precision::current();
-        if (lanes.size() != 1 || rows != 8) context.plan &= ~precision::c_verify_nax_qmv;
+        const int total_rows = static_cast<int>(lanes.size()) * rows;
+        if (lanes.empty() || lanes.size() > qwen27_pair_sdpa::max_lanes || rows != 8 || total_rows > 32) {
+            context.plan &= ~precision::c_verify_nax_qmv;
+        }
+        const auto read_nax_counter = [&]() -> uint64_t {
+            return total_rows <= 8 ? nax_verify_qmv::calls[static_cast<size_t>(total_rows)]
+                                   : nax_verify_qmv::wide_calls;
+        };
         const bool nax = context.has(precision::c_verify_nax_qmv);
-        const auto nax_before = nax ? nax_verify_qmv::calls[8] : 0;
+        const auto nax_before = nax ? read_nax_counter() : 0;
         context.default_row_exact_qmv = exact_lanes;
         const precision::Scope scope(context);
 
@@ -690,8 +697,10 @@ private:
                                : qwen35::norm(weights_, x, qwen35::norm_name);
         auto scores = weights_.linear(normed, head_name_, exact_lanes);
         auto result = finish(pending, scores);
-        if (nax && nax_verify_qmv::calls[8] <= nax_before) {
-            throw std::runtime_error("DFlash2 target did not use an eight-row NAX projection");
+        if (nax && read_nax_counter() <= nax_before) {
+            throw std::runtime_error(total_rows <= 8
+                ? "DFlash2 target did not use an eight-row NAX projection"
+                : "DFlash2 target did not use a wide NAX projection");
         }
         return result;
     }

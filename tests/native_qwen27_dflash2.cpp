@@ -1187,6 +1187,233 @@ void nax_projection_session_case() {
     std::puts("PASS DFlash2 eight-row NAX projection and stacked attention");
 }
 
+void nax_projection_multilane_case() {
+    if (!nax_verify_qmv::available() || !sdpa::nax_available()) return;
+    Fixture fixture;
+    const std::string up = "layers.0.mlp.up_proj";
+    const std::string value = "layers.1.self_attn.v_proj";
+    fixture.proj(up, hidden, hidden, Quant{64, 5});
+    fixture.proj(value, qwen35::kv_heads * qwen35::head_dim, hidden, Quant{64, 6});
+    const auto draft = fixture.draft_model(dflash2::DraftQuant::Q4);
+    require(Driver::has_affine_nax_projections(fixture.weights, fixture.layers, head_name),
+            "mixed affine 4/5/6-bit target must admit multi-lane NAX");
+    const auto& embeds = fixture.weights.get(std::string(embed_name) + ".weight");
+    Driver driver(fixture.weights, fixture.layers, fixture.rotary, draft);
+
+    constexpr int max_w = static_cast<int>(sdpa::max_lanes);
+    std::array<Fixture::Caches, max_w> base_caches;
+    std::array<uint32_t, max_w> base_anchors{};
+    std::array<dflash2::DFlash2State, max_w> base_drafts;
+    for (int n = 0; n < max_w; ++n) {
+        auto [anchor, tap] = fixture.serial(base_caches[n], 2 + n, 0);
+        base_anchors[n] = anchor;
+        base_drafts[n] = draft.create_state();
+        draft.commit_context(base_drafts[n], tap, 0);
+    }
+
+    const auto make_proposals = [&](int width, int poison_lane) {
+        std::vector<dflash2::DFlash2Proposal> proposals(static_cast<size_t>(width));
+        for (int n = 0; n < width; ++n) {
+            proposals[n].draft_tokens.assign(steps - 1, 2);
+            if (n == poison_lane) {
+                proposals[n].draft_tokens.back() = vocab - 1;
+            }
+        }
+        return proposals;
+    };
+
+    // 1. W=2 and W=4 wide batch (limit=16 -> 8 rows/lane) and short tail fallback (limit=7 -> 7 rows/lane).
+    for (int width : {2, 4}) {
+        for (auto plan : {precision::c_verify_nax_qmv, dflash2_nax_verify}) {
+            for (uint32_t limit : {7u, 16u}) {
+                const int verify_rows = static_cast<int>(std::min(limit, uint32_t(steps)));
+                std::vector<Fixture::Caches> caches(base_caches.begin(), base_caches.begin() + width);
+                std::vector<dflash2::DFlash2State> states(base_drafts.begin(), base_drafts.begin() + width);
+                auto proposals = make_proposals(width, -1);
+                std::vector<Driver::Lane> lanes;
+                lanes.reserve(static_cast<size_t>(width));
+                for (int n = 0; n < width; ++n) {
+                    lanes.push_back({caches[n], base_anchors[n], proposals[n], 1, {}, states[n],
+                                     sample_params(0.f, 1, 2),
+                                     [limit](int committed) { return committed < static_cast<int>(limit); }});
+                }
+
+                const auto qmv_before = nax_verify_qmv::calls;
+                const auto wide_before = nax_verify_qmv::wide_calls;
+                const auto sdpa_before = sdpa::nax_calls;
+                std::vector<Driver::Result> results;
+                {
+                    precision::Context context;
+                    context.plan = plan;
+                    const precision::Scope scope(context);
+                    results = driver.verify(lanes, verify_rows);
+                }
+                const std::string tag = "NAX multi-lane W=" + std::to_string(width) +
+                    " rows=" + std::to_string(verify_rows);
+                if (verify_rows == steps) {
+                    require(nax_verify_qmv::wide_calls > wide_before,
+                            tag + " must launch wide NAX QMV");
+                    require(nax_verify_qmv::calls[steps] == qmv_before[steps] &&
+                                nax_verify_qmv::calls == qmv_before,
+                            tag + " must not increment eight-row NAX QMV counter");
+                } else {
+                    require(nax_verify_qmv::wide_calls == wide_before &&
+                                nax_verify_qmv::calls == qmv_before,
+                            tag + " short tail must fall back to exact QMV");
+                }
+                const size_t total_rows = static_cast<size_t>(width * verify_rows);
+                require((sdpa::nax_calls[total_rows] > sdpa_before[total_rows]) ==
+                            (plan == dflash2_nax_verify),
+                        tag + " SDPA counter must match selected verify plan");
+                for (int n = 0; n < width; ++n) {
+                    const auto& res = results[n];
+                    require(!res.nonfinite && !res.tokens.empty() &&
+                                res.tokens.size() <= static_cast<size_t>(verify_rows),
+                            tag + " must commit finite tokens");
+                    if (verify_rows == steps) {
+                        require(res.next_draft.has_value(),
+                                tag + " full verify with remaining budget must arm next proposal");
+                        precision::Context exact_ctx;
+                        exact_ctx.plan = precision::exact;
+                        const precision::Scope exact_scope(exact_ctx);
+                        auto expected = draft.propose_block(
+                            states[n], res.tokens.back(), embeds,
+                            [&](const Array& h) { return fixture.weights.linear(h, head_name, true); });
+                        require(res.next_draft->draft_tokens == expected.draft_tokens,
+                                tag + " next proposal must match exact recomputation");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. W=2 poisoned lane 1 non-finite logits must atomically roll back both lanes and allow 0-ULP exact replay.
+    for (auto plan : {precision::c_verify_nax_qmv, dflash2_nax_verify}) {
+        constexpr int width = 2;
+        std::vector<Fixture::Caches> replay_caches(base_caches.begin(), base_caches.begin() + width);
+        std::vector<dflash2::DFlash2State> replay_states(base_drafts.begin(), base_drafts.begin() + width);
+        auto poisoned = make_proposals(width, 1);
+        std::vector<Driver::Lane> replay_lanes;
+        for (int n = 0; n < width; ++n) {
+            replay_lanes.push_back({replay_caches[n], base_anchors[n], poisoned[n], 1, {}, replay_states[n],
+                                    sample_params(0.f, 1, 2)});
+        }
+        const auto stats_before = driver.stats();
+        const auto wide_before = nax_verify_qmv::wide_calls;
+        bool threw = false;
+        std::string message;
+        try {
+            precision::Context context;
+            context.plan = plan;
+            const precision::Scope scope(context);
+            (void)driver.verify(replay_lanes, steps);
+        } catch (const std::runtime_error& error) {
+            threw = true;
+            message = error.what();
+        }
+        require(threw && message.find("non-finite MTP verification logits") != std::string::npos,
+                "W=2 poisoned lane 1 must throw non-finite MTP verification logits");
+        require(nax_verify_qmv::wide_calls > wide_before,
+                "W=2 poisoned batch must launch wide NAX QMV before rollback");
+        require(driver.stats().verify_steps == stats_before.verify_steps,
+                "W=2 rollback must not advance driver verify counters");
+        for (int n = 0; n < width; ++n) {
+            compare_cache(replay_caches[n], base_caches[n],
+                          "W=2 NAX rollback cache lane " + std::to_string(n));
+            compare_draft(replay_states[n], base_drafts[n],
+                          "W=2 NAX rollback draft lane " + std::to_string(n));
+        }
+
+        // Unpoison lane 1 and replay under precision::exact against a clean exact reference.
+        poisoned[1].draft_tokens.back() = 2;
+        std::vector<Fixture::Caches> exact_caches(base_caches.begin(), base_caches.begin() + width);
+        std::vector<dflash2::DFlash2State> exact_states(base_drafts.begin(), base_drafts.begin() + width);
+        std::vector<Driver::Lane> exact_lanes;
+        for (int n = 0; n < width; ++n) {
+            exact_lanes.push_back({exact_caches[n], base_anchors[n], poisoned[n], 1, {}, exact_states[n],
+                                   sample_params(0.f, 1, 2)});
+        }
+        std::vector<Driver::Result> replay_out, exact_out;
+        {
+            precision::Context exact_ctx;
+            exact_ctx.plan = precision::exact;
+            const precision::Scope scope(exact_ctx);
+            replay_out = driver.verify(replay_lanes, steps);
+            exact_out = driver.verify(exact_lanes, steps);
+        }
+        for (int n = 0; n < width; ++n) {
+            require(!replay_out[n].nonfinite && replay_out[n].tokens == exact_out[n].tokens,
+                    "W=2 exact replay tokens must match clean exact reference");
+            require(replay_out[n].next_draft.has_value() && exact_out[n].next_draft.has_value() &&
+                        replay_out[n].next_draft->draft_tokens == exact_out[n].next_draft->draft_tokens,
+                    "W=2 exact replay next proposal must match clean exact reference");
+            compare_cache(replay_caches[n], exact_caches[n],
+                          "W=2 exact replay cache lane " + std::to_string(n));
+            compare_draft(replay_states[n], exact_states[n],
+                          "W=2 exact replay draft lane " + std::to_string(n));
+        }
+    }
+
+    // 3. W=2..4 with precision::exact must stay 0-ULP bit-exact with zero NAX counters.
+    for (int width : {2, 3, 4}) {
+        std::vector<Fixture::Caches> caches(base_caches.begin(), base_caches.begin() + width);
+        std::vector<Fixture::Caches> ref_caches(base_caches.begin(), base_caches.begin() + width);
+        std::vector<dflash2::DFlash2State> states(base_drafts.begin(), base_drafts.begin() + width);
+        std::vector<dflash2::DFlash2State> ref_states(base_drafts.begin(), base_drafts.begin() + width);
+        auto proposals = make_proposals(width, -1);
+        std::vector<std::vector<uint32_t>> expected_tokens(static_cast<size_t>(width));
+        std::vector<Array> ref_taps;
+        ref_taps.reserve(static_cast<size_t>(width));
+        std::vector<std::vector<int>> ref_positions(static_cast<size_t>(width));
+        for (int n = 0; n < width; ++n) {
+            uint32_t anchor = base_anchors[n];
+            std::vector<Array> lane_taps;
+            for (int r = 0; r < steps; ++r) {
+                auto [tok, tap] = fixture.serial(ref_caches[n], anchor, 1 + r);
+                expected_tokens[n].push_back(tok);
+                lane_taps.push_back(std::move(tap));
+                ref_positions[n].push_back(1 + r);
+                if (r + 1 >= steps || tok != proposals[n].draft_tokens[r]) break;
+                anchor = tok;
+            }
+            ref_taps.push_back(lane_taps.size() == 1 ? std::move(lane_taps[0])
+                                                     : mx::concatenate(std::move(lane_taps), 0));
+        }
+        std::vector<dflash2::DFlash2Model::CommitItem> ref_commits;
+        ref_commits.reserve(static_cast<size_t>(width));
+        for (int n = 0; n < width; ++n) {
+            ref_commits.push_back({&ref_states[n], ref_taps[n], ref_positions[n]});
+        }
+        draft.commit_context_batch(ref_commits);
+        std::vector<Driver::Lane> lanes;
+        for (int n = 0; n < width; ++n) {
+            lanes.push_back({caches[n], base_anchors[n], proposals[n], 1, {}, states[n],
+                             sample_params(0.f, 1, 2)});
+        }
+        const auto qmv_before = nax_verify_qmv::calls;
+        const auto wide_before = nax_verify_qmv::wide_calls;
+        const auto sdpa_before = sdpa::nax_calls;
+        std::vector<Driver::Result> results;
+        {
+            precision::Context exact_ctx;
+            exact_ctx.plan = precision::exact;
+            const precision::Scope scope(exact_ctx);
+            results = driver.verify(lanes, steps);
+        }
+        require(nax_verify_qmv::wide_calls == wide_before &&
+                    nax_verify_qmv::calls == qmv_before &&
+                    sdpa::nax_calls == sdpa_before,
+                "precision::exact multi-lane verify must not launch NAX kernels");
+        for (int n = 0; n < width; ++n) {
+            require(!results[n].nonfinite && results[n].tokens == expected_tokens[n],
+                    "precision::exact multi-lane tokens must match serial reference");
+            compare_cache(caches[n], ref_caches[n], "exact W=" + std::to_string(width) + " cache");
+            compare_draft(states[n], ref_states[n], "exact W=" + std::to_string(width) + " draft");
+        }
+    }
+    std::puts("PASS DFlash2 multi-lane wide NAX projection, rollback, and exact baseline");
+}
+
 void nax_projection_admission_case() {
     if (!nax_verify_qmv::available()) return;
     for (const auto& [defaults, override_bits, mxfp4, expected] : {
@@ -2548,13 +2775,13 @@ void constrained_greedy_dflash2_parity_case() {
                 d[k] = gold[static_cast<size_t>(done + 1 + static_cast<int>(k))];
             }
         }
-        uint32_t out_toks[8]{};
+        uint32_t out_toks[16]{};
         size_t out_cnt = 0;
         bool next_armed = false;
         require(vf_text_session_dflash2_verify_step_constrained(
                     &spec, got.back(), prompt_len + done, static_cast<uint32_t>(rem),
                     vf::precision::exact, &greedy, &oracle,
-                    out_toks, 8, &out_cnt, &next_armed, nullptr, err, sizeof(err)) == 0,
+                    out_toks, 16, &out_cnt, &next_armed, nullptr, err, sizeof(err)) == 0,
                 err);
         require(out_cnt >= 1, "expected at least one committed token");
         for (size_t i = 0; i < out_cnt; ++i) {
@@ -3281,6 +3508,7 @@ int main() {
         verify_projection_plan_case();
         nax_session_verify_and_rollback_case();
         nax_projection_session_case();
+        nax_projection_multilane_case();
         nax_projection_admission_case();
         dual_block_and_savepoint_case();
         decode_cross_norm_parity_and_guards_case();
