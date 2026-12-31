@@ -14,7 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -41,8 +41,12 @@ constexpr int value_width = value_heads * head_dim;
 constexpr int conv_width = 2 * key_width + value_width;
 constexpr std::string_view kTextRoot = "model.language_model.";
 constexpr std::string_view kLayersPrefix = "model.language_model.layers.";
+constexpr std::string_view kEmbedPrefix = "model.language_model.embed_tokens.";
+constexpr std::string_view kEmbedScalesKey = "model.language_model.embed_tokens.scales";
+constexpr std::string_view kEmbedBiasesKey = "model.language_model.embed_tokens.biases";
 constexpr std::string_view kEmbedKey = "model.language_model.embed_tokens.weight";
 
+std::atomic<uint64_t> g_moss_text_embed_disk_hits{0};
 std::atomic<uint64_t> g_moss_deltanet_rms_norm_silu_hits{0};
 std::atomic<uint64_t> g_moss_deltanet_conv1d_qkv_prep_hits{0};
 std::atomic<uint64_t> g_moss_deltanet_decay_beta_hits{0};
@@ -586,242 +590,452 @@ int open_text_encoder_fd(const char* path) {
     return fd;
 }
 
-void pread_exact(int fd, char* dst, size_t n, size_t offset, const char* path) {
-    size_t done = 0;
-    while (done < n) {
-        const ssize_t got = ::pread(fd, dst + done, n - done, static_cast<off_t>(offset + done));
-        if (got < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            throw std::runtime_error(std::string("Failed to read MOSS text encoder header: ") + path);
-        }
-        if (got == 0) {
-            throw std::runtime_error(std::string("Unexpected EOF reading MOSS text encoder header: ") + path);
-        }
-        done += static_cast<size_t>(got);
+std::shared_ptr<vf::PinnedFdReader> open_text_encoder_reader(const char* path) {
+    const int fd = open_text_encoder_fd(path);
+    std::shared_ptr<vf::PinnedFdReader> reader;
+    try {
+        reader = std::make_shared<vf::PinnedFdReader>(fd, path, /*force_nocache=*/true);
+    } catch (...) {
+        ::close(fd);
+        throw;
     }
+    ::close(fd);
+    return reader;
 }
 
-struct SafetensorsEmbedMeta {
-    mx::Dtype dtype = mx::bfloat16;
-    size_t elem_bytes = 2;
-    size_t vocab = 0;
-    size_t hidden = 0;
-    size_t data_offset = 0;
+// Set VESPERFORGE_MOSS_TEXT_EMBED_STREAM=0 to use MLX embedding loads for A/B runs.
+bool moss_text_embed_stream_enabled() {
+    const char* value = std::getenv("VESPERFORGE_MOSS_TEXT_EMBED_STREAM");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+struct DiskTensor2D {
+    mx::Dtype dtype;
+    int rows;
+    int cols;
+    size_t row_bytes;
+    size_t offset;
+};
+
+struct DiskEmbedPlan {
+    bool affine_q4;
+    int vocab;
+    int hidden;
+    DiskTensor2D weight;
+    std::optional<DiskTensor2D> scales;
+    std::optional<DiskTensor2D> biases;
 };
 
 struct SafetensorsHeaderSummary {
-    size_t text_weight_bytes = 0;
-    std::optional<SafetensorsEmbedMeta> embed_meta;
+    std::optional<DiskEmbedPlan> embed_plan;
+    bool malformed_embed_bounds = false;
 };
 
-bool parse_json_u64_array(std::string_view obj, std::string_view key, std::vector<uint64_t>& out) {
-    out.clear();
-    const std::string needle = "\"" + std::string(key) + "\"";
-    size_t pos = obj.find(needle);
-    if (pos == std::string_view::npos) {
+size_t saturating_add(size_t a, size_t b) {
+    return a + std::min(b, std::numeric_limits<size_t>::max() - a);
+}
+
+void skip_json_space(std::string_view& json) {
+    const auto first = json.find_first_not_of(" \t\n\r");
+    json.remove_prefix(first == std::string_view::npos ? json.size() : first);
+}
+
+bool consume_json(std::string_view& json, char c) {
+    skip_json_space(json);
+    if (json.empty() || json.front() != c) {
         return false;
     }
-    pos = obj.find(':', pos + needle.size());
-    if (pos == std::string_view::npos) {
-        return false;
+    json.remove_prefix(1);
+    return true;
+}
+
+// Return the encoded contents of a JSON string. Callers that interpret a key or
+// dtype can reject escapes, while callers skipping values can ignore them.
+std::optional<std::string_view> read_json_string(std::string_view& json) {
+    if (!consume_json(json, '"')) {
+        return std::nullopt;
     }
-    const size_t open = obj.find('[', pos + 1);
-    const size_t close = open == std::string_view::npos ? std::string_view::npos : obj.find(']', open + 1);
-    if (open == std::string_view::npos || close == std::string_view::npos) {
-        return false;
-    }
-    size_t cur = open + 1;
-    while (cur < close) {
-        while (cur < close && (obj[cur] == ' ' || obj[cur] == '\t' || obj[cur] == '\n' ||
-                               obj[cur] == '\r' || obj[cur] == ',')) {
-            ++cur;
+    for (size_t i = 0; i < json.size(); ++i) {
+        if (json[i] == '\\') {
+            ++i;
+        } else if (json[i] == '"') {
+            const auto value = json.substr(0, i);
+            json.remove_prefix(i + 1);
+            return value;
         }
-        if (cur >= close) {
-            break;
+    }
+    return std::nullopt;
+}
+
+bool skip_json_value(std::string_view& json) {
+    skip_json_space(json);
+    if (json.empty()) {
+        return false;
+    }
+    if (json.front() == '"') {
+        return read_json_string(json).has_value();
+    }
+    if (json.front() != '{' && json.front() != '[') {
+        const size_t end = json.find_first_of(",]} \t\n\r");
+        const size_t count = end == std::string_view::npos ? json.size() : end;
+        json.remove_prefix(count);
+        return count != 0;
+    }
+    size_t depth = 0;
+    do {
+        switch (json.front()) {
+            case '"':
+                if (!read_json_string(json)) return false;
+                continue;
+            case '{':
+            case '[':
+                ++depth;
+                break;
+            case '}':
+            case ']':
+                --depth;
+                break;
         }
-        if (obj[cur] < '0' || obj[cur] > '9') {
+        json.remove_prefix(1);
+    } while (depth != 0 && !json.empty());
+    return depth == 0;
+}
+
+// An escaped spelling of a recognized key can shadow a literal entry in MLX.
+bool matches_escaped_json_key(std::string_view encoded, std::string_view key) {
+    for (const char expected : key) {
+        if (encoded.empty()) {
             return false;
         }
-        uint64_t val = 0;
-        while (cur < close && obj[cur] >= '0' && obj[cur] <= '9') {
-            val = val * 10u + static_cast<uint64_t>(obj[cur] - '0');
-            ++cur;
+        if (encoded.front() == expected) {
+            encoded.remove_prefix(1);
+            continue;
         }
-        out.push_back(val);
+        // All recognized tensor names use ASCII characters that can only be
+        // escaped with a Unicode escape.
+        if (!encoded.starts_with("\\u") || encoded.size() < 6) {
+            return false;
+        }
+        unsigned int codepoint = 0;
+        const auto* end = encoded.data() + 6;
+        const auto result = std::from_chars(encoded.data() + 2, end, codepoint, 16);
+        if (result.ec != std::errc{} || result.ptr != end ||
+            codepoint != static_cast<unsigned char>(expected)) {
+            return false;
+        }
+        encoded.remove_prefix(6);
     }
-    return !out.empty();
+    return encoded.empty();
 }
 
-std::optional<std::string_view> parse_json_string(std::string_view obj, std::string_view key) {
-    const std::string needle = "\"" + std::string(key) + "\"";
-    size_t pos = obj.find(needle);
-    if (pos == std::string_view::npos) {
+struct TensorHeaderFields {
+    std::optional<std::string_view> dtype;
+    std::optional<std::string_view> shape;
+    std::optional<std::string_view> offsets;
+};
+
+std::optional<TensorHeaderFields> read_tensor_header(std::string_view& json) {
+    TensorHeaderFields fields;
+    bool usable = true;
+    if (!consume_json(json, '{')) {
         return std::nullopt;
     }
-    pos = obj.find(':', pos + needle.size());
-    if (pos == std::string_view::npos) {
+    do {
+        const auto key = read_json_string(json);
+        if (!key || !consume_json(json, ':')) {
+            return std::nullopt;
+        }
+        skip_json_space(json);
+        const auto value_start = json;
+        if (!skip_json_value(json)) {
+            return std::nullopt;
+        }
+        const auto value = value_start.substr(0, value_start.size() - json.size());
+        auto* field = *key == "dtype" ? &fields.dtype : *key == "shape" ? &fields.shape
+            : *key == "data_offsets" ? &fields.offsets : nullptr;
+        if (key->find('\\') != std::string_view::npos) {
+            usable = false;
+        } else if (field) {
+            usable &= !field->has_value() && value.find('\\') == std::string_view::npos;
+            *field = value;
+        }
+    } while (consume_json(json, ','));
+    if (!consume_json(json, '}') || !usable) {
         return std::nullopt;
     }
-    const size_t q1 = obj.find('"', pos + 1);
-    const size_t q2 = q1 == std::string_view::npos ? std::string_view::npos : obj.find('"', q1 + 1);
-    if (q1 == std::string_view::npos || q2 == std::string_view::npos) {
-        return std::nullopt;
+    if (fields.dtype) {
+        fields.dtype = read_json_string(*fields.dtype);
     }
-    return obj.substr(q1 + 1, q2 - q1 - 1);
+    return fields;
 }
 
-// Reads and scans the SafeTensors JSON header once over top-level entries (skipping
-// "__metadata__") to compute total model.language_model.* weight bytes and optional
-// embed_tokens row metadata.
-SafetensorsHeaderSummary inspect_safetensors_header(int fd, const char* path) {
-    SafetensorsHeaderSummary summary{};
+std::optional<std::array<uint64_t, 2>> read_json_u64_pair(std::string_view json) {
+    if (!consume_json(json, '[')) {
+        return std::nullopt;
+    }
+    std::array<uint64_t, 2> values;
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i && !consume_json(json, ',')) {
+            return std::nullopt;
+        }
+        skip_json_space(json);
+        const auto [end, ec] = std::from_chars(json.data(), json.data() + json.size(), values[i]);
+        if (ec != std::errc{}) {
+            return std::nullopt;
+        }
+        json.remove_prefix(static_cast<size_t>(end - json.data()));
+    }
+    return consume_json(json, ']') && json.empty() ? std::optional(values) : std::nullopt;
+}
+
+std::optional<mx::Dtype> dense_embed_dtype(std::optional<std::string_view> dtype) {
+    if (dtype == "BF16") return mx::bfloat16;
+    if (dtype == "F16") return mx::float16;
+    if (dtype == "F32") return mx::float32;
+    return std::nullopt;
+}
+
+std::optional<DiskTensor2D> parse_disk_tensor_2d(
+    const TensorHeaderFields& fields, mx::Dtype dtype,
+    size_t file_size, size_t data_base, bool& malformed) {
+    const auto shape = fields.shape ? read_json_u64_pair(*fields.shape) : std::nullopt;
+    const auto offsets = fields.offsets ? read_json_u64_pair(*fields.offsets) : std::nullopt;
+    if (!shape || (*shape)[0] == 0 || (*shape)[0] > INT32_MAX ||
+        (*shape)[1] == 0 || (*shape)[1] > INT32_MAX ||
+        (*shape)[1] > std::numeric_limits<size_t>::max() / dtype.size()) {
+        malformed = true;
+        return std::nullopt;
+    }
+    const size_t row_bytes = static_cast<size_t>((*shape)[1]) * dtype.size();
+    if (!offsets || (*shape)[0] > std::numeric_limits<size_t>::max() / row_bytes ||
+        (*offsets)[0] > (*offsets)[1] || (*offsets)[1] > file_size - data_base ||
+        (*offsets)[1] - (*offsets)[0] != (*shape)[0] * row_bytes) {
+        malformed = true;
+        return std::nullopt;
+    }
+    return DiskTensor2D{dtype, static_cast<int>((*shape)[0]), static_cast<int>((*shape)[1]),
+                        row_bytes, data_base + static_cast<size_t>((*offsets)[0])};
+}
+
+// Inspect top-level SafeTensors entries without materializing any tensors.
+SafetensorsHeaderSummary inspect_safetensors_header(vf::PinnedFdReader& reader) {
+    SafetensorsHeaderSummary summary;
+    reader.seek(0, std::ios_base::end);
+    const size_t file_size = reader.tell();
+    reader.seek(0, std::ios_base::beg);
     uint8_t len_bytes[8] = {};
-    pread_exact(fd, reinterpret_cast<char*>(len_bytes), sizeof(len_bytes), 0, path);
+    if (file_size < sizeof(len_bytes)) {
+        return summary;
+    }
+    reader.read(reinterpret_cast<char*>(len_bytes), sizeof(len_bytes), 0);
     uint64_t header_len = 0;
     for (int i = 0; i < 8; ++i) {
         header_len |= static_cast<uint64_t>(len_bytes[i]) << (8 * i);
     }
-    if (header_len == 0 || header_len > (64u << 20)) {
+    if (header_len == 0 || header_len > (64u << 20) || header_len > file_size - 8) {
         return summary;
     }
+    const size_t data_base = 8 + static_cast<size_t>(header_len);
     std::string header(static_cast<size_t>(header_len), '\0');
-    pread_exact(fd, header.data(), header.size(), 8, path);
+    reader.read(header.data(), header.size(), 8);
 
-    size_t pos = header.find('{');
-    if (pos == std::string::npos) {
+    std::string_view json(header);
+    if (!consume_json(json, '{')) {
         return summary;
     }
-    ++pos;
-    auto skip_ws = [&](size_t& p) {
-        while (p < header.size() &&
-               (header[p] == ' ' || header[p] == '\t' || header[p] == '\n' ||
-                header[p] == '\r' || header[p] == ',')) {
-            ++p;
+    std::optional<TensorHeaderFields> weight, scales, biases;
+    do {
+        const auto key = read_json_string(json);
+        if (!key || !consume_json(json, ':')) {
+            return summary;
         }
+        auto* fields = *key == kEmbedKey ? &weight : *key == kEmbedScalesKey ? &scales
+            : *key == kEmbedBiasesKey ? &biases : nullptr;
+        if (fields) {
+            if (fields->has_value()) {
+                return summary;
+            }
+            *fields = read_tensor_header(json);
+            if (!*fields) {
+                return summary;
+            }
+        } else {
+            const bool escaped_alias = key->find('\\') != std::string_view::npos &&
+                (matches_escaped_json_key(*key, kEmbedKey) ||
+                 matches_escaped_json_key(*key, kEmbedScalesKey) ||
+                 matches_escaped_json_key(*key, kEmbedBiasesKey));
+            if (key->starts_with(kEmbedPrefix) || escaped_alias || !skip_json_value(json)) {
+                return summary;
+            }
+        }
+    } while (consume_json(json, ','));
+    if (!consume_json(json, '}') || !weight) {
+        return summary;
+    }
+    auto parse_tensor = [&](const TensorHeaderFields& fields, mx::Dtype dtype) {
+        return parse_disk_tensor_2d(fields, dtype, file_size, data_base, summary.malformed_embed_bounds);
     };
 
-    std::vector<uint64_t> shape;
-    std::vector<uint64_t> offsets;
-    while (pos < header.size()) {
-        skip_ws(pos);
-        if (pos >= header.size() || header[pos] == '}') {
-            break;
+    if (const auto dtype = dense_embed_dtype(weight->dtype); dtype && !scales && !biases) {
+        if (const auto w = parse_tensor(*weight, *dtype)) {
+            summary.embed_plan = DiskEmbedPlan{false, w->rows, w->cols, *w, {}, {}};
         }
-        if (header[pos] != '"') {
-            break;
+    } else if (weight->dtype == "U32" && scales && biases) {
+        const auto dtype = dense_embed_dtype(scales->dtype);
+        if (!dtype || dtype != dense_embed_dtype(biases->dtype)) {
+            return summary;
         }
-        const size_t key_start = pos + 1;
-        size_t key_end = key_start;
-        while (key_end < header.size() && header[key_end] != '"') {
-            if (header[key_end] == '\\' && key_end + 1 < header.size()) {
-                key_end += 2;
-            } else {
-                ++key_end;
-            }
+        const auto w = parse_tensor(*weight, mx::uint32);
+        const auto s = parse_tensor(*scales, *dtype);
+        const auto b = parse_tensor(*biases, *dtype);
+        if (w && s && b && w->rows == s->rows && w->rows == b->rows && s->cols == b->cols &&
+            s->cols <= INT32_MAX / 64 && w->cols == s->cols * 8) {
+            summary.embed_plan = DiskEmbedPlan{true, w->rows, s->cols * 64, *w, s, b};
         }
-        if (key_end >= header.size()) {
-            break;
-        }
-        const std::string_view key(header.data() + key_start, key_end - key_start);
-        pos = key_end + 1;
-        const size_t colon = header.find(':', pos);
-        if (colon == std::string::npos) {
-            break;
-        }
-        pos = colon + 1;
-        skip_ws(pos);
-        if (pos >= header.size() || header[pos] != '{') {
-            break;
-        }
-        int depth = 0;
-        bool in_str = false;
-        const size_t obj_start = pos;
-        size_t obj_end = pos;
-        for (; obj_end < header.size(); ++obj_end) {
-            const char ch = header[obj_end];
-            if (ch == '"' && (obj_end == obj_start || header[obj_end - 1] != '\\')) {
-                in_str = !in_str;
-            } else if (!in_str) {
-                if (ch == '{') {
-                    ++depth;
-                } else if (ch == '}') {
-                    --depth;
-                    if (depth == 0) {
-                        break;
-                    }
-                }
-            }
-        }
-        if (obj_end >= header.size() || depth != 0) {
-            break;
-        }
-        if (key != "__metadata__" && key.starts_with(kTextRoot)) {
-            const std::string_view obj(header.data() + obj_start, obj_end - obj_start + 1);
-            if (parse_json_u64_array(obj, "data_offsets", offsets) &&
-                offsets.size() == 2 && offsets[1] >= offsets[0]) {
-                summary.text_weight_bytes += static_cast<size_t>(offsets[1] - offsets[0]);
-                if (key == kEmbedKey) {
-                    const auto dtype_str = parse_json_string(obj, "dtype");
-                    if (dtype_str && parse_json_u64_array(obj, "shape", shape) &&
-                        shape.size() == 2 && shape[0] > 0 && shape[1] > 0) {
-                        SafetensorsEmbedMeta meta{};
-                        bool supported = false;
-                        if (*dtype_str == "BF16") {
-                            meta.dtype = mx::bfloat16;
-                            meta.elem_bytes = 2;
-                            supported = true;
-                        } else if (*dtype_str == "F16") {
-                            meta.dtype = mx::float16;
-                            meta.elem_bytes = 2;
-                            supported = true;
-                        } else if (*dtype_str == "F32") {
-                            meta.dtype = mx::float32;
-                            meta.elem_bytes = 4;
-                            supported = true;
-                        }
-                        if (supported && offsets[1] - offsets[0] == shape[0] * shape[1] * meta.elem_bytes) {
-                            meta.vocab = static_cast<size_t>(shape[0]);
-                            meta.hidden = static_cast<size_t>(shape[1]);
-                            meta.data_offset = static_cast<size_t>(8 + header_len + offsets[0]);
-                            summary.embed_meta = meta;
-                        }
-                    }
-                }
-            }
-        }
-        pos = obj_end + 1;
     }
     return summary;
 }
 
-Array read_embedding_rows(vf::PinnedFdReader& reader,
-                          const SafetensorsEmbedMeta& meta,
-                          std::span<const uint32_t> ids) {
-    const int rows = static_cast<int>(ids.size());
-    const int hidden = static_cast<int>(meta.hidden);
-    if (rows == 0) {
-        return mx::zeros({0, hidden}, meta.dtype);
+void select_embed_plan(SafetensorsHeaderSummary& header) {
+    if (!moss_text_embed_stream_enabled()) {
+        header.embed_plan.reset();
+    } else if (header.malformed_embed_bounds) {
+        throw std::runtime_error("Invalid MOSS text encoder embed_tokens bounds");
     }
-    const size_t row_bytes = meta.hidden * meta.elem_bytes;
-    std::vector<uint8_t> buf(ids.size() * row_bytes);
-    for (size_t i = 0; i < ids.size(); ++i) {
-        const size_t id = static_cast<size_t>(ids[i]);
-        if (id >= meta.vocab) {
-            throw std::out_of_range("MOSS text encoder token ID out of vocabulary range");
+}
+
+bool is_streamed_embed_key(std::string_view name, const std::optional<DiskEmbedPlan>& plan) {
+    return plan && (name == kEmbedKey ||
+                    (plan->affine_q4 && (name == kEmbedScalesKey || name == kEmbedBiasesKey)));
+}
+
+void validate_embed_plan(std::optional<DiskEmbedPlan>& plan,
+                         const std::unordered_map<std::string, Array>& raw_tensors) {
+    if (!plan) {
+        return;
+    }
+    bool weight = false, scales = false, biases = false;
+    for (const auto& [name, tensor] : raw_tensors) {
+        if (name == "model.language_model.norm.weight" && tensor.ndim() == 1 &&
+            tensor.shape(0) != plan->hidden) {
+            plan.reset();
+            return;
         }
-        reader.read(reinterpret_cast<char*>(buf.data() + i * row_bytes),
-                    row_bytes,
-                    meta.data_offset + id * row_bytes);
+        if (!name.starts_with(kEmbedPrefix)) {
+            continue;
+        }
+        const DiskTensor2D* expected = nullptr;
+        if (name == kEmbedKey) {
+            expected = &plan->weight;
+            weight = true;
+        } else if (name == kEmbedScalesKey && plan->scales) {
+            expected = &*plan->scales;
+            scales = true;
+        } else if (name == kEmbedBiasesKey && plan->biases) {
+            expected = &*plan->biases;
+            biases = true;
+        }
+        if (!expected || tensor.dtype() != expected->dtype || tensor.ndim() != 2 ||
+            tensor.shape(0) != expected->rows || tensor.shape(1) != expected->cols) {
+            plan.reset();
+            return;
+        }
     }
-    if (meta.dtype == mx::bfloat16) {
-        return Array(reinterpret_cast<const mx::bfloat16_t*>(buf.data()), {rows, hidden}, mx::bfloat16);
+    if (!weight || (plan->affine_q4 && (!scales || !biases))) {
+        plan.reset();
     }
-    if (meta.dtype == mx::float16) {
-        return Array(reinterpret_cast<const mx::float16_t*>(buf.data()), {rows, hidden}, mx::float16);
+}
+
+std::vector<uint32_t> collect_unique_token_ids(
+    int vocab, std::span<const uint32_t> positive_ids, std::span<const uint32_t> negative_ids) {
+    std::vector<uint32_t> ids;
+    ids.reserve(positive_ids.size() + negative_ids.size());
+    for (const auto prompt : {positive_ids, negative_ids}) {
+        for (const auto id : prompt) {
+            if (id >= static_cast<uint32_t>(vocab)) {
+                throw std::out_of_range("MOSS text encoder token ID out of vocabulary range");
+            }
+            ids.push_back(id);
+        }
     }
-    return Array(reinterpret_cast<const float*>(buf.data()), {rows, hidden}, mx::float32);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+std::vector<char> read_unique_tensor_rows_nocache(
+    vf::PinnedFdReader& reader, const DiskTensor2D& tensor, std::span<const uint32_t> unique_ids) {
+    constexpr size_t max_read = 4u << 20;
+    std::vector<char> rows(unique_ids.size() * tensor.row_bytes);
+    for (size_t first = 0; first < unique_ids.size();) {
+        size_t end = first + 1;
+        while (end < unique_ids.size() && unique_ids[end] == unique_ids[end - 1] + 1 &&
+               end - first < max_read / tensor.row_bytes) {
+            ++end;
+        }
+        const size_t bytes = (end - first) * tensor.row_bytes;
+        const size_t file_offset = tensor.offset + unique_ids[first] * tensor.row_bytes;
+        for (size_t done = 0; done < bytes;) {
+            const size_t chunk = std::min(max_read, bytes - done);
+            reader.read(rows.data() + first * tensor.row_bytes + done, chunk, file_offset + done);
+            done += chunk;
+        }
+        first = end;
+    }
+    return rows;
+}
+
+Array scatter_rows_from_unique(
+    const DiskTensor2D& tensor, std::span<const char> rows,
+    std::span<const uint32_t> unique_ids, std::span<const uint32_t> ids) {
+    if (ids.empty()) {
+        return mx::zeros({0, tensor.cols}, tensor.dtype);
+    }
+    if (ids.size() > INT32_MAX || ids.size() > std::numeric_limits<size_t>::max() / tensor.row_bytes) {
+        throw std::length_error("MOSS text encoder prompt embedding is too large");
+    }
+    const mx::Shape shape{static_cast<int>(ids.size()), tensor.cols};
+    auto buffer = mx::allocator::malloc(ids.size() * tensor.row_bytes);
+    auto* dst = static_cast<char*>(buffer.buffer().raw_ptr());
+    for (const auto id : ids) {
+        const auto index = std::lower_bound(unique_ids.begin(), unique_ids.end(), id) - unique_ids.begin();
+        std::memcpy(dst, rows.data() + index * tensor.row_bytes, tensor.row_bytes);
+        dst += tensor.row_bytes;
+    }
+    return Array(std::move(buffer), shape, tensor.dtype);
+}
+
+EncodedTextPair read_embed_pair_nocache(
+    vf::PinnedFdReader& reader, const DiskEmbedPlan& plan, std::span<const uint32_t> positive_ids,
+    std::optional<std::span<const uint32_t>> negative_ids) {
+    const auto ids = collect_unique_token_ids(
+        plan.vocab, positive_ids, negative_ids.value_or(std::span<const uint32_t>{}));
+    const auto weight = read_unique_tensor_rows_nocache(reader, plan.weight, ids);
+    std::vector<char> scales, biases;
+    if (plan.affine_q4) {
+        scales = read_unique_tensor_rows_nocache(reader, *plan.scales, ids);
+        biases = read_unique_tensor_rows_nocache(reader, *plan.biases, ids);
+    }
+    auto scatter = [&](std::span<const uint32_t> prompt) {
+        if (!plan.affine_q4) {
+            return scatter_rows_from_unique(plan.weight, weight, ids, prompt);
+        }
+        if (prompt.empty()) {
+            return mx::zeros({0, plan.hidden}, plan.scales->dtype);
+        }
+        return mx::dequantize(
+            scatter_rows_from_unique(plan.weight, weight, ids, prompt),
+            scatter_rows_from_unique(*plan.scales, scales, ids, prompt),
+            scatter_rows_from_unique(*plan.biases, biases, ids, prompt), 64, 4);
+    };
+
+    EncodedTextPair out;
+    out.positive = scatter(positive_ids);
+    if (negative_ids) {
+        out.negative.emplace(scatter(*negative_ids));
+    }
+    g_moss_text_embed_disk_hits.fetch_add(1, std::memory_order_relaxed);
+    return out;
 }
 
 void async_eval_layer(const Weights& lw) {
@@ -860,9 +1074,9 @@ bool parse_layer_index(std::string_view name, int& out_layer) {
     return true;
 }
 
-EncodedTextPair run_streaming_with_reader(std::shared_ptr<vf::PinnedFdReader> reader,
+EncodedTextPair run_streaming_with_reader(vf::PinnedFdReader& reader,
                                           std::unordered_map<std::string, Array>& raw_tensors,
-                                          const std::optional<SafetensorsEmbedMeta>& embed_meta,
+                                          const std::optional<DiskEmbedPlan>& embed_plan,
                                           std::span<const uint32_t> positive_ids,
                                           std::optional<std::span<const uint32_t>> negative_ids) {
     const bool has_neg = negative_ids.has_value();
@@ -873,11 +1087,9 @@ EncodedTextPair run_streaming_with_reader(std::shared_ptr<vf::PinnedFdReader> re
     std::array<Weights, num_layers> layers;
     Weights final_norm;
     Weights embed_fallback;
-    const bool quantized_embed = raw_tensors.contains("model.language_model.embed_tokens.scales");
-    const bool use_direct_embed = !quantized_embed && embed_meta.has_value();
 
     for (auto& [name, tensor] : raw_tensors) {
-        if (!name.starts_with(kTextRoot)) {
+        if (!name.starts_with(kTextRoot) || is_streamed_embed_key(name, embed_plan)) {
             continue;
         }
         int layer = -1;
@@ -885,7 +1097,7 @@ EncodedTextPair run_streaming_with_reader(std::shared_ptr<vf::PinnedFdReader> re
             layers[static_cast<size_t>(layer)].tensors.emplace(name, std::move(tensor));
         } else if (name.starts_with("model.language_model.norm.")) {
             final_norm.tensors.emplace(name, std::move(tensor));
-        } else if (!use_direct_embed && name.starts_with("model.language_model.embed_tokens.")) {
+        } else if (name.starts_with(kEmbedPrefix)) {
             embed_fallback.tensors.emplace(name, std::move(tensor));
         }
     }
@@ -893,21 +1105,16 @@ EncodedTextPair run_streaming_with_reader(std::shared_ptr<vf::PinnedFdReader> re
 
     Array x_pos(0.0f);
     std::optional<Array> x_neg;
-    if (use_direct_embed) {
-        x_pos = read_embedding_rows(*reader, *embed_meta, positive_ids);
-        if (run_neg) {
-            x_neg.emplace(read_embedding_rows(*reader, *embed_meta, *negative_ids));
-        }
+    if (embed_plan) {
+        auto embeddings = read_embed_pair_nocache(
+            reader, *embed_plan, positive_ids, run_neg ? negative_ids : std::nullopt);
+        x_pos = std::move(embeddings.positive);
+        x_neg = std::move(embeddings.negative);
     } else {
-        const auto pos_rows = static_cast<int>(positive_ids.size());
-        x_pos = embed_fallback.embedding(
-            Array(positive_ids.data(), {pos_rows}, mx::uint32),
-            std::string(kTextRoot) + "embed_tokens");
+        const std::string key = std::string(kTextRoot) + "embed_tokens";
+        x_pos = embed_fallback.embedding(positive_ids, key);
         if (run_neg) {
-            const auto neg_rows = static_cast<int>(negative_ids->size());
-            x_neg.emplace(embed_fallback.embedding(
-                Array(negative_ids->data(), {neg_rows}, mx::uint32),
-                std::string(kTextRoot) + "embed_tokens"));
+            x_neg.emplace(embed_fallback.embedding(*negative_ids, key));
             mx::eval(x_pos, *x_neg);
         } else {
             mx::eval(x_pos);
@@ -915,6 +1122,13 @@ EncodedTextPair run_streaming_with_reader(std::shared_ptr<vf::PinnedFdReader> re
         embed_fallback.tensors.clear();
         mx::synchronize();
         mx::clear_cache();
+    }
+
+    if (positive_ids.empty() && (!run_neg || negative_ids->empty())) {
+        EncodedTextPair out;
+        out.positive = std::move(x_pos);
+        out.negative = identical ? std::optional<Array>(out.positive) : std::move(x_neg);
+        return out;
     }
 
     const auto positions_pos = build_positions(static_cast<int>(positive_ids.size()));
@@ -931,8 +1145,10 @@ EncodedTextPair run_streaming_with_reader(std::shared_ptr<vf::PinnedFdReader> re
         if (i + 1 < num_layers) {
             async_eval_layer(layers[static_cast<size_t>(i + 1)]);
         }
-        x_pos = run_layer(lw, x_pos, i, positions_pos, rotary);
-        if (x_neg) {
+        if (!positive_ids.empty()) {
+            x_pos = run_layer(lw, x_pos, i, positions_pos, rotary);
+        }
+        if (x_neg && !negative_ids->empty()) {
             x_neg = run_layer(lw, *x_neg, i, *positions_neg, rotary);
             mx::eval(x_pos, *x_neg);
         } else {
@@ -943,9 +1159,13 @@ EncodedTextPair run_streaming_with_reader(std::shared_ptr<vf::PinnedFdReader> re
         mx::clear_cache();
     }
 
-    x_pos = centered_norm(final_norm, x_pos, std::string(kTextRoot) + "norm");
+    if (!positive_ids.empty()) {
+        x_pos = centered_norm(final_norm, x_pos, std::string(kTextRoot) + "norm");
+    }
     if (x_neg) {
-        x_neg = centered_norm(final_norm, *x_neg, std::string(kTextRoot) + "norm");
+        if (!negative_ids->empty()) {
+            x_neg = centered_norm(final_norm, *x_neg, std::string(kTextRoot) + "norm");
+        }
         mx::eval(x_pos, *x_neg);
     } else {
         mx::eval(x_pos);
@@ -962,24 +1182,6 @@ EncodedTextPair run_streaming_with_reader(std::shared_ptr<vf::PinnedFdReader> re
         out.negative.emplace(std::move(*x_neg));
     }
     return out;
-}
-
-EncodedTextPair run_streaming_from_fd(int fd,
-                                      const char* path,
-                                      const std::optional<SafetensorsEmbedMeta>& embed_meta,
-                                      std::span<const uint32_t> positive_ids,
-                                      std::optional<std::span<const uint32_t>> negative_ids) {
-    std::shared_ptr<vf::PinnedFdReader> reader;
-    try {
-        reader = std::make_shared<vf::PinnedFdReader>(fd, std::string(path), true);
-    } catch (...) {
-        ::close(fd);
-        throw;
-    }
-    ::close(fd);
-    auto [raw_tensors, metadata] = mx::load_safetensors(reader, mx::Device::cpu);
-    (void)metadata;
-    return run_streaming_with_reader(std::move(reader), raw_tensors, embed_meta, positive_ids, negative_ids);
 }
 
 } // namespace
@@ -1101,10 +1303,14 @@ uint64_t host_memory_bytes() {
     return memsize;
 }
 
-Array encode(const Weights& w, std::span<const uint32_t> ids) {
+namespace {
+
+Array encode_from_embeddings(const Weights& w, Array x) {
+    const auto rows = x.shape(0);
+    if (rows == 0) {
+        return x;
+    }
     const std::string root(kTextRoot);
-    const auto rows = static_cast<int>(ids.size());
-    auto x = w.embedding(Array(ids.data(), {rows}, mx::uint32), root + "embed_tokens");
     const auto positions = build_positions(rows);
     const attention_detail::RotaryEmbedding rotary(false);
     const bool pipelined =
@@ -1122,6 +1328,20 @@ Array encode(const Weights& w, std::span<const uint32_t> ids) {
         mx::eval(x);
     }
     return centered_norm(w, x, root + "norm");
+}
+
+} // namespace
+
+Array encode(const Weights& w, std::span<const uint32_t> ids) {
+    return encode_from_embeddings(w, w.embedding(ids, std::string(kTextRoot) + "embed_tokens"));
+}
+
+uint64_t text_embed_disk_hit_count() noexcept {
+    return g_moss_text_embed_disk_hits.load(std::memory_order_relaxed);
+}
+
+void reset_text_embed_disk_hit_count() noexcept {
+    g_moss_text_embed_disk_hits.store(0, std::memory_order_relaxed);
 }
 
 bool should_stream_text_encoder(size_t weight_bytes,
@@ -1155,65 +1375,63 @@ bool should_stream_text_encoder(size_t weight_bytes,
 EncodedTextPair encode_streaming(const char* path,
                                  std::span<const uint32_t> positive_ids,
                                  std::optional<std::span<const uint32_t>> negative_ids) {
-    const int fd = open_text_encoder_fd(path);
-    SafetensorsHeaderSummary header;
-    try {
-        header = inspect_safetensors_header(fd, path);
-    } catch (...) {
-        ::close(fd);
-        throw;
-    }
-    return run_streaming_from_fd(fd, path, header.embed_meta, positive_ids, negative_ids);
+    auto reader = open_text_encoder_reader(path);
+    auto header = inspect_safetensors_header(*reader);
+    select_embed_plan(header);
+    auto [raw_tensors, metadata] = mx::load_safetensors(reader, mx::Device::cpu);
+    validate_embed_plan(header.embed_plan, raw_tensors);
+    return run_streaming_with_reader(*reader, raw_tensors, header.embed_plan, positive_ids, negative_ids);
 }
 
 EncodedTextPair encode_text_file(const char* path,
                                  std::span<const uint32_t> positive_ids,
                                  std::optional<std::span<const uint32_t>> negative_ids,
                                  size_t resident_bytes) {
-    const int fd = open_text_encoder_fd(path);
-    SafetensorsHeaderSummary header;
-    try {
-        header = inspect_safetensors_header(fd, path);
-    } catch (...) {
-        ::close(fd);
-        throw;
+    auto reader = open_text_encoder_reader(path);
+    auto header = inspect_safetensors_header(*reader);
+    select_embed_plan(header);
+    auto [raw_tensors, metadata] = mx::load_safetensors(reader, mx::Device::cpu);
+    validate_embed_plan(header.embed_plan, raw_tensors);
+    size_t resident_weight_bytes = 0;
+    for (const auto& [name, tensor] : raw_tensors) {
+        if (name.starts_with(kTextRoot) && !is_streamed_embed_key(name, header.embed_plan)) {
+            resident_weight_bytes = saturating_add(resident_weight_bytes, tensor.nbytes());
+        }
     }
     if (should_stream_text_encoder(
-            header.text_weight_bytes, query_working_set_bytes(), host_memory_bytes(), resident_bytes)) {
-        return run_streaming_from_fd(fd, path, header.embed_meta, positive_ids, negative_ids);
+            resident_weight_bytes, query_working_set_bytes(), host_memory_bytes(), resident_bytes)) {
+        return run_streaming_with_reader(*reader, raw_tensors, header.embed_plan, positive_ids, negative_ids);
     }
 
-    // Full-resident path on 32 GiB+ hosts: reuse open descriptor with uncached PinnedFdReader.
-    std::shared_ptr<vf::PinnedFdReader> reader;
-    try {
-        reader = std::make_shared<vf::PinnedFdReader>(fd, std::string(path), /*force_nocache=*/true);
-    } catch (...) {
-        ::close(fd);
-        throw;
-    }
-    ::close(fd);
-    auto [raw_tensors, metadata] = mx::load_safetensors(std::move(reader), mx::Device::cpu);
-    (void)metadata;
     Weights w;
     for (auto& [name, tensor] : raw_tensors) {
-        if (name.starts_with(kTextRoot)) {
+        if (name.starts_with(kTextRoot) && !is_streamed_embed_key(name, header.embed_plan)) {
             w.tensors.emplace(name, std::move(tensor));
         }
     }
     raw_tensors.clear();
 
+    const bool identical = negative_ids && negative_ids->size() == positive_ids.size() &&
+        std::equal(positive_ids.begin(), positive_ids.end(), negative_ids->begin());
+    const auto distinct_negative = identical ? std::nullopt : negative_ids;
     EncodedTextPair out;
-    out.positive = encode(w, positive_ids);
-    if (negative_ids) {
-        const bool identical = negative_ids->size() == positive_ids.size() &&
-            std::equal(positive_ids.begin(), positive_ids.end(), negative_ids->begin());
-        if (identical) {
-            out.negative.emplace(out.positive);
-            mx::eval(out.positive);
-        } else {
-            out.negative.emplace(encode(w, *negative_ids));
-            mx::eval(out.positive, *out.negative);
+    if (header.embed_plan) {
+        out = read_embed_pair_nocache(*reader, *header.embed_plan, positive_ids, distinct_negative);
+        out.positive = encode_from_embeddings(w, std::move(out.positive));
+        if (out.negative) {
+            out.negative = encode_from_embeddings(w, std::move(*out.negative));
         }
+    } else {
+        out.positive = encode(w, positive_ids);
+        if (distinct_negative) {
+            out.negative.emplace(encode(w, *distinct_negative));
+        }
+    }
+    if (identical) {
+        out.negative.emplace(out.positive);
+        mx::eval(out.positive);
+    } else if (out.negative) {
+        mx::eval(out.positive, *out.negative);
     } else {
         mx::eval(out.positive);
     }

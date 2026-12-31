@@ -1,5 +1,6 @@
 // clang++ -std=c++20 -Werror tests/native_moss_text.cpp native/moss_text.cpp
 #include "moss.hpp"
+#include "metal_kernel.hpp"
 #include "moss_text_fixture.hpp"
 
 #include <unistd.h>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -31,18 +33,6 @@ void check(bool ok, const char* name) {
     } else {
         std::printf("PASS: %s\n", name);
     }
-}
-
-bool bit_equal(const Array& a, const Array& b) {
-    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
-        return false;
-    }
-    const auto ac = mx::contiguous(a);
-    const auto bc = mx::contiguous(b);
-    const mx::Dtype view_dt = a.dtype() == mx::float32 ? mx::uint32 : mx::uint16;
-    const auto eq = mx::array_equal(mx::view(ac, view_dt), mx::view(bc, view_dt));
-    mx::eval(eq);
-    return eq.item<bool>();
 }
 
 void test_should_stream_budget() {
@@ -77,85 +67,6 @@ void test_should_stream_budget() {
     check(vf::moss::should_stream_text_encoder(
               moss_te_bytes, 48 * gib, 64 * gib, std::numeric_limits<size_t>::max()),
           "moss_te_streams_on_resident_bytes_overflow");
-}
-
-void test_streaming_vs_resident_0_ulp() {
-    const std::string root = "model.language_model.";
-    auto tensors = vf::test::make_moss_text_tensors();
-
-    const auto dir = std::filesystem::temp_directory_path() /
-        ("vf_moss_text_stream_" + std::to_string(static_cast<long>(getpid())));
-    std::filesystem::remove_all(dir);
-    std::filesystem::create_directories(dir);
-    const auto path = dir / "qwen35_9b_synth.safetensors";
-    const std::unordered_map<std::string, std::string> meta = {
-        {"note", "{\"model.language_model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[0,4]}}"},
-    };
-    mx::save_safetensors(path.string(), tensors, meta);
-    tensors.clear();
-    mx::synchronize();
-    mx::clear_cache();
-
-    const std::vector<uint32_t> pos_ids = {1, 5, 12, 3, 27};
-    const std::vector<uint32_t> neg_ids = {2, 8, 19};
-
-    // Full-resident reference
-    Array ref_pos(0.0f);
-    Array ref_neg(0.0f);
-    {
-        auto [raw, meta] = mx::load_safetensors(path.string());
-        (void)meta;
-        Weights w;
-        for (auto& [k, v] : raw) {
-            if (k.starts_with(root)) {
-                w.tensors.emplace(k, std::move(v));
-            }
-        }
-        ref_pos = vf::moss::encode(w, pos_ids);
-        ref_neg = vf::moss::encode(w, neg_ids);
-        mx::eval(ref_pos, ref_neg);
-    }
-    mx::synchronize();
-    mx::clear_cache();
-
-    // 1. Single-prompt streaming
-    {
-        auto streamed = vf::moss::encode_streaming(path.c_str(), pos_ids);
-        check(!streamed.negative.has_value() && bit_equal(streamed.positive, ref_pos),
-              "moss_text_streaming_single_0_ulp");
-    }
-
-    // 2. Distinct positive + negative streaming (shared per-layer weights)
-    {
-        auto streamed = vf::moss::encode_streaming(path.c_str(), pos_ids, std::span<const uint32_t>(neg_ids));
-        check(streamed.negative.has_value() &&
-                  bit_equal(streamed.positive, ref_pos) &&
-                  bit_equal(*streamed.negative, ref_neg),
-              "moss_text_streaming_pair_0_ulp");
-        const size_t active = mx::get_active_memory();
-        // Only ref_pos, ref_neg, streamed.positive, streamed.negative should be live (< 1 MiB).
-        check(active < (1u << 20), "moss_text_streaming_releases_layer_weights");
-    }
-
-    // 3. Identical positive + negative streaming
-    {
-        auto streamed = vf::moss::encode_streaming(path.c_str(), pos_ids, std::span<const uint32_t>(pos_ids));
-        check(streamed.negative.has_value() &&
-                  bit_equal(streamed.positive, ref_pos) &&
-                  bit_equal(*streamed.negative, ref_pos),
-              "moss_text_streaming_identical_pair_0_ulp");
-    }
-
-    // 4. Auto-selected encode_text_file (resident on 64G+ hosts, streaming on tight hosts)
-    {
-        auto auto_enc = vf::moss::encode_text_file(path.c_str(), pos_ids, std::span<const uint32_t>(neg_ids));
-        check(auto_enc.negative.has_value() &&
-                  bit_equal(auto_enc.positive, ref_pos) &&
-                  bit_equal(*auto_enc.negative, ref_neg),
-              "moss_text_encode_file_pair_0_ulp");
-    }
-
-    std::filesystem::remove_all(dir);
 }
 
 struct ScopedEnv {
@@ -205,7 +116,348 @@ bool memcmp_eq(const Array& a, const Array& b) {
     auto bc = mx::contiguous(b);
     mx::eval(ac, bc);
     mx::synchronize();
-    return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    return ac.size() == 0 || std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+constexpr auto embed_env = "VESPERFORGE_MOSS_TEXT_EMBED_STREAM";
+constexpr auto embed_weight = "model.language_model.embed_tokens.weight";
+constexpr auto embed_scales = "model.language_model.embed_tokens.scales";
+constexpr auto embed_biases = "model.language_model.embed_tokens.biases";
+using Prompt = std::span<const uint32_t>;
+
+vf::moss::EncodedTextPair encode_file(
+    bool streaming, const std::filesystem::path& path, Prompt pos,
+    std::optional<Prompt> neg = std::nullopt) {
+    return streaming ? vf::moss::encode_streaming(path.c_str(), pos, neg)
+                     : vf::moss::encode_text_file(path.c_str(), pos, neg);
+}
+
+void check_embed_error(bool streaming, const std::filesystem::path& path, Prompt pos,
+                       std::optional<Prompt> neg, std::string_view expected, const char* label) {
+    try {
+        (void)encode_file(streaming, path, pos, neg);
+        check(false, label);
+    } catch (const std::exception& error) {
+        const bool matched = !expected.empty() && std::string_view(error.what()).find(expected) !=
+            std::string_view::npos;
+        if (!matched) {
+            std::fprintf(stderr, "Unexpected error: %s\n", error.what());
+        }
+        check(matched, label);
+    }
+}
+
+void write_safetensors_header(std::ofstream& out, const std::string& header) {
+    for (unsigned int i = 0; i < 8; ++i) {
+        out.put(static_cast<char>((static_cast<uint64_t>(header.size()) >> (i * 8)) & 0xff));
+    }
+    out << header;
+}
+
+void write_truncated_embed(const std::filesystem::path& path, bool affine) {
+    const std::string header = affine
+        ? R"({"model.language_model.embed_tokens.weight":{"dtype":"U32","shape":[2,8],"data_offsets":[0,64]},"model.language_model.embed_tokens.biases":{"dtype":"BF16","shape":[2,1],"data_offsets":[64,68]},"model.language_model.embed_tokens.scales":{"dtype":"BF16","shape":[2,1],"data_offsets":[68,72]}})"
+        : R"({"model.language_model.embed_tokens.weight":{"dtype":"BF16","shape":[2,64],"data_offsets":[0,256]}})";
+    std::ofstream out(path, std::ios::binary);
+    write_safetensors_header(out, header);
+    const std::string payload(affine ? 71 : 255, '\0');
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    out.close();
+    if (!out) {
+        throw std::runtime_error("Cannot write truncated embedding fixture");
+    }
+}
+
+void test_embed_disk_streaming() {
+    auto dir = (std::filesystem::temp_directory_path() / "vf-moss-embed-XXXXXX").string();
+    if (!::mkdtemp(dir.data())) {
+        throw std::runtime_error("Cannot create embedding fixture directory");
+    }
+    const std::filesystem::path path(dir);
+    const auto file = path / "text.safetensors";
+    const auto invalid_file = path / "invalid.safetensors";
+    const std::unordered_map<std::string, std::string> metadata = {
+        {"note", R"({"model.language_model.embed_tokens.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[0,4]}}\)"},
+    };
+    const std::array<uint32_t, 6> positive{5, 3, 4, 5, 12, 27};
+    const std::array<uint32_t, 4> negative{12, 5, 6, 2};
+    const std::array<uint32_t, 1> invalid{32};
+    const std::array<uint32_t, 2> valid_for_truncated_fixture{0, 1};
+    const Prompt empty;
+    const auto fixture = vf::test::make_moss_text_tensors();
+    for (const auto dtype : {mx::bfloat16, mx::float16, mx::float32}) {
+        for (const bool affine : {false, true}) {
+            Weights w;
+            w.tensors = fixture;
+            auto weight = mx::astype(w.tensors.at(embed_weight), dtype);
+            w.tensors.insert_or_assign(embed_weight, weight);
+            if (affine) {
+                const auto packed = mx::quantize(weight, 64, 4);
+                w.tensors.insert_or_assign(embed_weight, packed[0]);
+                w.tensors.emplace(embed_scales, packed[1]);
+                w.tensors.emplace(embed_biases, packed[2]);
+            }
+            mx::save_safetensors(file.string(), w.tensors, metadata);
+            const auto ref_pos = vf::moss::encode(w, positive);
+            const auto ref_neg = vf::moss::encode(w, negative);
+            const auto ref_empty = vf::moss::encode(w, empty);
+            mx::eval(ref_pos, ref_neg, ref_empty);
+            const std::string label = std::string(affine ? "affine_" : "dense_") +
+                (dtype == mx::bfloat16 ? "bf16" : (dtype == mx::float16 ? "f16" : "f32"));
+            for (const bool streaming : {false, true}) {
+                for (const bool enabled : {false, true}) {
+                    const ScopedEnv env(embed_env, enabled ? nullptr : "0");
+                    const std::string route = label + (streaming ? "_streaming" : "_resident") +
+                        (enabled ? "_enabled" : "_disabled");
+                    auto verify = [&](Prompt pos, const Array& pos_ref, std::optional<Prompt> neg,
+                                      const Array* neg_ref, const char* name) {
+                        vf::moss::reset_text_embed_disk_hit_count();
+                        const auto out = encode_file(streaming, file, pos, neg);
+                        check(vf::moss::text_embed_disk_hit_count() == (enabled ? 1u : 0u) &&
+                              memcmp_eq(out.positive, pos_ref) &&
+                              out.negative.has_value() == (neg_ref != nullptr) &&
+                              (!neg_ref || memcmp_eq(*out.negative, *neg_ref)),
+                              (route + name).c_str());
+                    };
+                    verify(positive, ref_pos, negative, &ref_neg, "_cfg");
+                    verify(positive, ref_pos, positive, &ref_pos, "_identical");
+                    verify(positive, ref_pos, std::nullopt, nullptr, "_single");
+                    verify(empty, ref_empty, negative, &ref_neg, "_empty_pos");
+                    verify(positive, ref_pos, empty, &ref_empty, "_empty_neg");
+                    verify(empty, ref_empty, empty, &ref_empty, "_both_empty");
+                }
+            }
+        }
+    }
+
+    const ScopedEnv env(embed_env, "1");
+    for (const bool streaming : {false, true}) {
+        check_embed_error(streaming, file, invalid, negative, "token ID out of vocabulary range",
+                          "moss_disk_embed_rejects_positive_oov");
+        check_embed_error(streaming, file, positive, invalid, "token ID out of vocabulary range",
+                          "moss_disk_embed_rejects_negative_oov");
+        check_embed_error(streaming, path / "missing.safetensors", positive, std::nullopt,
+                          "Cannot open MOSS text encoder", "moss_disk_embed_rejects_missing_path");
+        for (const bool affine : {false, true}) {
+            write_truncated_embed(invalid_file, affine);
+            check_embed_error(streaming, invalid_file, valid_for_truncated_fixture, std::nullopt,
+                              "Invalid MOSS text encoder embed_tokens bounds",
+                              affine ? "moss_disk_embed_rejects_affine_scales_bounds"
+                                     : "moss_disk_embed_rejects_dense_weight_bounds");
+        }
+    }
+
+    auto tensors = fixture;
+    const auto packed4 = mx::quantize(tensors.at(embed_weight), 64, 4);
+    tensors.insert_or_assign(embed_weight, packed4[0]);
+    tensors.emplace(embed_scales, packed4[1]);
+    tensors.emplace(embed_biases, packed4[2]);
+    tensors.emplace("model.language_model.embed_tokens.comfy_quant", mx::zeros({1}, mx::uint8));
+    mx::save_safetensors(file.string(), tensors);
+    Weights w;
+    w.tensors = tensors;
+    const auto ref = vf::moss::encode(w, positive);
+    for (const bool streaming : {false, true}) {
+        vf::moss::reset_text_embed_disk_hit_count();
+        const auto out = encode_file(streaming, file, positive);
+        check(memcmp_eq(out.positive, ref) && vf::moss::text_embed_disk_hit_count() == 0,
+              "moss_disk_embed_falls_back_with_comfy_quant");
+    }
+
+    tensors.erase("model.language_model.embed_tokens.comfy_quant");
+    const auto packed8 = mx::quantize(fixture.at(embed_weight), 64, 8);
+    tensors.insert_or_assign(embed_weight, packed8[0]);
+    tensors.insert_or_assign(embed_scales, packed8[1]);
+    tensors.insert_or_assign(embed_biases, packed8[2]);
+    mx::save_safetensors(file.string(), tensors);
+    for (const bool streaming : {false, true}) {
+        vf::moss::reset_text_embed_disk_hit_count();
+        // The stock text encoder uses a fixed 4-bit default and rejects this layout.
+        check_embed_error(streaming, file, positive, std::nullopt, "[dequantize] Shape of scales and biases does not match the matrix",
+                          "moss_non_q4_geometry_uses_stock_dequantize");
+        check(vf::moss::text_embed_disk_hit_count() == 0, "moss_non_q4_geometry_skips_disk_embed");
+    }
+
+    const auto packed_g32 = mx::quantize(fixture.at(embed_weight), 32, 8);
+    tensors.insert_or_assign(embed_weight, packed_g32[0]);
+    tensors.insert_or_assign(embed_scales, packed_g32[1]);
+    tensors.insert_or_assign(embed_biases, packed_g32[2]);
+    mx::save_safetensors(file.string(), tensors);
+    for (const bool streaming : {false, true}) {
+        vf::moss::reset_text_embed_disk_hit_count();
+        const auto stock = [&] {
+            const ScopedEnv disabled(embed_env, "0");
+            return encode_file(streaming, file, empty);
+        }();
+        const auto guarded = encode_file(streaming, file, empty);
+        // Both layouts have eight packed words per scale. Only the encoder norm
+        // exposes the mismatch between this fixture and the inferred Q4 width.
+        check(stock.positive.shape() == mx::Shape{0, 128} &&
+              memcmp_eq(guarded.positive, stock.positive) &&
+              vf::moss::text_embed_disk_hit_count() == 0,
+              "moss_g32_q8_geometry_uses_stock_embedding");
+    }
+
+    std::filesystem::remove_all(path);
+}
+
+void test_embed_header_fields_and_escaped_layer_budget() {
+    auto dir = (std::filesystem::temp_directory_path() / "vf-moss-embed-json-XXXXXX").string();
+    if (!::mkdtemp(dir.data())) {
+        throw std::runtime_error("Cannot create embedding header fixture directory");
+    }
+    const auto path = std::filesystem::path(dir) / "text.safetensors";
+    constexpr std::string_view escaped_layer = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
+    size_t trunk_bytes = 0;
+    size_t escaped_layer_bytes = 0;
+    const std::array<uint32_t, 4> ids{5, 3, 4, 5};
+    Array reference(0.0f);
+    {
+        Weights w;
+        w.tensors = vf::test::make_moss_text_tensors();
+        // Give the decoy clearly different BF16 contents at offset zero.
+        w.tensors.insert_or_assign("lm_head.weight", mx::full({32, 64}, 42.0f, mx::bfloat16));
+        std::vector<std::pair<std::string, Array>> ordered;
+        ordered.emplace_back("lm_head.weight", w.tensors.at("lm_head.weight"));
+        ordered.emplace_back(embed_weight, w.tensors.at(embed_weight));
+        for (const auto& [key, value] : w.tensors) {
+            if (key != "lm_head.weight" && key != embed_weight) {
+                ordered.emplace_back(key, value);
+                trunk_bytes += value.nbytes();
+            }
+        }
+        std::string header = "{";
+        size_t offset = 0;
+        for (const auto& [key, value] : ordered) {
+            if (offset != 0) header += ',';
+            header += '"';
+            if (key == escaped_layer) {
+                header += R"(\u006d)";
+                header += key.substr(1);
+                escaped_layer_bytes = value.nbytes();
+            } else {
+                header += key;
+            }
+            header += "\":{";
+            if (key == embed_weight) {
+                header += R"("extra":{"data_offsets":[0,4096]},)";
+            }
+            header += R"("dtype":"BF16","shape":[)";
+            for (size_t i = 0; i < value.ndim(); ++i) {
+                if (i != 0) header += ',';
+                header += std::to_string(value.shape(i));
+            }
+            header += "],\"data_offsets\":[" + std::to_string(offset);
+            offset += value.nbytes();
+            header += ',' + std::to_string(offset) + "]}";
+        }
+        header += '}';
+        std::ofstream out(path, std::ios::binary);
+        write_safetensors_header(out, header);
+        for (const auto& [key, value] : ordered) {
+            auto flat = mx::contiguous(value);
+            mx::eval(flat);
+            out.write(flat.data<char>(), static_cast<std::streamsize>(flat.nbytes()));
+        }
+        out.close();
+        if (!out) {
+            throw std::runtime_error("Cannot write embedding header fixture");
+        }
+        reference = vf::moss::encode(w, ids);
+        mx::eval(reference);
+    }
+    const ScopedEnv enabled(embed_env, "1");
+    auto verify = [&](bool streaming, size_t resident_bytes) {
+        mx::synchronize();
+        mx::clear_cache();
+        const auto baseline = mx::get_active_memory();
+        mx::reset_peak_memory();
+        vf::moss::reset_text_embed_disk_hit_count();
+        const auto out = streaming ? vf::moss::encode_streaming(path.c_str(), ids)
+            : vf::moss::encode_text_file(path.c_str(), ids, std::nullopt, resident_bytes);
+        check(memcmp_eq(out.positive, reference) && vf::moss::text_embed_disk_hit_count() == 1,
+              streaming ? "moss_nested_offsets_use_direct_field_streaming"
+                        : "moss_nested_offsets_use_direct_field_encode_file");
+        return mx::get_peak_memory() - baseline;
+    };
+    const size_t working = vf::gpu_working_set_bytes();
+    const auto host = vf::moss::host_memory_bytes();
+    const size_t host_budget = (host / 16u) * 13u;
+    const size_t budget = working ? std::min(working / 100u * 88u, host_budget) : host_budget;
+    constexpr size_t gib = 1u << 30;
+    const size_t resident_bytes = budget - gib - trunk_bytes + escaped_layer_bytes / 2;
+    check(escaped_layer_bytes > 0 &&
+          vf::moss::should_stream_text_encoder(trunk_bytes, working, host, resident_bytes) &&
+          !vf::moss::should_stream_text_encoder(trunk_bytes - escaped_layer_bytes, working, host, resident_bytes),
+          "moss_escaped_layer_bytes_straddle_streaming_threshold");
+    const auto resident_peak = verify(false, 0);
+    const auto streaming_peak = verify(true, 0);
+    const auto auto_peak = verify(false, resident_bytes);
+    check(resident_peak > streaming_peak && auto_peak < streaming_peak + (resident_peak - streaming_peak) / 2,
+          "moss_escaped_layer_counts_toward_streaming_budget");
+    std::filesystem::remove_all(dir);
+}
+
+void test_embed_disk_peak_and_budget() {
+    auto dir = (std::filesystem::temp_directory_path() / "vf-moss-embed-budget-XXXXXX").string();
+    if (!::mkdtemp(dir.data())) {
+        throw std::runtime_error("Cannot create embedding budget fixture directory");
+    }
+    const auto path = std::filesystem::path(dir) / "text.safetensors";
+    constexpr size_t embed_bytes = 32u << 20;
+    constexpr size_t gib = 1u << 30;
+    size_t trunk_bytes = 0;
+    {
+        auto tensors = vf::test::make_moss_text_tensors();
+        tensors.insert_or_assign(embed_weight, mx::zeros({262144, 64}, mx::bfloat16));
+        for (const auto& [key, value] : tensors) {
+            if (key.starts_with("model.language_model.") && key != embed_weight) {
+                trunk_bytes += value.nbytes();
+            }
+        }
+        mx::save_safetensors(path.string(), tensors);
+    }
+    const size_t working = vf::gpu_working_set_bytes();
+    const size_t host_budget = (vf::moss::host_memory_bytes() / 16u) * 13u;
+    const size_t budget = working ? std::min(working / 100u * 88u, host_budget) : host_budget;
+    const size_t resident_bytes = budget - gib - trunk_bytes;
+    check(!vf::moss::should_stream_text_encoder(trunk_bytes, working, vf::moss::host_memory_bytes(),
+                                               resident_bytes) &&
+          vf::moss::should_stream_text_encoder(trunk_bytes + embed_bytes, working,
+                                               vf::moss::host_memory_bytes(), resident_bytes),
+          "moss_embedding_bytes_straddle_streaming_threshold");
+
+    const std::array<uint32_t, 3> ids{262143, 3, 4};
+    auto peak = [&](bool streaming, bool enabled, size_t resident) {
+        const ScopedEnv env(embed_env, enabled ? "1" : "0");
+        mx::synchronize();
+        mx::clear_cache();
+        const auto baseline = mx::get_active_memory();
+        mx::reset_peak_memory();
+        const auto out = streaming ? vf::moss::encode_streaming(path.c_str(), ids)
+            : vf::moss::encode_text_file(path.c_str(), ids, std::nullopt, resident);
+        mx::eval(out.positive);
+        mx::synchronize();
+        if (streaming) {
+            check(mx::get_active_memory() - baseline < (1u << 20),
+                  "moss_text_streaming_releases_layer_weights");
+        }
+        return mx::get_peak_memory() - baseline;
+    };
+    vf::moss::reset_text_embed_disk_hit_count();
+    const auto resident_peak = peak(false, true, resident_bytes);
+    check(vf::moss::text_embed_disk_hit_count() == 1, "moss_budgeted_resident_reads_embed_rows");
+    const auto streaming_peak = peak(true, true, 0);
+    const auto stock_peak = peak(false, false, 0);
+    std::printf("MOSS peak bytes above baseline: resident %zu, streaming %zu, stock %zu\n",
+                resident_peak, streaming_peak, stock_peak);
+    check(resident_peak > streaming_peak + embed_bytes / 2,
+          "moss_embed_budget_keeps_trunk_resident");
+    check(stock_peak >= resident_peak + embed_bytes * 3 / 4,
+          "moss_embed_rows_avoid_full_table_peak");
+    check(resident_peak < trunk_bytes + embed_bytes / 4,
+          "moss_embed_peak_over_trunk_is_small");
+    std::filesystem::remove_all(dir);
 }
 
 void test_deltanet_rms_norm_silu_gate_0_ulp_and_guards() {
@@ -699,7 +951,9 @@ int main() {
     test_deltanet_conv1d_qkv_prep_and_decay_beta_mechanical();
     vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
     test_should_stream_budget();
-    test_streaming_vs_resident_0_ulp();
+    test_embed_disk_streaming();
+    test_embed_disk_peak_and_budget();
+    test_embed_header_fields_and_escaped_layer_budget();
     check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() > 0,
           "moss_deltanet_rms_norm_silu_production_path_hits");
     mx::synchronize();

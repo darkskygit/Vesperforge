@@ -39,6 +39,9 @@ struct DeltanetQkvPrep {
 DeltanetQkvPrep deltanet_conv1d_qkv_prep(const Array& qkv, const Array& conv_w);
 std::pair<Array, Array> deltanet_decay_beta(const Array& a, const Array& b,
                                             const Array& a_log, const Array& dt_bias);
+uint64_t text_embed_disk_hit_count() noexcept;
+void reset_text_embed_disk_hit_count() noexcept;
+
 uint64_t deltanet_conv1d_qkv_prep_hit_count() noexcept;
 void reset_deltanet_conv1d_qkv_prep_hit_count() noexcept;
 uint64_t deltanet_decay_beta_hit_count() noexcept;
