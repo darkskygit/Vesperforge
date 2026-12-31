@@ -37,7 +37,7 @@ struct Routes {
 
 inline std::vector<Array> rotate(const TrellisLinearEntry& tr, const Array& x,
                                  const Routes& routes, bool dn, bool ordered_x,
-                                 int sign_stride, float limit) {
+                                 int sign_stride, float limit, bool direct_x = false) {
     const int rows = routes.experts.shape(0);
     if (rows == 0) {
         return {mx::zeros({0, tr.k}, mx::float16),
@@ -75,7 +75,7 @@ inline std::vector<Array> rotate(const TrellisLinearEntry& tr, const Array& x,
         trellis::rotate_grid(rows, tr.k, tr.rot_in, use_vec2048, use_vec8192),
         trellis::rotate_tgroup(tr.rot_in, use_vec2048, use_vec8192),
         {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"ORDERED_X", ordered_x},
-         {"DN", dn}, {"TOPK", routes.topk}, {"SIGN_STRIDE", sign_stride}},
+         {"DN", dn}, {"DIRECT_X", direct_x}, {"TOPK", routes.topk}, {"SIGN_STRIDE", sign_stride}},
         std::nullopt, false, mx::Device::gpu);
 }
 
@@ -154,6 +154,7 @@ inline Array decode(const TrellisLinearEntry& tr, const Array& x, const Routes& 
 inline thread_local uint64_t nax_launches = 0;
 inline thread_local uint64_t prefill_int8_calls = 0;
 inline thread_local uint64_t prefill_int8_paired_gu_calls = 0;
+inline thread_local uint64_t prefill_int8_gu_only_calls = 0;
 inline thread_local uint64_t exact_prefill_calls = 0;
 inline thread_local uint64_t folded_calls = 0;
 inline thread_local uint64_t fused_sort_bucket_calls = 0;
@@ -174,6 +175,12 @@ inline bool prefill_int8_enabled() {
 // Set VESPERFORGE_TRELLIS_MOE_PAIRED_GU=0 to fall back to unpaired gate/up INT8 NAX prefill.
 inline bool prefill_int8_paired_gu_enabled() {
     const char* env = std::getenv("VESPERFORGE_TRELLIS_MOE_PAIRED_GU");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// Set VESPERFORGE_TRELLIS_MOE_INT8_DN=0 to keep gate/up on INT8 NAX while running down_proj on FP16xU8 NAX.
+inline bool prefill_int8_dn_enabled() {
+    const char* env = std::getenv("VESPERFORGE_TRELLIS_MOE_INT8_DN");
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
@@ -2177,16 +2184,21 @@ private:
     float limit_;
 };
 
-inline bool prefill_int8_supported(const TrellisExpertBank& bank) {
+inline bool prefill_int8_supported(const TrellisExpertBank& bank,
+                                   bool dn_int8 = prefill_int8_dn_enabled()) {
+    const bool dn_rot_ok = dn_int8
+        ? (bank.dn.k % 128 == 0 && valid_rot_int8(bank.dn.rot_in))
+        : (bank.dn.rot_in >= 128 &&
+           bank.dn.rot_in <= 8192 &&
+           (bank.dn.rot_in & (bank.dn.rot_in - 1)) == 0);
     return mx::default_device() == mx::Device::gpu &&
            mx::metal::is_nax_available() &&
            trellis::prefill_tile_aligned(bank.gu) &&
            trellis::prefill_tile_aligned(bank.dn) &&
            bank.gu.k % 128 == 0 &&
-           bank.dn.k % 128 == 0 &&
            valid_rot_int8(bank.gu.rot_in) &&
-           valid_rot_int8(bank.dn.rot_in) &&
            bank.gu.k % bank.gu.rot_in == 0 &&
+           dn_rot_ok &&
            bank.dn.k % bank.dn.rot_in == 0;
 }
 
@@ -2210,7 +2222,8 @@ inline Array trellis_moe_prefill_int8_nax(const TrellisExpertBank& bank, const A
                                           const Array& ids, const Array& weights, float limit) {
     const int rows = x.shape(0);
     if (rows == 0) return mx::zeros({0, bank.hidden}, mx::bfloat16);
-    if (!prefill_int8_enabled() || !prefill_int8_supported(bank)) {
+    const bool use_dn_int8 = prefill_int8_dn_enabled();
+    if (!prefill_int8_enabled() || !prefill_int8_supported(bank, use_dn_int8)) {
         if (mx::default_device() == mx::Device::gpu &&
             mx::metal::is_nax_available() &&
             trellis::prefill_tile_aligned(bank.gu) &&
@@ -2234,19 +2247,38 @@ inline Array trellis_moe_prefill_int8_nax(const TrellisExpertBank& bank, const A
     const bool use_paired = prefill_int8_paired_gu_enabled() &&
                             bank.gu.n == 2 * bank.inter &&
                             (bank.gu.n % 256 == 0);
-    std::vector<Array> xq_dn;
-    if (use_paired) {
-        const auto act = prefill_tiles_int8_nax(
-            bank.gu, xq_gu, routes, tiles, bank.shared_gu_isign, false, /*paired_gu=*/true, limit);
-        xq_dn = rotate_quant_g128(
-            bank.dn, act, routes, false, false, bank.inter / 32, 0.0f, /*direct_x=*/true);
-        ++prefill_int8_paired_gu_calls;
-    } else {
-        const auto gu = prefill_tiles_int8_nax(bank.gu, xq_gu, routes, tiles, bank.shared_gu_isign, false);
-        xq_dn = rotate_quant_g128(
-            bank.dn, gu, routes, false, true, bank.inter / 32, limit);
-    }
-    auto out = prefill_tiles_int8_nax(bank.dn, xq_dn, routes, tiles, false, true);
+    auto out = [&]() -> Array {
+        if (use_dn_int8) {
+            std::vector<Array> xq_dn;
+            if (use_paired) {
+                const auto act = prefill_tiles_int8_nax(
+                    bank.gu, xq_gu, routes, tiles, bank.shared_gu_isign, false, /*paired_gu=*/true, limit);
+                xq_dn = rotate_quant_g128(
+                    bank.dn, act, routes, false, false, bank.inter / 32, 0.0f, /*direct_x=*/true);
+                ++prefill_int8_paired_gu_calls;
+            } else {
+                const auto gu = prefill_tiles_int8_nax(bank.gu, xq_gu, routes, tiles, bank.shared_gu_isign, false);
+                xq_dn = rotate_quant_g128(
+                    bank.dn, gu, routes, false, true, bank.inter / 32, limit);
+            }
+            return prefill_tiles_int8_nax(bank.dn, xq_dn, routes, tiles, false, true);
+        }
+        std::vector<Array> activated;
+        if (use_paired) {
+            const auto act = prefill_tiles_int8_nax(
+                bank.gu, xq_gu, routes, tiles, bank.shared_gu_isign, false, /*paired_gu=*/true, limit);
+            activated = rotate(
+                bank.dn, act, routes, /*dn=*/false, /*ordered_x=*/true, bank.inter / 32, 0.0f, /*direct_x=*/true);
+            ++prefill_int8_paired_gu_calls;
+        } else {
+            const auto gu = prefill_tiles_int8_nax(bank.gu, xq_gu, routes, tiles, bank.shared_gu_isign, false);
+            activated = rotate(
+                bank.dn, gu, routes, /*dn=*/true, /*ordered_x=*/true, bank.inter / 32, limit, /*direct_x=*/false);
+        }
+        auto y = prefill_tiles_nax(bank.dn, activated, routes, tiles, false, true);
+        ++prefill_int8_gu_only_calls;
+        return y;
+    }();
     ++prefill_int8_calls;
     return out;
 }

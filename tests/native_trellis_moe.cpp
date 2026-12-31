@@ -3398,6 +3398,606 @@ void check_prefill_int8_nax_paired_gu() {
                  "row isolation qNaN/+-Inf/subnormal/-0.0, ENV=0 & inter%128!=0 fallback, 0-ULP)\n";
 }
 
+void check_prefill_int8_gu_only() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "SKIP prefill_int8_gu_only (NAX unavailable)\n";
+        return;
+    }
+
+    auto hybrid_reference = [](const TrellisExpertBank& bank, const Array& x, const Array& ix,
+                               const Array& rw, float limit, bool paired) -> Array {
+        auto x_in = mx::contiguous(x);
+        auto flat_ids = mx::contiguous(mx::reshape(ix, {-1}));
+        auto flat_weights = mx::contiguous(mx::astype(mx::reshape(rw, {-1}), mx::float32));
+        const int topk = ix.shape(1);
+        const int total_routes = flat_ids.shape(0);
+        auto routed = gpu::sort_and_bucket_tiles(
+            flat_ids, bank.num_experts, total_routes > 256, /*trusted_bounds=*/true);
+        const gpu::Routes routes{std::move(routed.sorted_experts), std::move(routed.order),
+                                 std::move(flat_weights), topk};
+        const auto& tiles = routed.tiles;
+        const auto xq_gu = gpu::rotate_quant_g128(
+            bank.gu, x_in, routes, bank.shared_gu_isign, false, bank.hidden / 32, limit);
+        std::vector<Array> activated;
+        if (paired) {
+            const auto act = gpu::prefill_tiles_int8_nax(
+                bank.gu, xq_gu, routes, tiles, bank.shared_gu_isign, false, /*paired_gu=*/true, limit);
+            activated = gpu::rotate(
+                bank.dn, act, routes, /*dn=*/false, /*ordered_x=*/true, bank.inter / 32, 0.0f, /*direct_x=*/true);
+        } else {
+            const auto gu = gpu::prefill_tiles_int8_nax(
+                bank.gu, xq_gu, routes, tiles, bank.shared_gu_isign, false);
+            activated = gpu::rotate(
+                bank.dn, gu, routes, /*dn=*/true, /*ordered_x=*/true, bank.inter / 32, limit, /*direct_x=*/false);
+        }
+        return mx::contiguous(gpu::prefill_tiles_nax(bank.dn, activated, routes, tiles, false, true));
+    };
+
+    // 1. Explicit hybrid reference 0-ULP parity across limit={0,7}, shared_gu_isign={false,true},
+    //    bucket 0/1 boundaries, +4B offset view, and all ROT branches (including 2048 scalar & 8192 direct_x).
+    {
+        std::mt19937 rng(64101u);
+        constexpr int hidden = 512, inter = 512, k_topk = 4, k_experts = 11;
+        constexpr int counts[] = {1, 31, 32, 33, 64, 65};
+        std::vector<uint32_t> ids;
+        for (int e = 0; e < 6; ++e) ids.insert(ids.end(), counts[e], uint32_t(e));
+        while (ids.size() % k_topk != 0) ids.push_back(6u);
+        std::shuffle(ids.begin(), ids.end(), rng);
+        const int total_routes = static_cast<int>(ids.size());
+        const int m = total_routes / k_topk;
+        const int total_elems = m * hidden;
+
+        std::vector<Bf> xs(static_cast<size_t>(total_elems));
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 512.0f);
+        std::vector<float> ws(static_cast<size_t>(total_routes));
+        for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+
+        const Array x_aligned(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        std::vector<Bf> flat_host(static_cast<size_t>(total_elems + 4), Bf(0.0f));
+        std::copy(xs.begin(), xs.end(), flat_host.begin() + 2);
+        Array flat(flat_host.data(), {total_elems + 4}, mx::bfloat16);
+        mx::eval(flat);
+        Array x_off4 = mx::reshape(mx::slice(flat, {2}, {2 + total_elems}), {m, hidden});
+        mx::eval(x_off4);
+        require(x_off4.flags().row_contiguous &&
+                    x_off4.offset() == 4u &&
+                    (reinterpret_cast<uintptr_t>(x_off4.data<uint8_t>()) % 16u) == 4u,
+                "gu_only 1D flat slice must satisfy row_contiguous && offset()==4u && uintptr_t%16u==4u");
+
+        for (const bool shared : {false, true}) {
+            vf::Weights weights;
+            add_projection(weights, "guo.gate_up_proj", TrellisCode::T3, 2 * inter, hidden,
+                           512, k_experts, shared, rng);
+            add_projection(weights, "guo.down_proj", TrellisCode::T2p5, hidden, inter,
+                           256, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("guo");
+
+            for (const float lim : {0.0f, 7.0f}) {
+                Array paired_aligned(0.0f);
+                Array unpaired_aligned(0.0f);
+                for (const bool paired : {false, true}) {
+                    Array ref = hybrid_reference(bank, x_aligned, ix, rw, lim, paired);
+                    Array got_aligned(0.0f);
+                    Array got_off4(0.0f);
+                    {
+                        ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                        ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+                        ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", paired ? "1" : "0");
+                        got_aligned = mx::contiguous(
+                            gpu::trellis_moe_prefill_int8_nax(bank, x_aligned, ix, rw, lim));
+                        got_off4 = mx::contiguous(
+                            gpu::trellis_moe_prefill_int8_nax(bank, x_off4, ix, rw, lim));
+                    }
+                    mx::eval({ref, got_aligned, got_off4});
+                    const std::string tag = "gu_only shared=" + std::to_string(shared) +
+                                            " lim=" + std::to_string(lim) +
+                                            " paired=" + std::to_string(paired);
+                    equal_bits(got_aligned.data<Bf>(), ref.data<Bf>(), ref.size(), tag + " aligned");
+                    equal_bits(got_off4.data<Bf>(), ref.data<Bf>(), ref.size(), tag + " off4");
+                    if (paired) {
+                        paired_aligned = got_aligned;
+                    } else {
+                        unpaired_aligned = got_aligned;
+                    }
+                }
+                const std::string cross_tag = "gu_only cross paired vs unpaired shared=" +
+                                              std::to_string(shared) + " lim=" + std::to_string(lim);
+                equal_bits(paired_aligned.data<Bf>(), unpaired_aligned.data<Bf>(),
+                           unpaired_aligned.size(), cross_tag);
+            }
+        }
+    }
+
+    // Cover every dn.rot_in branch in rotate_source: 128, 256, 512, 1024, 2048 vec, 2048 scalar, 4096, and 8192.
+    {
+        std::mt19937 rng(64102u);
+        constexpr int hidden = 256, k_topk = 2, k_experts = 2, m = 4;
+        std::vector<Bf> xs(static_cast<size_t>(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 512.0f);
+        std::vector<uint32_t> ids = {0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u};
+        std::vector<float> ws = {0.6f, 0.4f, 0.3f, 0.7f, 0.55f, 0.45f, 0.25f, 0.75f};
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        struct RotCase {
+            int rot;
+            bool force_scalar_2048;
+        };
+        for (const auto& rc : std::vector<RotCase>{
+                 {128, false}, {256, false}, {512, false}, {1024, false},
+                 {2048, false}, {2048, true}, {4096, false}}) {
+            const int inter = std::max(256, rc.rot);
+            vf::Weights weights;
+            add_projection(weights, "guorot.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden,
+                           256, k_experts, true, rng);
+            add_projection(weights, "guorot.down_proj", TrellisCode::T2p5, hidden, inter,
+                           rc.rot, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("guorot");
+
+            ScopedEnvVar env_rot("VESPERFORGE_TRELLIS_ROT2048_VEC", rc.force_scalar_2048 ? "0" : "1");
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+
+            Array ref_paired = hybrid_reference(bank, x, ix, rw, 7.0f, true);
+            Array got_paired(0.0f);
+            Array got_unpaired(0.0f);
+            {
+                ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "1");
+                got_paired = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 7.0f));
+            }
+            {
+                ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "0");
+                got_unpaired = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 7.0f));
+            }
+            mx::eval({ref_paired, got_paired, got_unpaired});
+            const std::string tag = "gu_only rot=" + std::to_string(rc.rot) +
+                                    (rc.force_scalar_2048 ? "_scalar" : "");
+            equal_bits(got_paired.data<Bf>(), ref_paired.data<Bf>(), ref_paired.size(), tag + " ref");
+            equal_bits(got_paired.data<Bf>(), got_unpaired.data<Bf>(), got_unpaired.size(), tag + " paired");
+        }
+
+        // Direct check on ROT == 8192 DIRECT_X branch: direct_x=true with ordered_x=true, topk=2
+        // must match topk=1, ordered_x=false, direct_x=false at 0-ULP.
+        {
+            ScopedEnvVar env_rot8192("VESPERFORGE_TRELLIS_ROT8192_VEC", "1");
+            constexpr int k = 8192, rot = 8192, sign_stride = k / 32;
+            std::vector<uint32_t> isigns(static_cast<size_t>(k_experts) * sign_stride);
+            for (auto& s : isigns) s = rng();
+            Array isign_arr(isigns.data(), {k_experts, sign_stride}, mx::uint32);
+            Array dummy_u32 = mx::zeros({1}, mx::uint32);
+            Array dummy_f32 = mx::zeros({1}, mx::float32);
+            TrellisLinearEntry tr{TrellisCode::T2p5, 128, k, rot, dummy_u32, dummy_f32,
+                                  isign_arr, dummy_u32, dummy_u32, false};
+            const uint32_t exp_ids[4] = {0u, 1u, 1u, 0u};
+            const uint32_t ord_ids[4] = {3u, 1u, 2u, 0u};
+            const float w_vals[4] = {0.6f, 0.4f, 0.5f, 0.5f};
+            const gpu::Routes routes_direct{Array(exp_ids, {4}, mx::uint32),
+                                            Array(ord_ids, {4}, mx::uint32),
+                                            Array(w_vals, {4}, mx::float32), 2};
+            const gpu::Routes routes_ref{Array(exp_ids, {4}, mx::uint32),
+                                         Array(ord_ids, {4}, mx::uint32),
+                                         Array(w_vals, {4}, mx::float32), 1};
+            std::vector<float> act_host(static_cast<size_t>(4) * k);
+            for (auto& v : act_host) v = static_cast<float>(int(rng() % 2047) - 1023) / 128.0f;
+            Array act(act_host.data(), {4, k}, mx::float32);
+            auto out_direct = gpu::rotate(tr, act, routes_direct, false, true, sign_stride, 0.0f, true);
+            auto out_ref = gpu::rotate(tr, act, routes_ref, false, false, sign_stride, 0.0f, false);
+            mx::eval({out_direct[0], out_direct[1], out_ref[0], out_ref[1]});
+            require(std::memcmp(out_direct[0].data<void>(), out_ref[0].data<void>(), out_ref[0].nbytes()) == 0 &&
+                        std::memcmp(out_direct[1].data<void>(), out_ref[1].data<void>(), out_ref[1].nbytes()) == 0,
+                    "ROT=8192 direct_x=true must match topk=1 reference 0-ULP");
+        }
+    }
+
+    // 2. Switches, counters, capability gating (including inter=192 where dn.k % 128 == 64), and rows == 0.
+    {
+        std::mt19937 rng(64103u);
+        constexpr int hidden = 256, inter = 256, k_topk = 2, k_experts = 4, m = 16;
+        vf::Weights weights;
+        add_projection(weights, "gugate.gate_up_proj", TrellisCode::T3, 2 * inter, hidden,
+                       256, k_experts, true, rng);
+        add_projection(weights, "gugate.down_proj", TrellisCode::T2p5, hidden, inter,
+                       256, k_experts, false, rng);
+        weights.finalize_trellis();
+        const auto& bank = *weights.trellis_experts("gugate");
+
+        std::vector<Bf> xs(static_cast<size_t>(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 512.0f);
+        std::vector<uint32_t> ids(static_cast<size_t>(m) * k_topk);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t(i % k_experts);
+        std::vector<float> ws(static_cast<size_t>(m) * k_topk, 0.5f);
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        // Unset INT8_DN vs INT8_DN=1: 0-bit identical, prefill_int8_gu_only_calls == +0.
+        Array out_unset(0.0f);
+        Array out_one(0.0f);
+        {
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", nullptr);
+            const uint64_t g0 = gpu::prefill_int8_gu_only_calls;
+            out_unset = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 0.0f));
+            mx::eval(out_unset);
+            require(gpu::prefill_int8_gu_only_calls == g0,
+                    "unset INT8_DN must not increment prefill_int8_gu_only_calls");
+        }
+        {
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "1");
+            const uint64_t g0 = gpu::prefill_int8_gu_only_calls;
+            out_one = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 0.0f));
+            mx::eval(out_one);
+            require(gpu::prefill_int8_gu_only_calls == g0,
+                    "INT8_DN=1 must not increment prefill_int8_gu_only_calls");
+        }
+        equal_bits(out_unset.data<Bf>(), out_one.data<Bf>(), out_one.size(), "unset INT8_DN vs INT8_DN=1");
+
+        // INT8_DN=0 + PREFILL_INT8=1: pin PAIRED_GU={1,0} and verify int8, gu_only, paired_gu, and nax counters.
+        for (const bool paired : {true, false}) {
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+            ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", paired ? "1" : "0");
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const uint64_t g0 = gpu::prefill_int8_gu_only_calls;
+            const uint64_t p0 = gpu::prefill_int8_paired_gu_calls;
+            const uint64_t n0 = gpu::nax_launches;
+            Array out = gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 0.0f);
+            mx::eval(out);
+            require(gpu::prefill_int8_calls == c0 + 1u &&
+                        gpu::prefill_int8_gu_only_calls == g0 + 1u &&
+                        gpu::prefill_int8_paired_gu_calls == p0 + (paired ? 1u : 0u) &&
+                        gpu::nax_launches == n0 + 1u,
+                    "INT8_DN=0 + PREFILL_INT8=1 must record exact int8, gu_only, paired_gu, and nax counters");
+        }
+
+        // Production entry forward_routed with PrefillInt8Scope(true) + INT8_DN=0.
+        {
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+            ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "1");
+            Array direct = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 7.0f));
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const uint64_t g0 = gpu::prefill_int8_gu_only_calls;
+            Array via_routed(0.0f);
+            {
+                gpu::PrefillInt8Scope scope(true);
+                via_routed = mx::contiguous(mx::reshape(
+                    gpu::forward_routed(bank, x, ix, rw, 7.0f), {m * k_topk, hidden}));
+            }
+            mx::eval({direct, via_routed});
+            require(gpu::prefill_int8_calls == c0 + 1u &&
+                        gpu::prefill_int8_gu_only_calls == g0 + 1u,
+                    "forward_routed with PrefillInt8Scope(true) + INT8_DN=0 must dispatch gu_only");
+            equal_bits(via_routed.data<Bf>(), direct.data<Bf>(), direct.size(),
+                       "forward_routed gu_only vs direct");
+        }
+
+        // INT8_DN=0 + PREFILL_INT8=0: both counters +0 and 0-ULP match with trellis_moe_prefill_nax.
+        {
+            Array ref_nax = mx::contiguous(gpu::trellis_moe_prefill_nax(bank, x, ix, rw, 0.0f));
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "0");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const uint64_t g0 = gpu::prefill_int8_gu_only_calls;
+            const uint64_t n0 = gpu::nax_launches;
+            Array out = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 0.0f));
+            mx::eval({ref_nax, out});
+            require(gpu::prefill_int8_calls == c0 &&
+                        gpu::prefill_int8_gu_only_calls == g0 &&
+                        gpu::nax_launches == n0 + 2u,
+                    "INT8_DN=0 + PREFILL_INT8=0 must record 0 int8/gu_only calls and 2 nax_launches");
+            equal_bits(out.data<Bf>(), ref_nax.data<Bf>(), ref_nax.size(), "INT8_DN=0 + PREFILL_INT8=0 vs nax");
+        }
+
+        // Reject out-of-range dn.rot_in (64 and 16384) for both dn_int8=false and dn_int8=true.
+        {
+            TrellisExpertBank bank_rot64 = bank;
+            bank_rot64.dn.rot_in = 64;
+            bank_rot64.rot_dn = 64;
+            require(!gpu::prefill_int8_supported(bank_rot64, false) &&
+                        !gpu::prefill_int8_supported(bank_rot64, true),
+                    "dn.rot_in=64 must be rejected for both dn_int8=false and dn_int8=true");
+
+            TrellisExpertBank bank_rot16k = bank;
+            bank_rot16k.dn.k = 16384;
+            bank_rot16k.dn.rot_in = 16384;
+            bank_rot16k.inter = 16384;
+            bank_rot16k.rot_dn = 16384;
+            require(!gpu::prefill_int8_supported(bank_rot16k, false) &&
+                        !gpu::prefill_int8_supported(bank_rot16k, true),
+                    "dn.rot_in=16384 must be rejected for both dn_int8=false and dn_int8=true");
+        }
+
+        // Valid dn.rot_in = 8192 (validate_trellis-valid, rejected by valid_rot_int8):
+        // supported(true)==false, supported(false)==true, end-to-end 0-ULP for PAIRED_GU={1,0}.
+        {
+            ScopedEnvVar env_rot8192("VESPERFORGE_TRELLIS_ROT8192_VEC", "1");
+            constexpr int inter8k = 8192, m8k = 2, exp8k = 2;
+            vf::Weights w8k;
+            add_projection(w8k, "gu8k.gate_up_proj", TrellisCode::T2p5, 2 * inter8k, hidden,
+                           256, exp8k, true, rng);
+            add_projection(w8k, "gu8k.down_proj", TrellisCode::T2p5, hidden, inter8k,
+                           8192, exp8k, false, rng);
+            w8k.finalize_trellis();
+            const auto& bank8k = *w8k.trellis_experts("gu8k");
+            require(!gpu::prefill_int8_supported(bank8k, true),
+                    "dn.rot_in=8192 must reject prefill_int8_supported(bank, dn_int8=true)");
+            require(gpu::prefill_int8_supported(bank8k, false),
+                    "dn.rot_in=8192 must accept prefill_int8_supported(bank, dn_int8=false)");
+
+            const Array x8k = mx::slice(x, {0, 0}, {m8k, hidden});
+            const uint32_t ids8k_host[4] = {0u, 1u, 1u, 0u};
+            const float ws8k_host[4] = {0.6f, 0.4f, 0.3f, 0.7f};
+            const Array ix8k(ids8k_host, {m8k, k_topk}, mx::uint32);
+            const Array rw8k(ws8k_host, {m8k, k_topk}, mx::float32);
+
+            Array ref8k_p1 = hybrid_reference(bank8k, x8k, ix8k, rw8k, 7.0f, true);
+            Array ref8k_p0 = hybrid_reference(bank8k, x8k, ix8k, rw8k, 7.0f, false);
+            Array got8k_p1(0.0f);
+            Array got8k_p0(0.0f);
+            {
+                ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+                ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "1");
+                got8k_p1 = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank8k, x8k, ix8k, rw8k, 7.0f));
+            }
+            {
+                ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+                ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "0");
+                got8k_p0 = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank8k, x8k, ix8k, rw8k, 7.0f));
+            }
+            mx::eval({ref8k_p1, ref8k_p0, got8k_p1, got8k_p0});
+            equal_bits(got8k_p1.data<Bf>(), ref8k_p1.data<Bf>(), ref8k_p1.size(), "dn.rot_in=8192 paired ref");
+            equal_bits(got8k_p0.data<Bf>(), ref8k_p0.data<Bf>(), ref8k_p0.size(), "dn.rot_in=8192 unpaired ref");
+            equal_bits(got8k_p1.data<Bf>(), got8k_p0.data<Bf>(), got8k_p0.size(), "dn.rot_in=8192 paired vs unpaired");
+        }
+
+        // inter = 192, dn.rot_in = 128 (dn.k % dn.rot_in != 0): host-side gate rejection only
+        // (do not launch GPU kernels on layouts violating K % ROT == 0).
+        {
+            TrellisExpertBank bank192 = bank;
+            bank192.inter = 192;
+            bank192.rot_dn = 128;
+            bank192.dn.k = 192;
+            bank192.dn.rot_in = 128;
+            require(!gpu::prefill_int8_supported(bank192, true) &&
+                        !gpu::prefill_int8_supported(bank192, false),
+                    "inter=192 with dn.rot_in=128 (dn.k%rot_in!=0) must reject prefill_int8_supported");
+        }
+
+        // Valid gu.rot_in = 8192 bank (validate_trellis-valid and K % ROT == 0, rejected by valid_rot_int8):
+        // supported(true/false)==false, smooth GPU fallback to trellis_moe_prefill_nax with 0-ULP and +0 counters.
+        {
+            ScopedEnvVar env_rot8192("VESPERFORGE_TRELLIS_ROT8192_VEC", "1");
+            constexpr int hidden_fb = 8192, inter_fb = 256, exp_fb = 2, m_fb = 2;
+            vf::Weights w_fb;
+            add_projection(w_fb, "gufb.gate_up_proj", TrellisCode::T2p5, 2 * inter_fb, hidden_fb,
+                           8192, exp_fb, true, rng);
+            add_projection(w_fb, "gufb.down_proj", TrellisCode::T2p5, hidden_fb, inter_fb,
+                           256, exp_fb, false, rng);
+            w_fb.finalize_trellis();
+            const auto& bank_fb = *w_fb.trellis_experts("gufb");
+            require(!gpu::prefill_int8_supported(bank_fb, true) &&
+                        !gpu::prefill_int8_supported(bank_fb, false),
+                    "gu.rot_in=8192 must reject prefill_int8_supported for both dn_int8=true and false");
+
+            std::vector<Bf> xfb_host(static_cast<size_t>(m_fb) * hidden_fb);
+            for (auto& v : xfb_host) v = Bf(float(int(rng() % 2047) - 1023) / 512.0f);
+            const Array x_fb(xfb_host.data(), {m_fb, hidden_fb}, mx::bfloat16);
+            const uint32_t ids_fb_host[4] = {0u, 1u, 1u, 0u};
+            const float ws_fb_host[4] = {0.6f, 0.4f, 0.3f, 0.7f};
+            const Array ix_fb(ids_fb_host, {m_fb, k_topk}, mx::uint32);
+            const Array rw_fb(ws_fb_host, {m_fb, k_topk}, mx::float32);
+
+            Array ref_nax = mx::contiguous(gpu::trellis_moe_prefill_nax(bank_fb, x_fb, ix_fb, rw_fb, 7.0f));
+            Array got_fb(0.0f);
+            {
+                ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+                ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "1");
+                const uint64_t c0 = gpu::prefill_int8_calls;
+                const uint64_t g0 = gpu::prefill_int8_gu_only_calls;
+                got_fb = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank_fb, x_fb, ix_fb, rw_fb, 7.0f));
+                mx::eval({ref_nax, got_fb});
+                require(gpu::prefill_int8_calls == c0 &&
+                            gpu::prefill_int8_gu_only_calls == g0,
+                        "gu.rot_in=8192 fallback must record +0 int8 and gu_only calls");
+            }
+            equal_bits(got_fb.data<Bf>(), ref_nax.data<Bf>(), ref_nax.size(),
+                       "gu.rot_in=8192 fallback vs trellis_moe_prefill_nax");
+        }
+
+        // rows == 0 returns {0, hidden} BF16 with 0 counter increments.
+        {
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const uint64_t g0 = gpu::prefill_int8_gu_only_calls;
+            const uint64_t p0 = gpu::prefill_int8_paired_gu_calls;
+            const uint64_t n0 = gpu::nax_launches;
+            Array empty_out = gpu::trellis_moe_prefill_int8_nax(
+                bank, mx::zeros({0, hidden}, mx::bfloat16), mx::zeros({0, k_topk}, mx::uint32),
+                mx::zeros({0, k_topk}, mx::float32), 0.0f);
+            mx::eval(empty_out);
+            require(empty_out.shape() == mx::Shape({0, hidden}) && empty_out.dtype() == mx::bfloat16 &&
+                        gpu::prefill_int8_calls == c0 && gpu::prefill_int8_gu_only_calls == g0 &&
+                        gpu::prefill_int8_paired_gu_calls == p0 && gpu::nax_launches == n0,
+                    "rows==0 under INT8_DN=0 must return {0, hidden} BF16 with 0 counter increments");
+        }
+    }
+
+    // 3. NaN / Inf / subnormal / -0.0f row isolation under INT8_DN=0 and 0-ULP parity between PAIRED_GU=1 and 0.
+    {
+        std::mt19937 rng(64104u);
+        constexpr int hidden = 512, inter = 512, k_topk = 4, k_experts = 8, m = 65;
+        const int total_routes = m * k_topk;
+        vf::Weights weights;
+        add_projection(weights, "guiso.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden,
+                       512, k_experts, true, rng);
+        add_projection(weights, "guiso.down_proj", TrellisCode::T3, hidden, inter,
+                       256, k_experts, false, rng);
+        weights.finalize_trellis();
+        const auto& bank = *weights.trellis_experts("guiso");
+
+        std::vector<Bf> xs(static_cast<size_t>(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+        std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+        for (int i = 0; i < total_routes; ++i) {
+            ids[i] = uint32_t((i / k_topk) < 40 ? 0u : ((i % 3) + 1u));
+        }
+        std::vector<float> ws(static_cast<size_t>(total_routes));
+        for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+        const Array x_clean(xs.data(), {m, hidden}, mx::bfloat16);
+
+        constexpr int r_nan = 3, r_pinf = 17, r_ninf = 31, r_sub = 33, r_nzero = 64;
+        std::vector<Bf> xs_edge = xs;
+        xs_edge[size_t(r_nan) * hidden + 7] = Bf(std::numeric_limits<float>::quiet_NaN());
+        xs_edge[size_t(r_pinf) * hidden + 131] = Bf(std::numeric_limits<float>::infinity());
+        xs_edge[size_t(r_ninf) * hidden + 259] = Bf(-std::numeric_limits<float>::infinity());
+        const Bf sub_bf16 = std::bit_cast<Bf>(uint16_t{0x0001u});
+        const Bf nzero_bf16 = std::bit_cast<Bf>(uint16_t{0x8000u});
+        for (int c = 0; c < hidden; ++c) {
+            xs_edge[size_t(r_sub) * hidden + c] = sub_bf16;
+            xs_edge[size_t(r_nzero) * hidden + c] = nzero_bf16;
+        }
+        const Array x_edge(xs_edge.data(), {m, hidden}, mx::bfloat16);
+
+        for (const float lim : {0.0f, 7.0f}) {
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+            Array clean_p1(0.0f);
+            Array edge_p1(0.0f);
+            Array edge_p0(0.0f);
+            {
+                ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "1");
+                clean_p1 = mx::contiguous(mx::reshape(
+                    gpu::trellis_moe_prefill_int8_nax(bank, x_clean, ix, rw, lim), {m, k_topk, hidden}));
+                edge_p1 = mx::contiguous(mx::reshape(
+                    gpu::trellis_moe_prefill_int8_nax(bank, x_edge, ix, rw, lim), {m, k_topk, hidden}));
+            }
+            {
+                ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "0");
+                edge_p0 = mx::contiguous(mx::reshape(
+                    gpu::trellis_moe_prefill_int8_nax(bank, x_edge, ix, rw, lim), {m, k_topk, hidden}));
+            }
+            mx::eval({clean_p1, edge_p1, edge_p0});
+
+            const Bf* cp = clean_p1.data<Bf>();
+            const Bf* ep = edge_p1.data<Bf>();
+            const Bf* up = edge_p0.data<Bf>();
+            const size_t row_elems = size_t(k_topk) * size_t(hidden);
+            for (int r = 0; r < m; ++r) {
+                const Bf* cr = cp + size_t(r) * row_elems;
+                const Bf* er = ep + size_t(r) * row_elems;
+                const Bf* ur = up + size_t(r) * row_elems;
+                if (r == r_nan || r == r_pinf || r == r_ninf) {
+                    if (lim == 0.0f) {
+                        bool saw_nonfinite = false;
+                        for (size_t i = 0; i < row_elems; ++i) {
+                            if (!std::isfinite(float(er[i]))) { saw_nonfinite = true; break; }
+                        }
+                        require(saw_nonfinite,
+                                "gu_only poisoned row must propagate nonfinite output at limit=0 r=" +
+                                    std::to_string(r));
+                    }
+                    equal_bits(er, ur, row_elems, "gu_only poisoned row paired vs unpaired r=" + std::to_string(r));
+                } else if (r == r_sub || r == r_nzero) {
+                    for (size_t i = 0; i < row_elems; ++i) {
+                        require(std::isfinite(float(er[i])),
+                                "gu_only subnormal/neg-zero row must stay finite r=" + std::to_string(r));
+                    }
+                    equal_bits(er, ur, row_elems, "gu_only subnormal/neg-zero paired vs unpaired r=" + std::to_string(r));
+                } else {
+                    equal_bits(er, cr, row_elems, "gu_only row isolation clean row=" + std::to_string(r));
+                    equal_bits(er, ur, row_elems, "gu_only clean row paired vs unpaired r=" + std::to_string(r));
+                }
+            }
+        }
+    }
+
+    // 4. Heavy-tailed SwiGLU accuracy improvement: deterministic channel outliers yield strictly lower
+    //    rel_L2 against full FP16xU8 NAX under INT8_DN=0 than under INT8_DN=1, with 0 non-finite values.
+    {
+        std::mt19937 rng(64105u);
+        constexpr int hidden = 512, inter = 512, k_topk = 4, k_experts = 4, m = 32;
+        const int total_routes = m * k_topk;
+        vf::Weights weights;
+        add_projection(weights, "gutail.gate_up_proj", TrellisCode::T3, 2 * inter, hidden,
+                       512, k_experts, true, rng);
+        add_projection(weights, "gutail.down_proj", TrellisCode::T3, hidden, inter,
+                       256, k_experts, false, rng);
+        weights.finalize_trellis();
+        const auto& bank = *weights.trellis_experts("gutail");
+
+        std::vector<Bf> xs(static_cast<size_t>(m) * hidden);
+        for (int r = 0; r < m; ++r) {
+            for (int c = 0; c < hidden; ++c) {
+                float v = float(int(rng() % 2047) - 1023) / 1024.0f;
+                if (c % 128 == 0) v = (r % 2 == 0) ? 24.0f : -24.0f;
+                xs[size_t(r) * hidden + c] = Bf(v);
+            }
+        }
+        std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+        for (int i = 0; i < total_routes; ++i) ids[i] = uint32_t(i % k_experts);
+        std::vector<float> ws(static_cast<size_t>(total_routes), 0.25f);
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        Array ref_fp16 = mx::contiguous(gpu::trellis_moe_prefill_nax(bank, x, ix, rw, 0.0f));
+        Array out_gu_only(0.0f);
+        Array out_full_int8(0.0f);
+        {
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "0");
+            out_gu_only = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 0.0f));
+        }
+        {
+            ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            ScopedEnvVar env_dn("VESPERFORGE_TRELLIS_MOE_INT8_DN", "1");
+            out_full_int8 = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 0.0f));
+        }
+        mx::eval({ref_fp16, out_gu_only, out_full_int8});
+
+        auto rel_l2 = [](const Array& got, const Array& ref, const char* label) -> double {
+            const Bf* g = got.data<Bf>();
+            const Bf* r = ref.data<Bf>();
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const float gv = float(g[i]);
+                const float rv = float(r[i]);
+                require(std::isfinite(gv) && std::isfinite(rv),
+                        std::string(label) + " produced non-finite value at " + std::to_string(i));
+                const double d = double(gv) - double(rv);
+                num += d * d;
+                den += double(rv) * double(rv);
+            }
+            require(den > 0.0, std::string(label) + " reference L2 norm must be positive");
+            return std::sqrt(num / den);
+        };
+
+        const double err_gu_only = rel_l2(out_gu_only, ref_fp16, "gu_only");
+        const double err_full_int8 = rel_l2(out_full_int8, ref_fp16, "full_int8");
+        require(err_gu_only < err_full_int8,
+                "heavy-tailed SwiGLU rel_L2 under INT8_DN=0 (" + std::to_string(err_gu_only) +
+                    ") must be strictly less than INT8_DN=1 (" + std::to_string(err_full_int8) + ")");
+    }
+
+    std::cout << "PASS prefill_int8_gu_only (hybrid 0-ULP, all ROT branches, switches/counters/inter=192, "
+                 "row isolation, heavy-tailed SwiGLU rel_L2 improvement)\n";
+}
+
 void bench_prefill_int8_abba() {
     if (!mx::metal::is_nax_available()) {
         std::cout << "SKIP bench_prefill_int8_abba (NAX unavailable)\n";
@@ -3851,6 +4451,7 @@ int main(int argc, char** argv) {
         check_fused_sort_and_bucket_tiles();
         check_prefill_int8_nax_guards();
         check_prefill_int8_nax_paired_gu();
+        check_prefill_int8_gu_only();
         check_prefill_model();
         check_folded_t6_shared();
         check_folded_t6_wide_guards();

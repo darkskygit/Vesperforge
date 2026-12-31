@@ -136,8 +136,8 @@ inline constexpr auto rotate_source = R"metal(
         device float* sums = xsum + m * NB + b;
 
         #ifdef VF_TRELLIS_MOE
-        const size_t source = DN ? m : (ORDERED_X ? size_t(order[m]) : m) / size_t(TOPK);
-        const device X* in = x + source * (DN ? 2 * K : K) + first;
+        const size_t source = (DN || DIRECT_X) ? size_t(m) : (ORDERED_X ? size_t(order[m]) : size_t(m)) / size_t(TOPK);
+        const device X* in = x + source * size_t(DN ? 2 * K : K) + size_t(first);
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
         const auto mask = signs;
@@ -202,8 +202,8 @@ inline constexpr auto rotate_source = R"metal(
         device float* sums = xsum + size_t(m) * (K / XG) + first / XG;
 
         #ifdef VF_TRELLIS_MOE
-        const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
-        const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
+        const size_t source = (DN || DIRECT_X) ? size_t(m) : (ORDERED_X ? size_t(order[m]) : size_t(m)) / size_t(TOPK);
+        const device X* in = x + source * size_t(DN ? 2 * K : K) + size_t(first);
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
         const auto mask = signs;
@@ -298,8 +298,8 @@ inline constexpr auto rotate_source = R"metal(
         device float* sums = xsum + size_t(m) * size_t(K / XG) + size_t(first / XG);
 
         #ifdef VF_TRELLIS_MOE
-        const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
-        const device X* in = x + size_t(source) * size_t(DN ? 2 * K : K) + size_t(first);
+        const size_t source = (DN || DIRECT_X) ? size_t(m) : (ORDERED_X ? size_t(order[m]) : size_t(m)) / size_t(TOPK);
+        const device X* in = x + source * size_t(DN ? 2 * K : K) + size_t(first);
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
         const auto mask = signs;
@@ -402,8 +402,8 @@ inline constexpr auto rotate_source = R"metal(
         device float* sums = xsum + size_t(m) * (K / XG) + first / XG;
 
         #ifdef VF_TRELLIS_MOE
-        const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
-        const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
+        const size_t source = (DN || DIRECT_X) ? size_t(m) : (ORDERED_X ? size_t(order[m]) : size_t(m)) / size_t(TOPK);
+        const device X* in = x + source * size_t(DN ? 2 * K : K) + size_t(first);
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
         const auto mask = signs;
@@ -509,8 +509,8 @@ inline constexpr auto rotate_source = R"metal(
         device float* sums = xsum + size_t(m) * size_t(K / XG) + size_t(first / XG);
 
         #ifdef VF_TRELLIS_MOE
-        const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
-        const device X* in = x + size_t(source) * size_t(DN ? 2 * K : K) + size_t(first);
+        const size_t source = (DN || DIRECT_X) ? size_t(m) : (ORDERED_X ? size_t(order[m]) : size_t(m)) / size_t(TOPK);
+        const device X* in = x + source * size_t(DN ? 2 * K : K) + size_t(first);
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         #else
         const auto mask = signs;
@@ -612,8 +612,8 @@ inline constexpr auto rotate_source = R"metal(
         device float* sums = xsum + size_t(m) * (K / XG) + first / XG;
 
         #ifdef VF_TRELLIS_MOE
-        const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
-        const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
+        const size_t source = (DN || DIRECT_X) ? size_t(m) : (ORDERED_X ? size_t(order[m]) : size_t(m)) / size_t(TOPK);
+        const device X* in = x + source * size_t(DN ? 2 * K : K) + size_t(first);
         const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
         auto read = [&](int i) {
             if constexpr (DN) return trellis_swiglu(float(in[i]), float(in[K + i]), limit);
