@@ -1413,26 +1413,38 @@ impl NativeText {
         let mut startup_streamed_tables = startup_weights < checkpoint_bytes;
         if let Some(budget) = inkling2_budget {
             startup_streamed_tables = budget.streamed_embedding;
-        } else if effective_cap.is_some() && (deepseek.is_some() || ernie55.is_some()) {
-            let limits = limits.ok_or_else(unavailable)?;
-            let (_, stream) = if let Some(manifest) = &deepseek {
-                let peak = checkpoint_bytes.saturating_add(engram_cache)
-                    .saturating_add(deepseek41_shared_cone_bytes).saturating_add(deepseek41_step_surplus_bytes);
-                let force = policy_cap_bytes.is_some_and(|cap| peak > cap);
-                let plan = load_policy::plan_deepseek41_embedding(
-                    manifest, vision_cold_bytes, limits, streams, metal_cap_bytes, force,
-                );
-                if let Ok((_, streamed)) = plan
-                    && streamed && policy_cap_bytes.is_some_and(|cap|
-                        peak.saturating_sub(streamable_table_bytes)
-                            .saturating_add(load_policy::embed_cache_limit_bytes() as u64) > cap)
-                {
-                    return Err(Fault::new("invalid_config", "DeepSeek checkpoint exceeds the memory policy cap"));
+        } else if deepseek.is_some() || ernie55.is_some() {
+            let plan = limits.map(|limits| {
+                if let Some(manifest) = &deepseek {
+                    let peak = checkpoint_bytes.saturating_add(engram_cache)
+                        .saturating_add(deepseek41_shared_cone_bytes).saturating_add(deepseek41_step_surplus_bytes);
+                    let force = policy_cap_bytes.is_some_and(|cap| peak > cap);
+                    let plan = load_policy::plan_deepseek41_embedding(
+                        manifest, vision_cold_bytes, limits, streams, metal_cap_bytes, force,
+                    );
+                    if let Ok((_, streamed)) = plan
+                        && streamed && policy_cap_bytes.is_some_and(|cap|
+                            peak.saturating_sub(streamable_table_bytes)
+                                .saturating_add(load_policy::embed_cache_limit_bytes() as u64) > cap)
+                    {
+                        return Err(Fault::new("invalid_config", "DeepSeek checkpoint exceeds the memory policy cap"));
+                    }
+                    plan.map_err(|err| Fault::new("invalid_config", &err.to_string()))
+                } else {
+                    load_policy::plan_ernie55_embedding(ernie55_mtp, 0, streams, limits, effective_cap, false)
+                        .map_err(|err| Fault::new("invalid_config", &err.to_string()))
                 }
-                plan
+            });
+            let stream = if effective_cap.is_some() {
+                plan.ok_or_else(unavailable)??.1
             } else {
-                load_policy::plan_ernie55_embedding(ernie55_mtp, 0, streams, limits, effective_cap, false)
-            }.map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+                plan.and_then(Result::ok).map_or_else(
+                    || load_policy::startup_resident_weight_bytes(
+                        checkpoint_bytes, streamable_table_bytes, streams, None, 0,
+                    ) < checkpoint_bytes,
+                    |(_, streamed)| streamed,
+                )
+            };
             startup_streamed_tables = stream;
             startup_weights = checkpoint_bytes - if stream { streamable_table_bytes } else { 0 };
         }
@@ -8707,6 +8719,19 @@ fn specialized_embedding_preflight_keeps_loader_placement_at_the_fit_boundary() 
                 assert_eq!(device.resident_bytes, registered.startup_memory.wired);
                 assert!(device.streamed_embedding);
             }
+        }
+        if path == deepseek.0 && mode == "auto" {
+            let small_host = NativeText::load_with_host(TextModelConfig {
+                id: "embedding-budget-small-host".into(),
+                checkpoint: path.to_owned(),
+                lane_base_bytes: None,
+                lane_bytes_per_token: None,
+                lane_reserve_tokens: 16,
+                precision: PrecisionMode::Exact,
+                convert_target: None,
+                quant_cache_dir: None, draft_model: None, draft_quant: None,
+            }, None, None, 1, None, || Some([5 << 30, 5 << 30, 1, 0])).unwrap();
+            assert!(!small_host.startup_streamed_tables);
         }
         let roomy = load(256 << 30).unwrap();
         let resident_peak = floor.unwrap_or_else(|| roomy.startup_preflight_memory().peak);

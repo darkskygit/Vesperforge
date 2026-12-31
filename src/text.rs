@@ -15773,8 +15773,10 @@ mod tests {
             (seed, logits)
         };
 
-        let model_a = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
-        let model_b = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
+        let mut model_a = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
+        let mut model_b = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
+        model_a.ignore_live_host_pressure = true;
+        model_b.ignore_live_host_pressure = true;
         let fp_a = model_a.source_weight_fingerprint().unwrap();
         assert_eq!(model_b.source_weight_fingerprint(), Some(fp_a));
         let (seed_a, logits_a) = run_eval(&model_a);
