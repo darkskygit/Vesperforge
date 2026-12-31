@@ -1603,7 +1603,7 @@ inline std::optional<Array> delta_state_rows(
     const int lanes = static_cast<int>(caches.size());
     const auto& [qkv, z_rows, a, b] = input;
     if (!fused_decode || !gdn_multistep_enabled() || lanes < 1 ||
-        lanes > gdn_multistep::max_split_lanes || steps < 1 || steps > 8 || lanes * steps < 2 ||
+        lanes > gdn_multistep::max_split_lanes || steps < 1 || steps > 16 || lanes * steps < 2 ||
         mx::default_device() != mx::Device::gpu || qkv.ndim() != 2 ||
         qkv.shape(0) != lanes * steps || qkv.dtype() != mx::bfloat16) {
         return std::nullopt;

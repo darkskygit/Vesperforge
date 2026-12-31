@@ -18,6 +18,7 @@ inline constexpr int hc = 4, hidden = 2560, width = hc * hidden, rank = 320;
 inline constexpr int rank_for(int hidden_width) {
     return hidden_width == 2560 ? 320 : hidden_width == 2048 ? 256 : 0;
 }
+inline constexpr int max_rows = 32;
 inline thread_local uint64_t calls = 0, write_calls = 0;
 inline thread_local uint64_t calls_by_width[9]{};
 inline thread_local uint64_t writes_by_width[9]{};
@@ -308,7 +309,7 @@ inline std::optional<Result> project(const Weights& w, const std::string& prefix
                                      bool inject, const ResidualWrite* write = nullptr) {
     const auto dtype = x.dtype();
     if (dtype != mx::bfloat16 || x.ndim() != 2 || x.shape(1) % hc != 0 ||
-        x.shape(0) < 1 || x.shape(0) > 8) {
+        x.shape(0) < 1 || x.shape(0) > max_rows) {
         return std::nullopt;
     }
     const int hidden = x.shape(1) / hc;
@@ -414,8 +415,10 @@ inline std::optional<Result> project(const Weights& w, const std::string& prefix
     }();
     ++calls;
     write_calls += write != nullptr;
-    ++calls_by_width[rows];
-    writes_by_width[rows] += write != nullptr;
+    if (rows <= 8) {
+        ++calls_by_width[rows];
+        writes_by_width[rows] += write != nullptr;
+    }
     return Result{mixed[0], mixed[1], write ? parts[0] : x};
 }
 

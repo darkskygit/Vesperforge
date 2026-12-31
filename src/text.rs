@@ -598,6 +598,44 @@ pub struct TextOutput {
 /// from the session's own history. A step commits at most this many tokens.
 pub const MTP_VERIFY_ROWS: usize = 8;
 
+/// Most trunk rows one single-lane DFlash2 verification step checks on Flash-Next and Qwen4.
+pub const DFLASH2_SINGLE_VERIFY_ROWS: usize = 16;
+
+fn dflash2_single_verify_rows(kind: ModelKind) -> usize {
+    match kind {
+        ModelKind::FlashNext | ModelKind::Qwen4Moe35B => DFLASH2_SINGLE_VERIFY_ROWS,
+        _ => MTP_VERIFY_ROWS,
+    }
+}
+
+fn validate_dflash2_lane_plan(
+    kind: ModelKind,
+    plan: Plan,
+    width: usize,
+    sampled: bool,
+    constrained: bool,
+    label: &str,
+) -> Result<(), TextError> {
+    let allowed = plan.allows_dflash2(kind)
+        || (width == 1 && plan.allows_single_dflash2(kind));
+    if !allowed {
+        return Err(TextError::other(format!(
+            "unsupported precision plan for {label}"
+        )));
+    }
+    if sampled && plan.intersects(Plan::DFLASH2_NAX_VERIFY) {
+        return Err(TextError::other(format!(
+            "unsupported precision plan for sampled {label}"
+        )));
+    }
+    if constrained && plan.contains(Plan::C_VERIFY_NAX_QMV) {
+        return Err(TextError::other(format!(
+            "unsupported precision plan for constrained {label}"
+        )));
+    }
+    Ok(())
+}
+
 /// Result of one MTP verification step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MtpStep {
@@ -693,7 +731,7 @@ pub struct DFlash2Stats {
 /// Output of one lossless DFlash2 verification step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DFlash2Step {
-    pub tokens: [u32; MTP_VERIFY_ROWS],
+    pub tokens: [u32; DFLASH2_SINGLE_VERIFY_ROWS],
     pub count: usize,
     pub next_armed: bool,
     pub stopped: bool,
@@ -5409,15 +5447,14 @@ impl TextModel {
                     }
                 }
             }
-            let plan_allowed = session.plan.allows_dflash2(self.kind)
-                || (route == DFlash2BatchRoute::Qwen27
-                    && lanes.len() == 1
-                    && session.plan.allows_single_dflash2(self.kind));
-            if !plan_allowed {
-                return Err(TextError::other(format!(
-                    "unsupported precision plan for {label} DFlash2 verification"
-                )));
-            }
+            validate_dflash2_lane_plan(
+                self.kind,
+                session.plan,
+                lanes.len(),
+                spec.temperature > 0.0,
+                false,
+                &format!("{label} DFlash2 verification"),
+            )?;
             if *max_rows < 2 {
                 return Err(TextError::other(format!(
                     "DFlash2 batch verification requires max_rows >= 2, got {max_rows}"
@@ -5506,7 +5543,7 @@ impl TextModel {
             }
         });
         if let Err(err) = result {
-            if route == DFlash2BatchRoute::Qwen27
+            if matches!(route, DFlash2BatchRoute::Qwen27 | DFlash2BatchRoute::Flash)
                 && plan.intersects(Plan::DFLASH2_NAX_VERIFY)
                 && err.is_nonfinite_mtp_logits()
             {
@@ -5526,8 +5563,10 @@ impl TextModel {
                     session.next_position += count as i32;
                 }
                 session.ready = true;
+                let mut tokens = [0u32; DFLASH2_SINGLE_VERIFY_ROWS];
+                tokens[..MTP_VERIFY_ROWS].copy_from_slice(&step.tokens);
                 DFlash2Step {
-                    tokens: step.tokens,
+                    tokens,
                     count,
                     next_armed: step.next_armed,
                     stopped: step.stopped,
@@ -7964,11 +8003,7 @@ impl TextSession<'_> {
                 "the model was loaded without an external DFlash2 draft".into(),
             ));
         }
-        if !self.plan.allows_single_dflash2(self.model.kind) {
-            return Err(TextError::other(
-                "unsupported precision plan for DFlash2 drafting".into(),
-            ));
-        }
+        validate_dflash2_lane_plan(self.model.kind, self.plan, 1, false, false, "DFlash2 drafting")?;
         native_call(|err, cap| unsafe { vf_text_session_dflash2_enable(self.native.as_ptr(), err, cap) })
     }
 
@@ -8061,11 +8096,14 @@ impl TextSession<'_> {
                 "Inkling-2 DFlash2 supports greedy exact decoding only".into(),
             ));
         }
-        if !self.plan.allows_single_dflash2(self.model.kind) {
-            return Err(TextError::other(
-                "unsupported precision plan for DFlash2 verification".into(),
-            ));
-        }
+        validate_dflash2_lane_plan(
+            self.model.kind,
+            self.plan,
+            1,
+            spec.temperature > 0.0,
+            has_grammar,
+            "DFlash2 verification",
+        )?;
         if !self.ready {
             return Err(TextError::other(
                 "prefill is required before DFlash2 verification".into(),
@@ -8074,7 +8112,8 @@ impl TextSession<'_> {
         if max_rows == 0 {
             return Err(TextError::other("DFlash2 verification requires max_rows >= 1".into()));
         }
-        let budget = max_rows.min(self.context_left()).min(MTP_VERIFY_ROWS);
+        let max_verify_rows = dflash2_single_verify_rows(self.model.kind);
+        let budget = max_rows.min(self.context_left()).min(max_verify_rows);
         if budget == 0 {
             return Err(TextError::context_limit(format!(
                 "text input exceeds session context length {}",
@@ -8083,7 +8122,7 @@ impl TextSession<'_> {
         }
         self.check_ids(&[token], self.consumed)?;
         self.probe_kv_growth(self.consumed, self.consumed + budget)?;
-        let mut tokens = [0u32; MTP_VERIFY_ROWS];
+        let mut tokens = [0u32; DFLASH2_SINGLE_VERIFY_ROWS];
         let mut count = 0usize;
         let mut next_armed = false;
         let mut stopped = false;
@@ -8104,7 +8143,7 @@ impl TextSession<'_> {
                     &sample,
                     &oracle,
                     tokens.as_mut_ptr(),
-                    MTP_VERIFY_ROWS,
+                    tokens.len(),
                     &mut count,
                     &mut next_armed,
                     &mut stopped,
@@ -8122,7 +8161,7 @@ impl TextSession<'_> {
                     plan.bits(),
                     &sample,
                     tokens.as_mut_ptr(),
-                    MTP_VERIFY_ROWS,
+                    tokens.len(),
                     &mut count,
                     &mut next_armed,
                     &mut stopped,
@@ -21868,5 +21907,55 @@ mod tests {
             assert_eq!(*live_cache.lock().unwrap(), 8 * GIB);
             assert_eq!(arbiter.active_slot_count(), 0);
         }
+    }
+
+    #[test]
+    fn dflash2_single_verify_rows_and_step_capacity() {
+        assert_eq!(MTP_VERIFY_ROWS, 8);
+        assert_eq!(DFLASH2_SINGLE_VERIFY_ROWS, 16);
+        assert_eq!(dflash2_single_verify_rows(ModelKind::FlashNext), 16);
+        assert_eq!(dflash2_single_verify_rows(ModelKind::Qwen4Moe35B), 16);
+        assert_eq!(dflash2_single_verify_rows(ModelKind::Inkling2), 8);
+        assert_eq!(dflash2_single_verify_rows(ModelKind::Qwen27), 8);
+
+        let mut tokens = [0u32; DFLASH2_SINGLE_VERIFY_ROWS];
+        for (i, slot) in tokens.iter_mut().enumerate() {
+            *slot = 100 + i as u32;
+        }
+        let step = DFlash2Step {
+            tokens,
+            count: 16,
+            next_armed: true,
+            stopped: false,
+            nonfinite: false,
+        };
+        assert_eq!(step.committed().len(), 16);
+        assert_eq!(step.committed()[0], 100);
+        assert_eq!(step.committed()[15], 115);
+
+        let qmv = Plan::C_VERIFY_NAX_QMV;
+        for kind in [ModelKind::FlashNext, ModelKind::Qwen4Moe35B] {
+            for width in [1usize, 4usize] {
+                assert!(validate_dflash2_lane_plan(kind, Plan::EXACT, width, false, false, "Flash DFlash2 verification").is_ok());
+                assert!(validate_dflash2_lane_plan(kind, Plan::EXACT, width, false, true, "Flash DFlash2 verification").is_ok());
+                assert!(validate_dflash2_lane_plan(kind, qmv, width, false, false, "Flash DFlash2 verification").is_ok());
+                assert!(validate_dflash2_lane_plan(kind, qmv, width, true, false, "Flash DFlash2 verification").is_err());
+                assert!(validate_dflash2_lane_plan(kind, qmv, width, false, true, "Flash DFlash2 verification").is_err());
+                for bad in [
+                    Plan::C_VERIFY_NAX_SDPA,
+                    Plan::C_QWEN_DFLASH_QMM,
+                    Plan::C_FLASH_WIDE_QMV,
+                    Plan::DFLASH2_NAX_VERIFY,
+                ] {
+                    assert!(validate_dflash2_lane_plan(kind, bad, width, false, false, "Flash DFlash2 verification").is_err());
+                }
+            }
+        }
+        assert_eq!(dflash2_batch_plan([qmv; 4].into_iter()), qmv);
+        assert_eq!(dflash2_batch_plan([qmv, Plan::EXACT, qmv, qmv].into_iter()), Plan::EXACT);
+        assert!(validate_dflash2_lane_plan(ModelKind::Qwen27, qmv, 1, false, false, "Qwen27 DFlash2 verification").is_ok());
+        assert!(validate_dflash2_lane_plan(ModelKind::Qwen27, qmv, 1, false, true, "Qwen27 DFlash2 verification").is_err());
+        assert!(validate_dflash2_lane_plan(ModelKind::Qwen27, qmv, 4, false, false, "Qwen27 DFlash2 verification").is_err());
+        assert!(validate_dflash2_lane_plan(ModelKind::Inkling2, qmv, 1, false, false, "Inkling2 DFlash2 verification").is_err());
     }
 }

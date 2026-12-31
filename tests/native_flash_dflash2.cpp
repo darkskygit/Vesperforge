@@ -408,9 +408,22 @@ void test_clamp_even_verify_rows() {
                   "clamp_even_verify_rows(%d, %d) mismatch", b, rem);
         }
     }
+    const std::array<int, 11> budgets16{0, 1, 2, 5, 8, 10, 12, 15, 16, 17, 100};
+    const std::array<int, 6> blocks16{2, 4, 8, 12, 16, 20};
+    for (int b : blocks16) {
+        for (int rem : budgets16) {
+            const int expected = (rem <= 1) ? 0 : (std::min({b, rem, 16}) & ~1);
+            CHECK(clamp_even_verify_rows(b, rem, 16) == expected,
+                  "clamp_even_verify_rows(%d, %d, 16) mismatch", b, rem);
+        }
+    }
     CHECK(clamp_even_verify_rows(0, 10) == 0, "block_size 0 must return 0");
     CHECK(clamp_even_verify_rows(1, 10) == 0, "block_size 1 must return 0");
     CHECK(clamp_even_verify_rows(3, 5) == 2, "odd block_size 3 with budget 5 must clamp to 2");
+    CHECK(clamp_even_verify_rows(16, 16, 0) == 0, "max_rows 0 must return 0");
+    CHECK(clamp_even_verify_rows(16, 16, 1) == 0, "max_rows 1 must return 0");
+    CHECK(clamp_even_verify_rows(16, 16, -4) == 0, "negative max_rows must return 0");
+    CHECK(clamp_even_verify_rows(16, 16, 15) == 14, "odd max_rows 15 must clamp to 14");
     std::cout << "[PASS] test_clamp_even_verify_rows\n";
 }
 
@@ -2083,7 +2096,9 @@ void test_qwen4_dflash2_history_copy(vf::Model& model, const std::shared_ptr<DFl
               run_prefill(nat_on, prompt) == oracle[0],
               "natural hit prefill seed mismatch");
         constexpr uint32_t known_anchor = 301u;
-        const std::vector<uint32_t> expected_copy{302u, 303u, 304u, 305u, 306u, 307u, 2000u};
+        const std::vector<uint32_t> expected_copy{
+            302u, 303u, 304u, 305u, 306u, 307u, 2000u,
+            1000u, 1001u, 1002u, 1003u, 1004u, 1005u, 1006u, 1007u};
         CHECK(vf::propose_flash_dflash2(nat_on, known_anchor, prompt_len),
               "natural prefill copy propose failed");
         CHECK(nat_on.flash_dflash2->pending_from_copy &&
@@ -2203,7 +2218,7 @@ void test_qwen4_dflash2_history_copy(vf::Model& model, const std::shared_ptr<DFl
         // First proposal must hit HistoryCopyDraft and skip DFlash2 GPU proposal.
         CHECK(vf::propose_flash_dflash2(subj, subj_seed, prompt_len), "copy hit propose failed");
         CHECK(subj.flash_dflash2->pending_from_copy, "expected pending_from_copy on hit");
-        CHECK(subj.flash_dflash2->pending_draft.size() == 7, "expected 7 copied drafts");
+        CHECK(subj.flash_dflash2->pending_draft.size() == 15, "expected 15 copied drafts");
         CHECK(subj.flash_dflash2->stats.propose_calls == 0,
               "DFlash2 proposal must be skipped on copy hit");
 
@@ -2216,7 +2231,7 @@ void test_qwen4_dflash2_history_copy(vf::Model& model, const std::shared_ptr<DFl
               "partial copy accept emitted wrong tokens");
         uint64_t copy_stats[4]{};
         vf_history_copy_stats(&subj, copy_stats);
-        CHECK(copy_stats[0] == 1 && copy_stats[1] == 7 && copy_stats[2] == 2 && copy_stats[3] == 3,
+        CHECK(copy_stats[0] == 1 && copy_stats[1] == 11 && copy_stats[2] == 2 && copy_stats[3] == 3,
               "unexpected copy stats after partial accept");
         CHECK(subj.flash_dflash2->stats.verify_steps == 0,
               "copy step must not count as a DFlash2 verify step");
@@ -2260,7 +2275,7 @@ void test_qwen4_dflash2_history_copy(vf::Model& model, const std::shared_ptr<DFl
         const uint64_t copy_steps_before = subj.history_copy->stats.steps;
         vf::verify_flash_dflash2_step(subj, clamp_anchor, clamp_pos, 4, committed);
         CHECK(subj.history_copy->stats.steps == copy_steps_before + 1 &&
-              subj.history_copy->stats.draft_tokens == 7 + 3,
+              subj.history_copy->stats.draft_tokens == 11 + 3,
               "remaining_budget=4 must clamp copy verify to 3 drafts (4 rows)");
         CHECK(committed.size() == 1 && committed[0] == gold.at(clamp_gold_idx),
               "full-reject copy step must emit exact greedy token");
@@ -3234,6 +3249,814 @@ void test_flash_dflash2_lanes_e2e_parity_w1_to_w4(
     std::cout << "[PASS] test_flash_dflash2_lanes_e2e_parity_w1_to_w4\n";
 }
 
+void test_dflash2_batch_trunk_32row_and_16row_copy(
+    vf::Model& model, const std::shared_ptr<DFlash2Model>& dflash) {
+    struct CopyEnvGuard {
+        std::optional<std::string> previous;
+        CopyEnvGuard() {
+            if (const char* value = std::getenv("VESPERFORGE_COPY_DRAFT")) {
+                previous = value;
+            }
+            setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        }
+        ~CopyEnvGuard() {
+            if (previous) {
+                setenv("VESPERFORGE_COPY_DRAFT", previous->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_COPY_DRAFT");
+            }
+        }
+    } env_guard;
+
+    model.dflash2_model = dflash;
+    const auto run_prefill = [](vf::Session& s, std::span<const uint32_t> prompt) {
+        const auto pos = positions(0, static_cast<int>(prompt.size()));
+        uint32_t seed = 0;
+        vf::forward(s, prompt, pos.data(), {}, {}, vf::vocabulary, &seed, false);
+        return seed;
+    };
+    const auto run_plain = [](vf::Session& s, uint32_t tok, int pos_idx,
+                              const vf::sampling::Params& sp = {}) {
+        if (sp.temperature > 0.0f) {
+            return vf::decode_dflash2_row(s, tok, pos_idx, sp, vf::vocabulary);
+        }
+        const auto pos = positions(pos_idx, 1);
+        uint32_t next = 0;
+        vf::forward(s, {&tok, 1}, pos.data(), {}, {}, vf::vocabulary, &next, true);
+        return next;
+    };
+
+    // 1. HistoryCopyDraft::propose clamps to out.size()==7 without stack/buffer overflow.
+    {
+        const std::array<int32_t, 7> cont{301, 302, 303, 304, 305, 306, 307};
+        const auto hist = repeated_history(cont);
+        vf::HistoryCopyDraft copy;
+        copy.restart(0);
+        copy.append(hist);
+        std::array<int32_t, 16> guarded{};
+        guarded.fill(-999);
+        const int n7 = copy.propose(301u, static_cast<int64_t>(hist.size()), 15,
+                                    std::span<int32_t>(guarded.data(), 7),
+                                    [](uint32_t) { return false; });
+        CHECK(n7 == 7, "propose with out.size()==7 must return 7, got %d", n7);
+        const std::array<int32_t, 7> exp7{302, 303, 304, 305, 306, 307, 2000};
+        for (size_t i = 0; i < 7; ++i) {
+            CHECK(guarded[i] == exp7[i], "clamped propose mismatch at %zu", i);
+        }
+        for (size_t i = 7; i < guarded.size(); ++i) {
+            CHECK(guarded[i] == -999, "propose overwrote canary past out.size() at %zu", i);
+        }
+        std::array<int32_t, 15> full15{};
+        const int n15 = copy.propose(301u, static_cast<int64_t>(hist.size()), 15, full15,
+                                     [](uint32_t) { return false; });
+        CHECK(n15 == 15, "propose with out.size()==15 must return 15, got %d", n15);
+    }
+
+    // 2. Invalid row counts in verify_flash_trunk_rows and verify_flash_trunk_lanes throw exact errors.
+    {
+        vf::Session s0(model, 128), s1(model, 128), s2(model, 128), s3(model, 128);
+        const auto prompt = make_prompt(6, 9400);
+        run_prefill(s0, prompt);
+        run_prefill(s1, prompt);
+        run_prefill(s2, prompt);
+        run_prefill(s3, prompt);
+        for (int bad_rows : {1, 3, 18}) {
+            std::vector<uint32_t> bad_ids(static_cast<size_t>(bad_rows), 10u);
+            bool threw = false;
+            try {
+                vf::verify_flash_trunk_rows(s0, bad_ids, 6, {});
+            } catch (const std::invalid_argument& e) {
+                threw = std::string_view(e.what()) ==
+                    "Flash trunk verification needs an even row count in 2..16";
+            }
+            CHECK(threw, "verify_flash_trunk_rows(%d) must throw exact error", bad_rows);
+        }
+        FlashDFlash2TapBuffer taps(dflash->config, static_cast<int>(model.layers.size()));
+        std::array<vf::Session*, 4> s4{&s0, &s1, &s2, &s3};
+        std::array<int32_t, 4> p4{6, 6, 6, 6};
+        std::array<vf::sampling::Params, 4> sp4{};
+        for (auto [w, rpl] : std::array<std::pair<size_t, int>, 4>{{{1, 4}, {2, 3}, {2, 10}, {4, 10}}}) {
+            std::vector<uint32_t> bad_ids(w * static_cast<size_t>(rpl), 10u);
+            bool threw = false;
+            try {
+                vf::verify_flash_trunk_lanes(
+                    std::span<vf::Session* const>(s4.data(), w), bad_ids,
+                    std::span<const int32_t>(p4.data(), w), rpl, taps,
+                    std::span<const vf::sampling::Params>(sp4.data(), w));
+            } catch (const std::invalid_argument& e) {
+                threw = std::string_view(e.what()) ==
+                    "invalid Flash trunk batch verification dimensions";
+            }
+            CHECK(threw, "verify_flash_trunk_lanes(w=%zu, rpl=%d) must throw exact error", w, rpl);
+        }
+    }
+
+    // 3. W=1 HistoryCopyDraft 16-row (plus rem=12, rem=10, all-accept & mid-mismatch rollback) 0-bit parity.
+    {
+        const std::array<int32_t, 7> cont{301, 302, 303, 304, 305, 306, 307};
+        const auto prompt = repeated_history(cont);
+        const int prompt_len = static_cast<int>(prompt.size());
+        constexpr uint32_t known_anchor = 301u;
+
+        // Precompute 16 oracle tokens starting from known_anchor at prompt_len.
+        vf::Session oracle_sess(model, 256);
+        run_prefill(oracle_sess, prompt);
+        std::vector<uint32_t> oracle(16);
+        uint32_t cur = known_anchor;
+        for (int i = 0; i < 16; ++i) {
+            cur = run_plain(oracle_sess, cur, prompt_len + i);
+            oracle[static_cast<size_t>(i)] = cur;
+        }
+
+        // 3a. Dynamic budgets 16, 12, 10 from natural 15-draft HistoryCopyDraft proposal.
+        for (int rem : {16, 12, 10}) {
+            vf::Session subj(model, 256);
+            vf::Session ref(model, 256);
+            subj.attach_flash_dflash2(dflash);
+            run_prefill(subj, prompt);
+            run_prefill(ref, prompt);
+            CHECK(vf::propose_flash_dflash2(subj, known_anchor, prompt_len),
+                  "propose_flash_dflash2 failed for rem=%d", rem);
+            CHECK(subj.flash_dflash2->pending_from_copy &&
+                  subj.flash_dflash2->pending_draft.size() == 15,
+                  "expected 15 copy drafts for rem=%d", rem);
+            std::vector<uint32_t> committed;
+            vf::verify_flash_dflash2_step(subj, known_anchor, prompt_len, rem, committed);
+            CHECK(!committed.empty() && static_cast<int>(committed.size()) <= rem,
+                  "invalid committed size for rem=%d", rem);
+            uint64_t copy_stats[4]{};
+            vf_history_copy_stats(&subj, copy_stats);
+            CHECK(copy_stats[0] == 1 && copy_stats[1] == static_cast<uint64_t>(rem - 1),
+                  "rem=%d must verify %d copy drafts, got %llu", rem, rem - 1,
+                  static_cast<unsigned long long>(copy_stats[1]));
+            uint32_t rtok = known_anchor;
+            for (size_t i = 0; i < committed.size(); ++i) {
+                rtok = run_plain(ref, rtok, prompt_len + static_cast<int>(i));
+                CHECK(committed[i] == rtok, "rem=%d token %zu mismatch", rem, i);
+            }
+            check_trunk_state(subj, ref);
+        }
+
+        // 3b. Full 16-row accept and mid-mismatch rollback (5 matches + mismatch at slot 5 -> commit 6).
+        for (bool mid_mismatch : {false, true}) {
+            vf::Session subj(model, 256);
+            vf::Session ref(model, 256);
+            subj.attach_flash_dflash2(dflash);
+            run_prefill(subj, prompt);
+            run_prefill(ref, prompt);
+            std::vector<uint32_t> draft(oracle.begin(), oracle.begin() + 15);
+            if (mid_mismatch) {
+                draft[5] = (draft[5] + 1u) % static_cast<uint32_t>(vf::vocabulary);
+                if (draft[5] == eos_token) draft[5] = (draft[5] + 1u) % static_cast<uint32_t>(vf::vocabulary);
+            }
+            subj.flash_dflash2->pending_draft = draft;
+            subj.flash_dflash2->pending_position = prompt_len;
+            subj.flash_dflash2->pending_from_copy = true;
+            std::vector<uint32_t> committed;
+            vf::verify_flash_dflash2_step(subj, known_anchor, prompt_len, 16, committed);
+            const size_t expected_count = mid_mismatch ? 6u : 16u;
+            CHECK(committed.size() == expected_count,
+                  "16-row copy (mid_mismatch=%d) expected %zu commits, got %zu",
+                  int(mid_mismatch), expected_count, committed.size());
+            uint32_t rtok = known_anchor;
+            for (size_t i = 0; i < committed.size(); ++i) {
+                rtok = run_plain(ref, rtok, prompt_len + static_cast<int>(i));
+                CHECK(committed[i] == rtok,
+                      "16-row copy (mid_mismatch=%d) token %zu mismatch", int(mid_mismatch), i);
+            }
+            check_trunk_state(subj, ref);
+        }
+
+        // 4. width==1 verify_flash_dflash2_lanes must cap budget to 8 (no silent truncation or KV desync).
+        {
+            vf::Session subj(model, 256);
+            vf::Session ref(model, 256);
+            subj.attach_flash_dflash2(dflash);
+            run_prefill(subj, prompt);
+            run_prefill(ref, prompt);
+            subj.flash_dflash2->pending_draft.assign(oracle.begin(), oracle.begin() + 15);
+            subj.flash_dflash2->pending_position = prompt_len;
+            subj.flash_dflash2->pending_from_copy = true;
+            vf::DFlash2BatchLane lane{&subj, known_anchor, prompt_len, 16u, {}};
+            vf::DFlash2BatchStep step{};
+            char err[256]{};
+            CHECK(vf_text_dflash2_verify_flash_batch(
+                      &lane, 1, vf::precision::exact, &step, err, sizeof(err)) == 0,
+                  "W=1 lanes batch failed: %s", err);
+            CHECK(!step.nonfinite && step.count == 8u,
+                  "W=1 lanes batch must cap to 8 commits, got %u", step.count);
+            uint32_t rtok = known_anchor;
+            for (uint32_t i = 0; i < step.count; ++i) {
+                rtok = run_plain(ref, rtok, prompt_len + static_cast<int>(i));
+                CHECK(step.tokens[i] == rtok, "W=1 lanes token %u mismatch", i);
+            }
+            check_trunk_state(subj, ref);
+        }
+    }
+
+    // 5. W=2/3/4 x R=8 (16/24/32 rows) batch_trunk end-to-end 0-bit parity:
+    //    greedy, sampled, mid-block rollback, and non-finite isolation.
+    {
+        const int prompt_len = 8;
+        for (int W : {2, 3, 4}) {
+            for (bool sampled : {false, true}) {
+                std::vector<std::unique_ptr<vf::Session>> bat_s, ref_s;
+                std::vector<uint32_t> curs(static_cast<size_t>(W));
+                std::vector<vf::sampling::Params> sps(static_cast<size_t>(W));
+                for (int w = 0; w < W; ++w) {
+                    const auto prompt = make_prompt(prompt_len, static_cast<uint32_t>(9500 + W * 20 + w));
+                    bat_s.push_back(std::make_unique<vf::Session>(model, 128));
+                    ref_s.push_back(std::make_unique<vf::Session>(model, 128));
+                    bat_s.back()->attach_flash_dflash2(dflash);
+                    curs[static_cast<size_t>(w)] = run_prefill(*bat_s.back(), prompt);
+                    const uint32_t rseed = run_prefill(*ref_s.back(), prompt);
+                    CHECK(curs[static_cast<size_t>(w)] == rseed, "seed mismatch W=%d w=%d", W, w);
+                    if (sampled) {
+                        sps[static_cast<size_t>(w)].temperature = 0.7f;
+                        sps[static_cast<size_t>(w)].top_k = 16;
+                        sps[static_cast<size_t>(w)].seed = static_cast<uint64_t>(100 + w);
+                        sps[static_cast<size_t>(w)].abs_pos = static_cast<uint64_t>(prompt_len + 1);
+                    }
+                    // Precompute 7 oracle tokens for lane 0 (full accept) and force a rollback on lane 1.
+                    vf::Session probe(model, 128);
+                    uint32_t pcur = run_prefill(probe, prompt);
+                    std::vector<uint32_t> draft(7);
+                    for (int t = 0; t < 7; ++t) {
+                        auto tsp = sps[static_cast<size_t>(w)];
+                        tsp.abs_pos = static_cast<uint64_t>(prompt_len + t + 1);
+                        pcur = run_plain(probe, pcur, prompt_len + t, tsp);
+                        draft[static_cast<size_t>(t)] = pcur;
+                    }
+                    if (w == 1) {
+                        draft[2] = (draft[2] + 1u) % static_cast<uint32_t>(vf::vocabulary);
+                    }
+                    bat_s.back()->flash_dflash2->pending_draft = std::move(draft);
+                    bat_s.back()->flash_dflash2->pending_position = prompt_len;
+                    bat_s.back()->flash_dflash2->pending_from_copy = false;
+                }
+                std::vector<vf::DFlash2BatchLane> blanes;
+                for (int w = 0; w < W; ++w) {
+                    blanes.push_back({bat_s[static_cast<size_t>(w)].get(), curs[static_cast<size_t>(w)],
+                                      prompt_len, 8u, sps[static_cast<size_t>(w)]});
+                }
+                std::vector<vf::DFlash2BatchStep> bsteps(static_cast<size_t>(W));
+                char err[256]{};
+                const uint64_t readouts_before = vf::verify_device_readouts;
+                CHECK(vf_text_dflash2_verify_flash_batch(
+                          blanes.data(), blanes.size(), vf::precision::exact,
+                          bsteps.data(), err, sizeof(err)) == 0,
+                      "batch_trunk W=%d sampled=%d failed: %s", W, int(sampled), err);
+                CHECK(vf::verify_device_readouts == readouts_before + 1,
+                      "W=%d x R=8 must use single batch_trunk dispatch (delta=%llu)", W,
+                      static_cast<unsigned long long>(vf::verify_device_readouts - readouts_before));
+                CHECK(bsteps[0].count == 8u && bsteps[1].count == 3u,
+                      "W=%d sampled=%d expected lane0=8 lane1=3, got %u and %u",
+                      W, int(sampled), bsteps[0].count, bsteps[1].count);
+                for (int w = 0; w < W; ++w) {
+                    uint32_t rtok = curs[static_cast<size_t>(w)];
+                    for (uint32_t t = 0; t < bsteps[static_cast<size_t>(w)].count; ++t) {
+                        auto tsp = sps[static_cast<size_t>(w)];
+                        tsp.abs_pos = static_cast<uint64_t>(prompt_len + static_cast<int>(t) + 1);
+                        rtok = run_plain(*ref_s[static_cast<size_t>(w)], rtok,
+                                         prompt_len + static_cast<int>(t), tsp);
+                        CHECK(bsteps[static_cast<size_t>(w)].tokens[t] == rtok,
+                              "batch_trunk W=%d sampled=%d lane=%d tok=%u mismatch",
+                              W, int(sampled), w, t);
+                    }
+                    check_trunk_state(*bat_s[static_cast<size_t>(w)], *ref_s[static_cast<size_t>(w)]);
+                }
+            }
+        }
+
+        // Non-finite isolation at W=4 x R=8 (32 rows).
+        {
+            std::vector<std::unique_ptr<vf::Session>> bat_s, ref_s;
+            std::array<uint32_t, 4> curs{};
+            for (int w = 0; w < 4; ++w) {
+                const auto prompt = make_prompt(prompt_len, static_cast<uint32_t>(9700 + w));
+                bat_s.push_back(std::make_unique<vf::Session>(model, 128));
+                ref_s.push_back(std::make_unique<vf::Session>(model, 128));
+                bat_s.back()->attach_flash_dflash2(dflash);
+                curs[static_cast<size_t>(w)] = run_prefill(*bat_s.back(), prompt);
+                run_prefill(*ref_s.back(), prompt);
+                CHECK(vf::propose_flash_dflash2(*bat_s.back(), curs[static_cast<size_t>(w)], prompt_len),
+                      "non-finite 32-row propose failed");
+            }
+            bat_s[2]->layers[0].attention.recurrent = mx::full(
+                bat_s[2]->layers[0].attention.recurrent->shape(),
+                std::numeric_limits<float>::quiet_NaN(),
+                bat_s[2]->layers[0].attention.recurrent->dtype());
+            mx::eval(*bat_s[2]->layers[0].attention.recurrent);
+            std::array<vf::DFlash2BatchLane, 4> blanes{{
+                {bat_s[0].get(), curs[0], prompt_len, 8u, {}},
+                {bat_s[1].get(), curs[1], prompt_len, 8u, {}},
+                {bat_s[2].get(), curs[2], prompt_len, 8u, {}},
+                {bat_s[3].get(), curs[3], prompt_len, 8u, {}},
+            }};
+            std::array<vf::DFlash2BatchStep, 4> bsteps{};
+            char err[256]{};
+            const uint64_t readouts_before = vf::verify_device_readouts;
+            CHECK(vf_text_dflash2_verify_flash_batch(
+                      blanes.data(), 4, vf::precision::exact, bsteps.data(), err, sizeof(err)) == 0,
+                  "W=4 x R=8 non-finite isolation failed: %s", err);
+            CHECK(vf::verify_device_readouts == readouts_before + 1,
+                  "W=4 x R=8 non-finite isolation must use single batch_trunk dispatch");
+            CHECK(bsteps[2].nonfinite && bsteps[2].count == 0 && !bat_s[2]->flash_dflash2->valid,
+                  "poisoned lane 2 must report nonfinite");
+            for (int w : {0, 1, 3}) {
+                CHECK(!bsteps[static_cast<size_t>(w)].nonfinite && bsteps[static_cast<size_t>(w)].count >= 1,
+                      "clean lane %d must succeed alongside poisoned lane 2", w);
+                uint32_t rtok = curs[static_cast<size_t>(w)];
+                for (uint32_t t = 0; t < bsteps[static_cast<size_t>(w)].count; ++t) {
+                    rtok = run_plain(*ref_s[static_cast<size_t>(w)], rtok,
+                                     prompt_len + static_cast<int>(t));
+                    CHECK(bsteps[static_cast<size_t>(w)].tokens[t] == rtok,
+                          "clean lane %d tok %u contaminated", w, t);
+                }
+                check_trunk_state(*bat_s[static_cast<size_t>(w)], *ref_s[static_cast<size_t>(w)]);
+            }
+        }
+    }
+
+    // 6. W=4 short-copy isolation:
+    //    (a) Short copy (< 8 rows) falls back to DFlash2 keeping uniform 8 rows -> 32-row batch_trunk.
+    //    (b) Long copy (15 tokens available) clamps to 7 drafts (8 rows) -> 32-row batch_trunk.
+    for (bool short_copy : {true, false}) {
+        std::vector<std::unique_ptr<vf::Session>> ss;
+        std::array<uint32_t, 4> curs{};
+        std::array<int32_t, 4> poss{};
+        for (int w = 0; w < 4; ++w) {
+            const auto prompt = make_prompt(8, static_cast<uint32_t>(9800 + (short_copy ? 0 : 10) + w));
+            ss.push_back(std::make_unique<vf::Session>(model, 256));
+            ss.back()->attach_flash_dflash2(dflash);
+            curs[static_cast<size_t>(w)] = run_prefill(*ss.back(), prompt);
+            poss[static_cast<size_t>(w)] = 8;
+            CHECK(vf::propose_flash_dflash2(*ss.back(), curs[static_cast<size_t>(w)], 8),
+                  "W=4 copy isolation initial propose failed");
+        }
+        // Compute what lane 0 will commit on step 1 (using a 1-token mismatch so count == 1).
+        vf::Session probe(model, 256);
+        const auto p0 = make_prompt(8, static_cast<uint32_t>(9800 + (short_copy ? 0 : 10)));
+        const uint32_t p0_seed = run_prefill(probe, p0);
+        const uint32_t next_anchor0 = run_plain(probe, p0_seed, 8);
+        // Force mismatch on draft[0] so lane 0 commits exactly 1 token (next_anchor0 at next_pos = 9).
+        ss[0]->flash_dflash2->pending_draft[0] = (next_anchor0 + 1u) % static_cast<uint32_t>(vf::vocabulary);
+        // Construct lane 0's history_copy so that after appending {p0_seed} (length becomes next_pos=9),
+        // querying next_anchor0 at position 9 finds either a 3-token match (followed by eos) or a 15-token match.
+        std::vector<uint32_t> span(24);
+        for (size_t i = 0; i < span.size(); ++i) span[i] = 1100u + static_cast<uint32_t>(i);
+        std::vector<uint32_t> hist = span;
+        hist.push_back(next_anchor0);
+        if (short_copy) {
+            ss[0]->stop_ids.push_back(eos_token);
+            hist.insert(hist.end(), {401u, 402u, 403u, eos_token});
+        } else {
+            for (uint32_t k = 0; k < 15; ++k) hist.push_back(500u + k);
+        }
+        hist.insert(hist.end(), span.begin(), span.end());
+        // `restore` sets base_ = position - kept.size(); next append adds 1 token (p0_seed)
+        // which should be the last token of `span`, so pop the last element of `span` and let `p0_seed` be it!
+        hist.pop_back();
+        // Make sure the first occurrence also ends with p0_seed at the end of `span`.
+        hist[23] = p0_seed;
+        ss[0]->history_copy->restore(hist, 8);
+
+        std::array<vf::DFlash2BatchLane, 4> blanes1{{
+            {ss[0].get(), curs[0], 8, 16u, {}},
+            {ss[1].get(), curs[1], 8, 16u, {}},
+            {ss[2].get(), curs[2], 8, 16u, {}},
+            {ss[3].get(), curs[3], 8, 16u, {}},
+        }};
+        std::array<vf::DFlash2BatchStep, 4> bsteps1{};
+        char err[256]{};
+        CHECK(vf_text_dflash2_verify_flash_batch(
+                  blanes1.data(), 4, vf::precision::exact, bsteps1.data(), err, sizeof(err)) == 0,
+              "W=4 copy isolation step 1 (short_copy=%d) failed: %s", int(short_copy), err);
+        CHECK(bsteps1[0].count == 1u && bsteps1[0].tokens[0] == next_anchor0,
+              "W=4 copy isolation step 1 lane 0 commit mismatch");
+        if (short_copy) {
+            CHECK(!ss[0]->flash_dflash2->pending_from_copy &&
+                  ss[0]->flash_dflash2->pending_draft.size() == 7u,
+                  "short-copy fallback must yield to 7-draft DFlash2 (from_copy=%d size=%zu stopped=%d armed=%d)",
+                  int(ss[0]->flash_dflash2->pending_from_copy),
+                  ss[0]->flash_dflash2->pending_draft.size(),
+                  int(bsteps1[0].stopped), int(bsteps1[0].next_armed));
+        } else {
+            CHECK(ss[0]->flash_dflash2->pending_from_copy &&
+                  ss[0]->flash_dflash2->pending_draft.size() == 7u,
+                  "W=4 long copy must clamp to 7 drafts (8 rows) (from_copy=%d size=%zu stopped=%d armed=%d)",
+                  int(ss[0]->flash_dflash2->pending_from_copy),
+                  ss[0]->flash_dflash2->pending_draft.size(),
+                  int(bsteps1[0].stopped), int(bsteps1[0].next_armed));
+        }
+        // Step 2 must hit single 32-row batch_trunk dispatch!
+        std::array<vf::DFlash2BatchLane, 4> blanes2{};
+        for (size_t w = 0; w < 4; ++w) {
+            const uint32_t c = bsteps1[w].count;
+            blanes2[w] = {ss[w].get(), bsteps1[w].tokens[c - 1], 8 + static_cast<int32_t>(c), 16u, {}};
+        }
+        std::array<vf::DFlash2BatchStep, 4> bsteps2{};
+        const uint64_t readouts_before = vf::verify_device_readouts;
+        CHECK(vf_text_dflash2_verify_flash_batch(
+                  blanes2.data(), 4, vf::precision::exact, bsteps2.data(), err, sizeof(err)) == 0,
+              "W=4 copy isolation step 2 (short_copy=%d) failed: %s", int(short_copy), err);
+        CHECK(vf::verify_device_readouts == readouts_before + 1,
+              "W=4 copy isolation step 2 (short_copy=%d) must hit single 32-row batch_trunk dispatch", int(short_copy));
+    }
+
+    // 7. Legacy C caller with 8-slot output buffer (remaining_budget=16, out_capacity=8)
+    //    must clamp before committing (no post-commit error, no buffer overflow, resumable).
+    {
+        const std::array<int32_t, 7> cont{301, 302, 303, 304, 305, 306, 307};
+        const auto prompt = repeated_history(cont);
+        const int prompt_len = static_cast<int>(prompt.size());
+        constexpr uint32_t known_anchor = 301u;
+
+        vf::Session oracle_sess(model, 256);
+        run_prefill(oracle_sess, prompt);
+        std::vector<uint32_t> oracle(16);
+        uint32_t cur = known_anchor;
+        for (int i = 0; i < 16; ++i) {
+            cur = run_plain(oracle_sess, cur, prompt_len + i);
+            oracle[static_cast<size_t>(i)] = cur;
+        }
+
+        vf::Session subj(model, 256);
+        vf::Session ref(model, 256);
+        subj.attach_flash_dflash2(dflash);
+        run_prefill(subj, prompt);
+        run_prefill(ref, prompt);
+        subj.flash_dflash2->pending_draft.assign(oracle.begin(), oracle.begin() + 15);
+        subj.flash_dflash2->pending_position = prompt_len;
+        subj.flash_dflash2->pending_from_copy = true;
+
+        vf::sampling::Params sp{};
+        char err[256]{};
+        size_t out_count = 0;
+        bool next_armed = false;
+        bool stopped = false;
+
+        // out_capacity == 0 must fail before any state change.
+        std::array<uint32_t, 16> out_buf{};
+        out_buf.fill(0xDEADBEEFu);
+        CHECK(vf_text_session_dflash2_verify_step(
+                  &subj, known_anchor, prompt_len, 16u, vf::precision::exact, &sp,
+                  out_buf.data(), 0, &out_count, &next_armed, &stopped, err, sizeof(err)) != 0,
+              "out_capacity=0 must be rejected before committing");
+        check_trunk_state(subj, ref);
+
+        // remaining_budget=16 with out_capacity=8 must succeed, commit <=8, and not touch canary slots.
+        CHECK(vf_text_session_dflash2_verify_step(
+                  &subj, known_anchor, prompt_len, 16u, vf::precision::exact, &sp,
+                  out_buf.data(), 8, &out_count, &next_armed, &stopped, err, sizeof(err)) == 0,
+              "8-slot C caller with 15 copy drafts failed: %s", err);
+        CHECK(out_count == 8u, "8-slot C caller expected 8 commits, got %zu", out_count);
+        for (size_t i = 8; i < out_buf.size(); ++i) {
+            CHECK(out_buf[i] == 0xDEADBEEFu, "8-slot C caller overwrote canary at %zu", i);
+        }
+        uint32_t rtok = known_anchor;
+        for (size_t i = 0; i < out_count; ++i) {
+            rtok = run_plain(ref, rtok, prompt_len + static_cast<int>(i));
+            CHECK(out_buf[i] == rtok, "8-slot C caller token %zu mismatch", i);
+        }
+        check_trunk_state(subj, ref);
+
+        // Follow-up step must continue cleanly from prompt_len + 8.
+        std::array<uint32_t, 8> out_buf2{};
+        size_t out_count2 = 0;
+        CHECK(vf_text_session_dflash2_verify_step(
+                  &subj, out_buf[7], prompt_len + 8, 8u, vf::precision::exact, &sp,
+                  out_buf2.data(), 8, &out_count2, &next_armed, &stopped, err, sizeof(err)) == 0,
+              "8-slot C caller follow-up step failed: %s", err);
+        CHECK(out_count2 >= 1u && out_count2 <= 8u, "follow-up commit count out of range: %zu", out_count2);
+        for (size_t i = 0; i < out_count2; ++i) {
+            rtok = run_plain(ref, rtok, prompt_len + 8 + static_cast<int>(i));
+            CHECK(out_buf2[i] == rtok, "8-slot C caller follow-up token %zu mismatch", i);
+        }
+        check_trunk_state(subj, ref);
+    }
+
+    // 8. W=4 x 8 (M=32) batch_trunk exact 0-ULP logits+cache AND authorized c_verify_nax_qmv hit
+    //    plus negative tests for unauthorized plans.
+    {
+        const int prompt_len = 8;
+        std::vector<std::unique_ptr<vf::Session>> exact_s, ref_s, nax_s;
+        std::array<uint32_t, 4> curs{};
+        for (int w = 0; w < 4; ++w) {
+            const auto prompt = make_prompt(prompt_len, static_cast<uint32_t>(9900 + w));
+            exact_s.push_back(std::make_unique<vf::Session>(model, 128));
+            ref_s.push_back(std::make_unique<vf::Session>(model, 128));
+            nax_s.push_back(std::make_unique<vf::Session>(model, 128));
+            exact_s.back()->attach_flash_dflash2(dflash);
+            nax_s.back()->attach_flash_dflash2(dflash);
+            curs[static_cast<size_t>(w)] = run_prefill(*exact_s.back(), prompt);
+            CHECK(run_prefill(*ref_s.back(), prompt) == curs[static_cast<size_t>(w)], "exact/ref seed mismatch");
+            CHECK(run_prefill(*nax_s.back(), prompt) == curs[static_cast<size_t>(w)], "nax seed mismatch");
+            CHECK(vf::propose_flash_dflash2(*exact_s.back(), curs[static_cast<size_t>(w)], prompt_len),
+                  "exact 32-row propose failed");
+            nax_s.back()->flash_dflash2->pending_draft = exact_s.back()->flash_dflash2->pending_draft;
+            nax_s.back()->flash_dflash2->pending_position = prompt_len;
+            nax_s.back()->flash_dflash2->pending_from_copy = false;
+        }
+
+        // (a) Exact 32-row batch_trunk: 0-ULP post-step logits + trunk caches against plain decode,
+        //     and zero nax_verify_qmv wide_calls.
+        std::array<vf::DFlash2BatchLane, 4> exact_lanes{{
+            {exact_s[0].get(), curs[0], prompt_len, 8u, {}},
+            {exact_s[1].get(), curs[1], prompt_len, 8u, {}},
+            {exact_s[2].get(), curs[2], prompt_len, 8u, {}},
+            {exact_s[3].get(), curs[3], prompt_len, 8u, {}},
+        }};
+        std::array<vf::DFlash2BatchStep, 4> exact_steps{};
+        char err[256]{};
+        const uint64_t wide_before_exact = vf::nax_verify_qmv::wide_calls;
+        const uint64_t readouts_before_exact = vf::verify_device_readouts;
+        CHECK(vf_text_dflash2_verify_flash_batch(
+                  exact_lanes.data(), 4, vf::precision::exact, exact_steps.data(), err, sizeof(err)) == 0,
+              "exact W=4x8 batch_trunk failed: %s", err);
+        CHECK(vf::verify_device_readouts == readouts_before_exact + 1,
+              "exact W=4x8 must use single batch_trunk dispatch");
+        CHECK(vf::nax_verify_qmv::wide_calls == wide_before_exact,
+              "exact plan must not invoke nax_verify_qmv");
+        for (int w = 0; w < 4; ++w) {
+            uint32_t rtok = curs[static_cast<size_t>(w)];
+            const uint32_t cnt = exact_steps[static_cast<size_t>(w)].count;
+            CHECK(cnt >= 1u, "exact lane %d committed 0 tokens", w);
+            for (uint32_t t = 0; t < cnt; ++t) {
+                rtok = run_plain(*ref_s[static_cast<size_t>(w)], rtok, prompt_len + static_cast<int>(t));
+                CHECK(exact_steps[static_cast<size_t>(w)].tokens[t] == rtok,
+                      "exact W=4x8 lane %d token %u mismatch", w, t);
+            }
+            check_trunk_state(*exact_s[static_cast<size_t>(w)], *ref_s[static_cast<size_t>(w)]);
+            // Compare full vocabulary logits on the next decode step at strict 0-ULP!
+            const int32_t next_p = prompt_len + static_cast<int>(cnt);
+            const auto next_pos = positions(next_p, 1);
+            std::vector<float> exact_logits(static_cast<size_t>(vf::vocabulary), 0.0f);
+            std::vector<float> ref_logits(static_cast<size_t>(vf::vocabulary), 0.0f);
+            uint32_t etok = 0, ptok = 0;
+            vf::forward(*exact_s[static_cast<size_t>(w)], {&rtok, 1}, next_pos.data(),
+                        {}, exact_logits, vf::vocabulary, &etok, true);
+            vf::forward(*ref_s[static_cast<size_t>(w)], {&rtok, 1}, next_pos.data(),
+                        {}, ref_logits, vf::vocabulary, &ptok, true);
+            CHECK(etok == ptok &&
+                  std::memcmp(exact_logits.data(), ref_logits.data(),
+                              exact_logits.size() * sizeof(float)) == 0,
+                  "exact W=4x8 lane %d post-step logits differ from row-by-row reference", w);
+        }
+
+        // (b) Authorized c_verify_nax_qmv candidate plan on W=4x8 (M=32) hits nax_verify_qmv::wide_calls.
+        std::array<vf::DFlash2BatchLane, 4> nax_lanes{{
+            {nax_s[0].get(), curs[0], prompt_len, 8u, {}},
+            {nax_s[1].get(), curs[1], prompt_len, 8u, {}},
+            {nax_s[2].get(), curs[2], prompt_len, 8u, {}},
+            {nax_s[3].get(), curs[3], prompt_len, 8u, {}},
+        }};
+        std::array<vf::DFlash2BatchStep, 4> nax_steps{};
+        // Negative checks: unauthorized plans and sampled c_verify_nax_qmv must be rejected.
+        for (uint32_t bad_plan : {vf::precision::c_verify_nax_sdpa,
+                                  vf::precision::c_qwen_dflash_qmm,
+                                  vf::precision::c_flash_wide_qmv}) {
+            CHECK(vf_text_dflash2_verify_flash_batch(
+                      nax_lanes.data(), 4, bad_plan, nax_steps.data(), err, sizeof(err)) != 0,
+                  "unauthorized plan 0x%x must be rejected", bad_plan);
+        }
+        {
+            auto sampled_lanes = nax_lanes;
+            sampled_lanes[0].sample.temperature = 0.7f;
+            CHECK(vf_text_dflash2_verify_flash_batch(
+                      sampled_lanes.data(), 4, vf::precision::c_verify_nax_qmv,
+                      nax_steps.data(), err, sizeof(err)) != 0,
+                  "sampled c_verify_nax_qmv must be rejected");
+        }
+        const uint64_t wide_before_nax = vf::nax_verify_qmv::wide_calls;
+        const uint64_t readouts_before_nax = vf::verify_device_readouts;
+        CHECK(vf_text_dflash2_verify_flash_batch(
+                  nax_lanes.data(), 4, vf::precision::c_verify_nax_qmv,
+                  nax_steps.data(), err, sizeof(err)) == 0,
+              "authorized c_verify_nax_qmv W=4x8 failed: %s", err);
+        CHECK(vf::verify_device_readouts == readouts_before_nax + 1,
+              "c_verify_nax_qmv W=4x8 must use single batch_trunk dispatch");
+        if (vf::nax_verify_qmv::available()) {
+            CHECK(vf::nax_verify_qmv::wide_calls > wide_before_nax,
+                  "c_verify_nax_qmv W=4x8 must hit nax_verify_qmv::wide_calls on NAX GPU");
+        }
+        for (int w = 0; w < 4; ++w) {
+            CHECK(!nax_steps[static_cast<size_t>(w)].nonfinite &&
+                  nax_steps[static_cast<size_t>(w)].count >= 1u,
+                  "c_verify_nax_qmv W=4x8 lane %d failed", w);
+        }
+    }
+
+    // 9. W=2 near draft context limit (4 positions left, block=8, 3-token short copy):
+    //    must preserve the 3 copy drafts and next_armed==true instead of dropping them.
+    {
+        // Build a synthetic draft model with small max_position_embeddings so next_pos + 8 > max_pos.
+        constexpr int small_max_pos = 14;
+        auto small_cfg = make_synthetic_dflash2_config(
+            qwen4_geo.hidden, 2, 8, 2048, vf::vocabulary, {0, 1, 2});
+        small_cfg.max_position_embeddings = small_max_pos;
+        auto small_dflash = std::make_shared<DFlash2Model>(
+            DFlash2Model::load(small_cfg, make_synthetic_dflash2_tensors(small_cfg, 9250), DraftQuant::Q4));
+        model.dflash2_model = small_dflash;
+
+        const int prompt_len = 8;
+        std::vector<std::unique_ptr<vf::Session>> ss;
+        std::array<uint32_t, 2> curs{};
+        for (int w = 0; w < 2; ++w) {
+            const auto prompt = make_prompt(prompt_len, static_cast<uint32_t>(9950 + w));
+            ss.push_back(std::make_unique<vf::Session>(model, 128));
+            ss.back()->attach_flash_dflash2(small_dflash);
+            curs[static_cast<size_t>(w)] = run_prefill(*ss.back(), prompt);
+            // Set 1-draft pending block so step verifies 2 rows per lane (W=2 x R=2).
+            ss.back()->flash_dflash2->pending_draft = {123u};
+            ss.back()->flash_dflash2->pending_position = prompt_len;
+            ss.back()->flash_dflash2->pending_from_copy = false;
+        }
+        // Compute lane 0's 2-row full accept so next_pos = 8 + 2 = 10 -> 4 positions left before 14!
+        vf::Session probe(model, 128);
+        const auto p0 = make_prompt(prompt_len, 9950);
+        const uint32_t p0_seed = run_prefill(probe, p0);
+        const uint32_t tok1 = run_plain(probe, p0_seed, 8);
+        const uint32_t tok2 = run_plain(probe, tok1, 9);
+        ss[0]->flash_dflash2->pending_draft = {tok1};
+        ss[0]->stop_ids.push_back(eos_token);
+        // Build history_copy so that after appending {p0_seed, tok1} (pos becomes 10),
+        // querying tok2 at pos=10 yields exactly 3 copy tokens {401, 402, 403} (stopped by eos).
+        std::vector<uint32_t> span(24);
+        for (size_t i = 0; i < span.size(); ++i) span[i] = 1200u + static_cast<uint32_t>(i);
+        span[22] = p0_seed;
+        span[23] = tok1;
+        std::vector<uint32_t> hist = span;
+        hist.push_back(tok2);
+        hist.insert(hist.end(), {401u, 402u, 403u, eos_token});
+        hist.insert(hist.end(), span.begin(), span.end() - 2);
+        ss[0]->history_copy->restore(hist, prompt_len);
+
+        std::array<vf::DFlash2BatchLane, 2> blanes{{
+            {ss[0].get(), curs[0], prompt_len, 6u, {}},
+            {ss[1].get(), curs[1], prompt_len, 6u, {}},
+        }};
+        std::array<vf::DFlash2BatchStep, 2> bsteps{};
+        char err[256]{};
+        CHECK(vf_text_dflash2_verify_flash_batch(
+                  blanes.data(), 2, vf::precision::exact, bsteps.data(), err, sizeof(err)) == 0,
+              "W=2 near-context-end short copy failed: %s", err);
+        CHECK(bsteps[0].count == 2u && bsteps[0].tokens[1] == tok2,
+              "W=2 near-context-end lane 0 commit mismatch");
+        CHECK(bsteps[0].next_armed &&
+              ss[0]->flash_dflash2->pending_from_copy &&
+              ss[0]->flash_dflash2->pending_draft == std::vector<uint32_t>({401u, 402u, 403u}),
+              "W=2 near-context-end must preserve 3-token short copy draft (armed=%d from_copy=%d size=%zu)",
+              int(bsteps[0].next_armed), int(ss[0]->flash_dflash2->pending_from_copy),
+              ss[0]->flash_dflash2->pending_draft.size());
+    }
+
+    // 10. Real model NAX QMV capability probe on Flash/Qwen4 (qualified vs CPU vs non-quantized vs no draft).
+    {
+        model.dflash2_model = dflash;
+        CHECK(vf_text_model_has_qwen27_dflash2_nax_qmv(&model) == vf::nax_verify_qmv::available(),
+              "qualified Flash/Qwen4 + Q4 DFlash2 must match nax_verify_qmv::available()");
+        {
+            struct DeviceRestore {
+                mx::Device prev = mx::default_device();
+                ~DeviceRestore() { mx::set_default_device(prev); }
+            } dev_guard;
+            mx::set_default_device(mx::Device::cpu);
+            CHECK(!vf_text_model_has_qwen27_dflash2_nax_qmv(&model),
+                  "CPU device must report false for NAX QMV capability");
+        }
+        model.dflash2_model.reset();
+        CHECK(!vf_text_model_has_qwen27_dflash2_nax_qmv(&model),
+              "model without external DFlash2 must report false for NAX QMV capability");
+        // Model without any affine quantized projections must report false.
+        vf::Model dense_only(false, false);
+        dense_only.dflash2_model = dflash;
+        dense_only.layers.push_back({"model.layers.0", true, false});
+        CHECK(!vf_text_model_has_qwen27_dflash2_nax_qmv(&dense_only),
+              "non-quantized Flash/Qwen4 model must report false for NAX QMV capability");
+        // Split linear-attention layout with only in_proj_qkv affine Q4 (rest BF16) must admit NAX QMV.
+        vf::Model split_linear_qkv(false, false);
+        split_linear_qkv.dflash2_model = dflash;
+        split_linear_qkv.layers.push_back({"model.layers.0", true, false});
+        affine(split_linear_qkv.weights, "model.layers.0.linear_attn.in_proj_qkv",
+               {128, 128}, 64, 4, 9991);
+        CHECK(vf_text_model_has_qwen27_dflash2_nax_qmv(&split_linear_qkv) ==
+                  vf::nax_verify_qmv::available(),
+              "split linear-attention affine Q4 in_proj_qkv must match nax_verify_qmv::available()");
+        model.dflash2_model = dflash;
+    }
+
+    // 11. Single-row fallback (max_rows=1) under explicit c_verify_nax_qmv rolls back trunk state
+    //     on NonFiniteTextLogits so an exact retry at the same position matches a clean reference at 0-ULP.
+    {
+        const int prompt_len = 8;
+        const auto prompt = make_prompt(prompt_len, 9975);
+        vf::Session subj(model, 128);
+        vf::Session ref(model, 128);
+        subj.attach_flash_dflash2(dflash);
+        const uint32_t seed = run_prefill(subj, prompt);
+        CHECK(run_prefill(ref, prompt) == seed, "single-row rollback seed mismatch");
+        CHECK(vf::propose_flash_dflash2(subj, seed, prompt_len), "single-row rollback propose failed");
+
+        // Temporarily poison lm_head scales with NaN so forward() mutates trunk caches and then throws NonFiniteTextLogits.
+        const std::string scales_key = std::string(vf::head_name) + ".scales";
+        const Array saved_scales = model.weights.get(scales_key);
+        struct ScalesRestore {
+            vf::Weights& w;
+            std::string key;
+            Array saved;
+            ~ScalesRestore() { w.tensors.insert_or_assign(key, saved); }
+        } scales_guard{model.weights, scales_key, saved_scales};
+        Array poisoned = mx::full(saved_scales.shape(),
+                                  std::numeric_limits<float>::quiet_NaN(),
+                                  saved_scales.dtype());
+        mx::eval(poisoned);
+        model.weights.tensors.insert_or_assign(scales_key, poisoned);
+
+        vf::sampling::Params sp{};
+        std::array<uint32_t, 16> out_buf{};
+        size_t out_count = 0;
+        bool next_armed = false;
+        bool stopped = false;
+        char err[256]{};
+        CHECK(vf_text_session_dflash2_verify_step(
+                  &subj, seed, prompt_len, 1u, vf::precision::c_verify_nax_qmv, &sp,
+                  out_buf.data(), out_buf.size(), &out_count, &next_armed, &stopped, err, sizeof(err)) != 0,
+              "poisoned max_rows=1 QMV call must fail with non-finite text logits");
+        // Trunk state must be rolled back to exact pre-step state before restoring weights.
+        check_trunk_state(subj, ref);
+
+        // Restore clean weights and retry at the exact same position with Plan::EXACT.
+        model.weights.tensors.insert_or_assign(scales_key, saved_scales);
+        CHECK(vf_text_session_dflash2_verify_step(
+                  &subj, seed, prompt_len, 1u, vf::precision::exact, &sp,
+                  out_buf.data(), out_buf.size(), &out_count, &next_armed, &stopped, err, sizeof(err)) == 0,
+              "exact retry after single-row QMV rollback failed: %s", err);
+        CHECK(out_count == 1u, "exact retry with max_rows=1 expected 1 commit, got %zu", out_count);
+        const uint32_t expected_tok = run_plain(ref, seed, prompt_len);
+        CHECK(out_buf[0] == expected_tok, "exact retry token mismatch after single-row QMV rollback");
+        check_trunk_state(subj, ref);
+
+        // Verify next-step full logits match the clean reference session at strict 0-ULP.
+        const auto next_pos = positions(prompt_len + 1, 1);
+        std::vector<float> subj_logits(static_cast<size_t>(vf::vocabulary), 0.0f);
+        std::vector<float> ref_logits(static_cast<size_t>(vf::vocabulary), 0.0f);
+        uint32_t stok = 0, rtok = 0;
+        vf::forward(subj, {&expected_tok, 1}, next_pos.data(), {}, subj_logits, vf::vocabulary, &stok, true);
+        vf::forward(ref, {&expected_tok, 1}, next_pos.data(), {}, ref_logits, vf::vocabulary, &rtok, true);
+        CHECK(stok == rtok &&
+              std::memcmp(subj_logits.data(), ref_logits.data(),
+                          subj_logits.size() * sizeof(float)) == 0,
+              "post-retry logits differ from clean reference after single-row QMV rollback");
+    }
+
+    // 12. Constrained grammar entry rejects c_verify_nax_qmv and accepts exact.
+    {
+        const int prompt_len = 8;
+        const auto prompt = make_prompt(prompt_len, 9985);
+        vf::Session subj(model, 128);
+        vf::Session ref(model, 128);
+        subj.attach_flash_dflash2(dflash);
+        const uint32_t seed = run_prefill(subj, prompt);
+        CHECK(run_prefill(ref, prompt) == seed, "constrained QMV guard seed mismatch");
+        CHECK(vf::propose_flash_dflash2(subj, seed, prompt_len), "constrained QMV guard propose failed");
+
+        auto accept_all = [](void*, int, uint32_t) -> bool { return true; };
+        auto fill_all = [](void*, int, uint32_t* words, size_t count) -> bool {
+            std::fill_n(words, count, ~uint32_t{0});
+            return true;
+        };
+        int dummy_ctx = 0;
+        vf::GreedyGrammarOracle oracle{&dummy_ctx, accept_all, fill_all, accept_all};
+        vf::sampling::Params sp{};
+        std::array<uint32_t, 16> out_buf{};
+        size_t out_count = 0;
+        bool next_armed = false;
+        bool stopped = false;
+        char err[256]{};
+        CHECK(vf_text_session_dflash2_verify_step_constrained(
+                  &subj, seed, prompt_len, 8u, vf::precision::c_verify_nax_qmv, &sp, &oracle,
+                  out_buf.data(), out_buf.size(), &out_count, &next_armed, &stopped, err, sizeof(err)) != 0,
+              "constrained DFlash2 verify must reject c_verify_nax_qmv");
+        check_trunk_state(subj, ref);
+
+        CHECK(vf_text_session_dflash2_verify_step_constrained(
+                  &subj, seed, prompt_len, 8u, vf::precision::exact, &sp, &oracle,
+                  out_buf.data(), out_buf.size(), &out_count, &next_armed, &stopped, err, sizeof(err)) == 0,
+              "constrained DFlash2 verify with exact plan failed: %s", err);
+        CHECK(out_count >= 1u, "constrained exact verify emitted 0 tokens");
+        uint32_t rtok = seed;
+        for (size_t i = 0; i < out_count; ++i) {
+            rtok = run_plain(ref, rtok, prompt_len + static_cast<int>(i));
+            CHECK(out_buf[i] == rtok, "constrained exact verify token %zu mismatch", i);
+        }
+        check_trunk_state(subj, ref);
+    }
+
+    model.dflash2_model.reset();
+    std::cout << "[PASS] test_dflash2_batch_trunk_32row_and_16row_copy\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3277,6 +4100,7 @@ int main() {
         test_qwen4_dflash2_history_copy(shared_model, dflash_model);
         test_flash_dflash2_batch_driver_offset4_nan_and_rollback(shared_model, dflash_model);
         test_flash_dflash2_lanes_e2e_parity_w1_to_w4(shared_model, dflash_model);
+        test_dflash2_batch_trunk_32row_and_16row_copy(shared_model, dflash_model);
         test_dflash2_nocache_load_and_guards(handle);
         test_dflash2_c_ffi_smoke(handle);
 

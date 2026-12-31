@@ -1020,6 +1020,28 @@ int check_heavy_expert_first_and_m8_gate() {
     return fixture::failures != 0;
 }
 
+int check_router_logits_wide_rows() {
+    for (const auto [hidden, experts] : std::array<std::pair<int, int>, 2>{{{2048, 256}, {2560, 512}}}) {
+        const auto w = fixture::normal({experts, hidden}, 7100 + hidden, 0.25f);
+        const auto wt = mx::transpose(w);
+        for (const int rows : {16, 32}) {
+            const auto x = fixture::normal({rows, hidden}, 7200 + hidden + rows, 0.25f);
+            const auto calls_before = moe::router_gemv_calls;
+            const auto got = moe::router_logits(x, w);
+            const auto expected = mx::squeeze(
+                mx::matmul(mx::expand_dims(x, 1), mx::expand_dims(wt, 0)), 1);
+            mx::eval(got, expected);
+            CHECK(moe::router_gemv_calls == calls_before,
+                  "router_logits(rows=%d) must not modify 0..8 router_gemv_calls", rows);
+            CHECK(comparison(got, expected) == 0,
+                  "router_logits(hidden=%d, experts=%d, rows=%d) must match matmul bitwise",
+                  hidden, experts, rows);
+        }
+    }
+    std::cout << "router_logits wide rows (16/32) failures: " << fixture::failures << '\n';
+    return fixture::failures != 0;
+}
+
 int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::cpu);
     check_alias();
@@ -1036,8 +1058,10 @@ int main(int argc, char** argv) {
         check_added_union_dispatch(true);
         const int unsorted_combine = check_unsorted_combine();
         const int heavy_first = check_heavy_expert_first_and_m8_gate();
+        const int wide_router = check_router_logits_wide_rows();
         return check_dense_shared_selector() || q8 || variable || minimum || low_bit ||
-               union_moe || union_dispatch || unsorted_combine || heavy_first || fixture::failures;
+               union_moe || union_dispatch || unsorted_combine || heavy_first || wide_router ||
+               fixture::failures;
     }
     check_added_union_dispatch(false);
     return fixture::failures != 0;

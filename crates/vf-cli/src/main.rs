@@ -3165,8 +3165,13 @@ fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
     for plan in [Plan::C_VERIFY_NAX_QMV, combined] {
         assert_eq!(normalize(plan, Qwen27, true, false), Ok(plan));
         assert!(normalize(plan, Qwen27, true, true).is_err());
-        assert!(normalize(plan, FlashNext, true, false).is_err());
     }
+    assert_eq!(normalize(Plan::C_VERIFY_NAX_QMV, FlashNext, true, false), Ok(Plan::C_VERIFY_NAX_QMV));
+    assert_eq!(normalize(Plan::C_VERIFY_NAX_QMV, Qwen4Moe35B, true, false), Ok(Plan::C_VERIFY_NAX_QMV));
+    assert!(normalize(Plan::C_VERIFY_NAX_QMV, FlashNext, true, true).is_err());
+    assert!(normalize(Plan::C_VERIFY_NAX_QMV, Qwen4Moe35B, true, true).is_err());
+    assert!(normalize(combined, FlashNext, true, false).is_err());
+    assert!(normalize(combined, Qwen4Moe35B, true, false).is_err());
     if precision::candidate_plan_override() == Ok(None) {
         let resolved = precision::try_resolve_for_draft(PrecisionMode::Auto, Qwen27, 8192, 1, true).unwrap();
         assert_eq!(resolved, Plan::DFLASH2_NAX_VERIFY);
@@ -3474,7 +3479,7 @@ mod prompt_decoder_tests {
         ] {
             let mut session = FakePromptSession::new(Plan::C_VERIFY_NAX_SDPA);
             let mut decoder = Decoder::new(MtpMode::Off, true, SamplingSpec::default());
-            let mut tokens = [0; vesperforge::text::MTP_VERIFY_ROWS];
+            let mut tokens = [0; vesperforge::text::DFLASH2_SINGLE_VERIFY_ROWS];
             tokens[..2].copy_from_slice(&[11, 12]);
             session.dflash_steps.push_back(Err(error));
             session.dflash_steps.push_back(Ok((
@@ -3493,12 +3498,12 @@ mod prompt_decoder_tests {
 
     #[test]
     fn prompt_plan_retries_same_dflash_qmv_input_and_only_reports_commits() {
-        use vesperforge::text::MTP_VERIFY_ROWS;
+        use vesperforge::text::DFLASH2_SINGLE_VERIFY_ROWS;
         for plan in [Plan::C_VERIFY_NAX_QMV, Plan::DFLASH2_NAX_VERIFY] {
             for committed_before_error in [false, true] {
                 let mut session = FakePromptSession::new(plan);
                 let mut decoder = Decoder::new(MtpMode::Off, true, SamplingSpec::default());
-                let mut tokens = [0; MTP_VERIFY_ROWS];
+                let mut tokens = [0; DFLASH2_SINGLE_VERIFY_ROWS];
                 tokens[0] = 11;
                 let step = || Ok((DFlash2Step { tokens, count: 1, next_armed: false,
                     stopped: false, nonfinite: false }, true));
@@ -3521,7 +3526,7 @@ mod prompt_decoder_tests {
         let sdpa = Plan::C_VERIFY_NAX_SDPA;
         let mut session = FakePromptSession::new(sdpa);
         let mut decoder = Decoder::new(MtpMode::Off, true, SamplingSpec::default());
-        let mut tokens = [0; MTP_VERIFY_ROWS];
+        let mut tokens = [0; vesperforge::text::DFLASH2_SINGLE_VERIFY_ROWS];
         tokens[0] = 11;
         let step = || DFlash2Step { tokens, count: 1, next_armed: false, stopped: false, nonfinite: false };
         session.dflash_steps.extend([

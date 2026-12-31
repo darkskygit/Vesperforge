@@ -21,11 +21,11 @@
 
 namespace vf::flash_dflash2 {
 
-inline int clamp_even_verify_rows(int block_size, int remaining_budget) noexcept {
-    if (remaining_budget <= 1 || block_size < 2) {
+inline int clamp_even_verify_rows(int block_size, int remaining_budget, int max_rows = 8) noexcept {
+    if (remaining_budget <= 1 || block_size < 2 || max_rows < 2) {
         return 0;
     }
-    return std::min({block_size, remaining_budget, 8}) & ~1;
+    return std::min({block_size, remaining_budget, max_rows}) & ~1;
 }
 
 struct FlashDFlash2Sentinel {

@@ -1609,17 +1609,19 @@ inline RowQueries row_queries(const Weights& weights, const std::string& prefix,
 // Most trunk rows one verification step checks: the row-exact QMV, fused MoE, HC-v2 and
 // GDN multistep kernels all serve up to eight rows of one sequence.
 inline constexpr int max_verify_rows = 8;
+inline constexpr int max_single_verify_rows = 16;
+inline constexpr int max_trunk_batch_rows = 32;
 
 // The cache updates and query preparation of `rows` consecutive verify rows of one
 // sequence, before their attention.
 struct RowStage {
     AttentionCache updated;
-    std::array<std::optional<RowQueries>, max_verify_rows> prepared;
+    std::array<std::optional<RowQueries>, max_single_verify_rows> prepared;
     Array k, v, gate;
     int rows = 0;
     int past = 0;
     int q_heads = 0;
-    std::array<int, max_verify_rows> blocks{};  // Index blocks complete after each row.
+    std::array<int, max_single_verify_rows> blocks{};  // Index blocks complete after each row.
     std::optional<Array> score_bank = std::nullopt;
     std::optional<Array> batch_index_q = std::nullopt;
     std::optional<Array> q_proj = std::nullopt;
@@ -1639,8 +1641,8 @@ RowStage rows_stage(const Weights& weights, const std::string& prefix,
                     const attention_detail::IndexFirstTail* first_tail = nullptr, int packed_prior = 0) {
     using namespace attention_detail;
     const int rows = input.q.shape(0);
-    if (rows < 2 || rows > max_verify_rows || positions.shape() != mx::Shape{rows, 3}) {
-        throw std::invalid_argument("verify attention needs 2 to 8 query rows");
+    if (rows < 2 || rows > max_single_verify_rows || positions.shape() != mx::Shape{rows, 3}) {
+        throw std::invalid_argument("verify attention needs 2 to 16 query rows");
     }
     const int past = cache.kv_length;
     const int q_heads = query_heads_of(input.q);
@@ -1655,7 +1657,7 @@ RowStage rows_stage(const Weights& weights, const std::string& prefix,
     };
     const auto position = [&](int r) { return mx::slice(positions, {r, 0}, {r + 1, 3}); };
 
-    std::array<std::optional<RowQueries>, max_verify_rows> prepared;
+    std::array<std::optional<RowQueries>, max_single_verify_rows> prepared;
     std::optional<Array> batch_k;
     std::optional<Array> batch_index_q;
     const bool batch_prep = past + 1 >= pair_dense_limit + 1 && flash_qk_prep::enabled() &&
@@ -1721,7 +1723,7 @@ RowStage rows_stage(const Weights& weights, const std::string& prefix,
     }
     const int final_blocks = updated.index_keys ? index_prefix(updated).shape(0) : 0;
     const int final_bank_rows = updated.index_bank_rows;
-    std::array<int, max_verify_rows> blocks{};
+    std::array<int, max_single_verify_rows> blocks{};
     for (int r = 0; r < rows; ++r) {
         const int n = prior_tail_rows + r + 1;
         const int b = prior_blocks + n / block_size;
@@ -1787,7 +1789,7 @@ inline Array rows_finish(RowStage& stage, AttentionCache& cache) {
     auto pending = paged_append(updated, k, v, past);
     const auto appends = std::span(&pending, 1);
     std::vector<Array> outputs(rows, Array(0.0f));
-    std::array<std::optional<Array>, max_verify_rows> selected_rows;
+    std::array<std::optional<Array>, max_single_verify_rows> selected_rows;
     const auto attend_dense = [&](const Array& q, const Array& keys, const Array& values) {
         ++qsa_native::counts.dense_rows;
         const auto out = mx::fast::scaled_dot_product_attention(

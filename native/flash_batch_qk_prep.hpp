@@ -8,7 +8,7 @@
 
 namespace vf::flash_batch_qk_prep {
 
-inline constexpr int max_width = 8;
+inline constexpr int max_width = 16;
 inline thread_local std::array<uint64_t, max_width + 1> dispatches{};
 
 inline bool enabled() {

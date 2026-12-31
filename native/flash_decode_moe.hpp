@@ -572,7 +572,9 @@ inline Array dense_logits(const Array& x, const Array& w, mx::StreamOrDevice str
 }
 
 inline Array router_logits(const Array& x, const Array& w) {
-    ++router_gemv_calls.at(x.shape(0));
+    if (x.shape(0) <= 8) {
+        ++router_gemv_calls.at(x.shape(0));
+    }
     return dense_logits(x, w);
 }
 

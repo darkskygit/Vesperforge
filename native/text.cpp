@@ -256,12 +256,53 @@ struct Model {
     mutable std::once_flag dflash2_affine_nax_once;
     mutable bool dflash2_affine_nax_ready = false;
 
+    bool has_flash_dflash2_nax_projections() const {
+        if (layers.empty() || !weights.ensure_nax_verify_qmv_ready()) return false;
+        bool eligible = false;
+        const auto accepts = [&](const std::string& prefix) {
+            if (!weights.has(prefix + ".scales")) return true;
+            const auto params = weights.quant(prefix);
+            if (!nax_verify_qmv::supported_bits(params.bits) || weights.mode(prefix) != QuantMode::affine) {
+                return false;
+            }
+            const auto& weight = weights.get(prefix + ".weight");
+            const auto& scales = weights.get(prefix + ".scales");
+            eligible |= weights.has(prefix + ".biases") &&
+                nax_verify_qmv::supported_weights(weight, scales, weights.get(prefix + ".biases"),
+                                                  params.group_size, params.bits) &&
+                weights.nax_finite_affine_scales.contains(scales.id());
+            return true;
+        };
+        if (!accepts(head_name)) return false;
+        for (const auto& layer : layers) {
+            if (layer.linear) {
+                for (const char* suffix : {".linear_attn.in_proj_qkvz", ".linear_attn.in_proj_qkv",
+                                           ".linear_attn.in_proj_z", ".linear_attn.in_proj_a",
+                                           ".linear_attn.in_proj_b", ".linear_attn.out_proj"}) {
+                    if (!accepts(layer.prefix + suffix)) return false;
+                }
+            } else {
+                for (const char* suffix : {".self_attn.q_proj", ".self_attn.k_proj",
+                                           ".self_attn.v_proj", ".self_attn.o_proj"}) {
+                    if (!accepts(layer.prefix + suffix)) return false;
+                }
+            }
+            for (const char* suffix : {".mlp.shared_expert.gate_proj", ".mlp.shared_expert.up_proj",
+                                       ".mlp.shared_expert.down_proj"}) {
+                if (!accepts(layer.prefix + suffix)) return false;
+            }
+        }
+        return eligible;
+    }
+
     bool has_qwen27_dflash2_nax_qmv() const {
-        if (!dense_27b || !dflash2_model || dflash2_model->weights.fc.bits != 4 ||
+        const bool flash_family = !dense_27b && !glm && !inkling2 && !deepseek && !bailing && !ernie55;
+        if ((!dense_27b && !flash_family) || !dflash2_model || dflash2_model->weights.fc.bits != 4 ||
             dflash2_model->config.block_size < 8 || !nax_verify_qmv::available()) return false;
         std::call_once(dflash2_affine_nax_once, [this] {
-            dflash2_affine_nax_ready = Qwen27DFlash2Driver::has_affine_nax_projections(
-                weights, dflash2_qwen27_layers, head_name);
+            dflash2_affine_nax_ready = dense_27b
+                ? Qwen27DFlash2Driver::has_affine_nax_projections(weights, dflash2_qwen27_layers, head_name)
+                : has_flash_dflash2_nax_projections();
         });
         return dflash2_affine_nax_ready;
     }
@@ -1206,7 +1247,7 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
     const auto gate_prefix = prefix + ".gate";
     const auto logits = [&] {
         const bool router_gemv_width = rows == 1 ||
-            (decode && exact_lanes && rows <= 8 &&
+            (decode && exact_lanes && rows <= flash_mtp::max_trunk_batch_rows &&
              flash_decode_moe::flag("VESPERFORGE_FLASH_ROUTER_GEMV_BATCH", model.scoped_batch_defaults));
         if (router_gemv_width && decode && x.dtype() == mx::bfloat16 &&
             mx::default_device() == mx::Device::gpu &&
@@ -1224,7 +1265,7 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
     const int experts = logits.shape(-1);  // 512 or 256
     const bool router_supported = flash_decode_moe::supported_router(experts, k) &&
         logits.dtype() == mx::bfloat16 && mx::default_device() == mx::Device::gpu;
-    const bool eligible = decode && rows <= 8 && router_supported;
+    const bool eligible = decode && rows <= flash_mtp::max_trunk_batch_rows && router_supported;
     const bool prefill_select = !decode && rows >= 16 && router_supported &&
         flash_decode_moe::prefill_router_qualified(experts, k, model.normalize_top_k);
     auto [selected, scores] = [&] {
@@ -4459,7 +4500,7 @@ uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
 // VESPERFORGE_FLASH_MTP_CHECK=1 replays the committed rows as plain decodes from a
 // savepoint and fails on the first difference (gate tooling. The replayed state is kept).
 struct FlashVerifyOutput {
-    std::array<uint32_t, flash_mtp::max_verify_rows> verified{};
+    std::array<uint32_t, flash_mtp::max_single_verify_rows> verified{};
     int count = 1;
     Array head_rows{0.0f};
     bool early_ple = false;
@@ -4474,7 +4515,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
     const flash_dflash2::FlashDFlash2TapBuffer* taps = nullptr, std::vector<Array>* captured_taps = nullptr,
     flash_mtp::State* mtp_head = nullptr, const sampling::Params& sample = {},
     float* probabilities = nullptr, const GreedyGrammarOracle* grammar = nullptr) {
-    constexpr int max_rows = flash_mtp::max_verify_rows;
+    constexpr int max_rows = flash_mtp::max_single_verify_rows;
     const auto& model = session.model;
     if (model.dense_27b || model.glm || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("Flash trunk verification requires Flash-Next or Qwen4 on GPU");
@@ -4482,7 +4523,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
     const int rows = static_cast<int>(ids.size());
     // PLE gathers the rows in pairs. Copy steps keep even widths.
     if (rows < 2 || rows > max_rows || rows % 2 != 0) {
-        throw std::invalid_argument("Flash trunk verification needs 2, 4, 6 or 8 rows");
+        throw std::invalid_argument("Flash trunk verification needs an even row count in 2..16");
     }
     if (std::any_of(ids.begin(), ids.end(), [](uint32_t id) { return id >= static_cast<uint32_t>(vocabulary); })) {
         throw std::invalid_argument("MTP verification token exceeds the vocabulary");
@@ -5145,18 +5186,22 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
             valid_drafts = copied;
         }
     }
-    const int max_block = from_copy ? flash_mtp::max_verify_rows : dmodel.config.block_size;
+    const int max_block = from_copy
+        ? flash_mtp::max_single_verify_rows
+        : std::min(dmodel.config.block_size, flash_mtp::max_single_verify_rows);
     const int rows = (valid_drafts > 0)
         ? flash_dflash2::clamp_even_verify_rows(std::min(max_block, valid_drafts + 1),
-                                                remaining_budget)
+                                                remaining_budget, max_block)
         : 0;
 
     if (rows < 2) {
+        const bool rollback_nonfinite = (precision::current().effective() & dflash2_nax_verify) != 0;
+        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocabulary,
+                                                     rollback_nonfinite, grammar);
+        df.clear_pending();
         if (!sentinel_allowed) {
             ++df.stats.sentinel_disabled_steps;
         }
-        df.clear_pending();
-        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocabulary, false, grammar);
         committed_out.push_back(next_tok);
         ++df.stats.committed;
         if (session.history_copy) {
@@ -5174,7 +5219,7 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
         return;
     }
 
-    std::array<uint32_t, flash_mtp::max_verify_rows> ids{};
+    std::array<uint32_t, flash_mtp::max_single_verify_rows> ids{};
     ids[0] = tok0;
     for (int r = 1; r < rows; ++r) {
         ids[static_cast<size_t>(r)] = df.pending_draft[static_cast<size_t>(r - 1)];
@@ -5359,7 +5404,7 @@ struct FlashTrunkBatchLaneResult {
 };
 
 // Batched Flash-Next / Qwen4 trunk verification for `width` lanes of `rows_per_lane` rows
-// when `width * rows_per_lane <= flash_mtp::max_verify_rows` (2..8 total rows). Keeps every
+// when `width * rows_per_lane <= flash_mtp::max_trunk_batch_rows` (2..32 total rows). Keeps every
 // exact-lane route (`row_exact_qmv`, `flash_hc_v2`, `delta_state_rows`, `flash_decode_moe`,
 // `post_layer_hc_mean4_metal`) at 0 ULP against `verify_flash_trunk_rows`.
 std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
@@ -5372,8 +5417,9 @@ std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
     constexpr size_t max_lanes = 4;
     const size_t width = sessions.size();
     const int rows = static_cast<int>(width) * rows_per_lane;
-    if (width < 2 || width > max_lanes || rows_per_lane < 2 || rows_per_lane % 2 != 0 ||
-        rows > flash_mtp::max_verify_rows ||
+    if (width < 2 || width > max_lanes || rows_per_lane < 2 ||
+        rows_per_lane > flash_mtp::max_verify_rows || rows_per_lane % 2 != 0 ||
+        rows > flash_mtp::max_trunk_batch_rows ||
         ids.size() != static_cast<size_t>(rows) ||
         lane_positions.size() != width ||
         samples.size() != width) {
@@ -5405,7 +5451,7 @@ std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
             }
         }
     }
-    std::array<int32_t, 3 * flash_mtp::max_verify_rows> position_rows{};
+    std::array<int32_t, 3 * flash_mtp::max_trunk_batch_rows> position_rows{};
     for (size_t n = 0; n < width; ++n) {
         for (int r = 0; r < rows_per_lane; ++r) {
             const int row_idx = static_cast<int>(n) * rows_per_lane + r;
@@ -5662,7 +5708,7 @@ std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
                                              [](const sampling::Params& p) { return p.temperature > 0.0f; });
         auto readout = [&] {
             if (!any_sampled) return mtp_readout(scores, false);
-            std::array<sampling::Params, flash_mtp::max_verify_rows> params{};
+            std::array<sampling::Params, flash_mtp::max_trunk_batch_rows> params{};
             for (size_t n = 0; n < width; ++n) {
                 for (int r = 0; r < rows_per_lane; ++r) {
                     const int row_idx = static_cast<int>(n) * rows_per_lane + r;
@@ -5755,8 +5801,9 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
         out = {};
         std::vector<uint32_t> committed;
         try {
-            verify_flash_dflash2_step(sess, lane.tok0, lane.position,
-                                      static_cast<int>(lane.remaining_budget), committed, lane.sample);
+            const int budget = std::min(static_cast<int>(lane.remaining_budget),
+                                        flash_mtp::max_verify_rows);
+            verify_flash_dflash2_step(sess, lane.tok0, lane.position, budget, committed, lane.sample);
         } catch (const NonFiniteMtpLogits&) {
             if (sess.flash_dflash2) sess.flash_dflash2->invalidate();
             if (sess.history_copy) sess.history_copy->restart(0);
@@ -5812,7 +5859,9 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
                df.pending_draft[static_cast<size_t>(valid_drafts)] < vocab) {
             ++valid_drafts;
         }
-        const int max_block = from_copy ? flash_mtp::max_verify_rows : dmodel.config.block_size;
+        const int max_block = from_copy
+            ? flash_mtp::max_verify_rows
+            : std::min(dmodel.config.block_size, flash_mtp::max_verify_rows);
         const int rows = flash_dflash2::clamp_even_verify_rows(
             std::min(max_block, valid_drafts + 1), static_cast<int>(lane.remaining_budget));
         if (rows < 2) {
@@ -5852,7 +5901,7 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
     const bool uniform_rows = std::all_of(lane_rows.begin(), lane_rows.begin() + width,
                                           [&](int r) { return r == lane_rows[0]; });
     const bool batch_trunk = uniform_rows &&
-        static_cast<int>(width) * lane_rows[0] <= flash_mtp::max_verify_rows &&
+        static_cast<int>(width) * lane_rows[0] <= flash_mtp::max_trunk_batch_rows &&
         !flash_mtp_check();
 
     std::vector<FlashTrunkBatchLaneResult> trunk_results(width);
@@ -5862,7 +5911,7 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
             std::array<Session*, max_lanes> sess_ptrs{};
             std::array<int32_t, max_lanes> lane_pos{};
             std::array<sampling::Params, max_lanes> lane_samples{};
-            std::array<uint32_t, flash_mtp::max_verify_rows> flat_ids{};
+            std::array<uint32_t, flash_mtp::max_trunk_batch_rows> flat_ids{};
             for (size_t n = 0; n < width; ++n) {
                 sess_ptrs[n] = lanes[n].session;
                 lane_pos[n] = lanes[n].position;
@@ -5886,7 +5935,8 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
                         sess, {lane_ids[n].data(), static_cast<size_t>(lane_rows[n])},
                         lanes[n].position, {}, &df.tap_buffer, &trunk_results[n].captured_taps,
                         nullptr, lanes[n].sample);
-                    trunk_results[n].verified = tr.verified;
+                    std::copy_n(tr.verified.begin(), flash_mtp::max_verify_rows,
+                                trunk_results[n].verified.begin());
                     trunk_results[n].count = tr.count;
                     trunk_results[n].nonfinite = false;
                 } catch (const NonFiniteMtpLogits&) {
@@ -5941,6 +5991,7 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
                                from_copy = lane_from_copy[n],
                                rows = lane_rows[n],
                                ids = lane_ids[n],
+                               allow_draft = predicted.should_use_draft(),
                                &dmodel](int committed, uint32_t anchor,
                                         int32_t next_pos) -> std::optional<std::vector<uint32_t>> {
             if (!sess.history_copy || !copy_draft_enabled()) {
@@ -5962,7 +6013,9 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
             const int context_cap = sess.context_len > 0
                 ? std::min(sess.context_len, dmodel.config.max_position_embeddings)
                 : dmodel.config.max_position_embeddings;
-            const int limit = std::min({HistoryCopyDraft::kMaxDrafts, context_cap - next_pos - 1});
+            const int limit = std::min({HistoryCopyDraft::kMaxDrafts,
+                                        flash_mtp::max_verify_rows - 1,
+                                        context_cap - next_pos - 1});
             if (limit <= 0) {
                 return std::nullopt;
             }
@@ -5971,6 +6024,12 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
                 anchor, next_pos, limit, copied_tokens,
                 [&](uint32_t next) { return next >= static_cast<uint32_t>(vocabulary) || sess.stops(next); });
             if (copied <= 0) {
+                return std::nullopt;
+            }
+            const bool can_replace_with_dflash = allow_draft &&
+                next_pos + dmodel.config.block_size <= dmodel.config.max_position_embeddings;
+            if (can_replace_with_dflash &&
+                copied + 1 < std::min(dmodel.config.block_size, flash_mtp::max_verify_rows)) {
                 return std::nullopt;
             }
             std::vector<uint32_t> proposal(static_cast<size_t>(copied));
@@ -13041,11 +13100,21 @@ extern "C" int vf_text_session_dflash2_verify_step_constrained(
         const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
         vf::validate_dflash2_sampling(*sample, has_grammar);
         auto& session = *static_cast<vf::Session*>(handle);
+        const bool flash_family = !session.model.dense_27b && !session.model.glm &&
+            !session.model.inkling2 && !session.model.deepseek &&
+            !session.model.bailing && !session.model.ernie55;
         const bool greedy_nax = (plan & ~vf::dflash2_nax_verify) == 0 && !(sample->temperature > 0.0f);
+        const bool flash_greedy_qmv = flash_family && plan == vf::precision::c_verify_nax_qmv &&
+            !(sample->temperature > 0.0f) && !has_grammar;
+        if (has_grammar && (plan & vf::precision::c_verify_nax_qmv) != 0) {
+            throw std::invalid_argument("unsupported precision plan for constrained DFlash2 verification");
+        }
         if (plan != vf::precision::exact &&
-            (!session.model.dense_27b || (plan != vf::precision::c_qwen_dflash_qmm && !greedy_nax))) {
+            !(session.model.dense_27b && (plan == vf::precision::c_qwen_dflash_qmm || greedy_nax)) &&
+            !flash_greedy_qmv) {
             throw std::invalid_argument("unsupported precision plan for DFlash2 verification");
         }
+        const int effective_budget = static_cast<int>(std::min<size_t>(remaining_budget, out_capacity));
         vf::precision::Scope scope(vf::call_context(&session.model, plan,
                                                     vf::precision::Phase::decode, nullptr, 0));
         std::vector<uint32_t> committed;
@@ -13059,13 +13128,13 @@ extern "C" int vf_text_session_dflash2_verify_step_constrained(
             }
             session.inkling2_dflash2->verify_step(
                 *session.model.inkling2, *session.inkling2, session.history_copy,
-                tok0, position, static_cast<int>(remaining_budget), session.context_len,
+                tok0, position, effective_budget, session.context_len,
                 session.stop_ids, committed, &next_armed);
         } else if (session.model.dense_27b) {
-            vf::verify_qwen27_dflash2_step(session, tok0, position, static_cast<int>(remaining_budget),
+            vf::verify_qwen27_dflash2_step(session, tok0, position, effective_budget,
                                            committed, *sample, &next_armed, has_grammar ? grammar : nullptr);
         } else {
-            vf::verify_flash_dflash2_step(session, tok0, position, static_cast<int>(remaining_budget),
+            vf::verify_flash_dflash2_step(session, tok0, position, effective_budget,
                                           committed, *sample, has_grammar ? grammar : nullptr);
             const int32_t next_pos = position + static_cast<int32_t>(committed.size());
             next_armed = session.flash_dflash2 && session.flash_dflash2->has_pending_draft(next_pos);
@@ -13130,7 +13199,13 @@ extern "C" int vf_text_dflash2_verify_flash_batch(
             throw std::invalid_argument("invalid Flash DFlash2 batch arguments");
         }
         const auto* model = &lanes[0].session->model;
-        if (plan != vf::precision::exact) {
+        const bool flash_family = !model->dense_27b && !model->glm && !model->inkling2 &&
+            !model->deepseek && !model->bailing && !model->ernie55;
+        const bool all_greedy = std::all_of(lanes, lanes + count, [](const vf::DFlash2BatchLane& lane) {
+            return !(lane.sample.temperature > 0.0f);
+        });
+        if (plan != vf::precision::exact &&
+            !(flash_family && plan == vf::precision::c_verify_nax_qmv && all_greedy)) {
             throw std::invalid_argument("unsupported precision plan for Flash DFlash2 verification");
         }
         vf::precision::Scope scope(vf::call_context(model, plan,

@@ -215,16 +215,18 @@ impl Plan {
         }
     }
 
-    /// DFlash2 accepts exact verification and isolated Qwen27 candidates.
+    /// DFlash2 accepts exact verification, isolated Qwen27 candidates, and Flash-Next/Qwen4 NAX QMV.
     pub fn allows_dflash2(self, kind: ModelKind) -> bool {
         self.is_exact()
             || (kind == ModelKind::Qwen27
                 && matches!(self, Self::C_QWEN_DFLASH_QMM | Self::C_VERIFY_NAX_SDPA))
+            || (matches!(kind, ModelKind::FlashNext | ModelKind::Qwen4Moe35B)
+                && self == Self::C_VERIFY_NAX_QMV)
     }
 
     pub const DFLASH2_NAX_VERIFY: Self = Self::C_VERIFY_NAX_QMV.union(Self::C_VERIFY_NAX_SDPA);
 
-    /// The projection candidate accepts a single greedy Qwen27 lane.
+    /// The projection candidate accepts a single greedy Qwen27 lane or greedy Flash-Next/Qwen4 lanes.
     pub fn allows_single_dflash2(self, kind: ModelKind) -> bool {
         self.allows_dflash2(kind)
             || (kind == ModelKind::Qwen27
@@ -512,8 +514,9 @@ pub fn admit_dflash2_nax(
         return Ok(plan);
     }
     let qmv = plan.contains(Plan::C_VERIFY_NAX_QMV);
-    if explicit && qmv && (width != 1 || special || observe_margins) {
-        return Err("DFlash2 NAX projection requires one greedy unconstrained lane without margin capture".into());
+    let qmv_width_ok = width == 1 || (width >= 1 && width <= 4 && plan == Plan::C_VERIFY_NAX_QMV);
+    if explicit && qmv && (!qmv_width_ok || special || observe_margins) {
+        return Err("DFlash2 NAX projection requires greedy unconstrained lanes within supported width without margin capture".into());
     }
     if special {
         return Ok(Plan::EXACT);
@@ -524,7 +527,7 @@ pub fn admit_dflash2_nax(
         }
         return Ok(Plan::EXACT);
     }
-    if qmv && (width != 1 || observe_margins || !has_dflash_qmv()) {
+    if qmv && (!qmv_width_ok || observe_margins || !has_dflash_qmv()) {
         if explicit {
             return Err("DFlash2 NAX projection requires a Q4 draft with at least eight rows and supported affine target projections on a NAX GPU".into());
         }
@@ -978,7 +981,7 @@ mod tests {
         for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
             assert_eq!(plan.allows_mtp(kind), matches!(kind, Qwen27 | Qwen4Moe35B | FlashNext));
             assert!(Plan::EXACT.allows_mtp(kind));
-            assert!(!plan.allows_dflash2(kind));
+            assert_eq!(plan.allows_dflash2(kind), matches!(kind, Qwen4Moe35B | FlashNext));
             assert!(!(plan | Plan::C_FLASH_WIDE_QMV).allows_mtp(kind));
         }
         for conflict in [Plan::C_QWEN_WIDE_M4, Plan::C_FLASH_WIDE_QMV, Plan::W_HOT_HI4,
@@ -1040,6 +1043,40 @@ mod tests {
         assert_eq!(combined.for_active_decode_width(2, true), combined);
         assert_eq!(effective_decode_plans_with_nax_guard(&[sdpa], |_| true), [sdpa]);
         assert_eq!(effective_decode_plans_with_nax_guard(&[combined], |_| true), [sdpa]);
+    }
+
+    #[test]
+    fn flash_dflash2_nax_qmv_explicit_admission_and_guards() {
+        use ModelKind::*;
+        let qmv = Plan::C_VERIFY_NAX_QMV;
+        for kind in [FlashNext, Qwen4Moe35B] {
+            assert!(qmv.allows_dflash2(kind));
+            assert!(qmv.allows_single_dflash2(kind));
+            for bad in [
+                Plan::C_VERIFY_NAX_SDPA,
+                Plan::C_QWEN_DFLASH_QMM,
+                Plan::C_FLASH_WIDE_QMV,
+                Plan::DFLASH2_NAX_VERIFY,
+            ] {
+                assert!(!bad.allows_dflash2(kind));
+                assert!(!bad.allows_single_dflash2(kind));
+            }
+            for width in 1..=4 {
+                assert_eq!(auto_plan_for_draft(kind, 8_192, width, true), Plan::EXACT);
+            }
+        }
+        for width in 1..=4 {
+            assert_eq!(
+                admit_dflash2_nax(qmv, true, (width, false, false), || true, || false),
+                Ok(qmv)
+            );
+        }
+        assert!(admit_dflash2_nax(qmv, true, (0, false, false), || true, || false).is_err());
+        assert!(admit_dflash2_nax(qmv, true, (5, false, false), || true, || false).is_err());
+        assert!(admit_dflash2_nax(qmv, true, (4, true, false), || true, || false).is_err());
+        assert!(admit_dflash2_nax(qmv, true, (4, false, true), || true, || false).is_err());
+        assert!(admit_dflash2_nax(qmv, true, (4, false, false), || false, || false).is_err());
+        assert!(admit_dflash2_nax(Plan::DFLASH2_NAX_VERIFY, true, (2, false, false), || true, || true).is_err());
     }
 
     #[test]

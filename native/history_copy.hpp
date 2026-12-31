@@ -26,7 +26,7 @@ struct HistoryCopyStats {
 
 class HistoryCopyDraft {
 public:
-    static constexpr int kMaxDrafts = 7;
+    static constexpr int kMaxDrafts = 15;
     static constexpr size_t kConfirmedPrefix = 12;
     static constexpr size_t kStrongPrefix = 20;
 
@@ -57,9 +57,10 @@ public:
     int propose(uint32_t token, int64_t position, int limit, std::span<int32_t> out, Stops&& stops) {
         // The caller commits trunk rows before `append`, so allocate here.
         history_.prepare_append();
-        if (limit <= 0 || base_ + history_.length() != position || !window_.unanchored_prefix(1)) return 0;
+        const int capped = std::min({limit, kMaxDrafts, static_cast<int>(out.size())});
+        if (capped <= 0 || base_ + history_.length() != position || !window_.unanchored_prefix(1)) return 0;
         std::array<uint32_t, kMaxDrafts> drafts{};
-        const int count = history_.propose_unanchored(token, limit, std::span<uint32_t>(drafts),
+        const int count = history_.propose_unanchored(token, capped, std::span<uint32_t>(drafts),
                                                       std::forward<Stops>(stops), confirmed_prefix());
         std::copy_n(drafts.begin(), count, out.begin());
         return count;

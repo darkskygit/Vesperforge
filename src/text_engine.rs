@@ -3728,7 +3728,7 @@ mod tests {
                         return Err(TextError::other("non-finite text logits".into()));
                     }
                     let commits = fake.dflash2_verify_commits.unwrap_or(3).min(max_rows).min(8);
-                    let mut tokens = [0u32; 8];
+                    let mut tokens = [0u32; crate::text::DFLASH2_SINGLE_VERIFY_ROWS];
                     for token in &mut tokens[..commits] {
                         *token = fake.token(slot);
                     }
@@ -3784,7 +3784,7 @@ mod tests {
             self.calls.borrow_mut().push(Call::DFlash2VerifyConstrained(slot, max_rows));
             self.clock += Duration::from_millis(12);
             let commits = self.dflash2_verify_commits.unwrap_or(3).min(max_rows).min(8);
-            let mut tokens = [0u32; 8];
+            let mut tokens = [0u32; crate::text::DFLASH2_SINGLE_VERIFY_ROWS];
             let mut count = 0usize;
             for item in &mut tokens[..commits] {
                 let mask = constraint.mask();
