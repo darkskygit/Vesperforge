@@ -483,20 +483,42 @@ void generate(const Request& r, size_t paused_budget = paused_image_budget) {
             const bool supports_bf16_fused = supports_bf16_fused_for_config(dit_weights, dit_cfg);
             cfg.options.bf16_fused = cfg.options.bf16_fused && supports_bf16_fused;
             cfg.use_d1c = cfg.use_d1c && supports_bf16;
-            if (cfg.precast_f32 && !cfg.options.bf16_fused && !cfg.use_d1c
-                && supports_bf16) {
+            const bool precast_block_f32 = cfg.precast_f32 && !cfg.options.bf16_fused && !cfg.use_d1c
+                && supports_bf16;
+            const int pos_len = positive.shape(0);
+            const int neg_len = (r.guidance != 1.0f && negative.ndim() >= 1) ? negative.shape(0) : 0;
+            const int seq_rows = moss_dit_seq_rows(
+                h * width, pos_len, neg_len, cfg.paired && r.guidance != 1.0f && !bounded);
+            const size_t act_bytes = moss_dit_activation_bytes(seq_rows, dit_cfg);
+            std::shared_ptr<const MossDitLayerStream> dit_stream;
+            if (!online_convrot && has_streamable_moss_blocks(dit_weights, dit_cfg)) {
+                const int resident = resolve_moss_resident_layers(
+                    dit_weights, dit_cfg, precast_block_f32, act_bytes);
+                if (resident < dit_cfg.num_layers) {
+                    auto split = split_moss_streamed_layers(
+                        dit_weights, dit_cfg, resident, precast_block_f32);
+                    if (split.active()) {
+                        dit_stream = std::make_shared<MossDitLayerStream>(std::move(split));
+                    }
+                }
+            }
+            if (precast_block_f32) {
                 const auto started = Clock::now();
-                materialize_dit_weights_for_config(dit_weights, dit_cfg, cfg.timing);
+                const int limit = dit_stream ? dit_stream->resident_layers : dit_cfg.num_layers;
+                materialize_dit_weights_for_config(dit_weights, dit_cfg, cfg.timing, limit);
                 report_seconds("dit_weight_materialization", started);
             }
             model.emplace(
                 std::move(dit_weights),
+                dit_cfg,
+                std::move(dit_stream),
                 std::nullopt,
                 std::string(r.vae),
                 cfg.options,
                 cfg.precast_f32,
                 supports_bf16,
-                online_convrot);
+                online_convrot,
+                act_bytes);
             mx::clear_cache();
             if (cfg.timing) {
                 std::fprintf(stderr, "moss_model_load dit\n");

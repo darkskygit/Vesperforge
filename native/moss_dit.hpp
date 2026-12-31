@@ -91,6 +91,54 @@ struct DitStepOutput {
     DitStepOutput() : next_latent(0.0f) {}
 };
 
+struct MossDitLayerStream {
+    int resident_layers = 0;
+    bool cast_fp32 = false;
+    std::vector<std::vector<std::pair<std::string, Array>>> sources;
+
+    bool active() const {
+        for (size_t i = static_cast<size_t>(std::max(0, resident_layers)); i < sources.size(); ++i) {
+            if (!sources[i].empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool is_streamed(int layer) const {
+        return layer >= resident_layers
+            && layer >= 0
+            && static_cast<size_t>(layer) < sources.size()
+            && !sources[static_cast<size_t>(layer)].empty();
+    }
+};
+
+bool has_streamable_moss_blocks(const Weights& w, const DitConfig& cfg);
+int moss_dit_seq_rows(int pixels, int pos_len, int neg_len, bool paired);
+size_t moss_dit_activation_bytes(int seq_rows, const DitConfig& cfg);
+size_t moss_dit_resident_budget_bytes(size_t working_set_bytes);
+int moss_dit_resident_layers(
+    const Weights& w,
+    const DitConfig& cfg,
+    bool cast_fp32,
+    size_t activation_bytes,
+    size_t budget_bytes);
+// Set VESPERFORGE_MOSS_RESIDENT_LAYERS=0..num_layers to override the resident DiT block count.
+int resolve_moss_resident_layers(
+    const Weights& w,
+    const DitConfig& cfg,
+    bool cast_fp32,
+    size_t activation_bytes);
+MossDitLayerStream split_moss_streamed_layers(
+    Weights& w,
+    const DitConfig& cfg,
+    int resident_layers,
+    bool cast_fp32);
+Weights materialize_moss_streamed_block(
+    const Weights& w,
+    const MossDitLayerStream& stream,
+    int layer);
+
 DitStepCursor begin_dit_step(
     const Weights& w,
     const DitConfig& cfg,
@@ -119,7 +167,8 @@ bool advance_dit_blocks(
     DenoiseStats* stats,
     DitStepCursor& cursor,
     int max_blocks,
-    int& executed_blocks);
+    int& executed_blocks,
+    const MossDitLayerStream* stream = nullptr);
 
 Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, DenoiseStats* stats);
 
@@ -226,7 +275,8 @@ bool supports_bf16_fused_for_config(const Weights& weights, const DitConfig& cfg
 bool online_convrot_enabled_for_config(
     const Weights& weights, const DitConfig& cfg, const DenoiseOptions& options);
 void quantize_dit_blocks_to_convrot_in_place(Weights& weights, const DitConfig& cfg);
-void materialize_dit_weights_for_config(Weights& weights, const DitConfig& cfg, bool timing);
+void materialize_dit_weights_for_config(
+    Weights& weights, const DitConfig& cfg, bool timing, int resident_layers = -1);
 
 struct MossRunStepProgress {
     bool done = false;
@@ -249,6 +299,18 @@ public:
         bool supports_bf16,
         bool online_convrot = false);
 
+    MossModel(
+        Weights dit_weights,
+        DitConfig cfg,
+        std::shared_ptr<const MossDitLayerStream> dit_stream,
+        std::optional<Weights> vae_weights,
+        std::string vae_path,
+        DenoiseOptions options,
+        bool precast_f32,
+        bool supports_bf16,
+        bool online_convrot = false,
+        size_t stream_activation_bytes = 0);
+
     // Construct an empty shell to be populated tensor-by-tensor via `insert_pristine_tensor`
     // and `finalize_dit_weights` (e.g. from `F_NOCACHE` `PristineSource`).
     MossModel(
@@ -259,6 +321,10 @@ public:
 
     const Weights& dit_weights() const { return *dit_weights_; }
     std::shared_ptr<const Weights> dit_weights_snapshot() const { return dit_weights_; }
+    std::shared_ptr<const MossDitLayerStream> dit_stream_snapshot() const { return dit_stream_; }
+    int resident_dit_layers() const {
+        return (dit_stream_ && dit_stream_->active()) ? dit_stream_->resident_layers : cfg_.num_layers;
+    }
     const Weights& vae_weights() const;
     const DitConfig& config() const { return cfg_; }
     const DenoiseOptions& options() const { return options_; }
@@ -307,6 +373,8 @@ public:
 
 private:
     std::shared_ptr<Weights> dit_weights_ = std::make_shared<Weights>();
+    std::shared_ptr<const MossDitLayerStream> dit_stream_;
+    size_t stream_activation_bytes_ = 0;
     std::shared_ptr<Weights> staged_weights_;
     mutable std::optional<Weights> vae_weights_;
     std::string vae_path_;
@@ -387,6 +455,7 @@ public:
 private:
     MossModel& model_;
     std::shared_ptr<const Weights> run_weights_;
+    std::shared_ptr<const MossDitLayerStream> run_stream_;
     int pixels_;
     std::vector<float> sigmas_;
     size_t total_steps_;

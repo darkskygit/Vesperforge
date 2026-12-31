@@ -66,11 +66,13 @@ void pipe_stage_step(std::vector<Array>* prev_roots, std::vector<Array> cur, Den
 
 struct ScopedCursorInvalidateOnThrow {
     DitStepCursor& cursor;
+    Array empty_x{0.0f};
     bool committed = false;
 
     ~ScopedCursorInvalidateOnThrow() {
         if (!committed) {
             cursor.active = false;
+            cursor.x = std::move(empty_x);
             cursor.pre_norm1.reset();
             cursor.mod.reset();
             cursor.pending_async = 0;
@@ -845,7 +847,8 @@ std::pair<Array, std::optional<DitNormInput>> block(
     const DenoiseOptions& options, DenoiseStats* stats, ProjectionMode projection_mode,
     Attend attend, std::optional<DitNormInput> pre_norm1 = std::nullopt,
     const std::string* next_norm1 = nullptr,
-    std::vector<Array>* pipe_prev = nullptr) {
+    std::vector<Array>* pipe_prev = nullptr,
+    const bool* next_qkv_convrot_override = nullptr) {
     const auto name = "layers." + std::to_string(layer);
     const auto norm_dtype = projection_mode == ProjectionMode::bf16_fused ? mx::bfloat16 : mx::float32;
     const auto project = [&](const Array& input, const char* suffix,
@@ -978,8 +981,11 @@ std::pair<Array, std::optional<DitNormInput>> block(
             const auto& next_w = w.get(*next_norm1);
             if (norm_residual::enabled(options.compiled_residual, y, m.gate2, ffn_proj,
                                        next_w, m.shift1, m.scale1)) {
-                if (fuse_w8a8 && image_proj::is_int8_convrot_layer(
-                        w, "layers." + std::to_string(layer + 1) + ".proj.qkv")) {
+                const bool next_qkv_convrot = next_qkv_convrot_override != nullptr
+                    ? *next_qkv_convrot_override
+                    : image_proj::is_int8_convrot_layer(
+                          w, "layers." + std::to_string(layer + 1) + ".proj.qkv");
+                if (fuse_w8a8 && next_qkv_convrot) {
                     auto [residual, quantized] = norm_residual::apply_w8a8(y, m.gate2, ffn_proj,
                         next_w, m.shift1, m.scale1, norm_residual::probe_result().selected_fma, norm_dtype);
                     x_next = std::move(residual);
@@ -1038,7 +1044,262 @@ Weights load_safetensors_filtered(const char* path, std::string_view prefix = {}
     return weights;
 }
 
+bool parse_nonneg_int(const char* text, int& out) {
+    if (!text || text[0] == '\0') {
+        return false;
+    }
+    int value = 0;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        const int digit = *p - '0';
+        if (value > (std::numeric_limits<int>::max() - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    out = value;
+    return true;
+}
+
+int parse_moss_layer_index(std::string_view key, int num_layers) {
+    if (!key.starts_with("layers.")) {
+        return -1;
+    }
+    const std::string_view rest = key.substr(7);
+    const size_t dot = rest.find('.');
+    if (dot == std::string_view::npos || dot == 0 || dot > 9) {
+        return -1;
+    }
+    int layer = 0;
+    for (size_t i = 0; i < dot; ++i) {
+        const char ch = rest[i];
+        if (ch < '0' || ch > '9') {
+            return -1;
+        }
+        const int digit = ch - '0';
+        if (layer > (std::numeric_limits<int>::max() - digit) / 10) {
+            return -1;
+        }
+        layer = layer * 10 + digit;
+    }
+    return (layer >= 0 && layer < num_layers) ? layer : -1;
+}
+
+Array fresh_load(const Array& source) {
+    return Array(source.shape(), source.dtype(), source.primitive_ptr(), source.inputs());
+}
+
+bool is_unevaluated_load(const Array& a) {
+    return a.has_primitive() && !a.is_available() && a.inputs().empty()
+        && std::string_view(a.primitive().name()) == "Load";
+}
+
+bool is_streamable_moss_block_weight(
+    std::string_view key, const Array& tensor, std::string_view layer_prefix) {
+    return key.starts_with(layer_prefix)
+        && is_block_weight_name(key)
+        && tensor.ndim() == 2
+        && is_unevaluated_load(tensor);
+}
+
+void async_eval_streamed_weights(
+    const Weights& lw, const MossDitLayerStream& stream, int layer) {
+    std::vector<Array> pending;
+    const auto& sources = stream.sources[static_cast<size_t>(layer)];
+    pending.reserve(sources.size());
+    for (const auto& [key, unused] : sources) {
+        (void)unused;
+        if (auto it = lw.tensors.find(key); it != lw.tensors.end() && !it->second.is_available()) {
+            pending.push_back(it->second);
+        }
+    }
+    if (!pending.empty()) {
+        vf::async_eval(std::move(pending));
+    }
+}
+
+void reattach_stream_sources(Weights& target, const MossDitLayerStream& stream) {
+    for (const auto& layer_sources : stream.sources) {
+        for (const auto& [key, source] : layer_sources) {
+            if (!target.has(key)) {
+                target.tensors.emplace(key, fresh_load(source));
+            }
+        }
+    }
+}
+
 } // namespace
+
+bool has_streamable_moss_blocks(const Weights& w, const DitConfig& cfg) {
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string prefix = "layers." + std::to_string(i) + ".";
+        for (const auto& [key, tensor] : w.tensors) {
+            if (is_streamable_moss_block_weight(key, tensor, prefix)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+int moss_dit_seq_rows(int pixels, int pos_len, int neg_len, bool paired) {
+    const int p = std::max(pixels, 0);
+    const int a = std::max(pos_len, 0);
+    const int b = std::max(neg_len, 0);
+    return paired ? (2 * p + a + b) : (p + std::max(a, b));
+}
+
+size_t moss_dit_activation_bytes(int seq_rows, const DitConfig& cfg) {
+    const size_t rows = static_cast<size_t>(std::max(seq_rows, 0));
+    const size_t hidden = static_cast<size_t>(cfg.hidden) * 8u * sizeof(float);
+    const size_t ffn = static_cast<size_t>(cfg.ffn) * 3u * sizeof(float);
+    return rows * (hidden + ffn);
+}
+
+size_t moss_dit_resident_budget_bytes(size_t working_set_bytes) {
+    if (working_set_bytes == 0) {
+        return 0;
+    }
+    constexpr size_t kTwoGiB = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    const size_t pct70 = working_set_bytes <= std::numeric_limits<size_t>::max() / 70u
+        ? (working_set_bytes * 70u) / 100u
+        : (working_set_bytes / 100u) * 70u;
+    const size_t reserve_cap = working_set_bytes > kTwoGiB
+        ? (working_set_bytes - kTwoGiB)
+        : (working_set_bytes / 2u);
+    return std::min(pct70, reserve_cap);
+}
+
+int moss_dit_resident_layers(
+    const Weights& w,
+    const DitConfig& cfg,
+    bool cast_fp32,
+    size_t activation_bytes,
+    size_t budget_bytes) {
+    size_t total = 0;
+    std::vector<size_t> streamable(static_cast<size_t>(std::max(0, cfg.num_layers)), 0);
+    bool any_streamable = false;
+    for (const auto& [key, tensor] : w.tensors) {
+        size_t bytes = tensor.nbytes();
+        const bool is_block = is_block_weight_name(key);
+        if (cast_fp32 && is_block && tensor.dtype() == mx::bfloat16) {
+            bytes *= 2u;
+        }
+        total += bytes;
+        if (is_block && tensor.ndim() == 2 && is_unevaluated_load(tensor)) {
+            const int layer = parse_moss_layer_index(key, cfg.num_layers);
+            if (layer >= 0) {
+                streamable[static_cast<size_t>(layer)] += bytes;
+                any_streamable = true;
+            }
+        }
+    }
+    if (!any_streamable || total + activation_bytes <= budget_bytes) {
+        return cfg.num_layers;
+    }
+    size_t resident = total;
+    size_t max1 = 0;
+    size_t max2 = 0;
+    for (int r = cfg.num_layers - 1; r >= 0; --r) {
+        const size_t s = streamable[static_cast<size_t>(r)];
+        resident -= s;
+        if (s >= max1) {
+            max2 = max1;
+            max1 = s;
+        } else if (s > max2) {
+            max2 = s;
+        }
+        const size_t window = max1 + max2;
+        if (resident + window + activation_bytes <= budget_bytes) {
+            return r;
+        }
+    }
+    return 0;
+}
+
+int resolve_moss_resident_layers(
+    const Weights& w,
+    const DitConfig& cfg,
+    bool cast_fp32,
+    size_t activation_bytes) {
+    // Set VESPERFORGE_MOSS_RESIDENT_LAYERS=0..num_layers for A/B runs.
+    if (const char* forced = std::getenv("VESPERFORGE_MOSS_RESIDENT_LAYERS");
+        forced != nullptr) {
+        int value = -1;
+        if (std::strlen(forced) > 6 || !parse_nonneg_int(forced, value) || value > cfg.num_layers) {
+            throw std::runtime_error(
+                "VESPERFORGE_MOSS_RESIDENT_LAYERS must be an integer from 0 to "
+                + std::to_string(cfg.num_layers));
+        }
+        return value;
+    }
+    const size_t working_set = static_cast<size_t>(vf::gpu_working_set_bytes());
+    if (working_set == 0) {
+        return cfg.num_layers;
+    }
+    const size_t budget = moss_dit_resident_budget_bytes(working_set);
+    return moss_dit_resident_layers(w, cfg, cast_fp32, activation_bytes, budget);
+}
+
+MossDitLayerStream split_moss_streamed_layers(
+    Weights& w,
+    const DitConfig& cfg,
+    int resident_layers,
+    bool cast_fp32) {
+    if (resident_layers < 0 || resident_layers > cfg.num_layers) {
+        throw std::runtime_error("MOSS resident DiT layer count out of range");
+    }
+    validate_and_prepare_dit_weights(w);
+    MossDitLayerStream stream;
+    stream.resident_layers = resident_layers;
+    stream.cast_fp32 = cast_fp32;
+    stream.sources.resize(static_cast<size_t>(cfg.num_layers));
+    for (int i = resident_layers; i < cfg.num_layers; ++i) {
+        const std::string prefix = "layers." + std::to_string(i) + ".";
+        auto& sources = stream.sources[static_cast<size_t>(i)];
+        for (auto it = w.tensors.begin(); it != w.tensors.end();) {
+            if (is_streamable_moss_block_weight(it->first, it->second, prefix)) {
+                sources.emplace_back(it->first, std::move(it->second));
+                it = w.tensors.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    return stream;
+}
+
+Weights materialize_moss_streamed_block(
+    const Weights& w,
+    const MossDitLayerStream& stream,
+    int layer) {
+    const std::string prefix = "layers." + std::to_string(layer) + ".";
+    Weights lw;
+    for (const auto& [key, value] : w.tensors) {
+        if (key.starts_with(prefix)) {
+            lw.tensors.emplace(key, value);
+        }
+    }
+    const std::string next_norm1 = "layers." + std::to_string(layer + 1) + ".norm1.weight";
+    if (auto it = w.tensors.find(next_norm1); it != w.tensors.end()) {
+        lw.tensors.emplace(next_norm1, it->second);
+    }
+    for (const auto& [key, id] : w.validated_convrot_prefixes) {
+        if (key.starts_with(prefix)) {
+            lw.validated_convrot_prefixes.emplace(key, id);
+        }
+    }
+    for (const auto& [key, source] : stream.sources[static_cast<size_t>(layer)]) {
+        Array loaded = fresh_load(source);
+        if (stream.cast_fp32 && loaded.dtype() != mx::float32) {
+            loaded = mx::astype(loaded, mx::float32);
+        }
+        lw.tensors.emplace(key, std::move(loaded));
+    }
+    return lw;
+}
 
 DitConfig DitConfig::from_weights(const Weights& w) {
     DitConfig cfg{};
@@ -1269,13 +1530,34 @@ void quantize_dit_blocks_to_convrot_in_place(Weights& weights, const DitConfig& 
     vf::image_proj::prepare_convrot_weights(weights);
 }
 
-void materialize_dit_weights_for_config(Weights& weights, const DitConfig& cfg, bool timing) {
-    size_t count = 0;
+void materialize_dit_weights_for_config(
+    Weights& weights, const DitConfig& cfg, bool timing, int resident_layers) {
+    const int limit = resident_layers < 0 ? cfg.num_layers : resident_layers;
+    if (limit < 0 || limit > cfg.num_layers) {
+        throw std::runtime_error("FP32 residency layer limit out of range");
+    }
+    size_t resident_count = 0;
     size_t original_bytes = 0;
     size_t resident_bytes = 0;
-    const size_t expected = static_cast<size_t>(cfg.num_layers) * 4;
+    const size_t expected = static_cast<size_t>(limit) * 4;
     for (auto& [name, weight] : weights.tensors) {
         if (!is_block_weight_name(name)) {
+            continue;
+        }
+        const int layer = parse_moss_layer_index(name, cfg.num_layers);
+        if (layer < 0) {
+            throw std::runtime_error("Unexpected MOSS block weight outside model layers: " + name);
+        }
+        if (layer >= limit) {
+            if (is_unevaluated_load(weight)) {
+                throw std::runtime_error(
+                    "Unexpected unevaluated MOSS block weight outside resident FP32 range: " + name);
+            }
+            if (weight.dtype() == mx::bfloat16 && weight.ndim() == 2) {
+                auto converted = mx::astype(weight, mx::float32);
+                mx::eval(converted);
+                weight = std::move(converted);
+            }
             continue;
         }
         if (weight.dtype() != mx::bfloat16 || weight.ndim() != 2) {
@@ -1289,14 +1571,14 @@ void materialize_dit_weights_for_config(Weights& weights, const DitConfig& cfg, 
         }
         resident_bytes += converted.size() * converted.itemsize();
         weight = std::move(converted);
-        ++count;
+        ++resident_count;
     }
-    if (count != expected) {
-        throw std::runtime_error("FP32 residency expects 4 * num_layers MOSS block weights");
+    if (resident_count != expected) {
+        throw std::runtime_error("FP32 residency expects 4 * resident_layers MOSS block weights");
     }
-    if (timing) {
+    if (timing && limit > 0) {
         std::fprintf(stderr, "moss_fp32_weights count=%zu source_bytes=%zu resident_bytes=%zu\n",
-                     count, original_bytes, resident_bytes);
+                     resident_count, original_bytes, resident_bytes);
     }
 }
 
@@ -1561,38 +1843,103 @@ bool advance_dit_blocks(
     DenoiseStats* stats,
     DitStepCursor& cursor,
     int max_blocks,
-    int& executed_blocks) {
+    int& executed_blocks,
+    const MossDitLayerStream* stream) {
     const bool bounded = options.bound_high_resolution(pixels);
     const bool async_blocks = options.async_blocks && !bounded;
     const bool pipe_stage = dit_pipe_stage_enabled(async_blocks);
+    const bool stream_active = stream != nullptr && stream->active();
     executed_blocks = 0;
     if (!cursor.active || !cursor.mod) {
         throw std::runtime_error("MOSS DiT step cursor is inactive or invalidated");
     }
     std::vector<Array> prev_async_roots;
     std::vector<Array>* pipe_prev = pipe_stage ? &prev_async_roots : nullptr;
+    std::optional<Weights> cur_block;
+    std::optional<Weights> next_block;
+    int cur_layer = -1;
+    int next_layer = -1;
+    struct ScopedPrefetchDrain {
+        bool pending = false;
+        ~ScopedPrefetchDrain() {
+            if (pending) {
+                try {
+                    vf::sync_current_thread_streams();
+                } catch (...) {
+                }
+            }
+        }
+    } prefetch_drain;
     ScopedCursorInvalidateOnThrow cursor_guard{cursor};
     const int budget = std::max(0, max_blocks);
     const bool bf16_fused = cursor.projection_mode == ProjectionMode::bf16_fused;
+    const auto collect_eval = [&]() {
+        std::vector<Array> roots{cursor.x};
+        if (cursor.pre_norm1) {
+            append_norm_roots(roots, *cursor.pre_norm1);
+        }
+        return roots;
+    };
     while (cursor.next_block < cursor.num_layers && executed_blocks < budget) {
         const int i = cursor.next_block;
         ++cursor.next_block;
-        if (!cursor.paired) {
-            if (i == cursor.skip_layer) {
-                cursor.pre_norm1.reset();
-                continue;
+        if (!cursor.paired && i == cursor.skip_layer) {
+            cursor.pre_norm1.reset();
+            continue;
+        }
+        const bool is_streamed = stream_active && stream->is_streamed(i);
+        if (is_streamed) {
+            if (!prev_async_roots.empty()) {
+                mx::eval(prev_async_roots);
+                prev_async_roots.clear();
             }
+            if (cur_layer != i || !cur_block) {
+                if (next_layer == i && next_block) {
+                    cur_block = std::move(next_block);
+                    cur_layer = next_layer;
+                    next_block.reset();
+                    next_layer = -1;
+                } else {
+                    cur_block.emplace(materialize_moss_streamed_block(w, *stream, i));
+                    cur_layer = i;
+                }
+            }
+            int nxt = i + 1;
+            if (!cursor.paired && nxt == cursor.skip_layer) {
+                ++nxt;
+            }
+            if (nxt < cursor.num_layers && executed_blocks + 1 < budget && stream->is_streamed(nxt)) {
+                if (next_layer != nxt || !next_block) {
+                    next_block.emplace(materialize_moss_streamed_block(w, *stream, nxt));
+                    next_layer = nxt;
+                    prefetch_drain.pending = true;
+                    async_eval_streamed_weights(*next_block, *stream, nxt);
+                }
+            }
+        }
+        const Weights& block_w = is_streamed ? *cur_block : w;
+        std::vector<Array>* active_pipe = is_streamed ? nullptr : pipe_prev;
+        const bool next_streamed = stream_active
+            && (i + 1 < cursor.num_layers)
+            && stream->is_streamed(i + 1);
+        const bool use_next_qkv_override =
+            (is_streamed || next_streamed) && (i + 1 < cursor.num_layers);
+        const bool next_qkv_convrot = use_next_qkv_override
+            && w.validated_convrot_prefixes.contains("layers." + std::to_string(i + 1) + ".proj.qkv");
+        const bool* next_qkv_override = use_next_qkv_override ? &next_qkv_convrot : nullptr;
+        if (!cursor.paired) {
             const std::string next_norm1_name = (i + 1 < cursor.num_layers && i + 1 != cursor.skip_layer)
                 ? ("layers." + std::to_string(i + 1) + ".norm1.weight")
                 : std::string{};
             auto [x_next, next_a] = block(
-                w, cfg, std::move(cursor.x), i, *cursor.mod, options, stats, cursor.projection_mode,
+                block_w, cfg, std::move(cursor.x), i, *cursor.mod, options, stats, cursor.projection_mode,
                 [&](const Array& qkv, const std::string& name) {
-                    return self_attention(w, qkv, name, cos_pos, sin_pos, cfg, bf16_fused);
+                    return self_attention(block_w, qkv, name, cos_pos, sin_pos, cfg, bf16_fused);
                 },
                 std::move(cursor.pre_norm1),
                 next_norm1_name.empty() ? nullptr : &next_norm1_name,
-                pipe_prev);
+                active_pipe,
+                next_qkv_override);
             cursor.x = std::move(x_next);
             cursor.pre_norm1 = std::move(next_a);
             ++executed_blocks;
@@ -1600,13 +1947,15 @@ bool advance_dit_blocks(
             if (i == cursor.skip_layer) {
                 cursor.pre_norm1.reset();
                 auto [positive, unused] = block(
-                    w, cfg, rows(cursor.x, 0, cursor.split), i, *cursor.mod, options, stats, cursor.projection_mode,
+                    block_w, cfg, rows(cursor.x, 0, cursor.split), i, *cursor.mod, options, stats,
+                    cursor.projection_mode,
                     [&](const Array& qkv, const std::string& name) {
-                        return self_attention(w, qkv, name, cos_pos, sin_pos, cfg, bf16_fused);
+                        return self_attention(block_w, qkv, name, cos_pos, sin_pos, cfg, bf16_fused);
                     },
                     std::nullopt,
                     nullptr,
-                    pipe_prev);
+                    active_pipe,
+                    nullptr);
                 (void)unused;
                 cursor.x = mx::concatenate({positive, rows(cursor.x, cursor.split, cursor.total)}, 0);
                 if (stats) {
@@ -1617,14 +1966,15 @@ bool advance_dit_blocks(
                     ? ("layers." + std::to_string(i + 1) + ".norm1.weight")
                     : std::string{};
                 auto [x_next, next_a] = block(
-                    w, cfg, std::move(cursor.x), i, *cursor.mod, options, stats, cursor.projection_mode,
+                    block_w, cfg, std::move(cursor.x), i, *cursor.mod, options, stats, cursor.projection_mode,
                     [&](const Array& qkv, const std::string& name) {
                         return paired_self_attention(
-                            w, qkv, name, cos_pos, sin_pos, *cos_neg, *sin_neg, cfg, bf16_fused);
+                            block_w, qkv, name, cos_pos, sin_pos, *cos_neg, *sin_neg, cfg, bf16_fused);
                     },
                     std::move(cursor.pre_norm1),
                     next_norm1_name.empty() ? nullptr : &next_norm1_name,
-                    pipe_prev);
+                    active_pipe,
+                    next_qkv_override);
                 cursor.x = std::move(x_next);
                 cursor.pre_norm1 = std::move(next_a);
                 if (stats) {
@@ -1635,14 +1985,17 @@ bool advance_dit_blocks(
             ++executed_blocks;
         }
 
-        if (!pipe_stage && cursor.next_block < cursor.num_layers && executed_blocks < budget) {
-            const auto collect_eval = [&]() {
-                std::vector<Array> roots{cursor.x};
-                if (cursor.pre_norm1) {
-                    append_norm_roots(roots, *cursor.pre_norm1);
-                }
-                return roots;
-            };
+        if (is_streamed) {
+            mx::eval(collect_eval());
+            cursor.pending_async = 0;
+            if (stats) {
+                ++stats->block_syncs;
+            }
+            cur_block = std::move(next_block);
+            cur_layer = next_layer;
+            next_block.reset();
+            next_layer = -1;
+        } else if (!pipe_stage && cursor.next_block < cursor.num_layers && executed_blocks < budget) {
             if (!async_blocks) {
                 mx::eval(collect_eval());
                 if (stats) {
@@ -1657,6 +2010,9 @@ bool advance_dit_blocks(
             }
         }
     }
+    prefetch_drain.pending = false;
+    cur_block.reset();
+    next_block.reset();
 
     if (cursor.next_block < cursor.num_layers) {
         // Yield boundary at the end of a block group: force one GPU eval sync and return control.
@@ -2110,6 +2466,43 @@ MossModel::MossModel(
 }
 
 MossModel::MossModel(
+    Weights dit_weights,
+    DitConfig cfg,
+    std::shared_ptr<const MossDitLayerStream> dit_stream,
+    std::optional<Weights> vae_weights,
+    std::string vae_path,
+    DenoiseOptions options,
+    bool precast_f32,
+    bool supports_bf16,
+    bool online_convrot,
+    size_t stream_activation_bytes)
+    : dit_weights_(std::make_shared<Weights>(std::move(dit_weights))),
+      dit_stream_(std::move(dit_stream)),
+      stream_activation_bytes_(stream_activation_bytes),
+      vae_weights_(std::move(vae_weights)),
+      vae_path_(std::move(vae_path)),
+      cfg_(cfg),
+      options_(options),
+      precast_f32_(precast_f32),
+      exact_block_fp32_(precast_f32 && !options.bf16_fused && supports_bf16),
+      resident_block_fp32_(exact_block_fp32_),
+      supports_bf16_(supports_bf16),
+      online_convrot_capable_(online_convrot),
+      online_convrot_active_(online_convrot) {
+    if (!dit_stream_ || !dit_stream_->active()) {
+        validate_and_prepare_dit_weights(*dit_weights_);
+    } else {
+        for (const auto& [name, tensor] : dit_weights_->tensors) {
+            if (tensor.dtype() == mx::uint8 && !is_moss_u8_metadata_key(name)) {
+                throw std::runtime_error(
+                    "Unsupported uint8 MOSS DiT tensor " + name
+                    + " (only .comfy_quant or .comfy_attention.config metadata may be uint8)");
+            }
+        }
+    }
+}
+
+MossModel::MossModel(
     std::optional<Weights> vae_weights,
     std::string vae_path,
     DenoiseOptions options,
@@ -2252,6 +2645,9 @@ void MossModel::ensure_online_convrot_weights(bool timing) {
         return;
     }
     auto next = clone_dit_weights(*dit_weights_);
+    if (dit_stream_ && dit_stream_->active()) {
+        reattach_stream_sources(*next, *dit_stream_);
+    }
     const auto quant_start = std::chrono::steady_clock::now();
     quantize_dit_blocks_to_convrot_in_place(*next, cfg_);
     if (timing) {
@@ -2259,11 +2655,15 @@ void MossModel::ensure_online_convrot_weights(bool timing) {
         std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", elapsed.count());
     }
     dit_weights_ = std::move(next);
+    dit_stream_.reset();
     online_convrot_active_ = true;
 }
 
 std::shared_ptr<const Weights> MossModel::make_online_convrot_snapshot(bool timing) const {
     auto next = clone_dit_weights(*dit_weights_);
+    if (dit_stream_ && dit_stream_->active()) {
+        reattach_stream_sources(*next, *dit_stream_);
+    }
     const auto quant_start = std::chrono::steady_clock::now();
     quantize_dit_blocks_to_convrot_in_place(*next, cfg_);
     if (timing) {
@@ -2282,11 +2682,22 @@ bool MossModel::has_exact_dit_weights() const {
         for (const char* suffix : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
             const auto layer_prefix = prefix + suffix;
             const auto weight_key = layer_prefix + ".weight";
-            if (!dit_weights_->has(weight_key)) {
+            const Array* weight_ptr = nullptr;
+            if (dit_weights_->has(weight_key)) {
+                weight_ptr = &dit_weights_->get(weight_key);
+            } else if (dit_stream_ && dit_stream_->is_streamed(layer)) {
+                for (const auto& [k, v] : dit_stream_->sources[static_cast<size_t>(layer)]) {
+                    if (k == weight_key) {
+                        weight_ptr = &v;
+                        break;
+                    }
+                }
+            }
+            if (!weight_ptr) {
                 return false;
             }
             if (online_convrot_capable_) {
-                const auto dt = dit_weights_->get(weight_key).dtype();
+                const auto dt = weight_ptr->dtype();
                 if ((dt != mx::bfloat16 && dt != mx::float32)
                     || dit_weights_->has(layer_prefix + ".comfy_quant")
                     || dit_weights_->has(layer_prefix + ".weight_scale")) {
@@ -2305,6 +2716,7 @@ void MossModel::finish_exact_restore() {
     }
     validate_and_prepare_dit_weights(*next);
     dit_weights_ = std::move(next);
+    dit_stream_.reset();
     if (online_convrot_capable_) {
         online_convrot_active_ = false;
     }
@@ -2312,6 +2724,9 @@ void MossModel::finish_exact_restore() {
 
 void MossModel::restore_exact_weights(Weights loaded) {
     auto next = clone_dit_weights(*dit_weights_);
+    if (dit_stream_ && dit_stream_->active()) {
+        reattach_stream_sources(*next, *dit_stream_);
+    }
     if (online_convrot_capable_) {
         clear_online_convrot_metadata(*next);
     }
@@ -2319,10 +2734,25 @@ void MossModel::restore_exact_weights(Weights loaded) {
         next->tensors.insert_or_assign(name, std::move(tensor));
     }
     validate_and_prepare_dit_weights(*next);
+    std::shared_ptr<const MossDitLayerStream> next_stream;
+    if (has_streamable_moss_blocks(*next, cfg_)) {
+        const size_t act_bytes = stream_activation_bytes_ > 0
+            ? stream_activation_bytes_
+            : moss_dit_activation_bytes(4096 + 512, cfg_);
+        const int resident = resolve_moss_resident_layers(*next, cfg_, resident_block_fp32_, act_bytes);
+        if (resident < cfg_.num_layers) {
+            auto split = split_moss_streamed_layers(*next, cfg_, resident, resident_block_fp32_);
+            if (split.active()) {
+                next_stream = std::make_shared<MossDitLayerStream>(std::move(split));
+            }
+        }
+    }
     if (resident_block_fp32_) {
-        materialize_dit_weights_for_config(*next, cfg_, false);
+        const int limit = next_stream ? next_stream->resident_layers : cfg_.num_layers;
+        materialize_dit_weights_for_config(*next, cfg_, false, limit);
     }
     dit_weights_ = std::move(next);
+    dit_stream_ = std::move(next_stream);
     staged_weights_.reset();
     if (online_convrot_capable_) {
         online_convrot_active_ = false;
@@ -2345,6 +2775,7 @@ void MossModel::set_vae_weights(Weights vae_weights) {
 
 void MossModel::release_dit_weights() {
     staged_weights_.reset();
+    dit_stream_.reset();
     dit_weights_ = std::make_shared<Weights>();
     // Drain in-flight GPU work and completion handlers before clearing the cache so freed DiT
     // buffers return to the allocator before the VAE loads.
@@ -2360,13 +2791,45 @@ void MossModel::gpu_fence() const {
 
 void MossModel::begin_lora_transaction() {
     staged_weights_ = clone_dit_weights(*dit_weights_);
+    if (dit_stream_ && dit_stream_->active()) {
+        reattach_stream_sources(*staged_weights_, *dit_stream_);
+    }
     lora_tx_active_ = true;
 }
 
 void MossModel::commit_lora_transaction() {
     if (lora_tx_active_) {
         if (staged_weights_) {
-            dit_weights_ = std::move(staged_weights_);
+            const bool had_stream = dit_stream_ && dit_stream_->active();
+            const bool cast_fp32 = had_stream ? dit_stream_->cast_fp32 : resident_block_fp32_;
+            std::shared_ptr<Weights> next_weights;
+            std::shared_ptr<const MossDitLayerStream> next_stream;
+            if (had_stream) {
+                try {
+                    if (has_streamable_moss_blocks(*staged_weights_, cfg_)) {
+                        auto candidate = clone_dit_weights(*staged_weights_);
+                        const size_t act_bytes = stream_activation_bytes_ > 0
+                            ? stream_activation_bytes_
+                            : moss_dit_activation_bytes(4096 + 512, cfg_);
+                        const int resident = resolve_moss_resident_layers(
+                            *candidate, cfg_, cast_fp32, act_bytes);
+                        if (resident < cfg_.num_layers) {
+                            auto split = split_moss_streamed_layers(
+                                *candidate, cfg_, resident, cast_fp32);
+                            if (split.active()) {
+                                next_stream = std::make_shared<MossDitLayerStream>(std::move(split));
+                                next_weights = std::move(candidate);
+                            }
+                        }
+                    }
+                } catch (...) {
+                    next_weights.reset();
+                    next_stream.reset();
+                }
+            }
+            dit_weights_ = next_weights ? std::move(next_weights) : std::move(staged_weights_);
+            dit_stream_ = std::move(next_stream);
+            staged_weights_.reset();
         }
         lora_tx_active_ = false;
     }
@@ -2492,6 +2955,7 @@ MossRun::MossRun(
     bool exact)
     : model_(model),
       run_weights_(model.dit_weights_snapshot()),
+      run_stream_(model.dit_stream_snapshot()),
       pixels_(height_lat * width_lat),
       sigmas_(std::move(sigmas)),
       total_steps_(sigmas_.size() >= 2 ? sigmas_.size() - 1 : 0),
@@ -2534,8 +2998,10 @@ MossRun::MossRun(
         if (model_.active_exact_replays() == 0) {
             model_.ensure_online_convrot_weights(timing_);
             run_weights_ = model_.dit_weights_snapshot();
+            run_stream_ = model_.dit_stream_snapshot();
         } else {
             run_weights_ = model_.make_online_convrot_snapshot(timing_);
+            run_stream_.reset();
         }
     }
 }
@@ -2654,6 +3120,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             }
             awaiting_exact_weights_ = false;
             run_weights_ = model_.dit_weights_snapshot();
+            run_stream_ = model_.dit_stream_snapshot();
         }
         const size_t i = step_index_;
         const bool edge_ok = i >= fp32_edge_steps_ && total_steps_ - i > fp32_edge_steps_;
@@ -2692,6 +3159,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             }
             awaiting_exact_weights_ = !model_.has_exact_dit_weights();
             run_weights_ = awaiting_exact_weights_ ? nullptr : model_.dit_weights_snapshot();
+            run_stream_ = awaiting_exact_weights_ ? nullptr : model_.dit_stream_snapshot();
         };
         auto release_exact_replay_hold = [&]() {
             if (holding_exact_replay_) {
@@ -2704,6 +3172,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 // Keep only the latent and what a stock replay reads while other images denoise.
                 mx::eval(latent_);
                 run_weights_.reset();
+                run_stream_.reset();
                 residual_samples_.clear();
                 sampler_.reset();
                 release_exact_replay_hold();
@@ -2714,6 +3183,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             const bool may_replay = mixed_ever_used_ && !stock_replayed_;
             if (release_dit_on_finish_) {
                 run_weights_.reset();
+                run_stream_.reset();
                 model_.release_dit_weights();
             }
             auto decoded = decode_image(model_.vae_weights(), latent_);
@@ -2900,7 +3370,8 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 timing_ ? &stats_ : nullptr,
                 cursor_,
                 step_budget,
-                executed);
+                executed,
+                run_stream_.get());
             budget -= static_cast<size_t>(executed);
             total_executed += static_cast<size_t>(executed);
             current_step_accum_seconds_ += std::chrono::duration<double>(Clock::now() - chunk_start).count();
@@ -2942,7 +3413,8 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 timing_ ? &stats_ : nullptr,
                 *neg_cursor_,
                 step_budget,
-                executed);
+                executed,
+                run_stream_.get());
             budget -= static_cast<size_t>(executed);
             total_executed += static_cast<size_t>(executed);
             current_step_accum_seconds_ += std::chrono::duration<double>(Clock::now() - chunk_start).count();
