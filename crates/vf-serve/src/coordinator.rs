@@ -1537,6 +1537,15 @@ impl Coordinator {
         rx.await.map_err(|_| device_unavailable())
     }
 
+    /// Enqueue one multi-model request without awaiting its grant so integration tests can drop
+    /// the enqueue future after the grant is already queued on `grant_rx`.
+    pub async fn enqueue_model_for_test(&self, model_id: String, memory: Memory) -> Result<()> {
+        let _pending = self
+            .enqueue_model_with_vision(model_id, memory, 0, 64, None, CancellationToken::new())
+            .await?;
+        Ok(())
+    }
+
     fn send(&self, submission: Submission) -> Result<()> {
         let Some(tx) = &self.tx else {
             return Err(device_unavailable());

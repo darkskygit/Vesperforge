@@ -32,7 +32,7 @@ use vesperforge::krea2::{
     validate_krea2_options,
 };
 use vesperforge::moss::{
-    DenoiseOptions, DenoisePrecision, DenoiseRoute, ImageOutput, ImagePlan, ImageReceipt, ImageRequest,
+    DenoiseOptions, DenoiseRoute, ImageOutput, ImagePlan, ImageReceipt, ImageRequest,
     MOSS_SHIFT, MossSampler, encode_prompt, generate_with_options_and_loras, validate_sigmas,
 };
 use vesperforge::moss_lora::{
@@ -1762,7 +1762,7 @@ mod tests {
             let argv = ["--prompt", "test"].into_iter().chain(flags.split_whitespace());
             moss_plan(&parse(argv.map(OsString::from)).unwrap().unwrap()).map_err(|e| e.to_string())
         };
-        use DenoisePrecision as Route;
+        use vesperforge::DenoisePrecision as Route;
         use ImagePrecision as Tier;
         for (flags, precision, route, sampler, steps) in [
             ("", Tier::Auto, Route::Auto, MossSampler::Euler, 50),

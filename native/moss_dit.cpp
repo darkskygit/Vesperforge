@@ -1630,7 +1630,6 @@ DitStepCursor begin_dit_step(
     int skip_layer,
     ProjectionMode proj_mode,
     bool paired,
-    bool record_residual,
     bool dump_step0) {
     auto m = compute_modulation(w, sigma, text_pos.dtype(), cfg);
     auto image = image_projection(w, latent, pixels, text_pos.dtype(), cfg);
@@ -1643,9 +1642,7 @@ DitStepCursor begin_dit_step(
     cursor.pending_async = 0;
     cursor.projection_mode = proj_mode;
     cursor.latent = latent;
-    cursor.image = std::move(image);
     cursor.mod.emplace(std::move(m));
-    cursor.record_residual = record_residual;
     cursor.dump_step0 = dump_step0;
     cursor.sigma = sigma;
     cursor.next_sigma = next_sigma;
@@ -1655,11 +1652,11 @@ DitStepCursor begin_dit_step(
             throw std::runtime_error("paired CFG step missing negative text conditioning");
         }
         cursor.split = pixels + text_pos.shape(0);
-        cursor.x = mx::concatenate({cursor.image, text_pos, cursor.image, *text_neg}, 0);
+        cursor.x = mx::concatenate({image, text_pos, image, *text_neg}, 0);
         cursor.total = cursor.x.shape(0);
     } else {
         cursor.split = pixels + text_pos.shape(0);
-        cursor.x = mx::concatenate({cursor.image, text_pos}, 0);
+        cursor.x = mx::concatenate({image, text_pos}, 0);
         cursor.total = cursor.x.shape(0);
     }
     return cursor;
@@ -2062,9 +2059,6 @@ DitStepOutput finish_dit_step(
     DitStepOutput out;
     if (!cursor.paired) {
         const auto output = rows(cursor.x, 0, pixels);
-        if (cursor.record_residual) {
-            out.measured_residual.emplace(output - cursor.image);
-        }
         const auto flow_raw = mx::reshape(
             output_projection(w, cfg, output, *cursor.mod, options),
             cursor.latent.shape());
@@ -2088,9 +2082,6 @@ DitStepOutput finish_dit_step(
     const auto images = mx::concatenate(
         {rows(cursor.x, 0, pixels), rows(cursor.x, cursor.split, cursor.split + pixels)},
         0);
-    if (cursor.record_residual) {
-        out.measured_residual.emplace(images - mx::concatenate({cursor.image, cursor.image}, 0));
-    }
     const auto flow_both = output_projection(w, cfg, images, *cursor.mod, options);
     const auto flow_cond = mx::astype(
         mx::reshape(rows(flow_both, 0, pixels), cursor.latent.shape()),
@@ -3294,7 +3285,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     -1,
                     proj_mode,
                     true,
-                    false,
                     record_dump_ && i == 0);
             } else {
                 cursor_ = begin_dit_step(
@@ -3309,7 +3299,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     guidance_,
                     -1,
                     proj_mode,
-                    false,
                     false,
                     record_dump_ && i == 0);
             }
@@ -3356,7 +3345,6 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     guidance_,
                     -1,
                     proj_mode,
-                    false,
                     false,
                     false));
                 if (budget == 0) {

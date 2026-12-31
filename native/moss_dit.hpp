@@ -69,22 +69,19 @@ struct DitStepCursor {
     int pending_async = 0;
     ProjectionMode projection_mode = ProjectionMode::fp32;
     Array latent;
-    Array image;
     Array x;
     std::optional<DitNormInput> pre_norm1;
     std::optional<Modulation> mod;
-    bool record_residual = false;
     bool dump_step0 = false;
     float sigma = 0.0f;
     float next_sigma = 0.0f;
     float guidance = 1.0f;
 
-    DitStepCursor() : latent(0.0f), image(0.0f), x(0.0f) {}
+    DitStepCursor() : latent(0.0f), x(0.0f) {}
 };
 
 struct DitStepOutput {
     Array next_latent;
-    std::optional<Array> measured_residual;
     std::optional<Array> flow_cond_0;
     std::optional<Array> flow_uncond_0;
 
@@ -152,7 +149,6 @@ DitStepCursor begin_dit_step(
     int skip_layer,
     ProjectionMode proj_mode,
     bool paired,
-    bool record_residual,
     bool dump_step0);
 
 bool advance_dit_blocks(

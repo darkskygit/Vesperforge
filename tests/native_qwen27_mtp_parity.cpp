@@ -15,7 +15,7 @@
 // It creates the work directories and runs both row-exact QMV modes.
 //   python3 -B tools/run_native_tests.py --suite native_qwen27_mtp_parity
 
-#include "precision.hpp"
+#include "precision_env.hpp"
 
 #include <mlx/mlx.h>
 #include <fcntl.h>
@@ -64,6 +64,7 @@ int vf_text_quantization(void* model, const char* name, int group_size, int bits
 int vf_text_load_shard(void* model, int fd, const char* path, const char* const* names,
                        size_t count, char* error, size_t capacity) noexcept;
 int vf_text_model_check(void* model, char* error, size_t capacity) noexcept;
+void vf_text_model_set_routing(void* model, const vf::precision::Routing* routing) noexcept;
 int vf_text_session_new(const void* model, void** output, char* error, size_t capacity) noexcept;
 void vf_text_session_free(void* session) noexcept;
 int vf_text_forward_p(void* session, const uint32_t* ids, const int32_t* positions, size_t length,
@@ -220,6 +221,8 @@ struct Model {
         }
         check(vf_text_model_new(plan, layers, 0, 0, false, group, 4, 0, false, true, &handle,
                                 error, sizeof error), "model");
+        const auto routing = vf::precision::testing::routing_from_env();
+        vf_text_model_set_routing(handle, &routing);
         for (const auto& [name, bits] : overrides) {
             check(vf_text_quantization(handle, name.c_str(), group, bits, 0, error, sizeof error),
                   "quantization");
@@ -558,11 +561,17 @@ int main(int argc, char** argv) {
             pass &= mixed_ok;
         }
         std::filesystem::remove(path);
+        const bool expect_row_exact =
+            vf::precision::testing::routing_from_env().row_exact_qmv != vf::precision::Override::disabled;
         uint64_t shared[5];
         vf_qwen27_row_exact_counts(shared);
+        const bool route_ok = expect_row_exact ? (shared[2] > 0) : (shared[2] == 0);
         // Two-row projections served by the shared-weight row_exact_qmv kernel.
-        std::printf("{\"row_exact_two_row_calls\":%llu}\n",
-                    static_cast<unsigned long long>(shared[2]));
+        std::printf("{\"row_exact_expected\":%s,\"row_exact_two_row_calls\":%llu,\"route_pass\":%s}\n",
+                    expect_row_exact ? "true" : "false",
+                    static_cast<unsigned long long>(shared[2]),
+                    route_ok ? "true" : "false");
+        pass &= route_ok;
         std::printf("{\"status\":\"%s\"}\n", pass ? "pass" : "fail");
         return pass ? 0 : 1;
     } catch (const std::exception& failure) {

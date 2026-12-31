@@ -87,7 +87,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
         (["context-growth"], {}),
     ],
     "native_qwen27_mtp_parity": [
-        (["{work}"], {}),
+        (["{work}"], {"VESPERFORGE_BATCH_ROW_EXACT_QMV": "0"}),
         (["{work}"], {"VESPERFORGE_BATCH_ROW_EXACT_QMV": "1"}),
     ],
     "native_glm_batch_mtp": [([], {}), (["narrow-tail"], {})],

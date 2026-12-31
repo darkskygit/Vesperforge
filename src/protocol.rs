@@ -220,7 +220,7 @@ pub enum UpscaleModelKind {
     RealCuganPro3x,
 }
 
-/// Single LoRA adapter specification for `MOSS-Image` static FP32 (`D1a`) fusion.
+/// Single LoRA adapter specification for `MOSS-Image` static FP32 fusion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MossLoraLayer {
     pub path: String,

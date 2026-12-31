@@ -509,7 +509,7 @@ bool test_pipe_stage_parity_and_chunking(const char* label, ProjectionMode mode)
         step_ok = true;
         auto cursor = begin_dit_step(
             dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, latent,
-            0.8f, 0.4f, 3.0f, -1, mode, true, false, false);
+            0.8f, 0.4f, 3.0f, -1, mode, true, false);
         int total_executed = 0;
         int safety = 0;
         while (true) {
@@ -618,7 +618,7 @@ bool test_pipe_stage_peak_memory_drop(const char* label, ProjectionMode mode) {
         Array next_latent = [&]() {
             auto cursor = begin_dit_step(
                 dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, latent,
-                0.8f, 0.4f, 3.0f, -1, mode, true, false, false);
+                0.8f, 0.4f, 3.0f, -1, mode, true, false);
             int executed = 0;
             const bool done = advance_dit_blocks(
                 dit, cfg, pos_ctx.cos, pos_ctx.sin, &neg_ctx.cos, &neg_ctx.sin,
@@ -716,7 +716,7 @@ bool test_pipe_stage_cpu_fallback() {
         stats = DenoiseStats{};
         auto cursor = begin_dit_step(
             dit, cfg, pos_ctx.text, nullptr, pixels, latent,
-            0.8f, 0.4f, 1.0f, -1, ProjectionMode::fp32, false, false, false);
+            0.8f, 0.4f, 1.0f, -1, ProjectionMode::fp32, false, false);
         int executed = 0;
         const bool done = advance_dit_blocks(
             dit, cfg, pos_ctx.cos, pos_ctx.sin, nullptr, nullptr,
@@ -771,7 +771,7 @@ bool test_advance_exception_invalidates_cursor() {
 
     auto cursor = begin_dit_step(
         dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, latent,
-        0.8f, 0.4f, 3.0f, -1, ProjectionMode::bf16_fused, true, false, false);
+        0.8f, 0.4f, 3.0f, -1, ProjectionMode::bf16_fused, true, false);
 
     bool threw_initial = false;
     try {

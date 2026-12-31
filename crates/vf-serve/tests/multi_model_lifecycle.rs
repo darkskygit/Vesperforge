@@ -3031,9 +3031,12 @@ async fn queued_request_cancellation_and_single_model_l1_evict_once() {
     server.abort();
 }
 
-/// Rapid client cancellations and image work release their leases on the same coordinator.
+/// Dropping an enqueue future after its grant is issued triggers ReleaseGrant, and image work
+/// leases release cleanly on the same coordinator.
 #[tokio::test(flavor = "multi_thread")]
 async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
     use vf_serve::backend::{Asset, ImageEngineBackend, ImageJob, ImageRun, Prepared};
 
     struct FastImageBackend;
@@ -3069,10 +3072,20 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
         loads: Arc::new(AtomicUsize::new(0)),
         hold_next_model_a: Arc::new(Mutex::new(None)),
     });
+    let avail_gate: Arc<Mutex<Option<(tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>> =
+        Arc::new(Mutex::new(None));
+    let avail_gate_cb = avail_gate.clone();
     let device = Coordinator::with_multi_model(
         admission_cfg(budget_64g(1)),
-        Duration::from_millis(50),
-        || 128 * GIB,
+        Duration::from_secs(60),
+        move || {
+            let gate = avail_gate_cb.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            128 * GIB
+        },
         TextOptions {
             stall_limit: Duration::from_secs(5),
         },
@@ -3080,7 +3093,7 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
         loader,
     )
     .unwrap();
-    let (text_backend, release) = HoldTextGrant::new(MultiTextBackend {
+    let text_backend = Arc::new(MultiTextBackend {
         models: vec![Model {
             id: "model-a".into(),
             max_position_embeddings: 1_048_576,
@@ -3093,7 +3106,7 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
     let app = App::new(
         config,
         None,
-        text_backend.clone(),
+        text_backend,
         Arc::new(FastImageBackend),
         device,
     )
@@ -3105,30 +3118,71 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let client = Client::new();
 
-    let held = tokio::spawn({
-        let client = client.clone();
-        let url = format!("{base}/v1/responses");
-        async move {
-            client.post(url).json(&json!({"model": "model-a", "input": "hold"}))
-                .send().await.unwrap().json::<Value>().await.unwrap()
+    // Warm model-a to resident so the next enqueue is admitted immediately on the device thread.
+    let warm_resp: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({"model": "model-a", "input": "warm"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(warm_resp["status"], "completed");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.device.active_lanes() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    });
-    text_backend.wait_for_grant().await;
+    })
+    .await
+    .unwrap();
+    assert!(
+        app.device
+            .model_snapshots()
+            .iter()
+            .any(|s| s.id == "model-a" && s.state == "loaded"),
+        "model-a must be loaded before testing immediate grant drop"
+    );
 
-    for i in 0..8 {
-        let c = client.clone();
-        let url = format!("{base}/v1/responses");
-        let task = tokio::spawn(async move {
-            c.post(url).json(&json!({"model": "model-a", "input": format!("cancel-{i}")}))
-                .send().await
-        });
-        wait_for_queue(&app.device, "model-a", 1).await;
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        wait_for_queue(&app.device, "model-a", 0).await;
-    }
-    drop(release);
-    assert_eq!(held.await.unwrap()["status"], "completed");
+    // Hold the device thread inside Submission::Enqueue while the enqueue future parks on reply_rx,
+    // let the device thread issue the grant, then drop the future before it polls the grant.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *avail_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let mut enqueue = Box::pin(app.device.enqueue_model_for_test("model-a".into(), Memory::default()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        enqueue.as_mut().poll(&mut cx).is_pending(),
+        "enqueue must park on reply_rx while the device thread is held in Submission::Enqueue"
+    );
+    entered_rx.await.unwrap();
+    release_tx.send(()).unwrap();
+
+    // Barrier confirms Submission::Enqueue finished and issued the grant on grant_rx.
+    app.device.tick_admission_for_test(0).await.unwrap();
+    assert_eq!(app.device.active_lanes(), 1);
+
+    // Dropping the parked enqueue future runs EnqueueReplyGuard::drop -> ReleaseGrant.
+    drop(enqueue);
+    app.device.tick_admission_for_test(0).await.unwrap();
+    assert_eq!(app.device.active_lanes(), 0);
+
+    // Subsequent text request is admitted immediately with max_active_lanes = 1.
+    let immediate_resp: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({"model": "model-a", "input": "after-drop-grant"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(immediate_resp["status"], "completed");
 
     // Submit 4 image generations on the same multi-model Coordinator.
     for _ in 0..4 {

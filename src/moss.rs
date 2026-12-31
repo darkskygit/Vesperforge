@@ -1796,7 +1796,7 @@ pub fn clear_cache() {
     unsafe { vf_moss_clear_cache() };
 }
 
-/// Generate one or more images with static FP32 (`D1a`) LoRA fusion via `MossModel` + `MossRun::advance`.
+/// Generate one or more images with static FP32 LoRA fusion via `MossModel` + `MossRun::advance`.
 pub fn generate_with_options_and_loras(
     input: &ImageRequest<'_>,
     followups: &[ImageOutput<'_>],

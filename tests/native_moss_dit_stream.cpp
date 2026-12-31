@@ -214,7 +214,7 @@ Array run_steps_with_stream(
         const float next_sigma = 1.0f - static_cast<float>(step + 1) / static_cast<float>(num_steps);
         DitStepCursor cur = begin_dit_step(
             w, cfg, pos_ctx.text, paired ? &neg_ctx->text : nullptr,
-            pixels, latent, sigma, next_sigma, 3.5f, skip_layer, proj_mode, paired, false, false);
+            pixels, latent, sigma, next_sigma, 3.5f, skip_layer, proj_mode, paired, false);
         int total_exec = 0;
         while (true) {
             int executed = 0;
@@ -536,7 +536,7 @@ bool test_stage3_w8a8_h3072_parity(const std::filesystem::path& dir) {
 
             DitStepCursor cur = begin_dit_step(
                 w, cfg, pos_ctx.text, paired ? &neg_ctx.text : nullptr,
-                pixels, latent, 1.0f, 0.0f, 3.5f, -1, ProjectionMode::bf16_fused, paired, false, false);
+                pixels, latent, 1.0f, 0.0f, 3.5f, -1, ProjectionMode::bf16_fused, paired, false);
             int executed = 0;
             // Step block 0 (resident when r=1) -> block 1 (streamed): must hit Stage 3 W8A8 override.
             if (advance_dit_blocks(
@@ -592,7 +592,7 @@ bool test_stage3_w8a8_h3072_parity(const std::filesystem::path& dir) {
             }
             DitStepCursor cur = begin_dit_step(
                 w, cfg, pos_ctx.text, paired ? &neg_ctx.text : nullptr,
-                pixels, latent, 1.0f, 0.0f, 3.5f, -1, ProjectionMode::bf16_fused, paired, false, false);
+                pixels, latent, 1.0f, 0.0f, 3.5f, -1, ProjectionMode::bf16_fused, paired, false);
             int executed = 0;
             if (advance_dit_blocks(
                     w, cfg, pos_ctx.cos, pos_ctx.sin,
