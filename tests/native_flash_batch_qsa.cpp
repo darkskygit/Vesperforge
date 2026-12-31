@@ -454,6 +454,206 @@ void gate_check() {
     sparse_and_pair_toggle_check();
 }
 
+void wide_qsa_selection_and_attention_check() {
+    namespace qbk = vf::qsa_block_keys;
+    namespace fbq = vf::flash_batch_qsa;
+    namespace qid = vf::qsa_indexed_decode;
+    namespace qs = vf::qsa_singleton;
+
+    // 1) qsa_block_keys::tokens wide single-lane (rpl = 6, 8, 12, 16) across block boundaries.
+    for (const int rpl : {6, 8, 12, 16}) {
+        const int past = 2051 + (rpl % 3);
+        const int total_blocks = (past + rpl) / block_size;
+        auto bank = bf16({total_blocks, index_head_dim});
+        auto queries = bf16({rpl, index_heads, index_head_dim});
+        std::vector<int> blocks(rpl), tails(rpl);
+        for (int r = 0; r < rpl; ++r) {
+            const int end = past + r + 1;
+            blocks[r] = end / block_size;
+            tails[r] = end - block_size * blocks[r];
+        }
+        const std::array<Array, 1> banks{bank};
+        auto got = qbk::tokens(queries, banks, blocks, tails, rpl);
+        check(got.has_value() && static_cast<int>(got->rows.size()) == rpl,
+              "single-lane wide qsa_block_keys::tokens must succeed");
+        check(got->packed.shape() == mx::Shape{rpl, qbk::token_slots},
+              "single-lane wide packed shape mismatch");
+        for (int r = 0; r < rpl; ++r) {
+            auto q_row = mx::slice(queries, {r, 0, 0}, {r + 1, index_heads, index_head_dim});
+            const std::array<int, 1> b1{blocks[r]}, t1{tails[r]};
+            auto ref = qbk::tokens(q_row, banks, b1, t1, 1);
+            check(ref.has_value(), "single-row reference tokens must succeed");
+            check(memcmp_equal(got->rows[r], ref->rows[0]),
+                  "single-lane wide qsa_block_keys::tokens 0-ULP mismatch");
+        }
+    }
+
+    // 2) qsa_block_keys::tokens and flash_batch_qsa::rows_tokens (BF16 + FP32) for W=2,4 x rpl=4,6,8.
+    for (const int lanes : {2, 4}) {
+        for (const int rpl : {4, 6, 8}) {
+            const int rows = lanes * rpl;
+            std::vector<Array> banks, lane_queries, head_scores;
+            std::vector<int> blocks, tails, key_tokens;
+            banks.reserve(lanes);
+            lane_queries.reserve(lanes);
+            head_scores.reserve(lanes);
+            blocks.reserve(rows);
+            tails.reserve(rows);
+            key_tokens.reserve(rows);
+            for (int n = 0; n < lanes; ++n) {
+                const int past = 2051 + n * 7 + (n % 2) * 19;
+                const int lane_blocks = (past + rpl) / block_size;
+                banks.push_back(bf16({lane_blocks, index_head_dim}));
+                lane_queries.push_back(bf16({rpl, index_heads, index_head_dim}));
+                head_scores.push_back(qs::pair_head_scores(lane_queries.back(), banks.back()));
+                for (int j = 0; j < rpl; ++j) {
+                    const int end = past + j + 1;
+                    blocks.push_back(end / block_size);
+                    tails.push_back(end - block_size * blocks.back());
+                    key_tokens.push_back(end);
+                }
+            }
+            auto queries = mx::concatenate(lane_queries, 0);
+            auto qbk_got = qbk::tokens(queries, banks, blocks, tails, rpl);
+            check(qbk_got.has_value() && static_cast<int>(qbk_got->rows.size()) == rows,
+                  "multi-lane wide qsa_block_keys::tokens must succeed");
+
+            const uint64_t sel_before = fbq::select_calls[lanes];
+            auto bf16_got = fbq::rows_tokens(queries, banks, blocks, key_tokens, rpl);
+            check(bf16_got.has_value() && static_cast<int>(bf16_got->size()) == rows,
+                  "BF16 rows_tokens must succeed");
+            check(fbq::select_calls[lanes] == sel_before + 1,
+                  "BF16 rows_tokens must increment select_calls");
+
+            auto fp32_got = fbq::rows_tokens(head_scores, blocks, key_tokens, rpl);
+            check(fp32_got.has_value() && static_cast<int>(fp32_got->size()) == rows,
+                  "FP32 rows_tokens must succeed");
+            check(fbq::select_calls[lanes] == sel_before + 2,
+                  "FP32 rows_tokens must increment select_calls");
+
+            for (int r = 0; r < rows; ++r) {
+                const int lane = r / rpl;
+                auto q_row = mx::slice(queries, {r, 0, 0}, {r + 1, index_heads, index_head_dim});
+                const std::array<Array, 1> b_lane{banks[lane]};
+                const std::array<int, 1> b1{blocks[r]}, t1{tails[r]};
+                auto ref = qbk::tokens(q_row, b_lane, b1, t1, 1);
+                check(ref.has_value(), "per-row reference tokens must succeed");
+                check(memcmp_equal(qbk_got->rows[r], ref->rows[0]),
+                      "multi-lane wide qsa_block_keys::tokens 0-ULP mismatch");
+                check(memcmp_equal((*bf16_got)[r], ref->rows[0]),
+                      "BF16 rows_tokens 0-ULP mismatch");
+                check(memcmp_equal((*fp32_got)[r], ref->rows[0]),
+                      "FP32 rows_tokens 0-ULP mismatch");
+            }
+        }
+    }
+
+    // 3) Negative guards for qsa_block_keys::tokens and rows_tokens (odd, >16, >32, wide off).
+    {
+        auto bank = bf16({530, index_head_dim});
+        const std::array<Array, 1> b1{bank};
+        const std::array<Array, 4> b4{bank, bank, bank, bank};
+        check(!qbk::tokens(bf16({3, index_heads, index_head_dim}), b1,
+                           std::array<int, 3>{520, 520, 520}, std::array<int, 3>{0, 1, 2}, 3).has_value(),
+              "odd rpl must decline qsa_block_keys::tokens");
+        check(!qbk::tokens(bf16({18, index_heads, index_head_dim}), b1,
+                           std::vector<int>(18, 520), std::vector<int>(18, 0), 18).has_value(),
+              "rpl > 16 must decline qsa_block_keys::tokens");
+        check(!qbk::tokens(bf16({20, index_heads, index_head_dim}), std::span<const Array>(b4.data(), 2),
+                           std::vector<int>(20, 520), std::vector<int>(20, 0), 10).has_value(),
+              "multi-lane rpl > 8 must decline qsa_block_keys::tokens");
+        check(!qbk::tokens(bf16({40, index_heads, index_head_dim}), b4,
+                           std::vector<int>(40, 520), std::vector<int>(40, 0), 10).has_value(),
+              "lanes * rpl > 32 must decline qsa_block_keys::tokens");
+        {
+            EnvGuard off("VESPERFORGE_QSA_WIDE_ROWS", "0");
+            check(!qbk::tokens(bf16({4, index_heads, index_head_dim}), b1,
+                               std::array<int, 4>{520, 520, 520, 520}, std::array<int, 4>{0, 1, 2, 3}, 4).has_value(),
+                  "wide rows off must decline rpl=4 qsa_block_keys::tokens");
+            check(!fbq::rows_tokens(bf16({8, index_heads, index_head_dim}), std::span<const Array>(b4.data(), 2),
+                                    std::vector<int>(8, 520), std::vector<int>(8, 2080), 4).has_value(),
+                  "wide rows off must decline rpl=4 rows_tokens");
+        }
+        const uint64_t sel_before = fbq::select_calls[2];
+        check(!fbq::rows_tokens(bf16({6, index_heads, index_head_dim}), std::span<const Array>(b4.data(), 2),
+                                std::vector<int>(6, 520), std::vector<int>(6, 2080), 3).has_value(),
+              "odd rpl must decline rows_tokens");
+        check(!fbq::rows_tokens(bf16({20, index_heads, index_head_dim}), std::span<const Array>(b4.data(), 2),
+                                std::vector<int>(20, 520), std::vector<int>(20, 2080), 10).has_value(),
+              "rpl > 8 must decline rows_tokens");
+        check(fbq::select_calls[2] == sel_before, "declined rows_tokens must not increment select_calls");
+    }
+
+    // 4) attention_contiguous wide single-lane (rpl=10..16) and multi-lane (kv_lanes=4, rpl=8), q_heads=16,24.
+    if (qid::matches_stock_plan()) {
+        constexpr int kv_len = 2 * qbk::token_slots + 32;
+        for (const int qh : {16, 24}) {
+            for (const int rpl : {10, 12, 14, 16}) {
+                std::vector<Array> q, k, v, ids, ref_rows;
+                k.push_back(bf16({kv_heads, kv_len, full_head_dim}));
+                v.push_back(bf16({kv_heads, kv_len, full_head_dim}));
+                for (int r = 0; r < rpl; ++r) {
+                    const int count = 2048 + (r % 4);
+                    q.push_back(bf16({1, qh, full_head_dim}));
+                    ids.push_back(mx::reshape(mx::arange(r, r + 2 * count, 2, mx::int32), {1, count}));
+                    ref_rows.push_back(qid::stock_attention(q.back(), k[0], v[0], ids.back()));
+                }
+                const uint64_t before = fbq::attention_calls[1];
+                auto got = fbq::attention_contiguous(q, k, v, ids, rpl);
+                check(got.has_value() && fbq::attention_calls[1] == before + 1,
+                      "single-lane wide attention_contiguous must succeed");
+                check(memcmp_equal(*got, mx::concatenate(ref_rows, 0)),
+                      "single-lane wide attention_contiguous 0-ULP mismatch");
+            }
+            {
+                constexpr int kv_lanes = 4;
+                constexpr int rpl = 8;
+                std::vector<Array> q, k, v, ids, ref_rows;
+                for (int n = 0; n < kv_lanes; ++n) {
+                    k.push_back(bf16({kv_heads, kv_len + n * 7, full_head_dim}));
+                    v.push_back(bf16({kv_heads, kv_len + n * 7, full_head_dim}));
+                    for (int j = 0; j < rpl; ++j) {
+                        const int count = 2048 + ((n + j) % 4);
+                        q.push_back(bf16({1, qh, full_head_dim}));
+                        ids.push_back(mx::reshape(mx::arange(j, j + 2 * count, 2, mx::int32), {1, count}));
+                        ref_rows.push_back(qid::stock_attention(q.back(), k[n], v[n], ids.back()));
+                    }
+                }
+                const uint64_t before = fbq::attention_calls[kv_lanes];
+                auto got = fbq::attention_contiguous(q, k, v, ids, rpl);
+                check(got.has_value() && fbq::attention_calls[kv_lanes] == before + 1,
+                      "4x8 wide attention_contiguous must succeed");
+                check(memcmp_equal(*got, mx::concatenate(ref_rows, 0)),
+                      "4x8 wide attention_contiguous 0-ULP mismatch");
+            }
+        }
+        // Negative guards for attention_contiguous (odd rpl, >16 single-lane, >32 total).
+        {
+            auto k1 = bf16({kv_heads, kv_len, full_head_dim});
+            auto v1 = bf16({kv_heads, kv_len, full_head_dim});
+            auto idx1 = mx::reshape(mx::arange(0, 2048, mx::int32), {1, 2048});
+            const std::array<Array, 1> k_one{k1}, v_one{v1};
+            const std::array<Array, 4> k_four{k1, k1, k1, k1}, v_four{v1, v1, v1, v1};
+            const uint64_t before1 = fbq::attention_calls[1];
+            const uint64_t before4 = fbq::attention_calls[4];
+            for (const int bad_rpl : {3, 11, 18}) {
+                std::vector<Array> q(bad_rpl, bf16({1, 16, full_head_dim}));
+                std::vector<Array> ids(bad_rpl, idx1);
+                check(!fbq::attention_contiguous(q, k_one, v_one, ids, bad_rpl).has_value(),
+                      "invalid single-lane rpl must decline attention_contiguous");
+            }
+            for (const int bad_rpl : {3, 10}) {
+                std::vector<Array> q(4 * bad_rpl, bf16({1, 16, full_head_dim}));
+                std::vector<Array> ids(4 * bad_rpl, idx1);
+                check(!fbq::attention_contiguous(q, k_four, v_four, ids, bad_rpl).has_value(),
+                      "invalid multi-lane rpl must decline attention_contiguous");
+            }
+            check(fbq::attention_calls[1] == before1 && fbq::attention_calls[4] == before4,
+                  "declined attention_contiguous must not increment attention_calls");
+        }
+    }
+}
+
 int qk_check(int width, bool yarn, int q_heads = 24) {
     const auto q = bf16({width, q_heads, 512});
     const auto k = bf16({width, 2, 256});
@@ -519,7 +719,7 @@ int main() {
                 indexed_diff += indexed_check(width, base);
             }
         }
-        for (int width : {3, 5, 6, 7, 8}) {
+        for (int width : {3, 5, 6, 7, 8, 24, 32}) {
             qk_diff += qk_check(width, false, 16) + qk_check(width, true, 24);
         }
         const auto& qk = vf::flash_batch_qk_prep::dispatches;
@@ -528,7 +728,7 @@ int main() {
         std::optional<vf::flash_qk_prep::Scales> neg_scales;
         const auto qw = bf16({256}), kw = bf16({256}), iw = bf16({128});
         bool neg_ok = true;
-        for (int bad_w : {1, 9}) {
+        for (int bad_w : {1, 33}) {
             const auto res = vf::flash_batch_qk_prep::run(
                 bf16({bad_w, 16, 512}), bf16({bad_w, 2, 256}), bf16({bad_w, 5, 128}),
                 mx::reshape(mx::arange(7537, 7537 + bad_w * 3), {bad_w, 3}),
@@ -549,9 +749,10 @@ int main() {
         const auto& qsa = vf::qsa_indexed_decode::batch_lane_calls;
         const bool pass = qk_diff == 0 && indexed_diff == 0 && neg_ok
                           && qk[2] == 2 && qk[3] == 2 && qk[4] == 2 && qk[5] == 2
-                          && qk[6] == 2 && qk[7] == 2 && qk[8] == 2
+                          && qk[6] == 2 && qk[7] == 2 && qk[8] == 2 && qk[24] == 2 && qk[32] == 2
                           && qsa[2] == 6 && qsa[4] == 12 && vf::qsa_indexed_decode::calls == 0;
         gate_check();
+        wide_qsa_selection_and_attention_check();
         std::printf("{\"pass\":%s,\"qk_bitwise_mismatches\":%d,\"indexed_bitwise_mismatches\":%d,"
                     "\"gate_calls\":%llu,\"qk_dispatch_w2_w4\":[%llu,%llu],\"indexed_lanes_w2_w4\":[%llu,%llu]}\n",
                     pass ? "true" : "false", qk_diff, indexed_diff,

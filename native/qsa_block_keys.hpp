@@ -50,11 +50,8 @@ inline constexpr int threads = 1024;
 inline constexpr int token_slots = 2048 + 3;
 
 inline bool enabled() {
-    static const bool requested = [] {
-        const auto* flag = std::getenv("VESPERFORGE_QSA_FUSED_KEYS");
-        return !flag || std::string_view(flag) != "0";
-    }();
-    return requested && mx::default_device() == mx::Device::gpu;
+    const auto* flag = std::getenv("VESPERFORGE_QSA_FUSED_KEYS");
+    return (!flag || std::string_view(flag) != "0") && mx::default_device() == mx::Device::gpu;
 }
 
 // VESPERFORGE_QSA_WIDE_ROWS=0 keeps pair selection and per-row attention.
@@ -259,7 +256,7 @@ inline Variant current_variant() {
 // FP32 head scores [rows * 4, 1, width]; columns at or past a row's count are unspecified.
 inline Array launch(const Array& queries, std::span<const Array> banks, std::span<const int> counts,
                     int rpl, int mode, mx::StreamOrDevice stream = {}, int pools = 0, int simdgroups = 0,
-                    std::optional<Variant> forced = std::nullopt) {
+                    std::optional<Variant> forced = std::nullopt, int out_width = 0) {
     static const auto simdgroup_kernel = vf::metal_kernel(
         "vf_qsa_block_keys", {"query", "bank0", "bank1", "bank2", "bank3", "counts", "divisor"}, {"out"},
         score_source, std::string("#include <metal_simdgroup_matrix>\n") + omlx_qsa::decode_select_header,
@@ -283,7 +280,7 @@ inline Array launch(const Array& queries, std::span<const Array> banks, std::spa
     if (lanes < 1 || lanes > max_lanes || rows != lanes * rpl || queries.shape(0) != rows) {
         throw std::invalid_argument("QSA block keys: inconsistent lanes and rows");
     }
-    int width = 0;
+    int width = out_width;
     for (const int c : counts) {
         width = std::max(width, c);
     }
@@ -4436,8 +4433,10 @@ inline std::optional<Selected> tokens(const Array& queries, std::span<const Arra
                                       std::span<const int> blocks, std::span<const int> tails, int rpl) {
     const int rows = static_cast<int>(blocks.size());
     const int lanes = static_cast<int>(banks.size());
-    if (lanes < 1 || lanes > max_lanes ||
-        (rpl != 1 && rpl != 2 && !(rpl == 4 && lanes == 1 && wide_scores_available(banks.front()))) ||
+    const int max_rpl = lanes == 1 ? 16 : 8;
+    const bool valid_rpl = rpl == 1 || (rpl >= 2 && rpl % 2 == 0 && rpl <= max_rpl && lanes * rpl <= 32);
+    if (lanes < 1 || lanes > max_lanes || !valid_rpl ||
+        (rpl > 2 && !wide_rows_enabled()) ||
         rows != lanes * rpl || tails.size() != blocks.size() ||
         queries.ndim() != 3 || queries.shape(0) != rows) {
         return std::nullopt;
@@ -4458,7 +4457,39 @@ inline std::optional<Selected> tokens(const Array& queries, std::span<const Arra
     if (!select_qualified(widest)) {
         return std::nullopt;
     }
-    auto keys = launch(queries, banks, blocks, rpl, 0);
+    const int chunk_cap = (wide_rows_enabled() && wide_scores_available(banks.front())) ? 4 : 2;
+    Array keys = [&] {
+        if (rpl <= chunk_cap) {
+            return launch(queries, banks, blocks, rpl, 0);
+        }
+        std::vector<Array> key_chunks;
+        if (lanes == 1) {
+            for (int off = 0; off < rpl; off += chunk_cap) {
+                const int c_rpl = std::min(chunk_cap, rpl - off);
+                auto q_chunk = mx::slice(queries, {off, 0, 0}, {off + c_rpl, index_heads, index_dim});
+                key_chunks.push_back(launch(q_chunk, banks, blocks.subspan(off, c_rpl), c_rpl, 0,
+                                            {}, 0, 0, std::nullopt, widest));
+            }
+            return mx::concatenate(std::move(key_chunks), 0);
+        }
+        auto q_4d = mx::reshape(queries, {lanes, rpl, index_heads, index_dim});
+        std::vector<int> c_blocks;
+        for (int off = 0; off < rpl; off += chunk_cap) {
+            const int c_rpl = std::min(chunk_cap, rpl - off);
+            auto q_chunk = mx::reshape(
+                mx::contiguous(mx::slice(q_4d, {0, off, 0, 0}, {lanes, off + c_rpl, index_heads, index_dim})),
+                {lanes * c_rpl, index_heads, index_dim});
+            c_blocks.resize(static_cast<size_t>(lanes * c_rpl));
+            for (int n = 0; n < lanes; ++n) {
+                for (int j = 0; j < c_rpl; ++j) {
+                    c_blocks[static_cast<size_t>(n * c_rpl + j)] = blocks[static_cast<size_t>(n * rpl + off + j)];
+                }
+            }
+            auto k_chunk = launch(q_chunk, banks, c_blocks, c_rpl, 0, {}, 0, 0, std::nullopt, widest);
+            key_chunks.push_back(mx::reshape(k_chunk, {lanes, c_rpl, widest}));
+        }
+        return mx::reshape(mx::concatenate(std::move(key_chunks), 1), {rows, widest});
+    }();
     auto packed_opt = select_tokens(keys, blocks, tails, slots);
     if (!packed_opt) {
         return std::nullopt;

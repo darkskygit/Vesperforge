@@ -199,7 +199,7 @@ inline int qualified_keep(int per, int rpl = 1, bool block_keys = false) {
     return qualified.get({mx::default_device(), per, rpl, block_keys}, [&]() -> int {
         int verdict = -1;
         const auto stream = probe_stream();
-        const int probe_blocks = std::max(518, (per / 2) * qsa_singleton::threads + 4);
+        const int probe_blocks = std::max(516 + rpl, (per / 2) * qsa_singleton::threads + 4);
         constexpr std::array<int, max_lanes> shorter{3, 0, 1, 2};
         constexpr std::array<int, 2 * max_lanes> tail_cycle{1, 3, 0, 2, 2, 0, 3, 1};
         std::vector<array> scores;
@@ -210,7 +210,7 @@ inline int qualified_keep(int per, int rpl = 1, bool block_keys = false) {
                                         : mx::zeros({4 * rpl, 1, stride}, mx::float32, stream));
             for (int j = 0; j < rpl; ++j) {
                 blocks.push_back(stride - (rpl - 1 - j));
-                tails.push_back(tail_cycle[blocks.size() - 1]);
+                tails.push_back(tail_cycle[(blocks.size() - 1) % tail_cycle.size()]);
             }
         }
         for (const int keep : qsa_singleton::keep_candidates(per)) {
@@ -246,8 +246,8 @@ inline bool qualified_block_keys_tile_select(int rpl = 1) {
         }
         try {
             const auto stream = probe_stream();
-            constexpr std::array<int, max_lanes> lane_blocks{
-                520, qsa_block_keys::decode_tile_blocks,
+            const std::array<int, max_lanes> lane_blocks{
+                std::max(520, 513 + rpl), qsa_block_keys::decode_tile_blocks,
                 qsa_block_keys::decode_tile_blocks + 300, qsa_block_keys::decode_tile_blocks + 520};
             constexpr std::array<int, 2 * max_lanes> tail_cycle{1, 3, 0, 2, 2, 0, 3, 1};
             std::vector<array> scores;
@@ -256,7 +256,7 @@ inline bool qualified_block_keys_tile_select(int rpl = 1) {
                 scores.push_back(mx::zeros({rpl, lane_blocks[n]}, mx::uint32, stream));
                 for (int j = 0; j < rpl; ++j) {
                     blocks.push_back(lane_blocks[n] - (rpl - 1 - j));
-                    tails.push_back(tail_cycle[blocks.size() - 1]);
+                    tails.push_back(tail_cycle[(blocks.size() - 1) % tail_cycle.size()]);
                 }
             }
             const int rows = static_cast<int>(blocks.size());
@@ -387,55 +387,78 @@ inline std::optional<Tokens> tokens(std::span<const array> head_scores,
     return select_rows(head_scores, blocks, tails, 1);
 }
 
+// Token lists of W multi-row lanes (W * rpl rows): lane n's FP32 head scores
+// [4 * rpl, 1, stride], its rows' visible blocks and key counts.
+inline std::optional<Tokens> rows_tokens(std::span<const array> head_scores,
+                                         std::span<const int> blocks,
+                                         std::span<const int> key_tokens, int rpl) {
+    const int lanes = static_cast<int>(head_scores.size());
+    if (!enabled() || !qsa_singleton::selector_enabled() || !qsa_singleton::pair_enabled() ||
+        lanes < 2 || lanes > max_lanes || rpl < 2 || rpl > 8 || rpl % 2 != 0 ||
+        lanes * rpl > 32 || (rpl > 2 && !qsa_block_keys::wide_rows_enabled()) ||
+        static_cast<int>(blocks.size()) != lanes * rpl || key_tokens.size() != blocks.size()) {
+        return std::nullopt;
+    }
+    std::vector<int> tails(blocks.size());
+    for (int n = 0; n < lanes; ++n) {
+        const auto& s = head_scores[n];
+        if (s.ndim() != 3 || s.shape(0) != 4 * rpl || s.shape(1) != 1 || s.dtype() != mx::float32) {
+            return std::nullopt;
+        }
+        const int stride = s.shape(2);
+        for (int j = 0; j < rpl; ++j) {
+            if (stride < blocks[n * rpl + j]) {
+                return std::nullopt;
+            }
+        }
+    }
+    for (int r = 0; r < lanes * rpl; ++r) {
+        tails[r] = key_tokens[r] - 4 * blocks[r];
+    }
+    auto out = select_rows(head_scores, blocks, tails, rpl);
+    if (out) {
+        qsa_singleton::pair_rows += lanes * rpl;
+    }
+    return out;
+}
+
+// BF16 scoring for W multi-row lanes in batched launches. Each lane shares its own bank.
+inline std::optional<Tokens> rows_tokens(const array& queries, std::span<const array> banks,
+                                         std::span<const int> blocks, std::span<const int> key_tokens,
+                                         int rpl) {
+    const int lanes = static_cast<int>(banks.size());
+    if (!enabled() || !qsa_singleton::selector_enabled() || !qsa_singleton::pair_enabled() ||
+        lanes < 2 || lanes > max_lanes || rpl < 2 || rpl > 8 || rpl % 2 != 0 ||
+        lanes * rpl > 32 || (rpl > 2 && !qsa_block_keys::wide_rows_enabled()) ||
+        static_cast<int>(blocks.size()) != lanes * rpl || key_tokens.size() != blocks.size()) {
+        return std::nullopt;
+    }
+    std::vector<int> tails(blocks.size());
+    for (size_t r = 0; r < blocks.size(); ++r) {
+        tails[r] = key_tokens[r] - 4 * blocks[r];
+    }
+    auto fused = qsa_block_keys::tokens(queries, banks, blocks, tails, rpl);
+    if (!fused) {
+        return std::nullopt;
+    }
+    ++select_calls[lanes];
+    qsa_singleton::pair_rows += lanes * rpl;
+    return Tokens{std::move(fused->rows), std::move(fused->packed)};
+}
+
 // Token lists of W verify pairs (2W rows): lane n's FP32 head scores [8, 1, stride]
 // (`qsa_singleton::pair_head_scores`), its rows' visible blocks and key counts. Row
 // 2n + j equals `qsa_singleton::pair_tokens` row j of lane n bit for bit.
 inline std::optional<Tokens> pair_tokens(std::span<const array> head_scores,
-                                                     std::span<const int> blocks,
-                                                     std::span<const int> key_tokens) {
-    const int lanes = static_cast<int>(head_scores.size());
-    if (!enabled() || !qsa_singleton::selector_enabled() || !qsa_singleton::pair_enabled() || lanes < 2 ||
-        lanes > max_lanes || static_cast<int>(blocks.size()) != 2 * lanes || key_tokens.size() != blocks.size()) {
-        return std::nullopt;
-    }
-    std::vector<int> tails(2 * lanes);
-    for (int n = 0; n < lanes; ++n) {
-        const auto& s = head_scores[n];
-        if (s.ndim() != 3 || s.shape(0) != 8 || s.shape(1) != 1 || s.dtype() != mx::float32 ||
-            s.shape(2) != std::max(blocks[2 * n], blocks[2 * n + 1])) {
-            return std::nullopt;
-        }
-    }
-    for (int r = 0; r < 2 * lanes; ++r) {
-        tails[r] = key_tokens[r] - 4 * blocks[r];
-    }
-    auto out = select_rows(head_scores, blocks, tails, 2);
-    if (out) {
-        qsa_singleton::pair_rows += 2 * lanes;
-    }
-    return out;
+                                         std::span<const int> blocks,
+                                         std::span<const int> key_tokens) {
+    return rows_tokens(head_scores, blocks, key_tokens, 2);
 }
 
 // BF16 scoring for W verify pairs in one launch. Each pair shares its lane's bank.
 inline std::optional<Tokens> pair_tokens(const array& queries, std::span<const array> banks,
                                          std::span<const int> blocks, std::span<const int> key_tokens) {
-    const int lanes = static_cast<int>(banks.size());
-    if (!enabled() || !qsa_singleton::selector_enabled() || !qsa_singleton::pair_enabled() ||
-        lanes < 2 || lanes > max_lanes || blocks.size() != 2 * banks.size() ||
-        key_tokens.size() != blocks.size()) {
-        return std::nullopt;
-    }
-    std::vector<int> tails;
-    for (size_t r = 0; r < blocks.size(); ++r) {
-        tails.push_back(key_tokens[r] - 4 * blocks[r]);
-    }
-    auto fused = qsa_block_keys::tokens(queries, banks, blocks, tails, 2);
-    if (!fused) {
-        return std::nullopt;
-    }
-    ++select_calls[lanes];
-    qsa_singleton::pair_rows += 2 * lanes;
-    return Tokens{std::move(fused->rows), std::move(fused->packed)};
+    return rows_tokens(queries, banks, blocks, key_tokens, 2);
 }
 
 inline const std::string& partials_source() {
@@ -1148,7 +1171,9 @@ inline std::optional<array> attention_contiguous(std::span<const array> q, std::
     const int lanes = static_cast<int>(q.size());
     const int kv_lanes = static_cast<int>(k.size());
     if (!enabled() || rpl < 1 || kv_lanes < 1 || kv_lanes > max_lanes || lanes != kv_lanes * rpl ||
-        (kv_lanes == 1 && rpl != 4 && rpl != 6 && rpl != 8) ||
+        lanes > 32 ||
+        (kv_lanes == 1 && (rpl < 4 || rpl > 16 || rpl % 2 != 0)) ||
+        (kv_lanes > 1 && rpl > 1 && (rpl > 8 || rpl % 2 != 0)) ||
         static_cast<int>(v.size()) != kv_lanes || static_cast<int>(indices.size()) != lanes ||
         !(qsa_indexed_decode::enabled() || qsa_indexed_decode::batch_enabled()) ||
         !qsa_indexed_decode::matches_stock_plan()) {

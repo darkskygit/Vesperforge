@@ -611,12 +611,33 @@ void check_array(const std::optional<Array>& a, const std::optional<Array>& b, c
 
 void check_attention(const vf::AttentionCache& a, const vf::AttentionCache& b) {
     CHECK(a.kv_length == b.kv_length && a.max_capacity == b.max_capacity, "K/V bounds differ");
-    if (a.kv_length && a.kv_length == b.kv_length) {
-        const auto prefix = [](const Array& x, int length) {
-            return mx::slice(x, {0, 0, 0}, {x.shape(0), length, x.shape(2)});
-        };
-        CHECK(mismatches(prefix(*a.keys, a.kv_length), prefix(*b.keys, b.kv_length)) == 0, "keys differ");
-        CHECK(mismatches(prefix(*a.values, a.kv_length), prefix(*b.values, b.kv_length)) == 0, "values differ");
+    const auto visible_kv = [](const vf::AttentionCache& c) -> std::optional<std::pair<Array, Array>> {
+        if (c.kv_length <= 0) return std::nullopt;
+        if (c.paged) {
+            auto idx = mx::reshape(mx::arange(c.kv_length, mx::int32), {1, c.kv_length});
+            auto mapped = mx::squeeze(c.paged->remap(idx, c.kv_length, {}), 0);
+            return std::pair<Array, Array>{mx::take(c.paged->keys, mapped, 1),
+                                           mx::take(c.paged->values, mapped, 1)};
+        }
+        if (c.keys && c.values) {
+            const auto prefix = [](const Array& x, int length) {
+                return mx::slice(x, {0, 0, 0}, {x.shape(0), length, x.shape(2)});
+            };
+            return std::pair<Array, Array>{prefix(*c.keys, c.kv_length), prefix(*c.values, c.kv_length)};
+        }
+        return std::nullopt;
+    };
+    const bool a_has_kv = a.keys.has_value() || a.paged != nullptr;
+    const bool b_has_kv = b.keys.has_value() || b.paged != nullptr;
+    CHECK(a_has_kv == b_has_kv, "K/V presence differs");
+    if (a.kv_length && a.kv_length == b.kv_length && a_has_kv && b_has_kv) {
+        auto akv = visible_kv(a);
+        auto bkv = visible_kv(b);
+        CHECK(akv.has_value() && bkv.has_value(), "visible K/V unavailable");
+        if (akv && bkv) {
+            CHECK(mismatches(akv->first, bkv->first) == 0, "keys differ");
+            CHECK(mismatches(akv->second, bkv->second) == 0, "values differ");
+        }
     }
     check_array(a.conv_tail, b.conv_tail, "attention convolution tail");
     check_array(a.recurrent, b.recurrent, "recurrent state");
@@ -1633,14 +1654,561 @@ Array one_lane_indexed(const Array& q, const Array& k, const Array& v, const Arr
                   {{"BLOCKS", qid::blocks}, {"D", qid::head_dim}, {"T", q.dtype()}}, std::nullopt, false, {})[0];
 }
 
+int run_wide_qsa_lanes() {
+    using namespace vf::attention_detail;
+    namespace fbq = vf::flash_batch_qsa;
+    namespace fqk = vf::flash_batch_qk_prep;
+    namespace fm = vf::flash_mtp;
+    namespace qp = vf::qsa_paged;
+
+    struct ScopedEnv {
+        const char* name;
+        bool had = false;
+        std::string saved;
+        ScopedEnv(const char* key, const char* value) : name(key) {
+            if (const char* prev = std::getenv(name)) {
+                had = true;
+                saved = prev;
+            }
+            if (value) setenv(name, value, 1);
+            else unsetenv(name);
+        }
+        ~ScopedEnv() {
+            if (had) setenv(name, saved.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+
+    struct PagedBacker {
+        Array keys;
+        Array values;
+        int length = 0;
+        bool fail_once = false;
+    };
+    const auto fault_from_backer = [](void* ctx, const qp::CellRequest* reqs, size_t count,
+                                      uint8_t* const* outs) -> bool {
+        auto* backer = static_cast<PagedBacker*>(ctx);
+        if (backer->fail_once) {
+            backer->fail_once = false;
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const int page = static_cast<int>(reqs[i].block_index) * qp::pages_per_block +
+                             static_cast<int>(reqs[i].cell_index);
+            const int start = page * qp::page_rows;
+            if (start >= backer->length) {
+                std::memset(outs[i], 0, qp::cell_bytes);
+                continue;
+            }
+            const int valid = std::min(qp::page_rows, backer->length - start);
+            if (valid < qp::page_rows) {
+                std::memset(outs[i], 0, qp::cell_bytes);
+            }
+            qp::copy_plane(outs[i], qp::page_rows, 0, backer->keys.data<uint8_t>(),
+                           backer->keys.shape(1), start, valid);
+            qp::copy_plane(outs[i] + qp::plane_bytes, qp::page_rows, 0, backer->values.data<uint8_t>(),
+                           backer->values.shape(1), start, valid);
+        }
+        return true;
+    };
+
+    const std::string prefix = "layer.self_attn";
+    vf::Weights w;
+    w.tensors.emplace(prefix + ".q_norm.weight", normal({full_head_dim}, 9001, 0.5f));
+    w.tensors.emplace(prefix + ".k_norm.weight", normal({full_head_dim}, 9002, 0.5f));
+    w.tensors.emplace(prefix + ".indexer.q_layernorm.weight", normal({index_head_dim}, 9003, 0.5f));
+    w.tensors.emplace(prefix + ".indexer.k_layernorm.weight", normal({index_head_dim}, 9004, 0.5f));
+    const RotaryEmbedding rotary(false);
+
+    const auto make_lane_cache = [&](int past, uint64_t seed, bool paged) {
+        vf::AttentionCache cache;
+        const int cap = ((past + 32 + qp::page_rows - 1) / qp::page_rows) * qp::page_rows;
+        const int blocks = past / block_size;
+        const int tail = past % block_size;
+        auto k = mx::contiguous(normal({kv_heads, cap, full_head_dim}, seed, 0.5f));
+        auto v = mx::contiguous(normal({kv_heads, cap, full_head_dim}, seed + 1, 0.5f));
+        auto ik = mx::contiguous(normal({blocks, index_head_dim}, seed + 2, 0.5f));
+        mx::eval(k, v, ik);
+        cache.kv_length = past;
+        cache.index_keys = ik;
+        cache.index_bank_rows = blocks;
+        cache.max_capacity = cap;
+        cache.qk_scales = vf::flash_qk_prep::centered_scales(
+            w.get(prefix + ".q_norm.weight"), w.get(prefix + ".k_norm.weight"),
+            w.get(prefix + ".indexer.q_layernorm.weight"));
+        if (tail > 0) {
+            cache.index_tail = mx::contiguous(normal({tail, index_head_dim}, seed + 3, 0.5f));
+            auto tp = mx::reshape(mx::arange(past - tail, past, mx::int32), {tail, 1});
+            cache.index_tail_positions = mx::contiguous(mx::concatenate({tp, tp, tp}, 1));
+            mx::eval(*cache.index_tail, *cache.index_tail_positions);
+        }
+        if (paged) {
+            const int cold_len = (past / qp::page_rows) * qp::page_rows;
+            auto backer = std::make_shared<PagedBacker>(PagedBacker{k, v, cold_len});
+            const int pages = (cap / qp::page_rows) + 4;
+            cache.paged = std::make_shared<qp::Pool>(pages, cold_len, 0u, fault_from_backer, backer);
+            if (past > cold_len) {
+                auto k_tail = mx::slice(k, {0, cold_len, 0}, {kv_heads, past, full_head_dim});
+                auto v_tail = mx::slice(v, {0, cold_len, 0}, {kv_heads, past, full_head_dim});
+                cache.paged->append(k_tail, v_tail, cold_len);
+            }
+        } else {
+            cache.keys = std::move(k);
+            cache.values = std::move(v);
+        }
+        return cache;
+    };
+
+    const auto make_inputs = [&](int total_rows, int qh, const std::vector<int>& pasts, int rpl, uint64_t seed) {
+        FullInputs in{
+            normal({total_rows, qh * 2 * full_head_dim}, seed, 0.5f),
+            normal({total_rows, kv_heads * full_head_dim}, seed + 1, 0.5f),
+            normal({total_rows, kv_heads * full_head_dim}, seed + 2, 0.5f),
+            normal({total_rows, (index_heads + 1) * index_head_dim}, seed + 3, 0.5f),
+        };
+        std::vector<int32_t> pos_vals;
+        pos_vals.reserve(static_cast<size_t>(total_rows) * 3);
+        for (size_t n = 0; n < pasts.size(); ++n) {
+            for (int r = 0; r < rpl; ++r) {
+                const int32_t p = pasts[n] + r;
+                pos_vals.push_back(p);
+                pos_vals.push_back(p);
+                pos_vals.push_back(p);
+            }
+        }
+        Array positions(pos_vals.data(), {total_rows, 3}, mx::int32);
+        return std::pair<FullInputs, Array>{std::move(in), std::move(positions)};
+    };
+
+    const auto run_per_row_reference = [&](const FullInputs& inputs, const Array& positions,
+                                           int first, int rpl, vf::AttentionCache& ref_cache,
+                                           std::vector<vf::AttentionCache>& ref_snaps) {
+        std::vector<Array> row_outs;
+        row_outs.reserve(rpl);
+        ref_snaps.resize(rpl - 1);
+        for (int r = 0; r < rpl; ++r) {
+            row_outs.push_back(full_attention_state(
+                w, prefix, inputs.segment(first + r, 1),
+                mx::slice(positions, {first + r, 0}, {first + r + 1, 3}),
+                ref_cache, rotary, false, true, true));
+            if (r + 1 < rpl) {
+                ref_snaps[r] = ref_cache;
+            }
+        }
+        return mx::concatenate(std::move(row_outs), 0);
+    };
+
+    int cases = 0;
+    uint64_t seed = 9100;
+    for (const int qh : {16, 24}) {
+        for (const bool paged : {false, true}) {
+            for (const int width : {2, 4}) {
+                for (const int rpl : {4, 6, 8}) {
+                    std::vector<int> pasts(width);
+                    std::vector<vf::AttentionCache> ref_caches, batch_caches;
+                    ref_caches.reserve(width);
+                    batch_caches.reserve(width);
+                    for (int n = 0; n < width; ++n) {
+                        pasts[n] = 2051 + n * 7 + (n % 2) * 19 + (paged ? 32 : 0);
+                        ref_caches.push_back(make_lane_cache(pasts[n], seed + n * 10, false));
+                        batch_caches.push_back(make_lane_cache(pasts[n], seed + n * 10, paged));
+                    }
+                    seed += 100;
+                    const int total_rows = width * rpl;
+                    auto [inputs, positions] = make_inputs(total_rows, qh, pasts, rpl, seed);
+                    seed += 10;
+
+                    std::vector<Array> ref_outs;
+                    std::vector<std::vector<vf::AttentionCache>> ref_snaps(width);
+                    for (int n = 0; n < width; ++n) {
+                        ref_outs.push_back(run_per_row_reference(
+                            inputs, positions, n * rpl, rpl, ref_caches[n], ref_snaps[n]));
+                    }
+                    auto expected = mx::concatenate(std::move(ref_outs), 0);
+
+                    std::vector<vf::AttentionCache*> ptrs(width);
+                    for (int n = 0; n < width; ++n) ptrs[n] = &batch_caches[n];
+                    std::vector<std::vector<vf::AttentionCache>> batch_snaps(width);
+                    for (int n = 0; n < width; ++n) batch_snaps[n].resize(rpl - 1);
+
+                    const uint64_t before_wide = fm::wide_lane_layers[width];
+                    const uint64_t before_sel = fbq::select_calls[width];
+                    const uint64_t before_attn = fbq::attention_calls[width];
+                    const uint64_t before_qk = fqk::dispatches[total_rows];
+                    auto actual = fm::full_attention_rows_lanes(
+                        w, prefix, inputs, positions, ptrs, rpl, rotary, false,
+                        [&](int lane, int r, const vf::AttentionCache& c) { batch_snaps[lane][r] = c; });
+                    CHECK(actual.has_value(),
+                          "full_attention_rows_lanes returned nullopt (W=%d rpl=%d qh=%d paged=%d)",
+                          width, rpl, qh, paged);
+                    if (!actual.has_value()) {
+                        return 1;
+                    }
+                    CHECK(fm::wide_lane_layers[width] == before_wide + 1,
+                          "wide_lane_layers[%d] did not increment", width);
+                    CHECK(fbq::select_calls[width] == before_sel + 1,
+                          "select_calls[%d] did not increment", width);
+                    if (vf::qsa_indexed_decode::matches_stock_plan()) {
+                        CHECK(fbq::attention_calls[width] == before_attn + 1,
+                              "attention_calls[%d] did not increment", width);
+                    }
+                    CHECK(fqk::dispatches[total_rows] == before_qk + 1,
+                          "flash_batch_qk_prep::dispatches[%d] did not increment", total_rows);
+                    CHECK(mismatches(*actual, expected) == 0,
+                          "full_attention_rows_lanes output differs (W=%d rpl=%d qh=%d paged=%d)",
+                          width, rpl, qh, paged);
+                    for (int n = 0; n < width; ++n) {
+                        check_attention(batch_caches[n], ref_caches[n]);
+                        for (int r = 0; r < rpl - 1; ++r) {
+                            check_attention(batch_snaps[n][r], ref_snaps[n][r]);
+                        }
+                    }
+                    ++cases;
+                }
+            }
+        }
+    }
+
+    // W=3 mixed contiguous + paged layout with savepoint restore and divergent continuation.
+    {
+        constexpr int width = 3;
+        constexpr int rpl = 4;
+        const std::array<bool, width> is_paged{false, true, false};
+        const std::vector<int> pasts{2051, 2085, 2063};
+        std::vector<vf::AttentionCache> ref_caches, batch_caches;
+        for (int n = 0; n < width; ++n) {
+            ref_caches.push_back(make_lane_cache(pasts[n], seed + n * 10, false));
+            batch_caches.push_back(make_lane_cache(pasts[n], seed + n * 10, is_paged[n]));
+        }
+        seed += 100;
+        auto [inputs, positions] = make_inputs(width * rpl, 16, pasts, rpl, seed);
+        seed += 10;
+
+        std::vector<Array> ref_outs;
+        std::vector<std::vector<vf::AttentionCache>> ref_snaps(width);
+        for (int n = 0; n < width; ++n) {
+            ref_outs.push_back(run_per_row_reference(
+                inputs, positions, n * rpl, rpl, ref_caches[n], ref_snaps[n]));
+        }
+        auto expected = mx::concatenate(std::move(ref_outs), 0);
+
+        std::array<vf::AttentionCache*, width> ptrs{&batch_caches[0], &batch_caches[1], &batch_caches[2]};
+        std::vector<std::vector<vf::transaction::AttentionMark>> batch_marks(width);
+        for (int n = 0; n < width; ++n) batch_marks[n].resize(rpl - 1);
+        auto actual = fm::full_attention_rows_lanes(
+            w, prefix, inputs, positions, ptrs, rpl, rotary, false,
+            [&](int lane, int r, const vf::AttentionCache& c) {
+                batch_marks[lane][r] = vf::transaction::capture(c);
+            });
+        CHECK(actual.has_value(), "W=3 mixed layout returned nullopt");
+        if (!actual.has_value()) {
+            return 1;
+        }
+        CHECK(mismatches(*actual, expected) == 0, "W=3 mixed layout output differs");
+        for (int n = 0; n < width; ++n) {
+            check_attention(batch_caches[n], ref_caches[n]);
+        }
+
+        // Restore each lane to intermediate savepoint r=1 and append different tokens.
+        constexpr int keep_r = 1;
+        std::vector<int> next_pasts(width);
+        for (int n = 0; n < width; ++n) {
+            vf::transaction::restore(batch_caches[n], batch_marks[n][keep_r]);
+            ref_caches[n] = ref_snaps[n][keep_r];
+            next_pasts[n] = pasts[n] + keep_r + 1;
+            check_attention(batch_caches[n], ref_caches[n]);
+        }
+        auto [next_inputs, next_positions] = make_inputs(width * rpl, 16, next_pasts, rpl, seed + 55);
+        seed += 100;
+        std::vector<Array> next_ref_outs;
+        std::vector<std::vector<vf::AttentionCache>> next_ref_snaps(width);
+        for (int n = 0; n < width; ++n) {
+            next_ref_outs.push_back(run_per_row_reference(
+                next_inputs, next_positions, n * rpl, rpl, ref_caches[n], next_ref_snaps[n]));
+        }
+        auto next_expected = mx::concatenate(std::move(next_ref_outs), 0);
+        auto next_actual = fm::full_attention_rows_lanes(
+            w, prefix, next_inputs, next_positions, ptrs, rpl, rotary, false,
+            [&](int, int, const vf::AttentionCache&) {});
+        CHECK(next_actual.has_value(), "W=3 mixed layout continuation returned nullopt");
+        if (!next_actual.has_value()) {
+            return 1;
+        }
+        CHECK(mismatches(*next_actual, next_expected) == 0,
+              "W=3 mixed layout post-rollback continuation differs");
+        for (int n = 0; n < width; ++n) {
+            check_attention(batch_caches[n], ref_caches[n]);
+        }
+        ++cases;
+    }
+
+    // Exception safety: lane 0 contiguous + lane 1 paged cold read throws CellReadError.
+    // Unwind must restore lane 0's cache handle so transaction rollback and retry stay 0-ULP.
+    {
+        constexpr int width = 2;
+        constexpr int rpl = 4;
+        const std::vector<int> pasts{2051, 2051};
+        vf::AttentionCache ref0 = make_lane_cache(pasts[0], seed, false);
+        vf::AttentionCache ref1 = make_lane_cache(pasts[1], seed + 10, false);
+        vf::AttentionCache lane0 = make_lane_cache(pasts[0], seed, false);
+        vf::AttentionCache lane1;
+        {
+            const int past = pasts[1];
+            const int cap = ((past + 32 + qp::page_rows - 1) / qp::page_rows) * qp::page_rows;
+            const int blocks = past / block_size;
+            const int tail = past % block_size;
+            auto k = mx::contiguous(normal({kv_heads, cap, full_head_dim}, seed + 10, 0.5f));
+            auto v = mx::contiguous(normal({kv_heads, cap, full_head_dim}, seed + 11, 0.5f));
+            auto ik = mx::contiguous(normal({blocks, index_head_dim}, seed + 12, 0.5f));
+            mx::eval(k, v, ik);
+            lane1.kv_length = past;
+            lane1.index_keys = ik;
+            lane1.index_bank_rows = blocks;
+            lane1.max_capacity = cap;
+            lane1.qk_scales = vf::flash_qk_prep::centered_scales(
+                w.get(prefix + ".q_norm.weight"), w.get(prefix + ".k_norm.weight"),
+                w.get(prefix + ".indexer.q_layernorm.weight"));
+            if (tail > 0) {
+                lane1.index_tail = mx::contiguous(normal({tail, index_head_dim}, seed + 13, 0.5f));
+                auto tp = mx::reshape(mx::arange(past - tail, past, mx::int32), {tail, 1});
+                lane1.index_tail_positions = mx::contiguous(mx::concatenate({tp, tp, tp}, 1));
+                mx::eval(*lane1.index_tail, *lane1.index_tail_positions);
+            }
+            const int cold_len = (past / qp::page_rows) * qp::page_rows;
+            auto backer = std::make_shared<PagedBacker>(PagedBacker{k, v, cold_len, true});
+            const int pages = (cap / qp::page_rows) + 4;
+            lane1.paged = std::make_shared<qp::Pool>(pages, cold_len, 0u, fault_from_backer, backer);
+            if (past > cold_len) {
+                auto k_tail = mx::slice(k, {0, cold_len, 0}, {kv_heads, past, full_head_dim});
+                auto v_tail = mx::slice(v, {0, cold_len, 0}, {kv_heads, past, full_head_dim});
+                lane1.paged->append(k_tail, v_tail, cold_len);
+            }
+        }
+        seed += 100;
+        auto [inputs, positions] = make_inputs(width * rpl, 16, pasts, rpl, seed);
+        seed += 10;
+
+        const auto mark0 = vf::transaction::capture(lane0);
+        const auto mark1 = vf::transaction::capture(lane1);
+        std::array<vf::AttentionCache*, width> ptrs{&lane0, &lane1};
+        bool threw_cell_error = false;
+        try {
+            (void)fm::full_attention_rows_lanes(
+                w, prefix, inputs, positions, ptrs, rpl, rotary, false,
+                [&](int, int, const vf::AttentionCache&) {});
+        } catch (const qp::CellReadError&) {
+            threw_cell_error = true;
+        }
+        CHECK(threw_cell_error, "paged cold read failure must throw CellReadError");
+        CHECK(lane0.keys.has_value() && lane0.values.has_value(),
+              "contiguous lane K/V handle vanished on exception unwind");
+        vf::transaction::restore(lane0, mark0);
+        vf::transaction::restore(lane1, mark1);
+
+        std::vector<vf::AttentionCache> ref_snaps0, ref_snaps1;
+        auto exp0 = run_per_row_reference(inputs, positions, 0, rpl, ref0, ref_snaps0);
+        auto exp1 = run_per_row_reference(inputs, positions, rpl, rpl, ref1, ref_snaps1);
+        auto retry0 = fm::full_attention_rows(
+            w, prefix, inputs.segment(0, rpl), mx::slice(positions, {0, 0}, {rpl, 3}),
+            lane0, rotary, false, [&](int, const vf::AttentionCache&) {});
+        auto retry1 = fm::full_attention_rows(
+            w, prefix, inputs.segment(rpl, rpl), mx::slice(positions, {rpl, 0}, {2 * rpl, 3}),
+            lane1, rotary, false, [&](int, const vf::AttentionCache&) {});
+        CHECK(mismatches(retry0, exp0) == 0, "lane 0 post-exception retry output differs");
+        CHECK(mismatches(retry1, exp1) == 0, "lane 1 post-exception retry output differs");
+        check_attention(lane0, ref0);
+        check_attention(lane1, ref1);
+        ++cases;
+    }
+
+    // Exception safety inside rows_stage: first after_row callback on contiguous lane 0 throws.
+    {
+        constexpr int width = 2;
+        constexpr int rpl = 4;
+        const std::vector<int> pasts{2051, 2059};
+        vf::AttentionCache ref0 = make_lane_cache(pasts[0], seed, false);
+        vf::AttentionCache ref1 = make_lane_cache(pasts[1], seed + 10, false);
+        vf::AttentionCache lane0 = make_lane_cache(pasts[0], seed, false);
+        vf::AttentionCache lane1 = make_lane_cache(pasts[1], seed + 10, false);
+        seed += 100;
+        auto [inputs, positions] = make_inputs(width * rpl, 16, pasts, rpl, seed);
+        seed += 10;
+
+        const auto mark0 = vf::transaction::capture(lane0);
+        const auto mark1 = vf::transaction::capture(lane1);
+        std::array<vf::AttentionCache*, width> ptrs{&lane0, &lane1};
+        bool threw = false;
+        bool fail_first = true;
+        try {
+            (void)fm::full_attention_rows_lanes(
+                w, prefix, inputs, positions, ptrs, rpl, rotary, false,
+                [&](int lane, int, const vf::AttentionCache&) {
+                    if (lane == 0 && fail_first) {
+                        fail_first = false;
+                        throw std::runtime_error("injected after_row error");
+                    }
+                });
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "after_row callback failure must propagate");
+        CHECK(lane0.keys.has_value() && lane0.values.has_value(),
+              "contiguous lane 0 K/V handle vanished after rows_stage unwind");
+        vf::transaction::restore(lane0, mark0);
+        vf::transaction::restore(lane1, mark1);
+
+        std::vector<vf::AttentionCache> ref_snaps0, ref_snaps1;
+        auto exp0 = run_per_row_reference(inputs, positions, 0, rpl, ref0, ref_snaps0);
+        auto exp1 = run_per_row_reference(inputs, positions, rpl, rpl, ref1, ref_snaps1);
+        auto retry = fm::full_attention_rows_lanes(
+            w, prefix, inputs, positions, ptrs, rpl, rotary, false,
+            [&](int, int, const vf::AttentionCache&) {});
+        CHECK(retry.has_value(), "post-after_row-unwind retry returned nullopt");
+        if (!retry.has_value()) {
+            return 1;
+        }
+        CHECK(mismatches(*retry, mx::concatenate({exp0, exp1}, 0)) == 0,
+              "post-after_row-unwind retry output differs");
+        check_attention(lane0, ref0);
+        check_attention(lane1, ref1);
+        ++cases;
+    }
+
+    // Mixed dense + sparse lanes must return nullopt without touching any cache.
+    {
+        const std::vector<int> pasts{fm::pair_dense_limit, fm::pair_dense_limit - 1};
+        std::vector<vf::AttentionCache> caches{
+            make_lane_cache(pasts[0], 9801, false),
+            make_lane_cache(pasts[1], 9811, false),
+        };
+        const auto snap0 = caches[0];
+        const auto snap1 = caches[1];
+        auto [inputs, positions] = make_inputs(8, 16, pasts, 4, 9820);
+        std::array<vf::AttentionCache*, 2> ptrs{&caches[0], &caches[1]};
+        const uint64_t before_wide = fm::wide_lane_layers[2];
+        int cb_calls = 0;
+        auto got = fm::full_attention_rows_lanes(
+            w, prefix, inputs, positions, ptrs, 4, rotary, false,
+            [&](int, int, const vf::AttentionCache&) { ++cb_calls; });
+        CHECK(!got.has_value(), "mixed dense/sparse lanes must return nullopt");
+        CHECK(cb_calls == 0, "mixed dense/sparse lanes must not invoke after_row");
+        CHECK(fm::wide_lane_layers[2] == before_wide, "mixed dense/sparse lanes must not increment wide_lane_layers");
+        check_attention(caches[0], snap0);
+        check_attention(caches[1], snap1);
+        ++cases;
+    }
+
+    // Fallbacks: VESPERFORGE_FLASH_BATCH_QSA_GATE=0 and VESPERFORGE_QSA_FUSED_KEYS=0 must stay 0-ULP.
+    for (const char* env_name : {"VESPERFORGE_FLASH_BATCH_QSA_GATE", "VESPERFORGE_QSA_FUSED_KEYS"}) {
+        for (const auto [width, rpl] : std::array<std::pair<int, int>, 3>{{{2, 4}, {4, 6}, {2, 8}}}) {
+            std::vector<int> pasts(width);
+            std::vector<vf::AttentionCache> ref_caches, batch_caches;
+            for (int n = 0; n < width; ++n) {
+                pasts[n] = 2051 + n * 9 + (n % 2) * 13;
+                ref_caches.push_back(make_lane_cache(pasts[n], seed + n * 10, false));
+                batch_caches.push_back(make_lane_cache(pasts[n], seed + n * 10, false));
+            }
+            seed += 100;
+            auto [inputs, positions] = make_inputs(width * rpl, 16, pasts, rpl, seed);
+            seed += 10;
+
+            std::vector<Array> ref_outs;
+            std::vector<std::vector<vf::AttentionCache>> ref_snaps(width);
+            for (int n = 0; n < width; ++n) {
+                ref_outs.push_back(run_per_row_reference(
+                    inputs, positions, n * rpl, rpl, ref_caches[n], ref_snaps[n]));
+            }
+            auto expected = mx::concatenate(std::move(ref_outs), 0);
+
+            ScopedEnv off(env_name, "0");
+            std::vector<vf::AttentionCache*> ptrs(width);
+            for (int n = 0; n < width; ++n) ptrs[n] = &batch_caches[n];
+            std::vector<std::vector<vf::AttentionCache>> batch_snaps(width);
+            for (int n = 0; n < width; ++n) batch_snaps[n].resize(rpl - 1);
+            const uint64_t before_wide = fm::wide_lane_layers[width];
+            auto actual = fm::full_attention_rows_lanes(
+                w, prefix, inputs, positions, ptrs, rpl, rotary, false,
+                [&](int lane, int r, const vf::AttentionCache& c) { batch_snaps[lane][r] = c; });
+            CHECK(actual.has_value(), "%s=0 fallback returned nullopt (W=%d rpl=%d)", env_name, width, rpl);
+            if (!actual.has_value()) {
+                return 1;
+            }
+            CHECK(fm::wide_lane_layers[width] == before_wide + 1,
+                  "%s=0 fallback did not increment wide_lane_layers[%d]", env_name, width);
+            CHECK(mismatches(*actual, expected) == 0,
+                  "%s=0 fallback output differs (W=%d rpl=%d)", env_name, width, rpl);
+            for (int n = 0; n < width; ++n) {
+                check_attention(batch_caches[n], ref_caches[n]);
+                for (int r = 0; r < rpl - 1; ++r) {
+                    check_attention(batch_snaps[n][r], ref_snaps[n][r]);
+                }
+            }
+            ++cases;
+        }
+    }
+
+    // FP32 fallback boundary: W=2, rpl=8 across block boundaries where first pair_max_blocks < full_bank_blocks.
+    {
+        constexpr int width = 2;
+        constexpr int rpl = 8;
+        const std::vector<int> pasts{16385, 16387};
+        std::vector<vf::AttentionCache> ref_caches, batch_caches;
+        for (int n = 0; n < width; ++n) {
+            ref_caches.push_back(make_lane_cache(pasts[n], seed + n * 10, false));
+            batch_caches.push_back(make_lane_cache(pasts[n], seed + n * 10, false));
+        }
+        seed += 100;
+        auto [inputs, positions] = make_inputs(width * rpl, 16, pasts, rpl, seed);
+        seed += 10;
+
+        std::vector<Array> ref_outs;
+        std::vector<std::vector<vf::AttentionCache>> ref_snaps(width);
+        for (int n = 0; n < width; ++n) {
+            ref_outs.push_back(run_per_row_reference(
+                inputs, positions, n * rpl, rpl, ref_caches[n], ref_snaps[n]));
+        }
+        auto expected = mx::concatenate(std::move(ref_outs), 0);
+
+        ScopedEnv off("VESPERFORGE_QSA_FUSED_KEYS", "0");
+        std::array<vf::AttentionCache*, width> ptrs{&batch_caches[0], &batch_caches[1]};
+        std::vector<std::vector<vf::AttentionCache>> batch_snaps(width);
+        for (int n = 0; n < width; ++n) batch_snaps[n].resize(rpl - 1);
+        const uint64_t before_wide = fm::wide_lane_layers[width];
+        auto actual = fm::full_attention_rows_lanes(
+            w, prefix, inputs, positions, ptrs, rpl, rotary, false,
+            [&](int lane, int r, const vf::AttentionCache& c) { batch_snaps[lane][r] = c; });
+        CHECK(actual.has_value(), "FP32 boundary W=2 rpl=8 returned nullopt");
+        if (!actual.has_value()) {
+            return 1;
+        }
+        CHECK(fm::wide_lane_layers[width] == before_wide + 1,
+              "FP32 boundary W=2 rpl=8 did not increment wide_lane_layers[2]");
+        CHECK(mismatches(*actual, expected) == 0,
+              "FP32 boundary W=2 rpl=8 output differs");
+        for (int n = 0; n < width; ++n) {
+            check_attention(batch_caches[n], ref_caches[n]);
+            for (int r = 0; r < rpl - 1; ++r) {
+                check_attention(batch_snaps[n][r], ref_snaps[n][r]);
+            }
+        }
+        ++cases;
+    }
+
+    std::printf("   %d multi-lane wide QSA comparisons at 0 ULP\n", cases);
+    return 0;
+}
+
 int run_wide_qsa(const Geo& g) {
     using namespace vf::attention_detail;
     using vf::flash_mtp::RowQueries;
     using vf::flash_mtp::RowStage;
     mx::set_cache_limit(size_t{512} << 20);
     int cases = 0;
-    for (const int rows : {2, 4, 6, 8}) {
-        for (const int past : {2046, 2047, 2048, 2049, 2050, 2051, 2052, 8192}) {
+    for (const int rows : {2, 4, 6, 8, 10, 12, 16}) {
+        const std::vector<int> pasts = rows <= 8
+            ? std::vector<int>{2046, 2047, 2048, 2049, 2050, 2051, 2052, 8192}
+            : std::vector<int>{2051, 8192};
+        for (const int past : pasts) {
             for (const bool mirror : {false, true}) {
                 const int end = past + rows;
                 const auto kv = [&](uint64_t seed) {
@@ -1677,8 +2245,8 @@ int run_wide_qsa(const Geo& g) {
                     CHECK(vf::flash_batch_qsa::attention_calls[1] == before_attention + 1,
                           "packed attention did not run for %d rows, FP32 %d", rows, mirror);
                     if (!mirror && vf::qsa_block_keys::wide_scores_available(*stage.score_bank)) {
-                        CHECK(vf::qsa_singleton::pair_rows == before_pairs + (rows % 4),
-                              "expected at most one pair scan for %d rows", rows);
+                        CHECK(vf::qsa_singleton::pair_rows == before_pairs,
+                              "expected merged wide selection without pair fallback for %d rows", rows);
                     }
                 }
                 ++cases;
@@ -1688,6 +2256,7 @@ int run_wide_qsa(const Geo& g) {
     unsetenv("VESPERFORGE_QSA_WIDE_ROWS");
     std::printf("   %d QSA comparisons at 0 ULP (%s scorer)\n", cases,
                 vf::qsa_block_keys::current_variant() == vf::qsa_block_keys::Variant::nax ? "NAX" : "SIMD");
+    run_wide_qsa_lanes();
     return 0;
 }
 
