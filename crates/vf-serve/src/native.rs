@@ -7537,7 +7537,14 @@ mod gguf_tests {
         );
         let with_mtp = vesperforge::text::resolves_mtp(checkpoint, &model_config, policy.load, None);
         let (base, per_token) = load_policy::qwen_dense_lane_memory(&model_config, with_mtp).unwrap();
-        let expected_slope = if with_mtp { 139_264 } else { 131_072 };
+        let expected_wired_slope = if with_mtp { 69_632 } else { 65_536 };
+        let expected_growth = if std::env::var_os("VESPERFORGE_KV_FUSED_GROW")
+            .is_some_and(|value| value == "0")
+        {
+            69_632
+        } else {
+            4_096
+        };
         let expected_base = if with_mtp { 528_941_056 } else { 374_996_992 };
         let retained_tail = if std::env::var_os("VESPERFORGE_OWN_PREFILL_TAIL").is_some_and(|value| value == "0") {
             1_009_582_080
@@ -7545,12 +7552,13 @@ mod gguf_tests {
             0
         };
         let budget = native.lane_budget(None, 31_000);
-        assert_eq!(budget.memory(0).unwrap().peak, expected_base + retained_tail);
-        assert_eq!(
-            budget.memory(31_000).unwrap().peak - budget.memory(15_000).unwrap().peak,
-            16_000 * expected_slope,
-        );
-        assert_eq!(budget.memory(31_000).unwrap().peak, base + 31_000 * per_token);
+        assert_eq!(base, expected_base + retained_tail);
+        assert_eq!(per_token, expected_wired_slope);
+        for tokens in [0, 15_000, 31_000] {
+            let memory = budget.memory(tokens).unwrap();
+            assert_eq!(memory.wired, base + tokens * expected_wired_slope);
+            assert_eq!(memory.peak, base + tokens * (expected_wired_slope + expected_growth));
+        }
         let config = crate::config::Config {
             models: [("qwen".into(), entry.clone())].into(),
             ..Default::default()

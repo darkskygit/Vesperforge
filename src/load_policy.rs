@@ -1259,12 +1259,13 @@ pub fn text_lane_memory(raw: &Value, with_mtp: bool) -> Option<(u64, u64)> {
     )
 }
 
-/// Extra transient peak per context token while one attention layer replaces its KV and index slab.
+/// Extra transient peak per context token while attention layers replace KV or index slabs.
 pub fn text_lane_growth_peak_per_token(raw: &Value) -> u64 {
     text_lane_growth_peak_per_token_with_policy(
         raw,
         qsa_index_f32_mirror_mode(raw),
         glm_index_f32_bank_env(),
+        kv_eager_release_enabled_env(),
     )
 }
 
@@ -1356,12 +1357,19 @@ fn text_lane_memory_with_policy(
         .or_else(|| glm53_lane_memory_with_policy(raw, with_mtp, glm_f32_bank))
 }
 
+fn kv_eager_release_enabled_env() -> bool {
+    // Match the native KV growth switch. Only "0" disables eager release.
+    std::env::var_os("VESPERFORGE_KV_FUSED_GROW").is_none_or(|value| value != "0")
+}
+
 fn text_lane_growth_peak_per_token_with_policy(
     raw: &Value,
     qsa_mirror: QsaF32MirrorMode,
     glm_f32_bank: bool,
+    eager_release: bool,
 ) -> u64 {
-    qwen4_qsa_per_layer_per_token(raw, qsa_mirror)
+    qwen_dense_growth_peak_per_token(raw, eager_release)
+        .or_else(|| qwen4_qsa_per_layer_per_token(raw, qsa_mirror))
         .or_else(|| glm53_per_layer_per_token(raw, glm_f32_bank))
         .unwrap_or(0)
 }
@@ -1379,11 +1387,14 @@ fn is_bf16_or_default_dtype(raw: &Value, text: &Value) -> bool {
     !dtype.is_some_and(|dtype| dtype != "bfloat16")
 }
 
-fn qwen_dense_lane_memory_with_tail_policy(
-    raw: &Value,
-    with_mtp: bool,
-    own_prefill_tail_disabled: bool,
-) -> Option<(u64, u64)> {
+struct QwenDenseGeometry<'a> {
+    text: &'a Value,
+    full_layers: u64,
+    linear_layers: u64,
+    kv_per_layer_per_token: u64,
+}
+
+fn qwen_dense_geometry(raw: &Value) -> Option<QwenDenseGeometry<'_>> {
     let text = raw.get("text_config")?;
     if raw["model_type"] != "qwen3_5" || text["model_type"] != "qwen3_5_text"
         || !is_bf16_or_default_dtype(raw, text)
@@ -1406,21 +1417,48 @@ fn qwen_dense_lane_memory_with_tail_policy(
     if full == 0 || linear == 0 {
         return None;
     }
-    let kv = positive("num_key_value_heads")?.checked_mul(positive("head_dim")?)?.checked_mul(4)?;
-    let per_token = full.checked_add(u64::from(with_mtp))?.checked_mul(kv)?.checked_mul(2)?;
+    let kv_per_layer_per_token = positive("num_key_value_heads")?
+        .checked_mul(positive("head_dim")?)?
+        .checked_mul(4)?;
+    Some(QwenDenseGeometry {
+        text,
+        full_layers: full,
+        linear_layers: linear,
+        kv_per_layer_per_token,
+    })
+}
+
+fn qwen_dense_growth_peak_per_token(raw: &Value, eager_release: bool) -> Option<u64> {
+    let geometry = qwen_dense_geometry(raw)?;
+    if eager_release {
+        return Some(geometry.kv_per_layer_per_token);
+    }
+    // Without eager release, retain a full set of old slabs, including a possible MTP layer.
+    geometry.full_layers.checked_add(1)?.checked_mul(geometry.kv_per_layer_per_token)
+}
+
+fn qwen_dense_lane_memory_with_tail_policy(
+    raw: &Value,
+    with_mtp: bool,
+    own_prefill_tail_disabled: bool,
+) -> Option<(u64, u64)> {
+    let QwenDenseGeometry { text, full_layers, linear_layers, kv_per_layer_per_token } =
+        qwen_dense_geometry(raw)?;
+    let positive = |key: &str| text[key].as_u64().filter(|&value| value > 0);
+    let per_token = full_layers.checked_add(u64::from(with_mtp))?.checked_mul(kv_per_layer_per_token)?;
     let key_dim = positive("linear_key_head_dim")?;
     let value_width = positive("linear_num_value_heads")?.checked_mul(positive("linear_value_head_dim")?)?;
     let matrix = value_width.checked_mul(key_dim)?.checked_mul(4)?;
     let conv_row = positive("linear_num_key_heads")?.checked_mul(key_dim)?.checked_mul(2)?
         .checked_add(value_width)?.checked_mul(2)?;
     let tail_rows = positive("linear_conv_kernel_dim")? - 1;
-    let linear_state = linear.checked_mul(matrix.checked_add(tail_rows.checked_mul(conv_row)?)?)?;
+    let linear_state = linear_layers.checked_mul(matrix.checked_add(tail_rows.checked_mul(conv_row)?)?)?;
     // Row-by-row MTP verification can keep an intermediate state until the final row finishes.
     let copies = if with_mtp { 3 } else { 2 };
     let mut base = linear_state.checked_mul(copies)?.checked_add(64 << 20)?;
     if own_prefill_tail_disabled {
         // A view of the convolution tail keeps the entire prefill chunk alive.
-        let retained = 1024u64.checked_add(tail_rows)?.checked_mul(conv_row)?.checked_mul(linear)?;
+        let retained = 1024u64.checked_add(tail_rows)?.checked_mul(conv_row)?.checked_mul(linear_layers)?;
         base = base.checked_add(retained)?;
     }
     Some((base, per_token))
@@ -2563,32 +2601,70 @@ mod tests {
     fn qwen_dense_lane_memory_geometry_and_convolution_lifetimes() {
         let raw = qwen_dense_config();
         for (mtp, tail_disabled, base, slope) in [
-            (false, false, 374_996_992, 131_072),
-            (true, false, 528_941_056, 139_264),
-            (false, true, 1_384_579_072, 131_072),
-            (true, true, 1_538_523_136, 139_264),
+            (false, false, 374_996_992, 65_536),
+            (true, false, 528_941_056, 69_632),
+            (false, true, 1_384_579_072, 65_536),
+            (true, true, 1_538_523_136, 69_632),
         ] {
             assert_eq!(
                 qwen_dense_lane_memory_with_tail_policy(&raw, mtp, tail_disabled),
                 Some((base, slope)),
             );
-            assert_eq!(slope, 2 * crate::text::qwen27_kv_bytes_per_token(mtp));
+            assert_eq!(slope, crate::text::qwen27_kv_bytes_per_token(mtp));
         }
         let (base, slope) = qwen_dense_lane_memory_with_tail_policy(&raw, true, false).unwrap();
         let short = base + (64 + 32) * slope;
-        assert_eq!(short, 542_310_400);
+        assert_eq!(short, 535_625_728);
         assert!(short >= 452_984_832);
-        assert_eq!(base + 31_000 * slope, 4_846_125_056);
-        assert_eq!(base + (31_000 + 4096) * slope, 5_416_550_400);
+        assert_eq!(base + 31_000 * slope, 2_687_533_056);
+        assert_eq!(base + (31_000 + 4096) * slope, 2_972_745_728);
         let (base, slope) = qwen_dense_lane_memory_with_tail_policy(&raw, true, true).unwrap();
-        assert_eq!(base + (1024 + 4096) * slope, 2_251_554_816);
+        assert_eq!(base + (1024 + 4096) * slope, 1_895_038_976);
+    }
+
+    #[test]
+    fn qwen_dense_growth_peak_and_fused_grow_fallback() {
+        let raw = qwen_dense_config();
+        for (eager_release, growth) in [(true, 4_096), (false, 69_632)] {
+            assert_eq!(
+                text_lane_growth_peak_per_token_with_policy(
+                    &raw, QsaF32MirrorMode::Disabled, false, eager_release,
+                ),
+                growth,
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_dense_32g_64k_and_64g_256k_admission_fit() {
+        use crate::governor::{AdmissionDeny, DualGateBudget};
+
+        let raw = qwen_dense_config();
+        let (base, slope) = qwen_dense_lane_memory_with_tail_policy(&raw, true, false).unwrap();
+        let growth = qwen_dense_growth_peak_per_token(&raw, true).unwrap();
+        // Model Q4 residency and available memory with fixed synthetic host budgets.
+        const GIB: u64 = 1 << 30;
+        for (host, resident, tokens) in [(32 * GIB, 16 * GIB, 65_536), (64 * GIB, 20 * GIB, 262_144)] {
+            let budget = DualGateBudget::for_host_memory(host);
+            let lane_wired = base + tokens * slope;
+            let lane_peak = lane_wired + tokens * growth;
+            assert!(budget.check_admission(
+                resident + lane_wired, resident + lane_peak, lane_peak, host - resident,
+            ).is_ok());
+
+            let old_lane = base + tokens * slope * 2;
+            assert!(matches!(
+                budget.check_admission(resident + old_lane, resident + old_lane, old_lane, host - resident),
+                Err(AdmissionDeny::DeviceWiredExceeded { .. }),
+            ));
+        }
     }
 
     #[test]
     fn qwen_dense_lane_memory_validates_dtype_and_checkpoint_geometry() {
         let mut raw = qwen_dense_config();
         let estimate = |raw: &Value| qwen_dense_lane_memory_with_tail_policy(raw, true, false);
-        let dense = Some((528_941_056, 139_264));
+        let dense = Some((528_941_056, 69_632));
         assert_eq!(estimate(&raw), dense);
         raw["torch_dtype"] = "bfloat16".into();
         assert_eq!(estimate(&raw), dense);
@@ -2609,7 +2685,7 @@ mod tests {
             "linear_num_key_heads": 8, "linear_num_value_heads": 16,
             "linear_key_head_dim": 64, "linear_value_head_dim": 64, "linear_conv_kernel_dim": 3
         });
-        assert_eq!(estimate(&raw), Some((86_573_056, 18_432)));
+        assert_eq!(estimate(&raw), Some((86_573_056, 9_216)));
         for (key, invalid) in [
             ("layer_types", serde_json::json!(["full_attention", "linear_attention"])),
             ("layer_types", serde_json::json!(vec!["other"; 32])),
@@ -2647,11 +2723,11 @@ mod tests {
         let qwen4_mtp = text_lane_memory_with_policy(&qwen4, true, false, Linear, false).unwrap();
         assert_eq!(qwen4_plain.1, 22_400);
         assert_eq!(qwen4_mtp.1, 24_640);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, Linear, false), 2_240);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, Linear, false, true), 2_240);
         // Disabling the FP32 index mirror recovers exact BF16-only index bytes (21,120 / 23,232).
         assert_eq!(text_lane_memory_with_policy(&qwen4, false, false, Disabled, false).unwrap().1, 21_120);
         assert_eq!(text_lane_memory_with_policy(&qwen4, true, false, Disabled, false).unwrap().1, 23_232);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, Disabled, false), 2_112);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&qwen4, Disabled, false, true), 2_112);
         // 1M tokens with conservative FP32 mirror stays around 24.06 GiB instead of 256 GiB.
         assert_eq!(qwen4_mtp.1 * 1_048_576, 25_836_912_640);
         let qwen4_linear = 30u64 * (32 * 128 * 128 * 4 + 3 * ((16 * 128 * 2 + 32 * 128) * 2));
@@ -2667,7 +2743,7 @@ mod tests {
             );
         }
         assert_eq!(
-            text_lane_growth_peak_per_token_with_policy(&qwen4, CappedShortPrefix, false),
+            text_lane_growth_peak_per_token_with_policy(&qwen4, CappedShortPrefix, false, true),
             2_112,
         );
 
@@ -2687,7 +2763,7 @@ mod tests {
         });
         assert_eq!(text_lane_memory_with_policy(&flash, false, false, Linear, false).unwrap().1, 26_880);
         assert_eq!(text_lane_memory_with_policy(&flash, true, false, Linear, false).unwrap().1, 29_120);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&flash, Linear, false), 2_240);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&flash, Linear, false, true), 2_240);
         assert_eq!(text_lane_memory_with_policy(&flash, false, false, Disabled, false).unwrap().1, 25_344);
         assert_eq!(text_lane_memory_with_policy(&flash, true, false, Disabled, false).unwrap().1, 27_456);
         for (with_mtp, per_token, mirror_layers) in [(false, 25_344, 12), (true, 27_456, 13)] {
@@ -2716,17 +2792,17 @@ mod tests {
         let glm_mtp = text_lane_memory_with_policy(&glm, true, false, Disabled, false).unwrap();
         assert_eq!(glm_plain.1, 11_968);
         assert_eq!(glm_mtp.1, 13_056);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, Disabled, false), 1_088);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, Disabled, false, true), 1_088);
         // FP32 index bank promotion adds 64 B/tok/layer.
         assert_eq!(text_lane_memory_with_policy(&glm, true, false, Disabled, true).unwrap().1, 13_056 + 12 * 64);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, Disabled, true), 1_088 + 64);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&glm, Disabled, true, true), 1_088 + 64);
         let glm_linear = 34u64 * (64 * 128 * 128 * 4 + 64 * 128 * 3 * 6);
         assert_eq!(glm_plain.0, glm_linear * 2 + (64 << 20));
         assert_eq!(glm_mtp.0, glm_linear * 3 + (64 << 20));
 
         // Unknown architecture or non-BF16 dtype returns None so callers fall back safely.
         assert_eq!(text_lane_memory_with_policy(&serde_json::json!({"model_type": "unknown"}), true, false, Disabled, false), None);
-        assert_eq!(text_lane_growth_peak_per_token_with_policy(&serde_json::json!({"model_type": "unknown"}), Disabled, false), 0);
+        assert_eq!(text_lane_growth_peak_per_token_with_policy(&serde_json::json!({"model_type": "unknown"}), Disabled, false, true), 0);
         let mut bad_dtype = qwen4.clone();
         bad_dtype["text_config"]["dtype"] = "float32".into();
         assert_eq!(text_lane_memory_with_policy(&bad_dtype, true, false, Disabled, false), None);

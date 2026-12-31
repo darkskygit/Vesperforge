@@ -2754,8 +2754,8 @@ inline bool is_exclusive_contiguous_block(const Array& block) {
 
 // Set VESPERFORGE_KV_FUSED_GROW=0 to disable fused KV cache growth and per-layer release.
 // Set VESPERFORGE_KV_FUSED_GROW=1 to force fused growth on every resize and eager per-layer
-// release at capacity >= 65536. Unset (-1, auto) decouples prefix growth and release from
-// the incoming block at >= 262144 rows.
+// release at capacity >= 65536. Auto decouples prefix growth and release from the incoming
+// block when capacity reaches the working-set-dependent threshold below.
 inline std::atomic<uint64_t> kv_grow_fused_hits{0};
 
 inline uint64_t kv_grow_working_set_bytes() {
@@ -2795,6 +2795,7 @@ inline constexpr int kv_eager_release_min_capacity(int mode, uint64_t working_se
     if (working_set_bytes > 0) {
         if (working_set_bytes <= 32 * kGiB) return 16384;
         if (working_set_bytes <= 64 * kGiB) return 32768;
+        if (working_set_bytes <= 128 * kGiB) return 65536;
     }
     return 262144;
 }
@@ -2910,7 +2911,7 @@ inline Array kv_grow_prefix(const Array& old, int past, int capacity,
 // Keep head-major storage and give attention only the initialized prefix.
 inline Array append_kv(std::optional<Array>& buffer, const Array& block, int past, bool reuse,
                        int max_capacity = 0, bool* large_replacement = nullptr,
-                       std::vector<Array>* async_release = nullptr) {
+                       std::vector<Array>* async_release = nullptr, int eager_min_override = -1) {
     if (!reuse) {
         buffer = buffer ? mx::concatenate({kv_prefix(*buffer, past), block}, 1) : block;
         return *buffer;
@@ -2920,10 +2921,13 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
         const int capacity = kv_capacity(end, max_capacity);
         const bool replacing = buffer.has_value();
         const int mode = kv_fused_grow_mode();
-        const uint64_t ws = kv_grow_working_set_bytes();
-        const int eager_min = kv_eager_release_min_capacity(mode, ws);
-        if (mode == -1 && replacing && mx::default_device() == mx::Device::gpu &&
-            capacity >= eager_min) {
+        const int eager_min = mode != 0 && eager_min_override >= 0
+            ? eager_min_override
+            : kv_eager_release_min_capacity(mode, kv_grow_working_set_bytes());
+        const bool gpu = mx::default_device() == mx::Device::gpu;
+        const bool eager = replacing && mode != 0 && capacity >= eager_min &&
+            (gpu || eager_min_override == 0);
+        if (eager && mode == -1 && gpu) {
             if (past == 0) {
                 buffer.reset();
                 buffer = kv_grow_append(std::nullopt, block, 0, capacity);
@@ -2941,7 +2945,7 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
         } else {
             buffer = kv_grow_append(buffer, block, past, capacity);
             // Retire the old allocation before advancing to the next layer when memory is tight.
-            if (replacing && mx::default_device() == mx::Device::gpu && capacity >= eager_min) {
+            if (eager) {
                 if (large_replacement) *large_replacement = true;
                 else mx::eval(*buffer);
             }

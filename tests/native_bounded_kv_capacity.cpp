@@ -63,8 +63,8 @@ static_assert(attention_detail::kv_eager_release_min_capacity(-1, 24 * kGiB) == 
 static_assert(attention_detail::kv_eager_release_min_capacity(-1, 32 * kGiB) == 16384);
 static_assert(attention_detail::kv_eager_release_min_capacity(-1, 48 * kGiB) == 32768);
 static_assert(attention_detail::kv_eager_release_min_capacity(-1, 64 * kGiB) == 32768);
-static_assert(attention_detail::kv_eager_release_min_capacity(-1, 96 * kGiB) == 262144);
-static_assert(attention_detail::kv_eager_release_min_capacity(-1, 128 * kGiB) == 262144);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 96 * kGiB) == 65536);
+static_assert(attention_detail::kv_eager_release_min_capacity(-1, 128 * kGiB) == 65536);
 static_assert(attention_detail::kv_eager_release_min_capacity(-1, 256 * kGiB) == 262144);
 static_assert(attention_detail::kv_eager_release_min_capacity(0, 24 * kGiB) == kMaxInt);
 static_assert(attention_detail::kv_eager_release_min_capacity(0, 48 * kGiB) == kMaxInt);
@@ -627,6 +627,52 @@ void check_exact_first_chunk_zero_copy() {
         assert(from_trans.flags().row_contiguous);
         assert(from_trans.buffer_size() == from_trans.nbytes());
         assert(glm_g6::same_bits(from_trans, owned));
+    }
+}
+
+void check_qwen_dense_eager_release_below_threshold(mx::Device device) {
+    mx::set_default_device(device);
+    constexpr int past = 256, capacity = 320, dim = 8;
+    static_assert(kv_capacity(past + 1, capacity) == capacity);
+    static_assert(capacity < attention_detail::kv_eager_release_min_capacity(-1, 16 * kGiB));
+    static_assert(capacity < attention_detail::kv_eager_release_min_capacity(1, 16 * kGiB));
+
+    const std::array<uint16_t, dim> bits{0x7fc7, 0x7f80, 0xff80, 0x8000,
+                                         0x3f80, 0xbf80, 0x4020, 0x7fe1};
+    auto block = mx::view(Array(bits.begin(), {1, 1, dim}, mx::uint16), mx::bfloat16);
+    auto seed = mx::broadcast_to(block, {1, past, dim});
+    seed = mx::contiguous(seed);
+    mx::eval(seed, block);
+
+    std::optional<Array> stock = seed;
+    {
+        ScopedKvFusedGrowEnv env("0");
+        qwen35::append_kv(stock, block, past, capacity);
+        assert(stock->status() == Array::Status::unscheduled);
+        mx::eval(*stock);
+    }
+    for (const char* mode : {static_cast<const char*>(nullptr), "1"}) {
+        ScopedKvFusedGrowEnv env(mode);
+        std::optional<Array> direct = seed;
+        qwen35::append_kv(direct, block, past, capacity);
+        const bool decoupled = !mode && device == mx::Device::gpu;
+        if (decoupled) {
+            assert(direct->status() == Array::Status::unscheduled);
+            assert(!direct->inputs().empty());
+            assert(direct->inputs()[0].status() != Array::Status::unscheduled);
+        } else {
+            assert(direct->is_available() && !direct->has_primitive());
+        }
+
+        std::optional<Array> deferred = seed;
+        bool grew = false;
+        qwen35::append_kv(deferred, block, past, capacity, &grew);
+        assert(grew == !decoupled);
+        if (grew) mx::eval(*deferred);
+        mx::eval(*direct, *deferred);
+        assert(direct->shape(1) == capacity && deferred->shape(1) == capacity);
+        assert(glm_g6::same_bits(*stock, *direct));
+        assert(glm_g6::same_bits(*stock, *deferred));
     }
 }
 
@@ -1226,6 +1272,8 @@ int main() {
     check_grow_append(mx::Device::gpu);
     check_exact_first_chunk_zero_copy();
     check_kv_fused_grow_three_state();
+    check_qwen_dense_eager_release_below_threshold(mx::Device::cpu);
+    check_qwen_dense_eager_release_below_threshold(mx::Device::gpu);
     const auto lazy_peak = layered_growth_peak(false);
     const auto immediate_peak = layered_growth_peak(true);
     assert(immediate_peak < lazy_peak);

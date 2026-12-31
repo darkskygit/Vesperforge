@@ -44,7 +44,9 @@ struct Cache {
 // Keep native MLX head-major K/V storage and feed SDPA only the initialized prefix.
 inline Array append_kv(std::optional<Array>& buffer, const Array& block, int past,
                        int max_capacity = 0, bool* large_replacement = nullptr) {
-    return attention_detail::append_kv(buffer, block, past, true, max_capacity, large_replacement);
+    // Admission reserves one old KV layer, so retire replacements at every capacity.
+    return attention_detail::append_kv(buffer, block, past, true, max_capacity, large_replacement,
+                                       nullptr, /*eager_min_override=*/0);
 }
 
 inline Array norm(const Weights& weights, const Array& x, const std::string& name) {
