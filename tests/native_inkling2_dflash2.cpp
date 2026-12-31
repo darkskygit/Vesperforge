@@ -264,7 +264,7 @@ Inkling2Model build_synthetic_inkling2(const Inkling2Config& cfg, uint32_t seed)
 
 std::shared_ptr<DFlash2Model> build_synthetic_dflash2(
     const Inkling2Config& ink_cfg, int num_layers, int block_size,
-    std::vector<int> tap_ids, uint32_t seed) {
+    std::vector<int> tap_ids, uint32_t seed, DraftQuant quant = DraftQuant::Bf16) {
     std::mt19937 rng(seed);
     DFlash2Config cfg;
     cfg.hidden_size = ink_cfg.hidden_size;
@@ -317,7 +317,7 @@ std::shared_ptr<DFlash2Model> build_synthetic_dflash2(
         tensors.emplace(p + "mlp.down_proj.weight", rand_bf16({d, inter}, rng, 0.1f));
     }
     return std::make_shared<DFlash2Model>(
-        cfg, DFlash2Weights::load(cfg, std::move(tensors), DraftQuant::Bf16));
+        cfg, DFlash2Weights::load(cfg, std::move(tensors), quant));
 }
 
 std::unique_ptr<vf::Model> make_vf_inkling2_model(
@@ -2170,6 +2170,215 @@ void test_nax_sdpa_single_and_batch_and_rollback() {
     std::cout << "[PASS] test_nax_sdpa_single_and_batch_and_rollback\n";
 }
 
+// 8. Q4 W=1 (commit_taps(is_prefill=false) / propose) vs W=2 (commit_and_propose) bit-exact parity,
+//    plus outer c_verify_nax_sdpa isolation on draft proposal.
+void test_q4_exact_lanes_parity_and_nax_sdpa_scope() {
+    const auto cfg = make_mini_inkling2_config(false);
+    auto dflash = build_synthetic_dflash2(
+        cfg, 2, 8, {0, 2, cfg.num_visits()}, 6102, DraftQuant::Q4);
+    auto model = make_vf_inkling2_model(cfg, dflash, 6101);
+    const int D = cfg.hidden_size;
+    const size_t n_taps = dflash->config.target_layer_ids.size();
+
+    auto total_nax_calls = []() -> uint64_t {
+        uint64_t sum = 0;
+        for (uint64_t c : nax_sdpa_calls) sum += c;
+        return sum;
+    };
+
+    // 8a. Direct W=1 commit_taps(is_prefill=false) + propose vs W=2 commit_and_propose under Q4.
+    {
+        vf::Session w1_0(*model, 256), w1_1(*model, 256);
+        vf::Session w2_0(*model, 256), w2_1(*model, 256);
+        for (vf::Session* s : {&w1_0, &w1_1, &w2_0, &w2_1}) {
+            s->history_copy.reset();
+            s->attach_inkling2_dflash2(dflash);
+        }
+
+        std::mt19937 rng(6150);
+        const std::array<int, 2> init_lens = {6, 11};
+        const std::array<int, 2> step_lens = {3, 6};
+        const std::array<uint32_t, 2> anchors = {13u, 29u};
+
+        std::array<std::vector<Array>, 2> step_taps;
+        for (int w = 0; w < 2; ++w) {
+            std::vector<Array> init_taps;
+            init_taps.reserve(n_taps);
+            step_taps[static_cast<size_t>(w)].reserve(n_taps);
+            for (size_t t = 0; t < n_taps; ++t) {
+                init_taps.push_back(rand_bf16({init_lens[static_cast<size_t>(w)], D}, rng, 0.2f));
+                step_taps[static_cast<size_t>(w)].push_back(
+                    rand_bf16({step_lens[static_cast<size_t>(w)], D}, rng, 0.2f));
+            }
+            mx::eval(init_taps);
+            mx::eval(step_taps[static_cast<size_t>(w)]);
+            vf::Session* s1 = (w == 0) ? &w1_0 : &w1_1;
+            vf::Session* s2 = (w == 0) ? &w2_0 : &w2_1;
+            s1->inkling2_dflash2->commit_taps(init_taps, 0, init_lens[static_cast<size_t>(w)],
+                                              /*is_prefill=*/false);
+            s2->inkling2_dflash2->commit_taps(init_taps, 0, init_lens[static_cast<size_t>(w)],
+                                              /*is_prefill=*/false);
+        }
+
+        // W=1 path: commit_taps(is_prefill=false) followed by propose.
+        for (int w = 0; w < 2; ++w) {
+            vf::Session* s1 = (w == 0) ? &w1_0 : &w1_1;
+            s1->inkling2_dflash2->commit_taps(step_taps[static_cast<size_t>(w)],
+                                              init_lens[static_cast<size_t>(w)],
+                                              step_lens[static_cast<size_t>(w)],
+                                              /*is_prefill=*/false);
+            CHECK(s1->inkling2_dflash2->propose(
+                      *model->inkling2, anchors[static_cast<size_t>(w)],
+                      init_lens[static_cast<size_t>(w)] + step_lens[static_cast<size_t>(w)], {}),
+                  "Q4 W=1 propose failed on lane %d", w);
+        }
+
+        // W=2 path: Inkling2DFlash2BatchDriver::commit_and_propose.
+        vf::Inkling2DFlash2BatchDriver driver(*dflash);
+        std::array<vf::Inkling2DFlash2BatchDriver::LaneInput, 2> inputs{};
+        for (int w = 0; w < 2; ++w) {
+            vf::Session* s2 = (w == 0) ? &w2_0 : &w2_1;
+            auto& in = inputs[static_cast<size_t>(w)];
+            in.state = &s2->inkling2_dflash2->state;
+            in.captured_taps = step_taps[static_cast<size_t>(w)];
+            in.committed_count = step_lens[static_cast<size_t>(w)];
+            in.valid_tail_start = 0;
+            in.position = init_lens[static_cast<size_t>(w)];
+            in.next_anchor = anchors[static_cast<size_t>(w)];
+            in.remaining_budget = 32;
+            in.stopped = false;
+            in.nonfinite = false;
+            in.commit_taps = true;
+            in.allow_draft = true;
+        }
+        std::vector<Array> deferred_eval;
+        vf::Inkling2DFlash2BatchDriver::BatchStats bstats{};
+        auto outcomes = driver.commit_and_propose(
+            inputs,
+            [&](std::span<const int32_t> blk_ids) {
+                return embed_tokens_norm(*model->inkling2, blk_ids);
+            },
+            [&](const Array& h_prop) {
+                return compute_raw_logits(h_prop, *model->inkling2, true);
+            },
+            deferred_eval, /*exact_lanes=*/true, &bstats);
+        CHECK(bstats.commit_batch_calls == 1 && bstats.propose_batch_calls == 1,
+              "Q4 W=2 commit_and_propose must dispatch both batch commit and batch propose");
+
+        for (int w = 0; w < 2; ++w) {
+            vf::Session* s1 = (w == 0) ? &w1_0 : &w1_1;
+            vf::Session* s2 = (w == 0) ? &w2_0 : &w2_1;
+            check_dflash_state_equal(s2->inkling2_dflash2->state, s1->inkling2_dflash2->state,
+                                     "Q4 W=2 vs W=1 commit_taps");
+            CHECK(outcomes[static_cast<size_t>(w)].proposed_by_dflash &&
+                      outcomes[static_cast<size_t>(w)].next_draft ==
+                          s1->inkling2_dflash2->pending_draft.draft_tokens,
+                  "Q4 W=2 vs W=1 draft_tokens mismatch on lane %d", w);
+        }
+    }
+
+    // 8b. End-to-end Q4 W=1 verify_step vs W=2 batch FFI, plus outer c_verify_nax_sdpa non-leakage.
+    {
+        std::vector<uint32_t> p0 = {4, 8, 12, 16, 20, 24, 28, 32};
+        std::vector<uint32_t> p1 = {5, 9, 13, 17, 21, 25, 29, 33};
+        const int plen = static_cast<int>(p0.size());
+
+        vf::Session s_exact(*model, 256), s_outer_nax(*model, 256);
+        for (vf::Session* s : {&s_exact, &s_outer_nax}) {
+            s->history_copy.reset();
+            s->attach_inkling2_dflash2(dflash);
+        }
+        uint32_t ce = 0, cn = 0;
+        prefill_session_single(s_exact, p0, &ce);
+        prefill_session_single(s_outer_nax, p0, &cn);
+
+        // Outer c_verify_nax_sdpa must not leak into Inkling2DFlash2Session::propose.
+        {
+            vf::precision::Context exact_ctx;
+            exact_ctx.plan = vf::precision::exact;
+            const vf::precision::Scope scope(exact_ctx);
+            CHECK(s_exact.inkling2_dflash2->propose(*model->inkling2, ce, plen, {}),
+                  "Q4 exact propose failed");
+        }
+        {
+            vf::precision::Context nax_ctx;
+            nax_ctx.plan = vf::precision::c_verify_nax_sdpa;
+            const vf::precision::Scope scope(nax_ctx);
+            const uint64_t nax_before = total_nax_calls();
+            CHECK(s_outer_nax.inkling2_dflash2->propose(*model->inkling2, cn, plen, {}),
+                  "Q4 propose under outer c_verify_nax_sdpa failed");
+            CHECK(total_nax_calls() == nax_before,
+                  "outer c_verify_nax_sdpa leaked into Inkling2DFlash2Session::propose");
+            CHECK(vf::precision::current().plan == vf::precision::c_verify_nax_sdpa,
+                  "outer precision scope must remain intact after propose");
+        }
+        CHECK(s_outer_nax.inkling2_dflash2->pending_draft.draft_tokens ==
+                  s_exact.inkling2_dflash2->pending_draft.draft_tokens,
+              "propose draft_tokens diverged under outer c_verify_nax_sdpa");
+
+        // Verify outer c_verify_nax_sdpa does not leak into batch driver pre-propose / commit_and_propose.
+        for (vf::precision::Plan batch_plan : {vf::precision::exact, vf::precision::c_verify_nax_sdpa}) {
+            vf::Session eb0(*model, 256), eb1(*model, 256);
+            vf::Session er0(*model, 256), er1(*model, 256);
+            for (vf::Session* s : {&eb0, &eb1, &er0, &er1}) {
+                s->history_copy.reset();
+                s->attach_inkling2_dflash2(dflash);
+            }
+            uint32_t ecb0 = 0, ecb1 = 0, ecr0 = 0, ecr1 = 0;
+            prefill_session_single(eb0, p0, &ecb0);
+            prefill_session_single(eb1, p1, &ecb1);
+            prefill_session_single(er0, p0, &ecr0);
+            prefill_session_single(er1, p1, &ecr1);
+
+            std::array<vf::DFlash2BatchLane, 2> blanes{{{&eb0, ecb0, plen, 24, {}}, {&eb1, ecb1, plen, 24, {}}}};
+            std::array<vf::DFlash2BatchStep, 2> bsteps{};
+            char err[256]{};
+            {
+                vf::precision::Context nax_ctx;
+                nax_ctx.plan = vf::precision::c_verify_nax_sdpa;
+                const vf::precision::Scope scope(nax_ctx);
+                const uint64_t nax_before = total_nax_calls();
+                CHECK(vf_text_dflash2_verify_inkling2_batch(
+                          blanes.data(), 2, batch_plan, bsteps.data(), err, sizeof(err)) == 0,
+                      "Q4 W=2 batch failed: %s", err);
+                if (batch_plan == vf::precision::exact) {
+                    CHECK(total_nax_calls() == nax_before,
+                          "outer c_verify_nax_sdpa leaked into exact verify_inkling2_dflash2_lanes");
+                }
+            }
+
+            std::array<vf::Session*, 2> refs{&er0, &er1};
+            std::array<vf::Session*, 2> bats{&eb0, &eb1};
+            std::array<uint32_t, 2> rcurs{ecr0, ecr1};
+            for (int w = 0; w < 2; ++w) {
+                CHECK(refs[static_cast<size_t>(w)]->inkling2_dflash2->propose(
+                          *model->inkling2, rcurs[static_cast<size_t>(w)], plen, {}),
+                      "Q4 W=1 pre-propose failed on lane %d", w);
+                std::vector<uint32_t> rcom;
+                refs[static_cast<size_t>(w)]->inkling2_dflash2->verify_step(
+                    *model->inkling2, *refs[static_cast<size_t>(w)]->inkling2,
+                    refs[static_cast<size_t>(w)]->history_copy, rcurs[static_cast<size_t>(w)],
+                    plen, 24, refs[static_cast<size_t>(w)]->context_len, {}, rcom, nullptr, batch_plan);
+                CHECK(!bsteps[static_cast<size_t>(w)].nonfinite &&
+                          bsteps[static_cast<size_t>(w)].count == rcom.size(),
+                      "Q4 E2E W=2 vs W=1 committed count mismatch on lane %d", w);
+                for (size_t k = 0; k < rcom.size(); ++k) {
+                    CHECK(bsteps[static_cast<size_t>(w)].tokens[k] == rcom[k],
+                          "Q4 E2E W=2 vs W=1 committed token %zu mismatch on lane %d", k, w);
+                }
+                check_dflash_state_equal(bats[static_cast<size_t>(w)]->inkling2_dflash2->state,
+                                         refs[static_cast<size_t>(w)]->inkling2_dflash2->state,
+                                         "Q4 E2E W=2 vs W=1 ring");
+                CHECK(bats[static_cast<size_t>(w)]->inkling2_dflash2->pending_draft.draft_tokens ==
+                          refs[static_cast<size_t>(w)]->inkling2_dflash2->pending_draft.draft_tokens,
+                      "Q4 E2E W=2 vs W=1 next pending_draft mismatch on lane %d", w);
+            }
+        }
+    }
+
+    std::cout << "[PASS] test_q4_exact_lanes_parity_and_nax_sdpa_scope\n";
+}
+
 // Stage 1: 8-round ABBA benchmark for W in {2, 4}.
 void run_abba_bench() {
     const auto cfg = make_mini_inkling2_config(true);
@@ -2358,6 +2567,7 @@ int main(int argc, char** argv) {
             test_w1_invalid_args_env0_and_cpu();
             test_swa_verify_batch_mechanical_gates();
             test_nax_sdpa_single_and_batch_and_rollback();
+            test_q4_exact_lanes_parity_and_nax_sdpa_scope();
         }
         mx::synchronize();
         mx::clear_cache();

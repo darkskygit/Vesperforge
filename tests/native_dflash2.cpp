@@ -1369,6 +1369,181 @@ void test_attend_ring_swa_batch_and_propose_batch() {
     std::cout << "[PASS] test_attend_ring_swa_batch_and_propose_batch\n";
 }
 
+void test_exact_lanes_width_and_fallback_parity() {
+    if (mx::default_device() != mx::Device::gpu) {
+        std::cout << "[SKIP] test_exact_lanes_width_and_fallback_parity (non-GPU)\n";
+        return;
+    }
+
+    auto cfg = make_synthetic_config(false, 64, 4, 2, 32, 2048, 128);
+    auto tensors = make_81_tensors(cfg, 9101u);
+    Array lm_w = make_bf16({cfg.vocab_size, cfg.hidden_size}, 9102u, 0.25f);
+    Array lm_t = mx::transpose(mx::astype(lm_w, mx::float32));
+    mx::eval(lm_t);
+
+    const std::array<int, 4> init_hist = {0, 5, 19, 41};
+    const std::array<int, 4> commit_lens = {1, 3, 5, 8};
+    const std::array<uint32_t, 4> anchors = {7u, 11u, 19u, 23u};
+    const int B = cfg.block_size;
+    const int D = cfg.hidden_size;
+
+    std::array<Array, 4> init_taps{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+    std::array<Array, 4> step_taps{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+    std::array<Array, 4> blk_embeds{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+    std::array<std::vector<int>, 4> step_pos;
+    for (int w = 0; w < 4; ++w) {
+        if (init_hist[static_cast<size_t>(w)] > 0) {
+            init_taps[static_cast<size_t>(w)] = make_bf16(
+                {init_hist[static_cast<size_t>(w)], cfg.tap_in_dim()}, 9200u + static_cast<uint32_t>(w));
+        }
+        step_taps[static_cast<size_t>(w)] = make_bf16(
+            {commit_lens[static_cast<size_t>(w)], cfg.tap_in_dim()}, 9300u + static_cast<uint32_t>(w));
+        blk_embeds[static_cast<size_t>(w)] = make_bf16({B, D}, 9400u + static_cast<uint32_t>(w));
+        step_pos[static_cast<size_t>(w)].resize(static_cast<size_t>(commit_lens[static_cast<size_t>(w)]));
+        for (int i = 0; i < commit_lens[static_cast<size_t>(w)]; ++i) {
+            step_pos[static_cast<size_t>(w)][static_cast<size_t>(i)] = init_hist[static_cast<size_t>(w)] + i;
+        }
+    }
+
+    auto check_state_equal = [](const DFlash2State& a, const DFlash2State& b, const char* msg) {
+        check(a.write_cursor == b.write_cursor && a.valid_count == b.valid_count &&
+                  a.next_pos == b.next_pos && a.ring_positions == b.ring_positions &&
+                  arrays_bit_equal(a.ring, b.ring),
+              msg);
+    };
+
+    for (DraftQuant quant : {DraftQuant::Bf16, DraftQuant::Q4}) {
+        auto model = DFlash2Model::load(cfg, tensors, quant);
+        Array captured_h(0.0f);
+        auto lm_fn = [&](const Array& h) {
+            captured_h = h;
+            Array hf = mx::astype(h, mx::float32);
+            return mx::squeeze(mx::matmul(mx::expand_dims(hf, 1), mx::expand_dims(lm_t, 0)), 1);
+        };
+
+        auto make_initial_states = [&] {
+            std::vector<DFlash2State> st;
+            st.reserve(4);
+            for (int w = 0; w < 4; ++w) {
+                st.push_back(model.create_state());
+                if (init_hist[static_cast<size_t>(w)] > 0) {
+                    model.commit_context(st.back(), init_taps[static_cast<size_t>(w)], 0,
+                                         nullptr, /*exact_lanes=*/true);
+                }
+            }
+            return st;
+        };
+
+        // W=1 reference with stacked projections disabled and exact_lanes=true.
+        std::vector<DFlash2State> ref_states = make_initial_states();
+        std::array<Array, 4> ref_h{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+        std::vector<DFlash2Proposal> ref_props(4);
+        {
+            ScopedEnv unstacked("VESPERFORGE_DFLASH2_STACKED_PROJ", "0");
+            for (int w = 0; w < 4; ++w) {
+                model.commit_context(ref_states[static_cast<size_t>(w)], step_taps[static_cast<size_t>(w)],
+                                     step_pos[static_cast<size_t>(w)], nullptr, /*exact_lanes=*/true);
+                ref_props[static_cast<size_t>(w)] = model.propose_block_with_embeddings(
+                    ref_states[static_cast<size_t>(w)], anchors[static_cast<size_t>(w)],
+                    blk_embeds[static_cast<size_t>(w)], lm_fn, {}, -1, {}, /*exact_lanes=*/true);
+                ref_h[static_cast<size_t>(w)] = captured_h;
+            }
+        }
+
+        // Compare W=1 stacked vs unstacked.
+        {
+            ScopedEnv stacked("VESPERFORGE_DFLASH2_STACKED_PROJ", "1");
+            std::vector<DFlash2State> st = make_initial_states();
+            for (int w = 0; w < 4; ++w) {
+                model.commit_context(st[static_cast<size_t>(w)], step_taps[static_cast<size_t>(w)],
+                                     step_pos[static_cast<size_t>(w)], nullptr, /*exact_lanes=*/true);
+                check_state_equal(st[static_cast<size_t>(w)], ref_states[static_cast<size_t>(w)],
+                                  "W=1 stacked exact_lanes commit diverged from unstacked reference");
+                auto prop = model.propose_block_with_embeddings(
+                    st[static_cast<size_t>(w)], anchors[static_cast<size_t>(w)],
+                    blk_embeds[static_cast<size_t>(w)], lm_fn, {}, -1, {}, /*exact_lanes=*/true);
+                check(arrays_bit_equal(captured_h, ref_h[static_cast<size_t>(w)]),
+                      "W=1 stacked exact_lanes h_prop diverged from unstacked reference");
+                check(prop.draft_tokens == ref_props[static_cast<size_t>(w)].draft_tokens,
+                      "W=1 stacked exact_lanes draft_tokens diverged from unstacked reference");
+            }
+        }
+
+        // Matrix across STACKED_PROJ in {0, 1}, BATCH_PROPOSE in {0, 1}, and W in {2, 3, 4}.
+        for (const char* stacked_val : {"0", "1"}) {
+            ScopedEnv stacked_guard("VESPERFORGE_DFLASH2_STACKED_PROJ", stacked_val);
+            for (const char* batch_val : {"0", "1"}) {
+                ScopedEnv batch_guard("VESPERFORGE_DFLASH2_BATCH_PROPOSE", batch_val);
+                for (int W : {2, 3, 4}) {
+                    std::vector<DFlash2State> st = make_initial_states();
+                    std::vector<DFlash2Model::CommitItem> c_items;
+                    c_items.reserve(static_cast<size_t>(W));
+                    for (int w = 0; w < W; ++w) {
+                        c_items.push_back(DFlash2Model::CommitItem{
+                            &st[static_cast<size_t>(w)], step_taps[static_cast<size_t>(w)],
+                            step_pos[static_cast<size_t>(w)]});
+                    }
+                    model.commit_context_batch(c_items, nullptr, /*exact_lanes=*/true);
+
+                    std::vector<DFlash2Model::ProposeItem> p_items;
+                    p_items.reserve(static_cast<size_t>(W));
+                    for (int w = 0; w < W; ++w) {
+                        p_items.push_back(DFlash2Model::ProposeItem{
+                            &st[static_cast<size_t>(w)], anchors[static_cast<size_t>(w)],
+                            blk_embeds[static_cast<size_t>(w)], {}, -1});
+                    }
+                    auto props = model.propose_blocks_with_embeddings_batch(
+                        p_items, lm_fn, {}, /*exact_lanes=*/true);
+                    check(props.size() == static_cast<size_t>(W), "batch proposal count mismatch");
+                    const int steps = B - 1;
+                    for (int w = 0; w < W; ++w) {
+                        check_state_equal(st[static_cast<size_t>(w)], ref_states[static_cast<size_t>(w)],
+                                          "W=2..4 exact_lanes commit ring diverged from W=1 reference");
+                        if (std::string_view(batch_val) == "1") {
+                            Array h_lane = mx::slice(captured_h, {w * steps, 0}, {(w + 1) * steps, D});
+                            check(arrays_bit_equal(h_lane, ref_h[static_cast<size_t>(w)]),
+                                  "W=2..4 exact_lanes h_prop diverged from W=1 reference");
+                        }
+                        check(props[static_cast<size_t>(w)].draft_tokens ==
+                                  ref_props[static_cast<size_t>(w)].draft_tokens,
+                              "W=2..4 exact_lanes draft_tokens diverged from W=1 reference");
+                    }
+                }
+            }
+        }
+
+        // Single-active fallback in commit_context_batch (2 items, 1 empty) and items.size()==1 in propose batch.
+        {
+            ScopedEnv stacked_guard("VESPERFORGE_DFLASH2_STACKED_PROJ", "1");
+            ScopedEnv batch_guard("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "1");
+            std::vector<DFlash2State> st = make_initial_states();
+            DFlash2State empty_ref = st[0];
+            Array zero_taps = mx::zeros({0, cfg.tap_in_dim()}, mx::bfloat16);
+            const std::array<DFlash2Model::CommitItem, 2> active1_items{{
+                {&st[0], zero_taps, {}},
+                {&st[3], step_taps[3], step_pos[3]},
+            }};
+            model.commit_context_batch(active1_items, nullptr, /*exact_lanes=*/true);
+            check_state_equal(st[0], empty_ref, "0-row item in active.size()==1 batch must stay unchanged");
+            check_state_equal(st[3], ref_states[3],
+                              "active.size()==1 commit_context_batch fallback dropped exact_lanes");
+
+            const std::array<DFlash2Model::ProposeItem, 1> single_p{{
+                {&st[3], anchors[3], blk_embeds[3], {}, -1},
+            }};
+            auto single_props = model.propose_blocks_with_embeddings_batch(
+                single_p, lm_fn, {}, /*exact_lanes=*/true);
+            check(single_props.size() == 1, "items.size()==1 propose batch must return 1 proposal");
+            check(arrays_bit_equal(captured_h, ref_h[3]),
+                  "items.size()==1 propose_blocks_with_embeddings_batch fallback dropped exact_lanes");
+            check(single_props[0].draft_tokens == ref_props[3].draft_tokens,
+                  "items.size()==1 propose_blocks_with_embeddings_batch draft_tokens diverged");
+        }
+    }
+
+    std::cout << "[PASS] test_exact_lanes_width_and_fallback_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1382,6 +1557,7 @@ int main() {
         test_quant_modes_bf16_q8_q4();
         test_runtime_guards();
         test_attend_ring_swa_batch_and_propose_batch();
+        test_exact_lanes_width_and_fallback_parity();
         std::cout << "ALL DFLASH2 TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

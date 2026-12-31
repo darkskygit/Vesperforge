@@ -579,7 +579,7 @@ public:
                 draft_.commit_context_batch(commit_items, &deferred_eval, exact_lanes);
             } else {
                 for (const auto& item : commit_items) {
-                    draft_.commit_context(*item.state, item.tap_concat, item.positions, &deferred_eval);
+                    draft_.commit_context(*item.state, item.tap_concat, item.positions, &deferred_eval, exact_lanes);
                 }
             }
 
@@ -651,7 +651,7 @@ public:
                     Array blk_embeds = embed_fn(std::span<const uint32_t>(blk_ids));
                     auto proposal = draft_.propose_block_with_embeddings(
                         *drafts[n], lane.next_anchor, blk_embeds, wrapped_lm_head,
-                        lane.next_sample, lane.position + lane.committed_count, deferred_eval);
+                        lane.next_sample, lane.position + lane.committed_count, deferred_eval, exact_lanes);
                     deferred_eval.clear();
                     outcomes[n].next_draft = std::move(proposal.draft_tokens);
                     outcomes[n].proposed_by_dflash = true;

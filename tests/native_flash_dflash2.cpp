@@ -1062,7 +1062,7 @@ void test_post_layer_taps_across_flash_entry_points() {
           "80B partial verify changed exact tokens or retained rejected rows");
     const auto all_features = active_trace.check(verify_pos, static_cast<int>(verify_input.size()), "verify");
     draft.commit_context(expected, mx::slice(all_features, {0, 0}, {static_cast<int>(count), cfg.tap_in_dim()}),
-                         verify_pos);
+                         verify_pos, nullptr, /*exact_lanes=*/true);
     check_dflash_state_equal(df.state, expected, "partial verify");
 
     const int continuation = verify_pos + 2;
@@ -4659,7 +4659,7 @@ void test_dflash2_repropose_exact_scope_and_width_parity(
                 logits_w1 = out;
                 return out;
             },
-            {}, next_pos, deferred);
+            {}, next_pos, deferred, /*exact_lanes=*/true);
         CHECK(h_prop_w1.has_value() && logits_w1.has_value(), "expected captured W=1 draft hidden and logits");
         const Array h_prop_w2 = mx::concatenate({*h_prop_w1, *h_prop_w1}, 0);
         logits_w2_batched_head = model.weights.linear(h_prop_w2, vf::head_name, true);

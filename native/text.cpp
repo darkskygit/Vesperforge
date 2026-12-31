@@ -5169,7 +5169,7 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
     auto proposal = dmodel.propose_block_with_embeddings(
         df.state, anchor_token, blk_embeds,
         [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, true); },
-        sample, position, extra_eval);
+        sample, position, extra_eval, /*exact_lanes=*/true);
     ++df.stats.propose_calls;
     df.pending_draft = std::move(proposal.draft_tokens);
     df.pending_position = position;
@@ -5296,7 +5296,12 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
         tap_positions[static_cast<size_t>(r)] = position + r;
     }
     std::vector<Array> deferred_eval;
-    dmodel.commit_context(df.state, tap_concat, tap_positions, &deferred_eval);
+    {
+        auto exact_ctx = precision::current();
+        exact_ctx.plan = precision::exact;
+        const precision::Scope exact_scope(exact_ctx);
+        dmodel.commit_context(df.state, tap_concat, tap_positions, &deferred_eval, /*exact_lanes=*/true);
+    }
 
     auto predicted = df.sentinel;
     if (from_copy) {
@@ -5401,10 +5406,13 @@ bool propose_qwen27_dflash2(Session& session, uint32_t anchor_token, int32_t pos
     blk_ids[0] = anchor_token;
     Array blk_embeds = session.model.weights.embedding(
         Array(blk_ids.data(), {block_size}, mx::uint32), embedding_name);
+    auto exact_ctx = precision::current();
+    exact_ctx.plan = precision::exact;
+    const precision::Scope exact_scope(exact_ctx);
     df.pending_draft = dmodel.propose_block_with_embeddings(
         df.state, anchor_token, blk_embeds,
-        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, false); },
-        sample, position);
+        [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, /*exact_lanes=*/true); },
+        sample, position, {}, /*exact_lanes=*/true);
     ++df.stats.propose_calls;
     df.pending_position = position;
     df.pending_from_copy = false;
@@ -6373,6 +6381,9 @@ void verify_inkling2_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
 
         Inkling2DFlash2BatchDriver driver(dmodel);
         if (!pre_propose_items.empty()) {
+            auto exact_ctx = precision::current();
+            exact_ctx.plan = precision::exact;
+            const precision::Scope exact_scope(exact_ctx);
             auto pre_proposals = driver.propose_batch(
                 pre_propose_items, embed_fn, lm_head_fn, /*exact_lanes=*/true);
             for (size_t k = 0; k < pre_propose_indices.size(); ++k) {
@@ -6497,8 +6508,13 @@ void verify_inkling2_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
         }
 
         std::vector<Array> deferred_eval;
-        auto outcomes = driver.commit_and_propose(
-            driver_inputs, embed_fn, lm_head_fn, deferred_eval, /*exact_lanes=*/true);
+        auto outcomes = [&] {
+            auto exact_ctx = precision::current();
+            exact_ctx.plan = precision::exact;
+            const precision::Scope exact_scope(exact_ctx);
+            return driver.commit_and_propose(
+                driver_inputs, embed_fn, lm_head_fn, deferred_eval, /*exact_lanes=*/true);
+        }();
 
         // Phase 4: Finalize per-lane state, stats, history_copy, and output steps.
         for (size_t n = 0; n < width; ++n) {

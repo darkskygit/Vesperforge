@@ -92,13 +92,14 @@ struct LinearProj {
         if (bits == 16) {
             Array xb = x.dtype() == weight.dtype() ? x : mx::astype(x, weight.dtype());
             Array y = exact_lanes
-                ? mx::squeeze(mx::matmul(mx::expand_dims(xb, 1), mx::transpose(weight)), 1)
+                ? mx::squeeze(mx::matmul(mx::expand_dims(xb, 1), mx::expand_dims(mx::transpose(weight), 0)), 1)
                 : mx::matmul(xb, mx::transpose(weight));
             return y.dtype() == x.dtype() ? y : mx::astype(y, x.dtype());
         }
         Array xi = x.dtype() == scales.dtype() ? x : mx::astype(x, scales.dtype());
         Array y = exact_lanes
-            ? mx::squeeze(mx::quantized_matmul(mx::expand_dims(xi, 1), weight, scales, biases,
+            ? mx::squeeze(mx::quantized_matmul(mx::expand_dims(xi, 1), mx::expand_dims(weight, 0),
+                                               mx::expand_dims(scales, 0), mx::expand_dims(biases, 0),
                                                true, group_size, bits, "affine"), 1)
             : mx::quantized_matmul(xi, weight, scales, biases, true, group_size, bits, "affine");
         return y.dtype() == x.dtype() ? y : mx::astype(y, x.dtype());
@@ -190,7 +191,7 @@ inline Array grouped_conv_delta(const Array& u, const Array& kproj_bf16, const D
                                 bool exact_lanes = false) {
     Array ub = u.dtype() == kproj_bf16.dtype() ? u : mx::astype(u, kproj_bf16.dtype());
     Array y = exact_lanes
-        ? mx::squeeze(mx::matmul(mx::expand_dims(ub, 1), mx::transpose(kproj_bf16)), 1)
+        ? mx::squeeze(mx::matmul(mx::expand_dims(ub, 1), mx::expand_dims(mx::transpose(kproj_bf16), 0)), 1)
         : mx::matmul(ub, mx::transpose(kproj_bf16));
     return mx::reshape(y, {u.shape(0), 2, cfg.conv_kernel_size, cfg.conv_groups()});
 }
@@ -329,7 +330,8 @@ struct DFlash2Proposal { std::vector<uint32_t> draft_tokens; };
 inline DFlash2Proposal select_candidates(
     const Array& h_prop, const Array& cand_ids, const Array& cand_logits,
     uint32_t anchor_id, const DFlash2Config& cfg, const DFlash2Weights& weights,
-    const sampling::Params& sample = {}, std::span<const Array> extra_eval = {}) {
+    const sampling::Params& sample = {}, std::span<const Array> extra_eval = {},
+    bool exact_lanes = false) {
     const float temperature = sample.temperature;
     if (!std::isfinite(temperature) || temperature < 0.0f) throw std::invalid_argument("select_candidates: invalid temperature");
     const int steps = h_prop.shape(0), top_k = cand_ids.shape(1), rank = cfg.selector_rank,
@@ -338,8 +340,12 @@ inline DFlash2Proposal select_candidates(
         cand_ids.shape(0) != steps || h_prop.shape(1) != cfg.hidden_size) {
         throw std::invalid_argument("select_candidates: input shape mismatch");
     }
-    Array g_arr = mx::contiguous(mx::matmul(mx::astype(h_prop, mx::float32),
-        mx::transpose(mx::astype(weights.selector_hidden_proj, mx::float32))));
+    Array hf = mx::astype(h_prop, mx::float32);
+    Array proj_t = mx::transpose(mx::astype(weights.selector_hidden_proj, mx::float32));
+    Array g_raw = exact_lanes
+        ? mx::squeeze(mx::matmul(mx::expand_dims(hf, 1), mx::expand_dims(proj_t, 0)), 1)
+        : mx::matmul(hf, proj_t);
+    Array g_arr = mx::contiguous(std::move(g_raw));
     Array ids_i32 = mx::contiguous(cand_ids.dtype() == mx::int32 ? cand_ids : mx::astype(cand_ids, mx::int32));
     Array safe_ids = mx::clip(ids_i32, Array(0, mx::int32), Array(cfg.vocab_size - 1, mx::int32));
     Array logits_f32 = mx::contiguous(cand_logits.dtype() == mx::float32 ? cand_logits : mx::astype(cand_logits, mx::float32));
@@ -426,7 +432,7 @@ inline std::vector<DFlash2Proposal> select_candidates_batch(
     Array hf = mx::astype(h_prop, mx::float32);
     Array proj_t = mx::transpose(mx::astype(weights.selector_hidden_proj, mx::float32));
     Array g_raw = exact_lanes
-        ? mx::squeeze(mx::matmul(mx::expand_dims(hf, 1), proj_t), 1)
+        ? mx::squeeze(mx::matmul(mx::expand_dims(hf, 1), mx::expand_dims(proj_t, 0)), 1)
         : mx::matmul(hf, proj_t);
     Array g_arr = mx::contiguous(std::move(g_raw));
     Array ids_i32 = mx::contiguous(cand_ids.dtype() == mx::int32 ? cand_ids : mx::astype(cand_ids, mx::int32));
@@ -2339,6 +2345,24 @@ private:
                     }
                 }
                 if (bit_exact) {
+                    Array y_all_exact = cand.project(xb, true);
+                    for (size_t l = 0; l < L && bit_exact; ++l) {
+                        const auto& lw = weights.layers[l];
+                        const int col_k = static_cast<int>(2 * l) * kv_dim;
+                        const int col_v = col_k + kv_dim;
+                        Array yk_ref = lw.k_proj.project(xb, true);
+                        Array yv_ref = lw.v_proj.project(xb, true);
+                        Array y_lkv_exact = cand_layer_kvs[l].project(xb, true);
+                        if (!detail::same_bits(mx::slice(y_all_exact, {0, col_k}, {B, col_v}), yk_ref) ||
+                            !detail::same_bits(mx::slice(y_all_exact, {0, col_v}, {B, col_v + kv_dim}), yv_ref) ||
+                            !detail::same_bits(mx::slice(y_lkv_exact, {0, 0}, {B, kv_dim}), yk_ref) ||
+                            !detail::same_bits(mx::slice(y_lkv_exact, {0, kv_dim}, {B, 2 * kv_dim}), yv_ref)) {
+                            bit_exact = false;
+                            break;
+                        }
+                    }
+                }
+                if (bit_exact) {
                     next_k_views.reserve(L);
                     next_v_views.reserve(L);
                     for (size_t l = 0; l < L; ++l) {
@@ -2364,8 +2388,16 @@ private:
                 Array y_gu = cand.project(xb);
                 Array yg_ref = lw.gate_proj.project(xb);
                 Array yu_ref = lw.up_proj.project(xb);
-                if (detail::same_bits(mx::slice(y_gu, {0, 0}, {B, I}), yg_ref) &&
-                    detail::same_bits(mx::slice(y_gu, {0, I}, {B, 2 * I}), yu_ref)) {
+                bool gu_exact = detail::same_bits(mx::slice(y_gu, {0, 0}, {B, I}), yg_ref) &&
+                                detail::same_bits(mx::slice(y_gu, {0, I}, {B, 2 * I}), yu_ref);
+                if (gu_exact) {
+                    Array y_gu_exact = cand.project(xb, true);
+                    Array yg_ref_exact = lw.gate_proj.project(xb, true);
+                    Array yu_ref_exact = lw.up_proj.project(xb, true);
+                    gu_exact = detail::same_bits(mx::slice(y_gu_exact, {0, 0}, {B, I}), yg_ref_exact) &&
+                               detail::same_bits(mx::slice(y_gu_exact, {0, I}, {B, 2 * I}), yu_ref_exact);
+                }
+                if (gu_exact) {
                     next_gate_views[l] = detail::slice_linear_proj(cand, 0, I);
                     next_up_views[l] = detail::slice_linear_proj(cand, I, 2 * I);
                     next_gate_ups[l] = std::move(cand);
@@ -2478,7 +2510,7 @@ public:
     }
 
     void commit_context(DFlash2State& state, const Array& tap_concat, const std::vector<int>& positions,
-                        std::vector<Array>* deferred_eval = nullptr) const {
+                        std::vector<Array>* deferred_eval = nullptr, bool exact_lanes = false) const {
         const int n_rows = tap_concat.shape(0);
         const int L = config.num_hidden_layers, H_kv = config.num_key_value_heads, d_h = config.head_dim;
         if (state.num_layers != L || state.ring.ndim() != 5 || tap_concat.ndim() != 2 ||
@@ -2500,9 +2532,9 @@ public:
             state.ring_positions[static_cast<size_t>((state.write_cursor + i) % state.ring_capacity)] = pos_tail[static_cast<size_t>(i)];
         }
         Array pos_arr(pos_tail.data(), {keep}, mx::int32);
-        Array h_ctx = mx::fast::rms_norm(weights.fc.project(tail), weights.hidden_norm, config.rms_norm_eps);
-        Array rows = mx::default_device() == mx::Device::gpu ? absorb_rows(h_ctx, pos_arr)
-                                                              : absorb_rows_reference(h_ctx, pos_arr);
+        Array h_ctx = mx::fast::rms_norm(weights.fc.project(tail, exact_lanes), weights.hidden_norm, config.rms_norm_eps);
+        Array rows = mx::default_device() == mx::Device::gpu ? absorb_rows(h_ctx, pos_arr, exact_lanes)
+                                                              : absorb_rows_reference(h_ctx, pos_arr, exact_lanes);
         for (int written = 0; written < keep;) {
             const int slot = (state.write_cursor + written) % state.ring_capacity;
             const int chunk = std::min(keep - written, state.ring_capacity - slot);
@@ -2521,10 +2553,10 @@ public:
     }
 
     void commit_context(DFlash2State& state, const Array& tap_concat, int start_pos,
-                        std::vector<Array>* deferred_eval = nullptr) const {
+                        std::vector<Array>* deferred_eval = nullptr, bool exact_lanes = false) const {
         std::vector<int> pos(static_cast<size_t>(tap_concat.shape(0)));
         for (size_t i = 0; i < pos.size(); ++i) pos[i] = start_pos + static_cast<int>(i);
-        commit_context(state, tap_concat, pos, deferred_eval);
+        commit_context(state, tap_concat, pos, deferred_eval, exact_lanes);
     }
 
     struct CommitItem {
@@ -2542,7 +2574,7 @@ public:
                 if (!item.state) {
                     throw std::invalid_argument("DFlash2Model::commit_context_batch: null state");
                 }
-                commit_context(*item.state, item.tap_concat, item.positions, deferred_eval);
+                commit_context(*item.state, item.tap_concat, item.positions, deferred_eval, exact_lanes);
             }
             return;
         }
@@ -2605,7 +2637,7 @@ public:
         if (active.empty()) return;
         if (active.size() == 1) {
             const auto& item = items[active[0].item_idx];
-            commit_context(*item.state, item.tap_concat, item.positions, deferred_eval);
+            commit_context(*item.state, item.tap_concat, item.positions, deferred_eval, exact_lanes);
             return;
         }
         batch_commit_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
@@ -2669,7 +2701,8 @@ public:
                 }
                 out.push_back(propose_block_with_embeddings(
                     *items[i].state, items[i].anchor_token_id, items[i].blk_embeds, lm_head_fn,
-                    items[i].sample, items[i].query_pos_override, i == 0 ? extra_eval : std::span<const Array>{}));
+                    items[i].sample, items[i].query_pos_override, i == 0 ? extra_eval : std::span<const Array>{},
+                    exact_lanes));
             }
             return out;
         }
@@ -2835,7 +2868,8 @@ public:
     template <class LmHeadFn>
     DFlash2Proposal propose_block_with_embeddings(const DFlash2State& state, uint32_t anchor_token_id, const Array& blk_embeds,
                                                   LmHeadFn&& lm_head_fn, const sampling::Params& sample = {},
-                                                  int query_pos_override = -1, std::span<const Array> extra_eval = {}) const {
+                                                  int query_pos_override = -1, std::span<const Array> extra_eval = {},
+                                                  bool exact_lanes = false) const {
         const int B = config.block_size, D = config.hidden_size, P = (query_pos_override >= 0) ? query_pos_override : state.next_pos;
         if (anchor_token_id >= static_cast<uint32_t>(config.vocab_size) || P < 0 || P + B > config.max_position_embeddings)
             throw std::out_of_range("DFlash2Model::propose_block: token or position out of range");
@@ -2856,40 +2890,41 @@ public:
         for (int l = 0; l < config.num_hidden_layers; ++l) {
             const auto& lw = weights.layers[static_cast<size_t>(l)];
             Array u_attn = mx::fast::rms_norm(x, lw.input_layernorm, config.rms_norm_eps);
-            Array d_attn = grouped_conv_delta(u_attn, lw.attn_conv_kproj, config);
+            Array d_attn = grouped_conv_delta(u_attn, lw.attn_conv_kproj, config, exact_lanes);
             Array u_t = grouped_conv_apply(u_attn, lw.attn_conv_base, d_attn, 0, config);
             Array attn_flat(0.0f);
             if (use_stacked && static_cast<size_t>(l) < layer_kv_projs_.size()) {
                 stacked_kv_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
-                Array q_raw = lw.q_proj.project(u_t);
-                Array kv_raw = layer_kv_projs_[static_cast<size_t>(l)].project(u_t);
+                Array q_raw = lw.q_proj.project(u_t, exact_lanes);
+                Array kv_raw = layer_kv_projs_[static_cast<size_t>(l)].project(u_t, exact_lanes);
                 auto [q, k_blk] = prep_qk_rope_strided(q_raw, kv_raw, lw.q_norm, lw.k_norm, blk_pos, rope_,
                                                        B, H_q, H_kv, d_h, config.rms_norm_eps);
                 attn_flat = attend_ring_swa(q, k_blk, kv_raw, state, *ring_pos, l, P, hist_len, config,
                                             2 * H_kv * d_h, H_kv * d_h);
             } else {
-                auto [q, k_blk] = prep_qk_rope(lw.q_proj.project(u_t), lw.k_proj.project(u_t),
+                auto [q, k_blk] = prep_qk_rope(lw.q_proj.project(u_t, exact_lanes), lw.k_proj.project(u_t, exact_lanes),
                                                lw.q_norm, lw.k_norm, blk_pos, rope_, B, H_q, H_kv, d_h,
                                                config.rms_norm_eps);
-                Array v_blk = mx::reshape(lw.v_proj.project(u_t), {B, H_kv, d_h});
+                Array v_blk = mx::reshape(lw.v_proj.project(u_t, exact_lanes), {B, H_kv, d_h});
                 attn_flat = gpu ? attend_ring_swa(q, k_blk, v_blk, state, *ring_pos, l, P, hist_len, config)
                                 : attend_ring_reference(q, k_blk, v_blk, state, l, P, hist_len, config);
             }
-            x = grouped_conv_apply(lw.o_proj.project(attn_flat), lw.attn_conv_base, d_attn, 1, config, x);
+            x = grouped_conv_apply(lw.o_proj.project(attn_flat, exact_lanes), lw.attn_conv_base, d_attn, 1, config, x);
 
             Array u_mlp = mx::fast::rms_norm(x, lw.post_attention_layernorm, config.rms_norm_eps);
-            Array d_mlp = grouped_conv_delta(u_mlp, lw.mlp_conv_kproj, config);
+            Array d_mlp = grouped_conv_delta(u_mlp, lw.mlp_conv_kproj, config, exact_lanes);
             Array m_in = grouped_conv_apply(u_mlp, lw.mlp_conv_base, d_mlp, 0, config);
             Array mlp_in(0.0f);
             if (use_stacked && static_cast<size_t>(l) < layer_gate_up_projs_.size() &&
                 layer_gate_up_projs_[static_cast<size_t>(l)].has_value()) {
                 stacked_gate_up_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
-                Array gu = layer_gate_up_projs_[static_cast<size_t>(l)]->project(m_in);
+                Array gu = layer_gate_up_projs_[static_cast<size_t>(l)]->project(m_in, exact_lanes);
                 mlp_in = swiglu_f32_bf16_stacked(gu);
             } else {
-                mlp_in = swiglu_f32_bf16(lw.gate_proj.project(m_in), lw.up_proj.project(m_in));
+                mlp_in = swiglu_f32_bf16(lw.gate_proj.project(m_in, exact_lanes),
+                                         lw.up_proj.project(m_in, exact_lanes));
             }
-            x = grouped_conv_apply(lw.down_proj.project(mlp_in), lw.mlp_conv_base, d_mlp, 1, config, x);
+            x = grouped_conv_apply(lw.down_proj.project(mlp_in, exact_lanes), lw.mlp_conv_base, d_mlp, 1, config, x);
         }
 
         Array h_prop = mx::fast::rms_norm(mx::slice(x, {1, 0}, {B, D}), weights.norm, config.rms_norm_eps);
@@ -2900,7 +2935,8 @@ public:
         const int valid_vocab = std::min(config.effective_valid_vocab_size(), logits.shape(1));
         const int k = std::min(config.selector_top_k, valid_vocab);
         const auto [cand_ids, cand_logits] = top_candidates(logits, valid_vocab, k);
-        return select_candidates(h_prop, cand_ids, cand_logits, anchor_token_id, config, weights, sample, extra_eval);
+        return select_candidates(h_prop, cand_ids, cand_logits, anchor_token_id, config, weights, sample,
+                                 extra_eval, exact_lanes);
     }
     template <class LmHeadFn>
     DFlash2Proposal propose_block(const DFlash2State& state, uint32_t anchor_token_id, const Array& embed_tokens,

@@ -156,7 +156,7 @@ struct Inkling2DFlash2Session {
         dflash2::Array tap_concat = (per_slot.size() == 1)
             ? std::move(per_slot[0])
             : dflash2::mx::concatenate(std::move(per_slot), -1);
-        model->commit_context(state, tap_concat, start_pos + take_begin);
+        model->commit_context(state, tap_concat, start_pos + take_begin, nullptr, /*exact_lanes=*/!is_prefill);
     }
 
     bool propose(const inkling2::Inkling2Model& ink_model, uint32_t anchor_token, int32_t position,
@@ -176,12 +176,15 @@ struct Inkling2DFlash2Session {
         std::vector<int32_t> blk_ids(static_cast<size_t>(block_size), cfg.mask_token_id);
         blk_ids[0] = static_cast<int32_t>(anchor_token);
         dflash2::Array blk_embeds = inkling2::embed_tokens_norm(ink_model, blk_ids);
+        auto exact_ctx = precision::current();
+        exact_ctx.plan = precision::exact;
+        const precision::Scope exact_scope(exact_ctx);
         auto proposal = model->propose_block_with_embeddings(
             state, anchor_token, blk_embeds,
             [&](const dflash2::Array& h_prop) {
                 return inkling2::compute_raw_logits(h_prop, ink_model, true);
             },
-            {}, position);
+            {}, position, {}, /*exact_lanes=*/true);
         ++stats.propose_calls;
         pending_draft = std::move(proposal);
         pending_position = position;
@@ -535,7 +538,7 @@ public:
                 Array blk_embeds = embed_fn(std::span<const int32_t>(blk_ids));
                 out[w] = draft_.propose_block_with_embeddings(
                     *items[w].state, items[w].anchor_token, blk_embeds, wrapped_lm_head,
-                    {}, items[w].position, deferred_eval);
+                    {}, items[w].position, deferred_eval, exact_lanes);
             }
         }
         if (!deferred_eval.empty()) {
@@ -662,7 +665,7 @@ public:
                 draft_.commit_context_batch(commit_items, &deferred_eval, exact_lanes);
             } else {
                 for (const auto& item : commit_items) {
-                    draft_.commit_context(*item.state, item.tap_concat, item.positions, &deferred_eval);
+                    draft_.commit_context(*item.state, item.tap_concat, item.positions, &deferred_eval, exact_lanes);
                 }
             }
             commit_items.clear();
@@ -726,7 +729,7 @@ public:
                     Array blk_embeds = embed_fn(std::span<const int32_t>(blk_ids));
                     auto proposal = draft_.propose_block_with_embeddings(
                         *drafts[n], lane.next_anchor, blk_embeds, wrapped_lm_head,
-                        {}, lane.position + lane.committed_count, deferred_eval);
+                        {}, lane.position + lane.committed_count, deferred_eval, exact_lanes);
                     deferred_eval.clear();
                     outcomes[n].next_draft = std::move(proposal.draft_tokens);
                     outcomes[n].proposed_by_dflash = true;

@@ -842,6 +842,9 @@ private:
                 cursors[n] = std::move(cursor);
                 finite_lanes.push_back(n);
             }
+            auto draft_context = precision::current();
+            draft_context.plan = precision::exact;
+            const precision::Scope exact_draft(draft_context);
             if (finite_lanes.size() >= 2 && dflash2::batch_propose_enabled()) {
                 std::vector<dflash2::DFlash2Model::CommitItem> commit_items;
                 commit_items.reserve(finite_lanes.size());
@@ -853,13 +856,13 @@ private:
                     commit_items.push_back(dflash2::DFlash2Model::CommitItem{
                         &*drafts[n], take_rows(tap_concat, static_cast<int>(n) * rows, count), std::move(pos)});
                 }
-                draft_.commit_context_batch(commit_items, &deferred_eval);
+                draft_.commit_context_batch(commit_items, &deferred_eval, /*exact_lanes=*/true);
             } else {
                 for (size_t n : finite_lanes) {
                     const auto& lane = lanes[n];
                     const int count = static_cast<int>(results[n].tokens.size());
                     draft_.commit_context(*drafts[n], take_rows(tap_concat, static_cast<int>(n) * rows, count),
-                                          lane.position, &deferred_eval);
+                                          lane.position, &deferred_eval, /*exact_lanes=*/true);
                 }
             }
 
@@ -912,16 +915,13 @@ private:
                         &*drafts[n], results[n].tokens.back(),
                         take_rows(all_blk_embeds, w * B, B), sample, -1});
                 }
-                auto context = precision::current();
-                context.plan = precision::exact;
-                const precision::Scope exact(context);
                 auto proposals = draft_.propose_blocks_with_embeddings_batch(
                     propose_items,
                     [&](const Array& hidden) {
                         ++stats.lm_head_calls;
-                        return weights_.linear(hidden, head_name_, false);
+                        return weights_.linear(hidden, head_name_, /*exact_lanes=*/true);
                     },
-                    deferred_eval);
+                    deferred_eval, /*exact_lanes=*/true);
                 deferred_eval.clear();
                 for (int w = 0; w < W_p; ++w) {
                     results[propose_lanes[static_cast<size_t>(w)]].next_draft =
@@ -941,16 +941,13 @@ private:
                     auto sample = lane.sample;
                     sample.flags &= ~sampling::flag_mask;
                     sample.abs_pos += result.tokens.size();
-                    auto context = precision::current();
-                    context.plan = precision::exact;
-                    const precision::Scope exact(context);
                     result.next_draft = draft_.propose_block_with_embeddings(
                         draft_state, anchor, blk_embeds,
                         [&](const Array& hidden) {
                             ++stats.lm_head_calls;
-                            return weights_.linear(hidden, head_name_, false);
+                            return weights_.linear(hidden, head_name_, /*exact_lanes=*/true);
                         },
-                        sample, -1, deferred_eval);
+                        sample, -1, deferred_eval, /*exact_lanes=*/true);
                     deferred_eval.clear();
                 }
             }

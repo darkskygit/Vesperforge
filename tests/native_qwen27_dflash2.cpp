@@ -1384,7 +1384,7 @@ void nax_projection_multilane_case() {
         for (int n = 0; n < width; ++n) {
             ref_commits.push_back({&ref_states[n], ref_taps[n], ref_positions[n]});
         }
-        draft.commit_context_batch(ref_commits);
+        draft.commit_context_batch(ref_commits, nullptr, /*exact_lanes=*/true);
         std::vector<Driver::Lane> lanes;
         for (int n = 0; n < width; ++n) {
             lanes.push_back({caches[n], base_anchors[n], proposals[n], 1, {}, states[n],
@@ -2984,7 +2984,7 @@ void dflash2_batch_commit_propose_case() {
         std::vector<dflash2::DFlash2Model::CommitItem> c_items;
         for (int w = 0; w < W; ++w) {
             c_items.push_back({&st_batch[w], tap_views[w], positions[w]});
-            draft.commit_context(st_ref[w], tap_views[w], positions[w]);
+            draft.commit_context(st_ref[w], tap_views[w], positions[w], nullptr, /*exact_lanes=*/true);
         }
         const auto c_before = dflash2::batch_commit_dispatch_count();
         draft.commit_context_batch(c_items, nullptr, /*exact_lanes=*/true);
@@ -3001,7 +3001,8 @@ void dflash2_batch_commit_propose_case() {
             p_items.push_back({&st_batch[w], anchor, emb_views[w], {}, -1});
             ref_props.push_back(draft.propose_block_with_embeddings(
                 st_ref[w], anchor, emb_views[w],
-                [&](const Array& h) { return fixture.weights.linear(h, head_name, true); }));
+                [&](const Array& h) { return fixture.weights.linear(h, head_name, true); },
+                {}, -1, {}, /*exact_lanes=*/true));
         }
         uint64_t batch_lm_calls = 0;
         const auto p_before = dflash2::batch_propose_dispatch_count();
@@ -3494,6 +3495,206 @@ void dflash2_batch_commit_propose_case() {
     std::printf("PASS dflash2_batch_commit_propose_case (offset4=PASS keep_n_mixed=PASS lm_head_5_to_2=PASS nan_isolation_and_rollback=PASS attend_tiled=PASS empty_and_cpu=PASS)\n");
 }
 
+void exact_lanes_and_precision_scope_case() {
+    struct EnvGuard {
+        std::optional<std::string> prev_batch;
+        std::optional<std::string> prev_packed;
+        EnvGuard() {
+            if (const char* v = std::getenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE")) prev_batch = v;
+            if (const char* v = std::getenv("VESPERFORGE_PACKED_HEAD")) prev_packed = v;
+        }
+        ~EnvGuard() {
+            if (prev_batch) setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", prev_batch->c_str(), 1);
+            else unsetenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE");
+            if (prev_packed) setenv("VESPERFORGE_PACKED_HEAD", prev_packed->c_str(), 1);
+            else unsetenv("VESPERFORGE_PACKED_HEAD");
+        }
+    } env_guard;
+
+    setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "1", 1);
+    setenv("VESPERFORGE_PACKED_HEAD", "1", 1);
+
+    // 1. W=1 vs W=3/4 (21/28 >= 16 lm_head rows) bit-exact parity across Q4/Q8 and affine/PackedHead,
+    //    with zero nax_verify_qmv launches under precision::exact.
+    constexpr int nax_vocab = 128;
+    for (bool use_packed_head : {false, true}) {
+        for (dflash2::DraftQuant quant : {dflash2::DraftQuant::Q4, dflash2::DraftQuant::Q8}) {
+            Fixture fixture(nax_vocab);
+            {
+                auto& emb = fixture.weights.tensors.at(std::string(embed_name) + ".weight");
+                emb = random_bf16({nax_vocab, hidden}, use_packed_head ? 9100 : 9110, 0.12f);
+                mx::eval(emb);
+            }
+            if (use_packed_head) {
+                fixture.weights.tensors.erase(std::string(head_name) + ".weight");
+                fixture.weights.tensors.erase(std::string(head_name) + ".scales");
+                fixture.weights.tensors.erase(std::string(head_name) + ".biases");
+                fixture.weights.overrides.erase(head_name);
+                Array bf16_head = random_bf16({nax_vocab, hidden}, 9120, 0.05f);
+                mx::eval(bf16_head);
+                fixture.weights.tensors.emplace(std::string(head_name) + ".weight", std::move(bf16_head));
+                fixture.weights.prepare_text_packed_head(head_name);
+                require(fixture.weights.packed_projection(head_name) != nullptr &&
+                            fixture.weights.text_packed_head,
+                        "PackedHead fixture must install text_packed_head");
+            }
+
+            const auto draft = fixture.draft_model(quant);
+            const std::array<int, 4> want_keeps = {1, 3, 5, 8};
+            const std::array<int, 4> pos_list = {12, 16, 20, 24};
+            std::vector<Fixture::Caches> init_caches(4);
+            std::vector<dflash2::DFlash2State> init_states;
+            init_states.reserve(4);
+            std::vector<uint32_t> anchors(4);
+            std::vector<dflash2::DFlash2Proposal> init_props(4);
+
+            for (int w = 0; w < 4; ++w) {
+                auto& cache = init_caches[w];
+                const int pos = pos_list[w];
+                const mx::Shape shape{sdpa::kv_heads, pos + steps + 4, sdpa::head_dim};
+                cache[1].length = pos - 1;
+                cache[1].keys = random_bf16(shape, 9200 + w * 10, 0.2f);
+                cache[1].values = random_bf16(shape, 9201 + w * 10, 0.2f);
+                auto [anchor, tap] = fixture.serial(cache, static_cast<uint32_t>(3 + w), pos - 1);
+                auto st = draft.create_state();
+                draft.commit_context(st, tap, pos - 1, nullptr, /*exact_lanes=*/true);
+
+                auto ref = cache;
+                std::vector<uint32_t> gold;
+                uint32_t cur = anchor;
+                for (int r = 0; r < want_keeps[w]; ++r) {
+                    auto [tok, _t] = fixture.serial(ref, cur, pos + r);
+                    gold.push_back(tok);
+                    cur = tok;
+                }
+                dflash2::DFlash2Proposal prop;
+                prop.draft_tokens.assign(steps - 1, (gold.back() + 1) % (nax_vocab - 1));
+                for (int r = 0; r + 1 < want_keeps[w] && r < steps - 1; ++r) {
+                    prop.draft_tokens[r] = gold[r];
+                }
+                anchors[w] = anchor;
+                init_props[w] = std::move(prop);
+                init_states.push_back(std::move(st));
+            }
+
+            precision::Context exact_ctx;
+            exact_ctx.plan = precision::exact;
+            exact_ctx.phase = precision::Phase::decode;
+            const precision::Scope exact_scope(exact_ctx);
+
+            std::vector<Fixture::Caches> w1_caches = init_caches;
+            std::vector<dflash2::DFlash2State> w1_states = init_states;
+            std::vector<Driver::Result> w1_results;
+            w1_results.reserve(4);
+            const auto w1_qmv_before = nax_verify_qmv::calls;
+            const auto w1_wide_before = nax_verify_qmv::wide_calls;
+            for (int w = 0; w < 4; ++w) {
+                Driver drv(fixture.weights, fixture.layers, fixture.rotary, draft);
+                const std::array<Driver::Lane, 1> lane{{{w1_caches[w], anchors[w], init_props[w], pos_list[w], {}, w1_states[w]}}};
+                auto res = drv.verify(lane, steps);
+                require(res.size() == 1 && res[0].next_draft.has_value(),
+                        "W=1 exact verify must produce next_draft");
+                w1_results.push_back(std::move(res[0]));
+            }
+            require(nax_verify_qmv::calls == w1_qmv_before && nax_verify_qmv::wide_calls == w1_wide_before,
+                    "W=1 exact verify must not dispatch nax_verify_qmv");
+
+            for (int W : {3, 4}) {
+                std::vector<Fixture::Caches> bat_caches(init_caches.begin(), init_caches.begin() + W);
+                std::vector<dflash2::DFlash2State> bat_states(init_states.begin(), init_states.begin() + W);
+                std::vector<Driver::Lane> bat_lanes;
+                bat_lanes.reserve(static_cast<size_t>(W));
+                for (int w = 0; w < W; ++w) {
+                    bat_lanes.push_back({bat_caches[w], anchors[w], init_props[w], pos_list[w], {}, bat_states[w]});
+                }
+                const auto qmv_before = nax_verify_qmv::calls;
+                const auto wide_before = nax_verify_qmv::wide_calls;
+                Driver drv(fixture.weights, fixture.layers, fixture.rotary, draft);
+                const auto bat_results = drv.verify(bat_lanes, steps);
+                require(nax_verify_qmv::calls == qmv_before && nax_verify_qmv::wide_calls == wide_before,
+                        "W=3/4 exact verify must not dispatch nax_verify_qmv");
+                require(drv.stats().lm_head_calls == 2,
+                        "W=3/4 batched verify must call lm_head twice (trunk plus batched draft)");
+                const std::string tag = std::string(use_packed_head ? "PackedHead" : "Affine") +
+                    (quant == dflash2::DraftQuant::Q4 ? "_Q4_W" : "_Q8_W") + std::to_string(W);
+                for (int w = 0; w < W; ++w) {
+                    require(bat_results[w].tokens == w1_results[w].tokens,
+                            tag + " lane " + std::to_string(w) + " verified tokens mismatch");
+                    require(bat_results[w].next_draft.has_value() && w1_results[w].next_draft.has_value(),
+                            tag + " lane " + std::to_string(w) + " missing next_draft");
+                    require(bat_results[w].next_draft->draft_tokens == w1_results[w].next_draft->draft_tokens,
+                            tag + " lane " + std::to_string(w) + " next_draft mismatch vs W=1");
+                    compare_draft(bat_states[w], w1_states[w], tag + " lane " + std::to_string(w));
+                    compare_cache(bat_caches[w], w1_caches[w], tag + " lane " + std::to_string(w));
+                }
+            }
+        }
+    }
+
+    // 2. Direct propose_qwen27_dflash2 under outer c_verify_nax_qmv decode scope must keep nax_verify_qmv delta 0.
+    {
+        Fixture fixture(nax_vocab);
+        {
+            auto& emb = fixture.weights.tensors.at(std::string(embed_name) + ".weight");
+            emb = random_bf16({nax_vocab, hidden}, 9500, 0.12f);
+            mx::eval(emb);
+        }
+        vf::Model model(false, true);
+        model.dflash2_model = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model(dflash2::DraftQuant::Q4));
+        model.dflash2_qwen27_layers.assign(fixture.layers.begin(), fixture.layers.end());
+        for (const auto& layer : fixture.layers) model.layers.push_back({layer.prefix, layer.linear, false});
+        Fixture::Caches before;
+        const auto [raw_anchor, tap] = fixture.serial(before, 2, 0);
+        const uint32_t anchor = (raw_anchor == model.eos) ? 3u : raw_anchor;
+        model.weights = std::move(fixture.weights);
+
+        auto prepare_session = [&](vf::Session& sess) {
+            for (size_t i = 0; i < before.size(); ++i) sess.layers[i].dense = before[i];
+            sess.qwen27_dflash2.emplace(model.dflash2_model, model.layers.size());
+            auto& df = *sess.qwen27_dflash2;
+            model.dflash2_model->commit_context(df.state, tap, 0, nullptr, /*exact_lanes=*/true);
+            df.sentinel.bypass = true;
+        };
+
+        vf::Session sess_exact(model, 64), sess_outer_nax(model, 64);
+        prepare_session(sess_exact);
+        prepare_session(sess_outer_nax);
+        const auto sample = sample_params(0.f, 1, 1);
+
+        {
+            precision::Context ctx;
+            ctx.plan = precision::exact;
+            ctx.phase = precision::Phase::decode;
+            const precision::Scope scope(ctx);
+            require(propose_qwen27_dflash2(sess_exact, anchor, 1, sample),
+                    "propose_qwen27_dflash2 under exact scope must succeed");
+        }
+        {
+            precision::Context ctx;
+            ctx.plan = precision::c_verify_nax_qmv;
+            ctx.phase = precision::Phase::decode;
+            const precision::Scope scope(ctx);
+            if (nax_verify_qmv::available()) {
+                const auto probe_before = nax_verify_qmv::calls[steps - 1];
+                mx::eval(model.weights.linear(mx::ones({steps - 1, hidden}, mx::bfloat16), head_name, true));
+                require(nax_verify_qmv::calls[steps - 1] == probe_before + 1,
+                        "outer c_verify_nax_qmv scope must be active for direct lm_head calls");
+            }
+            const auto qmv_before = nax_verify_qmv::calls;
+            const auto wide_before = nax_verify_qmv::wide_calls;
+            require(propose_qwen27_dflash2(sess_outer_nax, anchor, 1, sample),
+                    "propose_qwen27_dflash2 under outer c_verify_nax_qmv scope must succeed");
+            require(nax_verify_qmv::calls == qmv_before && nax_verify_qmv::wide_calls == wide_before,
+                    "propose_qwen27_dflash2 must not dispatch nax_verify_qmv under outer c_verify_nax_qmv scope");
+        }
+        require(sess_outer_nax.qwen27_dflash2->pending_draft.draft_tokens ==
+                    sess_exact.qwen27_dflash2->pending_draft.draft_tokens,
+                "propose_qwen27_dflash2 draft_tokens must match exact under outer c_verify_nax_qmv scope");
+    }
+
+    std::printf("PASS exact_lanes_and_precision_scope_case\n");
+}
+
 } // namespace
 
 int main() {
@@ -3515,6 +3716,7 @@ int main() {
         history_copy_session_case();
         constrained_greedy_dflash2_parity_case();
         dflash2_batch_commit_propose_case();
+        exact_lanes_and_precision_scope_case();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
