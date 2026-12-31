@@ -6105,6 +6105,14 @@ void verify_inkling2_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
     if (!model.inkling2 || !model.dflash2_model || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("Inkling2 DFlash2 batch verification requires Inkling-2 on GPU");
     }
+    const precision::Plan active_plan = precision::current().plan;
+    if ((active_plan & ~precision::c_verify_nax_sdpa) != precision::exact) {
+        throw std::invalid_argument("unsupported precision plan for Inkling2 DFlash2 verification");
+    }
+    const bool nax_sdpa =
+        (active_plan & precision::c_verify_nax_sdpa) != 0 && inkling2::nax_sdpa_available();
+    const precision::Plan effective_plan =
+        nax_sdpa ? precision::c_verify_nax_sdpa : precision::exact;
     const auto& ink_model = *model.inkling2;
     const auto& dmodel = *model.dflash2_model;
     const auto& dcfg = dmodel.config;
@@ -6146,7 +6154,7 @@ void verify_inkling2_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
                 sess.inkling2_dflash2->verify_step(
                     ink_model, *sess.inkling2, sess.history_copy,
                     lane.tok0, lane.position, static_cast<int>(lane.remaining_budget),
-                    sess.context_len, sess.stop_ids, committed, &next_armed);
+                    sess.context_len, sess.stop_ids, committed, &next_armed, effective_plan);
             } catch (const std::runtime_error& err) {
                 if (std::string_view(err.what()).find("non-finite") != std::string_view::npos) {
                     if (sess.inkling2_dflash2) sess.inkling2_dflash2->invalidate();
@@ -6294,7 +6302,7 @@ void verify_inkling2_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
             const int effective_row_limit = std::min({
                 row_limit,
                 draft_pos_limit,
-                inkling2::inkling2_dspark_pos_cap(lane.position, static_cast<int>(width)),
+                inkling2::inkling2_dspark_pos_cap(lane.position, static_cast<int>(width), nax_sdpa),
                 cohort_draft_cap,
             });
             lane_eff_row_limit[n] = effective_row_limit;
@@ -6365,7 +6373,7 @@ void verify_inkling2_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
         std::array<bool, max_lanes> lane_nonfinite{};
         try {
             verify_results = inkling2::forward_mtp_verify_batch(
-                ink_model, verify_lanes, precision::exact, {}, per_lane_stops);
+                ink_model, verify_lanes, effective_plan, {}, per_lane_stops);
         } catch (const std::runtime_error& err) {
             if (std::string_view(err.what()).find("non-finite") == std::string_view::npos) {
                 throw;
@@ -13098,12 +13106,16 @@ extern "C" int vf_text_session_dflash2_verify_step_constrained(
         const bool greedy_nax = (plan & ~vf::dflash2_nax_verify) == 0 && !(sample->temperature > 0.0f);
         const bool flash_greedy_qmv = flash_family && plan == vf::precision::c_verify_nax_qmv &&
             !(sample->temperature > 0.0f) && !has_grammar;
+        const bool inkling2_greedy_sdpa = session.model.inkling2 &&
+            plan == vf::precision::c_verify_nax_sdpa &&
+            !(sample->temperature > 0.0f) && !has_grammar;
         if (has_grammar && (plan & vf::precision::c_verify_nax_qmv) != 0) {
             throw std::invalid_argument("unsupported precision plan for constrained DFlash2 verification");
         }
         if (plan != vf::precision::exact &&
             !(session.model.dense_27b && (plan == vf::precision::c_qwen_dflash_qmm || greedy_nax)) &&
-            !flash_greedy_qmv) {
+            !flash_greedy_qmv &&
+            !inkling2_greedy_sdpa) {
             throw std::invalid_argument("unsupported precision plan for DFlash2 verification");
         }
         const int effective_budget = static_cast<int>(std::min<size_t>(remaining_budget, out_capacity));
@@ -13121,7 +13133,8 @@ extern "C" int vf_text_session_dflash2_verify_step_constrained(
             session.inkling2_dflash2->verify_step(
                 *session.model.inkling2, *session.inkling2, session.history_copy,
                 tok0, position, effective_budget, session.context_len,
-                session.stop_ids, committed, &next_armed);
+                session.stop_ids, committed, &next_armed,
+                static_cast<vf::precision::Plan>(plan));
         } else if (session.model.dense_27b) {
             vf::verify_qwen27_dflash2_step(session, tok0, position, effective_budget,
                                            committed, *sample, &next_armed, has_grammar ? grammar : nullptr);
@@ -13214,7 +13227,11 @@ extern "C" int vf_text_dflash2_verify_inkling2_batch(
             throw std::invalid_argument("invalid Inkling2 DFlash2 batch arguments");
         }
         const auto* model = &lanes[0].session->model;
-        if (plan != vf::precision::exact) {
+        const bool all_greedy = std::all_of(lanes, lanes + count, [](const vf::DFlash2BatchLane& lane) {
+            return !(lane.sample.temperature > 0.0f);
+        });
+        if (plan != vf::precision::exact &&
+            !(model->inkling2 && plan == vf::precision::c_verify_nax_sdpa && all_greedy)) {
             throw std::invalid_argument("unsupported precision plan for Inkling2 DFlash2 verification");
         }
         vf::precision::Scope scope(vf::call_context(model, plan,

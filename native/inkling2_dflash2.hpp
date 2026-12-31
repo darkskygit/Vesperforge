@@ -213,7 +213,8 @@ struct Inkling2DFlash2Session {
                      int context_len,
                      std::span<const uint32_t> stop_ids,
                      std::vector<uint32_t>& committed_out,
-                     bool* out_next_armed = nullptr) {
+                     bool* out_next_armed = nullptr,
+                     precision::Plan plan = precision::exact) {
         committed_out.clear();
         if (out_next_armed) {
             *out_next_armed = false;
@@ -229,6 +230,13 @@ struct Inkling2DFlash2Session {
         if (tok0 >= valid_vocab) {
             throw std::invalid_argument("Inkling2 DFlash2 verification token exceeds valid vocabulary");
         }
+        if ((plan & ~precision::c_verify_nax_sdpa) != precision::exact) {
+            throw std::invalid_argument("unsupported precision plan for Inkling2 DFlash2 verification");
+        }
+        const bool nax_sdpa =
+            (plan & precision::c_verify_nax_sdpa) != 0 && inkling2::nax_sdpa_available();
+        const precision::Plan effective_plan =
+            nax_sdpa ? precision::c_verify_nax_sdpa : precision::exact;
         if (remaining_budget <= 0) {
             return;
         }
@@ -242,13 +250,20 @@ struct Inkling2DFlash2Session {
             const int32_t tok_i32 = static_cast<int32_t>(tok0);
             dflash2::Array argmax(0.0f);
             bool is_finite = false;
-            try {
+            auto eval_plain = [&](precision::Plan step_plan) {
                 dflash2::Array logits = inkling2::forward_decode_batch(
-                    ink_model, lanes, {&tok_i32, 1}, precision::exact);
+                    ink_model, lanes, {&tok_i32, 1}, step_plan);
                 argmax = dflash2::mx::argmax(logits, -1);
                 dflash2::Array finite = dflash2::mx::all(dflash2::mx::isfinite(logits));
                 dflash2::mx::eval({argmax, finite});
                 is_finite = finite.item<bool>();
+            };
+            try {
+                eval_plain(effective_plan);
+                if (!is_finite && nax_sdpa) {
+                    ink_session.restore_step_mark(saved);
+                    eval_plain(precision::exact);
+                }
             } catch (...) {
                 ink_session.restore_step_mark(saved);
                 clear_pending();
@@ -319,7 +334,7 @@ struct Inkling2DFlash2Session {
             inkling2::MtpVerifyResult result;
             try {
                 result = inkling2::forward_mtp_verify(
-                    ink_model, ink_session, {copy_tokens.data(), rows}, precision::exact, stop_ids);
+                    ink_model, ink_session, {copy_tokens.data(), rows}, effective_plan, stop_ids);
             } catch (...) {
                 clear_pending();
                 throw;
@@ -345,12 +360,12 @@ struct Inkling2DFlash2Session {
             return;
         }
 
-        // 2. DFlash2 draft and greedy exact verification path.
+        // 2. DFlash2 draft and greedy verification path.
         const bool sentinel_allowed = sentinel.should_use_draft();
         const int draft_pos_limit = std::max(0, cfg.max_position_embeddings - position - 1);
-        // The exact plan never takes the NAX attention route, so the exact cap applies here.
+        // Apply the long-context draft cap matching the active remote attention route.
         const int effective_row_limit =
-            std::min({row_limit, draft_pos_limit, inkling2::inkling2_dspark_pos_cap(position, 1)});
+            std::min({row_limit, draft_pos_limit, inkling2::inkling2_dspark_pos_cap(position, 1, nax_sdpa)});
         if (sentinel_allowed && !has_pending_draft(position) && effective_row_limit > 0 && !is_stop(tok0)) {
             propose(ink_model, tok0, position, stop_ids);
         }
@@ -379,7 +394,7 @@ struct Inkling2DFlash2Session {
         inkling2::MtpVerifyResult result;
         try {
             result = inkling2::forward_mtp_verify(
-                ink_model, ink_session, {tokens.data(), static_cast<size_t>(rows)}, precision::exact, stop_ids);
+                ink_model, ink_session, {tokens.data(), static_cast<size_t>(rows)}, effective_plan, stop_ids);
         } catch (...) {
             clear_pending();
             throw;

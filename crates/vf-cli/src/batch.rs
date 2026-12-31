@@ -897,8 +897,8 @@ fn plan_for_batch_lane(plan: Plan, use_external_draft: bool) -> Plan {
 /// Choose between a certified plan and `--draft-model` for one lane.
 ///
 /// Certified multi-lane plans (`width >= 2`) displace `--draft-model` only when the native MTP
-/// head is loaded and the GPU supports NAX. Greedy Qwen27 lanes that keep their draft model can
-/// use NAX SDPA without a native MTP head.
+/// head is loaded and the GPU supports NAX. Greedy Qwen27 and Inkling2 lanes that keep their
+/// draft model can use NAX SDPA without a native MTP head.
 #[allow(clippy::too_many_arguments)]
 fn external_draft_plan(
     mode: PrecisionMode,
@@ -911,7 +911,8 @@ fn external_draft_plan(
     has_nax_sdpa: impl FnOnce() -> bool,
     plan: Plan,
 ) -> Result<(Plan, bool), (&'static str, String)> {
-    let draft_sdpa = kind == precision::ModelKind::Qwen27 && plan == Plan::C_VERIFY_NAX_SDPA;
+    let draft_sdpa = matches!(kind, precision::ModelKind::Qwen27 | precision::ModelKind::Inkling2)
+        && plan == Plan::C_VERIFY_NAX_SDPA;
     let mut wide = if mode.allows_certified_defaults()
         && (plan.is_exact() || draft_sdpa)
         && prefer_wide
@@ -5507,13 +5508,16 @@ mod tests {
     #[test]
     fn dflash_sdpa_candidate_requires_nax_and_keeps_external_draft() {
         let sdpa = Plan::C_VERIFY_NAX_SDPA;
-        for has_nax in [false, true] {
-            for width in 1..=4 {
-                assert_eq!(
-                    external_draft_plan(PrecisionMode::Auto, precision::ModelKind::Qwen27, 8192,
-                        width, false, false, || panic!("QMV probe"), || has_nax, sdpa).unwrap(),
-                    (if has_nax { sdpa } else { Plan::EXACT }, true),
-                );
+        for kind in [precision::ModelKind::Qwen27, precision::ModelKind::Inkling2] {
+            for has_nax in [false, true] {
+                for width in 1..=4 {
+                    assert_eq!(
+                        external_draft_plan(PrecisionMode::Auto, kind, 8192,
+                            width, false, false, || panic!("QMV probe"), || has_nax, sdpa).unwrap(),
+                        (if has_nax { sdpa } else { Plan::EXACT }, true),
+                        "kind={kind:?} has_nax={has_nax} width={width}",
+                    );
+                }
             }
         }
     }

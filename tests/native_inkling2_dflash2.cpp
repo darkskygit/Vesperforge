@@ -1093,8 +1093,10 @@ void test_w1_invalid_args_env0_and_cpu() {
         CHECK(vf_text_dflash2_verify_inkling2_batch(&bad_temp, 1, vf::precision::exact, steps, err, sizeof(err)) != 0,
               "temperature > 0 must be rejected");
         vf::DFlash2BatchLane good{&neg, cur, 4, 8, {}};
-        CHECK(vf_text_dflash2_verify_inkling2_batch(&good, 1, vf::precision::c_verify_nax_sdpa, steps, err, sizeof(err)) != 0,
-              "non-exact plan must be rejected");
+        CHECK(vf_text_dflash2_verify_inkling2_batch(&good, 1, vf::precision::c_verify_nax_qmv, steps, err, sizeof(err)) != 0,
+              "unsupported non-exact plan c_verify_nax_qmv must be rejected");
+        CHECK(vf_text_dflash2_verify_inkling2_batch(&good, 1, vf::dflash2_nax_verify, steps, err, sizeof(err)) != 0,
+              "unsupported non-exact plan dflash2_nax_verify must be rejected");
 
         // Non-Inkling model session must be rejected.
         auto non_ink_model = std::make_unique<vf::Model>(false, false);
@@ -1652,6 +1654,522 @@ void run_swa_verify_abba_bench() {
     }
 }
 
+// 7. NAX SDPA verification for external DFlash2: single-lane (DFlash2, HistoryCopy, plain row),
+// batched W in {1, 2, 4} and serial ENV=0 dispatch, non-finite poisoning rollback, long-context
+// draft caps, and negative plan/sampling/grammar rejections.
+void test_nax_sdpa_single_and_batch_and_rollback() {
+    // 7a. Long-context draft cap boundaries (exact vs NAX SDPA) keep total cohort rows <= 16.
+    for (int width : {1, 2, 3, 4}) {
+        const int exact_short = inkling2_dspark_pos_cap(262143, width, false);
+        const int nax_short = inkling2_dspark_pos_cap(262143, width, true);
+        const int exact_long = inkling2_dspark_pos_cap(262144, width, false);
+        const int nax_long = inkling2_dspark_pos_cap(262144, width, true);
+        const int expected_nax_long = std::min(4, 16 / width - 1);
+        CHECK(exact_short == 7 && nax_short == 7,
+              "below 256K cap must stay 7 for W=%d (got %d/%d)", width, exact_short, nax_short);
+        CHECK(exact_long == 2, "exact 256K cap must be 2 for W=%d (got %d)", width, exact_long);
+        CHECK(nax_long == expected_nax_long,
+              "NAX SDPA 256K cap mismatch for W=%d: got %d expected %d", width, nax_long, expected_nax_long);
+        CHECK(width * (exact_long + 1) <= 16 && width * (nax_long + 1) <= 16,
+              "256K cohort total rows must stay <= 16 for W=%d", width);
+    }
+
+    const bool expect_nax = nax_sdpa_available();
+
+    struct EnvRestore {
+        const char* key;
+        std::string prev;
+        bool had = false;
+        EnvRestore(const char* k, const char* val) : key(k) {
+            if (const char* old = std::getenv(k)) {
+                had = true;
+                prev = old;
+            }
+            setenv(k, val, 1);
+        }
+        ~EnvRestore() {
+            if (had) setenv(key, prev.c_str(), 1);
+            else unsetenv(key);
+        }
+    };
+
+    // Synthetic head_dim=128 topology with 256-row global pages so prefill >= 280 tokens produces
+    // at least one full 256-row remote split that dispatches nax_remote_pass1.
+    Inkling2Config cfg = make_mini_inkling2_config(false);
+    cfg.hidden_size = 256;
+    cfg.intermediate_size = 128;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.kv_page_rows = 256;
+    cfg.rel_extent = 16;
+    cfg.max_position_embeddings = 512;
+
+    auto dflash = build_synthetic_dflash2(cfg, 2, 4, {0, 2, cfg.num_visits()}, 7702);
+    auto model = make_vf_inkling2_model(cfg, dflash, 7701);
+
+    const int plen = 280;
+    auto make_prompt = [&](int seed_offset) {
+        std::vector<uint32_t> p(static_cast<size_t>(plen));
+        for (int i = 0; i < plen; ++i) {
+            p[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 7 + seed_offset * 13 + 3) % (cfg.unpadded_vocab_size - 2) + 1);
+        }
+        return p;
+    };
+    auto total_nax_calls = []() -> uint64_t {
+        uint64_t sum = 0;
+        for (uint64_t c : nax_sdpa_calls) sum += c;
+        return sum;
+    };
+
+    // 7b. Single-lane verify_step and vf_text_session_dflash2_verify_step across DFlash2,
+    // HistoryCopy, and run_plain_row paths.
+    {
+        const auto prompt = make_prompt(0);
+
+        // (i) DFlash2 draft verify: verify_step(nax) vs vf_text_session_dflash2_verify_step(nax) vs exact.
+        vf::Session s_step(*model, 512), s_ffi(*model, 512), s_exact(*model, 512);
+        s_step.attach_inkling2_dflash2(dflash);
+        s_ffi.attach_inkling2_dflash2(dflash);
+        s_exact.attach_inkling2_dflash2(dflash);
+        s_step.history_copy.reset();
+        s_ffi.history_copy.reset();
+        s_exact.history_copy.reset();
+        uint32_t c_step = 0, c_ffi = 0, c_exact = 0;
+        prefill_session_single(s_step, prompt, &c_step);
+        prefill_session_single(s_ffi, prompt, &c_ffi);
+        prefill_session_single(s_exact, prompt, &c_exact);
+        s_step.inkling2_dflash2->maybe_prepropose(*model->inkling2, s_step.history_copy, c_step, plen, {});
+        s_ffi.inkling2_dflash2->maybe_prepropose(*model->inkling2, s_ffi.history_copy, c_ffi, plen, {});
+        s_exact.inkling2_dflash2->maybe_prepropose(*model->inkling2, s_exact.history_copy, c_exact, plen, {});
+        const int expected_rows = std::min(
+            dflash->config.block_size,
+            static_cast<int>(s_step.inkling2_dflash2->pending_draft.draft_tokens.size()) + 1);
+        CHECK(expected_rows >= 2, "DFlash2 preproposal must arm >= 2 rows");
+
+        const uint64_t exact_before = total_nax_calls();
+        std::vector<uint32_t> exact_out;
+        s_exact.inkling2_dflash2->verify_step(
+            *model->inkling2, *s_exact.inkling2, s_exact.history_copy,
+            c_exact, plen, 16, s_exact.context_len, {}, exact_out, nullptr, vf::precision::exact);
+        CHECK(total_nax_calls() == exact_before, "exact DFlash2 verify_step must not increment nax_sdpa_calls");
+
+        const uint64_t step_before = nax_sdpa_calls[static_cast<size_t>(expected_rows)];
+        std::vector<uint32_t> step_out;
+        s_step.inkling2_dflash2->verify_step(
+            *model->inkling2, *s_step.inkling2, s_step.history_copy,
+            c_step, plen, 16, s_step.context_len, {}, step_out, nullptr, vf::precision::c_verify_nax_sdpa);
+        CHECK(nax_sdpa_calls[static_cast<size_t>(expected_rows)] == step_before + (expect_nax ? 1u : 0u),
+              "NAX SDPA DFlash2 verify_step nax_sdpa_calls[%d] mismatch", expected_rows);
+
+        const uint64_t ffi_before = nax_sdpa_calls[static_cast<size_t>(expected_rows)];
+        vf::sampling::Params greedy{};
+        uint32_t ffi_tokens[16]{};
+        size_t ffi_count = 0;
+        bool ffi_armed = false;
+        bool ffi_stopped = false;
+        char err[256]{};
+        CHECK(vf_text_session_dflash2_verify_step(
+                  &s_ffi, c_ffi, plen, 16, vf::precision::c_verify_nax_sdpa, &greedy,
+                  ffi_tokens, 16, &ffi_count, &ffi_armed, &ffi_stopped, err, sizeof(err)) == 0,
+              "vf_text_session_dflash2_verify_step NAX SDPA failed: %s", err);
+        CHECK(nax_sdpa_calls[static_cast<size_t>(expected_rows)] == ffi_before + (expect_nax ? 1u : 0u),
+              "vf_text_session_dflash2_verify_step NAX SDPA nax_sdpa_calls[%d] mismatch", expected_rows);
+        CHECK(ffi_count == step_out.size(), "single FFI vs verify_step NAX SDPA count mismatch");
+        for (size_t k = 0; k < ffi_count; ++k) {
+            CHECK(ffi_tokens[k] == step_out[k], "single FFI vs verify_step NAX SDPA token %zu mismatch", k);
+        }
+        check_dflash_state_equal(s_ffi.inkling2_dflash2->state, s_step.inkling2_dflash2->state,
+                                 "single FFI vs verify_step NAX SDPA");
+
+        // (ii) HistoryCopy verify path with NAX SDPA vs exact.
+        std::vector<uint32_t> copy_prompt = make_prompt(1);
+        // Repeat a 16-token span at offset 20 and its 12-token prefix at the prompt tail so
+        // feeding token 32 as tok0 exceeds kConfirmedPrefix (12) and copies tokens 33..35.
+        for (int k = 0; k < 16; ++k) {
+            copy_prompt[static_cast<size_t>(20 + k)] = static_cast<uint32_t>(20 + k);
+        }
+        for (int k = 0; k < 12; ++k) {
+            copy_prompt[static_cast<size_t>(plen - 12 + k)] = static_cast<uint32_t>(20 + k);
+        }
+        vf::Session hc_nax(*model, 512), hc_exact(*model, 512);
+        hc_nax.attach_inkling2_dflash2(dflash);
+        hc_exact.attach_inkling2_dflash2(dflash);
+        uint32_t hc_tok_nax = 0, hc_tok_exact = 0;
+        prefill_session_single(hc_nax, copy_prompt, &hc_tok_nax);
+        prefill_session_single(hc_exact, copy_prompt, &hc_tok_exact);
+        const uint32_t hc_anchor = 32;
+        const uint64_t hc_exact_before = total_nax_calls();
+        std::vector<uint32_t> hc_exact_out;
+        hc_exact.inkling2_dflash2->verify_step(
+            *model->inkling2, *hc_exact.inkling2, hc_exact.history_copy,
+            hc_anchor, plen, 16, hc_exact.context_len, {}, hc_exact_out, nullptr, vf::precision::exact);
+        CHECK(total_nax_calls() == hc_exact_before, "exact HistoryCopy verify must not increment nax_sdpa_calls");
+        CHECK(hc_exact.history_copy->stats.committed >= 1, "HistoryCopy exact path must have executed");
+
+        const uint64_t hc_nax_before = total_nax_calls();
+        std::vector<uint32_t> hc_nax_out;
+        hc_nax.inkling2_dflash2->verify_step(
+            *model->inkling2, *hc_nax.inkling2, hc_nax.history_copy,
+            hc_anchor, plen, 16, hc_nax.context_len, {}, hc_nax_out, nullptr, vf::precision::c_verify_nax_sdpa);
+        CHECK(total_nax_calls() == hc_nax_before + (expect_nax ? 1u : 0u),
+              "NAX SDPA HistoryCopy verify nax_sdpa_calls mismatch");
+        CHECK(hc_nax.history_copy->stats.committed >= 1, "HistoryCopy NAX SDPA path must have executed");
+
+        // (iii) run_plain_row path (remaining_budget == 1 forces rows < 2) with NAX SDPA vs exact.
+        vf::Session pl_nax(*model, 512), pl_exact(*model, 512);
+        pl_nax.attach_inkling2_dflash2(dflash);
+        pl_exact.attach_inkling2_dflash2(dflash);
+        pl_nax.history_copy.reset();
+        pl_exact.history_copy.reset();
+        uint32_t pl_c_nax = 0, pl_c_exact = 0;
+        prefill_session_single(pl_nax, prompt, &pl_c_nax);
+        prefill_session_single(pl_exact, prompt, &pl_c_exact);
+
+        const uint64_t pl_exact_before = total_nax_calls();
+        std::vector<uint32_t> pl_exact_out;
+        pl_exact.inkling2_dflash2->verify_step(
+            *model->inkling2, *pl_exact.inkling2, pl_exact.history_copy,
+            pl_c_exact, plen, 1, pl_exact.context_len, {}, pl_exact_out, nullptr, vf::precision::exact);
+        CHECK(total_nax_calls() == pl_exact_before, "exact run_plain_row must not increment nax_sdpa_calls");
+        CHECK(pl_exact_out.size() == 1, "exact run_plain_row must emit 1 token");
+
+        // Single-row decode (t_len=1 < 4) stays on the SIMT remote path and matches exact at 0-ULP.
+        const uint64_t pl_nax_before = total_nax_calls();
+        std::vector<uint32_t> pl_nax_out;
+        pl_nax.inkling2_dflash2->verify_step(
+            *model->inkling2, *pl_nax.inkling2, pl_nax.history_copy,
+            pl_c_nax, plen, 1, pl_nax.context_len, {}, pl_nax_out, nullptr, vf::precision::c_verify_nax_sdpa);
+        CHECK(total_nax_calls() == pl_nax_before,
+              "single-row run_plain_row (t_len=1 < 4) must stay on SIMT remote path");
+        CHECK(pl_nax_out == pl_exact_out, "NAX SDPA run_plain_row must match exact at 0-ULP");
+        check_dflash_state_equal(pl_nax.inkling2_dflash2->state, pl_exact.inkling2_dflash2->state,
+                                 "run_plain_row NAX SDPA vs exact");
+    }
+
+    // 7c. Batched W in {1, 2, 4} and VESPERFORGE_INKLING2_DFLASH2_BATCH=0 with NAX SDPA.
+    {
+        for (int W : {1, 2, 4}) {
+            std::vector<std::unique_ptr<vf::Session>> bat_s, ref_s;
+            std::vector<uint32_t> curs(static_cast<size_t>(W));
+            int total_rows = 0;
+            for (int w = 0; w < W; ++w) {
+                const auto prompt = make_prompt(10 + w);
+                bat_s.push_back(std::make_unique<vf::Session>(*model, 512));
+                ref_s.push_back(std::make_unique<vf::Session>(*model, 512));
+                bat_s.back()->attach_inkling2_dflash2(dflash);
+                ref_s.back()->attach_inkling2_dflash2(dflash);
+                bat_s.back()->history_copy.reset();
+                ref_s.back()->history_copy.reset();
+                uint32_t rc = 0;
+                prefill_session_single(*bat_s.back(), prompt, &curs[static_cast<size_t>(w)]);
+                prefill_session_single(*ref_s.back(), prompt, &rc);
+                bat_s.back()->inkling2_dflash2->maybe_prepropose(
+                    *model->inkling2, bat_s.back()->history_copy, curs[static_cast<size_t>(w)], plen, {});
+                ref_s.back()->inkling2_dflash2->maybe_prepropose(
+                    *model->inkling2, ref_s.back()->history_copy, rc, plen, {});
+                total_rows += std::min(
+                    dflash->config.block_size,
+                    static_cast<int>(bat_s.back()->inkling2_dflash2->pending_draft.draft_tokens.size()) + 1);
+            }
+
+            std::vector<vf::DFlash2BatchLane> blanes(static_cast<size_t>(W));
+            std::vector<vf::DFlash2BatchStep> bsteps(static_cast<size_t>(W));
+            for (int w = 0; w < W; ++w) {
+                blanes[static_cast<size_t>(w)] = {
+                    bat_s[static_cast<size_t>(w)].get(), curs[static_cast<size_t>(w)], plen, 16, {},
+                };
+            }
+            char err[256]{};
+            const uint64_t calls_before = nax_sdpa_calls[static_cast<size_t>(total_rows)];
+            CHECK(vf_text_dflash2_verify_inkling2_batch(
+                      blanes.data(), static_cast<size_t>(W), vf::precision::c_verify_nax_sdpa,
+                      bsteps.data(), err, sizeof(err)) == 0,
+                  "W=%d NAX SDPA batch failed: %s", W, err);
+            CHECK(nax_sdpa_calls[static_cast<size_t>(total_rows)] == calls_before + (expect_nax ? 1u : 0u),
+                  "W=%d NAX SDPA nax_sdpa_calls[%d] mismatch", W, total_rows);
+
+            for (int w = 0; w < W; ++w) {
+                std::vector<uint32_t> rcom;
+                ref_s[static_cast<size_t>(w)]->inkling2_dflash2->verify_step(
+                    *model->inkling2, *ref_s[static_cast<size_t>(w)]->inkling2,
+                    ref_s[static_cast<size_t>(w)]->history_copy,
+                    curs[static_cast<size_t>(w)], plen, 16, ref_s[static_cast<size_t>(w)]->context_len,
+                    {}, rcom, nullptr, vf::precision::c_verify_nax_sdpa);
+                CHECK(!bsteps[static_cast<size_t>(w)].nonfinite &&
+                          bsteps[static_cast<size_t>(w)].count == rcom.size(),
+                      "W=%d lane %d NAX SDPA count mismatch", W, w);
+                for (size_t k = 0; k < rcom.size(); ++k) {
+                    CHECK(bsteps[static_cast<size_t>(w)].tokens[k] == rcom[k],
+                          "W=%d lane %d NAX SDPA token %zu mismatch", W, w, k);
+                }
+                check_dflash_state_equal(bat_s[static_cast<size_t>(w)]->inkling2_dflash2->state,
+                                         ref_s[static_cast<size_t>(w)]->inkling2_dflash2->state,
+                                         "W NAX SDPA batch vs single");
+            }
+        }
+
+        // Serial fallback via VESPERFORGE_INKLING2_DFLASH2_BATCH=0 must also forward NAX SDPA.
+        vf::Session b0(*model, 512), b1(*model, 512);
+        b0.attach_inkling2_dflash2(dflash);
+        b1.attach_inkling2_dflash2(dflash);
+        b0.history_copy.reset();
+        b1.history_copy.reset();
+        uint32_t c0 = 0, c1 = 0;
+        prefill_session_single(b0, make_prompt(20), &c0);
+        prefill_session_single(b1, make_prompt(21), &c1);
+        std::array<vf::DFlash2BatchLane, 2> blanes{{{&b0, c0, plen, 16, {}}, {&b1, c1, plen, 16, {}}}};
+        std::array<vf::DFlash2BatchStep, 2> bsteps{};
+        char err[256]{};
+        {
+            EnvRestore guard("VESPERFORGE_INKLING2_DFLASH2_BATCH", "0");
+            const uint64_t serial_before = total_nax_calls();
+            CHECK(vf_text_dflash2_verify_inkling2_batch(
+                      blanes.data(), 2, vf::precision::c_verify_nax_sdpa, bsteps.data(), err, sizeof(err)) == 0,
+                  "BATCH=0 NAX SDPA failed: %s", err);
+            CHECK(total_nax_calls() == serial_before + (expect_nax ? 2u : 0u),
+                  "BATCH=0 W=2 NAX SDPA nax_sdpa_calls mismatch");
+        }
+
+        // Software/non-NAX fallback via VESPERFORGE_INKLING2_NAX_SDPA=0: single-lane verify_step and
+        // batched W=2 succeed with zero NAX SDPA launches and match precision::exact at strict 0-ULP.
+        {
+            EnvRestore no_nax("VESPERFORGE_INKLING2_NAX_SDPA", "0");
+            CHECK(!nax_sdpa_available(), "VESPERFORGE_INKLING2_NAX_SDPA=0 must disable nax_sdpa_available()");
+
+            vf::Session sn_nax(*model, 512), sn_ref(*model, 512);
+            sn_nax.attach_inkling2_dflash2(dflash);
+            sn_ref.attach_inkling2_dflash2(dflash);
+            sn_nax.history_copy.reset();
+            sn_ref.history_copy.reset();
+            uint32_t cn = 0, cr = 0;
+            const auto sprompt = make_prompt(25);
+            prefill_session_single(sn_nax, sprompt, &cn);
+            prefill_session_single(sn_ref, sprompt, &cr);
+            sn_nax.inkling2_dflash2->maybe_prepropose(*model->inkling2, sn_nax.history_copy, cn, plen, {});
+            sn_ref.inkling2_dflash2->maybe_prepropose(*model->inkling2, sn_ref.history_copy, cr, plen, {});
+            const uint64_t single_before = total_nax_calls();
+            std::vector<uint32_t> out_nax, out_ref;
+            sn_nax.inkling2_dflash2->verify_step(
+                *model->inkling2, *sn_nax.inkling2, sn_nax.history_copy,
+                cn, plen, 16, sn_nax.context_len, {}, out_nax, nullptr, vf::precision::c_verify_nax_sdpa);
+            CHECK(total_nax_calls() == single_before,
+                  "disabled NAX SDPA single verify_step must not increment nax_sdpa_calls");
+            sn_ref.inkling2_dflash2->verify_step(
+                *model->inkling2, *sn_ref.inkling2, sn_ref.history_copy,
+                cr, plen, 16, sn_ref.context_len, {}, out_ref, nullptr, vf::precision::exact);
+            CHECK(out_nax == out_ref, "disabled NAX SDPA single verify_step must match exact at 0-ULP");
+            check_dflash_state_equal(sn_nax.inkling2_dflash2->state, sn_ref.inkling2_dflash2->state,
+                                     "disabled NAX SDPA single vs exact");
+
+            vf::Session bn0(*model, 512), bn1(*model, 512), br0(*model, 512), br1(*model, 512);
+            bn0.attach_inkling2_dflash2(dflash); bn1.attach_inkling2_dflash2(dflash);
+            br0.attach_inkling2_dflash2(dflash); br1.attach_inkling2_dflash2(dflash);
+            bn0.history_copy.reset(); bn1.history_copy.reset();
+            br0.history_copy.reset(); br1.history_copy.reset();
+            uint32_t cbn0 = 0, cbn1 = 0, cbr0 = 0, cbr1 = 0;
+            const auto bp0 = make_prompt(26), bp1 = make_prompt(27);
+            prefill_session_single(bn0, bp0, &cbn0); prefill_session_single(bn1, bp1, &cbn1);
+            prefill_session_single(br0, bp0, &cbr0); prefill_session_single(br1, bp1, &cbr1);
+            bn0.inkling2_dflash2->maybe_prepropose(*model->inkling2, bn0.history_copy, cbn0, plen, {});
+            bn1.inkling2_dflash2->maybe_prepropose(*model->inkling2, bn1.history_copy, cbn1, plen, {});
+            br0.inkling2_dflash2->maybe_prepropose(*model->inkling2, br0.history_copy, cbr0, plen, {});
+            br1.inkling2_dflash2->maybe_prepropose(*model->inkling2, br1.history_copy, cbr1, plen, {});
+            std::array<vf::DFlash2BatchLane, 2> nlanes{{{&bn0, cbn0, plen, 16, {}}, {&bn1, cbn1, plen, 16, {}}}};
+            std::array<vf::DFlash2BatchLane, 2> rlanes{{{&br0, cbr0, plen, 16, {}}, {&br1, cbr1, plen, 16, {}}}};
+            std::array<vf::DFlash2BatchStep, 2> nsteps{}, rsteps{};
+            char berr[256]{};
+            const uint64_t batch_before = total_nax_calls();
+            CHECK(vf_text_dflash2_verify_inkling2_batch(
+                      nlanes.data(), 2, vf::precision::c_verify_nax_sdpa, nsteps.data(), berr, sizeof(berr)) == 0,
+                  "disabled NAX SDPA W=2 batch failed: %s", berr);
+            CHECK(total_nax_calls() == batch_before,
+                  "disabled NAX SDPA W=2 batch must not increment nax_sdpa_calls");
+            CHECK(vf_text_dflash2_verify_inkling2_batch(
+                      rlanes.data(), 2, vf::precision::exact, rsteps.data(), berr, sizeof(berr)) == 0,
+                  "exact W=2 batch reference failed: %s", berr);
+            for (size_t w = 0; w < 2; ++w) {
+                CHECK(!nsteps[w].nonfinite && nsteps[w].count == rsteps[w].count,
+                      "disabled NAX SDPA W=2 lane %zu count mismatch", w);
+                for (uint32_t k = 0; k < nsteps[w].count; ++k) {
+                    CHECK(nsteps[w].tokens[k] == rsteps[w].tokens[k],
+                          "disabled NAX SDPA W=2 lane %zu token %u mismatch", w, k);
+                }
+            }
+            check_dflash_state_equal(bn0.inkling2_dflash2->state, br0.inkling2_dflash2->state,
+                                     "disabled NAX SDPA W=2 lane 0 vs exact");
+            check_dflash_state_equal(bn1.inkling2_dflash2->state, br1.inkling2_dflash2->state,
+                                     "disabled NAX SDPA W=2 lane 1 vs exact");
+        }
+    }
+
+    // 7d. Non-finite poisoning rollback:
+    // (i) 4-lane NAX SDPA batch with lane 1 poisoned -> lane 1 reports nonfinite and invalidates,
+    //     lanes 0, 2, 3 fall back to exact and match single-lane exact at strict 0-ULP.
+    {
+        std::vector<std::unique_ptr<vf::Session>> bat_s, ref_s;
+        std::array<uint32_t, 4> curs{};
+        for (int w = 0; w < 4; ++w) {
+            const auto prompt = make_prompt(30 + w);
+            bat_s.push_back(std::make_unique<vf::Session>(*model, 512));
+            ref_s.push_back(std::make_unique<vf::Session>(*model, 512));
+            bat_s.back()->history_copy.reset();
+            ref_s.back()->history_copy.reset();
+            bat_s.back()->attach_inkling2_dflash2(dflash);
+            ref_s.back()->attach_inkling2_dflash2(dflash);
+            uint32_t rc = 0;
+            prefill_session_single(*bat_s.back(), prompt, &curs[static_cast<size_t>(w)]);
+            prefill_session_single(*ref_s.back(), prompt, &rc);
+            bat_s.back()->inkling2_dflash2->maybe_prepropose(
+                *model->inkling2, bat_s.back()->history_copy, curs[static_cast<size_t>(w)], plen, {});
+            ref_s.back()->inkling2_dflash2->maybe_prepropose(
+                *model->inkling2, ref_s.back()->history_copy, rc, plen, {});
+        }
+        auto& conv1 = bat_s[1]->inkling2->sconv_state(0);
+        conv1.attn_conv = mx::full(conv1.attn_conv.shape(), std::numeric_limits<float>::quiet_NaN(),
+                                   conv1.attn_conv.dtype());
+        mx::eval(conv1.attn_conv);
+
+        std::array<vf::DFlash2BatchLane, 4> blanes{};
+        std::array<vf::DFlash2BatchStep, 4> bsteps{};
+        for (int w = 0; w < 4; ++w) {
+            blanes[static_cast<size_t>(w)] = {
+                bat_s[static_cast<size_t>(w)].get(), curs[static_cast<size_t>(w)], plen, 16, {},
+            };
+        }
+        char err[256]{};
+        CHECK(vf_text_dflash2_verify_inkling2_batch(
+                  blanes.data(), 4, vf::precision::c_verify_nax_sdpa, bsteps.data(), err, sizeof(err)) == 0,
+              "NAX SDPA qNaN isolation batch failed: %s", err);
+        CHECK(bsteps[1].nonfinite && bsteps[1].count == 0 && !bat_s[1]->inkling2_dflash2->valid,
+              "poisoned lane 1 under NAX SDPA must report nonfinite and invalidate");
+        for (int w : {0, 2, 3}) {
+            CHECK(!bsteps[static_cast<size_t>(w)].nonfinite && bsteps[static_cast<size_t>(w)].count >= 1,
+                  "clean lane %d must commit cleanly on exact isolation fallback", w);
+            std::vector<uint32_t> rcom;
+            ref_s[static_cast<size_t>(w)]->inkling2_dflash2->verify_step(
+                *model->inkling2, *ref_s[static_cast<size_t>(w)]->inkling2,
+                ref_s[static_cast<size_t>(w)]->history_copy,
+                curs[static_cast<size_t>(w)], plen, 16, ref_s[static_cast<size_t>(w)]->context_len,
+                {}, rcom, nullptr, vf::precision::exact);
+            CHECK(bsteps[static_cast<size_t>(w)].count == rcom.size(),
+                  "clean lane %d count mismatch against single-lane exact", w);
+            for (size_t k = 0; k < rcom.size(); ++k) {
+                CHECK(bsteps[static_cast<size_t>(w)].tokens[k] == rcom[k],
+                      "clean lane %d token %zu mismatch against single-lane exact", w, k);
+            }
+            check_dflash_state_equal(bat_s[static_cast<size_t>(w)]->inkling2_dflash2->state,
+                                     ref_s[static_cast<size_t>(w)]->inkling2_dflash2->state,
+                                     "NAX SDPA qNaN isolation vs exact");
+        }
+
+        // (ii) Single-lane run_plain_row poisoned under NAX SDPA: restores StepMark, replays exact,
+        //      throws "non-finite Inkling2 DFlash2 decode logits", and leaves session state clean.
+        vf::Session ps(*model, 512);
+        ps.attach_inkling2_dflash2(dflash);
+        ps.history_copy.reset();
+        uint32_t pc = 0;
+        prefill_session_single(ps, make_prompt(40), &pc);
+        auto& pconv = ps.inkling2->sconv_state(0);
+        pconv.attn_conv = mx::full(pconv.attn_conv.shape(), std::numeric_limits<float>::quiet_NaN(),
+                                   pconv.attn_conv.dtype());
+        mx::eval(pconv.attn_conv);
+        const int32_t pos_before = ps.inkling2->position();
+        const int wc_before = ps.inkling2_dflash2->state.write_cursor;
+        const int vc_before = ps.inkling2_dflash2->state.valid_count;
+        const int np_before = ps.inkling2_dflash2->state.next_pos;
+        const uint64_t committed_before = ps.inkling2_dflash2->stats.committed;
+        std::vector<uint32_t> pout;
+        bool threw = false;
+        std::string what;
+        try {
+            ps.inkling2_dflash2->verify_step(
+                *model->inkling2, *ps.inkling2, ps.history_copy,
+                pc, plen, 1, ps.context_len, {}, pout, nullptr, vf::precision::c_verify_nax_sdpa);
+        } catch (const std::runtime_error& e) {
+            threw = true;
+            what = e.what();
+        }
+        CHECK(threw && what.find("non-finite Inkling2 DFlash2 decode logits") != std::string::npos,
+              "poisoned run_plain_row must throw non-finite decode logits error (got '%s')", what.c_str());
+        CHECK(ps.inkling2->position() == pos_before, "poisoned run_plain_row must restore position");
+        CHECK(ps.inkling2_dflash2->state.write_cursor == wc_before &&
+                  ps.inkling2_dflash2->state.valid_count == vc_before &&
+                  ps.inkling2_dflash2->state.next_pos == np_before &&
+                  ps.inkling2_dflash2->stats.committed == committed_before &&
+                  ps.inkling2_dflash2->pending_position == -1 &&
+                  ps.inkling2_dflash2->pending_draft.draft_tokens.empty(),
+              "poisoned run_plain_row must leave DFlash2 session state clean");
+    }
+
+    // 7e. Negative assertions: unsupported plans, temperature > 0, and has_grammar = true
+    //     must return non-zero with specific non-empty error messages.
+    {
+        vf::Session neg(*model, 512);
+        neg.attach_inkling2_dflash2(dflash);
+        neg.history_copy.reset();
+        uint32_t nc = 0;
+        prefill_session_single(neg, make_prompt(50), &nc);
+
+        vf::sampling::Params greedy{};
+        vf::sampling::Params sampled{};
+        sampled.temperature = 0.7f;
+        vf::GreedyGrammarOracle dummy_grammar{};
+        dummy_grammar.check_and_advance = [](void*, int, uint32_t) { return true; };
+        dummy_grammar.fill_mask = [](void*, int, uint32_t*, size_t) { return true; };
+        dummy_grammar.advance_token = [](void*, int, uint32_t) { return true; };
+
+        uint32_t out_toks[16]{};
+        size_t out_count = 0;
+        char err[256]{};
+
+        for (uint32_t bad_plan : {vf::precision::c_verify_nax_qmv, vf::dflash2_nax_verify}) {
+            std::memset(err, 0, sizeof(err));
+            CHECK(vf_text_session_dflash2_verify_step_constrained(
+                      &neg, nc, plen, 16, bad_plan, &greedy, nullptr,
+                      out_toks, 16, &out_count, nullptr, nullptr, err, sizeof(err)) != 0,
+                  "single FFI must reject unsupported plan 0x%x", bad_plan);
+            CHECK(std::string_view(err).find("unsupported precision plan") != std::string_view::npos,
+                  "single FFI bad plan error mismatch: '%s'", err);
+
+            vf::DFlash2BatchLane lane{&neg, nc, plen, 16, greedy};
+            vf::DFlash2BatchStep step{};
+            std::memset(err, 0, sizeof(err));
+            CHECK(vf_text_dflash2_verify_inkling2_batch(&lane, 1, bad_plan, &step, err, sizeof(err)) != 0,
+                  "batch FFI must reject unsupported plan 0x%x", bad_plan);
+            CHECK(std::string_view(err).find("unsupported precision plan") != std::string_view::npos,
+                  "batch FFI bad plan error mismatch: '%s'", err);
+        }
+
+        std::memset(err, 0, sizeof(err));
+        CHECK(vf_text_session_dflash2_verify_step_constrained(
+                  &neg, nc, plen, 16, vf::precision::c_verify_nax_sdpa, &sampled, nullptr,
+                  out_toks, 16, &out_count, nullptr, nullptr, err, sizeof(err)) != 0,
+              "single FFI must reject temperature > 0 under NAX SDPA");
+        CHECK(std::string_view(err).find("unsupported precision plan") != std::string_view::npos,
+              "single FFI sampled NAX SDPA error mismatch: '%s'", err);
+
+        std::memset(err, 0, sizeof(err));
+        CHECK(vf_text_session_dflash2_verify_step_constrained(
+                  &neg, nc, plen, 16, vf::precision::c_verify_nax_sdpa, &greedy, &dummy_grammar,
+                  out_toks, 16, &out_count, nullptr, nullptr, err, sizeof(err)) != 0,
+              "single FFI must reject grammar under NAX SDPA");
+        CHECK(std::string_view(err).find("unsupported precision plan") != std::string_view::npos,
+              "single FFI grammar NAX SDPA error mismatch: '%s'", err);
+
+        vf::DFlash2BatchLane sampled_lane{&neg, nc, plen, 16, sampled};
+        vf::DFlash2BatchStep step{};
+        std::memset(err, 0, sizeof(err));
+        CHECK(vf_text_dflash2_verify_inkling2_batch(
+                  &sampled_lane, 1, vf::precision::c_verify_nax_sdpa, &step, err, sizeof(err)) != 0,
+              "batch FFI must reject temperature > 0 under NAX SDPA");
+        CHECK(std::string_view(err).find("unsupported precision plan") != std::string_view::npos,
+              "batch FFI sampled NAX SDPA error mismatch: '%s'", err);
+    }
+
+    std::cout << "[PASS] test_nax_sdpa_single_and_batch_and_rollback\n";
+}
+
 // Stage 1: 8-round ABBA benchmark for W in {2, 4}.
 void run_abba_bench() {
     const auto cfg = make_mini_inkling2_config(true);
@@ -1839,6 +2357,7 @@ int main(int argc, char** argv) {
             test_rollback_and_cross_lane_qnan_isolation();
             test_w1_invalid_args_env0_and_cpu();
             test_swa_verify_batch_mechanical_gates();
+            test_nax_sdpa_single_and_batch_and_rollback();
         }
         mx::synchronize();
         mx::clear_cache();

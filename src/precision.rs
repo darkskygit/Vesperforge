@@ -199,11 +199,12 @@ impl Plan {
         }
     }
 
-    /// DFlash2 accepts exact verification, isolated Qwen27 candidates, and Flash-Next/Qwen4 NAX QMV.
+    /// DFlash2 accepts exact verification, isolated Qwen27 candidates, Inkling2 NAX SDPA, and Flash-Next/Qwen4 NAX QMV.
     pub fn allows_dflash2(self, kind: ModelKind) -> bool {
         self.is_exact()
             || (kind == ModelKind::Qwen27
                 && matches!(self, Self::C_QWEN_DFLASH_QMM | Self::C_VERIFY_NAX_SDPA))
+            || (kind == ModelKind::Inkling2 && self == Self::C_VERIFY_NAX_SDPA)
             || (matches!(kind, ModelKind::FlashNext | ModelKind::Qwen4Moe35B)
                 && self == Self::C_VERIFY_NAX_QMV)
     }
@@ -1024,6 +1025,7 @@ mod tests {
             assert_eq!(auto_plan_for(Qwen4Moe35B, context, 1), Plan::EXACT);
             for width in 1..=4 {
                 assert_eq!(auto_plan_for(FlashNext, context, width), Plan::EXACT);
+                assert_eq!(auto_plan_for_draft(Inkling2, context, width, true), Plan::EXACT);
                 assert_eq!(auto_plan_for_draft(Qwen27, context, width, true),
                     if width == 1 { Plan::DFLASH2_NAX_VERIFY } else { sdpa });
             }
@@ -1031,9 +1033,12 @@ mod tests {
         for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
             assert_eq!(sdpa.allows_mtp(kind), matches!(kind, Qwen27 | Inkling2));
             assert_eq!(combined.allows_mtp(kind), kind == Qwen27);
-            assert_eq!(sdpa.allows_dflash2(kind), kind == Qwen27);
+            assert_eq!(sdpa.allows_dflash2(kind), matches!(kind, Qwen27 | Inkling2));
             assert!(!combined.allows_dflash2(kind));
         }
+        assert!(!Plan::C_VERIFY_NAX_QMV.allows_dflash2(Inkling2));
+        assert!(!Plan::C_VERIFY_NAX_QMV.allows_single_dflash2(Inkling2));
+        assert!(!combined.allows_single_dflash2(Inkling2));
         assert_eq!(sdpa.for_sampled_decode(), Plan::EXACT);
         assert_eq!(combined.for_sampled_decode(), Plan::EXACT);
         assert_eq!((combined | Plan::C_QWEN_DFLASH_QMM).for_sampled_decode(), Plan::C_QWEN_DFLASH_QMM);
