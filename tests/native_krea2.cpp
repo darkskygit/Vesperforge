@@ -5095,6 +5095,580 @@ void test_krea2_h256_nr8_and_sdpa_guards_0ulp() {
     }
 }
 
+void test_krea2_bf16_lora_deferred_streaming_0_ulp() {
+    DitConfig cfg = make_synth_dit_cfg();
+    cfg.num_layers = 5;
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_bf16_lora_stream_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto dit_path = dir / "dit_bf16.safetensors";
+    mx::save_safetensors(
+        dit_path.string(),
+        build_krea2_single_file(cfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, false, 7100));
+
+    uint32_t seed = 7200;
+    std::unordered_map<std::string, Array> lora1;
+    std::unordered_map<std::string, Array> lora2;
+    auto add_pair = [&](std::unordered_map<std::string, Array>& dst,
+                        const std::string& target,
+                        int out_dim,
+                        int in_dim,
+                        int rank,
+                        std::optional<float> alpha) {
+        dst.emplace("diffusion_model." + target + ".lora_down.weight",
+                    synth_typed({rank, in_dim}, seed, mx::bfloat16, 0.05f));
+        dst.emplace("diffusion_model." + target + ".lora_up.weight",
+                    synth_typed({out_dim, rank}, seed, mx::bfloat16, 0.05f));
+        if (alpha.has_value()) {
+            dst.emplace("diffusion_model." + target + ".alpha", Array(*alpha, mx::float32));
+        }
+    };
+
+    const int q_out = cfg.num_heads * cfg.head_dim;
+    // Block targets + non-block targets + diff_b on block targets
+    add_pair(lora1, "blocks.0.attn.wq", q_out, cfg.hidden_size, 4, 6.0f);
+    add_pair(lora1, "blocks.3.attn.wq", q_out, cfg.hidden_size, 4, 6.0f);
+    add_pair(lora1, "blocks.4.mlp.down", cfg.hidden_size, cfg.ffn_size, 4, 3.0f);
+    lora1.emplace("diffusion_model.blocks.0.attn.wq.diff_b",
+                  synth_typed({q_out}, seed, mx::bfloat16, 0.02f));
+    lora1.emplace("diffusion_model.blocks.3.attn.wq.diff_b",
+                  synth_typed({q_out}, seed, mx::bfloat16, 0.02f));
+    add_pair(lora1, "first", cfg.hidden_size, cfg.latent_channels * cfg.patch_h * cfg.patch_w, 2, 4.0f);
+    add_pair(lora1, "tmlp.0", cfg.hidden_size, cfg.timestep_embed_dim, 2, std::nullopt);
+    add_pair(lora1, "last.linear", cfg.latent_channels * cfg.patch_h * cfg.patch_w, cfg.hidden_size, 2, 1.5f);
+
+    // Second LoRA stacking on the same weights (blocks.0.attn.wq & blocks.3.attn.wq)
+    add_pair(lora2, "blocks.0.attn.wq", q_out, cfg.hidden_size, 4, 2.0f);
+    add_pair(lora2, "blocks.3.attn.wq", q_out, cfg.hidden_size, 4, 8.0f);
+
+    // 1. Check deferred map routing, immediate non-block merge, diff_b preserving lazy load, and budget math.
+    {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        LoraBypassMap bypass;
+        DeferredDenseLoraMap deferred;
+        apply_lora_tensors(w, lora1, 0.75f, &bypass, &deferred);
+        apply_lora_tensors(w, lora2, -0.5f, &bypass, &deferred);
+
+        check(bypass.empty(), "bf16_deferred_dense_keeps_bypass_empty");
+        check(!deferred.contains("first") && !deferred.contains("tmlp.0") && !deferred.contains("last.linear"),
+              "bf16_deferred_non_block_merged_immediately");
+        check(w.get("first.weight").is_available() && w.get("tmlp.0.weight").is_available() &&
+                  w.get("last.linear.weight").is_available(),
+              "bf16_deferred_non_block_weights_evaluated");
+        check(deferred.size() == 3u && deferred.at("blocks.0.attn.wq").size() == 2u &&
+                  deferred.at("blocks.3.attn.wq").size() == 2u &&
+                  deferred.at("blocks.4.mlp.down").size() == 1u,
+              "bf16_deferred_block_entries_stacked");
+        check(!w.get("blocks.0.attn.wq.weight").is_available() &&
+                  !w.get("blocks.3.attn.wq.weight").is_available() &&
+                  !w.get("blocks.4.mlp.down.weight").is_available(),
+              "bf16_deferred_block_weights_stay_unevaluated_with_diff_b");
+        check(w.has("blocks.3.attn.wq.bias") && w.get("blocks.3.attn.wq.bias").is_available(),
+              "bf16_deferred_diff_b_applied_immediately");
+
+        // Tight budget test: dit_resident_layers accounts for lora_bytes and full FP32 merge scratch.
+        size_t base_total = 0;
+        size_t block_bytes = 0;
+        for (const auto& [k, v] : w.tensors) {
+            base_total += v.nbytes();
+            if (k.starts_with("blocks.0.") && k.ends_with(".weight")) block_bytes += v.nbytes();
+        }
+        size_t lora_bytes = 0;
+        for (const auto& [p, vec] : deferred) {
+            (void)p;
+            for (const auto& e : vec) lora_bytes += e.down.nbytes() + e.up.nbytes();
+        }
+        const auto& b4_down = w.get("blocks.4.mlp.down.weight");
+        const auto& b4_entry = deferred.at("blocks.4.mlp.down")[0];
+        const size_t scratch_b4 = b4_entry.down.size() * 4u + b4_entry.up.size() * 4u +
+            3u * b4_down.size() * 4u + b4_down.nbytes();
+        const size_t act = dit_activation_bytes(16, c);
+        // For r = 2 (streamed [2, 5)): resident = total - 3*block, window = 2*block, scratch = scratch_b4.
+        const size_t exact_r2 = (base_total + lora_bytes) - block_bytes + scratch_b4 + act;
+        check(dit_resident_layers(w, c, act, exact_r2, &deferred) == 2,
+              "bf16_deferred_budget_exact_r2");
+        check(dit_resident_layers(w, c, act, exact_r2 - 1u, &deferred) == 1,
+              "bf16_deferred_budget_tight_drops_to_r1");
+        check(dit_resident_layers(w, c, act, base_total - block_bytes + act, nullptr) == 2,
+              "bf16_deferred_budget_null_matches_stock");
+
+        // Prepare-stage all-resident merge scratch overflow forces streaming even when forward fits.
+        const size_t all_total = base_total + lora_bytes;
+        check(dit_resident_layers(w, c, 0u, all_total + scratch_b4, &deferred) == c.num_layers,
+              "bf16_deferred_prepare_peak_all_resident_exact");
+        check(dit_resident_layers(w, c, 0u, all_total + scratch_b4 - 1u, &deferred) < c.num_layers,
+              "bf16_deferred_prepare_peak_overflow_forces_streaming");
+    }
+
+    // 1b. High-rank BF16 LoRA (256x256 base + rank 512 BF16) must count FP32 factor casts in budget.
+    {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        const int rank = 512;
+        std::unordered_map<std::string, Array> hi_lora;
+        hi_lora.emplace("diffusion_model.blocks.4.attn.wq.lora_down.weight",
+                        synth_typed({rank, c.hidden_size}, seed, mx::bfloat16, 0.01f));
+        hi_lora.emplace("diffusion_model.blocks.4.attn.wq.lora_up.weight",
+                        synth_typed({q_out, rank}, seed, mx::bfloat16, 0.01f));
+        DeferredDenseLoraMap hi_def;
+        apply_lora_tensors(w, hi_lora, 0.5f, nullptr, &hi_def);
+
+        size_t base_total = 0;
+        size_t block_bytes = 0;
+        for (const auto& [k, v] : w.tensors) {
+            base_total += v.nbytes();
+            if (k.starts_with("blocks.0.") && k.ends_with(".weight")) block_bytes += v.nbytes();
+        }
+        // Independently derived exact byte counts for 256x256 BF16 base + rank-512 BF16 LoRA:
+        // down [512, 256] BF16 (256 KiB -> 512 KiB f32), up [256, 512] BF16 (256 KiB -> 512 KiB f32),
+        // base [256, 256] BF16 (128 KiB -> 256 KiB f32 + 256 KiB delta + 256 KiB merged + 128 KiB bf16).
+        const size_t hi_lora_bytes = 2u * static_cast<size_t>(rank) * static_cast<size_t>(c.hidden_size) * 2u;
+        const size_t hi_factor_f32 = 2u * static_cast<size_t>(rank) * static_cast<size_t>(c.hidden_size) * 4u;
+        const size_t hi_base_scratch = 3u * static_cast<size_t>(q_out) * static_cast<size_t>(c.hidden_size) * 4u +
+            static_cast<size_t>(q_out) * static_cast<size_t>(c.hidden_size) * 2u;
+        const size_t hi_scratch = hi_factor_f32 + hi_base_scratch;
+        const size_t act = dit_activation_bytes(8, c);
+        const size_t exact_r2 = (base_total + hi_lora_bytes) - block_bytes + hi_scratch + act;
+        const size_t naive_r2 = (base_total + hi_lora_bytes) - block_bytes +
+            2u * static_cast<size_t>(q_out) * static_cast<size_t>(c.hidden_size) * 4u + act;
+        check(dit_resident_layers(w, c, act, exact_r2, &hi_def) == 2,
+              "bf16_deferred_high_rank_budget_exact_r2");
+        check(dit_resident_layers(w, c, act, exact_r2 - 1u, &hi_def) == 1 &&
+                  dit_resident_layers(w, c, act, naive_r2, &hi_def) < 2,
+              "bf16_deferred_high_rank_budget_counts_f32_factors");
+    }
+
+    // 1c. Mid-eval between two apply_lora_tensors calls preserves strict A -> B order (0-ULP).
+    {
+        auto raw_one = build_krea2_single_file(cfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, false, 7300);
+        raw_one.insert_or_assign("model.diffusion_model.blocks.1.attn.wq.weight",
+                                 mx::ones({q_out, cfg.hidden_size}, mx::bfloat16));
+        const auto one_path = dir / "dit_order.safetensors";
+        mx::save_safetensors(one_path.string(), raw_one);
+
+        std::vector<float> d1(static_cast<size_t>(cfg.hidden_size), 0.0f);
+        d1[0] = 1.0f;
+        std::vector<float> ua(static_cast<size_t>(q_out), 1.0f / 256.0f);
+        std::vector<float> ub(static_cast<size_t>(q_out), -1.0f);
+        std::unordered_map<std::string, Array> la = {
+            {"diffusion_model.blocks.1.attn.wq.lora_down.weight", mx::astype(Array(d1.data(), {1, cfg.hidden_size}, mx::float32), mx::bfloat16)},
+            {"diffusion_model.blocks.1.attn.wq.lora_up.weight", mx::astype(Array(ua.data(), {q_out, 1}, mx::float32), mx::bfloat16)},
+        };
+        std::unordered_map<std::string, Array> lb = {
+            {"diffusion_model.blocks.1.attn.wq.lora_down.weight", mx::astype(Array(d1.data(), {1, cfg.hidden_size}, mx::float32), mx::bfloat16)},
+            {"diffusion_model.blocks.1.attn.wq.lora_up.weight", mx::astype(Array(ub.data(), {q_out, 1}, mx::float32), mx::bfloat16)},
+        };
+
+        DitConfig c_ref = cfg;
+        Weights w_ref = load_krea2_dit_weights(one_path, c_ref);
+        apply_lora_tensors(w_ref, la, 1.0f);
+        apply_lora_tensors(w_ref, lb, 1.0f);
+
+        DitConfig c_mid = cfg;
+        Weights w_mid = load_krea2_dit_weights(one_path, c_mid);
+        DeferredDenseLoraMap def_mid;
+        apply_lora_tensors(w_mid, la, 1.0f, nullptr, &def_mid);
+        mx::eval(w_mid.get("blocks.1.attn.wq.weight"));
+        apply_lora_tensors(w_mid, lb, 1.0f, nullptr, &def_mid);
+
+        // Eager A->B rounds bf16(1 + 1/256) -> 1, then 1 - 1 = 0; wrong B->A yields 1/256.
+        const Array col0 = mx::astype(mx::slice(w_mid.get("blocks.1.attn.wq.weight"), {0, 0}, {1, 1}), mx::float32);
+        mx::eval(col0);
+        check(!def_mid.contains("blocks.1.attn.wq") &&
+                  col0.item<float>() == 0.0f &&
+                  bit_equal_f32(w_ref.get("blocks.1.attn.wq.weight"), w_mid.get("blocks.1.attn.wq.weight")),
+              "bf16_deferred_mid_eval_preserves_a_then_b_order_0_ulp");
+    }
+
+    // 2. Stacked dual-LoRA (negative scale & zero scale) 0-ULP across resident = 5..0 + multi-step + CFG.
+    const Array cond_txt = synth_typed({5, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array uncond_txt = synth_typed({3, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array lat0 = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+    const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+    const float sigmas[3] = {1.0f, 0.6f, 0.0f};
+
+    for (const float scale2 : {-0.5f, 0.0f}) {
+        auto run_case = [&](bool defer, int resident) {
+            DitConfig c = cfg;
+            Weights w = load_krea2_dit_weights(dit_path, c);
+            LoraBypassMap bypass;
+            DeferredDenseLoraMap deferred;
+            apply_lora_tensors(w, lora1, 0.75f, &bypass, defer ? &deferred : nullptr);
+            apply_lora_tensors(w, lora2, scale2, &bypass, defer ? &deferred : nullptr);
+            std::vector<TimestepMod> mods;
+            for (int k = 0; k < 2; ++k) {
+                mods.push_back(compute_timestep_mod(w, sigmas[k], c, &bypass));
+                mx::eval(mods.back().temb, mods.back().temb_mod);
+            }
+            unload_timestep_mlp(w, &bypass);
+            std::optional<DitLayerStream> stream;
+            if (defer) {
+                stream.emplace(split_streamed_layers(w, c, resident, &deferred));
+            }
+            Array lat = lat0;
+            const DitLayerStream* sp = (stream && resident < c.num_layers) ? &*stream : nullptr;
+            for (int k = 0; k < 2; ++k) {
+                const Array v = dit_forward_with_mod(w, lat, cond_txt, rope, mods[k], c, &bypass, sp);
+                lat = euler_step(lat, v, sigmas[k], sigmas[k + 1]);
+                mx::eval(lat);
+            }
+            const auto [pc, pu] = dit_forward_pair(w, lat, cond_txt, uncond_txt, rope, mods[1], c, &bypass, sp);
+            Array pair_delta = pc - pu;
+            mx::eval(pair_delta);
+            int src_count = 0;
+            bool all_uneval = true;
+            if (stream) {
+                for (const auto& layer : stream->sources) {
+                    for (const auto& [k, src] : layer) {
+                        (void)k;
+                        ++src_count;
+                        all_uneval = all_uneval && !src.is_available();
+                    }
+                }
+            }
+            return std::tuple<Array, Array, int, bool, bool>{
+                lat, pair_delta, src_count, all_uneval, deferred.empty()};
+        };
+
+        const auto [ref_lat, ref_pair, ref_src, ref_uneval, ref_empty] = run_case(false, cfg.num_layers);
+        (void)ref_src; (void)ref_uneval; (void)ref_empty;
+        for (const int resident : {5, 4, 3, 2, 1, 0}) {
+            const auto [lat, pair_delta, src_count, all_uneval, def_empty] = run_case(true, resident);
+            const bool ok = bit_equal_f32(ref_lat, lat) && bit_equal_f32(ref_pair, pair_delta) &&
+                src_count == 8 * (cfg.num_layers - resident) && all_uneval && def_empty;
+            const std::string tag = std::string("bf16_deferred_s2_") +
+                (scale2 == 0.0f ? "zero" : "neg") + "_r" + std::to_string(resident) + "_0_ulp";
+            check(ok, tag.c_str());
+        }
+    }
+
+    // 3. Evaluated weight inside streamed range [resident, num_layers) is merged in-place, never dropped.
+    {
+        DitConfig c = cfg;
+        Weights w_ref = load_krea2_dit_weights(dit_path, c);
+        apply_lora_tensors(w_ref, lora1, 0.75f);
+        const auto tm_ref = compute_timestep_mod(w_ref, sigmas[0], c);
+        mx::eval(tm_ref.temb, tm_ref.temb_mod);
+        const Array v_ref = dit_forward_with_mod(w_ref, lat0, cond_txt, rope, tm_ref, c);
+
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        LoraBypassMap bypass;
+        DeferredDenseLoraMap deferred;
+        apply_lora_tensors(w, lora1, 0.75f, &bypass, &deferred);
+        mx::eval(w.get("blocks.3.attn.wq.weight"));
+        const auto tm = compute_timestep_mod(w, sigmas[0], c, &bypass);
+        mx::eval(tm.temb, tm.temb_mod);
+        const auto stream = split_streamed_layers(w, c, 2, &deferred);
+        const Array v = dit_forward_with_mod(w, lat0, cond_txt, rope, tm, c, &bypass, &stream);
+        check(w.has("blocks.3.attn.wq.weight") && bit_equal_f32(v_ref, v),
+              "bf16_deferred_evaluated_stream_weight_not_dropped_0_ulp");
+    }
+
+    // 4. Mixed-precision checkpoint (INT8 convrot + dense BF16 in same block) routes cleanly.
+    {
+        DitConfig mc = make_synth_dit_cfg();
+        mc.num_layers = 3;
+        auto mixed_raw = build_krea2_single_file(mc, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, false, 7400);
+        uint32_t mseed = 7450;
+        const std::string qprefix = "model.diffusion_model.blocks.2.attn.wq";
+        mixed_raw.erase(qprefix + ".weight");
+        add_int8_convrot(mixed_raw, qprefix, mc.num_heads * mc.head_dim, mc.hidden_size, mseed);
+        const auto mixed_path = dir / "dit_mixed.safetensors";
+        mx::save_safetensors(mixed_path.string(), mixed_raw);
+
+        std::unordered_map<std::string, Array> mlora;
+        add_pair(mlora, "blocks.2.attn.wq", mc.num_heads * mc.head_dim, mc.hidden_size, 4, 4.0f);
+        add_pair(mlora, "blocks.2.mlp.down", mc.hidden_size, mc.ffn_size, 4, 6.0f);
+
+        DitConfig c_ref = mc;
+        Weights w_ref = load_krea2_dit_weights(mixed_path, c_ref);
+        LoraBypassMap bp_ref;
+        apply_lora_tensors(w_ref, mlora, 0.5f, &bp_ref, nullptr);
+        const auto tm_ref = compute_timestep_mod(w_ref, sigmas[0], c_ref, &bp_ref);
+        mx::eval(tm_ref.temb, tm_ref.temb_mod);
+        const Array v_ref = dit_forward_with_mod(w_ref, lat0, cond_txt, rope, tm_ref, c_ref, &bp_ref);
+
+        DitConfig c_def = mc;
+        Weights w_def = load_krea2_dit_weights(mixed_path, c_def);
+        LoraBypassMap bp_def;
+        DeferredDenseLoraMap def_map;
+        apply_lora_tensors(w_def, mlora, 0.5f, &bp_def, &def_map);
+        check(bp_def.contains("blocks.2.attn.wq") && !bp_def.contains("blocks.2.mlp.down") &&
+                  def_map.contains("blocks.2.mlp.down") && !def_map.contains("blocks.2.attn.wq"),
+              "bf16_deferred_mixed_precision_routing");
+
+        // Mixed-precision budget must account for quantized bypass_loras factor bytes.
+        size_t m_total = 0;
+        for (const auto& [k, v] : w_def.tensors) {
+            (void)k;
+            m_total += v.nbytes();
+        }
+        const auto& m_def_e = def_map.at("blocks.2.mlp.down")[0];
+        const size_t m_def_bytes = m_def_e.down.nbytes() + m_def_e.up.nbytes();
+        const auto& m_b2_down = w_def.get("blocks.2.mlp.down.weight");
+        const size_t m_scratch = m_def_e.down.size() * 4u + m_def_e.up.size() * 4u +
+            3u * m_b2_down.size() * 4u + m_b2_down.nbytes();
+        const size_t m_act = dit_activation_bytes(16, c_def);
+        // Exact budget for all-resident (r=3) WITHOUT bypass_loras; adding bypass_loras
+        // pushes total over budget and tightens r to < 3.
+        const size_t m_budget_no_bp = m_total + m_def_bytes + std::max(m_scratch, m_act);
+        check(dit_resident_layers(w_def, c_def, m_act, m_budget_no_bp, &def_map, nullptr) == c_def.num_layers &&
+                  dit_resident_layers(w_def, c_def, m_act, m_budget_no_bp, &def_map, &bp_def) < c_def.num_layers,
+              "bf16_deferred_mixed_precision_budget_counts_bypass_loras");
+
+        const auto tm_def = compute_timestep_mod(w_def, sigmas[0], c_def, &bp_def);
+        mx::eval(tm_def.temb, tm_def.temb_mod);
+        const auto stream = split_streamed_layers(w_def, c_def, 1, &def_map);
+        const Array v_def = dit_forward_with_mod(w_def, lat0, cond_txt, rope, tm_def, c_def, &bp_def, &stream);
+        check(bit_equal_f32(v_ref, v_def), "bf16_deferred_mixed_precision_stream_0_ulp");
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+void test_krea2_bf16_lora_deferred_stepped_run_e2e_0_ulp() {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_bf16_lora_e2e_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "te");
+
+    const int te_h = 256;
+    const int te_layers = 35;
+    uint32_t seed = 7600;
+    {
+        std::ofstream cfg(dir / "te" / "config.json");
+        cfg << R"({"text_config": {"num_hidden_layers": 36, "hidden_size": 256, "intermediate_size": 256, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "rope_theta": 5000000, "rms_norm_eps": 1e-6, "rope_scaling": {"mrope_section": [24, 20, 20]}}})";
+    }
+    {
+        std::unordered_map<std::string, Array> qmap;
+        const std::string r = "model.language_model.";
+        add_int8_convrot(qmap, r + "embed_tokens", 16, te_h, seed);
+        for (int i = 0; i < te_layers; ++i) {
+            const std::string l = r + "layers." + std::to_string(i);
+            qmap.emplace(l + ".input_layernorm.weight", 1.0f + synth_typed({te_h}, seed, mx::bfloat16, 0.02f));
+            add_int8_convrot(qmap, l + ".self_attn.q_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.k_proj", 128, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.v_proj", 128, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.o_proj", te_h, 256, seed);
+            qmap.emplace(l + ".self_attn.q_norm.weight", 1.0f + synth_typed({128}, seed, mx::bfloat16, 0.02f));
+            qmap.emplace(l + ".self_attn.k_norm.weight", 1.0f + synth_typed({128}, seed, mx::bfloat16, 0.02f));
+            qmap.emplace(l + ".post_attention_layernorm.weight", 1.0f + synth_typed({te_h}, seed, mx::bfloat16, 0.02f));
+            add_int8_convrot(qmap, l + ".mlp.gate_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".mlp.up_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".mlp.down_proj", te_h, 256, seed);
+        }
+        mx::save_safetensors((dir / "te" / "model.safetensors").string(), qmap);
+    }
+
+    DitConfig dcfg = make_synth_dit_cfg();
+    dcfg.num_layers = 4;
+    const auto dit_path = dir / "dit_bf16.safetensors";
+    mx::save_safetensors(
+        dit_path.string(),
+        build_krea2_single_file(dcfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, false, 7700));
+    const auto vae_path = dir / "vae.safetensors";
+    build_minimal_qwen16_vae(vae_path, 7800);
+
+    const auto lora_a = dir / "lora_a.safetensors";
+    {
+        std::unordered_map<std::string, Array> m;
+        m.emplace("diffusion_model.blocks.0.attn.wq.lora_down.weight", synth_typed({4, dcfg.hidden_size}, seed, mx::bfloat16, 0.05f));
+        m.emplace("diffusion_model.blocks.0.attn.wq.lora_up.weight", synth_typed({dcfg.hidden_size, 4}, seed, mx::bfloat16, 0.05f));
+        m.emplace("diffusion_model.blocks.2.attn.wq.lora_down.weight", synth_typed({4, dcfg.hidden_size}, seed, mx::bfloat16, 0.05f));
+        m.emplace("diffusion_model.blocks.2.attn.wq.lora_up.weight", synth_typed({dcfg.hidden_size, 4}, seed, mx::bfloat16, 0.05f));
+        m.emplace("diffusion_model.blocks.2.attn.wq.alpha", Array(6.0f, mx::float32));
+        m.emplace("diffusion_model.blocks.2.attn.wq.diff_b", synth_typed({dcfg.hidden_size}, seed, mx::bfloat16, 0.01f));
+        m.emplace("diffusion_model.blocks.3.mlp.down.lora_down.weight", synth_typed({4, dcfg.ffn_size}, seed, mx::bfloat16, 0.05f));
+        m.emplace("diffusion_model.blocks.3.mlp.down.lora_up.weight", synth_typed({dcfg.hidden_size, 4}, seed, mx::bfloat16, 0.05f));
+        m.emplace("diffusion_model.first.diff_b", synth_typed({dcfg.hidden_size}, seed, mx::bfloat16, 0.01f));
+        mx::save_safetensors(lora_a.string(), m);
+    }
+    const auto lora_b = dir / "lora_b.safetensors";
+    {
+        std::unordered_map<std::string, Array> m;
+        m.emplace("diffusion_model.blocks.2.attn.wq.lora_down.weight", synth_typed({4, dcfg.hidden_size}, seed, mx::bfloat16, 0.05f));
+        m.emplace("diffusion_model.blocks.2.attn.wq.lora_up.weight", synth_typed({dcfg.hidden_size, 4}, seed, mx::bfloat16, 0.05f));
+        m.emplace("diffusion_model.blocks.2.attn.wq.alpha", Array(2.0f, mx::float32));
+        mx::save_safetensors(lora_b.string(), m);
+    }
+
+    const std::string te_str = (dir / "te").string();
+    const std::string dit_str = dit_path.string();
+    const std::string vae_str = vae_path.string();
+    const std::string la_str = lora_a.string();
+    const std::string lb_str = lora_b.string();
+    const std::vector<uint32_t> pos_ids = {1, 2, 3, 4, 5, 6};
+    const std::vector<uint32_t> neg_ids = {1, 2, 5, 6};
+    const float sigmas[3] = {1.0f, 0.5f, 0.0f};
+    const VfKrea2Lora loras[2] = {{la_str.c_str(), 0.75f}, {lb_str.c_str(), -0.4f}};
+
+    auto run_with_resident = [&](int resident) {
+        const std::string res_str = std::to_string(resident);
+        ScopedEnvVar env("VESPERFORGE_KREA2_RESIDENT_LAYERS", res_str.c_str());
+        VfKrea2Request req{};
+        req.text_encoder = te_str.c_str();
+        req.transformer = dit_str.c_str();
+        req.vae = vae_str.c_str();
+        req.pos_ids = pos_ids.data();
+        req.pos_ids_len = pos_ids.size();
+        req.pos_prefix_drop = 2;
+        req.neg_ids = neg_ids.data();
+        req.neg_ids_len = neg_ids.size();
+        req.neg_prefix_drop = 2;
+        req.sigmas = sigmas;
+        req.sigmas_len = 3;
+        req.loras = loras;
+        req.loras_len = 2;
+        req.width = 32;
+        req.height = 32;
+        req.steps = 2;
+        req.krea_guidance_scale = 2.5f;
+        req.seed = 99;
+
+        VfKrea2Run* run = nullptr;
+        char err[512] = {};
+        check(vf_krea2_run_new(&req, &run, err, sizeof(err)) == 0 && run != nullptr,
+              ("bf16_e2e_r" + std::to_string(resident) + "_run_new").c_str());
+        VfKrea2RunStep step{};
+        VfKrea2Receipt receipt{};
+        while (!step.done) {
+            if (vf_krea2_run_step(run, &step, &receipt, err, sizeof(err)) != 0) {
+                check(false, ("bf16_e2e_r" + std::to_string(resident) + "_step").c_str());
+                break;
+            }
+        }
+        check(receipt.resident_dit_layers == resident,
+              ("bf16_e2e_r" + std::to_string(resident) + "_receipt_resident").c_str());
+        size_t len = 0;
+        uint32_t out_w = 0, out_h = 0;
+        VfKrea2RunStep take_step{};
+        check(vf_krea2_run_take_rgb8(run, nullptr, 0, &len, &out_w, &out_h, &take_step, err, sizeof(err)) == 0,
+              ("bf16_e2e_r" + std::to_string(resident) + "_rgb8_query").c_str());
+        std::vector<uint8_t> rgb(len, 0);
+        check(vf_krea2_run_take_rgb8(run, rgb.data(), rgb.size(), &len, &out_w, &out_h, &take_step, err, sizeof(err)) == 0,
+              ("bf16_e2e_r" + std::to_string(resident) + "_rgb8_copy").c_str());
+        vf_krea2_run_free(run);
+        return rgb;
+    };
+
+    const auto rgb_r4 = run_with_resident(4);
+    const auto rgb_r1 = run_with_resident(1);
+    const auto rgb_r0 = run_with_resident(0);
+    check(!rgb_r4.empty() && rgb_r4 == rgb_r1, "bf16_e2e_r1_vs_r4_0_ulp_rgb8");
+    check(!rgb_r4.empty() && rgb_r4 == rgb_r0, "bf16_e2e_r0_vs_r4_0_ulp_rgb8");
+    std::filesystem::remove_all(dir);
+}
+
+void test_krea2_bf16_lora_deferred_negative_guards() {
+    DitConfig cfg = make_synth_dit_cfg();
+    cfg.num_layers = 3;
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_bf16_lora_neg_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto dit_path = dir / "dit_bf16.safetensors";
+    mx::save_safetensors(
+        dit_path.string(),
+        build_krea2_single_file(cfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, false, 7900));
+
+    auto expect_throws = [&](const char* label, auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::exception& ex) {
+            threw = std::strlen(ex.what()) > 0;
+        }
+        check(threw, label);
+    };
+
+    uint32_t seed = 7950;
+    const int q_out = cfg.num_heads * cfg.head_dim;
+    const vf::image_proj::LoraBypass dummy(
+        synth_typed({4, cfg.hidden_size}, seed, mx::bfloat16, 0.05f),
+        synth_typed({q_out, 4}, seed, mx::bfloat16, 0.05f),
+        1.0f);
+
+    // 1. Out-of-range block layer in deferred_dense
+    expect_throws("bf16_deferred_guard_oob_layer", [&]() {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        DeferredDenseLoraMap bad;
+        bad["blocks.99.attn.wq"].push_back(dummy);
+        (void)split_streamed_layers(w, c, 1, &bad);
+    });
+
+    // 2. Non-block prefix in deferred_dense
+    expect_throws("bf16_deferred_guard_non_block_prefix", [&]() {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        DeferredDenseLoraMap bad;
+        bad["first"].push_back(dummy);
+        (void)split_streamed_layers(w, c, 1, &bad);
+    });
+
+    // 3. Missing base weight in deferred_dense
+    expect_throws("bf16_deferred_guard_missing_base_in_split", [&]() {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        DeferredDenseLoraMap bad;
+        bad["blocks.1.attn.missing"].push_back(dummy);
+        (void)split_streamed_layers(w, c, 1, &bad);
+    });
+
+    // 4. Missing base weight in apply_lora_tensors with deferred_dense_out
+    expect_throws("bf16_deferred_guard_missing_base_in_apply", [&]() {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        DeferredDenseLoraMap def;
+        std::unordered_map<std::string, Array> bad = {
+            {"diffusion_model.blocks.9.attn.wq.lora_down.weight", dummy.down},
+            {"diffusion_model.blocks.9.attn.wq.lora_up.weight", dummy.up},
+        };
+        apply_lora_tensors(w, bad, 1.0f, nullptr, &def);
+    });
+
+    // 5. Incomplete down/up pair in apply_lora_tensors with deferred_dense_out
+    expect_throws("bf16_deferred_guard_incomplete_pair", [&]() {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        DeferredDenseLoraMap def;
+        std::unordered_map<std::string, Array> bad = {
+            {"diffusion_model.blocks.1.attn.wq.lora_down.weight", dummy.down},
+        };
+        apply_lora_tensors(w, bad, 1.0f, nullptr, &def);
+    });
+
+    // 6. Shape mismatch in apply_lora_tensors with deferred_dense_out
+    expect_throws("bf16_deferred_guard_shape_mismatch", [&]() {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        DeferredDenseLoraMap def;
+        std::unordered_map<std::string, Array> bad = {
+            {"diffusion_model.blocks.1.attn.wq.lora_down.weight", synth_typed({4, cfg.hidden_size + 8}, seed, mx::bfloat16)},
+            {"diffusion_model.blocks.1.attn.wq.lora_up.weight", dummy.up},
+        };
+        apply_lora_tensors(w, bad, 1.0f, nullptr, &def);
+    });
+
+    // 7. block_dense_loras.size() != cfg.num_layers in dit_forward_with_mod
+    expect_throws("bf16_deferred_guard_stream_lora_size_mismatch", [&]() {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        auto stream = split_streamed_layers(w, c, 1);
+        stream.block_dense_loras.resize(1); // non-empty != num_layers (3)
+        const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.2f);
+        const Array txt = synth_typed({4, c.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const auto rope = build_3d_interleaved_rope(2, 3, c);
+        const auto tm = compute_timestep_mod(w, 0.5f, c);
+        mx::eval(tm.temb, tm.temb_mod);
+        (void)dit_forward_with_mod(w, lat, txt, rope, tm, c, nullptr, &stream);
+    });
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -5125,6 +5699,9 @@ int main() {
     test_krea2_resident_budget_and_headroom();
     test_krea2_real_mxfp4_safetensors_e2e_and_lora_bypass();
     test_krea2_real_nvfp4_safetensors_e2e_stream_and_lora_bypass();
+    test_krea2_bf16_lora_deferred_streaming_0_ulp();
+    test_krea2_bf16_lora_deferred_stepped_run_e2e_0_ulp();
+    test_krea2_bf16_lora_deferred_negative_guards();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

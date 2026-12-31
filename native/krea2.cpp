@@ -2365,6 +2365,63 @@ bool is_block_weight(std::string_view key, std::string_view prefix) {
     return starts_with(key, prefix) && ends_with(key, ".weight");
 }
 
+std::optional<int> parse_block_layer_index(std::string_view prefix) {
+    if (!starts_with(prefix, "blocks.")) return std::nullopt;
+    const std::string_view rest = prefix.substr(7);
+    const size_t dot = rest.find('.');
+    int layer = -1;
+    if (dot == std::string_view::npos || dot == 0 || dot > 9 || dot + 1 >= rest.size() ||
+        !parse_nonneg_int(rest.substr(0, dot), layer)) {
+        return std::nullopt;
+    }
+    return layer;
+}
+
+Array apply_dense_lora_chain(Array base, const std::vector<vf::image_proj::LoraBypass>& entries) {
+    const mx::Dtype orig_dt = base.dtype();
+    for (const auto& e : entries) {
+        const auto down32 = e.down.dtype() == mx::float32 ? e.down : mx::astype(e.down, mx::float32);
+        const auto up32 = e.up.dtype() == mx::float32 ? e.up : mx::astype(e.up, mx::float32);
+        const auto base32 = base.dtype() == mx::float32 ? base : mx::astype(base, mx::float32);
+        Array merged = base32 + Array(e.coeff, mx::float32) * mx::matmul(up32, down32);
+        if (merged.dtype() != orig_dt) merged = mx::astype(merged, orig_dt);
+        mx::eval(merged);
+        base = std::move(merged);
+    }
+    return base;
+}
+
+size_t deferred_dense_lora_bytes(const DeferredDenseLoraMap* deferred_dense) {
+    size_t bytes = 0;
+    if (!deferred_dense) return 0;
+    for (const auto& [prefix, entries] : *deferred_dense) {
+        (void)prefix;
+        for (const auto& e : entries) bytes += e.down.nbytes() + e.up.nbytes();
+    }
+    return bytes;
+}
+
+size_t block_merge_scratch_bytes(const Weights& w, int layer, const DeferredDenseLoraMap* deferred_dense) {
+    if (!deferred_dense || deferred_dense->empty()) return 0;
+    const std::string prefix = block_prefix(layer);
+    size_t peak = 0;
+    for (const auto& [stem, entries] : *deferred_dense) {
+        if (entries.empty() || !starts_with(stem, prefix)) continue;
+        const std::string wkey = stem + ".weight";
+        if (!w.has(wkey)) continue;
+        const Array& base = w.get(wkey);
+        const size_t base_f32 = base.size() * sizeof(float);
+        const size_t base_cast = base.dtype() == mx::float32 ? 0u : base_f32;
+        const size_t out_orig = base.dtype() == mx::float32 ? 0u : base.nbytes();
+        for (const auto& e : entries) {
+            const size_t down_cast = e.down.dtype() == mx::float32 ? 0u : e.down.size() * sizeof(float);
+            const size_t up_cast = e.up.dtype() == mx::float32 ? 0u : e.up.size() * sizeof(float);
+            peak = std::max(peak, down_cast + up_cast + base_cast + 2u * base_f32 + out_orig);
+        }
+    }
+    return peak;
+}
+
 // Builds the weight view of one streamed block: its resident tensors from w and
 // fresh loads of its streamed weights.
 Weights materialize_streamed_block(const Weights& w, const DitLayerStream& stream, int layer) {
@@ -2415,6 +2472,10 @@ Weights materialize_streamed_block(const Weights& w, const DitLayerStream& strea
             lw.swapped_nvfp4_weights.emplace(key, id);
         }
     }
+    const DeferredDenseLoraMap* block_loras =
+        static_cast<size_t>(layer) < stream.block_dense_loras.size()
+            ? &stream.block_dense_loras[static_cast<size_t>(layer)]
+            : nullptr;
     for (const auto& [key, source] : stream.sources[static_cast<size_t>(layer)]) {
         Array loaded = fresh_load(source);
         if (ends_with(key, ".weight")) {
@@ -2422,6 +2483,10 @@ Weights materialize_streamed_block(const Weights& w, const DitLayerStream& strea
             if (lw.has(stem + ".weight_scale_2")) {
                 loaded = vf::image_proj::swap_nvfp4_nibbles(loaded);
                 lw.swapped_nvfp4_weights.insert_or_assign(stem, loaded.id());
+            } else if (block_loras) {
+                if (auto it = block_loras->find(stem); it != block_loras->end() && !it->second.empty()) {
+                    loaded = apply_dense_lora_chain(std::move(loaded), it->second);
+                }
             }
         }
         lw.tensors.emplace(key, std::move(loaded));
@@ -2567,7 +2632,9 @@ Array dit_forward_with_mod(const Weights& w,
 
     const int resident_layers = stream ? stream->resident_layers : cfg.num_layers;
     if (stream && (resident_layers < 0 || resident_layers > cfg.num_layers ||
-                   stream->sources.size() != static_cast<size_t>(cfg.num_layers))) {
+                   stream->sources.size() != static_cast<size_t>(cfg.num_layers) ||
+                   (!stream->block_dense_loras.empty() &&
+                    stream->block_dense_loras.size() != static_cast<size_t>(cfg.num_layers)))) {
         throw std::runtime_error("Krea 2 DiT layer stream does not match the block count");
     }
     const auto is_streamed = [&](int layer) {
@@ -3113,7 +3180,11 @@ void write_error(char* error, size_t capacity, const char* msg) {
 
 // Picks the resident DiT block count for this device. VESPERFORGE_KREA2_RESIDENT_LAYERS
 // sets the count directly for an A/B run against the fully resident or streamed path.
-int resolve_resident_layers(const Weights& w, const DitConfig& cfg, size_t activation_bytes) {
+int resolve_resident_layers(const Weights& w,
+                            const DitConfig& cfg,
+                            size_t activation_bytes,
+                            const DeferredDenseLoraMap* deferred_dense = nullptr,
+                            const LoraBypassMap* bypass_loras = nullptr) {
     if (const char* forced = std::getenv("VESPERFORGE_KREA2_RESIDENT_LAYERS"); forced && forced[0] != '\0') {
         int value = -1;
         if (std::strlen(forced) > 6 || !parse_nonneg_int(forced, value) || value > cfg.num_layers) {
@@ -3126,7 +3197,7 @@ int resolve_resident_layers(const Weights& w, const DitConfig& cfg, size_t activ
         return cfg.num_layers;
     }
     const size_t budget = krea2_resident_budget_bytes(working_set);
-    return dit_resident_layers(w, cfg, activation_bytes, budget);
+    return dit_resident_layers(w, cfg, activation_bytes, budget, deferred_dense, bypass_loras);
 }
 
 int count_quantized_dit_layers(const Weights& w, int num_layers) {
@@ -3253,7 +3324,8 @@ Weights load_krea2_dit_weights(const std::filesystem::path& path, DitConfig& cfg
 void apply_lora_tensors(Weights& weights,
                         const std::unordered_map<std::string, Array>& lora_tensors,
                         float scale,
-                        LoraBypassMap* bypass_out) {
+                        LoraBypassMap* bypass_out,
+                        DeferredDenseLoraMap* deferred_dense_out) {
     struct LoraEntry {
         std::optional<Array> down;
         std::optional<Array> up;
@@ -3347,16 +3419,19 @@ void apply_lora_tensors(Weights& weights,
                     throw std::runtime_error("Krea 2 quantized LoRA requires LoraBypassMap: " + prefix);
                 }
                 (*bypass_out)[prefix].emplace_back(down, up, coeff);
+            } else if (deferred_dense_out && parse_block_layer_index(prefix).has_value() &&
+                       is_unevaluated_load(base)) {
+                (*deferred_dense_out)[prefix].emplace_back(down, up, coeff);
             } else {
-                const auto down32 = down.dtype() == mx::float32 ? down : mx::astype(down, mx::float32);
-                const auto up32 = up.dtype() == mx::float32 ? up : mx::astype(up, mx::float32);
-                const auto delta = Array(coeff, mx::float32) * mx::matmul(up32, down32);
-                const auto base32 = base.dtype() == mx::float32 ? base : mx::astype(base, mx::float32);
-                auto merged = base32 + delta;
-                if (merged.dtype() != base.dtype()) {
-                    merged = mx::astype(merged, base.dtype());
+                Array cur = base;
+                if (deferred_dense_out) {
+                    if (auto it = deferred_dense_out->find(prefix); it != deferred_dense_out->end()) {
+                        cur = apply_dense_lora_chain(std::move(cur), it->second);
+                        deferred_dense_out->erase(it);
+                    }
                 }
-                mx::eval(merged);
+                auto merged = apply_dense_lora_chain(
+                    std::move(cur), {vf::image_proj::LoraBypass(down, up, coeff)});
                 weights.tensors.insert_or_assign(wkey, std::move(merged));
             }
         }
@@ -3393,10 +3468,11 @@ void apply_lora_tensors(Weights& weights,
 void apply_lora_file(Weights& weights,
                      const std::filesystem::path& path,
                      float scale,
-                     LoraBypassMap* bypass_out) {
+                     LoraBypassMap* bypass_out,
+                     DeferredDenseLoraMap* deferred_dense_out) {
     auto [tensors, metadata] = vf::load_safetensors_nocache(path, "Krea2 LoRA");
     (void)metadata;
-    apply_lora_tensors(weights, tensors, scale, bypass_out);
+    apply_lora_tensors(weights, tensors, scale, bypass_out, deferred_dense_out);
 }
 
 Array zero_center_rms_norm(const Array& x, const Array& weight, float eps) {
@@ -4028,13 +4104,17 @@ size_t dit_activation_bytes(int seq_rows, const DitConfig& cfg) {
 int dit_resident_layers(const Weights& w,
                         const DitConfig& cfg,
                         size_t activation_bytes,
-                        size_t budget_bytes) {
-    size_t total = 0;
+                        size_t budget_bytes,
+                        const DeferredDenseLoraMap* deferred_dense,
+                        const LoraBypassMap* bypass_loras) {
+    size_t total = deferred_dense_lora_bytes(deferred_dense) + deferred_dense_lora_bytes(bypass_loras);
     for (const auto& [key, value] : w.tensors) {
         total += value.nbytes();
     }
     std::vector<size_t> streamable(static_cast<size_t>(cfg.num_layers), 0);
+    std::vector<size_t> scratch(static_cast<size_t>(cfg.num_layers), 0);
     bool any_streamable = false;
+    size_t all_scratch = 0;
     for (int i = 0; i < cfg.num_layers; ++i) {
         const std::string prefix = block_prefix(i);
         for (const auto& [key, value] : w.tensors) {
@@ -4043,30 +4123,68 @@ int dit_resident_layers(const Weights& w,
                 any_streamable = true;
             }
         }
+        scratch[static_cast<size_t>(i)] = block_merge_scratch_bytes(w, i, deferred_dense);
+        all_scratch = std::max(all_scratch, scratch[static_cast<size_t>(i)]);
     }
-    if (!any_streamable || total + activation_bytes <= budget_bytes) {
+    if (!any_streamable || std::max(total + all_scratch, total + activation_bytes) <= budget_bytes) {
         return cfg.num_layers;
     }
-    // Stream the last blocks until the resident weights, the worst-case two-block read
-    // window over [r, num_layers) and the activations fit the budget.
+    // Stream the last blocks until both prepare-stage resident merge and forward-stage
+    // streaming (resident + two-block read window + merge scratch + activations) fit.
     size_t resident = total;
     for (int r = cfg.num_layers - 1; r >= 0; --r) {
         resident -= streamable[static_cast<size_t>(r)];
-        size_t window = streamable[static_cast<size_t>(r)];
-        for (int i = r; i + 1 < cfg.num_layers; ++i) {
-            window = std::max(window,
-                              streamable[static_cast<size_t>(i)] + streamable[static_cast<size_t>(i + 1)]);
+        size_t prefix_scratch = 0, suffix_scratch = 0, window = streamable[static_cast<size_t>(r)];
+        for (int i = 0; i < r; ++i) prefix_scratch = std::max(prefix_scratch, scratch[static_cast<size_t>(i)]);
+        for (int i = r; i < cfg.num_layers; ++i) {
+            if (i + 1 < cfg.num_layers) {
+                window = std::max(window,
+                                  streamable[static_cast<size_t>(i)] + streamable[static_cast<size_t>(i + 1)]);
+            }
+            suffix_scratch = std::max(suffix_scratch, scratch[static_cast<size_t>(i)]);
         }
-        if (resident + window + activation_bytes <= budget_bytes) {
+        if (std::max(resident + prefix_scratch,
+                     resident + window + suffix_scratch + activation_bytes) <= budget_bytes) {
             return r;
         }
     }
     return 0;
 }
 
-DitLayerStream split_streamed_layers(Weights& w, const DitConfig& cfg, int resident_layers) {
+DitLayerStream split_streamed_layers(Weights& w,
+                                     const DitConfig& cfg,
+                                     int resident_layers,
+                                     DeferredDenseLoraMap* deferred_dense) {
     if (resident_layers < 0 || resident_layers > cfg.num_layers) {
         throw std::runtime_error("Krea 2 resident DiT layer count out of range");
+    }
+    std::vector<std::vector<std::string>> per_layer;
+    if (deferred_dense && !deferred_dense->empty()) {
+        per_layer.resize(static_cast<size_t>(cfg.num_layers));
+        for (const auto& [prefix, entries] : *deferred_dense) {
+            const auto layer = parse_block_layer_index(prefix);
+            if (!layer.has_value() || *layer < 0 || *layer >= cfg.num_layers) {
+                throw std::runtime_error("Krea 2 deferred dense LoRA prefix out of block range: " + prefix);
+            }
+            const std::string wkey = prefix + ".weight";
+            if (!w.has(wkey)) {
+                throw std::runtime_error("Krea 2 deferred dense LoRA target missing from weights: " + wkey);
+            }
+            if (!entries.empty()) per_layer[static_cast<size_t>(*layer)].push_back(prefix);
+        }
+        for (auto& prefixes : per_layer) std::sort(prefixes.begin(), prefixes.end());
+        for (int i = 0; i < resident_layers; ++i) {
+            const auto& prefixes = per_layer[static_cast<size_t>(i)];
+            if (prefixes.empty()) continue;
+            for (const auto& prefix : prefixes) {
+                const std::string wkey = prefix + ".weight";
+                auto it = deferred_dense->find(prefix);
+                w.tensors.insert_or_assign(wkey, apply_dense_lora_chain(w.get(wkey), it->second));
+                deferred_dense->erase(it);
+            }
+            vf::sync_current_thread_streams();
+            mx::clear_cache();
+        }
     }
     DitLayerStream stream;
     stream.resident_layers = resident_layers;
@@ -4082,7 +4200,28 @@ DitLayerStream split_streamed_layers(Weights& w, const DitConfig& cfg, int resid
                 ++it;
             }
         }
+        if (per_layer.empty() || per_layer[static_cast<size_t>(i)].empty()) continue;
+        bool merged_any = false;
+        for (const auto& stem : per_layer[static_cast<size_t>(i)]) {
+            const std::string wkey = stem + ".weight";
+            auto it = deferred_dense->find(stem);
+            if (w.has(wkey)) {
+                w.tensors.insert_or_assign(wkey, apply_dense_lora_chain(w.get(wkey), it->second));
+                merged_any = true;
+            } else {
+                if (stream.block_dense_loras.empty()) {
+                    stream.block_dense_loras.resize(static_cast<size_t>(cfg.num_layers));
+                }
+                stream.block_dense_loras[static_cast<size_t>(i)].emplace(stem, std::move(it->second));
+            }
+            deferred_dense->erase(it);
+        }
+        if (merged_any) {
+            vf::sync_current_thread_streams();
+            mx::clear_cache();
+        }
     }
+    if (deferred_dense) deferred_dense->clear();
     return stream;
 }
 
@@ -4473,8 +4612,10 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     count_quantized_dit_layers(*run->dit_weights, run->dcfg.num_layers);
 
                 run->bypasses.clear();
+                DeferredDenseLoraMap deferred_dense_loras;
                 for (const auto& [lora, lora_scale] : run->loras) {
-                    apply_lora_file(*run->dit_weights, lora.check(), lora_scale, &run->bypasses);
+                    apply_lora_file(*run->dit_weights, lora.check(), lora_scale,
+                                    &run->bypasses, &deferred_dense_loras);
                     lora.check();
                 }
 
@@ -4526,11 +4667,16 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 const int txt_rows = std::max(run->pos_txt->shape(0), run->neg_txt ? run->neg_txt->shape(0) : 0);
                 const int seq_rows = txt_rows + run->rope->cos.shape(0);
                 const int resident = resolve_resident_layers(
-                    *run->dit_weights, run->dcfg, dit_activation_bytes(seq_rows, run->dcfg));
+                    *run->dit_weights, run->dcfg, dit_activation_bytes(seq_rows, run->dcfg),
+                    &deferred_dense_loras, &run->bypasses);
                 run->receipt.resident_dit_layers = resident;
                 run->dit_stream.reset();
                 if (resident < run->dcfg.num_layers) {
-                    run->dit_stream.emplace(split_streamed_layers(*run->dit_weights, run->dcfg, resident));
+                    run->dit_stream.emplace(split_streamed_layers(
+                        *run->dit_weights, run->dcfg, resident, &deferred_dense_loras));
+                } else if (!deferred_dense_loras.empty()) {
+                    (void)split_streamed_layers(
+                        *run->dit_weights, run->dcfg, resident, &deferred_dense_loras);
                 }
                 hoist_resident_mod_norm_for_run(*run->dit_weights, run->dcfg, resident);
                 if (vf::image_proj::finalize_nvfp4_weights(*run->dit_weights) > 0) {

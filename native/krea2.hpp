@@ -57,6 +57,7 @@ struct DitConfig {
 vf::image_text::Qwen3TextConfig krea2_qwen3vl_config(const std::filesystem::path& text_encoder_path = {});
 
 using LoraBypassMap = std::unordered_map<std::string, std::vector<vf::image_proj::LoraBypass>>;
+using DeferredDenseLoraMap = LoraBypassMap;
 
 struct Rope3DTable {
     int half_dim = 0;
@@ -87,17 +88,19 @@ void normalize_krea2_tensors(const std::unordered_map<std::string, Array>& raw_t
 Weights load_krea2_dit_weights(const std::filesystem::path& path, DitConfig& cfg);
 
 // Applies a LoRA safetensors tensor map (Diffusers, Turbo with diff_b, or Style Ref).
-// Dense layers are merged statically in FP32 while int8_convrot layers receive an
-// unrotated LoraBypass entry in bypass_out.
+// Dense layers are merged statically in FP32 unless deferred_dense_out defers
+// unevaluated block weights, while quantized layers receive a LoraBypass entry.
 void apply_lora_tensors(Weights& weights,
                         const std::unordered_map<std::string, Array>& lora_tensors,
                         float scale,
-                        LoraBypassMap* bypass_out = nullptr);
+                        LoraBypassMap* bypass_out = nullptr,
+                        DeferredDenseLoraMap* deferred_dense_out = nullptr);
 
 void apply_lora_file(Weights& weights,
                      const std::filesystem::path& path,
                      float scale,
-                     LoraBypassMap* bypass_out = nullptr);
+                     LoraBypassMap* bypass_out = nullptr,
+                     DeferredDenseLoraMap* deferred_dense_out = nullptr);
 
 // Zero-centered FP32 RMSNorm: (x_f32 / rms) * (1 + w_f32), cast back to x.dtype().
 Array zero_center_rms_norm(const Array& x, const Array& weight, float eps = 1e-5f);
@@ -177,6 +180,7 @@ void unload_timestep_mlp(Weights& w, LoraBypassMap* loras = nullptr);
 struct DitLayerStream {
     int resident_layers = 0;
     std::vector<std::vector<std::pair<std::string, Array>>> sources; // per block
+    std::vector<DeferredDenseLoraMap> block_dense_loras;             // per block
 };
 
 // Live activation bytes of one DiT block over seq_rows joint tokens.
@@ -193,10 +197,16 @@ size_t krea2_resident_budget_bytes(size_t working_set);
 int dit_resident_layers(const Weights& w,
                         const DitConfig& cfg,
                         size_t activation_bytes,
-                        size_t budget_bytes);
+                        size_t budget_bytes,
+                        const DeferredDenseLoraMap* deferred_dense = nullptr,
+                        const LoraBypassMap* bypass_loras = nullptr);
 
-// Moves the unevaluated block weights of blocks >= resident_layers from w into the stream.
-DitLayerStream split_streamed_layers(Weights& w, const DitConfig& cfg, int resident_layers);
+// Moves the unevaluated block weights of blocks >= resident_layers from w into the stream,
+// merging resident deferred dense LoRAs layer by layer and attaching streamed ones.
+DitLayerStream split_streamed_layers(Weights& w,
+                                     const DitConfig& cfg,
+                                     int resident_layers,
+                                     DeferredDenseLoraMap* deferred_dense = nullptr);
 
 // Runs the DiT for one condition with a precomputed TimestepMod, reading blocks
 // >= stream->resident_layers from the stream when it is set.
