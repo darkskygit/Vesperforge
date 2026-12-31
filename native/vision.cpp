@@ -1,5 +1,6 @@
 #include "vision.h"
 #include "metal_kernel.hpp"
+#include "pinned_fd_reader.hpp"
 #include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
@@ -927,7 +928,8 @@ Weights load_prefixed_shards(const char* const* shards, size_t count, const char
         if (!shards[i] || shards[i][0] == '\0') {
             throw std::invalid_argument("Vision loader received an empty shard path");
         }
-        auto [tensors, metadata] = mx::load_safetensors(shards[i]);
+        auto [tensors, metadata] =
+            vf::load_safetensors_nocache(std::filesystem::path(shards[i]), "Vision shard");
         for (auto& [name, value] : tensors) {
             if (name.starts_with("linear_proj.")) {
                 projector_weights.emplace(name, std::move(value));
@@ -1074,10 +1076,17 @@ struct GlmVision final : VfVision {
     uint64_t total_weight_bytes = 0;
 
     explicit GlmVision(Weights parameters) : weights(std::move(parameters)) {
+        std::vector<mx::array> eval_list;
+        eval_list.reserve(weights.size());
         for (const auto& [name, tensor] : weights) {
             (void)name;
             total_weight_bytes += static_cast<uint64_t>(tensor.nbytes());
+            eval_list.push_back(tensor);
         }
+        if (!eval_list.empty()) {
+            mx::eval(eval_list);
+        }
+        mx::clear_cache();
     }
 
     uint64_t weight_bytes() const override {
@@ -1908,7 +1917,10 @@ VfVision* vf_vision_load_shards(
                                      " does not match the checkpoint projector width " +
                                      std::to_string(actual));
         }
-        return new QwenVision(weights, merge_in_prefix, merge_out_prefix, projector_hidden, actual);
+        auto* vision = new QwenVision(weights, merge_in_prefix, merge_out_prefix, projector_hidden, actual);
+        weights.clear();
+        mx::clear_cache();
+        return vision;
     } catch (const std::exception& failure) {
         set_error(error, error_capacity, failure);
         return nullptr;
@@ -1922,10 +1934,17 @@ VfVision* vf_vision_load(const char* shard, uint32_t output_width, char* error, 
 VfVision* vf_glm_vision_load(const char* const* shards, size_t count, char* error, size_t capacity) {
     try {
         vf::track_default_gpu_stream();
+        if (!shards || count == 0) {
+            throw std::invalid_argument("GLM vision loader received no checkpoint shards");
+        }
         Weights weights;
         constexpr std::string_view prefix = "model.visual.";
         for (size_t i = 0; i < count; ++i) {
-            auto [tensors, metadata] = mx::load_safetensors(shards[i], mx::Device::cpu);
+            if (!shards[i] || shards[i][0] == '\0') {
+                throw std::invalid_argument("GLM vision loader received an empty shard path");
+            }
+            auto [tensors, metadata] =
+                vf::load_safetensors_nocache(std::filesystem::path(shards[i]), "GLM vision shard");
             for (auto& [name, value] : tensors) {
                 if (name.starts_with(prefix)) {
                     weights.emplace(name.substr(prefix.size()), std::move(value));
@@ -1970,9 +1989,12 @@ VfVision* vf_inkling2_vision_load(
         if (output_width != 0 && static_cast<int>(output_width) != actual) {
             throw std::runtime_error("Inkling-2 vision output width mismatch");
         }
-        return new Inkling2Vision(
+        auto* vision = new Inkling2Vision(
             weights, static_cast<int>(num_hidden_layers), actual, layer_norm_eps, rope_theta,
             projector_bias);
+        weights.clear();
+        mx::clear_cache();
+        return vision;
     } catch (const std::exception& failure) {
         set_error(error, error_capacity, failure);
         return nullptr;
@@ -1995,7 +2017,8 @@ VfVision* vf_deepseek41_vision_load(
             if (!shards[i] || shards[i][0] == '\0') {
                 throw std::invalid_argument("DeepSeek-V4.1 vision loader received an empty shard path");
             }
-            auto [tensors, metadata] = mx::load_safetensors(shards[i], mx::Device::cpu);
+            auto [tensors, metadata] =
+                vf::load_safetensors_nocache(std::filesystem::path(shards[i]), "DeepSeek vision shard");
             for (auto& [name, value] : tensors) {
                 if (name.starts_with("vision.") || name.starts_with("aligner.") ||
                     name == "image_start" || name == "image_newline" || name == "image_end") {
@@ -2018,7 +2041,10 @@ VfVision* vf_deepseek41_vision_load(
         if (output_width != 0 && static_cast<int>(output_width) != actual) {
             throw std::runtime_error("DeepSeek-V4.1 vision output width mismatch");
         }
-        return new DeepSeekV41Vision(weights, static_cast<int>(num_hidden_layers), actual);
+        auto* vision = new DeepSeekV41Vision(weights, static_cast<int>(num_hidden_layers), actual);
+        weights.clear();
+        mx::clear_cache();
+        return vision;
     } catch (const std::exception& failure) {
         set_error(error, error_capacity, failure);
         return nullptr;

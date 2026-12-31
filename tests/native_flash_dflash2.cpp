@@ -14,12 +14,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
+#include <sys/stat.h>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -1458,6 +1462,229 @@ void test_qwen4_e2e_verify_and_bit_exact_parity(vf::Model& model,
     mx::synchronize();
     mx::clear_cache();
     std::cout << "[PASS] test_qwen4_e2e_verify_and_bit_exact_parity\n";
+}
+
+std::pair<dev_t, ino_t> stat_inode(const std::filesystem::path& p) {
+    struct stat st {};
+    CHECK(::stat(p.c_str(), &st) == 0, "stat failed for %s", p.c_str());
+    return {st.st_dev, st.st_ino};
+}
+
+size_t count_open_fds_for_inode(dev_t dev, ino_t ino) {
+#ifdef __APPLE__
+    constexpr const char* kFdDir = "/dev/fd";
+#else
+    constexpr const char* kFdDir = "/proc/self/fd";
+#endif
+    DIR* raw_dir = ::opendir(kFdDir);
+    CHECK(raw_dir != nullptr, "opendir failed for %s", kFdDir);
+    std::unique_ptr<DIR, decltype(&::closedir)> dir(raw_dir, &::closedir);
+    const int self_fd = ::dirfd(dir.get());
+    size_t count = 0;
+    while (struct dirent* ent = ::readdir(dir.get())) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(ent->d_name, &end, 10);
+        if (!end || *end != '\0' || parsed < 0) {
+            continue;
+        }
+        const int fd = static_cast<int>(parsed);
+        if (fd == self_fd) {
+            continue;
+        }
+        struct stat st {};
+        if (::fstat(fd, &st) == 0 && st.st_dev == dev && st.st_ino == ino) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void check_linear_proj_bit_exact(const vf::dflash2::LinearProj& a, const vf::dflash2::LinearProj& b,
+                                 const char* label) {
+    CHECK(a.bits == b.bits && a.group_size == b.group_size &&
+              a.in_dim == b.in_dim && a.out_dim == b.out_dim,
+          "DFlash2 LinearProj metadata mismatch for %s", label);
+    CHECK(mismatches(a.weight, b.weight) == 0, "DFlash2 weight 0-ULP mismatch for %s", label);
+    if (a.bits != 16) {
+        CHECK(mismatches(a.scales, b.scales) == 0, "DFlash2 scales 0-ULP mismatch for %s", label);
+        CHECK(mismatches(a.biases, b.biases) == 0, "DFlash2 biases 0-ULP mismatch for %s", label);
+    }
+}
+
+void check_dflash2_weights_bit_exact(const vf::dflash2::DFlash2Weights& a,
+                                     const vf::dflash2::DFlash2Weights& b) {
+    check_linear_proj_bit_exact(a.fc, b.fc, "fc");
+    CHECK(mismatches(a.hidden_norm, b.hidden_norm) == 0, "hidden_norm 0-ULP mismatch");
+    CHECK(mismatches(a.norm, b.norm) == 0, "norm 0-ULP mismatch");
+    CHECK(mismatches(a.selector_hidden_proj, b.selector_hidden_proj) == 0,
+          "selector_hidden_proj 0-ULP mismatch");
+    CHECK(mismatches(a.predecessor_codebook, b.predecessor_codebook) == 0,
+          "predecessor_codebook 0-ULP mismatch");
+    CHECK(mismatches(a.successor_codebook, b.successor_codebook) == 0,
+          "successor_codebook 0-ULP mismatch");
+    CHECK(a.layers.size() == b.layers.size(), "DFlash2 layer count mismatch");
+    for (size_t i = 0; i < a.layers.size(); ++i) {
+        const auto& la = a.layers[i];
+        const auto& lb = b.layers[i];
+        CHECK(mismatches(la.input_layernorm, lb.input_layernorm) == 0, "layer %zu input_layernorm mismatch", i);
+        CHECK(mismatches(la.attn_conv_base, lb.attn_conv_base) == 0, "layer %zu attn_conv_base mismatch", i);
+        CHECK(mismatches(la.attn_conv_kproj, lb.attn_conv_kproj) == 0, "layer %zu attn_conv_kproj mismatch", i);
+        check_linear_proj_bit_exact(la.q_proj, lb.q_proj, "q_proj");
+        check_linear_proj_bit_exact(la.k_proj, lb.k_proj, "k_proj");
+        check_linear_proj_bit_exact(la.v_proj, lb.v_proj, "v_proj");
+        check_linear_proj_bit_exact(la.o_proj, lb.o_proj, "o_proj");
+        CHECK(mismatches(la.q_norm, lb.q_norm) == 0, "layer %zu q_norm mismatch", i);
+        CHECK(mismatches(la.k_norm, lb.k_norm) == 0, "layer %zu k_norm mismatch", i);
+        CHECK(mismatches(la.post_attention_layernorm, lb.post_attention_layernorm) == 0,
+              "layer %zu post_attention_layernorm mismatch", i);
+        CHECK(mismatches(la.mlp_conv_base, lb.mlp_conv_base) == 0, "layer %zu mlp_conv_base mismatch", i);
+        CHECK(mismatches(la.mlp_conv_kproj, lb.mlp_conv_kproj) == 0, "layer %zu mlp_conv_kproj mismatch", i);
+        check_linear_proj_bit_exact(la.gate_proj, lb.gate_proj, "gate_proj");
+        check_linear_proj_bit_exact(la.up_proj, lb.up_proj, "up_proj");
+        check_linear_proj_bit_exact(la.down_proj, lb.down_proj, "down_proj");
+    }
+}
+
+void test_dflash2_nocache_load_and_guards(void* model_handle) {
+    auto& shared_model = *static_cast<vf::Model*>(model_handle);
+    const auto cfg = make_synthetic_dflash2_config(
+        qwen4_geo.hidden, 2, 8, 2048, vf::vocabulary, {0, 1, 2});
+    const auto tensors = make_synthetic_dflash2_tensors(cfg, 9600);
+
+    std::string dir_tmpl = (std::filesystem::temp_directory_path() / "vf-dflash2-nocache-XXXXXX").string();
+    std::vector<char> dir_buf(dir_tmpl.begin(), dir_tmpl.end());
+    dir_buf.push_back('\0');
+    CHECK(mkdtemp(dir_buf.data()) != nullptr, "mkdtemp failed");
+    const std::filesystem::path work_dir(dir_buf.data());
+    const auto [work_dev, work_ino] = stat_inode(work_dir);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{work_dir};
+
+    auto call_load = [&](const char* path, vf::dflash2::DraftQuant quant, uint64_t* out_bytes,
+                         char* err, size_t err_cap) {
+        return vf_text_model_load_dflash2(
+            model_handle, path,
+            cfg.num_hidden_layers, cfg.block_size, cfg.hidden_size, cfg.intermediate_size,
+            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+            cfg.sliding_window, cfg.conv_kernel_size, cfg.conv_group_size,
+            cfg.selector_rank, cfg.selector_top_k, cfg.vocab_size, cfg.valid_vocab_size,
+            cfg.mask_token_id, cfg.max_position_embeddings, cfg.rope_theta, cfg.rms_norm_eps,
+            cfg.final_logit_softcapping, cfg.is_causal,
+            cfg.target_layer_ids.data(), cfg.target_layer_ids.size(),
+            static_cast<uint8_t>(cfg.tap_adapter), static_cast<uint8_t>(quant),
+            out_bytes, err, err_cap);
+    };
+
+    char err[512]{};
+
+    // Fail-closed checks: nullptr, empty string, directory, missing file.
+    uint64_t ignored_bytes = 0;
+    CHECK(call_load(nullptr, DraftQuant::Q4, &ignored_bytes, err, sizeof(err)) != 0,
+          "nullptr safetensors path must fail");
+    CHECK(call_load("", DraftQuant::Q4, &ignored_bytes, err, sizeof(err)) != 0,
+          "empty safetensors path must fail");
+    const std::string dir_str = work_dir.string();
+    CHECK(call_load(dir_str.c_str(), DraftQuant::Q4, &ignored_bytes, err, sizeof(err)) != 0 &&
+              std::string(err).find("not a regular file") != std::string::npos,
+          "directory path must fail with 'not a regular file', got: %s", err);
+    CHECK(count_open_fds_for_inode(work_dev, work_ino) == 0,
+          "FD leak after directory rejection in dflash2");
+    const std::string missing_str = (work_dir / "missing.safetensors").string();
+    CHECK(call_load(missing_str.c_str(), DraftQuant::Q4, &ignored_bytes, err, sizeof(err)) != 0 &&
+              std::string(err).find(std::strerror(ENOENT)) != std::string::npos,
+          "missing file must fail with strerror(ENOENT), got: %s", err);
+
+    // Direct tensor-by-tensor 0-ULP comparison between load_safetensors_nocache and mx::load_safetensors.
+    {
+        const auto raw_path = work_dir / "dflash2_raw_parity.safetensors";
+        mx::save_safetensors(raw_path.string(), tensors);
+        const auto [raw_dev, raw_ino] = stat_inode(raw_path);
+        auto [stock_tensors, stock_meta] = mx::load_safetensors(raw_path.string());
+        (void)stock_meta;
+        {
+            auto [nocache_tensors, nocache_meta] =
+                vf::load_safetensors_nocache(raw_path, "DFlash2 raw parity");
+            (void)nocache_meta;
+            CHECK(nocache_tensors.size() == stock_tensors.size(),
+                  "raw nocache tensor count mismatch");
+            for (const auto& [name, stock_arr] : stock_tensors) {
+                auto it = nocache_tensors.find(name);
+                CHECK(it != nocache_tensors.end(), "missing tensor %s in nocache load", name.c_str());
+                CHECK(mismatches(it->second, stock_arr) == 0,
+                      "raw nocache tensor 0-ULP mismatch for %s", name.c_str());
+            }
+        }
+        CHECK(count_open_fds_for_inode(raw_dev, raw_ino) == 0,
+              "FD leak after raw dflash2 load_safetensors_nocache");
+        std::filesystem::remove(raw_path);
+    }
+
+    // 0-ULP weight + draft parity across Bf16, Q4, Q8 for both direct file and symlink + unlink-after-load proof.
+    const int prompt_len = 6;
+    const auto prompt = make_prompt(prompt_len, 7801);
+    const auto pos = positions(0, prompt_len);
+    const std::array<DraftQuant, 3> quants{DraftQuant::Bf16, DraftQuant::Q4, DraftQuant::Q8};
+    for (size_t qi = 0; qi < quants.size(); ++qi) {
+        const auto quant = quants[qi];
+        auto ref_tensors = tensors;
+        auto ref_model = std::make_shared<const DFlash2Model>(
+            DFlash2Model::load(cfg, std::move(ref_tensors), quant));
+        vf::Session ref_sess(shared_model, 128);
+        ref_sess.attach_flash_dflash2(ref_model);
+        uint32_t ref_seed = 0;
+        vf::forward(ref_sess, prompt, pos.data(), {}, {}, vf::vocabulary, &ref_seed, false);
+        CHECK(vf::propose_flash_dflash2(ref_sess, ref_seed, prompt_len), "ref propose failed");
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const auto file_path = work_dir / ("dflash2_q" + std::to_string(qi) + "_" + std::to_string(mode) + ".safetensors");
+            const auto link_path = work_dir / ("dflash2_q" + std::to_string(qi) + "_" + std::to_string(mode) + "_link.safetensors");
+            mx::save_safetensors(file_path.string(), tensors);
+            const auto [file_dev, file_ino] = stat_inode(file_path);
+            std::filesystem::path load_path = file_path;
+            if (mode == 1) {
+                std::filesystem::create_symlink(file_path.filename(), link_path);
+                load_path = link_path;
+            }
+            uint64_t resident_bytes = 0;
+            CHECK(call_load(load_path.c_str(), quant, &resident_bytes, err, sizeof(err)) == 0,
+                  "vf_text_model_load_dflash2 failed (q=%zu mode=%d): %s", qi, mode, err);
+            CHECK(resident_bytes == static_cast<uint64_t>(ref_model->weights.resident_bytes()),
+                  "dflash2 resident_bytes mismatch");
+            CHECK(count_open_fds_for_inode(file_dev, file_ino) == 0,
+                  "FD leak after vf_text_model_load_dflash2");
+
+            // Unlink temp files immediately after load before any tensor eval or forward pass.
+            std::error_code ec;
+            if (mode == 1) {
+                std::filesystem::remove(link_path, ec);
+            }
+            CHECK(std::filesystem::remove(file_path), "failed to unlink dflash2 temp safetensors");
+
+            check_dflash2_weights_bit_exact(shared_model.dflash2_model->weights, ref_model->weights);
+
+            vf::Session subj_sess(shared_model, 128);
+            subj_sess.attach_flash_dflash2(shared_model.dflash2_model);
+            uint32_t subj_seed = 0;
+            vf::forward(subj_sess, prompt, pos.data(), {}, {}, vf::vocabulary, &subj_seed, false);
+            CHECK(subj_seed == ref_seed, "prefill seed mismatch after unlink");
+            CHECK(vf::propose_flash_dflash2(subj_sess, subj_seed, prompt_len),
+                  "draft propose after unlink failed");
+            CHECK(subj_sess.flash_dflash2->pending_draft == ref_sess.flash_dflash2->pending_draft,
+                  "0-ULP draft parity mismatch (q=%zu mode=%d)", qi, mode);
+            shared_model.dflash2_model.reset();
+            mx::synchronize();
+            mx::clear_cache();
+        }
+    }
+    std::cout << "[PASS] test_dflash2_nocache_load_and_guards\n";
 }
 
 void test_dflash2_c_ffi_smoke(void* model_handle) {
@@ -3050,6 +3277,7 @@ int main() {
         test_qwen4_dflash2_history_copy(shared_model, dflash_model);
         test_flash_dflash2_batch_driver_offset4_nan_and_rollback(shared_model, dflash_model);
         test_flash_dflash2_lanes_e2e_parity_w1_to_w4(shared_model, dflash_model);
+        test_dflash2_nocache_load_and_guards(handle);
         test_dflash2_c_ffi_smoke(handle);
 
         dflash_model.reset();

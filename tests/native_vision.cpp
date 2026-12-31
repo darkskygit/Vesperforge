@@ -26,17 +26,23 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <tuple>
 #include <type_traits>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -1588,13 +1594,26 @@ void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
 
     test_inkling_block_peak(weights, layers, ln_eps);
 
-    const std::string shard_path = (work / "inkling2_vis.safetensors").string();
-    mx::save_safetensors(shard_path, weights, {{"format", "mlx"}});
+    std::unordered_map<std::string, mx::array> s1;
+    std::unordered_map<std::string, mx::array> s2;
+    size_t idx = 0;
+    for (const auto& [k, v] : weights) {
+        if (idx % 2 == 0) {
+            s1.emplace(k, v);
+        } else {
+            s2.emplace(k, v);
+        }
+        ++idx;
+    }
+    const std::string shard1 = (work / "inkling2_vis_1.safetensors").string();
+    const std::string shard2 = (work / "inkling2_vis_2.safetensors").string();
+    mx::save_safetensors(shard1, s1, {{"format", "mlx"}});
+    mx::save_safetensors(shard2, s2, {{"format", "mlx"}});
 
     char err[256]{};
-    const char* shards[1] = {shard_path.c_str()};
+    const char* shards[2] = {shard1.c_str(), shard2.c_str()};
     VfVision* vision = vf_inkling2_vision_load(
-        shards, 1, layers, out_width, ln_eps, rope_theta, false, err, sizeof(err));
+        shards, 2, layers, out_width, ln_eps, rope_theta, false, err, sizeof(err));
     require(vision != nullptr, std::string("vf_inkling2_vision_load failed: ") + err);
     require(vf_vision_weight_bytes(vision) == expected_bytes,
             "Inkling2Vision weight_bytes mismatch");
@@ -1778,7 +1797,8 @@ void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
     }
 
     vf_vision_free(vision);
-    std::filesystem::remove(shard_path);
+    std::filesystem::remove(shard1);
+    std::filesystem::remove(shard2);
 
     std::printf(
         "{\"case\":\"inkling2_vision\",\"non_square_2x3_zero_ulp\":true,"
@@ -2487,6 +2507,351 @@ void test_fused_vision_attention_prep_0_ulp_and_guards() {
     std::printf("{\"case\":\"fused_vision_attention_prep\",\"zero_ulp\":true,\"pass\":true}\n");
 }
 
+std::pair<dev_t, ino_t> stat_inode(const std::filesystem::path& p) {
+    struct stat st {};
+    require(::stat(p.c_str(), &st) == 0, "stat failed for " + p.string());
+    return {st.st_dev, st.st_ino};
+}
+
+size_t count_open_fds_for_inode(dev_t dev, ino_t ino) {
+#ifdef __APPLE__
+    constexpr const char* kFdDir = "/dev/fd";
+#else
+    constexpr const char* kFdDir = "/proc/self/fd";
+#endif
+    DIR* raw_dir = ::opendir(kFdDir);
+    require(raw_dir != nullptr, std::string("opendir failed for ") + kFdDir);
+    std::unique_ptr<DIR, decltype(&::closedir)> dir(raw_dir, &::closedir);
+    const int self_fd = ::dirfd(dir.get());
+    size_t count = 0;
+    while (struct dirent* ent = ::readdir(dir.get())) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(ent->d_name, &end, 10);
+        if (!end || *end != '\0' || parsed < 0) {
+            continue;
+        }
+        const int fd = static_cast<int>(parsed);
+        if (fd == self_fd) {
+            continue;
+        }
+        struct stat st {};
+        if (::fstat(fd, &st) == 0 && st.st_dev == dev && st.st_ino == ino) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void test_pinned_fd_reader_and_nocache_boundaries(const std::filesystem::path& work) {
+    const auto valid_path = work / "nocache_valid.safetensors";
+    const auto symlink_path = work / "nocache_symlink.safetensors";
+    const auto missing_path = work / "nocache_missing.safetensors";
+    const auto corrupt_path = work / "nocache_corrupt.safetensors";
+    const auto unreadable_path = work / "nocache_unreadable.safetensors";
+    const auto fifo_path = work / "nocache_fifo.pipe";
+
+    std::unordered_map<std::string, mx::array> orig;
+    orig.emplace("a_bf16", synth_bf16({37, 19}, 0.5f, 3001));
+    orig.emplace("b_big", synth_bf16({256, 256}, 0.25f, 3002));
+    {
+        auto f32 = mx::random::normal({129, 17}, mx::float32, 0.0f, 1.0f, mx::random::key(3003));
+        mx::eval(f32);
+        orig.emplace("c_f32", std::move(f32));
+    }
+    mx::save_safetensors(valid_path.string(), orig, {{"format", "mlx"}});
+    const auto [valid_dev, valid_ino] = stat_inode(valid_path);
+    const auto [work_dev, work_ino] = stat_inode(work);
+    std::error_code ec;
+    std::filesystem::remove(symlink_path, ec);
+    std::filesystem::create_symlink(valid_path.filename(), symlink_path);
+
+    auto [ref_tensors, ref_meta] = mx::load_safetensors(valid_path.string());
+    (void)ref_meta;
+    for (auto& [k, v] : ref_tensors) {
+        mx::eval(v);
+    }
+
+    // 1. Single valid file 0-ULP parity and zero retained inode FDs.
+    {
+        auto [got, meta] = vf::load_safetensors_nocache(valid_path, "test shard");
+        (void)meta;
+        require(got.size() == ref_tensors.size(), "nocache valid tensor count mismatch");
+        for (auto& [k, v] : got) {
+            mx::eval(v);
+            require(vision_memcmp_eq(v, ref_tensors.at(k)), "nocache valid 0-ULP mismatch: " + k);
+        }
+    }
+    require(count_open_fds_for_inode(valid_dev, valid_ino) == 0,
+            "FD leak after valid load_safetensors_nocache");
+
+    // 2. Symlink to regular file 0-ULP parity and zero retained inode FDs.
+    {
+        auto [got, meta] = vf::load_safetensors_nocache(symlink_path, "test symlink");
+        (void)meta;
+        require(got.size() == ref_tensors.size(), "nocache symlink tensor count mismatch");
+        for (auto& [k, v] : got) {
+            mx::eval(v);
+            require(vision_memcmp_eq(v, ref_tensors.at(k)), "nocache symlink 0-ULP mismatch: " + k);
+        }
+    }
+    require(count_open_fds_for_inode(valid_dev, valid_ino) == 0,
+            "FD leak after symlink load_safetensors_nocache");
+
+    // 3. Empty path rejection.
+    {
+        bool threw = false;
+        try {
+            (void)vf::load_safetensors_nocache(std::filesystem::path(), "test empty");
+        } catch (const std::invalid_argument& ex) {
+            threw = std::string(ex.what()).find("empty") != std::string::npos;
+        }
+        require(threw, "empty path must throw std::invalid_argument");
+    }
+
+    // 4. Directory path rejected with "not a regular file" and zero retained inode FDs.
+    {
+        bool threw = false;
+        try {
+            (void)vf::load_safetensors_nocache(work, "test dir");
+        } catch (const std::runtime_error& ex) {
+            threw = std::string(ex.what()).find("not a regular file") != std::string::npos;
+        }
+        require(threw, "directory path must be rejected with 'not a regular file'");
+        require(count_open_fds_for_inode(work_dev, work_ino) == 0,
+                "FD leak after directory rejection");
+    }
+
+    // 4b. Writerless FIFO rejected immediately without blocking and zero retained inode FDs.
+    {
+        std::filesystem::remove(fifo_path, ec);
+        require(::mkfifo(fifo_path.c_str(), 0600) == 0, "mkfifo failed");
+        const auto [fifo_dev, fifo_ino] = stat_inode(fifo_path);
+        bool threw = false;
+        try {
+            (void)vf::load_safetensors_nocache(fifo_path, "test fifo");
+        } catch (const std::runtime_error& ex) {
+            threw = std::string(ex.what()).find("not a regular file") != std::string::npos;
+        }
+        require(threw, "writerless FIFO must be rejected immediately with 'not a regular file'");
+        require(count_open_fds_for_inode(fifo_dev, fifo_ino) == 0,
+                "FD leak after FIFO rejection");
+        std::filesystem::remove(fifo_path, ec);
+    }
+
+    // 5. Missing file (ENOENT) includes strerror(ENOENT).
+    {
+        std::filesystem::remove(missing_path, ec);
+        bool threw = false;
+        try {
+            (void)vf::load_safetensors_nocache(missing_path, "test missing");
+        } catch (const std::runtime_error& ex) {
+            threw = std::string(ex.what()).find(std::strerror(ENOENT)) != std::string::npos;
+        }
+        require(threw, "missing path error must include strerror(ENOENT)");
+    }
+
+    // 6. Truncated/corrupt safetensors rejected cleanly with zero retained inode FDs.
+    {
+        {
+            std::ofstream ofs(corrupt_path, std::ios::binary | std::ios::trunc);
+            const char junk[16] = {0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                   '{',  '"',  'x',  '"',  ':',  '1',  '}',  ' '};
+            ofs.write(junk, sizeof(junk));
+        }
+        const auto [corrupt_dev, corrupt_ino] = stat_inode(corrupt_path);
+        bool threw = false;
+        try {
+            auto [got, meta] = vf::load_safetensors_nocache(corrupt_path, "test corrupt");
+            (void)meta;
+            for (auto& [k, v] : got) {
+                (void)k;
+                mx::eval(v);
+            }
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        require(threw, "corrupt safetensors must throw");
+        require(count_open_fds_for_inode(corrupt_dev, corrupt_ino) == 0,
+                "FD leak after corrupt safetensors rejection");
+        std::filesystem::remove(corrupt_path, ec);
+    }
+
+    // 7. Unreadable file (chmod 000 -> EACCES) includes strerror(EACCES) and zero retained inode FDs.
+    if (::geteuid() != 0) {
+        {
+            std::ofstream ofs(unreadable_path, std::ios::binary | std::ios::trunc);
+            ofs << "x";
+        }
+        const auto [unr_dev, unr_ino] = stat_inode(unreadable_path);
+        require(::chmod(unreadable_path.c_str(), 0) == 0, "chmod 000 failed");
+        bool threw = false;
+        try {
+            (void)vf::load_safetensors_nocache(unreadable_path, "test unreadable");
+        } catch (const std::runtime_error& ex) {
+            threw = std::string(ex.what()).find(std::strerror(EACCES)) != std::string::npos;
+        }
+        ::chmod(unreadable_path.c_str(), 0600);
+        std::filesystem::remove(unreadable_path, ec);
+        require(threw, "unreadable file error must include strerror(EACCES)");
+        require(count_open_fds_for_inode(unr_dev, unr_ino) == 0,
+                "FD leak after EACCES rejection");
+    }
+
+    std::filesystem::remove(symlink_path, ec);
+    std::filesystem::remove(valid_path, ec);
+    std::printf("{\"case\":\"pinned_fd_reader_nocache_boundaries\",\"pass\":true}\n");
+}
+
+void test_glm_vision_multishard_unlink_and_fail_closed(const std::filesystem::path& work) {
+    constexpr int hidden = GlmVision::kHidden;
+    constexpr int inter = 128;
+    constexpr int out_width = 256;
+    const std::string prefix = "model.visual.";
+
+    std::unordered_map<std::string, mx::array> s1;
+    std::unordered_map<std::string, mx::array> s2;
+    Weights ref_weights;
+    uint64_t expected_bytes = 0;
+    uint32_t seed = 4100;
+
+    auto add = [&](std::unordered_map<std::string, mx::array>& dst, const std::string& name,
+                   const mx::Shape& shape, float scale) {
+        auto t = synth_bf16(shape, scale, seed++);
+        expected_bytes += static_cast<uint64_t>(t.nbytes());
+        ref_weights.emplace(name, t);
+        dst.emplace(prefix + name, std::move(t));
+    };
+
+    add(s1, "patch_embed.proj.weight", {hidden, 3, 2, 14, 14}, 0.02f);
+    add(s1, "patch_embed.proj.bias", {hidden}, 0.01f);
+    for (int i = 0; i < 24; ++i) {
+        auto& dst = (i < 12) ? s1 : s2;
+        const std::string p = "blocks." + std::to_string(i);
+        add(dst, p + ".norm1.weight", {hidden}, 1.0f);
+        add(dst, p + ".norm2.weight", {hidden}, 1.0f);
+        add(dst, p + ".attn.qkv.weight", {hidden * 3, hidden}, 0.015f);
+        add(dst, p + ".attn.qkv.bias", {hidden * 3}, 0.01f);
+        add(dst, p + ".attn.q_norm.weight", {GlmVision::kHeadDim}, 1.0f);
+        add(dst, p + ".attn.k_norm.weight", {GlmVision::kHeadDim}, 1.0f);
+        add(dst, p + ".attn.proj.weight", {hidden, hidden}, 0.015f);
+        add(dst, p + ".attn.proj.bias", {hidden}, 0.01f);
+        add(dst, p + ".mlp.gate_proj.weight", {inter, hidden}, 0.015f);
+        add(dst, p + ".mlp.up_proj.weight", {inter, hidden}, 0.015f);
+        add(dst, p + ".mlp.down_proj.weight", {hidden, inter}, 0.015f);
+    }
+    add(s2, "post_layernorm.weight", {hidden}, 1.0f);
+    add(s2, "downsample.weight", {4096, hidden, 2, 2}, 0.01f);
+    add(s2, "downsample.bias", {4096}, 0.01f);
+    add(s2, "merger.proj.weight", {4096, 4096}, 0.01f);
+    add(s2, "merger.post_projection_norm.weight", {4096}, 1.0f);
+    add(s2, "merger.post_projection_norm.bias", {4096}, 0.01f);
+    add(s2, "merger.gate_proj.weight", {inter, 4096}, 0.01f);
+    add(s2, "merger.up_proj.weight", {inter, 4096}, 0.01f);
+    add(s2, "merger.down_proj.weight", {out_width, inter}, 0.01f);
+
+    const auto p1 = work / "glm_vis_1.safetensors";
+    const auto p2 = work / "glm_vis_2.safetensors";
+    mx::save_safetensors(p1.string(), s1, {{"format", "mlx"}});
+    mx::save_safetensors(p2.string(), s2, {{"format", "mlx"}});
+    const auto [p1_dev, p1_ino] = stat_inode(p1);
+    const auto [p2_dev, p2_ino] = stat_inode(p2);
+    const auto [work_dev, work_ino] = stat_inode(work);
+    s1.clear();
+    s2.clear();
+
+    char err[512]{};
+    const std::string p1s = p1.string();
+    const std::string p2s = p2.string();
+    const char* shards[2] = {p1s.c_str(), p2s.c_str()};
+    VfVision* vision = vf_glm_vision_load(shards, 2, err, sizeof(err));
+    require(vision != nullptr, std::string("vf_glm_vision_load failed: ") + err);
+    require(vf_vision_weight_bytes(vision) == expected_bytes, "GlmVision weight_bytes mismatch");
+    require(count_open_fds_for_inode(p1_dev, p1_ino) == 0 &&
+                count_open_fds_for_inode(p2_dev, p2_ino) == 0,
+            "GlmVision must eagerly eval weights and close shard FDs before load returns");
+
+    // Unlink both shard files immediately after load to prove zero lazy FD dependency.
+    require(std::filesystem::remove(p1), "failed to unlink glm shard 1");
+    require(std::filesystem::remove(p2), "failed to unlink glm shard 2");
+
+    constexpr uint32_t gh = 2;
+    constexpr uint32_t gw = 2;
+    constexpr uint32_t pe = 14;
+    constexpr size_t rows = gh * gw;
+    constexpr size_t patch_elems = 2 * pe * pe * 3;
+    std::vector<int32_t> py(rows), px(rows);
+    require(fill_patch_coordinates(gh, gw, py.data(), px.data(), rows), "GLM coords failed");
+    std::vector<float> pixels(rows * patch_elems);
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i] = std::sin(static_cast<float>(i) * 0.017f);
+    }
+
+    VfImageEmbedding* emb = vf_vision_encode_coords_thw(
+        vision, pixels.data(), pixels.size(), py.data(), px.data(), rows, 1, gh, gw, pe,
+        err, sizeof(err));
+    require(emb != nullptr, std::string("GlmVision encode after unlink failed: ") + err);
+    std::vector<float> actual((gh / 2) * (gw / 2) * out_width);
+    require(vf_vision_embedding_copy(emb, actual.data(), actual.size(), err, sizeof(err)),
+            std::string("GlmVision embedding copy failed: ") + err);
+    vf_vision_embedding_free(emb);
+    vf_vision_free(vision);
+
+    // Compare 0-ULP against in-memory GlmVision reference.
+    GlmVision ref_model(std::move(ref_weights));
+    PreparedImage prep{
+        mx::array(pixels.data(), {static_cast<int>(rows), 2, static_cast<int>(pe), static_cast<int>(pe), 3},
+                  mx::float32),
+        mx::array(py.data(), {static_cast<int>(rows)}, mx::int32),
+        mx::array(px.data(), {static_cast<int>(rows)}, mx::int32),
+        1, static_cast<int>(gh), static_cast<int>(gw),
+    };
+    auto ref_out = mx::contiguous(mx::astype(ref_model(prep), mx::float32));
+    mx::eval(ref_out);
+    require(ref_out.size() == actual.size(), "GlmVision output size mismatch");
+    require(std::memcmp(ref_out.data<float>(), actual.data(), actual.size() * sizeof(float)) == 0,
+            "GlmVision 0-ULP mismatch after shard unlink");
+
+    // Fail-closed parameter checks across all vision loaders.
+    const char* empty_shard[1] = {""};
+    const char* null_shard[1] = {nullptr};
+    const std::string dir_str = work.string();
+    const char* dir_shard[1] = {dir_str.c_str()};
+
+    require(vf_glm_vision_load(nullptr, 1, err, sizeof(err)) == nullptr, "GLM null shards must fail");
+    require(vf_glm_vision_load(shards, 0, err, sizeof(err)) == nullptr, "GLM count=0 must fail");
+    require(vf_glm_vision_load(empty_shard, 1, err, sizeof(err)) == nullptr, "GLM empty path must fail");
+    require(vf_glm_vision_load(null_shard, 1, err, sizeof(err)) == nullptr, "GLM null element must fail");
+    require(vf_glm_vision_load(dir_shard, 1, err, sizeof(err)) == nullptr, "GLM dir path must fail");
+
+    require(vf_vision_load_shards(nullptr, 1, nullptr, 0, err, sizeof(err)) == nullptr,
+            "Qwen null shards must fail");
+    require(vf_vision_load_shards(empty_shard, 1, nullptr, 0, err, sizeof(err)) == nullptr,
+            "Qwen empty path must fail");
+    require(vf_vision_load_shards(dir_shard, 1, nullptr, 0, err, sizeof(err)) == nullptr,
+            "Qwen dir path must fail");
+
+    require(vf_inkling2_vision_load(nullptr, 1, 2, 0, 1e-5f, 10000.0f, false, err, sizeof(err)) == nullptr,
+            "Inkling2 null shards must fail");
+    require(vf_inkling2_vision_load(empty_shard, 1, 2, 0, 1e-5f, 10000.0f, false, err, sizeof(err)) == nullptr,
+            "Inkling2 empty path must fail");
+    require(vf_inkling2_vision_load(dir_shard, 1, 2, 0, 1e-5f, 10000.0f, false, err, sizeof(err)) == nullptr,
+            "Inkling2 dir path must fail");
+
+    require(vf_deepseek41_vision_load(nullptr, 1, 2, 0, err, sizeof(err)) == nullptr,
+            "DS41 null shards must fail");
+    require(vf_deepseek41_vision_load(empty_shard, 1, 2, 0, err, sizeof(err)) == nullptr,
+            "DS41 empty path must fail");
+    require(vf_deepseek41_vision_load(dir_shard, 1, 2, 0, err, sizeof(err)) == nullptr,
+            "DS41 dir path must fail");
+
+    require(count_open_fds_for_inode(work_dev, work_ino) == 0,
+            "FD leak after vision fail-closed checks");
+    std::printf("{\"case\":\"glm_vision_multishard_unlink_and_fail_closed\",\"zero_ulp\":true,\"pass\":true}\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2497,6 +2862,7 @@ int main(int argc, char** argv) {
     try {
         require(mx::is_available(mx::Device::gpu), "native vision tests require a GPU");
         mx::set_default_device(mx::Device::gpu);
+        test_pinned_fd_reader_and_nocache_boundaries(std::filesystem::path(argv[1]));
         test_fused_vision_attention_prep_0_ulp_and_guards();
         reset_qwen_vision_qkv_rope_pad_hit_count();
         reset_glm_vision_qkv_norm_rope_hit_count();
@@ -2514,6 +2880,7 @@ int main(int argc, char** argv) {
         test_memory_decode_and_exif();
         test_checkerboard_rgba_decode();
         test_generalized_qwen_vision_and_grid_t_parity(std::filesystem::path(argv[1]));
+        test_glm_vision_multishard_unlink_and_fail_closed(std::filesystem::path(argv[1]));
         test_inkling2_vision_zero_ulp(std::filesystem::path(argv[1]));
         test_deepseek41_vision_zero_ulp(std::filesystem::path(argv[1]));
         require(qwen_vision_qkv_rope_pad_hit_count() > 0, "QwenVision production path hit");

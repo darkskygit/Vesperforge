@@ -9204,7 +9204,12 @@ int vf_dsv41_load_shard(void* handle, int fd, const char* path, const char* cons
             ? vf::mx::load_safetensors(
                   std::make_shared<vf::PinnedFdReader>(fd, path ? std::string(path) : std::string()),
                   vf::mx::Device::cpu)
-            : vf::mx::load_safetensors(path, vf::mx::Device::cpu);
+            : [&] {
+                  if (!path || path[0] == '\0') {
+                      throw std::invalid_argument("DeepSeek shard path is empty");
+                  }
+                  return vf::load_safetensors_nocache(std::filesystem::path(path), "DeepSeek shard");
+              }();
         std::vector<vf::Array> loaded;
         loaded.reserve(count);
         for (size_t i = 0; i < count; ++i) {
@@ -12727,9 +12732,11 @@ extern "C" int vf_text_model_load_dflash2(
             }
         }
 
-        auto [tensors, _meta] = vf::mx::load_safetensors(safetensors_path);
+        auto [tensors, _meta] =
+            vf::load_safetensors_nocache(std::filesystem::path(safetensors_path), "DFlash2 safetensors");
         auto dmodel = std::make_shared<const vf::dflash2::DFlash2Model>(
             vf::dflash2::DFlash2Model::load(cfg, std::move(tensors), static_cast<vf::dflash2::DraftQuant>(quant)));
+        vf::mx::clear_cache();
         if (model.dense_27b) {
             std::vector<vf::Qwen27DFlash2Driver::Layer> q27_layers;
             q27_layers.reserve(model.layers.size());

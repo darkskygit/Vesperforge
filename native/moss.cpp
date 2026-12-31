@@ -2,6 +2,7 @@
 #include "moss.hpp"
 #include "moss_cache.hpp"
 #include "moss_dit.hpp"
+#include "pinned_fd_reader.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -110,7 +111,11 @@ struct NativeMossRunHandle {
 };
 
 Weights load(const char* path) {
-    auto [tensors, metadata] = mx::load_safetensors(path);
+    if (!path || path[0] == '\0') {
+        throw std::invalid_argument("MOSS weights path is empty");
+    }
+    auto [tensors, metadata] =
+        vf::load_safetensors_nocache(std::filesystem::path(path), "MOSS weights");
     (void)metadata;
     Weights weights;
     for (auto& [name, tensor] : tensors) {

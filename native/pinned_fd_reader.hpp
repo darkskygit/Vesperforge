@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mlx/io.h>
 #include <mlx/io/load.h>
 
 #include <fcntl.h>
@@ -34,6 +35,11 @@ public:
             ::close(fd_);
             fd_ = -1;
             throw std::runtime_error("failed to stat shard descriptor for " + label_);
+        }
+        if (!S_ISREG(st.st_mode)) {
+            ::close(fd_);
+            fd_ = -1;
+            throw std::runtime_error(label_ + " is not a regular file");
         }
         size_ = static_cast<size_t>(st.st_size);
 #ifdef __APPLE__
@@ -247,15 +253,23 @@ private:
     int fd_ = -1;
     size_t size_ = 0;
     size_t pos_ = 0;
+#ifdef __APPLE__
     bool nocache_ = false;
+#endif
     std::string label_;
 };
 
 inline mlx::core::SafetensorsLoad load_safetensors_nocache(
     const std::filesystem::path& path, const char* context_label = "weight shard") {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const char* label = context_label ? context_label : "weight shard";
+    if (path.empty()) {
+        throw std::invalid_argument(std::string(label) + " path is empty");
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
-        throw std::runtime_error(std::string("Cannot open ") + context_label + ": " + path.string());
+        const int err = errno;
+        throw std::runtime_error(std::string("Cannot open ") + label + ": " + path.string() +
+                                 " (" + std::strerror(err) + ")");
     }
     std::shared_ptr<PinnedFdReader> reader;
     try {
