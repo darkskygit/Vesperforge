@@ -533,6 +533,110 @@ void test_mla() {
     check(differences == 0, "C4 merged MLA changed the output or the caches");
 }
 
+void test_mla_plan_isolation() {
+    using namespace glm53;
+    constexpr int width = 512, seg = 64, warm = 2048 + seg, run = 2;
+    auto w = mla_weights(width);
+    Parameters base_params;
+    base_params.indexed_prefill = false;
+    base_params.long_indexed_prefill = false;
+    Parameters nax_params;
+    nax_params.indexed_prefill = true;
+    nax_params.long_indexed_prefill = true;
+
+    auto x = random_array({warm + run * seg, width}, 411, mx::bfloat16, 1.f);
+    mx::eval(x);
+
+    std::vector<Cache> session(layers);
+    for (int b = 0; b < warm; b += 1024) {
+        const int len = std::min(1024, warm - b);
+        std::vector<GlmSegmentView> views{{std::span<Cache>(session), len, false}};
+        std::vector<cohort::Span> spans{{0, len}};
+        auto out = cohort::mla(w, base_params, 3, row_slice(x, b, b + len), views, spans);
+        std::vector<Array> roots{out};
+        retain_cache(session[3], roots, nullptr);
+        mx::eval(roots);
+    }
+
+    auto chunk = row_slice(x, warm, warm + run * seg);
+    const std::array<cohort::Span, run> spans{{{0, seg}, {seg, seg}}};
+    auto run_two = [&](std::vector<Cache>& states, Parameters& params) {
+        std::vector<GlmSegmentView> views{
+            {std::span<Cache>(states), seg, false},
+            {std::span<Cache>(states), seg, false},
+        };
+        return cohort::mla(w, params, 3, chunk, views, spans);
+    };
+
+    // Baseline with indexed_prefill=false.
+    auto base_states = session;
+    cohort::mla_counts = {};
+    indexed_prefill_counts = {};
+    long_indexed_prefill_counts = {};
+    auto base_out = run_two(base_states, base_params);
+    mx::eval(base_out);
+    check(cohort::mla_counts.merged_runs == 0 && indexed_prefill_counts.layers == 0 &&
+          long_indexed_prefill_counts.layers == 0,
+          "non-NAX cohort baseline unexpectedly used NAX");
+
+    // Same model under Scope(exact, prefill): merged_mla_supported is false and output is 0-bit identical.
+    {
+        precision::Context exact_ctx;
+        exact_ctx.plan = precision::exact;
+        exact_ctx.phase = precision::Phase::prefill;
+        precision::Scope scope(exact_ctx);
+
+        auto exact_states = session;
+        check(!cohort::merged_mla_supported(nax_params, exact_states[3], mx::bfloat16, spans),
+              "exact prefill scope must disable merged_mla_supported");
+        cohort::mla_counts = {};
+        indexed_prefill_counts = {};
+        long_indexed_prefill_counts = {};
+        auto exact_out = run_two(exact_states, nax_params);
+        mx::eval(exact_out);
+        check(cohort::mla_counts.merged_runs == 0 && indexed_prefill_counts.layers == 0 &&
+              long_indexed_prefill_counts.layers == 0,
+              "exact prefill scope must not hit merged or per-segment NAX");
+        check(count_differences(exact_out, base_out) == 0,
+              "exact prefill scope cohort output diverged from non-NAX baseline");
+        check(count_differences(exact_states[3].latent.active(), base_states[3].latent.active()) == 0 &&
+              count_differences(exact_states[3].pools.active(), base_states[3].pools.active()) == 0,
+              "exact prefill scope cohort caches diverged from non-NAX baseline");
+    }
+
+    // Same model under Scope(c_glm_sparse_nax, decode): merged_mla_supported must stay false.
+    {
+        precision::Context decode_ctx;
+        decode_ctx.plan = precision::c_glm_sparse_nax;
+        decode_ctx.phase = precision::Phase::decode;
+        precision::Scope scope(decode_ctx);
+        check(!cohort::merged_mla_supported(nax_params, session[3], mx::bfloat16, spans),
+              "decode phase must disable merged_mla_supported");
+    }
+
+    // Same model under Scope(c_glm_sparse_nax, prefill): takes merged NAX on NAX GPUs.
+    if (mx::metal::is_nax_available()) {
+        precision::Context nax_ctx;
+        nax_ctx.plan = precision::c_glm_sparse_nax;
+        nax_ctx.phase = precision::Phase::prefill;
+        precision::Scope scope(nax_ctx);
+
+        auto nax_states = session;
+        check(cohort::merged_mla_supported(nax_params, nax_states[3], mx::bfloat16, spans),
+              "c_glm_sparse_nax prefill scope must enable merged_mla_supported");
+        cohort::mla_counts = {};
+        indexed_prefill_counts = {};
+        long_indexed_prefill_counts = {};
+        auto nax_out = run_two(nax_states, nax_params);
+        mx::eval(nax_out);
+        check(cohort::mla_counts.merged_runs == 1 && cohort::mla_counts.merged_segments == run,
+              "c_glm_sparse_nax prefill scope did not take merged MLA run");
+        check(indexed_prefill_counts.layers == run && long_indexed_prefill_counts.layers == run,
+              "c_glm_sparse_nax prefill scope did not hit long indexed NAX on both segments");
+    }
+    std::cout << "mla_plan 2-segment cohort isolation OK" << std::endl;
+}
+
 // ---------------------------------------------------------------- C4b MLA transpose+join & k_norm
 
 void test_mla_join() {
@@ -980,7 +1084,8 @@ int main(int argc, char** argv) {
               << " nax=" << mx::metal::is_nax_available() << std::endl;
     std::vector<std::pair<std::string, void (*)()>> tests{
         {"moe", &test_moe}, {"hc", &test_hc}, {"router", &test_router},
-        {"mla", &test_mla}, {"mla_join", &test_mla_join}, {"dense", &test_dense},
+        {"mla", &test_mla}, {"mla_plan", &test_mla_plan_isolation},
+        {"mla_join", &test_mla_join}, {"dense", &test_dense},
         {"select", &test_select}, {"phases", &test_phases}, {"readout", &test_prefill_readout}};
     std::set<std::string> selected(argv + 1, argv + argc);
     try {

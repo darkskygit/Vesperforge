@@ -20,6 +20,7 @@ CATALOG = {
     "plans": {
         "EXACT": 0,
         "C_TF32_PREFILL": 0x1,
+        "C_GLM_SPARSE_NAX": 0x10,
         "C_BAILING_PREFILL": 0x20,
         "C_ERNIE55_PREFILL": 0x40,
         "C_QWEN_DFLASH_QMM": 0x80,

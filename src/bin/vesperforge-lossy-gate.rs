@@ -1887,6 +1887,15 @@ mod tests {
     }
 
     #[test]
+    fn plan_catalog_lists_glm_sparse_nax() {
+        let catalog = plan_catalog();
+        assert_eq!(
+            catalog["plans"]["C_GLM_SPARSE_NAX"].as_u64(),
+            Some(u64::from(Plan::C_GLM_SPARSE_NAX.bits()))
+        );
+    }
+
+    #[test]
     fn dflash_plan_and_probe_matrix_gates_wide_batches_by_model_family() {
         let qmv = Plan::C_VERIFY_NAX_QMV;
         assert!(dflash_plan_supported(ModelKind::Qwen4Moe35B, qmv));

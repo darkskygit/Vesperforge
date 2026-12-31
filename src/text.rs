@@ -1345,6 +1345,8 @@ pub struct TextModel {
     last_memory_probe_ns: AtomicU64,
     last_kv_probe_bucket: AtomicU64,
     glm_prefill_width: Option<usize>,
+    glm_sparse_nax_capable: bool,
+    default_glm_sparse_nax: bool,
     streams: usize,
     mtp: bool,
     policy_cap_bytes: Option<u64>,
@@ -1657,6 +1659,13 @@ impl TextModel {
     /// Check whether this model can use the DeepSeek-V4.1 NAX prefill plans.
     pub fn has_dsv41_prefill_nax(&self) -> bool {
         self.kind == ModelKind::DeepSeek41 && crate::session_cache::is_nax_available()
+    }
+
+    /// Check whether this model can use the GLM-5.3 sparse NAX prefill plan.
+    pub fn has_glm_sparse_nax(&self) -> bool {
+        self.kind == ModelKind::Glm53
+            && self.glm_sparse_nax_capable
+            && crate::session_cache::is_nax_available()
     }
 
     /// Check whether this model can use the NAX verify projection.
@@ -2627,7 +2636,7 @@ impl TextModel {
             evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
-            glm_prefill_width: None,
+            glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
             streams: mode.streams(),
             mtp,
             policy_cap_bytes: options.policy_cap_bytes,
@@ -3071,7 +3080,7 @@ impl TextModel {
             evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
-            glm_prefill_width: None,
+            glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
             streams,
             // TextModel::mtp is reserved for Qwen/Flash/GLM vf_text_mtp_* hooks.
             // DeepSeek DSpark runs through vf_dsv41_copy_step instead.
@@ -3355,6 +3364,12 @@ impl TextModel {
                 "--glm-sparse-nax requires a GLM prefill chunk of 1024 or 2048".into(),
             ));
         }
+        let chunk_ok = width == 1024 || width == 2048;
+        let env_disabled = env::var_os("VESPERFORGE_GLM_SPARSE_NAX")
+            .as_deref()
+            .is_some_and(|v| v == "0");
+        let long_indexed_prefill = sparse_nax || (chunk_ok && !env_disabled);
+        let indexed_prefill = long_indexed_prefill || crate::glm53::indexed_prefill(width);
         // Limit freed expert staging buffers beside the packed weights.
         let cache_lease = clamp_cache
             .then(|| crate::governor::WiredLimitArbiter::global().cache_ceiling_lease(4 << 30))
@@ -3401,6 +3416,8 @@ impl TextModel {
             mtp,
             policy_cap_bytes: options.policy_cap_bytes,
             glm_prefill_width: Some(width),
+            glm_sparse_nax_capable: indexed_prefill,
+            default_glm_sparse_nax: sparse_nax,
             streams: 1,
             source_weight_fingerprint: None,
             _allocator_lease: cache_lease,
@@ -3418,7 +3435,6 @@ impl TextModel {
         let own_conv_tail = crate::glm53::own_conv_tail(width);
         let verify_conv_tail = crate::glm53::verify_conv_tail();
         let sparse_prefill_tiles = crate::glm53::sparse_prefill_tiles(width);
-        let indexed_prefill = sparse_nax || crate::glm53::indexed_prefill(width);
         let kda_prefill_prework = crate::glm53::kda_prefill_prework(width);
         let pair_prefill_layers = crate::glm53::pair_prefill_layers(width);
         if sort_prefill || own_conv_tail || sparse_prefill_tiles > 1
@@ -3428,7 +3444,7 @@ impl TextModel {
                 vf_glm_model_prefill_options(
                     model.native.as_ptr(), sort_prefill, own_conv_tail, verify_conv_tail,
                     sparse_prefill_tiles, indexed_prefill, kda_prefill_prework, pair_prefill_layers,
-                    sparse_nax, err, cap,
+                    long_indexed_prefill, err, cap,
                 )
             })?;
         }
@@ -5756,7 +5772,13 @@ impl TextModel {
     }
 
     fn default_session_plan(&self) -> Plan {
-        if self.kind == ModelKind::Bailing { Plan::C_BAILING_PREFILL } else { Plan::EXACT }
+        if self.kind == ModelKind::Bailing {
+            Plan::C_BAILING_PREFILL
+        } else if self.default_glm_sparse_nax && self.has_glm_sparse_nax() {
+            Plan::C_GLM_SPARSE_NAX
+        } else {
+            Plan::EXACT
+        }
     }
 }
 
@@ -6589,6 +6611,7 @@ impl TextSession<'_> {
         }
         plan = plan.admit_nax_sdpa(|| self.model.has_nax_sdpa());
         plan = plan.admit_dsv41_prefill(self.model.kind, self.model.has_dsv41_prefill_nax());
+        plan = plan.admit_glm_sparse_nax(self.model.kind, self.model.has_glm_sparse_nax());
         self.plan = plan;
         self.guard_nax_width = guard;
         Ok(())
@@ -7779,15 +7802,20 @@ impl TextSession<'_> {
         Ok(())
     }
 
+    fn check_glm_nextn_plan(&self) -> Result<(), TextError> {
+        if self.glm_decode_schedule.is_some() && !self.plan.for_decode().is_exact() {
+            return Err(TextError::other("GLM NextN requires an exact precision plan".into()));
+        }
+        Ok(())
+    }
+
     /// Start an MTP head timeline. Call before prefill on a model from
     /// [`TextModel::load_mtp`]. The head folds every committed trunk row.
     pub fn enable_mtp(&mut self) -> Result<(), TextError> {
         if !self.model.mtp {
             return Err(TextError::other("the model was loaded without its MTP head".into()));
         }
-        if self.glm_decode_schedule.is_some() && !self.plan.is_exact() {
-            return Err(TextError::other("GLM NextN requires an exact precision plan".into()));
-        }
+        self.check_glm_nextn_plan()?;
         native_call(|err, cap| unsafe { vf_text_mtp_enable(self.native.as_ptr(), err, cap) })?;
         self.mtp = true;
         Ok(())
@@ -7807,9 +7835,7 @@ impl TextSession<'_> {
         self.check_ids(&[token], self.consumed)?;
         let mut draft = 0;
         if let Some(flags) = self.glm_decode_schedule {
-            if !self.plan.is_exact() {
-                return Err(TextError::other("GLM NextN requires an exact precision plan".into()));
-            }
+            self.check_glm_nextn_plan()?;
             native_call(|err, cap| unsafe {
                 vf_glm_mtp_draft_p(
                     self.native.as_ptr(),
@@ -11138,6 +11164,7 @@ mod tests {
             streamed_table_bytes: 0, evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0), last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: (kind == ModelKind::Glm53).then_some(128),
+            glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
             streams: 1, mtp: false, policy_cap_bytes: None, source_weight_fingerprint: None,
             _allocator_lease: None, source: None, effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false, defers_prefill: false,
@@ -14212,7 +14239,7 @@ mod tests {
             evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
-            glm_prefill_width: None,
+            glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
             streams: 1,
             mtp: false,
             policy_cap_bytes: None,
@@ -15055,7 +15082,7 @@ mod tests {
                 evicted_table_bytes: AtomicU64::new(0),
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
-                glm_prefill_width: None,
+                glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -15552,7 +15579,7 @@ mod tests {
                 evicted_table_bytes: AtomicU64::new(0),
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
-                glm_prefill_width: None,
+                glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -15658,7 +15685,7 @@ mod tests {
             evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
-            glm_prefill_width: None,
+            glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
             streams: 1,
             mtp: true,
             policy_cap_bytes: None,
@@ -16905,7 +16932,7 @@ mod tests {
                 evicted_table_bytes: AtomicU64::new(0),
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
-                glm_prefill_width: None,
+                glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -17419,7 +17446,7 @@ mod tests {
             evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
-            glm_prefill_width: None,
+            glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
             streams: 1,
             mtp: false,
             policy_cap_bytes: None,
@@ -17646,7 +17673,7 @@ mod tests {
                 evicted_table_bytes: AtomicU64::new(0),
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
-                glm_prefill_width: None,
+                glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -17808,7 +17835,7 @@ mod tests {
                 evicted_table_bytes: AtomicU64::new(0),
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
-                glm_prefill_width: None,
+                glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -18443,7 +18470,7 @@ mod tests {
             evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
-            glm_prefill_width: None,
+            glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false,
             streams: 1,
             mtp: false,
             policy_cap_bytes: None,
@@ -21474,7 +21501,7 @@ mod tests {
                 loaded_weight_bytes: fs::metadata(&shard).unwrap().len(),
                 streamed_table_bytes: 0, evicted_table_bytes: AtomicU64::new(0),
                 last_memory_probe_ns: AtomicU64::new(0), last_kv_probe_bucket: AtomicU64::new(0),
-                glm_prefill_width: None, streams: 1, mtp: true, policy_cap_bytes: None,
+                glm_prefill_width: None, glm_sparse_nax_capable: false, default_glm_sparse_nax: false, streams: 1, mtp: true, policy_cap_bytes: None,
                 source_weight_fingerprint: None, _allocator_lease: None, source: None,
                 effective_weight_fingerprint: [0; 32], has_bos_sink_guard: false, defers_prefill: false,
             };
@@ -21959,5 +21986,47 @@ mod tests {
             }
         }
         assert!(validate_dflash2_lane_plan(ModelKind::Inkling2, qmv, 1, false, false, "Inkling2 DFlash2 verification").is_err());
+    }
+
+    #[test]
+    fn glm_nextn_plan_allows_prefill_only_sparse_nax_and_rejects_lossy_decode() {
+        let mut model = head_test_model(ModelKind::Glm53);
+        model.mtp = true;
+
+        model.default_glm_sparse_nax = true;
+        model.glm_sparse_nax_capable = false;
+        assert_eq!(model.default_session_plan(), Plan::EXACT);
+        model.glm_sparse_nax_capable = true;
+        let expected_default = if crate::session_cache::is_nax_available() {
+            Plan::C_GLM_SPARSE_NAX
+        } else {
+            Plan::EXACT
+        };
+        assert_eq!(model.default_session_plan(), expected_default);
+
+        let mut session = model.session(16).unwrap();
+        for allowed in [Plan::EXACT, Plan::C_GLM_SPARSE_NAX] {
+            session.set_plan(allowed).unwrap();
+            assert!(session.check_glm_nextn_plan().is_ok(), "{allowed:?}");
+        }
+        session.ready = true;
+        for rejected in [
+            Plan::C_VERIFY_NAX_QMV,
+            Plan::C_GLM_SPARSE_NAX | Plan::C_VERIFY_NAX_QMV,
+        ] {
+            session.set_plan(rejected).unwrap();
+            assert_eq!(
+                session.check_glm_nextn_plan().unwrap_err().to_string(),
+                "GLM NextN requires an exact precision plan"
+            );
+            assert_eq!(
+                session.enable_mtp().unwrap_err().to_string(),
+                "GLM NextN requires an exact precision plan"
+            );
+            assert_eq!(
+                session.mtp_draft(1).unwrap_err().to_string(),
+                "GLM NextN requires an exact precision plan"
+            );
+        }
     }
 }

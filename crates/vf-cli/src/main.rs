@@ -784,6 +784,9 @@ fn parse_args_with_env(
     if context_cache_max_gib.is_some() && context_cache.is_none() {
         return Err("--context-cache-max-gib requires --context-cache".into());
     }
+    if glm_sparse_nax && precision == PrecisionMode::Exact {
+        return Err("--glm-sparse-nax cannot be combined with --precision exact".into());
+    }
     let quant_cache_from_cli = convert.cache.is_some();
     convert.cache = resolve_quant_cache(convert.cache, quant_cache_env);
 
@@ -2288,6 +2291,20 @@ mod batch_cli_tests {
         assert!(!default.glm_sparse_nax);
         assert!(nax.glm_sparse_nax);
         assert_eq!(default.max_tokens, None);
+        let Err(prompt_err) = parse(&["--prompt", "hello", "--glm-sparse-nax", "--precision", "exact"]) else {
+            panic!("expected conflict error for --prompt");
+        };
+        assert_eq!(
+            prompt_err.to_string(),
+            "--glm-sparse-nax cannot be combined with --precision exact"
+        );
+        let Err(batch_err) = parse(&["--requests", "-", "--glm-sparse-nax", "--precision", "exact"]) else {
+            panic!("expected conflict error for --requests");
+        };
+        assert_eq!(
+            batch_err.to_string(),
+            "--glm-sparse-nax cannot be combined with --precision exact"
+        );
         let Command::Run(capped) = parse(&["--prompt", "hello", "--max-tokens", "4096"]).unwrap() else {
             panic!("expected single chat");
         };

@@ -500,14 +500,14 @@ inline bool merged_mla_supported(const Parameters& params, const Cache& cache, m
         cache.pools.active().dtype() != dtype) {
         return false;
     }
-    if (!params.indexed_prefill) {
+    if (!sparse_nax_prefill_enabled(params)) {
         return false;
     }
     const int tail = cache.keys_tail ? cache.keys_tail->shape(0) : 0;
     if (cache.pools.size() * pool_width + tail != cache.latent.size()) {
         return false;
     }
-    return merged_mla_rows(cache.latent.size(), run, params.long_indexed_prefill);
+    return merged_mla_rows(cache.latent.size(), run, long_sparse_nax_prefill_enabled(params));
 }
 
 inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x,
@@ -637,7 +637,7 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
                 w, params, layer, p, head_query(begin, end), row_slice(latent_rows, begin, end),
                 row_slice(pool_keys, begin, end), row_slice(pool_gate, begin, end),
                 segments[s].states[layer], false, params.sparse_prefill_tiles,
-                params.indexed_prefill, false, [&] { return indices(begin, end); },
+                sparse_nax_prefill_enabled(params), false, [&] { return indices(begin, end); },
                 hoist_k_norm, !fuse_transpose_join));
         }
     }

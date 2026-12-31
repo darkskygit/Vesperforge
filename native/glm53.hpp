@@ -309,6 +309,23 @@ struct Parameters {
     bool pair_prefill_layers = false;
 };
 
+inline bool sparse_nax_plan_allowed() {
+    if (!precision::detail::active) {
+        return true;
+    }
+    const auto& ctx = precision::current();
+    return ctx.phase == precision::Phase::prefill &&
+           ctx.has(precision::c_glm_sparse_nax);
+}
+
+inline bool sparse_nax_prefill_enabled(const Parameters& params) {
+    return params.indexed_prefill && sparse_nax_plan_allowed();
+}
+
+inline bool long_sparse_nax_prefill_enabled(const Parameters& params) {
+    return params.long_indexed_prefill && sparse_nax_plan_allowed();
+}
+
 struct ConvTailCounts {
     uint64_t copies = 0;
     uint64_t checked = 0;
@@ -5107,7 +5124,7 @@ Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::stri
         return out;
     }
     auto [index_q, weights] = indices();
-    if (indexed && glm_sparse_nax::supported(embedded,latent)) {
+    if (indexed && sparse_nax_plan_allowed() && glm_sparse_nax::supported(embedded, latent)) {
         if (cache.pools.size() <= glm_sparse_nax::max_pools) {
             return indexed_prefill(embedded,latent,index_q,weights,cache.pools.active(),past,false);
         }
@@ -5161,7 +5178,7 @@ Array advance_mla(const Weights& w, Parameters& params, int layer, const std::st
                   bool indexed, bool decode, Indices&& indices, bool pool_keys_normed = false,
                   bool transpose_out = true) {
     return advance_mla_with_weights(w, params.absorb_key[layer], params.absorb_value[layer],
-        params.long_indexed_prefill, p, q, latent_rows, pool_keys, pool_gate, cache,
+        long_sparse_nax_prefill_enabled(params), p, q, latent_rows, pool_keys, pool_gate, cache,
         defer_sync, prefill_tiles, indexed, decode, std::forward<Indices>(indices),
         pool_keys_normed, transpose_out);
 }
@@ -5224,7 +5241,7 @@ inline Array mla_with_weights(const Weights& w, std::optional<Array>& key_weight
 inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x, Cache& cache,
                  bool defer_sync, int prefill_tiles, bool indexed, bool decode) {
     return mla_with_weights(w, params.absorb_key[layer], params.absorb_value[layer],
-        params.long_indexed_prefill, layer_name(layer) + ".self_attn.", x, cache,
+        long_sparse_nax_prefill_enabled(params), layer_name(layer) + ".self_attn.", x, cache,
         defer_sync, prefill_tiles, indexed, decode);
 }
 
@@ -5461,7 +5478,7 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
         site(prefix+".hc_attn_",w.get(prefix+".input_layernorm.weight"),
             [&](const Array& h) {
                 return sparse(i) ? mla(w, params, i, h, cache, sparse_lazy, prefill_tiles,
-                                         !decode && params.indexed_prefill, is_decode)
+                                         !decode && sparse_nax_prefill_enabled(params), is_decode)
                                  : kda(w, params, i, h, cache, decode);
             });
         if (i >= 3 && !params.experts_ready[i]) {

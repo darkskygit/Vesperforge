@@ -456,6 +456,130 @@ void test_merged_rows() {
     }
 }
 
+void test_sparse_nax_plan_gate() {
+    using namespace glm53;
+    Parameters enabled;
+    enabled.indexed_prefill = true;
+    enabled.long_indexed_prefill = true;
+
+    // Without a precision scope, direct native callers keep the parameter switches.
+    check(sparse_nax_plan_allowed(), "sparse_nax_plan_allowed must default true without a scope");
+    check(sparse_nax_prefill_enabled(enabled), "sparse_nax_prefill_enabled must honor params without a scope");
+    check(long_sparse_nax_prefill_enabled(enabled), "long_sparse_nax_prefill_enabled must honor params without a scope");
+
+    // Decode phase never enables the prefill-only sparse NAX bit.
+    {
+        precision::Context decode_ctx;
+        decode_ctx.plan = precision::c_glm_sparse_nax;
+        decode_ctx.phase = precision::Phase::decode;
+        precision::Scope scope(decode_ctx);
+        check(!sparse_nax_plan_allowed(), "decode phase must block sparse NAX prefill");
+        check(!sparse_nax_prefill_enabled(enabled), "decode phase must disable sparse_nax_prefill_enabled");
+        check(!long_sparse_nax_prefill_enabled(enabled), "decode phase must disable long_sparse_nax_prefill_enabled");
+    }
+
+    // Same-model per-session isolation for both short bank (pools <= 512) and long bank (pools > 512).
+    const std::string p = layer_name(3) + ".self_attn.";
+    const std::string idx = p + "indexer";
+    Weights w;
+    w.tensors.emplace(idx + ".k_norm.weight", mx::ones({index_dim}, mx::bfloat16));
+    w.tensors.emplace(idx + ".k_norm.bias", mx::zeros({index_dim}, mx::bfloat16));
+    w.tensors.emplace(idx + ".index_kpool_compress_ape", random_array({pool_width, index_dim}, 701, mx::bfloat16, 0.05f));
+    mx::eval(w.get(idx + ".k_norm.weight"), w.get(idx + ".k_norm.bias"), w.get(idx + ".index_kpool_compress_ape"));
+
+    struct BankCase {
+        int past;
+        int rows;
+        bool expect_long;
+    };
+    for (const BankCase c : {BankCase{2035, 16, false}, BankCase{2048, 64, true}}) {
+        auto warm_latent = random_array({c.past, rank}, 710 + c.past, mx::bfloat16, 0.25f);
+        auto warm_keys = random_array({c.past, index_dim}, 720 + c.past, mx::bfloat16, 0.25f);
+        auto warm_gate = random_array({c.past, index_dim}, 730 + c.past, mx::bfloat16, 0.25f);
+        auto embedded = random_array({heads, c.rows, rank}, 740 + c.past, mx::bfloat16, 0.25f);
+        auto latent_rows = random_array({c.rows, rank}, 750 + c.past, mx::bfloat16, 0.25f);
+        auto pool_keys = random_array({c.rows, index_dim}, 760 + c.past, mx::bfloat16, 0.25f);
+        auto pool_gate = random_array({c.rows, index_dim}, 770 + c.past, mx::bfloat16, 0.25f);
+        auto index_q = random_array({c.rows, index_heads, index_dim}, 780 + c.past, mx::bfloat16, 0.25f);
+        auto index_w = random_array({c.rows, index_heads}, 790 + c.past, mx::bfloat16, 0.1f);
+        mx::eval(warm_latent, warm_keys, warm_gate, embedded, latent_rows, pool_keys, pool_gate, index_q, index_w);
+
+        Cache base_cache;
+        base_cache.latent.append(warm_latent);
+        append_pools(w, idx, warm_keys, warm_gate, base_cache);
+        std::vector<Array> warm_roots;
+        retain_cache(base_cache, warm_roots, nullptr);
+        mx::eval(warm_roots);
+
+        auto indices = [&] { return std::pair{index_q, index_w}; };
+
+        // Baseline with indexed_prefill=false.
+        Cache ref_cache = base_cache;
+        indexed_prefill_counts = {};
+        long_indexed_prefill_counts = {};
+        auto ref_out = mla_attention(w, false, p, embedded, latent_rows, pool_keys, pool_gate,
+                                     ref_cache, false, 1, false, false, indices);
+        mx::eval(ref_out);
+        check(indexed_prefill_counts.layers == 0 && long_indexed_prefill_counts.layers == 0,
+              "non-indexed baseline unexpectedly hit indexed_prefill");
+
+        // Scope(exact, prefill) must stay 0-bit identical to baseline even when model params enable NAX.
+        {
+            precision::Context exact_ctx;
+            exact_ctx.plan = precision::exact;
+            exact_ctx.phase = precision::Phase::prefill;
+            precision::Scope scope(exact_ctx);
+
+            Cache exact_cache = base_cache;
+            indexed_prefill_counts = {};
+            long_indexed_prefill_counts = {};
+            auto exact_out = mla_attention(w, long_sparse_nax_prefill_enabled(enabled), p, embedded,
+                                           latent_rows, pool_keys, pool_gate, exact_cache, false, 1,
+                                           sparse_nax_prefill_enabled(enabled), false, indices);
+            mx::eval(exact_out);
+            check(indexed_prefill_counts.layers == 0 && long_indexed_prefill_counts.layers == 0,
+                  "exact prefill scope must not hit sparse NAX");
+            check(count_differences(exact_out, ref_out) == 0,
+                  "exact prefill scope diverged from non-indexed baseline");
+
+            // Defense-in-depth inside mla_attention even if caller passes indexed=true directly.
+            Cache depth_cache = base_cache;
+            indexed_prefill_counts = {};
+            long_indexed_prefill_counts = {};
+            auto depth_out = mla_attention(w, true, p, embedded, latent_rows, pool_keys, pool_gate,
+                                           depth_cache, false, 1, true, false, indices);
+            mx::eval(depth_out);
+            check(indexed_prefill_counts.layers == 0 && long_indexed_prefill_counts.layers == 0,
+                  "mla_attention defense-in-depth must block sparse NAX under exact scope");
+            check(count_differences(depth_out, ref_out) == 0,
+                  "mla_attention defense-in-depth diverged from baseline");
+        }
+
+        // Scope(c_glm_sparse_nax, prefill) must hit sparse NAX on NAX GPUs.
+        {
+            precision::Context nax_ctx;
+            nax_ctx.plan = precision::c_glm_sparse_nax;
+            nax_ctx.phase = precision::Phase::prefill;
+            precision::Scope scope(nax_ctx);
+
+            Cache nax_cache = base_cache;
+            indexed_prefill_counts = {};
+            long_indexed_prefill_counts = {};
+            auto nax_out = mla_attention(w, long_sparse_nax_prefill_enabled(enabled), p, embedded,
+                                         latent_rows, pool_keys, pool_gate, nax_cache, false, 1,
+                                         sparse_nax_prefill_enabled(enabled), false, indices);
+            mx::eval(nax_out);
+            if (mx::metal::is_nax_available()) {
+                check(indexed_prefill_counts.layers == 1,
+                      "c_glm_sparse_nax prefill scope did not hit indexed_prefill");
+                check(long_indexed_prefill_counts.layers == (c.expect_long ? 1u : 0u),
+                      "c_glm_sparse_nax prefill scope long_indexed_prefill count mismatch");
+            }
+        }
+    }
+    std::cout << "sparse_nax_plan short/long isolation, decode phase and no-scope OK" << std::endl;
+}
+
 void test_linked_mlx_version() {
     check(std::string_view(mx::version()) == "0.32.5",
           "MLX version changed. Revalidate the GLM hyperconnection NAX path.");
@@ -476,7 +600,8 @@ int main() {
                                     std::pair{"B1 NAX tiling", &test_long_selector_tiles},
                                     std::pair{"B2", &test_pipeline}, std::pair{"B3", &test_kda},
                                     std::pair{"B4", &test_hc},
-                                    std::pair{"B5", &test_merged_rows}}) {
+                                    std::pair{"B5", &test_merged_rows},
+                                    std::pair{"sparse_nax_plan", &test_sparse_nax_plan_gate}}) {
         mx::reset_peak_memory();
         test();
         mx::synchronize();

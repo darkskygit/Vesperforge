@@ -3887,6 +3887,9 @@ pub(crate) fn run_observed(options: Options, output: &mut dyn Write, observer: &
 
 fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer: &mut O) -> CliResult<()> {
     precision::candidate_plan_override()?;
+    if options.glm_sparse_nax && options.precision == PrecisionMode::Exact {
+        return Err("--glm-sparse-nax cannot be combined with --precision exact".into());
+    }
     crate::quant_convert::set_quiet(options.quiet);
     let path = crate::model_path(options.model)?;
     crate::validate_model_path(&path)?;
@@ -4817,11 +4820,12 @@ mod tests {
 
     #[test]
     fn sampled_batch_eligibility_excludes_serial_plans_and_external_draft_tails() {
-        use precision::ModelKind::{Bailing, Ernie55, Inkling2, Qwen27};
+        use precision::ModelKind::{Bailing, Ernie55, Glm53, Inkling2, Qwen27};
 
         for (kind, plan, external_draft, expected) in [
             (Bailing, Plan::C_BAILING_PREFILL, false, true),
             (Ernie55, Plan::C_ERNIE55_PREFILL, false, true),
+            (Glm53, Plan::C_GLM_SPARSE_NAX, false, true),
             (Inkling2, Plan::EXACT, false, true),
             (Bailing, Plan::C_VERIFY_NAX_QMV, false, false),
             (Ernie55, Plan::C_VERIFY_NAX_QMV, false, false),
@@ -4832,6 +4836,38 @@ mod tests {
         ] {
             assert_eq!(can_batch_sampled(kind, plan, external_draft), expected);
         }
+    }
+
+    #[test]
+    fn batch_rejects_glm_sparse_nax_with_exact_precision() {
+        let options = Options {
+            model: None,
+            requests: PathBuf::from("-"),
+            streams: 1,
+            max_tokens: 16,
+            context_length: None,
+            quiet: true,
+            wired_gib: None,
+            glm_sparse_nax: true,
+            mtp: false,
+            no_mtp: false,
+            mtp_file: None,
+            draft_model: None,
+            draft_quant: None,
+            stream: false,
+            precision: PrecisionMode::Exact,
+            sentinel: SentinelMode::Shadow,
+            convert: crate::quant_convert::Options::default(),
+            quant_cache_from_cli: false,
+            context_cache: None,
+            context_cache_max_gib: None,
+        };
+        let mut out = Vec::new();
+        let err = run(options, &mut out).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--glm-sparse-nax cannot be combined with --precision exact"
+        );
     }
 
     #[test]

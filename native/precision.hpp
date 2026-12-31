@@ -25,6 +25,7 @@ inline constexpr Plan exact = 0;
 
 // C class: compute precision. May act in prefill and decode.
 inline constexpr Plan c_tf32_prefill = 1u << 0;
+inline constexpr Plan c_glm_sparse_nax = 1u << 4;
 inline constexpr Plan c_bailing_prefill = 1u << 5;
 inline constexpr Plan c_ernie55_prefill = 1u << 6;
 inline constexpr Plan c_qwen_dflash_qmm = 1u << 7;
@@ -40,9 +41,9 @@ inline constexpr Plan k_mask = 0x0000'0f00u;
 inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan decode_only = w_mask |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa;
-inline constexpr Plan prefill_only = c_tf32_prefill | c_bailing_prefill |
+inline constexpr Plan prefill_only = c_tf32_prefill | c_glm_sparse_nax | c_bailing_prefill |
     c_ernie55_prefill | c_ds41_prefill | k_ds41_prefill_int8;
-inline constexpr Plan known = c_tf32_prefill |
+inline constexpr Plan known = c_tf32_prefill | c_glm_sparse_nax |
     c_bailing_prefill | c_ernie55_prefill |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
     k_ds41_prefill_int8;
@@ -67,6 +68,8 @@ static_assert(valid(exact) && valid(known));
 static_assert(!valid(1u << 1) && !valid(1u << 2) && !valid(1u << 12) && !valid(1u << 13) && !valid(1u << 14));
 static_assert(for_phase(c_tf32_prefill, Phase::prefill) == c_tf32_prefill);
 static_assert(for_phase(c_tf32_prefill, Phase::decode) == exact);
+static_assert(for_phase(c_glm_sparse_nax, Phase::prefill) == c_glm_sparse_nax);
+static_assert(for_phase(c_glm_sparse_nax, Phase::decode) == exact);
 static_assert(for_phase(c_tf32_prefill | c_verify_nax_qmv, Phase::decode) == c_verify_nax_qmv);
 static_assert(for_phase(k_ds41_prefill_int8, Phase::prefill) == k_ds41_prefill_int8);
 static_assert(for_phase(k_ds41_prefill_int8, Phase::decode) == exact);

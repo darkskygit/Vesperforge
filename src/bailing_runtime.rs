@@ -626,6 +626,8 @@ impl TextModel {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
+            glm_sparse_nax_capable: false,
+            default_glm_sparse_nax: false,
             streams,
             mtp: manifest.has_mtp_weights(),
             policy_cap_bytes: None,
