@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::moss_lora::hex_sha256;
-#[cfg(not(target_os = "macos"))]
-use crate::moss_lora::Sha256;
+pub(crate) use crate::sha256::Sha256 as StreamHasher;
 
 pub(crate) const CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_PARALLEL_SHARDS: usize = 4;
@@ -82,48 +81,6 @@ fn enable_nocache(file: &File) -> io::Result<()> {
     let _ = file;
     Ok(())
 }
-
-#[cfg(target_os = "macos")]
-pub(crate) struct StreamHasher {
-    ctx: [u32; 26],
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn CC_SHA256_Init(c: *mut u32) -> i32;
-    fn CC_SHA256_Update(c: *mut u32, data: *const core::ffi::c_void, len: u32) -> i32;
-    fn CC_SHA256_Final(md: *mut u8, c: *mut u32) -> i32;
-}
-
-#[cfg(target_os = "macos")]
-impl StreamHasher {
-    pub(crate) fn new() -> Self {
-        let mut ctx = [0u32; 26];
-        unsafe { CC_SHA256_Init(ctx.as_mut_ptr()) };
-        Self { ctx }
-    }
-
-    pub(crate) fn update(&mut self, data: &[u8]) {
-        for chunk in data.chunks(u32::MAX as usize) {
-            unsafe {
-                CC_SHA256_Update(
-                    self.ctx.as_mut_ptr(),
-                    chunk.as_ptr().cast(),
-                    chunk.len() as u32,
-                );
-            }
-        }
-    }
-
-    pub(crate) fn finalize(mut self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        unsafe { CC_SHA256_Final(out.as_mut_ptr(), self.ctx.as_mut_ptr()) };
-        out
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) type StreamHasher = Sha256;
 
 #[cfg(target_os = "macos")]
 struct AlignedBuf {
@@ -801,9 +758,9 @@ mod tests {
             (17, (CHUNK_BYTES + 123) as u64),
             ((payload.len() - 19) as u64, payload.len() as u64),
         ] {
-            let mut reference = crate::moss_lora::Sha256::new();
-            reference.update(&payload[start as usize..end as usize]);
-            assert_eq!(stream_region_sha256(&file, start, end, None).unwrap(), reference.finalize());
+            use sha2::Digest;
+            let reference: [u8; 32] = sha2::Sha256::digest(&payload[start as usize..end as usize]).into();
+            assert_eq!(stream_region_sha256(&file, start, end, None).unwrap(), reference);
             let mut got = vec![0u8; (end - start) as usize];
             read_exact_aligned_at(&file, start, &mut got).unwrap();
             assert_eq!(got, &payload[start as usize..end as usize]);

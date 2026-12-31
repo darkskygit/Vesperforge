@@ -9,7 +9,7 @@ pub mod residency;
 pub mod ring;
 pub mod segment;
 
-pub use crate::governor::{AcquireRoute, DualGateBudget, ResidencyTier};
+pub use crate::governor::DualGateBudget;
 pub use crypto::EphemeralColdPolicy;
 pub use key::{BlockKey, KeyDomain, PayloadKind, RecordId};
 pub use memory::{MemoryStats, MemoryStore};

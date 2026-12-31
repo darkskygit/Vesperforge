@@ -99,25 +99,12 @@ model unload drops the records that model wrote. `/metrics` reports
 `vf_context_memory_records`, `vf_context_memory_hits_total` and
 `vf_context_memory_evictions_total`.
 
+## Temporary scopes
+
 A temporary scope (`store: false`) writes only its own records, reads both its
 own and the shared records, and drops all of its records when its connection
 closes. Nothing reaches disk. The store is empty after a restart, and a missing
 tip rebuilds its state from the response history.
-
-## Residency and acquisition
-
-Active state is exclusively mutable. Warm state is parked in unified
-memory and cold state lives on disk. Acquisition selects the cheapest
-valid route for the longest matching prefix. The serving path uses only the
-Restore route today, from disk segments or the memory store. The warm routes
-are not yet wired into it.
-
-| Route | Condition |
-| --- | --- |
-| Move | An unshared warm tip matches exactly. |
-| Rewind | A deeper warm state can restore the earlier recurrent anchor. |
-| Copy | A shared warm tip requires independently mutable device storage. |
-| Restore | An indexed cold segment is available. |
 
 Temporary requests use a separate context scope. A backend can keep the
 scope memory-only or spill encrypted segments with a process-memory key.

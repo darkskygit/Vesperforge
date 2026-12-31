@@ -90,7 +90,7 @@ Results are JSON lines in completion order. A failed line has `"status": "error"
 | --- | --- |
 | `auto` (default) | Exact kernels plus the certified faster paths |
 | `exact` | Reference results. The same input gives the same tokens at every batch width |
-| `fast` | Adds plans certified only for `fast`. There are none today, so text matches `auto` |
+| `fast` | Uses the same text precision plan as `auto` |
 
 While an `exact` request is active, new `auto` requests also run exact. Section 4 of the
 [architecture guide](architecture.md) describes the certified paths.

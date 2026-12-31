@@ -7,6 +7,7 @@
 //   target/native_image_vae_qwen16
 
 #include "../native/image_vae_qwen16.cpp"
+#include "native_vae_env.hpp"
 
 #include <mlx/primitives.h>
 
@@ -713,47 +714,8 @@ void test_tiled_256_consistency_and_rgb8() {
     check(nan_tiled_threw, "nan_latent_tiled_rgb8_fails_closed");
 }
 
-struct ScopedEnvVar {
-    std::string name;
-    std::optional<std::string> prev;
-
-    ScopedEnvVar(const char* key, const char* value) : name(key) {
-        if (const char* cur = std::getenv(key)) {
-            prev = std::string(cur);
-        }
-        if (value) {
-            setenv(name.c_str(), value, 1);
-        } else {
-            unsetenv(name.c_str());
-        }
-    }
-
-    ~ScopedEnvVar() {
-        if (prev) {
-            setenv(name.c_str(), prev->c_str(), 1);
-        } else {
-            unsetenv(name.c_str());
-        }
-    }
-
-    ScopedEnvVar(const ScopedEnvVar&) = delete;
-    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-};
-
-struct ScopedDefaultDevice {
-    mx::Device prev;
-
-    explicit ScopedDefaultDevice(mx::Device target) : prev(mx::default_device()) {
-        mx::set_default_device(target);
-    }
-
-    ~ScopedDefaultDevice() {
-        mx::set_default_device(prev);
-    }
-
-    ScopedDefaultDevice(const ScopedDefaultDevice&) = delete;
-    ScopedDefaultDevice& operator=(const ScopedDefaultDevice&) = delete;
-};
+using vf::testing::ScopedDefaultDevice;
+using vf::testing::ScopedEnvVar;
 
 bool poison_metal_pool_qnan_bf16(const mx::Shape& shape, int count = 4) {
     mx::synchronize();
@@ -1133,31 +1095,6 @@ void test_qwen16_bias_rmsnorm_silu_guards() {
         return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
                std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
     };
-    struct ScopedEnvVar {
-        std::string name;
-        std::optional<std::string> prev;
-        ScopedEnvVar(std::string n, const char* v) : name(std::move(n)) {
-            if (const char* p = std::getenv(name.c_str())) {
-                prev = p;
-            }
-            ::setenv(name.c_str(), v, 1);
-        }
-        ~ScopedEnvVar() {
-            if (prev) {
-                ::setenv(name.c_str(), prev->c_str(), 1);
-            } else {
-                ::unsetenv(name.c_str());
-            }
-        }
-    };
-    struct ScopedDefaultDevice {
-        mx::Device prev;
-        explicit ScopedDefaultDevice(mx::Device d) : prev(mx::default_device()) {
-            mx::set_default_device(d);
-        }
-        ~ScopedDefaultDevice() { mx::set_default_device(prev); }
-    };
-
     // 1. Independent stock parity across widths that need one simdgroup (up to 128) and
     //    several (132 and up). Finite extremes (row 0), -0.0 with positive gamma (row 1) and
     //    qNaN (row 2) sit in separate rows, and four random rows follow them.

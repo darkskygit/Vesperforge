@@ -638,11 +638,10 @@ fn strip_item_ids(output: &Value) -> Value {
 /// answers with the same tokens as a server without a context store. A `store: false`
 /// WebSocket chain restores from its encrypted temporary segments the same way.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires external weights"]
 async fn native_text_restores_history_from_disk_after_restart() {
-    let Some(checkpoint) = std::env::var_os("VESPERFORGE_TEST_TEXT_MODEL") else {
-        eprintln!("skipped: set VESPERFORGE_TEST_TEXT_MODEL to a checkpoint directory");
-        return;
-    };
+    let checkpoint = std::env::var_os("VESPERFORGE_TEST_TEXT_MODEL")
+        .expect("set VESPERFORGE_TEST_TEXT_MODEL to a checkpoint directory");
     let checkpoint = std::path::PathBuf::from(checkpoint);
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("serve.db");

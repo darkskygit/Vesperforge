@@ -1,19 +1,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use vesperforge::context_store::gc::Watermarks;
-use vesperforge::context_store::residency::{
-    ActiveContext, DeviceBufferCloner, Prefix, activate, select_prefix,
-};
 use vesperforge::context_store::ring::{CaptureTicket, Enqueue, WriteBehindRing};
 use vesperforge::context_store::segment::{PAGE_BYTES, SEGMENT_BYTES};
 use vesperforge::context_store::{
-    AcquireRoute, BlockKey, BlockLease, CELL_BYTES, CellReadRequest, ContextStore,
-    EphemeralColdPolicy, EphemeralStore, KeyDomain, PayloadKind, RecordId, ResidencyTier,
+    BlockKey, BlockLease, CELL_BYTES, CellReadRequest, ContextStore,
+    EphemeralColdPolicy, EphemeralStore, KeyDomain, PayloadKind, RecordId,
 };
 use vesperforge::moss_lora::Sha256;
 
@@ -644,102 +640,4 @@ fn chain_identity_separates_attention_and_recurrent_state_beyond_one_million() {
             .anchor(Some(attention.key), end + 3, &[1, 2], &[])
             .is_err()
     );
-}
-
-struct Device;
-struct Buffers {
-    attention: Box<u64>,
-    recurrent: Box<u64>,
-}
-
-impl DeviceBufferCloner for Device {
-    type Buffers = Buffers;
-
-    fn clone_on_device(&mut self, source: &Buffers) -> io::Result<Buffers> {
-        Ok(Buffers {
-            attention: source.attention.clone(),
-            recurrent: source.recurrent.clone(),
-        })
-    }
-
-    fn allocation_addresses(&self, buffers: &Buffers) -> Vec<usize> {
-        vec![
-            &*buffers.attention as *const u64 as usize,
-            &*buffers.recurrent as *const u64 as usize,
-        ]
-    }
-
-    fn rewind_to(&mut self, buffers: &mut Buffers, anchor: Prefix) -> io::Result<()> {
-        *buffers.attention = anchor.end;
-        *buffers.recurrent = anchor.end;
-        Ok(())
-    }
-}
-
-fn prefix(tag: u8, end: u64) -> Prefix {
-    Prefix {
-        key: BlockKey([tag; 32]),
-        end,
-    }
-}
-
-#[test]
-fn move_rewind_copy_restore_preserve_ownership_and_anchor_position() {
-    let mut device = Device;
-    let anchor = prefix(1, 1_048_576);
-    let earlier = prefix(2, anchor.end + 20);
-    let tip = prefix(3, anchor.end + 40);
-    let park = || {
-        ActiveContext {
-            tip,
-            buffers: Buffers {
-                attention: Box::new(tip.end),
-                recurrent: Box::new(tip.end),
-            },
-        }
-        .park([earlier], [anchor], NonZeroU64::MIN)
-        .unwrap()
-    };
-
-    let mut warm = [park(), park()];
-    let hit = select_prefix(tip, &warm, Some(tip)).unwrap();
-    assert_eq!(hit.source_tier(), ResidencyTier::Warm);
-    let (route, moved) = activate(hit, &mut warm, &mut device, |_| unreachable!()).unwrap();
-    assert_eq!(route, AcquireRoute::Move);
-    assert_eq!(moved.tip, tip);
-    assert_eq!(warm[0].tier(), None);
-
-    let hit = select_prefix(earlier, &warm, Some(earlier)).unwrap();
-    assert_eq!(hit.replay_tokens(), 20);
-    let (route, rewound) = activate(hit, &mut warm, &mut device, |_| unreachable!()).unwrap();
-    assert_eq!(route, AcquireRoute::Rewind);
-    assert_eq!(rewound.tip, anchor);
-    assert_eq!(*rewound.buffers.attention, anchor.end);
-    assert_eq!(*rewound.buffers.recurrent, anchor.end);
-
-    let mut warm = [park()];
-    warm[0].reserve_fork().unwrap();
-    assert!(warm[0].is_fork_source());
-    let hit = select_prefix(tip, &warm, Some(tip)).unwrap();
-    let (route, first) = activate(hit, &mut warm, &mut device, |_| unreachable!()).unwrap();
-    let (second_route, second) = activate(hit, &mut warm, &mut device, |_| unreachable!()).unwrap();
-    assert_eq!(route, AcquireRoute::Copy);
-    assert_eq!(second_route, AcquireRoute::Copy);
-    assert_ne!(
-        &*first.buffers.attention as *const u64,
-        &*second.buffers.attention as *const u64
-    );
-    assert_eq!(warm[0].tier(), Some(ResidencyTier::Warm));
-
-    let hit = select_prefix::<Buffers>(earlier, &[], Some(anchor)).unwrap();
-    assert_eq!(hit.source_tier(), ResidencyTier::Cold);
-    let (route, restored) = activate(hit, &mut [], &mut device, |base| {
-        Ok(Buffers {
-            attention: Box::new(base.end),
-            recurrent: Box::new(base.end),
-        })
-    })
-    .unwrap();
-    assert_eq!(route, AcquireRoute::Restore);
-    assert_eq!(restored.tip, anchor);
 }

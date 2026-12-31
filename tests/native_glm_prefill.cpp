@@ -13,6 +13,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -455,9 +456,15 @@ void test_merged_rows() {
     }
 }
 
+void test_linked_mlx_version() {
+    check(std::string_view(mx::version()) == "0.32.5",
+          "MLX version changed. Revalidate the GLM hyperconnection NAX path.");
+}
+
 } // namespace
 
 int main() {
+    test_linked_mlx_version();
     mx::set_default_device(mx::Device::gpu);
     mx::config::ScopedUpdate precision(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     std::cout << std::fixed << std::setprecision(3)

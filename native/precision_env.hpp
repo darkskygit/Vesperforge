@@ -31,10 +31,13 @@ inline Routing routing_from_env() {
         return value && std::string_view(value) == "1" ? Override::enabled : Override::automatic;
     };
     Routing routing;
-    routing.row_exact_qmv = on_if_one("VESPERFORGE_BATCH_ROW_EXACT_QMV");
+    routing.row_exact_qmv = off_if_zero("VESPERFORGE_BATCH_ROW_EXACT_QMV");
     routing.gdn_decode_fused = on_if_one("VESPERFORGE_GDN_DECODE_FUSED");
     routing.gdn_prefill_prework = off_if_zero("VESPERFORGE_FLASH_GDN_PREFILL_PREWORK");
     routing.gdn_tb12 = off_if_zero("VESPERFORGE_FLASH_GDN_TB12");
+    routing.glm_decode_hc_v2 = off_if_zero("VESPERFORGE_GLM_DECODE_HC_V2");
+    routing.glm_decode_kda_v2 = off_if_zero("VESPERFORGE_GLM_DECODE_KDA_V2");
+    routing.glm_decode_moe_v2 = off_if_zero("VESPERFORGE_GLM_DECODE_MOE_V2");
     routing.glm_decode_router = tristate("VESPERFORGE_GLM_DECODE_ROUTER");
     routing.glm_batch_routed_moe = tristate("VESPERFORGE_GLM_DECODE_BATCH_ROUTED_MOE");
     routing.glm_batch_shared_moe = tristate("VESPERFORGE_GLM_DECODE_BATCH_SHARED_MOE");

@@ -12,12 +12,6 @@ use vesperforge::bailing_loader::{
     read_tensor_bytes, validate_fp8_scales, BailingConfig, BailingManifest, BailingTensor,
     BailingVariant, ExpertProjection,
 };
-use vesperforge::bailing_quant::{
-    dequantize_affine_g64, dequantize_fp8_block, estimate_budget, quantization_error,
-    quantize_affine_g64, quantize_fp8_to_affine_g64, spine_native_bytes, BailingQuantPlan,
-    BailingQuantProfile, CALIBRATED_AIR_1M_CEILING, CALIBRATED_FLASH_CEILING, GIB,
-    HOST_CEILING_64G, SAFE_WIRED_CEILING_256G,
-};
 use vesperforge::dialect::{
     Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions, ToolDef,
 };
@@ -50,26 +44,6 @@ fn bailing_dialect(with_control_think: bool) -> Dialect {
     )
     .unwrap();
     Dialect::new(DialectKind::Bailing, ids).unwrap()
-}
-
-fn encode_fp8_e4m3(val: f32) -> u8 {
-    if val == 0.0 {
-        return 0;
-    }
-    let sign = u8::from(val.is_sign_negative()) << 7;
-    let mut best = 0u8;
-    let mut best_err = f32::INFINITY;
-    for bits in 1..0x7fu8 {
-        let code = sign | bits;
-        if let Some(decoded) = vesperforge::bailing_quant::decode_fp8_e4m3(code) {
-            let err = (decoded - val).abs();
-            if err < best_err {
-                best_err = err;
-                best = code;
-            }
-        }
-    }
-    best
 }
 
 #[test]
@@ -356,84 +330,6 @@ fn streaming_expert_bank_assembler_merges_across_shards_byte_exactly_with_single
         assert_eq!(&bank.weight_fp8, exp_w);
         assert_eq!(&bank.scale_inv_f32, &expected_s[&(*layer, *proj)]);
     }
-}
-
-#[test]
-fn bailing_quant_budgets_match_air_and_flash_calibration_and_fail_closed() {
-    let air = BailingConfig::from_value(&air_prod_config()).unwrap();
-    let mut flash = BailingConfig::from_value(&flash_prod_config()).unwrap();
-    flash.apply_detected_mtp_layers(1);
-
-    let air_mother = BailingQuantPlan::build(&air, BailingQuantProfile::LosslessMother).unwrap();
-    let air_1m_rep = estimate_budget(&air, &air_mother, 1_048_576, 4, true, CALIBRATED_AIR_1M_CEILING).unwrap();
-    assert!(air_1m_rep.total_resident_bytes <= CALIBRATED_AIR_1M_CEILING);
-    assert!(air_1m_rep.total_resident_bytes <= SAFE_WIRED_CEILING_256G);
-
-    let air_q4 = BailingQuantPlan::build(&air, BailingQuantProfile::Air64Q4).unwrap();
-    assert!((air_q4.routed_precision(34, ExpertProjection::Gate).unwrap().effective_bpw() - 8.001953125).abs() < 1e-6);
-    assert!((air_q4.routed_precision(2, ExpertProjection::Gate).unwrap().effective_bpw() - 4.5).abs() < 0.01);
-
-    let air_oq3 = BailingQuantPlan::build(&air, BailingQuantProfile::Air64OQ3).unwrap();
-    let air_64g_rep = estimate_budget(&air, &air_oq3, 32_768, 1, false, HOST_CEILING_64G).unwrap();
-    assert!(air_64g_rep.total_resident_bytes <= HOST_CEILING_64G);
-    assert!((air_oq3.routed_precision(34, ExpertProjection::Gate).unwrap().effective_bpw() - 8.001953125).abs() < 1e-6);
-    assert!(air_oq3.routed_precision(2, ExpertProjection::Gate).unwrap().effective_bpw() < 8.0);
-
-    let flash_spine = spine_native_bytes(&flash, true);
-    assert!(flash_spine > 16 * GIB && flash_spine < 18 * GIB);
-
-    let flash_1m = BailingQuantPlan::build(&flash, BailingQuantProfile::Flash1MW4).unwrap();
-    let flash_1m_rep = estimate_budget(&flash, &flash_1m, 1_048_576, 4, true, CALIBRATED_FLASH_CEILING).unwrap();
-    assert!(flash_1m_rep.total_resident_bytes <= CALIBRATED_FLASH_CEILING);
-    assert!(flash_1m_rep.total_resident_bytes <= SAFE_WIRED_CEILING_256G);
-    assert!(flash_1m_rep.sensitive_routed_bpw > flash_1m_rep.base_routed_bpw);
-
-    let flash_200k = BailingQuantPlan::build(&flash, BailingQuantProfile::Flash200KW4).unwrap();
-    let flash_200k_rep = estimate_budget(&flash, &flash_200k, 204_800, 4, true, CALIBRATED_FLASH_CEILING).unwrap();
-    assert!(flash_200k_rep.total_resident_bytes <= CALIBRATED_FLASH_CEILING);
-    assert!(flash_200k_rep.avg_routed_bpw > flash_1m_rep.avg_routed_bpw);
-
-    assert!(BailingQuantPlan::build(&flash, BailingQuantProfile::LosslessMother).is_err());
-    assert!(estimate_budget(&flash, &flash_1m, 1_048_576, 4, true, 100 * GIB).is_err());
-
-    let mut unlocked = flash_1m.clone();
-    unlocked.spine_locked_native = false;
-    assert!(estimate_budget(&flash, &unlocked, 1_048_576, 4, true, CALIBRATED_FLASH_CEILING).is_err());
-}
-
-#[test]
-fn fp8_to_affine_g64_roundtrip_and_negative_checks() {
-    let rows = 128usize;
-    let cols = 256usize;
-    let mut fp8 = Vec::with_capacity(rows * cols);
-    let mut f32_src = Vec::with_capacity(rows * cols);
-    for r in 0..rows {
-        for c in 0..cols {
-            let val = ((r as f32 * 0.13 + c as f32 * 0.07).sin()) * 1.8;
-            let q = encode_fp8_e4m3(val);
-            fp8.push(q);
-            f32_src.push(val);
-        }
-    }
-    let scale_inv = vec![1.0f32, 0.5f32];
-    let dequant = dequantize_fp8_block(&fp8, &scale_inv, rows, cols, [128, 128]).unwrap();
-
-    let mut prev_rmse = f64::INFINITY;
-    for bits in [2, 3, 4, 8] {
-        let qmat = quantize_fp8_to_affine_g64(&fp8, &scale_inv, rows, cols, [128, 128], bits).unwrap();
-        let rec = dequantize_affine_g64(&qmat).unwrap();
-        let err = quantization_error(&dequant, &rec).unwrap();
-        assert!(err.rmse < prev_rmse, "bits {bits} rmse {} >= prev {prev_rmse}", err.rmse);
-        prev_rmse = err.rmse;
-    }
-
-    assert!(dequantize_fp8_block(&fp8, &[1.0], rows, cols, [128, 128]).is_err());
-    assert!(dequantize_fp8_block(&fp8, &[0.0, 1.0], rows, cols, [128, 128]).is_err());
-    assert!(dequantize_fp8_block(&fp8, &[f32::NAN, 1.0], rows, cols, [128, 128]).is_err());
-    let mut nan_fp8 = fp8.clone();
-    nan_fp8[0] = 0x7f;
-    assert!(dequantize_fp8_block(&nan_fp8, &scale_inv, rows, cols, [128, 128]).is_err());
-    assert!(quantize_affine_g64(&[f32::INFINITY; 64], 1, 64, 4).is_err());
 }
 
 #[test]

@@ -1485,26 +1485,6 @@ struct ConeMidpointBuffer {
         }
     }
 
-    // Read one original prefill chunk in chronological order.
-    void read_range_gpu(int replay_start, int replay_len,
-                        Array& out_h, Array& out_pre, std::vector<uint8_t>& out_img) const {
-        const int s0 = replay_start % capacity;
-        if (s0 + replay_len <= capacity) {
-            out_h = mx::slice(*h_bf16, {s0, 0, 0}, {s0 + replay_len, hc_mult, hidden_size});
-            out_pre = mx::slice(*pre_mix_f32, {s0, 0}, {s0 + replay_len, hc_mult});
-        } else {
-            const int first = capacity - s0;
-            const int second = replay_len - first;
-            out_h = mx::concatenate({mx::slice(*h_bf16, {s0, 0, 0}, {capacity, hc_mult, hidden_size}),
-                                     mx::slice(*h_bf16, {0, 0, 0}, {second, hc_mult, hidden_size})}, 0);
-            out_pre = mx::concatenate({mx::slice(*pre_mix_f32, {s0, 0}, {capacity, hc_mult}),
-                                       mx::slice(*pre_mix_f32, {0, 0}, {second, hc_mult})}, 0);
-        }
-        out_img.resize(static_cast<size_t>(replay_len));
-        for (int i = 0; i < replay_len; ++i) {
-            out_img[static_cast<size_t>(i)] = image_mask[static_cast<size_t>((replay_start + i) % capacity)];
-        }
-    }
 };
 
 struct ConeCohort;

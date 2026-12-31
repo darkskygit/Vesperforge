@@ -251,7 +251,8 @@ pub fn er_sde3_step_coeffs(sigma: f32, sigma_next: f32, prev_sigmas: &[f32]) -> 
 
 /// CPU scalar helper applying precomputed ER-SDE-3 coefficients to `x`,
 /// current `denoised`, and `prev_denoised` (most-recent-first).
-pub fn er_sde3_step_f32(
+#[cfg(test)]
+fn er_sde3_step_f32(
     x: f32,
     denoised: f32,
     prev_denoised: &[f32],

@@ -1,89 +1,18 @@
 //! Integration tests for four-family image checkpoint detection and Anima / Krea 2 path resolution.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::path::Path;
+
+#[path = "support/image_manifest.rs"]
+mod manifest_fixture;
+use manifest_fixture::{
+    TempDir, create_anima_diffusers, write_fake_safetensors, write_typed_safetensors,
+};
 
 use vesperforge::image_manifest::{
     ImageModelKind, Krea2Layout, Krea2Variant, detect_image_checkpoint,
     detect_image_checkpoint_with_components, resolve_anima_paths, resolve_krea2_paths,
 };
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let root = std::env::temp_dir();
-        loop {
-            let id = NEXT_ID.fetch_add(1, Relaxed);
-            let path = root.join(format!(
-                "vf-manifest-it-{tag}-{}-{id}",
-                std::process::id()
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => panic!("failed to create temp dir: {err}"),
-            }
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn write_fake_safetensors_with_dtype(path: &Path, keys: &[&str], dtype: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    let mut json = String::from("{");
-    for (idx, key) in keys.iter().enumerate() {
-        if idx > 0 {
-            json.push(',');
-        }
-        json.push_str(&format!(
-            "\"{key}\":{{\"dtype\":\"{dtype}\",\"shape\":[1],\"data_offsets\":[0,2]}}"
-        ));
-    }
-    json.push('}');
-    let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
-    bytes.extend_from_slice(json.as_bytes());
-    bytes.extend_from_slice(&[0u8; 2]);
-    fs::write(path, bytes).unwrap();
-}
-
-fn write_fake_safetensors(path: &Path, keys: &[&str]) {
-    write_fake_safetensors_with_dtype(path, keys, "BF16");
-}
-
-fn create_anima_diffusers(root: &Path) {
-    for dir in [
-        "transformer",
-        "text_encoder",
-        "text_conditioner",
-        "vae",
-        "tokenizer",
-        "t5_tokenizer",
-    ] {
-        fs::create_dir_all(root.join(dir)).unwrap();
-    }
-    fs::write(
-        root.join("modular_model_index.json"),
-        r#"{"_class_name":"AnimaModularPipeline"}"#,
-    )
-    .unwrap();
-    fs::write(root.join("tokenizer/tokenizer.json"), "{}").unwrap();
-    fs::write(root.join("t5_tokenizer/tokenizer.json"), "{}").unwrap();
-}
 
 #[test]
 fn detects_moss_h3_and_anima_diffusers() {
@@ -514,31 +443,6 @@ fn detects_and_resolves_krea2_single_file_and_split_dirs() {
         assert_eq!(resolved_child.vae, shared_vae);
         assert_eq!(resolved_child.tokenizer, shared_tok);
     }
-}
-
-fn write_typed_safetensors(path: &Path, entries: &[(&str, &str, &[u64])]) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    let mut json = String::from("{");
-    for (idx, (key, dtype, shape)) in entries.iter().enumerate() {
-        if idx > 0 {
-            json.push(',');
-        }
-        let shape_str = shape
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        json.push_str(&format!(
-            "\"{key}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_str}],\"data_offsets\":[0,4]}}"
-        ));
-    }
-    json.push('}');
-    let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
-    bytes.extend_from_slice(json.as_bytes());
-    bytes.extend_from_slice(&[0u8; 4]);
-    fs::write(path, bytes).unwrap();
 }
 
 #[test]

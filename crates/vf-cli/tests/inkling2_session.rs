@@ -84,6 +84,7 @@ fn inkling2_chat_prompts_bypass_jinja_and_encode_payload_markers_as_text() {
 }
 
 #[test]
+#[ignore = "requires external weights"]
 fn inkling2_engine_streams4_dspark_matches_w1_when_provided() {
     use std::{
         collections::BTreeMap,
@@ -101,9 +102,8 @@ fn inkling2_engine_streams4_dspark_matches_w1_when_provided() {
         },
     };
 
-    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
-        return;
-    };
+    let path = std::env::var_os("INKLING2_REFERENCE_DIR")
+        .expect("set INKLING2_REFERENCE_DIR to a checkpoint directory");
 
     struct CountingDevice {
         inner: ModelDevice<'static>,
@@ -327,6 +327,7 @@ fn inkling2_engine_streams4_dspark_matches_w1_when_provided() {
 }
 
 #[test]
+#[ignore = "requires external weights"]
 fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_provided() {
     use std::{
         collections::BTreeMap,
@@ -343,9 +344,8 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
         },
     };
 
-    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
-        return;
-    };
+    let path = std::env::var_os("INKLING2_REFERENCE_DIR")
+        .expect("set INKLING2_REFERENCE_DIR to a checkpoint directory");
 
     struct OwnedDevice {
         inner: ModelDevice<'static>,
@@ -532,13 +532,13 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
 }
 
 #[test]
+#[ignore = "requires external weights"]
 fn inkling2_history_copies_match_plain_decode_when_provided() {
     use std::path::Path;
     use vesperforge::text::{TextModel, TextSession};
 
-    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
-        return;
-    };
+    let path = std::env::var_os("INKLING2_REFERENCE_DIR")
+        .expect("set INKLING2_REFERENCE_DIR to a checkpoint directory");
     const BATCH: usize = 32;
     const ALONE: usize = 64;
     let model = TextModel::load_mtp(Path::new(&path)).unwrap();
@@ -623,13 +623,13 @@ fn inkling2_single_shard_fixture_fingerprints_and_invalidates_on_mtp_edit() {
 }
 
 #[test]
+#[ignore = "requires external weights"]
 fn inkling2_cli_prompt_context_cache_round_trip_when_provided() {
     use serde_json::Value;
     use std::process::Command;
 
-    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
-        return;
-    };
+    let path = std::env::var_os("INKLING2_REFERENCE_DIR")
+        .expect("set INKLING2_REFERENCE_DIR to a checkpoint directory");
     let cache_dir =
         std::env::temp_dir().join(format!("inkling2-cli-prompt-cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache_dir);
@@ -675,13 +675,13 @@ fn inkling2_cli_prompt_context_cache_round_trip_when_provided() {
 }
 
 #[test]
+#[ignore = "requires external weights"]
 fn inkling2_copy_switch_keeps_cli_tokens_when_provided() {
     use serde_json::{Value, json};
     use std::process::Command;
 
-    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
-        return;
-    };
+    let path = std::env::var_os("INKLING2_REFERENCE_DIR")
+        .expect("set INKLING2_REFERENCE_DIR to a checkpoint directory");
     let dir = std::env::temp_dir().join(format!("inkling2-copy-switch-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let requests = dir.join("requests.jsonl");
@@ -719,6 +719,7 @@ fn inkling2_copy_switch_keeps_cli_tokens_when_provided() {
 }
 
 #[test]
+#[ignore = "requires external weights"]
 fn inkling2_nax_sdpa_candidate_runs_w1_to_w4_dspark_when_provided() {
     use std::path::Path;
     use vesperforge::{
@@ -727,9 +728,8 @@ fn inkling2_nax_sdpa_candidate_runs_w1_to_w4_dspark_when_provided() {
         text_engine::{Event, LaneSpec, ModelDevice, Readout, SessionOpen, TextEngine},
     };
 
-    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
-        return;
-    };
+    let path = std::env::var_os("INKLING2_REFERENCE_DIR")
+        .expect("set INKLING2_REFERENCE_DIR to a checkpoint directory");
     let model: &'static TextModel = Box::leak(Box::new(TextModel::load_mtp(Path::new(&path)).unwrap()));
     let nax = model.has_nax_sdpa();
     let mut engine = TextEngine::new(Box::new(ModelDevice::new(model)));

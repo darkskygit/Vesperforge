@@ -15,6 +15,7 @@
 // 4. Verifies batched tile decode against one tile per pass, with hit counts and peak memory.
 
 #include "h3_vae.hpp"
+#include "native_vae_env.hpp"
 #include <mlx/primitives.h>
 
 #include <algorithm>
@@ -234,47 +235,8 @@ void test_imagenet_denormalize_and_half_rope() {
           "vae_half_2d_rope_suffix_tokens_unrotated");
 }
 
-struct ScopedEnvVar {
-    std::string name;
-    std::optional<std::string> prev;
-
-    ScopedEnvVar(const char* key, const char* value) : name(key) {
-        if (const char* cur = std::getenv(key)) {
-            prev = std::string(cur);
-        }
-        if (value) {
-            setenv(name.c_str(), value, 1);
-        } else {
-            unsetenv(name.c_str());
-        }
-    }
-
-    ~ScopedEnvVar() {
-        if (prev) {
-            setenv(name.c_str(), prev->c_str(), 1);
-        } else {
-            unsetenv(name.c_str());
-        }
-    }
-
-    ScopedEnvVar(const ScopedEnvVar&) = delete;
-    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-};
-
-struct ScopedDefaultDevice {
-    mx::Device prev;
-
-    explicit ScopedDefaultDevice(mx::Device target) : prev(mx::default_device()) {
-        mx::set_default_device(target);
-    }
-
-    ~ScopedDefaultDevice() {
-        mx::set_default_device(prev);
-    }
-
-    ScopedDefaultDevice(const ScopedDefaultDevice&) = delete;
-    ScopedDefaultDevice& operator=(const ScopedDefaultDevice&) = delete;
-};
+using vf::testing::ScopedDefaultDevice;
+using vf::testing::ScopedEnvVar;
 
 bool all_finite(const Array& a) {
     const auto f = mx::all(mx::isfinite(a));

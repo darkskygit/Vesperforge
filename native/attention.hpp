@@ -1694,8 +1694,6 @@ inline Array gated_delta(const Weights& weights, const std::string& prefix,
         ? mx::depends({projected}, {*cache.conv_tail})[0] : projected;
 }
 
-inline uint64_t kv_grow_working_set_bytes();
-
 inline Array kv_grow_append(const std::optional<Array>& old, const Array& block, int past,
                             int capacity, int min_auto_capacity = 262144,
                             int mode_override = -2);
@@ -1720,11 +1718,7 @@ inline int fused_index_grow_mode() {
     return -1;
 }
 
-inline bool fused_index_grow_enabled() {
-    return fused_index_grow_mode() != 0;
-}
-
-inline constexpr int index_eager_release_min_blocks(int mode, uint64_t /*working_set_bytes*/) {
+inline constexpr int index_eager_release_min_blocks(int mode) {
     if (mode == 0) return std::numeric_limits<int>::max();
     return 16384;
 }
@@ -1775,8 +1769,7 @@ inline void append_pooled_index(AttentionCache& cache, const Array& pooled, bool
         if (idx_mode != 0) {
             const int capacity = index_bank_capacity(end, cache.max_capacity);
             const bool replacing = cache.index_keys.has_value();
-            const uint64_t ws = kv_grow_working_set_bytes();
-            const int eager_min = index_eager_release_min_blocks(idx_mode, ws);
+            const int eager_min = index_eager_release_min_blocks(idx_mode);
             if (idx_mode == -1 && replacing && mx::default_device() == mx::Device::gpu &&
                 capacity >= eager_min) {
                 if (start == 0) {

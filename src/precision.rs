@@ -469,9 +469,6 @@ pub const AUTO_CERTIFIED: &[Certification] = &[
     },
 ];
 
-/// Knobs `fast` may add on top of `auto` once blind-holdout certification passes.
-pub const FAST_CERTIFIED: &[Certification] = &[];
-
 fn lookup(table: &[Certification], model: ModelKind, context_len: usize, max_width: usize, external_draft: bool) -> Plan {
     let bucket = context_bucket(context_len);
     table
@@ -632,14 +629,7 @@ fn resolve_with_candidate(
     if mode == PrecisionMode::Exact {
         return Plan::EXACT;
     }
-    candidate.unwrap_or_else(|| {
-        let auto = auto_plan_for_draft(model, context_len, max_width, external_draft);
-        if mode == PrecisionMode::Fast {
-            auto | lookup(FAST_CERTIFIED, model, context_len, max_width, external_draft)
-        } else {
-            auto
-        }
-    })
+    candidate.unwrap_or_else(|| auto_plan_for_draft(model, context_len, max_width, external_draft))
 }
 
 /// Resolve a request's mode to a plan.
@@ -648,11 +638,7 @@ fn resolve_with_candidate(
 pub fn resolve(mode: PrecisionMode, model: ModelKind, context_len: usize, max_width: usize) -> Plan {
     try_resolve(mode, model, context_len, max_width).unwrap_or_else(|_| match mode {
         PrecisionMode::Exact => Plan::EXACT,
-        PrecisionMode::Auto => auto_plan_for(model, context_len, max_width),
-        PrecisionMode::Fast => {
-            auto_plan_for(model, context_len, max_width)
-                | lookup(FAST_CERTIFIED, model, context_len, max_width, false)
-        }
+        PrecisionMode::Auto | PrecisionMode::Fast => auto_plan_for(model, context_len, max_width),
     })
 }
 
@@ -1120,7 +1106,7 @@ mod tests {
         assert_eq!(plan.admit_dsv41_prefill(ModelKind::Qwen27, true), Plan::EXACT);
         assert_eq!(parse_candidate_plan_override(Some("K_DS41_PREFILL_INT8")), Ok(Some(plan)));
         assert_eq!(parse_candidate_plan_override(Some("0x400")), Ok(Some(plan)));
-        assert!(!AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED).any(|entry| entry.plan.intersects(plan)));
+        assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.plan.intersects(plan)));
         assert_eq!(effective_decode_plans_with_nax_guard(&[plan, Plan::EXACT], |_| false), vec![Plan::EXACT; 2]);
         for mode in [PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::Exact] {
             let expected_default = if mode == PrecisionMode::Exact { Plan::EXACT } else { Plan::C_DS41_PREFILL };
@@ -1237,7 +1223,6 @@ mod tests {
             (DeepSeek41, false, Plan::C_DS41_PREFILL, "935e42ed7669082dfc9da1c18910422a9d865b002965f2c54fb0d0b6ef032f61"),
         ];
         assert_eq!(AUTO_CERTIFIED.len(), receipts.len());
-        assert!(FAST_CERTIFIED.is_empty());
         for (entry, (model, external_draft, plan, sha256)) in AUTO_CERTIFIED.iter().zip(receipts) {
             assert_eq!(
                 (entry.model, entry.external_draft, entry.plan, entry.receipt_sha256),

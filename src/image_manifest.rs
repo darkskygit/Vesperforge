@@ -2609,78 +2609,13 @@ pub fn resolve_krea2_paths(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/image_manifest.rs"]
+mod manifest_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir();
-            loop {
-                let id = NEXT_ID.fetch_add(1, Relaxed);
-                let path = root.join(format!("vf-manifest-{tag}-{}-{id}", std::process::id()));
-                match fs::create_dir(&path) {
-                    Ok(()) => return Self(path),
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => panic!("failed to create temp dir: {err}"),
-                }
-            }
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_fake_safetensors(path: &Path, keys: &[&str]) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        let mut json = String::from("{");
-        for (idx, key) in keys.iter().enumerate() {
-            if idx > 0 {
-                json.push(',');
-            }
-            json.push_str(&format!(
-                "\"{key}\":{{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}"
-            ));
-        }
-        json.push('}');
-        let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
-        bytes.extend_from_slice(json.as_bytes());
-        bytes.extend_from_slice(&[0u8; 2]);
-        fs::write(path, bytes).unwrap();
-    }
-
-    fn create_anima_diffusers_fixture(root: &Path) {
-        for dir in [
-            "transformer",
-            "text_encoder",
-            "text_conditioner",
-            "vae",
-            "tokenizer",
-            "t5_tokenizer",
-        ] {
-            fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        fs::write(
-            root.join("modular_model_index.json"),
-            r#"{"_class_name":"AnimaModularPipeline"}"#,
-        )
-        .unwrap();
-        fs::write(root.join("tokenizer/tokenizer.json"), "{}").unwrap();
-        fs::write(root.join("t5_tokenizer/tokenizer.json"), "{}").unwrap();
-    }
+    use super::manifest_fixture::{TempDir, create_anima_diffusers, write_fake_safetensors};
 
     #[test]
     fn detects_moss_h3_and_anima_diffusers_layouts() {
@@ -2713,7 +2648,7 @@ mod tests {
         );
 
         let anima = TempDir::new("anima-diffusers");
-        create_anima_diffusers_fixture(anima.path());
+        create_anima_diffusers(anima.path());
         assert_eq!(
             detect_image_checkpoint(anima.path()).unwrap(),
             ImageModelKind::Anima
@@ -2795,12 +2730,12 @@ mod tests {
         assert!(detect_image_checkpoint(unknown.path()).is_err());
 
         let incomplete = TempDir::new("incomplete-anima");
-        create_anima_diffusers_fixture(incomplete.path());
+        create_anima_diffusers(incomplete.path());
         fs::remove_dir_all(incomplete.path().join("vae")).unwrap();
         assert!(resolve_anima_paths(incomplete.path(), None, None, None, None, None).is_err());
 
         let spiece = TempDir::new("spiece");
-        create_anima_diffusers_fixture(spiece.path());
+        create_anima_diffusers(spiece.path());
         fs::remove_file(spiece.path().join("t5_tokenizer/tokenizer.json")).unwrap();
         let bare_spiece = spiece.path().join("t5_tokenizer/spiece.model");
         fs::write(&bare_spiece, b"dummy").unwrap();

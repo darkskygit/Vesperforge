@@ -1,7 +1,6 @@
 pub(crate) mod aligned_io;
 pub mod anima;
 pub mod bailing_loader;
-pub mod bailing_quant;
 pub mod bench_memory;
 pub mod chat;
 pub mod cli_args;
@@ -49,6 +48,7 @@ pub mod text;
 pub mod text_engine;
 pub mod upscale;
 pub mod vision;
+mod sha256;
 mod weight_digest;
 
 #[cfg(test)]

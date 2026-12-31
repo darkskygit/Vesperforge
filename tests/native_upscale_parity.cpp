@@ -19,6 +19,7 @@
 // 3. FP16 vs FP32 whole-image agreement is reported for every topology.
 
 #include "upscale.cpp"
+#include "native_vae_env.hpp"
 
 #include <mlx/primitives.h>
 
@@ -856,47 +857,8 @@ void test_srvgg_and_cugan_tile_peak() {
     }
 }
 
-struct ScopedEnvVar {
-    std::string name;
-    std::optional<std::string> prev;
-
-    ScopedEnvVar(const char* key, const char* value) : name(key) {
-        if (const char* cur = std::getenv(key)) {
-            prev = std::string(cur);
-        }
-        if (value) {
-            setenv(name.c_str(), value, 1);
-        } else {
-            unsetenv(name.c_str());
-        }
-    }
-
-    ~ScopedEnvVar() {
-        if (prev) {
-            setenv(name.c_str(), prev->c_str(), 1);
-        } else {
-            unsetenv(name.c_str());
-        }
-    }
-
-    ScopedEnvVar(const ScopedEnvVar&) = delete;
-    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-};
-
-struct ScopedDefaultDevice {
-    mx::Device prev;
-
-    explicit ScopedDefaultDevice(mx::Device target) : prev(mx::default_device()) {
-        mx::set_default_device(target);
-    }
-
-    ~ScopedDefaultDevice() {
-        mx::set_default_device(prev);
-    }
-
-    ScopedDefaultDevice(const ScopedDefaultDevice&) = delete;
-    ScopedDefaultDevice& operator=(const ScopedDefaultDevice&) = delete;
-};
+using vf::testing::ScopedDefaultDevice;
+using vf::testing::ScopedEnvVar;
 
 bool poison_metal_pool_qnan_f32(const mx::Shape& shape, int count = 4) {
     mx::synchronize();

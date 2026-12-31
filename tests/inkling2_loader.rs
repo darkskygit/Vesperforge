@@ -238,10 +238,10 @@ fn inkling2_inspects_and_streams_mixed_checkpoint_with_optional_mtp() {
 }
 
 #[test]
+#[ignore = "requires external weights"]
 fn inkling2_inspects_official_headers_when_provided() {
-    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
-        return;
-    };
+    let path = std::env::var_os("INKLING2_REFERENCE_DIR")
+        .expect("set INKLING2_REFERENCE_DIR to a checkpoint directory");
     let m = Inkling2Manifest::inspect(Path::new(&path)).unwrap();
     assert_eq!(m.text_tensors().count(), 822);
     assert_eq!(m.mtp_tensors().count(), 54);

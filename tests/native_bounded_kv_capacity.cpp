@@ -73,17 +73,9 @@ static_assert(attention_detail::kv_eager_release_min_capacity(1, 24 * kGiB) == 6
 static_assert(attention_detail::kv_eager_release_min_capacity(1, 48 * kGiB) == 65536);
 static_assert(attention_detail::kv_eager_release_min_capacity(1, 256 * kGiB) == 65536);
 
-static_assert(attention_detail::index_eager_release_min_blocks(-1, 0) == 16384);
-static_assert(attention_detail::index_eager_release_min_blocks(-1, 24 * kGiB) == 16384);
-static_assert(attention_detail::index_eager_release_min_blocks(-1, 48 * kGiB) == 16384);
-static_assert(attention_detail::index_eager_release_min_blocks(-1, 128 * kGiB) == 16384);
-static_assert(attention_detail::index_eager_release_min_blocks(-1, 256 * kGiB) == 16384);
-static_assert(attention_detail::index_eager_release_min_blocks(0, 24 * kGiB) == kMaxInt);
-static_assert(attention_detail::index_eager_release_min_blocks(0, 48 * kGiB) == kMaxInt);
-static_assert(attention_detail::index_eager_release_min_blocks(0, 256 * kGiB) == kMaxInt);
-static_assert(attention_detail::index_eager_release_min_blocks(1, 24 * kGiB) == 16384);
-static_assert(attention_detail::index_eager_release_min_blocks(1, 48 * kGiB) == 16384);
-static_assert(attention_detail::index_eager_release_min_blocks(1, 256 * kGiB) == 16384);
+static_assert(attention_detail::index_eager_release_min_blocks(-1) == 16384);
+static_assert(attention_detail::index_eager_release_min_blocks(0) == kMaxInt);
+static_assert(attention_detail::index_eager_release_min_blocks(1) == 16384);
 
 Array stock_grow(const Array& old, const Array& block, int past, int capacity) {
     auto prefix = attention_detail::kv_prefix(old, past);
