@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::moss_lora::{
-    AdapterOpKind, LoraOp, LoraPlan, MossLoraLayer, PristineSource, SafetensorsDType,
+    AdapterOpKind, LoraOp, LoraPlan, MossLoraLayer, PreparedLoras, PristineSource, SafetensorsDType,
     TargetModel, VariantKey, VariantLease, VariantLeaseManager, normalize_lora_layers,
 };
 use crate::precision::ImagePrecision;
@@ -86,6 +86,8 @@ pub enum DenoiseRoute {
     Sequential = 1,
     Paired = 2,
     PairedPrecast = 3,
+    /// Use the environment CFG route and keep resident blocks in checkpoint dtype.
+    StagedEnvironment = 4,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -436,6 +438,8 @@ struct NativeLoraTensorOp {
 }
 
 unsafe extern "C" {
+    fn vf_moss_w8a8_nax_available() -> bool;
+
     fn vf_moss_generate(request: *const Request, error: *mut c_char, capacity: usize) -> i32;
 
     fn vf_moss_model_create_empty(
@@ -775,6 +779,7 @@ pub struct MossModel {
     target: TargetModel,
     leases: VariantLeaseManager,
     active_plan: LoraPlan,
+    active_lora_sources: Option<HashMap<PathBuf, PristineSource>>,
     options: DenoiseOptions,
     precast_f32: bool,
     supports_bf16: bool,
@@ -831,6 +836,7 @@ impl MossModel {
             target,
             leases: VariantLeaseManager::default(),
             active_plan: LoraPlan::empty(),
+            active_lora_sources: None,
             options,
             precast_f32: false,
             supports_bf16: false,
@@ -945,16 +951,34 @@ impl MossModel {
             return Err("MOSS DiT weights were already released by a single-shot run".into());
         }
         let plan = normalize_lora_layers(layers, &self.target)?;
+        self.set_lora_plan(plan, None)
+    }
+
+    fn set_lora_plan(
+        &mut self,
+        plan: LoraPlan,
+        bound_sources: Option<HashMap<PathBuf, PristineSource>>,
+    ) -> Result<VariantLease> {
+        if self.dit_released {
+            return Err("MOSS DiT weights were already released by a single-shot run".into());
+        }
         match self.leases.begin_acquire(plan.variant_key)? {
             crate::moss_lora::AcquireOutcome::Hit(lease) => {
                 self.active_plan = plan;
+                self.active_lora_sources = bound_sources;
                 Ok(lease)
             }
             crate::moss_lora::AcquireOutcome::NeedsSwap(pending) => {
                 unsafe { vf_moss_model_gpu_fence(self.ptr.as_ptr()) };
                 let refresh = pending.tensors_to_restore(&plan.touched_tensors);
                 let ops_by_target = group_ops_by_target(&plan);
-                let lora_sources = open_lora_sources(&plan)?;
+                let reopened;
+                let lora_sources = if let Some(sources) = &bound_sources {
+                    sources
+                } else {
+                    reopened = open_lora_sources(&plan)?;
+                    &reopened
+                };
                 struct LoraTxGuard {
                     model: *mut c_void,
                     committed: bool,
@@ -986,13 +1010,14 @@ impl MossModel {
                         .get(tensor_name.as_str())
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    self.load_dit_tensor(tensor_name, target_ops, &lora_sources)?;
+                    self.load_dit_tensor(tensor_name, target_ops, lora_sources)?;
                 }
                 unsafe { vf_moss_model_commit_lora_tx(self.ptr.as_ptr()) };
                 tx.committed = true;
 
                 let new_touched = plan.touched_tensors.clone();
                 self.active_plan = plan;
+                self.active_lora_sources = bound_sources;
                 Ok(pending.commit(new_touched))
             }
         }
@@ -1006,14 +1031,20 @@ impl MossModel {
             vf_moss_model_gpu_fence(self.ptr.as_ptr());
         }
         let ops_by_target = group_ops_by_target(&self.active_plan);
-        let lora_sources = open_lora_sources(&self.active_plan)?;
+        let reopened;
+        let lora_sources = if let Some(sources) = &self.active_lora_sources {
+            sources
+        } else {
+            reopened = open_lora_sources(&self.active_plan)?;
+            &reopened
+        };
         let tensor_names = collect_dit_loadable_tensors(self.pristine.header())?;
         for name in &tensor_names {
             let target_ops = ops_by_target
                 .get(name.as_str())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            self.load_dit_tensor(name, target_ops, &lora_sources)?;
+            self.load_dit_tensor(name, target_ops, lora_sources)?;
         }
         let mut error = [0u8; 2048];
         let fin_rc = unsafe {
@@ -1218,7 +1249,7 @@ impl MossModel {
         request: &MossRunRequest<'_>,
         conditioning: &MossConditioning,
     ) -> Result<MossRun<'m>> {
-        self.start_run_inner(request, conditioning, false)
+        self.start_run_inner(request, conditioning, false, None)
     }
 
     /// Start a run that releases the DiT weights before its VAE decode. The model cannot start another run.
@@ -1227,7 +1258,7 @@ impl MossModel {
         request: &MossRunRequest<'_>,
         conditioning: &MossConditioning,
     ) -> Result<MossRun<'m>> {
-        self.start_run_inner(request, conditioning, true)
+        self.start_run_inner(request, conditioning, true, None)
     }
 
     pub fn start_owned_run(
@@ -1235,7 +1266,7 @@ impl MossModel {
         request: &MossRunRequest<'_>,
         conditioning: &MossConditioning,
     ) -> Result<OwnedMossRun> {
-        Self::start_owned_run_inner(model, request, conditioning, false)
+        Self::start_owned_run_inner(model, request, conditioning, false, None)
     }
 
     pub fn start_owned_single_run(
@@ -1243,7 +1274,17 @@ impl MossModel {
         request: &MossRunRequest<'_>,
         conditioning: &MossConditioning,
     ) -> Result<OwnedMossRun> {
-        Self::start_owned_run_inner(model, request, conditioning, true)
+        Self::start_owned_run_inner(model, request, conditioning, true, None)
+    }
+
+    /// Start a single run using the exact LoRA plan and descriptors used for admission.
+    pub fn start_owned_single_run_with_loras(
+        model: Rc<RefCell<Self>>,
+        request: &MossRunRequest<'_>,
+        conditioning: &MossConditioning,
+        loras: PreparedLoras,
+    ) -> Result<OwnedMossRun> {
+        Self::start_owned_run_inner(model, request, conditioning, true, Some(loras))
     }
 
     fn start_owned_run_inner(
@@ -1251,10 +1292,11 @@ impl MossModel {
         request: &MossRunRequest<'_>,
         conditioning: &MossConditioning,
         release_dit_on_finish: bool,
+        prepared_loras: Option<PreparedLoras>,
     ) -> Result<OwnedMossRun> {
         let (ptr, lease, cache, last_progress) = {
             let mut guard = model.borrow_mut();
-            let run = guard.start_run_inner(request, conditioning, release_dit_on_finish)?;
+            let run = guard.start_run_inner(request, conditioning, release_dit_on_finish, prepared_loras)?;
             let ptr = run.ptr;
             let progress = run.last_progress;
             // Transfer the native handle and its leases without destroying the run.
@@ -1277,6 +1319,7 @@ impl MossModel {
         request: &MossRunRequest<'_>,
         conditioning: &MossConditioning,
         release_dit_on_finish: bool,
+        prepared_loras: Option<PreparedLoras>,
     ) -> Result<MossRun<'m>> {
         if [request.width, request.height]
             .into_iter()
@@ -1299,8 +1342,16 @@ impl MossModel {
         };
         validate_sigmas(sigmas)?;
 
+        if let Some(loras) = &prepared_loras {
+            loras.validate()?;
+        }
         let cache = image_cache_lease(request.width, request.height)?;
-        let lease = self.set_loras(request.loras)?;
+        let lease = if let Some(loras) = prepared_loras {
+            let (plan, sources) = loras.into_parts();
+            self.set_lora_plan(plan, Some(sources))?
+        } else {
+            self.set_loras(request.loras)?
+        };
         let c_noise = request.noise.map(path_arg).transpose()?;
         let mut raw_run = ptr::null_mut();
         let mut error = [0u8; 2048];
@@ -1406,8 +1457,31 @@ impl Drop for OwnedMossRun {
     }
 }
 
+fn restore_exact_replay(
+    awaits_exact_weights: bool,
+    allow_exact_replay: bool,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if awaits_exact_weights && !allow_exact_replay {
+        return Err("MOSS non-finite result requires exact replay. Retry with precision: \"exact\" to reserve the full memory budget.".into());
+    }
+    if awaits_exact_weights {
+        restore()?;
+    }
+    Ok(())
+}
+
 impl OwnedMossRun {
     pub fn advance(&mut self, max_blocks: usize) -> Result<MossStepProgress> {
+        self.advance_with_exact_replay(max_blocks, true)
+    }
+
+    /// Advance with the caller's permission to reload full exact weights.
+    pub fn advance_with_exact_replay(
+        &mut self,
+        max_blocks: usize,
+        allow_exact_replay: bool,
+    ) -> Result<MossStepProgress> {
         if max_blocks == 0 {
             return Err("OwnedMossRun::advance requires max_blocks >= 1".into());
         }
@@ -1425,12 +1499,14 @@ impl OwnedMossRun {
         if rc != 0 {
             return Err(c_error_string(&error).into());
         }
-        if !progress.done && unsafe { vf_moss_run_awaits_exact_weights(self.ptr.as_ptr()) } {
+        let awaits_exact_weights =
+            !progress.done && unsafe { vf_moss_run_awaits_exact_weights(self.ptr.as_ptr()) };
+        restore_exact_replay(awaits_exact_weights, allow_exact_replay, || {
             self._model
                 .try_borrow()
                 .map_err(|_| "MOSS model is borrowed while an exact run or stock replay restores its weights")?
-                .restore_exact_weights()?;
-        }
+                .restore_exact_weights()
+        })?;
         self.last_progress = progress;
         Ok(progress)
     }
@@ -1742,7 +1818,7 @@ pub fn generate_with_options_and_loras(
             dump: item.dump,
             loras,
         };
-        let mut run = model.start_run_inner(&req, &cond, single_shot)?;
+        let mut run = model.start_run_inner(&req, &cond, single_shot, None)?;
         loop {
             let progress = run.advance(usize::MAX)?;
             if progress.done {
@@ -1758,6 +1834,11 @@ pub fn generate_with_options_and_loras(
         receipts.push(receipt);
     }
     Ok(receipts)
+}
+
+/// Whether the GPU supports the online W8A8 projection kernels.
+pub fn w8a8_nax_available() -> bool {
+    unsafe { vf_moss_w8a8_nax_available() }
 }
 
 fn shape_to_i32(shape: &[usize], name: &str) -> Result<Vec<i32>> {
@@ -1851,6 +1932,35 @@ fn collect_dit_loadable_tensors(header: &crate::moss_lora::SafetensorsHeader) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moss_exact_replay_requires_permission_before_readback() {
+        for (awaits, allow) in [(false, false), (false, true), (true, true), (true, false)] {
+            let mut restored = false;
+            let result = restore_exact_replay(awaits, allow, || {
+                restored = true;
+                Ok(())
+            });
+            assert_eq!(restored, awaits && allow);
+            if awaits && !allow {
+                assert!(result.unwrap_err().to_string().contains("precision: \"exact\""));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn w8a8_probe_requires_nax() {
+        unsafe extern "C" {
+            fn vf_mlx_is_nax_available() -> bool;
+        }
+
+        let available = w8a8_nax_available();
+        if !unsafe { vf_mlx_is_nax_available() } {
+            assert!(!available);
+        }
+    }
 
     #[test]
     fn encode_prompt_keeps_all_tokens_and_chat_markers() {

@@ -17,6 +17,7 @@ use vesperforge::image_manifest::{
     AnimaPaths, ImageModelKind, Krea2Paths, detect_image_checkpoint_with_components,
     resolve_anima_paths, resolve_krea2_paths,
 };
+use vesperforge::moss_lora::SafetensorsDType;
 use vesperforge::precision::PrecisionMode;
 
 use crate::backend::{Fault, Memory, Result};
@@ -394,6 +395,8 @@ pub struct ImageComponentProfile {
     pub text_encoder_layer_bytes: u64,
     pub text_encoder_streamable: bool,
     pub transformer_bytes: u64,
+    pub transformer_convrot_savings_bytes: u64,
+    pub transformer_convrot_max_block_bytes: u64,
     pub transformer_streamable: bool,
     pub vae_bytes: u64,
     pub aux_stage_bytes: u64,
@@ -407,10 +410,20 @@ pub(crate) struct StreamingEnvOverrides {
     pub te_force_resident: bool,
     pub te_embed_force_resident: bool,
     pub dit_force_resident: bool,
+    pub dit_convrot_force_bf16: bool,
 }
 
 impl StreamingEnvOverrides {
-    fn from_env(family: &str, profile: &ImageComponentProfile) -> Self {
+    fn from_env(family: &str, profile: &ImageComponentProfile, precision: PrecisionMode) -> Self {
+        Self::from_env_with_nax(family, profile, precision, vesperforge::moss::w8a8_nax_available)
+    }
+
+    fn from_env_with_nax(
+        family: &str,
+        profile: &ImageComponentProfile,
+        precision: PrecisionMode,
+        nax_available: impl FnOnce() -> bool,
+    ) -> Self {
         // Set the corresponding embed control to 0 to load the full token table.
         let (te_env, te_embed_env) = if profile.vae_coresident_with_transformer {
             (
@@ -435,10 +448,17 @@ impl StreamingEnvOverrides {
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0")
         });
+        // Set either native control to 0 to disable online W8A8 conversion.
+        let dit_convrot_force_bf16 = profile.transformer_convrot_savings_bytes > 0
+            && (precision == PrecisionMode::Exact
+                || std::env::var("VESPERFORGE_MOSS_W8A8").ok().as_deref() == Some("0")
+                || std::env::var("VESPERFORGE_MOSS_BF16_FUSED").ok().as_deref() == Some("0")
+                || !nax_available());
         Self {
             te_force_resident,
             te_embed_force_resident,
             dit_force_resident,
+            dit_convrot_force_bf16,
         }
     }
 }
@@ -478,20 +498,6 @@ pub(crate) fn image_streaming_resident_budget_bytes(metal_cap_bytes: u64) -> u64
     } else {
         (metal_cap_bytes / 100) * 88
     }
-}
-
-fn staged_image_streaming_memory(
-    family: &str,
-    profile: &ImageComponentProfile,
-    budget: &DualGateBudget,
-    native_working_set_bytes: Option<u64>,
-) -> Memory {
-    staged_image_streaming_memory_with_overrides(
-        profile,
-        budget,
-        native_working_set_bytes,
-        StreamingEnvOverrides::from_env(family, profile),
-    )
 }
 
 pub(crate) fn staged_image_streaming_memory_with_overrides(
@@ -556,9 +562,23 @@ pub(crate) fn staged_image_streaming_memory_with_overrides(
             peak = peak.max(dit_peak);
         }
     } else if profile.vae_coresident_with_transformer {
-        let s2_wired = profile.transformer_bytes.saturating_add(profile.vae_bytes);
+        let convrot_active = !disable_streaming
+            && !overrides.dit_convrot_force_bf16
+            && profile.transformer_convrot_savings_bytes > 0;
+        let effective_transformer = if convrot_active {
+            profile.transformer_bytes.saturating_sub(profile.transformer_convrot_savings_bytes)
+        } else {
+            profile.transformer_bytes
+        };
+        let s2_wired = effective_transformer.saturating_add(profile.vae_bytes);
         if s2_wired > 0 {
-            let s2_peak = s2_wired.saturating_add((s2_wired / 4).clamp(64 * MIB, 2 * GIB));
+            let quant_scratch = if convrot_active {
+                profile.transformer_convrot_max_block_bytes.saturating_mul(4)
+            } else {
+                0
+            };
+            let margin = (s2_wired / 4).clamp(64 * MIB, 2 * GIB).max(quant_scratch);
+            let s2_peak = s2_wired.saturating_add(margin);
             wired = wired.max(s2_wired);
             peak = peak.max(s2_peak);
         }
@@ -739,17 +759,30 @@ impl ModelSpec {
         budget: Option<&DualGateBudget>,
         native_working_set_bytes: Option<u64>,
     ) -> Memory {
+        self.image_lane_memory_for_budget_with_working_set_and_precision(
+            effective, budget, native_working_set_bytes, self.precision,
+        )
+    }
+
+    /// Compute the staged image envelope for the precision used by this request.
+    pub fn image_lane_memory_for_budget_with_working_set_and_precision(
+        &self,
+        effective: ResidencyMode,
+        budget: Option<&DualGateBudget>,
+        native_working_set_bytes: Option<u64>,
+        precision: PrecisionMode,
+    ) -> Memory {
         if self.kind == ModelKind::Image
             && effective == ResidencyMode::StagedStreaming
             && let Some(profile) = &self.image_profile
             && !profile.explicit_lane_override
             && let Some(budget) = budget
         {
-            let mut mem = staged_image_streaming_memory(
-                &self.family,
+            let mut mem = staged_image_streaming_memory_with_overrides(
                 profile,
                 budget,
                 native_working_set_bytes,
+                StreamingEnvOverrides::from_env(&self.family, profile, precision),
             );
             if profile.explicit_lane_base {
                 mem.peak = mem.peak.max(self.lane_base_bytes);
@@ -1137,6 +1170,8 @@ fn inspect_header_estimates(
             text_encoder_layer_bytes,
             text_encoder_streamable,
             transformer_bytes,
+            transformer_convrot_savings_bytes: 0,
+            transformer_convrot_max_block_bytes: 0,
             transformer_streamable,
             vae_bytes,
             aux_stage_bytes,
@@ -1205,12 +1240,19 @@ fn inspect_header_estimates(
             } else {
                 (0, 0, 0, false)
             };
+            let convrot = if transformer_bytes > 0 {
+                inspect_moss_transformer_convrot(&paths.transformer)?.unwrap_or_default()
+            } else {
+                MossConvrotScan::default()
+            };
             let image_profile = (disk_bytes > 0).then_some(ImageComponentProfile {
                 text_encoder_bytes,
                 text_encoder_embed_bytes,
                 text_encoder_layer_bytes,
                 text_encoder_streamable,
                 transformer_bytes,
+                transformer_convrot_savings_bytes: convrot.savings_bytes.min(transformer_bytes),
+                transformer_convrot_max_block_bytes: convrot.max_block_bytes,
                 transformer_streamable: false,
                 vae_bytes,
                 aux_stage_bytes: 0,
@@ -1667,6 +1709,156 @@ impl<'de> Deserialize<'de> for UniqueJson {
         }
         de.deserialize_any(UniqueVisitor)
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MossConvrotScan {
+    savings_bytes: u64,
+    max_block_bytes: u64,
+}
+
+fn inspect_moss_transformer_convrot(path: &Path) -> io::Result<Option<MossConvrotScan>> {
+    let Some(meta) = optional_metadata(path)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mut file = File::open(path).map_err(|err| path_error(path, err))?;
+    let file_len = file.metadata()?.len();
+    let mut len_buf = [0; 8];
+    if file.read_exact(&mut len_buf).is_err() {
+        return Ok(None);
+    }
+    let header_len = u64::from_le_bytes(len_buf);
+    if !(2..=64 << 20).contains(&header_len) || 8 + header_len > file_len {
+        return Ok(None);
+    }
+    let data_len = file_len - 8 - header_len;
+    let mut header = vec![0; header_len as usize];
+    if file.read_exact(&mut header).is_err() {
+        return Ok(None);
+    }
+    let Ok(UniqueJson(serde_json::Value::Object(entries))) = serde_json::from_slice(&header) else {
+        return Ok(None);
+    };
+
+    #[derive(Deserialize)]
+    struct Tensor {
+        dtype: String,
+        shape: Vec<u64>,
+        data_offsets: [u64; 2],
+    }
+
+    let blocks = [".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"];
+    let block_suffixes = blocks.map(|block| format!("{block}.weight"));
+    let mut tensors = BTreeMap::new();
+    let mut spans = Vec::new();
+    let mut block_count = 0;
+    for (name, entry) in entries {
+        if name == "__metadata__" {
+            continue;
+        }
+        let Ok(tensor) = serde_json::from_value::<Tensor>(entry) else {
+            return Ok(None);
+        };
+        let [start, end] = tensor.data_offsets;
+        if start > end || end > data_len
+            || (tensor.dtype == "U8"
+                && !name.ends_with(".comfy_quant")
+                && !name.ends_with(".comfy_attention.config"))
+        {
+            return Ok(None);
+        }
+        let (_, elem_bytes) = SafetensorsDType::from_raw(&tensor.dtype);
+        let expected_bytes = tensor.shape.iter()
+            .try_fold(elem_bytes as u64, |bytes, &dim| bytes.checked_mul(dim));
+        if elem_bytes == 0 || expected_bytes != Some(end - start) {
+            return Ok(None);
+        }
+        if start < end {
+            spans.push((start, end));
+        }
+        if name.starts_with("layers.") && block_suffixes.iter().any(|s| name.ends_with(s)) {
+            block_count += 1;
+        }
+        tensors.insert(name, tensor);
+    }
+    // Aliased offsets can count the same disk bytes as savings more than once.
+    spans.sort_unstable();
+    if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Ok(None);
+    }
+
+    for (name, rank) in [
+        ("layers.0.q_norm.weight", 1),
+        ("video_embedder.weight", 2),
+        ("time_embedding.0.weight", 2),
+    ] {
+        if !tensors.get(name).is_some_and(|tensor| {
+            SafetensorsDType::from_raw(&tensor.dtype).0.is_dit_loadable()
+                && tensor.shape.len() == rank
+                && tensor.shape.iter().all(|&dim| (1..=i32::MAX as u64).contains(&dim))
+        }) {
+            return Ok(None);
+        }
+    }
+
+    // Match the loader's contiguous layer count, block shapes and quant metadata checks.
+    let num_layers = (0..)
+        .take_while(|i| tensors.contains_key(&format!("layers.{i}.proj.qkv.weight")))
+        .count();
+    if num_layers == 0 || block_count != num_layers * 4 {
+        return Ok(None);
+    }
+    let (Some(o), Some(down)) = (
+        tensors.get("layers.0.proj.o.weight"),
+        tensors.get("layers.0.proj.ffn_down.weight"),
+    ) else {
+        return Ok(None);
+    };
+    let ([hidden, _], [_, ffn]) = (o.shape.as_slice(), down.shape.as_slice()) else {
+        return Ok(None);
+    };
+    let (hidden, ffn) = (*hidden, *ffn);
+    let head_dim = tensors["layers.0.q_norm.weight"].shape[0];
+    if head_dim % 8 != 0 || hidden % head_dim != 0 {
+        return Ok(None);
+    }
+    if hidden == 0 || hidden % 256 != 0 || hidden > i32::MAX as u64 / 3
+        || ffn == 0 || ffn % 256 != 0 || ffn > i32::MAX as u64 / 2
+    {
+        return Ok(None);
+    }
+    let shapes = [[3 * hidden, hidden], [hidden, hidden], [2 * ffn, hidden], [hidden, ffn]];
+    let mut half_bf16 = 0u64;
+    let mut overhead = 0u64;
+    let mut max_block_bytes = 0;
+    for layer in 0..num_layers {
+        for (suffix, shape) in blocks.into_iter().zip(shapes) {
+            let prefix = format!("layers.{layer}{suffix}");
+            let Some(tensor) = tensors.get(&format!("{prefix}.weight")) else {
+                return Ok(None);
+            };
+            let [out, in_dim] = shape;
+            let bytes = out * in_dim * 2;
+            let [start, end] = tensor.data_offsets;
+            if tensor.dtype != "BF16" || tensor.shape != shape || end - start != bytes
+                || [".scales", ".comfy_quant", ".weight_scale"]
+                    .iter()
+                    .any(|suffix| tensors.contains_key(&format!("{prefix}{suffix}")))
+            {
+                return Ok(None);
+            }
+            half_bf16 += bytes / 2;
+            overhead += out * 4 + 256;
+            max_block_bytes = max_block_bytes.max(bytes);
+        }
+    }
+    Ok(Some(MossConvrotScan {
+        savings_bytes: half_bf16.saturating_sub(overhead),
+        max_block_bytes,
+    }))
 }
 
 struct TextEncoderScan {
@@ -2234,6 +2426,237 @@ mod tests {
         file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
         file.write_all(header.as_bytes()).unwrap();
         file.set_len(size).unwrap();
+    }
+
+    fn moss_convrot_header(
+        layers: usize,
+        hidden: u64,
+        ffn: u64,
+    ) -> (serde_json::Value, u64) {
+        let mut entries = serde_json::Map::new();
+        let mut offset = 0;
+        for layer in 0..layers {
+            for (projection, shape) in [
+                ("qkv", [3 * hidden, hidden]),
+                ("o", [hidden, hidden]),
+                ("ffn_up_gate", [2 * ffn, hidden]),
+                ("ffn_down", [hidden, ffn]),
+            ] {
+                let end = offset + shape[0] * shape[1] * 2;
+                entries.insert(
+                    format!("layers.{layer}.proj.{projection}.weight"),
+                    serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [offset, end]}),
+                );
+                offset = end;
+            }
+        }
+        for (name, shape) in [
+            ("final.weight", vec![256]),
+            ("layers.0.q_norm.weight", vec![128]),
+            ("video_embedder.weight", vec![hidden, 128]),
+            ("time_embedding.0.weight", vec![hidden, 256]),
+        ] {
+            let end = offset + shape.iter().product::<u64>() * 2;
+            entries.insert(
+                name.into(),
+                serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [offset, end]}),
+            );
+            offset = end;
+        }
+        (entries.into(), offset)
+    }
+
+    #[test]
+    fn moss_convrot_reduces_only_the_staged_block_weights() {
+        const MIB: u64 = 1 << 20;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let transformer = root.join("transformer.safetensors");
+        let vae = root.join("vae.safetensors");
+        let entry = ModelEntryConfig {
+            path: Some(root.to_path_buf()),
+            transformer: Some(transformer.clone()),
+            vae: Some(vae.clone()),
+            kind: ModelKindConfig::MossImage,
+            ..Default::default()
+        };
+        sparse_weight(&vae, 128 * MIB, "{}");
+        for (layers, hidden, ffn, savings, max_block) in [
+            (2, 256, 256, 901_120, 393_216),
+            (1, 3072, 8192, 113_118_208, 100_663_296),
+            (42, 3072, 8192, 4_750_964_736, 100_663_296),
+        ] {
+            let (header, data_len) = moss_convrot_header(layers, hidden, ffn);
+            let header = header.to_string();
+            let transformer_bytes = data_len + 8 + header.len() as u64;
+            sparse_weight(&transformer, transformer_bytes, &header);
+            assert_eq!(
+                inspect_moss_transformer_convrot(&transformer).unwrap(),
+                Some(MossConvrotScan { savings_bytes: savings, max_block_bytes: max_block })
+            );
+            let mut spec = ModelSpec::from_config_entry("moss", &entry, &Config::default()).unwrap();
+            let profile = spec.image_profile.unwrap();
+            assert_eq!(profile.transformer_convrot_savings_bytes, savings);
+            assert_eq!(profile.transformer_convrot_max_block_bytes, max_block);
+            let budget = DualGateBudget::for_host_memory(16 << 30);
+            let bf16_wired = transformer_bytes + 128 * MIB;
+            assert_eq!(spec.full_wired_bytes, bf16_wired);
+            assert_eq!(spec.full_peak_bytes, bf16_wired + (bf16_wired / 3).max(64 * MIB));
+            let active = staged_image_streaming_memory_with_overrides(
+                &profile, &budget, None, StreamingEnvOverrides::default(),
+            );
+            assert_eq!(active.wired, bf16_wired - savings);
+            let resident_margin = (active.wired / 4).clamp(64 * MIB, 2048 * MIB);
+            assert_eq!(active.peak, active.wired + resident_margin.max(max_block * 4));
+            if layers == 1 {
+                assert!(max_block * 4 > resident_margin);
+            }
+            let bf16 = staged_image_streaming_memory_with_overrides(
+                &profile, &budget, None,
+                StreamingEnvOverrides { dit_convrot_force_bf16: true, ..Default::default() },
+            );
+            assert_eq!(bf16.wired, bf16_wired);
+            assert_eq!(
+                staged_image_streaming_memory_with_overrides(
+                    &profile, &budget, Some(0), StreamingEnvOverrides::default(),
+                ),
+                bf16
+            );
+            assert_eq!(
+                spec.image_lane_memory_for_budget_with_working_set_and_precision(
+                    ResidencyMode::StagedStreaming, Some(&budget), None, PrecisionMode::Exact,
+                ),
+                bf16
+            );
+            spec.precision = PrecisionMode::Exact;
+            assert_eq!(
+                spec.image_lane_memory_for_budget(ResidencyMode::StagedStreaming, Some(&budget)),
+                bf16
+            );
+        }
+    }
+
+    #[test]
+    fn moss_convrot_scan_rejects_ineligible_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transformer.safetensors");
+        assert_eq!(inspect_moss_transformer_convrot(dir.path()).unwrap(), None);
+        fs::write(&path, []).unwrap();
+        assert_eq!(inspect_moss_transformer_convrot(&path).unwrap(), None);
+
+        let (header, data_len) = moss_convrot_header(2, 256, 256);
+        let key = "layers.0.proj.o.weight";
+        let duplicate = |key| format!(r#"{{"{key}":{},{}"#, header["layers.0.proj.o.weight"], &header.to_string()[1..]);
+        let mut cases = vec![
+            ("empty", "{}".into(), 0),
+            ("truncated", header.to_string(), data_len - 1),
+            ("duplicate", duplicate(key), data_len),
+            ("escaped duplicate", duplicate(r"layers.0.proj.\u006f.weight"), data_len),
+        ];
+        for (name, field, invalid) in [
+            ("non BF16", "dtype", serde_json::json!("F16")),
+            ("bad shape", "shape", serde_json::json!([256, 257])),
+            ("negative shape", "shape", serde_json::json!([-1, 256])),
+            ("unaligned hidden", "shape", serde_json::json!([255, 255])),
+            ("overflow hidden", "shape", serde_json::json!([1 << 30, 1 << 30])),
+            ("descending offsets", "data_offsets", serde_json::json!([9, 8])),
+            ("wrong block length", "data_offsets", serde_json::json!([393_216, 393_216])),
+            ("aliased offsets", "data_offsets", serde_json::json!([0, 131_072])),
+            ("overflow offset", "data_offsets", serde_json::json!([0, u64::MAX])),
+        ] {
+            let mut bad = header.clone();
+            bad[key][field] = invalid;
+            cases.push((name, bad.to_string(), data_len));
+        }
+        let mut bad_non_block = header.clone();
+        bad_non_block["final.weight"]["shape"] = serde_json::json!([257]);
+        cases.push(("mismatched non-block length", bad_non_block.to_string(), data_len));
+        for name in ["layers.0.q_norm.weight", "video_embedder.weight", "time_embedding.0.weight"] {
+            let mut missing = header.clone();
+            missing.as_object_mut().unwrap().remove(name);
+            cases.push((name, missing.to_string(), data_len));
+        }
+        for name in [
+            "layers.0.proj.o.scales",
+            "layers.0.proj.o.comfy_quant",
+            "layers.0.proj.o.weight_scale",
+            "layers.3.proj.ffn_down.weight",
+            "unrecognized_u8",
+        ] {
+            let mut bad = header.clone();
+            let (dtype, width) = if name.ends_with(".comfy_quant") || name == "unrecognized_u8" {
+                ("U8", 1)
+            } else {
+                ("BF16", 2)
+            };
+            bad[name] = serde_json::json!({"dtype": dtype, "shape": [1], "data_offsets": [data_len, data_len + width]});
+            cases.push((name, bad.to_string(), data_len + width));
+        }
+        for (name, label, shape) in [
+            ("layers.0.q_norm.weight", "q_norm rank two", vec![1, 128]),
+            ("layers.0.q_norm.weight", "q_norm not aligned", vec![127]),
+            ("layers.0.q_norm.weight", "q_norm does not divide hidden", vec![120]),
+            ("layers.0.q_norm.weight", "q_norm zero", vec![0]),
+            ("video_embedder.weight", "flat video embedder", vec![256 * 128]),
+            ("time_embedding.0.weight", "flat time embedding", vec![256 * 256]),
+            ("time_embedding.0.weight", "overflow time dimension", vec![1, i32::MAX as u64 + 1]),
+        ] {
+            let mut bad = header.clone();
+            let end = data_len + shape.iter().product::<u64>() * 2;
+            bad[name] = serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [data_len, end]});
+            cases.push((label, bad.to_string(), end));
+        }
+        for (name, header, data_len) in cases {
+            sparse_weight(&path, 8 + header.len() as u64 + data_len, &header);
+            assert_eq!(inspect_moss_transformer_convrot(&path).unwrap(), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn moss_convrot_env_controls_force_bf16() {
+        const CHILD: &str = "VF_TEST_MOSS_CONVROT_ENV";
+        let profile = ImageComponentProfile {
+            text_encoder_bytes: 0,
+            text_encoder_embed_bytes: 0,
+            text_encoder_layer_bytes: 0,
+            text_encoder_streamable: false,
+            transformer_bytes: 2,
+            transformer_convrot_savings_bytes: 1,
+            transformer_convrot_max_block_bytes: 2,
+            transformer_streamable: false,
+            vae_bytes: 0,
+            aux_stage_bytes: 0,
+            vae_coresident_with_transformer: true,
+            explicit_lane_override: false,
+            explicit_lane_base: false,
+        };
+        let controls = ["VESPERFORGE_MOSS_W8A8", "VESPERFORGE_MOSS_BF16_FUSED"];
+        if let Ok(mode) = std::env::var(CHILD) {
+            let overrides = |precision, nax| {
+                StreamingEnvOverrides::from_env_with_nax("moss-image", &profile, precision, || nax)
+            };
+            assert!(overrides(PrecisionMode::Exact, true).dit_convrot_force_bf16);
+            assert!(overrides(PrecisionMode::Auto, false).dit_convrot_force_bf16);
+            assert_eq!(overrides(PrecisionMode::Auto, true).dit_convrot_force_bf16, mode != "enabled");
+            return;
+        }
+        for (mode, disabled) in [
+            ("enabled", None),
+            ("w8a8-disabled", Some(controls[0])),
+            ("bf16-fused-disabled", Some(controls[1])),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "registry::tests::moss_convrot_env_controls_force_bf16"])
+                .env_remove(controls[0])
+                .env_remove(controls[1])
+                .env(CHILD, mode);
+            if let Some(control) = disabled {
+                child.env(control, "0");
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{mode}");
+        }
     }
 
     #[test]
@@ -2901,6 +3324,8 @@ mod tests {
                 text_encoder_layer_bytes: scan.layer_bytes,
                 text_encoder_streamable: true,
                 transformer_bytes: 0,
+                transformer_convrot_savings_bytes: 0,
+                transformer_convrot_max_block_bytes: 0,
                 transformer_streamable: false,
                 vae_bytes: 0,
                 aux_stage_bytes: 0,
@@ -2982,6 +3407,8 @@ mod tests {
                 text_encoder_layer_bytes: scan.layer_bytes,
                 text_encoder_streamable: true,
                 transformer_bytes: 0,
+                transformer_convrot_savings_bytes: 0,
+                transformer_convrot_max_block_bytes: 0,
                 transformer_streamable: false,
                 vae_bytes: 0,
                 aux_stage_bytes: 0,
@@ -3333,6 +3760,8 @@ mod tests {
             text_encoder_layer_bytes: 8 * GIB,
             text_encoder_streamable: true,
             transformer_bytes: 12 * GIB,
+            transformer_convrot_savings_bytes: 0,
+            transformer_convrot_max_block_bytes: 0,
             transformer_streamable: true,
             vae_bytes: 14 * GIB,
             aux_stage_bytes: 0,

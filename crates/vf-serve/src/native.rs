@@ -43,10 +43,13 @@ use vesperforge::{
     load_policy::{self, Checkpoint, EnvKnobs, LoadPolicyInput},
     precision::{self, ImagePrecision, Plan, PrecisionMode},
     moss::{
-        DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoiseRoute, ImagePlan, MossConditioning,
+        DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, ImagePlan, MossConditioning,
         MOSS_SHIFT, MossModel, MossRunRequest, MossSampler, OwnedMossRun, encode_prompt,
     },
-    moss_lora::{PristineSource, TargetModel, normalize_lora_layers},
+    moss_lora::{
+        PreparedLoras, PRISTINE_MAX_SLAB_BYTES, PRISTINE_PAGE_SIZE, PristineSource,
+        SafetensorsDType, SafetensorsHeader, TargetModel, normalize_lora_layers, prepare_lora_layers,
+    },
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
     sampling::{Stop, StopRules},
     stream_parser::{THINK_OPEN, THINK_CLOSE, ThinkParser, ParserConfig, Step, StreamParser},
@@ -4184,6 +4187,7 @@ struct ConfiguredMoss {
     precision: PrecisionMode,
     residency: ResidencyMode,
     lane_memory: Memory,
+    exact_lane_memory: Memory,
 }
 
 impl ConfiguredMoss {
@@ -4213,6 +4217,10 @@ impl ConfiguredMoss {
             Tokenizer::from_file(&entry.config.tokenizer).map_err(|_| unavailable())?;
         tokenizer.with_padding(None);
         tokenizer.with_truncation(None).map_err(|_| unavailable())?;
+        let exact_lane_memory = Memory {
+            wired: entry.config.lane_wired_bytes.max(entry.lane_memory.wired),
+            peak: entry.config.lane_peak_bytes.max(entry.lane_memory.peak),
+        };
         Ok(Self {
             config: entry.config,
             disk_fingerprint,
@@ -4220,6 +4228,7 @@ impl ConfiguredMoss {
             precision: entry.precision,
             residency: entry.residency,
             lane_memory: entry.lane_memory,
+            exact_lane_memory,
         })
     }
 }
@@ -4244,7 +4253,7 @@ pub struct NativeImages {
     cache_limit: Option<u64>,
     budget: RwLock<Option<DualGateBudget>>,
     native_working_set_bytes: RwLock<Option<u64>>,
-    live_specs: RwLock<BTreeMap<String, (ResidencyMode, Memory)>>,
+    live_specs: RwLock<BTreeMap<String, (ResidencyMode, Memory, Memory)>>,
 }
 
 /// The host state of one image model checkpoint.
@@ -4385,8 +4394,9 @@ impl NativeImages {
         let mut moss_models = BTreeMap::new();
         let mut live_specs = BTreeMap::new();
         for (id, entry) in image_models {
-            live_specs.insert(id.clone(), (entry.residency, entry.lane_memory));
-            moss_models.insert(id, Arc::new(ConfiguredMoss::open(entry, None)?));
+            let model = ConfiguredMoss::open(entry, None)?;
+            live_specs.insert(id.clone(), (model.residency, model.lane_memory, model.exact_lane_memory));
+            moss_models.insert(id, Arc::new(model));
         }
         let mut upscale_paths = BTreeMap::new();
         let mut upscale_aliases = BTreeMap::new();
@@ -4395,7 +4405,7 @@ impl NativeImages {
             let canonical = path.canonicalize().map_err(|_| unavailable())?;
             upscale_aliases.insert(upscale_key(&id), id.clone());
             upscale_paths.insert(id.clone(), canonical);
-            live_specs.insert(id.clone(), (ResidencyMode::ResidentDit, lane_mem));
+            live_specs.insert(id.clone(), (ResidencyMode::ResidentDit, lane_mem, lane_mem));
             upscale_lane_memory.insert(id, lane_mem);
         }
         Ok(Self {
@@ -4447,10 +4457,14 @@ impl NativeImages {
         );
         config.lane_wired_bytes = spec.full_wired_bytes;
         config.lane_peak_bytes = spec.full_peak_bytes;
-        ConfiguredMoss::open(
+        let mut moss = ConfiguredMoss::open(
             CatalogImageEntry { config, precision: spec.precision, residency, lane_memory },
             spec.disk_fingerprint.clone(),
-        )
+        )?;
+        moss.exact_lane_memory = spec.image_lane_memory_for_budget_with_working_set_and_precision(
+            residency, Some(budget), native_working_set_bytes, PrecisionMode::Exact,
+        );
+        Ok(moss)
     }
 
     pub fn add_staged_model(
@@ -4540,10 +4554,13 @@ impl NativeImages {
             budget.as_ref(),
             native_ws,
         );
+        let exact_lane_memory = spec.image_lane_memory_for_budget_with_working_set_and_precision(
+            effective, budget.as_ref(), native_ws, PrecisionMode::Exact,
+        );
         self.live_specs
             .write()
             .unwrap()
-            .insert(spec.id.clone(), (effective, lane_memory));
+            .insert(spec.id.clone(), (effective, lane_memory, exact_lane_memory));
     }
 
     fn current_residency_and_lane(
@@ -4556,7 +4573,7 @@ impl NativeImages {
             .read()
             .unwrap()
             .get(model_id)
-            .copied()
+            .map(|&(residency, lane, _)| (residency, lane))
             .unwrap_or((fallback_residency, fallback_lane))
     }
 
@@ -5267,21 +5284,26 @@ impl NativeImages {
 
     fn record_loras(
         &self, details: &mut ImageDetails, root: Option<&Path>, loras: &[MossLoraLayer],
+        prepared_loras: Option<&PreparedLoras>,
     ) -> Result<()> {
         let mut effective = Vec::new();
-        for layer in loras {
+        for (index, layer) in loras.iter().enumerate() {
             let path = Path::new(&layer.path);
             let name = root.and_then(|root| path.strip_prefix(root).ok())
                 .ok_or_else(Fault::internal)?;
-            let (_, info) = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)
-                .and_then(|file| self.lora_info(file)).map_err(|_| {
-                crate::text_api::invalid("Cannot read the LoRA adapter").at("/loras")
-            })?;
+            let sha256 = if let Some(prepared) = prepared_loras {
+                prepared.plan().files[index].sha256.clone()
+            } else {
+                let (_, info) = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+                    .and_then(|file| self.lora_info(file))
+                    .map_err(|_| crate::text_api::invalid("Cannot read the LoRA adapter").at("/loras"))?;
+                info.sha256
+            };
             effective.push(json!({"path": name, "scale": layer.scale}));
-            details.loras.push(json!({"name": name, "sha256": info.sha256, "scale": layer.scale}));
+            details.loras.push(json!({"name": name, "sha256": sha256, "scale": layer.scale}));
         }
         details.effective["loras"] = json!(effective);
         Ok(())
@@ -5329,6 +5351,50 @@ fn resolve_lora_layers(
         });
     }
     Ok(resolved)
+}
+
+// The old table remains live until fusion commits. A checkpoint-sized copy also
+// bounds an online INT8 replacement, including its scale and quant metadata.
+fn moss_staged_lora_memory(header: &SafetensorsHeader, prepared: &PreparedLoras) -> Result<Memory> {
+    let plan = prepared.plan();
+    let read_slab = |bytes: u64| {
+        bytes.saturating_add(2 * PRISTINE_PAGE_SIZE as u64).min(PRISTINE_MAX_SLAB_BYTES as u64)
+    };
+
+    let mut replacement_bytes = 0u64;
+    let mut scratch = BTreeMap::new();
+    for name in &plan.touched_tensors {
+        let tensor = header.tensors.get(name).ok_or_else(unavailable)?;
+        let bytes = tensor.file_offset_end - tensor.file_offset_start;
+        let (_, width) = SafetensorsDType::from_raw(&tensor.raw_dtype);
+        let fp32 = bytes.checked_div(width as u64).ok_or_else(unavailable)?.saturating_mul(4);
+        replacement_bytes = replacement_bytes.saturating_add(bytes);
+        // Pristine host and GPU copies, FP32 base, and room for the online rotation.
+        let temporary = bytes.saturating_mul(6).saturating_add(fp32).saturating_add(read_slab(bytes));
+        scratch.insert(name.as_str(), (temporary, fp32));
+    }
+    for op in &plan.ops {
+        let (temporary, fp32) = scratch.get_mut(op.target_tensor.as_str()).ok_or_else(unavailable)?;
+        // Allow the delta, scale, addition and a full output for a slice update per op.
+        *temporary = temporary.saturating_add(fp32.saturating_mul(4));
+        for name in [&op.down_tensor, &op.up_tensor, &op.diff_tensor].into_iter().flatten() {
+            let tensor = prepared.source_header(&op.source_path)
+                .and_then(|header| header.tensors.get(name)).ok_or_else(unavailable)?;
+            let bytes = tensor.file_offset_end - tensor.file_offset_start;
+            let (_, width) = SafetensorsDType::from_raw(&tensor.raw_dtype);
+            let fp32 = bytes.checked_div(width as u64).ok_or_else(unavailable)?.saturating_mul(4);
+            // The call retains all host factors and builds GPU uploads, casts and slices.
+            *temporary = temporary
+                .saturating_add(bytes.saturating_mul(2))
+                .saturating_add(fp32.saturating_mul(2))
+                .saturating_add(read_slab(bytes));
+        }
+    }
+    let scratch_peak = scratch.values().map(|&(temporary, _)| temporary).max().unwrap_or(0);
+    Ok(Memory {
+        wired: replacement_bytes,
+        peak: replacement_bytes.saturating_add(scratch_peak),
+    })
 }
 
 fn capability_fault(error: CapabilityError) -> Fault {
@@ -5433,14 +5499,22 @@ fn start_moss_run_on_device(
     width: u32,
     height: u32,
     loras: &[MossLoraLayer],
+    prepared_loras: Option<PreparedLoras>,
+    request_wired: u64,
     plan: ImagePlan,
     seed: u64,
     pre_upscale_processors: &[ProcessorSpec],
     handoff_only: bool,
 ) -> Result<Box<dyn ImageRun>> {
+    if let Some(loras) = &prepared_loras {
+        loras.validate().map_err(|err| crate::text_api::invalid(err.to_string()).at("/loras"))?;
+    }
     let pipeline = build_non_upscale_pipeline(pre_upscale_processors)?;
     let sigmas = plan.sigmas(MOSS_SHIFT);
     if let Some(resident) = device.as_any_mut().downcast_mut::<MossResidentDevice>() {
+        if prepared_loras.is_some() {
+            return Err(image_checkpoint_changed());
+        }
         let model = resident
             .model
             .as_ref()
@@ -5495,12 +5569,17 @@ fn start_moss_run_on_device(
         }));
     }
     if let Some(staged) = device.as_any_mut().downcast_mut::<MossStagedDevice>() {
+        if prepared_loras.is_none() && !loras.is_empty() {
+            return Err(image_checkpoint_changed());
+        }
         require_unchanged_image(moss.disk_fingerprint.as_ref())?;
         let arbiter = vesperforge::governor::WiredLimitArbiter::global();
         let demand_cache = staged.cache_limit.or(Some(4 << 30));
         let slot = arbiter
             .acquire_slot(vesperforge::governor::WiredDemand {
-                resident_wired_bytes: moss.config.lane_wired_bytes.max(moss.lane_memory.wired),
+                resident_wired_bytes: moss.config.lane_wired_bytes
+                    .max(moss.lane_memory.wired)
+                    .max(request_wired),
                 target_wired_bytes: staged.wired_limit,
                 cache_limit_bytes: demand_cache,
             })
@@ -5516,10 +5595,18 @@ fn start_moss_run_on_device(
                     )
         })?;
         let _ = arbiter.purge_and_sync();
+        let load_precision = if plan.route == DenoisePrecision::Exact {
+            PrecisionMode::Exact
+        } else {
+            moss.precision
+        };
         let loaded = match MossModel::open(
             &moss.config.transformer,
             Some(&moss.config.vae),
-            moss_load_options(moss.precision),
+            DenoiseOptions {
+                route: DenoiseRoute::StagedEnvironment,
+                ..moss_load_options(load_precision)
+            },
         ) {
             Ok(loaded) => loaded,
             Err(e) => {
@@ -5541,9 +5628,13 @@ fn start_moss_run_on_device(
             skip_unconditional: None,
             noise: None,
             dump: None,
-            loras,
+            loras: &[],
         };
-        let run = match MossModel::start_owned_single_run(model.clone(), &run_req, &cond) {
+        let started = match prepared_loras {
+            Some(loras) => MossModel::start_owned_single_run_with_loras(model.clone(), &run_req, &cond, loras),
+            None => MossModel::start_owned_single_run(model.clone(), &run_req, &cond),
+        };
+        let run = match started {
             Ok(run) => run,
             Err(e) => {
                 drop(cond);
@@ -6008,7 +6099,7 @@ impl NativeImages {
                         width, height, prepared, mut details,
                         loras,
                     } = staged.prepare(&spec, &options)?;
-                    self.record_loras(&mut details, staged.lora_dir(), &loras)?;
+                    self.record_loras(&mut details, staged.lora_dir(), &loras, None)?;
                     let memory = staged.memory;
                     let wired_limit = self.wired_limit;
                     let cache_limit = self.cache_limit;
@@ -6052,14 +6143,45 @@ impl NativeImages {
 
                 let loras = resolve_lora_layers(&spec.loras, moss.config.lora_dir.as_deref())
                     .map_err(|fault| fault.at("/loras"))?;
-                if !loras.is_empty() {
+                let fallback = (moss.residency, moss.lane_memory, moss.exact_lane_memory);
+                let (effective_residency, lane_memory, exact_lane_memory) =
+                    if moss.disk_fingerprint.is_some() {
+                        fallback
+                    } else {
+                        self.live_specs.read().unwrap().get(&model_id).copied().unwrap_or(fallback)
+                    };
+                let (lora_memory, prepared_loras) = if loras.is_empty() {
+                    (Memory::default(), None)
+                } else {
                     let pristine = PristineSource::open(&moss.config.transformer)
                         .map_err(|_| unavailable())?;
                     let target =
                         TargetModel::from_header(pristine.header()).map_err(|_| unavailable())?;
-                    normalize_lora_layers(&loras, &target)
-                        .map_err(|e| crate::text_api::invalid(e.to_string()).at("/loras"))?;
-                }
+                    if effective_residency == ResidencyMode::StagedStreaming {
+                        let loras = prepare_lora_layers(&loras, &target)
+                            .map_err(|e| crate::text_api::invalid(e.to_string()).at("/loras"))?;
+                        let memory = moss_staged_lora_memory(pristine.header(), &loras)
+                            .map_err(|fault| fault.at("/loras"))?;
+                        (memory, Some(loras))
+                    } else {
+                        normalize_lora_layers(&loras, &target)
+                            .map_err(|e| crate::text_api::invalid(e.to_string()).at("/loras"))?;
+                        (Memory::default(), None)
+                    }
+                };
+                let base_memory = if effective_residency != ResidencyMode::StagedStreaming {
+                    lane_memory
+                } else if plan.route == DenoisePrecision::Exact {
+                    exact_lane_memory
+                } else if !loras.is_empty() {
+                    exact_lane_memory.max(lane_memory)
+                } else {
+                    lane_memory
+                };
+                let memory = Memory {
+                    wired: base_memory.wired.saturating_add(lora_memory.wired),
+                    peak: base_memory.peak.saturating_add(lora_memory.peak),
+                };
                 let positive = encode_prompt(&moss.tokenizer, &prompt)
                     .map_err(|_| crate::text_api::invalid("Failed to tokenize image prompt").at("/prompt"))?;
                 let negative = encode_prompt(&moss.tokenizer, negative_prompt.as_deref().unwrap_or(""))
@@ -6070,12 +6192,9 @@ impl NativeImages {
                     "prompt_tokens": positive.len(), "max_prompt_tokens": null,
                     "weights_digest": moss.disk_fingerprint.as_ref().map(|disk| &disk.weights_digest),
                 }), ..Default::default() };
-                self.record_loras(&mut details, moss.config.lora_dir.as_deref(), &loras)?;
-                let (effective_residency, memory) = if moss.disk_fingerprint.is_some() {
-                    (moss.residency, moss.lane_memory)
-                } else {
-                    self.current_residency_and_lane(&model_id, moss.residency, moss.lane_memory)
-                };
+                self.record_loras(
+                    &mut details, moss.config.lora_dir.as_deref(), &loras, prepared_loras.as_ref(),
+                )?;
                 let wired_limit = self.wired_limit;
                 let cache_limit = self.cache_limit;
                 let single_moss = moss.clone();
@@ -6115,7 +6234,7 @@ impl NativeImages {
                         require_current_image(&models, &run_id, &moss)?;
                         start_moss_run_on_device(
                             device, &moss, &positive, &negative, width, height,
-                            &loras, plan, seed, processors, handoff_only,
+                            &loras, prepared_loras, memory.wired, plan, seed, processors, handoff_only,
                         )
                     }),
                 ).map(|prepared| (prepared, details))
@@ -6437,6 +6556,10 @@ impl Drop for MossImageRun {
     }
 }
 
+fn moss_allows_exact_replay(staged: bool, precision: DenoisePrecision) -> bool {
+    !staged || precision == DenoisePrecision::Exact
+}
+
 impl ImageRun for MossImageRun {
     fn step_progress(&self) -> Option<(u32, u32)> {
         Some((self.step, self.plan.steps as u32))
@@ -6456,8 +6579,9 @@ impl ImageRun for MossImageRun {
 
     fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
         let run = self.run.as_mut().ok_or_else(Fault::internal)?;
+        let allow_exact_replay = moss_allows_exact_replay(self.staged_slot.is_some(), self.plan.route);
         let progress = run
-            .advance(DEFAULT_MOSS_MAX_BLOCKS)
+            .advance_with_exact_replay(DEFAULT_MOSS_MAX_BLOCKS, allow_exact_replay)
             .map_err(|e| Fault::new("device_unavailable", format!("MOSS step failed: {e}")))?;
         self.step = progress.current_step as u32;
         if !progress.done {
@@ -8917,6 +9041,147 @@ fn tool_call_identifiers_keep_the_full_uuid_and_fit_the_wire_limit() {
     let bytes = URL_SAFE_NO_PAD.decode(encoded).unwrap();
     assert_eq!(uuid::Uuid::from_slice(&bytes).unwrap().get_version_num(), 4);
     assert!(format!("{first}_{}", u32::MAX).len() <= 40);
+}
+
+#[cfg(test)]
+#[test]
+fn moss_staged_auto_disallows_exact_replay_even_with_full_lane_memory() {
+    for (case, staged, precision, expected) in [
+        ("staged Auto with LoRA", true, DenoisePrecision::Auto, false),
+        ("staged Auto with equal TE and Exact envelopes", true, DenoisePrecision::Auto, false),
+        ("resident Auto", false, DenoisePrecision::Auto, true),
+        ("staged Exact", true, DenoisePrecision::Exact, true),
+    ] {
+        assert_eq!(moss_allows_exact_replay(staged, precision), expected, "{case}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn staged_moss_catalog_reserves_lora_copies_and_peak_scratch_without_budget_sync() {
+    use std::io::Write as _;
+
+    fn write_fixture(path: &Path, weights: &[(String, [u64; 2])]) -> u64 {
+        let mut offset = 0u64;
+        let mut header = serde_json::Map::new();
+        for (name, shape) in weights {
+            let end = offset + shape[0] * shape[1] * 2;
+            header.insert(name.clone(), json!({
+                "dtype": "BF16", "shape": shape, "data_offsets": [offset, end],
+            }));
+            offset = end;
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut file = File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header).unwrap();
+        file.set_len(8 + header.len() as u64 + offset).unwrap();
+        offset
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let transformer = root.join("dit.safetensors");
+    let lora_dir = root.join("adapters");
+    fs::create_dir(&lora_dir).unwrap();
+    let tokenizer = root.join("tokenizer.json");
+    let mut projections = Vec::new();
+    for layer in 0..42 {
+        for (name, shape) in [
+            ("qkv", [9216, 3072]),
+            ("o", [3072, 3072]),
+            ("ffn_up_gate", [16384, 3072]),
+            ("ffn_down", [3072, 8192]),
+        ] {
+            projections.push((format!("layers.{layer}.proj.{name}.weight"), shape));
+        }
+    }
+    let all_weights = write_fixture(&transformer, &projections);
+    let write_adapter = |name, weights: &[(String, [u64; 2])]| {
+        let mut factors = Vec::new();
+        for (name, [out, input]) in weights {
+            let target = name.strip_suffix(".weight").unwrap();
+            factors.push((format!("{target}.lora_down.weight"), [1, *input]));
+            factors.push((format!("{target}.lora_up.weight"), [*out, 1]));
+        }
+        write_fixture(&lora_dir.join(name), &factors);
+    };
+    write_adapter("all.safetensors", &projections);
+    write_adapter("small.safetensors", &projections[1..2]);
+    fs::write(&tokenizer, r#"{
+        "version":"1.0", "truncation":null, "padding":null, "added_tokens":[],
+        "normalizer":null, "pre_tokenizer":null, "post_processor":null, "decoder":null,
+        "model":{"type":"WordLevel","vocab":{"hello":0},"unk_token":"hello"}
+    }"#).unwrap();
+
+    let lane = Memory { wired: 6 << 30, peak: 8 << 30 };
+    let full = Memory { wired: 9 << 30, peak: 11 << 30 };
+    let images = NativeImages::from_catalog(
+        BTreeMap::from([("moss".into(), CatalogImageEntry {
+            config: ImageModelConfig {
+                id: "moss".into(),
+                transformer,
+                text_encoder: root.to_path_buf(),
+                vae: root.to_path_buf(),
+                tokenizer,
+                lora_dir: Some(lora_dir.clone()),
+                lane_wired_bytes: full.wired,
+                lane_peak_bytes: full.peak,
+            },
+            precision: PrecisionMode::Auto,
+            residency: ResidencyMode::StagedStreaming,
+            lane_memory: lane,
+        })]),
+        BTreeMap::new(), None, None,
+    ).unwrap();
+    assert_eq!(images.resolve_moss("moss").unwrap().1.exact_lane_memory, full);
+    let prepare = |precision, adapter: Option<&str>| {
+        let loras = adapter.into_iter()
+            .map(|path| MossLoraLayer { path: path.into(), scale: 1.0 })
+            .collect();
+        let PreparedImage::Device(stage) = images.prepare_on_device(ImageJob::Generate {
+            model: "moss".into(),
+            prompt: "hello".into(),
+            negative_prompt: None,
+            size: vesperforge::protocol::ImageSizeSpec::Exact { width: 512, height: 512 },
+            base: None,
+            mask: None,
+            controls: Vec::new(),
+            references: Vec::new(),
+            strength: None,
+            loras,
+            post_processors: Vec::new(),
+            seed: Some(0),
+            options: crate::backend::GenerationOptions { precision: Some(precision), ..Default::default() },
+        }).unwrap() else {
+            panic!("expected a prepared MOSS device stage");
+        };
+        stage
+    };
+    assert_eq!(prepare(ImagePrecision::Auto, None).memory, lane);
+    assert_eq!(prepare(ImagePrecision::Exact, None).memory, full);
+
+    let max_block_bytes = 16384 * 3072 * 2;
+    let entire = prepare(ImagePrecision::Exact, Some("all.safetensors")).memory;
+    assert_eq!(entire.wired, full.wired + all_weights);
+    assert!(entire.peak >= full.peak + all_weights + 2 * max_block_bytes);
+    assert_eq!(prepare(ImagePrecision::Auto, Some("all.safetensors")).memory, entire);
+
+    let small_bytes = 3072 * 3072 * 2;
+    let mut queued = prepare(ImagePrecision::Exact, Some("small.safetensors"));
+    assert_eq!(queued.memory.wired, full.wired + small_bytes);
+    assert!(queued.memory.peak >= full.peak + small_bytes * 3);
+    assert!(queued.memory.peak < full.peak + max_block_bytes * 4);
+
+    // The prepared request pins the single-projection file in the separate adapter directory.
+    // Replacing the path with the full adapter must fail before attempting text conditioning.
+    fs::rename(lora_dir.join("all.safetensors"), lora_dir.join("small.safetensors")).unwrap();
+    let mut device = queued.load_if_single.take().unwrap()().unwrap();
+    let Err(error) = (queued.start)(device.as_mut()) else {
+        panic!("staged MOSS accepted a replaced LoRA after admission");
+    };
+    assert!(error.message.contains("LoRA adapter changed"), "{}", error.message);
+    assert_eq!(prepare(ImagePrecision::Exact, Some("small.safetensors")).memory, entire);
 }
 
 #[cfg(test)]

@@ -6,10 +6,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
     fmt,
-    fs::File,
+    fs::{self, File, Metadata, OpenOptions},
     io,
     ops::Range,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}},
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{Arc, Mutex},
@@ -289,6 +289,10 @@ pub fn sha256_file(path: &Path) -> Result<[u8; 32], LoraError> {
         source,
     })?;
     enable_nocache(&file, path)?;
+    sha256_fd(&file, path)
+}
+
+fn sha256_fd(file: &File, path: &Path) -> Result<[u8; 32], LoraError> {
     let file_len = file
         .metadata()
         .map_err(|source| LoraError::Io {
@@ -305,9 +309,9 @@ pub fn sha256_file(path: &Path) -> Result<[u8; 32], LoraError> {
     let mut offset = 0u64;
     while offset < file_len {
         let to_read = ((file_len - offset) as usize).min(slab.len());
-        let read_len = pread_exact(&file, path, offset, &mut slab.as_mut_slice()[..to_read])?;
+        let read_len = pread_exact(file, path, offset, &mut slab.as_mut_slice()[..to_read])?;
         if read_len == 0 {
-            break;
+            return Err(adapter_changed(path));
         }
         hasher.update(&slab.as_slice()[..read_len]);
         offset += read_len as u64;
@@ -704,11 +708,40 @@ pub struct PristineTensor {
     pub data: Vec<u8>,
 }
 
+#[derive(PartialEq, Eq)]
+struct AdapterIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<Metadata> for AdapterIdentity {
+    fn from(meta: Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+fn adapter_changed(path: &Path) -> LoraError {
+    LoraError::InvalidSafetensors {
+        path: path.to_owned(),
+        detail: "LoRA adapter changed during or after preparation. Prepare the request again.".into(),
+    }
+}
+
 /// Unique base-checkpoint source using `F_NOCACHE` + `16 KiB` page-aligned `pread`.
 pub struct PristineSource {
     path: PathBuf,
     file: File,
     header: SafetensorsHeader,
+    adapter_identity: Option<AdapterIdentity>,
 }
 
 impl PristineSource {
@@ -724,7 +757,28 @@ impl PristineSource {
     pub(crate) fn from_file(path: PathBuf, file: File) -> Result<Self, LoraError> {
         enable_nocache(&file, &path)?;
         let header = SafetensorsHeader::read_from_fd(&file, &path)?;
-        Ok(Self { path, file, header })
+        Ok(Self { path, file, header, adapter_identity: None })
+    }
+
+    fn open_adapter(path: &Path, flags: i32) -> Result<Self, LoraError> {
+        let file = OpenOptions::new().read(true)
+            .custom_flags(flags | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|source| LoraError::Io { path: path.to_owned(), source })?;
+        let identity = file.metadata().map(AdapterIdentity::from).map_err(|_| adapter_changed(path))?;
+        let mut source = Self::from_file(path.to_owned(), file)?;
+        source.adapter_identity = Some(identity);
+        source.validate_adapter_fd()?;
+        Ok(source)
+    }
+
+    fn validate_adapter_fd(&self) -> Result<(), LoraError> {
+        if let Some(expected) = &self.adapter_identity
+            && self.file.metadata().map(AdapterIdentity::from).as_ref().ok() != Some(expected)
+        {
+            return Err(adapter_changed(&self.path));
+        }
+        Ok(())
     }
 
     pub(crate) fn file(&self) -> &File {
@@ -740,6 +794,7 @@ impl PristineSource {
     }
 
     pub fn read_tensor(&self, name: &str) -> Result<PristineTensor, LoraError> {
+        self.validate_adapter_fd()?;
         let meta = self
             .header
             .tensors
@@ -758,6 +813,7 @@ impl PristineSource {
             meta.file_offset_end,
             &mut data,
         )?;
+        self.validate_adapter_fd()?;
         Ok(PristineTensor {
             name: name.to_string(),
             dtype: meta.dtype,
@@ -771,6 +827,7 @@ impl PristineSource {
         name: &str,
         out: &mut [u8],
     ) -> Result<(SafetensorsDType, Vec<usize>), LoraError> {
+        self.validate_adapter_fd()?;
         let meta = self
             .header
             .tensors
@@ -787,6 +844,7 @@ impl PristineSource {
             meta.file_offset_end,
             out,
         )?;
+        self.validate_adapter_fd()?;
         Ok((meta.dtype, meta.shape.clone()))
     }
 }
@@ -1649,14 +1707,59 @@ fn parse_metadata_alpha(metadata: &BTreeMap<String, String>) -> MetadataAlpha {
     out
 }
 
+/// A normalized plan and the read-only descriptors used to validate and price its factors.
+pub struct PreparedLoras {
+    plan: LoraPlan,
+    sources: HashMap<PathBuf, PristineSource>,
+}
+
+impl PreparedLoras {
+    pub fn plan(&self) -> &LoraPlan {
+        &self.plan
+    }
+
+    pub fn source_header(&self, path: &Path) -> Option<&SafetensorsHeader> {
+        self.sources.get(path).map(PristineSource::header)
+    }
+
+    /// Reject replaced paths and in-place edits before device allocations.
+    pub fn validate(&self) -> Result<(), LoraError> {
+        for source in self.sources.values() {
+            source.validate_adapter_fd()?;
+            if fs::metadata(source.path()).map(AdapterIdentity::from).ok() != source.adapter_identity {
+                return Err(adapter_changed(source.path()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_parts(self) -> (LoraPlan, HashMap<PathBuf, PristineSource>) {
+        (self.plan, self.sources)
+    }
+}
+
 /// Normalize an ordered list of LoRA files against `target` with strict Fail-Closed checks.
 pub fn normalize_lora_layers(
     layers: &[MossLoraLayer],
     target: &TargetModel,
 ) -> Result<LoraPlan, LoraError> {
-    if layers.is_empty() {
-        return Ok(LoraPlan::empty());
-    }
+    Ok(prepare_lora_layers_with_flags(layers, target, 0)?.plan)
+}
+
+/// Bind normalization, factor headers and later factor reads to the same descriptors.
+pub fn prepare_lora_layers(
+    layers: &[MossLoraLayer],
+    target: &TargetModel,
+) -> Result<PreparedLoras, LoraError> {
+    prepare_lora_layers_with_flags(layers, target, libc::O_NOFOLLOW)
+}
+
+fn prepare_lora_layers_with_flags(
+    layers: &[MossLoraLayer],
+    target: &TargetModel,
+    flags: i32,
+) -> Result<PreparedLoras, LoraError> {
+    let mut sources = HashMap::new();
     let mut file_keys = Vec::with_capacity(layers.len());
     let mut receipts = Vec::with_capacity(layers.len());
     let mut ops = Vec::new();
@@ -1670,15 +1773,16 @@ pub fn normalize_lora_layers(
                 scale: layer.scale,
             });
         }
-        let sha256 = sha256_file(&path)?;
+        let source = match sources.entry(path.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(PristineSource::open_adapter(&path, flags)?)
+            }
+        };
+        let sha256 = sha256_fd(source.file(), &path)?;
+        source.validate_adapter_fd()?;
         file_keys.push((sha256, layer.scale));
-
-        let file = File::open(&path).map_err(|source| LoraError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        enable_nocache(&file, &path)?;
-        let header = SafetensorsHeader::read_from_fd(&file, &path)?;
+        let header = source.header();
         if header.tensors.is_empty() {
             return Err(LoraError::InvalidSafetensors {
                 path,
@@ -1843,7 +1947,7 @@ pub fn normalize_lora_layers(
                         (alpha_meta.file_offset_end - alpha_meta.file_offset_start) as usize;
                     let mut buf = vec![0u8; byte_len];
                     pread_nocache_aligned_range(
-                        &file,
+                        source.file(),
                         &path,
                         header.file_len,
                         alpha_meta.file_offset_start,
@@ -2038,12 +2142,12 @@ pub fn normalize_lora_layers(
     }
 
     let variant_key = VariantKey::from_layers(&file_keys);
-    Ok(LoraPlan {
-        variant_key,
-        files: receipts,
-        ops,
-        touched_tensors,
-    })
+    let prepared = PreparedLoras {
+        plan: LoraPlan { variant_key, files: receipts, ops, touched_tensors },
+        sources,
+    };
+    prepared.validate()?;
+    Ok(prepared)
 }
 
 #[derive(Clone, Debug)]
@@ -2240,5 +2344,34 @@ impl VariantLeaseManager {
             previous_variant: Some(victim.variant_key),
             previous_touched: victim.touched_tensors.clone(),
         }))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moss_bound_adapter_rejects_in_place_changes_before_factor_read() {
+        use std::io::Write as _;
+
+        let path = std::env::temp_dir()
+            .join(format!("vf_moss_bound_adapter_{}.safetensors", std::process::id()));
+        let header = br#"{"factor":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header);
+        file.extend_from_slice(&[0, 0]);
+        let mut writer = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        writer.write_all(&file).unwrap();
+
+        let source = PristineSource::open_adapter(&path, libc::O_NOFOLLOW).unwrap();
+        let initial = source.read_tensor("factor");
+        writer.set_len(header.len() as u64 + 12).unwrap();
+        let changed = source.read_tensor("factor");
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(initial.unwrap().data, [0, 0]);
+        assert!(changed.err().unwrap().to_string().contains("LoRA adapter changed"));
     }
 }

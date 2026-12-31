@@ -1,3 +1,4 @@
+#include "image_projection.hpp"
 #include "stream_sync.hpp"
 #include "moss.hpp"
 #include "moss_cache.hpp"
@@ -41,6 +42,7 @@ enum class DenoiseRoute : int32_t {
     sequential = 1,
     paired = 2,
     paired_precast = 3,
+    staged_environment = 4,
 };
 
 enum class Precision : int32_t { exact, auto_, fast };
@@ -280,7 +282,7 @@ ResolvedRouteConfig resolve_route_config(
         host_memory_bytes() <= 64 * gib,
     };
     const bool enough_mem_for_precast = host_memory_bytes() >= 64 * gib;
-    if (route == DenoiseRoute::environment) {
+    if (route == DenoiseRoute::environment || route == DenoiseRoute::staged_environment) {
         if (env_sequential) {
             res.paired = false;
             res.precast_f32 = false;
@@ -294,6 +296,10 @@ ResolvedRouteConfig resolve_route_config(
     } else {
         res.paired = route != DenoiseRoute::sequential;
         res.precast_f32 = route == DenoiseRoute::paired_precast;
+    }
+    // Staged admission reserves checkpoint-sized blocks.
+    if (route == DenoiseRoute::staged_environment) {
+        res.precast_f32 = false;
     }
     const bool explicit_precast = route == DenoiseRoute::paired_precast;
     const size_t max_edge = steps > 0 ? (steps - 1) / 2 : 0;
@@ -556,6 +562,14 @@ extern "C" int vf_moss_generate(const vf::moss::Request* request, char* error, s
         vf::moss::write_error(error, capacity, "Unknown MOSS inference error");
     }
     return 1;
+}
+
+extern "C" bool vf_moss_w8a8_nax_available() noexcept {
+    try {
+        return vf::image_proj::w8a8_nax_available(vf::mx::Device::gpu);
+    } catch (...) {
+        return false;
+    }
 }
 
 extern "C" int vf_moss_model_create_empty(

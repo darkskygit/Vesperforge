@@ -7603,6 +7603,126 @@ mod tests {
     }
 
     #[test]
+    fn moss_convrot_admits_with_idle_text_but_exact_requires_eviction() {
+        use crate::backend::{GenerationOptions, ImageEngineBackend, ImageJob, PreparedImage};
+        use crate::config::ModelEntryConfig;
+        use crate::native::{CatalogImageEntry, NativeImages};
+        use crate::registry::{
+            StreamingEnvOverrides, staged_image_streaming_memory_with_overrides,
+        };
+        use vesperforge::precision::PrecisionMode;
+        use vesperforge::protocol::ImageSizeSpec;
+
+        const GIB: u64 = 1 << 30;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("moss");
+        let mut image = build_moss_spec(&root, 8 * GIB, GIB, GIB, false);
+        image.residency_mode = ResidencyMode::StagedStreaming;
+        image.precision = PrecisionMode::Auto;
+        let profile = image.image_profile.as_mut().unwrap();
+        profile.transformer_convrot_savings_bytes = 3 * GIB;
+        profile.transformer_convrot_max_block_bytes = GIB / 8;
+        let profile = *profile;
+        let budget = DualGateBudget {
+            metal_cap_bytes: 12 * GIB,
+            policy_cap_bytes: 16 * GIB,
+            os_reserve_bytes: 0,
+            max_active_lanes: 2,
+        };
+        let lane = staged_image_streaming_memory_with_overrides(
+            &profile, &budget, None, StreamingEnvOverrides::default(),
+        );
+        assert_eq!(lane.wired, 6 * GIB);
+
+        let tokenizer = root.join("tokenizer/tokenizer.json");
+        std::fs::write(&tokenizer, r#"{
+            "version":"1.0", "truncation":null, "padding":null, "added_tokens":[],
+            "normalizer":null, "pre_tokenizer":null, "post_processor":null, "decoder":null,
+            "model":{"type":"WordLevel","vocab":{"hello":0},"unk_token":"hello"}
+        }"#).unwrap();
+        let mut config = ModelEntryConfig {
+            path: Some(root),
+            tokenizer: Some(tokenizer),
+            ..Default::default()
+        }.to_image_model_config("moss").unwrap();
+        config.lane_wired_bytes = image.full_wired_bytes;
+        config.lane_peak_bytes = image.full_peak_bytes;
+        let backend = NativeImages::from_catalog(
+            BTreeMap::from([("moss".into(), CatalogImageEntry {
+                config,
+                precision: PrecisionMode::Auto,
+                residency: ResidencyMode::StagedStreaming,
+                lane_memory: lane,
+            })]),
+            BTreeMap::new(), None, None,
+        ).unwrap();
+        backend.configure_budget(budget, [&image]);
+        let PreparedImage::Device(exact) = backend.prepare_on_device(ImageJob::Generate {
+            model: "moss".into(),
+            prompt: "hello".into(),
+            negative_prompt: None,
+            size: ImageSizeSpec::Exact { width: 512, height: 512 },
+            base: None,
+            mask: None,
+            controls: Vec::new(),
+            references: Vec::new(),
+            strength: None,
+            loras: Vec::new(),
+            post_processors: Vec::new(),
+            seed: Some(0),
+            options: GenerationOptions {
+                precision: Some(vesperforge::precision::ImagePrecision::Exact),
+                ..Default::default()
+            },
+        }).unwrap() else {
+            panic!("expected a prepared MOSS device stage");
+        };
+        assert_eq!(exact.memory, Memory { wired: 9 * GIB, peak: 11 * GIB });
+
+        let text_dir = temp.path().join("text");
+        write_sparse_weight(&text_dir.join("model.safetensors"), 4 * GIB, "{}");
+        let text = ModelSpec::from_config_entry(
+            "text",
+            &ModelEntryConfig { path: Some(text_dir), min_residency_ms: Some(0), ..Default::default() },
+            &crate::config::Config::default(),
+        ).unwrap();
+        // Disable hardware detection for the engine's model-level checks.
+        // The per-request budgets still exercise both projection paths.
+        image.precision = PrecisionMode::Exact;
+        for (memory, needs_eviction) in [(lane, false), (exact.memory, true)] {
+            let mut engine = AdmissionEngine::new(
+                AdmissionConfig {
+                    budget,
+                    max_queued: 8,
+                    max_queue_bytes: 4096,
+                    max_stall_ms: 60_000,
+                    native_working_set_bytes: None,
+                },
+                ModelRegistry::new(vec![text.clone(), image.clone()]).unwrap(),
+            ).unwrap();
+            engine.mark_preloaded("text", 4 * GIB, 4 * GIB, 1, 0, 0).unwrap();
+            let (_, actions) = engine.enqueue(
+                QueueRequest {
+                    model_id: "moss".into(),
+                    lane_memory: memory,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 100,
+                },
+                100, 16 * GIB,
+            ).unwrap();
+            let (generation, op_id) = actions.iter().find_map(|action| match action {
+                Action::StartLoad { generation, op_id, .. } => Some((*generation, *op_id)),
+                _ => None,
+            }).expect("expected staged load");
+            let (loaded, actions) =
+                engine.on_load_complete("moss", generation, op_id, 0, 0, 110, 110, 16 * GIB);
+            assert!(loaded);
+            assert_eq!(actions.iter().any(|a| matches!(a, Action::EvictL2 { model_id, .. } if model_id == "text")), needs_eviction);
+            assert_eq!(actions.iter().any(|a| matches!(a, Action::Admit(grant) if grant.model_id == "moss")), !needs_eviction);
+        }
+    }
+
+    #[test]
     fn forced_resident_env_disables_streaming_reduction() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
@@ -7621,6 +7741,7 @@ mod tests {
                 te_force_resident: false,
                 te_embed_force_resident: false,
                 dit_force_resident: true,
+                ..Default::default()
             },
         );
         assert!(dit_forced.wired >= 12 * GIB);
@@ -7640,6 +7761,7 @@ mod tests {
                 te_force_resident: true,
                 te_embed_force_resident: false,
                 dit_force_resident: false,
+                ..Default::default()
             },
         );
         assert!(te_forced.wired >= 12 * GIB);
