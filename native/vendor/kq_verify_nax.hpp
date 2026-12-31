@@ -90,30 +90,47 @@ inline constexpr auto grid_split_source = R"metal(
     const uint first_n =
         (threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup) * 32;
     const uint split = threadgroup_position_in_grid.z;
-    const bool xrow = fm < M;
-    const device bfloat* xr = x + size_t(xrow ? fm : 0) * K;
+    const uint row_base = DUAL_ROW ? threadgroup_position_in_grid.y * 16u : 0u;
+    const uint fm0 = row_base + fm;
+    const bool xrow0 = fm0 < M;
+    const device bfloat* xr0 = x + size_t(xrow0 ? fm0 : 0) * K;
+    const uint fm1 = row_base + fm + 8u;
+    const bool xrow1 = DUAL_ROW && (fm1 < M);
+    const device bfloat* xr1 = x + size_t(xrow1 ? fm1 : 0) * K;
     const size_t k_groups = K / GS;
 
     #pragma unroll
     for (short i = 0; i < 8; ++i) a[i] = bfloat(0);
 
     float accum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float accum1[DUAL_ROW ? 8 : 1] = {0};
 
     for (uint kb = split * PART; kb < (split + 1) * PART; kb += GS) {
         #pragma unroll
         for (short i = 0; i < 16; ++i) g_acc[i] = 0.0f;
         float xsum = 0.0f;
+        float xsum1 = 0.0f;
 
         #pragma unroll
         for (short step = 0; step < GS / 16; ++step) {
             const uint k = kb + 16 * step + 4 * q;
-            if (xrow) {
-                const auto xv = *(const device vec<bfloat, 4>*)(xr + k);
+            if (xrow0) {
+                const auto xv = *(const device vec<bfloat, 4>*)(xr0 + k);
                 a[0] = xv[0];
                 a[1] = xv[2];
                 a[2] = xv[1];
                 a[3] = xv[3];
                 xsum += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
+            }
+            if constexpr (DUAL_ROW) {
+                if (xrow1) {
+                    const auto xv1 = *(const device vec<bfloat, 4>*)(xr1 + k);
+                    a[4] = xv1[0];
+                    a[5] = xv1[2];
+                    a[6] = xv1[1];
+                    a[7] = xv1[3];
+                    xsum1 += (float(xv1[0]) + float(xv1[1])) + (float(xv1[2]) + float(xv1[3]));
+                }
             }
             #pragma unroll
             for (short r = 0; r < 4; ++r) {
@@ -154,8 +171,12 @@ inline constexpr auto grid_split_source = R"metal(
         // Bits 0 and 3 select q without changing fm, so the reduction stays in one row.
         xsum += simd_shuffle_xor(xsum, 1);
         xsum += simd_shuffle_xor(xsum, 8);
+        if constexpr (DUAL_ROW) {
+            xsum1 += simd_shuffle_xor(xsum1, 1);
+            xsum1 += simd_shuffle_xor(xsum1, 8);
+        }
 
-        if (xrow) {
+        if (xrow0) {
             const size_t g = kb / GS;
             #pragma unroll
             for (short f = 0; f < 2; ++f) {
@@ -166,12 +187,17 @@ inline constexpr auto grid_split_source = R"metal(
                     const float s = float(scales[affine]);
                     const float bi = float(biases[affine]);
                     accum[4 * f + j] += fma(s, g_acc[8 * f + j], xsum * bi);
+                    if constexpr (DUAL_ROW) {
+                        if (xrow1) {
+                            accum1[4 * f + j] += fma(s, g_acc[8 * f + 4 + j], xsum1 * bi);
+                        }
+                    }
                 }
             }
         }
     }
 
-    if (xrow) {
+    if (xrow0) {
         #pragma unroll
         for (short f = 0; f < 2; ++f) {
             #pragma unroll
@@ -184,12 +210,36 @@ inline constexpr auto grid_split_source = R"metal(
                         size_t(n) * (size_t(K) * BITS / 8);
                     const size_t affine = size_t(n) * k_groups;
                     value = vf_nax_verify_safe_split<BITS, GS>(
-                        xr, packed, scales + affine, biases + affine, split * PART, (split + 1) * PART);
+                        xr0, packed, scales + affine, biases + affine, split * PART, (split + 1) * PART);
                 }
                 if constexpr (DIRECT) {
-                    partials[size_t(fm) * N + n] = T(value);
+                    partials[size_t(fm0) * N + n] = T(value);
                 } else {
-                    partials[(size_t(split) * M + fm) * N + n] = T(value);
+                    partials[(size_t(split) * M + fm0) * N + n] = T(value);
+                }
+            }
+        }
+    }
+    if constexpr (DUAL_ROW) {
+        if (xrow1) {
+            #pragma unroll
+            for (short f = 0; f < 2; ++f) {
+                #pragma unroll
+                for (short j = 0; j < 4; ++j) {
+                    const uint n = first_n + 16 * f + 4 * q + j;
+                    float value = accum1[4 * f + j];
+                    if (!isfinite(value)) {
+                        const device uchar* packed = reinterpret_cast<const device uchar*>(w) +
+                            size_t(n) * (size_t(K) * BITS / 8);
+                        const size_t affine = size_t(n) * k_groups;
+                        value = vf_nax_verify_safe_split<BITS, GS>(
+                            xr1, packed, scales + affine, biases + affine, split * PART, (split + 1) * PART);
+                    }
+                    if constexpr (DIRECT) {
+                        partials[size_t(fm1) * N + n] = T(value);
+                    } else {
+                        partials[(size_t(split) * M + fm1) * N + n] = T(value);
+                    }
                 }
             }
         }

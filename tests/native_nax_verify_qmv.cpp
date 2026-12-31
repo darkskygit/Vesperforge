@@ -430,13 +430,131 @@ void recover_cross_split_cancellation() {
     require(mx::all(mx::isnan(row(*result, 2))).item<bool>(), "cross split reduction hid a NaN activation");
 }
 
+void wide_row_invariance(int n, int k, vf::Quant format) {
+    const auto [group, bits] = format;
+    const auto f = fixture(32, n, k, format);
+    std::vector<array> singles;
+    singles.reserve(32);
+    for (int r = 0; r < 32; ++r) {
+        singles.push_back(project(row(f.x, r), f));
+    }
+    const int base_splits = nax::grid_splits(n, k, group);
+    require(base_splits > 1, "wide_row_invariance expects multi-split geometry");
+
+    for (const int m : {1, 8, 9, 12, 16, 17, 24, 32}) {
+        const auto calls_before = nax::calls;
+        const uint64_t wide_before = nax::wide_calls;
+        const auto out = project(mx::slice(f.x, {0, 0}, {m, k}), f);
+        if (m <= 8) {
+            require(nax::calls[m] == calls_before[m] + 1 && nax::wide_calls == wide_before,
+                    "narrow call counter mismatch for M=" + std::to_string(m));
+        } else {
+            require(nax::calls == calls_before && nax::wide_calls == wide_before + 1,
+                    "wide call counter mismatch for M=" + std::to_string(m));
+        }
+        for (int r = 0; r < m; ++r) {
+            same_bits(row(out, r), singles[r],
+                      "wide M=" + std::to_string(m) + " row=" + std::to_string(r) + " vs M=1");
+        }
+        // Also verify direct (splits=1) DUAL_ROW parity against M=1 direct.
+        const auto direct = nax::detail::launch(
+            mx::slice(f.x, {0, 0}, {m, k}), f.packed, f.scales, f.biases, group, bits, 1, mx::bfloat16);
+        const auto single_last = nax::detail::launch(
+            row(f.x, m - 1), f.packed, f.scales, f.biases, group, bits, 1, mx::bfloat16);
+        same_bits(row(direct, m - 1), single_last,
+                  "wide direct M=" + std::to_string(m) + " last row vs M=1");
+    }
+
+    // NaN / +Inf / -Inf row isolation across both upper and lower DUAL_ROW halves.
+    const float special[3] = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+    };
+    for (const int m : {16, 32}) {
+        auto x = mx::slice(f.x, {0, 0}, {m, k});
+        const std::array<int, 3> bad_rows = {1, 9, m - 1};
+        for (size_t i = 0; i < bad_rows.size(); ++i) {
+            x = mx::slice_update(x, mx::full({1, k}, special[i], mx::bfloat16),
+                                 {bad_rows[i], 0}, {bad_rows[i] + 1, k});
+        }
+        const auto out = project(x, f);
+        for (int r = 0; r < m; ++r) {
+            if (r == bad_rows[0] || r == bad_rows[1] || r == bad_rows[2]) {
+                require(mx::any(mx::isnan(row(out, r)) || mx::isinf(row(out, r))).item<bool>(),
+                        "poisoned wide row lost non-finite marker");
+            } else {
+                same_bits(row(out, r), singles[r],
+                          "poisoned wide M=" + std::to_string(m) + " leaked to row=" + std::to_string(r));
+            }
+        }
+    }
+
+    // Cancelling affine recovery in lower half (DUAL_ROW row >= 8) for splits=1 and splits=2.
+    {
+        constexpr int cn = 128;
+        const int ck = 2 * group;
+        std::vector<uint32_t> codes(ck * bits / 32, 0);
+        for (int i = 0; i < ck; ++i) {
+            const int bit = i * bits;
+            codes[bit / 32] |= 1u << (bit % 32);
+        }
+        const auto w = mx::broadcast_to(array(codes.data(), {1, static_cast<int>(codes.size())}, mx::uint32),
+                                        {cn, static_cast<int>(codes.size())});
+        const auto scales = mx::full({cn, 2}, 0x1p122f, mx::bfloat16);
+        const auto biases = mx::full({cn, 2}, -0x1p122f, mx::bfloat16);
+        auto x = mx::ones({16, ck}, mx::bfloat16);
+        x = mx::slice_update(x, mx::full({1, ck}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16),
+                             {10, 0}, {11, ck});
+        const auto zero = mx::zeros({1, cn}, mx::bfloat16);
+        for (const int splits : {1, 2}) {
+            const auto out = nax::detail::launch(x, w, scales, biases, group, bits, splits, mx::bfloat16);
+            same_bits(row(out, 0), zero, "wide cancelling affine upper half");
+            same_bits(row(out, 9), zero, "wide cancelling affine lower half");
+            same_bits(row(out, 15), zero, "wide cancelling affine last row");
+            require(mx::all(mx::isnan(row(out, 10))).item<bool>(), "wide cancelling hid lower-half NaN");
+        }
+    }
+
+    // Verify 4 MiB partials budget cap for wide M on large N and constant split count across M=1..32.
+    for (const int big_n : {8192, 12288}) {
+        const int big_k = 2048;
+        const int sp = nax::grid_splits(big_n, big_k, group);
+        require(sp >= 1 && (sp == 1 || size_t(sp) * 32u * size_t(big_n) * sizeof(float) <= (4u << 20)),
+                "grid_splits exceeded 4 MiB partials budget");
+    }
+    if (group == 64 && bits == 4) {
+        // Finite cancelling biases at groups 0, 8, 9 must match bit-for-bit across M=1, 16, 32 on N=12288.
+        constexpr int wide_n = 12288, wide_k = 2048, groups = wide_k / 64;
+        const int sp = nax::grid_splits(wide_n, wide_k, 64);
+        require(sp >= 1 && (sp == 1 || size_t(sp) * 32u * size_t(wide_n) * sizeof(float) <= (4u << 20)),
+                "N=12288 grid_splits exceeded 4 MiB partials budget");
+        std::vector<float> group_biases(groups, 0.0f);
+        group_biases[0] = 1.0f;
+        group_biases[8] = 0x1p26f;
+        group_biases[9] = -0x1p26f;
+        const auto biases = mx::broadcast_to(array(group_biases.data(), {1, groups}, mx::bfloat16), {wide_n, groups});
+        const auto scales = mx::zeros({wide_n, groups}, mx::bfloat16);
+        const auto packed = mx::zeros({wide_n, wide_k * 4 / 32}, mx::uint32);
+        const auto x32 = mx::ones({32, wide_k}, mx::bfloat16);
+        const auto y1 = nax::project(row(x32, 0), packed, scales, biases, 64, 4, true);
+        const auto y16 = nax::project(mx::slice(x32, {0, 0}, {16, wide_k}), packed, scales, biases, 64, 4, true);
+        const auto y32 = nax::project(x32, packed, scales, biases, 64, 4, true);
+        require(y1.has_value() && y16.has_value() && y32.has_value(), "N=12288 projection rejected");
+        same_bits(row(*y16, 0), *y1, "N=12288 cancelling bias M=16 row 0 vs M=1");
+        same_bits(row(*y16, 15), *y1, "N=12288 cancelling bias M=16 row 15 vs M=1");
+        same_bits(row(*y32, 0), *y1, "N=12288 cancelling bias M=32 row 0 vs M=1");
+        same_bits(row(*y32, 31), *y1, "N=12288 cancelling bias M=32 row 31 vs M=1");
+    }
+}
+
 void fail_closed_geometry() {
     struct Geometry {
         int m, n, k, group, bits;
         mx::Dtype dtype;
     };
     const Geometry cases[]{
-        {0, 128, 64, 64, 4, mx::bfloat16}, {9, 128, 64, 64, 4, mx::bfloat16},
+        {0, 128, 64, 64, 4, mx::bfloat16}, {33, 128, 64, 64, 4, mx::bfloat16},
         {1, 32, 64, 64, 4, mx::bfloat16}, {1, 48, 64, 64, 4, mx::bfloat16},
         {1, 320, 64, 64, 4, mx::bfloat16}, {1, 576, 64, 64, 4, mx::bfloat16},
         {1, 128, 64, 64, 2, mx::bfloat16}, {1, 128, 64, 64, 3, mx::bfloat16},
@@ -448,12 +566,14 @@ void fail_closed_geometry() {
         const auto s = mx::full({n, k / group}, 0.03125f, dtype);
         const auto b = mx::full({n, k / group}, -0.125f, dtype);
         const auto before = nax::calls;
+        const uint64_t wide_before = nax::wide_calls;
         require(!nax::project(x, w, s, b, group, bits), "unsupported shape or type accepted");
         vf::Weights weights;
         add(weights, "scaled", w, s, b, group, bits);
         same_bits(linear(weights, x, "scaled", candidate), linear(weights, x, "scaled", exact),
                   "unsupported shape or type changed the fallback");
-        require(nax::calls == before, "unsupported shape or type used the candidate");
+        require(nax::calls == before && nax::wide_calls == wide_before,
+                "unsupported shape or type used the candidate");
     }
     const auto valid = fixture(1, 128, 64);
     require(!nax::project(mx::zeros({1, 96}, mx::bfloat16), valid.packed, valid.scales, valid.biases, 64, 4),
@@ -488,6 +608,7 @@ int main() {
             std::printf("Q%d group %d\n", bits, group);
             nax::prewarm(bits, group);
             row_invariance(640, 2048, format);
+            wide_row_invariance(640, 2048, format);
             check_fp32(fixture(1, 128, group, format), 1, 1, "minimum group");
             check_fp32(fixture(8, 256, 3 * group, format), 8, 3, "three group-aligned splits");
             check_fp32(fixture(1, 128, group, format, Affine::tiny), 1, 1, "FP32-normal tiny affine");

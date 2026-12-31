@@ -46,6 +46,12 @@ inline bool batch_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Set VESPERFORGE_MOE_HEAVY_FIRST=0 to keep original slot order instead of placing heavy experts first.
+inline bool heavy_first_enabled() {
+    const char* env = std::getenv("VESPERFORGE_MOE_HEAVY_FIRST");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 // Metal 3.1 and 3.2 portable helpers matching MLX affine qmv_fast and qmv.
 inline constexpr const char* kMoeQuantHeader = R"metal(
 inline float dsv41_load_vec_b2_v16(const device bfloat* x, thread float* xt) {
@@ -634,6 +640,7 @@ const uint max_active = dims[2];
 threadgroup atomic_uint tg_buf[E_CAP];
 threadgroup uint sg_hits[GROUPS];
 threadgroup uint sg_acts[GROUPS];
+threadgroup uint sg_light[GROUPS];
 
 for (uint e = tid; e < experts; e += T) {
     atomic_store_explicit(&tg_buf[e], 0u, memory_order_relaxed);
@@ -648,38 +655,63 @@ for (uint r = tid; r < routes; r += T) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
+uint total_heavy = 0u;
+if constexpr (HEAVY_FIRST) {
+    for (uint base = 0u; base < experts; base += T) {
+        const uint e = base + tid;
+        const uint c = (e < experts) ? atomic_load_explicit(&tg_buf[e], memory_order_relaxed) : 0u;
+        const uint heavy_sg = simd_sum(uint(c >= 3u));
+        if (lid == 0u) sg_acts[sg] = heavy_sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0u; i < GROUPS; ++i) total_heavy += sg_acts[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 uint running_hits = 0u;
 uint running_active = 0u;
+uint running_light = 0u;
 for (uint base = 0u; base < experts; base += T) {
     const uint e = base + tid;
     const uint c = (e < experts) ? atomic_load_explicit(&tg_buf[e], memory_order_relaxed) : 0u;
-    const uint act = (c > 0u) ? 1u : 0u;
+    const uint act = HEAVY_FIRST ? ((c >= 3u) ? 1u : 0u) : ((c > 0u) ? 1u : 0u);
+    const uint light = HEAVY_FIRST ? ((c > 0u && c < 3u) ? 1u : 0u) : 0u;
     const uint hit_local = simd_prefix_exclusive_sum(c);
     const uint act_local = simd_prefix_exclusive_sum(act);
+    const uint light_local = HEAVY_FIRST ? simd_prefix_exclusive_sum(light) : 0u;
     const uint hit_sg_sum = simd_sum(c);
     const uint act_sg_sum = simd_sum(act);
+    const uint light_sg_sum = HEAVY_FIRST ? simd_sum(light) : 0u;
     if (lid == 0u) {
         sg_hits[sg] = hit_sg_sum;
         sg_acts[sg] = act_sg_sum;
+        if constexpr (HEAVY_FIRST) sg_light[sg] = light_sg_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint sg_hit_prefix = 0u;
     uint sg_act_prefix = 0u;
+    uint sg_light_prefix = 0u;
     uint chunk_hits = 0u;
     uint chunk_acts = 0u;
+    uint chunk_light = 0u;
     #pragma unroll
     for (uint i = 0u; i < GROUPS; ++i) {
         if (i < sg) {
             sg_hit_prefix += sg_hits[i];
             sg_act_prefix += sg_acts[i];
+            if constexpr (HEAVY_FIRST) sg_light_prefix += sg_light[i];
         }
         chunk_hits += sg_hits[i];
         chunk_acts += sg_acts[i];
+        if constexpr (HEAVY_FIRST) chunk_light += sg_light[i];
     }
     if (e < experts && c > 0u) {
         const uint hit_off = running_hits + sg_hit_prefix + hit_local;
-        const uint act_rank = running_active + sg_act_prefix + act_local;
+        const uint act_rank = (!HEAVY_FIRST || c >= 3u)
+            ? (running_active + sg_act_prefix + act_local)
+            : (total_heavy + running_light + sg_light_prefix + light_local);
         atomic_store_explicit(&tg_buf[e], hit_off, memory_order_relaxed);
         meta[act_rank * 3u + 0u] = c;
         meta[act_rank * 3u + 1u] = e;
@@ -687,10 +719,12 @@ for (uint base = 0u; base < experts; base += T) {
     }
     running_hits += chunk_hits;
     running_active += chunk_acts;
+    if constexpr (HEAVY_FIRST) running_light += chunk_light;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-for (uint slot = running_active + tid; slot < max_active; slot += T) {
+const uint total_active = HEAVY_FIRST ? (running_active + running_light) : running_active;
+for (uint slot = total_active + tid; slot < max_active; slot += T) {
     meta[slot * 3u] = 0u;
 }
 
@@ -713,7 +747,7 @@ for (uint r = tid; r < routes; r += T) {
     Array dims(dims_host, {3}, mx::uint32);
     auto out = kernel({sorted_idx, dims}, {{max_active, 3}, {hits_len}}, {mx::uint32, mx::uint32},
                       {256, 1, 1}, {256, 1, 1},
-                      {{"E_CAP", compact_expert_cap(experts)}},
+                      {{"E_CAP", compact_expert_cap(experts)}, {"HEAVY_FIRST", heavy_first_enabled()}},
                       std::nullopt, false, {});
     return {std::move(out[0]), std::move(out[1])};
 }
@@ -728,6 +762,7 @@ const uint sg = simdgroup_index_in_threadgroup;
 const uint lid = thread_index_in_simdgroup;
 threadgroup uint ids[ROUTES];
 threadgroup uint counts[GROUPS];
+threadgroup uint light_counts[GROUPS];
 if (tid < ROUTES) ids[tid] = sidx[tid];
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -735,31 +770,68 @@ bool first = tid < ROUTES;
 const uint expert = first ? ids[tid] : 0u;
 for (uint i = 0; i < tid && first; ++i) first = ids[i] != expert;
 
-const uint local_rank = simd_prefix_exclusive_sum(uint(first));
-const uint count = simd_sum(uint(first));
-if (lid == 0) counts[sg] = count;
-threadgroup_barrier(mem_flags::mem_threadgroup);
+uint hits = 0u;
+if (first) {
+    for (uint i = tid; i < ROUTES; ++i) {
+        if (ids[i] == expert) ++hits;
+    }
+}
 
-uint rank = local_rank;
-for (uint i = 0; i < sg; ++i) rank += counts[i];
+uint rank = 0u;
+uint total = 0u;
+if constexpr (HEAVY_FIRST) {
+    const uint is_heavy = uint(first && hits >= 3u);
+    const uint is_light = uint(first && hits < 3u);
+    const uint heavy_local = simd_prefix_exclusive_sum(is_heavy);
+    const uint light_local = simd_prefix_exclusive_sum(is_light);
+    const uint heavy_sg = simd_sum(is_heavy);
+    const uint light_sg = simd_sum(is_light);
+    if (lid == 0u) {
+        counts[sg] = heavy_sg;
+        light_counts[sg] = light_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint heavy_prefix = 0u;
+    uint light_prefix = 0u;
+    uint total_heavy = 0u;
+    uint total_light = 0u;
+    for (uint i = 0u; i < GROUPS; ++i) {
+        if (i < sg) {
+            heavy_prefix += counts[i];
+            light_prefix += light_counts[i];
+        }
+        total_heavy += counts[i];
+        total_light += light_counts[i];
+    }
+    total = total_heavy + total_light;
+    rank = is_heavy ? (heavy_prefix + heavy_local) : (total_heavy + light_prefix + light_local);
+} else {
+    const uint local_rank = simd_prefix_exclusive_sum(uint(first));
+    const uint count = simd_sum(uint(first));
+    if (lid == 0u) counts[sg] = count;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    rank = local_rank;
+    for (uint i = 0u; i < sg; ++i) rank += counts[i];
+    for (uint i = 0u; i < GROUPS; ++i) total += counts[i];
+}
+
 if (first) {
     device uint* entry = table + rank * TABLE_STRIDE;
-    entry[1] = expert;
-    uint hits = 0;
-    for (uint i = tid; i < ROUTES; ++i) {
-        if (ids[i] == expert) entry[2 + hits++] = i;
-    }
     entry[0] = hits;
+    entry[1] = expert;
+    uint w = 0u;
+    for (uint i = tid; i < ROUTES; ++i) {
+        if (ids[i] == expert) entry[2u + w++] = i;
+    }
 }
-uint total = 0;
-for (uint i = 0; i < GROUPS; ++i) total += counts[i];
-if (tid >= total && tid < ROUTES) table[tid * TABLE_STRIDE] = 0;
+if (tid >= total && tid < ROUTES) table[tid * TABLE_STRIDE] = 0u;
 )metal");
     const int routes = sorted_idx.size();
     const int groups = (routes + 31) / 32;
     return kernel({sorted_idx}, {{routes, kMaxTableStride}}, {mx::uint32},
                   {32 * groups, 1, 1}, {32 * groups, 1, 1},
-                  {{"TABLE_STRIDE", kMaxTableStride}, {"ROUTES", routes}, {"GROUPS", groups}},
+                  {{"TABLE_STRIDE", kMaxTableStride}, {"ROUTES", routes}, {"GROUPS", groups},
+                   {"HEAVY_FIRST", heavy_first_enabled()}},
                   std::nullopt, false, {})[0];
 }
 

@@ -798,6 +798,228 @@ int check_union_dispatch() {
     return fixture::failures != 0;
 }
 
+int check_heavy_expert_first_and_m8_gate() {
+    const char* heavy_flag = "VESPERFORGE_MOE_HEAVY_FIRST";
+    const char* prev_heavy = std::getenv(heavy_flag);
+    const auto saved_heavy = prev_heavy ? std::optional<std::string>(prev_heavy) : std::nullopt;
+
+    // 1. Small expert_union: mix light (count=1,2) before heavy (count=3,4,6) in first-occurrence order.
+    {
+        std::vector<uint32_t> route_ids = {
+            10, 11, 12, 13, 14, 15, 16, 17,
+            10, 14, 20, 21, 14, 15, 15, 22,
+            14, 15, 16, 16, 20, 20, 20, 23,
+        };
+        const Array ids(route_ids.data(), {static_cast<int>(route_ids.size())}, mx::uint32);
+        unsetenv(heavy_flag);
+        CHECK(moe::ds::heavy_first_enabled(), "HEAVY_FIRST must default to enabled");
+        auto table_on = moe::ds::expert_union(ids);
+        mx::eval(table_on);
+        const auto* t = table_on.data<uint32_t>();
+        bool seen_light = false;
+        int heavy_slots = 0, light_slots = 0;
+        std::vector<uint32_t> seen_routes(route_ids.size(), 0);
+        for (size_t slot = 0; slot < route_ids.size(); ++slot) {
+            const uint32_t count = t[slot * moe::ds::kMaxTableStride];
+            if (count == 0) {
+                for (size_t tail = slot + 1; tail < route_ids.size(); ++tail) {
+                    CHECK(t[tail * moe::ds::kMaxTableStride] == 0, "expert_union trailing slot must be zero");
+                }
+                break;
+            }
+            const uint32_t expert = t[slot * moe::ds::kMaxTableStride + 1];
+            if (count >= 3) {
+                CHECK(!seen_light, "expert_union heavy slot %zu appeared after a light slot", slot);
+                ++heavy_slots;
+            } else {
+                seen_light = true;
+                ++light_slots;
+            }
+            const size_t max_slot_hits = std::min<size_t>(route_ids.size(), moe::ds::kMaxTableStride - 2);
+            const bool count_ok = count <= max_slot_hits;
+            CHECK(count_ok, "expert_union slot count out of range");
+            if (!count_ok) continue;
+            for (uint32_t h = 0; h < count; ++h) {
+                const uint32_t rid = t[slot * moe::ds::kMaxTableStride + 2 + h];
+                const bool valid = rid < route_ids.size();
+                CHECK(valid, "expert_union route_id out of range");
+                if (valid) {
+                    CHECK(route_ids[rid] == expert, "expert_union route_id mismatch");
+                    seen_routes[rid] += 1;
+                }
+            }
+        }
+        CHECK(heavy_slots == 4 && light_slots == 8,
+              "expert_union expected 4 heavy and 8 light slots, got %d and %d", heavy_slots, light_slots);
+        for (uint32_t c : seen_routes) CHECK(c == 1, "expert_union must cover every route exactly once");
+    }
+
+    // 2. Compact expert_union_compact across multiple 256-expert chunks (experts=512).
+    {
+        constexpr int experts = 512;
+        std::vector<uint32_t> route_ids;
+        // Light experts at low IDs (1..20), heavy experts at both low (5, 19) and high IDs (300, 450, 511).
+        for (uint32_t e = 1; e <= 20; ++e) route_ids.push_back(e);
+        for (int i = 0; i < 2; ++i) route_ids.push_back(5);   // count=3
+        for (int i = 0; i < 4; ++i) route_ids.push_back(19);  // count=5
+        for (int i = 0; i < 3; ++i) route_ids.push_back(300); // count=3
+        for (int i = 0; i < 6; ++i) route_ids.push_back(450); // count=6
+        for (int i = 0; i < 3; ++i) route_ids.push_back(511); // count=3
+        route_ids.push_back(260);                             // count=1
+        route_ids.push_back(400); route_ids.push_back(400);   // count=2
+        const Array ids(route_ids.data(), {static_cast<int>(route_ids.size())}, mx::uint32);
+        setenv(heavy_flag, "1", 1);
+        auto compact = moe::ds::expert_union_compact(ids, experts);
+        mx::eval(compact.meta, compact.hits);
+        const auto* m = compact.meta.data<uint32_t>();
+        const auto* h = compact.hits.data<uint32_t>();
+        const size_t hits_size = compact.hits.size();
+        const int max_active = compact.meta.shape(0);
+        bool seen_light = false;
+        int heavy_slots = 0, light_slots = 0;
+        std::vector<uint32_t> seen_routes(route_ids.size(), 0);
+        for (int slot = 0; slot < max_active; ++slot) {
+            const uint32_t count = m[slot * 3 + 0];
+            if (count == 0) {
+                for (int tail = slot + 1; tail < max_active; ++tail) {
+                    CHECK(m[tail * 3 + 0] == 0, "expert_union_compact trailing slot must be zero");
+                }
+                break;
+            }
+            const uint32_t expert = m[slot * 3 + 1];
+            const uint32_t off = m[slot * 3 + 2];
+            if (count >= 3) {
+                CHECK(!seen_light, "expert_union_compact heavy slot %d appeared after light slot", slot);
+                ++heavy_slots;
+            } else {
+                seen_light = true;
+                ++light_slots;
+            }
+            const bool range_ok = off <= hits_size && count <= hits_size - off;
+            CHECK(range_ok, "expert_union_compact hit slice out of range");
+            if (!range_ok) continue;
+            for (uint32_t j = 0; j < count; ++j) {
+                const uint32_t rid = h[off + j];
+                const bool valid = rid < route_ids.size();
+                CHECK(valid, "expert_union_compact route_id out of range");
+                if (valid) {
+                    CHECK(route_ids[rid] == expert, "expert_union_compact route_id mismatch");
+                    seen_routes[rid] += 1;
+                }
+            }
+        }
+        CHECK(heavy_slots == 5 && light_slots == 20,
+              "expert_union_compact expected 5 heavy and 20 light slots, got %d and %d",
+              heavy_slots, light_slots);
+        for (uint32_t c : seen_routes) CHECK(c == 1, "expert_union_compact must cover every route once");
+    }
+
+    // 3. Bit-exact parity between HEAVY_FIRST=1, HEAVY_FIRST=0, and stock MLX on Qwen4 decode rows=8,16,32,
+    //    plus VESPERFORGE_FLASH_UNION_M8=1 vs default=0 dispatch gate check.
+    {
+        constexpr int hidden = 2048;
+        const std::string prefix = "model.layers.0.mlp";
+        vf::Model model(false, false);
+        fill_union_model(model, prefix, hidden, 4, 4, 64);
+        const auto union_calls = [] { return moe::ds::w2_union_calls + moe::ds::w2_compact_calls; };
+        const char* m8_flag = "VESPERFORGE_FLASH_UNION_M8";
+        const char* prev_m8 = std::getenv(m8_flag);
+        const auto saved_m8 = prev_m8 ? std::optional<std::string>(prev_m8) : std::nullopt;
+        const char* union_flag = "VESPERFORGE_FLASH_UNION_MOE";
+        const char* prev_union = std::getenv(union_flag);
+        const auto saved_union = prev_union ? std::optional<std::string>(prev_union) : std::nullopt;
+
+        vf::precision::Context context;
+        context.phase = vf::precision::Phase::decode;
+        const vf::precision::Scope scope(context);
+        moe::State decode;
+
+        for (const int rows : {8, 16, 32}) {
+            const auto x = fixture::normal({rows, hidden}, 900 + rows, 0.4f);
+            if (rows == 8) {
+                unsetenv(m8_flag);
+                setenv(union_flag, "1", 1);
+                const auto u0 = union_calls();
+                const auto f0 = moe::counts.layers;
+                const auto default_m8 = vf::moe(model, prefix, x, &decode, true);
+                mx::eval(default_m8);
+                CHECK(union_calls() == u0 && moe::counts.layers == f0 + 1,
+                      "default rows=8 decode must keep flash_decode_moe");
+                setenv(m8_flag, "1", 1);
+                setenv(heavy_flag, "1", 1);
+                const auto u1 = union_calls();
+                const auto f1 = moe::counts.layers;
+                const auto union_on = vf::moe(model, prefix, x, &decode, true);
+                mx::eval(union_on);
+                CHECK(union_calls() == u1 + 1 && moe::counts.layers == f1,
+                      "VESPERFORGE_FLASH_UNION_M8=1 must route rows=8 through union MoE");
+                setenv(heavy_flag, "0", 1);
+                const auto union_off = vf::moe(model, prefix, x, &decode, true);
+                mx::eval(union_off);
+                CHECK(comparison(union_on, default_m8) == 0,
+                      "rows=8 union HEAVY_FIRST=1 must match default decode bitwise");
+                CHECK(comparison(union_on, union_off) == 0,
+                      "rows=8 union HEAVY_FIRST=1 must match HEAVY_FIRST=0 bitwise");
+                // Negative case (b): qualified Qwen4 with M8=1 and UNION_MOE=0 must keep flash_decode_moe.
+                setenv(m8_flag, "1", 1);
+                setenv(union_flag, "0", 1);
+                const auto u2 = union_calls();
+                const auto f2 = moe::counts.layers;
+                const auto m8_union_off = vf::moe(model, prefix, x, &decode, true);
+                mx::eval(m8_union_off);
+                CHECK(moe::counts.layers == f2 + 1 && union_calls() == u2,
+                      "M8=1 with UNION_MOE=0 must keep flash_decode_moe");
+                CHECK(comparison(m8_union_off, default_m8) == 0,
+                      "M8=1 with UNION_MOE=0 must match default decode bitwise");
+                unsetenv(m8_flag);
+            } else {
+                setenv(union_flag, "1", 1);
+                setenv(heavy_flag, "1", 1);
+                const auto u1 = union_calls();
+                const auto out_on = vf::moe(model, prefix, x, &decode, true);
+                mx::eval(out_on);
+                CHECK(union_calls() == u1 + 1, "Qwen4 decode rows=%d must route through union MoE", rows);
+                setenv(heavy_flag, "0", 1);
+                const auto out_off = vf::moe(model, prefix, x, &decode, true);
+                mx::eval(out_off);
+                setenv(union_flag, "0", 1);
+                const auto stock = vf::moe(model, prefix, x, &decode, true);
+                mx::eval(stock);
+                CHECK(comparison(out_on, out_off) == 0,
+                      "Qwen4 decode rows=%d HEAVY_FIRST=1 must match HEAVY_FIRST=0 bitwise", rows);
+                CHECK(comparison(out_on, stock) == 0,
+                      "Qwen4 decode rows=%d HEAVY_FIRST=1 must match stock bitwise", rows);
+            }
+        }
+        // Negative case (a): Flash (H=2560, E=512, K=10, Q4/Q4, G64) rows=8 with M8=1 must keep flash_decode_moe.
+        {
+            vf::Model flash_model(false, false);
+            fill_union_model(flash_model, prefix, 2560, 4, 4, 64);
+            moe::State flash_decode;
+            const auto fx = fixture::normal({8, 2560}, 955, 0.4f);
+            setenv(m8_flag, "1", 1);
+            setenv(union_flag, "1", 1);
+            const auto u0 = union_calls();
+            const auto f0 = moe::counts.layers;
+            const auto out = vf::moe(flash_model, prefix, fx, &flash_decode, true);
+            mx::eval(out);
+            CHECK(moe::counts.layers == f0 + 1 && union_calls() == u0,
+                  "Flash rows=8 with M8=1 must keep flash_decode_moe");
+            unsetenv(m8_flag);
+        }
+        if (saved_m8) setenv(m8_flag, saved_m8->c_str(), 1);
+        else unsetenv(m8_flag);
+        if (saved_union) setenv(union_flag, saved_union->c_str(), 1);
+        else unsetenv(union_flag);
+    }
+
+    if (saved_heavy) setenv(heavy_flag, saved_heavy->c_str(), 1);
+    else unsetenv(heavy_flag);
+    std::cout << "heavy-expert-first and Qwen4 M=8/16/32 union gate failures: "
+              << fixture::failures << '\n';
+    return fixture::failures != 0;
+}
+
 int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::cpu);
     check_alias();
@@ -813,8 +1035,9 @@ int main(int argc, char** argv) {
         const int union_dispatch = check_union_dispatch();
         check_added_union_dispatch(true);
         const int unsorted_combine = check_unsorted_combine();
+        const int heavy_first = check_heavy_expert_first_and_m8_gate();
         return check_dense_shared_selector() || q8 || variable || minimum || low_bit ||
-               union_moe || union_dispatch || unsorted_combine || fixture::failures;
+               union_moe || union_dispatch || unsorted_combine || heavy_first || fixture::failures;
     }
     check_added_union_dispatch(false);
     return fixture::failures != 0;

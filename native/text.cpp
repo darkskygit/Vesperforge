@@ -1279,7 +1279,21 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
 
     std::optional<Array> fused;
     bool fused_shared = false;
-    if (decode && rows <= 8 && flash_decode_moe::supported_top_k(k, experts) && shared_input &&
+    const bool union_decode = decode != nullptr || precision::current().phase == precision::Phase::decode;
+    std::optional<flash_decode_moe::Plan> union_m8_plan;
+    if (decode && rows == 8 && flash_decode_moe::flag("VESPERFORGE_FLASH_UNION_M8") &&
+        flash_decode_moe::flag("VESPERFORGE_FLASH_UNION_MOE", true) &&
+        flash_moe_epilogue::supported_geometry(hidden, k) &&
+        x.dtype() == mx::bfloat16 && scores.dtype() == x.dtype() &&
+        mx::default_device() == mx::Device::gpu) {
+        if (auto plan = flash_decode_moe::make_routed_plan(w, prefix);
+            plan && plan->hidden == hidden && plan->experts == experts &&
+            flash_decode_moe::union_qualified(*plan, k, rows, /*decode=*/true)) {
+            union_m8_plan = std::move(plan);
+        }
+    }
+    const bool union_m8 = union_m8_plan.has_value();
+    if (decode && rows <= 8 && !union_m8 && flash_decode_moe::supported_top_k(k, experts) && shared_input &&
         x.dtype() == mx::bfloat16 && scores.dtype() == x.dtype() && mx::default_device() == mx::Device::gpu) {
         const auto& bound = decode->plans.get(precision::current().effective(), [&] {
             return flash_decode_moe::make_plan(
@@ -1305,15 +1319,15 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         }
     }
 
-    const bool union_decode = decode != nullptr || precision::current().phase == precision::Phase::decode;
     if (!fused && rows >= 2 && rows <= (hidden == 2560 ? 204 : 127) &&
-        (!union_decode || rows > 8) &&
+        (!union_decode || rows > 8 || union_m8) &&
         flash_moe_epilogue::supported_geometry(hidden, k) &&
         x.dtype() == mx::bfloat16 && scores.dtype() == x.dtype() &&
         mx::default_device() == mx::Device::gpu &&
         flash_decode_moe::flag("VESPERFORGE_FLASH_UNION_MOE", true)) {
-        if (auto plan = flash_decode_moe::make_routed_plan(w, prefix);
-            plan && plan->hidden == hidden && plan->experts == experts &&
+        auto plan = union_m8_plan ? std::move(union_m8_plan)
+                                  : flash_decode_moe::make_routed_plan(w, prefix);
+        if (plan && plan->hidden == hidden && plan->experts == experts &&
             flash_decode_moe::union_qualified(*plan, k, rows, union_decode)) {
             auto down = flash_decode_moe::affine_union_down(
                 *plan, x_gate, x_up, selected, rotation ? rotation->down.get() : nullptr);

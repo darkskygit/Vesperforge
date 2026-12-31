@@ -1353,6 +1353,8 @@ inline constexpr UnionRoute union_routes[] = {
     {2048, 64, 3, 3, true, 49, 57},
     {2048, 64, 3, 3, true, 59, 60},
     {2048, 64, 3, 3, true, 63, 63},
+    {2048, 64, 4, 4, true, 16, 16},
+    {2048, 64, 4, 4, true, 17, 32},
 };
 
 inline bool union_qualified(const Plan& plan, int topk, int rows, bool decode) {
@@ -1362,6 +1364,12 @@ inline bool union_qualified(const Plan& plan, int topk, int rows, bool decode) {
                       plan.experts == 256 && topk == 8;
     if (rows < 2 || plan.aliases || !(flash || qwen) || plan.gu_group != plan.down_group) {
         return false;
+    }
+    // Set VESPERFORGE_FLASH_UNION_M8=1 to route eight-row Qwen4 decode through affine_union_down.
+    if (decode && rows == 8 && qwen && plan.gu_group == 64 &&
+        plan.gu_bits == 4 && plan.down_bits == 4 &&
+        flag("VESPERFORGE_FLASH_UNION_M8")) {
+        return true;
     }
     return std::ranges::any_of(union_routes, [&](const UnionRoute& route) {
         return route.hidden == plan.hidden && route.group == plan.gu_group &&

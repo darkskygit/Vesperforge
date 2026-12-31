@@ -16,6 +16,7 @@ namespace vf::nax_verify_qmv {
 namespace mx = mlx::core;
 
 inline thread_local std::array<uint64_t, 9> calls{};
+inline thread_local uint64_t wide_calls = 0;
 
 inline bool available() {
     return mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
@@ -47,13 +48,13 @@ inline bool supported_weights(const mx::array& w, const mx::array& scales,
 inline bool supported(const mx::array& x, const mx::array& w, const mx::array& scales,
                       const mx::array& biases, int group_size, int bits) {
     return available() && x.ndim() == 2 && x.dtype() == mx::bfloat16 &&
-           x.shape(0) >= 1 && x.shape(0) <= 8 &&
+           x.shape(0) >= 1 && x.shape(0) <= 32 &&
            supported_weights(w, scales, biases, group_size, bits) &&
            x.shape(1) == scales.shape(1) * group_size;
 }
 
 inline int grid_splits(int n, int k, int group_size) {
-    constexpr size_t max_rows = 8;
+    constexpr size_t max_rows = 32;
     const int groups = n / 32;
     const int target_tgs = vf::is_small_apple11_gpu() ? (vf::device_gpu_cores() * 24) : 1280;
     int splits = std::min(16, (target_tgs + groups - 1) / groups);
@@ -89,11 +90,12 @@ inline mx::array launch(const mx::array& x, const mx::array& w, const mx::array&
         "vf_nax_verify_accumulate", {"partials"}, {"out"}, source::accumulate_source);
     const int m = x.shape(0), n = w.shape(0);
     const bool direct = splits == 1;
+    const bool dual_row = m > 8;
     const auto partial_type = direct ? out_type : mx::float32;
     const mx::Shape shape = direct ? mx::Shape{m, n} : mx::Shape{splits, m, n};
     auto partials = grid(
-        {x, w, scales, biases}, {shape}, {partial_type}, {n, 1, splits}, {128, 1, 1},
-        {{"T", partial_type}, {"DIRECT", direct}, {"BITS", bits}, {"GS", group_size}},
+        {x, w, scales, biases}, {shape}, {partial_type}, {n, (m + 15) / 16, splits}, {128, 1, 1},
+        {{"T", partial_type}, {"DIRECT", direct}, {"DUAL_ROW", dual_row}, {"BITS", bits}, {"GS", group_size}},
         std::nullopt, false, {})[0];
     if (direct) {
         return partials;
@@ -116,7 +118,11 @@ inline std::optional<mx::array> project(const mx::array& x, const mx::array& w,
     }
     const int splits = grid_splits(w.shape(0), x.shape(1), group_size);
     auto out = detail::launch(x, w, scales, biases, group_size, bits, splits, mx::bfloat16);
-    ++calls[x.shape(0)];
+    if (x.shape(0) <= 8) {
+        ++calls[x.shape(0)];
+    } else {
+        ++wide_calls;
+    }
     return out;
 }
 
