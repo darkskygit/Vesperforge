@@ -1649,18 +1649,35 @@ fn inkling2_scratch(
     manifest: &Inkling2Manifest,
     streams: usize,
     mtp: bool,
+    external_draft: bool,
     cache_limit_bytes: u64,
 ) -> Result<Inkling2Scratch, TextError> {
     let cfg = &manifest.config.text_config;
     let chunk = crate::text::inkling2_prefill_chunk() as u64;
     let rows = (chunk * streams.min(4) as u64).min(4096);
     let expanded_experts = rows * cfg.num_experts_per_tok as u64 * cfg.hidden_size as u64 * 4;
-    let readout_cast = (cfg.unpadded_vocab_size * cfg.hidden_size * 4) as u64;
+    let mut readout_rows = (streams as u64).saturating_mul(if mtp { 8 } else { 1 });
+    if external_draft {
+        // External verification handles up to 16 rows. Proposals use a separate
+        // block size that the external draft byte reserve does not encode.
+        readout_rows = readout_rows.max(16);
+    }
+    let vocab = cfg.unpadded_vocab_size as u64;
+    let readout_logits = readout_rows.saturating_mul(vocab).saturating_mul(8);
+    // An external proposal can exceed 32 rows, requiring both an unpack and a cast.
+    let wide_readout = external_draft || readout_rows > 32;
+    let readout_cast = if streams > 8 || wide_readout {
+        vocab.saturating_mul(cfg.hidden_size as u64)
+            .saturating_mul(if wide_readout { 6 } else { 4 })
+    } else {
+        0
+    };
+    let readout_bytes = readout_logits.saturating_add(readout_cast);
     let empty = manifest.memory_budget(0, 1, mtp, Inkling2Scratch::default()).map_err(TextError::other)?;
     let savepoints = (empty.kv_bytes + empty.sconv_bytes).saturating_mul(streams as u64).saturating_mul(2);
     Ok(Inkling2Scratch {
         load_bytes: 0,
-        inference_bytes: expanded_experts.saturating_add(readout_cast).saturating_add(savepoints)
+        inference_bytes: expanded_experts.saturating_add(readout_bytes).saturating_add(savepoints)
             .saturating_add(cache_limit_bytes),
     })
 }
@@ -1679,6 +1696,7 @@ fn inkling2_budget(
 ) -> Result<Inkling2MemoryBudget, TextError> {
     let extra_resident = vision_bytes.saturating_add(external_draft_bytes);
     let extra_lane_peak = external_draft_lane_bytes.saturating_mul(streams as u64);
+    let external_draft = external_draft_bytes != 0 || external_draft_lane_bytes != 0;
     let wired_for_text = wired.saturating_sub(extra_resident.saturating_add(extra_lane_peak));
     use crate::engram_stream::StreamMode;
     let mode = StreamMode::from_env();
@@ -1690,9 +1708,9 @@ fn inkling2_budget(
         }
         let saved = if streamed { embed } else { 0 };
         let cache = if streamed { host_cache } else { 0 };
-        let plain = inkling2_scratch(manifest, streams, false, cache_limit_bytes)?;
+        let plain = inkling2_scratch(manifest, streams, false, external_draft, cache_limit_bytes)?;
         let mut budget = if mtp && manifest.has_mtp() {
-            let draft = inkling2_scratch(manifest, streams, true, cache_limit_bytes)?;
+            let draft = inkling2_scratch(manifest, streams, true, external_draft, cache_limit_bytes)?;
             manifest.admit(requested, streams, wired_for_text.saturating_add(saved).saturating_sub(cache), plain, draft)
         } else {
             manifest.memory_budget(requested, streams, false, plain)
@@ -1881,7 +1899,7 @@ pub(crate) fn configure_inkling2_wired_for_load(
     .map_err(|error| TextError::wired_admission(error.to_string()))?;
     #[cfg(not(test))]
     if mtp && !budget.with_mtp && !crate::quant_convert::is_quiet() {
-        let reason = inkling2_scratch(manifest, streams, true, cache_limit_bytes)
+        let reason = inkling2_scratch(manifest, streams, true, external_draft_bytes != 0, cache_limit_bytes)
             .ok()
             .and_then(|scratch| manifest.mtp_drop_reason(requested, streams, wired, scratch).ok().flatten())
             .unwrap_or("unavailable for this configuration");
@@ -3869,6 +3887,60 @@ mod tests {
     }
 
     #[test]
+    fn inkling2_readout_reserves_casts_only_past_the_exact_kernel_limits() {
+        let manifest = Inkling2Manifest::synthetic_for_budget_test(18_889_358_496, 635_795_744);
+        let cfg = &manifest.config.text_config;
+        let vocab = cfg.unpadded_vocab_size as u64;
+        let hidden = cfg.hidden_size as u64;
+        let cache = 512 << 20;
+        let chunk = crate::text::inkling2_prefill_chunk() as u64;
+        let cases = (1..=8)
+            .map(|w| (w, false, w as u64, 0))
+            .chain((1..=4).map(|w| (w, true, 8 * w as u64, 0)))
+            .chain([
+                (9, false, 9, 4),
+                (32, false, 32, 4),
+                (33, false, 33, 6),
+                (5, true, 40, 6),
+            ]);
+        for (streams, mtp, readout_rows, cast_size) in cases {
+            let empty = manifest
+                .memory_budget(0, 1, mtp, Inkling2Scratch::default())
+                .unwrap();
+            let savepoints = (empty.kv_bytes + empty.sconv_bytes) * streams as u64 * 2;
+            let prefill_rows = (chunk * streams.min(4) as u64).min(4096);
+            let experts = prefill_rows * cfg.num_experts_per_tok as u64 * hidden * 4;
+            let scratch = inkling2_scratch(&manifest, streams, mtp, false, cache).unwrap();
+            assert_eq!(
+                scratch.inference_bytes - experts - savepoints - cache,
+                vocab * (readout_rows * 8 + hidden * cast_size),
+                "streams={streams}, mtp={mtp}",
+            );
+            let external = inkling2_scratch(&manifest, streams, mtp, true, cache).unwrap();
+            assert_eq!(
+                external.inference_bytes - experts - savepoints - cache,
+                vocab * (readout_rows.max(16) * 8 + hidden * 6),
+                "external draft with streams={streams}, mtp={mtp}",
+            );
+        }
+    }
+
+    #[test]
+    fn inkling2_24g_host_admits_one_plain_stream_with_streamed_embedding() {
+        use crate::engram_stream::{EMBEDDING_TEST_POLICY, StreamMode};
+        let manifest = Inkling2Manifest::synthetic_for_budget_test(18_889_358_496, 635_795_744);
+        let limits = [24 * GIB, 24 * GIB, 1, 0];
+        EMBEDDING_TEST_POLICY.set(Some((StreamMode::Auto, 64 << 20)));
+        let result = plan_inkling2_wired(&manifest, limits, 1, false, 0, None, 512 << 20);
+        EMBEDDING_TEST_POLICY.set(None);
+        let (wired, budget) = result.unwrap();
+        assert!(!budget.with_mtp);
+        assert!(budget.streamed_embedding);
+        assert!(budget.peak_bytes <= wired);
+        assert!(budget.peak_bytes <= 18 * GIB, "{budget:?}");
+    }
+
+    #[test]
     fn inkling2_forced_stream_checks_its_own_peak() {
         use crate::engram_stream::{EMBEDDING_TEST_POLICY, StreamMode};
         let manifest = Inkling2Manifest::synthetic_for_budget_test(24 * GIB, 0);
@@ -3910,6 +3982,9 @@ mod tests {
 
     #[test]
     fn inkling2_wired_budget_accounts_for_external_dflash2_reserve() {
+        use crate::dflash2::{DraftQuant, estimate_memory_budget};
+        use crate::engram_stream::{EMBEDDING_TEST_POLICY, StreamMode};
+
         let manifest = Inkling2Manifest::synthetic_for_budget_test(18 * GIB, 0);
         let draft_json: serde_json::Value = serde_json::from_str(r#"{
             "architectures": ["DFlash2DraftModel"],
@@ -3936,36 +4011,53 @@ mod tests {
             "selector_softcap_mode": "after_correction",
             "target_layer_ids": [5, 23, 41, 48]
         }"#).unwrap();
-        let draft_cfg = crate::dflash2::DFlash2Config::from_json(&draft_json).unwrap();
-        let draft_reserve = dflash2_wired_reserve(&draft_cfg, crate::dflash2::DraftQuant::Bf16, 1).unwrap();
-        assert!(draft_reserve > 0);
-
+        let mut draft_cfg = crate::dflash2::DFlash2Config::from_json(&draft_json).unwrap();
         let limits = [64 * GIB, 64 * GIB, 1, 0];
         let cache = text_cache_limit_for_host(64 * GIB);
+        let streams = 4;
+        let cfg = &manifest.config.text_config;
+        let vocab = cfg.unpadded_vocab_size as u64;
+        let readout_cast = vocab * cfg.hidden_size as u64 * 6;
+        let extra_logits = (16 - streams as u64) * vocab * 8;
+        EMBEDDING_TEST_POLICY.set(Some((StreamMode::Never, 0)));
         let (_, plain_budget) = plan_inkling2_wired_with_draft(
-            &manifest, 0, limits, 1, false, 4096, None, cache,
+            &manifest, 0, limits, streams, false, 0, None, cache,
         )
         .unwrap();
 
-        // Tight cap fits the trunk alone, rejects once external DFlash2 reserve is included,
-        // and admits again when the cap grows by the reserve.
-        let tight_cap = plain_budget.peak_bytes + 16 * (1 << 20);
-        assert!(plan_inkling2_wired_with_draft(
-            &manifest, 0, limits, 1, false, 4096, Some(tight_cap), cache,
-        )
-        .is_ok());
-        assert!(plan_inkling2_wired_with_draft(
-            &manifest, draft_reserve, limits, 1, false, 4096, Some(tight_cap), cache,
-        )
-        .is_err());
-
-        let roomy_cap = plain_budget.peak_bytes + draft_reserve + 16 * (1 << 20);
-        let (_, with_draft) = plan_inkling2_wired_with_draft(
-            &manifest, draft_reserve, limits, 1, false, 4096, Some(roomy_cap), cache,
-        )
-        .unwrap();
-        assert_eq!(with_draft.resident_bytes, plain_budget.resident_bytes + draft_reserve);
-        assert_eq!(with_draft.peak_bytes, plain_budget.peak_bytes + draft_reserve);
+        // These block sizes produce 32, 36 and 60 proposal rows but share the same
+        // draft byte estimate. Both admission entry points must reserve the wide head.
+        for block_size in [9, 10, 16] {
+            draft_cfg.block_size = block_size;
+            let draft = estimate_memory_budget(&draft_cfg, DraftQuant::Bf16).unwrap();
+            let lane_bytes = draft.ring_kv_bytes_per_stream + draft.tap_buf_bytes;
+            let draft_reserve = dflash2_wired_reserve(&draft_cfg, DraftQuant::Bf16, streams).unwrap();
+            let tight_cap = plain_budget.peak_bytes + draft_reserve;
+            let required = tight_cap + readout_cast + extra_logits;
+            let cli = |cap| plan_inkling2_wired_with_draft(
+                &manifest, draft_reserve, limits, streams, false, 0, Some(cap), cache,
+            ).map(|(_, budget)| budget);
+            let preflight = |cap| inkling2_preflight_with_extras(
+                &manifest, 0, draft.weights_bytes, lane_bytes, streams, false, limits, Some(cap), cache,
+            );
+            let live = |cap| plan_inkling2_wired_with_extras(
+                &manifest, 0, draft.weights_bytes, lane_bytes, limits, streams, false, 0, Some(cap), cache, false,
+            ).map(|(_, budget)| budget);
+            for cap in [tight_cap, required - 1] {
+                assert!(cli(cap).is_err());
+                assert!(preflight(cap).is_err());
+                assert!(live(cap).is_err());
+            }
+            let cli = cli(required).unwrap();
+            let preflight = preflight(required).unwrap();
+            let live = live(required).unwrap();
+            assert_eq!(cli.peak_bytes, required);
+            assert_eq!(cli.resident_bytes, plain_budget.resident_bytes + draft_reserve);
+            assert_eq!(live, preflight);
+            assert_eq!(preflight.peak_bytes, required);
+            assert_eq!(preflight.resident_bytes, plain_budget.resident_bytes + draft.weights_bytes);
+        }
+        EMBEDDING_TEST_POLICY.set(None);
     }
 
     #[test]

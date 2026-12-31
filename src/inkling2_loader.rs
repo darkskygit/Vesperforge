@@ -6,13 +6,13 @@ use std::{
     ops::Range,
     os::{fd::AsRawFd, unix::fs::FileExt},
     path::{Component, Path, PathBuf},
-    ptr::NonNull,
 };
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    aligned_io::{AlignedScratch, enable_nocache, pread_aligned_uninit},
     deepseek41_loader::FileIdentity,
     mapped_safetensors::{Entry, Header},
 };
@@ -1031,8 +1031,7 @@ impl Inkling2Manifest {
         self.mtp_shard.iter().flat_map(|shard| &shard.tensors)
     }
 
-    /// Map the selected shards for a load operation. Expert weights and their scale
-    /// tensors may be borrowed together, including when they live in different shards.
+    /// Open the selected shards for a load operation, keeping their descriptors pinned.
     /// The caller must keep the checkpoint files immutable until the load completes.
     pub fn with_mapped_tensors<T>(
         &self,
@@ -1065,7 +1064,7 @@ impl Inkling2Manifest {
         Ok(Inkling2Mapped { shards })
     }
 
-    /// Borrow each tensor in shard order without copying its payload.
+    /// Read each tensor in shard order and lend its bytes to the callback.
     pub fn stream_tensors(
         &self,
         with_mtp: bool,
@@ -1273,12 +1272,24 @@ pub struct Inkling2Mapped<'a> {
 }
 
 impl Inkling2Mapped<'_> {
-    /// Look up a tensor and its borrowed bytes. Select the draft namespace with `mtp`.
-    pub fn get(&self, name: &str, mtp: bool) -> Result<(&Inkling2Tensor, &[u8]), String> {
+    /// Look up a tensor and read its bytes. Select the draft namespace with `mtp`.
+    pub fn get(&self, name: &str, mtp: bool) -> Result<(&Inkling2Tensor, Vec<u8>), String> {
+        let mut out = Vec::new();
+        let tensor = self.read_into(name, mtp, &mut AlignedScratch::new(), &mut out)?;
+        Ok((tensor, out))
+    }
+
+    pub(crate) fn read_into(
+        &self,
+        name: &str,
+        mtp: bool,
+        scratch: &mut AlignedScratch,
+        out: &mut Vec<u8>,
+    ) -> Result<&Inkling2Tensor, String> {
         for shard in self.shards.iter().filter(|shard| shard.mtp == mtp) {
             if let Some(tensor) = shard.info.tensors.iter().find(|tensor| tensor.name == name) {
-                shard.verify()?;
-                return Ok((tensor, shard.mapping.bytes(&tensor.range)));
+                shard.read_tensor_into(tensor, scratch, out)?;
+                return Ok(tensor);
             }
         }
         Err(format!("Inkling 2 tensor not mapped: {name}"))
@@ -1314,8 +1325,18 @@ impl Inkling2Mapped<'_> {
 
     pub(crate) async fn stream_steps(
         &self,
+        push: impl FnMut(&Inkling2Tensor, &[u8], bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.stream_steps_filtered(|_, _| true, push).await
+    }
+
+    pub(crate) async fn stream_steps_filtered(
+        &self,
+        mut want: impl FnMut(&Inkling2Tensor, bool) -> bool,
         mut push: impl FnMut(&Inkling2Tensor, &[u8], bool) -> Result<(), String>,
     ) -> Result<(), String> {
+        let mut scratch = AlignedScratch::new();
+        let mut out = Vec::new();
         for shard in &self.shards {
             let width = if self
                 .shards
@@ -1332,8 +1353,10 @@ impl Inkling2Mapped<'_> {
                 if index > 0 && index % width == 0 {
                     crate::text::yield_load_step().await;
                 }
-                shard.verify()?;
-                push(tensor, shard.mapping.bytes(&tensor.range), shard.mtp)?;
+                if want(tensor, shard.mtp) {
+                    shard.read_tensor_into(tensor, &mut scratch, &mut out)?;
+                    push(tensor, &out, shard.mtp)?;
+                }
             }
             crate::text::yield_load_step().await;
         }
@@ -1344,7 +1367,6 @@ impl Inkling2Mapped<'_> {
 struct MappedShard<'a> {
     info: &'a Shard,
     file: File,
-    mapping: Mapping,
     mtp: bool,
 }
 
@@ -1353,13 +1375,8 @@ impl<'a> MappedShard<'a> {
         let file =
             File::open(&info.path).map_err(|err| format!("{}: {err}", info.path.display()))?;
         Self::verify_file(info, &file)?;
-        let mapping = Mapping::new(&file, info.identity.size)?;
-        Ok(Self {
-            info,
-            file,
-            mapping,
-            mtp,
-        })
+        enable_nocache(&file, &info.path)?;
+        Ok(Self { info, file, mtp })
     }
 
     fn verify_file(info: &Shard, file: &File) -> Result<(), String> {
@@ -1372,58 +1389,47 @@ impl<'a> MappedShard<'a> {
     fn verify(&self) -> Result<(), String> {
         Self::verify_file(self.info, &self.file)
     }
-}
 
-struct Mapping {
-    ptr: NonNull<u8>,
-    len: usize,
-}
-
-impl Mapping {
-    fn new(file: &File, file_size: u64) -> Result<Self, String> {
-        let len = usize::try_from(file_size).map_err(|_| "checkpoint exceeds address space")?;
-        if len == 0 || len > isize::MAX as usize {
-            return Err("checkpoint exceeds mmap bounds".into());
-        }
-        let fd = file.as_raw_fd();
-        // SAFETY: the descriptor is open for reading and the range was checked during inspection.
-        let addr = unsafe {
-            #[cfg(target_os = "macos")]
-            if libc::fcntl(fd, libc::F_NOCACHE, 1) == -1 {
-                return Err(format!("F_NOCACHE: {}", std::io::Error::last_os_error()));
-            }
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                fd,
-                0,
-            )
-        };
-        if addr == libc::MAP_FAILED {
-            return Err(format!("mmap: {}", std::io::Error::last_os_error()));
-        }
-        Ok(Self {
-            ptr: NonNull::new(addr.cast()).expect("non-null mapping"),
-            len,
-        })
+    fn read_tensor_into(
+        &self,
+        tensor: &Inkling2Tensor,
+        scratch: &mut AlignedScratch,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        self.read_tensor_into_then(tensor, scratch, out, || {})
     }
 
-    fn bytes(&self, range: &Range<usize>) -> &[u8] {
-        assert!(range.start <= range.end && range.end <= self.len);
-        // SAFETY: the inspected range is inside this read-only mapping.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(range.start), range.len()) }
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: this mapping owns the address and length returned by mmap.
-        unsafe {
-            let _ = libc::madvise(self.ptr.as_ptr().cast(), self.len, libc::MADV_DONTNEED);
-            libc::munmap(self.ptr.as_ptr().cast(), self.len);
+    fn read_tensor_into_then(
+        &self,
+        tensor: &Inkling2Tensor,
+        scratch: &mut AlignedScratch,
+        out: &mut Vec<u8>,
+        after_read: impl FnOnce(),
+    ) -> Result<(), String> {
+        out.clear();
+        let range = &tensor.range;
+        if range.start > range.end || range.end as u64 > self.info.identity.size {
+            return Err(format!(
+                "Inkling 2 tensor out of shard bounds: {}",
+                tensor.name
+            ));
         }
+        self.verify()?;
+        out.try_reserve(range.len())
+            .map_err(|err| format!("{}: {err}", tensor.name))?;
+        let result = pread_aligned_uninit(
+            &self.file,
+            self.info.identity.size,
+            range.start as u64,
+            &mut out.spare_capacity_mut()[..range.len()],
+            scratch,
+        );
+        after_read();
+        self.verify()?;
+        result.map_err(|err| format!("{}: {err}", tensor.name))?;
+        // SAFETY: the successful read initialized all bytes in the requested range.
+        unsafe { out.set_len(range.len()) };
+        Ok(())
     }
 }
 
@@ -1490,6 +1496,82 @@ pub(crate) fn with_unembed_fixture<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inkling2_filtered_reads_match_payload_and_skip_unwanted_shards() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Inkling2Mapped<'_>>();
+
+        const NAME: &str = "model.llm.unembed.weight";
+        let payload: Vec<u8> = (0..131_072).map(|i| (i ^ (i >> 8)) as u8).collect();
+        with_unembed_fixture([256, 256], &payload, |text, _| {
+            with_unembed_fixture([2, 8], &[42; 32], |draft, draft_path| {
+                let mapped = Inkling2Mapped {
+                    shards: vec![
+                        MappedShard::open(text.shards[0].info, false).unwrap(),
+                        MappedShard::open(draft.shards[0].info, true).unwrap(),
+                    ],
+                };
+                let (tensor, bytes) = mapped.get(NAME, false).unwrap();
+                assert_eq!(bytes, payload);
+                let mut scratch = AlignedScratch::new();
+                let mut out = vec![0xff; payload.len() + 1];
+                let read = mapped
+                    .read_into(NAME, false, &mut scratch, &mut out)
+                    .unwrap();
+                assert!(std::ptr::eq(tensor, read));
+                assert_eq!(out, payload);
+                mapped
+                    .read_into(NAME, true, &mut scratch, &mut out)
+                    .unwrap();
+                assert_eq!(out, [42; 32]);
+
+                // An attempt to read the skipped tensor would fail verification.
+                File::options()
+                    .write(true)
+                    .open(draft_path)
+                    .unwrap()
+                    .set_len(0)
+                    .unwrap();
+                let mut seen = Vec::new();
+                crate::text::finish_steps(mapped.stream_steps_filtered(
+                    |_, mtp| !mtp,
+                    |tensor, bytes, mtp| {
+                        seen.push((tensor.name.clone(), mtp));
+                        assert_eq!(bytes, payload);
+                        Ok(())
+                    },
+                ))
+                .unwrap();
+                assert_eq!(seen, [(NAME.to_owned(), false)]);
+            });
+        });
+    }
+
+    #[test]
+    fn inkling2_tensor_read_rejects_shard_changes_before_and_during_read() {
+        for during_read in [false, true] {
+            with_unembed_fixture([2, 8], &[42; 32], |mapped, path| {
+                let shard = &mapped.shards[0];
+                let tensor = &shard.info.tensors[0];
+                let writer = File::options().write(true).open(path).unwrap();
+                let mut scratch = AlignedScratch::new();
+                let mut out = vec![0xff; 64];
+                let result = if during_read {
+                    shard.read_tensor_into_then(tensor, &mut scratch, &mut out, || {
+                        writer.set_len(tensor.range.end as u64 - 1).unwrap();
+                    })
+                } else {
+                    writer.set_len(tensor.range.end as u64 - 1).unwrap();
+                    mapped
+                        .read_into(&tensor.name, false, &mut scratch, &mut out)
+                        .map(|_| ())
+                };
+                assert!(result.unwrap_err().contains("Inkling 2 shard changed"));
+                assert!(out.is_empty());
+            });
+        }
+    }
 
     #[test]
     fn inkling2_with_tensor_fd_toctou_detects_shard_mutation() {

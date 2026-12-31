@@ -1,4 +1,5 @@
 use super::*;
+use crate::aligned_io::AlignedScratch;
 use crate::inkling2_loader::{Inkling2Config, Inkling2Manifest, Inkling2Mapped, Inkling2Tensor};
 
 const NVFP4_LAYERS: usize = 20;
@@ -193,42 +194,55 @@ async fn load_weights(
     let cfg = &manifest.config.text_config;
     let mapped = manifest.map_tensors(mtp)?;
     mapped
-        .stream_steps(|tensor, data, draft| {
-            if tensor.name == UNEMBED
-                || tensor.name.contains(".mlp.experts.")
-                || (stream_embedding && tensor.name == "model.llm.embed.weight")
-            {
-                return Ok(());
-            }
-            let name =
-                std::ffi::CString::new(tensor.name.as_str()).map_err(|err| err.to_string())?;
-            let weight = Weight::new(tensor, data)?;
-            let load = if draft {
-                vf_inkling2_text_load_mtp_tensor
-            } else {
-                vf_inkling2_text_load_tensor
-            };
-            native_call(|err, cap| unsafe { load(native, name.as_ptr(), &weight.view(), err, cap) })
+        .stream_steps_filtered(
+            |tensor, _| {
+                tensor.name != UNEMBED
+                    && !tensor.name.contains(".mlp.experts.")
+                    && !(stream_embedding && tensor.name == "model.llm.embed.weight")
+            },
+            |tensor, data, draft| {
+                let name =
+                    std::ffi::CString::new(tensor.name.as_str()).map_err(|err| err.to_string())?;
+                let weight = Weight::new(tensor, data)?;
+                let load = if draft {
+                    vf_inkling2_text_load_mtp_tensor
+                } else {
+                    vf_inkling2_text_load_tensor
+                };
+                native_call(|err, cap| unsafe {
+                    load(native, name.as_ptr(), &weight.view(), err, cap)
+                })
                 .map_err(|err| format!("{}: {err}", tensor.name))?;
-            record_loaded_bytes(weight.data.len() as u64);
-            Ok(())
-        })
+                record_loaded_bytes(weight.data.len() as u64);
+                Ok(())
+            },
+        )
         .await?;
+    let mut scratch = AlignedScratch::new();
+    let (mut w_buf, mut s_buf, mut a_buf, mut d_buf) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for layer in 0..cfg.num_hidden_layers {
         for (projection, suffix) in ["w13", "w2"].into_iter().enumerate() {
             let prefix = format!("model.llm.layers.{layer}.mlp.experts.{suffix}_weight");
-            let get = |name: &str| {
-                let (tensor, data) = mapped.get(name, false)?;
-                Weight::new(tensor, data)
-            };
-            let weight = get(&prefix)?;
-            let scale = get(&format!("{prefix}_scale"))?;
+            let w_tensor = mapped.read_into(&prefix, false, &mut scratch, &mut w_buf)?;
+            let weight = Weight::new(w_tensor, &w_buf)?;
+            let s_tensor =
+                mapped.read_into(&format!("{prefix}_scale"), false, &mut scratch, &mut s_buf)?;
+            let scale = Weight::new(s_tensor, &s_buf)?;
             let (layer_i, projection) = (layer as i32, projection as i32);
             if layer < NVFP4_LAYERS {
-                let amax = get(&format!("{prefix}_amax"))?;
-                let (_, bytes) = mapped.get(&format!("{prefix}_outer_scale_denominator"), false)?;
+                let a_tensor =
+                    mapped.read_into(&format!("{prefix}_amax"), false, &mut scratch, &mut a_buf)?;
+                let amax = Weight::new(a_tensor, &a_buf)?;
+                mapped.read_into(
+                    &format!("{prefix}_outer_scale_denominator"),
+                    false,
+                    &mut scratch,
+                    &mut d_buf,
+                )?;
                 let denominator = f32::from_le_bytes(
-                    bytes
+                    d_buf
+                        .as_slice()
                         .try_into()
                         .map_err(|_| "invalid NVFP4 denominator size")?,
                 );
@@ -266,6 +280,7 @@ async fn load_weights(
             yield_load_step().await;
         }
     }
+    drop((scratch, w_buf, s_buf, a_buf, d_buf));
     load_unembed(
         native,
         &mapped,
