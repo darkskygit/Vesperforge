@@ -11,8 +11,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         throw std::invalid_argument("MTP verification requires Dense Qwen on GPU");
     }
     const auto& w = model.weights;
-    const auto embed_vocab = static_cast<uint32_t>(
-        w.get(std::string(embedding_name) + ".weight").shape(0));
+    const auto embed_vocab = static_cast<uint32_t>(w.embedding_vocab(embedding_name));
     std::array<uint32_t, 2 * max_lanes> ids{};
     std::array<int32_t, 6 * max_lanes> position_rows{};
     for (size_t n = 0; n < width; ++n) {

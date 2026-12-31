@@ -69,6 +69,14 @@ impl Header {
         Ok(self.data_start + start..self.data_start + end)
     }
 
+    pub(crate) fn byte_range(&self, entry: &Entry) -> io::Result<Range<usize>> {
+        let [start, end] = entry.data_offsets;
+        match (self.data_start.checked_add(start), self.data_start.checked_add(end)) {
+            (Some(s), Some(e)) if start <= end && e <= self.file_len => Ok(s..e),
+            _ => Err(invalid("invalid safetensors data offsets")),
+        }
+    }
+
     pub(crate) fn span_bytes(&self, entry: &Entry) -> Option<u64> {
         let [start, end] = entry.data_offsets;
         let len = end.checked_sub(start)?;

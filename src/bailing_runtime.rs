@@ -560,6 +560,7 @@ impl TextModel {
             ple_tables: None,
             ple_table_meta: None,
             glm_embedding: None,
+            text_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::Always,
             low_watermark_bytes: 0,

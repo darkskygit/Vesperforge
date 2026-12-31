@@ -186,6 +186,15 @@ pub(crate) fn parse_cache_limit_bytes(value: Option<&OsStr>, default_mib: usize)
     mib.saturating_mul(1 << 20)
 }
 
+pub(crate) fn embed_cache_limit_for_host(host_total_bytes: u64) -> usize {
+    parse_embed_cache_limit_for_host(std::env::var_os("VESPERFORGE_STREAM_CACHE_MIB").as_deref(), host_total_bytes)
+}
+
+pub(crate) fn parse_embed_cache_limit_for_host(value: Option<&OsStr>, host_total_bytes: u64) -> usize {
+    let default_mib = if host_total_bytes > 0 && host_total_bytes <= (16 << 30) { 32 } else { DEFAULT_GLM_CACHE_MIB };
+    parse_cache_limit_bytes(value, default_mib)
+}
+
 pub(crate) fn monotonic_now_ns() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
@@ -2817,116 +2826,118 @@ pub(crate) type GlmStreamLookup = unsafe extern "C" fn(
     biases: *mut u8,
 ) -> bool;
 
-const GLM_W_BYTES: usize = 4096;
-const GLM_G_BYTES: usize = 128;
-const GLM_ROW_BYTES: usize = GLM_W_BYTES + GLM_G_BYTES + GLM_G_BYTES;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EmbedEncoding {
+    Dense { f16: bool },
+    Affine { group_size: usize, bits: usize, f16_scales: bool },
+}
 
-pub(crate) struct GlmStreamEmbed {
+pub(crate) type GlmStreamEmbed = StreamEmbed;
+
+pub(crate) struct StreamEmbed {
     guard: Arc<StreamGuard>,
-    components: [TensorRange; 3],
+    encoding: EmbedEncoding,
+    vocab_size: usize,
+    hidden_size: usize,
+    w_bytes: usize,
+    g_bytes: usize,
+    row_bytes: usize,
+    weight: TensorRange,
+    affine: Option<[TensorRange; 2]>,
     cache: Arc<LazyHotCache>,
     counters: StreamCounters,
 }
 
 // SAFETY: Internal state uses LazyHotCache (OnceLock/Mutex) and Atomics.
-unsafe impl Send for GlmStreamEmbed {}
-unsafe impl Sync for GlmStreamEmbed {}
+unsafe impl Send for StreamEmbed {}
+unsafe impl Sync for StreamEmbed {}
 
-impl GlmStreamEmbed {
-    pub(crate) fn new(
-        files: FilePool,
-        components: [TensorRange; 3],
-        cache_bytes: usize,
+impl StreamEmbed {
+    pub(crate) fn new(files: FilePool, components: [TensorRange; 3], cache_bytes: usize) -> Box<Self> {
+        let [w, s, b] = components;
+        let vocab = w.rows;
+        Self::new_general(
+            files, EmbedEncoding::Affine { group_size: 64, bits: 8, f16_scales: false },
+            vocab, 4096, w, Some(s), Some(b), cache_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_general(
+        files: FilePool, encoding: EmbedEncoding, vocab_size: usize, hidden_size: usize,
+        weight: TensorRange, scales: Option<TensorRange>, biases: Option<TensorRange>, cache_bytes: usize,
     ) -> Box<Self> {
-        let cache = Arc::new(LazyHotCache::new(cache_bytes, GLM_ROW_BYTES));
+        let affine = match (scales, biases) {
+            (Some(s), Some(b)) => Some([s, b]),
+            (None, None) => None,
+            _ => unreachable!("scales and biases must both be present or absent"),
+        };
+        let w_bytes = weight.row_bytes;
+        let g_bytes = affine.as_ref().map_or(0, |[s, _]| s.row_bytes);
+        let row_bytes = w_bytes + 2 * g_bytes;
+        let cache = Arc::new(LazyHotCache::new(cache_bytes, row_bytes));
         Box::new(Self {
             guard: StreamGuard::new(cache.changed.clone(), files.into_files(), cache.clone()),
-            components,
-            cache,
+            encoding, vocab_size, hidden_size, w_bytes, g_bytes, row_bytes, weight, affine, cache,
             counters: StreamCounters::default(),
         })
     }
 
-    pub(crate) fn guard(&self) -> &Arc<StreamGuard> {
-        &self.guard
-    }
-
-    pub(crate) fn activate(&self) {
-        let _ = self.cache.activate();
-    }
-
+    pub(crate) fn encoding(&self) -> EmbedEncoding { self.encoding }
+    pub(crate) fn vocab_size(&self) -> usize { self.vocab_size }
+    pub(crate) fn hidden_size(&self) -> usize { self.hidden_size }
+    pub(crate) fn guard(&self) -> &Arc<StreamGuard> { &self.guard }
+    pub(crate) fn activate(&self) { let _ = self.cache.activate(); }
     #[cfg(test)]
-    pub(crate) fn is_cache_allocated(&self) -> bool {
-        self.cache.is_allocated()
-    }
-
-    pub(crate) fn cache_allocated_bytes(&self) -> usize {
-        self.cache.allocated_bytes()
-    }
-
-    pub(crate) fn cache_limit(&self) -> usize {
-        self.cache.max_bytes.load(Ordering::Relaxed)
-    }
+    pub(crate) fn is_cache_allocated(&self) -> bool { self.cache.is_allocated() }
+    pub(crate) fn cache_allocated_bytes(&self) -> usize { self.cache.allocated_bytes() }
+    pub(crate) fn cache_limit(&self) -> usize { self.cache.max_bytes.load(Ordering::Relaxed) }
 
     pub(crate) fn table_bytes(&self) -> u64 {
-        self.components.iter().map(TensorRange::byte_len).sum()
+        self.weight.byte_len()
+            + self.affine.as_ref().map_or(0, |[s, b]| s.byte_len() + b.byte_len())
     }
 
     #[cfg(test)]
-    pub(crate) fn stats(&self) -> StreamStatsSnapshot {
-        self.counters.snapshot()
-    }
-
-    pub(crate) fn lookup_fn() -> GlmStreamLookup {
-        glm_lookup_c
-    }
+    pub(crate) fn stats(&self) -> StreamStatsSnapshot { self.counters.snapshot() }
+    pub(crate) fn lookup_fn() -> GlmStreamLookup { embed_lookup_c }
 
     pub(crate) fn lookup(
         &self,
         tokens: &[u32],
         weight: &mut [MaybeUninit<u8>],
-        scales: &mut [MaybeUninit<u8>],
-        biases: &mut [MaybeUninit<u8>],
+        mut scales: Option<&mut [MaybeUninit<u8>]>,
+        mut biases: Option<&mut [MaybeUninit<u8>]>,
     ) -> io::Result<()> {
         if tokens.is_empty() {
             return Ok(());
         }
+        let (w_bytes, g_bytes, row_bytes) = (self.w_bytes, self.g_bytes, self.row_bytes);
+        if weight.len() != tokens.len() * w_bytes
+            || (g_bytes > 0
+                && (scales.as_deref().is_none_or(|s| s.len() != tokens.len() * g_bytes)
+                    || biases.as_deref().is_none_or(|b| b.len() != tokens.len() * g_bytes)))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid streamed embedding buffer size"));
+        }
         self.guard.verify_all()?;
         let cache = self.cache.activate();
-        let mut misses = Vec::new();
-        let mut unique_map = HashMap::new();
-        let mut unique_tokens = Vec::new();
-        let mut row_buf = vec![0u8; GLM_ROW_BYTES];
+        let (mut misses, mut unique_map, mut unique_tokens) = (Vec::new(), HashMap::new(), Vec::new());
+        let mut row_buf = vec![0u8; row_bytes];
 
         for (pos, &token) in tokens.iter().enumerate() {
             let row = token as usize;
-            if row >= self.components[0].rows {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "GLM token ID exceeds streamed vocabulary",
-                ));
+            if row >= self.vocab_size {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "token ID exceeds streamed vocabulary"));
             }
             if let Some(c) = cache {
-                if c.get(
-                    RowKey {
-                        table_id: 0,
-                        row: row as u64,
-                    },
-                    &mut row_buf,
-                ) {
+                if c.get(RowKey { table_id: 0, row: row as u64 }, &mut row_buf) {
                     self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    copy_to_uninit(
-                        &row_buf[..GLM_W_BYTES],
-                        &mut weight[pos * GLM_W_BYTES..(pos + 1) * GLM_W_BYTES],
-                    );
-                    copy_to_uninit(
-                        &row_buf[GLM_W_BYTES..GLM_W_BYTES + GLM_G_BYTES],
-                        &mut scales[pos * GLM_G_BYTES..(pos + 1) * GLM_G_BYTES],
-                    );
-                    copy_to_uninit(
-                        &row_buf[GLM_W_BYTES + GLM_G_BYTES..GLM_ROW_BYTES],
-                        &mut biases[pos * GLM_G_BYTES..(pos + 1) * GLM_G_BYTES],
-                    );
+                    copy_to_uninit(&row_buf[..w_bytes], &mut weight[pos * w_bytes..(pos + 1) * w_bytes]);
+                    if g_bytes > 0 && let (Some(s), Some(b)) = (scales.as_deref_mut(), biases.as_deref_mut()) {
+                        copy_to_uninit(&row_buf[w_bytes..w_bytes + g_bytes], &mut s[pos * g_bytes..(pos + 1) * g_bytes]);
+                        copy_to_uninit(&row_buf[w_bytes + g_bytes..row_bytes], &mut b[pos * g_bytes..(pos + 1) * g_bytes]);
+                    }
                     continue;
                 }
                 self.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
@@ -2940,121 +2951,85 @@ impl GlmStreamEmbed {
         }
 
         if !unique_tokens.is_empty() {
-            let mut staging = vec![0u8; unique_tokens.len() * GLM_ROW_BYTES];
-            let mut pieces = Vec::with_capacity(unique_tokens.len() * 3);
+            let mut staging = vec![0u8; unique_tokens.len() * row_bytes];
+            let mut pieces = Vec::with_capacity(unique_tokens.len() * if g_bytes > 0 { 3 } else { 1 });
             for (uid, &row) in unique_tokens.iter().enumerate() {
-                let base = uid * GLM_ROW_BYTES;
+                let base = uid * row_bytes;
                 pieces.push(ReadPiece {
-                    file_id: self.components[0].file.id(),
-                    file: &self.components[0].file,
-                    byte_start: self.components[0].row_offset(row),
-                    byte_len: GLM_W_BYTES,
-                    dst_offset: base,
+                    file_id: self.weight.file.id(), file: &self.weight.file,
+                    byte_start: self.weight.row_offset(row), byte_len: w_bytes, dst_offset: base,
                 });
-                pieces.push(ReadPiece {
-                    file_id: self.components[1].file.id(),
-                    file: &self.components[1].file,
-                    byte_start: self.components[1].row_offset(row),
-                    byte_len: GLM_G_BYTES,
-                    dst_offset: base + GLM_W_BYTES,
-                });
-                pieces.push(ReadPiece {
-                    file_id: self.components[2].file.id(),
-                    file: &self.components[2].file,
-                    byte_start: self.components[2].row_offset(row),
-                    byte_len: GLM_G_BYTES,
-                    dst_offset: base + GLM_W_BYTES + GLM_G_BYTES,
-                });
+                if let Some([sr, br]) = &self.affine {
+                    pieces.push(ReadPiece {
+                        file_id: sr.file.id(), file: &sr.file,
+                        byte_start: sr.row_offset(row), byte_len: g_bytes, dst_offset: base + w_bytes,
+                    });
+                    pieces.push(ReadPiece {
+                        file_id: br.file.id(), file: &br.file,
+                        byte_start: br.row_offset(row), byte_len: g_bytes, dst_offset: base + w_bytes + g_bytes,
+                    });
+                }
             }
             execute_coalesced_reads(&mut pieces, &mut staging, &self.counters, PAGE_SIZE)?;
             self.guard.verify_all()?;
 
             if let Some(c) = cache {
                 for (uid, &row) in unique_tokens.iter().enumerate() {
-                    let src = &staging[uid * GLM_ROW_BYTES..(uid + 1) * GLM_ROW_BYTES];
-                    if c.put(
-                        RowKey {
-                            table_id: 0,
-                            row: row as u64,
-                        },
-                        src,
-                    ) {
-                        self.counters
-                            .cache_evictions
-                            .fetch_add(1, Ordering::Relaxed);
+                    let src = &staging[uid * row_bytes..(uid + 1) * row_bytes];
+                    if c.put(RowKey { table_id: 0, row: row as u64 }, src) {
+                        self.counters.cache_evictions.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
 
-            let w_shared = SharedBuf {
-                ptr: weight.as_mut_ptr().cast(),
-                len: weight.len(),
-            };
-            let s_shared = SharedBuf {
-                ptr: scales.as_mut_ptr().cast(),
-                len: scales.len(),
-            };
-            let b_shared = SharedBuf {
-                ptr: biases.as_mut_ptr().cast(),
-                len: biases.len(),
-            };
+            let w_shared = SharedBuf { ptr: weight.as_mut_ptr().cast(), len: weight.len() };
+            let sb_shared = scales.as_deref_mut().zip(biases.as_deref_mut()).map(|(s, b)| (
+                SharedBuf { ptr: s.as_mut_ptr().cast(), len: s.len() },
+                SharedBuf { ptr: b.as_mut_ptr().cast(), len: b.len() },
+            ));
             let scatter = |&(pos, uid): &(usize, usize)| {
-                let src = &staging[uid * GLM_ROW_BYTES..(uid + 1) * GLM_ROW_BYTES];
+                let src = &staging[uid * row_bytes..(uid + 1) * row_bytes];
                 // SAFETY: Each miss targets a distinct token position.
                 unsafe {
-                    w_shared.write_at(pos * GLM_W_BYTES, &src[..GLM_W_BYTES]);
-                    s_shared.write_at(
-                        pos * GLM_G_BYTES,
-                        &src[GLM_W_BYTES..GLM_W_BYTES + GLM_G_BYTES],
-                    );
-                    b_shared.write_at(
-                        pos * GLM_G_BYTES,
-                        &src[GLM_W_BYTES + GLM_G_BYTES..GLM_ROW_BYTES],
-                    );
+                    w_shared.write_at(pos * w_bytes, &src[..w_bytes]);
+                    if g_bytes > 0 && let Some((s, b)) = &sb_shared {
+                        s.write_at(pos * g_bytes, &src[w_bytes..w_bytes + g_bytes]);
+                        b.write_at(pos * g_bytes, &src[w_bytes + g_bytes..row_bytes]);
+                    }
                 }
             };
-            if misses.len() >= 32 {
-                misses.par_iter().for_each(scatter);
-            } else {
-                misses.iter().for_each(scatter);
-            }
+            if misses.len() >= 32 { misses.par_iter().for_each(scatter); } else { misses.iter().for_each(scatter); }
         }
         self.guard.check()
     }
 }
 
-unsafe extern "C" fn glm_lookup_c(
-    tables: *const c_void,
-    tokens: *const u32,
-    count: usize,
-    weight: *mut u8,
-    scales: *mut u8,
-    biases: *mut u8,
+unsafe extern "C" fn embed_lookup_c(
+    tables: *const c_void, tokens: *const u32, count: usize,
+    weight: *mut u8, scales: *mut u8, biases: *mut u8,
 ) -> bool {
-    if tables.is_null()
-        || (count > 0
-            && (tokens.is_null() || weight.is_null() || scales.is_null() || biases.is_null()))
-    {
+    if tables.is_null() || (count > 0 && (tokens.is_null() || weight.is_null())) {
         return false;
     }
     catch_unwind(AssertUnwindSafe(|| -> bool {
-        if count == 0 {
-            return true;
-        }
-        // SAFETY: Caller keeps GlmStreamEmbed and output MLX buffers valid for this call.
+        if count == 0 { return true; }
+        // SAFETY: Caller keeps StreamEmbed and output MLX buffers valid for this call.
         unsafe {
-            let embed = &*tables.cast::<GlmStreamEmbed>();
-            embed
-                .lookup(
-                    std::slice::from_raw_parts(tokens, count),
-                    std::slice::from_raw_parts_mut(weight.cast(), count * GLM_W_BYTES),
-                    std::slice::from_raw_parts_mut(scales.cast(), count * GLM_G_BYTES),
-                    std::slice::from_raw_parts_mut(biases.cast(), count * GLM_G_BYTES),
+            let embed = &*tables.cast::<StreamEmbed>();
+            let (s_buf, b_buf) = if embed.g_bytes > 0 {
+                if scales.is_null() || biases.is_null() { return false; }
+                (
+                    Some(std::slice::from_raw_parts_mut(scales.cast(), count * embed.g_bytes)),
+                    Some(std::slice::from_raw_parts_mut(biases.cast(), count * embed.g_bytes)),
                 )
-                .is_ok()
+            } else { (None, None) };
+            embed.lookup(
+                std::slice::from_raw_parts(tokens, count),
+                std::slice::from_raw_parts_mut(weight.cast(), count * embed.w_bytes),
+                s_buf, b_buf,
+            ).is_ok()
         }
-    }))
-    .unwrap_or(false)
+    })).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -4711,5 +4686,17 @@ mod tests {
         assert_eq!(to_bytes(&gbl), to_bytes(&rbl));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embed_cache_limit_for_host_tiers_and_env_override() {
+        let gib = 1u64 << 30;
+        let mib = 1usize << 20;
+        assert_eq!(parse_embed_cache_limit_for_host(None, 16 * gib), 32 * mib);
+        assert_eq!(parse_embed_cache_limit_for_host(None, 8 * gib), 32 * mib);
+        assert_eq!(parse_embed_cache_limit_for_host(None, 32 * gib), 64 * mib);
+        assert_eq!(parse_embed_cache_limit_for_host(None, 0), 64 * mib);
+        assert_eq!(parse_embed_cache_limit_for_host(Some(OsStr::new("48")), 16 * gib), 48 * mib);
+        assert_eq!(parse_embed_cache_limit_for_host(Some(OsStr::new("128")), 32 * gib), 128 * mib);
     }
 }

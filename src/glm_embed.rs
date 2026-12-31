@@ -7,11 +7,11 @@ use serde::Deserialize;
 use crate::{
     deepseek41_loader::PinnedShard,
     engram_stream::{
-        DEFAULT_GLM_CACHE_MIB, FilePool, GlmStreamEmbed, StreamableTableBytes, TensorRange,
-        cache_limit_bytes,
+        DEFAULT_GLM_CACHE_MIB, EmbedEncoding, FilePool, GlmStreamEmbed, StreamEmbed,
+        StreamableTableBytes, TensorRange, cache_limit_bytes,
     },
     mapped_safetensors::{Entry, Header, invalid},
-    quant_config::{QuantSpec, Quantization},
+    quant_config::{Mode, QuantSpec, Quantization},
 };
 
 pub(crate) const PREFIX: &str = "model.language_model.embed_tokens";
@@ -178,6 +178,163 @@ impl Loader {
     }
 }
 
+pub(crate) struct LoadedTextEmbed {
+    pub(crate) table: Box<StreamEmbed>,
+    pub(crate) bytes: StreamableTableBytes,
+    pub(crate) matched_names: Vec<String>,
+}
+
+struct TextEmbedLayout {
+    names: [String; 3],
+    affine: Option<(usize, usize)>,
+    vocab: usize,
+    hidden: usize,
+}
+
+impl TextEmbedLayout {
+    fn resolve(prefix: &str, vocab: usize, hidden: usize, tied: bool, quant: &Quantization) -> Option<Self> {
+        if tied || vocab == 0 || hidden == 0 {
+            return None;
+        }
+        let affine = match quant.resolve(prefix) {
+            None => None,
+            Some(QuantSpec { group_size, bits, mode: Mode::Affine })
+                if matches!(bits, 4 | 6 | 8) && matches!(group_size, 32 | 64 | 128) =>
+            {
+                let (gs, b) = (group_size as usize, bits as usize);
+                Some((hidden % gs == 0 && (hidden * b) % 32 == 0).then_some((gs, b))?)
+            }
+            Some(_) => return None,
+        };
+        Some(Self {
+            names: [format!("{prefix}.weight"), format!("{prefix}.scales"), format!("{prefix}.biases")],
+            affine, vocab, hidden,
+        })
+    }
+
+    fn parse_header(
+        &self, shard: &PinnedShard, header: &Header, indices: &[usize],
+        files: &mut FilePool, comps: &mut [Option<TensorRange>; 3], f16: &mut [Option<bool>; 3],
+    ) -> io::Result<bool> {
+        let mut ranges = Vec::with_capacity(indices.len());
+        for &i in indices {
+            let name = &self.names[i];
+            let entry = Entry::deserialize(
+                header.entries.get(name).ok_or_else(|| invalid(format!("missing indexed tensor {name}")))?,
+            )?;
+            let (width, item_size, is_f16) = match (self.affine, i, entry.dtype.as_str()) {
+                (Some((_, b)), 0, "U32") => (self.hidden * b / 32, 4, false),
+                (None, 0, "BF16") => (self.hidden, 2, false),
+                (None, 0, "F16") => (self.hidden, 2, true),
+                (Some((gs, _)), 1 | 2, "BF16") => (self.hidden / gs, 2, false),
+                (Some((gs, _)), 1 | 2, "F16") => (self.hidden / gs, 2, true),
+                _ => return Ok(false),
+            };
+            if entry.shape != [self.vocab, width] {
+                return Ok(false);
+            }
+            let row_bytes = width * item_size;
+            let range = header.range(&entry, self.vocab * row_bytes)
+                .map_err(|err| invalid(format!("{name}: {err}")))?;
+            ranges.push((i, row_bytes, is_f16, range));
+        }
+        ranges.sort_unstable_by_key(|r| r.3.start);
+        if ranges.windows(2).any(|p| p[0].3.end > p[1].3.start) {
+            return Err(invalid("overlapping embedding tensor ranges"));
+        }
+        for (name, val) in &header.entries {
+            if indices.iter().any(|&i| self.names[i] == *name) {
+                continue;
+            }
+            let other = header.byte_range(&Entry::deserialize(val)?)?;
+            if other.start < other.end
+                && ranges.iter().any(|r| other.start < r.3.end && r.3.start < other.end)
+            {
+                return Err(invalid("embedding tensor overlaps another shard tensor"));
+            }
+        }
+        let file = files.open(shard, header.file_len)?;
+        for (i, row_bytes, is_f16, range) in ranges {
+            f16[i] = Some(is_f16);
+            comps[i] = Some(TensorRange { file: file.clone(), start: range.start, row_bytes, rows: self.vocab });
+        }
+        Ok(true)
+    }
+
+    fn finish(self, files: FilePool, comps: [Option<TensorRange>; 3], f16: [Option<bool>; 3], cache_bytes: usize) -> Option<LoadedTextEmbed> {
+        let [weight, scales, biases] = comps;
+        let (encoding, scales, biases, matched_names) = match self.affine {
+            None => (EmbedEncoding::Dense { f16: f16[0]? }, None, None, vec![self.names[0].clone()]),
+            Some((group_size, bits)) => {
+                let f16_scales = f16[1]?;
+                if f16[2]? != f16_scales {
+                    return None;
+                }
+                (EmbedEncoding::Affine { group_size, bits, f16_scales }, Some(scales?), Some(biases?), self.names.to_vec())
+            }
+        };
+        let table = StreamEmbed::new_general(files, encoding, self.vocab, self.hidden, weight?, scales, biases, cache_bytes);
+        let bytes = StreamableTableBytes::same(table.table_bytes());
+        Some(LoadedTextEmbed { table, bytes, matched_names })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_text_embed_indexed(
+    prefix: &str, vocab: usize, hidden: usize, tied: bool, quant: &Quantization,
+    shards: &[(PathBuf, Vec<String>)], cache_bytes: usize, open: impl Fn(&Path) -> io::Result<PinnedShard>,
+) -> Result<Option<LoadedTextEmbed>, (PathBuf, io::Error)> {
+    let Some(layout) = TextEmbedLayout::resolve(prefix, vocab, hidden, tied, quant) else {
+        return Ok(None);
+    };
+    if layout.affine.is_none()
+        && shards.iter().any(|(_, ns)| ns.iter().any(|n| n == &layout.names[1] || n == &layout.names[2]))
+    {
+        return Ok(None);
+    }
+    let want = if layout.affine.is_some() { 3 } else { 1 };
+    let (mut files, mut comps, mut f16) = (FilePool::default(), [None, None, None], [None, None, None]);
+    for (shard_path, names) in shards {
+        let indices: Vec<usize> = (0..want).filter(|&i| names.iter().any(|n| n == &layout.names[i])).collect();
+        if indices.is_empty() {
+            continue;
+        }
+        let shard = open(shard_path).map_err(|err| (shard_path.clone(), err))?;
+        let header = Header::read(&shard.file).map_err(|err| (shard_path.clone(), err))?;
+        match layout.parse_header(&shard, &header, &indices, &mut files, &mut comps, &mut f16) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(err) => return Err((shard_path.clone(), err)),
+        }
+    }
+    Ok(layout.finish(files, comps, f16, cache_bytes))
+}
+
+pub(crate) fn load_text_embed_single(
+    prefix: &str, vocab: usize, hidden: usize, tied: bool, quant: &Quantization,
+    shard: &PinnedShard, cache_bytes: usize,
+) -> io::Result<Option<LoadedTextEmbed>> {
+    let Some(layout) = TextEmbedLayout::resolve(prefix, vocab, hidden, tied, quant) else {
+        return Ok(None);
+    };
+    let header = Header::read(&shard.file)?;
+    if layout.affine.is_none()
+        && (header.entries.contains_key(&layout.names[1]) || header.entries.contains_key(&layout.names[2]))
+    {
+        return Ok(None);
+    }
+    let want = if layout.affine.is_some() { 3 } else { 1 };
+    let indices: Vec<usize> = (0..want).filter(|&i| header.entries.contains_key(&layout.names[i])).collect();
+    if indices.len() != want {
+        return Ok(None);
+    }
+    let (mut files, mut comps, mut f16) = (FilePool::default(), [None, None, None], [None, None, None]);
+    if !layout.parse_header(shard, &header, &indices, &mut files, &mut comps, &mut f16)? {
+        return Ok(None);
+    }
+    Ok(layout.finish(files, comps, f16, cache_bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,7 +414,7 @@ mod tests {
         let mut w = vec![MaybeUninit::uninit(); tokens.len() * 4096];
         let mut s = vec![MaybeUninit::uninit(); tokens.len() * 128];
         let mut b = vec![MaybeUninit::uninit(); tokens.len() * 128];
-        table.lookup(&tokens, &mut w, &mut s, &mut b).unwrap();
+        table.lookup(&tokens, &mut w, Some(&mut s), Some(&mut b)).unwrap();
         assert!(table.is_cache_allocated());
         assert!(table.cache_allocated_bytes() > 0 && table.cache_allocated_bytes() <= (1 << 20));
         // SAFETY: lookup initialized every byte of w, s, and b.
@@ -273,7 +430,7 @@ mod tests {
         let first = table.stats();
         assert!(first.nocache_pread_calls > 0);
         // Repeat lookup hits the hot cache without a read.
-        table.lookup(&tokens, &mut w, &mut s, &mut b).unwrap();
+        table.lookup(&tokens, &mut w, Some(&mut s), Some(&mut b)).unwrap();
         let second = table.stats();
         assert_eq!(second.nocache_pread_calls, first.nocache_pread_calls);
         assert!(second.cache_hits >= first.cache_hits + 3);
@@ -296,13 +453,13 @@ mod tests {
                 let mut w = vec![MaybeUninit::uninit(); 4096];
                 let mut s = vec![MaybeUninit::uninit(); 128];
                 let mut b = vec![MaybeUninit::uninit(); 128];
-                table.lookup(&[0], &mut w, &mut s, &mut b).unwrap();
+                table.lookup(&[0], &mut w, Some(&mut s), Some(&mut b)).unwrap();
                 let before = table.stats();
 
                 let mut file = File::options().write(true).open(&files[component].0).unwrap();
                 file.seek(SeekFrom::End(-((width * item_size) as i64))).unwrap();
                 file.write_all(&[0x33]).unwrap();
-                let err = table.lookup(&[token], &mut w, &mut s, &mut b).unwrap_err();
+                let err = table.lookup(&[token], &mut w, Some(&mut s), Some(&mut b)).unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData, "component {component} token {token}");
                 assert_eq!(table.stats(), before);
                 assert!(table.guard().verify_all().is_err());
@@ -405,5 +562,141 @@ mod tests {
             (bad.0.clone(), vec![NAMES[2].to_owned()]),
         ];
         assert!(load_indexed(&q_affine64_q8, &bad_shards, PinnedShard::open).is_err());
+    }
+
+    #[test]
+    fn general_text_embed_loaders_cover_dense_affine_layouts_and_boundaries() {
+        const PFX: &str = "language_model.model.embed_tokens";
+        const VOCAB: usize = 32;
+        const HIDDEN: usize = 128;
+
+        struct StFile(PathBuf);
+        impl Drop for StFile {
+            fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+        }
+        fn write_st(tag: &str, tensors: &[(&str, &str, &[usize], &[u8])], truncate: u64, overlap: bool) -> StFile {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "vf-gen-embed-{tag}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed),
+            ));
+            let mut hdr = serde_json::Map::new();
+            let mut cursor = 0usize;
+            for (idx, &(name, dtype, shape, data)) in tensors.iter().enumerate() {
+                let start = if overlap && idx == 1 { cursor.saturating_sub(4) } else { cursor };
+                hdr.insert(name.into(), serde_json::json!({
+                    "dtype": dtype, "shape": shape, "data_offsets": [start, start + data.len()]
+                }));
+                cursor = cursor.max(start + data.len());
+            }
+            let hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+            let mut f = File::options().write(true).create_new(true).open(&path).unwrap();
+            f.write_all(&(hdr_bytes.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&hdr_bytes).unwrap();
+            for &(_, _, _, data) in tensors {
+                f.write_all(data).unwrap();
+            }
+            if truncate > 0 {
+                let len = f.metadata().unwrap().len();
+                f.set_len(len - truncate).unwrap();
+            }
+            StFile(path)
+        }
+        let make_rows = |rows: usize, row_bytes: usize, tag: u8| -> Vec<u8> {
+            (0..rows * row_bytes).map(|i| tag.wrapping_add((i / row_bytes) as u8).wrapping_mul(7).wrapping_add((i % row_bytes) as u8)).collect()
+        };
+
+        // 1. Dense BF16 & F16 (single-shard + indexed), duplicate/single/shuffled/OOB, lm_head untouched.
+        for (dtype, f16) in [("BF16", false), ("F16", true)] {
+            let w_data = make_rows(VOCAB, HIDDEN * 2, if f16 { 0x40 } else { 0x10 });
+            let lm_data = make_rows(VOCAB, HIDDEN * 2, 0x99);
+            let f = write_st(dtype, &[
+                (&format!("{PFX}.weight"), dtype, &[VOCAB, HIDDEN], &w_data),
+                ("language_model.lm_head.weight", dtype, &[VOCAB, HIDDEN], &lm_data),
+            ], 0, false);
+            let quant = Quantization::default();
+            // Tied embeddings must return Ok(None).
+            assert!(load_text_embed_single(PFX, VOCAB, HIDDEN, true, &quant, &PinnedShard::open(&f.0).unwrap(), 1 << 20).unwrap().is_none());
+            // Single-shard & indexed both load with exact matched_names (no lm_head).
+            let single = load_text_embed_single(PFX, VOCAB, HIDDEN, false, &quant, &PinnedShard::open(&f.0).unwrap(), 1 << 20).unwrap().unwrap();
+            assert_eq!(single.table.encoding(), EmbedEncoding::Dense { f16 });
+            assert_eq!(single.matched_names, vec![format!("{PFX}.weight")]);
+            assert_eq!(single.bytes.resident, w_data.len() as u64);
+            let shards = vec![(f.0.clone(), vec![format!("{PFX}.weight"), "language_model.lm_head.weight".into()])];
+            let indexed = load_text_embed_indexed(PFX, VOCAB, HIDDEN, false, &quant, &shards, 1 << 20, PinnedShard::open).unwrap().unwrap();
+            for tokens in [&[5u32][..], &[31, 0, 15, 31, 0][..]] {
+                let mut out = vec![MaybeUninit::uninit(); tokens.len() * HIDDEN * 2];
+                indexed.table.lookup(tokens, &mut out, None, None).unwrap();
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    let row = &w_data[tok as usize * HIDDEN * 2..(tok as usize + 1) * HIDDEN * 2];
+                    let got: Vec<u8> = out[pos * HIDDEN * 2..(pos + 1) * HIDDEN * 2].iter().map(|b| unsafe { b.assume_init() }).collect();
+                    assert_eq!(got, row);
+                }
+            }
+            // OOB token fails.
+            let mut oob = vec![MaybeUninit::uninit(); HIDDEN * 2];
+            assert_eq!(single.table.lookup(&[VOCAB as u32], &mut oob, None, None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // 2. Affine Q4 g64 (BF16 & F16 scales) and Affine Q8 g64.
+        for (bits, scale_dtype, f16_scales) in [(4usize, "BF16", false), (4, "F16", true), (8, "BF16", false)] {
+            let packed_cols = HIDDEN * bits / 32;
+            let groups = HIDDEN / 64;
+            let w_data = make_rows(VOCAB, packed_cols * 4, 0x21);
+            let s_data = make_rows(VOCAB, groups * 2, 0x53);
+            let b_data = make_rows(VOCAB, groups * 2, 0x75);
+            let f = write_st(&format!("q{bits}-{scale_dtype}"), &[
+                (&format!("{PFX}.weight"), "U32", &[VOCAB, packed_cols], &w_data),
+                (&format!("{PFX}.scales"), scale_dtype, &[VOCAB, groups], &s_data),
+                (&format!("{PFX}.biases"), scale_dtype, &[VOCAB, groups], &b_data),
+            ], 0, false);
+            let quant = Quantization { defaults: Some(QuantSpec::affine(64, bits as i32)), ..Quantization::default() };
+            let loaded = load_text_embed_single(PFX, VOCAB, HIDDEN, false, &quant, &PinnedShard::open(&f.0).unwrap(), 1 << 20).unwrap().unwrap();
+            assert_eq!(loaded.table.encoding(), EmbedEncoding::Affine { group_size: 64, bits, f16_scales });
+            assert_eq!(loaded.matched_names.len(), 3);
+            let toks = [VOCAB as u32 - 1, 2, 0, 2];
+            let mut w = vec![MaybeUninit::uninit(); toks.len() * packed_cols * 4];
+            let mut s = vec![MaybeUninit::uninit(); toks.len() * groups * 2];
+            let mut b = vec![MaybeUninit::uninit(); toks.len() * groups * 2];
+            loaded.table.lookup(&toks, &mut w, Some(&mut s), Some(&mut b)).unwrap();
+            for (pos, &tok) in toks.iter().enumerate() {
+                let got_w: Vec<u8> = w[pos * packed_cols * 4..(pos + 1) * packed_cols * 4].iter().map(|x| unsafe { x.assume_init() }).collect();
+                let got_s: Vec<u8> = s[pos * groups * 2..(pos + 1) * groups * 2].iter().map(|x| unsafe { x.assume_init() }).collect();
+                let got_b: Vec<u8> = b[pos * groups * 2..(pos + 1) * groups * 2].iter().map(|x| unsafe { x.assume_init() }).collect();
+                assert_eq!(got_w, &w_data[tok as usize * packed_cols * 4..(tok as usize + 1) * packed_cols * 4]);
+                assert_eq!(got_s, &s_data[tok as usize * groups * 2..(tok as usize + 1) * groups * 2]);
+                assert_eq!(got_b, &b_data[tok as usize * groups * 2..(tok as usize + 1) * groups * 2]);
+            }
+            // Missing scales falls back to Ok(None).
+            let miss = write_st("miss-scales", &[
+                (&format!("{PFX}.weight"), "U32", &[VOCAB, packed_cols], &w_data),
+                (&format!("{PFX}.biases"), scale_dtype, &[VOCAB, groups], &b_data),
+            ], 0, false);
+            assert!(load_text_embed_single(PFX, VOCAB, HIDDEN, false, &quant, &PinnedShard::open(&miss.0).unwrap(), 1 << 20).unwrap().is_none());
+            // MXFP4 falls back to Ok(None).
+            let q_mxfp4 = Quantization { defaults: Some(QuantSpec { group_size: 32, bits: 4, mode: Mode::Mxfp4 }), ..Quantization::default() };
+            assert!(load_text_embed_single(PFX, VOCAB, HIDDEN, false, &q_mxfp4, &PinnedShard::open(&f.0).unwrap(), 1 << 20).unwrap().is_none());
+        }
+
+        // 3. Truncated and overlapping ranges return Err.
+        let w_data = make_rows(VOCAB, HIDDEN * 2, 0x11);
+        let trunc = write_st("trunc", &[(&format!("{PFX}.weight"), "BF16", &[VOCAB, HIDDEN], &w_data)], 1, false);
+        assert!(load_text_embed_single(PFX, VOCAB, HIDDEN, false, &Quantization::default(), &PinnedShard::open(&trunc.0).unwrap(), 1 << 20).is_err());
+        let q4 = Quantization { defaults: Some(QuantSpec::affine(64, 4)), ..Quantization::default() };
+        let ov_w = make_rows(VOCAB, (HIDDEN * 4 / 32) * 4, 0x11);
+        let ov_s = make_rows(VOCAB, (HIDDEN / 64) * 2, 0x22);
+        let ov_b = make_rows(VOCAB, (HIDDEN / 64) * 2, 0x33);
+        let ov = write_st("overlap", &[
+            (&format!("{PFX}.weight"), "U32", &[VOCAB, HIDDEN * 4 / 32], &ov_w),
+            (&format!("{PFX}.scales"), "BF16", &[VOCAB, HIDDEN / 64], &ov_s),
+            (&format!("{PFX}.biases"), "BF16", &[VOCAB, HIDDEN / 64], &ov_b),
+        ], 0, true);
+        assert!(load_text_embed_single(PFX, VOCAB, HIDDEN, false, &q4, &PinnedShard::open(&ov.0).unwrap(), 1 << 20).is_err());
+
+        // Cross-tensor alias overlap (e.g. lm_head.weight overlapping embed_tokens.weight) returns Err.
+        let alias = write_st("alias-overlap", &[
+            (&format!("{PFX}.weight"), "BF16", &[VOCAB, HIDDEN], &w_data),
+            ("language_model.lm_head.weight", "BF16", &[VOCAB, HIDDEN], &w_data),
+        ], 0, true);
+        assert!(load_text_embed_single(PFX, VOCAB, HIDDEN, false, &Quantization::default(), &PinnedShard::open(&alias.0).unwrap(), 1 << 20).is_err());
     }
 }

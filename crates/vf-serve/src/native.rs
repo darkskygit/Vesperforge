@@ -1243,6 +1243,7 @@ impl NativeText {
             .unwrap_or(0);
         let ernie55_mtp = ernie55.is_some() && matches!(policy.load, load_policy::ModelLoad::Mtp);
         let mut planned_mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, policy.load, gguf.as_ref());
+        let mut direct_conversion = false;
         let checkpoint_bytes = if let Some(budget) = inkling2_budget {
             budget.resident_bytes
         } else {
@@ -1279,7 +1280,10 @@ impl NativeText {
                     target,
                     host,
                 ) {
-                    Ok(Some(bytes)) => bytes,
+                    Ok(Some(bytes)) => {
+                        direct_conversion = true;
+                        bytes
+                    }
                     Ok(None) => vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &*accepts)
                         .map_err(|error| {
                             eprintln!("Checkpoint resident weight estimation failed: {error}");
@@ -1297,7 +1301,7 @@ impl NativeText {
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
-        let streamable_table_bytes = if deepseek.is_some() || bailing.is_some() || inkling2.is_some() || ernie55.is_some() {
+        let streamable_table_bytes = if direct_conversion || deepseek.is_some() || bailing.is_some() || inkling2.is_some() || ernie55.is_some() {
             0
         } else {
             vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes)
@@ -1385,9 +1389,9 @@ impl NativeText {
         } else if streamable_table_bytes > 0 && kind.glm {
             load_policy::glm_cache_limit_bytes() as u64
         } else if streamable_table_bytes > 0 {
-            load_policy::ple_cache_limit_bytes(
-                host, planned_wired, checkpoint_bytes - streamable_table_bytes,
-            ) as u64
+            vesperforge::text::streamable_table_budget(
+                &checkpoint, host, planned_wired, checkpoint_bytes,
+            ).1
         } else {
             0
         };
@@ -7133,7 +7137,7 @@ mod gguf_tests {
         }
     }
 
-    fn write_minimal_tokenizer(ckpt: &std::path::Path) {
+    pub(super) fn write_minimal_tokenizer(ckpt: &std::path::Path) {
         std::fs::write(ckpt.join("tokenizer_config.json"), "{}").unwrap();
         std::fs::write(ckpt.join("chat_template.jinja"), "{{ messages[0].content }}").unwrap();
         std::fs::write(
@@ -10432,5 +10436,134 @@ mod multimodal_tests {
         let reserve = b.reserve(long_prompt);
         assert!(b.memory(reserve).unwrap().wired < mono_budget.memory(reserve).unwrap().wired);
         assert!(b.memory(reserve).unwrap().peak < mono_budget.memory(reserve).unwrap().peak);
+    }
+
+    #[test]
+    fn qwen27_streamed_embed_16g_host_cache_is_32mib_and_deducts_wired() {
+        use std::io::Write as _;
+        let gib = 1u64 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let vocab = 248_320u64;
+        let hidden = 5120u64;
+        let embed_bytes = vocab * hidden * 2;
+        let dummy_bytes = 64u64 << 20;
+        let cfg = serde_json::json!({
+            "model_type": "qwen3_5",
+            "quantization": {
+                "group_size": 64, "bits": 4, "mode": "affine",
+                "language_model.model.embed_tokens": false
+            },
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": hidden, "num_hidden_layers": 64,
+                "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "vocab_size": vocab, "eos_token_id": 248044,
+                "max_position_embeddings": 262_144, "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": false, "intermediate_size": 17_408,
+                "full_attention_interval": 4, "attn_output_gate": true,
+                "output_gate_type": "swish",
+                "rope_parameters": {
+                    "rope_theta": 10_000_000.0, "partial_rotary_factor": 0.25,
+                    "mrope_interleaved": true, "mrope_section": [11, 11, 10]
+                },
+                "layer_types": (0..64).map(|i| if (i + 1) % 4 == 0 { "full_attention" } else { "linear_attention" }).collect::<Vec<_>>()
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
+        gguf_tests::write_minimal_tokenizer(dir.path());
+        let hdr_json = format!(
+            concat!(
+                r#"{{"language_model.model.embed_tokens.weight":{{"dtype":"BF16","shape":[248320,5120],"data_offsets":[0,{}]}},"#,
+                r#""language_model.lm_head.weight":{{"dtype":"BF16","shape":[65536,512],"data_offsets":[{},{}]}}}}"#,
+            ),
+            embed_bytes, embed_bytes, embed_bytes + dummy_bytes,
+        );
+        let mut hdr = hdr_json.into_bytes();
+        hdr.resize(hdr.len().next_multiple_of(8), b' ');
+        let mut f = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
+        f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&hdr).unwrap();
+        f.set_len(8 + hdr.len() as u64 + embed_bytes + dummy_bytes).unwrap();
+        drop(f);
+
+        // 16 GiB host counts 32 MiB host cache (not 256 MiB PLE default); 32 GiB counts 64 MiB.
+        let total_bytes = embed_bytes + dummy_bytes;
+        assert_eq!(
+            vesperforge::text::streamable_table_budget(dir.path(), 16 * gib, 12 * gib, total_bytes),
+            (embed_bytes, 32 << 20),
+        );
+        assert_eq!(
+            vesperforge::text::streamable_table_budget(dir.path(), 32 * gib, 24 * gib, total_bytes),
+            (embed_bytes, 64 << 20),
+        );
+
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(dir.path().to_path_buf()),
+            kind: crate::config::ModelKindConfig::Text,
+            ..Default::default()
+        };
+        let native = NativeText::load_with_host(
+            entry.to_text_model_config("qwen27-stream").unwrap(),
+            Some(embed_bytes / 2),
+            Some(embed_bytes / 2),
+            1,
+            || None,
+        ).unwrap();
+        assert_eq!(native.streamable_table_bytes(), embed_bytes);
+        assert!(native.startup_streamed_tables);
+        assert_eq!(native.startup_memory.wired, native.checkpoint_bytes - embed_bytes);
+        assert!(native.host_cache_bytes <= (64 << 20), "unexpected host_cache_bytes={}", native.host_cache_bytes);
+
+        // Aliased MTP head (`model.language_model.mtp.fc.weight`) triggers direct HF normalization
+        // when planned_mtp is true: must report streamable=0, host_cache=0, and keep wired undeducted.
+        let mtp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(mtp_dir.path().join("config.json"), cfg.to_string()).unwrap();
+        gguf_tests::write_minimal_tokenizer(mtp_dir.path());
+        let mtp_fc_bytes = 5120u64 * 1280 * 4;
+        let mtp_hdr_json = format!(
+            concat!(
+                r#"{{"language_model.model.embed_tokens.weight":{{"dtype":"BF16","shape":[248320,5120],"data_offsets":[0,{}]}},"#,
+                r#""language_model.lm_head.weight":{{"dtype":"BF16","shape":[65536,512],"data_offsets":[{},{}]}},"#,
+                r#""model.language_model.mtp.fc.weight":{{"dtype":"U32","shape":[5120,1280],"data_offsets":[{},{}]}}}}"#,
+            ),
+            embed_bytes, embed_bytes, embed_bytes + dummy_bytes,
+            embed_bytes + dummy_bytes, embed_bytes + dummy_bytes + mtp_fc_bytes,
+        );
+        let mut mtp_hdr = mtp_hdr_json.into_bytes();
+        mtp_hdr.resize(mtp_hdr.len().next_multiple_of(8), b' ');
+        let mut mf = std::fs::File::create(mtp_dir.path().join("model.safetensors")).unwrap();
+        mf.write_all(&(mtp_hdr.len() as u64).to_le_bytes()).unwrap();
+        mf.write_all(&mtp_hdr).unwrap();
+        mf.set_len(8 + mtp_hdr.len() as u64 + embed_bytes + dummy_bytes + mtp_fc_bytes).unwrap();
+        drop(mf);
+
+        let host_now = vesperforge::text::host_memory_bytes().unwrap_or(64 * gib);
+        let acc_mtp = vesperforge::text::checkpoint_accepts(&cfg, true);
+        let acc_plain = vesperforge::text::checkpoint_accepts(&cfg, false);
+        assert!(vesperforge::quant_convert::estimated_resident_bytes(
+            mtp_dir.path(), &cfg, &*acc_mtp, vesperforge::quant_convert::Target::Auto, host_now,
+        ).unwrap().is_some());
+        assert!(vesperforge::quant_convert::estimated_resident_bytes(
+            mtp_dir.path(), &cfg, &*acc_plain, vesperforge::quant_convert::Target::Auto, host_now,
+        ).unwrap().is_none());
+
+        let mtp_entry = crate::config::ModelEntryConfig {
+            path: Some(mtp_dir.path().to_path_buf()),
+            kind: crate::config::ModelKindConfig::Text,
+            ..Default::default()
+        };
+        let mtp_native = NativeText::load_with_host(
+            mtp_entry.to_text_model_config("qwen27-aliased-mtp").unwrap(),
+            Some(embed_bytes / 2),
+            Some(embed_bytes / 2),
+            1,
+            || None,
+        ).unwrap();
+        assert_eq!(mtp_native.streamable_table_bytes(), 0);
+        assert_eq!(mtp_native.host_cache_bytes, 0);
+        assert_eq!(mtp_native.startup_memory.wired, mtp_native.checkpoint_bytes);
+        assert_eq!(vesperforge::text::streamable_table_bytes(mtp_dir.path()), embed_bytes);
     }
 }

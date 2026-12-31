@@ -73,7 +73,9 @@ struct Fixture {
         }
         mapped = static_cast<const uint8_t*>(view);
         length = data.size();
-        source = {mapped + weight_offset, mapped + scales_offset, mapped + biases_offset};
+        source.weight = mapped + weight_offset;
+        source.scales = mapped + scales_offset;
+        source.biases = mapped + biases_offset;
     }
 
     ~Fixture() { munmap(const_cast<uint8_t*>(mapped), length); }
@@ -103,5 +105,136 @@ int main() {
         glm_mmap_embed::lookup(fixture.source, std::array<uint32_t, 1>{vocabulary}, vocabulary);
         assert(false && "out of bounds token succeeded");
     } catch (const std::out_of_range&) {}
+
+    // Generalized Dense (BF16, F16 -> BF16) and Affine Q4 g64 (BF16, F16 scales -> BF16) 0-ULP parity.
+    struct StreamCtx {
+        const uint8_t* w;
+        const uint8_t* s;
+        const uint8_t* b;
+        size_t w_row;
+        size_t g_row;
+    };
+    auto stream_fn = [](const void* tables, const uint32_t* tokens, size_t count,
+                        uint8_t* weight, uint8_t* scales, uint8_t* biases) -> bool {
+        const auto& ctx = *static_cast<const StreamCtx*>(tables);
+        for (size_t i = 0; i < count; ++i) {
+            std::memcpy(weight + i * ctx.w_row, ctx.w + tokens[i] * ctx.w_row, ctx.w_row);
+            if (ctx.g_row > 0) {
+                std::memcpy(scales + i * ctx.g_row, ctx.s + tokens[i] * ctx.g_row, ctx.g_row);
+                std::memcpy(biases + i * ctx.g_row, ctx.b + tokens[i] * ctx.g_row, ctx.g_row);
+            }
+        }
+        return true;
+    };
+    std::mt19937 rng2(4242);
+    const std::array<uint32_t, 5> sample_ids{0, 17, 66, 17, 3};
+    const Array sample_arr(sample_ids.data(), {static_cast<int>(sample_ids.size())}, mx::uint32);
+    constexpr int hidden = 256;
+    for (bool f16 : {false, true}) {
+        // Dense BF16 / F16
+        std::vector<uint16_t> raw(vocabulary * hidden);
+        for (auto& v : raw) v = f16 ? (0x3800 + rng2() % 512) : (0x3e00 + rng2() % 512);
+        auto raw_arr = mx::view(Array(raw.begin(), {vocabulary, hidden}, mx::uint16),
+                                f16 ? mx::float16 : mx::bfloat16);
+        Weights resident, streamed;
+        insert_tensor(resident, "emb.weight", raw_arr);
+        StreamCtx ctx{reinterpret_cast<const uint8_t*>(raw.data()), nullptr, nullptr,
+                      static_cast<size_t>(hidden) * 2, 0};
+        streamed.streamed_embed.stream_tables = &ctx;
+        streamed.streamed_embed.stream_lookup = stream_fn;
+        streamed.streamed_embed.prefix = "emb";
+        streamed.streamed_embed.vocab_size = vocabulary;
+        streamed.streamed_embed.hidden_size = hidden;
+        streamed.streamed_embed.bits = 0;
+        streamed.streamed_embed.group_size = 0;
+        streamed.streamed_embed.f16_data = f16;
+        assert(glm_g6::same_bits(resident.embedding(sample_arr, "emb"),
+                                 streamed.embedding(sample_arr, "emb")));
+        assert(glm_g6::same_bits(resident.embedding(sample_arr, "emb"),
+                                 streamed.embedding(std::span<const uint32_t>(sample_ids), "emb")));
+
+        // Affine Q4 g64 with BF16 / F16 scales & biases
+        constexpr int q4_cols = hidden * 4 / 32;
+        constexpr int q4_groups = hidden / 64;
+        std::vector<uint32_t> q4w(vocabulary * q4_cols);
+        std::vector<uint16_t> q4s(vocabulary * q4_groups), q4b(vocabulary * q4_groups);
+        for (auto& w : q4w) w = rng2();
+        for (auto& s : q4s) s = f16 ? (0x3400 + rng2() % 512) : (0x3c00 + rng2() % 512);
+        for (auto& b : q4b) b = f16 ? (0xb400 + rng2() % 512) : (0xbc00 + rng2() % 512);
+        auto dtype = f16 ? mx::float16 : mx::bfloat16;
+        Weights q4_res, q4_str;
+        q4_res.defaults = {64, 4};
+        insert_tensor(q4_res, "emb.weight", Array(q4w.begin(), {vocabulary, q4_cols}, mx::uint32));
+        insert_tensor(q4_res, "emb.scales", mx::view(Array(q4s.begin(), {vocabulary, q4_groups}, mx::uint16), dtype));
+        insert_tensor(q4_res, "emb.biases", mx::view(Array(q4b.begin(), {vocabulary, q4_groups}, mx::uint16), dtype));
+        StreamCtx q4_ctx{reinterpret_cast<const uint8_t*>(q4w.data()),
+                         reinterpret_cast<const uint8_t*>(q4s.data()),
+                         reinterpret_cast<const uint8_t*>(q4b.data()),
+                         static_cast<size_t>(q4_cols) * 4, static_cast<size_t>(q4_groups) * 2};
+        q4_str.streamed_embed.stream_tables = &q4_ctx;
+        q4_str.streamed_embed.stream_lookup = stream_fn;
+        q4_str.streamed_embed.prefix = "emb";
+        q4_str.streamed_embed.vocab_size = vocabulary;
+        q4_str.streamed_embed.hidden_size = hidden;
+        q4_str.streamed_embed.bits = 4;
+        q4_str.streamed_embed.group_size = 64;
+        q4_str.streamed_embed.f16_data = f16;
+        assert(glm_g6::same_bits(q4_res.embedding(sample_arr, "emb"),
+                                 q4_str.embedding(sample_arr, "emb")));
+        assert(q4_str.embedding_vocab("emb") == vocabulary);
+        assert(q4_str.has_streamed_embedding("emb"));
+        assert(!q4_str.has("emb.weight"));
+    }
+
+    // Affine Q6 g32 (BF16 scales) and Q8 g128 (F16 scales -> BF16) 0-ULP parity.
+    for (auto [bits, gs, f16] : std::array<std::tuple<int, int, bool>, 2>{{{6, 32, false}, {8, 128, true}}}) {
+        const int cols = hidden * bits / 32;
+        const int groups = hidden / gs;
+        std::vector<uint32_t> qw(vocabulary * cols);
+        std::vector<uint16_t> qs(vocabulary * groups), qb(vocabulary * groups);
+        for (auto& w : qw) w = rng2();
+        for (auto& s : qs) s = f16 ? (0x3400 + rng2() % 512) : (0x3c00 + rng2() % 512);
+        for (auto& b : qb) b = f16 ? (0xb400 + rng2() % 512) : (0xbc00 + rng2() % 512);
+        const auto dtype = f16 ? mx::float16 : mx::bfloat16;
+        Weights res, str;
+        res.defaults = {gs, bits};
+        insert_tensor(res, "emb.weight", Array(qw.begin(), {vocabulary, cols}, mx::uint32));
+        insert_tensor(res, "emb.scales", mx::view(Array(qs.begin(), {vocabulary, groups}, mx::uint16), dtype));
+        insert_tensor(res, "emb.biases", mx::view(Array(qb.begin(), {vocabulary, groups}, mx::uint16), dtype));
+        StreamCtx ctx{reinterpret_cast<const uint8_t*>(qw.data()),
+                      reinterpret_cast<const uint8_t*>(qs.data()),
+                      reinterpret_cast<const uint8_t*>(qb.data()),
+                      static_cast<size_t>(cols) * 4, static_cast<size_t>(groups) * 2};
+        str.streamed_embed.stream_tables = &ctx;
+        str.streamed_embed.stream_lookup = stream_fn;
+        str.streamed_embed.prefix = "emb";
+        str.streamed_embed.vocab_size = vocabulary;
+        str.streamed_embed.hidden_size = hidden;
+        str.streamed_embed.bits = bits;
+        str.streamed_embed.group_size = gs;
+        str.streamed_embed.f16_data = f16;
+        assert(glm_g6::same_bits(res.embedding(sample_arr, "emb"), str.embedding(sample_arr, "emb")));
+    }
+
+    // Callback failure throws std::runtime_error.
+    {
+        auto fail_fn = [](const void*, const uint32_t*, size_t, uint8_t*, uint8_t*, uint8_t*) -> bool {
+            return false;
+        };
+        int dummy = 0;
+        glm_mmap_embed::Source fail_src;
+        fail_src.stream_tables = &dummy;
+        fail_src.stream_lookup = fail_fn;
+        fail_src.vocab_size = vocabulary;
+        fail_src.hidden_size = hidden;
+        fail_src.bits = 0;
+        bool threw = false;
+        try {
+            glm_mmap_embed::lookup(fail_src, sample_ids, vocabulary);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        assert(threw && "failing stream_lookup callback must throw std::runtime_error");
+    }
     std::cout << "mapped GLM embeddings match resident lookup bitwise\n";
 }

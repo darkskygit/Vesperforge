@@ -654,7 +654,7 @@ struct Session {
         if (dflash_model->config.hidden_size != qwen35::hidden_size) {
             throw std::invalid_argument("DFlash2 hidden_size does not match trunk geometry");
         }
-        const auto vocab = model.weights.get(std::string(embedding_name) + ".weight").shape(0);
+        const auto vocab = model.weights.embedding_vocab(embedding_name);
         if (dflash_model->config.vocab_size != vocab) {
             throw std::invalid_argument("DFlash2 vocab_size does not match trunk vocabulary");
         }
@@ -1417,8 +1417,7 @@ Array embed_vision(Array x, std::span<const VisionSpan> spans) {
 
 Array embedding(const Weights& weights, std::span<const uint32_t> ids,
                 std::span<const VisionSpan> spans, const std::string& name, int stream_count) {
-    auto x = embed_vision(weights.embedding(Array(ids.data(), {static_cast<int>(ids.size())}, mx::uint32),
-                                           name), spans);
+    auto x = embed_vision(weights.embedding(ids, name), spans);
     return stream_count == 1 ? x : mx::tile(x, {1, stream_count});
 }
 
@@ -3619,8 +3618,7 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
         throw std::invalid_argument("batch decode requires Qwen 27B on GPU");
     }
     const auto& w = model.weights;
-    const auto embed_vocab = static_cast<uint32_t>(
-        w.get(std::string(embedding_name) + ".weight").shape(0));
+    const auto embed_vocab = static_cast<uint32_t>(w.embedding_vocab(embedding_name));
     std::array<uint32_t, max_lanes> tokens{};
     for (size_t lane = 0; lane < width; ++lane) {
         const auto& input = lanes[lane];
@@ -3804,9 +3802,9 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
         throw std::invalid_argument("MTP verification position does not follow the head");
     }
     const auto& w = model.weights;
-    const auto& embed = w.get(std::string(embedding_name) + ".weight");
+    const auto embed_vocab = static_cast<uint32_t>(w.embedding_vocab(embedding_name));
     const auto vocab = static_cast<uint32_t>(w.projection_rows(head_name));
-    if (tok0 >= static_cast<uint32_t>(embed.shape(0)) || draft1 >= static_cast<uint32_t>(embed.shape(0))) {
+    if (tok0 >= embed_vocab || draft1 >= embed_vocab) {
         throw std::invalid_argument("MTP verification token exceeds the vocabulary");
     }
     if (!logits.empty() && logits.size() != 2 * static_cast<size_t>(vocab)) {
@@ -4009,8 +4007,7 @@ uint32_t mtp_draft(Session& session, uint32_t token) {
         throw std::logic_error("MTP draft needs an undrafted trunk row");
     }
     auto& head = *session.mtp;
-    const auto& embed = model.weights.get(std::string(embedding_name) + ".weight");
-    if (token >= static_cast<uint32_t>(embed.shape(0))) {
+    if (token >= static_cast<uint32_t>(model.weights.embedding_vocab(embedding_name))) {
         throw std::invalid_argument("MTP draft token exceeds the vocabulary");
     }
     const int32_t p = head.pending_position;
@@ -8751,9 +8748,34 @@ void vf_glm_set_stream_embedding(void* handle, const void* stream_tables,
                                  vf::glm_mmap_embed::StreamLookup stream_lookup,
                                  bool active) noexcept {
     auto& m = *static_cast<vf::Model*>(handle);
-    m.glm_embedding_standby = {nullptr, nullptr, nullptr, stream_tables, stream_lookup};
+    vf::glm_mmap_embed::Source src;
+    src.stream_tables = stream_tables;
+    src.stream_lookup = stream_lookup;
+    m.glm_embedding_standby = std::move(src);
     if (active) {
         m.glm_embedding = m.glm_embedding_standby;
+    }
+}
+
+void vf_text_set_stream_embedding(void* handle, const char* prefix,
+                                  int vocab_size, int hidden_size,
+                                  int bits, int group_size, bool f16_data,
+                                  const void* stream_tables,
+                                  vf::glm_mmap_embed::StreamLookup stream_lookup,
+                                  bool active) noexcept {
+    auto& m = *static_cast<vf::Model*>(handle);
+    vf::glm_mmap_embed::Source src;
+    src.stream_tables = stream_tables;
+    src.stream_lookup = stream_lookup;
+    src.prefix = prefix ? prefix : "";
+    src.vocab_size = vocab_size;
+    src.hidden_size = hidden_size;
+    src.bits = bits;
+    src.group_size = group_size;
+    src.f16_data = f16_data;
+    m.weights.streamed_embed_standby = src;
+    if (active) {
+        m.weights.streamed_embed = std::move(src);
     }
 }
 
@@ -8814,6 +8836,12 @@ uint64_t vf_text_resident_table_bytes(const void* handle) noexcept {
             }
         }
     }
+    if (model.weights.streamed_embed_standby && !model.weights.streamed_embed_standby.prefix.empty()) {
+        const auto& base = model.weights.streamed_embed_standby.prefix;
+        for (const char* comp : {".weight", ".scales", ".biases"}) {
+            add_if_present(base + comp);
+        }
+    }
     return total;
 }
 
@@ -8827,6 +8855,9 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
         vf::sync_current_thread_streams();
         if (model.glm && model.glm_embedding_standby) {
             model.glm_embedding = model.glm_embedding_standby;
+        }
+        if (model.weights.streamed_embed_standby) {
+            model.weights.streamed_embed = model.weights.streamed_embed_standby;
         }
         if (!model.ple_standby_by_layer.empty()) {
             if (model.ple_by_layer.size() < model.ple_standby_by_layer.size()) {
@@ -8865,6 +8896,12 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
                 for (const char* comp : {".weight", ".scales", ".biases"}) {
                     erase_if_present(key + comp);
                 }
+            }
+        }
+        if (model.weights.streamed_embed && !model.weights.streamed_embed.prefix.empty()) {
+            const auto& base = model.weights.streamed_embed.prefix;
+            for (const char* comp : {".weight", ".scales", ".biases"}) {
+                erase_if_present(base + comp);
             }
         }
         if (evicted_bytes) {
@@ -10034,7 +10071,14 @@ static int check_text_model(void* handle, bool prepare_head, char* error, size_t
             }
         }
         const int width = model.width();
-        vf::check_projection(weights, vf::embedding_name, width, vf::vocabulary, 0, true);
+        if (weights.has_streamed_embedding(vf::embedding_name)) {
+            if (weights.streamed_embed.vocab_size != vf::vocabulary ||
+                weights.streamed_embed.hidden_size != width) {
+                throw std::runtime_error("streamed embedding shape does not match model geometry");
+            }
+        } else {
+            vf::check_projection(weights, vf::embedding_name, width, vf::vocabulary, 0, true);
+        }
         vf::check_projection(weights, vf::head_name, width, vf::vocabulary);
         if (model.dense_27b) {
             vf::check_shape(weights, vf::qwen35::norm_name, {width});

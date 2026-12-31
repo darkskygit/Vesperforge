@@ -281,6 +281,10 @@ struct Qwen27DFlash2Session {
 
 inline bool valid_qwen27_vocab_hidden(const Weights& weights, const std::string& prefix,
                                       int vocab_size, int hidden_size, bool allow_iq4_nl) {
+    if (weights.has_streamed_embedding(prefix)) {
+        return weights.streamed_embed.vocab_size == vocab_size &&
+               weights.streamed_embed.hidden_size == hidden_size;
+    }
     if (const auto* head = weights.packed_projection(prefix)) {
         return head->n == vocab_size && head->k == hidden_size;
     }
@@ -462,7 +466,7 @@ private:
             rows < 2 || rows > 8 || rows > draft_.config.block_size) {
             throw std::invalid_argument("Qwen27 DFlash2 requires 1 to 4 lanes of 2 to 8 rows");
         }
-        const auto vocab = static_cast<uint32_t>(weights_.get(embedding_name_ + ".weight").shape(0));
+        const auto vocab = static_cast<uint32_t>(weights_.embedding_vocab(embedding_name_));
         const bool batch_greedy = std::all_of(lanes.begin(), lanes.end(), [](const Lane& lane) {
             return std::isfinite(lane.sample.temperature) && lane.sample.temperature == 0.0f;
         });

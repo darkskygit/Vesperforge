@@ -25,7 +25,7 @@ use crate::{
     context_store::{BlockKey, segment::CELL_BYTES},
     deepseek41_engram::DeepSeek41EngramHasher,
     deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, EngramFormat, PinnedShard, RowTableReader},
-    engram_stream::{self, EngramStreamEngine, GlmStreamEmbed, StreamGuard, StreamMode},
+    engram_stream::{self, EmbedEncoding, EngramStreamEngine, GlmStreamEmbed, StreamEmbed, StreamGuard, StreamMode},
     gguf,
     glm_embed, load_policy,
     mapped_safetensors::{Entry as StEntry, Header as StHeader},
@@ -1246,6 +1246,7 @@ pub struct TextModel {
     ple_tables: Option<Box<EngramStreamEngine>>,
     ple_table_meta: Option<PleTableMeta>,
     glm_embedding: Option<Box<GlmStreamEmbed>>,
+    text_embedding: Option<Box<StreamEmbed>>,
     deepseek_engram: Option<Box<DeepSeekEngram>>,
     stream_mode: StreamMode,
     low_watermark_bytes: u64,
@@ -1320,7 +1321,7 @@ impl LoadMode {
 /// value has no streamed files and always passes.
 #[derive(Clone, Default)]
 pub struct StreamingWeights {
-    guard: Option<Arc<StreamGuard>>,
+    guards: Vec<Arc<StreamGuard>>,
     streaming: Arc<AtomicBool>,
 }
 
@@ -1328,12 +1329,13 @@ impl StreamingWeights {
     /// Fail once a streamed weight file differs from the one the model loaded. The failure is
     /// permanent for the model. Tables that are still resident do not depend on their files.
     pub fn verify(&self) -> Result<(), TextError> {
-        match &self.guard {
-            Some(guard) if self.streaming.load(Ordering::Acquire) => {
-                guard.verify_all().map_err(|err| TextError::other(err.to_string()))
-            }
-            _ => Ok(()),
+        if !self.streaming.load(Ordering::Acquire) {
+            return Ok(());
         }
+        for guard in &self.guards {
+            guard.verify_all().map_err(|err| TextError::other(err.to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -2475,6 +2477,7 @@ impl TextModel {
             ple_tables: None,
             ple_table_meta: None,
             glm_embedding: None,
+            text_embedding: None,
             deepseek_engram: None,
             stream_mode: if options.force_stream_tables {
                 StreamMode::Always
@@ -2555,8 +2558,14 @@ impl TextModel {
         let ple_spec = (!matches!(family, ModelFamily::Dense27B)
             && !flash.ple_layer_ids.is_empty())
         .then_some((plan.as_slice(), flash.ple_head_width()));
+        let text_embed = Some(TextEmbedSpec {
+            prefix: TEXT_EMBED_PREFIX,
+            vocab_size: text.vocab_size,
+            hidden_size: text.hidden_size,
+            tie_word_embeddings: text.tie_word_embeddings,
+        });
         model
-            .finish_load(source, quant, accepts, false, ple_spec, convert, options.wired_model_limit_bytes)
+            .finish_load(source, quant, accepts, false, ple_spec, text_embed, convert, options.wired_model_limit_bytes)
             .await
     }
 
@@ -2905,6 +2914,7 @@ impl TextModel {
             ple_tables: None,
             ple_table_meta: None,
             glm_embedding: None,
+            text_embedding: None,
             deepseek_engram: Some(engram),
             stream_mode: StreamMode::Always,
             low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
@@ -3204,6 +3214,7 @@ impl TextModel {
             ple_tables: None,
             ple_table_meta: None,
             glm_embedding: None,
+            text_embedding: None,
             deepseek_engram: None,
             stream_mode: if options.force_stream_tables {
                 StreamMode::Always
@@ -3285,6 +3296,7 @@ impl TextModel {
                     |name| crate::glm53::text_tensor_with_mtp(name, true),
                     true,
                     None,
+                    None,
                     convert,
                     options.wired_model_limit_bytes,
                 )
@@ -3296,6 +3308,7 @@ impl TextModel {
                     quant,
                     crate::glm53::text_tensor,
                     true,
+                    None,
                     None,
                     convert,
                     options.wired_model_limit_bytes,
@@ -3473,6 +3486,7 @@ impl TextModel {
         accepts: impl Fn(&str) -> bool,
         needs_index: bool,
         ple: Option<(&[u8], usize)>,
+        text_embed: Option<TextEmbedSpec>,
         convert: &quant_convert::Options,
         model_limit: Option<u64>,
     ) -> Result<Self, TextError> {
@@ -3563,6 +3577,7 @@ impl TextModel {
         let path = loading.root();
         let pinned = |shard: &Path| loading.shard(shard).cloned();
         let ple_layers = ple
+            .filter(|_| model.stream_mode != StreamMode::Never)
             .map(|(plan, head_width)| ple::eligible_layers(plan, head_width, quant))
             .unwrap_or_default();
 
@@ -3601,19 +3616,33 @@ impl TextModel {
             );
             model.send_layouts(&layouts, defaults)?;
             model.send_oqh(quant, &masks)?;
-            let glm_standby = if model.glm_prefill_width.is_some() {
+            let glm_standby = if model.stream_mode != StreamMode::Never && model.glm_prefill_width.is_some() {
                 glm_embed::load_indexed(quant, &shards, pinned)
                     .map_err(|(shard, err)| file_error(&shard, err))?
             } else {
                 None
             };
+            let text_embed_standby = text_embed
+                .filter(|_| model.stream_mode != StreamMode::Never)
+                .map(|s| {
+                    glm_embed::load_text_embed_indexed(
+                        s.prefix, s.vocab_size, s.hidden_size, s.tie_word_embeddings,
+                        quant, &shards, engram_stream::embed_cache_limit_for_host(host), pinned,
+                    )
+                    .map_err(|(shard, err)| file_error(&shard, err))
+                })
+                .transpose()?
+                .flatten();
             let engram_standby = ple::load_indexed(&ple_layers, &shards, ple::default_cache_bytes(), pinned)
                 .map_err(|(shard, err)| file_error(&shard, err))?;
             let mut ple_bytes = 0;
             let total_bytes = accepted_checkpoint_bytes(&shards, pinned, &mut ple_bytes)?;
             model.loaded_weight_bytes = total_bytes;
             let ple_streamable = engram_standby.as_ref().map_or(0, |(_, _, b)| b.resident);
-            let table_bytes = glm_standby.as_ref().map_or(0, |(_, b)| b.resident) + ple_streamable;
+            let embed_streamable = text_embed_standby.as_ref().map_or(0, |e| e.bytes.resident);
+            let table_bytes = glm_standby.as_ref().map_or(0, |(_, b)| b.resident)
+                + ple_streamable
+                + embed_streamable;
             let expected = load_policy::resident_after_streaming(
                 total_bytes, table_bytes, model.stream_mode, model.streams, limits, model_limit.unwrap_or(wired),
             );
@@ -3624,11 +3653,12 @@ impl TextModel {
             );
             if let Some((engine, _, _)) = &engram_standby {
                 engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
-                    host, wired, total_bytes.saturating_sub(ple_streamable),
+                    host, wired, total_bytes.saturating_sub(table_bytes),
                 ));
             }
             let cache_limit = if stream_at_load {
                 glm_standby.as_ref().map_or(0, |(table, _)| table.cache_limit() as u64)
+                    .saturating_add(text_embed_standby.as_ref().map_or(0, |e| e.table.cache_limit() as u64))
                     .saturating_add(engram_standby.as_ref().map_or(0, |(engine, _, _)| engine.cache_limit() as u64))
             } else {
                 0
@@ -3637,7 +3667,9 @@ impl TextModel {
             if stream_at_load {
                 model.streamed_table_bytes = table_bytes;
             }
-            if let Some((table, _)) = glm_standby {
+            if let Some((table, _)) = glm_standby
+                && model.stream_mode != StreamMode::Never
+            {
                 if stream_at_load {
                     if model.stream_mode == StreamMode::Auto && !quant_convert::is_quiet() {
                         eprintln!("vesperforge: note: streaming GLM embedding table from disk");
@@ -3650,6 +3682,11 @@ impl TextModel {
                     model.has_standby_tables = true;
                 }
                 model.set_glm_stream(table, stream_at_load);
+            }
+            if let Some(matched) = model.bind_text_embed(text_embed, text_embed_standby, stream_at_load)? {
+                for (_, names) in &mut shards {
+                    names.retain(|name| !matched.iter().any(|m| m == name));
+                }
             }
             if let Some((engine, engram_prefixes, _)) = engram_standby
                 && model.stream_mode != StreamMode::Never
@@ -3713,30 +3750,45 @@ impl TextModel {
             } else {
                 Vec::new()
             };
+            let text_embed_standby = text_embed
+                .filter(|_| model.stream_mode != StreamMode::Never)
+                .map(|s| {
+                    glm_embed::load_text_embed_single(
+                        s.prefix, s.vocab_size, s.hidden_size, s.tie_word_embeddings,
+                        quant, &file, engram_stream::embed_cache_limit_for_host(host),
+                    )
+                    .map_err(|err| file_error(&shard, err))
+                })
+                .transpose()?
+                .flatten();
             let standby = ple::load_single(&ple_layers, &file, ple::default_cache_bytes())
                 .map_err(|err| file_error(&shard, err))?;
-            let streamable = standby.as_ref().map_or(0, |(_, _, _, bytes)| bytes.resident);
+            let ple_streamable = standby.as_ref().map_or(0, |(_, _, _, bytes)| bytes.resident);
+            let embed_streamable = text_embed_standby.as_ref().map_or(0, |e| e.bytes.resident);
+            let streamable = ple_streamable.saturating_add(embed_streamable);
             let expected = load_policy::resident_after_streaming(
                 single_total_bytes, streamable, model.stream_mode, model.streams, limits, model_limit.unwrap_or(wired),
             );
             let stream_at_load = expected < single_total_bytes;
             model.ple_table_meta = record_ple_load(
-                model.stream_mode, ple_bytes, ple_bytes, streamable, single_total_bytes,
+                model.stream_mode, ple_bytes, ple_bytes, ple_streamable, single_total_bytes,
                 stream_at_load, "SafeTensors",
             );
-            if let Some((engine, _, _, ple_bytes)) = &standby {
+            if let Some((engine, _, _, _)) = &standby {
                 engine.set_cache_limit(load_policy::ple_cache_limit_bytes(
-                    host, wired, single_total_bytes.saturating_sub(ple_bytes.resident),
+                    host, wired, single_total_bytes.saturating_sub(streamable),
                 ));
             }
-            let cache_limit = standby.as_ref().map_or(0, |(engine, _, _, _)| engine.cache_limit() as u64);
+            let cache_limit = standby.as_ref().map_or(0, |(engine, _, _, _)| engine.cache_limit() as u64)
+                .saturating_add(text_embed_standby.as_ref().map_or(0, |e| e.table.cache_limit() as u64));
             check_startup_weights(expected, if stream_at_load { cache_limit } else { 0 }, host, limits, model_limit)?;
-            if let Some((engine, engram_prefixes, file_keys, ple_bytes)) = standby
+            if stream_at_load && model.stream_mode != StreamMode::Never {
+                model.streamed_table_bytes = streamable;
+            }
+            if let Some((engine, engram_prefixes, file_keys, _)) = standby
                 && model.stream_mode != StreamMode::Never
             {
-                let table_bytes = ple_bytes.resident;
                 if stream_at_load {
-                    model.streamed_table_bytes = table_bytes;
                     engine.activate();
                     if quant.oqh.is_some() {
                         names.retain(|name| !ple::is_any_tensor(&engram_prefixes, name));
@@ -3747,18 +3799,21 @@ impl TextModel {
                                 && !ple::is_any_tensor(&engram_prefixes, name)
                         }));
                     }
-                    if names.is_empty() {
-                        return Err(file_error(&shard, "missing text tensors"));
-                    }
                 } else {
                     model.has_standby_tables = true;
                 }
                 model.set_engram_stream(engine, stream_at_load);
-                model
-                    .resident_tables_evicted
-                    .store(stream_at_load || !model.has_standby_tables, Ordering::Release);
             }
-            if names.is_empty() {
+            if let Some(matched) = model.bind_text_embed(text_embed, text_embed_standby, stream_at_load)? {
+                if names.is_empty() {
+                    names = std::mem::take(&mut rotated[0].1);
+                }
+                names.retain(|name| !matched.iter().any(|m| m == name));
+            }
+            model
+                .resident_tables_evicted
+                .store(stream_at_load || !model.has_standby_tables, Ordering::Release);
+            if names.is_empty() && !rotated[0].1.is_empty() {
                 names = rotated.remove(0).1;
             }
             if names.is_empty() {
@@ -3856,6 +3911,45 @@ impl TextModel {
             );
         }
         self.glm_embedding = Some(table);
+    }
+
+    fn bind_text_embed(
+        &mut self,
+        spec: Option<TextEmbedSpec>,
+        loaded: Option<glm_embed::LoadedTextEmbed>,
+        stream_at_load: bool,
+    ) -> Result<Option<Vec<String>>, TextError> {
+        let (Some(spec), Some(loaded)) = (spec, loaded) else {
+            return Ok(None);
+        };
+        if self.stream_mode == StreamMode::Never {
+            return Ok(None);
+        }
+        let strip = if stream_at_load {
+            loaded.table.activate();
+            Some(loaded.matched_names)
+        } else {
+            self.has_standby_tables = true;
+            None
+        };
+        let prefix = cstring(spec.prefix.as_bytes())?;
+        let (bits, group_size, f16_data) = match loaded.table.encoding() {
+            EmbedEncoding::Dense { f16 } => (0, 0, f16),
+            EmbedEncoding::Affine { group_size, bits, f16_scales } => {
+                (bits as i32, group_size as i32, f16_scales)
+            }
+        };
+        // SAFETY: The boxed StreamEmbed stays pinned until after vf_text_model_free in Drop.
+        unsafe {
+            vf_text_set_stream_embedding(
+                self.native.as_ptr(), prefix.as_ptr(),
+                loaded.table.vocab_size() as i32, loaded.table.hidden_size() as i32,
+                bits, group_size, f16_data,
+                (&*loaded.table as *const StreamEmbed).cast(), StreamEmbed::lookup_fn(), stream_at_load,
+            );
+        }
+        self.text_embedding = Some(loaded.table);
+        Ok(strip)
     }
 
     pub fn ple_stream_summary(&self) -> Option<PleStreamSummary> {
@@ -4081,16 +4175,19 @@ impl TextModel {
             return Ok(0);
         }
         // Keep the resident tables when their files no longer hold the same weights.
-        if let Some(guard) = self.stream_guard() {
+        for guard in self.stream_guards() {
             guard.verify_all().map_err(|err| TextError::other(err.to_string()))?;
         }
         let cache_limit = self.ple_tables.as_deref().map_or(0, EngramStreamEngine::cache_limit)
-            .saturating_add(self.glm_embedding.as_deref().map_or(0, GlmStreamEmbed::cache_limit));
+            .saturating_add(self.glm_embedding.as_deref().map_or(0, GlmStreamEmbed::cache_limit))
+            .saturating_add(self.text_embedding.as_deref().map_or(0, StreamEmbed::cache_limit));
         if cache_limit > 0 {
             let evictable_bytes = self.ple_table_meta.as_ref().map_or_else(
                 || self.ple_tables.as_deref().map_or(0, EngramStreamEngine::table_bytes),
                 |meta| meta.streamable_repacked_bytes,
-            ).saturating_add(self.glm_embedding.as_deref().map_or(0, GlmStreamEmbed::table_bytes));
+            )
+            .saturating_add(self.glm_embedding.as_deref().map_or(0, GlmStreamEmbed::table_bytes))
+            .saturating_add(self.text_embedding.as_deref().map_or(0, StreamEmbed::table_bytes));
             let available = crate::bench_memory::live_memory_pressure().map(|(reclaimable, _)| reclaimable);
             check_standby_stream_cache_fits_host(
                 self.loaded_weight_bytes, evictable_bytes, cache_limit as u64,
@@ -4119,6 +4216,9 @@ impl TextModel {
         if let Some(ref glm) = self.glm_embedding {
             glm.activate();
         }
+        if let Some(ref embed) = self.text_embedding {
+            embed.activate();
+        }
         #[cfg(not(test))]
         if evicted > 0 && !quant_convert::is_quiet() {
             eprintln!(
@@ -4129,17 +4229,24 @@ impl TextModel {
         Ok(evicted)
     }
 
-    /// Each model streams through one reader at most, so it has one change flag.
-    fn stream_guard(&self) -> Option<&Arc<StreamGuard>> {
-        self.deepseek_engram.as_ref().map(|engram| engram.rows.guard())
-            .or_else(|| self.ple_tables.as_ref().map(|tables| tables.guard()))
-            .or_else(|| self.glm_embedding.as_ref().map(|table| table.guard()))
+    /// Collect every streamed-table tamper guard owned by this model.
+    fn stream_guards(&self) -> Vec<Arc<StreamGuard>> {
+        [
+            self.deepseek_engram.as_ref().map(|e| e.rows.guard()),
+            self.ple_tables.as_ref().map(|t| t.guard()),
+            self.glm_embedding.as_ref().map(|t| t.guard()),
+            self.text_embedding.as_ref().map(|t| t.guard()),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
     }
 
     /// A handle that checks this model's streamed files away from its device thread.
     pub fn streaming_weights(&self) -> StreamingWeights {
         StreamingWeights {
-            guard: self.stream_guard().cloned(),
+            guards: self.stream_guards(),
             streaming: self.resident_tables_evicted.clone(),
         }
     }
@@ -4187,23 +4294,20 @@ impl TextModel {
         if let Some(engram) = &self.deepseek_engram {
             return Some(engram.rows.cache_memory());
         }
-        if self.ple_tables.is_none() && self.glm_embedding.is_none() {
+        let caches = [
+            self.ple_tables.as_deref().map(|t| (t.cache_limit() as u64, t.cache_allocated_bytes() as u64)),
+            self.glm_embedding.as_deref().map(|t| (t.cache_limit() as u64, t.cache_allocated_bytes() as u64)),
+            self.text_embedding.as_deref().map(|t| (t.cache_limit() as u64, t.cache_allocated_bytes() as u64)),
+        ];
+        if caches.iter().all(Option::is_none) {
             return None;
         }
         if !self.resident_tables_evicted.load(Ordering::Acquire) {
             return Some((0, 0));
         }
-        let mut limit = 0u64;
-        let mut allocated = 0u64;
-        if let Some(ple) = &self.ple_tables {
-            limit = limit.saturating_add(ple.cache_limit() as u64);
-            allocated = allocated.saturating_add(ple.cache_allocated_bytes() as u64);
-        }
-        if let Some(glm) = &self.glm_embedding {
-            limit = limit.saturating_add(glm.cache_limit() as u64);
-            allocated = allocated.saturating_add(glm.cache_allocated_bytes() as u64);
-        }
-        Some((limit, allocated))
+        Some(caches.into_iter().flatten().fold((0u64, 0u64), |(l, a), (dl, da)| {
+            (l.saturating_add(dl), a.saturating_add(da))
+        }))
     }
 
     /// Shrink the DeepSeek host table cache to at most `target_bytes`, returning bytes freed.
@@ -5233,6 +5337,7 @@ impl Drop for TextShardLoad {
 
 impl Drop for TextModel {
     fn drop(&mut self) {
+        // Free native state before Rust drops boxed streaming tables referenced by C++.
         unsafe { vf_text_model_free(self.native.as_ptr()) }
     }
 }
@@ -9028,73 +9133,94 @@ fn check_resident_fits_host(
     Ok(())
 }
 
+const TEXT_EMBED_PREFIX: &str = "language_model.model.embed_tokens";
+
+#[derive(Clone, Copy)]
+struct TextEmbedSpec {
+    prefix: &'static str,
+    vocab_size: usize,
+    hidden_size: usize,
+    tie_word_embeddings: bool,
+}
+
 /// Bytes of checkpoint tables that may stream from disk instead of staying resident in RAM.
 /// Used to bound pre-load startup admission without falsely rejecting streaming hosts.
 pub fn streamable_table_bytes(path: &Path) -> u64 {
     streamable_table_bytes_with_mode(path, StreamMode::from_env())
 }
 
-fn streamable_table_bytes_with_mode(
-    path: &Path,
-    mode: StreamMode,
-) -> u64 {
-    if gguf::is_gguf(path) {
-        if mode == StreamMode::Never {
-            return 0;
-        }
-        return gguf::Checkpoint::open(path)
-            .map_or(0, |checkpoint| checkpoint.streamable_table_bytes().resident);
-    }
-    let Ok(raw) = read_json::<serde_json::Value>(&path.join("config.json")) else {
-        return 0;
-    };
-    let Ok(quant) = Quantization::from_config(&raw) else {
-        return 0;
-    };
-    if quant.source.needs_conversion() {
-        return 0;
-    }
+/// Return `(streamable_bytes, host_cache_bytes)` for a text checkpoint on `host`.
+pub fn streamable_table_budget(
+    path: &Path, host: u64, planned_wired: u64, checkpoint_bytes: u64,
+) -> (u64, u64) {
+    streamable_table_budget_with_mode(path, StreamMode::from_env(), host, planned_wired, checkpoint_bytes)
+}
+
+fn streamable_table_budget_with_mode(
+    path: &Path, mode: StreamMode, host: u64, planned_wired: u64, checkpoint_bytes: u64,
+) -> (u64, u64) {
+    let (ple_bytes, glm_bytes, embed_bytes) = streamable_table_breakdown(path, mode);
+    let streamable = ple_bytes.saturating_add(glm_bytes).saturating_add(embed_bytes).min(checkpoint_bytes);
+    let ple_cache = if ple_bytes > 0 {
+        load_policy::ple_cache_limit_bytes(host, planned_wired, checkpoint_bytes.saturating_sub(streamable)) as u64
+    } else { 0 };
+    let glm_cache = if glm_bytes > 0 { load_policy::glm_cache_limit_bytes() as u64 } else { 0 };
+    let embed_cache = if embed_bytes > 0 { engram_stream::embed_cache_limit_for_host(host) as u64 } else { 0 };
+    (streamable, ple_cache.saturating_add(glm_cache).saturating_add(embed_cache))
+}
+
+fn streamable_table_bytes_with_mode(path: &Path, mode: StreamMode) -> u64 {
+    let (ple, glm, embed) = streamable_table_breakdown(path, mode);
+    ple.saturating_add(glm).saturating_add(embed)
+}
+
+fn streamable_table_breakdown(path: &Path, mode: StreamMode) -> (u64, u64, u64) {
     if mode == StreamMode::Never {
-        return 0;
+        return (0, 0, 0);
     }
-    if raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next") {
-        let Ok((_, shards)) = read_index_file(path, glm_embed::is_tensor) else {
-            return 0;
-        };
-        return glm_embed::load_indexed(&quant, &shards, PinnedShard::open)
-            .ok()
-            .flatten()
-            .map_or(0, |(_, bytes)| bytes.resident);
+    if gguf::is_gguf(path) {
+        return (gguf::Checkpoint::open(path).map_or(0, |c| c.streamable_table_bytes().resident), 0, 0);
     }
-    let Ok(cfg) = serde_json::from_value::<Config>(raw) else {
-        return 0;
-    };
-    let Ok(family) = cfg.family() else {
-        return 0;
-    };
-    let Ok(plan) = cfg.layer_plan(family) else {
-        return 0;
-    };
+    let Ok(raw) = read_json::<serde_json::Value>(&path.join("config.json")) else { return (0, 0, 0); };
+    let Ok(quant) = Quantization::from_config(&raw) else { return (0, 0, 0); };
+    if quant.source.needs_conversion() {
+        return (0, 0, 0);
+    }
+    let is_glm = raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next");
+    let accepts = checkpoint_accepts(&raw, false);
+    if PinnedSource::open(path).ok().and_then(|s| quant_convert::needs_hf_normalization(&s, &quant, &*accepts, is_glm).ok()).unwrap_or(false) {
+        return (0, 0, 0);
+    }
+    if is_glm {
+        let Ok((_, shards)) = read_index_file(path, glm_embed::is_tensor) else { return (0, 0, 0); };
+        return (0, glm_embed::load_indexed(&quant, &shards, PinnedShard::open).ok().flatten().map_or(0, |(_, b)| b.resident), 0);
+    }
+    let Ok(cfg) = serde_json::from_value::<Config>(raw) else { return (0, 0, 0); };
+    let Ok(plan) = cfg.family().and_then(|f| cfg.layer_plan(f)) else { return (0, 0, 0); };
     let ple_layers = ple::eligible_layers(&plan, cfg.text_config.flash.ple_head_width(), &quant);
-    if ple_layers.is_empty() {
-        return 0;
-    }
+    let tc = &cfg.text_config;
     if path.join("model.safetensors.index.json").is_file() {
-        let Ok((_, shards)) = read_index_file(path, is_text_tensor) else {
-            return 0;
-        };
-        ple::load_indexed(&ple_layers, &shards, ple::default_cache_bytes(), PinnedShard::open)
-            .ok()
-            .flatten()
-            .map_or(0, |(_, _, bytes)| bytes.resident)
+        let Ok((_, shards)) = read_index_file(path, is_text_tensor) else { return (0, 0, 0); };
+        let ple_b = (!ple_layers.is_empty()).then(|| {
+            ple::load_indexed(&ple_layers, &shards, ple::default_cache_bytes(), PinnedShard::open)
+                .ok().flatten().map_or(0, |(_, _, b)| b.resident)
+        }).unwrap_or(0);
+        let emb_b = glm_embed::load_text_embed_indexed(
+            TEXT_EMBED_PREFIX, tc.vocab_size, tc.hidden_size, tc.tie_word_embeddings,
+            &quant, &shards, 0, PinnedShard::open,
+        ).ok().flatten().map_or(0, |e| e.bytes.resident);
+        (ple_b, 0, emb_b)
     } else {
-        let Ok(shard) = PinnedShard::open(&path.join("model.safetensors")) else {
-            return 0;
-        };
-        ple::load_single(&ple_layers, &shard, ple::default_cache_bytes())
-            .ok()
-            .flatten()
-            .map_or(0, |(_, _, _, bytes)| bytes.resident)
+        let Ok(shard) = PinnedShard::open(&path.join("model.safetensors")) else { return (0, 0, 0); };
+        let ple_b = (!ple_layers.is_empty()).then(|| {
+            ple::load_single(&ple_layers, &shard, ple::default_cache_bytes())
+                .ok().flatten().map_or(0, |(_, _, _, b)| b.resident)
+        }).unwrap_or(0);
+        let emb_b = glm_embed::load_text_embed_single(
+            TEXT_EMBED_PREFIX, tc.vocab_size, tc.hidden_size, tc.tie_word_embeddings,
+            &quant, &shard, 0,
+        ).ok().flatten().map_or(0, |e| e.bytes.resident);
+        (ple_b, 0, emb_b)
     }
 }
 
@@ -10233,6 +10359,18 @@ unsafe extern "C" {
 
     fn vf_glm_set_stream_embedding(
         model: *mut c_void,
+        stream_tables: *const c_void,
+        stream_lookup: engram_stream::GlmStreamLookup,
+        active: bool,
+    );
+    fn vf_text_set_stream_embedding(
+        model: *mut c_void,
+        prefix: *const c_char,
+        vocab_size: c_int,
+        hidden_size: c_int,
+        bits: c_int,
+        group_size: c_int,
+        f16_data: bool,
         stream_tables: *const c_void,
         stream_lookup: engram_stream::GlmStreamLookup,
         active: bool,
@@ -13146,6 +13284,7 @@ mod tests {
             ple_tables: None,
             ple_table_meta: None,
             glm_embedding: None,
+            text_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::Auto,
             low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
@@ -13993,6 +14132,7 @@ mod tests {
                 ple_tables: None,
                 ple_table_meta: None,
                 glm_embedding: None,
+            text_embedding: None,
                 deepseek_engram: None,
                 stream_mode: StreamMode::Auto,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
@@ -14489,6 +14629,7 @@ mod tests {
                 ple_tables: None,
                 ple_table_meta: None,
                 glm_embedding: Some(glm_table),
+                text_embedding: None,
                 deepseek_engram: None,
                 stream_mode: StreamMode::Auto,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
@@ -14594,6 +14735,7 @@ mod tests {
             ple_tables: None,
             ple_table_meta: None,
             glm_embedding: None,
+            text_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::Auto,
             low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
@@ -15638,6 +15780,7 @@ mod tests {
                 ple_tables: None,
                 ple_table_meta: None,
                 glm_embedding: None,
+            text_embedding: None,
                 deepseek_engram: None,
                 stream_mode,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
@@ -15905,6 +16048,7 @@ mod tests {
             ple_tables: None,
             ple_table_meta: None,
             glm_embedding: None,
+            text_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::Never,
             low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
@@ -16131,6 +16275,7 @@ mod tests {
                 ple_tables: None,
                 ple_table_meta: None,
                 glm_embedding: None,
+            text_embedding: None,
                 deepseek_engram: None,
                 stream_mode: StreamMode::Never,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
@@ -16292,6 +16437,7 @@ mod tests {
                 ple_tables: None,
                 ple_table_meta: None,
                 glm_embedding: None,
+            text_embedding: None,
                 deepseek_engram: None,
                 stream_mode: StreamMode::Never,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
@@ -16926,6 +17072,7 @@ mod tests {
             ple_tables: None,
             ple_table_meta: None,
             glm_embedding: None,
+            text_embedding: None,
             deepseek_engram: None,
             stream_mode: StreamMode::Never,
             low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
@@ -19573,5 +19720,395 @@ mod tests {
         assert_eq!(pool_pages, QSA_SERVE_SELECTION_RESERVE_PAGES + 32);
         assert!(qsa_required_pool_fits(0, 0, 1024, pool_pages));
         assert!(!qsa_required_pool_fits(0, 0, added[0], pool_pages));
+    }
+
+    #[test]
+    fn qwen27_streamed_embed_matches_resident_zero_ulp_evicts_and_supports_mtp() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        fn f32_to_bf16(v: f32) -> u16 { (v.to_bits() >> 16) as u16 }
+        fn write_bf16_pat(out: &mut dyn Write, elems: usize, scale: f32, mut seed: u32) {
+            let period = elems.min(4096);
+            let mut pat = Vec::with_capacity(period * 2);
+            for _ in 0..period {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = ((seed >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0;
+                pat.extend_from_slice(&f32_to_bf16(u * scale).to_le_bytes());
+            }
+            let mut left = elems;
+            while left > 0 {
+                let take = left.min(period);
+                out.write_all(&pat[..take * 2]).unwrap();
+                left -= take;
+            }
+        }
+        fn write_u32_pat(out: &mut dyn Write, elems: usize, mut seed: u32) {
+            let period = elems.min(4096);
+            let mut pat = Vec::with_capacity(period * 4);
+            for _ in 0..period {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                pat.extend_from_slice(&seed.to_le_bytes());
+            }
+            let mut left = elems;
+            while left > 0 {
+                let take = left.min(period);
+                out.write_all(&pat[..take * 4]).unwrap();
+                left -= take;
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("vf-qwen27-stream-embed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
+
+        let vocab = 248_320usize;
+        let width = 5120usize;
+        let mlp_inter = 17_408usize;
+        let embed_bytes = (vocab * width * 2) as u64;
+
+        enum Fill { Bf16(f32), U32 }
+        let mut specs: Vec<(String, &str, Vec<usize>, u64)> = Vec::new();
+        let mut fills: Vec<Fill> = Vec::new();
+        {
+            let mut push_bf16 = |name: &str, shape: Vec<usize>, scale: f32| {
+                let elems: usize = shape.iter().product();
+                specs.push((name.to_owned(), "BF16", shape, (elems * 2) as u64));
+                fills.push(Fill::Bf16(scale));
+            };
+            push_bf16("language_model.model.embed_tokens.weight", vec![vocab, width], 0.02);
+            push_bf16("language_model.model.norm.weight", vec![width], 1.0);
+            push_bf16("language_model.model.layers.0.input_layernorm.weight", vec![width], 1.0);
+            push_bf16("language_model.model.layers.0.post_attention_layernorm.weight", vec![width], 1.0);
+            push_bf16("language_model.model.layers.0.self_attn.q_norm.weight", vec![256], 1.0);
+            push_bf16("language_model.model.layers.0.self_attn.k_norm.weight", vec![256], 1.0);
+            push_bf16("language_model.mtp.pre_fc_norm_embedding.weight", vec![width], 1.0);
+            push_bf16("language_model.mtp.pre_fc_norm_hidden.weight", vec![width], 1.0);
+            push_bf16("language_model.mtp.norm.weight", vec![width], 1.0);
+            push_bf16("language_model.mtp.layers.0.input_layernorm.weight", vec![width], 1.0);
+            push_bf16("language_model.mtp.layers.0.post_attention_layernorm.weight", vec![width], 1.0);
+            push_bf16("language_model.mtp.layers.0.self_attn.q_norm.weight", vec![256], 1.0);
+            push_bf16("language_model.mtp.layers.0.self_attn.k_norm.weight", vec![256], 1.0);
+        }
+        {
+            let mut push_q4 = |prefix: &str, out_dim: usize, in_dim: usize| {
+                let (ws, ss) = (vec![out_dim, in_dim / 8], vec![out_dim, in_dim / 64]);
+                let (we, se): (usize, usize) = (ws.iter().product(), ss.iter().product());
+                specs.push((format!("{prefix}.weight"), "U32", ws, (we * 4) as u64));
+                fills.push(Fill::U32);
+                specs.push((format!("{prefix}.scales"), "BF16", ss.clone(), (se * 2) as u64));
+                fills.push(Fill::Bf16(0.004));
+                specs.push((format!("{prefix}.biases"), "BF16", ss, (se * 2) as u64));
+                fills.push(Fill::Bf16(0.002));
+            };
+            push_q4("language_model.model.layers.0.self_attn.q_proj", 24 * 256 * 2, width);
+            push_q4("language_model.model.layers.0.self_attn.k_proj", 4 * 256, width);
+            push_q4("language_model.model.layers.0.self_attn.v_proj", 4 * 256, width);
+            push_q4("language_model.model.layers.0.self_attn.o_proj", width, 24 * 256);
+            push_q4("language_model.model.layers.0.mlp.gate_proj", mlp_inter, width);
+            push_q4("language_model.model.layers.0.mlp.up_proj", mlp_inter, width);
+            push_q4("language_model.model.layers.0.mlp.down_proj", width, mlp_inter);
+            push_q4("language_model.mtp.fc", width, width * 2);
+            push_q4("language_model.mtp.layers.0.self_attn.q_proj", 24 * 256 * 2, width);
+            push_q4("language_model.mtp.layers.0.self_attn.k_proj", 4 * 256, width);
+            push_q4("language_model.mtp.layers.0.self_attn.v_proj", 4 * 256, width);
+            push_q4("language_model.mtp.layers.0.self_attn.o_proj", width, 24 * 256);
+            push_q4("language_model.mtp.layers.0.mlp.gate_proj", mlp_inter, width);
+            push_q4("language_model.mtp.layers.0.mlp.up_proj", mlp_inter, width);
+            push_q4("language_model.mtp.layers.0.mlp.down_proj", width, mlp_inter);
+            push_q4("language_model.lm_head", vocab, width);
+        }
+
+        let shard = dir.join("model.safetensors");
+        {
+            let mut hdr = serde_json::Map::new();
+            let mut off = 0u64;
+            for (name, dtype, shape, nbytes) in &specs {
+                hdr.insert(name.clone(), serde_json::json!({
+                    "dtype": dtype, "shape": shape, "data_offsets": [off, off + nbytes]
+                }));
+                off += nbytes;
+            }
+            let mut hb = serde_json::Value::Object(hdr).to_string().into_bytes();
+            hb.resize(hb.len().next_multiple_of(8), b' ');
+            let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&shard).unwrap());
+            out.write_all(&(hb.len() as u64).to_le_bytes()).unwrap();
+            out.write_all(&hb).unwrap();
+            for (idx, (_, _, shape, _)) in specs.iter().enumerate() {
+                let elems: usize = shape.iter().product();
+                match fills[idx] {
+                    Fill::Bf16(scale) => write_bf16_pat(&mut out, elems, scale, 4100 + idx as u32),
+                    Fill::U32 => write_u32_pat(&mut out, elems, 4100 + idx as u32),
+                }
+            }
+            out.flush().unwrap();
+        }
+
+        let mut quant = Quantization { defaults: Some(QuantSpec::affine(64, 4)), ..Quantization::default() };
+        quant.overrides.insert(TEXT_EMBED_PREFIX.into(), None);
+
+        let build_model = |mode: StreamMode, at_load: bool| -> TextModel {
+            let plan = [0u8; 1];
+            let mut native = std::ptr::null_mut();
+            native_call(|err, cap| unsafe {
+                vf_text_model_new(plan.as_ptr(), plan.len(), 0, 0, false, 64, 4, 0, false, true, &mut native, err, cap)
+            }).unwrap();
+            native_call(|err, cap| unsafe { vf_text_mtp_request(native, err, cap) }).unwrap();
+            let mut model = TextModel {
+                native: NonNull::new(native).unwrap(),
+                routing: KernelRouting::from_env(),
+                vocab_size: vocab, max_context: 4096, spatial_merge_size: 2,
+                kind: ModelKind::Qwen27,
+                ple_tables: None, ple_table_meta: None, glm_embedding: None, text_embedding: None,
+                deepseek_engram: None, stream_mode: mode,
+                low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                ignore_live_host_pressure: true, has_standby_tables: false,
+                resident_tables_evicted: Arc::new(AtomicBool::new(false)),
+                loaded_weight_bytes: fs::metadata(&shard).unwrap().len(),
+                streamed_table_bytes: 0, evicted_table_bytes: AtomicU64::new(0),
+                last_memory_probe_ns: AtomicU64::new(0), last_kv_probe_bucket: AtomicU64::new(0),
+                glm_prefill_width: None, streams: 1, mtp: true, policy_cap_bytes: None,
+                source_weight_fingerprint: None, _allocator_lease: None, source: None,
+                effective_weight_fingerprint: [0; 32], has_bos_sink_guard: false, defers_prefill: false,
+            };
+            let pinned = PinnedShard::open(&shard).unwrap();
+            let loaded = glm_embed::load_text_embed_single(
+                TEXT_EMBED_PREFIX, vocab, width, false, &quant, &pinned, 32 << 20,
+            ).unwrap().unwrap();
+            let spec = TextEmbedSpec { prefix: TEXT_EMBED_PREFIX, vocab_size: vocab, hidden_size: width, tie_word_embeddings: false };
+            let strip = model.bind_text_embed(Some(spec), Some(loaded), at_load).unwrap().unwrap_or_default();
+            model.resident_tables_evicted.store(at_load || !model.has_standby_tables, Ordering::Release);
+            let file = fs::File::open(&shard).unwrap();
+            let shard_c = cstring(shard.as_os_str().as_bytes()).unwrap();
+            let mut handle = std::ptr::null_mut();
+            native_call(|err, cap| unsafe { vf_text_shard_load_open(file.as_raw_fd(), shard_c.as_ptr(), &mut handle, err, cap) }).unwrap();
+            let names_c: Vec<_> = specs.iter()
+                .filter(|(n, ..)| !strip.iter().any(|s| s == n))
+                .map(|(n, ..)| cstring(n.as_bytes()).unwrap())
+                .collect();
+            let ptrs: Vec<*const c_char> = names_c.iter().map(|s| s.as_ptr()).collect();
+            let mut loaded_b = 0u64;
+            native_call(|err, cap| unsafe {
+                vf_text_shard_load_step(native, handle, ptrs.as_ptr(), ptrs.as_ptr(), ptrs.len(), &mut loaded_b, err, cap)
+            }).unwrap();
+            unsafe { vf_text_shard_load_free(handle) };
+            native_call(|err, cap| unsafe { vf_text_model_check(native, err, cap) }).unwrap();
+            model
+        };
+
+        let assert_zero_ulp = |a: &[f32], b: &[f32], label: &str| {
+            assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+            let mut max_diff = 0.0f32;
+            for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                max_diff = max_diff.max((x - y).abs());
+                assert_eq!(x.to_bits(), y.to_bits(), "{label}: mismatch at {i} ({x} vs {y})");
+            }
+            assert_eq!(max_diff, 0.0, "{label}: max_abs_diff={max_diff}");
+        };
+
+        let prompt = [1u32, 42, 1024, 42, 7];
+
+        // 1. Never (resident, no standby registered).
+        let resident = build_model(StreamMode::Never, false);
+        assert!(!resident.has_standby_tables);
+        assert!(resident.text_embedding.is_none());
+        assert_eq!(resident.resident_table_bytes(), 0);
+        let mut s_res = resident.session(64).unwrap();
+        s_res.set_precision_mode(PrecisionMode::Exact);
+        s_res.set_scheduled_plan(Plan::EXACT).unwrap();
+        let tok0_res = s_res.prefill_capture(&prompt, 0).unwrap();
+        let logits0_res = s_res.take_captured_logits(0).unwrap();
+        let mut dec_toks_res = vec![tok0_res];
+        let mut dec_logits_res = vec![logits0_res];
+        for _ in 0..4 {
+            let next = s_res.decode_greedy_capture(*dec_toks_res.last().unwrap(), 0).unwrap();
+            dec_toks_res.push(next);
+            dec_logits_res.push(s_res.take_captured_logits(0).unwrap());
+        }
+        // MTP draft + verify on resident.
+        let mut s_mtp_res = resident.session(64).unwrap();
+        s_mtp_res.set_precision_mode(PrecisionMode::Exact);
+        s_mtp_res.set_scheduled_plan(Plan::EXACT).unwrap();
+        s_mtp_res.enable_mtp().unwrap();
+        let t_mtp_res = s_mtp_res.prefill(&prompt).unwrap().token_id;
+        let d_mtp_res = s_mtp_res.mtp_draft(t_mtp_res).unwrap();
+        let v_mtp_res = s_mtp_res.mtp_verify(t_mtp_res, d_mtp_res, 2).unwrap();
+        drop(s_res);
+        drop(s_mtp_res);
+        drop(resident);
+
+        // 2. Always (streamed at load): 0-ULP prefill + decode + MTP + host_cache_memory.
+        let streamed = build_model(StreamMode::Always, true);
+        assert!(streamed.text_embedding.is_some());
+        assert_eq!(streamed.resident_table_bytes(), 0);
+        assert_eq!(streamed.host_cache_memory().map(|(lim, _)| lim), Some(32 << 20));
+        let mut s_str = streamed.session(64).unwrap();
+        s_str.set_precision_mode(PrecisionMode::Exact);
+        s_str.set_scheduled_plan(Plan::EXACT).unwrap();
+        let tok0_str = s_str.prefill_capture(&prompt, 0).unwrap();
+        assert_eq!(tok0_str, dec_toks_res[0]);
+        assert_zero_ulp(&dec_logits_res[0], &s_str.take_captured_logits(0).unwrap(), "always prefill");
+        for step in 0..4 {
+            let next = s_str.decode_greedy_capture(dec_toks_res[step], 0).unwrap();
+            assert_eq!(next, dec_toks_res[step + 1]);
+            assert_zero_ulp(&dec_logits_res[step + 1], &s_str.take_captured_logits(0).unwrap(), &format!("always step {step}"));
+        }
+        let mut s_mtp_str = streamed.session(64).unwrap();
+        s_mtp_str.set_precision_mode(PrecisionMode::Exact);
+        s_mtp_str.set_scheduled_plan(Plan::EXACT).unwrap();
+        s_mtp_str.enable_mtp().unwrap();
+        let t_mtp_str = s_mtp_str.prefill(&prompt).unwrap().token_id;
+        assert_eq!(t_mtp_str, t_mtp_res);
+        let d_mtp_str = s_mtp_str.mtp_draft(t_mtp_str).unwrap();
+        assert_eq!(d_mtp_str, d_mtp_res);
+        let v_mtp_str = s_mtp_str.mtp_verify(t_mtp_str, d_mtp_str, 2).unwrap();
+        assert_eq!(v_mtp_str.count, v_mtp_res.count);
+        assert_eq!(&v_mtp_str.tokens[..v_mtp_str.count], &v_mtp_res.tokens[..v_mtp_res.count]);
+        assert_eq!(v_mtp_str.draft, v_mtp_res.draft);
+        drop(s_str);
+        drop(s_mtp_str);
+        drop(streamed);
+
+        // 3. Auto: 2 decode steps resident -> evict_resident_tables_bytes() -> 2 decode steps streamed, 0-ULP.
+        let auto = build_model(StreamMode::Auto, false);
+        assert!(auto.has_standby_tables);
+        assert_eq!(auto.resident_table_bytes(), embed_bytes);
+        assert_eq!(auto.host_cache_memory(), Some((0, 0)));
+        let mut s_auto = auto.session(64).unwrap();
+        s_auto.set_precision_mode(PrecisionMode::Exact);
+        s_auto.set_scheduled_plan(Plan::EXACT).unwrap();
+        assert_eq!(s_auto.prefill_capture(&prompt, 0).unwrap(), dec_toks_res[0]);
+        assert_zero_ulp(&dec_logits_res[0], &s_auto.take_captured_logits(0).unwrap(), "auto prefill");
+        for step in 0..2 {
+            let next = s_auto.decode_greedy_capture(dec_toks_res[step], 0).unwrap();
+            assert_eq!(next, dec_toks_res[step + 1]);
+            assert_zero_ulp(&dec_logits_res[step + 1], &s_auto.take_captured_logits(0).unwrap(), &format!("auto pre-evict {step}"));
+        }
+        assert_eq!(auto.evict_resident_tables_bytes().unwrap(), embed_bytes);
+        assert_eq!(auto.resident_table_bytes(), 0);
+        assert_eq!(auto.host_cache_memory().map(|(lim, _)| lim), Some(32 << 20));
+        assert_eq!(auto.evict_resident_tables_bytes().unwrap(), 0);
+        assert_eq!(auto.host_cache_memory().map(|(lim, _)| lim), Some(32 << 20));
+        for step in 2..4 {
+            let next = s_auto.decode_greedy_capture(dec_toks_res[step], 0).unwrap();
+            assert_eq!(next, dec_toks_res[step + 1]);
+            assert_zero_ulp(&dec_logits_res[step + 1], &s_auto.take_captured_logits(0).unwrap(), &format!("auto post-evict {step}"));
+        }
+        let (lim_after, alloc_after) = auto.host_cache_memory().unwrap();
+        assert_eq!(lim_after, 32 << 20);
+        assert!(alloc_after > 0 && alloc_after <= lim_after);
+    }
+
+    #[test]
+    fn dual_table_ple_and_embed_tamper_fails_closed_and_budget_matches() {
+        use std::io::Write;
+        // 1. Dual-table (PLE + embed_tokens) tamper verification: modifying either shard fails closed.
+        for tamper_embed in [false, true] {
+            let checkpoint = TableCheckpoint::new(if tamper_embed { "dual-tamper-emb" } else { "dual-tamper-ple" });
+            let mut model = ple_stream_model(&checkpoint, checkpoint.pin(), true);
+            let emb_path = checkpoint.root.join("embed.safetensors");
+            let (vocab, hidden) = (32usize, 128usize);
+            let emb_bytes = vocab * hidden * 2;
+            let hdr = serde_json::to_vec(&serde_json::json!({
+                "language_model.model.embed_tokens.weight": {
+                    "dtype": "BF16", "shape": [vocab, hidden], "data_offsets": [0, emb_bytes]
+                }
+            })).unwrap();
+            let mut f = fs::File::create(&emb_path).unwrap();
+            f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&hdr).unwrap();
+            f.write_all(&vec![0x12u8; emb_bytes]).unwrap();
+            drop(f);
+            let loaded = glm_embed::load_text_embed_single(
+                TEXT_EMBED_PREFIX, vocab, hidden, false, &Quantization::default(),
+                &PinnedShard::open(&emb_path).unwrap(), 1 << 20,
+            ).unwrap().unwrap();
+            let spec = TextEmbedSpec { prefix: TEXT_EMBED_PREFIX, vocab_size: vocab, hidden_size: hidden, tie_word_embeddings: false };
+            model.bind_text_embed(Some(spec), Some(loaded), true).unwrap();
+            // Dual-table host_cache_memory sums PLE + embed limits (1 MiB + 1 MiB).
+            assert_eq!(model.host_cache_memory().map(|(lim, _)| lim), Some(2 << 20));
+            let sw = model.streaming_weights();
+            assert!(sw.verify().is_ok());
+
+            let target = if tamper_embed { &emb_path } else { &checkpoint.table };
+            let mut tf = fs::OpenOptions::new().write(true).open(target).unwrap();
+            tf.write_all(&[0xFF]).unwrap();
+            drop(tf);
+            assert!(sw.verify().is_err(), "tamper_embed={tamper_embed} must fail closed");
+        }
+
+        // 2. streamable_table_bytes_with_mode and streamable_table_budget_with_mode for Qwen27.
+        let dir = std::env::temp_dir().join(format!("vf-qwen27-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vocab = 248_320usize;
+        let hidden = 5120usize;
+        let emb_bytes = (vocab * hidden * 2) as u64;
+        let cfg = serde_json::json!({
+            "model_type": "qwen3_5",
+            "quantization": { "group_size": 64, "bits": 4, "mode": "affine",
+                              "language_model.model.embed_tokens": false },
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": hidden, "num_hidden_layers": 64,
+                "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "vocab_size": vocab,
+                "max_position_embeddings": 262144, "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": false, "intermediate_size": 17408,
+                "full_attention_interval": 4, "attn_output_gate": true,
+                "output_gate_type": "swish",
+                "rope_parameters": {
+                    "rope_theta": 10000000.0, "partial_rotary_factor": 0.25,
+                    "mrope_interleaved": true, "mrope_section": [11, 11, 10]
+                },
+                "layer_types": (0..64).map(|i| if (i + 1) % 4 == 0 { "full_attention" } else { "linear_attention" }).collect::<Vec<_>>()
+            }
+        });
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        let hdr = serde_json::to_vec(&serde_json::json!({
+            "language_model.model.embed_tokens.weight": {
+                "dtype": "BF16", "shape": [vocab, hidden], "data_offsets": [0, emb_bytes]
+            }
+        })).unwrap();
+        let mut f = fs::File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&hdr).unwrap();
+        f.set_len(8 + hdr.len() as u64 + emb_bytes).unwrap();
+        drop(f);
+
+        assert_eq!(streamable_table_bytes_with_mode(&dir, StreamMode::Auto), emb_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&dir, StreamMode::Always), emb_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&dir, StreamMode::Never), 0);
+        let gib = 1u64 << 30;
+        assert_eq!(streamable_table_budget_with_mode(&dir, StreamMode::Auto, 16 * gib, 12 * gib, 16 * gib), (emb_bytes, 32 << 20));
+        assert_eq!(streamable_table_budget_with_mode(&dir, StreamMode::Auto, 32 * gib, 24 * gib, 16 * gib), (emb_bytes, 64 << 20));
+
+        // 3. Unquantized HF checkpoint needing normalization (lm_head.weight instead of language_model.lm_head.weight) -> 0.
+        let mut hf_cfg = cfg.clone();
+        hf_cfg.as_object_mut().unwrap().remove("quantization");
+        fs::write(dir.join("config.json"), hf_cfg.to_string()).unwrap();
+        let hf_hdr = serde_json::to_vec(&serde_json::json!({
+            "language_model.model.embed_tokens.weight": {
+                "dtype": "BF16", "shape": [vocab, hidden], "data_offsets": [0, emb_bytes]
+            },
+            "lm_head.weight": {
+                "dtype": "BF16", "shape": [vocab, hidden], "data_offsets": [emb_bytes, emb_bytes * 2]
+            }
+        })).unwrap();
+        let mut hf_f = fs::File::create(dir.join("model.safetensors")).unwrap();
+        hf_f.write_all(&(hf_hdr.len() as u64).to_le_bytes()).unwrap();
+        hf_f.write_all(&hf_hdr).unwrap();
+        hf_f.set_len(8 + hf_hdr.len() as u64 + emb_bytes * 2).unwrap();
+        drop(hf_f);
+        assert_eq!(streamable_table_bytes_with_mode(&dir, StreamMode::Auto), 0);
+        assert_eq!(streamable_table_budget_with_mode(&dir, StreamMode::Auto, 16 * gib, 12 * gib, 16 * gib), (0, 0));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@
 #include "deepseek41_quant.hpp"
 #include "dsv41_packed_head.hpp"
 #include "device_verdicts.hpp"
+#include "glm_mmap_embed.hpp"
 #include "metal_kernel.hpp"
 #include "nax_verify_qmv.hpp"
 #include "oqh_fwht.hpp"
@@ -458,6 +459,19 @@ struct Weights {
     bool pair_exact_four = false;
     bool has_fast_hot_weights = false;
     uint64_t resident_ple_epoch = 0;
+    glm_mmap_embed::Source streamed_embed;
+    glm_mmap_embed::Source streamed_embed_standby;
+
+    bool has_streamed_embedding(std::string_view prefix) const {
+        return streamed_embed && streamed_embed.prefix == prefix;
+    }
+
+    int embedding_vocab(const std::string& prefix) const {
+        if (has_streamed_embedding(prefix)) {
+            return streamed_embed.vocab_size;
+        }
+        return get(prefix + ".weight").shape(0);
+    }
 
     std::optional<dsv41::packed_head::PackedHead> packed_head;
     std::string packed_head_key;
@@ -997,7 +1011,31 @@ public:
                              global_scale(prefix), sorted_indices);
     }
 
+    Array embedding(std::span<const uint32_t> ids, const std::string& prefix) const {
+        if (has_streamed_embedding(prefix)) {
+            return glm_mmap_embed::lookup(streamed_embed, ids, streamed_embed.vocab_size);
+        }
+        return embedding(Array(ids.data(), {static_cast<int>(ids.size())}, mx::uint32), prefix);
+    }
+
     Array embedding(const Array& ids, const std::string& prefix) const {
+        if (has_streamed_embedding(prefix)) {
+            auto flat = mx::reshape(ids, {-1});
+            if (flat.dtype() != mx::uint32) {
+                flat = mx::astype(flat, mx::uint32);
+            }
+            if (!flat.flags().row_contiguous) {
+                flat = mx::contiguous(flat);
+            }
+            mx::eval(flat);
+            auto out = glm_mmap_embed::lookup(
+                streamed_embed,
+                std::span<const uint32_t>(flat.data<uint32_t>(), flat.size()),
+                streamed_embed.vocab_size);
+            auto shape = ids.shape();
+            shape.push_back(streamed_embed.hidden_size);
+            return out.shape() == shape ? out : mx::reshape(out, shape);
+        }
         auto rows = mx::take(get(prefix + ".weight"), ids, 0);
         if (is_iq4_nl(prefix)) {
             return iq4_nl::dequantize_rows(rows);
