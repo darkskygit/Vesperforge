@@ -174,15 +174,95 @@ inline Array resident(const mx::Shape& shape, mx::Dtype dtype) {
     return Array(mx::allocator::malloc(elements * dtype.size()), shape, dtype);
 }
 
-inline void read_at(int fd, uint64_t offset, uint8_t* dst, size_t total) {
-    for (size_t n = 0; n < total;) {
-        const auto size = pread(fd, dst + n, total - n, off_t(offset + n));
-        if (size < 0) {
-            if (errno == EINTR) continue;
-            throw std::system_error(errno, std::generic_category(), "read GGUF tensor");
+struct AlignedReadScratch {
+    static constexpr size_t kPage = vf::PinnedFdReader::kPage;
+    static constexpr size_t kBounce = 4u << 20;
+    std::unique_ptr<uint8_t, decltype(&std::free)> buffer{nullptr, &std::free};
+
+    uint8_t* data() {
+        if (!buffer) {
+            void* raw = nullptr;
+            if (::posix_memalign(&raw, kPage, kBounce) != 0) throw std::bad_alloc();
+            buffer.reset(static_cast<uint8_t*>(raw));
         }
-        if (size == 0) throw std::runtime_error("truncated GGUF tensor");
-        n += size;
+        return buffer.get();
+    }
+};
+
+inline std::optional<uint64_t> regular_file_size(int fd) {
+    struct stat st {};
+    int rc;
+    do { rc = ::fstat(fd, &st); } while (rc < 0 && errno == EINTR);
+    if (rc == 0 && S_ISREG(st.st_mode)) return uint64_t(st.st_size);
+    return std::nullopt;
+}
+
+template <typename Pread>
+size_t read_some(Pread& pread, uint8_t* dst, size_t len, uint64_t offset) {
+    ssize_t got;
+    do { got = pread(dst, len, offset); } while (got < 0 && errno == EINTR);
+    if (got < 0) throw std::system_error(errno, std::generic_category(), "read GGUF tensor");
+    if (got == 0) throw std::runtime_error("truncated GGUF tensor");
+    return size_t(got);
+}
+
+template <typename Pread, typename FileSize>
+void read_bounce_aligned_loop(uint64_t offset, uint8_t* dst, size_t total, uint64_t file_size,
+                              AlignedReadScratch& scratch, Pread pread, FileSize current_size) {
+    constexpr auto mask = AlignedReadScratch::kPage - 1;
+    if (offset > file_size || total > file_size - offset) {
+        throw std::runtime_error("truncated GGUF tensor");
+    }
+    bool retry_page = false;
+    while (total) {
+        const auto aligned = offset & ~uint64_t(mask);
+        const size_t lead = offset - aligned;
+        const size_t limit = retry_page ? AlignedReadScratch::kPage : AlignedReadScratch::kBounce;
+        const size_t take = std::min(total, limit - lead);
+        const size_t len = std::min<uint64_t>((lead + take + mask) & ~mask, file_size - aligned);
+        auto* buffer = scratch.data();
+        const auto got = read_some(pread, buffer, len, aligned);
+        if (got <= lead) {
+            if (current_size().value_or(file_size) < offset + total) {
+                throw std::runtime_error("truncated GGUF tensor");
+            }
+            if (retry_page) throw std::system_error(EIO, std::generic_category(), "read GGUF tensor");
+            retry_page = true;
+            continue;
+        }
+        const size_t copied = std::min(take, got - lead);
+        std::memcpy(dst, buffer + lead, copied);
+        dst += copied;
+        offset += copied;
+        total -= copied;
+        retry_page = false;
+    }
+}
+
+inline void read_at(int fd, uint64_t offset, uint8_t* dst, size_t total,
+                    [[maybe_unused]] AlignedReadScratch* scratch = nullptr,
+                    [[maybe_unused]] std::optional<uint64_t> file_size = std::nullopt) {
+    const auto pread = [fd](uint8_t* buf, size_t len, uint64_t at) {
+        return ::pread(fd, buf, len, off_t(at));
+    };
+#ifdef __APPLE__
+    if (total && !file_size && !scratch) file_size = regular_file_size(fd);
+#endif
+    for (; total;) {
+        const size_t chunk = std::min(total, vf::PinnedFdReader::kMaxDirectPread);
+#ifdef __APPLE__
+        if (file_size && !vf::PinnedFdReader::is_aligned_direct_io(
+                reinterpret_cast<uintptr_t>(dst), chunk, offset, *file_size)) {
+            AlignedReadScratch local;
+            read_bounce_aligned_loop(offset, dst, total, *file_size, scratch ? *scratch : local,
+                                     pread, [fd] { return regular_file_size(fd); });
+            return;
+        }
+#endif
+        const auto got = read_some(pread, dst, chunk, offset);
+        dst += got;
+        offset += got;
+        total -= got;
     }
 }
 
@@ -289,6 +369,8 @@ inline void split_mxfp4(const std::vector<uint8_t>& blocks, Array& weight, Array
 
 inline Packed repack(int fd, uint64_t offset, const mx::Shape& input, mx::Shape output,
                      Encoding encoding, bool output_head, Transform transform = {}) {
+    AlignedReadScratch scratch;
+    const auto file_size = regular_file_size(fd);
     const auto format = layout(encoding);
     const int columns = input.back();
     const bool mxfp4 = encoding == Encoding::mxfp4;
@@ -321,7 +403,7 @@ inline Packed repack(int fd, uint64_t offset, const mx::Shape& input, mx::Shape 
         for (size_t first = 0; first < rows;) {
             const size_t count = std::min(chunk_rows, rows - first);
             read_at(fd, offset + (first + size_t(transform.first_row)) * row_bytes,
-                    dst + first * row_bytes, count * row_bytes);
+                    dst + first * row_bytes, count * row_bytes, &scratch, file_size);
             first += count;
         }
         return packed;
@@ -390,7 +472,8 @@ inline Packed repack(int fd, uint64_t offset, const mx::Shape& input, mx::Shape 
         const int count = int(std::min(chunk_rows, remaining));
         const size_t source = expert_slice ? first / output[1] * input[1] + row_in_expert : first;
         slab.resize(count * row_bytes);
-        read_at(fd, offset + (source + transform.first_row) * row_bytes, slab);
+        read_at(fd, offset + (source + transform.first_row) * row_bytes,
+                slab.data(), slab.size(), &scratch, file_size);
         if (mxfp4) {
             auto weight = resident({count, columns / 8}, mx::uint32);
             auto scales = resident({count, columns / 32}, mx::uint8);
@@ -882,22 +965,33 @@ class CacheLoad {
     std::unordered_set<std::string> iq4_nl;
     decltype(tensors)::const_iterator next;
 
-public:
-    explicit CacheLoad(const char* path, bool skip_ple = false, bool skip_embed = false) {
+    static std::shared_ptr<vf::PinnedFdReader> open_reader(int fd, const char* path) {
+        if (fd >= 0) return std::make_shared<vf::PinnedFdReader>(fd, path);
         const int cache_fd = ::open(path, O_RDONLY);
         if (cache_fd < 0) {
             const int err = errno;
             throw std::system_error(err, std::generic_category(),
                                     std::string("failed to open GGUF weight cache: ") + path);
         }
-        std::shared_ptr<vf::PinnedFdReader> reader;
         try {
-            reader = std::make_shared<vf::PinnedFdReader>(cache_fd, path);
+            auto reader = std::make_shared<vf::PinnedFdReader>(cache_fd, path);
+            ::close(cache_fd);
+            return reader;
         } catch (...) {
             ::close(cache_fd);
             throw;
         }
-        ::close(cache_fd);
+    }
+
+public:
+    bool skipped_head = false;
+
+    explicit CacheLoad(const char* path, bool skip_ple = false, bool skip_embed = false)
+        : CacheLoad(-1, path, skip_ple, skip_embed) {}
+
+    explicit CacheLoad(int fd, const char* path, bool skip_ple = false, bool skip_embed = false,
+                       const char* skip_head_key = nullptr) {
+        auto reader = open_reader(fd, path);
         auto [source, metadata] = mx::load_safetensors(std::move(reader), mx::Device::cpu);
         tensors = std::move(source);
         const auto specs = metadata.find("vesperforge_affine");
@@ -964,6 +1058,17 @@ public:
                 overrides.erase(base);
                 modes.erase(base);
                 iq4_nl.erase(base);
+            }
+        }
+        if (skip_head_key) {
+            const std::string base(skip_head_key);
+            auto weight = tensors.find(base + ".weight");
+            if (weight != tensors.end() && weight->second.ndim() == 2 &&
+                weight->second.dtype() == mx::bfloat16 && !overrides.contains(base) &&
+                !modes.contains(base) && !iq4_nl.contains(base) &&
+                !tensors.contains(base + ".scales") && !tensors.contains(base + ".biases")) {
+                tensors.erase(weight);
+                skipped_head = true;
             }
         }
         next = tensors.cbegin();

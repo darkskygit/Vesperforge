@@ -1441,7 +1441,33 @@ struct GgufTestMemory {
 
 #[cfg(test)]
 thread_local! {
+    // The small GGUF readout fixture exercises weight loading at a reduced vocabulary.
+    static GGUF_TEST_SMALL_VOCAB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GGUF_TEST_MEMORY: std::cell::Cell<Option<GgufTestMemory>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GgufTestCacheEvent { WarmReplace, ColdReplace, NoSavedFd, MissingNorm }
+
+#[cfg(test)]
+thread_local! {
+    static GGUF_TEST_CACHE_EVENT: std::cell::Cell<Option<GgufTestCacheEvent>> = const { std::cell::Cell::new(None) };
+    static GGUF_TEST_REPLACEMENT_INODE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn gguf_test_cache_event(path: &Path, event: GgufTestCacheEvent) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if GGUF_TEST_CACHE_EVENT.get() != Some(event) { return false; }
+    GGUF_TEST_CACHE_EVENT.set(None);
+    if event != GgufTestCacheEvent::NoSavedFd {
+        let replacement = path.with_extension("replacement");
+        fs::copy(path, &replacement).unwrap();
+        fs::rename(replacement, path).unwrap();
+        GGUF_TEST_REPLACEMENT_INODE.set(fs::metadata(path).unwrap().ino());
+    }
+    true
 }
 
 impl TextModel {
@@ -3461,41 +3487,77 @@ impl TextModel {
         let stream_cache = full_cache.as_ref().map(|path| path.with_extension(
             if stream_embed { "stream-v2.safetensors" } else { "stream.safetensors" },
         ));
-        let mut hit_cache: Option<PathBuf> = None;
+        let head_key = if checkpoint.is_glm() { "lm_head" } else { "language_model.lm_head" };
+        let direct_head = checkpoint.untied_bf16_output_head()
+            .filter(|_| check_model && packed_head_env_enabled());
+        let mut direct_head_attempted = false;
+        let mut cache_generation_changed = false;
+        let mut hit_cache = None;
         if let Some(full_cache) = full_cache.as_deref() {
             let streamed = stream_cache.as_deref().filter(|_| stream_at_load);
-            for path in std::iter::once(full_cache).chain(streamed) {
-                if path.is_file() {
-                    yield_load_step().await;
-                    match gguf::load_cache_steps(model, path, stream_ple, stream_embed).await {
-                        Ok(()) => {
-                            hit_cache = Some(path.to_path_buf());
-                        }
-                        Err(gguf::CacheLoadError::Corrupt) => {
-                            #[cfg(not(test))]
-                            if !quant_convert::is_quiet() {
-                                eprintln!(
-                                    "vesperforge: note: ignoring corrupt GGUF quant cache {}, rebuilding from checkpoint",
-                                    path.display()
-                                );
-                            }
-                            let _ = fs::remove_file(path);
-                        }
-                        Err(gguf::CacheLoadError::Fatal(err)) => {
-                            return Err(err);
-                        }
+            for path in std::iter::once(full_cache).chain(streamed).filter(|path| path.is_file()) {
+                yield_load_step().await;
+                let pin = match PinnedShard::open(path) {
+                    Ok(pin) => pin,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        cache_generation_changed = true;
+                        continue;
                     }
-                    yield_load_step().await;
-                    if hit_cache.is_some() {
+                    Err(err) => return Err(TextError::other(format!(
+                        "failed to open GGUF weight cache {}: {err}", path.display(),
+                    ))),
+                };
+                let result = gguf::load_cache_steps(
+                    model, path, &pin, stream_ple, stream_embed, direct_head.map(|_| head_key),
+                ).await.and_then(|skipped_head| {
+                    if skipped_head {
+                        self.load_gguf_cached_head(head_key, &pin, path)
+                            .map_err(gguf::CacheLoadError::Fatal)?;
+                    }
+                    Ok(skipped_head)
+                });
+                yield_load_step().await;
+                #[cfg(test)]
+                gguf_test_cache_event(path, GgufTestCacheEvent::WarmReplace);
+                let verified = pin.verify();
+                if gguf_cache_replaced(path, &pin)? {
+                    unsafe { vf_text_model_clear_weights(model) };
+                    cache_generation_changed = true;
+                    continue;
+                }
+                verified.map_err(|err| file_error(path, err))?;
+                match result {
+                    Ok(skipped_head) => {
+                        direct_head_attempted = skipped_head;
+                        hit_cache = Some((path.to_path_buf(), pin));
                         break;
                     }
+                    Err(gguf::CacheLoadError::Corrupt) => {
+                        #[cfg(not(test))]
+                        if !quant_convert::is_quiet() {
+                            eprintln!(
+                                "vesperforge: note: ignoring corrupt GGUF quant cache {}, rebuilding from checkpoint",
+                                path.display()
+                            );
+                        }
+                        cache_generation_changed |= remove_corrupt_gguf_cache(full_cache, path, &pin)?;
+                    }
+                    Err(gguf::CacheLoadError::Fatal(err)) => return Err(err),
                 }
             }
         }
         if hit_cache.is_none() {
+            let uncached_head = direct_head.filter(|_| dir.is_none() || cache_generation_changed);
             checkpoint
-                .load_weight_steps(model, self.mtp, stream_ple, stream_embed)
+                .load_weight_steps(model, self.mtp, stream_ple, stream_embed, uncached_head.is_some())
                 .await?;
+            if let Some((shard, tensor, rows, cols)) = uncached_head {
+                direct_head_attempted = true;
+                if !self.pack_head_range(head_key, &shard.pin, Path::new("GGUF output.weight"),
+                                         tensor.offset, rows, cols)? {
+                    checkpoint.load_output_head_tensor(model, self.mtp)?;
+                }
+            }
         }
         self.loaded_weight_bytes = total_weight_bytes;
         if let Some((engine, _)) = ple_standby {
@@ -3519,10 +3581,26 @@ impl TextModel {
         self.resident_tables_evicted
             .store(!self.has_standby_tables, Ordering::Release);
         let mut loaded = hit_cache.is_some();
-        if check_model {
+        #[cfg(test)]
+        let validate_model = check_model && !GGUF_TEST_SMALL_VOCAB.get();
+        #[cfg(not(test))]
+        let validate_model = check_model;
+        if validate_model {
             self.apply_flash_draft_head_policy();
             if let Err(err) = native_call(|err, cap| unsafe { vf_text_model_check_gguf(model, err, cap) }) {
-                if let Some(bad_cache) = hit_cache.take() {
+                if let Some((bad_cache, pin)) = hit_cache.take() {
+                    #[cfg(test)]
+                    if GGUF_TEST_CACHE_EVENT.get() == Some(GgufTestCacheEvent::MissingNorm) {
+                        GGUF_TEST_CACHE_EVENT.set(None);
+                        assert!(err.to_string().contains("hc_norm.weight"), "{err}");
+                        let mut packed = false;
+                        assert!(self.visit_weight_layout(|name, encoding, _, _, _, _| {
+                            if name == "language_model.lm_head.weight" {
+                                packed = encoding == "PACKED_BF16";
+                            }
+                        }));
+                        assert!(packed, "the corrupt full cache must reach validation with a packed head");
+                    }
                     #[cfg(not(test))]
                     if !quant_convert::is_quiet() {
                         eprintln!(
@@ -3531,10 +3609,14 @@ impl TextModel {
                         );
                     }
                     unsafe { vf_text_model_clear_weights(model) };
-                    let _ = fs::remove_file(&bad_cache);
+                    cache_generation_changed |= remove_corrupt_gguf_cache(
+                        full_cache.as_deref().expect("cache hit has a cache key"), &bad_cache, &pin,
+                    )?;
+                    drop(pin);
+                    direct_head_attempted = false;
                     loaded = false;
                     checkpoint
-                        .load_weight_steps(model, self.mtp, stream_ple, stream_embed)
+                        .load_weight_steps(model, self.mtp, stream_ple, stream_embed, false)
                         .await?;
                     if let Some(table) = self.text_embedding.as_deref() {
                         self.set_text_embed_source(embed_prefix, table, stream_embed)?;
@@ -3547,27 +3629,55 @@ impl TextModel {
             }
         }
         let source = Arc::new(source);
-        if !loaded
+        if !loaded && !cache_generation_changed
             && let (Some(dir), Some(full_cache), Some(stream_cache)) = (dir, full_cache, stream_cache)
             && checkpoint.cache_path_steps(dir, self.mtp).await? == full_cache
         {
             // A shard written after its header was read must not reach the persistent cache.
             let path = if stream_at_load { &stream_cache } else { &full_cache };
             let source_check = source.clone();
-            gguf::save_cache_steps(model, path, move || verify_unchanged(&source_check)).await?;
-            if !stream_at_load {
-                let _ = fs::remove_file(&stream_cache);
-                let _ = fs::remove_file(full_cache.with_extension("stream-v2.safetensors"));
+            let saved = gguf::save_cache_steps(model, path, &full_cache, move || verify_unchanged(&source_check)).await?;
+            #[cfg(test)]
+            let saved = saved.filter(|_| !gguf_test_cache_event(path, GgufTestCacheEvent::NoSavedFd));
+            if direct_head.is_some()
+                && let Some(file) = saved
+                && let Ok(pin) = PinnedShard::new(file)
+                && let Ok(header) = StHeader::read(&pin.file)
+                && header.entries.get(&format!("{head_key}.weight"))
+                    .and_then(|entry| entry.get("dtype")).and_then(|dtype| dtype.as_str()) == Some("BF16")
+            {
+                let name = cstring(format!("{head_key}.weight").as_bytes())?;
+                if unsafe { vf_text_model_erase_weight(model, name.as_ptr()) } {
+                    mlx_synchronize_and_clear_cache();
+                    let result = self.load_gguf_cached_head(head_key, &pin, path);
+                    #[cfg(test)]
+                    gguf_test_cache_event(path, GgufTestCacheEvent::ColdReplace);
+                    if gguf_cache_replaced(path, &pin)? {
+                        unsafe { vf_text_model_erase_weight(model, name.as_ptr()) };
+                        checkpoint.load_output_head_tensor(model, self.mtp)?;
+                    } else {
+                        result?;
+                        direct_head_attempted = true;
+                    }
+                }
             }
         }
         verify_unchanged(&source)?;
-        if check_model {
+        if check_model && !direct_head_attempted {
             self.prepare_gguf_head(checkpoint)?;
         }
         let actual_resident = unsafe { vf_text_model_weight_bytes(model) };
         self.loaded_weight_bytes = actual_resident.saturating_add(self.streamed_table_bytes);
         self.source = Some(source);
         Ok(self)
+    }
+
+    fn load_gguf_cached_head(&self, key: &str, pin: &PinnedShard, path: &Path) -> Result<(), TextError> {
+        let name = format!("{key}.weight");
+        if !self.try_load_packed_head_from_fd(key, pin, path, &name)? {
+            TextShardLoad::open(pin, path)?.step(self, &[name])?;
+        }
+        pin.verify().map_err(|err| file_error(path, err))
     }
 
     fn prepare_gguf_head(&self, checkpoint: &gguf::Checkpoint) -> Result<(), TextError> {
@@ -3957,12 +4067,7 @@ impl TextModel {
         shards: &mut [(PathBuf, Vec<String>)],
         pinned: impl Fn(&Path) -> std::io::Result<PinnedShard>,
     ) -> Result<bool, TextError> {
-        // VESPERFORGE_PACKED_HEAD=0 keeps generic heads dense.
-        // VESPERFORGE_DSV41_PACKED_HEAD=0 disables both packed-head routes.
-        if tie_word_embeddings
-            || env::var_os("VESPERFORGE_PACKED_HEAD").is_some_and(|v| v == "0")
-            || env::var_os("VESPERFORGE_DSV41_PACKED_HEAD").is_some_and(|v| v == "0")
-        {
+        if tie_word_embeddings || !packed_head_env_enabled() {
             return Ok(false);
         }
         let mut candidate = None;
@@ -4019,9 +4124,7 @@ impl TextModel {
         let [rows, cols] = entry.shape.as_slice() else { return Ok(false); };
         let (Ok(rows), Ok(cols)) = (i32::try_from(*rows), i32::try_from(*cols)) else { return Ok(false); };
         let elements = rows as u64 * cols as u64;
-        if entry.dtype != "BF16" || rows < 32 || rows % 32 != 0 || cols < 128 || cols % 128 != 0
-            || cols > u16::MAX as i32 || elements > u32::MAX as u64
-        {
+        if entry.dtype != "BF16" || !packed_head_geometry(rows, cols) {
             return Ok(false);
         }
         let Ok(range) = header.range(&entry, elements as usize * 2) else { return Ok(false); };
@@ -4036,18 +4139,25 @@ impl TextModel {
                 }
             }
         }
+        self.pack_head_range(key, shard, path, range.start as u64, rows, cols)
+    }
+
+    fn pack_head_range(
+        &self, key: &str, shard: &PinnedShard, path: &Path, offset: u64, rows: i32, cols: i32,
+    ) -> Result<bool, TextError> {
+        shard.verify().map_err(|err| file_error(path, err))?;
         let key = cstring(key.as_bytes())?;
         let label = cstring(path.as_os_str().as_bytes())?;
         let mut packed = false;
         native_call(|err, cap| unsafe {
             vf_text_load_packed_head(
-                self.native.as_ptr(), key.as_ptr(), shard.file.as_raw_fd(), range.start as u64,
+                self.native.as_ptr(), key.as_ptr(), shard.file.as_raw_fd(), offset,
                 rows, cols, label.as_ptr(), &mut packed, err, cap,
             )
         })?;
         shard.verify().map_err(|err| file_error(path, err))?;
         if packed {
-            record_loaded_bytes(range.len() as u64);
+            record_loaded_bytes(rows as u64 * cols as u64 * 2);
         }
         Ok(packed)
     }
@@ -9097,6 +9207,35 @@ fn single_shard_names<'a>(names: impl Iterator<Item = &'a String>, accepts: &dyn
     names.filter(|name| accepts(name) && *name != "language_model.lm_head").cloned().collect()
 }
 
+fn remove_corrupt_gguf_cache(full_cache: &Path, path: &Path, pin: &PinnedShard) -> Result<bool, TextError> {
+    let _lock = gguf::lock_cache_key(full_cache).map_err(|err| file_error(full_cache, err))?;
+    let replaced = gguf_cache_replaced(path, pin)?;
+    if !replaced {
+        let _ = fs::remove_file(path);
+    }
+    Ok(replaced)
+}
+
+fn gguf_cache_replaced(path: &Path, pin: &PinnedShard) -> Result<bool, TextError> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.dev() != pin.identity.dev || meta.ino() != pin.identity.ino),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(file_error(path, err)),
+    }
+}
+
+fn packed_head_env_enabled() -> bool {
+    // The generic control keeps text heads dense. The DeepSeek control disables both routes.
+    env::var_os("VESPERFORGE_PACKED_HEAD").is_none_or(|v| v != "0")
+        && env::var_os("VESPERFORGE_DSV41_PACKED_HEAD").is_none_or(|v| v != "0")
+}
+
+pub(crate) fn packed_head_geometry(rows: i32, cols: i32) -> bool {
+    rows >= 32 && rows % 32 == 0 && cols >= 128 && cols % 128 == 0
+        && cols <= u16::MAX as i32 && rows as u64 * cols as u64 <= u32::MAX as u64
+}
+
 fn is_head_companion(suffix: &str) -> bool {
     matches!(suffix, ".scales" | ".biases" | ".fast.weight" | ".tq_words" | ".oqh_signs")
 }
@@ -10716,6 +10855,7 @@ unsafe extern "C" {
         error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_shard_load_free(handle: *mut c_void);
+    fn vf_text_model_erase_weight(model: *mut c_void, name: *const c_char) -> bool;
     fn vf_text_model_clear_weights(model: *mut c_void);
     fn vf_text_model_check(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_model_check_gguf(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
@@ -16374,6 +16514,46 @@ mod tests {
             eprint!("{stderr}");
             return;
         }
+        gguf_streaming_fixture(None);
+    }
+
+    #[test]
+    fn gguf_warm_cache_and_cold_nocache_pack_head_from_fd_0ulp() {
+        gguf_head_child("text::tests::gguf_warm_cache_and_cold_nocache_pack_head_from_fd_0ulp",
+                        &["packed"]);
+    }
+
+    #[test]
+    fn gguf_tied_and_quantized_and_env_disabled_fallbacks() {
+        gguf_head_child("text::tests::gguf_tied_and_quantized_and_env_disabled_fallbacks",
+                        &["tied", "quantized", "generic_disabled", "dsv41_disabled", "refused"]);
+    }
+
+    #[test]
+    fn gguf_invalid_full_cache_heals_and_reuses_stream_cache_with_bf16_head() {
+        gguf_head_child("text::tests::gguf_invalid_full_cache_heals_and_reuses_stream_cache_with_bf16_head",
+                        &["heal"]);
+    }
+
+    fn gguf_head_child(test: &str, cases: &[&str]) {
+        const CHILD: &str = "VESPERFORGE_TEST_GGUF_HEAD";
+        if let Ok(case) = env::var(CHILD) {
+            assert!(cases.contains(&case.as_str()));
+            gguf_streaming_fixture(Some(&case));
+            return;
+        }
+        for case in cases {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, case)
+                .env("VESPERFORGE_PACKED_HEAD", if *case == "generic_disabled" { "0" } else { "1" })
+                .env("VESPERFORGE_DSV41_PACKED_HEAD", if *case == "dsv41_disabled" { "0" } else { "1" })
+                .output().unwrap();
+            assert_child_passed(&output, case);
+        }
+    }
+
+    fn gguf_streaming_fixture(head_case: Option<&str>) {
         use crate::bench_memory::Memory;
         let ample_memory = GgufTestMemory {
             host: 16 << 30,
@@ -16404,16 +16584,17 @@ mod tests {
         fs::create_dir_all(&cache_dir).unwrap();
 
         // Build a valid qwen4exp GGUF with a 45 MiB IQ4_NL PLE table and a 3 MiB backbone.
-        const VOCAB: usize = 256;
+        let heal = head_case == Some("heal");
+        let vocab = if heal { 248_320 } else { 256 };
         const HIDDEN: usize = 2048;
         const HC_STREAMS: usize = 4;
         const HC_WIDTH: usize = HIDDEN * HC_STREAMS;
-        const HC_LOWRANK: usize = 64;
+        let hc_lowrank = if heal { 256 } else { 64 };
         const PLE_WIDTH: usize = 128;
         const PLE_ROWS: usize = 655_360;
         const PLE_BYTES: u64 = (PLE_ROWS as u64) * ((PLE_WIDTH as u64) / 32) * 18;
 
-        let mut embd_q4 = vec![0u8; VOCAB * (HIDDEN / 32) * 18];
+        let mut embd_q4 = vec![0u8; vocab * (HIDDEN / 32) * 18];
         for (block_idx, block) in embd_q4.chunks_exact_mut(18).enumerate() {
             block[0..2].copy_from_slice(&0x2c00u16.to_le_bytes());
             for (j, byte) in block[2..].iter_mut().enumerate() {
@@ -16428,15 +16609,15 @@ mod tests {
             slot.copy_from_slice(&bits.to_le_bytes());
         }
         let bf16_table: [u16; 8] = [0x3c00, 0xbc00, 0x3c80, 0xbc80, 0x3d00, 0xbd00, 0x3b80, 0xbb80];
-        let mut hc_down = vec![0u8; HC_LOWRANK * HC_WIDTH * 2];
+        let mut hc_down = vec![0u8; hc_lowrank * HC_WIDTH * 2];
         for (i, slot) in hc_down.chunks_exact_mut(2).enumerate() {
             slot.copy_from_slice(&bf16_table[(i * 3 + 1) % bf16_table.len()].to_le_bytes());
         }
-        let mut hc_up = vec![0u8; HC_WIDTH * HC_LOWRANK * 2];
+        let mut hc_up = vec![0u8; HC_WIDTH * hc_lowrank * 2];
         for (i, slot) in hc_up.chunks_exact_mut(2).enumerate() {
             slot.copy_from_slice(&bf16_table[(i * 5 + 2) % bf16_table.len()].to_le_bytes());
         }
-        let mut out_q6k = vec![0u8; VOCAB * (HIDDEN / 256) * 210];
+        let mut out_q6k = vec![0u8; if heal { 0 } else { vocab * (HIDDEN / 256) * 210 }];
         for (block_idx, block) in out_q6k.chunks_exact_mut(210).enumerate() {
             for (j, b) in block[0..128].iter_mut().enumerate() {
                 *b = (((block_idx * 7 + j * 11) & 0xff) as u8) ^ 0x5a;
@@ -16450,7 +16631,26 @@ mod tests {
             }
             block[208..210].copy_from_slice(&0x2800u16.to_le_bytes());
         }
-        let mut ple_iq4 = vec![0u8; PLE_BYTES as usize];
+        let bf16_head: Vec<_> = if head_case.is_some() {
+            (0..vocab * HIDDEN).flat_map(|i| {
+                let bits = if head_case == Some("refused") {
+                    0
+                } else {
+                    let row = i / HIDDEN;
+                    let exponent = if head_case == Some("tied") { (row % 8) as u16 * 128 } else { 0 };
+                    0x3d00 + exponent + ((i * 13 + row) % 127) as u16
+                };
+                bits.to_le_bytes()
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let output_head = match head_case {
+            Some("tied") => None,
+            None | Some("quantized") => Some((14, out_q6k.as_slice())),
+            _ => Some((30, bf16_head.as_slice())),
+        };
+        let mut ple_iq4 = vec![0u8; if head_case.is_none() { PLE_BYTES as usize } else { 0 }];
         for (block_idx, block) in ple_iq4.chunks_exact_mut(18).enumerate() {
             block[0..2].copy_from_slice(&0x2c00u16.to_le_bytes());
             block[2] = (block_idx & 0xff) as u8;
@@ -16485,13 +16685,18 @@ mod tests {
                 }
             };
 
+            let table_dims = [HIDDEN as u64, vocab as u64];
+            let down_dims = [HC_WIDTH as u64, hc_lowrank as u64];
+            let up_dims = [hc_lowrank as u64, HC_WIDTH as u64];
             let mut tensors: Vec<(&str, &[u64], u32, &[u8])> = vec![
-                ("token_embd.weight", &[HIDDEN as u64, VOCAB as u64], encoding, embedding),
+                ("token_embd.weight", &table_dims, encoding, embedding),
                 ("output_hc_norm.weight", &[HC_WIDTH as u64], 30, &hc_norm),
-                ("output_hc_down.weight", &[HC_WIDTH as u64, HC_LOWRANK as u64], 30, &hc_down),
-                ("output_hc_up.weight", &[HC_LOWRANK as u64, HC_WIDTH as u64], 30, &hc_up),
-                ("output.weight", &[HIDDEN as u64, VOCAB as u64], 14, &out_q6k),
+                ("output_hc_down.weight", &down_dims, 30, &hc_down),
+                ("output_hc_up.weight", &up_dims, 30, &hc_up),
             ];
+            if let Some((encoding, head)) = output_head {
+                tensors.push(("output.weight", &table_dims, encoding, head));
+            }
             if include_ple {
                 tensors.push(("per_layer_token_embd.weight", &[PLE_WIDTH as u64, PLE_ROWS as u64], 20, &ple_iq4));
             }
@@ -16550,7 +16755,11 @@ mod tests {
             }
             fs::write(path, bytes).unwrap();
         };
-        write_checkpoint(&gguf_path, 2, &embd_q4, true, None);
+        if head_case == Some("tied") {
+            write_checkpoint(&gguf_path, 30, &bf16_head, false, None);
+        } else {
+            write_checkpoint(&gguf_path, 2, &embd_q4, head_case.is_none(), None);
+        }
 
         let make_shell = |stream_mode: StreamMode| -> TextModel {
             let mut native = std::ptr::null_mut();
@@ -16572,11 +16781,18 @@ mod tests {
                 )
             })
             .unwrap();
+            if heal {
+                native_call(|err, cap| unsafe {
+                    vf_flash_geometry_config(
+                        native, 2048, 256, 16, 2, 16, 32, 256, 512, 512, 128, err, cap,
+                    )
+                }).unwrap();
+            }
             unsafe { vf_text_model_set_max_context(native, 1024) };
             TextModel {
                 native: NonNull::new(native).unwrap(),
                 routing: KernelRouting::from_env(),
-                vocab_size: VOCAB,
+                vocab_size: vocab,
                 max_context: 1024,
                 spatial_merge_size: 2,
                 kind: ModelKind::Qwen4Moe35B,
@@ -16616,7 +16832,7 @@ mod tests {
             .unwrap();
             let tokens = [1u32, 7, 42, 129];
             let positions = [0i32, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3];
-            let mut logits = vec![0.0f32; VOCAB];
+            let mut logits = vec![0.0f32; vocab];
             let mut next_token = u32::MAX;
             let rc = native_call(|err, cap| unsafe {
                 vf_text_forward_p(
@@ -16627,7 +16843,7 @@ mod tests {
                     std::ptr::null(),
                     0,
                     logits.as_mut_ptr(),
-                    VOCAB,
+                    vocab,
                     &mut next_token,
                     Plan::EXACT.bits(),
                     0,
@@ -16641,7 +16857,9 @@ mod tests {
             assert!(logits.iter().all(|v| v.is_finite()));
             let min = logits.iter().copied().fold(f32::INFINITY, f32::min);
             let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            assert!(max > min, "backbone logits must be non-trivial");
+            if head_case != Some("refused") {
+                assert!(max > min, "backbone logits must be non-trivial");
+            }
             (next_token, logits.into_iter().map(f32::to_bits).collect())
         };
 
@@ -16671,7 +16889,156 @@ mod tests {
         };
 
         let cp = gguf::Checkpoint::open(&gguf_path).unwrap();
-        let embed_bytes = (VOCAB * HIDDEN / 32 * 20) as u64;
+        if heal {
+            use std::io::Write as _;
+            use std::os::unix::fs::MetadataExt as _;
+            let full = cp.cache_path(&cache_dir, false).unwrap();
+            let stream = full.with_extension("stream-v2.safetensors");
+            let down_at = bf16_head.len();
+            let up_at = down_at + hc_down.len();
+            let header = serde_json::json!({
+                "__metadata__": { "vesperforge_affine": "" },
+                "language_model.lm_head.weight": {
+                    "dtype": "BF16", "shape": [vocab, HIDDEN], "data_offsets": [0, down_at],
+                },
+                "language_model.model.hyper_connection_mixer.input_mix_weight_down.weight": {
+                    "dtype": "BF16", "shape": [hc_lowrank, HC_WIDTH], "data_offsets": [down_at, up_at],
+                },
+                "language_model.model.hyper_connection_mixer.input_mix_weight_up.weight": {
+                    "dtype": "BF16", "shape": [HC_WIDTH, hc_lowrank],
+                    "data_offsets": [up_at, up_at + hc_up.len()],
+                },
+            });
+            let mut header = serde_json::to_vec(&header).unwrap();
+            header.resize(header.len().next_multiple_of(8), b' ');
+            let mut bad = fs::File::create(&full).unwrap();
+            bad.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            bad.write_all(&header).unwrap();
+            bad.write_all(&bf16_head).unwrap();
+            bad.write_all(&hc_down).unwrap();
+            bad.write_all(&hc_up).unwrap();
+            drop(bad);
+            drop(bf16_head);
+            drop(embd_q4);
+
+            let load = || {
+                let source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
+                make_shell(StreamMode::Always)
+                    .finish_gguf_with_check(source, &cp, Some(&cache_dir), true).unwrap()
+            };
+            assert!(!GGUF_TEST_SMALL_VOCAB.get());
+            assert!(!stream.exists());
+            GGUF_TEST_CACHE_EVENT.set(Some(GgufTestCacheEvent::MissingNorm));
+            let healed = load();
+            assert!(GGUF_TEST_CACHE_EVENT.get().is_none());
+            assert!(!full.exists(), "the rejected full cache must be removed");
+            assert!(healed.text_embedding.is_some() && healed.streamed_table_bytes > 0);
+            let inode = fs::metadata(&stream).unwrap().ino();
+            let logits = eval_backbone_logits(&healed);
+            drop(healed);
+
+            let warm = load();
+            assert_eq!(fs::metadata(&stream).unwrap().ino(), inode);
+            assert_eq!(eval_backbone_logits(&warm), logits);
+            assert!(!full.exists());
+            return;
+        }
+        if let Some(case) = head_case {
+            GGUF_TEST_SMALL_VOCAB.set(true);
+            let load = |cache, check_model| {
+                let source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
+                make_shell(StreamMode::Never)
+                    .finish_gguf_with_check(source, &cp, cache, check_model).unwrap()
+            };
+            let layout = |model: &TextModel| {
+                let mut head = None;
+                assert!(model.visit_weight_layout(|name, encoding, _, bytes, _, _| {
+                    if name == "language_model.lm_head.weight" {
+                        assert!(head.replace((encoding.to_owned(), bytes)).is_none());
+                    }
+                }));
+                head.unwrap()
+            };
+            let baseline = load(None, false);
+            let expected = eval_backbone_logits(&baseline);
+            let baseline_layout = layout(&baseline);
+            let cache = cp.cache_path(&cache_dir, false).unwrap();
+            assert!(!cache.exists());
+            let mut resident = None;
+            let mut inode = None;
+            for dir in [None, Some(cache_dir.as_path()), Some(cache_dir.as_path())] {
+                use std::os::unix::fs::MetadataExt;
+                let model = load(dir, true);
+                let head = layout(&model);
+                if case == "packed" {
+                    assert_eq!(baseline_layout.0, "BF16");
+                    assert_eq!(head.0, "PACKED_BF16");
+                    assert!(head.1 < baseline_layout.1);
+                } else {
+                    assert_eq!(head, baseline_layout, "{case}");
+                }
+                assert_eq!(eval_backbone_logits(&model), expected, "{case}");
+                if let Some(previous) = resident.filter(|_| case != "tied") {
+                    assert_eq!(model.loaded_weight_bytes, previous, "{case}");
+                }
+                resident = Some(model.loaded_weight_bytes);
+                if dir.is_some() {
+                    assert_eq!(cache_header(&cache)["language_model.lm_head.weight"]["dtype"],
+                               if case == "quantized" { "U32" } else { "BF16" });
+                    let current = fs::metadata(&cache).unwrap().ino();
+                    if let Some(previous) = inode { assert_eq!(current, previous); }
+                    inode = Some(current);
+                } else {
+                    assert!(!cache.exists());
+                }
+            }
+            if case == "packed" {
+                use std::os::unix::fs::MetadataExt;
+                let unchecked = load(Some(&cache_dir), false);
+                assert_eq!(layout(&unchecked), baseline_layout);
+                assert_eq!(eval_backbone_logits(&unchecked), expected);
+
+                for event in [GgufTestCacheEvent::WarmReplace, GgufTestCacheEvent::ColdReplace,
+                              GgufTestCacheEvent::NoSavedFd] {
+                    if event != GgufTestCacheEvent::WarmReplace {
+                        fs::remove_file(&cache).unwrap();
+                    }
+                    GGUF_TEST_CACHE_EVENT.set(Some(event));
+                    let model = load(Some(&cache_dir), true);
+                    assert!(GGUF_TEST_CACHE_EVENT.get().is_none());
+                    assert_eq!(layout(&model).0, "PACKED_BF16");
+                    assert_eq!(eval_backbone_logits(&model), expected);
+                    if event != GgufTestCacheEvent::NoSavedFd {
+                        assert_eq!(fs::metadata(&cache).unwrap().ino(), GGUF_TEST_REPLACEMENT_INODE.get());
+                    }
+                }
+
+                // A bias entry prevents the cache loader from skipping the head. Its dense
+                // head remains eligible for the ordinary in-memory pack.
+                let bytes = fs::read(&cache).unwrap();
+                let start = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+                let mut header = cache_header(&cache);
+                let payload = &bytes[start..];
+                header["language_model.lm_head.biases"] = serde_json::json!({
+                    "dtype": "BF16", "shape": [1], "data_offsets": [payload.len(), payload.len() + 2],
+                });
+                let mut payload = payload.to_vec();
+                payload.extend([0; 2]);
+                write_head_test_shard(&cache, header, &payload);
+                let model = load(Some(&cache_dir), true);
+                assert_eq!(layout(&model).0, "PACKED_BF16");
+                assert_eq!(eval_backbone_logits(&model), expected);
+            }
+            if case == "refused" {
+                LOAD_STEP_BYTES.set(Some(0));
+                let model = load(Some(&cache_dir), true);
+                assert_eq!(layout(&model), baseline_layout);
+                assert_eq!(LOAD_STEP_BYTES.replace(None), Some(model.loaded_weight_bytes));
+            }
+            GGUF_TEST_SMALL_VOCAB.set(false);
+            return;
+        }
+        let embed_bytes = (vocab * HIDDEN / 32 * 20) as u64;
         let both_bytes = PLE_BYTES + embed_bytes;
         assert_eq!(cp.streamable_table_bytes().resident, both_bytes);
         let full_cache = cp.cache_path(&cache_dir, false).unwrap();
@@ -16793,7 +17160,7 @@ mod tests {
         use gguf::Encoding::*;
         for encoding in [Bf16, F16, Iq4Nl, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4K, Q5K, Q6K] {
             let (cols, block_bytes) = encoding.block();
-            let mut embedding = vec![0; VOCAB * HIDDEN / cols as usize * block_bytes as usize];
+            let mut embedding = vec![0; vocab * HIDDEN / cols as usize * block_bytes as usize];
             for (i, block) in embedding.chunks_exact_mut(block_bytes as usize).enumerate() {
                 for (j, byte) in block.iter_mut().enumerate() {
                     *byte = (i * 17 + j * 13 + i / 7) as u8;

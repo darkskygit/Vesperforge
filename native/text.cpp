@@ -9797,10 +9797,13 @@ int vf_gguf_load_i64(void* handle, const char* name, const int64_t* values,
     });
 }
 
-int vf_gguf_cache_load_open(const char* path, bool skip_ple, bool skip_embed,
+int vf_gguf_cache_load_open(int fd, const char* path, bool skip_ple, bool skip_embed,
+                            const char* skip_head_key, bool* skipped_head,
                             void** output, char* error, size_t capacity) noexcept {
     return vf::call_cache_load(error, capacity, [&] {
-        *output = new vf::gguf::CacheLoad(path, skip_ple, skip_embed);
+        auto cache = std::make_unique<vf::gguf::CacheLoad>(fd, path, skip_ple, skip_embed, skip_head_key);
+        *skipped_head = cache->skipped_head;
+        *output = cache.release();
     });
 }
 
@@ -9847,6 +9850,24 @@ int vf_gguf_cache_save_write(void* handle, const char* path, bool (*cancelled)(c
 
 void vf_gguf_cache_save_free(void* handle) noexcept {
     delete static_cast<vf::gguf::CacheSave*>(handle);
+}
+
+bool vf_text_model_erase_weight(void* handle, const char* name) noexcept {
+    auto& weights = static_cast<vf::Model*>(handle)->weights;
+    const std::string_view key(name);
+    if (weights.packed_head && key.ends_with(".weight") &&
+        key.substr(0, key.size() - 7) == weights.packed_head_key) {
+        weights.packed_head.reset();
+        weights.packed_head_key.clear();
+        weights.text_packed_head = false;
+        return true;
+    }
+    auto& tensors = weights.tensors;
+    const auto it = std::find_if(tensors.begin(), tensors.end(),
+                                 [name](const auto& entry) { return entry.first == name; });
+    if (it == tensors.end()) return false;
+    tensors.erase(it);
+    return true;
 }
 
 void vf_text_model_clear_weights(void* handle) noexcept {

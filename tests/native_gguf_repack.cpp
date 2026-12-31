@@ -634,7 +634,7 @@ int vf_gguf_load_tensor(void*, int, uint64_t, uint32_t, const int32_t*, size_t,
                         const int32_t*, size_t, const gguf::Transform*, const char*,
                         char*, size_t) noexcept;
 int vf_gguf_cache_save(void*, const char*, char*, size_t) noexcept;
-int vf_gguf_cache_load_open(const char*, bool, bool, void**, char*, size_t) noexcept;
+int vf_gguf_cache_load_open(int, const char*, bool, bool, const char*, bool*, void**, char*, size_t) noexcept;
 int vf_gguf_cache_load_step(void*, void*, bool*, uint64_t*, char*, size_t) noexcept;
 void vf_gguf_cache_load_free(void*, bool) noexcept;
 }
@@ -713,7 +713,9 @@ void abi_cache() {
     check(vf_gguf_cache_save(model.get(), cache.path.c_str(), error.data(), error.size()));
     auto second = make_model();
     void* raw_load = nullptr;
-    check(vf_gguf_cache_load_open(cache.path.c_str(), false, false, &raw_load, error.data(), error.size()));
+    bool skipped_head = false;
+    check(vf_gguf_cache_load_open(-1, cache.path.c_str(), false, false, nullptr, &skipped_head,
+                                 &raw_load, error.data(), error.size()));
     bool done = false;
     const auto release = [&done](void* load) { vf_gguf_cache_load_free(load, done); };
     std::unique_ptr<void, decltype(release)> load(raw_load, release);
@@ -977,6 +979,119 @@ void pinned_fd_aligned_nocache_parity() {
         require(rejected, "PinnedFdReader rejects non-regular files with either cache policy");
     }
     require(true, "PinnedFdReader aligned F_NOCACHE bounce parity");
+}
+
+void gguf_read_bounce_aligned_invariants() {
+    constexpr auto page = gguf::AlignedReadScratch::kPage;
+    constexpr auto bounce = gguf::AlignedReadScratch::kBounce;
+    std::vector<uint8_t> source(bounce + 3 * page + 17);
+    for (size_t i = 0; i < source.size(); ++i) source[i] = (i ^ (i >> 13)) & 255;
+    gguf::AlignedReadScratch scratch;
+    for (size_t offset : {size_t(32), page - 1, page + 1}) {
+        std::vector<uint8_t> out(source.size() - offset);
+        int calls = 0, stats = 0;
+        auto pread = [&](uint8_t* dst, size_t len, uint64_t at) -> ssize_t {
+            if (reinterpret_cast<uintptr_t>(dst) % page || at % page ||
+                (len % page && at + len != source.size()) || len > bounce) {
+                throw std::runtime_error("unaligned GGUF bounce read");
+            }
+            switch (++calls) {
+                case 1: errno = EINTR; return -1;
+                case 2: len = offset % page; break;
+                case 4: len = page + 11; break;
+            }
+            std::memcpy(dst, source.data() + at, len);
+            return ssize_t(len);
+        };
+        gguf::read_bounce_aligned_loop(offset, out.data(), out.size(), source.size(), scratch, pread,
+                                      [&] { ++stats; return std::optional<uint64_t>(source.size()); });
+        require(stats == 1 && calls >= 6 && std::equal(out.begin(), out.end(), source.begin() + offset),
+                "GGUF aligned read handles EINTR, short reads, a bounce boundary and EOF");
+    }
+
+    for (const ssize_t got : {0, 16}) {
+        uint8_t byte = 0;
+        bool truncated = false;
+        try {
+            gguf::read_bounce_aligned_loop(32, &byte, 1, source.size(), scratch,
+                [=](uint8_t*, size_t, uint64_t) { return got; },
+                [] { return std::optional<uint64_t>(16); });
+        } catch (const std::runtime_error& error) {
+            truncated = std::string_view(error.what()) == "truncated GGUF tensor";
+        }
+        require(truncated, "GGUF aligned read reports a truncated tensor");
+    }
+}
+
+void gguf_repack_aligned_nocache_parity() {
+    for (auto encoding : {Encoding::q4_k, Encoding::q6_k, Encoding::mxfp4,
+                          Encoding::iq4_nl, Encoding::bf16}) {
+        const auto layout = gguf::layout(encoding);
+        const mx::Shape shape{257, 256};
+        std::vector<uint8_t> bytes(shape[0] * shape[1] / layout.columns * layout.bytes);
+        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (i * 17 + i / 97) & 127;
+        const auto reference = load(bytes, shape, encoding);
+        std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+        const std::array<uint8_t, 32> prefix{};
+        require(file && std::fwrite(prefix.data(), 1, prefix.size(), file.get()) == prefix.size() &&
+                std::fwrite(bytes.data(), 1, bytes.size(), file.get()) == bytes.size() &&
+                std::fflush(file.get()) == 0, "write unaligned GGUF fixture");
+        const int fd = fileno(file.get());
+#ifdef __APPLE__
+        require(::fcntl(fd, F_NOCACHE, 1) == 0, "enable F_NOCACHE for GGUF fixture");
+#endif
+        const auto aligned = gguf::repack(fd, prefix.size(), shape, shape, encoding, false);
+        const auto equal_bits = [](const Array& a, const Array& b) {
+            mx::eval(a, b);
+            return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+                std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) == 0;
+        };
+        require(equal_bits(reference.weight, aligned.weight) &&
+                (!reference.scales || (aligned.scales && equal_bits(*reference.scales, *aligned.scales))) &&
+                (!reference.biases || (aligned.biases && equal_bits(*reference.biases, *aligned.biases))),
+                "unaligned F_NOCACHE GGUF repack preserves bits");
+    }
+}
+
+void gguf_cache_load_skip_head_and_corrupt_order() {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("gguf-skip-head-" + std::to_string(getpid()));
+    std::filesystem::create_directory(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() { std::filesystem::remove_all(dir); }
+    } cleanup{dir};
+    const auto path = dir / "cache.safetensors";
+    const std::string head = "lm_head.weight";
+    for (const auto dtype : {mx::bfloat16, mx::uint32}) {
+        const bool dense = dtype == mx::bfloat16;
+        std::unordered_map<std::string, Array> tensors{{head, mx::zeros({32, 128}, dtype)}};
+        if (!dense) {
+            tensors.emplace("lm_head.scales", mx::zeros({32, 32}, mx::bfloat16));
+            tensors.emplace("lm_head.biases", mx::zeros({32, 32}, mx::bfloat16));
+        }
+        mx::save_safetensors(path.string(), tensors, {{"vesperforge_affine", dense ? "" : "32 4 lm_head\n"}});
+        std::unique_ptr<FILE, decltype(&std::fclose)> pin(std::fopen(path.c_str(), "rb"), std::fclose);
+        require(bool(pin), "pin GGUF cache fixture");
+        gguf::CacheLoad cache(fileno(pin.get()), "unlinked path", false, false, "lm_head");
+        vf::Weights weights;
+        uint64_t bytes = 0;
+        require(cache.step(weights, bytes) && cache.skipped_head == dense && weights.has(head) != dense,
+                "skip only the BF16 cache head through the pinned descriptor");
+    }
+    for (const char* kind : {"affine", "mxfp4", "iq4_nl"}) {
+        std::unordered_map<std::string, std::string> meta{{"vesperforge_affine", ""}};
+        meta[std::string("vesperforge_") + kind] = std::string_view(kind) == "affine"
+            ? "32 4 lm_head\n" : "lm_head\n";
+        mx::save_safetensors(path.string(), {{head, mx::zeros({32, 128}, mx::bfloat16)}}, meta);
+        bool rejected = false;
+        try {
+            gguf::CacheLoad cache(-1, path.c_str(), true, true, "lm_head");
+        } catch (const gguf::CacheCorruptError&) {
+            rejected = true;
+        }
+        require(rejected, std::string("validate GGUF cache metadata before skipping head: ") + kind);
+    }
 }
 
 void skip_ple_rejects_invalid_cache_metadata() {
@@ -1327,6 +1442,9 @@ int main(int argc, char**) {
     try {
         mx::set_default_device(mx::Device::gpu);
         pinned_fd_aligned_nocache_parity();
+        gguf_read_bounce_aligned_invariants();
+        gguf_repack_aligned_nocache_parity();
+        gguf_cache_load_skip_head_and_corrupt_order();
         uncached_writer_crosses_buffer_boundary();
         cache_save_snapshot_and_cancellation();
         skip_ple_rejects_invalid_cache_metadata();
