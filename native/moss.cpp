@@ -635,6 +635,61 @@ extern "C" int vf_moss_model_create_empty(
     return 1;
 }
 
+extern "C" bool vf_moss_model_streaming_online_convrot(const void* model) noexcept {
+    return model
+        && static_cast<const vf::moss::NativeMossModelHandle*>(model)->model.streaming_online_convrot();
+}
+
+extern "C" int vf_moss_model_load_lazy_fd(
+    void* model,
+    int fd,
+    const char* label,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        if (!model) {
+            throw std::invalid_argument("null MOSS model handle");
+        }
+        auto* h = static_cast<vf::moss::NativeMossModelHandle*>(model);
+        h->model.load_lazy_dit_fd(fd, label ? std::string(label) : std::string("MOSS DiT"));
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error loading lazy MOSS DiT fd");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_model_restore_exact_lazy_fd(
+    void* model,
+    int fd,
+    const char* label,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        if (!model) {
+            throw std::invalid_argument("null MOSS model handle");
+        }
+        auto* h = static_cast<vf::moss::NativeMossModelHandle*>(model);
+        h->model.restore_exact_lazy_fd(fd, label ? std::string(label) : std::string("MOSS DiT"));
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error restoring lazy MOSS DiT fd");
+    }
+    return 1;
+}
+
+extern "C" size_t vf_moss_model_resident_dit_layers(const void* model) noexcept {
+    if (!model) {
+        return 0;
+    }
+    const int resident = static_cast<const vf::moss::NativeMossModelHandle*>(model)->model.resident_dit_layers();
+    return resident > 0 ? static_cast<size_t>(resident) : 0;
+}
+
 extern "C" int vf_moss_model_insert_pristine_tensor(
     void* model,
     const char* name,
@@ -687,6 +742,51 @@ extern "C" void vf_moss_model_destroy(void* model) noexcept {
     delete static_cast<vf::moss::NativeMossModelHandle*>(model);
 }
 
+extern "C" int vf_moss_model_begin_exact_restore_lazy_fd(
+    void* model,
+    int fd,
+    const char* label,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        if (!model) {
+            throw std::invalid_argument("null MOSS model handle");
+        }
+        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.begin_exact_restore_lazy_fd(
+            fd, label ? std::string(label) : std::string());
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error staging MOSS lazy FD exact restore");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_model_commit_exact_restore(
+    void* model,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        if (!model) {
+            throw std::invalid_argument("null MOSS model handle");
+        }
+        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.commit_exact_restore();
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error committing MOSS exact restore");
+    }
+    return 1;
+}
+
+extern "C" void vf_moss_model_abort_exact_restore(void* model) noexcept {
+    if (model) {
+        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.abort_exact_restore();
+    }
+}
+
 extern "C" int vf_moss_model_finish_exact_restore(
     void* model,
     char* error,
@@ -729,10 +829,22 @@ extern "C" int vf_moss_model_begin_lora_tx(
     return 1;
 }
 
-extern "C" void vf_moss_model_commit_lora_tx(void* model) noexcept {
-    if (model) {
+extern "C" int vf_moss_model_commit_lora_tx(
+    void* model,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        if (!model) {
+            throw std::invalid_argument("null MOSS model handle");
+        }
         static_cast<vf::moss::NativeMossModelHandle*>(model)->model.commit_lora_transaction();
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error committing MOSS LoRA transaction");
     }
+    return 1;
 }
 
 extern "C" void vf_moss_model_abort_lora_tx(void* model) noexcept {
@@ -790,18 +902,21 @@ extern "C" int vf_moss_model_weight_dtype(
     try {
         using namespace vf;
         using namespace vf::moss;
+        if (!model || !name) {
+            throw std::invalid_argument("null MOSS model handle or weight name");
+        }
         auto* h = static_cast<NativeMossModelHandle*>(model);
-        const auto& w = h->model.dit_weights().get(name);
+        const auto dt = h->model.query_dit_weight_dtype(name);
         if (out_dtype) {
-            if (w.dtype() == mx::float32) {
+            if (dt == mx::float32) {
                 *out_dtype = static_cast<int32_t>(NativeDType::f32);
-            } else if (w.dtype() == mx::bfloat16) {
+            } else if (dt == mx::bfloat16) {
                 *out_dtype = static_cast<int32_t>(NativeDType::bf16);
-            } else if (w.dtype() == mx::float16) {
+            } else if (dt == mx::float16) {
                 *out_dtype = static_cast<int32_t>(NativeDType::f16);
-            } else if (w.dtype() == mx::int8) {
+            } else if (dt == mx::int8) {
                 *out_dtype = static_cast<int32_t>(NativeDType::i8);
-            } else if (w.dtype() == mx::uint8) {
+            } else if (dt == mx::uint8) {
                 *out_dtype = static_cast<int32_t>(NativeDType::u8);
             } else {
                 throw std::runtime_error("unexpected resident tensor dtype");
@@ -826,10 +941,11 @@ extern "C" float* vf_moss_model_read_weight_f32(
     char* error,
     size_t capacity) noexcept {
     try {
+        if (!model || !name) {
+            throw std::invalid_argument("null MOSS model handle or weight name");
+        }
         auto* h = static_cast<vf::moss::NativeMossModelHandle*>(model);
-        const auto& w = h->model.dit_weights().get(name);
-        auto f32 = vf::mx::contiguous(vf::mx::astype(w, vf::mx::float32));
-        vf::mx::eval(f32);
+        auto f32 = h->model.read_dit_weight_f32(name);
         const size_t ndim = static_cast<size_t>(f32.ndim());
         if (out_ndim) *out_ndim = ndim;
         if (out_shape) {

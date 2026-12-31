@@ -685,16 +685,25 @@ bool test_lifecycle_and_lora_reattach(const std::filesystem::path& dir) {
         return false;
     }
 
-    // Invalid env during commit_lora_transaction must not throw (noexcept C boundary)
-    // and must fall back cleanly to complete unsplit weights with dit_stream_ reset.
+    // Invalid env during commit_lora_transaction must throw (propagated via fallible C boundary)
+    // and leave pre-commit dit_weights_ and dit_stream_ completely unchanged.
     {
         ScopedEnv env("VESPERFORGE_MOSS_RESIDENT_LAYERS", "bad_env");
         model.begin_lora_transaction();
-        model.commit_lora_transaction();
+        bool threw = false;
+        try {
+            model.commit_lora_transaction();
+        } catch (const std::exception&) {
+            threw = true;
+            model.abort_lora_transaction();
+        }
+        if (!threw) {
+            return fail("commit_lora_transaction must throw on invalid env");
+        }
     }
-    if (model.dit_stream_snapshot() != nullptr || model.resident_dit_layers() != num_layers
-        || !model.has_exact_dit_weights()) {
-        return fail("commit_lora_transaction fallback on invalid env must keep complete unsplit weights");
+    if (!model.dit_stream_snapshot() || !model.dit_stream_snapshot()->active()
+        || model.resident_dit_layers() != 1 || !model.has_exact_dit_weights()) {
+        return fail("commit_lora_transaction error must preserve pre-commit dit_weights_ and dit_stream_");
     }
 
     // Mixed eager/lazy suffix: an eager block weight in [limit, num_layers) must not be rejected
@@ -884,6 +893,249 @@ bool test_budget_and_env_parsing(const std::filesystem::path& dir) {
     return true;
 }
 
+bool test_lazy_fd_and_weight_queries(const std::filesystem::path& dir) {
+    constexpr int num_layers = 4;
+    constexpr int hidden = 256;
+    constexpr int head_dim = 128;
+    constexpr int ffn = 256;
+    constexpr int text_in = 64;
+    constexpr int latent_ch = 128;
+    constexpr int h_lat = 2;
+    constexpr int w_lat = 2;
+
+    const auto st_path = dir / "moss_lazy_fd.safetensors";
+    {
+        auto synth = make_synthetic_dit_weights(num_layers, hidden, head_dim, ffn, text_in, latent_ch);
+        save_weights_safetensors(synth, st_path);
+    }
+
+    const auto bad_u8_path = dir / "moss_bad_u8.safetensors";
+    {
+        std::unordered_map<std::string, Array> bad_map;
+        const uint8_t raw[4] = {1, 2, 3, 4};
+        bad_map.emplace("layers.0.proj.qkv.weight", Array(raw, {2, 2}, mx::uint8));
+        mx::save_safetensors(bad_u8_path.string(), bad_map);
+    }
+
+    const auto open_ro = [](const std::filesystem::path& p) {
+        int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error("open failed for " + p.string());
+        }
+        return fd;
+    };
+
+    DenoiseOptions opts_exact{true, true, true, false, false};
+
+    // Full-resident model via load_lazy_dit_fd + finalize_dit_weights(precast_f32=true).
+    MossModel full_model(std::nullopt, "", opts_exact, true);
+    {
+        ScopedEnv env("VESPERFORGE_MOSS_RESIDENT_LAYERS", "4");
+        const int fd = open_ro(st_path);
+        full_model.load_lazy_dit_fd(fd, st_path.string());
+        ::close(fd);
+        full_model.compute_config();
+        full_model.finalize_dit_weights(false, false);
+    }
+    if (full_model.resident_dit_layers() != num_layers) {
+        return fail("full lazy fd model expected resident_dit_layers == num_layers");
+    }
+
+    // Streamed r=0 model via load_lazy_dit_fd + finalize_dit_weights(precast_f32=true).
+    MossModel stream_model(std::nullopt, "", opts_exact, true);
+    {
+        ScopedEnv env("VESPERFORGE_MOSS_RESIDENT_LAYERS", "0");
+        const int fd = open_ro(st_path);
+        stream_model.load_lazy_dit_fd(fd, st_path.string());
+        ::close(fd);
+        stream_model.compute_config();
+        stream_model.finalize_dit_weights(false, false);
+    }
+    if (stream_model.resident_dit_layers() != 0 || !stream_model.dit_stream_snapshot()
+        || !stream_model.dit_stream_snapshot()->active()) {
+        return fail("streamed lazy fd model expected resident_dit_layers == 0 and active stream");
+    }
+
+    // query_dit_weight_dtype returns float32 for streamed cast_fp32 weights with 0 disk I/O.
+    const std::string probe_key = "layers.2.proj.o.weight";
+    if (stream_model.dit_weights().has(probe_key)) {
+        return fail("streamed weight must not reside in dit_weights_");
+    }
+    if (stream_model.query_dit_weight_dtype(probe_key) != mx::float32) {
+        return fail("query_dit_weight_dtype must report float32 for cast_fp32 streamed weight");
+    }
+    if (!verify_sources_unevaluated("query_dit_weight_dtype_cast_fp32", *stream_model.dit_stream_snapshot())) {
+        return false;
+    }
+
+    // read_dit_weight_f32 reads exact values without inserting into dit_weights_ or evaluating source.
+    const auto ref_w = full_model.read_dit_weight_f32(probe_key);
+    const auto got_w = stream_model.read_dit_weight_f32(probe_key);
+    if (!assert_bitwise_equal("read_dit_weight_f32_streamed", got_w, ref_w)) {
+        return false;
+    }
+    if (stream_model.dit_weights().has(probe_key)) {
+        return fail("read_dit_weight_f32 must not insert streamed weight into dit_weights_");
+    }
+    if (!verify_sources_unevaluated("read_dit_weight_f32_streamed", *stream_model.dit_stream_snapshot())) {
+        return false;
+    }
+
+    // Error cases must throw without clobbering existing dit_weights_.
+    const size_t prev_tensor_count = stream_model.dit_weights().tensors.size();
+    {
+        bool threw = false;
+        try {
+            stream_model.load_lazy_dit_fd(-1, "bad_fd");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        if (!threw || stream_model.dit_weights().tensors.size() != prev_tensor_count) {
+            return fail("load_lazy_dit_fd(-1) must throw without clobbering dit_weights_");
+        }
+    }
+    {
+        bool threw = false;
+        const int bad_fd = open_ro(bad_u8_path);
+        try {
+            stream_model.load_lazy_dit_fd(bad_fd, bad_u8_path.string());
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        ::close(bad_fd);
+        if (!threw || stream_model.dit_weights().tensors.size() != prev_tensor_count) {
+            return fail("load_lazy_dit_fd(illegal U8) must throw without clobbering dit_weights_");
+        }
+    }
+    if (vf::image_proj::w8a8_nax_available(mx::Device::gpu)) {
+        DenoiseOptions opts_convrot{true, true, true, false, true};
+        MossModel convrot_model(std::nullopt, "", opts_convrot, false);
+        if (convrot_model.enable_streaming_online_convrot()) {
+            bool threw = false;
+            const int fd = open_ro(st_path);
+            try {
+                convrot_model.load_lazy_dit_fd(fd, st_path.string());
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            ::close(fd);
+            if (!threw) {
+                return fail("load_lazy_dit_fd must throw when streaming_online_convrot is true");
+            }
+        }
+    }
+
+    // 2-step denoise: r=0 lazy-fd vs full-resident must be 0-bit identical.
+    const auto pos_enc = mx::random::normal({4, text_in}, mx::float32, mx::random::key(71));
+    const auto neg_enc = mx::random::normal({4, text_in}, mx::float32, mx::random::key(72));
+    const auto noise = mx::random::normal({1, latent_ch, h_lat, w_lat}, mx::float32, mx::random::key(73));
+    mx::eval(pos_enc, neg_enc, noise);
+    const std::vector<float> sigmas{1.0f, 0.5f, 0.0f};
+
+    MossRun full_run(
+        full_model, pos_enc, &neg_enc, noise, sigmas, h_lat, w_lat,
+        3.5f, -1, true, false, 0, -1.0f, false, false, false, Sampler::euler, true);
+    MossRun stream_run(
+        stream_model, pos_enc, &neg_enc, noise, sigmas, h_lat, w_lat,
+        3.5f, -1, true, false, 0, -1.0f, false, false, false, Sampler::euler, true);
+    full_run.pause_before_decode();
+    stream_run.pause_before_decode();
+    while (!full_run.awaits_decode()) {
+        full_run.advance(2);
+    }
+    while (!stream_run.awaits_decode()) {
+        stream_run.advance(1);
+    }
+    if (!assert_bitwise_equal("lazy_fd_2step_r0_vs_full", stream_run.latent(), full_run.latent())) {
+        return false;
+    }
+
+    // finalize_dit_weights strong exception rollback: with pre-quantized I8 + FP16 row scales,
+    // an invalid VESPERFORGE_MOSS_RESIDENT_LAYERS must throw without mutating the original FP16
+    // weight_scale dtype to FP32 or emptying dit_weights_, and a retry with valid env must succeed.
+    {
+        const auto i8_fp16_path = dir / "moss_i8_fp16_rollback.safetensors";
+        {
+            auto synth = make_synthetic_dit_weights(num_layers, hidden, head_dim, ffn, text_in, latent_ch);
+            const std::string cq_json = R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})";
+            const Array cq_u8(
+                reinterpret_cast<const uint8_t*>(cq_json.data()),
+                {static_cast<int>(cq_json.size())},
+                mx::uint8);
+            for (int l = 0; l < num_layers; ++l) {
+                for (const char* suf : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
+                    const std::string pfx = "layers." + std::to_string(l) + suf;
+                    const auto w_shape = synth.get(pfx + ".weight").shape();
+                    Array wi8 = mx::zeros(w_shape, mx::int8);
+                    Array ws_f16 = mx::ones({w_shape[0]}, mx::float16);
+                    mx::eval(wi8, ws_f16);
+                    synth.tensors.insert_or_assign(pfx + ".weight", std::move(wi8));
+                    synth.tensors.insert_or_assign(pfx + ".weight_scale", std::move(ws_f16));
+                    synth.tensors.insert_or_assign(pfx + ".comfy_quant", cq_u8);
+                }
+            }
+            save_weights_safetensors(synth, i8_fp16_path);
+        }
+
+        const std::string scale_key = "layers.0.proj.o.weight_scale";
+        MossModel rollback_model(std::nullopt, "", opts_exact, false);
+        const int fd = open_ro(i8_fp16_path);
+        rollback_model.load_lazy_dit_fd(fd, i8_fp16_path.string());
+        ::close(fd);
+        rollback_model.compute_config();
+        const size_t before_count = rollback_model.dit_weights().tensors.size();
+        if (rollback_model.dit_weights().get(scale_key).dtype() != mx::float16) {
+            return fail("expected FP16 weight_scale before finalize_dit_weights");
+        }
+        bool threw = false;
+        {
+            ScopedEnv bad_env("VESPERFORGE_MOSS_RESIDENT_LAYERS", "not_a_number");
+            try {
+                rollback_model.finalize_dit_weights(false, false);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+        }
+        if (!threw || rollback_model.dit_weights().tensors.size() != before_count) {
+            return fail("finalize_dit_weights must preserve dit_weights_ on env parse error");
+        }
+        if (rollback_model.dit_weights().get(scale_key).dtype() != mx::float16) {
+            return fail("finalize_dit_weights rollback must preserve original FP16 weight_scale dtype");
+        }
+        {
+            ScopedEnv good_env("VESPERFORGE_MOSS_RESIDENT_LAYERS", "0");
+            rollback_model.finalize_dit_weights(false, false);
+        }
+        if (rollback_model.resident_dit_layers() != 0
+            || !rollback_model.dit_stream_snapshot()
+            || !rollback_model.dit_stream_snapshot()->active()) {
+            return fail("finalize_dit_weights recovery after failed env parse must enable streaming");
+        }
+        if (rollback_model.dit_weights().get(scale_key).dtype() != mx::float32) {
+            return fail("expected normalized FP32 weight_scale after successful finalize_dit_weights");
+        }
+        std::printf("PASS finalize_strong_rollback_preserves_fp16_scale\n");
+    }
+
+    // release_dit_weights + restore_exact_lazy_fd re-enables streaming with r=0.
+    stream_model.release_dit_weights();
+    {
+        ScopedEnv env("VESPERFORGE_MOSS_RESIDENT_LAYERS", "0");
+        const int fd = open_ro(st_path);
+        stream_model.restore_exact_lazy_fd(fd, st_path.string());
+        ::close(fd);
+    }
+    if (stream_model.resident_dit_layers() != 0 || !stream_model.has_exact_dit_weights()) {
+        return fail("restore_exact_lazy_fd must restore streamed exact weights");
+    }
+    if (!verify_sources_unevaluated("restore_exact_lazy_fd", *stream_model.dit_stream_snapshot())) {
+        return false;
+    }
+
+    std::printf("PASS lazy_fd_and_weight_queries\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -895,6 +1147,7 @@ int main() {
     if (!test_prequant_convrot_stream_parity(dir.path)) return 1;
     if (!test_stage3_w8a8_h3072_parity(dir.path)) return 1;
     if (!test_lifecycle_and_lora_reattach(dir.path)) return 1;
+    if (!test_lazy_fd_and_weight_queries(dir.path)) return 1;
     std::printf("ALL native_moss_dit_stream TESTS PASSED\n");
     return 0;
 }

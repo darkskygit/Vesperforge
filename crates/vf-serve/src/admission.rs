@@ -7971,4 +7971,129 @@ mod tests {
             "expected EvictL2 for 5 GiB text model when 7 GiB indexed TE + 5 GiB > 11.5 GiB"
         );
     }
+
+    #[test]
+    fn moss_streamable_exact_admits_lower_wired_and_env_override_restores_full() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("moss-stream-exact");
+        let transformer = root.join("transformer.safetensors");
+        let vae = root.join("vae.safetensors");
+        let mut entries = serde_json::Map::new();
+        let mut offset = 0u64;
+        let hidden = 3072u64;
+        let ffn = 8192u64;
+        for layer in 0..42usize {
+            for (proj, shape) in [
+                ("qkv", [3 * hidden, hidden]),
+                ("o", [hidden, hidden]),
+                ("ffn_up_gate", [2 * ffn, hidden]),
+                ("ffn_down", [hidden, ffn]),
+            ] {
+                let end = offset + shape[0] * shape[1] * 2;
+                entries.insert(
+                    format!("layers.{layer}.proj.{proj}.weight"),
+                    serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [offset, end]}),
+                );
+                offset = end;
+            }
+        }
+        for (name, shape) in [
+            ("layers.0.q_norm.weight", vec![128u64]),
+            ("video_embedder.weight", vec![hidden, 128]),
+            ("time_embedding.0.weight", vec![hidden, 256]),
+        ] {
+            let end = offset + shape.iter().product::<u64>() * 2;
+            entries.insert(
+                name.into(),
+                serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [offset, end]}),
+            );
+            offset = end;
+        }
+        let header = serde_json::Value::Object(entries).to_string();
+        let transformer_bytes = 8 + header.len() as u64 + offset;
+        write_sparse_weight(&transformer, transformer_bytes, &header);
+        write_sparse_weight(&vae, 512 * MIB, "{}");
+
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(root),
+            transformer: Some(transformer),
+            vae: Some(vae),
+            kind: crate::config::ModelKindConfig::MossImage,
+            precision: vesperforge::precision::PrecisionMode::Exact,
+            ..Default::default()
+        };
+        let spec =
+            ModelSpec::from_config_entry("moss", &entry, &crate::config::Config::default())
+                .unwrap();
+        let profile = spec.image_profile.expect("moss profile");
+        assert!(profile.transformer_streamable);
+        assert!(profile.transformer_stream_floor_bytes > 0);
+
+        // On 12 GiB host (metal_cap ~ 8.5 GiB), unstreamed 9.5 GiB DiT+VAE would not fit,
+        // whereas streamed Exact MOSS lowers wired below unstreamed and still includes +vae_bytes.
+        let budget_12g = DualGateBudget::for_host_memory(12 * GIB);
+        let streamed = crate::registry::staged_image_streaming_memory_with_overrides(
+            &profile,
+            &budget_12g,
+            None,
+            crate::registry::StreamingEnvOverrides {
+                dit_convrot_force_bf16: true,
+                dit_force_resident: false,
+                ..Default::default()
+            },
+        );
+        let forced_full = crate::registry::staged_image_streaming_memory_with_overrides(
+            &profile,
+            &budget_12g,
+            None,
+            crate::registry::StreamingEnvOverrides {
+                dit_convrot_force_bf16: true,
+                dit_force_resident: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(forced_full.wired, transformer_bytes + 512 * MIB);
+        assert!(streamed.wired < forced_full.wired);
+        assert!(streamed.wired >= profile.transformer_stream_floor_bytes + 512 * MIB);
+        assert!(streamed.wired <= budget_12g.metal_cap_bytes);
+        assert!(forced_full.wired > budget_12g.metal_cap_bytes);
+
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: budget_12g,
+                max_queued: 4,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![spec]).unwrap(),
+        )
+        .unwrap();
+        let admitted = engine.enqueue(
+            QueueRequest {
+                model_id: "moss".into(),
+                lane_memory: streamed,
+                payload_bytes: 1,
+                enqueued_at_ms: 100,
+            },
+            100,
+            12 * GIB,
+        );
+        assert!(admitted.is_ok(), "streamed Exact MOSS should be admitted on 12G: {admitted:?}");
+
+        let rejected = engine.enqueue(
+            QueueRequest {
+                model_id: "moss".into(),
+                lane_memory: forced_full,
+                payload_bytes: 1,
+                enqueued_at_ms: 101,
+            },
+            101,
+            12 * GIB,
+        );
+        assert!(rejected.is_err(), "forced-resident Exact MOSS must fail admission on 12G");
+    }
 }

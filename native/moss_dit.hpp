@@ -342,6 +342,14 @@ public:
     void set_vae_weights(Weights vae_weights);
     void release_dit_weights();
     bool enable_streaming_online_convrot();
+    bool streaming_online_convrot() const { return streaming_online_convrot_; }
+    void load_lazy_dit_fd(int fd, const std::string& label);
+    void restore_exact_lazy_fd(int fd, const std::string& label);
+    void begin_exact_restore_lazy_fd(int fd, const std::string& label);
+    void commit_exact_restore();
+    void abort_exact_restore() noexcept;
+    mx::Dtype query_dit_weight_dtype(const std::string& name) const;
+    Array read_dit_weight_f32(const std::string& name) const;
     void insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes);
     void compute_config();
     void finalize_dit_weights(bool use_d1c, bool timing);
@@ -390,9 +398,11 @@ private:
     size_t streaming_convrot_blocks_ = 0;
     double streaming_convrot_seconds_ = 0.0;
     bool lora_tx_active_ = false;
+    bool exact_restore_tx_active_ = false;
     size_t active_exact_replays_ = 0;
     void clear_online_convrot_metadata(Weights& target) const;
     Weights& ensure_unique_dit_weights();
+    Weights& ensure_staged_weights_for_exact_replay();
 };
 
 class MossRun {

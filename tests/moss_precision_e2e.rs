@@ -1213,3 +1213,385 @@ fn failed_multi_target_lora_rolls_back_online_convrot_weights() {
         "no-LoRA run after failed multi-target LoRA swap must match clean baseline bit-for-bit"
     );
 }
+
+#[test]
+fn moss_open_lazy_fd_streaming_zero_ulp_toctou_and_lora_roundtrip() {
+    let _serial = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("moss_lazy_fd_stream");
+    let (num_layers, hidden, text_in) = (4usize, 256usize, 64usize);
+    let dit = tmp.path("dit.safetensors");
+    let vae = tmp.path("vae.safetensors");
+    build_synthetic_checkpoint(&dit, &vae, num_layers, hidden, 128, 256, text_in, 128, false, [0.0; 3]);
+
+    let pos_cond = deterministic_vec(4 * text_in, 901, 0.25);
+    let neg_cond = deterministic_vec(4 * text_in, 902, 0.25);
+    let cond = MossConditioning::from_synthetic_f32(
+        &pos_cond,
+        4,
+        text_in as i32,
+        Some((&neg_cond, 4, text_in as i32)),
+    )
+    .unwrap();
+    let sigmas = [1.0f32, 0.5, 0.0];
+    let opts = DenoiseOptions {
+        route: DenoiseRoute::Paired,
+        precision: DenoisePrecision::Exact,
+        ..Default::default()
+    };
+
+    let run_clean = |m: &mut MossModel| {
+        let req = MossRunRequest {
+            sigmas: Some(&sigmas),
+            sampler: MossSampler::Euler,
+            precision: DenoisePrecision::Exact,
+            seed: 99,
+            width: 32,
+            height: 32,
+            guidance: 3.0,
+            skip_unconditional: None,
+            noise: None,
+            dump: None,
+            loras: &[],
+        };
+        let mut r = m.start_run(&req, &cond).unwrap();
+        while !r.advance(2).unwrap().done {}
+        bits(&r.take_rgb_f32().unwrap().2)
+    };
+
+    // 1) Full-resident baseline.
+    let baseline = {
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("4"))]);
+        let mut full = MossModel::open(&dit, Some(&vae), opts).unwrap();
+        assert_eq!(full.resident_dit_layers(), num_layers);
+        run_clean(&mut full)
+    };
+
+    // 2) Streamed r=0 via lazy FD: open, then unlink/replace path on disk (TOCTOU test).
+    let mut streamed = {
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("0"))]);
+        MossModel::open(&dit, Some(&vae), opts).unwrap()
+    };
+    assert_eq!(streamed.resident_dit_layers(), 0);
+    assert_eq!(
+        streamed.weight_dtype("layers.2.proj.o.weight").unwrap(),
+        SafetensorsDType::BF16
+    );
+    let (_, orig_o) = streamed.read_weight_f32("layers.2.proj.o.weight").unwrap();
+
+    // Unlink and overwrite the path on disk with garbage; the pinned FD must keep serving the original inode.
+    fs::remove_file(&dit).unwrap();
+    fs::write(&dit, b"corrupted replacement bytes").unwrap();
+
+    let streamed_out = run_clean(&mut streamed);
+    assert_eq!(
+        streamed_out, baseline,
+        "lazy-fd r=0 streamed output after path replacement must match full-resident at 0-ULP"
+    );
+
+    // 3) LoRA round-trip (None -> LoRA -> None) on streamed model.
+    let lora_path = tmp.path("stream_lora.safetensors");
+    write_safetensors(
+        &lora_path,
+        vec![TensorSpec {
+            name: "layers.2.proj.o.diff",
+            dtype: "F32",
+            shape: vec![hidden, hidden],
+            bytes: make_f32_bytes(&deterministic_vec(hidden * hidden, 905, 0.05)),
+        }],
+    );
+    let lora = [MossLoraLayer {
+        path: lora_path.to_string_lossy().into_owned(),
+        scale: 1.0,
+    }];
+    let lora_out = {
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("0"))]);
+        let req = MossRunRequest {
+            sigmas: Some(&sigmas),
+            sampler: MossSampler::Euler,
+            precision: DenoisePrecision::Exact,
+            seed: 99,
+            width: 32,
+            height: 32,
+            guidance: 3.0,
+            skip_unconditional: None,
+            noise: None,
+            dump: None,
+            loras: &lora,
+        };
+        let mut r = streamed.start_run(&req, &cond).unwrap();
+        while !r.advance(2).unwrap().done {}
+        bits(&r.take_rgb_f32().unwrap().2)
+    };
+    assert_ne!(lora_out, baseline, "LoRA must change denoised output");
+
+    let restored_out = {
+        let _env = EnvGuard::set(&[("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("0"))]);
+        run_clean(&mut streamed)
+    };
+    assert_eq!(
+        restored_out, baseline,
+        "LoRA -> None round-trip on streamed model must restore 0-ULP baseline"
+    );
+    let (_, restored_o) = streamed.read_weight_f32("layers.2.proj.o.weight").unwrap();
+    assert_eq!(bits(&restored_o), bits(&orig_o));
+
+    // 4) Deterministic (NAX-independent) full exact restore with a single-layer LoRA:
+    //    (a) success path preserves r=0 streaming on untouched layers and matches full-resident at 0-ULP;
+    //    (b) mid-restore adapter factor read failure rolls back atomically, keeping the active LoRA
+    //        variant's weights, streaming state, and output intact (never degrading to bare weights).
+    let dit_lora_restore = tmp.path("dit_lora_restore.safetensors");
+    build_synthetic_checkpoint(
+        &dit_lora_restore,
+        &vae,
+        num_layers,
+        hidden,
+        128,
+        256,
+        text_in,
+        128,
+        false,
+        [0.0; 3],
+    );
+    let exact_lora_req = MossRunRequest {
+        sigmas: Some(&sigmas),
+        sampler: MossSampler::Euler,
+        precision: DenoisePrecision::Exact,
+        seed: 99,
+        width: 32,
+        height: 32,
+        guidance: 3.0,
+        skip_unconditional: None,
+        noise: None,
+        dump: None,
+        loras: &lora,
+    };
+    let full_lora_ref = {
+        let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_W8A8", Some("0")),
+            ("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("4")),
+        ]);
+        let mut full = MossModel::open(&dit_lora_restore, Some(&vae), opts).unwrap();
+        let mut r = full.start_run(&exact_lora_req, &cond).unwrap();
+        while !r.advance(2).unwrap().done {}
+        bits(&r.take_rgb_f32().unwrap().2)
+    };
+    assert_eq!(lora_out, full_lora_ref, "streamed r=0 LoRA output must match full-resident LoRA");
+
+    let mut restored_model = {
+        let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_W8A8", Some("0")),
+            ("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("0")),
+        ]);
+        MossModel::open(&dit_lora_restore, Some(&vae), opts).unwrap()
+    };
+    {
+        let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_W8A8", Some("0")),
+            ("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("0")),
+        ]);
+        let _lease = restored_model.set_loras(&lora).unwrap();
+    }
+    assert_eq!(restored_model.resident_dit_layers(), 0);
+    let (_, lora_weight_before) = restored_model
+        .read_weight_f32("layers.2.proj.o.weight")
+        .unwrap();
+
+    // (a) Deterministic full exact restore with active single-layer LoRA.
+    {
+        let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_W8A8", Some("0")),
+            ("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("0")),
+        ]);
+        restored_model.restore_exact_weights().unwrap();
+    }
+    assert_eq!(
+        restored_model.resident_dit_layers(),
+        0,
+        "full exact restore with single-layer LoRA must preserve r=0 streaming on untouched layers"
+    );
+    let (_, lora_weight_after_ok) = restored_model
+        .read_weight_f32("layers.2.proj.o.weight")
+        .unwrap();
+    assert_eq!(bits(&lora_weight_after_ok), bits(&lora_weight_before));
+    let restored_lora_out = {
+        let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_W8A8", Some("0")),
+            ("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("0")),
+        ]);
+        let mut r = restored_model.start_run(&exact_lora_req, &cond).unwrap();
+        while !r.advance(2).unwrap().done {}
+        bits(&r.take_rgb_f32().unwrap().2)
+    };
+    assert_eq!(
+        restored_lora_out, full_lora_ref,
+        "full exact restore with single-layer LoRA must match full-resident Exact + LoRA at 0-ULP"
+    );
+
+    // (b) Inject mid-restore adapter factor read failure: replace lora_path with a valid safetensors
+    // file missing `layers.2.proj.o.diff` so `open_lora_sources` and `begin_exact_restore_lazy_fd`
+    // both succeed and `load_dit_tensor` fails mid-transaction.
+    let saved_lora_bytes = fs::read(&lora_path).unwrap();
+    write_safetensors(
+        &lora_path,
+        vec![TensorSpec {
+            name: "unrelated.tensor",
+            dtype: "F32",
+            shape: vec![1],
+            bytes: make_f32_bytes(&[1.0]),
+        }],
+    );
+    {
+        let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_W8A8", Some("0")),
+            ("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("0")),
+        ]);
+        let err = restored_model
+            .restore_exact_weights()
+            .expect_err("mid-restore missing LoRA factor must fail");
+        assert!(
+            !err.to_string().is_empty(),
+            "mid-restore failure must return an informative error"
+        );
+    }
+    assert_eq!(
+        restored_model.resident_dit_layers(),
+        0,
+        "failed mid-restore must preserve r=0 streaming state"
+    );
+    let (_, lora_weight_after_fail) = restored_model
+        .read_weight_f32("layers.2.proj.o.weight")
+        .unwrap();
+    assert_eq!(
+        bits(&lora_weight_after_fail),
+        bits(&lora_weight_before),
+        "failed mid-restore must keep original LoRA-fused weight instead of bare pristine weight"
+    );
+    // Restore file bytes so `set_loras` hashes the same VariantKey (lease Hit without reloading);
+    // if the failed restore had leaked bare weights, this run would produce `baseline` instead of `full_lora_ref`.
+    fs::write(&lora_path, &saved_lora_bytes).unwrap();
+    let after_fail_out = {
+        let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_W8A8", Some("0")),
+            ("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("0")),
+        ]);
+        let mut r = restored_model.start_run(&exact_lora_req, &cond).unwrap();
+        while !r.advance(2).unwrap().done {}
+        bits(&r.take_rgb_f32().unwrap().2)
+    };
+    assert_eq!(
+        after_fail_out, full_lora_ref,
+        "output after failed mid-restore must still match active LoRA variant (not bare weights)"
+    );
+}
+
+#[test]
+fn moss_paired_precast_exact_restore_with_resident_layer_lora() {
+    let _serial = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("moss_precast_resident_lora");
+    let (num_layers, hidden, text_in) = (4usize, 256usize, 64usize);
+    let dit = tmp.path("dit.safetensors");
+    let vae = tmp.path("vae.safetensors");
+    build_synthetic_checkpoint(
+        &dit,
+        &vae,
+        num_layers,
+        hidden,
+        128,
+        256,
+        text_in,
+        128,
+        false,
+        [0.0; 3],
+    );
+
+    let lora_path = tmp.path("resident_layer0_lora.safetensors");
+    write_safetensors(
+        &lora_path,
+        vec![TensorSpec {
+            name: "layers.0.proj.o.diff",
+            dtype: "F32",
+            shape: vec![hidden, hidden],
+            bytes: make_f32_bytes(&deterministic_vec(hidden * hidden, 941, 0.05)),
+        }],
+    );
+    let lora = [MossLoraLayer {
+        path: lora_path.to_string_lossy().into_owned(),
+        scale: 1.0,
+    }];
+
+    let pos_cond = deterministic_vec(4 * text_in, 942, 0.25);
+    let neg_cond = deterministic_vec(4 * text_in, 943, 0.25);
+    let cond = MossConditioning::from_synthetic_f32(
+        &pos_cond,
+        4,
+        text_in as i32,
+        Some((&neg_cond, 4, text_in as i32)),
+    )
+    .unwrap();
+    let sigmas = [1.0f32, 0.5, 0.0];
+    let opts = DenoiseOptions {
+        route: DenoiseRoute::PairedPrecast,
+        precision: DenoisePrecision::Exact,
+        ..Default::default()
+    };
+    let req = MossRunRequest {
+        sigmas: Some(&sigmas),
+        sampler: MossSampler::Euler,
+        precision: DenoisePrecision::Exact,
+        seed: 77,
+        width: 32,
+        height: 32,
+        guidance: 3.0,
+        skip_unconditional: None,
+        noise: None,
+        dump: None,
+        loras: &lora,
+    };
+
+    let _env = EnvGuard::set(&[
+        ("VESPERFORGE_MOSS_W8A8", Some("0")),
+        ("VESPERFORGE_MOSS_RESIDENT_LAYERS", Some("1")),
+    ]);
+    let mut model = MossModel::open(&dit, Some(&vae), opts).unwrap();
+    assert_eq!(model.resident_dit_layers(), 1);
+    assert!(model.precast_f32());
+
+    {
+        let _lease = model.set_loras(&lora).unwrap();
+    }
+    assert_eq!(model.resident_dit_layers(), 1);
+    assert_eq!(
+        model.weight_dtype("layers.0.proj.o.weight").unwrap(),
+        SafetensorsDType::F32
+    );
+    let (_, before_w) = model.read_weight_f32("layers.0.proj.o.weight").unwrap();
+    let before_out = {
+        let mut r = model.start_run(&req, &cond).unwrap();
+        while !r.advance(2).unwrap().done {}
+        bits(&r.take_rgb_f32().unwrap().2)
+    };
+
+    // Full exact restore with active LoRA on resident layer 0 must succeed and preserve
+    // the fused FP32 weight and streaming split bit-for-bit.
+    model.restore_exact_weights().unwrap();
+    assert_eq!(model.resident_dit_layers(), 1);
+    assert_eq!(
+        model.weight_dtype("layers.0.proj.o.weight").unwrap(),
+        SafetensorsDType::F32
+    );
+    let (_, after_w) = model.read_weight_f32("layers.0.proj.o.weight").unwrap();
+    assert_eq!(
+        bits(&after_w),
+        bits(&before_w),
+        "restored resident FP32 LoRA weight must match pre-restore weight at 0-ULP"
+    );
+    let after_out = {
+        let mut r = model.start_run(&req, &cond).unwrap();
+        while !r.advance(2).unwrap().done {}
+        bits(&r.take_rgb_f32().unwrap().2)
+    };
+    assert_eq!(
+        after_out, before_out,
+        "denoised output after PairedPrecast exact restore with resident-layer LoRA must match at 0-ULP"
+    );
+}

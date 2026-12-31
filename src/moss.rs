@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
@@ -454,6 +455,28 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_moss_model_streaming_online_convrot(model: *const c_void) -> bool;
+    fn vf_moss_model_load_lazy_fd(
+        model: *mut c_void,
+        fd: c_int,
+        label: *const c_char,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_model_begin_exact_restore_lazy_fd(
+        model: *mut c_void,
+        fd: c_int,
+        label: *const c_char,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_model_commit_exact_restore(
+        model: *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_model_abort_exact_restore(model: *mut c_void);
+    fn vf_moss_model_resident_dit_layers(model: *const c_void) -> usize;
     fn vf_moss_model_insert_pristine_tensor(
         model: *mut c_void,
         name: *const c_char,
@@ -477,13 +500,12 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
-    fn vf_moss_model_commit_lora_tx(model: *mut c_void);
-    fn vf_moss_model_abort_lora_tx(model: *mut c_void);
-    fn vf_moss_model_finish_exact_restore(
+    fn vf_moss_model_commit_lora_tx(
         model: *mut c_void,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_moss_model_abort_lora_tx(model: *mut c_void);
     fn vf_moss_model_restore_tensor(
         model: *mut c_void,
         name: *const c_char,
@@ -844,27 +866,43 @@ impl MossModel {
             dit_released: false,
         };
         let tensor_names = collect_dit_loadable_tensors(model.pristine.header())?;
-        for name in tensor_names {
-            let t = model.pristine.read_tensor(&name)?;
-            let shape = shape_to_i32(&t.shape, &name)?;
-            let desc = NativeTensorBytes {
-                ptr: t.data.as_ptr(),
-                byte_len: t.data.len(),
-                dtype: NativeDType::from_safetensors(t.dtype)?,
-                shape: shape.as_ptr(),
-                ndim: shape.len(),
-            };
-            let c_name = str_arg(&name)?;
-            let ins_rc = unsafe {
-                vf_moss_model_insert_pristine_tensor(
+        if unsafe { vf_moss_model_streaming_online_convrot(model.ptr.as_ptr()) } {
+            for name in tensor_names {
+                let t = model.pristine.read_tensor(&name)?;
+                let shape = shape_to_i32(&t.shape, &name)?;
+                let desc = NativeTensorBytes {
+                    ptr: t.data.as_ptr(),
+                    byte_len: t.data.len(),
+                    dtype: NativeDType::from_safetensors(t.dtype)?,
+                    shape: shape.as_ptr(),
+                    ndim: shape.len(),
+                };
+                let c_name = str_arg(&name)?;
+                let ins_rc = unsafe {
+                    vf_moss_model_insert_pristine_tensor(
+                        model.ptr.as_ptr(),
+                        c_name.as_ptr(),
+                        &desc,
+                        error.as_mut_ptr().cast(),
+                        error.len(),
+                    )
+                };
+                if ins_rc != 0 {
+                    return Err(c_error_string(&error).into());
+                }
+            }
+        } else {
+            let c_label = path_arg(transformer)?;
+            let load_rc = unsafe {
+                vf_moss_model_load_lazy_fd(
                     model.ptr.as_ptr(),
-                    c_name.as_ptr(),
-                    &desc,
+                    model.pristine.file().as_raw_fd(),
+                    c_label.as_ptr(),
                     error.as_mut_ptr().cast(),
                     error.len(),
                 )
             };
-            if ins_rc != 0 {
+            if load_rc != 0 {
                 return Err(c_error_string(&error).into());
             }
         }
@@ -943,6 +981,10 @@ impl MossModel {
         self.supports_bf16
     }
 
+    pub fn resident_dit_layers(&self) -> usize {
+        unsafe { vf_moss_model_resident_dit_layers(self.ptr.as_ptr()) }
+    }
+
     /// Normalize `layers`, check `VariantKey` lease cache, and on swap fence GPU,
     /// reload affected tensors via `F_NOCACHE` `PristineSource`, and fuse on GPU in `FP32`
     /// (retaining `FP32` for precast block weights or rounding back to `base.dtype()` symmetrically).
@@ -1012,7 +1054,17 @@ impl MossModel {
                         .unwrap_or(&[]);
                     self.load_dit_tensor(tensor_name, target_ops, lora_sources)?;
                 }
-                unsafe { vf_moss_model_commit_lora_tx(self.ptr.as_ptr()) };
+                let mut commit_error = [0u8; 2048];
+                let commit_rc = unsafe {
+                    vf_moss_model_commit_lora_tx(
+                        self.ptr.as_ptr(),
+                        commit_error.as_mut_ptr().cast(),
+                        commit_error.len(),
+                    )
+                };
+                if commit_rc != 0 {
+                    return Err(c_error_string(&commit_error).into());
+                }
                 tx.committed = true;
 
                 let new_touched = plan.touched_tensors.clone();
@@ -1024,39 +1076,71 @@ impl MossModel {
     }
 
     /// Restore every DiT tensor in its exact form from the `F_NOCACHE` `PristineSource`, with the active
-    /// LoRA plan fused again. An exact run or a stock replay needs this after the model released the DiT
-    /// before the VAE decode.
-    fn restore_exact_weights(&self) -> Result<()> {
+    /// LoRA plan fused again, inside a single atomic staging transaction. Any failure mid-restore leaves
+    /// the previously published DiT weights, streaming state, and active LoRA variant untouched.
+    pub fn restore_exact_weights(&self) -> Result<()> {
         unsafe {
             vf_moss_model_gpu_fence(self.ptr.as_ptr());
         }
         let ops_by_target = group_ops_by_target(&self.active_plan);
         let reopened;
-        let lora_sources = if let Some(sources) = &self.active_lora_sources {
-            sources
+        let lora_sources = if self.active_plan.ops.is_empty() {
+            None
+        } else if let Some(sources) = &self.active_lora_sources {
+            Some(sources)
         } else {
             reopened = open_lora_sources(&self.active_plan)?;
-            &reopened
+            Some(&reopened)
         };
-        let tensor_names = collect_dit_loadable_tensors(self.pristine.header())?;
-        for name in &tensor_names {
-            let target_ops = ops_by_target
-                .get(name.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            self.load_dit_tensor(name, target_ops, lora_sources)?;
+        struct ExactRestoreTxGuard {
+            model: *mut c_void,
+            committed: bool,
         }
+        impl Drop for ExactRestoreTxGuard {
+            fn drop(&mut self) {
+                if !self.committed {
+                    unsafe { vf_moss_model_abort_exact_restore(self.model) };
+                }
+            }
+        }
+        let c_label = path_arg(self.pristine.path())?;
         let mut error = [0u8; 2048];
-        let fin_rc = unsafe {
-            vf_moss_model_finish_exact_restore(
+        let begin_rc = unsafe {
+            vf_moss_model_begin_exact_restore_lazy_fd(
                 self.ptr.as_ptr(),
+                self.pristine.file().as_raw_fd(),
+                c_label.as_ptr(),
                 error.as_mut_ptr().cast(),
                 error.len(),
             )
         };
-        if fin_rc != 0 {
+        if begin_rc != 0 {
             return Err(c_error_string(&error).into());
         }
+        let mut tx = ExactRestoreTxGuard {
+            model: self.ptr.as_ptr(),
+            committed: false,
+        };
+        if let Some(lora_sources) = lora_sources {
+            let mut targets: Vec<&str> = ops_by_target.keys().copied().collect();
+            targets.sort_unstable();
+            for name in targets {
+                let target_ops = ops_by_target[name].as_slice();
+                self.load_dit_tensor(name, target_ops, lora_sources)?;
+            }
+        }
+        let mut commit_error = [0u8; 2048];
+        let commit_rc = unsafe {
+            vf_moss_model_commit_exact_restore(
+                self.ptr.as_ptr(),
+                commit_error.as_mut_ptr().cast(),
+                commit_error.len(),
+            )
+        };
+        if commit_rc != 0 {
+            return Err(c_error_string(&commit_error).into());
+        }
+        tx.committed = true;
         Ok(())
     }
 
