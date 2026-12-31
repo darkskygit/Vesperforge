@@ -55,11 +55,6 @@ inline Array bailing_dense_mlp_forward(const Array& x, const BailingLayerWeights
     return linear_project(clip_swiglu(g, u, swiglu_limit), w.down_proj, exact_lanes);
 }
 
-inline Array embed_tokens(const Array& word_embeddings, std::span<const int32_t> tokens) {
-    Array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
-    return mx::take(word_embeddings, ids, 0);
-}
-
 inline Array kda_layer_decode_batch(const Array& x, const KdaLayerWeights& weights,
                                     std::vector<BailingSession*>& sessions, int layer,
                                     const BailingV3Config& config, bool exact_lanes) {
@@ -909,7 +904,7 @@ void forward_mtp_cache_prefix_kv_batch(const BailingModel& model,
     if (!model.mtp) {
         throw std::invalid_argument("model has no NextN MTP layer");
     }
-    mtp_cache_prefix_kv_batch(model.word_embeddings, *model.mtp, lanes, model.config, exact_lanes);
+    mtp_cache_prefix_kv_batch(model.embedding_table(), *model.mtp, lanes, model.config, exact_lanes);
 }
 
 void fold_mtp_prefix_cohort(const BailingModel& model,
@@ -959,8 +954,28 @@ void fold_mtp_prefix_cohort(const BailingModel& model,
 
 }  // namespace
 
+Array embed_tokens(const BailingModel& model, std::span<const int32_t> tokens) {
+    return lookup_embeddings(model.embedding_table(), tokens);
+}
+
+bool BailingModel::install_embedding(glm_mmap_embed::Source source, bool active) {
+    if (!source || tie_word_embeddings || weights_finished || streamed_embed_standby ||
+        (active && word_embeddings.ndim() == 2)) return false;
+    streamed_embed_standby = source;
+    if (active) streamed_embed = std::move(source);
+    return true;
+}
+
+uint64_t BailingModel::evict_embedding() {
+    if (tie_word_embeddings || !streamed_embed_standby || word_embeddings.ndim() != 2) return 0;
+    const auto bytes = word_embeddings.nbytes();
+    streamed_embed = streamed_embed_standby;
+    word_embeddings = Array(0.0f);
+    return bytes;
+}
+
 uint64_t BailingModel::weight_bytes() const {
-    uint64_t total = word_embeddings.nbytes() + final_norm.nbytes() +
+    uint64_t total = (word_embeddings.ndim() == 2 ? word_embeddings.nbytes() : 0u) + final_norm.nbytes() +
         std::visit([](const auto& head) { return head.nbytes(); }, lm_head);
     if (draft_lm_head) total += draft_lm_head->nbytes();
     for (const auto& layer : layers) {
@@ -1402,7 +1417,7 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
         ends.push_back(static_cast<int>(tokens.size()));
     }
 
-    Array h = embed_tokens(model.word_embeddings, tokens);
+    Array h = embed_tokens(model, tokens);
     std::vector<Array> pending;
     // Set VESPERFORGE_BAILING_PRUNE_FINAL_MLA=0 for the full-query prefill control.
     const char* prune_env = std::getenv("VESPERFORGE_BAILING_PRUNE_FINAL_MLA");
@@ -1519,7 +1534,7 @@ Array forward_decode_batch(const BailingModel& model,
     int stage_start = 0;
     std::vector<Array> stage;
 
-    Array h = embed_tokens(model.word_embeddings, tokens);
+    Array h = embed_tokens(model, tokens);
     Array u = cfg.num_hidden_layers > 0
         ? rms_norm(h, model.layers[0].input_layernorm, cfg.rms_norm_eps)
         : rms_norm(h, model.final_norm, cfg.rms_norm_eps);
@@ -1617,7 +1632,7 @@ MtpDraftResult forward_mtp_draft(const BailingModel& model,
         throw std::invalid_argument("model has no NextN MTP layer");
     }
     return mtp_draft_step(
-        model.word_embeddings, model.lm_head, model.draft_lm_head, *model.mtp,
+        model.embedding_table(), model.lm_head, model.draft_lm_head, *model.mtp,
         session.mla_kv(model.config.num_hidden_layers),
         trunk_hidden, token_id, position, model.config);
 }
@@ -1634,7 +1649,7 @@ void forward_mtp_cache_prefix_kv_only(const BailingModel& model,
         throw std::invalid_argument("model has no NextN MTP layer");
     }
     mtp_cache_prefix_kv_only(
-        model.word_embeddings, *model.mtp,
+        model.embedding_table(), *model.mtp,
         session.mla_kv(model.config.num_hidden_layers),
         trunk_hiddens, token_ids, start_pos, model.config, exact_lanes);
 }
@@ -1684,7 +1699,7 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
     std::vector<Array> stage;
 
     // Non-mutating KDA verify (zero state snapshots) + tentative MLA KV append.
-    Array h = embed_tokens(model.word_embeddings, tokens);
+    Array h = embed_tokens(model, tokens);
     Array u = cfg.num_hidden_layers > 0
         ? rms_norm(h, model.layers[0].input_layernorm, cfg.rms_norm_eps)
         : rms_norm(h, model.final_norm, cfg.rms_norm_eps);
@@ -1902,7 +1917,7 @@ std::vector<MtpDraftResult> forward_mtp_draft_batch(
 
     const auto& mtp = *model.mtp;
     Array trunk_hiddens = hidden_rows.size() == 1 ? hidden_rows[0] : mx::concatenate(hidden_rows, 0);
-    Array x = mtp_embed_fuse_batch(model.word_embeddings, token_ids, trunk_hiddens, mtp, cfg, true);
+    Array x = mtp_embed_fuse_batch(model.embedding_table(), token_ids, trunk_hiddens, mtp, cfg, true);
     Array u = rms_norm(x, mtp.input_layernorm, cfg.rms_norm_eps);
     Array attn = mla_layer_draft_batch(u, mtp.mla, lanes, mtp_layer, cfg);
     auto [h, v] = residual_rms_norm(x, attn, mtp.post_attention_layernorm, cfg.rms_norm_eps);
@@ -2015,7 +2030,7 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
     std::vector<KdaCohortReplayRecord> kda_cohort_records(static_cast<size_t>(cfg.num_kda_slots()));
     std::vector<Array> stage;
 
-    Array h = embed_tokens(model.word_embeddings, flat_tokens);
+    Array h = embed_tokens(model, flat_tokens);
     Array u = cfg.num_hidden_layers > 0
         ? rms_norm(h, model.layers[0].input_layernorm, cfg.rms_norm_eps)
         : rms_norm(h, model.final_norm, cfg.rms_norm_eps);

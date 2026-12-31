@@ -2405,6 +2405,8 @@ impl TextModel {
                     allow_draft_head: streams == 1,
                     policy_cap_bytes: None,
                 },
+                None,
+                options.force_stream_tables,
             )
             .await;
         }
@@ -4032,11 +4034,11 @@ impl TextModel {
     }
 
     fn install_text_embedding(&mut self, prefix: &str, table: Box<StreamEmbed>, active: bool) -> Result<(), TextError> {
+        self.set_text_embed_source(prefix, &table, active)?;
         if active {
             table.activate();
             self.streamed_table_bytes += table.table_bytes();
         }
-        self.set_text_embed_source(prefix, &table, active)?;
         self.text_embedding = Some(table);
         self.has_standby_tables = !active;
         self.resident_tables_evicted.store(active, Ordering::Release);
@@ -4053,13 +4055,16 @@ impl TextModel {
             EmbedEncoding::Gguf { encoding, row_bytes } => (0, 0, false, encoding as u32, row_bytes as i32),
         };
         // SAFETY: The boxed StreamEmbed stays pinned until after vf_text_model_free in Drop.
-        unsafe {
+        let installed = unsafe {
             vf_text_set_stream_embedding(
                 self.native.as_ptr(), prefix.as_ptr(),
                 table.vocab_size() as i32, table.hidden_size() as i32,
                 bits, group_size, f16_data, encoding, row_bytes,
                 (table as *const StreamEmbed).cast(), StreamEmbed::lookup_fn(), active,
-            );
+            )
+        };
+        if !installed {
+            return Err(TextError::other("Bailing rejected the embedding stream".into()));
         }
         Ok(())
     }
@@ -4300,12 +4305,6 @@ impl TextModel {
             .saturating_add(self.glm_embedding.as_deref().map_or(0, GlmStreamEmbed::cache_limit))
             .saturating_add(self.text_embedding.as_deref().map_or(0, StreamEmbed::cache_limit));
         if cache_limit > 0 {
-            let evictable_bytes = self.ple_table_meta.as_ref().map_or_else(
-                || self.ple_tables.as_deref().map_or(0, EngramStreamEngine::table_bytes),
-                |meta| meta.streamable_repacked_bytes,
-            )
-            .saturating_add(self.glm_embedding.as_deref().map_or(0, GlmStreamEmbed::table_bytes))
-            .saturating_add(self.text_embedding.as_deref().map_or(0, StreamEmbed::table_bytes));
             let pressure = || (
                 host_memory_bytes().unwrap_or(0),
                 crate::bench_memory::live_memory_pressure().map(|(reclaimable, _)| reclaimable),
@@ -4320,7 +4319,7 @@ impl TextModel {
                 .map_or((0, 0), |engram| engram.rows.cache_memory());
             check_standby_stream_cache_fits_host(
                 self.resident_weight_bytes().saturating_add(allocated),
-                evictable_bytes,
+                self.resident_table_bytes(),
                 (cache_limit as u64).saturating_add(limit.saturating_sub(allocated)),
                 host,
                 available,
@@ -4452,7 +4451,14 @@ impl TextModel {
     /// Actual resident weight bytes loaded into device memory after subtracting tables
     /// that stream from disk at load time.
     pub fn resident_weight_bytes(&self) -> u64 {
-        self.loaded_weight_bytes.saturating_sub(self.streamed_table_bytes)
+        let streamed = if matches!(self.kind, ModelKind::Bailing)
+            && self.resident_tables_evicted.load(Ordering::Acquire)
+        {
+            self.text_embedding.as_deref().map_or(0, StreamEmbed::table_bytes)
+        } else {
+            self.streamed_table_bytes
+        };
+        self.loaded_weight_bytes.saturating_sub(streamed)
     }
 
     /// Visit named arrays in the engine weight map without evaluating or reading their values.
@@ -10514,7 +10520,7 @@ unsafe extern "C" {
         stream_tables: *const c_void,
         stream_lookup: engram_stream::GlmStreamLookup,
         active: bool,
-    );
+    ) -> bool;
     fn vf_text_set_ple_stream_layer(
         model: *mut c_void,
         layer_idx: usize,
@@ -18045,7 +18051,16 @@ mod tests {
         let vision = VisionEncoder::from_spec(&vis_spec).unwrap();
         assert_eq!(vision.weight_bytes(), manifest.vision_bytes());
 
-        let model = TextModel::load_bailing_for_context_admitted(root, 1, false, 0, None, false).unwrap();
+        GGUF_TEST_MEMORY.set(Some(GgufTestMemory {
+            host: 14 << 30, limits: [5 << 30, 5 << 30, 1, 0], cache_bytes: 1 << 20,
+        }));
+        engram_stream::EMBEDDING_TEST_POLICY.set(Some((StreamMode::Always, 1 << 20)));
+        let model = TextModel::load_bailing_for_context_admitted(root, 1, false, 0, None, false);
+        engram_stream::EMBEDDING_TEST_POLICY.set(None);
+        GGUF_TEST_MEMORY.set(None);
+        let mut model = model.unwrap();
+        model.ignore_live_host_pressure = true;
+        assert_eq!(model.streamed_table_bytes(), manifest.embed_table_bytes());
 
         // Encode a 64x128 RGB image (grid_thw = [1, 4, 8], merged 2x4 = 8 visual tokens).
         let (img_w, img_h) = (128usize, 64usize);
@@ -18422,6 +18437,169 @@ mod tests {
             unguarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Exact, false, false),
             unguarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Auto, false, false),
         );
+    }
+
+    #[test]
+    fn bailing_manifest_rejects_replaced_or_truncated_embedding_shards() {
+        for replace in [false, true] {
+            let fixture = bailing_fixture::session_fixture("bailing-shard-change", false, false);
+            let manifest = crate::bailing_loader::BailingManifest::inspect(fixture.root(), false).unwrap();
+            let previous = PinnedSource::open(fixture.root()).unwrap();
+            manifest.verify_source(&previous).unwrap();
+            let tensor = &manifest.tensors["model.word_embeddings.weight"];
+            if replace {
+                let replacement = tensor.path.with_extension("replacement");
+                fs::copy(&tensor.path, &replacement).unwrap();
+                fs::rename(replacement, &tensor.path).unwrap();
+            } else {
+                fs::OpenOptions::new().write(true).open(&tensor.path).unwrap()
+                    .set_len(tensor.range.end - 1).unwrap();
+            }
+            let current = PinnedSource::open(fixture.root()).unwrap();
+            for source in [&previous, &current] {
+                assert!(manifest.verify_source(source).is_err());
+                assert!(manifest.open_embedding(source, 0).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn bailing_embedding_stream_and_pressure_eviction_are_bit_exact() {
+        const TEST: &str = "text::tests::bailing_embedding_stream_and_pressure_eviction_are_bit_exact";
+        if env::var_os("VF_TEST_BAILING_EMBEDDING").is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("VF_TEST_BAILING_EMBEDDING", "1")
+                .env("VESPERFORGE_ENGRAM_STREAM", "auto")
+                .env("VESPERFORGE_STREAM_CACHE_MIB", "1")
+                .env("VESPERFORGE_MTP", "1")
+                .output().unwrap();
+            assert_child_passed(&output, TEST);
+            return;
+        }
+
+        use std::os::unix::fs::FileExt;
+        let fixture = bailing_fixture::session_fixture("stream-embedding", false, false);
+        let manifest = crate::bailing_loader::BailingManifest::inspect(fixture.root(), true).unwrap();
+        let table = manifest.embed_table_bytes();
+        assert!(table > 0);
+        assert!(manifest.load_peak_bytes_for(true) <= manifest.load_peak_bytes() - table);
+        let load = |mode, force, host, limits| {
+            GGUF_TEST_MEMORY.set(Some(GgufTestMemory { host, limits, cache_bytes: 1 << 20 }));
+            engram_stream::EMBEDDING_TEST_POLICY.set(Some((mode, 1 << 20)));
+            let mut model = TextModel::load_bailing_admitted_steps(
+                fixture.root(), 2, true, None, None, Some(0), limits, force,
+            ).finish().unwrap();
+            engram_stream::EMBEDDING_TEST_POLICY.set(None);
+            model.ignore_live_host_pressure = true;
+            model
+        };
+        let resident = load(StreamMode::Auto, false, 64 << 30, [48 << 30, 48 << 30, 1, 0]);
+        let streamed = load(StreamMode::Always, false, 14 << 30, [5 << 30, 5 << 30, 1, 0]);
+        let evicted = load(StreamMode::Auto, false, 14 << 30, [5 << 30, 5 << 30, 1, 0]);
+        let never = load(StreamMode::Never, true, 64 << 30, [48 << 30, 48 << 30, 1, 0]);
+        assert!(never.text_embedding.is_none());
+        assert_eq!(never.resident_weight_bytes(), resident.resident_weight_bytes());
+        assert_eq!(never.evict_resident_tables_bytes().unwrap(), 0);
+        assert_eq!(resident.resident_table_bytes(), table);
+        assert_eq!(streamed.streamed_table_bytes(), table);
+        assert_eq!(resident.loaded_weight_bytes, streamed.loaded_weight_bytes);
+        assert_eq!(resident.resident_weight_bytes() - streamed.resident_weight_bytes(), table);
+
+        fn open(model: &TextModel) -> TextSession<'_> {
+            let mut session = model.session(512).unwrap();
+            session.set_precision_mode(PrecisionMode::Exact);
+            session.set_scheduled_plan(Plan::EXACT).unwrap();
+            session.enable_mtp().unwrap();
+            session
+        }
+        let digest = |model| {
+            let mut session = open(model);
+            session.start_text_prefill((0..257).map(|i| 1 + i % 7).collect()).unwrap();
+            session.pending_prefill.as_mut().unwrap().schedule = PrefillChunks::Full(256);
+            assert!(session.prefill_step_greedy().unwrap().is_none());
+            let mut digest = None;
+            session.export_snapshot(256, &[], true, |record| {
+                if let SnapshotRecord::Anchor { bytes, .. } = record {
+                    digest = Some(u64::from_le_bytes(bytes[8..16].try_into().unwrap()));
+                }
+                true
+            }).unwrap();
+            digest.unwrap()
+        };
+        let expected_digest = digest(&resident);
+        assert_eq!(digest(&streamed), expected_digest);
+        let mut sessions = [&resident, &streamed, &evicted].map(open);
+        let mut seed = 0;
+        for step in 0..4 {
+            if step == 2 {
+                evicted.probe_resident_tables(true, 1, 0, || Some((1, 2)), || None).unwrap();
+                assert_eq!(evicted.resident_table_bytes(), 0);
+                assert_eq!(evicted.take_evicted_table_bytes(), table);
+                assert_eq!(evicted.resident_weight_bytes(), streamed.resident_weight_bytes());
+                assert_eq!(digest(&evicted), expected_digest);
+            }
+            let outputs = sessions.each_mut().map(|session| {
+                let token = if step == 0 {
+                    session.prefill_capture(&[1, 7, 1, 8, 3, 5], 0).unwrap()
+                } else {
+                    session.decode_greedy_capture(seed, 0).unwrap()
+                };
+                let logits = session.take_captured_logits(0).unwrap();
+                assert!(logits.iter().all(|v| v.is_finite()));
+                (token, logits.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+            });
+            assert_eq!(outputs[0], outputs[1]);
+            assert_eq!(outputs[0], outputs[2]);
+            seed = outputs[0].0;
+        }
+        let drafts = sessions.each_mut().map(|session| session.mtp_draft(seed).unwrap());
+        assert_eq!(drafts, [drafts[0]; 3]);
+        let steps = sessions.each_mut().map(|session| session.mtp_verify(seed, drafts[0], 2).unwrap());
+        for step in &steps[1..] {
+            assert_eq!(step.committed(), steps[0].committed());
+            assert_eq!(step.proposal(), steps[0].proposal());
+        }
+        let batch_trace = |model| {
+            let (mut a, mut b) = (open(model), open(model));
+            let ta = a.prefill(&[1, 2, 3, 4]).unwrap().token_id;
+            let tb = b.prefill(&[5, 8, 7, 1, 5]).unwrap().token_id;
+            let drafts = model.mtp_draft_batch(&mut [(&mut a, ta), (&mut b, tb)]).unwrap();
+            let steps = model.mtp_verify_batch(&mut [
+                (&mut a, ta, drafts[0], 2), (&mut b, tb, drafts[1], 2),
+            ]).unwrap();
+            [a, b].into_iter().zip(steps).map(|(mut lane, step)| {
+                let readout = lane.decode(step.proposal().unwrap_or(1)).unwrap();
+                (step.committed().to_vec(), step.proposal(),
+                    readout.logits.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+            }).collect::<Vec<_>>()
+        };
+        let expected_batch = batch_trace(&resident);
+        for model in [&streamed, &evicted, &never] {
+            assert_eq!(batch_trace(model), expected_batch);
+        }
+        assert!(open(&streamed).prefill(&[streamed.vocab_size() as u32]).is_err());
+        assert!(open(&streamed).prefill(&[u32::MAX]).is_err());
+
+        let tensor = &manifest.tensors["model.word_embeddings.weight"];
+        let file = fs::OpenOptions::new().write(true).open(&tensor.path).unwrap();
+        file.write_all_at(&[0xa5], tensor.range.start).unwrap();
+        assert!(resident.evict_resident_tables_bytes().is_err());
+        assert_eq!(resident.resident_table_bytes(), table);
+        assert!(open(&streamed).prefill(&[1, 2]).is_err());
+        assert!(open(&evicted).prefill(&[1, 2]).is_err());
+
+        let tied = bailing_fixture::session_fixture("tied-embedding", false, false);
+        let mut config: serde_json::Value = read_json(&tied.root().join("config.json")).unwrap();
+        config["text_config"]["tie_word_embeddings"] = serde_json::Value::Bool(true);
+        tied.write_config(&config);
+        let tied_model = TextModel::load_bailing_admitted_steps(
+            tied.root(), 1, true, None, None, Some(0), [5 << 30, 5 << 30, 1, 0], true,
+        ).finish().unwrap();
+        assert!(tied_model.text_embedding.is_none());
+        assert_eq!(tied_model.streamed_table_bytes(), 0);
+        assert_eq!(tied_model.evict_resident_tables_bytes().unwrap(), 0);
+        GGUF_TEST_MEMORY.set(None);
     }
 
     #[test]

@@ -136,8 +136,8 @@ weights, or use `--no-mtp` for the CLI. The CLI uses `--mtp` to enable NextN in 
 GGUF BF16, F16, IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables
 can stream their original rows. Untied GGUF token embedding tables support
 the same encodings plus Q4_K, Q5_K and Q6_K. DeepSeek V4.1 Safetensors support
-BF16, F16 and 4/6/8-bit affine token embeddings. Inkling 2 and ERNIE 5.5
-Safetensors support BF16 token embeddings. `VESPERFORGE_ENGRAM_STREAM=auto` chooses
+BF16, F16 and 4/6/8-bit affine token embeddings. Bailing, Inkling 2 and
+ERNIE 5.5 Safetensors support streaming untied BF16 token embeddings. `VESPERFORGE_ENGRAM_STREAM=auto` chooses
 placement using host memory, Metal limits and lane count. `always` (or `1`)
 streams supported tables at load time and `never` (or `0`) keeps them
 resident. A GGUF conversion cache built in streaming mode holds the trunk

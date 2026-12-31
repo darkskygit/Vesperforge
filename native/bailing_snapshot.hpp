@@ -255,13 +255,26 @@ inline SnapshotIdentity compute_identity(const BailingModel& model, LatentKvMode
     uint64_t wd = 14695981039346656037ULL;
     // Exclude optional decode-only draft_lm_head so W=1 and W=2..4 share snapshots.
     uint64_t wb = model.weight_bytes() - (model.draft_lm_head ? model.draft_lm_head->nbytes() : 0u);
+    const auto& cfg = model.config;
+    if (model.word_embeddings.ndim() != 2 && model.streamed_embed) {
+        wb += uint64_t(cfg.vocab_size) * cfg.hidden_size * sizeof(uint16_t);
+    }
     const auto* head = std::get_if<PackedLmHead>(&model.lm_head);
     if (head) {
         wb -= head->nbytes();
         wb += size_t(head->weights.n) * head->weights.k * sizeof(uint16_t);
     }
     wd = snap_detail::fnv1a_64(reinterpret_cast<const uint8_t*>(&wb), sizeof(wb), wd);
-    snap_detail::hash_array_sample(model.word_embeddings, wd);
+    if (model.streamed_embed) {
+        constexpr uint32_t rows[] = {0, 1, 2, 3};
+        auto sample = glm_mmap_embed::lookup(model.streamed_embed,
+            {rows, static_cast<size_t>(std::min(cfg.vocab_size, 4))}, cfg.vocab_size);
+        mx::eval(sample);
+        snap_detail::hash_array_metadata(mx::bfloat16, {cfg.vocab_size, cfg.hidden_size}, wd);
+        wd = snap_detail::fnv1a_64(sample.data<uint8_t>(), std::min<size_t>(sample.nbytes(), 4096), wd);
+    } else {
+        snap_detail::hash_array_sample(model.word_embeddings, wd);
+    }
     snap_detail::hash_array_sample(model.final_norm, wd);
     if (head) {
         snap_detail::hash_array_metadata(mx::bfloat16, {head->weights.n, head->weights.k}, wd);

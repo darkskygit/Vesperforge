@@ -2,7 +2,7 @@ use super::*;
 use crate::load_policy::BailingLoadOptions;
 use crate::bailing_loader::{
     BailingConfig, BailingManifest, BailingTensor, ExpertProjection, ShardReader, fp8_scale_name,
-    parse_expert_key, parse_layer_index, read_tensor_bytes,
+    parse_expert_key, parse_layer_index,
 };
 
 #[repr(C)]
@@ -174,7 +174,7 @@ struct HostTensor {
 }
 
 impl HostTensor {
-    fn read(tensor: &BailingTensor, file: Option<&mut ShardReader>) -> Result<Self, String> {
+    fn read(tensor: &BailingTensor, file: &mut ShardReader) -> Result<Self, String> {
         let dtype = match tensor.dtype.as_str() {
             "BF16" => 0,
             "F32" => 1,
@@ -189,13 +189,8 @@ impl HostTensor {
             .map(|&dim| i32::try_from(dim))
             .collect::<Result<_, _>>()
             .map_err(|_| format!("invalid shape in {}", tensor.name))?;
-        let data = if let Some(file) = file {
-            let mut data = Vec::new();
-            file.read(tensor, &mut data)?;
-            data
-        } else {
-            read_tensor_bytes(tensor)?
-        };
+        let mut data = Vec::new();
+        file.read(tensor, &mut data)?;
         Ok(Self { data, shape, dtype })
     }
 
@@ -234,7 +229,9 @@ fn projection_id(projection: ExpertProjection) -> i32 {
     }
 }
 
-async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), String> {
+async fn load_weights(
+    handle: *mut c_void, manifest: &BailingManifest, source: &PinnedSource, streamed: bool,
+) -> Result<(), String> {
     let paired_scales: std::collections::BTreeSet<_> = manifest
         .tensors
         .iter()
@@ -247,6 +244,7 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
             continue;
         }
         if let Some((layer, name)) = checkpoint_slot(key)? {
+            if streamed && layer == -1 && name == "word_embeddings.weight" { continue; }
             by_shard[tensor.shard_idx].push((key, tensor, layer, name));
         }
     }
@@ -254,7 +252,17 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
         if tensors.is_empty() {
             continue;
         }
-        let mut file = ShardReader::open(&manifest.shards[index])?;
+        let mut file = manifest.shard_reader(index, Some(source))?;
+        let read = |tensor: &BailingTensor, file: &mut ShardReader| {
+            if tensor.shard_idx == index {
+                HostTensor::read(tensor, file)
+            } else {
+                let mut other = manifest.shard_reader(tensor.shard_idx, Some(source))?;
+                let value = HostTensor::read(tensor, &mut other)?;
+                other.verify_unchanged()?;
+                Ok(value)
+            }
+        };
         for (offset, (key, tensor, layer, name)) in tensors.into_iter().enumerate() {
             if manifest.shards.len() == 1 && offset > 0 && offset % LOAD_TENSORS_PER_STEP == 0 {
                 yield_load_step().await;
@@ -269,17 +277,17 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
                     }
                     return Err(format!("unknown packed Bailing expert key {key}"));
                 };
-                let value = HostTensor::read(tensor, Some(&mut file))?;
+                let value = read(tensor, &mut file)?;
                 let base = key.strip_suffix(".weight").expect("weight suffix");
-                let mut read = |key: String| {
+                let mut read_companion = |key: String| {
                     let t = manifest
                         .tensors
                         .get(&key)
                         .ok_or_else(|| format!("missing {key}"))?;
-                    HostTensor::read(t, (t.shard_idx == index).then_some(&mut file))
+                    read(t, &mut file)
                 };
-                let scales = read(format!("{base}.scales"))?;
-                let biases = read(format!("{base}.biases"))?;
+                let scales = read_companion(format!("{base}.scales"))?;
+                let biases = read_companion(format!("{base}.biases"))?;
                 let input = if projection == ExpertProjection::Down {
                     manifest.config.moe_intermediate_size
                 } else {
@@ -314,12 +322,12 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
                 record_loaded_bytes((value.data.len() + scales.data.len() + biases.data.len()) as u64);
                 continue;
             }
-            let value = HostTensor::read(tensor, Some(&mut file))?;
+            let value = read(tensor, &mut file)?;
             let scale = fp8_scale_name(&manifest.tensors, key)
                 .filter(|_| value.dtype == 2)
                 .map(|name| {
                     let tensor = &manifest.tensors[&name];
-                    HostTensor::read(tensor, (tensor.shard_idx == index).then_some(&mut file))
+                    read(tensor, &mut file)
                 })
                 .transpose()?;
             let scale_view = scale.as_ref().map(HostTensor::view);
@@ -344,7 +352,7 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
         yield_load_step().await;
     }
     manifest
-        .stream_expert_bank_steps(|bank| {
+        .stream_expert_bank_steps(Some(source), |bank| {
             // The native call copies directly into the resident Metal arrays.
             let dims = |shape: [usize; 3]| {
                 shape
@@ -422,19 +430,27 @@ impl TextModel {
     }
 
     /// Begin loading a Bailing checkpoint after server admission.
+    #[allow(clippy::too_many_arguments)]
     pub fn load_bailing_admitted_steps(
         path: &Path,
         streams: usize,
         mtp: bool,
-        wired_limit: Option<u64>,
+        metal_cap: Option<u64>,
+        policy_cap: Option<u64>,
+        cache_limit: Option<u64>,
+        limits: [u64; 4],
+        force_stream_tables: bool,
     ) -> TextModelLoader<'_> {
-        TextModelLoader::new(Self::bailing_admitted_steps(
+        TextModelLoader::new(Self::bailing_weight_steps(
             path,
             streams,
             mtp,
             0,
-            wired_limit,
+            metal_cap,
             false,
+            BailingLoadOptions { policy_cap_bytes: policy_cap, ..BailingLoadOptions::default() },
+            Some((cache_limit, limits)),
+            force_stream_tables,
         ))
     }
 
@@ -461,6 +477,8 @@ impl TextModel {
                 allow_draft_head,
                 policy_cap_bytes: wired_limit,
             },
+            None,
+            false,
         )
         .await
     }
@@ -483,9 +501,12 @@ impl TextModel {
             wired_limit,
             apply_wired,
             options,
+            None,
+            false,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn bailing_weight_steps(
         path: &Path,
         streams: usize,
@@ -494,6 +515,8 @@ impl TextModel {
         wired_limit: Option<u64>,
         apply_wired: bool,
         mut options: BailingLoadOptions,
+        serve_admission: Option<(Option<u64>, [u64; 4])>,
+        force_stream_tables: bool,
     ) -> Result<Self, TextError> {
         let want_mtp = mtp && crate::load_policy::bailing_mtp_enabled();
         let mut manifest =
@@ -512,26 +535,30 @@ impl TextModel {
         let cfg = &manifest.config;
         let kv_q8 = crate::load_policy::bailing_kv_q8();
         let mut native_config = NativeConfig::new(cfg)?;
-        let (applied, allocator_lease) = if apply_wired {
-            let (applied, lease) =
-                crate::load_policy::configure_bailing_wired_bytes(&manifest, streams, kv_q8, wired_limit)?;
-            (applied, Some(lease))
-        } else {
-            let limits = crate::bench_memory::wired_limits().ok_or_else(|| {
-                TextError::other("Bailing checkpoint exceeds available unified memory".into())
-            })?;
-            let applied = crate::load_policy::plan_bailing_wired(
-                &manifest,
-                limits,
-                streams,
-                kv_q8,
-                wired_limit,
+        let (applied, streamed, allocator_lease) = if apply_wired {
+            let (applied, streamed, lease) = crate::load_policy::configure_bailing_wired_bytes(
+                &manifest, streams, kv_q8, wired_limit, force_stream_tables,
             )?;
-            (applied, None)
+            (applied, streamed, Some(lease))
+        } else {
+            let (cache_limit, limits) = match serve_admission {
+                Some((cache, limits)) => (cache, Some(limits)),
+                None => (None, crate::bench_memory::wired_limits()),
+            };
+            #[cfg(test)]
+            let limits = GGUF_TEST_MEMORY.with(|fixture| fixture.get().map(|m| m.limits)).or(limits);
+            let limits = limits.ok_or_else(|| {
+                TextError::wired_admission("Bailing checkpoint exceeds available unified memory".into())
+            })?;
+            let (applied, streamed) = crate::load_policy::plan_bailing_embedding(
+                &manifest, 0, limits, streams, kv_q8, wired_limit,
+                serve_admission.and(options.policy_cap_bytes), cache_limit, force_stream_tables,
+            )?;
+            (applied, streamed, None)
         };
         options.policy_cap_bytes = Some(options.policy_cap_bytes.map_or(applied, |cap| cap.min(applied)));
         native_config.q3_draft_head = u32::from(crate::load_policy::bailing_mtp_draft_head_admitted(
-            &manifest, streams, kv_q8, options,
+            &manifest, streams, kv_q8, options, streamed,
         ));
         #[cfg(not(test))]
         if native_config.q3_draft_head == 0
@@ -546,6 +573,7 @@ impl TextModel {
             );
         }
         let source = Arc::new(PinnedSource::open(path).map_err(|err| file_error(path, err))?);
+        manifest.verify_source(&source).map_err(|err| file_error(path, err))?;
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_bailing_model_new(&native_config, u32::from(kv_q8), &mut native, err, cap)
@@ -562,8 +590,8 @@ impl TextModel {
             glm_embedding: None,
             text_embedding: None,
             deepseek_engram: None,
-            stream_mode: StreamMode::Always,
-            low_watermark_bytes: 0,
+            stream_mode: StreamMode::from_env(),
+            low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
             #[cfg(test)]
             ignore_live_host_pressure: false,
             has_standby_tables: false,
@@ -579,7 +607,7 @@ impl TextModel {
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
             _allocator_lease: allocator_lease,
-            source: Some(source),
+            source: Some(source.clone()),
             has_bos_sink_guard: false,
             defers_prefill: false,
             effective_weight_fingerprint: {
@@ -594,11 +622,19 @@ impl TextModel {
                 hasher.finalize()
             },
         };
-        load_weights(native, &manifest)
+        if model.stream_mode != StreamMode::Never
+            && let Some(table) = manifest.open_embedding(&source, crate::load_policy::embed_cache_limit_bytes())
+                .map_err(|err| file_error(path, err))?
+        {
+            model.install_text_embedding("word_embeddings", table, streamed)?;
+        }
+        load_weights(native, &manifest, &source, streamed)
             .await
             .map_err(|err| file_error(path, err))?;
+        manifest.verify_source(&source).map_err(|err| file_error(path, err))?;
         model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) }
-            .saturating_add(manifest.mla_expansion_bytes());
+            .saturating_add(manifest.mla_expansion_bytes())
+            .saturating_add(model.streamed_table_bytes);
         Ok(model)
     }
 }

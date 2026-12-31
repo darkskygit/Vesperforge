@@ -692,8 +692,8 @@ void test_mtp_shifted_embeddings_and_verify_rollback() {
     const int32_t first = 1;
     (void)forward_prefill(model, single, {&first, 1});
     check(single.mla_kv(mtp_layer).length() == 0, "one-token prompt has no NextN pairs");
-    Array emb_a = mtp_embed_fuse(model.word_embeddings, 5, single.last_hidden(), *model.mtp, cfg);
-    Array emb_b = mtp_embed_fuse(model.word_embeddings, 42, single.last_hidden(), *model.mtp, cfg);
+    Array emb_a = mtp_embed_fuse(model.embedding_table(), 5, single.last_hidden(), *model.mtp, cfg);
+    Array emb_b = mtp_embed_fuse(model.embedding_table(), 42, single.last_hidden(), *model.mtp, cfg);
     check(!bits_equal(emb_a, emb_b), "first NextN pair must use the real next-token embedding");
     const int32_t next = 5;
     BailingSession expected_kv(cfg);
@@ -5433,7 +5433,7 @@ void test_cohort_prefill_mtp_batch_and_ragged_kda_checks() {
                 {&pools[2], hs[2], ts[2], starts[2]},
                 {&pools[3], hs[3], ts[3], starts[3]},
             }};
-            mtp_cache_prefix_kv_batch(model.word_embeddings, sliced_mtp, lanes, cfg, true);
+            mtp_cache_prefix_kv_batch(model.embedding_table(), sliced_mtp, lanes, cfg, true);
             std::vector<std::pair<Array, Array>> res;
             for (int i = 0; i < 4; ++i) res.push_back(pools[static_cast<size_t>(i)].read_latent(pools[static_cast<size_t>(i)].length()));
             return res;
@@ -5478,7 +5478,7 @@ void test_cohort_prefill_mtp_batch_and_ragged_kda_checks() {
                 {&pools[2], in_h[2], ts[2], 32},
                 {&pools[3], in_h[3], ts[3], 48},
             }};
-            mtp_cache_prefix_kv_batch(model.word_embeddings, *model.mtp, lanes, cfg, true);
+            mtp_cache_prefix_kv_batch(model.embedding_table(), *model.mtp, lanes, cfg, true);
             std::vector<std::pair<Array, Array>> res;
             for (int i = 0; i < 4; ++i) res.push_back(pools[static_cast<size_t>(i)].read_latent(pools[static_cast<size_t>(i)].length()));
             return res;
@@ -7523,6 +7523,73 @@ void test_decode_verify_stage_async_and_tail_commit() {
 
 }  // namespace
 
+static void test_streamed_embedding_identity_and_bounds() {
+    auto cfg = BailingV3Config::mini_air();
+    cfg.vocab_size = 3;
+    BailingModel model(cfg);
+    const size_t width = cfg.hidden_size;
+    std::vector<uint16_t> rows(cfg.vocab_size * width, 0x3e00);
+    rows[width] = 0x8000;
+    rows[width * 2] = 0x0001;
+    const int32_t dims[]{cfg.vocab_size, cfg.hidden_size};
+    const TensorView embedding{rows.data(), rows.size() * sizeof(uint16_t), dims, 2, 0};
+    load_tensor(model, -1, 0, "word_embeddings.weight", embedding, nullptr);
+    const auto resident = compute_identity(model, LatentKvMode::bf16).weight_digest;
+    const int32_t tokens[]{2, 0, 2, 1};
+    auto expected = embed_tokens(model, tokens);
+    mx::eval(expected);
+    const std::pair<const uint16_t*, size_t> table{rows.data(), width};
+    vf::glm_mmap_embed::Source src;
+    src.vocab_size = cfg.vocab_size;
+    src.hidden_size = cfg.hidden_size;
+    src.bits = 0;
+    src.stream_tables = &table;
+    src.stream_lookup = [](const void* state, const uint32_t* ids, size_t count,
+                           uint8_t* out, uint8_t*, uint8_t*) {
+        const auto& [rows, width] = *static_cast<const std::pair<const uint16_t*, size_t>*>(state);
+        for (size_t i = 0; i < count; ++i) {
+            std::memcpy(out + i * width * 2, rows + ids[i] * width, width * 2);
+        }
+        return true;
+    };
+    check(!model.install_embedding(src, true), "active stream rejected after loading resident embedding");
+    check(model.install_embedding(src, false), "standby is allowed with resident embedding");
+    check(!model.install_embedding(src, false), "a second standby source is rejected");
+    BailingModel active(cfg);
+    check(active.install_embedding(src, true), "active embedding accepted before weights");
+    bool duplicate = false;
+    try {
+        load_tensor(active, -1, 0, "word_embeddings.weight", embedding, nullptr);
+    } catch (const std::invalid_argument&) {
+        duplicate = true;
+    }
+    check(duplicate, "resident embedding rejected after installing active stream");
+    BailingModel finished(cfg);
+    finished.weights_finished = true;
+    check(!finished.install_embedding(src, false), "finished weights reject standby installation");
+    check(!finished.install_embedding(src, true), "finished weights reject active installation");
+
+    const auto check_bounds = [&] {
+        for (int32_t token : {-1, cfg.vocab_size}) {
+            bool rejected = false;
+            try {
+                embed_tokens(model, {&token, 1});
+            } catch (const std::out_of_range&) {
+                rejected = true;
+            }
+            check(rejected, "signed token range checked before embedding lookup");
+        }
+    };
+    check_bounds();
+    check(model.evict_embedding() == embedding.bytes, "eviction releases only table bytes");
+    check(model.evict_embedding() == 0, "eviction is idempotent");
+    check(bits_equal(expected, embed_tokens(model, tokens)), "streamed BF16 rows are bit exact");
+    check(compute_identity(model, LatentKvMode::bf16).weight_digest == resident,
+          "recomputed snapshot digest is identical after eviction");
+    check_bounds();
+    std::cout << "PASS test_streamed_embedding_identity_and_bounds\n";
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "narrow-decode" || mode == "narrow-draft") {
@@ -7537,6 +7604,7 @@ int main(int argc, char** argv) {
     test_mtp_logit_readout();
     test_q3_draft_head();
     test_packed_lm_head();
+    test_streamed_embedding_identity_and_bounds();
     test_kda_c16_wy_and_rs_replay();
     test_mla_yarn_and_absorbed_prefill();
     test_mla_multipage_streaming_online_softmax();

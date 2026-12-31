@@ -13,6 +13,7 @@
 #include "bailing_moe.hpp"
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
+#include "glm_mmap_embed.hpp"
 #include "row_contiguous.hpp"
 
 #include <mlx/mlx.h>
@@ -28,6 +29,26 @@
 #include <vector>
 
 namespace vf::bailing {
+
+struct EmbeddingTable {
+    const Array* resident;
+    const glm_mmap_embed::Source* streamed;
+    int vocab_size;
+};
+
+inline Array lookup_embeddings(EmbeddingTable table, std::span<const int32_t> tokens) {
+    for (auto id : tokens) {
+        if (id < 0 || id >= table.vocab_size) {
+            throw std::out_of_range("token ID exceeds Bailing embedding vocabulary");
+        }
+    }
+    if (table.streamed) {
+        return glm_mmap_embed::lookup(*table.streamed,
+            {reinterpret_cast<const uint32_t*>(tokens.data()), tokens.size()}, table.vocab_size);
+    }
+    Array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
+    return mx::take(*table.resident, ids, 0);
+}
 
 struct MtpLayerWeights {
     Array enorm;                    // [D] BF16
@@ -370,12 +391,12 @@ inline Array mtp_dual_rms_norm_concat_cohort(const Array& emb, const Array& enor
 }
 
 // Fuse token embedding and trunk hidden state via eh_proj.
-inline Array mtp_embed_fuse(const Array& word_embeddings, int32_t token_id,
+inline Array mtp_embed_fuse(EmbeddingTable word_embeddings, int32_t token_id,
                             const Array& trunk_hidden,
                             const MtpLayerWeights& mtp,
                             const BailingV3Config& config) {
     const int hidden_size = config.hidden_size;
-    Array emb = mx::reshape(mx::take(word_embeddings, Array(token_id), 0), {1, hidden_size});
+    Array emb = lookup_embeddings(word_embeddings, {&token_id, 1});
     Array h = trunk_hidden.ndim() == 1
         ? mx::reshape(trunk_hidden, {1, hidden_size})
         : trunk_hidden;
@@ -385,7 +406,7 @@ inline Array mtp_embed_fuse(const Array& word_embeddings, int32_t token_id,
 }
 
 // Each prefix row pairs a trunk hidden state with the next input token.
-inline Array mtp_embed_fuse_batch(const Array& word_embeddings,
+inline Array mtp_embed_fuse_batch(EmbeddingTable word_embeddings,
                                   std::span<const int32_t> token_ids,
                                   const Array& trunk_hiddens,
                                   const MtpLayerWeights& mtp,
@@ -395,8 +416,7 @@ inline Array mtp_embed_fuse_batch(const Array& word_embeddings,
     if (seq_len <= 0 || trunk_hiddens.shape(0) != seq_len) {
         throw std::invalid_argument("mtp_embed_fuse_batch token and hidden count mismatch");
     }
-    Array ids(token_ids.data(), {seq_len}, mx::int32);
-    Array emb = mx::take(word_embeddings, ids, 0);
+    Array emb = lookup_embeddings(word_embeddings, token_ids);
 
     Array cat = mtp_dual_rms_norm_concat(emb, mtp.enorm, trunk_hiddens, mtp.hnorm, config.rms_norm_eps);
     return linear_project(cat, mtp.eh_proj, exact_lanes);
@@ -405,7 +425,7 @@ inline Array mtp_embed_fuse_batch(const Array& word_embeddings,
 // KV-only prefix catch-up for the NextN MTP layer:
 // computes eh_proj -> input_layernorm -> kv_a_proj_with_mqa -> kv_a_layernorm + RoPE
 // and appends [c_kv, k_pe] to mtp_kv, skipping Q, attention, dense, and 512-expert MoE.
-inline void mtp_cache_prefix_kv_only(const Array& word_embeddings,
+inline void mtp_cache_prefix_kv_only(EmbeddingTable word_embeddings,
                                      const MtpLayerWeights& mtp,
                                      PagedLatentKvPool& mtp_kv,
                                      const Array& trunk_hiddens,
@@ -446,7 +466,7 @@ inline bool bailing_mtp_prefix_kv_batch_enabled() {
 // Batched KV-only prefix catch-up across 2..4 active lanes: reads eh_proj and
 // kv_a_proj_with_mqa once across all active lanes, prepares latent KV with
 // multi-span RoPE, and appends each lane's slice into its own MTP KV pool.
-inline void mtp_cache_prefix_kv_batch(const Array& word_embeddings,
+inline void mtp_cache_prefix_kv_batch(EmbeddingTable word_embeddings,
                                       const MtpLayerWeights& mtp,
                                       std::span<const MtpPrefixKvLane> lanes,
                                       const BailingV3Config& config,
@@ -491,8 +511,7 @@ inline void mtp_cache_prefix_kv_batch(const Array& word_embeddings,
     }
 
     bailing_mtp_prefix_kv_batch_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
-    Array ids(flat_tokens.data(), {total_rows}, mx::int32);
-    Array emb = mx::take(word_embeddings, ids, 0);
+    Array emb = lookup_embeddings(word_embeddings, flat_tokens);
     Array cat = mtp_dual_rms_norm_concat_cohort(emb, mtp.enorm, mtp.hnorm, config.rms_norm_eps, lanes);
     Array x = linear_project(cat, mtp.eh_proj, exact_lanes);
     Array u = rms_norm(x, mtp.input_layernorm, config.rms_norm_eps);
@@ -515,7 +534,7 @@ inline void mtp_cache_prefix_kv_batch(const Array& word_embeddings,
 
 // Run one NextN MTP draft step aligned to trunk cache_prefix at `position`.
 // Uses the MTP layer's own paged latent KV pool and the selected draft head.
-inline MtpDraftResult mtp_draft_step(const Array& word_embeddings,
+inline MtpDraftResult mtp_draft_step(EmbeddingTable word_embeddings,
                                      const LmHead& lm_head,
                                      const std::optional<LinearWeight>& draft_head,
                                      const MtpLayerWeights& mtp,

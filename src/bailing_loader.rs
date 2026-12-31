@@ -14,8 +14,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    deepseek41_loader::PinnedShard,
+    deepseek41_loader::{FileIdentity, PinnedShard},
     mapped_safetensors::{Entry, Header},
+    session_cache::PinnedSource,
 };
 
 const DEFAULT_ROPE_THETA: f64 = 6_000_000.0;
@@ -635,6 +636,10 @@ impl ExpertProjection {
     }
 }
 
+fn is_embedding(key: &str) -> bool {
+    matches!(key.strip_prefix("model.").unwrap_or(key), "word_embeddings.weight" | "embed_tokens.weight")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BailingTensor {
     pub name: String,
@@ -698,6 +703,8 @@ pub struct BailingManifest {
     pub root: PathBuf,
     pub config: BailingConfig,
     pub shards: Vec<PathBuf>,
+    shard_names: Vec<PathBuf>,
+    shard_identities: Vec<FileIdentity>,
     pub skipped_mtp_shards: Vec<PathBuf>,
     pub detected_mtp_layers: usize,
     pub tensors: BTreeMap<String, BailingTensor>,
@@ -908,6 +915,10 @@ pub(crate) struct ShardReader {
 impl ShardReader {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let pinned = PinnedShard::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        Self::from_pinned(pinned, path)
+    }
+
+    pub(crate) fn from_pinned(pinned: PinnedShard, path: &Path) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
             // SAFETY: The pinned descriptor stays open for the duration of the call.
@@ -1065,6 +1076,16 @@ impl BankStaging {
     }
 }
 
+fn read_pinned_header(path: &Path) -> Result<(Header, FileIdentity), String> {
+    let read = || {
+        let shard = PinnedShard::open(path)?;
+        let header = Header::read(&shard.file)?;
+        shard.verify()?;
+        Ok::<_, io::Error>((header, shard.identity))
+    };
+    read().map_err(|err| format!("{}: {err}", path.display()))
+}
+
 impl BailingManifest {
     pub fn inspect(checkpoint: &Path, include_mtp: bool) -> Result<Self, String> {
         let root = fs::canonicalize(checkpoint).map_err(|err| err.to_string())?;
@@ -1073,13 +1094,15 @@ impl BailingManifest {
         let mut config = BailingConfig::parse(&config_bytes)?;
 
         let index = read_index(&root)?;
+        let mut single = None;
         let detected_mtp_layers = if let Some(map) = &index {
             detect_mtp_from_names(map.keys().map(String::as_str), config.num_hidden_layers)
         } else {
             let single_path = checkpoint_file(&root, Path::new("model.safetensors"))?;
-            let file = File::open(&single_path).map_err(|err| format!("{}: {err}", single_path.display()))?;
-            let header = Header::read(&file).map_err(|err| format!("{}: {err}", single_path.display()))?;
-            detect_mtp_from_names(header.entries.keys().map(String::as_str), config.num_hidden_layers)
+            let (header, identity) = read_pinned_header(&single_path)?;
+            let detected = detect_mtp_from_names(header.entries.keys().map(String::as_str), config.num_hidden_layers);
+            single = Some((header, identity));
+            detected
         };
 
         let effective_mtp = detected_mtp_layers.max(config.config_nextn_predict_layers);
@@ -1128,6 +1151,7 @@ impl BailingManifest {
         }
 
         let mut shards = Vec::with_capacity(active_relatives.len());
+        let mut shard_identities = Vec::with_capacity(active_relatives.len());
         let mut tensors = BTreeMap::new();
         let mut found = BTreeSet::new();
 
@@ -1136,9 +1160,9 @@ impl BailingManifest {
                 return Err(format!("invalid checkpoint shard {}", relative.display()));
             }
             let path = checkpoint_file(&root, relative)?;
-            let file = File::open(&path).map_err(|err| format!("{}: {err}", relative.display()))?;
-            let header = Header::read(&file).map_err(|err| format!("{}: {err}", relative.display()))?;
+            let (header, identity) = single.take().map_or_else(|| read_pinned_header(&path), Ok)?;
             shards.push(path.clone());
+            shard_identities.push(identity);
 
             for (name, value) in &header.entries {
                 if let Some(expected) = index.as_ref().and_then(|map| map.get(name)) {
@@ -1195,6 +1219,8 @@ impl BailingManifest {
             root,
             config,
             shards,
+            shard_names: active_relatives,
+            shard_identities,
             skipped_mtp_shards,
             detected_mtp_layers,
             tensors,
@@ -1233,16 +1259,83 @@ impl BailingManifest {
             .saturating_mul(4)
     }
 
-    /// Resident weights and the maximum payload staged while assembling weight banks.
-    pub fn load_peak_bytes(&self) -> u64 {
-        self.resident_bytes().saturating_add(self.staging_bytes())
+    fn verify_shard(&self, index: usize, pinned: &PinnedShard) -> Result<(), String> {
+        if self.shard_identities[index] != pinned.identity {
+            return Err(format!("{} changed after Bailing manifest inspection", self.shard_names[index].display()));
+        }
+        pinned.verify().map_err(|err| err.to_string())
     }
 
-    fn staging_bytes(&self) -> u64 {
+    fn source_shard<'a>(&self, source: &'a PinnedSource, index: usize) -> Result<&'a PinnedShard, String> {
+        let pinned = source.shard(&self.shard_names[index]).map_err(|err| err.to_string())?;
+        self.verify_shard(index, pinned)?;
+        Ok(pinned)
+    }
+
+    pub(crate) fn verify_source(&self, source: &PinnedSource) -> Result<(), String> {
+        for index in 0..self.shards.len() {
+            self.source_shard(source, index)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shard_reader(
+        &self, index: usize, source: Option<&PinnedSource>,
+    ) -> Result<ShardReader, String> {
+        let path = &self.shards[index];
+        let pinned = if let Some(source) = source {
+            self.source_shard(source, index)?.clone()
+        } else {
+            let pinned = PinnedShard::open(path).map_err(|err| err.to_string())?;
+            self.verify_shard(index, &pinned)?;
+            pinned
+        };
+        ShardReader::from_pinned(pinned, path)
+    }
+
+    fn embedding_tensor(&self) -> Option<&BailingTensor> {
+        if self.config.tie_word_embeddings {
+            return None;
+        }
+        let mut candidates = self.tensors.iter().filter(|(key, _)| is_embedding(key));
+        let (_, tensor) = candidates.next()?;
+        (candidates.next().is_none() && tensor.dtype == "BF16"
+            && tensor.shape == [self.config.vocab_size, self.config.hidden_size])
+            .then_some(tensor)
+    }
+
+    pub fn embed_table_bytes(&self) -> u64 {
+        self.embedding_tensor().map_or(0, BailingTensor::bytes)
+    }
+
+    pub(crate) fn open_embedding(
+        &self, source: &PinnedSource, cache_bytes: usize,
+    ) -> Result<Option<Box<crate::engram_stream::StreamEmbed>>, String> {
+        let Some(tensor) = self.embedding_tensor() else { return Ok(None) };
+        let shard = self.source_shard(source, tensor.shard_idx)?;
+        crate::glm_embed::dense_bf16(shard, tensor.range.start, self.config.vocab_size,
+            self.config.hidden_size, cache_bytes).map(Some).map_err(|err| err.to_string())
+    }
+
+    /// Resident weights and the maximum payload staged while assembling weight banks.
+    pub fn load_peak_bytes(&self) -> u64 {
+        self.load_peak_bytes_for(false)
+    }
+
+    pub fn load_peak_bytes_for(&self, streamed: bool) -> u64 {
+        self.resident_bytes().saturating_sub(if streamed { self.embed_table_bytes() } else { 0 })
+            .saturating_add(self.staging_bytes_for(streamed))
+    }
+
+    fn staging_bytes_for(&self, streamed: bool) -> u64 {
         let mut banks = BTreeMap::<_, (u64, usize)>::new();
         let mut by_shard = vec![Vec::new(); self.shards.len()];
         let mut peak = 0;
+        let streamed = streamed && self.embedding_tensor().is_some();
         for (key, tensor) in &self.tensors {
+            if streamed && is_embedding(key) {
+                continue;
+            }
             if let Some((layer, _, projection, _)) = parse_expert_key(key) {
                 let bank = (layer, projection);
                 let (bytes, count) = banks.entry(bank).or_default();
@@ -1297,11 +1390,12 @@ impl BailingManifest {
         &self,
         on_bank: impl FnMut(AssembledExpertBank) -> Result<(), String>,
     ) -> Result<AssemblerStats, String> {
-        crate::text::finish_steps(self.stream_expert_bank_steps(on_bank))
+        crate::text::finish_steps(self.stream_expert_bank_steps(None, on_bank))
     }
 
     pub(crate) async fn stream_expert_bank_steps(
         &self,
+        source: Option<&PinnedSource>,
         mut on_bank: impl FnMut(AssembledExpertBank) -> Result<(), String>,
     ) -> Result<AssemblerStats, String> {
         let mut by_shard: Vec<Vec<(usize, usize, ExpertProjection, bool, &BailingTensor)>> =
@@ -1353,8 +1447,7 @@ impl BailingManifest {
             if items.is_empty() {
                 continue;
             }
-            let shard_path = &self.shards[shard_idx];
-            let mut shard = ShardReader::open(shard_path)?;
+            let mut shard = self.shard_reader(shard_idx, source)?;
             stats.shards_opened += 1;
             stats.max_concurrent_shard_mmaps = stats.max_concurrent_shard_mmaps.max(1);
             let shard_bytes = shard.pinned.identity.size;

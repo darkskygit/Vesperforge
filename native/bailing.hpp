@@ -10,6 +10,7 @@
 #include "bailing_mtp.hpp"
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
+#include "glm_mmap_embed.hpp"
 #include "precision.hpp"
 
 #include <cstdint>
@@ -45,6 +46,8 @@ struct BailingLayerWeights {
 struct BailingModel {
     BailingV3Config config;
     Array word_embeddings;  // [vocab_size, hidden_size] BF16
+    glm_mmap_embed::Source streamed_embed;
+    glm_mmap_embed::Source streamed_embed_standby;
     Array final_norm;       // [hidden_size] BF16
     LmHead lm_head;          // [vocab_size, hidden_size]
     std::vector<BailingLayerWeights> layers;
@@ -75,8 +78,15 @@ struct BailingModel {
     }
 
     uint64_t weight_bytes() const;
+    uint64_t evict_embedding();
+    bool install_embedding(glm_mmap_embed::Source source, bool active);
+    EmbeddingTable embedding_table() const {
+        return {&word_embeddings, streamed_embed ? &streamed_embed : nullptr, config.vocab_size};
+    }
     void validate() const;
 };
+
+Array embed_tokens(const BailingModel& model, std::span<const int32_t> tokens);
 
 // Compile at load the decode pipeline that only a single lane needs and the copies of held KV
 // pages, so a batch that narrows to one lane builds none.

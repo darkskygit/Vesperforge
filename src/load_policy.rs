@@ -1947,32 +1947,89 @@ pub fn plan_bailing_wired_with_vision(
     q8: bool,
     requested: Option<u64>,
 ) -> Result<u64, TextError> {
-    let unavailable = || TextError::other("Bailing checkpoint exceeds available unified memory".into());
-    let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
-    let resident = manifest.resident_bytes().saturating_add(vision_bytes);
-    let floor = resident.saturating_add(base.saturating_mul(streams as u64));
-    if requested.is_some_and(|cap| cap < floor) || !bailing_wired_fits_host(floor, limits) {
-        return Err(unavailable());
-    }
-    let load_peak = manifest.load_peak_bytes().saturating_add(vision_bytes);
-    let host_reserve = scaled_host_reserve(limits[0]);
-    if crate::text::host_memory_bytes().is_some_and(|total| load_peak > total.saturating_sub(host_reserve)) {
-        return Err(unavailable());
-    }
-    bailing_wired_bytes(floor, limits, requested)
-        .filter(|_| load_peak <= limits[1].saturating_sub(host_reserve))
-        .ok_or_else(unavailable)
+    plan_bailing_embedding(manifest, vision_bytes, limits, streams, q8, requested, None, None, false)
+        .map(|(wired, _)| wired)
 }
 
-fn admit_bailing_wired_bytes(
+/// Bailing load peak for the selected placement, including both cache budgets.
+pub fn bailing_embedding_load_peak(
+    manifest: &crate::bailing_loader::BailingManifest, streamed: bool, cache_limit: Option<u64>,
+) -> u64 {
+    manifest.load_peak_bytes_for(streamed).saturating_add(bailing_row_cache(streamed))
+        .saturating_add(cache_limit.unwrap_or(0))
+}
+
+fn bailing_row_cache(streamed: bool) -> u64 {
+    if streamed { embed_cache_limit_bytes() as u64 } else { 0 }
+}
+
+#[derive(Clone, Copy)]
+struct BailingPlacement {
     floor: u64,
-    load_peak: u64,
+    host_bytes: u64,
+    streamed: bool,
+}
+
+impl BailingPlacement {
+    fn wired(
+        self, limits: [u64; 4], metal_cap: Option<u64>, policy_cap: Option<u64>,
+    ) -> Option<(u64, bool)> {
+        let needed = self.host_bytes.saturating_add(scaled_host_reserve(limits[0]));
+        bailing_wired_bytes(self.floor, limits, metal_cap)
+            .filter(|_| needed <= limits[1] && policy_cap.is_none_or(|cap| self.host_bytes <= cap))
+            .map(|wired| (wired, self.streamed))
+    }
+}
+
+fn bailing_placements(
+    manifest: &crate::bailing_loader::BailingManifest, vision: u64, streams: usize, q8: bool,
+    cache_limit: Option<u64>, force_stream_tables: bool,
+) -> impl Iterator<Item = BailingPlacement> + Clone {
+    use crate::engram_stream::StreamMode;
+    let mode = StreamMode::from_env();
+    let table = eligible_embed_bytes(manifest.embed_table_bytes());
+    let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
+    let floor = manifest.resident_bytes().saturating_add(vision)
+        .saturating_add(base.saturating_mul(streams as u64));
+    let placement = |streamed| {
+        let floor = floor.saturating_sub(if streamed { table } else { 0 });
+        let load_peak = bailing_embedding_load_peak(manifest, streamed, cache_limit).saturating_add(vision);
+        let host_bytes = load_peak.max(floor.saturating_add(bailing_row_cache(streamed)));
+        BailingPlacement { floor, host_bytes, streamed }
+    };
+    let resident = table == 0 || !(force_stream_tables || mode == StreamMode::Always);
+    [resident.then(|| placement(false)), (table > 0).then(|| placement(true))]
+        .into_iter().flatten()
+}
+
+/// Select the Bailing embedding placement against wired and load-time headroom.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_bailing_embedding(
+    manifest: &crate::bailing_loader::BailingManifest,
+    vision_bytes: u64,
+    limits: [u64; 4],
+    streams: usize,
+    q8: bool,
+    metal_cap: Option<u64>,
+    policy_cap: Option<u64>,
+    cache_limit: Option<u64>,
+    force_stream_tables: bool,
+) -> Result<(u64, bool), TextError> {
+    bailing_placements(manifest, vision_bytes, streams, q8, cache_limit, force_stream_tables)
+        .find_map(|placement| placement.wired(limits, metal_cap, policy_cap))
+        .ok_or_else(|| TextError::wired_admission("Bailing checkpoint exceeds available unified memory".into()))
+}
+
+fn admit_bailing_wired_bytes<T>(
+    floor: u64,
+    host_bytes: u64,
     requested: Option<u64>,
     initial_limits: Option<[u64; 4]>,
     host_total: Option<u64>,
     attempts: usize,
     resample: impl FnMut() -> Option<[u64; 4]>,
-) -> Result<u64, TextError> {
+    admitted: impl Fn([u64; 4]) -> Option<T>,
+) -> Result<T, TextError> {
     let limits = initial_limits.ok_or_else(|| {
         TextError::wired_admission(
             "Bailing checkpoint exceeds available unified memory (live Metal and VM wired limits are unavailable)"
@@ -1994,7 +2051,7 @@ fn admit_bailing_wired_bytes(
         )));
     }
     let host_reserve = scaled_host_reserve(limits[0]);
-    let needed = floor.max(load_peak).saturating_add(host_reserve);
+    let needed = floor.max(host_bytes).saturating_add(host_reserve);
     if let Some(total) = host_total.filter(|&total| needed > total) {
         return Err(TextError::wired_admission(format!(
             "Bailing checkpoint exceeds available unified memory (required {:.2} GiB including reserve exceeds host memory {:.2} GiB)",
@@ -2002,10 +2059,6 @@ fn admit_bailing_wired_bytes(
             total as f64 / GIB as f64,
         )));
     }
-    let admitted = |limits: [u64; 4]| {
-        bailing_wired_bytes(floor, limits, requested)
-            .filter(|_| load_peak <= limits[1].saturating_sub(host_reserve))
-    };
     let limits = crate::governor::wait_for_wired_memory(
         limits,
         attempts,
@@ -2043,21 +2096,31 @@ fn admit_bailing_wired_bytes(
 
 pub(crate) fn configure_bailing_wired_bytes(
     manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
-) -> Result<(u64, MemoryLease), TextError> {
-    let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
-    let resident = manifest.resident_bytes();
-    let floor = resident.saturating_add(base.saturating_mul(streams as u64));
-    let load_peak = manifest.load_peak_bytes();
-    let bytes = admit_bailing_wired_bytes(
-        floor,
-        load_peak,
-        requested,
-        crate::bench_memory::wired_limits(),
-        crate::text::host_memory_bytes(),
-        120,
-        crate::governor::resample_wired_memory,
+    force_stream_tables: bool,
+) -> Result<(u64, bool, MemoryLease), TextError> {
+    let (bytes, streamed) = wait_for_bailing_placement(
+        bailing_placements(manifest, 0, streams, q8, None, force_stream_tables),
+        requested, crate::bench_memory::wired_limits(), crate::text::host_memory_bytes(),
+        120, crate::governor::resample_wired_memory,
     )?;
-    Ok((bytes, wired_lease(bytes, "Bailing")?))
+    Ok((bytes, streamed, wired_lease(bytes, "Bailing")?))
+}
+
+fn wait_for_bailing_placement(
+    placements: impl Iterator<Item = BailingPlacement> + Clone,
+    cap: Option<u64>,
+    limits: Option<[u64; 4]>,
+    host: Option<u64>,
+    attempts: usize,
+    resample: impl FnMut() -> Option<[u64; 4]>,
+) -> Result<(u64, bool), TextError> {
+    let select = |limits| placements.clone().find_map(|p| p.wired(limits, cap, None));
+    let static_limits = limits.map(|[rec, _, _, limit]| [rec, host.unwrap_or(u64::MAX), 1, limit]);
+    let reference = placements.clone()
+        .find(|p| static_limits.is_some_and(|l| p.wired(l, cap, None).is_some()))
+        .or_else(|| placements.clone().min_by_key(|p| p.host_bytes))
+        .expect("Bailing has at least one embedding placement");
+    admit_bailing_wired_bytes(reference.floor, reference.host_bytes, cap, limits, host, attempts, resample, select)
 }
 
 /// Optional weights and their admission cap for a Bailing load.
@@ -2072,6 +2135,7 @@ pub(crate) fn bailing_mtp_draft_head_admitted(
     streams: usize,
     q8: bool,
     options: BailingLoadOptions,
+    streamed: bool,
 ) -> bool {
     // VESPERFORGE_BAILING_Q3_DRAFT_HEAD=0 selects the BF16 control.
     if streams != 1 || !options.allow_draft_head
@@ -2088,13 +2152,14 @@ pub(crate) fn bailing_mtp_draft_head_admitted(
     let Some(limits) = crate::bench_memory::wired_limits() else {
         return false;
     };
-    let resident = manifest.resident_bytes();
+    let resident = manifest.resident_bytes().saturating_sub(if streamed { manifest.embed_table_bytes() } else { 0 });
     let (lane, _) = bailing_lane_memory(&manifest.config, true, q8);
     let scratch = 64 * 1024 * 1024;
     let projected = resident.saturating_add(lane).saturating_add(draft).saturating_add(scratch);
-    let host_reserve = scaled_host_reserve(limits[0]);
+    let host_room = limits[1].saturating_sub(scaled_host_reserve(limits[0]));
     projected <= static_wired_cap(limits).saturating_sub(metal_used)
-        && manifest.load_peak_bytes() <= limits[1].saturating_sub(host_reserve)
+        && bailing_embedding_load_peak(manifest, streamed, None)
+            .max(projected.saturating_add(bailing_row_cache(streamed))) <= host_room
         && bailing_wired_bytes(projected, limits, options.policy_cap_bytes).is_some()
 }
 
@@ -2653,6 +2718,9 @@ mod tests {
     #[test]
     fn bailing_wired_admission_distinguishes_rejection_causes() {
         let gib = 1 << 30;
+        let placement = |floor: u64, load_peak: u64| BailingPlacement {
+            floor, host_bytes: load_peak.max(floor), streamed: false,
+        };
         for (floor, load_peak, requested, limits, host, expected) in [
             (
                 8 * gib,
@@ -2703,7 +2771,9 @@ mod tests {
                 "memory pressure 2 blocks wired admission",
             ),
         ] {
-            let err = admit_bailing_wired_bytes(floor, load_peak, requested, limits, host, 1, || limits)
+            let err = wait_for_bailing_placement(
+                [placement(floor, load_peak)].into_iter(), requested, limits, host, 1, || limits,
+            )
                 .expect_err("expected Bailing wired admission rejection");
             assert!(err.is_wired_admission(), "{err}");
             let message = err.to_string();
@@ -2715,9 +2785,8 @@ mod tests {
                 assert!(!message.contains("below required"), "unexpected `{message}`");
             }
         }
-        let tightened = admit_bailing_wired_bytes(
-            16 * gib,
-            16 * gib,
+        let tightened = wait_for_bailing_placement(
+            [placement(16 * gib, 16 * gib)].into_iter(),
             None,
             Some([64 * gib, 20 * gib, 1, 0]),
             Some(64 * gib),
@@ -2730,9 +2799,8 @@ mod tests {
             tightened.to_string().contains("reaches or exceeds static cap 16.00 GiB"),
             "unexpected `{tightened}`",
         );
-        let admitted = admit_bailing_wired_bytes(
-            16 * gib,
-            16 * gib,
+        let admitted = wait_for_bailing_placement(
+            [placement(16 * gib, 16 * gib)].into_iter(),
             Some(48 * gib),
             Some([64 * gib, 48 * gib, 1, 0]),
             Some(64 * gib),
@@ -2740,7 +2808,27 @@ mod tests {
             || None,
         )
         .unwrap();
-        assert_eq!(admitted, 40 * gib);
+        assert_eq!(admitted, (40 * gib, false));
+    }
+
+    #[test]
+    fn bailing_wait_replans_placement_on_each_host_sample() {
+        let gib = 1_u64 << 30;
+        let rec = 32 * gib;
+        let reserve = scaled_host_reserve(rec);
+        let resident = BailingPlacement {
+            floor: 5 * gib, host_bytes: 6 * gib, streamed: false,
+        };
+        let streamed = BailingPlacement {
+            floor: 3 * gib, host_bytes: 4 * gib, streamed: true,
+        };
+        for (available, expected) in [(4 * gib, true), (6 * gib, false)] {
+            let plan = wait_for_bailing_placement(
+                [resident, streamed].into_iter(), None, Some([rec, reserve, 2, 0]),
+                Some(32 * gib), 1, || Some([rec, reserve + available, 1, 0]),
+            ).unwrap();
+            assert_eq!(plan, (available, expected));
+        }
     }
 
     const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: true, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };

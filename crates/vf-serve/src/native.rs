@@ -481,6 +481,8 @@ pub struct NativeText {
     checkpoint_bytes: u64,
     vision_cold_bytes: u64,
     startup_memory: Memory,
+    #[cfg(test)]
+    device_limits: Option<[u64; 4]>,
     streamable_table_bytes: u64,
     draft: Option<ExternalDraftSpec>,
     /// Per-load generation metadata cleared on L2 unload so reloaded checkpoints replace it cleanly.
@@ -524,6 +526,35 @@ impl NativeMultiText {
 
     pub fn get(&self, id: &str) -> Option<Arc<NativeText>> {
         self.models.read().unwrap().get(id).cloned()
+    }
+
+    fn refresh_spec_with_host(
+        &self, spec: &mut ModelSpec, budget: &DualGateBudget,
+        hardware_limits: impl Fn() -> Option<[u64; 4]>,
+    ) -> Result<()> {
+        let current = self.get(&spec.id).ok_or_else(unavailable)?;
+        let mut next = NativeText::load_with_host(
+            current.config.clone(),
+            Some(budget.policy_cap_bytes),
+            Some(budget.metal_cap_bytes),
+            self.max_active_lanes,
+            self.cache_limit,
+            hardware_limits,
+        )?;
+        if spec
+            .disk_fingerprint
+            .as_ref()
+            .is_some_and(|fp| fp.has_changed())
+        {
+            return Err(unavailable());
+        }
+        next.revision = current.revision + 1;
+        next.apply_preflight(spec);
+        self.models
+            .write()
+            .unwrap()
+            .insert(spec.id.clone(), Arc::new(next));
+        Ok(())
     }
 }
 
@@ -637,28 +668,7 @@ impl crate::coordinator::ShardLoader for NativeTextLoader {
 
 impl crate::coordinator::ModelLoader for NativeMultiText {
     fn refresh_spec(&self, spec: &mut ModelSpec, budget: &DualGateBudget) -> Result<()> {
-        let current = self.get(&spec.id).ok_or_else(unavailable)?;
-        let mut next = NativeText::load_with_cache_limit(
-            current.config.clone(),
-            Some(budget.policy_cap_bytes),
-            Some(budget.metal_cap_bytes),
-            self.max_active_lanes,
-            self.cache_limit,
-        )?;
-        if spec
-            .disk_fingerprint
-            .as_ref()
-            .is_some_and(|fp| fp.has_changed())
-        {
-            return Err(unavailable());
-        }
-        next.revision = current.revision + 1;
-        next.apply_preflight(spec);
-        self.models
-            .write()
-            .unwrap()
-            .insert(spec.id.clone(), Arc::new(next));
-        Ok(())
+        self.refresh_spec_with_host(spec, budget, vesperforge::bench_memory::wired_limits)
     }
 
     fn start_load(
@@ -1159,19 +1169,6 @@ impl NativeText {
                 unavailable()
             })?;
             manifest.config.apply_runtime_context(0).map_err(|err| Fault::new("invalid_config", &err))?;
-            let q8 = load_policy::bailing_kv_q8();
-            let (base, _) = load_policy::bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
-            let streams = lanes.clamp(1, text_engine::MAX_BATCH);
-            let floor = manifest
-                .resident_bytes()
-                .saturating_add(base.saturating_mul(streams as u64));
-            if policy_cap_bytes.is_some_and(|cap| floor > cap)
-                || metal_cap_bytes.is_some_and(|cap| floor > cap)
-                || hardware_limits().is_none_or(|limits|
-                    !load_policy::bailing_wired_fits_host(floor, limits))
-            {
-                return Err(Fault::new("invalid_config", "Bailing checkpoint exceeds available unified memory"));
-            }
             Some(manifest)
         } else {
             None
@@ -1278,8 +1275,9 @@ impl NativeText {
         }
         let specialized_embed = deepseek.as_ref().map(|m| m.embed_table_bytes())
             .or_else(|| inkling2.as_ref().map(|m| m.embed_table_bytes()))
-            .or_else(|| ernie55.as_ref().map(|_| load_policy::ERNIE55_EMBED_BYTES));
-        let streamable_table_bytes = if direct_conversion || bailing.is_some() {
+            .or_else(|| ernie55.as_ref().map(|_| load_policy::ERNIE55_EMBED_BYTES))
+            .or_else(|| bailing.as_ref().map(|m| m.embed_table_bytes()));
+        let streamable_table_bytes = if direct_conversion {
             0
         } else if let Some(bytes) = specialized_embed {
             load_policy::eligible_embed_bytes(bytes)
@@ -1418,9 +1416,16 @@ impl NativeText {
         let startup_memory = if let Some(budget) = inkling2_budget {
             Memory { wired: budget.resident_bytes, peak: budget.peak_bytes }
         } else if let Some(manifest) = &bailing {
+            let cache_limit = load_policy::resolve_serve_cache_limit(&kind, mlx_cache_limit_bytes, &policy);
+            let (_, streamed) = load_policy::plan_bailing_embedding(
+                manifest, 0, limits.ok_or_else(unavailable)?, streams, load_policy::bailing_kv_q8(),
+                metal_cap_bytes, policy_cap_bytes, cache_limit, false,
+            )
+            .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            startup_streamed_tables = streamed;
             Memory {
-                wired: checkpoint_bytes,
-                peak: manifest.load_peak_bytes(),
+                wired: checkpoint_bytes - if streamed { streamable_table_bytes } else { 0 },
+                peak: load_policy::bailing_embedding_load_peak(manifest, streamed, cache_limit),
             }
         } else {
             let cache = if startup_streamed_tables { host_cache_bytes } else { engram_cache };
@@ -1469,6 +1474,8 @@ impl NativeText {
             checkpoint_bytes,
             vision_cold_bytes,
             startup_memory,
+            #[cfg(test)]
+            device_limits: None,
             streamable_table_bytes,
             draft,
             loaded: Arc::new(RwLock::new((0, None))),
@@ -1617,10 +1624,13 @@ impl NativeText {
         let deepseek41 = self.deepseek41_lane_memory.is_some();
         let streams = self.resolved_device_streams(lanes);
         let pre_load_limits = vesperforge::bench_memory::wired_limits();
+        #[cfg(test)]
+        let pre_load_limits = self.device_limits.or(pre_load_limits);
         let cache_limit = load_policy::resolve_serve_cache_limit(&checkpoint, cache_limit, &policy);
         let inkling_cache_limit = cache_limit.unwrap_or(load_policy::TEXT_CACHE_LIMIT_BYTES);
         let mut inkling2_live_mtp = self.inkling2_mtp;
         let mut force_stream_tables = self.startup_streamed_tables;
+        let device_metal_cap = wired_limit.into_iter().chain(self.metal_cap_bytes).min();
         let planned_wired = if checkpoint.ernie55 {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
             let with_dspark = matches!(policy.load, load_policy::ModelLoad::Mtp)
@@ -1672,14 +1682,12 @@ impl NativeText {
                 .config
                 .apply_runtime_context(0)
                 .map_err(|err| Fault::new("invalid_config", &err))?;
-            let wired = load_policy::plan_bailing_wired(
-                &manifest,
-                limits,
-                streams,
-                load_policy::bailing_kv_q8(),
-                wired_limit,
+            let (wired, streamed) = load_policy::plan_bailing_embedding(
+                &manifest, 0, limits, streams, load_policy::bailing_kv_q8(),
+                device_metal_cap, self.policy_cap_bytes, cache_limit, force_stream_tables,
             )
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            force_stream_tables = streamed;
             Some(wired)
         } else if deepseek41 {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
@@ -1743,7 +1751,11 @@ impl NativeText {
                     &self.checkpoint,
                     streams,
                     with_mtp,
-                    wired_limit,
+                    device_metal_cap,
+                    self.policy_cap_bytes,
+                    cache_limit,
+                    pre_load_limits.ok_or_else(unavailable)?,
+                    force_stream_tables,
                 )
             } else if deepseek41 {
                 TextModel::load_deepseek41_admitted_steps_with_vision(
@@ -6824,7 +6836,8 @@ fn native_text_load_progress_keeps_an_orphan_through_grace() {
     let fixture = bailing_fixture::session_fixture("serve-progress", false, true);
     let id = "progress-test";
     let path = fixture.root().to_path_buf();
-    let model = Arc::new(NativeText::load(TextModelConfig {
+    let limits = [5 << 30, 5 << 30, 1, 0];
+    let mut model = NativeText::load_with_host(TextModelConfig {
         id: id.into(),
         checkpoint: path.clone(),
         lane_base_bytes: Some(1),
@@ -6833,14 +6846,16 @@ fn native_text_load_progress_keeps_an_orphan_through_grace() {
         precision: PrecisionMode::Exact,
         convert_target: None,
         quant_cache_dir: None, draft_model: None, draft_quant: None,
-    }).unwrap());
+    }, None, None, 1, Some(0), || Some(limits)).unwrap();
+    model.device_limits = Some(limits);
+    let model = Arc::new(model);
     let mem = model.startup_preflight_memory();
     let mut spec = single_model_spec(
         id.into(), ModelKind::Text, path, ResidencyMode::Auto,
         PrecisionMode::Exact, mem.wired, mem.peak, 1,
     );
     model.apply_preflight(&mut spec);
-    let backend = NativeMultiText::new(BTreeMap::from([(id.into(), model)]), None, None, 1);
+    let backend = NativeMultiText::new(BTreeMap::from([(id.into(), model)]), None, Some(0), 1);
     let registry = ModelRegistry::new(vec![spec.clone()]).unwrap();
     let available = 8 << 30;
     let mut engine = AdmissionEngine::new(AdmissionConfig {
@@ -6888,7 +6903,7 @@ fn native_text_load_progress_keeps_an_orphan_through_grace() {
     assert!(backend.get(id).unwrap().loaded.read().unwrap().1.is_none());
     let model = backend.get(id).unwrap();
     let progress = AtomicU64::new(0);
-    let mut load = std::pin::pin!(model.start_device_steps(None, None, 1, &progress, true));
+    let mut load = std::pin::pin!(model.start_device_steps(None, Some(0), 1, &progress, true));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     loop {
         // Clear earlier steps so completing the final step must publish the full budget.
@@ -6905,7 +6920,8 @@ fn native_text_load_progress_keeps_an_orphan_through_grace() {
 #[test]
 fn native_bailing_stream_stops_at_the_literal_marker() {
     let fixture = bailing_fixture::session_fixture("serve-stop", false, true);
-    let native = NativeText::load(TextModelConfig {
+    let limits = [5 << 30, 5 << 30, 1, 0];
+    let mut native = NativeText::load_with_host(TextModelConfig {
         id: "bailing-test".into(),
         checkpoint: fixture.root().into(),
         lane_base_bytes: Some(1),
@@ -6914,11 +6930,12 @@ fn native_bailing_stream_stops_at_the_literal_marker() {
         precision: PrecisionMode::Exact,
         convert_target: None,
         quant_cache_dir: None, draft_model: None, draft_quant: None,
-    }).unwrap();
+    }, None, None, 1, Some(0), || Some(limits)).unwrap();
+    native.device_limits = Some(limits);
     assert_eq!(native.dialect.as_ref().unwrap().kind, DialectKind::Bailing);
     assert!(native.minimum_resident_memory().wired > 0);
     assert_eq!(native.startup_preflight_memory().wired, native.resident_memory().wired);
-    let mut device = native.start_device(None, None, 1).unwrap();
+    let mut device = native.start_device(None, Some(0), 1).unwrap();
     let mut prepared = native.prepare(TextRequest {
         scope: ContextScope::Durable,
         context_store: Arc::new(NoContextStore),
@@ -8663,6 +8680,112 @@ fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
 }
 
 #[cfg(test)]
+#[test]
+fn bailing_embedding_preflight_and_device_agree_at_cache_boundaries() {
+    const TEST: &str = "native::bailing_embedding_preflight_and_device_agree_at_cache_boundaries";
+    let Ok(mode) = std::env::var("VF_TEST_BAILING_AT_BOUNDARY") else {
+        for (mode, row_cache) in [("auto", "0"), ("always", "1"), ("never", "1")] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("VF_TEST_BAILING_AT_BOUNDARY", mode)
+                .env("VESPERFORGE_ENGRAM_STREAM", mode)
+                .env("VESPERFORGE_STREAM_CACHE_MIB", row_cache)
+                .env("VESPERFORGE_MTP", "0")
+                .env("VESPERFORGE_BAILING_KV_Q8", "0")
+                .output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{mode}: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    };
+    let fixture = bailing_fixture::session_fixture("serve-bailing-cache", false, false);
+    let path = fixture.root();
+    let manifest = vesperforge::bailing_loader::BailingManifest::inspect(path, false).unwrap();
+    let table = manifest.embed_table_bytes();
+    assert!(table > 0);
+    let streamed = mode != "never";
+    let row_cache = if mode == "always" { 1 << 20 } else { 0 };
+    let wired = manifest.resident_bytes() - if streamed { table } else { 0 };
+    let lane = load_policy::bailing_lane_memory(&manifest.config, false, false).0;
+    let id = "bailing-cache";
+    let register = |limits, lanes, cache, metal_cap, policy_cap| NativeText::load_with_host(TextModelConfig {
+        id: id.into(),
+        checkpoint: path.to_owned(),
+        lane_base_bytes: None, lane_bytes_per_token: None, lane_reserve_tokens: 16,
+        precision: PrecisionMode::Exact, convert_target: None, quant_cache_dir: None,
+        draft_model: None, draft_quant: None,
+    }, policy_cap, metal_cap, lanes, cache, || Some(limits));
+    let plan = |limits, lanes, cache, metal_cap, policy_cap, force| load_policy::plan_bailing_embedding(
+        &manifest, 0, limits, lanes, false, metal_cap, policy_cap, cache, force,
+    );
+    for limits in [[5 << 30, 5 << 30, 1, 0], [48 << 30, 48 << 30, 1, 0]] {
+        if mode == "always" {
+            let lanes = 4;
+            let floor = wired + lane * lanes as u64;
+            let runtime = floor + row_cache;
+            let peak = manifest.load_peak_bytes_for(true) + row_cache;
+            assert!(runtime > peak);
+            let needed = runtime + load_policy::scaled_host_reserve(limits[0]);
+            assert!(plan([limits[0], needed - 1, 1, 0], lanes, Some(0), Some(floor), None, false).is_err());
+            assert_eq!(plan([limits[0], needed, 1, 0], lanes, Some(0), Some(floor), None, false)
+                .unwrap(), (floor, true));
+
+            // The run-time lanes and row cache exceed the load peak on this checkpoint.
+            assert!(register(limits, lanes, Some(0), Some(floor), Some(runtime - 1)).is_err());
+            assert!(plan(limits, lanes, Some(0), Some(floor), Some(runtime - 1), false).is_err());
+            let registered = register(limits, lanes, Some(0), Some(floor), Some(runtime)).unwrap();
+            assert!(registered.startup_streamed_tables);
+            assert_eq!(registered.startup_memory, Memory { wired, peak });
+            assert_eq!(plan(limits, lanes, Some(0), Some(floor), Some(runtime), false).unwrap(), (floor, true));
+        }
+        for cache in [0, 5 << 30] {
+            let floor = wired + lane;
+            let peak = manifest.load_peak_bytes_for(streamed) + row_cache + cache;
+            let host_bytes = peak.max(floor + row_cache);
+            let cache = Some(cache);
+            if mode == "always" && cache == Some(0) {
+                assert!(floor < peak);
+            }
+            assert!(register(limits, 1, cache, Some(floor), Some(host_bytes - 1)).is_err());
+            assert!(plan(limits, 1, cache, Some(floor), Some(host_bytes - 1), false).is_err());
+            let registered = register(limits, 1, cache, Some(floor), Some(host_bytes)).unwrap();
+            assert_eq!(registered.startup_streamed_tables, streamed);
+            assert_eq!(registered.startup_memory, Memory { wired, peak });
+            assert!(register(limits, 1, cache, Some(floor - 1), Some(host_bytes)).is_err());
+            if limits[0] == 5 << 30 && cache == Some(5 << 30) {
+                assert!(plan(limits, 1, cache, Some(floor), Some(host_bytes), streamed).is_err());
+                assert!(plan(limits, 1, cache, None, None, false).is_err());
+            } else {
+                assert_eq!(plan(limits, 1, cache, Some(floor), Some(host_bytes), streamed).unwrap(), (floor, streamed));
+            }
+
+            let uncapped = register(limits, 1, cache, None, None).unwrap();
+            let static_limits = [limits[0], u64::MAX, 1, 0];
+            assert_eq!(uncapped.startup_streamed_tables, plan(static_limits, 1, cache, None, None, false).unwrap().1);
+            let memory = uncapped.startup_preflight_memory();
+            let mut spec = single_model_spec(id.into(), ModelKind::Text, path.to_owned(), ResidencyMode::Auto,
+                PrecisionMode::Exact, memory.wired, memory.peak, 1);
+            uncapped.apply_preflight(&mut spec);
+            let backend = NativeMultiText::new(BTreeMap::from([(id.into(), Arc::new(uncapped))]), None, cache, 1);
+            let budget = DualGateBudget {
+                metal_cap_bytes: floor,
+                policy_cap_bytes: host_bytes,
+                os_reserve_bytes: 0,
+                max_active_lanes: 1,
+            };
+            let short = DualGateBudget { policy_cap_bytes: host_bytes - 1, ..budget };
+            assert!(backend.refresh_spec_with_host(&mut spec, &short, || Some(limits)).is_err());
+            assert_eq!(backend.get(id).unwrap().revision, 0);
+            assert_eq!(spec.load_peak_memory(), memory);
+            backend.refresh_spec_with_host(&mut spec, &budget, || Some(limits)).unwrap();
+            let refreshed = backend.get(id).unwrap();
+            assert_eq!(refreshed.revision, 1);
+            assert_eq!(spec.load_peak_memory(), registered.startup_memory);
+            assert_eq!(refreshed.startup_streamed_tables, streamed);
+        }
+    }
+}
+
 #[test]
 fn specialized_embedding_preflight_keeps_loader_placement_at_the_fit_boundary() {
     const TEST: &str = "native::specialized_embedding_preflight_keeps_loader_placement_at_the_fit_boundary";

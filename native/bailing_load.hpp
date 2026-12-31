@@ -103,7 +103,9 @@ inline void initialize_weights(BailingModel& model) {
 template <typename Visit>
 void visit_top(BailingModel& model, const Visit& slot) {
     const auto& c = model.config;
-    slot("word_embeddings.weight", model.word_embeddings, {c.vocab_size, c.hidden_size});
+    if (!model.streamed_embed) {
+        slot("word_embeddings.weight", model.word_embeddings, {c.vocab_size, c.hidden_size});
+    }
     slot("norm.weight", model.final_norm, {c.hidden_size});
 }
 
@@ -262,6 +264,9 @@ inline void load_lm_head(BailingModel& model, const TensorView& tensor, const Te
 
 inline void load_tensor(BailingModel& model, int layer, int shared_size, std::string_view name,
                         const TensorView& tensor, const TensorView* scales) {
+    if (layer == -1 && name == "word_embeddings.weight" && model.streamed_embed) {
+        throw std::invalid_argument("duplicate streamed Bailing tensor word_embeddings.weight");
+    }
     if (layer == -1 && name == "lm_head.weight") {
         load_lm_head(model, tensor, scales);
         return;
@@ -354,6 +359,12 @@ inline void finish_weights(BailingModel& model, int shared_size) {
             throw std::invalid_argument("missing Bailing tensor " + std::string(name));
         }
     };
+    const auto& src = model.streamed_embed ? model.streamed_embed : model.streamed_embed_standby;
+    if (src && (model.tie_word_embeddings || src.vocab_size != model.config.vocab_size ||
+                src.hidden_size != model.config.hidden_size || src.bits != 0 || src.f16_data ||
+                src.gguf_encoding != UINT32_MAX)) {
+        throw std::invalid_argument("invalid streamed Bailing embedding");
+    }
     visit_top(model, require);
     const auto* stock_head = std::get_if<LinearWeight>(&model.lm_head);
     if (stock_head) require("lm_head.weight", *stock_head, {model.config.vocab_size, model.config.hidden_size});

@@ -1870,8 +1870,7 @@ void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_
             next_rope_pos = std::max(next_rope_pos, hi + 1);
         }
         std::vector<int32_t> tokens(ids.begin(), ids.end());
-        Array tok_arr(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
-        Array emb = embed_vision(mx::take(model.word_embeddings, tok_arr, 0), vision);
+        Array emb = embed_vision(bailing::embed_tokens(model, tokens), vision);
         const auto scores = bailing::forward_prefill_multimodal(
             model, session, emb, positions, next_rope_pos, plan, false, seed != nullptr);
         state.bailing_copy.reset();
@@ -8757,7 +8756,7 @@ void vf_glm_set_stream_embedding(void* handle, const void* stream_tables,
     }
 }
 
-void vf_text_set_stream_embedding(void* handle, const char* prefix,
+bool vf_text_set_stream_embedding(void* handle, const char* prefix,
                                   int vocab_size, int hidden_size,
                                   int bits, int group_size, bool f16_data,
                                   uint32_t gguf_encoding, int raw_row_bytes,
@@ -8788,9 +8787,12 @@ void vf_text_set_stream_embedding(void* handle, const char* prefix,
         install(*m.inkling2);
     } else if (m.ernie55) {
         install(*m.ernie55);
+    } else if (m.bailing) {
+        return m.bailing->install_embedding(std::move(src), active);
     } else {
         install(m.weights);
     }
+    return true;
 }
 
 void vf_text_set_ple_stream_layer(void* model, size_t layer_idx, const void* tables,
@@ -8824,6 +8826,10 @@ uint64_t vf_text_resident_table_bytes(const void* handle) noexcept {
     if (model.inkling2) {
         const auto& m = *model.inkling2;
         return m.streamed_embed_standby && m.embed.ndim() == 2 ? m.embed.nbytes() : 0;
+    }
+    if (model.bailing) {
+        const auto& m = *model.bailing;
+        return m.streamed_embed_standby && m.word_embeddings.ndim() == 2 ? m.word_embeddings.nbytes() : 0;
     }
     if (model.ernie55) {
         const auto& m = *model.ernie55;
@@ -8897,6 +8903,7 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
 
         auto& tensors = weights.tensors;
         uint64_t freed = model.ernie55 ? model.ernie55->evict_embedding() : 0;
+        if (model.bailing) freed += model.bailing->evict_embedding();
         if (model.inkling2 && model.inkling2->streamed_embed_standby && model.inkling2->embed.ndim() == 2) {
             auto& m = *model.inkling2;
             m.streamed_embed = m.streamed_embed_standby;
