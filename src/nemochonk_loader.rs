@@ -1220,24 +1220,12 @@ pub fn ue8m0_to_f32(scale: u8) -> f32 {
     }
 }
 
-fn bf16_ulp_distance(a: u16, b: u16) -> u16 {
-    let a_zero = (a & 0x7fff) == 0;
-    let b_zero = (b & 0x7fff) == 0;
-    if a_zero && b_zero {
-        return 0;
-    }
-    if (a & 0x8000) == (b & 0x8000) {
-        a.abs_diff(b)
-    } else {
-        (a & 0x7fff).saturating_add(b & 0x7fff)
-    }
-}
-
-/// Losslessly repack a pre-scaled BF16 weight tensor and its block-32 F32 UE8M0 scales
-/// into contiguous MXFP8 (`[rows, cols]` E4M3FN bytes + `[rows, cols / 32]` UE8M0 bytes).
+/// Pack a BF16 weight tensor and its block-32 F32 UE8M0 scales into contiguous MXFP8
+/// (`[rows, cols]` E4M3FN bytes + `[rows, cols / 32]` UE8M0 bytes).
 ///
-/// Pre-scaled BF16 weights already hold real values (`w_real = fp8_code * qscale_weight`),
-/// so repacking divides by `qscale_weight` and checks round-trip error within 1 BF16 ULP.
+/// Checkpoint weights hold unrounded or pre-rounded BF16 values paired with calibrated
+/// block-32 power-of-two scales (`qscale_weight`), so packing divides by `qscale_weight`
+/// and rounds each element to nearest-even OCP FP8 E4M3FN.
 pub fn pack_block_fp8_to_mxfp8(
     weight_bf16: &[u16],
     qscale_f32: &[f32],
@@ -1293,14 +1281,6 @@ pub fn pack_block_fp8_to_mxfp8(
                 if !recon_f32.is_finite() {
                     return Err(NemoChonkLoadError::InvalidBlockFp8(format!(
                         "non-finite MXFP8 reconstruction at ({r}, {}): w={w_f32} recon={recon_f32} qscale={qscale}",
-                        b * 32 + k
-                    )));
-                }
-                let recon_u16 = f32_to_bf16_rne(recon_f32);
-                let ulp = bf16_ulp_distance(w_u16, recon_u16);
-                if ulp > 1 {
-                    return Err(NemoChonkLoadError::InvalidBlockFp8(format!(
-                        "lossy repack at ({r}, {}): w={w_f32} recon={recon_f32} qscale={qscale} ulp={ulp}",
                         b * 32 + k
                     )));
                 }

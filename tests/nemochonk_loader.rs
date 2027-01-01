@@ -625,6 +625,16 @@ fn lossless_mxfp8_repack_preserves_prescaled_bf16_within_1_ulp() {
         pack_block_fp8_to_mxfp8(&tiny_weights, &[subnormal_scale], 1, 32).unwrap();
     assert_eq!(tiny_scales, vec![0x00]);
 
+    // Unrounded BF16 weights paired with calibrated block-32 UE8M0 qscale_weight must pack cleanly.
+    let mut unrounded_block = vec![0x0000u16; 32];
+    unrounded_block[0] = f32_to_bf16_rne(-87.0 * qscale);
+    unrounded_block[1] = f32_to_bf16_rne(296.0 * qscale);
+    let (unrounded_packed, unrounded_scales) =
+        pack_block_fp8_to_mxfp8(&unrounded_block, &[qscale], 1, 32).unwrap();
+    assert_eq!(unrounded_scales, vec![127 - 13]);
+    assert_eq!(dequant_fp8_e4m3(unrounded_packed[0]), -88.0);
+    assert_eq!(dequant_fp8_e4m3(unrounded_packed[1]), 288.0);
+
     // Reject +/-Inf reconstruction overflow at ue8m0 = 254 (2^127) for 0x7f7f and 0xff7f.
     let max_scale = ue8m0_to_f32(254);
     for overflow_u16 in [0x7f7fu16, 0xff7fu16] {
