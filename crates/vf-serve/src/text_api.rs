@@ -579,6 +579,21 @@ pub(crate) enum BatchEvent<'a> {
         memory: Memory,
         out: &'a mut Option<Lease>,
     },
+    /// A finished or retired multi-model lane released its admission grant synchronously.
+    GrantReleased { grant_id: u64 },
+}
+
+pub(crate) struct FailedJoin {
+    pub(crate) grant_id: u64,
+    link: Link,
+    event: SemanticEvent,
+    fault: Fault,
+}
+
+impl FailedJoin {
+    pub(crate) fn finish(mut self) {
+        self.link.finish(self.event, Some(self.fault), 0, None);
+    }
 }
 
 impl TextBatch {
@@ -877,7 +892,7 @@ impl TextBatch {
                 );
             }
             Err(error) => {
-                drop(lease);
+                self.release_lease(lease, on_event);
                 host.run.interrupt();
                 let fault = text_fault(error);
                 let event = failed(&fault);
@@ -934,7 +949,7 @@ impl TextBatch {
         self.engine.evict()
     }
 
-    pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease, vision_reserve: u64) -> (u64, u64, Option<u64>) {
+    pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease, vision_reserve: u64) -> (u64, u64, Option<FailedJoin>) {
         let TextLane { prepared: PreparedText { lane, budget, run, .. }, reserved, mut link } = lane;
         let initial_constraint = run.constraint();
         lease.activate();
@@ -947,7 +962,7 @@ impl TextBatch {
         let evicted = self.engine.take_evicted_table_bytes();
         let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
         let added_host_cache = after_cache.saturating_sub(before_cache);
-        let failed_grant = match outcome {
+        let failed_join = match outcome {
             Ok((id, opened)) => {
                 let engine_constraint = initial_constraint.is_some();
                 if let Some(constraint) = initial_constraint {
@@ -976,11 +991,22 @@ impl TextBatch {
             Err(error) => {
                 let fault = text_fault(error);
                 let event = failed(&fault);
-                link.finish(event, Some(fault), 0, None);
-                lease.take_multi_grant()
+                let grant_id = lease.take_multi_grant();
+                drop(lease);
+                if let Some(grant_id) = grant_id {
+                    Some(FailedJoin {
+                        grant_id,
+                        link,
+                        event,
+                        fault,
+                    })
+                } else {
+                    link.finish(event, Some(fault), 0, None);
+                    None
+                }
             }
         };
-        (evicted, added_host_cache, failed_grant)
+        (evicted, added_host_cache, failed_join)
     }
 
     pub(crate) fn class(&self) -> WorkClass {
@@ -1054,7 +1080,7 @@ impl TextBatch {
                         let pushed = host.link.push(vec![SemanticEvent::PrefillProgress { completed, total }]);
                         if let Err(fault) = pushed {
                             host.run.interrupt();
-                            self.end_fault(lane, fault);
+                            self.end_fault(lane, fault, &mut on_event);
                         }
                     }
                 }
@@ -1064,14 +1090,14 @@ impl TextBatch {
                     host.first_token_at = Some(Instant::now());
                     host.generated += 1;
                     let step = host.run.start(host.opened, token);
-                    self.apply(lane, step);
+                    self.apply(lane, step, &mut on_event);
                 }
                 text_engine::Event::Tokens { lane, tokens } => {
                     for token in tokens {
                         let Some(host) = self.hosts.get_mut(&lane).filter(|host| !host.closed) else { break };
                         host.generated += 1;
                         let step = host.run.accept(token);
-                        self.apply(lane, step);
+                        self.apply(lane, step, &mut on_event);
                     }
                 }
                 text_engine::Event::SnapshotMiss { lane } => {
@@ -1094,17 +1120,25 @@ impl TextBatch {
                         host.run.interrupt();
                         let fault = text_fault(error);
                         let event = failed(&fault);
-                        host.link.finish(event, Some(fault), 0, None);
-                        if let Some(cohort) = self.engine.take_retained_cohort(lane).or(host.retained_cohort) {
+                        if let Some(cohort) = self
+                            .engine
+                            .take_retained_cohort(lane)
+                            .or(host.retained_cohort)
+                            .filter(|&cohort| self.engine.cohort_active(cohort))
+                        {
                             self.retained_leases.entry(cohort).or_default().push(host.lease);
                         } else if self.engine.take_retired(lane) || host.retired_state {
-                            self.retire_lease(host.lease);
+                            self.retire_lease(host.lease, &mut on_event);
+                        } else {
+                            self.release_lease(host.lease, &mut on_event);
                         }
+                        self.release_drained_cohorts(&mut on_event);
+                        host.link.finish(event, Some(fault), 0, None);
                     }
                 }
             }
         }
-        self.release_drained_cohorts();
+        self.release_drained_cohorts(&mut on_event);
         self.engine.settle();
         self.drop_retired_leases();
     }
@@ -1120,10 +1154,32 @@ impl TextBatch {
         self.drop_retired_leases();
     }
 
-    fn retire_lease(&mut self, mut lease: Lease) {
+    fn release_lease(
+        &mut self,
+        mut lease: Lease,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) {
+        let grant_id = lease.take_multi_grant();
+        drop(lease);
+        if let Some(grant_id) = grant_id {
+            let _ = on_event(BatchEvent::GrantReleased { grant_id });
+        }
+    }
+
+    fn retire_lease(
+        &mut self,
+        mut lease: Lease,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) {
         if self.engine.holds_retired() {
+            let grant_id = lease.take_multi_grant();
             lease.retire();
             self.retired_leases.push(lease);
+            if let Some(grant_id) = grant_id {
+                let _ = on_event(BatchEvent::GrantReleased { grant_id });
+            }
+        } else {
+            self.release_lease(lease, on_event);
         }
     }
 
@@ -1140,13 +1196,13 @@ impl TextBatch {
         };
         if host.link.cancelled() {
             let terminal = host.run.interrupt();
-            return self.end(id, terminal);
+            return self.end(id, terminal, on_event);
         }
         host.link.flush();
         if host.link.pending.is_empty()
             && let Some(terminal) = host.link.pending_terminal.take()
         {
-            return self.end(id, terminal);
+            return self.end(id, terminal, on_event);
         }
         let stalled = !host.link.pending.is_empty();
         let now = Instant::now();
@@ -1157,6 +1213,7 @@ impl TextBatch {
             return self.end_fault(
                 id,
                 Fault::new("client_stalled", "The client stopped reading events"),
+                on_event,
             );
         }
         self.engine.set_stalled(id, stalled);
@@ -1167,7 +1224,7 @@ impl TextBatch {
             } else {
                 Err(fault)
             };
-            self.apply(id, step);
+            self.apply(id, step, on_event);
         }
     }
 
@@ -1317,7 +1374,7 @@ impl TextBatch {
                             host.run.snapshot_miss();
                         }
                     }
-                    Err(error) => self.apply(lane, Err(text_fault(error))),
+                    Err(error) => self.apply(lane, Err(text_fault(error)), on_event),
                 }
             }
             Err(fault) => {
@@ -1327,19 +1384,24 @@ impl TextBatch {
                 } else {
                     Err(fault)
                 };
-                self.apply(lane, step);
+                self.apply(lane, step, on_event);
             }
         }
     }
 
-    fn apply(&mut self, id: LaneId, step: Result<TextStep>) {
+    fn apply(
+        &mut self,
+        id: LaneId,
+        step: Result<TextStep>,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) {
         let host = self.hosts.get_mut(&id).expect("lane host");
         let (mut events, mut terminal) = match step {
             Ok(TextStep::Decode(events)) => (events, None),
             Ok(TextStep::Finished { events, terminal }) => (events, Some(terminal)),
             Err(fault) => {
                 host.run.interrupt();
-                return self.end_fault(id, fault);
+                return self.end_fault(id, fault, on_event);
             }
         };
         if let Some(stop) = &mut host.link.stop {
@@ -1363,7 +1425,7 @@ impl TextBatch {
         }
         if let Err(fault) = host.link.push(events) {
             host.run.interrupt();
-            return self.end_fault(id, fault);
+            return self.end_fault(id, fault, on_event);
         }
         if !host.link.pending.is_empty() {
             host.stalled_since.get_or_insert_with(Instant::now);
@@ -1372,14 +1434,14 @@ impl TextBatch {
             host.finished_at.get_or_insert_with(Instant::now);
         }
         match terminal {
-            Some(terminal) if host.link.pending.is_empty() => self.end(id, terminal),
+            Some(terminal) if host.link.pending.is_empty() => self.end(id, terminal, on_event),
             Some(terminal) => {
                 // The lane is done: release or retire its device state while its events wait for credit.
                 host.link.pending_terminal = Some(terminal);
                 host.closed = true;
                 host.retained_cohort = self.engine.release(id);
                 host.retired_state = self.engine.take_retired(id);
-                self.release_drained_cohorts();
+                self.release_drained_cohorts(on_event);
             }
             None => {
                 if !host.engine_constraint {
@@ -1392,16 +1454,32 @@ impl TextBatch {
         }
     }
 
-    fn end_fault(&mut self, id: LaneId, fault: Fault) {
+    fn end_fault(
+        &mut self,
+        id: LaneId,
+        fault: Fault,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) {
         let terminal = failed(&fault);
-        self.end_with_fault(id, terminal, Some(fault));
+        self.end_with_fault(id, terminal, Some(fault), on_event);
     }
 
-    fn end(&mut self, id: LaneId, terminal: SemanticEvent) {
-        self.end_with_fault(id, terminal, None);
+    fn end(
+        &mut self,
+        id: LaneId,
+        terminal: SemanticEvent,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) {
+        self.end_with_fault(id, terminal, None, on_event);
     }
 
-    fn end_with_fault(&mut self, id: LaneId, terminal: SemanticEvent, fault: Option<Fault>) {
+    fn end_with_fault(
+        &mut self,
+        id: LaneId,
+        terminal: SemanticEvent,
+        fault: Option<Fault>,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) {
         let retained = self.engine.release(id);
         let retired = self.engine.take_retired(id);
         if let Some(mut host) = self.hosts.remove(&id) {
@@ -1411,18 +1489,37 @@ impl TextBatch {
                 }
                 _ => (0, None),
             };
-            host.link.finish(terminal, fault, reasoning_tokens, timings);
-            if let Some(cohort) = retained.or(host.retained_cohort) {
+            if let Some(cohort) = retained
+                .or(host.retained_cohort)
+                .filter(|&cohort| self.engine.cohort_active(cohort))
+            {
                 self.retained_leases.entry(cohort).or_default().push(host.lease);
             } else if retired || host.retired_state {
-                self.retire_lease(host.lease);
+                self.retire_lease(host.lease, on_event);
+            } else {
+                self.release_lease(host.lease, on_event);
             }
+            self.release_drained_cohorts(on_event);
+            host.link.finish(terminal, fault, reasoning_tokens, timings);
+        } else {
+            self.release_drained_cohorts(on_event);
         }
-        self.release_drained_cohorts();
     }
 
-    fn release_drained_cohorts(&mut self) {
-        self.retained_leases.retain(|&cohort, _| self.engine.cohort_active(cohort));
+    fn release_drained_cohorts(&mut self, on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>) {
+        let drained: Vec<u64> = self
+            .retained_leases
+            .keys()
+            .copied()
+            .filter(|&cohort| !self.engine.cohort_active(cohort))
+            .collect();
+        for cohort in drained {
+            if let Some(leases) = self.retained_leases.remove(&cohort) {
+                for lease in leases {
+                    self.release_lease(lease, on_event);
+                }
+            }
+        }
     }
 }
 
@@ -4243,7 +4340,9 @@ mod tests {
                         *out = Some(coord.reserve_text_for_resume(memory)?);
                         Ok(())
                     }
-                    BatchEvent::ReleaseResident { .. } | BatchEvent::SuspendedDropped { .. } => Ok(()),
+                    BatchEvent::ReleaseResident { .. }
+                    | BatchEvent::SuspendedDropped { .. }
+                    | BatchEvent::GrantReleased { .. } => Ok(()),
                     BatchEvent::TryGrow { .. } => Err(Fault::new("memory_pressure", "grow")),
                 });
             }

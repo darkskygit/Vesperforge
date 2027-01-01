@@ -1954,6 +1954,7 @@ fn run_single(
                     *out = Some(Lease::from_single_resume(shared.clone(), memory));
                     Ok(())
                 }
+                BatchEvent::GrantReleased { .. } => Ok(()),
             });
             if let Some(memory) = batch.host_cache_memory() {
                 shared.set_host_cache_memory(memory);
@@ -2358,8 +2359,17 @@ fn run_multi(
                     model_id,
                     generation,
                     op_id,
-                    ..
+                    target_model,
                 } => {
+                    if state.ticking_text.as_deref() == Some(&model_id) {
+                        state.deferred_l1.push(Action::EvictL2 {
+                            model_id,
+                            generation,
+                            op_id,
+                            target_model,
+                        });
+                        continue;
+                    }
                     let is_text = engine
                         .slot(&model_id)
                         .is_some_and(|slot| slot.spec.kind == crate::registry::ModelKind::Text);
@@ -2402,11 +2412,31 @@ fn run_multi(
                 Action::TightenStallLimit {
                     model_id,
                     stall_limit_ms,
+                } => {
+                    if state.ticking_text.as_deref() == Some(&model_id) {
+                        state.deferred_l1.push(Action::TightenStallLimit {
+                            model_id,
+                            stall_limit_ms,
+                        });
+                        continue;
+                    }
+                    MULTI_DEVICE_BATCHES.with(|cell| {
+                        if let Some(batch) = cell.borrow_mut().get_mut(&model_id) {
+                            batch.set_stall_limit(Duration::from_millis(stall_limit_ms));
+                        }
+                    });
                 }
-                | Action::RestoreStallLimit {
+                Action::RestoreStallLimit {
                     model_id,
                     stall_limit_ms,
                 } => {
+                    if state.ticking_text.as_deref() == Some(&model_id) {
+                        state.deferred_l1.push(Action::RestoreStallLimit {
+                            model_id,
+                            stall_limit_ms,
+                        });
+                        continue;
+                    }
                     MULTI_DEVICE_BATCHES.with(|cell| {
                         if let Some(batch) = cell.borrow_mut().get_mut(&model_id) {
                             batch.set_stall_limit(Duration::from_millis(stall_limit_ms));
@@ -2503,18 +2533,19 @@ fn run_multi(
                     }
                     refresh_shared(engine);
                 }
-                let (evicted, added_host_cache, before, vision, failed_grant) = MULTI_DEVICE_BATCHES.with(|cell| {
+                let (evicted, added_host_cache, before, vision, failed_join) = MULTI_DEVICE_BATCHES.with(|cell| {
                     let mut batches = cell.borrow_mut();
                     let batch = batches.get_mut(&model_id).expect("granted text model");
                     let before = batch.vision_resident_bytes();
-                    let (evicted, cache, failed_grant) = batch.join(*lane, lease, 0);
-                    (evicted, cache, before, batch.vision_resident_bytes(), failed_grant)
+                    let (evicted, cache, failed_join) = batch.join(*lane, lease, 0);
+                    (evicted, cache, before, batch.vision_resident_bytes(), failed_join)
                 });
                 engine.record_internal_l1_eviction_with_host_cache(&model_id, evicted, added_host_cache);
                 engine.sync_vision_bytes(&model_id, vision);
                 engine.settle_grant_vision(grant_id, reservation, extra, vision > 0);
-                if let Some(id) = failed_grant {
-                    finish_grant(id, engine, state);
+                if let Some(failed) = failed_join {
+                    finish_grant(failed.grant_id, engine, state);
+                    failed.finish();
                 } else if evicted > 0 || added_host_cache > 0 || before != vision || reservation.is_some() || extra > 0 {
                     refresh_shared(engine);
                 }
@@ -2713,6 +2744,7 @@ fn run_multi(
             return;
         };
         let mut dropped_suspended = Vec::new();
+        let mut released_grants = Vec::new();
         let mut resume_failed = false;
         batch.poll_suspended_ids_now(spilled_ids, &mut |event| match event {
             BatchEvent::ReleaseResident {
@@ -2766,6 +2798,10 @@ fn run_multi(
                     Err(memory_fault())
                 }
             }
+            BatchEvent::GrantReleased { grant_id } => {
+                released_grants.push(grant_id);
+                Ok(())
+            }
             _ => Ok(()),
         });
         if resume_failed {
@@ -2776,6 +2812,23 @@ fn run_multi(
         MULTI_DEVICE_BATCHES.with(|cell| {
             cell.borrow_mut().insert(model_id.to_owned(), batch);
         });
+        if !released_grants.is_empty() || !dropped_suspended.is_empty() {
+            let (el, ew, ep) = shared.external_usage();
+            engine.set_external_usage(el, ew, ep);
+        }
+        for grant_id in released_grants {
+            let actions = engine.release_grant(
+                grant_id,
+                (clock)(),
+                unix_ms_now(),
+                (shared.available)(),
+            );
+            if !actions.is_empty() {
+                process_actions(actions, engine, state);
+            } else {
+                refresh_shared(engine);
+            }
+        }
         if !dropped_suspended.is_empty() {
             let actions = engine.drop_suspended_lanes(
                 model_id,
@@ -3224,6 +3277,22 @@ fn run_multi(
                             Err(memory_fault())
                         }
                     }
+                    BatchEvent::GrantReleased { grant_id } => {
+                        let (el, ew, ep) = shared.external_usage();
+                        engine.set_external_usage(el, ew, ep);
+                        let actions = engine.release_grant(
+                            grant_id,
+                            (clock)(),
+                            unix_ms_now(),
+                            (shared.available)(),
+                        );
+                        if !actions.is_empty() {
+                            process_actions(actions, &mut engine, &mut state);
+                        } else {
+                            refresh_shared(&engine);
+                        }
+                        Ok(())
+                    }
                 });
                 let vision = batch.vision_resident_bytes();
                 if vision != before_vision {
@@ -3237,6 +3306,10 @@ fn run_multi(
                 let deferred_l1 = std::mem::take(&mut state.deferred_l1);
                 if !deferred_l1.is_empty() {
                     process_actions(deferred_l1, &mut engine, &mut state);
+                }
+                if !dropped_suspended.is_empty() || suspended_any {
+                    let (el, ew, ep) = shared.external_usage();
+                    engine.set_external_usage(el, ew, ep);
                 }
                 if !dropped_suspended.is_empty() {
                     let actions = engine.drop_suspended_lanes(

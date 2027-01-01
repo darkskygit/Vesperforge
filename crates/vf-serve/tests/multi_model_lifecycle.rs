@@ -3937,3 +3937,455 @@ async fn sampling_revision_race_between_resolve_and_prepare_reprepares() {
     app.begin_shutdown();
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_terminal_with_deferred_evict_l2_releases_lane_before_http_response() {
+    use vf_serve::backend::{Asset, ImageEngineBackend, ImageJob, ImageRun, Prepared};
+
+    struct FastImageBackend;
+    struct FastImageRun(u8);
+    impl ImageRun for FastImageRun {
+        fn advance(&mut self) -> Result<Option<Asset>> {
+            if self.0 == 0 {
+                self.0 = 1;
+                Ok(None)
+            } else {
+                Ok(Some(Asset {
+                    media_type: "image/png",
+                    bytes: vec![0x89, 0x50, 0x4e, 0x47],
+                }))
+            }
+        }
+    }
+    impl ImageEngineBackend for FastImageBackend {
+        fn prepare(&self, _: ImageJob) -> Result<Prepared<dyn ImageRun>> {
+            Ok(Prepared {
+                memory: Memory {
+                    wired: 1 << 20,
+                    peak: 1 << 20,
+                },
+                start: Box::new(|| Ok(Box::new(FastImageRun(0)))),
+            })
+        }
+    }
+
+    struct ProbeLoader {
+        probe: Arc<Mutex<Option<support::Probe>>>,
+    }
+    struct ProbeShard {
+        resident: u64,
+        probe: Arc<Mutex<Option<support::Probe>>>,
+    }
+    impl ShardLoader for ProbeShard {
+        fn advance(&mut self) -> Result<LoadStep> {
+            let (mock, probe) = Mock::with(Some(Hold::Tokens { tag: 1, tokens: 1 }), None);
+            *self.probe.lock().unwrap() = Some(probe);
+            Ok(LoadStep::Ready {
+                device: Box::new(mock),
+                resident_wired: self.resident,
+                resident_peak: self.resident,
+            })
+        }
+    }
+    impl ModelLoader for ProbeLoader {
+        fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            Ok(Box::new(ProbeShard {
+                resident: spec.full_wired_bytes,
+                probe: self.probe.clone(),
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let reg = ModelRegistry::new(vec![spec("model-a", 16)]).unwrap();
+    let probe_slot = Arc::new(Mutex::new(None));
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(1)),
+        Duration::from_secs(60),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        Arc::new(ProbeLoader {
+            probe: probe_slot.clone(),
+        }),
+    )
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
+    let text_backend = Arc::new(MultiTextBackend {
+        models: vec![Model {
+            id: "model-a".into(),
+            max_position_embeddings: 1_048_576,
+        }],
+    });
+    let config = Config {
+        database: dir.path().join("deferred-evict.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(
+        config,
+        None,
+        text_backend,
+        Arc::new(FastImageBackend),
+        device,
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // Start a multi-token text request so the device pauses after the first decode token.
+    let c = client.clone();
+    let url = format!("{base}/v1/responses");
+    let text_task = tokio::spawn(async move {
+        c.post(url)
+            .json(&json!({"model": "model-a", "input": "hold"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    let probe = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(p) = probe_slot.lock().unwrap().clone()
+                && p.gate.reached()
+            {
+                return p;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Queue a draining unload while the text lane is active so final grant release defers EvictL2.
+    let app_for_unload = app.clone();
+    let unload_task = tokio::spawn(async move {
+        app_for_unload
+            .device
+            .control_unload("model-a".into(), true)
+            .await
+    });
+    probe.gate.open();
+
+    let resp = text_task.await.unwrap();
+    assert_eq!(resp["status"], "completed");
+    assert_eq!(app.device.active_lanes(), 0);
+
+    // An immediate image generation must not hit 429 after the text response returns.
+    let img_resp = client
+        .post(format!("{base}/v1/images/generations"))
+        .json(&json!({"prompt": "a cat"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), StatusCode::OK);
+    assert_eq!(app.device.active_lanes(), 0);
+
+    let unload_snap = unload_task.await.unwrap().unwrap();
+    assert_eq!(unload_snap.state, "draining");
+    assert_eq!(app.device.model_snapshots()[0].state, "cold");
+
+    app.begin_shutdown();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_released_during_text_tick_syncs_external_usage_without_overadmission() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    use vf_serve::backend::{Asset, ImageEngineBackend, ImageJob, ImageRun, Prepared};
+
+    struct GatedRun {
+        inner: SimpleRun,
+        tick1_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        tick1_rx: Option<std::sync::mpsc::Receiver<()>>,
+        tick2_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        tick2_rx: Option<std::sync::mpsc::Receiver<()>>,
+    }
+    impl TextRun for GatedRun {
+        fn start(&mut self, opened: Opened, token: u32) -> Result<TextStep> {
+            let step = self.inner.start(opened, token)?;
+            if let Some(tx) = self.tick1_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.tick1_rx.take() {
+                let _ = rx.recv();
+            }
+            Ok(step)
+        }
+        fn accept(&mut self, token: u32) -> Result<TextStep> {
+            if let Some(tx) = self.tick2_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.tick2_rx.take() {
+                let _ = rx.recv();
+            }
+            self.inner.accept(token)
+        }
+        fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+            self.inner.finish_on_memory_pressure(fault)
+        }
+        fn interrupt(&mut self) -> E {
+            self.inner.interrupt()
+        }
+    }
+
+    struct SizedTextBackend {
+        gates: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                std::sync::mpsc::Receiver<()>,
+                tokio::sync::oneshot::Sender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
+    }
+    impl TextEngineBackend for SizedTextBackend {
+        fn models(&self) -> Vec<Model> {
+            vec![Model {
+                id: "model-a".into(),
+                max_position_embeddings: 1_048_576,
+            }]
+        }
+
+        fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+            let (tick1_tx, tick1_rx, tick2_tx, tick2_rx) = self
+                .gates
+                .lock()
+                .unwrap()
+                .take()
+                .expect("gates for big request");
+            Ok(PreparedText {
+                vision_bytes: 0,
+                lane: LaneSpec {
+                    open: SessionOpen {
+                        prompt: vec![1; CHUNK],
+                        context: None,
+                        stop_ids: Vec::new(),
+                        mode: PrecisionMode::Auto,
+                        plan: Plan::EXACT,
+                        mtp: false,
+                        dflash2: false,
+                        qsa_paging: Default::default(),
+                        snapshots: None,
+                        media: Vec::new(),
+                    },
+                    readout: Readout {
+                        spec: request.sampling,
+                        mask: None,
+                    },
+                    limit: 2,
+                },
+                budget: LaneBudget {
+                    base: 3 * GIB,
+                    per_token: 0,
+                    step_tokens: 16,
+                    max_tokens: CHUNK as u64 + 2,
+                    growth_peak_per_token: 0,
+                    deepseek41: None,
+                    qsa_paged: None,
+                },
+                run: Box::new(GatedRun {
+                    inner: SimpleRun {
+                        id: request.id,
+                        model_id: request.model.id,
+                        limit: 2,
+                        produced: 0,
+                    },
+                    tick1_tx: Some(tick1_tx),
+                    tick1_rx: Some(tick1_rx),
+                    tick2_tx: Some(tick2_tx),
+                    tick2_rx: Some(tick2_rx),
+                }),
+            })
+        }
+    }
+
+    struct GatedImageBackend {
+        prepared_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    struct GatedImageRun {
+        release_rx: Option<std::sync::mpsc::Receiver<()>>,
+    }
+    impl ImageRun for GatedImageRun {
+        fn advance(&mut self) -> Result<Option<Asset>> {
+            if let Some(rx) = self.release_rx.take() {
+                let _ = rx.recv();
+            }
+            Ok(Some(Asset {
+                media_type: "image/png",
+                bytes: vec![0x89, 0x50, 0x4e, 0x47],
+            }))
+        }
+    }
+    impl ImageEngineBackend for GatedImageBackend {
+        fn prepare(&self, _: ImageJob) -> Result<Prepared<dyn ImageRun>> {
+            if let Some(tx) = self.prepared_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let release_rx = self.release_rx.lock().unwrap().take();
+            Ok(Prepared {
+                memory: Memory {
+                    wired: 1 << 20,
+                    peak: 1 << 20,
+                },
+                start: Box::new(move || Ok(Box::new(GatedImageRun { release_rx }))),
+            })
+        }
+    }
+
+    let (tick1_entered_tx, tick1_entered_rx) = tokio::sync::oneshot::channel();
+    let (tick1_release_tx, tick1_release_rx) = std::sync::mpsc::channel();
+    let (tick2_entered_tx, tick2_entered_rx) = tokio::sync::oneshot::channel();
+    let (tick2_release_tx, tick2_release_rx) = std::sync::mpsc::channel();
+    let (img_prepared_tx, img_prepared_rx) = tokio::sync::oneshot::channel();
+    let (img_release_tx, img_release_rx) = std::sync::mpsc::channel();
+
+    let dir = tempfile::tempdir().unwrap();
+    let reg = ModelRegistry::new(vec![spec("model-a", 16)]).unwrap();
+    let loader = Arc::new(MockMultiLoader {
+        loads: Arc::new(AtomicUsize::new(0)),
+        hold_next_model_a: Arc::new(Mutex::new(None)),
+    });
+    let budget = DualGateBudget {
+        metal_cap_bytes: 20 * GIB,
+        policy_cap_bytes: 20 * GIB,
+        os_reserve_bytes: 0,
+        max_active_lanes: 2,
+    };
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget),
+        Duration::from_secs(60),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        loader,
+    )
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
+    let config = Config {
+        database: dir.path().join("external-sync.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(
+        config,
+        None,
+        Arc::new(SizedTextBackend {
+            gates: Mutex::new(Some((
+                tick1_entered_tx,
+                tick1_release_rx,
+                tick2_entered_tx,
+                tick2_release_rx,
+            ))),
+        }),
+        Arc::new(GatedImageBackend {
+            prepared_tx: Mutex::new(Some(img_prepared_tx)),
+            release_rx: Mutex::new(Some(img_release_rx)),
+        }),
+        device,
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // Start one 3 GiB text lane and pause on its first decode step.
+    let c_big = client.clone();
+    let url_big = format!("{base}/v1/responses");
+    let big_task = tokio::spawn(async move {
+        c_big
+            .post(url_big)
+            .json(&json!({"model": "model-a", "input": "big"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    tick1_entered_rx.await.unwrap();
+    assert_eq!(app.device.active_lanes(), 1);
+
+    // Queue two 2 GiB waiters while the 3 GiB lane holds 19 GiB of the 20 GiB budget.
+    let mem_2g = Memory {
+        wired: 2 * GIB,
+        peak: 2 * GIB,
+    };
+    let mut waiter1 = Box::pin(app.device.enqueue_model_for_test("model-a".into(), mem_2g));
+    let mut waiter2 = Box::pin(app.device.enqueue_model_for_test("model-a".into(), mem_2g));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(waiter1.as_mut().poll(&mut cx).is_pending());
+    assert!(waiter2.as_mut().poll(&mut cx).is_pending());
+
+    // Release tick 1 so the device drains both enqueue submissions before entering tick 2.
+    tick1_release_tx.send(()).unwrap();
+    tick2_entered_rx.await.unwrap();
+    assert_eq!(app.device.model_snapshots()[0].queued_requests, 2);
+
+    // While the big lane is inside its final tick, acquire an external image lease on lane 2.
+    let c_img = client.clone();
+    let url_img = format!("{base}/v1/images/generations");
+    let img_task = tokio::spawn(async move {
+        c_img
+            .post(url_img)
+            .json(&json!({"prompt": "a cat"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    img_prepared_rx.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.device.active_lanes() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Release the final decode step so GrantReleased runs while the external lease is active.
+    tick2_release_tx.send(()).unwrap();
+    let big_resp = big_task.await.unwrap();
+    assert_eq!(big_resp["status"], "completed");
+
+    // Admission must observe the external lane and admit at most one waiter.
+    assert_eq!(
+        app.device.active_lanes(),
+        2,
+        "external usage must cap multi-model admission at max_active_lanes = 2"
+    );
+    assert_eq!(
+        app.device.model_snapshots()[0].queued_requests,
+        1,
+        "second waiter must stay queued while external image lane occupies slot 2"
+    );
+
+    // Drop both waiters and finish the external image job cleanly.
+    drop(waiter1);
+    drop(waiter2);
+    img_release_tx.send(()).unwrap();
+    assert_eq!(img_task.await.unwrap(), StatusCode::OK);
+    app.device.tick_admission_for_test(0).await.unwrap();
+    assert_eq!(app.device.active_lanes(), 0);
+
+    app.begin_shutdown();
+    server.abort();
+}

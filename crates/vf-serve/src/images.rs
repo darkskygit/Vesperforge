@@ -48,6 +48,7 @@ struct ImageWork {
     active: Arc<ActiveImageJob>,
     started: Option<oneshot::Sender<Instant>>,
     output: Option<oneshot::Sender<Result<Asset>>>,
+    pending: Option<(oneshot::Sender<Result<Asset>>, Result<Asset>)>,
 }
 
 impl Work for ImageWork {
@@ -66,6 +67,7 @@ impl Work for ImageWork {
             if let Some(run) = self.run.as_mut() {
                 run.abort();
             }
+            self.run.take();
             Err(Fault::new(
                 "request_cancelled",
                 "The image job was cancelled",
@@ -86,14 +88,33 @@ impl Work for ImageWork {
             })();
             match result {
                 Ok(None) => return false,
-                Ok(Some(asset)) => Ok(asset),
-                Err(fault) => Err(fault),
+                Ok(Some(asset)) => {
+                    self.run.take();
+                    Ok(asset)
+                }
+                Err(fault) => {
+                    self.run.take();
+                    Err(fault)
+                }
             }
         };
         if let Some(sender) = self.output.take() {
-            let _ = sender.send(result);
+            self.pending = Some((sender, result));
         }
         true
+    }
+}
+
+impl Drop for ImageWork {
+    fn drop(&mut self) {
+        if let Some((sender, result)) = self.pending.take() {
+            let _ = sender.send(result);
+        } else if let Some(sender) = self.output.take() {
+            let _ = sender.send(Err(Fault::new(
+                "request_cancelled",
+                "The image job was cancelled",
+            )));
+        }
     }
 }
 
@@ -652,6 +673,7 @@ async fn submit(
                         active,
                         started: Some(start_tx),
                         output: Some(gpu_tx),
+                        pending: None,
                     })
                 });
                 if let Err(fault) = outcome {
