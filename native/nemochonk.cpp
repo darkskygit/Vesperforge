@@ -156,6 +156,30 @@ dsa::DsaAttnConfig make_dsa_attn_config(const NativeConfig& cfg, int q_len, int 
     return a;
 }
 
+Array project_bf16_matrix(const Array& x2d, const Array& w, bool exact_lanes) {
+    if (!exact_lanes) {
+        return mx::matmul(x2d, mx::transpose(w));
+    }
+    if (auto fast = nc_bf16_gemv_row_exact(x2d, w)) {
+        return std::move(*fast);
+    }
+    if (auto fast = dsv41::bf16_gemv::project(x2d, w)) {
+        return std::move(*fast);
+    }
+    const int rows = x2d.shape(0);
+    if (rows > 1) {
+        Array wt = mx::transpose(w);
+        std::vector<Array> parts;
+        parts.reserve(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            Array xr = mx::slice(x2d, {r, 0}, {r + 1, x2d.shape(1)});
+            parts.push_back(mx::matmul(xr, wt));
+        }
+        return mx::concatenate(std::move(parts), 0);
+    }
+    return mx::matmul(x2d, mx::transpose(w));
+}
+
 Array run_gdp_single(
     const NativeConfig& cfg,
     const GdpWeights& w,
@@ -169,20 +193,44 @@ Array run_gdp_single(
     const int dk = cfg.gdp_qk_head_dim;
     const int dv = cfg.gdp_v_head_dim;
     const int hh = cfg.gdp_num_householder;
+    const auto gdp_cfg = make_gdp_config(cfg);
 
-    Array q_raw = mx::reshape(w.wq.project(x_attn, exact_lanes), {1, L, h_qk * dk});
-    Array k_raw = mx::reshape(w.wk.project(x_attn, exact_lanes), {1, L, hh * h_qk * dk});
-    Array v_raw = mx::reshape(w.wv.project(x_attn, exact_lanes), {1, L, hh * h_v * dv});
-    Array w_decay = mx::reshape(w.w_decay.project(x_attn, exact_lanes), {1, L, h_v});
-    Array w_beta = mx::reshape(w.w_beta.project(x_attn, exact_lanes), {1, L, hh * h_v});
-    Array gate = mx::reshape(w.wo_gate.project(x_attn, exact_lanes), {1, L, h_v * dv});
+    gdp::GdpOutput out{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+    if (w.w_in_fused.has_value()) {
+        Array x2d = as_bf16_contig(x_attn);
+        Array all_in = project_bf16_matrix(x2d, *w.w_in_fused, exact_lanes);
+        if (L == 1 && mx::default_device() == mx::Device::gpu) {
+            out = gdp::vf_nemochonk_gdp_decode_fused_t1_metal(
+                all_in, *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
+                *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+        } else {
+            Array q_raw = mx::reshape(mx::slice(all_in, {0, 0}, {L, w.in_q_end}), {1, L, h_qk * dk});
+            Array k_raw = mx::reshape(mx::slice(all_in, {0, w.in_q_end}, {L, w.in_k_end}), {1, L, hh * h_qk * dk});
+            Array v_raw = mx::reshape(mx::slice(all_in, {0, w.in_k_end}, {L, w.in_v_end}), {1, L, hh * h_v * dv});
+            Array w_decay = mx::reshape(mx::slice(all_in, {0, w.in_v_end}, {L, w.in_decay_end}), {1, L, h_v});
+            Array w_beta = mx::reshape(mx::slice(all_in, {0, w.in_decay_end}, {L, w.in_beta_end}), {1, L, hh * h_v});
+            Array gate = mx::reshape(mx::slice(all_in, {0, w.in_beta_end}, {L, w.in_gate_end}), {1, L, h_v * dv});
+            out = gdp::gdp_fused_metal(
+                q_raw, k_raw, v_raw, w_decay, w_beta, gate,
+                *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
+                *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+        }
+    } else {
+        Array q_raw = mx::reshape(w.wq.project(x_attn, exact_lanes), {1, L, h_qk * dk});
+        Array k_raw = mx::reshape(w.wk.project(x_attn, exact_lanes), {1, L, hh * h_qk * dk});
+        Array v_raw = mx::reshape(w.wv.project(x_attn, exact_lanes), {1, L, hh * h_v * dv});
+        Array w_decay = mx::reshape(w.w_decay.project(x_attn, exact_lanes), {1, L, h_v});
+        Array w_beta = mx::reshape(w.w_beta.project(x_attn, exact_lanes), {1, L, hh * h_v});
+        Array gate = mx::reshape(w.wo_gate.project(x_attn, exact_lanes), {1, L, h_v * dv});
 
-    auto out = gdp::gdp_fused_metal(
-        q_raw, k_raw, v_raw, w_decay, w_beta, gate,
-        *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
-        *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
-        *w.a_log, *w.dt_bias, *w.o_norm,
-        make_gdp_config(cfg));
+        out = gdp::gdp_fused_metal(
+            q_raw, k_raw, v_raw, w_decay, w_beta, gate,
+            *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
+            *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+            *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+    }
 
     st.s_state = std::move(out.state_out);
     st.conv_q = std::move(out.conv_q_out);
@@ -212,14 +260,81 @@ Array run_gdp_batch_decode(
         ensure_gdp_state(cfg, *states[static_cast<size_t>(b)]);
     }
 
-    Array q_raw = mx::reshape(w.wq.project(x_attn, true), {W, 1, h_qk * dk});
-    Array k_raw = mx::reshape(w.wk.project(x_attn, true), {W, 1, hh * h_qk * dk});
-    Array v_raw = mx::reshape(w.wv.project(x_attn, true), {W, 1, hh * h_v * dv});
-    Array w_decay = mx::reshape(w.w_decay.project(x_attn, true), {W, 1, h_v});
-    Array w_beta = mx::reshape(w.w_beta.project(x_attn, true), {W, 1, hh * h_v});
-    Array gate = mx::reshape(w.wo_gate.project(x_attn, true), {W, 1, h_v * dv});
-
     const auto gdp_cfg = make_gdp_config(cfg);
+    Array q_raw(0.0f);
+    Array k_raw(0.0f);
+    Array v_raw(0.0f);
+    Array w_decay(0.0f);
+    Array w_beta(0.0f);
+    Array gate(0.0f);
+
+    if (w.w_in_fused.has_value()) {
+        Array all_in = project_bf16_matrix(as_bf16_contig(x_attn), *w.w_in_fused, true);
+        if (mx::default_device() == mx::Device::gpu) {
+            const int total_in = all_in.shape(1);
+            auto run_fused_chunk = [&](int b0, int cw) -> Array {
+                if (cw == 1) {
+                    auto* st = states[static_cast<size_t>(b0)];
+                    Array row_in = mx::contiguous(mx::slice(all_in, {b0, 0}, {b0 + 1, total_in}));
+                    auto single = gdp::vf_nemochonk_gdp_decode_fused_t1_metal(
+                        row_in, *st->conv_q, *st->conv_k, *st->conv_v, *st->s_state,
+                        *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                        *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+                    st->s_state = std::move(single.state_out);
+                    st->conv_q = std::move(single.conv_q_out);
+                    st->conv_k = std::move(single.conv_k_out);
+                    st->conv_v = std::move(single.conv_v_out);
+                    return mx::reshape(single.out, {1, h_v * dv});
+                }
+                std::array<gdp::GdpLaneStatePtrs, 4> ptrs{};
+                for (int i = 0; i < cw; ++i) {
+                    const auto* st = states[static_cast<size_t>(b0 + i)];
+                    ptrs[static_cast<size_t>(i)] = {
+                        &(*st->conv_q), &(*st->conv_k), &(*st->conv_v), &(*st->s_state)};
+                }
+                auto batch_out = gdp::vf_nemochonk_gdp_decode_batch_fused_t1_metal(
+                    all_in, b0,
+                    std::span<const gdp::GdpLaneStatePtrs>(ptrs.data(), static_cast<size_t>(cw)),
+                    *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                    *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+                for (int i = 0; i < cw; ++i) {
+                    auto* st = states[static_cast<size_t>(b0 + i)];
+                    st->s_state = std::move(batch_out.state_out[static_cast<size_t>(i)]);
+                    st->conv_q = std::move(batch_out.conv_q_out[static_cast<size_t>(i)]);
+                    st->conv_k = std::move(batch_out.conv_k_out[static_cast<size_t>(i)]);
+                    st->conv_v = std::move(batch_out.conv_v_out[static_cast<size_t>(i)]);
+                }
+                return mx::reshape(batch_out.out, {cw, h_v * dv});
+            };
+
+            Array y_in(0.0f);
+            if (W <= 4) {
+                y_in = run_fused_chunk(0, W);
+            } else {
+                std::vector<Array> y_parts;
+                y_parts.reserve(static_cast<size_t>((W + 3) / 4));
+                for (int b0 = 0; b0 < W; b0 += 4) {
+                    y_parts.push_back(run_fused_chunk(b0, std::min(4, W - b0)));
+                }
+                y_in = mx::concatenate(std::move(y_parts), 0);
+            }
+            return w.wo.project(y_in, true);
+        }
+        q_raw = mx::reshape(mx::slice(all_in, {0, 0}, {W, w.in_q_end}), {W, 1, h_qk * dk});
+        k_raw = mx::reshape(mx::slice(all_in, {0, w.in_q_end}, {W, w.in_k_end}), {W, 1, hh * h_qk * dk});
+        v_raw = mx::reshape(mx::slice(all_in, {0, w.in_k_end}, {W, w.in_v_end}), {W, 1, hh * h_v * dv});
+        w_decay = mx::reshape(mx::slice(all_in, {0, w.in_v_end}, {W, w.in_decay_end}), {W, 1, h_v});
+        w_beta = mx::reshape(mx::slice(all_in, {0, w.in_decay_end}, {W, w.in_beta_end}), {W, 1, hh * h_v});
+        gate = mx::reshape(mx::slice(all_in, {0, w.in_beta_end}, {W, w.in_gate_end}), {W, 1, h_v * dv});
+    } else {
+        q_raw = mx::reshape(w.wq.project(x_attn, true), {W, 1, h_qk * dk});
+        k_raw = mx::reshape(w.wk.project(x_attn, true), {W, 1, hh * h_qk * dk});
+        v_raw = mx::reshape(w.wv.project(x_attn, true), {W, 1, hh * h_v * dv});
+        w_decay = mx::reshape(w.w_decay.project(x_attn, true), {W, 1, h_v});
+        w_beta = mx::reshape(w.w_beta.project(x_attn, true), {W, 1, hh * h_v});
+        gate = mx::reshape(w.wo_gate.project(x_attn, true), {W, 1, h_v * dv});
+    }
+
     auto run_chunk = [&](int b0, int cw,
                          const Array& qr, const Array& kr, const Array& vr,
                          const Array& wd, const Array& wb, const Array& gt) -> Array {
@@ -579,7 +694,9 @@ Array run_affine_rotated_moe(
     const Array& z_lat,
     const Array& route_ids,
     const Array& route_weights,
-    float clamp_scale) {
+    float clamp_scale,
+    const Array* routed_norm_w = nullptr,
+    float norm_eps = moe::kDefaultNormEps) {
     const int rows = z_lat.shape(0);
     const int topk = route_ids.shape(1);
     const int num_experts = moe.w1_weight->shape(0);
@@ -587,6 +704,22 @@ Array run_affine_rotated_moe(
     Array z_rot = oqh::fwht(as_bf16_contig(z_lat), *moe.w1_mask);
     Array flat_ids = mx::contiguous(mx::reshape(
         route_ids.dtype() == mx::uint32 ? route_ids : mx::astype(route_ids, mx::uint32), {-1}));
+    if (rows == 1) {
+        Array act = moe::vf_nemochonk_moe_w1_clamped_relu2_affine_single_row(
+            z_rot, *moe.w1_weight, *moe.w1_scales, *moe.w1_biases,
+            flat_ids, topk, moe.affine_bits, moe.affine_group_size, clamp_scale);
+        Array act_rot = mx::reshape(
+            oqh::fwht(mx::reshape(act, {topk, n_hid}), *moe.w2_mask),
+            {1, topk, n_hid});
+        Array y_routes = moe::vf_nemochonk_moe_w2_affine_single_row_raw(
+            act_rot, *moe.w2_weight, *moe.w2_scales, *moe.w2_biases,
+            flat_ids, topk, moe.affine_bits, moe.affine_group_size);
+        if (routed_norm_w != nullptr) {
+            return moe::vf_nemochonk_moe_weighted_reduce_norm(
+                y_routes, route_weights, *routed_norm_w, norm_eps, false);
+        }
+        return moe::vf_nemochonk_moe_weighted_reduce(y_routes, route_weights, false);
+    }
     auto table = dsv41::moe_fused::expert_union_compact(flat_ids, num_experts);
     Array act = moe::vf_nemochonk_moe_w1_clamped_relu2_affine_union_compact(
         z_rot, *moe.w1_weight, *moe.w1_scales, *moe.w1_biases,
@@ -596,7 +729,7 @@ Array run_affine_rotated_moe(
         {rows, topk, n_hid});
     return moe::vf_nemochonk_moe_w2_affine_union_compact(
         act_rot, *moe.w2_weight, *moe.w2_scales, *moe.w2_biases,
-        route_weights, table, moe.affine_bits, moe.affine_group_size);
+        route_weights, table, moe.affine_bits, moe.affine_group_size, routed_norm_w, norm_eps);
 }
 
 Array dispatch_moe_bank(
@@ -605,7 +738,8 @@ Array dispatch_moe_bank(
     const Array& z_lat,
     const Array& ids,
     const Array& weights,
-    bool exact_lanes) {
+    bool exact_lanes,
+    const Array* routed_norm_w = nullptr) {
     const int rows = z_lat.shape(0);
     const int k_lat = z_lat.shape(1);
     const int topk = ids.shape(1);
@@ -614,17 +748,19 @@ Array dispatch_moe_bank(
         case MoeWeights::BankKind::Mxfp4:
             return moe::nemochonk_moe_mxfp4(
                 z, *moe.w1_weight, *moe.w1_scales, *moe.w2_weight, *moe.w2_scales,
-                r_ids, r_w, cfg.clamp_scale);
+                r_ids, r_w, cfg.clamp_scale, routed_norm_w, cfg.norm_eps);
         case MoeWeights::BankKind::Affine:
             return moe::nemochonk_moe_affine(
                 z, *moe.w1_weight, *moe.w1_scales, *moe.w1_biases,
                 *moe.w2_weight, *moe.w2_scales, *moe.w2_biases,
-                r_ids, r_w, moe.affine_bits, moe.affine_group_size, cfg.clamp_scale);
+                r_ids, r_w, moe.affine_bits, moe.affine_group_size, cfg.clamp_scale,
+                routed_norm_w, cfg.norm_eps);
         case MoeWeights::BankKind::AffineRotated:
-            return run_affine_rotated_moe(moe, z, r_ids, r_w, cfg.clamp_scale);
+            return run_affine_rotated_moe(
+                moe, z, r_ids, r_w, cfg.clamp_scale, routed_norm_w, cfg.norm_eps);
         case MoeWeights::BankKind::Trellis:
             return moe::nemochonk_moe_trellis(
-                *moe.trellis_bank, z, r_ids, r_w, cfg.clamp_scale);
+                *moe.trellis_bank, z, r_ids, r_w, cfg.clamp_scale, routed_norm_w, cfg.norm_eps);
         case MoeWeights::BankKind::None:
             throw std::invalid_argument("MoE expert bank is not initialized");
         }
@@ -658,11 +794,12 @@ Array run_routed_moe(
     Array z_lat = (cfg.moe_latent_dim > 0)
         ? moe.routed_down_proj.project(x_moe_in, exact_lanes)
         : x_moe_in;
-    Array y_lat = dispatch_moe_bank(cfg, moe, z_lat, sel.ids, sel.weights, exact_lanes);
+    const Array* norm_w = (cfg.moe_latent_dim > 0 && cfg.moe_latent_rms_norm != 0 &&
+                           moe.routed_expert_norm.has_value())
+        ? &(*moe.routed_expert_norm)
+        : nullptr;
+    Array y_lat = dispatch_moe_bank(cfg, moe, z_lat, sel.ids, sel.weights, exact_lanes, norm_w);
     if (cfg.moe_latent_dim > 0) {
-        if (cfg.moe_latent_rms_norm != 0 && moe.routed_expert_norm.has_value()) {
-            y_lat = moe::nemochonk_rms_norm_bf16(y_lat, *moe.routed_expert_norm, cfg.norm_eps);
-        }
         return moe.routed_up_proj.project(y_lat, exact_lanes);
     }
     return y_lat;
@@ -679,13 +816,108 @@ Array run_dense_ffn(
     return w2.project(act, exact_lanes);
 }
 
-Array run_moe_and_write(
+struct BlockInputs {
+    Array x_attn{0.0f};
+    std::optional<Array> x_routed;
+};
+
+bool block_uses_dual_read(const NativeConfig& cfg, const FoldedBlockWeights& blk) noexcept {
+    return (blk.kind == BlockKind::GdpMoe || blk.kind == BlockKind::DsaMoe) &&
+           cfg.shortcut_moe_pos1 != 0;
+}
+
+BlockInputs read_block_inputs(
     const NativeConfig& cfg,
     const FoldedBlockWeights& blk,
+    const Array& s) {
+    if (block_uses_dual_read(cfg, blk)) {
+        auto [xa, xr] = wide_residual::vf_nemochonk_wide_res_dual_read_norm(
+            s, *blk.attn_read_logit, *blk.attn_norm,
+            *blk.shortcut_moe_read_logit, *blk.shortcut_moe_norm, cfg.norm_eps);
+        return {std::move(xa), std::move(xr)};
+    }
+    return {wide_residual::vf_nemochonk_wide_res_read_norm(
+                s, *blk.attn_read_logit, *blk.attn_norm, cfg.norm_eps),
+            std::nullopt};
+}
+
+struct BlockEndOutput {
+    Array streams{0.0f};
+    std::optional<BlockInputs> next_inputs;
+    std::optional<Array> final_h_norm;
+};
+
+BlockEndOutput finish_block_write(
+    const NemoChonkModel& model,
+    size_t blk_idx,
+    const Array& s_in,
+    const Array& y_a,
+    const Array* y_b,
+    const Array& ret_logit,
+    const Array& wr_logit,
+    bool fuse_final_readout) {
+    const auto& cfg = model.cfg;
+    if (blk_idx + 1 < model.blocks.size()) {
+        const auto& next_blk = model.blocks[blk_idx + 1];
+        if (block_uses_dual_read(cfg, next_blk)) {
+            auto res = (y_b != nullptr)
+                ? wide_residual::vf_nemochonk_wide_res_add_write_then_dual_read_norm(
+                      s_in, y_a, *y_b, ret_logit, wr_logit,
+                      *next_blk.attn_read_logit, *next_blk.attn_norm,
+                      *next_blk.shortcut_moe_read_logit, *next_blk.shortcut_moe_norm,
+                      cfg.wide_max_forget, cfg.norm_eps)
+                : wide_residual::vf_nemochonk_wide_res_write_then_dual_read_norm(
+                      s_in, y_a, ret_logit, wr_logit,
+                      *next_blk.attn_read_logit, *next_blk.attn_norm,
+                      *next_blk.shortcut_moe_read_logit, *next_blk.shortcut_moe_norm,
+                      cfg.wide_max_forget, cfg.norm_eps);
+            return {std::move(res[0]),
+                    BlockInputs{std::move(res[1]), std::move(res[2])},
+                    std::nullopt};
+        }
+        auto [sn, xn] = (y_b != nullptr)
+            ? wide_residual::vf_nemochonk_wide_res_add_write_then_read_norm(
+                  s_in, y_a, *y_b, ret_logit, wr_logit,
+                  *next_blk.attn_read_logit, *next_blk.attn_norm,
+                  cfg.wide_max_forget, cfg.norm_eps)
+            : wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
+                  s_in, y_a, ret_logit, wr_logit,
+                  *next_blk.attn_read_logit, *next_blk.attn_norm,
+                  cfg.wide_max_forget, cfg.norm_eps);
+        return {std::move(sn), BlockInputs{std::move(xn), std::nullopt}, std::nullopt};
+    }
+
+    if (fuse_final_readout) {
+        auto [sn, hn] = (y_b != nullptr)
+            ? wide_residual::vf_nemochonk_wide_res_add_write_then_read_norm(
+                  s_in, y_a, *y_b, ret_logit, wr_logit,
+                  *model.wide_residual_out_logit, *model.final_norm,
+                  cfg.wide_max_forget, cfg.norm_eps)
+            : wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
+                  s_in, y_a, ret_logit, wr_logit,
+                  *model.wide_residual_out_logit, *model.final_norm,
+                  cfg.wide_max_forget, cfg.norm_eps);
+        return {std::move(sn), std::nullopt, std::move(hn)};
+    }
+
+    Array sn = (y_b != nullptr)
+        ? wide_residual::vf_nemochonk_wide_res_add_write(
+              s_in, y_a, *y_b, ret_logit, wr_logit, cfg.wide_max_forget)
+        : wide_residual::vf_nemochonk_wide_res_write(
+              s_in, y_a, ret_logit, wr_logit, cfg.wide_max_forget);
+    return {std::move(sn), std::nullopt, std::nullopt};
+}
+
+BlockEndOutput run_moe_and_finish_block(
+    const NemoChonkModel& model,
+    size_t blk_idx,
     const Array& s_mid,
     const Array& x_ffn,
     const std::optional<Array>& x_routed,
-    bool exact_lanes) {
+    bool exact_lanes,
+    bool fuse_final_readout) {
+    const auto& cfg = model.cfg;
+    const auto& blk = model.blocks[blk_idx];
     Array y_shared = run_dense_ffn(cfg, blk.moe.shared_w1, blk.moe.shared_w2, x_ffn, exact_lanes);
     const Array& x_moe_in = (cfg.shortcut_moe_pos1 != 0 && x_routed.has_value()) ? *x_routed : x_ffn;
     Array y_routed = run_routed_moe(cfg, blk.moe, x_moe_in, exact_lanes);
@@ -695,12 +927,12 @@ Array run_moe_and_write(
         const Array& ret = blk.shortcut_moe_ret_logit.has_value()
             ? *blk.shortcut_moe_ret_logit
             : *blk.ffn_ret_logit;
-        return wide_residual::vf_nemochonk_wide_res_write(
-            s_sh, y_routed, ret, *blk.shortcut_moe_wr_logit, cfg.wide_max_forget);
+        return finish_block_write(
+            model, blk_idx, s_sh, y_routed, nullptr, ret, *blk.shortcut_moe_wr_logit, fuse_final_readout);
     }
-    Array y_moe = mx::add(as_bf16_contig(y_shared), as_bf16_contig(y_routed));
-    return wide_residual::vf_nemochonk_wide_res_write(
-        s_mid, y_moe, *blk.ffn_ret_logit, *blk.ffn_wr_logit, cfg.wide_max_forget);
+    return finish_block_write(
+        model, blk_idx, s_mid, y_shared, &y_routed,
+        *blk.ffn_ret_logit, *blk.ffn_wr_logit, fuse_final_readout);
 }
 
 Array finalize_readout(
@@ -806,6 +1038,130 @@ std::pair<Array, Array> pack_block_fp8_to_mxfp8(const Array& weight_bf16, const 
     return {std::move(w_u32), std::move(s_u8)};
 }
 
+std::optional<Array> nc_bf16_gemv_row_exact(const Array& x2d, const Array& w) {
+    if (mx::default_device() != mx::Device::gpu) {
+        return std::nullopt;
+    }
+    if (x2d.ndim() != 2 || w.ndim() != 2 ||
+        x2d.dtype() != mx::bfloat16 || w.dtype() != mx::bfloat16 ||
+        !w.flags().row_contiguous || (x2d.offset() % 8) != 0 || (w.offset() % 8) != 0) {
+        return std::nullopt;
+    }
+    const int lanes = x2d.shape(0);
+    const int k = x2d.shape(1);
+    const int n = w.shape(0);
+    if (lanes < 1 || lanes > 16 || n < 1 || k < 128 || (k % 128) != 0 || w.shape(1) != k) {
+        return std::nullopt;
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_bf16_gemv_row_exact",
+        {"x", "w"},
+        {"y"},
+        R"metal(
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lid = int(thread_index_in_simdgroup);
+        const int base_row = int(threadgroup_position_in_grid.x) * (SG * RPS) + sg * RPS;
+        if (base_row >= N_OUT) return;
+
+        const int k4 = K_IN / 4;
+        const device bfloat4* x_base = (const device bfloat4*)x;
+        const device bfloat4* w_base = (const device bfloat4*)(w + size_t(base_row) * K_IN);
+
+        float acc[RPS][W_LANES];
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                acc[r][l] = 0.0f;
+            }
+        }
+
+        const int valid_rows = min(RPS, N_OUT - base_row);
+        if (valid_rows == RPS) {
+            for (int k = lid; k < k4; k += 32) {
+                float4 xv[W_LANES];
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    xv[l] = float4(x_base[size_t(l) * k4 + k]);
+                }
+                #pragma unroll
+                for (int r = 0; r < RPS; ++r) {
+                    const bfloat4 wv = w_base[size_t(r) * k4 + k];
+                    #pragma unroll
+                    for (int l = 0; l < W_LANES; ++l) {
+                        acc[r][l] += wv.x * xv[l].x;
+                        acc[r][l] += wv.y * xv[l].y;
+                        acc[r][l] += wv.z * xv[l].z;
+                        acc[r][l] += wv.w * xv[l].w;
+                    }
+                }
+            }
+        } else {
+            for (int k = lid; k < k4; k += 32) {
+                float4 xv[W_LANES];
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    xv[l] = float4(x_base[size_t(l) * k4 + k]);
+                }
+                for (int r = 0; r < valid_rows; ++r) {
+                    const bfloat4 wv = w_base[size_t(r) * k4 + k];
+                    #pragma unroll
+                    for (int l = 0; l < W_LANES; ++l) {
+                        acc[r][l] += wv.x * xv[l].x;
+                        acc[r][l] += wv.y * xv[l].y;
+                        acc[r][l] += wv.z * xv[l].z;
+                        acc[r][l] += wv.w * xv[l].w;
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                #pragma unroll
+                for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                    acc[r][l] += simd_shuffle_down(acc[r][l], sn);
+                }
+            }
+        }
+
+        if (lid == 0) {
+            for (int r = 0; r < valid_rows; ++r) {
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    y[size_t(l) * N_OUT + (base_row + r)] = static_cast<bfloat16_t>(acc[r][l]);
+                }
+            }
+        }
+        )metal",
+        "",
+        true);
+
+    const Array xc = (x2d.flags().row_contiguous && (x2d.offset() % 8) == 0)
+        ? x2d
+        : mx::contiguous(x2d);
+    if ((xc.offset() % 8) != 0) {
+        return std::nullopt;
+    }
+    const int sg = (n >= 64) ? 4 : 1;
+    const int rps = (lanes == 1 && n >= 256) ? 2 : 1;
+    const int rows_per_tg = sg * rps;
+    const int tg_x = (n + rows_per_tg - 1) / rows_per_tg;
+    return kernel(
+        {xc, w},
+        {{lanes, n}},
+        {mx::bfloat16},
+        {static_cast<uint32_t>(tg_x * 32 * sg), 1u, 1u},
+        {static_cast<uint32_t>(32 * sg), 1u, 1u},
+        {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}, {"K_IN", k}, {"N_OUT", n}},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
 size_t LinearWeight::nbytes() const noexcept {
     size_t total = optional_nbytes(weight) + optional_nbytes(scales) + optional_nbytes(biases);
     if (trellis.has_value()) {
@@ -833,24 +1189,7 @@ Array LinearWeight::project(const Array& x, bool exact_lanes) const {
     Array y2d(0.0f);
     switch (kind) {
     case Kind::Bf16:
-        if (exact_lanes) {
-            if (auto fast = dsv41::bf16_gemv::project(x2d, *weight)) {
-                y2d = std::move(*fast);
-            } else if (rows > 1) {
-                Array wt = mx::transpose(*weight);
-                std::vector<Array> parts;
-                parts.reserve(static_cast<size_t>(rows));
-                for (int r = 0; r < rows; ++r) {
-                    Array xr = mx::slice(x2d, {r, 0}, {r + 1, in_features});
-                    parts.push_back(mx::matmul(xr, wt));
-                }
-                y2d = mx::concatenate(std::move(parts), 0);
-            } else {
-                y2d = mx::matmul(x2d, mx::transpose(*weight));
-            }
-        } else {
-            y2d = mx::matmul(x2d, mx::transpose(*weight));
-        }
+        y2d = project_bf16_matrix(x2d, *weight, exact_lanes);
         break;
     case Kind::Mxfp8:
         if (exact_lanes) {
@@ -1325,6 +1664,36 @@ void NemoChonkModel::finish() {
         g.wo_gate = take_linear(p + "attention.wo_gate.weight", h_v * dv, D);
         g.wo = take_linear(p + "attention.wo.weight", D, h_v * dv);
 
+        // Concatenate all six BF16 input projections per block and free source weights immediately
+        // so resident bytes stay flat and transient memory stays bounded to one block.
+        if (g.wq.kind == LinearWeight::Kind::Bf16 &&
+            g.wk.kind == LinearWeight::Kind::Bf16 &&
+            g.wv.kind == LinearWeight::Kind::Bf16 &&
+            g.w_decay.kind == LinearWeight::Kind::Bf16 &&
+            g.w_beta.kind == LinearWeight::Kind::Bf16 &&
+            g.wo_gate.kind == LinearWeight::Kind::Bf16) {
+            Array fused = mx::contiguous(mx::concatenate(
+                {*g.wq.weight, *g.wk.weight, *g.wv.weight,
+                 *g.w_decay.weight, *g.w_beta.weight, *g.wo_gate.weight},
+                0));
+            mx::eval(fused);
+            g.w_in_fused = std::move(fused);
+            g.in_q_end = g.wq.out_features;
+            g.in_k_end = g.in_q_end + g.wk.out_features;
+            g.in_v_end = g.in_k_end + g.wv.out_features;
+            g.in_decay_end = g.in_v_end + g.w_decay.out_features;
+            g.in_beta_end = g.in_decay_end + g.w_beta.out_features;
+            g.in_gate_end = g.in_beta_end + g.wo_gate.out_features;
+            g.wq = LinearWeight{};
+            g.wk = LinearWeight{};
+            g.wv = LinearWeight{};
+            g.w_decay = LinearWeight{};
+            g.w_beta = LinearWeight{};
+            g.wo_gate = LinearWeight{};
+            mx::synchronize();
+            mx::clear_cache();
+        }
+
         auto load_conv = [&](const std::string& key, int ch) {
             Array c = as_bf16_contig(take(key));
             if (c.ndim() == 3 && c.shape(1) == 1) {
@@ -1593,6 +1962,7 @@ void NemoChonkModel::finish() {
         bytes += blk.gdp.wq.nbytes() + blk.gdp.wk.nbytes() + blk.gdp.wv.nbytes() +
                  blk.gdp.w_beta.nbytes() + blk.gdp.w_decay.nbytes() +
                  blk.gdp.wo_gate.nbytes() + blk.gdp.wo.nbytes() +
+                 optional_nbytes(blk.gdp.w_in_fused) +
                  optional_nbytes(blk.gdp.q_conv1d) + optional_nbytes(blk.gdp.k_conv1d) +
                  optional_nbytes(blk.gdp.v_conv1d) + optional_nbytes(blk.gdp.a_log) +
                  optional_nbytes(blk.gdp.dt_bias) + optional_nbytes(blk.gdp.o_norm);
@@ -1620,6 +1990,8 @@ void NemoChonkModel::finish() {
     }
     total_weight_bytes_ = bytes;
     finished_ = true;
+    mx::synchronize();
+    mx::clear_cache();
 }
 
 uint64_t NemoChonkModel::weight_bytes() const noexcept {
@@ -1812,79 +2184,66 @@ Array forward_prefill(
         Array h0 = model.embed_ids(tokens);
         Array s = wide_residual::wide_residual_init_broadcast(h0);
         const int pos0 = session.position;
+        const bool fuse_final_readout = logits_needed && (return_all_logits || L == 1);
         std::vector<Array> pending_state;
         pending_state.reserve(24);
+
+        BlockInputs cur_in = read_block_inputs(cfg, model.blocks[0], s);
+        std::optional<Array> final_h_norm;
 
         for (size_t i = 0; i < model.blocks.size(); ++i) {
             const auto& blk = model.blocks[i];
             const int ord = session.block_state_ordinal[i];
+            BlockEndOutput end_out;
 
             switch (blk.kind) {
             case BlockKind::GdpOnly: {
-                Array x_attn = wide_residual::vf_nemochonk_wide_res_read_norm(
-                    s, *blk.attn_read_logit, *blk.attn_norm, cfg.norm_eps);
                 Array y_attn = run_gdp_single(
-                    cfg, blk.gdp, session.gdp_states[static_cast<size_t>(ord)], x_attn, false);
-                s = wide_residual::vf_nemochonk_wide_res_write(
-                    s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit, cfg.wide_max_forget);
+                    cfg, blk.gdp, session.gdp_states[static_cast<size_t>(ord)], cur_in.x_attn, false);
+                end_out = finish_block_write(
+                    model, i, s, y_attn, nullptr, *blk.attn_ret_logit, *blk.attn_wr_logit, fuse_final_readout);
                 break;
             }
             case BlockKind::GdpDense: {
-                Array x_attn = wide_residual::vf_nemochonk_wide_res_read_norm(
-                    s, *blk.attn_read_logit, *blk.attn_norm, cfg.norm_eps);
                 Array y_attn = run_gdp_single(
-                    cfg, blk.gdp, session.gdp_states[static_cast<size_t>(ord)], x_attn, false);
+                    cfg, blk.gdp, session.gdp_states[static_cast<size_t>(ord)], cur_in.x_attn, false);
                 auto [s_mid, x_ffn] = wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
                     s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit,
                     *blk.ffn_read_logit, *blk.ffn_norm, cfg.wide_max_forget, cfg.norm_eps);
                 Array y_ffn = run_dense_ffn(cfg, blk.dense_ffn.w1, blk.dense_ffn.w2, x_ffn, false);
-                s = wide_residual::vf_nemochonk_wide_res_write(
-                    s_mid, y_ffn, *blk.ffn_ret_logit, *blk.ffn_wr_logit, cfg.wide_max_forget);
+                end_out = finish_block_write(
+                    model, i, s_mid, y_ffn, nullptr, *blk.ffn_ret_logit, *blk.ffn_wr_logit, fuse_final_readout);
                 break;
             }
             case BlockKind::GdpMoe: {
-                Array x_attn(0.0f);
-                std::optional<Array> x_routed;
-                if (cfg.shortcut_moe_pos1 != 0) {
-                    auto [xa, xr] = wide_residual::vf_nemochonk_wide_res_dual_read_norm(
-                        s, *blk.attn_read_logit, *blk.attn_norm,
-                        *blk.shortcut_moe_read_logit, *blk.shortcut_moe_norm, cfg.norm_eps);
-                    x_attn = std::move(xa);
-                    x_routed = std::move(xr);
-                } else {
-                    x_attn = wide_residual::vf_nemochonk_wide_res_read_norm(
-                        s, *blk.attn_read_logit, *blk.attn_norm, cfg.norm_eps);
-                }
                 Array y_attn = run_gdp_single(
-                    cfg, blk.gdp, session.gdp_states[static_cast<size_t>(ord)], x_attn, false);
+                    cfg, blk.gdp, session.gdp_states[static_cast<size_t>(ord)], cur_in.x_attn, false);
                 auto [s_mid, x_ffn] = wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
                     s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit,
                     *blk.ffn_read_logit, *blk.ffn_norm, cfg.wide_max_forget, cfg.norm_eps);
-                s = run_moe_and_write(cfg, blk, s_mid, x_ffn, x_routed, false);
+                end_out = run_moe_and_finish_block(
+                    model, i, s_mid, x_ffn, cur_in.x_routed, false, fuse_final_readout);
                 break;
             }
             case BlockKind::DsaMoe: {
-                Array x_attn(0.0f);
-                std::optional<Array> x_routed;
-                if (cfg.shortcut_moe_pos1 != 0) {
-                    auto [xa, xr] = wide_residual::vf_nemochonk_wide_res_dual_read_norm(
-                        s, *blk.attn_read_logit, *blk.attn_norm,
-                        *blk.shortcut_moe_read_logit, *blk.shortcut_moe_norm, cfg.norm_eps);
-                    x_attn = std::move(xa);
-                    x_routed = std::move(xr);
-                } else {
-                    x_attn = wide_residual::vf_nemochonk_wide_res_read_norm(
-                        s, *blk.attn_read_logit, *blk.attn_norm, cfg.norm_eps);
-                }
                 Array y_attn = run_dsa_single(
                     cfg, blk.dsa, session.dsa_caches[static_cast<size_t>(ord)],
-                    pos0, session.max_context, x_attn, false);
+                    pos0, session.max_context, cur_in.x_attn, false);
                 auto [s_mid, x_ffn] = wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
                     s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit,
                     *blk.ffn_read_logit, *blk.ffn_norm, cfg.wide_max_forget, cfg.norm_eps);
-                s = run_moe_and_write(cfg, blk, s_mid, x_ffn, x_routed, false);
+                end_out = run_moe_and_finish_block(
+                    model, i, s_mid, x_ffn, cur_in.x_routed, false, fuse_final_readout);
                 break;
             }
+            }
+
+            s = std::move(end_out.streams);
+            if (end_out.next_inputs.has_value()) {
+                cur_in = std::move(*end_out.next_inputs);
+            }
+            if (end_out.final_h_norm.has_value()) {
+                final_h_norm = std::move(*end_out.final_h_norm);
             }
 
             if (L > 1) {
@@ -1904,6 +2263,10 @@ Array forward_prefill(
                     (blk.kind == BlockKind::DsaMoe ||
                      ((i + 1) % static_cast<size_t>(kPrefillEvalBlockInterval) == 0))) {
                     pending_state.push_back(s);
+                    pending_state.push_back(cur_in.x_attn);
+                    if (cur_in.x_routed.has_value()) {
+                        pending_state.push_back(*cur_in.x_routed);
+                    }
                     mx::eval(pending_state);
                     pending_state.clear();
                 }
@@ -1913,10 +2276,14 @@ Array forward_prefill(
         std::vector<Array> roots;
         Array logits(0.0f);
         if (logits_needed) {
-            Array s_out = return_all_logits
-                ? s
-                : mx::contiguous(mx::slice(s, {L - 1, 0, 0}, {L, cfg.wide_n_streams, cfg.dim}));
-            logits = finalize_readout(model, s_out, false);
+            if (final_h_norm.has_value()) {
+                logits = model.project_lm_head(*final_h_norm, false);
+            } else {
+                Array s_out = return_all_logits
+                    ? s
+                    : mx::contiguous(mx::slice(s, {L - 1, 0, 0}, {L, cfg.wide_n_streams, cfg.dim}));
+                logits = finalize_readout(model, s_out, false);
+            }
             roots.push_back(logits);
         }
         session.visit_state_arrays([&](const Array& a) { roots.push_back(a); });
@@ -1984,9 +2351,13 @@ Array forward_decode_batch(
         std::vector<GdpBlockState*> gdp_ptrs(static_cast<size_t>(W));
         std::vector<dsa::DsaKvCache*> dsa_ptrs(static_cast<size_t>(W));
 
+        BlockInputs cur_in = read_block_inputs(cfg, model.blocks[0], s);
+        std::optional<Array> final_h_norm;
+
         for (size_t i = 0; i < model.blocks.size(); ++i) {
             const auto& blk = model.blocks[i];
             const int ord = lanes[0]->block_state_ordinal[i];
+            BlockEndOutput end_out;
 
             switch (blk.kind) {
             case BlockKind::GdpOnly: {
@@ -1994,11 +2365,9 @@ Array forward_decode_batch(
                     gdp_ptrs[static_cast<size_t>(b)] =
                         &lanes[static_cast<size_t>(b)]->gdp_states[static_cast<size_t>(ord)];
                 }
-                Array x_attn = wide_residual::vf_nemochonk_wide_res_read_norm(
-                    s, *blk.attn_read_logit, *blk.attn_norm, cfg.norm_eps);
-                Array y_attn = run_gdp_batch_decode(cfg, blk.gdp, gdp_ptrs, x_attn);
-                s = wide_residual::vf_nemochonk_wide_res_write(
-                    s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit, cfg.wide_max_forget);
+                Array y_attn = run_gdp_batch_decode(cfg, blk.gdp, gdp_ptrs, cur_in.x_attn);
+                end_out = finish_block_write(
+                    model, i, s, y_attn, nullptr, *blk.attn_ret_logit, *blk.attn_wr_logit, true);
                 break;
             }
             case BlockKind::GdpDense: {
@@ -2006,15 +2375,13 @@ Array forward_decode_batch(
                     gdp_ptrs[static_cast<size_t>(b)] =
                         &lanes[static_cast<size_t>(b)]->gdp_states[static_cast<size_t>(ord)];
                 }
-                Array x_attn = wide_residual::vf_nemochonk_wide_res_read_norm(
-                    s, *blk.attn_read_logit, *blk.attn_norm, cfg.norm_eps);
-                Array y_attn = run_gdp_batch_decode(cfg, blk.gdp, gdp_ptrs, x_attn);
+                Array y_attn = run_gdp_batch_decode(cfg, blk.gdp, gdp_ptrs, cur_in.x_attn);
                 auto [s_mid, x_ffn] = wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
                     s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit,
                     *blk.ffn_read_logit, *blk.ffn_norm, cfg.wide_max_forget, cfg.norm_eps);
                 Array y_ffn = run_dense_ffn(cfg, blk.dense_ffn.w1, blk.dense_ffn.w2, x_ffn, true);
-                s = wide_residual::vf_nemochonk_wide_res_write(
-                    s_mid, y_ffn, *blk.ffn_ret_logit, *blk.ffn_wr_logit, cfg.wide_max_forget);
+                end_out = finish_block_write(
+                    model, i, s_mid, y_ffn, nullptr, *blk.ffn_ret_logit, *blk.ffn_wr_logit, true);
                 break;
             }
             case BlockKind::GdpMoe: {
@@ -2022,23 +2389,12 @@ Array forward_decode_batch(
                     gdp_ptrs[static_cast<size_t>(b)] =
                         &lanes[static_cast<size_t>(b)]->gdp_states[static_cast<size_t>(ord)];
                 }
-                Array x_attn(0.0f);
-                std::optional<Array> x_routed;
-                if (cfg.shortcut_moe_pos1 != 0) {
-                    auto [xa, xr] = wide_residual::vf_nemochonk_wide_res_dual_read_norm(
-                        s, *blk.attn_read_logit, *blk.attn_norm,
-                        *blk.shortcut_moe_read_logit, *blk.shortcut_moe_norm, cfg.norm_eps);
-                    x_attn = std::move(xa);
-                    x_routed = std::move(xr);
-                } else {
-                    x_attn = wide_residual::vf_nemochonk_wide_res_read_norm(
-                        s, *blk.attn_read_logit, *blk.attn_norm, cfg.norm_eps);
-                }
-                Array y_attn = run_gdp_batch_decode(cfg, blk.gdp, gdp_ptrs, x_attn);
+                Array y_attn = run_gdp_batch_decode(cfg, blk.gdp, gdp_ptrs, cur_in.x_attn);
                 auto [s_mid, x_ffn] = wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
                     s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit,
                     *blk.ffn_read_logit, *blk.ffn_norm, cfg.wide_max_forget, cfg.norm_eps);
-                s = run_moe_and_write(cfg, blk, s_mid, x_ffn, x_routed, true);
+                end_out = run_moe_and_finish_block(
+                    model, i, s_mid, x_ffn, cur_in.x_routed, true, true);
                 break;
             }
             case BlockKind::DsaMoe: {
@@ -2046,30 +2402,29 @@ Array forward_decode_batch(
                     dsa_ptrs[static_cast<size_t>(b)] =
                         &lanes[static_cast<size_t>(b)]->dsa_caches[static_cast<size_t>(ord)];
                 }
-                Array x_attn(0.0f);
-                std::optional<Array> x_routed;
-                if (cfg.shortcut_moe_pos1 != 0) {
-                    auto [xa, xr] = wide_residual::vf_nemochonk_wide_res_dual_read_norm(
-                        s, *blk.attn_read_logit, *blk.attn_norm,
-                        *blk.shortcut_moe_read_logit, *blk.shortcut_moe_norm, cfg.norm_eps);
-                    x_attn = std::move(xa);
-                    x_routed = std::move(xr);
-                } else {
-                    x_attn = wide_residual::vf_nemochonk_wide_res_read_norm(
-                        s, *blk.attn_read_logit, *blk.attn_norm, cfg.norm_eps);
-                }
                 Array y_attn = run_dsa_batch_decode(
-                    cfg, blk.dsa, dsa_ptrs, positions, max_contexts, x_attn);
+                    cfg, blk.dsa, dsa_ptrs, positions, max_contexts, cur_in.x_attn);
                 auto [s_mid, x_ffn] = wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
                     s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit,
                     *blk.ffn_read_logit, *blk.ffn_norm, cfg.wide_max_forget, cfg.norm_eps);
-                s = run_moe_and_write(cfg, blk, s_mid, x_ffn, x_routed, true);
+                end_out = run_moe_and_finish_block(
+                    model, i, s_mid, x_ffn, cur_in.x_routed, true, true);
                 break;
             }
             }
+
+            s = std::move(end_out.streams);
+            if (end_out.next_inputs.has_value()) {
+                cur_in = std::move(*end_out.next_inputs);
+            }
+            if (end_out.final_h_norm.has_value()) {
+                final_h_norm = std::move(*end_out.final_h_norm);
+            }
         }
 
-        Array logits = finalize_readout(model, s, true);
+        Array logits = final_h_norm.has_value()
+            ? model.project_lm_head(*final_h_norm, true)
+            : finalize_readout(model, s, true);
         std::vector<Array> roots;
         roots.push_back(logits);
         for (int b = 0; b < W; ++b) {

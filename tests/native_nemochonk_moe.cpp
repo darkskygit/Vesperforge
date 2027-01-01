@@ -582,6 +582,134 @@ void test_trellis_w2_1d_isign_rejected_and_multirow_collision_zero_ulp() {
     std::puts("PASS [trellis_w2_1d_isign_rejected_and_multirow_collision_zero_ulp]: 1D isign rejected + MXFP4/Affine/Trellis collision 0-ULP");
 }
 
+void test_rms_norm_and_weighted_reduce_norm_zero_ulp() {
+    std::mt19937 rng(6108);
+    auto stock_rms_norm = [](const Array& x, const Array& weight, float eps) {
+        Array xf = mx::astype(x, mx::float32);
+        Array wf = mx::astype(weight, mx::float32);
+        Array inv = mx::rsqrt(mx::mean(mx::square(xf), -1, true) + Array(eps));
+        return mx::astype((xf * inv) * wf, mx::bfloat16);
+    };
+
+    for (int dim : {256, 512, 768, 1536}) {
+        Array nw = make_bf16({dim}, rng, 0.25f) + Array(1.0f, mx::bfloat16);
+        for (int rows : {0, 1, 4}) {
+            Array x = make_bf16({rows, dim}, rng, 0.6f);
+            Array got_norm = vf_nemochonk_rms_norm_bf16(x, nw, 1e-5f);
+            if (rows == 0) {
+                require(got_norm.shape() == mx::Shape({0, dim}), "rms_norm empty batch shape");
+                continue;
+            }
+            Array ref_norm = stock_rms_norm(x, nw, 1e-5f);
+            require_exact_bits(got_norm, ref_norm, "rms_norm_D" + std::to_string(dim) + "_R" + std::to_string(rows));
+        }
+
+        const int topk = 10;
+        Array y4 = make_bf16({4, topk, dim}, rng, 0.5f);
+        Array rw4 = make_route_weights(4, topk, rng);
+        for (bool already_weighted : {false, true}) {
+            Array fused4 = vf_nemochonk_moe_weighted_reduce_norm(y4, rw4, nw, 1e-5f, already_weighted);
+            Array red4 = vf_nemochonk_moe_weighted_reduce(y4, rw4, already_weighted);
+            Array ref4 = stock_rms_norm(red4, nw, 1e-5f);
+            const std::string tag = "wrn_D" + std::to_string(dim) + (already_weighted ? "_aw" : "_rw");
+            require_exact_bits(fused4, ref4, tag + "_W4_vs_unfused");
+
+            for (int r = 0; r < 4; ++r) {
+                Array y1 = mx::contiguous(mx::slice(y4, {r, 0, 0}, {r + 1, topk, dim}));
+                Array rw1 = mx::contiguous(mx::slice(rw4, {r, 0}, {r + 1, topk}));
+                Array fused1 = vf_nemochonk_moe_weighted_reduce_norm(y1, rw1, nw, 1e-5f, already_weighted);
+                require_exact_bits(mx::slice(fused4, {r, 0}, {r + 1, dim}), fused1,
+                                   tag + "_W4_vs_W1_r" + std::to_string(r));
+            }
+        }
+    }
+    std::puts("PASS [rms_norm_and_weighted_reduce_norm_zero_ulp]: dim in {256,512,768,1536} W=1==W=4 vs unfused 0-ULP");
+}
+
+void test_moe_single_row_and_fused_norm_zero_ulp() {
+    std::mt19937 rng(6109);
+    const int E = 64;
+    const int K_lat = 768;
+    const int N_hid = 1024;
+    const int topk = 10;
+
+    auto rand_u32 = [&](const mx::Shape& s, uint64_t seed) {
+        auto lo = mx::random::randint(0, 65536, s, mx::uint32, mx::random::key(seed));
+        auto hi = mx::random::randint(0, 65536, s, mx::uint32, mx::random::key(seed + 1u));
+        return mx::contiguous(mx::bitwise_or(lo, mx::left_shift(hi, Array(16u, mx::uint32))));
+    };
+    auto rand_e8m0 = [&](const mx::Shape& s, uint64_t seed) {
+        return mx::contiguous(mx::astype(
+            mx::random::randint(120, 128, s, mx::int32, mx::random::key(seed)), mx::uint8));
+    };
+    auto rand_sb = [&](const mx::Shape& s, uint64_t seed) {
+        return mx::contiguous(mx::astype(
+            mx::random::normal(s, mx::float32, 0.0f, 0.04f, mx::random::key(seed)), mx::bfloat16));
+    };
+
+    Array nw = make_bf16({K_lat}, rng, 0.25f) + Array(1.0f, mx::bfloat16);
+    Array z1 = make_bf16({1, K_lat}, rng, 0.4f);
+    Array ids1 = make_route_ids(1, topk, E, rng);
+    Array flat_ids = mx::contiguous(mx::reshape(ids1, {-1}));
+    Array rw1 = make_route_weights(1, topk, rng);
+
+    // MXFP4 single-row bypass vs union_compact plus fused routed_expert_norm.
+    {
+        Array w1 = rand_u32({E, N_hid, K_lat / 8}, 9801);
+        Array s1 = rand_e8m0({E, N_hid, K_lat / 32}, 9803);
+        Array w2 = rand_u32({E, K_lat, N_hid / 8}, 9805);
+        Array s2 = rand_e8m0({E, K_lat, N_hid / 32}, 9807);
+        auto table = vf::dsv41::moe_fused::expert_union_compact(flat_ids, E);
+        Array act_u = vf_nemochonk_moe_w1_clamped_relu2_mxfp4_union_compact(z1, w1, s1, table, 1, topk, 16.0f);
+        Array ref_u = vf_nemochonk_moe_w2_mxfp4_union_compact(act_u, w2, s2, rw1, table);
+        Array ref_un = nemochonk_rms_norm_bf16(ref_u, nw, 1e-5f);
+        Array got_sr = nemochonk_moe_mxfp4(z1, w1, s1, w2, s2, ids1, rw1, 16.0f);
+        Array got_srn = nemochonk_moe_mxfp4(z1, w1, s1, w2, s2, ids1, rw1, 16.0f, &nw, 1e-5f);
+        require_exact_bits(got_sr, ref_u, "mxfp4_single_row_vs_union");
+        require_exact_bits(got_srn, ref_un, "mxfp4_single_row_fused_norm");
+    }
+
+    // Affine single-row bypass vs union_compact plus fused routed_expert_norm.
+    {
+        const int bits = 3;
+        const int gs = 64;
+        Array w1 = rand_u32({E, N_hid, (K_lat * bits) / 32}, 9811);
+        Array s1 = rand_sb({E, N_hid, K_lat / gs}, 9813);
+        Array b1 = rand_sb({E, N_hid, K_lat / gs}, 9815);
+        Array w2 = rand_u32({E, K_lat, (N_hid * bits) / 32}, 9817);
+        Array s2 = rand_sb({E, K_lat, N_hid / gs}, 9819);
+        Array b2 = rand_sb({E, K_lat, N_hid / gs}, 9821);
+        auto table = vf::dsv41::moe_fused::expert_union_compact(flat_ids, E);
+        Array act_u = vf_nemochonk_moe_w1_clamped_relu2_affine_union_compact(
+            z1, w1, s1, b1, table, 1, topk, bits, gs, 16.0f);
+        Array ref_u = vf_nemochonk_moe_w2_affine_union_compact(act_u, w2, s2, b2, rw1, table, bits, gs);
+        Array ref_un = nemochonk_rms_norm_bf16(ref_u, nw, 1e-5f);
+        Array got_sr = nemochonk_moe_affine(z1, w1, s1, b1, w2, s2, b2, ids1, rw1, bits, gs, 16.0f);
+        Array got_srn = nemochonk_moe_affine(z1, w1, s1, b1, w2, s2, b2, ids1, rw1, bits, gs, 16.0f, &nw, 1e-5f);
+        require_exact_bits(got_sr, ref_u, "affine_single_row_vs_union");
+        require_exact_bits(got_srn, ref_un, "affine_single_row_fused_norm");
+    }
+
+    // Trellis fused routed_expert_norm parity across W=1 and W=4.
+    {
+        TrellisMoe2MatBank bank{
+            make_trellis_t3_bank(E, N_hid, K_lat, 256, true, true, 9831),
+            make_trellis_t3_bank(E, K_lat, N_hid, 256, false, true, 9841),
+            E,
+            true,
+        };
+        for (int rows : {1, 4}) {
+            Array z = make_bf16({rows, K_lat}, rng, 0.4f);
+            Array ids = make_route_ids(rows, topk, E, rng);
+            Array rw = make_route_weights(rows, topk, rng);
+            Array ref_un = nemochonk_rms_norm_bf16(nemochonk_moe_trellis(bank, z, ids, rw, 16.0f), nw, 1e-5f);
+            Array got_fn = nemochonk_moe_trellis(bank, z, ids, rw, 16.0f, &nw, 1e-5f);
+            require_exact_bits(got_fn, ref_un, "trellis_fused_norm_R" + std::to_string(rows));
+        }
+    }
+    std::puts("PASS [moe_single_row_and_fused_norm_zero_ulp]: MXFP4/Affine single_row + Trellis fused norm 0-ULP");
+}
+
 }  // namespace
 
 int main() {
@@ -594,6 +722,8 @@ int main() {
     test_dense_clamped_relu2_ffn();
     test_wide_residual_fusion();
     test_trellis_w2_1d_isign_rejected_and_multirow_collision_zero_ulp();
+    test_rms_norm_and_weighted_reduce_norm_zero_ulp();
+    test_moe_single_row_and_fused_norm_zero_ulp();
     std::puts("ALL native_nemochonk_moe TESTS PASSED");
     return 0;
 }

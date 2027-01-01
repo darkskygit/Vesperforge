@@ -493,6 +493,149 @@ void test_gdp_decode_batch_w2_to_w4_zero_ulp_and_standalone_state() {
     std::puts("PASS [gdp_decode_batch_w2_to_w4_zero_ulp_and_standalone_state]: W in {2,3,4}, H in {4,24}, 8 steps 0-ULP + standalone memory");
 }
 
+void test_gdp_decode_fused_t1_zero_ulp() {
+    std::mt19937 rng(4205);
+
+    // Verify single-kernel W=1 (packed and split overloads) matches 2-kernel prework+recurrence at 0 ULP.
+    for (int H : {4, 24, 40}) {
+        for (auto order : {HouseholderAxisOrder::HeadMajor, HouseholderAxisOrder::StepMajor}) {
+            for (std::optional<float> lb : {std::optional<float>{}, std::optional<float>{-20.0f}}) {
+                GdpConfig cfg;
+                cfg.num_heads = H;
+                cfg.axis_order = order;
+                cfg.decay_lower_bound = lb;
+                cfg.beta_scale = (order == HouseholderAxisOrder::StepMajor) ? 2.0f : 1.0f;
+
+                auto in = make_gdp_inputs(1, 1, H, rng);
+                auto pre = vf_nemochonk_gdp_prework_metal(
+                    in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta,
+                    in.conv_q_in, in.conv_k_in, in.conv_v_in,
+                    in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, cfg);
+                auto [ref_out, ref_st] = vf_nemochonk_gdp_recurrence_gated_metal(
+                    pre.q_hat, pre.k_hat, pre.v_act, pre.alpha, pre.beta,
+                    in.gate, in.o_norm, in.state_in, cfg);
+
+                auto got_split = vf_nemochonk_gdp_decode_fused_t1_metal(
+                    in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta, in.gate,
+                    in.conv_q_in, in.conv_k_in, in.conv_v_in, in.state_in,
+                    in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+
+                const int q_dim = H * 128;
+                const int k_dim = 3 * H * 128;
+                const int v_dim = 3 * H * 64;
+                Array fused_in = mx::contiguous(mx::concatenate({
+                    mx::reshape(in.q_raw, {1, q_dim}),
+                    mx::reshape(in.k_raw, {1, k_dim}),
+                    mx::reshape(in.v_raw, {1, v_dim}),
+                    mx::reshape(in.w_decay, {1, H}),
+                    mx::reshape(in.w_beta, {1, 3 * H}),
+                    mx::reshape(in.gate, {1, H * 64})}, 1));
+                auto got_packed = vf_nemochonk_gdp_decode_fused_t1_metal(
+                    fused_in, in.conv_q_in, in.conv_k_in, in.conv_v_in, in.state_in,
+                    in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+
+                const std::string tag = "t1_H" + std::to_string(H);
+                require_exact_bf16(got_split.out, ref_out, tag + "_split_out");
+                require_exact_f32(got_split.state_out, ref_st, tag + "_split_state");
+                require_exact_bf16(got_split.conv_q_out, pre.conv_q_out, tag + "_split_cq");
+                require_exact_bf16(got_split.conv_k_out, pre.conv_k_out, tag + "_split_ck");
+                require_exact_bf16(got_split.conv_v_out, pre.conv_v_out, tag + "_split_cv");
+
+                require_exact_bf16(got_packed.out, ref_out, tag + "_packed_out");
+                require_exact_f32(got_packed.state_out, ref_st, tag + "_packed_state");
+                require_exact_bf16(got_packed.conv_q_out, pre.conv_q_out, tag + "_packed_cq");
+                require_exact_bf16(got_packed.conv_k_out, pre.conv_k_out, tag + "_packed_ck");
+                require_exact_bf16(got_packed.conv_v_out, pre.conv_v_out, tag + "_packed_cv");
+            }
+        }
+    }
+
+    // Verify batch fused T=1 for W in {2, 3, 4} and non-zero row_offset matches 3-kernel batch at 0 ULP.
+    const int steps = 6;
+    for (int W : {2, 3, 4}) {
+        for (int H : {4, 24}) {
+            GdpConfig cfg;
+            cfg.num_heads = H;
+            cfg.decay_lower_bound = (W == 3) ? std::optional<float>{-20.0f} : std::nullopt;
+            cfg.axis_order = (W == 3) ? HouseholderAxisOrder::StepMajor : HouseholderAxisOrder::HeadMajor;
+
+            auto in = make_gdp_inputs(W, steps, H, rng);
+            const int q_dim = H * 128;
+            const int k_dim = 3 * H * 128;
+            const int v_dim = 3 * H * 64;
+            const int total_in = q_dim + k_dim + v_dim + H + 3 * H + H * 64;
+
+            std::vector<Array> ref_s, ref_cq, ref_ck, ref_cv;
+            std::vector<Array> bat_s, bat_cq, bat_ck, bat_cv;
+            for (int b = 0; b < W; ++b) {
+                Array s0 = mx::contiguous(mx::slice(in.state_in, {b, 0, 0, 0}, {b + 1, H, 64, 128}));
+                Array cq0 = mx::contiguous(mx::slice(in.conv_q_in, {b, 0, 0}, {b + 1, q_dim, 3}));
+                Array ck0 = mx::contiguous(mx::slice(in.conv_k_in, {b, 0, 0}, {b + 1, k_dim, 3}));
+                Array cv0 = mx::contiguous(mx::slice(in.conv_v_in, {b, 0, 0}, {b + 1, v_dim, 3}));
+                ref_s.push_back(s0); ref_cq.push_back(cq0); ref_ck.push_back(ck0); ref_cv.push_back(cv0);
+                bat_s.push_back(s0); bat_cq.push_back(cq0); bat_ck.push_back(ck0); bat_cv.push_back(cv0);
+            }
+
+            Array pad_prefix = make_bf16({2, total_in}, rng, 0.3f);
+            for (int t = 0; t < steps; ++t) {
+                Array qr = mx::contiguous(mx::slice(in.q_raw, {0, t, 0}, {W, t + 1, q_dim}));
+                Array kr = mx::contiguous(mx::slice(in.k_raw, {0, t, 0}, {W, t + 1, k_dim}));
+                Array vr = mx::contiguous(mx::slice(in.v_raw, {0, t, 0}, {W, t + 1, v_dim}));
+                Array wd = mx::contiguous(mx::slice(in.w_decay, {0, t, 0}, {W, t + 1, H}));
+                Array wb = mx::contiguous(mx::slice(in.w_beta, {0, t, 0}, {W, t + 1, 3 * H}));
+                Array gt = mx::contiguous(mx::slice(in.gate, {0, t, 0}, {W, t + 1, H * 64}));
+
+                Array packed = mx::contiguous(mx::concatenate({
+                    mx::reshape(qr, {W, q_dim}), mx::reshape(kr, {W, k_dim}),
+                    mx::reshape(vr, {W, v_dim}), mx::reshape(wd, {W, H}),
+                    mx::reshape(wb, {W, 3 * H}), mx::reshape(gt, {W, H * 64})}, 1));
+                const int row_off = (t % 2 == 1) ? 2 : 0;
+                Array fused_in = (row_off > 0)
+                    ? mx::contiguous(mx::concatenate({pad_prefix, packed}, 0))
+                    : packed;
+
+                std::array<GdpLaneStatePtrs, 4> ref_ptrs{};
+                std::array<GdpLaneStatePtrs, 4> bat_ptrs{};
+                for (int b = 0; b < W; ++b) {
+                    ref_ptrs[static_cast<size_t>(b)] = {
+                        &ref_cq[static_cast<size_t>(b)], &ref_ck[static_cast<size_t>(b)],
+                        &ref_cv[static_cast<size_t>(b)], &ref_s[static_cast<size_t>(b)]};
+                    bat_ptrs[static_cast<size_t>(b)] = {
+                        &bat_cq[static_cast<size_t>(b)], &bat_ck[static_cast<size_t>(b)],
+                        &bat_cv[static_cast<size_t>(b)], &bat_s[static_cast<size_t>(b)]};
+                }
+
+                auto ref = gdp_decode_batch_metal(
+                    qr, kr, vr, wd, wb, gt,
+                    std::span<const GdpLaneStatePtrs>(ref_ptrs.data(), static_cast<size_t>(W)),
+                    in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+                auto got = vf_nemochonk_gdp_decode_batch_fused_t1_metal(
+                    fused_in, row_off,
+                    std::span<const GdpLaneStatePtrs>(bat_ptrs.data(), static_cast<size_t>(W)),
+                    in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+
+                const std::string tag = "batch_t1_W" + std::to_string(W) + "_H" + std::to_string(H) + "_t" + std::to_string(t);
+                require_exact_bf16(got.out, ref.out, tag + "_out");
+                for (int b = 0; b < W; ++b) {
+                    ref_s[static_cast<size_t>(b)] = std::move(ref.state_out[static_cast<size_t>(b)]);
+                    ref_cq[static_cast<size_t>(b)] = std::move(ref.conv_q_out[static_cast<size_t>(b)]);
+                    ref_ck[static_cast<size_t>(b)] = std::move(ref.conv_k_out[static_cast<size_t>(b)]);
+                    ref_cv[static_cast<size_t>(b)] = std::move(ref.conv_v_out[static_cast<size_t>(b)]);
+                    bat_s[static_cast<size_t>(b)] = std::move(got.state_out[static_cast<size_t>(b)]);
+                    bat_cq[static_cast<size_t>(b)] = std::move(got.conv_q_out[static_cast<size_t>(b)]);
+                    bat_ck[static_cast<size_t>(b)] = std::move(got.conv_k_out[static_cast<size_t>(b)]);
+                    bat_cv[static_cast<size_t>(b)] = std::move(got.conv_v_out[static_cast<size_t>(b)]);
+                    require_exact_f32(bat_s[static_cast<size_t>(b)], ref_s[static_cast<size_t>(b)], tag + "_s" + std::to_string(b));
+                    require_exact_bf16(bat_cq[static_cast<size_t>(b)], ref_cq[static_cast<size_t>(b)], tag + "_cq" + std::to_string(b));
+                    require_exact_bf16(bat_ck[static_cast<size_t>(b)], ref_ck[static_cast<size_t>(b)], tag + "_ck" + std::to_string(b));
+                    require_exact_bf16(bat_cv[static_cast<size_t>(b)], ref_cv[static_cast<size_t>(b)], tag + "_cv" + std::to_string(b));
+                }
+            }
+        }
+    }
+    std::puts("PASS [gdp_decode_fused_t1_zero_ulp]: W=1 packed/split + W in {2,3,4} batch fused T=1 0-ULP");
+}
+
 }  // namespace
 
 int main() {
@@ -501,6 +644,7 @@ int main() {
     test_reverse_gate_counter_proof();
     test_chunk_vs_single_step_associativity();
     test_gdp_decode_batch_w2_to_w4_zero_ulp_and_standalone_state();
+    test_gdp_decode_fused_t1_zero_ulp();
     std::puts("ALL native_nemochonk_gdp TESTS PASSED");
     return 0;
 }

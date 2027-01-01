@@ -139,15 +139,212 @@ inline Array vf_nemochonk_moe_weighted_reduce(
                   std::nullopt, false, {})[0];
 }
 
-// Latent RMSNorm for routed_expert_norm (K_lat = 768 / 1536).
+// Single-kernel GPU RMSNorm in FP32 with BF16 output.
+inline Array vf_nemochonk_rms_norm_bf16(
+    const Array& x,
+    const Array& weight,
+    float eps = kDefaultNormEps) {
+    if (x.ndim() != 2 || weight.size() != static_cast<size_t>(x.shape(1))) {
+        throw std::invalid_argument("vf_nemochonk_rms_norm_bf16 shape mismatch");
+    }
+    const int rows = x.shape(0);
+    const int dim = x.shape(1);
+    if (rows == 0) {
+        return mx::zeros({0, dim}, mx::bfloat16);
+    }
+    if (mx::default_device() != mx::Device::gpu || dim <= 0 || dim > 4096) {
+        Array xf = mx::astype(x, mx::float32);
+        Array wf = mx::astype(weight, mx::float32);
+        Array inv = mx::rsqrt(mx::mean(mx::square(xf), -1, true) + Array(eps));
+        return mx::astype((xf * inv) * wf, mx::bfloat16);
+    }
+
+    const int max_iters = (dim + 255) / 256;
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_rms_norm_bf16",
+        {"x", "nw", "dims", "eps_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint rows = uint(dims[0]);
+        const uint dim = uint(dims[1]);
+        if (row >= rows) return;
+
+        const size_t row_base = size_t(row) * size_t(dim);
+        float vals[MAX_ITERS];
+        float sq_acc = 0.0f;
+        #pragma unroll
+        for (uint it = 0u; it < uint(MAX_ITERS); ++it) {
+            const uint col = tid + it * 256u;
+            if (col < dim) {
+                const float v = float(x[row_base + col]);
+                vals[it] = v;
+                sq_acc = sq_acc + v * v;
+            }
+        }
+
+        sq_acc = simd_sum(sq_acc);
+        threadgroup float scratch[9];
+        if (lane == 0u) {
+            scratch[sg] = sq_acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float s = (lane < 8u) ? scratch[lane] : 0.0f;
+            s = simd_sum(s);
+            if (lane == 0u) {
+                scratch[8] = metal::precise::rsqrt(s * (1.0f / float(dim)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = scratch[8];
+
+        #pragma unroll
+        for (uint it = 0u; it < uint(MAX_ITERS); ++it) {
+            const uint col = tid + it * 256u;
+            if (col < dim) {
+                out[row_base + col] = bfloat16_t((vals[it] * inv) * float(nw[col]));
+            }
+        }
+        )metal");
+
+    const std::array<int32_t, 2> dims_host = {rows, dim};
+    Array dims(dims_host.data(), {2}, mx::int32);
+    Array xc = mx::contiguous(x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16));
+    Array wc = mx::contiguous(weight.dtype() == mx::bfloat16 ? weight : mx::astype(weight, mx::bfloat16));
+    Array eps_buf(&eps, {1}, mx::float32);
+    return kernel(
+        {xc, wc, dims, eps_buf},
+        {{rows, dim}}, {mx::bfloat16},
+        {rows * 256, 1, 1}, {256, 1, 1},
+        {{"MAX_ITERS", max_iters}},
+        std::nullopt, false, {})[0];
+}
+
+// Latent RMSNorm for routed_expert_norm (K_lat = 768 or 1536).
 inline Array nemochonk_rms_norm_bf16(
     const Array& x,
     const Array& weight,
     float eps = kDefaultNormEps) {
+    if (mx::default_device() == mx::Device::gpu && x.ndim() == 2 &&
+        x.shape(1) > 0 && x.shape(1) <= 4096) {
+        return vf_nemochonk_rms_norm_bf16(x, weight, eps);
+    }
     Array xf = mx::astype(x, mx::float32);
     Array wf = mx::astype(weight, mx::float32);
     Array inv = mx::rsqrt(mx::mean(mx::square(xf), -1, true) + Array(eps));
     return mx::astype((xf * inv) * wf, mx::bfloat16);
+}
+
+// Fused FP32 weighted sum over top-k routes plus latent RMSNorm in one kernel.
+inline Array vf_nemochonk_moe_weighted_reduce_norm(
+    const Array& route_outputs,
+    const Array& route_weights,
+    const Array& norm_weight,
+    float eps = kDefaultNormEps,
+    bool already_weighted = false) {
+    if (route_outputs.ndim() != 3 || route_weights.ndim() != 2) {
+        throw std::invalid_argument("vf_nemochonk_moe_weighted_reduce_norm invalid ranks");
+    }
+    const int rows = route_outputs.shape(0);
+    const int topk = route_outputs.shape(1);
+    const int dim = route_outputs.shape(2);
+    if (topk <= 0 || dim <= 0 ||
+        route_weights.shape(0) != rows || route_weights.shape(1) != topk ||
+        norm_weight.size() != static_cast<size_t>(dim)) {
+        throw std::invalid_argument("vf_nemochonk_moe_weighted_reduce_norm shape mismatch");
+    }
+    if (rows == 0) {
+        return mx::zeros({0, dim}, mx::bfloat16);
+    }
+    if (mx::default_device() != mx::Device::gpu || dim > 4096) {
+        Array reduced = vf_nemochonk_moe_weighted_reduce(route_outputs, route_weights, already_weighted);
+        return nemochonk_rms_norm_bf16(reduced, norm_weight, eps);
+    }
+
+    const int max_iters = (dim + 255) / 256;
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_moe_weighted_reduce_norm",
+        {"y", "rw", "nw", "dims", "eps_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint rows = uint(dims[0]);
+        const uint topk = uint(dims[1]);
+        const uint dim = uint(dims[2]);
+        if (row >= rows) return;
+
+        const size_t row_base = size_t(row) * size_t(topk);
+        float vals[MAX_ITERS];
+        float sq_acc = 0.0f;
+        #pragma unroll
+        for (uint it = 0u; it < uint(MAX_ITERS); ++it) {
+            const uint col = tid + it * 256u;
+            if (col < dim) {
+                float acc = 0.0f;
+                for (uint k = 0u; k < topk; ++k) {
+                    const float val = float(y[(row_base + k) * size_t(dim) + col]);
+                    if constexpr (ALREADY_WEIGHTED) {
+                        acc = acc + val;
+                    } else {
+                        acc = acc + val * rw[row_base + k];
+                    }
+                }
+                const float yb = float(bfloat16_t(acc));
+                vals[it] = yb;
+                sq_acc = sq_acc + yb * yb;
+            }
+        }
+
+        sq_acc = simd_sum(sq_acc);
+        threadgroup float scratch[9];
+        if (lane == 0u) {
+            scratch[sg] = sq_acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float s = (lane < 8u) ? scratch[lane] : 0.0f;
+            s = simd_sum(s);
+            if (lane == 0u) {
+                scratch[8] = metal::precise::rsqrt(s * (1.0f / float(dim)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = scratch[8];
+
+        #pragma unroll
+        for (uint it = 0u; it < uint(MAX_ITERS); ++it) {
+            const uint col = tid + it * 256u;
+            if (col < dim) {
+                out[size_t(row) * size_t(dim) + col] = bfloat16_t((vals[it] * inv) * float(nw[col]));
+            }
+        }
+        )metal");
+
+    const std::array<int32_t, 3> dims_host = {rows, topk, dim};
+    Array dims(dims_host.data(), {3}, mx::int32);
+    Array yc = mx::contiguous(route_outputs);
+    Array rwc = mx::contiguous(route_weights.dtype() == mx::float32
+                                   ? route_weights
+                                   : mx::astype(route_weights, mx::float32));
+    Array wc = mx::contiguous(norm_weight.dtype() == mx::bfloat16
+                                  ? norm_weight
+                                  : mx::astype(norm_weight, mx::bfloat16));
+    Array eps_buf(&eps, {1}, mx::float32);
+    return kernel(
+        {yc, rwc, wc, dims, eps_buf},
+        {{rows, dim}}, {mx::bfloat16},
+        {rows * 256, 1, 1}, {256, 1, 1},
+        {{"ALREADY_WEIGHTED", already_weighted}, {"MAX_ITERS", max_iters}},
+        std::nullopt, false, {})[0];
 }
 
 // Backend A: Native MXFP4 (group_size = 32) 2-Matrix Clamped ReLU^2 MoE
@@ -299,12 +496,178 @@ inline Array vf_nemochonk_moe_w1_clamped_relu2_mxfp4_union_compact(
         std::nullopt, false, {})[0];
 }
 
+inline Array vf_nemochonk_moe_w1_clamped_relu2_mxfp4_single_row(
+    const Array& x,
+    const Array& w1,
+    const Array& s1,
+    const Array& flat_ids,
+    int topk,
+    float clamp_scale = kDefaultClampScale) {
+    if (x.ndim() != 2 || x.shape(0) != 1 || w1.ndim() != 3 || s1.ndim() != 3 || topk <= 0) {
+        throw std::invalid_argument("vf_nemochonk_moe_w1_clamped_relu2_mxfp4_single_row invalid shapes");
+    }
+    const int k = x.shape(1);
+    const int n = w1.shape(1);
+    const int v = (k % 512 == 0) ? 16 : 8;
+    constexpr int rps = 4;
+    const int sg = (n % (8 * rps) == 0) ? 8 : 4;
+    if (k <= 0 || n <= 0 || (k % (32 * v)) != 0 || (n % (sg * rps)) != 0 ||
+        w1.shape(2) != k / 8 || s1.shape(0) != w1.shape(0) ||
+        s1.shape(1) != n || s1.shape(2) != k / 32) {
+        throw std::invalid_argument("vf_nemochonk_moe_w1_clamped_relu2_mxfp4_single_row alignment mismatch");
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_moe_w1_clamped_relu2_mxfp4_single_row",
+        {"x", "w1", "s1", "flat_ids", "clamp_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint route = threadgroup_position_in_grid.z;
+        const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+        const uint lane = thread_index_in_simdgroup;
+        const uint expert = flat_ids[route];
+        const float cs = clamp_buf[0];
+
+        constexpr uint STEP = 32 * V;
+        constexpr uint W_STRIDE = K_IN / 2;
+        constexpr uint G_STRIDE = K_IN / 32;
+        constexpr int Q_COUNT = V / 4;
+        const size_t row = size_t(expert) * size_t(N_OUT) + size_t(col);
+        const size_t word = row * W_STRIDE + size_t(lane) * (V / 2);
+        const size_t group = row * G_STRIDE + size_t(lane / (32 / V));
+        const uint x_in = lane * V;
+
+        float acc[RPS] = {};
+        for (uint k = 0; k < K_IN; k += STEP) {
+            bfloat4 xv[Q_COUNT];
+            const device packed_bfloat4* x4 = (const device packed_bfloat4*)(x + x_in + k);
+            #pragma unroll
+            for (int i = 0; i < Q_COUNT; ++i) {
+                xv[i] = bfloat4(x4[i]);
+            }
+            #pragma unroll
+            for (uint r = 0; r < RPS; ++r) {
+                const size_t offset = word + (k >> 1) + size_t(r) * W_STRIDE;
+                const size_t g_off = group + (k >> 5) + size_t(r) * G_STRIDE;
+                const float sc = dsv41_decode_e8m0(s1[g_off]);
+                ushort q[Q_COUNT];
+                if constexpr (V == 16) {
+                    const ushort4 gw = as_type<ushort4>(
+                        *(const device packed_uint2*)((const device uint8_t*)w1 + offset));
+                    q[0] = gw[0]; q[1] = gw[1]; q[2] = gw[2]; q[3] = gw[3];
+                } else {
+                    const ushort2 gw = as_type<ushort2>(
+                        *(const device uint32_t*)((const device uint8_t*)w1 + offset));
+                    q[0] = gw[0]; q[1] = gw[1];
+                }
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < Q_COUNT; ++i) {
+                    const ushort qi = q[i];
+                    const float d0 = dsv41_decode_fp4_e2m1(uint8_t(qi));
+                    const float d1 = dsv41_decode_fp4_e2m1(uint8_t(qi >> 4));
+                    const float d2 = dsv41_decode_fp4_e2m1(uint8_t(qi >> 8));
+                    const float d3 = dsv41_decode_fp4_e2m1(uint8_t(qi >> 12));
+                    const float4 xf = float4(xv[i]);
+                    dot += (xf.x * d0 + xf.y * d1 + xf.z * d2 + xf.w * d3);
+                }
+                acc[r] += sc * dot;
+            }
+        }
+
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float val = simd_sum(acc[r]);
+            if (lane == 0u) {
+                out[size_t(route) * N_OUT + col + r] =
+                    bfloat(nemochonk_clamped_relu2(float(bfloat(val)), cs));
+            }
+        }
+        )metal",
+        std::string(vf::dsv41::moe_fused::kMoeQuantHeader) + kClampedRelu2Header);
+
+    Array xc = mx::contiguous(x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16));
+    Array cs_buf(&clamp_scale, {1}, mx::float32);
+    return kernel(
+        {xc, mx::contiguous(w1), mx::contiguous(s1), mx::contiguous(flat_ids), cs_buf},
+        {{1, topk, n}}, {mx::bfloat16},
+        {n / (sg * rps) * sg * 32, 1, topk},
+        {sg * 32, 1, 1},
+        {{"V", v}, {"K_IN", k}, {"N_OUT", n}, {"SG", sg}, {"RPS", rps}},
+        std::nullopt, false, {})[0];
+}
+
+inline Array vf_nemochonk_moe_w2_mxfp4_single_row_raw(
+    const Array& act,
+    const Array& w2,
+    const Array& s2,
+    const Array& flat_ids,
+    int topk) {
+    if (act.ndim() != 3 || act.shape(0) != 1 || w2.ndim() != 3 || s2.ndim() != 3 || topk <= 0) {
+        throw std::invalid_argument("vf_nemochonk_moe_w2_mxfp4_single_row_raw invalid ranks");
+    }
+    const int k = act.shape(2);
+    const int n = w2.shape(1);
+    const int v = (k % 512 == 0) ? 16 : 8;
+    constexpr int rps = 4;
+    const int sg = (n % (8 * rps) == 0) ? 8 : 4;
+    if (k <= 0 || n <= 0 || (k % 32) != 0 || (n % (sg * rps)) != 0 ||
+        w2.shape(2) != k / 8 || s2.shape(0) != w2.shape(0) ||
+        s2.shape(1) != n || s2.shape(2) != k / 32 || (v != 8 && v != 16)) {
+        throw std::invalid_argument("vf_nemochonk_moe_w2_mxfp4_single_row_raw alignment mismatch");
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_moe_w2_mxfp4_single_row_raw",
+        {"x", "w", "s", "flat_ids"},
+        {"out"},
+        R"metal(
+        const uint route = threadgroup_position_in_grid.z;
+        const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+        const uint lane = thread_index_in_simdgroup;
+        const uint expert = flat_ids[route];
+        constexpr uint STEP = 32 * V;
+        constexpr uint K_ALIGNED = K_IN / STEP * STEP;
+        const size_t row = size_t(expert) * N_OUT + col;
+        const device uint8_t* wl = (const device uint8_t*)w + row * (K_IN / 2) + lane * (V / 2);
+        const size_t group = row * (K_IN / 32) + lane / (32 / V);
+        uint inputs[1] = { route * K_IN + lane * V };
+        float acc[1][RPS] = {};
+        for (uint k = 0; k < K_ALIGNED; k += STEP) {
+            dsv41_w2_mxfp4_block<V, K_IN, RPS, 1>(x, wl + (k >> 1), s + group + (k >> 5), inputs, k, acc);
+        }
+        if constexpr (K_ALIGNED < K_IN) {
+            if (lane * V < K_IN - K_ALIGNED) {
+                dsv41_w2_mxfp4_block<V, K_IN, RPS, 1>(
+                    x, wl + (K_ALIGNED >> 1), s + group + (K_ALIGNED >> 5), inputs, K_ALIGNED, acc);
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float value = simd_sum(acc[0][r]);
+            if (lane == 0u) out[size_t(route) * N_OUT + col + r] = bfloat(value);
+        }
+        )metal",
+        std::string(vf::dsv41::moe_fused::kMoeQuantHeader) + vf::dsv41::moe_fused::kW2Mxfp4UnionHeader);
+
+    return kernel(
+        {mx::contiguous(act), mx::contiguous(w2), mx::contiguous(s2), mx::contiguous(flat_ids)},
+        {{1, topk, n}}, {mx::bfloat16},
+        {n / (sg * rps) * sg * 32, 1, topk},
+        {sg * 32, 1, 1},
+        {{"V", v}, {"K_IN", k}, {"N_OUT", n}, {"SG", sg}, {"RPS", rps}},
+        std::nullopt, false, {})[0];
+}
+
 inline Array vf_nemochonk_moe_w2_mxfp4_union_compact(
     const Array& act,
     const Array& w2,
     const Array& s2,
     const Array& route_weights,
-    const vf::dsv41::moe_fused::CompactRouteTable& table) {
+    const vf::dsv41::moe_fused::CompactRouteTable& table,
+    const Array* routed_norm_w = nullptr,
+    float norm_eps = kDefaultNormEps) {
     if (act.ndim() != 3 || w2.ndim() != 3 || s2.ndim() != 3) {
         throw std::invalid_argument("vf_nemochonk_moe_w2_mxfp4_union_compact invalid ranks");
     }
@@ -320,6 +683,9 @@ inline Array vf_nemochonk_moe_w2_mxfp4_union_compact(
     }
     Array y_routes = vf::dsv41::moe_fused::project_w2_mxfp4_union_compact(
         act, mx::contiguous(w2), mx::contiguous(s2), table);
+    if (routed_norm_w != nullptr) {
+        return vf_nemochonk_moe_weighted_reduce_norm(y_routes, route_weights, *routed_norm_w, norm_eps, false);
+    }
     return vf_nemochonk_moe_weighted_reduce(y_routes, route_weights, false);
 }
 
@@ -329,7 +695,9 @@ inline Array nemochonk_moe_mxfp4(
     const Array& w2, const Array& s2,
     const Array& route_ids,
     const Array& route_weights,
-    float clamp_scale = kDefaultClampScale) {
+    float clamp_scale = kDefaultClampScale,
+    const Array* routed_norm_w = nullptr,
+    float norm_eps = kDefaultNormEps) {
     if (z_lat.ndim() != 2 || route_ids.ndim() != 2 || route_weights.ndim() != 2 ||
         w1.ndim() != 3 || w2.ndim() != 3) {
         throw std::invalid_argument("nemochonk_moe_mxfp4 invalid ranks");
@@ -347,10 +715,20 @@ inline Array nemochonk_moe_mxfp4(
     }
     Array flat_ids = mx::contiguous(mx::reshape(
         route_ids.dtype() == mx::uint32 ? route_ids : mx::astype(route_ids, mx::uint32), {-1}));
+    if (rows == 1) {
+        Array act = vf_nemochonk_moe_w1_clamped_relu2_mxfp4_single_row(
+            z_lat, w1, s1, flat_ids, topk, clamp_scale);
+        Array y_routes = vf_nemochonk_moe_w2_mxfp4_single_row_raw(act, w2, s2, flat_ids, topk);
+        if (routed_norm_w != nullptr) {
+            return vf_nemochonk_moe_weighted_reduce_norm(y_routes, route_weights, *routed_norm_w, norm_eps, false);
+        }
+        return vf_nemochonk_moe_weighted_reduce(y_routes, route_weights, false);
+    }
     auto table = vf::dsv41::moe_fused::expert_union_compact(flat_ids, num_experts);
     Array act = vf_nemochonk_moe_w1_clamped_relu2_mxfp4_union_compact(
         z_lat, w1, s1, table, rows, topk, clamp_scale);
-    return vf_nemochonk_moe_w2_mxfp4_union_compact(act, w2, s2, route_weights, table);
+    return vf_nemochonk_moe_w2_mxfp4_union_compact(
+        act, w2, s2, route_weights, table, routed_norm_w, norm_eps);
 }
 
 // Backend B: oQ3e 3-bit Affine (bits = 3, group_size = 64) 2-Matrix Clamped ReLU^2 MoE
@@ -487,6 +865,178 @@ inline Array vf_nemochonk_moe_w1_clamped_relu2_affine_union_compact(
         std::nullopt, false, {})[0];
 }
 
+inline Array vf_nemochonk_moe_w1_clamped_relu2_affine_single_row(
+    const Array& x,
+    const Array& w1, const Array& s1, const Array& b1,
+    const Array& flat_ids,
+    int topk,
+    int bits = 3,
+    int group_size = 64,
+    float clamp_scale = kDefaultClampScale) {
+    if (x.ndim() != 2 || x.shape(0) != 1 || w1.ndim() != 3 || s1.ndim() != 3 || b1.ndim() != 3 ||
+        topk <= 0 || group_size <= 0) {
+        throw std::invalid_argument("vf_nemochonk_moe_w1_clamped_relu2_affine_single_row invalid shapes");
+    }
+    const int k = x.shape(1);
+    const int n = w1.shape(1);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    const int v = vf::dsv41::moe_fused::affine_values_per_thread(bits, group_size, k);
+    if (k <= 0 || n <= 0 || (k % (32 * v)) != 0 || (k % group_size) != 0 ||
+        (group_size % v) != 0 || (n % (sg * rps)) != 0 ||
+        w1.shape(2) != (k * bits) / 32 || s1.shape(0) != w1.shape(0) ||
+        s1.shape(1) != n || s1.shape(2) != k / group_size || b1.shape() != s1.shape()) {
+        throw std::invalid_argument("vf_nemochonk_moe_w1_clamped_relu2_affine_single_row alignment mismatch");
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_moe_w1_clamped_relu2_affine_single_row",
+        {"x", "w1", "s1", "b1", "flat_ids", "clamp_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint route = threadgroup_position_in_grid.z;
+        threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
+        if constexpr (USE_LUT && BITS == 3) {
+            const uint tid = thread_index_in_threadgroup;
+            if (tid < 64u) lut6[tid] = float2(tid & 7u, tid & 56u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+        const uint lane = thread_index_in_simdgroup;
+        const uint expert = flat_ids[route];
+        const float cs = clamp_buf[0];
+
+        constexpr uint STEP = 32 * V;
+        constexpr size_t W_STRIDE = size_t(K_IN) * size_t(BITS) / 8;
+        constexpr size_t G_STRIDE = size_t(K_IN) / size_t(GS);
+        const size_t row = size_t(expert) * size_t(N_OUT) + size_t(col);
+        const size_t word = row * W_STRIDE + size_t(lane) * size_t(V * BITS / 8);
+        const size_t group = row * G_STRIDE + size_t(lane / (GS / V));
+        const size_t x_in = size_t(lane * V);
+
+        float acc[RPS] = {};
+        for (uint k = 0; k < K_IN; k += STEP) {
+            float values[V];
+            const float sum = dsv41_load_vec<BITS, V>(x + x_in + k, values);
+            #pragma unroll
+            for (uint r = 0; r < RPS; ++r) {
+                const size_t offset = word + size_t(k) * size_t(BITS) / 8 + size_t(r) * W_STRIDE;
+                const size_t affine = group + size_t(k / GS) + size_t(r) * G_STRIDE;
+                const float s = float(s1[affine]);
+                const float b = float(b1[affine]);
+                Dsv41Packed<BITS, V> pw;
+                pw.load((const device uint8_t*)w1 + offset);
+                acc[r] += pw.dot(values, s, b, sum, lut6, USE_LUT);
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float val = simd_sum(acc[r]);
+            if (lane == 0u) {
+                out[size_t(route) * size_t(N_OUT) + size_t(col + r)] =
+                    bfloat(nemochonk_clamped_relu2(float(bfloat(val)), cs));
+            }
+        }
+        )metal",
+        std::string(vf::dsv41::moe_fused::kMoeQuantHeader) +
+            vf::dsv41::moe_fused::kPackedQuantHeader + kClampedRelu2Header);
+
+    const bool use_lut = (bits == 3);
+    Array xc = mx::contiguous(x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16));
+    Array cs_buf(&clamp_scale, {1}, mx::float32);
+    return kernel(
+        {xc, mx::contiguous(w1), mx::contiguous(s1), mx::contiguous(b1),
+         mx::contiguous(flat_ids), cs_buf},
+        {{1, topk, n}}, {mx::bfloat16},
+        {n / (sg * rps) * sg * 32, 1, topk},
+        {sg * 32, 1, 1},
+        {{"BITS", bits}, {"GS", group_size}, {"V", v}, {"K_IN", k}, {"N_OUT", n},
+         {"SG", sg}, {"RPS", rps}, {"USE_LUT", use_lut}},
+        std::nullopt, false, {})[0];
+}
+
+inline Array vf_nemochonk_moe_w2_affine_single_row_raw(
+    const Array& act,
+    const Array& w2, const Array& s2, const Array& b2,
+    const Array& flat_ids,
+    int topk,
+    int bits = 3,
+    int group_size = 64) {
+    if (act.ndim() != 3 || act.shape(0) != 1 || w2.ndim() != 3 ||
+        s2.ndim() != 3 || b2.ndim() != 3 || topk <= 0 || group_size <= 0) {
+        throw std::invalid_argument("vf_nemochonk_moe_w2_affine_single_row_raw invalid ranks");
+    }
+    const int k = act.shape(2);
+    const int n = w2.shape(1);
+    const int v = vf::dsv41::moe_fused::affine_values_per_thread(bits, group_size, k);
+    const bool use_lut = (bits == 3);
+    const bool w2_lut = use_lut && bits == 3 && v == 16;
+    constexpr int rps = 4;
+    const int sg = w2_lut ? 4 : ((n % (8 * rps) == 0) ? 8 : 4);
+    if (k <= 0 || n <= 0 || (k % (32 * v)) != 0 || (k % group_size) != 0 ||
+        (group_size % v) != 0 || (n % (sg * rps)) != 0 ||
+        w2.shape(2) != (k * bits) / 32 || s2.shape(0) != w2.shape(0) ||
+        s2.shape(1) != n || s2.shape(2) != k / group_size || b2.shape() != s2.shape()) {
+        throw std::invalid_argument("vf_nemochonk_moe_w2_affine_single_row_raw alignment mismatch");
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_moe_w2_affine_single_row_raw",
+        {"x", "w", "s", "b", "flat_ids"},
+        {"out"},
+        R"metal(
+        const uint route = threadgroup_position_in_grid.z;
+        threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
+        if constexpr (USE_LUT && BITS == 3) {
+            const uint tid = thread_index_in_threadgroup;
+            if (tid < 64u) lut6[tid] = float2(tid & 7u, tid & 56u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+        const uint lane = thread_index_in_simdgroup;
+        const uint expert = flat_ids[route];
+        constexpr uint STEP = 32 * V;
+        constexpr uint K_ALIGNED = K_IN / STEP * STEP;
+        constexpr size_t W_STRIDE = size_t(K_IN) * size_t(BITS) / 8;
+        constexpr size_t G_STRIDE = size_t(K_IN) / size_t(GS);
+        const size_t row = size_t(expert) * size_t(N_OUT) + size_t(col);
+        const device uint8_t* wl = (const device uint8_t*)w + row * W_STRIDE + size_t(lane) * size_t(V * BITS / 8);
+        const size_t group = row * G_STRIDE + size_t(lane / (GS / V));
+        size_t inputs[1] = { size_t(route) * size_t(K_IN) + size_t(lane * V) };
+        float acc[1][RPS] = {};
+        for (uint k = 0; k < K_ALIGNED; k += STEP) {
+            dsv41_w2_block<BITS, GS, V, K_IN, RPS, 1, USE_LUT>(
+                x, wl + size_t(k) * size_t(BITS) / 8, s + group + size_t(k / GS),
+                b + group + size_t(k / GS), inputs, k, acc, lut6);
+        }
+        if constexpr (K_ALIGNED < K_IN) {
+            if (lane * V < K_IN - K_ALIGNED) {
+                dsv41_w2_block<BITS, GS, V, K_IN, RPS, 1, USE_LUT>(
+                    x, wl + size_t(K_ALIGNED) * size_t(BITS) / 8, s + group + size_t(K_ALIGNED / GS),
+                    b + group + size_t(K_ALIGNED / GS), inputs, K_ALIGNED, acc, lut6);
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float value = simd_sum(acc[0][r]);
+            if (lane == 0u) out[size_t(route) * size_t(N_OUT) + size_t(col + r)] = bfloat(value);
+        }
+        )metal",
+        std::string(vf::dsv41::moe_fused::kMoeQuantHeader) +
+            vf::dsv41::moe_fused::kPackedQuantHeader + vf::dsv41::moe_fused::kW2UnionHeader);
+
+    return kernel(
+        {mx::contiguous(act), mx::contiguous(w2), mx::contiguous(s2), mx::contiguous(b2),
+         mx::contiguous(flat_ids)},
+        {{1, topk, n}}, {mx::bfloat16},
+        {n / (sg * rps) * sg * 32, 1, topk},
+        {sg * 32, 1, 1},
+        {{"BITS", bits}, {"GS", group_size}, {"V", v}, {"K_IN", k}, {"N_OUT", n},
+         {"SG", sg}, {"RPS", rps}, {"USE_LUT", w2_lut}},
+        std::nullopt, false, {})[0];
+}
+
 // Reuses dsv41::moe_fused::project_w2_union_compact directly for affine w2 projection.
 inline Array vf_nemochonk_moe_w2_affine_union_compact(
     const Array& act,
@@ -494,7 +1044,9 @@ inline Array vf_nemochonk_moe_w2_affine_union_compact(
     const Array& route_weights,
     const vf::dsv41::moe_fused::CompactRouteTable& table,
     int bits = 3,
-    int group_size = 64) {
+    int group_size = 64,
+    const Array* routed_norm_w = nullptr,
+    float norm_eps = kDefaultNormEps) {
     if (act.ndim() != 3 || w2.ndim() != 3 || s2.ndim() != 3 || b2.ndim() != 3 || group_size <= 0) {
         throw std::invalid_argument("vf_nemochonk_moe_w2_affine_union_compact invalid ranks");
     }
@@ -514,6 +1066,9 @@ inline Array vf_nemochonk_moe_w2_affine_union_compact(
     Array y_routes = vf::dsv41::moe_fused::project_w2_union_compact(
         mx::contiguous(act), mx::contiguous(w2), mx::contiguous(s2), mx::contiguous(b2),
         table, bits, use_lut, group_size);
+    if (routed_norm_w != nullptr) {
+        return vf_nemochonk_moe_weighted_reduce_norm(y_routes, route_weights, *routed_norm_w, norm_eps, false);
+    }
     return vf_nemochonk_moe_weighted_reduce(y_routes, route_weights, false);
 }
 
@@ -525,7 +1080,9 @@ inline Array nemochonk_moe_affine(
     const Array& route_weights,
     int bits = 3,
     int group_size = 64,
-    float clamp_scale = kDefaultClampScale) {
+    float clamp_scale = kDefaultClampScale,
+    const Array* routed_norm_w = nullptr,
+    float norm_eps = kDefaultNormEps) {
     if (z_lat.ndim() != 2 || route_ids.ndim() != 2 || route_weights.ndim() != 2 ||
         w1.ndim() != 3 || w2.ndim() != 3) {
         throw std::invalid_argument("nemochonk_moe_affine invalid ranks");
@@ -543,11 +1100,21 @@ inline Array nemochonk_moe_affine(
     }
     Array flat_ids = mx::contiguous(mx::reshape(
         route_ids.dtype() == mx::uint32 ? route_ids : mx::astype(route_ids, mx::uint32), {-1}));
+    if (rows == 1) {
+        Array act = vf_nemochonk_moe_w1_clamped_relu2_affine_single_row(
+            z_lat, w1, s1, b1, flat_ids, topk, bits, group_size, clamp_scale);
+        Array y_routes = vf_nemochonk_moe_w2_affine_single_row_raw(
+            act, w2, s2, b2, flat_ids, topk, bits, group_size);
+        if (routed_norm_w != nullptr) {
+            return vf_nemochonk_moe_weighted_reduce_norm(y_routes, route_weights, *routed_norm_w, norm_eps, false);
+        }
+        return vf_nemochonk_moe_weighted_reduce(y_routes, route_weights, false);
+    }
     auto table = vf::dsv41::moe_fused::expert_union_compact(flat_ids, num_experts);
     Array act = vf_nemochonk_moe_w1_clamped_relu2_affine_union_compact(
         z_lat, w1, s1, b1, table, rows, topk, bits, group_size, clamp_scale);
     return vf_nemochonk_moe_w2_affine_union_compact(
-        act, w2, s2, b2, route_weights, table, bits, group_size);
+        act, w2, s2, b2, route_weights, table, bits, group_size, routed_norm_w, norm_eps);
 }
 
 // Backend C: oQ3h 3-bit Hadamard + Trellis (TrellisCode::T3, rot_in = 256)
@@ -675,7 +1242,9 @@ inline Array nemochonk_moe_trellis(
     const Array& z_lat,
     const Array& route_ids,
     const Array& route_weights,
-    float clamp_scale = kDefaultClampScale) {
+    float clamp_scale = kDefaultClampScale,
+    const Array* routed_norm_w = nullptr,
+    float norm_eps = kDefaultNormEps) {
     if (z_lat.ndim() != 2 || route_ids.ndim() != 2 || route_weights.ndim() != 2) {
         throw std::invalid_argument("nemochonk_moe_trellis invalid ranks");
     }
@@ -728,6 +1297,10 @@ inline Array nemochonk_moe_trellis(
              {"FINE", spec.fine}, {"GROUPED", bank.w2.grouped_words}},
             std::nullopt, false, mx::Device::gpu)[0];
         Array y_routes = vf::trellis_moe::finish(bank.w2, partial, routes, true);
+        if (routed_norm_w != nullptr) {
+            return vf_nemochonk_moe_weighted_reduce_norm(
+                mx::reshape(y_routes, {rows, topk, bank.w2.n}), route_weights, *routed_norm_w, norm_eps, true);
+        }
         return vf_nemochonk_moe_weighted_reduce(
             mx::reshape(y_routes, {rows, topk, bank.w2.n}), route_weights, true);
     }
@@ -760,6 +1333,10 @@ inline Array nemochonk_moe_trellis(
     Array y_routes = vf::trellis_moe::decode_union(
         bank.w2, xh_w2, routes, false, true,
         u_cap, table, route_hits, use_compact, single_row);
+    if (routed_norm_w != nullptr) {
+        return vf_nemochonk_moe_weighted_reduce_norm(
+            mx::reshape(y_routes, {rows, topk, bank.w2.n}), route_weights, *routed_norm_w, norm_eps, true);
+    }
     return vf_nemochonk_moe_weighted_reduce(
         mx::reshape(y_routes, {rows, topk, bank.w2.n}), route_weights, true);
 }
@@ -776,7 +1353,7 @@ inline Array nemochonk_dense_clamped_relu2_ffn(
     auto proj = [](const Array& in, const Array& w, const Array* sc) -> Array {
         if (sc != nullptr) {
             if (auto fast = vf::dsv41::mxfp8_gemv::project(
-                    in, w, *sc, vf::Quant{8, 32}, vf::QuantMode::mxfp8, false)) {
+                    in, w, *sc, vf::Quant{32, 8}, vf::QuantMode::mxfp8, false)) {
                 return *fast;
             }
             return mx::quantized_matmul(in, w, *sc, std::nullopt, true, 32, 8, "mxfp8");

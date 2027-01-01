@@ -161,7 +161,21 @@ struct LinearWeight {
     std::optional<Array> biases;
     std::optional<TrellisLinearEntry> trellis;
 
-    bool valid() const noexcept { return kind != Kind::Empty; }
+    bool valid() const noexcept {
+        switch (kind) {
+        case Kind::Empty:
+            return false;
+        case Kind::Bf16:
+            return weight.has_value();
+        case Kind::Mxfp8:
+            return weight.has_value() && scales.has_value();
+        case Kind::Affine:
+            return weight.has_value() && scales.has_value() && biases.has_value();
+        case Kind::Trellis:
+            return trellis.has_value();
+        }
+        return false;
+    }
     size_t nbytes() const noexcept;
     Array project(const Array& x, bool exact_lanes) const;
 };
@@ -174,6 +188,13 @@ struct GdpWeights {
     LinearWeight w_decay;
     LinearWeight wo_gate;
     LinearWeight wo;
+    std::optional<Array> w_in_fused;
+    int in_q_end = 0;
+    int in_k_end = 0;
+    int in_v_end = 0;
+    int in_decay_end = 0;
+    int in_beta_end = 0;
+    int in_gate_end = 0;
     std::optional<Array> q_conv1d;
     std::optional<Array> k_conv1d;
     std::optional<Array> v_conv1d;
@@ -181,6 +202,9 @@ struct GdpWeights {
     std::optional<Array> dt_bias;
     std::optional<Array> o_norm;
 };
+
+// Row-exact BF16 GEMV for W=1..16 lanes, any N>=1, K>=128 with K % 128 == 0.
+std::optional<Array> nc_bf16_gemv_row_exact(const Array& x2d, const Array& w);
 
 struct DsaWeights {
     LinearWeight wq;
