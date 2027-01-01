@@ -1843,6 +1843,164 @@ int main(int argc, char** argv) {
                                raw);
             }
         }
+
+        // Prefill 2D tiled pool scoring 16-bit memcmp parity across row counts and pool depths.
+        {
+            mx::config::ScopedUpdate fp32_matmul(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+            auto tile8_stock_scores = [](const Array& q, const Array& w, const Array& bank_f32) {
+                const int rows = q.shape(0);
+                std::vector<Array> chunks;
+                chunks.reserve(static_cast<size_t>((rows + 7) / 8));
+                for (int start = 0; start < rows; start += 8) {
+                    const int end = std::min(rows, start + 8);
+                    auto qt = mx::slice(q, {start, 0, 0}, {end, glm::index_heads, glm::index_dim});
+                    auto wt = mx::slice(w, {start, 0}, {end, glm::index_heads});
+                    auto s = mx::astype(glm::pool_scores(qt, wt, bank_f32), mx::bfloat16);
+                    mx::eval(s);
+                    chunks.push_back(std::move(s));
+                }
+                return chunks.size() == 1 ? std::move(chunks.front())
+                                          : mx::concatenate(std::move(chunks), 0);
+            };
+            const std::array<int, 7> row_counts{1, 7, 8, 32, 65, 256, 1024};
+            const std::array<int, 5> pool_counts{512, 513, 4099, 16384, 50003};
+            auto rand_bf16 = [](mx::Shape shape, uint64_t seed, float scale = 1.f) {
+                return mx::astype(
+                    mx::random::normal(std::move(shape), mx::float32, 0.f, scale,
+                                       mx::random::key(seed)),
+                    mx::bfloat16);
+            };
+            for (int pools : pool_counts) {
+                auto bank_bf16 = rand_bf16({pools, glm::index_dim}, 0x70663100u + pools);
+                auto bank_fp32 = mx::astype(bank_bf16, mx::float32);
+                mx::eval(bank_bf16, bank_fp32);
+                for (int rows : row_counts) {
+                    const uint64_t seed = 0x70663200u + static_cast<uint64_t>(pools) * 31u +
+                                          static_cast<uint64_t>(rows);
+                    auto q = rand_bf16({rows, glm::index_heads, glm::index_dim}, seed);
+                    auto w = rand_bf16({rows, glm::index_heads}, seed + 1u, 0.1f);
+                    mx::eval(q, w);
+                    auto got_bf16 = vf::glm_mla_prefill::pool_scores(q, w, bank_bf16);
+                    auto got_fp32 = vf::glm_mla_prefill::pool_scores(q, w, bank_fp32);
+                    auto ref = tile8_stock_scores(q, w, bank_fp32);
+                    const std::string tag = "prefill_pool_scores R=" + std::to_string(rows) +
+                                            " pools=" + std::to_string(pools);
+                    check(bit_eq(got_bf16, ref) && bit_eq(got_fp32, ref) &&
+                              bit_eq(got_bf16, got_fp32),
+                          tag + " 16-bit memcmp == 0");
+                }
+            }
+        }
+
+        // Prefill radix pool selection parity on extreme ties, signed zero, qNaN and 1M context.
+        {
+            auto rand_bf16 = [](mx::Shape shape, uint64_t seed) {
+                return mx::astype(
+                    mx::random::normal(std::move(shape), mx::float32, 0.f, 1.f,
+                                       mx::random::key(seed)),
+                    mx::bfloat16);
+            };
+            auto check_prefill_idx = [&](const std::string& label, const Array& scores, int past,
+                                         int context) {
+                const int rows = scores.shape(0);
+                auto got = glm::prefill_pool_indices(scores, past, context);
+                auto expected = glm::select_from_scores(scores, past, rows, context);
+                mx::eval(got, expected);
+                check(mx::array_equal(got, expected).item<bool>(),
+                      "prefill_pool_indices " + label + " array_equal");
+            };
+            for (int pools : {16384, 65537, 262144}) {
+                const int context = pools * glm::pool_width;
+                const int rows = 4;
+                const int past = context - rows;
+                const std::string ptag = "pools=" + std::to_string(pools);
+
+                // Random normal BF16 scores at 64K, 256K and 1M context.
+                {
+                    auto s = rand_bf16({rows, pools}, 0x70693100u + pools);
+                    mx::eval(s);
+                    check_prefill_idx("random " + ptag, s, past, context);
+                }
+                // Extreme ties forcing overflow past the threadgroup capture capacity.
+                {
+                    std::vector<uint16_t> raw(static_cast<size_t>(rows) * pools, 0xc000u);
+                    for (int r = 0; r < rows; ++r) {
+                        const size_t base = static_cast<size_t>(r) * pools;
+                        for (int i = 0; i < 200; ++i) {
+                            raw[base + static_cast<size_t>((i * 79 + r * 17) % pools)] = 0x3f80u;
+                        }
+                        int placed = 0;
+                        for (int p = pools - 1; p >= 0 && placed < 4200; --p) {
+                            if (raw[base + static_cast<size_t>(p)] == 0xc000u) {
+                                raw[base + static_cast<size_t>(p)] = 0x3f00u;
+                                ++placed;
+                            }
+                        }
+                    }
+                    auto s = mx::view(Array(raw.data(), {rows, pools}, mx::uint16), mx::bfloat16);
+                    mx::eval(s);
+                    check_prefill_idx("extreme_ties " + ptag, s, past, context);
+                }
+                // Signed zeros (+0.0 and -0.0) tying around the top-512 cutoff.
+                {
+                    std::vector<uint16_t> raw(static_cast<size_t>(rows) * pools, 0xbf80u);
+                    for (int r = 0; r < rows; ++r) {
+                        const size_t base = static_cast<size_t>(r) * pools;
+                        for (int i = 0; i < 128; ++i) {
+                            raw[base + static_cast<size_t>((i * 53 + r * 11) % pools)] = 0x3f80u;
+                        }
+                        for (int p = 0; p < pools; p += 3) {
+                            if (raw[base + static_cast<size_t>(p)] == 0xbf80u) {
+                                raw[base + static_cast<size_t>(p)] = ((p + r) & 1) ? 0x8000u : 0x0000u;
+                            }
+                        }
+                    }
+                    auto s = mx::view(Array(raw.data(), {rows, pools}, mx::uint16), mx::bfloat16);
+                    mx::eval(s);
+                    check_prefill_idx("signed_zero " + ptag, s, past, context);
+                }
+                // qNaN and Inf values mixed with finite scores (qNaN always ranks last).
+                {
+                    std::vector<uint16_t> raw(static_cast<size_t>(rows) * pools, 0x7fc0u);
+                    for (int r = 0; r < rows; ++r) {
+                        const size_t base = static_cast<size_t>(r) * pools;
+                        for (int i = 0; i < 1200; ++i) {
+                            const size_t idx = static_cast<size_t>((i * 97 + r * 23) % pools);
+                            raw[base + idx] = (i % 41 == 0)   ? 0x7f80u
+                                              : (i % 43 == 0) ? 0xff80u
+                                                              : static_cast<uint16_t>(0x3c00u + (i & 0x7fu));
+                        }
+                    }
+                    auto s = mx::view(Array(raw.data(), {rows, pools}, mx::uint16), mx::bfloat16);
+                    mx::eval(s);
+                    check_prefill_idx("qnan_inf " + ptag, s, past, context);
+                }
+                // Predominantly qNaN row (< 512 finite scores) matches 2-pass radix fallback.
+                {
+                    std::vector<uint16_t> raw(static_cast<size_t>(pools), 0x7fc0u);
+                    for (int i = 0; i < 100; ++i) {
+                        raw[static_cast<size_t>((i * 97) % pools)] =
+                            static_cast<uint16_t>(0x3c00u + (i & 0x3fu));
+                    }
+                    auto s = mx::view(Array(raw.data(), {1, pools}, mx::uint16), mx::bfloat16);
+                    mx::eval(s);
+                    auto got = glm::prefill_pool_indices(s, context - 1, context);
+                    ScopedOptEnv e_fast("VESPERFORGE_GLM_DECODE_FAST_SELECT", "0");
+                    auto ref_radix = glm::decode_pool_indices(s, context - 1, context);
+                    mx::eval(got, ref_radix);
+                    check(mx::array_equal(got, ref_radix).item<bool>(),
+                          "prefill_pool_indices qnan_fill " + ptag + " array_equal");
+                }
+            }
+            // Context past decode_max_radix_pools falls back cleanly to CAPTURE = false.
+            {
+                const int pools = glm::decode_max_radix_pools + 17;
+                const int context = pools * glm::pool_width;
+                auto s = rand_bf16({1, pools}, 0x70693900u);
+                mx::eval(s);
+                check_prefill_idx("above_radix_cap", s, context - 1, context);
+            }
+        }
     }
     if (argc > 1 && std::string_view(argv[1]) == "--sweep") {
         sweep_head_tiles(200'000);

@@ -12,6 +12,7 @@
 #include "glm_hc_prefill.hpp"
 #include "glm_kda_prefill.hpp"
 #include "glm_mla_decode_sdpa.hpp"
+#include "glm_mla_prefill.hpp"
 #include "glm_schedule.hpp"
 #include "glm_mla_proj.hpp"
 #include "glm_router.hpp"
@@ -3969,6 +3970,37 @@ inline Array decode_pool_indices(const Array& scores, int past, int context) {
                   std::nullopt, false, {})[0];
 }
 
+// Prefill top-512 radix pool selection: reuses vf_glm_decode_pool_indices with CAPTURE
+// active from 16,384 pools up to decode_max_radix_pools regardless of GPU core count, and
+// falls back to CAPTURE = false past decode_max_radix_pools without a context ceiling.
+inline Array prefill_pool_indices(const Array& scores, int past, int context) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm_decode_pool_indices", {"scores", "bounds"}, {"ids"},
+        std::string(R"metal(
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const int row = int(threadgroup_position_in_grid.y);
+        const int end = bounds[0] + row + 1;
+        const int context = bounds[1];
+        const uint visible = end >= 4 ? min(uint(end / 4), uint(scores_shape[1])) : 0u;
+        const device T* input = scores + size_t(row) * size_t(scores_shape[1]);
+        device int* out = ids + size_t(row) * 2051;
+        )metal") + decode_pool_indices_metal_body(),
+        decode_bin_header());
+    const int rows = scores.shape(0);
+    const int pools = scores.shape(1);
+    const bool capture = scores.dtype() == mx::bfloat16 && scores.size() >= 8 &&
+                         pools >= 16384 && pools <= decode_max_radix_pools;
+    const bool refine_bin = decode_refine_bin_enabled();
+    const int words = capture ? decode_radix_words(pools) : 1;
+    return kernel({scores, Array({past, context})}, {{rows, pool_budget * pool_width + 3}},
+                  {mx::int32}, {1024, rows, 1}, {1024, 1, 1},
+                  {{"T", scores.dtype()}, {"CAPTURE", capture}, {"W", words},
+                   {"REFINE_BIN", refine_bin}},
+                  std::nullopt, false, {})[0];
+}
+
 // Decode top-512 selection; heads scores with decode_pool_scores_heads instead of the
 // row-tiled kernel (bitwise equal scores).
 inline Array fast_decode_select(const Array& q, const Array& weights, const Array& bank,
@@ -4562,11 +4594,73 @@ inline Array select_decode(const Array& q, const Array& weights, const Array& ba
     return select(q, weights, fp32(bank), past, rows, context);
 }
 
+inline Array attend_sparse_stock_prefill(const Array& q, const Array& latent, const Array& index_q,
+                                         const Array& index_weights, const Array& bank_in, int past,
+                                         bool defer_sync, int prefill_tiles) {
+    const int rows = q.shape(0);
+    const int total = latent.shape(0);
+    const auto bank = fp32(bank_in);
+    std::vector<Array> output;
+    constexpr int query_tile = 8;
+    std::vector<Array> pending;
+    if (prefill_tiles > 1) {
+        pending.reserve(prefill_tiles);
+    }
+    for (int start = 0; start < rows; start += query_tile) {
+        const int end = std::min(rows, start + query_tile);
+        const int count = end - start;
+        auto query = mx::slice(q, {start, 0, 0}, {end, heads, rank});
+        auto idx_query = mx::slice(index_q, {start, 0, 0}, {end, index_heads, index_dim});
+        auto weights = row_slice(index_weights, start, end);
+        auto ids = select(idx_query, weights, bank, past + start, count, total);
+        auto out = glm_mla_decode_sdpa::stock(query, latent, ids);
+        glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
+        if (defer_sync) {
+            ++glm_schedule::counts.sparse_deferred;
+        } else if (prefill_tiles == 1) {
+            mx::eval(out);
+            ++glm_schedule::counts.sparse_sync;
+        } else {
+            pending.push_back(out);
+            if (pending.size() == static_cast<size_t>(prefill_tiles) || end == rows) {
+                mx::eval(pending);
+                ++glm_schedule::counts.sparse_sync;
+                ++sparse_prefill_counts.groups;
+                sparse_prefill_counts.tiles += pending.size();
+                sparse_prefill_counts.max_pending =
+                    std::max<uint64_t>(sparse_prefill_counts.max_pending, pending.size());
+                pending.clear();
+            }
+        }
+        output.push_back(std::move(out));
+    }
+    return mx::concatenate(output, 0);
+}
+
+inline Array prefill_sparse_attention(const Array& q, const Array& latent, const Array& index_q,
+                                      const Array& index_weights, const Array& bank, int past,
+                                      bool head_major) {
+    return glm_mla_prefill::attend_sparse(
+        q, latent, index_q, index_weights, bank, past, head_major,
+        [](const Array& scores, int tile_past, int ctx) {
+            return prefill_pool_indices(scores, tile_past, ctx);
+        },
+        [](const Array& iq, const Array& iw, const Array& b, int tile_past, int count, int ctx) {
+            return select(iq, iw, fp32(b), tile_past, count, ctx);
+        });
+}
+
 inline Array attend_sparse(const Array& q, const Array& latent, const Array& index_q,
                            const Array& index_weights, Rows& pools, int past, bool defer_sync,
                            int prefill_tiles, bool decode) {
     const int rows = q.shape(0);
     const int total = latent.shape(0);
+    if (!decode && pools.size() >= pool_budget) {
+        const auto bank = pools.float32_backing() ? pools.float32_active(false) : pools.active();
+        if (glm_mla_prefill::usable(q, latent, index_q, index_weights, bank, false)) {
+            return prefill_sparse_attention(q, latent, index_q, index_weights, bank, past, false);
+        }
+    }
     const bool decode_rows = decode && rows <= 8;
     const auto bank = decode_rows && decode_bf16_bank() && !pools.float32_backing()
         ? pools.active()
@@ -4923,6 +5017,32 @@ inline bool dense_mla_fused(int rows, mx::Dtype dtype) {
         mx::metal::is_nax_available();
 }
 
+// Attention on pre-appended zero-copy prefix views of latent and pool caches.
+// Returns [heads, rows, rank] before unembed_out.
+template<class Indices>
+Array mla_attention_on_views(const Array& embedded, const Array& latent, const Array& pools_view,
+                             int past, int rows, bool defer_sync, int prefill_tiles,
+                             Indices&& indices) {
+    if (past + rows <= 2048) {
+        auto kv = mx::reshape(latent, {1, 1, past + rows, rank});
+        const bool force_fused = dense_mla_fused(rows, embedded.dtype());
+        auto out = mx::squeeze(mx::fast::scaled_dot_product_attention(
+            mx::expand_dims(embedded, 0), kv, kv, 0.0625f, -1, rows == 1 ? "" : "causal",
+            {}, {}, force_fused), 0);
+        glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
+        return out;
+    }
+    auto [index_q, weights] = indices();
+    if (pools_view.ndim() == 2 && pools_view.shape(0) >= pool_budget &&
+        glm_mla_prefill::usable(embedded, latent, index_q, weights, pools_view, true)) {
+        return prefill_sparse_attention(embedded, latent, index_q, weights, pools_view, past, true);
+    }
+    auto out = attend_sparse_stock_prefill(
+        mx::transpose(embedded, {1, 0, 2}), latent, index_q, weights, pools_view, past, defer_sync,
+        prefill_tiles);
+    return mx::transpose(out, {1, 0, 2});
+}
+
 // Cache appends and attention for embedded [heads, rows, rank] queries. Returns the
 // attention output [heads, rows, rank] before unembed_out.
 template<class Indices>
@@ -4955,6 +5075,13 @@ Array mla_attention(const Weights& w, const std::string& p,
         return out;
     }
     auto [index_q, weights] = indices();
+    if (!decode && cache.pools.size() >= pool_budget) {
+        const auto bank = cache.pools.float32_backing() ? cache.pools.float32_active(false)
+                                                        : cache.pools.active();
+        if (glm_mla_prefill::usable(embedded, latent, index_q, weights, bank, true)) {
+            return prefill_sparse_attention(embedded, latent, index_q, weights, bank, past, true);
+        }
+    }
     auto out = attend_sparse(mx::transpose(embedded,{1,0,2}), latent, index_q,
                              weights, cache.pools, past, defer_sync, prefill_tiles, decode);
     return mx::transpose(out,{1,0,2});

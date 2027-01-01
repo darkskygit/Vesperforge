@@ -312,11 +312,11 @@ inline Array kda(const Weights& w, Parameters& params, int layer, const Array& x
     return out;
 }
 
-// W=1 MLA: a session's adjacent segments each append to the same latent and
-// pool caches. Appended one segment at a time, every append after the first
-// finds the cache buffer still referenced by the previous segment's pending
-// attention, so MLX copies the whole [context, 512] latent (and the pool bank)
-// instead of updating it in place: three ~200 MB copies per MLA layer at 200K.
+// Adjacent segments from one session share the same latent and pool caches.
+// Append all latent and pool rows for a same-session run first while the buffer
+// refcount is 1 so MLX updates the storage in place without whole-cache copies,
+// then slice zero-copy prefix views for each segment's head projection and
+// attention.
 struct MlaCounts {
     uint64_t transpose_join_calls = 0;
 };
@@ -507,14 +507,95 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
         mx::default_device() == mx::Device::gpu && (q_dim % 4 == 0);
     std::vector<Array> parts;
     parts.reserve(segments.size());
-    for (std::size_t s = 0; s < segments.size(); ++s) {
-        const int begin = spans[s].offset;
-        const int end = begin + spans[s].rows;
-        parts.push_back(advance_mla(
-            w, params, layer, p, head_query(begin, end), row_slice(latent_rows, begin, end),
-            row_slice(pool_keys, begin, end), row_slice(pool_gate, begin, end),
-            segments[s].states[layer], false, params.sparse_prefill_tiles, false,
-            [&] { return indices(begin, end); }, hoist_k_norm, !fuse_transpose_join));
+    for (std::size_t s = 0; s < segments.size();) {
+        std::size_t last = s + 1;
+        while (last < segments.size() &&
+               segments[last].states.data() == segments[s].states.data()) {
+            ++last;
+        }
+        if (last - s == 1) {
+            const int begin = spans[s].offset;
+            const int end = begin + spans[s].rows;
+            parts.push_back(advance_mla(
+                w, params, layer, p, head_query(begin, end), row_slice(latent_rows, begin, end),
+                row_slice(pool_keys, begin, end), row_slice(pool_gate, begin, end),
+                segments[s].states[layer], false, params.sparse_prefill_tiles, false,
+                [&] { return indices(begin, end); }, hoist_k_norm, !fuse_transpose_join));
+            s = last;
+            continue;
+        }
+        auto& cache = segments[s].states[layer];
+        const auto packed = packed_kv_b(w, p);
+        if (!packed) {
+            prepare_mla_weights(w, params.absorb_key[layer], params.absorb_value[layer], p);
+            if (phases::enabled() && params.absorb_key[layer] && params.absorb_value[layer]) {
+                phases::charge(phases::mla_attn, *params.absorb_key[layer],
+                               *params.absorb_value[layer]);
+            }
+        }
+        struct SegmentMeta {
+            int begin;
+            int end;
+            int past;
+            int total;
+            int pools;
+        };
+        std::vector<SegmentMeta> meta;
+        meta.reserve(last - s);
+        for (std::size_t r = s; r < last; ++r) {
+            const int begin = spans[r].offset;
+            const int end = begin + spans[r].rows;
+            const int past = cache.latent.size();
+            cache.latent.append(row_slice(latent_rows, begin, end));
+            if (hoist_k_norm) {
+                append_pools_normed(w, name, row_slice(pool_keys, begin, end),
+                                    row_slice(pool_gate, begin, end), cache);
+            } else {
+                append_pools(w, name, row_slice(pool_keys, begin, end),
+                             row_slice(pool_gate, begin, end), cache);
+            }
+            meta.push_back({begin, end, past, cache.latent.size(), cache.pools.size()});
+        }
+        auto latent_all = cache.latent.active();
+        std::optional<Array> pools_all;
+        if (cache.pools.size() > 0) {
+            pools_all = cache.pools.float32_backing() ? cache.pools.float32_active(false)
+                                                      : cache.pools.active();
+        }
+        if (phases::enabled()) {
+            std::vector<Array> roots{latent_all};
+            if (pools_all) roots.push_back(*pools_all);
+            if (cache.keys_tail) roots.push_back(*cache.keys_tail);
+            if (cache.gate_tail) roots.push_back(*cache.gate_tail);
+            phases::charge_all(phases::mla_attn, std::move(roots));
+        }
+        for (const auto& m : meta) {
+            const int seg_rows = m.end - m.begin;
+            auto embedded = mla_head_projection(packed, params.absorb_key[layer],
+                                                params.absorb_value[layer],
+                                                head_query(m.begin, m.end), false);
+            phases::charge(phases::mla_absorb_q, embedded);
+            auto latent_view = (m.total == latent_all.shape(0))
+                ? latent_all : row_slice(latent_all, 0, m.total);
+            Array pools_view = (pools_all && m.pools > 0)
+                ? ((m.pools == pools_all->shape(0)) ? *pools_all : row_slice(*pools_all, 0, m.pools))
+                : Array(0.0f);
+            auto output = mla_attention_on_views(
+                embedded, latent_view, pools_view, m.past, seg_rows, false,
+                params.sparse_prefill_tiles, [&] { return indices(m.begin, m.end); });
+            auto projected = mla_head_projection(packed, params.absorb_key[layer],
+                                                 params.absorb_value[layer], output, true);
+            if (!fuse_transpose_join) {
+                auto out = mx::reshape(mx::transpose(projected, {1, 0, 2}),
+                                       {seg_rows, heads * q_dim});
+                phases::charge(phases::mla_absorb_v, out);
+                parts.push_back(std::move(out));
+            } else {
+                phases::charge(phases::mla_absorb_v, projected);
+                parts.push_back(std::move(projected));
+            }
+        }
+        s = last;
     }
     auto joined = fuse_transpose_join ? mla_transpose_join_lanes(parts) : join(std::move(parts));
     if (fuse_transpose_join) {
@@ -797,6 +878,7 @@ inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state
             return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale, key(seed)), dtype);
         };
         prewarm_cohort_pools();
+        glm_mla_prefill::prewarm();
         // MLA multi-lane transpose + join kernel (all inputs and lane_meta have numel >= 8).
         if (cohort::mla_join_requested()) {
             struct MlaCountRestore {
