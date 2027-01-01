@@ -86,16 +86,16 @@ fn read_local_header(name: &str, path: &Path) -> Result<ShardInfo, String> {
     parse_header(name, &json, size)
 }
 
-/// The shard names a checkpoint index lists, or `model.safetensors` without an index.
-fn index_shards(index: Option<&[u8]>) -> Result<BTreeSet<String>, String> {
+/// The shard names a checkpoint index lists, or `default_shard` without an index.
+fn index_shards(index: Option<(&str, &[u8])>, default_shard: &str) -> Result<BTreeSet<String>, String> {
     #[derive(Deserialize)]
     struct Index {
         weight_map: BTreeMap<String, String>,
     }
-    let Some(bytes) = index else {
-        return Ok(BTreeSet::from(["model.safetensors".to_owned()]));
+    let Some((index_name, bytes)) = index else {
+        return Ok(BTreeSet::from([default_shard.to_owned()]));
     };
-    let index: Index = serde_json::from_slice(bytes).map_err(|err| format!("model.safetensors.index.json: {err}"))?;
+    let index: Index = serde_json::from_slice(bytes).map_err(|err| format!("{index_name}: {err}"))?;
     let shards: BTreeSet<String> = index.weight_map.into_values().collect();
     for shard in &shards {
         if shard.contains('/') || shard.starts_with('.') || !shard.ends_with(".safetensors") {
@@ -134,11 +134,19 @@ impl ShardSource {
         }
     }
 
-    /// Bytes of `config.json`.
+    /// Bytes of `config.json`, or `params.json` when a checkpoint omits `config.json`.
     pub(crate) fn config(&self) -> &[u8] {
         match self {
             Self::Local(local) => &local.config,
             Self::Hf(hf) => &hf.config,
+        }
+    }
+
+    /// Bytes of `params.json` when present in the checkpoint root.
+    pub(crate) fn params(&self) -> Option<&[u8]> {
+        match self {
+            Self::Local(local) => local.params.as_deref(),
+            Self::Hf(hf) => hf.params.as_deref(),
         }
     }
 
@@ -218,12 +226,13 @@ pub(crate) struct LocalDir {
     shards: Vec<ShardInfo>,
     extra: Vec<String>,
     config: Vec<u8>,
+    params: Option<Vec<u8>>,
 }
 
 impl LocalDir {
-    /// Read the index, `config.json` and every shard header. Shards in `gone` were already
-    /// consumed by an earlier in-place run. A shard missing from `root` is read from
-    /// `reuse_dir` when that directory holds a file of the same name.
+    /// Read the index, `config.json` or `params.json`, and every shard header. Shards in `gone`
+    /// were already consumed by an earlier in-place run. A shard missing from `root` is read
+    /// from `reuse_dir` when that directory holds a file of the same name.
     pub(crate) fn open(
         root: &Path,
         consume: bool,
@@ -231,15 +240,42 @@ impl LocalDir {
         reuse_dir: Option<&Path>,
     ) -> Result<Self, String> {
         let root = fs::canonicalize(root).map_err(|err| format!("{}: {err}", root.display()))?;
-        let config = fs::read(root.join("config.json")).map_err(|err| format!("config.json: {err}"))?;
-        let index = match fs::read(root.join("model.safetensors.index.json")) {
+        let params = match fs::read(root.join("params.json")) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("params.json: {err}")),
+        };
+        let config = match fs::read(root.join("config.json")) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                params.clone().ok_or_else(|| format!("config.json: {err}"))?
+            }
+            Err(err) => return Err(format!("config.json: {err}")),
+        };
+        let index = match fs::read(root.join("model.safetensors.index.json")) {
+            Ok(bytes) => Some(("model.safetensors.index.json", bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match fs::read(root.join("consolidated.safetensors.index.json")) {
+                    Ok(bytes) => Some(("consolidated.safetensors.index.json", bytes)),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) => return Err(format!("consolidated.safetensors.index.json: {err}")),
+                }
+            }
             Err(err) => return Err(format!("model.safetensors.index.json: {err}")),
+        };
+        let default_shard = if !root.join("model.safetensors").exists()
+            && root.join("consolidated.safetensors").exists()
+        {
+            "consolidated.safetensors"
+        } else {
+            "model.safetensors"
         };
         let mut shards = Vec::new();
         let mut reuse = BTreeMap::new();
-        for name in index_shards(index.as_deref())? {
+        for name in index_shards(
+            index.as_ref().map(|(label, bytes)| (*label, bytes.as_slice())),
+            default_shard,
+        )? {
             if gone.contains(&name) {
                 continue;
             }
@@ -259,7 +295,7 @@ impl LocalDir {
         }
         let mut extra = Vec::new();
         collect_extra(&root, Path::new(""), &mut extra)?;
-        Ok(Self { root, consume, reuse, shards, extra, config })
+        Ok(Self { root, consume, reuse, shards, extra, config, params })
     }
 
     fn path(&self, shard: &str) -> PathBuf {
@@ -269,7 +305,13 @@ impl LocalDir {
 
 fn is_extra(name: &str) -> bool {
     !name.ends_with(".safetensors")
-        && !matches!(name, "config.json" | "model.safetensors.index.json")
+        && !matches!(
+            name,
+            "config.json"
+                | "params.json"
+                | "model.safetensors.index.json"
+                | "consolidated.safetensors.index.json"
+        )
         && !name.ends_with(".part")
         && !name.starts_with('.')
 }
@@ -337,6 +379,7 @@ pub(crate) struct HfRepo {
     shards: Vec<ShardInfo>,
     extra: Vec<String>,
     config: Vec<u8>,
+    params: Option<Vec<u8>>,
     /// The signed download URL of each file, reused until the CDN refuses it.
     signed: BTreeMap<String, String>,
     payload: BTreeMap<String, [u8; 32]>,
@@ -415,6 +458,7 @@ impl HfRepo {
             shards: Vec::new(),
             extra: Vec::new(),
             config: Vec::new(),
+            params: None,
             signed: BTreeMap::new(),
             payload: BTreeMap::new(),
             reuse: BTreeMap::new(),
@@ -428,13 +472,37 @@ impl HfRepo {
         hf.commit = info.sha;
         let siblings: BTreeMap<String, Sibling> =
             info.siblings.into_iter().map(|sibling| (sibling.rfilename.clone(), sibling)).collect();
-        hf.config = hf.get_file("config.json")?;
+        if siblings.contains_key("params.json") {
+            hf.params = Some(hf.get_file("params.json")?);
+        }
+        hf.config = if siblings.contains_key("config.json") {
+            hf.get_file("config.json")?
+        } else if let Some(params) = &hf.params {
+            params.clone()
+        } else {
+            hf.get_file("config.json")?
+        };
         let index = if siblings.contains_key("model.safetensors.index.json") {
-            Some(hf.get_file("model.safetensors.index.json")?)
+            Some(("model.safetensors.index.json", hf.get_file("model.safetensors.index.json")?))
+        } else if siblings.contains_key("consolidated.safetensors.index.json") {
+            Some((
+                "consolidated.safetensors.index.json",
+                hf.get_file("consolidated.safetensors.index.json")?,
+            ))
         } else {
             None
         };
-        for name in index_shards(index.as_deref())? {
+        let default_shard = if !siblings.contains_key("model.safetensors")
+            && siblings.contains_key("consolidated.safetensors")
+        {
+            "consolidated.safetensors"
+        } else {
+            "model.safetensors"
+        };
+        for name in index_shards(
+            index.as_ref().map(|(label, bytes)| (*label, bytes.as_slice())),
+            default_shard,
+        )? {
             let sibling = siblings.get(&name).ok_or_else(|| format!("{repo} has no file {name}"))?;
             let lfs = sibling.lfs.as_ref().ok_or_else(|| format!("{name} has no LFS SHA-256"))?;
             let sha256 = parse_sha256(&lfs.sha256).ok_or_else(|| format!("{name}: invalid LFS SHA-256"))?;

@@ -12,6 +12,7 @@
 pub(crate) mod calibrate;
 pub(crate) mod deepseek41;
 pub(crate) mod journal;
+pub mod nemochonk;
 pub(crate) mod source;
 pub(crate) mod writer;
 
@@ -36,19 +37,26 @@ use crate::{
 
 const HELP: &str = "Usage: vesperforge quantize (--model PATH | --repo OWNER/NAME[@REV]) (--out DIR | --in-place)
                            [--reuse-engram DIR] [--dry-run] [--fresh]
-                           [--recipe lossless|oqe|oqh] [--calib PATH] [--calib-tokens N]
-                           [--bpw FLOAT] [--verify]
+                           [--recipe lossless|oqe|oqh|oq3h|oq3e] [--calib PATH] [--calib-tokens N]
+                           [--bpw FLOAT] [--group-size 128|64] [--trellis-beam N]
+                           [--keep-non-trunk] [--qscale-suffix qscale_weight|scales] [--verify]
 
-Converts the official DeepSeek-V4.1-Flash checkpoint into the layout Vesperforge loads.
-Dense FP8 weights become MXFP8, attention output weights become BF16 and the FP4 routed
-experts become stacked MXFP4 banks, all bit for bit. Engram tables move to engram/ without
-a copy. A rerun of the same command after an interruption continues where it stopped.
+Converts DeepSeek-V4.1-Flash or NemoChonk checkpoints into the layout Vesperforge loads.
+For DeepSeek-V4.1-Flash, dense FP8 weights become MXFP8, attention output weights become
+BF16 and the FP4 routed experts become stacked MXFP4 banks, all bit for bit. Engram tables
+move to engram/ without a copy. A rerun of the same command after an interruption continues
+where it stopped.
 
 --recipe oqe then calibrates the routed experts to MLX affine 2 and 3 bits with GPTQ on a
 text corpus, one layer at a time. Every down projection takes 3 bits. Gate and up take 3
 bits in the layers where that lowers the MoE output error most, and 2 bits elsewhere.
 --recipe oqh does the same on routed experts whose inputs turn by a block Hadamard rotation
 with fixed signs (\"omlx_oqh\"), which spreads outlier weights and channels.
+
+For NemoChonk checkpoints (params.json), --recipe oq3h encodes routed experts with FITQ T3
+trellis coding and repacks block-FP8 projections to MXFP8. --recipe oq3e encodes routed
+experts with unrotated 3-bit MLX affine quantization (default group size 128). --recipe
+lossless repacks block-FP8 projections to MXFP8 while preserving native MXFP4 experts.
 
 Options:
       --model PATH         Read a local checkpoint directory
@@ -61,17 +69,21 @@ Options:
       --reuse-engram DIR   Take Engram shards from DIR instead of fetching or copying them
       --dry-run            Print the plan, disk and memory budget, and write nothing
       --fresh              Discard an unfinished run of this target and start over
-      --recipe lossless|oqe|oqh
-                           The lossless repack (default), or calibrated 2/3-bit experts,
-                           plain (oqe) or rotated (oqh)
+      --recipe lossless|oqe|oqh|oq3h|oq3e
+                           Conversion recipe (default lossless)
       --calib PATH         Calibration corpus for oqe and oqh: JSON lines with a \"text\" field
                            (.jsonl) or plain text
       --calib-tokens N     Calibration tokens to use (default 1048576). The last
                            windows only score the candidates.
       --bpw FLOAT          Bits per routed expert weight, scales and biases included
                            (default 3.0: 3-bit gate and up in a quarter of the layers)
-      --verify             Score the result against the teacher on the evaluation windows
-                           and write quantize_report.json into the output
+      --group-size 128|64  Affine group size for NemoChonk oq3e (default 128)
+      --trellis-beam N     Beam width for NemoChonk oq3h FITQ T3 encoding (1..=64, default 1)
+      --keep-non-trunk     Keep vision and MTP tensors in NemoChonk output
+      --qscale-suffix qscale_weight|scales
+                           Scale key suffix for repacked MXFP8 projections (default qscale_weight)
+      --verify             Score the result against the teacher or spot check dequantization
+                           error on converted projections
   -h, --help               Show this help";
 
 const CHUNK_BYTES: u64 = 64 * 1024 * 1024;
@@ -97,6 +109,10 @@ pub enum Recipe {
     Oqe,
     /// [`Recipe::Oqe`] on block Hadamard rotated routed experts (`"omlx_oqh"`).
     Oqh,
+    /// NemoChonk 3-bit FITQ T3 trellis routed experts with MXFP8 projections.
+    Oq3h,
+    /// NemoChonk 3-bit unrotated affine routed experts with MXFP8 projections.
+    Oq3e,
 }
 
 impl Recipe {
@@ -105,6 +121,8 @@ impl Recipe {
             Self::Lossless => "lossless",
             Self::Oqe => "oqe",
             Self::Oqh => "oqh",
+            Self::Oq3h => "oq3h",
+            Self::Oq3e => "oq3e",
         }
     }
 }
@@ -174,6 +192,7 @@ pub struct Options {
     pub target: Target,
     pub reuse_engram: Option<PathBuf>,
     pub calibration: Calibration,
+    pub nemochonk: nemochonk::NemoChonkOptions,
     pub dry_run: bool,
     pub fresh: bool,
     pub endpoint: String,
@@ -194,6 +213,7 @@ impl Options {
             target,
             reuse_engram: None,
             calibration: Calibration::default(),
+            nemochonk: nemochonk::NemoChonkOptions::default(),
             dry_run: false,
             fresh: false,
             endpoint: "https://huggingface.co".into(),
@@ -223,7 +243,11 @@ pub fn parse_args(
     let mut in_place = false;
     let mut reuse_engram = None;
     let mut calibration = Calibration::default();
+    let mut nemochonk_opts = nemochonk::NemoChonkOptions::default();
     let mut calibrated = Vec::new();
+    let mut calib_only = Vec::new();
+    let mut set_group_size = false;
+    let mut set_trellis_beam = false;
     let mut dry_run = false;
     let mut fresh = false;
     let value = |args: &mut dyn Iterator<Item = OsString>, flag: &str| {
@@ -246,7 +270,13 @@ pub fn parse_args(
                     "lossless" => Recipe::Lossless,
                     "oqe" => Recipe::Oqe,
                     "oqh" => Recipe::Oqh,
-                    other => return Err(format!("--recipe must be lossless, oqe or oqh, not {other}")),
+                    "oq3h" => Recipe::Oq3h,
+                    "oq3e" => Recipe::Oq3e,
+                    other => {
+                        return Err(format!(
+                            "--recipe must be lossless, oqe or oqh (or oq3h, oq3e for NemoChonk), not {other}"
+                        ));
+                    }
                 };
             }
             "--bpw" => {
@@ -256,10 +286,12 @@ pub fn parse_args(
                 }
                 calibration.bpw = bpw;
                 calibrated.push("--bpw");
+                calib_only.push("--bpw");
             }
             "--calib" => {
                 calibration.calib = Some(PathBuf::from(value(&mut args, &flag)?));
                 calibrated.push("--calib");
+                calib_only.push("--calib");
             }
             "--calib-tokens" => {
                 let tokens = text(value(&mut args, &flag)?, &flag)?
@@ -270,6 +302,45 @@ pub fn parse_args(
                 }
                 calibration.calib_tokens = tokens;
                 calibrated.push("--calib-tokens");
+                calib_only.push("--calib-tokens");
+            }
+            "--group-size" => {
+                let gs: usize = text(value(&mut args, &flag)?, &flag)?
+                    .parse()
+                    .map_err(|_| "--group-size must be 64 or 128")?;
+                if !matches!(gs, 64 | 128) {
+                    return Err("--group-size must be 64 or 128".into());
+                }
+                nemochonk_opts.group_size = gs;
+                set_group_size = true;
+            }
+            "--trellis-beam" => {
+                let beam: usize = text(value(&mut args, &flag)?, &flag)?
+                    .parse()
+                    .map_err(|_| {
+                        format!(
+                            "--trellis-beam must be an integer in 1..={}",
+                            nemochonk::MAX_TRELLIS_BEAM
+                        )
+                    })?;
+                if !(1..=nemochonk::MAX_TRELLIS_BEAM).contains(&beam) {
+                    return Err(format!(
+                        "--trellis-beam must be an integer in 1..={}, got {beam}",
+                        nemochonk::MAX_TRELLIS_BEAM
+                    ));
+                }
+                nemochonk_opts.trellis_beam = beam;
+                set_trellis_beam = true;
+            }
+            "--keep-non-trunk" => {
+                nemochonk_opts.keep_non_trunk = true;
+            }
+            "--qscale-suffix" => {
+                nemochonk_opts.qscale_suffix = match text(value(&mut args, &flag)?, &flag)?.as_str() {
+                    "qscale_weight" => nemochonk::QscaleSuffix::QscaleWeight,
+                    "scales" => nemochonk::QscaleSuffix::Scales,
+                    other => return Err(format!("--qscale-suffix must be qscale_weight or scales, not {other}")),
+                };
             }
             "--verify" => {
                 calibration.verify = true;
@@ -278,12 +349,28 @@ pub fn parse_args(
             other => return Err(format!("unknown quantize option {other} (see --help)")),
         }
     }
+    if set_group_size && calibration.recipe != Recipe::Oq3e {
+        return Err("--group-size needs --recipe oq3e".into());
+    }
+    if set_trellis_beam && calibration.recipe != Recipe::Oq3h {
+        return Err("--trellis-beam needs --recipe oq3h".into());
+    }
     match calibration.recipe {
         Recipe::Lossless if !calibrated.is_empty() => {
+            if calibrated == ["--verify"] {
+                return Err("--verify needs --recipe oqe, oqh, oq3h or oq3e".into());
+            }
             return Err(format!("{} needs --recipe oqe or oqh", calibrated.join(", ")));
         }
         Recipe::Oqe | Recipe::Oqh if calibration.calib.is_none() => {
             return Err(format!("--recipe {} needs --calib PATH", calibration.recipe.as_str()));
+        }
+        Recipe::Oq3h | Recipe::Oq3e if !calib_only.is_empty() => {
+            return Err(format!(
+                "{} is not used with --recipe {}",
+                calib_only.join(", "),
+                calibration.recipe.as_str()
+            ));
         }
         _ => {}
     }
@@ -312,6 +399,7 @@ pub fn parse_args(
     let mut options = Options::new(source, target);
     options.reuse_engram = reuse_engram;
     options.calibration = calibration;
+    options.nemochonk = nemochonk_opts;
     options.dry_run = dry_run;
     options.fresh = fresh;
     if let Some(endpoint) = env("HF_ENDPOINT").filter(|value| !value.is_empty()) {
@@ -681,13 +769,35 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
         _ => BTreeSet::new(),
     };
     let fresh_run = journal.is_none();
-    let planned = open_source(options, &work, &gone).and_then(|source| {
-        let (steps, _) = deepseek41::plan(source.config(), source.shards())?;
-        if fresh_run {
-            deepseek41::check_upstream(source.shards())?;
+    let opened = match open_source(options, &work, &gone) {
+        Ok(source) => source,
+        Err(err) => {
+            if fresh_run {
+                let _ = fs::remove_dir_all(&work);
+            }
+            return Err(err);
         }
-        Ok((source, steps))
-    });
+    };
+    if nemochonk::is_nemochonk_source(&opened) {
+        let result = nemochonk::run(options, &target, &work, opened, journal, log);
+        if result.is_err() && fresh_run && !work.join(journal::JOURNAL).exists() {
+            let _ = fs::remove_dir_all(&work);
+        }
+        return result;
+    }
+    if matches!(options.calibration.recipe, Recipe::Oq3h | Recipe::Oq3e) {
+        if fresh_run {
+            let _ = fs::remove_dir_all(&work);
+        }
+        return Err("--recipe oq3h and --recipe oq3e require a NemoChonk checkpoint".into());
+    }
+    let planned = (|| {
+        let (steps, _) = deepseek41::plan(opened.config(), opened.shards())?;
+        if fresh_run {
+            deepseek41::check_upstream(opened.shards())?;
+        }
+        Ok((opened, steps))
+    })();
     let (mut source, steps) = match planned {
         Ok(planned) => planned,
         Err(err) => {
@@ -767,7 +877,7 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
         (recipe @ (Recipe::Oqe | Recipe::Oqh), None) => {
             return Err(format!("--recipe {} needs --calib PATH", recipe.as_str()));
         }
-        (Recipe::Lossless, _) => None,
+        (Recipe::Lossless | Recipe::Oq3h | Recipe::Oq3e, _) => None,
     };
     // A corpus that cannot calibrate stops the run before any source shard is let go.
     if let Some(settings) = &settings {
@@ -959,6 +1069,12 @@ fn parse_hex(hex: &str) -> Option<[u8; 32]> {
 fn dry_run(options: &Options, target: &Path, work: &Path, log: &mut dyn Write) -> Result<Report, String> {
     let scratch = std::env::temp_dir().join(format!("vf-quantize-dry-{}", std::process::id()));
     let source = open_source(options, &scratch, &BTreeSet::new())?;
+    if nemochonk::is_nemochonk_source(&source) {
+        return nemochonk::dry_run(options, target, work, source, log);
+    }
+    if matches!(options.calibration.recipe, Recipe::Oq3h | Recipe::Oq3e) {
+        return Err("--recipe oq3h and --recipe oq3e require a NemoChonk checkpoint".into());
+    }
     let (steps, layouts) = deepseek41::plan(source.config(), source.shards())?;
     deepseek41::check_upstream(source.shards())?;
     let fetched = matches!(source, ShardSource::Hf(_));
