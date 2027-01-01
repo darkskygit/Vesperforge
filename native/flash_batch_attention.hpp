@@ -174,7 +174,7 @@ inline Array project(const Weights& weights, const std::string& prefix, bool lin
     using namespace attention_detail;
     if (linear) {
         const auto name = prefix + ".linear_attn";
-        const auto projections = delta_inputs(weights, name, x, exact, true);
+        const auto projections = delta_inputs(weights, name, x, exact);
         const bool fused = gdn::decode_enabled();
         std::array<AttentionCache*, gdn_multistep::max_split_lanes> caches{};
         if (lanes.size() <= caches.size()) {

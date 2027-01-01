@@ -273,9 +273,9 @@ struct Model {
         if (!accepts(head_name)) return false;
         for (const auto& layer : layers) {
             if (layer.linear) {
-                for (const char* suffix : {".linear_attn.in_proj_qkvz", ".linear_attn.in_proj_z",
-                                           ".linear_attn.in_proj_a", ".linear_attn.in_proj_b",
-                                           ".linear_attn.out_proj"}) {
+                for (const char* suffix : {".linear_attn.in_proj_qkvz", ".linear_attn.in_proj_qkv",
+                                           ".linear_attn.in_proj_z", ".linear_attn.in_proj_a",
+                                           ".linear_attn.in_proj_b", ".linear_attn.out_proj"}) {
                     if (!accepts(layer.prefix + suffix)) return false;
                 }
             } else {
@@ -2745,7 +2745,7 @@ Array flash_cohort_attention(const Model& model, const Layer& layer, size_t inde
     std::vector<Array> states;
     states.reserve(views.size());
     if (layer.linear) {
-        const auto projected = attention_detail::delta_inputs(weights, name, mixed, false, true);
+        const auto projected = attention_detail::delta_inputs(weights, name, mixed);
         const auto& norm_w = weights.get(name + ".norm.weight");
         const int value_heads = projected.z.shape(1) / attention_detail::gdn_head_dim;
         constexpr int gdn_tile_rows = 4096;
@@ -4658,7 +4658,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
             capture_tap(dflash2::TapAdapter::NextLayerHcAttnMixed, mixed);
             if (layer.linear) {
                 const auto name = prefix + ".linear_attn";
-                const auto projected = attention_detail::delta_inputs(w, name, mixed, true, true);
+                const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
                 const bool fused = gdn::decode_enabled();
                 AttentionCache* const cache = &state.attention;
                 if (auto all = attention_detail::delta_state_rows(
@@ -5646,7 +5646,7 @@ std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
                 capture_tap(dflash2::TapAdapter::NextLayerHcAttnMixed, mixed);
                 if (layer.linear) {
                     const auto name = prefix + ".linear_attn";
-                    const auto projected = attention_detail::delta_inputs(w, name, mixed, true, true);
+                    const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
                     const bool fused = gdn::decode_enabled();
                     std::array<AttentionCache*, max_lanes> caches{};
                     for (size_t n = 0; n < width; ++n) {
@@ -7244,7 +7244,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
             std::vector<Array> outs;
             if (layer.linear) {
                 const auto name = prefix + ".linear_attn";
-                const auto projected = attention_detail::delta_inputs(w, name, mixed, true, true);
+                const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
                 const bool fused = gdn::decode_enabled();
                 std::array<AttentionCache*, max_lanes> caches{};
                 for (size_t n = 0; n < width; ++n) {
@@ -8158,7 +8158,7 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
             const auto lane_caches = std::span<AttentionCache* const>(refs.data(), lanes);
             if (layer.linear) {
                 const auto name = prefix + ".linear_attn";
-                const auto projected = delta_inputs(w, name, input, exact, true);
+                const auto projected = delta_inputs(w, name, input, exact);
                 const bool fused = gdn::decode_enabled();
                 if (auto all = delta_state_rows(w, name, projected, lane_caches, lane_rows,
                                                 DeltaVariant::FlashNext, fused)) {

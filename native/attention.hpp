@@ -1257,39 +1257,27 @@ inline std::optional<std::vector<Array>> try_bf16_pair(const Weights& weights, c
 } // namespace multi_qmv
 
 inline DeltaInputs delta_inputs(const Weights& weights, const std::string& prefix, const Array& x,
-                                bool exact_lanes = false, bool exact_qkv = false) {
+                                bool exact_lanes = false) {
     const std::string p_qkv = prefix + ".in_proj_qkv";
     const std::string p_z = prefix + ".in_proj_z";
     const std::string p_a = prefix + ".in_proj_a";
     const std::string p_b = prefix + ".in_proj_b";
-    // Keep Flash GDN in_proj_qkv on row-exact QMV under verify NAX.
-    const auto project_qkv = [&]() -> Array {
-        if (exact_qkv && precision::detail::active != nullptr &&
-            precision::current().phase == precision::Phase::decode &&
-            precision::current().has(precision::c_verify_nax_qmv)) {
-            auto ctx = precision::current();
-            ctx.plan &= ~precision::c_verify_nax_qmv;
-            const precision::Scope exact_scope(ctx);
-            return weights.linear(x, p_qkv, exact_lanes);
-        }
-        return weights.linear(x, p_qkv, exact_lanes);
-    };
     if (multi_qmv::enabled() && multi_qmv::input_ok(x, exact_lanes, true)) {
         if (auto fused = multi_qmv::try_bf16_pair(weights, x, exact_lanes, p_a, p_b)) {
-            return {project_qkv(),
+            return {weights.linear(x, p_qkv, exact_lanes),
                     weights.linear(x, p_z, exact_lanes),
                     std::move((*fused)[0]), std::move((*fused)[1])};
         }
         if (multi_qmv::input_ok(x, exact_lanes, false)) {
             const std::array<std::string, 2> ab{p_a, p_b};
             if (auto fused = multi_qmv::try_affine(weights, x, exact_lanes, ab)) {
-                return {project_qkv(),
+                return {weights.linear(x, p_qkv, exact_lanes),
                         weights.linear(x, p_z, exact_lanes),
                         std::move((*fused)[0]), std::move((*fused)[1])};
             }
         }
     }
-    return {project_qkv(),
+    return {weights.linear(x, p_qkv, exact_lanes),
             weights.linear(x, p_z, exact_lanes),
             weights.linear(x, p_a, exact_lanes),
             weights.linear(x, p_b, exact_lanes)};
@@ -1708,9 +1696,7 @@ inline Array gated_delta(const Weights& weights, const std::string& prefix,
                          const Array& x, AttentionCache& cache,
                          DeltaVariant variant = DeltaVariant::FlashNext,
                          bool fused_decode = gdn::decode_enabled()) {
-    auto out = delta_state(weights, prefix,
-                           delta_inputs(weights, prefix, x, false, variant == DeltaVariant::FlashNext),
-                           cache, variant, fused_decode);
+    auto out = delta_state(weights, prefix, delta_inputs(weights, prefix, x), cache, variant, fused_decode);
     auto projected = weights.linear(out, prefix + ".out_proj");
     // The existing chunk evaluation also materializes the independent tail.
     return variant == DeltaVariant::FlashNext && x.shape(0) > 1 && own_prefill_tails()
