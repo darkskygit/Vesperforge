@@ -70,19 +70,34 @@
             }
           },
           "200K": {
-            "status": "ok",
-            "engineVersion": "0.0.19",
             "metrics": {
-              "prefill": 199.8,
-              "decode": 8.7,
-              "memory": 29.7,
-              "tg_active": 8.7,
-              "e2e": 1113.1,
-              "ttft_min": 1098.5,
-              "ttft_max": 1098.5
+              "prefill": 210.18109419959495,
+              "decode": 13.452514134540658,
+              "memory": 34.45547195523977,
+              "tg_active": 13.453212514602301,
+              "e2e": 1053.730543791,
+              "ttft_min": 1044.289929291,
+              "ttft_max": 1044.289929291
             },
+            "status": "ok",
+            "engineVersion": "0.0.82",
+            "checkpoint": "Jundot/Qwen3.8-27B-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.82",
+              "tarballSha256": "780d13239f2805144d557f6c6fe7f66db4feb227ad7eae2159dcf4f17a5afe4f",
+              "binarySha256": "92625afdaba71a63717de9f100999798a17a74e3d7e09b8564bf06ea01011ddd",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 1058.4006317909807,
+              "measuredAt": "2027-01-01T18:39:41.478686Z",
+              "cellDigest": "0c30b2eab428a6890e80979f3dcc0dc3a42b24bc6bd6be131251f656f542506a",
+              "inputTokens": [
+                219490
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           }
         },
