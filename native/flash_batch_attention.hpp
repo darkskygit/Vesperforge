@@ -174,7 +174,7 @@ inline Array project(const Weights& weights, const std::string& prefix, bool lin
     using namespace attention_detail;
     if (linear) {
         const auto name = prefix + ".linear_attn";
-        const auto projections = delta_inputs(weights, name, x, exact);
+        const auto projections = delta_inputs(weights, name, x, exact, true);
         const bool fused = gdn::decode_enabled();
         std::array<AttentionCache*, gdn_multistep::max_split_lanes> caches{};
         if (lanes.size() <= caches.size()) {
@@ -184,14 +184,14 @@ inline Array project(const Weights& weights, const std::string& prefix, bool lin
             if (auto outputs = delta_state_rows(weights, name, projections,
                                                 {caches.data(), lanes.size()}, 1,
                                                 DeltaVariant::FlashNext, fused)) {
-                return flash_gdn_out_proj(weights, *outputs, name + ".out_proj", exact);
+                return weights.linear(*outputs, name + ".out_proj", exact);
             }
         }
         auto outputs = concat_lanes(lanes, [&](int n, const Lane& lane) {
             return delta_state(weights, name, projections.lane(n), *lane.attention,
                                DeltaVariant::FlashNext, fused);
         });
-        return flash_gdn_out_proj(weights, outputs, name + ".out_proj", exact);
+        return weights.linear(outputs, name + ".out_proj", exact);
     }
     const auto name = prefix + ".self_attn";
     const auto projections = full_inputs(weights, name, x, exact);
