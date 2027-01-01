@@ -116,11 +116,15 @@ fn safe_shard(root: &Path, name: &str) -> CliResult<PathBuf> {
 }
 
 fn profile_safe(path: &Path) -> CliResult<Value> {
-    let config = fs::read(path.join("config.json"))?;
+    let config = fs::read(path.join("config.json"))
+        .or_else(|_| fs::read(path.join("params.json")))?;
     let raw: Value = serde_json::from_slice(&config)?;
-    let index = path.join("model.safetensors.index.json");
     let mut shards = BTreeSet::new();
-    if index.try_exists()? {
+    let index = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+        .into_iter()
+        .map(|name| path.join(name))
+        .find(|p| p.is_file());
+    if let Some(index) = index {
         let value: Value = serde_json::from_slice(&fs::read(index)?)?;
         let map = value["weight_map"].as_object().ok_or("Missing SafeTensors weight map")?;
         for name in map.values() {
@@ -128,12 +132,17 @@ fn profile_safe(path: &Path) -> CliResult<Value> {
         }
     } else if path.join("model.safetensors").try_exists()? {
         shards.insert(path.join("model.safetensors"));
+    } else if path.join("consolidated.safetensors").try_exists()? {
+        shards.insert(path.join("consolidated.safetensors"));
     } else {
         // Some family loaders accept numbered shards without an index.
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name.to_str().is_some_and(|s| s.starts_with("model-") && s.ends_with(".safetensors")) {
+            if name.to_str().is_some_and(|s| {
+                (s.starts_with("model-") || s.starts_with("consolidated-"))
+                    && s.ends_with(".safetensors")
+            }) {
                 shards.insert(entry.path());
             }
         }
@@ -162,11 +171,15 @@ fn profile_safe(path: &Path) -> CliResult<Value> {
     }
     let quant = raw.get("quantization").or_else(|| raw.get("quantization_config"))
         .or_else(|| raw["text_config"].get("quantization")).unwrap_or(&Value::Null);
+    let tokenizer_sha256 = ["tokenizer.json", "tekken.json", "tokenizer.model", "tiktoken.model"]
+        .into_iter()
+        .find_map(|name| fs::read(path.join(name)).ok())
+        .map(|data| digest(&data));
     Ok(json!({
         "format":"safetensors","source":rows(groups),"disk_bytes":disk_bytes,
         "logical_source_bytes":logical_bytes,
         "config_sha256":digest(&config),
-        "tokenizer_sha256":fs::read(path.join("tokenizer.json")).ok().map(|data| digest(&data)),
+        "tokenizer_sha256":tokenizer_sha256,
         "head_declared":head,
         "declared_quantization": {
             "mode": quant["mode"].as_str().filter(|v| matches!(*v, "affine" | "mxfp4" | "nvfp4" | "mxfp8")),
@@ -414,5 +427,41 @@ mod tests {
                 && row["source_encoding"] == "Q8_0"
                 && row["import_encoding"] == "affine-g32-b8"
         }));
+    }
+
+    #[test]
+    fn nemochonk_consolidated_shards_and_tekken_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf_probe_nemochonk_weights_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("params.json"), br#"{"dim":64,"n_layers":4}"#).unwrap();
+        fs::write(dir.join("tekken.json"), br#"{"config":{"version":"v15"}}"#).unwrap();
+
+        let write_shard = |name: &str, key: &str, shape: &[usize], bytes: usize| {
+            let hdr = format!(
+                r#"{{"{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[0,{bytes}]}}}}"#
+            );
+            let mut hdr_bytes = hdr.into_bytes();
+            hdr_bytes.resize(hdr_bytes.len().next_multiple_of(8), b' ');
+            let mut out = Vec::with_capacity(8 + hdr_bytes.len() + bytes);
+            out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&hdr_bytes);
+            out.resize(out.len() + bytes, 0);
+            fs::write(dir.join(name), &out).unwrap();
+        };
+        write_shard("consolidated-00001-of-00002.safetensors", "tok_embeddings.weight", &[16, 64], 2048);
+        write_shard("consolidated-00002-of-00002.safetensors", "output.weight", &[16, 64], 2048);
+
+        let result = profile(&dir, false);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(result["format"], "safetensors", "got {result}");
+        assert_eq!(result["logical_source_bytes"], 4096);
+        assert!(result["config_sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(result["tokenizer_sha256"].as_str().is_some_and(|s| s.len() == 64));
     }
 }

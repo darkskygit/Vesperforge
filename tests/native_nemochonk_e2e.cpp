@@ -1,0 +1,897 @@
+// Synthetic end-to-end verification suite for NemoChonk trunk execution.
+// Covers MXFP4, dual-path MXFP8, affine, rotated affine, and trellis experts,
+// packed head and streamed embeddings, chunked prefill, W=1..4 0-ULP decode,
+// nested SessionTransaction rollback, NaN tail isolation, and Flash-422B config.
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native \
+//     -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
+//     tests/native_nemochonk_e2e.cpp native/nemochonk.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_nemochonk_e2e
+//   /tmp/native_nemochonk_e2e
+
+#include "nemochonk.hpp"
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+namespace mx = mlx::core;
+using namespace vf::nemochonk;
+
+void require(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+Array make_f32(const mx::Shape& shape, std::mt19937& rng, float scale) {
+    size_t n = 1;
+    for (int d : shape) n *= static_cast<size_t>(d);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> buf(n);
+    for (size_t i = 0; i < n; ++i) buf[i] = dist(rng);
+    return Array(buf.data(), shape, mx::float32);
+}
+
+Array make_bf16(const mx::Shape& shape, std::mt19937& rng, float scale) {
+    return mx::contiguous(mx::astype(make_f32(shape, rng, scale), mx::bfloat16));
+}
+
+Array make_rand_u32(const mx::Shape& shape, std::mt19937& rng) {
+    size_t n = 1;
+    for (int d : shape) n *= static_cast<size_t>(d);
+    std::vector<uint32_t> buf(n);
+    for (size_t i = 0; i < n; ++i) buf[i] = rng();
+    return Array(buf.data(), shape, mx::uint32);
+}
+
+// Generate exact pre-scaled BF16 weights and F32 power-of-two scales that round-trip cleanly.
+std::pair<Array, Array> make_prescaled_bf16_qscale(int rows, int cols, std::mt19937& rng) {
+    const int groups = cols / 32;
+    std::uniform_int_distribution<int> exp_dist(121, 126);
+    std::uniform_int_distribution<int> code_dist(0, 64);
+    std::uniform_int_distribution<int> sign_dist(0, 1);
+
+    std::vector<mx::bfloat16_t> w_buf(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+    std::vector<float> s_buf(static_cast<size_t>(rows) * static_cast<size_t>(groups));
+
+    for (int r = 0; r < rows; ++r) {
+        for (int g = 0; g < groups; ++g) {
+            const uint8_t ue8m0 = static_cast<uint8_t>(exp_dist(rng));
+            const float sc = std::bit_cast<float>(static_cast<uint32_t>(ue8m0) << 23);
+            s_buf[static_cast<size_t>(r) * groups + g] = sc;
+            for (int k = 0; k < 32; ++k) {
+                const uint8_t code = static_cast<uint8_t>(code_dist(rng) | (sign_dist(rng) ? 0x80 : 0x00));
+                const float real_v = vf::dsv41::quant::e4m3fn_to_f32(code) * sc;
+                w_buf[static_cast<size_t>(r) * cols + g * 32 + k] = mx::bfloat16_t(real_v);
+            }
+        }
+    }
+    return {
+        Array(w_buf.data(), {rows, cols}, mx::bfloat16),
+        Array(s_buf.data(), {rows, groups}, mx::float32),
+    };
+}
+
+bool all_finite(const Array& a) {
+    Array ok = mx::all(mx::isfinite(mx::astype(a, mx::float32)));
+    mx::eval(ok);
+    return ok.item<bool>();
+}
+
+void require_exact_bits(const Array& a_in, const Array& b_in, const std::string& label) {
+    Array a = mx::contiguous(a_in);
+    Array b = mx::contiguous(b_in);
+    mx::eval({a, b});
+    require(a.shape() == b.shape() && a.dtype() == b.dtype(), label + " metadata mismatch");
+    if (std::memcmp(a.data<char>(), b.data<char>(), a.nbytes()) != 0) {
+        if (a.dtype() == mx::float32) {
+            const float* pa = a.data<float>();
+            const float* pb = b.data<float>();
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (std::bit_cast<uint32_t>(pa[i]) != std::bit_cast<uint32_t>(pb[i])) {
+                    std::fprintf(stderr, "FAIL [%s]: f32 idx=%zu a=%g (0x%08x) b=%g (0x%08x)\n",
+                                 label.c_str(), i, pa[i], std::bit_cast<uint32_t>(pa[i]),
+                                 pb[i], std::bit_cast<uint32_t>(pb[i]));
+                    break;
+                }
+            }
+        } else {
+            std::fprintf(stderr, "FAIL [%s]: byte mismatch\n", label.c_str());
+        }
+        std::exit(1);
+    }
+}
+
+float max_abs_diff(const Array& a_in, const Array& b_in) {
+    Array d = mx::max(mx::abs(mx::astype(a_in, mx::float32) - mx::astype(b_in, mx::float32)));
+    mx::eval(d);
+    return d.item<float>();
+}
+
+uint32_t argmax_row(const Array& logits, int row) {
+    Array r = mx::argmax(mx::slice(logits, {row, 0}, {row + 1, logits.shape(1)}), -1);
+    mx::eval(r);
+    return r.data<uint32_t>()[0];
+}
+
+enum class SynthExpertMode {
+    Mxfp4,
+    Affine,
+    AffineRotated,
+    Trellis,
+};
+
+enum class SynthQscaleMode {
+    Bf16Online,
+    U32Prepacked,
+};
+
+struct SynthConfigHolder {
+    std::vector<FoldedBlockSpec> blocks;
+    NativeConfig cfg{};
+};
+
+SynthConfigHolder make_synth_config(bool flash_422b_style = false) {
+    SynthConfigHolder h;
+    if (!flash_422b_style) {
+        // Pattern "M-M*EME" has 7 sublayers folded into 4 execution blocks.
+        h.blocks = {
+            {static_cast<int32_t>(BlockKind::GdpDense), 0, 1},
+            {static_cast<int32_t>(BlockKind::GdpOnly), 2, -1},
+            {static_cast<int32_t>(BlockKind::DsaMoe), 3, 4},
+            {static_cast<int32_t>(BlockKind::GdpMoe), 5, 6},
+        };
+        h.cfg.n_layers = 7;
+    } else {
+        // Extended 12-block pattern matching Flash-422B routing and decay clamping.
+        h.blocks = {
+            {static_cast<int32_t>(BlockKind::GdpDense), 0, 1},
+            {static_cast<int32_t>(BlockKind::GdpOnly), 2, -1},
+            {static_cast<int32_t>(BlockKind::DsaMoe), 3, 4},
+            {static_cast<int32_t>(BlockKind::GdpMoe), 5, 6},
+            {static_cast<int32_t>(BlockKind::GdpMoe), 7, 8},
+            {static_cast<int32_t>(BlockKind::DsaMoe), 9, 10},
+            {static_cast<int32_t>(BlockKind::GdpMoe), 11, 12},
+            {static_cast<int32_t>(BlockKind::GdpMoe), 13, 14},
+            {static_cast<int32_t>(BlockKind::DsaMoe), 15, 16},
+            {static_cast<int32_t>(BlockKind::GdpMoe), 17, 18},
+            {static_cast<int32_t>(BlockKind::GdpOnly), 19, -1},
+            {static_cast<int32_t>(BlockKind::GdpDense), 20, 21},
+        };
+        h.cfg.n_layers = 22;
+    }
+    h.cfg.vocab_size = 2048;
+    h.cfg.dim = 256;
+    h.cfg.num_blocks = static_cast<int32_t>(h.blocks.size());
+    h.cfg.max_position_embeddings = 4096;
+    h.cfg.norm_eps = 1e-5f;
+    h.cfg.wide_n_streams = 3;
+    h.cfg.wide_max_forget = 0.2f;
+    h.cfg.clamp_scale = 16.0f;
+    h.cfg.shortcut_moe_pos1 = 1;
+    h.cfg.unemb_logits_in_fp32 = 1;
+    h.cfg.dense_hidden_dim = 512;
+
+    h.cfg.gdp_n_qk_heads = 2;
+    h.cfg.gdp_n_v_heads = 2;
+    h.cfg.gdp_qk_head_dim = 128;
+    h.cfg.gdp_v_head_dim = 64;
+    h.cfg.gdp_num_householder = 3;
+    h.cfg.gdp_conv_kernel_size = 4;
+    h.cfg.gdp_l2_eps = 1e-6f;
+    h.cfg.gdp_beta_scale = 2.0f;
+    h.cfg.gdp_has_decay_lower_bound = flash_422b_style ? 1 : 0;
+    h.cfg.gdp_decay_lower_bound = flash_422b_style ? -20.0f : 0.0f;
+
+    h.cfg.dsa_n_heads = 16;
+    h.cfg.dsa_head_dim = 256;
+    h.cfg.dsa_idx_n_heads = 4;
+    h.cfg.dsa_idx_head_dim = 128;
+    h.cfg.dsa_idx_topk = 16;
+    h.cfg.dsa_layernorm_eps = 1e-6f;
+    h.cfg.dsa_softmax_scale = 0.0625f;
+
+    h.cfg.moe_num_experts = 16;
+    h.cfg.moe_top_k = 4;
+    h.cfg.moe_n_groups = 4;
+    h.cfg.moe_topk_groups = 2;
+    h.cfg.moe_route_scale = 2.5f;
+    h.cfg.moe_norm_topk_prob = 1;
+    h.cfg.moe_router_bias_space = flash_422b_style ? 1 : 0;
+    h.cfg.moe_unbiased_renorm = 0;
+    h.cfg.moe_latent_dim = 256;
+    h.cfg.moe_latent_rms_norm = 1;
+    h.cfg.moe_expert_hidden_dim = 256;
+    h.cfg.moe_num_shared_experts = 1;
+    h.cfg.moe_shared_hidden_dim = 256;
+
+    h.cfg.default_affine_bits = 3;
+    h.cfg.default_affine_group_size = 64;
+    h.cfg.oqh_rot_block_in = 256;
+    h.cfg.blocks = h.blocks.data();
+    return h;
+}
+
+NemoChonkModel build_synth_model(
+    const SynthConfigHolder& holder,
+    SynthExpertMode expert_mode,
+    SynthQscaleMode qscale_mode,
+    int affine_gs,
+    uint32_t seed,
+    bool skip_embed = false,
+    bool skip_lm_head = false,
+    Array* out_embed = nullptr,
+    Array* out_head = nullptr) {
+    std::mt19937 rng(seed);
+    NemoChonkModel model(holder.cfg);
+    const auto& c = holder.cfg;
+
+    auto load_qscale_linear = [&](const std::string& wkey, int out_d, int in_d) {
+        auto [w_bf16, qs_f32] = make_prescaled_bf16_qscale(out_d, in_d, rng);
+        const std::string qkey = wkey.substr(0, wkey.size() - 7) + ".qscale_weight";
+        if (qscale_mode == SynthQscaleMode::Bf16Online) {
+            model.load_array(wkey, std::move(w_bf16));
+            model.load_array(qkey, std::move(qs_f32));
+        } else {
+            auto [packed, scales] = pack_block_fp8_to_mxfp8(w_bf16, qs_f32);
+            model.load_mxfp8_arrays(wkey, std::move(packed), std::move(scales));
+        }
+    };
+
+    auto load_gdp = [&](const std::string& p) {
+        const int h_qk = c.gdp_n_qk_heads;
+        const int h_v = c.gdp_n_v_heads;
+        const int dk = c.gdp_qk_head_dim;
+        const int dv = c.gdp_v_head_dim;
+        const int hh = c.gdp_num_householder;
+        model.load_array(p + "attention.wq.weight", make_bf16({h_qk * dk, c.dim}, rng, 0.08f));
+        model.load_array(p + "attention.wk.weight", make_bf16({hh * h_qk * dk, c.dim}, rng, 0.08f));
+        model.load_array(p + "attention.wv.weight", make_bf16({hh * h_v * dv, c.dim}, rng, 0.08f));
+        model.load_array(p + "attention.w_beta.weight", make_bf16({hh * h_v, c.dim}, rng, 0.08f));
+        model.load_array(p + "attention.w_decay.weight", make_bf16({h_v, c.dim}, rng, 0.08f));
+        model.load_array(p + "attention.wo_gate.weight", make_bf16({h_v * dv, c.dim}, rng, 0.08f));
+        model.load_array(p + "attention.wo.weight", make_bf16({c.dim, h_v * dv}, rng, 0.08f));
+        model.load_array(p + "attention.q_conv1d.weight", make_bf16({h_qk * dk, c.gdp_conv_kernel_size}, rng, 0.1f));
+        model.load_array(p + "attention.k_conv1d.weight", make_bf16({hh * h_qk * dk, c.gdp_conv_kernel_size}, rng, 0.1f));
+        model.load_array(p + "attention.v_conv1d.weight", make_bf16({hh * h_v * dv, c.gdp_conv_kernel_size}, rng, 0.1f));
+        model.load_array(p + "attention.decay.A_log", make_f32({h_v}, rng, 0.2f));
+        model.load_array(p + "attention.decay.dt_bias", make_f32({h_v}, rng, 0.2f));
+        model.load_array(p + "attention.o_norm.weight", make_bf16({h_v * dv}, rng, 0.2f) + Array(1.0f, mx::bfloat16));
+    };
+
+    auto load_dsa = [&](const std::string& p) {
+        load_qscale_linear(p + "attention.wq.weight", c.dsa_n_heads * 256, c.dim);
+        load_qscale_linear(p + "attention.wk.weight", 256, c.dim);
+        load_qscale_linear(p + "attention.wv.weight", 256, c.dim);
+        load_qscale_linear(p + "attention.wo.weight", c.dim, c.dsa_n_heads * 256);
+        model.load_array(p + "attention.indexer.q_input_norm.weight",
+                         make_bf16({c.dim}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
+        model.load_array(p + "attention.indexer.q_input_norm.bias", make_bf16({c.dim}, rng, 0.05f));
+        load_qscale_linear(p + "attention.indexer.wq_b.weight", c.dsa_idx_n_heads * 128, c.dim);
+        model.load_array(p + "attention.indexer.wk.weight", make_bf16({128, c.dim}, rng, 0.08f));
+        model.load_array(p + "attention.indexer.k_norm.weight",
+                         make_bf16({128}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
+        model.load_array(p + "attention.indexer.k_norm.bias", make_bf16({128}, rng, 0.05f));
+        model.load_array(p + "attention.indexer.weights_proj.weight", make_bf16({c.dsa_idx_n_heads, c.dim}, rng, 0.08f));
+    };
+
+    auto load_moe = [&](const std::string& p, int sublayer) {
+        const int E = c.moe_num_experts;
+        const int k_lat = c.moe_latent_dim;
+        const int n_hid = c.moe_expert_hidden_dim;
+        model.load_array(p + "ffn_norm.weight", make_bf16({c.dim}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
+        model.load_array(p + "ffn_connection.reader.read_logit", make_f32({3}, rng, 0.3f));
+        model.load_array(p + "ffn_connection.writer.discount.retention_logit", make_f32({3}, rng, 0.3f));
+        model.load_array(p + "ffn_connection.writer.write_logit", make_f32({3}, rng, 0.3f));
+        model.load_array(p + "shortcut_moe_norm.weight", make_bf16({c.dim}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
+        model.load_array(p + "shortcut_moe_connection.reader.read_logit", make_f32({3}, rng, 0.3f));
+        model.load_array(p + "gate.weight", make_bf16({E, c.dim}, rng, 0.1f));
+        model.load_array(p + "gate.e_score_correction_bias", make_f32({E}, rng, 0.15f));
+        load_qscale_linear(p + "shared_experts.w1.weight", c.moe_shared_hidden_dim, c.dim);
+        load_qscale_linear(p + "shared_experts.w2.weight", c.dim, c.moe_shared_hidden_dim);
+        model.load_array(p + "routed_expert_down_proj.weight", make_bf16({k_lat, c.dim}, rng, 0.08f));
+        model.load_array(p + "routed_expert_down_norm.weight",
+                         make_bf16({k_lat}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
+        model.load_array(p + "routed_expert_up_proj.weight", make_bf16({c.dim, k_lat}, rng, 0.08f));
+
+        if (expert_mode == SynthExpertMode::Mxfp4) {
+            for (int m = 0; m < 2; ++m) {
+                uint8_t* sp = nullptr;
+                size_t wc = 0;
+                size_t sc = 0;
+                uint32_t* wp = model.allocate_mxfp4_expert_bank(sublayer, m, &sp, &wc, &sc);
+                for (size_t i = 0; i < wc; ++i) wp[i] = rng();
+                std::uniform_int_distribution<int> ed(121, 126);
+                for (size_t i = 0; i < sc; ++i) sp[i] = static_cast<uint8_t>(ed(rng));
+            }
+        } else if (expert_mode == SynthExpertMode::Affine) {
+            const int bits = 3;
+            model.load_array(p + "experts.w1.weight", make_rand_u32({E, n_hid, (k_lat * bits) / 32}, rng));
+            model.load_array(p + "experts.w1.scales", make_bf16({E, n_hid, k_lat / affine_gs}, rng, 0.02f));
+            model.load_array(p + "experts.w1.biases", make_bf16({E, n_hid, k_lat / affine_gs}, rng, 0.02f));
+            model.load_array(p + "experts.w2.weight", make_rand_u32({E, k_lat, (n_hid * bits) / 32}, rng));
+            model.load_array(p + "experts.w2.scales", make_bf16({E, k_lat, n_hid / affine_gs}, rng, 0.02f));
+            model.load_array(p + "experts.w2.biases", make_bf16({E, k_lat, n_hid / affine_gs}, rng, 0.02f));
+        } else if (expert_mode == SynthExpertMode::AffineRotated) {
+            const int bits = 3;
+            auto make_signs = [&](int cols) {
+                std::vector<mx::bfloat16_t> sb(static_cast<size_t>(cols));
+                for (int i = 0; i < cols; ++i) sb[static_cast<size_t>(i)] = mx::bfloat16_t((rng() & 1u) ? -1.0f : 1.0f);
+                return Array(sb.data(), {cols / 256, 256}, mx::bfloat16);
+            };
+            model.load_array(p + "experts.w1.weight", make_rand_u32({E, n_hid, (k_lat * bits) / 32}, rng));
+            model.load_array(p + "experts.w1.oqh_scales", make_bf16({E, n_hid, k_lat / affine_gs}, rng, 0.02f));
+            model.load_array(p + "experts.w1.oqh_biases", make_bf16({E, n_hid, k_lat / affine_gs}, rng, 0.02f));
+            model.load_array(p + "experts.w1.oqh_signs", make_signs(k_lat));
+            model.load_array(p + "experts.w2.weight", make_rand_u32({E, k_lat, (n_hid * bits) / 32}, rng));
+            model.load_array(p + "experts.w2.oqh_scales", make_bf16({E, k_lat, n_hid / affine_gs}, rng, 0.02f));
+            model.load_array(p + "experts.w2.oqh_biases", make_bf16({E, k_lat, n_hid / affine_gs}, rng, 0.02f));
+            model.load_array(p + "experts.w2.oqh_signs", make_signs(n_hid));
+        } else {
+            const int wpt = static_cast<int>(vf::TrellisCode::T3);
+            model.load_array(p + "experts.w1.tq_words", make_rand_u32({E, n_hid, (k_lat * wpt) / 256}, rng));
+            model.load_array(p + "experts.w1.tq_rscale",
+                             mx::abs(make_f32({E, n_hid}, rng, 0.002f)) + Array(0.0005f));
+            model.load_array(p + "experts.w1.tq_isign", make_rand_u32({k_lat / 256, 256 / 32}, rng));
+            model.load_array(p + "experts.w1.tq_osign", make_rand_u32({E, n_hid / 128, 4}, rng));
+            model.load_array(p + "experts.w2.tq_words", make_rand_u32({E, k_lat, (n_hid * wpt) / 256}, rng));
+            model.load_array(p + "experts.w2.tq_rscale",
+                             mx::abs(make_f32({E, k_lat}, rng, 0.002f)) + Array(0.0005f));
+            model.load_array(p + "experts.w2.tq_isign", make_rand_u32({E, n_hid / 256, 256 / 32}, rng));
+            model.load_array(p + "experts.w2.tq_osign", make_rand_u32({E, k_lat / 128, 4}, rng));
+        }
+    };
+
+    Array emb = make_bf16({c.vocab_size, c.dim}, rng, 0.15f);
+    if (out_embed) *out_embed = emb;
+    if (!skip_embed) {
+        model.load_array("tok_embeddings.weight", emb);
+    }
+    model.load_array("wide_residual_readout.read_logit", make_f32({3}, rng, 0.3f));
+    model.load_array("norm.weight", make_bf16({c.dim}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
+    Array head = make_bf16({c.vocab_size, c.dim}, rng, 0.08f);
+    if (out_head) *out_head = head;
+    if (!skip_lm_head) {
+        model.load_array("output.weight", head);
+    }
+
+    for (const auto& blk : holder.blocks) {
+        const std::string p = "layers." + std::to_string(blk.primary_sublayer) + ".";
+        model.load_array(p + "attention_norm.weight", make_bf16({c.dim}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
+        model.load_array(p + "attention_connection.reader.read_logit", make_f32({3}, rng, 0.3f));
+        model.load_array(p + "attention_connection.writer.discount.retention_logit", make_f32({3}, rng, 0.3f));
+        model.load_array(p + "attention_connection.writer.write_logit", make_f32({3}, rng, 0.3f));
+
+        switch (static_cast<BlockKind>(blk.kind)) {
+        case BlockKind::GdpOnly:
+            load_gdp(p);
+            break;
+        case BlockKind::GdpDense: {
+            load_gdp(p);
+            const std::string fp = "layers." + std::to_string(blk.secondary_sublayer) + ".";
+            model.load_array(fp + "ffn_norm.weight", make_bf16({c.dim}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
+            model.load_array(fp + "ffn_connection.reader.read_logit", make_f32({3}, rng, 0.3f));
+            model.load_array(fp + "ffn_connection.writer.discount.retention_logit", make_f32({3}, rng, 0.3f));
+            model.load_array(fp + "ffn_connection.writer.write_logit", make_f32({3}, rng, 0.3f));
+            load_qscale_linear(fp + "ffn.ffn.w1.weight", c.dense_hidden_dim, c.dim);
+            load_qscale_linear(fp + "ffn.ffn.w2.weight", c.dim, c.dense_hidden_dim);
+            break;
+        }
+        case BlockKind::GdpMoe:
+            load_gdp(p);
+            load_moe(p, blk.primary_sublayer);
+            break;
+        case BlockKind::DsaMoe:
+            load_dsa(p);
+            load_moe(p, blk.primary_sublayer);
+            break;
+        }
+    }
+
+    if (!skip_embed && !skip_lm_head) {
+        model.finish();
+    }
+    return model;
+}
+
+void test_four_weight_formats_forward_finite() {
+    auto holder = make_synth_config();
+    const std::vector<uint32_t> prompt = {1, 42, 137, 512, 19, 1024, 77, 3};
+
+    // Dual-path MXFP8 parity: online (BF16, F32) repack vs offline (U32, U8) zero-copy passthrough.
+    auto m_online = build_synth_model(holder, SynthExpertMode::Mxfp4, SynthQscaleMode::Bf16Online, 64, 9001);
+    auto m_prepack = build_synth_model(holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9001);
+    auto s_online = NemoChonkSession::create(m_online, 512);
+    auto s_prepack = NemoChonkSession::create(m_prepack, 512);
+    Array l_online = forward_prefill(m_online, s_online, prompt);
+    Array l_prepack = forward_prefill(m_prepack, s_prepack, prompt);
+    require(l_online.shape() == mx::Shape{1, 2048} && l_online.dtype() == mx::float32,
+            "logits must be FP32 [1, 2048]");
+    require(all_finite(l_online), "MXFP4 online MXFP8 logits must be finite");
+    require_exact_bits(l_online, l_prepack, "mxfp8_online_vs_prepacked_prefill");
+
+    std::array<NemoChonkSession*, 1> a1{&s_online};
+    std::array<NemoChonkSession*, 1> a2{&s_prepack};
+    std::array<uint32_t, 1> tok{argmax_row(l_online, 0)};
+    Array d_online = forward_decode_batch(m_online, a1, tok);
+    Array d_prepack = forward_decode_batch(m_prepack, a2, tok);
+    require_exact_bits(d_online, d_prepack, "mxfp8_online_vs_prepacked_decode");
+
+    // 3-bit affine (g=64 and g=128), rotated affine, and trellis T3 experts.
+    for (int gs : {64, 128}) {
+        auto m_aff = build_synth_model(holder, SynthExpertMode::Affine, SynthQscaleMode::U32Prepacked, gs, 9002);
+        auto s_aff = NemoChonkSession::create(m_aff, 512);
+        Array l_aff = forward_prefill(m_aff, s_aff, prompt);
+        require(all_finite(l_aff), "affine expert logits must be finite");
+    }
+    {
+        auto m_rot = build_synth_model(holder, SynthExpertMode::AffineRotated, SynthQscaleMode::U32Prepacked, 64, 9003);
+        auto s_rot = NemoChonkSession::create(m_rot, 512);
+        Array l_rot = forward_prefill(m_rot, s_rot, prompt);
+        require(all_finite(l_rot), "rotated affine expert logits must be finite");
+    }
+    {
+        auto m_tr = build_synth_model(holder, SynthExpertMode::Trellis, SynthQscaleMode::U32Prepacked, 64, 9004);
+        auto s_tr = NemoChonkSession::create(m_tr, 512);
+        Array l_tr = forward_prefill(m_tr, s_tr, prompt);
+        require(all_finite(l_tr), "trellis T3 expert logits must be finite");
+    }
+    std::puts("PASS [four_weight_formats_forward_finite]: MXFP4/MXFP8 dual-path 0-ULP + affine/rot/trellis finite");
+}
+
+struct StreamBufCtx {
+    const uint8_t* base = nullptr;
+    size_t row_bytes = 0;
+};
+
+bool test_stream_lookup(const void* tables, const uint32_t* tokens, size_t count,
+                        uint8_t* weight, uint8_t* /*scales*/, uint8_t* /*biases*/) {
+    const auto* ctx = static_cast<const StreamBufCtx*>(tables);
+    for (size_t i = 0; i < count; ++i) {
+        std::memcpy(weight + i * ctx->row_bytes, ctx->base + size_t(tokens[i]) * ctx->row_bytes, ctx->row_bytes);
+    }
+    return true;
+}
+
+void test_packed_lm_head_and_streamed_embedding_bit_exact() {
+    auto holder = make_synth_config();
+    Array emb_ref(0.0f);
+    Array head_ref(0.0f);
+    auto m_res = build_synth_model(
+        holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9101,
+        false, false, &emb_ref, &head_ref);
+
+    mx::eval({emb_ref, head_ref});
+    emb_ref = mx::contiguous(emb_ref);
+    head_ref = mx::contiguous(head_ref);
+    mx::eval({emb_ref, head_ref});
+
+    // Write output.weight into an unlinked temporary file for 2-pass FD packing.
+    char tmpl[] = "/tmp/vf_nc_head_XXXXXX";
+    const int fd = mkstemp(tmpl);
+    require(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+    const size_t head_bytes = head_ref.nbytes();
+    const ssize_t written = pwrite(fd, head_ref.data<uint8_t>(), head_bytes, 0);
+    require(written == static_cast<ssize_t>(head_bytes), "pwrite output.weight failed");
+
+    auto m_stream = build_synth_model(
+        holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9101,
+        true, true);
+    StreamBufCtx ctx{emb_ref.data<uint8_t>(), static_cast<size_t>(holder.cfg.dim) * sizeof(uint16_t)};
+    vf::glm_mmap_embed::Source src{};
+    src.stream_tables = &ctx;
+    src.stream_lookup = &test_stream_lookup;
+    src.prefix = "tok_embeddings";
+    src.vocab_size = holder.cfg.vocab_size;
+    src.hidden_size = holder.cfg.dim;
+    src.bits = 0;
+    require(m_stream.install_embedding(src, true), "install_embedding failed");
+    require(m_stream.try_load_packed_lm_head(fd, 0), "try_load_packed_lm_head failed");
+    close(fd);
+    m_stream.finish();
+
+    require(m_stream.weight_bytes() < m_res.weight_bytes(),
+            "streamed embedding model must hold fewer resident weight bytes");
+
+    const std::vector<uint32_t> prompt = {5, 10, 5, 99, 2047, 0, 128, 128, 44};
+    auto s_res = NemoChonkSession::create(m_res, 256);
+    auto s_str = NemoChonkSession::create(m_stream, 256);
+    Array l_res = forward_prefill(m_res, s_res, prompt);
+    Array l_str = forward_prefill(m_stream, s_str, prompt);
+    require_exact_bits(l_res, l_str, "streamed_embed_packed_head_prefill");
+
+    std::array<NemoChonkSession*, 1> r1{&s_res};
+    std::array<NemoChonkSession*, 1> r2{&s_str};
+    std::array<uint32_t, 1> tok{argmax_row(l_res, 0)};
+    Array d_res = forward_decode_batch(m_res, r1, tok);
+    Array d_str = forward_decode_batch(m_stream, r2, tok);
+    require_exact_bits(d_res, d_str, "streamed_embed_packed_head_decode");
+    std::puts("PASS [packed_lm_head_and_streamed_embedding_bit_exact]: 0-ULP parity verified");
+}
+
+void test_prefill_chunk_invariance() {
+    auto holder = make_synth_config();
+    auto model = build_synth_model(holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9201);
+    std::vector<uint32_t> prompt(97);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<uint32_t>((i * 37u + 11u) % 2048u);
+    }
+
+    auto s_full = NemoChonkSession::create(model, 512);
+    Array l_full = forward_prefill(model, s_full, prompt);
+
+    auto run_chunks = [&](const std::vector<size_t>& splits) {
+        auto s = NemoChonkSession::create(model, 512);
+        size_t off = 0;
+        Array last(0.0f);
+        for (size_t i = 0; i < splits.size(); ++i) {
+            const bool emit = (i + 1 == splits.size());
+            last = forward_prefill(model, s, std::span<const uint32_t>(prompt.data() + off, splits[i]), false, emit);
+            off += splits[i];
+        }
+        return last;
+    };
+
+    Array l_c1 = run_chunks({32, 32, 33});
+    Array l_c2 = run_chunks({19, 45, 33});
+    const float d1 = max_abs_diff(l_full, l_c1);
+    const float d2 = max_abs_diff(l_full, l_c2);
+    const float d12 = max_abs_diff(l_c1, l_c2);
+    require(d1 <= 5e-2f && d2 <= 5e-2f && d12 <= 5e-2f, "prefill chunk drift too large");
+    require(argmax_row(l_full, 0) == argmax_row(l_c1, 0), "chunk [32,32,33] greedy token mismatch");
+    require(argmax_row(l_full, 0) == argmax_row(l_c2, 0), "chunk [19,45,33] greedy token mismatch");
+    std::printf("PASS [prefill_chunk_invariance]: 97-tok single vs [32,32,33]/[19,45,33] max_diff=%.3e/%.3e\n", d1, d2);
+}
+
+void test_batch_decode_w1_to_w4_zero_ulp() {
+    auto holder = make_synth_config();
+    const std::array<std::pair<const char*, SynthExpertMode>, 4> modes = {{
+        {"mxfp4", SynthExpertMode::Mxfp4},
+        {"affine", SynthExpertMode::Affine},
+        {"affine_rot", SynthExpertMode::AffineRotated},
+        {"trellis", SynthExpertMode::Trellis},
+    }};
+
+    const std::array<size_t, 4> lens = {17, 32, 65, 96};
+    std::array<std::vector<uint32_t>, 4> prompts;
+    for (size_t b = 0; b < 4; ++b) {
+        prompts[b].resize(lens[b]);
+        for (size_t t = 0; t < lens[b]; ++t) {
+            prompts[b][t] = static_cast<uint32_t>(((b + 1u) * 131u + t * 29u) % 2048u);
+        }
+    }
+
+    for (size_t mi = 0; mi < modes.size(); ++mi) {
+        const auto [label, mode] = modes[mi];
+        auto model = build_synth_model(holder, mode, SynthQscaleMode::U32Prepacked, 64, 9300 + static_cast<uint32_t>(mi));
+
+        // Run A: 4 independent W=1 sessions over 16 autoregressive steps.
+        std::vector<NemoChonkSession> ref_sessions;
+        ref_sessions.reserve(4);
+        std::array<uint32_t, 4> cur_tok{};
+        std::array<std::vector<Array>, 4> ref_logits;
+        for (size_t b = 0; b < 4; ++b) {
+            ref_sessions.push_back(NemoChonkSession::create(model, 512));
+            Array l0 = forward_prefill(model, ref_sessions[b], prompts[b]);
+            cur_tok[b] = argmax_row(l0, 0);
+            for (int step = 0; step < 16; ++step) {
+                std::array<NemoChonkSession*, 1> ptr{&ref_sessions[b]};
+                std::array<uint32_t, 1> in{cur_tok[b]};
+                Array l = forward_decode_batch(model, ptr, in);
+                cur_tok[b] = argmax_row(l, 0);
+                ref_logits[b].push_back(std::move(l));
+            }
+        }
+
+        // Run B: W=2, W=3, and W=4 batches matching W=1 at 0 ULP every step.
+        auto check_group = [&](const std::vector<size_t>& group, const std::string& tag) {
+            std::vector<NemoChonkSession> sess;
+            sess.reserve(group.size());
+            std::vector<uint32_t> toks(group.size());
+            for (size_t i = 0; i < group.size(); ++i) {
+                sess.push_back(NemoChonkSession::create(model, 512));
+                Array l0 = forward_prefill(model, sess[i], prompts[group[i]]);
+                toks[i] = argmax_row(l0, 0);
+            }
+            std::vector<NemoChonkSession*> ptrs(group.size());
+            for (size_t i = 0; i < group.size(); ++i) ptrs[i] = &sess[i];
+            for (int step = 0; step < 16; ++step) {
+                Array batch_l = forward_decode_batch(model, ptrs, toks);
+                for (size_t i = 0; i < group.size(); ++i) {
+                    Array row_l = mx::slice(batch_l, {static_cast<int>(i), 0}, {static_cast<int>(i + 1), 2048});
+                    require_exact_bits(row_l, ref_logits[group[i]][static_cast<size_t>(step)],
+                                       std::string(label) + "_" + tag + "_step" + std::to_string(step));
+                    toks[i] = argmax_row(row_l, 0);
+                }
+            }
+        };
+
+        check_group({0, 1}, "W2a");
+        check_group({2, 3}, "W2b");
+        check_group({0, 2, 3}, "W3");
+        check_group({0, 1, 2, 3}, "W4");
+
+        // Expert-collision check: lanes 0 and 3 share identical state and token.
+        std::vector<NemoChonkSession> col_sess;
+        col_sess.reserve(4);
+        std::array<uint32_t, 4> col_toks{};
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t src = (i == 3) ? 0 : i;
+            col_sess.push_back(NemoChonkSession::create(model, 512));
+            Array l0 = forward_prefill(model, col_sess[i], prompts[src]);
+            col_toks[i] = argmax_row(l0, 0);
+        }
+        std::array<NemoChonkSession*, 4> col_ptrs{&col_sess[0], &col_sess[1], &col_sess[2], &col_sess[3]};
+        for (int step = 0; step < 4; ++step) {
+            Array batch_l = forward_decode_batch(model, col_ptrs, col_toks);
+            Array r0 = mx::slice(batch_l, {0, 0}, {1, 2048});
+            Array r3 = mx::slice(batch_l, {3, 0}, {4, 2048});
+            require_exact_bits(r0, ref_logits[0][static_cast<size_t>(step)], std::string(label) + "_collide_r0");
+            require_exact_bits(r3, ref_logits[0][static_cast<size_t>(step)], std::string(label) + "_collide_r3");
+            for (size_t i = 0; i < 4; ++i) col_toks[i] = argmax_row(batch_l, static_cast<int>(i));
+        }
+    }
+    std::puts("PASS [batch_decode_w1_to_w4_zero_ulp]: all 4 backends W=1..4 + route collisions 0-ULP over 16 steps");
+}
+
+void test_session_transaction_nested_zero_bit_rollback_and_no_leak() {
+    auto holder = make_synth_config();
+    auto model = build_synth_model(holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9401);
+    auto sess = NemoChonkSession::create(model, 512);
+
+    std::vector<uint32_t> p40(40);
+    for (size_t i = 0; i < 40; ++i) p40[i] = static_cast<uint32_t>((i * 19u + 7u) % 2048u);
+    Array l40 = forward_prefill(model, sess, p40);
+    uint32_t t = argmax_row(l40, 0);
+
+    auto sp1 = sess.capture_mark();
+    for (int i = 0; i < 5; ++i) {
+        std::array<NemoChonkSession*, 1> p{&sess};
+        std::array<uint32_t, 1> in{t};
+        t = argmax_row(forward_decode_batch(model, p, in), 0);
+    }
+
+    auto sp2 = sess.capture_mark();
+    std::array<NemoChonkSession*, 1> p1{&sess};
+    std::array<uint32_t, 1> t_probe{t};
+    Array expected_after_sp2 = forward_decode_batch(model, p1, t_probe);
+    sess.restore_mark(sp2);
+
+    // Speculatively advance 30 tokens pushing DSA KV past 64.
+    std::vector<uint32_t> spec30(30);
+    for (size_t i = 0; i < 30; ++i) spec30[i] = static_cast<uint32_t>((i * 53u + 3u) % 2048u);
+    (void)forward_prefill(model, sess, spec30, false, false);
+    require(sess.position == 75, "expected speculative position 75");
+
+    std::vector<const uint8_t*> ptrs_before;
+    for (const auto& d : sess.dsa_caches) {
+        ptrs_before.push_back(d.k_cache.data<uint8_t>());
+        ptrs_before.push_back(d.v_cache.data<uint8_t>());
+        ptrs_before.push_back(d.idx_k_cache.data<uint8_t>());
+    }
+
+    sess.restore_mark(sp2);
+    require(sess.position == 45, "rollback sp2 must restore position 45");
+    size_t idx = 0;
+    for (const auto& d : sess.dsa_caches) {
+        require(d.k_cache.data<uint8_t>() == ptrs_before[idx++], "rollback must preserve k_cache buffer_identity");
+        require(d.v_cache.data<uint8_t>() == ptrs_before[idx++], "rollback must preserve v_cache buffer_identity");
+        require(d.idx_k_cache.data<uint8_t>() == ptrs_before[idx++], "rollback must preserve idx_k_cache buffer_identity");
+    }
+    Array got_after_sp2 = forward_decode_batch(model, p1, t_probe);
+    require_exact_bits(expected_after_sp2, got_after_sp2, "nested_rollback_sp2_0ulp");
+
+    sess.restore_mark(sp1);
+    require(sess.position == 40, "rollback sp1 must restore position 40");
+
+    // Warm one cycle so steady-state cache capacity is established, then verify 0 active-memory leak.
+    for (int i = 0; i < 2; ++i) {
+        auto m = sess.capture_mark();
+        std::array<uint32_t, 1> in{17u};
+        (void)forward_decode_batch(model, p1, in);
+        sess.restore_mark(m);
+    }
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t mem_before = mx::get_active_memory();
+    for (int i = 0; i < 64; ++i) {
+        auto m = sess.capture_mark();
+        std::array<uint32_t, 1> in{static_cast<uint32_t>(i + 1)};
+        (void)forward_decode_batch(model, p1, in);
+        sess.restore_mark(m);
+    }
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t mem_after = mx::get_active_memory();
+    require(mem_after == mem_before,
+            "64 savepoint/rollback cycles leaked GPU active memory: before=" +
+            std::to_string(mem_before) + " after=" + std::to_string(mem_after));
+    std::puts("PASS [session_transaction_nested_zero_bit_rollback_and_no_leak]: buffer_identity + 0-ULP + 0 B leak");
+}
+
+void test_nan_poisoned_kv_and_indexer_tail_isolation() {
+    auto holder = make_synth_config();
+    auto model = build_synth_model(holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9501);
+
+    auto s_clean = NemoChonkSession::create(model, 512);
+    auto s_poison = NemoChonkSession::create(model, 512);
+
+    // Pre-allocate capacity 128 in s_poison and fill with NaN FP8 codes (0x7F) and NaN UE8M0 scales (0xFF).
+    for (auto& d : s_poison.dsa_caches) {
+        d.capacity = 128;
+        d.length = 0;
+        std::vector<uint8_t> kv_bad(128u * dsa::kKvPlaneBytes, 0x7Fu);
+        for (int t = 0; t < 128; ++t) {
+            std::memset(kv_bad.data() + static_cast<size_t>(t) * dsa::kKvPlaneBytes + 256, 0xFF, 8);
+        }
+        std::vector<uint8_t> ik_bad(128u * dsa::kIndexerKeyBytes, 0x7Fu);
+        for (int t = 0; t < 128; ++t) {
+            std::memset(ik_bad.data() + static_cast<size_t>(t) * dsa::kIndexerKeyBytes + 128, 0xFF, 4);
+        }
+        d.k_cache = Array(kv_bad.data(), {128, dsa::kKvPlaneBytes}, mx::uint8);
+        d.v_cache = Array(kv_bad.data(), {128, dsa::kKvPlaneBytes}, mx::uint8);
+        d.idx_k_cache = Array(ik_bad.data(), {128, dsa::kIndexerKeyBytes}, mx::uint8);
+        mx::eval({d.k_cache, d.v_cache, d.idx_k_cache});
+    }
+
+    // Step == 32 boundary + 17 more tokens -> 49 tokens, then 8 decode steps.
+    std::vector<uint32_t> p32(32);
+    std::vector<uint32_t> p17(17);
+    for (size_t i = 0; i < 32; ++i) p32[i] = static_cast<uint32_t>((i * 23u + 5u) % 2048u);
+    for (size_t i = 0; i < 17; ++i) p17[i] = static_cast<uint32_t>((i * 41u + 9u) % 2048u);
+
+    Array lc32 = forward_prefill(model, s_clean, p32);
+    Array lp32 = forward_prefill(model, s_poison, p32);
+    require(all_finite(lp32), "poisoned step=32 logits must be finite");
+    require_exact_bits(lc32, lp32, "nan_poison_step32");
+
+    auto mark_clean = s_clean.capture_mark();
+    auto mark_poison = s_poison.capture_mark();
+
+    Array lc49 = forward_prefill(model, s_clean, p17);
+    Array lp49 = forward_prefill(model, s_poison, p17);
+    require(all_finite(lp49), "poisoned step=49 logits must be finite");
+    require_exact_bits(lc49, lp49, "nan_poison_step49");
+
+    uint32_t tok = argmax_row(lc49, 0);
+    std::array<NemoChonkSession*, 1> pc{&s_clean};
+    std::array<NemoChonkSession*, 1> pp{&s_poison};
+    for (int step = 0; step < 8; ++step) {
+        std::array<uint32_t, 1> in{tok};
+        Array dc = forward_decode_batch(model, pc, in);
+        Array dp = forward_decode_batch(model, pp, in);
+        require(all_finite(dp), "poisoned decode logits must be finite");
+        require_exact_bits(dc, dp, "nan_poison_decode_" + std::to_string(step));
+        tok = argmax_row(dc, 0);
+    }
+
+    // Roll back from 57 -> 32 leaving stale data in [32..57) and verify 0-ULP replay.
+    s_clean.restore_mark(mark_clean);
+    s_poison.restore_mark(mark_poison);
+    std::array<uint32_t, 1> replay_tok{123u};
+    Array rc = forward_decode_batch(model, pc, replay_tok);
+    Array rp = forward_decode_batch(model, pp, replay_tok);
+    require_exact_bits(rc, rp, "nan_poison_post_rollback_32");
+    std::puts("PASS [nan_poisoned_kv_and_indexer_tail_isolation]: 0-ULP against clean cache at step=32/49/rollback");
+}
+
+void test_flash_422b_config_compatibility() {
+    auto holder_logit = make_synth_config(true);
+    auto holder_score = holder_logit;
+    holder_score.cfg.moe_router_bias_space = 0;
+
+    auto m_logit = build_synth_model(holder_logit, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9601);
+    auto m_score = build_synth_model(holder_score, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9601);
+
+    // Push GDP decay pre-activations sharply negative so lower_bound=-20.0 clamping is exercised.
+    for (auto& blk : m_logit.blocks) {
+        if (blk.gdp.a_log.has_value()) {
+            blk.gdp.a_log = mx::full(blk.gdp.a_log->shape(), 6.0f, mx::float32);
+            blk.gdp.dt_bias = mx::full(blk.gdp.dt_bias->shape(), 12.0f, mx::float32);
+            mx::eval({*blk.gdp.a_log, *blk.gdp.dt_bias});
+        }
+        if (blk.moe.expert_biases.has_value()) {
+            std::vector<float> b(static_cast<size_t>(holder_logit.cfg.moe_num_experts));
+            for (size_t e = 0; e < b.size(); ++e) b[e] = (e % 2 == 0) ? 2.5f : -2.5f;
+            blk.moe.expert_biases = Array(b.data(), {static_cast<int>(b.size())}, mx::float32);
+            mx::eval(*blk.moe.expert_biases);
+        }
+    }
+    for (auto& blk : m_score.blocks) {
+        if (blk.gdp.a_log.has_value()) {
+            blk.gdp.a_log = mx::full(blk.gdp.a_log->shape(), 6.0f, mx::float32);
+            blk.gdp.dt_bias = mx::full(blk.gdp.dt_bias->shape(), 12.0f, mx::float32);
+            mx::eval({*blk.gdp.a_log, *blk.gdp.dt_bias});
+        }
+        if (blk.moe.expert_biases.has_value()) {
+            std::vector<float> b(static_cast<size_t>(holder_score.cfg.moe_num_experts));
+            for (size_t e = 0; e < b.size(); ++e) b[e] = (e % 2 == 0) ? 2.5f : -2.5f;
+            blk.moe.expert_biases = Array(b.data(), {static_cast<int>(b.size())}, mx::float32);
+            mx::eval(*blk.moe.expert_biases);
+        }
+    }
+
+    const std::vector<uint32_t> prompt = {7, 13, 29, 61, 127, 251, 509, 1021};
+    auto s_logit = NemoChonkSession::create(m_logit, 512);
+    auto s_score = NemoChonkSession::create(m_score, 512);
+    Array l_logit = forward_prefill(m_logit, s_logit, prompt);
+    Array l_score = forward_prefill(m_score, s_score, prompt);
+    require(all_finite(l_logit) && all_finite(l_score), "Flash-422B style logits must be finite");
+    require(max_abs_diff(l_logit, l_score) > 1e-4f,
+            "Logit vs Score router bias spaces must produce distinct outputs under asymmetric biases");
+    std::puts("PASS [flash_422b_config_compatibility]: 12-block trunk + Logit bias space + decay lower_bound=-20.0 verified");
+}
+
+void test_prefill_cohort_mixed_lengths() {
+    auto holder = make_synth_config();
+    auto model = build_synth_model(holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9701);
+
+    std::vector<uint32_t> p0(32), p1(19), p2(48);
+    for (size_t i = 0; i < p0.size(); ++i) p0[i] = static_cast<uint32_t>((i * 11u + 1u) % 2048u);
+    for (size_t i = 0; i < p1.size(); ++i) p1[i] = static_cast<uint32_t>((i * 17u + 3u) % 2048u);
+    for (size_t i = 0; i < p2.size(); ++i) p2[i] = static_cast<uint32_t>((i * 23u + 5u) % 2048u);
+
+    auto r0 = NemoChonkSession::create(model, 512);
+    auto r1 = NemoChonkSession::create(model, 512);
+    auto r2 = NemoChonkSession::create(model, 512);
+    (void)forward_prefill(model, r0, p0, false, false);
+    Array ref1 = forward_prefill(model, r1, p1, false, true);
+    Array ref2 = forward_prefill(model, r2, p2, false, true);
+
+    auto c0 = NemoChonkSession::create(model, 512);
+    auto c1 = NemoChonkSession::create(model, 512);
+    auto c2 = NemoChonkSession::create(model, 512);
+    std::array<PrefillLane, 3> lanes = {{
+        {&c0, p0, false},
+        {&c1, p1, true},
+        {&c2, p2, true},
+    }};
+    auto outs = forward_prefill_cohort(model, lanes);
+    require(outs.size() == 3 && !outs[0].has_value() && outs[1].has_value() && outs[2].has_value(),
+            "cohort logits_needed flags must be respected");
+    require_exact_bits(ref1, *outs[1], "cohort_lane1_prefill");
+    require_exact_bits(ref2, *outs[2], "cohort_lane2_prefill");
+
+    std::array<NemoChonkSession*, 1> a0{&r0};
+    std::array<NemoChonkSession*, 1> b0{&c0};
+    std::array<uint32_t, 1> tok{42u};
+    require_exact_bits(forward_decode_batch(model, a0, tok),
+                       forward_decode_batch(model, b0, tok), "cohort_lane0_post_decode");
+    std::puts("PASS [prefill_cohort_mixed_lengths]: 3 mixed lanes (32/19/48) 0-ULP vs single-lane prefill");
+}
+
+} // namespace
+
+int main() {
+    mx::set_default_device(mx::Device::gpu);
+    test_four_weight_formats_forward_finite();
+    test_packed_lm_head_and_streamed_embedding_bit_exact();
+    test_prefill_chunk_invariance();
+    test_batch_decode_w1_to_w4_zero_ulp();
+    test_session_transaction_nested_zero_bit_rollback_and_no_leak();
+    test_nan_poisoned_kv_and_indexer_tail_isolation();
+    test_flash_422b_config_compatibility();
+    test_prefill_cohort_mixed_lengths();
+    std::puts("ALL native_nemochonk_e2e TESTS PASSED");
+    return 0;
+}

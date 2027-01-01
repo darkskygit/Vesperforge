@@ -108,6 +108,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     "native_ernie55": [([], {})],
     "native_ernie55_dspark": [([], {})],
     "native_ernie55_prefill_attn": [([], {})],
+    "native_nemochonk_e2e": [([], {})],
     "native_dflash2": [([], {})],
     "native_dflash2_fast": [([], {})],
     "native_flash_dflash2": [([], {})],
@@ -182,7 +183,7 @@ def discover() -> list[Suite]:
         sources = [s for s in dict.fromkeys(sources) if s not in inlined]
         if "text.cpp" in inlined or "text.cpp" in sources:
             for dependency in ("deepseek41.cpp", "deepseek41_calib.cpp", "deepseek41_gptq.cpp", "bailing.cpp",
-                               "inkling2.cpp", "ernie55.cpp"):
+                               "inkling2.cpp", "ernie55.cpp", "nemochonk.cpp"):
                 if dependency not in sources and dependency not in inlined:
                     sources.append(dependency)
         suites.append(Suite(

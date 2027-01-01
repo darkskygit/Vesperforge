@@ -46,6 +46,7 @@ fn main() {
             "native/bailing.cpp",
             "native/inkling2.cpp",
             "native/ernie55.cpp",
+            "native/nemochonk.cpp",
             "native/vision.cpp",
             "native/mlx_ffi.cpp",
             "native/moss.cpp",

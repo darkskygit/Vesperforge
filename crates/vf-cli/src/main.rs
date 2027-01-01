@@ -983,6 +983,7 @@ pub(crate) fn unused_convert_warnings(
         || checkpoint.bailing
         || checkpoint.inkling2
         || checkpoint.ernie55
+        || checkpoint.nemochonk
         || checkpoint.deepseek41;
     if skips_quant_convert && convert.target != quant_convert::Target::Auto {
         warnings.push(format!(
@@ -992,7 +993,7 @@ pub(crate) fn unused_convert_warnings(
     }
     if quant_cache_from_cli
         && convert.cache.is_some()
-        && (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55)
+        && (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 || checkpoint.nemochonk)
     {
         warnings.push(
             "vesperforge: warning: --quant-cache applies only to Hugging Face FP8/GPTQ, DeepSeek, and GGUF checkpoints and is ignored for this model"
@@ -1341,7 +1342,7 @@ impl ResponseParser {
     fn push(&mut self, chat: &Chat, id: u32) -> CliResult<(Vec<SemanticEvent>, bool)> {
         match self {
             Self::Dialect(parser, detok, kind) => {
-                if matches!(kind, DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55) {
+                if matches!(kind, DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55 | DialectKind::Mistral5) {
                     let bytes = chat.tokenizer.raw_token_bytes(id).unwrap_or_default();
                     parser.push(id, &bytes);
                 } else {
@@ -1367,7 +1368,7 @@ impl ResponseParser {
             Self::Dialect(parser, detok, kind) => {
                 if !matches!(
                     kind,
-                    DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55
+                    DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55 | DialectKind::Mistral5
                 ) {
                     let tail = detok.finish(chat)?;
                     if !tail.is_empty() {
@@ -1512,6 +1513,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         .and_then(|c| c.config().ok())
         .or_else(|| {
             fs::read_to_string(model_path.join("config.json"))
+                .or_else(|_| fs::read_to_string(model_path.join("params.json")))
                 .ok()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         })
@@ -1589,6 +1591,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
 
     if (checkpoint.inkling2 || checkpoint.ernie55 || checkpoint.deepseek41) && options.mtp == MtpMode::Probe {
         return Err("DSpark does not support --mtp-probe".into());
+    }
+    if checkpoint.nemochonk && options.mtp == MtpMode::Probe {
+        return Err("NemoChonk does not support --mtp-probe".into());
     }
     let non_greedy = sampling.uses_sampled_readout(false);
     let use_external_draft = options.draft_model.is_some()
@@ -1712,6 +1717,13 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
                 &options.convert,
                 gguf_prompt_loads_mtp(policy.load),
             )?
+        } else if checkpoint.nemochonk {
+            vesperforge::text::TextModel::load_nemochonk_for_context(
+                &model_path,
+                1,
+                requested_context,
+                options.wired_gib.map(|gib| gib << 30),
+            )?
         } else if checkpoint.ernie55 {
             vesperforge::text::TextModel::load_ernie55_for_context(
                 &model_path, 1, !effective_no_mtp && matches!(policy.load, load_policy::ModelLoad::Mtp),
@@ -1746,6 +1758,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let mtp = if non_greedy
         || checkpoint.inkling2
         || checkpoint.ernie55
+        || checkpoint.nemochonk
         || checkpoint.deepseek41
         || (checkpoint.bailing && !matches!(policy.load, load_policy::ModelLoad::Mtp))
     {
@@ -1817,12 +1830,19 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         session.enable_dflash2()?;
     }
     let mut decoder = Decoder::new(mtp, loaded_dflash2.is_some(), sampling.clone());
-    let cache = options
-        .context_cache
-        .as_deref()
-        .map(|dir| open_context_cache(dir, options.quiet))
-        .transpose()?
-        .flatten();
+    let cache = if checkpoint.nemochonk {
+        if options.context_cache.is_some() && !options.quiet {
+            eprintln!("vesperforge: note: disk context snapshots are disabled for hybrid recurrent NemoChonk checkpoints");
+        }
+        None
+    } else {
+        options
+            .context_cache
+            .as_deref()
+            .map(|dir| open_context_cache(dir, options.quiet))
+            .transpose()?
+            .flatten()
+    };
     let weights = if multimodal.is_none() && cache.is_some() {
         Some(model.fingerprint_source_weights(options.convert.cache.as_deref())?)
     } else {

@@ -740,6 +740,167 @@ struct Weights {
         return nax_verify_ready;
     }
 
+    static void group_trellis_words(TrellisLinearEntry& entry) {
+        // Interleave packet planes in groups of four columns within each block.
+        constexpr int block_cols = 32;
+        constexpr int group_cols = 4;
+        constexpr int packet_words = 4;
+        const int word_count = static_cast<int>(entry.code);
+        const int planes = word_count / packet_words;
+        std::array<uint32_t, block_cols * static_cast<int>(TrellisCode::T6)> scratch;
+        const int cols = entry.k / 16;
+        assert(cols % group_cols == 0);
+        const size_t row_words = size_t(cols) * word_count;
+        auto* words = entry.words.data<uint32_t>();
+        for (size_t row = 0; row < entry.words.size(); row += row_words) {
+            for (int col = 0; col < cols; col += block_cols) {
+                const int width = std::min(block_cols, cols - col);
+                auto* block = words + row + size_t(col) * word_count;
+                for (int group = 0; group < width / group_cols; ++group) {
+                    for (int plane = 0; plane < planes; ++plane) {
+                        const auto* src = block + (plane * width + group * group_cols) * packet_words;
+                        auto* dst = scratch.data() + (group * planes + plane) * group_cols * packet_words;
+                        std::memcpy(dst, src, group_cols * packet_words * sizeof(uint32_t));
+                    }
+                }
+                std::memcpy(block, scratch.data(), size_t(width) * word_count * sizeof(uint32_t));
+            }
+        }
+        entry.grouped_words = true;
+    }
+
+    static TrellisLinearEntry make_trellis_entry(
+        std::string_view key,
+        const Array& tq_words,
+        const Array& tq_rscale,
+        const Array& tq_isign,
+        const Array& tq_osign,
+        int expected_rank,
+        int expected_experts,
+        int expected_out,
+        int expected_in,
+        int rot_block_in,
+        TrellisCode expected_code = TrellisCode::T3,
+        bool group_words = true) {
+        const auto invalid = [&](std::string_view reason) {
+            return std::runtime_error(
+                "invalid trellis tensor layout for " + std::string(key) + ": " + std::string(reason));
+        };
+        if (expected_rank != 2 && expected_rank != 3) {
+            throw invalid("expected rank must be 2 or 3");
+        }
+        const bool bank = expected_rank == 3;
+        const int experts = bank ? expected_experts : 1;
+        if (experts <= 0 || expected_out <= 0 || expected_out % 128 != 0 ||
+            expected_in <= 0 || expected_in % 16 != 0 ||
+            rot_block_in < 128 || rot_block_in > 8192 ||
+            (rot_block_in & (rot_block_in - 1)) != 0 ||
+            expected_in % rot_block_in != 0) {
+            throw invalid("invalid geometry or rotation block");
+        }
+        if (tq_words.dtype() != mx::uint32 ||
+            (tq_rscale.dtype() != mx::float32 && tq_rscale.dtype() != mx::bfloat16) ||
+            tq_isign.dtype() != mx::uint32 || tq_osign.dtype() != mx::uint32) {
+            throw invalid("unexpected tensor dtype");
+        }
+        const int words_per_tile = static_cast<int>(expected_code);
+        const int64_t expected_cols_words = (int64_t(expected_in) * words_per_tile) / 256;
+        const int64_t expected_words_per_mat = int64_t(expected_out) * expected_cols_words;
+        const int64_t expected_total_words = int64_t(experts) * expected_words_per_mat;
+        if (static_cast<int64_t>(tq_words.size()) != expected_total_words) {
+            throw invalid("tq_words element count mismatch");
+        }
+        if (bank) {
+            const bool ok_shape =
+                tq_words.shape() == mx::Shape{experts, expected_out, static_cast<int>(expected_cols_words)} ||
+                tq_words.shape() == mx::Shape{experts, expected_out / 16, expected_in / 16, words_per_tile} ||
+                tq_words.shape() == mx::Shape{experts, static_cast<int>(expected_words_per_mat)};
+            if (!ok_shape) {
+                throw invalid("tq_words 3D shape mismatch");
+            }
+        } else {
+            const bool ok_shape =
+                tq_words.shape() == mx::Shape{expected_out, static_cast<int>(expected_cols_words)} ||
+                tq_words.shape() == mx::Shape{expected_out / 16, expected_in / 16, words_per_tile} ||
+                tq_words.shape() == mx::Shape{static_cast<int>(expected_words_per_mat)};
+            if (!ok_shape) {
+                throw invalid("tq_words 2D shape mismatch");
+            }
+        }
+        const mx::Shape scale_shape = bank ? mx::Shape{experts, expected_out} : mx::Shape{expected_out};
+        if (tq_rscale.shape() != scale_shape) {
+            throw invalid("tq_rscale shape mismatch");
+        }
+        const int isign_words = expected_in / 32;
+        const int osign_words = expected_out / 32;
+        const bool shared_isign =
+            tq_isign.shape() == mx::Shape{isign_words} ||
+            tq_isign.shape() == mx::Shape{1, isign_words} ||
+            tq_isign.shape() == mx::Shape{expected_in / rot_block_in, rot_block_in / 32} ||
+            tq_isign.shape() == mx::Shape{1, expected_in / rot_block_in, rot_block_in / 32};
+        const bool per_expert_isign = bank && (
+            tq_isign.shape() == mx::Shape{experts, isign_words} ||
+            tq_isign.shape() == mx::Shape{experts, expected_in / rot_block_in, rot_block_in / 32});
+        if (!shared_isign && !per_expert_isign) {
+            throw invalid("tq_isign shape mismatch");
+        }
+        const bool ok_osign = bank
+            ? (tq_osign.shape() == mx::Shape{experts, osign_words} ||
+               tq_osign.shape() == mx::Shape{experts, expected_out / 128, 4})
+            : (tq_osign.shape() == mx::Shape{osign_words} ||
+               tq_osign.shape() == mx::Shape{expected_out / 128, 4});
+        if (!ok_osign) {
+            throw invalid("tq_osign shape mismatch");
+        }
+
+        const mx::Shape words_shape = bank
+            ? mx::Shape{experts, expected_out, static_cast<int>(expected_cols_words)}
+            : mx::Shape{expected_out, static_cast<int>(expected_cols_words)};
+        Array words_contig = mx::contiguous(mx::reshape(tq_words, words_shape));
+        mx::eval(words_contig);
+        Array words(words_contig.data<uint32_t>(), words_shape, mx::uint32);
+
+        Array scale = mx::contiguous(
+            tq_rscale.dtype() == mx::float32 ? tq_rscale : mx::astype(tq_rscale, mx::float32));
+        Array isign_flat = mx::contiguous(mx::reshape(
+            tq_isign,
+            per_expert_isign ? mx::Shape{experts, isign_words} : mx::Shape{isign_words}));
+        Array osign_flat = mx::contiguous(mx::reshape(
+            tq_osign,
+            bank ? mx::Shape{experts, osign_words} : mx::Shape{osign_words}));
+
+        const Array is_cpu = mx::reshape(
+            isign_flat,
+            per_expert_isign ? mx::Shape{experts, isign_words} : mx::Shape{isign_words},
+            mx::Device::cpu);
+        const Array os_cpu = mx::reshape(
+            osign_flat,
+            bank ? mx::Shape{experts, osign_words} : mx::Shape{osign_words},
+            mx::Device::cpu);
+        const Array inputs_cpu = (bank && !per_expert_isign)
+            ? mx::broadcast_to(is_cpu, {experts, isign_words}, mx::Device::cpu)
+            : is_cpu;
+        Array signs_concat = mx::concatenate({inputs_cpu, os_cpu}, -1, mx::Device::cpu);
+        mx::eval({words, scale, isign_flat, osign_flat, signs_concat});
+
+        TrellisLinearEntry entry{
+            expected_code,
+            expected_out,
+            expected_in,
+            rot_block_in,
+            std::move(words),
+            std::move(scale),
+            std::move(isign_flat),
+            std::move(osign_flat),
+            std::move(signs_concat),
+            false,
+        };
+        if (group_words && bank) {
+            group_trellis_words(entry);
+        }
+        return entry;
+    }
+
 private:
     void install_packed_head(const std::string& key, dsv41::packed_head::PackedHead packed, bool text_head) {
         namespace packing = dsv41::packed_head;
@@ -775,35 +936,6 @@ private:
             throw;
         }
         stored = entry.words;
-    }
-
-    static void group_trellis_words(TrellisLinearEntry& entry) {
-        // Interleave packet planes in groups of four columns within each block.
-        constexpr int block_cols = 32;
-        constexpr int group_cols = 4;
-        constexpr int packet_words = 4;
-        const int word_count = static_cast<int>(entry.code);
-        const int planes = word_count / packet_words;
-        std::array<uint32_t, block_cols * static_cast<int>(TrellisCode::T6)> scratch;
-        const int cols = entry.k / 16;
-        assert(cols % group_cols == 0);
-        const size_t row_words = size_t(cols) * word_count;
-        auto* words = entry.words.data<uint32_t>();
-        for (size_t row = 0; row < entry.words.size(); row += row_words) {
-            for (int col = 0; col < cols; col += block_cols) {
-                const int width = std::min(block_cols, cols - col);
-                auto* block = words + row + size_t(col) * word_count;
-                for (int group = 0; group < width / group_cols; ++group) {
-                    for (int plane = 0; plane < planes; ++plane) {
-                        const auto* src = block + (plane * width + group * group_cols) * packet_words;
-                        auto* dst = scratch.data() + (group * planes + plane) * group_cols * packet_words;
-                        std::memcpy(dst, src, group_cols * packet_words * sizeof(uint32_t));
-                    }
-                }
-                std::memcpy(block, scratch.data(), size_t(width) * word_count * sizeof(uint32_t));
-            }
-        }
-        entry.grouped_words = true;
     }
 
     TrellisLinearEntry validate_trellis(const std::string& prefix, TrellisCode code, bool bank) const {

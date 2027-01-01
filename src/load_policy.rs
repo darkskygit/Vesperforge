@@ -259,7 +259,7 @@ impl Checkpoint {
 
     /// Families that apply their own wired budget from context and lane geometry.
     pub fn manages_wired_budget(&self) -> bool {
-        self.bailing || self.inkling2 || self.ernie55
+        self.bailing || self.inkling2 || self.ernie55 || self.nemochonk
     }
 
     /// Load a family with its own wired budget for a single-session probe.
@@ -270,6 +270,8 @@ impl Checkpoint {
             TextModel::load_inkling2_for_context(path, 1, false, 0, Some(limit))
         } else if self.ernie55 {
             TextModel::load_ernie55_for_context(path, 1, false, 0, Some(limit))
+        } else if self.nemochonk {
+            TextModel::load_nemochonk_for_context(path, 1, 0, Some(limit))
         } else {
             Err(TextError::other("The checkpoint does not manage its own wired budget".into()))
         }
@@ -1221,6 +1223,39 @@ pub fn plan_nemochonk_wired(
         kv_cache_bytes,
         scratch_bytes,
     })
+}
+
+/// Plan resident vs disk-streamed embedding placement for a NemoChonk checkpoint.
+pub fn plan_nemochonk_embedding(
+    manifest: &crate::nemochonk_loader::NemoChonkManifest,
+    requested_context: usize,
+    streams: usize,
+    limits: [u64; 4],
+    explicit_wired_limit: Option<u64>,
+    force_stream_tables: bool,
+) -> Result<(u64, bool), TextError> {
+    if streams == 0 {
+        return Err(TextError::other("NemoChonk admission requires at least one stream".into()));
+    }
+    if requested_context > manifest.params.max_position_embeddings {
+        return Err(TextError::context_limit(format!(
+            "requested context {requested_context} exceeds NemoChonk limit {}",
+            manifest.params.max_position_embeddings
+        )));
+    }
+    let lane = nemochonk_lane_memory(&manifest.params);
+    let floor = manifest
+        .resident_weight_bytes()
+        .saturating_add(lane.batch_bytes(requested_context, streams))
+        .saturating_add(NEMOCHONK_RUNTIME_SCRATCH_BYTES);
+    embedding_wired_plan(
+        floor,
+        manifest.embed_table_bytes(),
+        limits,
+        explicit_wired_limit,
+        force_stream_tables,
+    )
+    .ok_or_else(|| TextError::wired_admission("NemoChonk checkpoint exceeds available unified memory".into()))
 }
 
 /// Apply the host-admitted DeepSeek wired pool before loading weights.

@@ -2,6 +2,7 @@
 #include "inkling2.hpp"
 #include "history_copy.hpp"
 #include "ernie55.hpp"
+#include "nemochonk.hpp"
 #include "deepseek41.hpp"
 #include "deepseek41_block.hpp"
 #include "deepseek41_calib.hpp"
@@ -211,6 +212,8 @@ struct Model {
     bool inkling2_finished = false;
     std::optional<ernie55::Ernie55Model> ernie55;
     bool ernie55_finished = false;
+    std::optional<nemochonk::NemoChonkModel> nemochonk;
+    bool nemochonk_finished = false;
     bailing::LatentKvMode bailing_kv_mode = bailing::LatentKvMode::bf16;
     bailing::SnapshotIdentity bailing_identity;
     ernie55::SnapshotIdentity ernie55_identity{};
@@ -295,7 +298,7 @@ struct Model {
     }
 
     bool has_qwen27_dflash2_nax_qmv() const {
-        const bool flash_family = !dense_27b && !glm && !inkling2 && !deepseek && !bailing && !ernie55;
+        const bool flash_family = !dense_27b && !glm && !inkling2 && !deepseek && !bailing && !ernie55 && !nemochonk;
         if ((!dense_27b && !flash_family) || !dflash2_model || dflash2_model->weights.fc.bits != 4 ||
             dflash2_model->config.block_size < 8 || !nax_verify_qmv::available()) return false;
         std::call_once(dflash2_affine_nax_once, [this] {
@@ -536,11 +539,13 @@ struct Session {
     std::optional<bailing::BailingSession> bailing;
     std::optional<inkling2::Inkling2Session> inkling2;
     std::optional<ernie55::Ernie55Session> ernie55;
+    std::optional<nemochonk::NemoChonkSession> nemochonk;
     // Committed trunk inputs that Inkling 2, ERNIE 5.5, Flash DFlash2 and Qwen27 DFlash2 decode
     // copy drafts from.
     std::optional<HistoryCopyDraft> history_copy;
     DsparkStats dspark_stats{};
     transaction::Stack<ernie55::Ernie55Mark> ernie55_savepoints;
+    transaction::Stack<nemochonk::NemoChonkMark> nemochonk_savepoints;
     transaction::Stack<std::optional<bailing::BailingSession>> bailing_savepoints;
     // Committed Bailing trunk inputs since trunk position `bailing_copy_base`. A single NextN
     // lane copies verification rows from it while it covers every input up to the trunk.
@@ -764,6 +769,9 @@ struct Session {
         if (deepseek) {
             deepseek->set_context_limit(new_limit);
         }
+        if (nemochonk) {
+            nemochonk->set_context_limit(*model.nemochonk, new_limit);
+        }
         context_len = new_limit;
         limit_snapshot_capacity = true;
     }
@@ -775,6 +783,17 @@ struct Session {
         savepoints.clear();
         bailing_savepoints.clear();
         ernie55_savepoints.clear();
+        nemochonk_savepoints.clear();
+        if (model.nemochonk) {
+            if (!model.nemochonk_finished) throw std::invalid_argument("NemoChonk weights are incomplete");
+            if (nemochonk) {
+                nemochonk->reset();
+                nemochonk->set_context_limit(*model.nemochonk, context_len);
+            } else {
+                nemochonk = nemochonk::NemoChonkSession::create(*model.nemochonk, context_len);
+            }
+            return;
+        }
         if (model.ernie55) {
             if (!model.ernie55_finished) throw std::invalid_argument("ERNIE 5.5 weights are incomplete");
             if (ernie55) ernie55->reset();
@@ -881,6 +900,7 @@ struct Session {
     }
 
     uint64_t savepoint(bool single_step) {
+        if (nemochonk) return nemochonk_savepoints.push(nemochonk->capture_mark());
         if (ernie55) return ernie55_savepoints.push(ernie55->capture_mark());
         if (inkling2) return inkling2->savepoint();
         if (bailing) return bailing_savepoints.push(*bailing);
@@ -892,6 +912,10 @@ struct Session {
 
     // A rollback moves the trunk off the head's timeline: the head stops drafting.
     void rollback(uint64_t id) {
+        if (nemochonk) {
+            nemochonk->restore_mark(nemochonk_savepoints.rollback_to(id));
+            return;
+        }
         if (ernie55) {
             ernie55->restore_mark(ernie55_savepoints.rollback_to(id));
             if (history_copy) history_copy->restart(ernie55->position());
@@ -958,6 +982,10 @@ struct Session {
     void restore_trunk(uint64_t id) { restore_trunk(savepoints.rollback_to(id)); }
 
     void commit(uint64_t id) {
+        if (nemochonk) {
+            nemochonk_savepoints.commit(id);
+            return;
+        }
         if (ernie55) {
             ernie55_savepoints.commit(id);
             return;
@@ -1858,6 +1886,38 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
     if (seed) *seed = read_scores(scores, logits);
 }
 
+void nemochonk_validate(const Session& state, std::span<const uint32_t> tokens,
+                        const int32_t* positions, size_t stride) {
+    const auto& model = *state.model.nemochonk;
+    const auto& session = *state.nemochonk;
+    const auto vocab = static_cast<uint32_t>(model.cfg.vocab_size);
+    const size_t position = static_cast<size_t>(session.position);
+    const size_t capacity = state.context_len > 0 ? static_cast<size_t>(state.context_len) : state.model.max_context;
+    if (tokens.empty() || position > capacity || tokens.size() > capacity - position) {
+        throw std::invalid_argument("invalid NemoChonk input length");
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] >= vocab || (positions && positions[i * stride] != static_cast<int32_t>(position + i))) {
+            throw std::invalid_argument("invalid NemoChonk token or position");
+        }
+    }
+}
+
+void nemochonk_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
+                       std::span<float> logits, uint32_t* seed, bool decoding) {
+    nemochonk_validate(state, ids, positions, 3);
+    const auto plan = precision::current().effective();
+    if (plan != precision::exact || (decoding && ids.size() != 1)) {
+        throw std::invalid_argument("invalid NemoChonk decode length or precision plan");
+    }
+    const auto& model = *state.model.nemochonk;
+    std::array<nemochonk::NemoChonkSession*, 1> sessions{&*state.nemochonk};
+    const auto scores = decoding
+        ? nemochonk::forward_decode_batch(model, sessions, ids)
+        : nemochonk::forward_prefill(model, *state.nemochonk, ids, false, seed != nullptr);
+    if (seed) *seed = read_scores(scores, logits);
+}
+
 void ernie55_validate(const Session& state, std::span<const uint32_t> tokens,
                       const int32_t* positions, size_t stride) {
     const auto& session = *state.ernie55;
@@ -2020,6 +2080,11 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
     const auto& model = session.model;
     if (model.inkling2) {
         inkling2_forward(session, tokens, position_ids, vision, logits, token_id, decoding);
+        return;
+    }
+    if (model.nemochonk) {
+        if (!vision.empty()) throw std::invalid_argument("NemoChonk sessions require text tokens");
+        nemochonk_forward(session, tokens, position_ids, logits, token_id, decoding);
         return;
     }
     if (model.ernie55) {
@@ -3170,6 +3235,33 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
         return;
     }
+    if (model.nemochonk) {
+        const auto plan = precision::current().effective();
+        if (plan != precision::exact || segments.size() > 4) {
+            throw std::invalid_argument("invalid NemoChonk prefill plan or width");
+        }
+        std::vector<nemochonk::PrefillLane> lanes;
+        lanes.reserve(segments.size());
+        for (const auto& segment : segments) {
+            auto* state = static_cast<Session*>(segment.session);
+            if (!state || &state->model != &model || !state->nemochonk ||
+                std::any_of(lanes.begin(), lanes.end(),
+                    [&](const auto& lane) { return lane.session == &*state->nemochonk; })) {
+                throw std::invalid_argument("invalid NemoChonk prefill lane");
+            }
+            const std::span<const uint32_t> ids{segment.tokens, segment.rows};
+            nemochonk_validate(*state, ids, segment.positions, 3);
+            const bool want_readout = (segment.flags & vf_cohort_emit_seed) != 0;
+            lanes.push_back({&*state->nemochonk, ids, want_readout});
+        }
+        const auto results = nemochonk::forward_prefill_cohort(*model.nemochonk, lanes);
+        for (size_t i = 0; i < seeds.size() && i < results.size(); ++i) {
+            if ((segments[i].flags & vf_cohort_emit_seed) && results[i].has_value()) {
+                seeds[i] = read_scores(*results[i], {});
+            }
+        }
+        return;
+    }
     if (model.ernie55) {
         const auto plan = precision::current().effective();
         if ((plan & ~precision::c_ernie55_prefill) != precision::exact || segments.size() > 4) {
@@ -3450,6 +3542,32 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     }
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.inkling2->config.unpadded_vocab_size, "Inkling 2", sample);
+}
+
+void decode_nemochonk_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
+                            std::span<float> margins, const Model& model,
+                            const BatchSampling* sample = nullptr) {
+    const auto plan = precision::current().effective();
+    if (plan != precision::exact || lanes.empty() || lanes.size() > 4 || !next.data()) {
+        throw std::invalid_argument("invalid NemoChonk decode plan or width");
+    }
+    std::vector<nemochonk::NemoChonkSession*> sessions;
+    sessions.reserve(lanes.size());
+    std::array<uint32_t, 4> tokens{};
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        auto* state = lane.session;
+        if (!state || &state->model != &model || !state->nemochonk ||
+            std::find(sessions.begin(), sessions.end(), &*state->nemochonk) != sessions.end()) {
+            throw std::invalid_argument("invalid NemoChonk decode lane");
+        }
+        nemochonk_validate(*state, {&lane.token, 1}, &lane.position, 1);
+        sessions.push_back(&*state->nemochonk);
+        tokens[i] = lane.token;
+    }
+    auto scores = nemochonk::forward_decode_batch(*model.nemochonk, sessions, {tokens.data(), lanes.size()});
+    read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
+                      model.nemochonk->cfg.vocab_size, "NemoChonk", sample);
 }
 
 void decode_ernie55_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
@@ -5469,7 +5587,7 @@ std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
     }
     const auto& model = sessions.front()->model;
     if (model.dense_27b || model.glm || model.inkling2 || model.deepseek ||
-        model.bailing || model.ernie55 || mx::default_device() != mx::Device::gpu) {
+        model.bailing || model.ernie55 || model.nemochonk || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("Flash trunk verification requires Flash-Next or Qwen4 on GPU");
     }
     const auto& w = model.weights;
@@ -5825,7 +5943,7 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
     }
     const auto& model = lanes.front().session->model;
     if (model.dense_27b || model.glm || model.inkling2 || model.deepseek ||
-        model.bailing || model.ernie55 || !model.dflash2_model ||
+        model.bailing || model.ernie55 || model.nemochonk || !model.dflash2_model ||
         mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("Flash DFlash2 verification requires Flash-Next or Qwen4 on GPU");
     }
@@ -8933,6 +9051,8 @@ bool vf_text_set_stream_embedding(void* handle, const char* prefix,
         install(*m.inkling2);
     } else if (m.ernie55) {
         install(*m.ernie55);
+    } else if (m.nemochonk) {
+        return m.nemochonk->install_embedding(std::move(src), active);
     } else if (m.bailing) {
         return m.bailing->install_embedding(std::move(src), active);
     } else {
@@ -8980,6 +9100,9 @@ uint64_t vf_text_resident_table_bytes(const void* handle) noexcept {
     if (model.ernie55) {
         const auto& m = *model.ernie55;
         return m.streamed_embed_standby && m.embed_tokens.ndim() == 2 ? m.embed_tokens.nbytes() : 0;
+    }
+    if (model.nemochonk) {
+        return model.nemochonk->resident_embed_bytes();
     }
     const auto& weights = model.deepseek ? model.deepseek->weights : model.weights;
     const auto& tensors = weights.tensors;
@@ -9049,6 +9172,7 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
 
         auto& tensors = weights.tensors;
         uint64_t freed = model.ernie55 ? model.ernie55->evict_embedding() : 0;
+        if (model.nemochonk) freed += model.nemochonk->evict_embedding();
         if (model.bailing) freed += model.bailing->evict_embedding();
         if (model.inkling2 && model.inkling2->streamed_embed_standby && model.inkling2->embed.ndim() == 2) {
             auto& m = *model.inkling2;
@@ -9168,6 +9292,92 @@ extern "C" int vf_ernie55_finish(void* handle, char* error, size_t capacity) noe
         model.ernie55->finish_weights();
         model.ernie55_identity = vf::ernie55::compute_identity(*model.ernie55);
         model.ernie55_finished = true;
+    });
+}
+
+static vf::Model& nemochonk_loading_model(void* handle) {
+    if (!handle) throw std::invalid_argument("missing NemoChonk model");
+    auto& model = *static_cast<vf::Model*>(handle);
+    if (!model.nemochonk || model.nemochonk_finished) {
+        throw std::invalid_argument("NemoChonk model cannot accept more weights");
+    }
+    return model;
+}
+
+extern "C" int vf_nemochonk_model_new(const vf::nemochonk::NativeConfig* config, void** output,
+                                      char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!config || !output) throw std::invalid_argument("invalid NemoChonk configuration");
+        vf::set_default_device(vf::mx::Device::gpu);
+        auto model = std::make_unique<vf::Model>(false, false);
+        model->max_context = static_cast<size_t>(config->max_position_embeddings);
+        model->nemochonk.emplace(*config);
+        *output = model.release();
+    });
+}
+
+extern "C" int vf_nemochonk_load_packed_lm_head(void* handle, int fd, uint64_t byte_offset,
+                                                bool* packed, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!packed) throw std::invalid_argument("missing NemoChonk packed head result");
+        *packed = nemochonk_loading_model(handle).nemochonk->try_load_packed_lm_head(fd, byte_offset);
+    });
+}
+
+extern "C" int vf_nemochonk_load_tensor(void* handle, const char* name,
+                                        const vf::nemochonk::TensorView* tensor,
+                                        char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!name || !tensor) throw std::invalid_argument("invalid NemoChonk tensor");
+        nemochonk_loading_model(handle).nemochonk->load_tensor(name, *tensor);
+    });
+}
+
+extern "C" int vf_nemochonk_load_mxfp8_linear(void* handle, const char* weight_name,
+                                              const vf::nemochonk::TensorView* packed_u32,
+                                              const vf::nemochonk::TensorView* scales_u8,
+                                              char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!weight_name || !packed_u32 || !scales_u8) {
+            throw std::invalid_argument("invalid NemoChonk MXFP8 linear arguments");
+        }
+        nemochonk_loading_model(handle).nemochonk->load_mxfp8_linear(weight_name, *packed_u32, *scales_u8);
+    });
+}
+
+extern "C" int vf_nemochonk_load_affine_linear(void* handle, const char* weight_name,
+                                               const vf::nemochonk::TensorView* packed_u32,
+                                               const vf::nemochonk::TensorView* scales_bf16,
+                                               const vf::nemochonk::TensorView* biases_bf16,
+                                               int bits, int group_size,
+                                               char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!weight_name || !packed_u32 || !scales_bf16 || !biases_bf16) {
+            throw std::invalid_argument("invalid NemoChonk affine linear arguments");
+        }
+        nemochonk_loading_model(handle).nemochonk->load_affine_linear(
+            weight_name, *packed_u32, *scales_bf16, *biases_bf16, bits, group_size);
+    });
+}
+
+extern "C" int vf_nemochonk_alloc_mxfp4_expert_bank(void* handle, int sublayer, int matrix_idx,
+                                                    uint32_t** out_words, uint8_t** out_scales,
+                                                    size_t* word_count, size_t* scale_bytes,
+                                                    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!out_words || !out_scales || !word_count || !scale_bytes) {
+            throw std::invalid_argument("invalid NemoChonk MXFP4 expert bank arguments");
+        }
+        *out_words = nemochonk_loading_model(handle).nemochonk->allocate_mxfp4_expert_bank(
+            sublayer, matrix_idx, out_scales, word_count, scale_bytes);
+    });
+}
+
+extern "C" int vf_nemochonk_finish(void* handle, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& model = nemochonk_loading_model(handle);
+        model.nemochonk->finish();
+        model.nemochonk_finished = true;
     });
 }
 
@@ -10062,6 +10272,7 @@ extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
     const auto& model = *static_cast<const vf::Model*>(handle);
     if (model.inkling2) return model.inkling2->weight_bytes();
     if (model.ernie55) return model.ernie55->weight_bytes();
+    if (model.nemochonk) return model.nemochonk->weight_bytes();
     if (model.bailing) return model.bailing->weight_bytes();
     if (model.deepseek) {
         return model.deepseek->weight_bytes();
@@ -10098,7 +10309,7 @@ bool vf_text_visit_weight_layout(
     if (!handle || !visit) return false;
     try {
         const auto& model = *static_cast<const vf::Model*>(handle);
-        if (model.inkling2 || model.ernie55 || model.bailing) return false;
+        if (model.inkling2 || model.ernie55 || model.bailing || model.nemochonk) return false;
         const auto& weights = model.deepseek ? model.deepseek->weights : model.weights;
         if (const auto& head = weights.packed_head) {
             const auto name = weights.packed_head_key + ".weight";
@@ -10855,6 +11066,8 @@ static void decode_text_lanes(std::span<const vf::DecodeLane> lanes, std::span<u
         vf::decode_inkling2_lanes(lanes, next, margins, *model, sample);
     } else if (model && model->ernie55) {
         vf::decode_ernie55_lanes(lanes, next, margins, *model, sample);
+    } else if (model && model->nemochonk) {
+        vf::decode_nemochonk_lanes(lanes, next, margins, *model, sample);
     } else if (model && model->bailing) {
         vf::decode_bailing_lanes(lanes, next, margins, *model, sample);
     } else if (model && model->deepseek) {
@@ -10893,7 +11106,7 @@ extern "C" int vf_text_decode_sampled_batch(const vf::DecodeLane* lanes, size_t 
         const vf::BatchSampling sample{params, masks, mask_words, seen, seen_words, ok};
         if (model->glm) {
             vf::decode_glm_lanes({lanes, count}, {next, count}, {}, schedule, async_interval, true, &sample);
-        } else if (model->dense_27b || model->deepseek || model->bailing || model->inkling2 || model->ernie55) {
+        } else if (model->dense_27b || model->deepseek || model->bailing || model->inkling2 || model->ernie55 || model->nemochonk) {
             decode_text_lanes({lanes, count}, {next, count}, {}, model, &sample);
         } else {
             vf::decode_lanes({lanes, count}, {next, count}, {}, true, &sample);
@@ -12950,7 +13163,7 @@ extern "C" int vf_text_model_load_dflash2(
         if (model.dflash2_model) {
             throw std::logic_error("external DFlash2 draft is already loaded");
         }
-        if (model.glm || model.deepseek || model.bailing || model.ernie55) {
+        if (model.glm || model.deepseek || model.bailing || model.ernie55 || model.nemochonk) {
             throw std::invalid_argument(
                 "external DFlash2 drafting supports only Qwen4, Flash-Next, Qwen3.8-27B, and Inkling-2");
         }
@@ -13161,7 +13374,7 @@ extern "C" int vf_text_session_qwen27_dflash2_dual_block(
             return;
         }
         const bool flash_family = !model.dense_27b && !model.glm && !model.inkling2 &&
-            !model.deepseek && !model.bailing && !model.ernie55;
+            !model.deepseek && !model.bailing && !model.ernie55 && !model.nemochonk;
         if (flash_family && session.flash_dflash2 && model.dflash2_model &&
             vf::mx::default_device() == vf::mx::Device::gpu) {
             if (candidate_plan != vf::precision::exact && candidate_plan != vf::precision::c_verify_nax_qmv) {
@@ -13232,7 +13445,7 @@ extern "C" int vf_text_session_dflash2_enable(void* handle, char* error, size_t 
         if (!model.dflash2_model) {
             throw std::invalid_argument("model was loaded without external DFlash2 draft");
         }
-        if (model.glm || session.deepseek || session.bailing || session.ernie55) {
+        if (model.glm || session.deepseek || session.bailing || session.ernie55 || session.nemochonk) {
             throw std::invalid_argument("external DFlash2 drafting does not support this model family");
         }
         if (model.inkling2) {
@@ -13315,7 +13528,7 @@ extern "C" int vf_text_session_dflash2_verify_step_constrained(
         auto& session = *static_cast<vf::Session*>(handle);
         const bool flash_family = !session.model.dense_27b && !session.model.glm &&
             !session.model.inkling2 && !session.model.deepseek &&
-            !session.model.bailing && !session.model.ernie55;
+            !session.model.bailing && !session.model.ernie55 && !session.model.nemochonk;
         const bool greedy_nax = (plan & ~vf::dflash2_nax_verify) == 0 && !(sample->temperature > 0.0f);
         const bool flash_greedy_qmv = flash_family && plan == vf::precision::c_verify_nax_qmv &&
             !(sample->temperature > 0.0f) && !has_grammar;
@@ -13420,7 +13633,7 @@ extern "C" int vf_text_dflash2_verify_flash_batch(
         }
         const auto* model = &lanes[0].session->model;
         const bool flash_family = !model->dense_27b && !model->glm && !model->inkling2 &&
-            !model->deepseek && !model->bailing && !model->ernie55;
+            !model->deepseek && !model->bailing && !model->ernie55 && !model->nemochonk;
         const bool all_greedy = std::all_of(lanes, lanes + count, [](const vf::DFlash2BatchLane& lane) {
             return !(lane.sample.temperature > 0.0f);
         });
@@ -13614,6 +13827,8 @@ extern "C" int vf_text_session_snapshot_export(
                 length, {ends, count}, anchor, write);
         } else if (session.ernie55) {
             vf::snapshot::export_ernie55(*session.ernie55, session.model.ernie55_identity, length, {ends, count}, anchor, write);
+        } else if (session.nemochonk) {
+            throw std::invalid_argument("NemoChonk disk KV snapshots are not supported");
         } else {
             vf::snapshot::export_session(session, static_cast<int64_t>(length), {ends, count}, anchor, write);
         }
@@ -13692,6 +13907,8 @@ extern "C" int vf_text_session_snapshot_begin(
             importer->ernie55 = std::make_unique<vf::ernie55::SnapshotImporter>(
                 *session.ernie55, std::span<const uint8_t>{anchor, anchor_size},
                 session.model.ernie55_identity, static_cast<int>(length));
+        } else if (session.nemochonk) {
+            throw std::invalid_argument("NemoChonk disk KV snapshots are not supported");
         } else {
             session.reset();
             const int limit = session.limit_snapshot_capacity ? session.context_len : 0;
@@ -13858,7 +14075,7 @@ extern "C" int vf_text_session_enable_qsa_paging(
         if (session.active_snapshot_importer || session.savepoints.depth() > 0) {
             throw std::invalid_argument("cannot enable QSA paging on an active session");
         }
-        if (session.deepseek || session.bailing || session.inkling2 || session.ernie55) {
+        if (session.deepseek || session.bailing || session.inkling2 || session.ernie55 || session.nemochonk) {
             throw std::invalid_argument("model does not support QSA paging");
         }
         auto layers = vf::snapshot::cold_layers(session);

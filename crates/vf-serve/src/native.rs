@@ -819,6 +819,7 @@ fn select_lane_plan(
             kind,
             vesperforge::precision::ModelKind::Inkling2
                 | vesperforge::precision::ModelKind::Ernie55
+                | vesperforge::precision::ModelKind::NemoChonk
         )
         && text_engine::session_mtp(kind, mtp_loaded, plan, greedy);
     Ok((plan, mtp, false))
@@ -1054,9 +1055,18 @@ impl NativeText {
                 unavailable()
             })?,
             None => std::fs::read(checkpoint.join("config.json"))
+                .or_else(|_| std::fs::read(checkpoint.join("params.json")))
                 .ok()
                 .and_then(|data| serde_json::from_slice(&data).ok())
                 .ok_or_else(unavailable)?,
+        };
+        let nemochonk = if gguf.is_none() && Checkpoint::probe(&checkpoint).nemochonk {
+            Some(
+                vesperforge::nemochonk_loader::NemoChonkManifest::inspect(&checkpoint)
+                    .map_err(|err| Fault::new("invalid_config", &err.to_string()))?,
+            )
+        } else {
+            None
         };
         let ernie55 = if vesperforge::ernie55_loader::Ernie55Config::recognizes(&raw) {
             Some(vesperforge::ernie55_loader::Ernie55Manifest::inspect(&checkpoint)
@@ -1070,7 +1080,9 @@ impl NativeText {
         } else {
             None
         };
-        let (max_position_embeddings, vocab_size) = if let Some(manifest) = &ernie55 {
+        let (max_position_embeddings, vocab_size) = if let Some(manifest) = &nemochonk {
+            (manifest.params.max_position_embeddings as u64, manifest.params.vocab_size)
+        } else if let Some(manifest) = &ernie55 {
             (manifest.config.max_position_embeddings as u64, manifest.config.vocab_size)
         } else if let Some(manifest) = &inkling2 {
             (manifest.config.text_config.model_max_length as u64, manifest.config.text_config.unpadded_vocab_size)
@@ -1096,6 +1108,7 @@ impl NativeText {
             .flatten()
             .find_map(DialectKind::from_model_type)
             .or_else(|| DialectKind::detect(raw["text_config"]["model_type"].as_str(), chat.template_source()))
+            .or_else(|| chat.dialect_kind())
             .and_then(|kind| {
                 let ids = ControlIds::resolve(
                     kind,
@@ -1112,6 +1125,9 @@ impl NativeText {
             &EnvKnobs::from_env(),
             vesperforge::text::host_memory_bytes().unwrap_or(0),
         );
+        if nemochonk.is_some() && dialect.as_ref().is_none_or(|dialect| dialect.kind != DialectKind::Mistral5) {
+            return Err(Fault::new("invalid_config", "NemoChonk tokenizer lacks its chat control tokens"));
+        }
         if ernie55.is_some() && dialect.as_ref().is_none_or(|dialect| dialect.kind != DialectKind::Ernie55) {
             return Err(Fault::new("invalid_config", "ERNIE 5.5 tokenizer lacks its chat control tokens"));
         }
@@ -1236,7 +1252,9 @@ impl NativeText {
         let checkpoint_bytes = if let Some(budget) = inkling2_budget {
             budget.resident_bytes + if budget.streamed_embedding { inkling2.as_ref().unwrap().embed_table_bytes() } else { 0 }
         } else {
-            (if ernie55.is_some() {
+            (if let Some(manifest) = &nemochonk {
+                manifest.resident_weight_bytes()
+            } else if ernie55.is_some() {
                 load_policy::ernie55_weight_bytes(ernie55_mtp)
             } else if let Some(manifest) = &bailing {
                 manifest.resident_bytes()
@@ -1291,6 +1309,7 @@ impl NativeText {
         }
         let specialized_embed = deepseek.as_ref().map(|m| m.embed_table_bytes())
             .or_else(|| inkling2.as_ref().map(|m| m.embed_table_bytes()))
+            .or_else(|| nemochonk.as_ref().map(|m| m.embed_table_bytes()))
             .or_else(|| ernie55.as_ref().map(|_| load_policy::ERNIE55_EMBED_BYTES))
             .or_else(|| bailing.as_ref().map(|m| m.embed_table_bytes()));
         let streamable_table_bytes = if direct_conversion {
@@ -1316,7 +1335,9 @@ impl NativeText {
                 &manifest.config, manifest.has_mtp_weights(), load_policy::bailing_kv_q8(),
             ),
         );
-        let (lane_base_bytes, lane_bytes_per_token) = if ernie55.is_some() {
+        let (lane_base_bytes, lane_bytes_per_token) = if let Some(manifest) = &nemochonk {
+            (manifest.params.recurrent_state_bytes_per_lane(), manifest.params.kv_bytes_per_token())
+        } else if ernie55.is_some() {
             load_policy::ernie55_lane_memory(ernie55_mtp)
         } else if let Some((manifest, budget)) = inkling2.as_ref().zip(inkling2_budget) {
             load_policy::inkling2_lane_memory_with_external_draft(
@@ -1331,6 +1352,7 @@ impl NativeText {
         let lane_growth_peak_per_token = if config.lane_bytes_per_token.is_some()
             || deepseek41_lane_memory.is_some()
             || bailing.is_some()
+            || nemochonk.is_some()
             || ernie55.is_some()
             || inkling2.is_some()
         {
@@ -1343,6 +1365,7 @@ impl NativeText {
             && config.lane_bytes_per_token.is_none()
             && deepseek41_lane_memory.is_none()
             && bailing.is_none()
+            && nemochonk.is_none()
             && ernie55.is_none()
             && inkling2.is_none()
         {
@@ -1385,7 +1408,7 @@ impl NativeText {
         let mut startup_streamed_tables = startup_weights < checkpoint_bytes;
         if let Some(budget) = inkling2_budget {
             startup_streamed_tables = budget.streamed_embedding;
-        } else if deepseek.is_some() || ernie55.is_some() {
+        } else if deepseek.is_some() || ernie55.is_some() || nemochonk.is_some() {
             let plan = limits.map(|limits| {
                 if let Some(manifest) = &deepseek {
                     let peak = checkpoint_bytes.saturating_add(engram_cache)
@@ -1402,6 +1425,9 @@ impl NativeText {
                         return Err(Fault::new("invalid_config", "DeepSeek checkpoint exceeds the memory policy cap"));
                     }
                     plan.map_err(|err| Fault::new("invalid_config", &err.to_string()))
+                } else if let Some(manifest) = &nemochonk {
+                    load_policy::plan_nemochonk_embedding(manifest, 0, streams, limits, effective_cap, false)
+                        .map_err(|err| Fault::new("invalid_config", &err.to_string()))
                 } else {
                     load_policy::plan_ernie55_embedding(ernie55_mtp, 0, streams, limits, effective_cap, false)
                         .map_err(|err| Fault::new("invalid_config", &err.to_string()))
@@ -1647,7 +1673,22 @@ impl NativeText {
         let mut inkling2_live_mtp = self.inkling2_mtp;
         let mut force_stream_tables = self.startup_streamed_tables;
         let device_metal_cap = wired_limit.into_iter().chain(self.metal_cap_bytes).min();
-        let planned_wired = if checkpoint.ernie55 {
+        let planned_wired = if checkpoint.nemochonk {
+            let limits = pre_load_limits.ok_or_else(unavailable)?;
+            let manifest = vesperforge::nemochonk_loader::NemoChonkManifest::inspect(&self.checkpoint)
+                .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            let (wired, streamed) = load_policy::plan_nemochonk_embedding(
+                &manifest,
+                0,
+                streams,
+                limits,
+                self.draft_head_cap_bytes(wired_limit),
+                force_stream_tables,
+            )
+            .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            force_stream_tables = streamed;
+            Some(wired)
+        } else if checkpoint.ernie55 {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
             let with_dspark = matches!(policy.load, load_policy::ModelLoad::Mtp)
                 && load_policy::ernie55_mtp_enabled();
@@ -1745,7 +1786,14 @@ impl NativeText {
         let mut load = policy.load;
         let mut model = loop {
             let with_mtp = matches!(load, load_policy::ModelLoad::Mtp);
-            let mut loading = if checkpoint.ernie55 {
+            let mut loading = if checkpoint.nemochonk {
+                TextModel::load_nemochonk_admitted_steps(
+                    &self.checkpoint,
+                    streams,
+                    planned_wired,
+                    force_stream_tables,
+                )
+            } else if checkpoint.ernie55 {
                 TextModel::load_ernie55_admitted_steps(
                     &self.checkpoint,
                     streams,
@@ -1821,6 +1869,7 @@ impl NativeText {
                     || checkpoint.bailing
                     || checkpoint.inkling2
                     || checkpoint.ernie55
+                    || checkpoint.nemochonk
                 {
                     None
                 } else {
@@ -1854,6 +1903,7 @@ impl NativeText {
         let actual_wired = if loaded_tier != policy.load
             && wired_limit.is_none()
             && !checkpoint.ernie55
+            && !checkpoint.nemochonk
             && !checkpoint.inkling2
             && !checkpoint.bailing
             && !deepseek41
@@ -1895,6 +1945,13 @@ impl NativeText {
         {
             drop(model);
             return Err(Fault::new("invalid_config", "ERNIE 5.5 checkpoint changed during startup"));
+        }
+        if checkpoint.nemochonk && (resident > self.checkpoint_bytes
+            || model.max_context() as u64 != self.model.max_position_embeddings
+            || model.vocab_size() != self.vocab_size)
+        {
+            drop(model);
+            return Err(Fault::new("invalid_config", "NemoChonk checkpoint changed during startup"));
         }
         if checkpoint.inkling2 && (resident > self.checkpoint_bytes
             || model.max_context() as u64 != self.model.max_position_embeddings
@@ -8939,6 +8996,248 @@ fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
     ).unwrap();
     assert!(prompt.starts_in_reasoning);
     assert_eq!(prompt.reasoning_prefix, [vesperforge::ernie55_chat::Control::ThinkOpen as u32]);
+}
+
+#[cfg(test)]
+#[test]
+fn native_nemochonk_selects_checkpoint_budget_and_mistral5_chat() {
+    const GIB: u64 = 1 << 30;
+    const PATTERN: &str = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    let dir = std::env::temp_dir().join(format!(
+        "vf_serve_nemochonk_preflight_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let sharing = PATTERN
+        .chars()
+        .map(|c| if c == '*' { "full" } else { "off" })
+        .collect::<Vec<_>>()
+        .join(",");
+    let params = json!({
+        "dim": 3072,
+        "n_layers": 72,
+        "head_dim": 128,
+        "hidden_dim": 12288,
+        "n_heads": 32,
+        "n_kv_heads": 2,
+        "rope_theta": 10000.0,
+        "norm_eps": 1e-5,
+        "vocab_size": 262144,
+        "tied_embeddings": false,
+        "max_position_embeddings": 1048576,
+        "nope": "true",
+        "hybrid_layer_pattern": PATTERN,
+        "layer_naming_convention": "v2",
+        "ffn_type": "clamped_relu_squared",
+        "squared_relu_tanh_clamp_scale": 10.0,
+        "unemb_logits_in_fp32": true,
+        "dsa": {
+            "topk": 2048,
+            "n_heads": 4,
+            "head_dim": 128,
+            "rope_head_dim": 64,
+            "match_nope": true,
+            "ssmax_scaling": true,
+            "norm_eps": 1e-5,
+            "sharing": sharing,
+            "fp8_indexer": true,
+            "fp8_kv_cache": true
+        },
+        "gdp": {
+            "n_qk_heads": 24,
+            "n_v_heads": 24,
+            "qk_head_dim": 128,
+            "v_head_dim": 64,
+            "conv_kernel_size": 4,
+            "output_gate": "sigmoid",
+            "decay": {"activation": "softplus", "lower_bound": null},
+            "num_householder": 3
+        },
+        "moe": {
+            "num_experts": 16,
+            "num_experts_per_tok": 4,
+            "num_expert_groups": 1,
+            "num_expert_groups_per_tok": 1,
+            "routed_scale": 2.5,
+            "expert_hidden_dim": 2048,
+            "num_shared_experts": 1,
+            "expert_latent_dim": 768,
+            "expert_latent_rms_norm": true,
+            "shortcut_moe_pos1": true,
+            "experts_fake_quant": "mxfp4",
+            "renorm_strategy": "after_bias",
+            "use_load_balancing_bias": true,
+            "router_bias_space": "score"
+        },
+        "residual": {
+            "wide_residual": {
+                "num_residuals": 3,
+                "wide_embedding": true,
+                "write_init_scale": 0.1,
+                "retention": {"init": 0.9, "max_forget": 0.999}
+            }
+        }
+    });
+    std::fs::write(dir.join("params.json"), serde_json::to_vec(&params).unwrap()).unwrap();
+
+    let special_tokens = vec![
+        json!({"rank": 0, "token_str": "<unk>", "is_control": true}),
+        json!({"rank": 1, "token_str": "<s>", "is_control": true}),
+        json!({"rank": 2, "token_str": "</s>", "is_control": true}),
+        json!({"rank": 3, "token_str": "[INST]", "is_control": true}),
+        json!({"rank": 4, "token_str": "[/INST]", "is_control": true}),
+        json!({"rank": 5, "token_str": "[AVAILABLE_TOOLS]", "is_control": true}),
+        json!({"rank": 6, "token_str": "[/AVAILABLE_TOOLS]", "is_control": true}),
+        json!({"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": true}),
+        json!({"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": true}),
+        json!({"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true}),
+        json!({"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true}),
+        json!({"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true}),
+        json!({"rank": 19, "token_str": "[TOOL_CONTENT]", "is_control": true}),
+        json!({"rank": 32, "token_str": "[ARGS]", "is_control": true}),
+        json!({"rank": 33, "token_str": "[CALL_ID]", "is_control": true}),
+        json!({"rank": 34, "token_str": "[THINK]", "is_control": false}),
+        json!({"rank": 35, "token_str": "[/THINK]", "is_control": false}),
+        json!({"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true}),
+        json!({"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true}),
+    ];
+    let b64_byte = |b: u8| -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(4);
+        out.push(TABLE[(b >> 2) as usize] as char);
+        out.push(TABLE[((b & 0x03) << 4) as usize] as char);
+        out.push('=');
+        out.push('=');
+        out
+    };
+    let vocab: Vec<Value> = (0u8..=255)
+        .map(|b| json!({"rank": b as u32, "token_bytes": b64_byte(b)}))
+        .collect();
+    let tekken = json!({
+        "config": {"version": "v15", "default_vocab_size": 262144, "default_num_special_tokens": 1000},
+        "special_tokens": special_tokens,
+        "vocab": vocab
+    });
+    std::fs::write(dir.join("tekken.json"), serde_json::to_vec(&tekken).unwrap()).unwrap();
+
+    // Build a sparse SafeTensors file representing an oQ3e g=128 Nano-95B footprint (~44.04 GiB total, 1.50 GiB embed).
+    use vesperforge::nemochonk_loader::{
+        DENSE_FFN_SUBLAYER_SUFFIXES, DSA_SUBLAYER_SUFFIXES, FoldedBlock, GDP_SUBLAYER_SUFFIXES,
+        MOE_CORE_SUFFIXES, NemoChonkParams, REQUIRED_TRUNK_TOP_LEVEL_KEYS,
+    };
+    let parsed_params = NemoChonkParams::from_file(&dir.join("params.json")).unwrap();
+    let blocks = parsed_params.fold_blocks().unwrap();
+    let mut header = serde_json::Map::new();
+    let mut cursor = 0u64;
+    let mut push_entry = |name: String, dtype: &str, shape: Vec<u64>, byte_len: u64| {
+        let end = cursor + byte_len;
+        header.insert(
+            name,
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [cursor, end]}),
+        );
+        cursor = end;
+    };
+    // Embed = 1.50 GiB, output.weight = 1.50 GiB BF16 (packs to ~1.13 GiB), rest ~41.4 GiB across 28 MoE banks.
+    let embed_bytes: u64 = 262_144 * 3072 * 2;
+    for key in REQUIRED_TRUNK_TOP_LEVEL_KEYS {
+        match key {
+            "tok_embeddings.weight" => push_entry(key.into(), "BF16", vec![262_144, 3072], embed_bytes),
+            "output.weight" => push_entry(key.into(), "BF16", vec![262_144, 3072], embed_bytes),
+            "norm.weight" => push_entry(key.into(), "BF16", vec![3072], 3072 * 2),
+            _ => push_entry(key.into(), "F32", vec![3], 12),
+        }
+    }
+    let push_suffix = |name: String, s: &str, push: &mut dyn FnMut(String, &str, Vec<u64>, u64)| {
+        if s.ends_with(".qscale_weight") {
+            push(name, "F32", vec![32, 1], 32 * 4);
+        } else {
+            push(name, "BF16", vec![32, 32], 2048);
+        }
+    };
+    let bank_bytes: u64 = 1_550_000_000;
+    for block in blocks {
+        match block {
+            FoldedBlock::GdpDense { gdp_sublayer, ffn_sublayer } => {
+                for s in GDP_SUBLAYER_SUFFIXES {
+                    push_suffix(format!("layers.{gdp_sublayer}.{s}"), s, &mut push_entry);
+                }
+                for s in DENSE_FFN_SUBLAYER_SUFFIXES {
+                    push_suffix(format!("layers.{ffn_sublayer}.{s}"), s, &mut push_entry);
+                }
+            }
+            FoldedBlock::GdpOnly { gdp_sublayer } => {
+                for s in GDP_SUBLAYER_SUFFIXES {
+                    push_suffix(format!("layers.{gdp_sublayer}.{s}"), s, &mut push_entry);
+                }
+            }
+            FoldedBlock::DsaMoe { sublayer, .. } => {
+                for s in DSA_SUBLAYER_SUFFIXES {
+                    push_suffix(format!("layers.{sublayer}.{s}"), s, &mut push_entry);
+                }
+                for s in MOE_CORE_SUFFIXES {
+                    push_suffix(format!("layers.{sublayer}.{s}"), s, &mut push_entry);
+                }
+                push_entry(format!("layers.{sublayer}.experts.w1.weight"), "U32", vec![16, 2048, 72], bank_bytes / 2);
+                push_entry(format!("layers.{sublayer}.experts.w1.scales"), "BF16", vec![16, 2048, 6], 16 * 2048 * 6 * 2);
+                push_entry(format!("layers.{sublayer}.experts.w1.biases"), "BF16", vec![16, 2048, 6], 16 * 2048 * 6 * 2);
+                push_entry(format!("layers.{sublayer}.experts.w2.weight"), "U32", vec![16, 768, 192], bank_bytes / 2);
+                push_entry(format!("layers.{sublayer}.experts.w2.scales"), "BF16", vec![16, 768, 16], 16 * 768 * 16 * 2);
+                push_entry(format!("layers.{sublayer}.experts.w2.biases"), "BF16", vec![16, 768, 16], 16 * 768 * 16 * 2);
+            }
+            FoldedBlock::GdpMoe { sublayer, .. } => {
+                for s in GDP_SUBLAYER_SUFFIXES {
+                    push_suffix(format!("layers.{sublayer}.{s}"), s, &mut push_entry);
+                }
+                for s in MOE_CORE_SUFFIXES {
+                    push_suffix(format!("layers.{sublayer}.{s}"), s, &mut push_entry);
+                }
+                push_entry(format!("layers.{sublayer}.experts.w1.weight"), "U32", vec![16, 2048, 72], bank_bytes / 2);
+                push_entry(format!("layers.{sublayer}.experts.w1.scales"), "BF16", vec![16, 2048, 6], 16 * 2048 * 6 * 2);
+                push_entry(format!("layers.{sublayer}.experts.w1.biases"), "BF16", vec![16, 2048, 6], 16 * 2048 * 6 * 2);
+                push_entry(format!("layers.{sublayer}.experts.w2.weight"), "U32", vec![16, 768, 192], bank_bytes / 2);
+                push_entry(format!("layers.{sublayer}.experts.w2.scales"), "BF16", vec![16, 768, 16], 16 * 768 * 16 * 2);
+                push_entry(format!("layers.{sublayer}.experts.w2.biases"), "BF16", vec![16, 768, 16], 16 * 768 * 16 * 2);
+            }
+        }
+    }
+    let header_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let shard_path = dir.join("consolidated.safetensors");
+    let shard_file = std::fs::File::create(&shard_path).unwrap();
+    use std::os::unix::fs::FileExt;
+    shard_file.write_all_at(&(header_bytes.len() as u64).to_le_bytes(), 0).unwrap();
+    shard_file.write_all_at(&header_bytes, 8).unwrap();
+    shard_file.set_len(8 + header_bytes.len() as u64 + cursor).unwrap();
+
+    let native = NativeText::load(TextModelConfig {
+        id: "nemochonk-fixture".into(),
+        checkpoint: dir.clone(),
+        lane_base_bytes: None,
+        lane_bytes_per_token: None,
+        lane_reserve_tokens: 16,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: None,
+        draft_model: None,
+        draft_quant: None,
+    })
+    .unwrap();
+    assert_eq!(native.models()[0].max_position_embeddings, 1_048_576);
+    assert_eq!(native.vocab_size, 262_144);
+    assert_eq!(native.lane_base_bytes, 28_409_856);
+    assert_eq!(native.lane_bytes_per_token, 5_280);
+    assert_eq!(native.dialect.as_ref().unwrap().kind, DialectKind::Mistral5);
+
+    // Simulated 64 GiB host (48 GiB Metal working set, 64 GiB unified memory) admits 1M W=1 via streamed embeddings.
+    let manifest = vesperforge::nemochonk_loader::NemoChonkManifest::inspect(&dir).unwrap();
+    let limits_64g = [48 * GIB, 64 * GIB, 1, 0];
+    let (wired, streamed) =
+        load_policy::plan_nemochonk_embedding(&manifest, 1_048_576, 1, limits_64g, None, false).unwrap();
+    assert!(streamed, "64 GiB host must enable disk-streamed embeddings at 1M W=1");
+    assert!(wired <= 48 * GIB);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]

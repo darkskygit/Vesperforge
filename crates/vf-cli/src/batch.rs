@@ -485,13 +485,15 @@ impl TextCore {
         quiet: bool,
     ) -> Self {
         let directory = gguf.is_none().then(|| {
-            std::fs::read_to_string(path.join("config.json")).ok()
+            std::fs::read_to_string(path.join("config.json"))
+                .or_else(|_| std::fs::read_to_string(path.join("params.json")))
+                .ok()
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         }).flatten();
         let dialect = gguf.or(directory.as_ref()).and_then(|config| {
             [config["text_config"]["model_type"].as_str(), config["model_type"].as_str()]
                 .into_iter().flatten().find_map(DialectKind::from_model_type)
-        }).and_then(|kind| {
+        }).or_else(|| chat.dialect_kind()).and_then(|kind| {
             let ids = ControlIds::resolve(kind, |token| chat.tokenizer.token_to_id(token), &chat.eos_token_ids).ok()?;
             Dialect::new(kind, ids).ok()
         });
@@ -592,7 +594,7 @@ impl LaneCore {
             constraint.advance(id).map_err(|err| ("grammar", err.to_string()))?;
         }
         if let Some(parser) = &mut self.parser {
-            if self.parser_cfg.as_ref().is_some_and(|cfg| matches!(cfg.dialect.kind, DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55)) {
+            if self.parser_cfg.as_ref().is_some_and(|cfg| matches!(cfg.dialect.kind, DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55 | DialectKind::Mistral5)) {
                 return Ok(parser.push(id, &chat.tokenizer.raw_token_bytes(id).unwrap_or_default()));
             }
             let text = self.detok.step(chat, id).map_err(|err| ("detokenize", err.to_string()))?;
@@ -1110,7 +1112,7 @@ fn admit<'model>(
     let stream = request.stream || core.stream_all;
     let emit_output = stream
         || !tools.is_empty()
-        || matches!(model.kind(), precision::ModelKind::Bailing | precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55);
+        || matches!(model.kind(), precision::ModelKind::Bailing | precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55 | precision::ModelKind::NemoChonk);
     let need_sentinel_stream = needs_sentinel_stream(sentinel_mode, request.contract.is_some());
     let parser_cfg = if emit_output {
         Some(ParserConfig {
@@ -2201,6 +2203,7 @@ fn can_batch_sampled(kind: precision::ModelKind, plan: Plan, external_draft: boo
                 precision::ModelKind::Inkling2
                     | precision::ModelKind::Ernie55
                     | precision::ModelKind::Bailing
+                    | precision::ModelKind::NemoChonk
             ))
 }
 
@@ -4115,7 +4118,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     observer.load_start();
     let mut model = load_policy::with_cli_mtp_override(want_mtp, || -> CliResult<_> {
         let model_limit = wired.as_ref().map(glm_wired::Scope::effective_model_limit_bytes);
-        let model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
+        let model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 || checkpoint.nemochonk {
             // A seekable request file has a known horizon, whereas a pipe prefetches the first valid
             // request unless `--context-length` was passed explicitly.
             let max_requested = if let Some(ctx) = options.context_length {
@@ -4137,7 +4140,14 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
             };
             configure_cache(false)?;
             let mtp = matches!(load, load_policy::ModelLoad::Mtp);
-            if checkpoint.ernie55 {
+            if checkpoint.nemochonk {
+                TextModel::load_nemochonk_for_context(
+                    &path,
+                    options.streams,
+                    max_requested,
+                    options.wired_gib.map(|gib| gib << 30),
+                )?
+            } else if checkpoint.ernie55 {
                 TextModel::load_ernie55_for_context(&path, options.streams, mtp, max_requested,
                     options.wired_gib.map(|gib| gib << 30))?
             } else if checkpoint.inkling2 {
@@ -4177,7 +4187,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
             observer.wired_rejected("pool_admission");
         }
     })?;
-    if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
+    if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 || checkpoint.nemochonk {
         observer.wired_applied(None);
     }
     observer.loaded(&model, load, flash_mtp);
@@ -4187,8 +4197,12 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     let loaded_dflash2 = draft_setup
         .map(|(manifest, quant, target_spec)| model.load_dflash2(manifest, quant, &target_spec))
         .transpose()?;
-    let context_cache = options.context_cache.as_deref()
-        .map(|dir| crate::open_context_cache(dir, options.quiet)).transpose()?.flatten();
+    let context_cache = if checkpoint.nemochonk {
+        None
+    } else {
+        options.context_cache.as_deref()
+            .map(|dir| crate::open_context_cache(dir, options.quiet)).transpose()?.flatten()
+    };
     let snapshot_scope = context_cache.as_ref().map(|cache| -> CliResult<_> {
         let weights = model.fingerprint_source_weights(options.convert.cache.as_deref())?;
         Ok((CacheScope::durable(cache.clone()).waiting_for_ring(), weights))
@@ -4225,6 +4239,8 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     let think = if checkpoint.ernie55 {
         let (open, close) = (vesperforge::ernie55_chat::Control::ThinkOpen, vesperforge::ernie55_chat::Control::ThinkClose);
         (Some(open as u32), Some(close as u32))
+    } else if checkpoint.nemochonk {
+        (chat.tokenizer.token_to_id("[THINK]"), chat.tokenizer.token_to_id("[/THINK]"))
     } else {
         (chat.tokenizer.token_to_id("<think>"), chat.tokenizer.token_to_id("</think>"))
     };

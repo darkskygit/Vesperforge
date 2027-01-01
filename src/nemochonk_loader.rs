@@ -3,13 +3,21 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    fs,
+    fs::{self, File},
+    mem::MaybeUninit,
     ops::Range,
-    path::Path,
+    os::unix::fs::FileExt,
+    path::{Component, Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::{
+    aligned_io::{AlignedScratch, enable_nocache, pread_aligned, pread_aligned_uninit},
+    deepseek41_loader::{FileIdentity, PinnedShard},
+    quant_config::{OqhConfig, Quantization},
+};
 
 /// Bytes per token per DSA layer for UE8M0 block-32 FP8 KV cache (264 B K + 264 B V).
 pub const NEMOCHONK_DSA_KV_BYTES_PER_TOK_LAYER: u64 = 528;
@@ -110,6 +118,17 @@ pub const DENSE_FFN_QSCALE_SUFFIXES: [&str; 2] = [
 pub const SHARED_EXPERT_QSCALE_SUFFIXES: [&str; 2] = [
     "shared_experts.w1.qscale_weight",
     "shared_experts.w2.qscale_weight",
+];
+
+/// Optional block-FP8 `.qscale_weight` suffixes accepted on GDP sublayers when present.
+pub const GDP_QSCALE_SUFFIXES: [&str; 7] = [
+    "attention.wq.qscale_weight",
+    "attention.wk.qscale_weight",
+    "attention.wv.qscale_weight",
+    "attention.w_beta.qscale_weight",
+    "attention.w_decay.qscale_weight",
+    "attention.wo_gate.qscale_weight",
+    "attention.wo.qscale_weight",
 ];
 
 /// Core non-expert MoE sublayer suffixes expected under `layers.{i}.*` for DsaMoe and GdpMoe.
@@ -382,6 +401,7 @@ pub enum QscaleTargetKind {
     DsaProjection,
     SharedExpert,
     DenseFfn,
+    GdpProjection,
 }
 
 /// Paired pre-scaled BF16 weight key and its UE8M0 F32 `.qscale_weight` key.
@@ -713,6 +733,14 @@ pub fn validate_weight_map(
             } => {
                 let mut gdp_keys = by_layer.remove(&gdp_sublayer).unwrap_or_default();
                 claim_required_suffixes(gdp_sublayer, &mut gdp_keys, &GDP_SUBLAYER_SUFFIXES)?;
+                claim_optional_qscale_suffixes(
+                    gdp_sublayer,
+                    QscaleTargetKind::GdpProjection,
+                    &mut gdp_keys,
+                    &GDP_QSCALE_SUFFIXES,
+                    &mut qscale_bindings,
+                );
+                claim_optional_2d_affine_suffixes(&mut gdp_keys, &GDP_SUBLAYER_SUFFIXES);
                 ensure_layer_empty(gdp_sublayer, &gdp_keys)?;
 
                 let mut ffn_keys = by_layer.remove(&ffn_sublayer).unwrap_or_default();
@@ -726,11 +754,20 @@ pub fn validate_weight_map(
                         &mut qscale_bindings,
                     )?;
                 }
+                claim_optional_2d_affine_suffixes(&mut ffn_keys, &DENSE_FFN_SUBLAYER_SUFFIXES);
                 ensure_layer_empty(ffn_sublayer, &ffn_keys)?;
             }
             FoldedBlock::GdpOnly { gdp_sublayer } => {
                 let mut gdp_keys = by_layer.remove(&gdp_sublayer).unwrap_or_default();
                 claim_required_suffixes(gdp_sublayer, &mut gdp_keys, &GDP_SUBLAYER_SUFFIXES)?;
+                claim_optional_qscale_suffixes(
+                    gdp_sublayer,
+                    QscaleTargetKind::GdpProjection,
+                    &mut gdp_keys,
+                    &GDP_QSCALE_SUFFIXES,
+                    &mut qscale_bindings,
+                );
+                claim_optional_2d_affine_suffixes(&mut gdp_keys, &GDP_SUBLAYER_SUFFIXES);
                 ensure_layer_empty(gdp_sublayer, &gdp_keys)?;
             }
             FoldedBlock::DsaMoe {
@@ -763,6 +800,8 @@ pub fn validate_weight_map(
                     &mut keys,
                     &mut qscale_bindings,
                 )?;
+                claim_optional_2d_affine_suffixes(&mut keys, &DSA_SUBLAYER_SUFFIXES);
+                claim_optional_2d_affine_suffixes(&mut keys, &MOE_CORE_SUFFIXES);
                 expert_banks.push(bank);
                 ensure_layer_empty(sublayer, &keys)?;
             }
@@ -780,6 +819,13 @@ pub fn validate_weight_map(
                 }
                 let mut keys = by_layer.remove(&sublayer).unwrap_or_default();
                 claim_required_suffixes(sublayer, &mut keys, &GDP_SUBLAYER_SUFFIXES)?;
+                claim_optional_qscale_suffixes(
+                    sublayer,
+                    QscaleTargetKind::GdpProjection,
+                    &mut keys,
+                    &GDP_QSCALE_SUFFIXES,
+                    &mut qscale_bindings,
+                );
                 let bank = claim_moe_suffixes(
                     sublayer,
                     params.moe.num_experts,
@@ -787,6 +833,8 @@ pub fn validate_weight_map(
                     &mut keys,
                     &mut qscale_bindings,
                 )?;
+                claim_optional_2d_affine_suffixes(&mut keys, &GDP_SUBLAYER_SUFFIXES);
+                claim_optional_2d_affine_suffixes(&mut keys, &MOE_CORE_SUFFIXES);
                 expert_banks.push(bank);
                 ensure_layer_empty(sublayer, &keys)?;
             }
@@ -861,6 +909,40 @@ fn claim_qscale_suffixes(
         });
     }
     Ok(())
+}
+
+fn claim_optional_qscale_suffixes(
+    layer: usize,
+    kind: QscaleTargetKind,
+    keys: &mut BTreeSet<&str>,
+    qscales: &[&str],
+    bindings: &mut Vec<QscaleBinding>,
+) {
+    for &suffix in qscales {
+        if keys.remove(suffix) {
+            let weight_suffix = suffix.strip_suffix(".qscale_weight").expect("qscale suffix");
+            bindings.push(QscaleBinding {
+                layer,
+                kind,
+                weight_key: format!("layers.{layer}.{weight_suffix}.weight"),
+                qscale_key: format!("layers.{layer}.{suffix}"),
+            });
+        }
+    }
+}
+
+fn claim_optional_2d_affine_suffixes(keys: &mut BTreeSet<&str>, linear_suffixes: &[&str]) {
+    for &suffix in linear_suffixes {
+        let Some(prefix) = suffix.strip_suffix(".weight") else {
+            continue;
+        };
+        let scales = format!("{prefix}.scales");
+        let biases = format!("{prefix}.biases");
+        if keys.contains(scales.as_str()) && keys.contains(biases.as_str()) {
+            keys.remove(scales.as_str());
+            keys.remove(biases.as_str());
+        }
+    }
 }
 
 fn claim_moe_suffixes(
@@ -1287,4 +1369,690 @@ pub fn stack_mxfp4_expert_bank(
     }
 
     Ok((weights, scales))
+}
+
+/// SafeTensors element dtype recognized by the NemoChonk manifest inspector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SafetensorDType {
+    Bf16,
+    F32,
+    F16,
+    U32,
+    U16,
+    U8,
+    Other(String),
+}
+
+impl SafetensorDType {
+    fn from_raw(raw: &str) -> Self {
+        match raw {
+            "BF16" => Self::Bf16,
+            "F32" => Self::F32,
+            "F16" => Self::F16,
+            "U32" => Self::U32,
+            "U16" => Self::U16,
+            "U8" => Self::U8,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    pub fn elem_bytes(&self) -> Option<usize> {
+        match self {
+            Self::U8 => Some(1),
+            Self::Bf16 | Self::F16 | Self::U16 => Some(2),
+            Self::F32 | Self::U32 => Some(4),
+            Self::Other(_) => None,
+        }
+    }
+
+    pub fn native_code(&self) -> Option<u32> {
+        match self {
+            Self::Bf16 => Some(0),
+            Self::F32 => Some(1),
+            Self::U32 => Some(2),
+            Self::U8 => Some(3),
+            Self::U16 => Some(4),
+            Self::F16 => Some(5),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+/// Dispatch mode for a `.qscale_weight` paired linear projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QscaleStorage {
+    /// Offline pre-packed `(U32 [N, K/4], U8 [N, K/32])` loaded with zero repacking.
+    PrepackedMxfp8,
+    /// Pre-scaled `(BF16 [N, K], F32|BF16 [N, K/32])` repacked online per tensor.
+    PrescaledBf16 { qscale_is_bf16: bool },
+}
+
+/// Resolved loading plan for one `.qscale_weight` projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QscalePlanEntry {
+    pub weight_key: String,
+    pub qscale_key: String,
+    pub storage: QscaleStorage,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// One SafeTensors tensor entry located inside a pinned NemoChonk shard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NemoChonkTensor {
+    pub shard: usize,
+    pub dtype: SafetensorDType,
+    pub shape: Vec<usize>,
+    pub range: Range<u64>,
+    pub bytes: usize,
+}
+
+struct NemoChonkShard {
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
+impl NemoChonkShard {
+    fn open(&self) -> Result<File, String> {
+        let file = File::open(&self.path).map_err(|err| format!("{}: {err}", self.path.display()))?;
+        enable_nocache(&file, &self.path)?;
+        self.verify(&file)?;
+        Ok(file)
+    }
+
+    fn verify(&self, file: &File) -> Result<(), String> {
+        let now = FileIdentity::of(file).map_err(|err| format!("{}: {err}", self.path.display()))?;
+        if now != self.identity {
+            return Err(format!("{}: shard changed during load", self.path.display()));
+        }
+        Ok(())
+    }
+}
+
+/// True when `path` is a checkpoint directory with a NemoChonk `params.json` or `config.json`.
+pub fn is_nemochonk_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let read = |name: &str| -> Option<Value> {
+        let bytes = fs::read(path.join(name)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    };
+    if let Some(params) = read("params.json")
+        && NemoChonkParams::recognizes(&params)
+    {
+        return true;
+    }
+    read("config.json").is_some_and(|cfg| NemoChonkParams::recognizes(&cfg))
+}
+
+fn validate_shard_rel_path(dir: &Path, name: &str) -> Result<PathBuf, NemoChonkLoadError> {
+    let rel = Path::new(name);
+    let mut comps = rel.components();
+    if !matches!(comps.next(), Some(Component::Normal(_)))
+        || comps.next().is_some()
+        || rel.extension().and_then(|s| s.to_str()) != Some("safetensors")
+    {
+        return Err(NemoChonkLoadError::InvalidParams(format!(
+            "invalid safetensors shard filename {name:?}"
+        )));
+    }
+    Ok(dir.join(rel))
+}
+
+fn discover_numbered_shards(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>, NemoChonkLoadError> {
+    let mut found: Vec<(usize, usize, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(dir)
+        .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| NemoChonkLoadError::Io(err.to_string()))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some(stem) = rest.strip_suffix(".safetensors") else {
+            continue;
+        };
+        if let Some((idx_s, total_s)) = stem.split_once("-of-")
+            && let (Ok(idx), Ok(total)) = (idx_s.parse::<usize>(), total_s.parse::<usize>())
+            && total > 0
+            && idx >= 1
+            && idx <= total
+        {
+            found.push((idx, total, entry.path()));
+        }
+    }
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    found.sort_by_key(|(idx, _, _)| *idx);
+    let total = found[0].1;
+    if found.len() != total
+        || found
+            .iter()
+            .enumerate()
+            .any(|(i, (idx, t, _))| *t != total || *idx != i + 1)
+    {
+        return Err(NemoChonkLoadError::InvalidParams(format!(
+            "non-contiguous {prefix}*-of-{total:05}.safetensors shards in {}",
+            dir.display()
+        )));
+    }
+    Ok(found.into_iter().map(|(_, _, p)| p).collect())
+}
+
+/// Discover ordered SafeTensors shard files and optional index JSON bytes in a NemoChonk directory.
+pub fn discover_nemochonk_shards(dir: &Path) -> Result<(Vec<PathBuf>, Option<Vec<u8>>), NemoChonkLoadError> {
+    for index_name in ["consolidated.safetensors.index.json", "model.safetensors.index.json"] {
+        let index_path = dir.join(index_name);
+        if index_path.is_file() {
+            let bytes = fs::read(&index_path)
+                .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", index_path.display())))?;
+            let raw: Value = serde_json::from_slice(&bytes)
+                .map_err(|err| NemoChonkLoadError::Json(format!("{}: {err}", index_path.display())))?;
+            let map = raw["weight_map"].as_object().ok_or_else(|| {
+                NemoChonkLoadError::InvalidParams(format!("{index_name} missing weight_map"))
+            })?;
+            let mut shard_names = BTreeSet::new();
+            for val in map.values() {
+                let name = val.as_str().ok_or_else(|| {
+                    NemoChonkLoadError::InvalidParams(format!("{index_name} has non-string shard entry"))
+                })?;
+                shard_names.insert(name.to_owned());
+            }
+            let mut shards = Vec::with_capacity(shard_names.len());
+            for name in shard_names {
+                shards.push(validate_shard_rel_path(dir, &name)?);
+            }
+            if shards.is_empty() {
+                return Err(NemoChonkLoadError::InvalidParams(format!(
+                    "{index_name} lists zero shards"
+                )));
+            }
+            return Ok((shards, Some(bytes)));
+        }
+    }
+    for single in ["consolidated.safetensors", "model.safetensors"] {
+        let p = dir.join(single);
+        if p.is_file() {
+            return Ok((vec![p], None));
+        }
+    }
+    for prefix in ["consolidated-", "model-"] {
+        let numbered = discover_numbered_shards(dir, prefix)?;
+        if !numbered.is_empty() {
+            return Ok((numbered, None));
+        }
+    }
+    Err(NemoChonkLoadError::InvalidParams(format!(
+        "no consolidated or model SafeTensors shards found in {}",
+        dir.display()
+    )))
+}
+
+#[derive(Deserialize)]
+struct RawTensorHeader {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [u64; 2],
+}
+
+/// Validated, identity-pinned manifest for a NemoChonk checkpoint directory.
+pub struct NemoChonkManifest {
+    pub params: NemoChonkParams,
+    pub key_plan: NemoChonkKeyPlan,
+    pub companion_quantization: Option<Quantization>,
+    pub companion_oqh: Option<OqhConfig>,
+    shards: Vec<NemoChonkShard>,
+    tensors: BTreeMap<String, NemoChonkTensor>,
+    qscale_plans: BTreeMap<String, QscalePlanEntry>,
+    affine_2d_linears: BTreeMap<String, (i32, i32)>,
+    metadata: (Vec<u8>, Option<Vec<u8>>),
+}
+
+impl NemoChonkManifest {
+    /// Inspect `dir`, validate keys and dual-path MXFP8 dtypes, and pin shard file identities.
+    pub fn inspect(dir: &Path) -> Result<Self, NemoChonkLoadError> {
+        let params_path = dir.join("params.json");
+        let config_path = dir.join("config.json");
+        let (params_bytes, has_companion) = if params_path.is_file() {
+            let bytes = fs::read(&params_path)
+                .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", params_path.display())))?;
+            (bytes, config_path.is_file())
+        } else if config_path.is_file() {
+            let bytes = fs::read(&config_path)
+                .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", config_path.display())))?;
+            (bytes, false)
+        } else {
+            return Err(NemoChonkLoadError::Io(format!(
+                "missing params.json in {}",
+                dir.display()
+            )));
+        };
+
+        let params_text = std::str::from_utf8(&params_bytes)
+            .map_err(|err| NemoChonkLoadError::Json(err.to_string()))?;
+        let params = NemoChonkParams::from_json_str(params_text)?;
+
+        let (companion_quantization, companion_oqh) = if has_companion {
+            let cfg_bytes = fs::read(&config_path)
+                .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", config_path.display())))?;
+            let companion: Value = serde_json::from_slice(&cfg_bytes)
+                .map_err(|err| NemoChonkLoadError::Json(format!("{}: {err}", config_path.display())))?;
+            let quant = Quantization::from_config(&companion)
+                .map_err(NemoChonkLoadError::InvalidParams)?;
+            let oqh = quant.oqh.clone();
+            (Some(quant), oqh)
+        } else {
+            (None, None)
+        };
+
+        let (shard_paths, index_bytes) = discover_nemochonk_shards(dir)?;
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut tensors = BTreeMap::new();
+        let mut weight_map = BTreeMap::new();
+
+        for (shard_idx, shard_path) in shard_paths.into_iter().enumerate() {
+            let file = File::open(&shard_path)
+                .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", shard_path.display())))?;
+            let meta = file
+                .metadata()
+                .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", shard_path.display())))?;
+            if !meta.is_file() {
+                return Err(NemoChonkLoadError::Io(format!(
+                    "{}: expected a regular file",
+                    shard_path.display()
+                )));
+            }
+            let identity = FileIdentity::of(&file)
+                .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", shard_path.display())))?;
+            let mut len_buf = [0u8; 8];
+            file.read_exact_at(&mut len_buf, 0)
+                .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", shard_path.display())))?;
+            let header_len = u64::from_le_bytes(len_buf);
+            if header_len == 0 || header_len >= 100_000_000 || header_len + 8 > identity.size {
+                return Err(NemoChonkLoadError::InvalidParams(format!(
+                    "{}: invalid SafeTensors header length",
+                    shard_path.display()
+                )));
+            }
+            let data_start = 8 + header_len;
+            let mut header_json = vec![0u8; header_len as usize];
+            file.read_exact_at(&mut header_json, 8)
+                .map_err(|err| NemoChonkLoadError::Io(format!("{}: {err}", shard_path.display())))?;
+            let header_obj: BTreeMap<String, Value> = serde_json::from_slice(&header_json)
+                .map_err(|err| NemoChonkLoadError::Json(format!("{}: {err}", shard_path.display())))?;
+
+            let shard_name = shard_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("shard.safetensors")
+                .to_owned();
+
+            for (key, value) in header_obj {
+                if key == "__metadata__" {
+                    continue;
+                }
+                let entry: RawTensorHeader = serde_json::from_value(value).map_err(|err| {
+                    NemoChonkLoadError::Json(format!("{}: tensor {key}: {err}", shard_path.display()))
+                })?;
+                let [start, end] = entry.data_offsets;
+                if end < start || end > identity.size - data_start {
+                    return Err(NemoChonkLoadError::InvalidParams(format!(
+                        "{}: tensor {key} invalid offsets {start}..{end}",
+                        shard_path.display()
+                    )));
+                }
+                let bytes = usize::try_from(end - start).map_err(|_| {
+                    NemoChonkLoadError::InvalidParams(format!("tensor {key} byte size overflow"))
+                })?;
+                let dtype = SafetensorDType::from_raw(&entry.dtype);
+                if tensors
+                    .insert(
+                        key.clone(),
+                        NemoChonkTensor {
+                            shard: shard_idx,
+                            dtype,
+                            shape: entry.shape,
+                            range: (data_start + start)..(data_start + end),
+                            bytes,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(NemoChonkLoadError::InvalidParams(format!(
+                        "duplicate tensor key {key:?} across shards"
+                    )));
+                }
+                weight_map.insert(key, shard_name.clone());
+            }
+
+            let shard = NemoChonkShard {
+                path: shard_path,
+                identity,
+            };
+            shard.verify(&file).map_err(NemoChonkLoadError::Io)?;
+            shards.push(shard);
+        }
+
+        let key_plan = validate_weight_map(&params, &weight_map)?;
+
+        // Validate dual-path (U32, U8) vs (BF16, F32|BF16) on all qscale bindings.
+        let mut qscale_plans = BTreeMap::new();
+        for binding in &key_plan.qscale_bindings {
+            let wt = tensors.get(&binding.weight_key).ok_or_else(|| {
+                NemoChonkLoadError::MissingTrunkKey(binding.weight_key.clone())
+            })?;
+            let qs = tensors.get(&binding.qscale_key).ok_or_else(|| {
+                NemoChonkLoadError::MissingTrunkKey(binding.qscale_key.clone())
+            })?;
+            if wt.shape.len() != 2 || qs.shape.len() != 2 {
+                return Err(NemoChonkLoadError::InvalidQscale(format!(
+                    "{}: expected 2D weight and qscale tensors",
+                    binding.weight_key
+                )));
+            }
+            let (storage, rows, cols) = match (&wt.dtype, &qs.dtype) {
+                (SafetensorDType::U32, SafetensorDType::U8) => {
+                    let rows = wt.shape[0];
+                    let cols = wt.shape[1].checked_mul(4).ok_or_else(|| {
+                        NemoChonkLoadError::InvalidQscale(format!("{}: cols overflow", binding.weight_key))
+                    })?;
+                    if cols == 0 || !cols.is_multiple_of(32) || qs.shape != [rows, cols / 32] {
+                        return Err(NemoChonkLoadError::InvalidQscale(format!(
+                            "{}: prepacked MXFP8 shape mismatch weight={:?} qscale={:?}",
+                            binding.weight_key, wt.shape, qs.shape
+                        )));
+                    }
+                    (QscaleStorage::PrepackedMxfp8, rows, cols)
+                }
+                (SafetensorDType::Bf16, SafetensorDType::F32 | SafetensorDType::Bf16) => {
+                    let rows = wt.shape[0];
+                    let cols = wt.shape[1];
+                    if cols == 0 || !cols.is_multiple_of(32) || qs.shape != [rows, cols / 32] {
+                        return Err(NemoChonkLoadError::InvalidQscale(format!(
+                            "{}: pre-scaled BF16 shape mismatch weight={:?} qscale={:?}",
+                            binding.weight_key, wt.shape, qs.shape
+                        )));
+                    }
+                    let qscale_is_bf16 = qs.dtype == SafetensorDType::Bf16;
+                    (QscaleStorage::PrescaledBf16 { qscale_is_bf16 }, rows, cols)
+                }
+                (wd, qd) => {
+                    return Err(NemoChonkLoadError::InvalidQscale(format!(
+                        "{}: unsupported (weight, qscale) dtype pair ({wd:?}, {qd:?})",
+                        binding.weight_key
+                    )));
+                }
+            };
+            qscale_plans.insert(
+                binding.weight_key.clone(),
+                QscalePlanEntry {
+                    weight_key: binding.weight_key.clone(),
+                    qscale_key: binding.qscale_key.clone(),
+                    storage,
+                    rows,
+                    cols,
+                },
+            );
+        }
+
+        // Discover optional 2D affine trunk linears (*.weight U32 + *.scales + *.biases).
+        let mut affine_2d_linears = BTreeMap::new();
+        for (key, wt) in &tensors {
+            if is_skipped_non_trunk_key(key) || wt.shape.len() != 2 || wt.dtype != SafetensorDType::U32 {
+                continue;
+            }
+            let Some(prefix) = key.strip_suffix(".weight") else {
+                continue;
+            };
+            let sc_key = format!("{prefix}.scales");
+            let bi_key = format!("{prefix}.biases");
+            if let (Some(sc), Some(bi)) = (tensors.get(&sc_key), tensors.get(&bi_key)) {
+                if sc.shape.len() != 2 || bi.shape != sc.shape || sc.shape[0] != wt.shape[0] || sc.shape[1] == 0 {
+                    return Err(NemoChonkLoadError::InvalidParams(format!(
+                        "{key}: invalid 2D affine companion shapes"
+                    )));
+                }
+                let override_spec = companion_quantization
+                    .as_ref()
+                    .and_then(|q| q.overrides.get(prefix).and_then(|v| *v).or(q.defaults));
+                let group_size = override_spec.map_or(128, |s| s.group_size);
+                let bits = override_spec.map_or(3, |s| s.bits);
+                affine_2d_linears.insert(key.clone(), (bits, group_size));
+            }
+        }
+
+        Ok(Self {
+            params,
+            key_plan,
+            companion_quantization,
+            companion_oqh,
+            shards,
+            tensors,
+            qscale_plans,
+            affine_2d_linears,
+            metadata: (params_bytes, index_bytes),
+        })
+    }
+
+    pub fn tensors(&self) -> &BTreeMap<String, NemoChonkTensor> {
+        &self.tensors
+    }
+
+    pub fn qscale_plan(&self, weight_key: &str) -> Option<&QscalePlanEntry> {
+        self.qscale_plans.get(weight_key)
+    }
+
+    pub fn affine_2d(&self, weight_key: &str) -> Option<(i32, i32)> {
+        self.affine_2d_linears.get(weight_key).copied()
+    }
+
+    /// Derive DSA query head count from `attention.wq.weight` when present, falling back to `params`.
+    pub fn dsa_n_heads(&self) -> usize {
+        for block in &self.key_plan.blocks {
+            if let FoldedBlock::DsaMoe { sublayer, .. } = *block
+                && let Some(wq) = self.tensors.get(&format!("layers.{sublayer}.attention.wq.weight"))
+                && wq.shape.len() == 2
+                && wq.shape[0] >= 256
+                && wq.shape[0].is_multiple_of(256)
+            {
+                return wq.shape[0] / 256;
+            }
+        }
+        if self.params.head_dim == 256 {
+            self.params.n_heads
+        } else {
+            (self.params.n_heads * self.params.head_dim) / 256
+        }
+    }
+
+    /// Derive MoE shared-expert hidden dimension from `shared_experts.w1.weight` when present.
+    pub fn shared_hidden_dim(&self) -> usize {
+        for block in &self.key_plan.blocks {
+            if let FoldedBlock::DsaMoe { sublayer, .. } | FoldedBlock::GdpMoe { sublayer, .. } = *block
+                && let Some(w1) = self.tensors.get(&format!("layers.{sublayer}.shared_experts.w1.weight"))
+                && w1.shape.len() == 2
+                && w1.shape[0] > 0
+            {
+                return w1.shape[0];
+            }
+        }
+        self.params
+            .moe
+            .num_shared_experts
+            .saturating_mul(self.params.moe.expert_hidden_dim)
+    }
+
+    /// Exact byte size of `tok_embeddings.weight`.
+    pub fn embed_table_bytes(&self) -> u64 {
+        self.tensors
+            .get("tok_embeddings.weight")
+            .map_or(0, |t| t.bytes as u64)
+    }
+
+    /// Exact post-load Metal wired footprint of all non-skipped trunk weights.
+    /// Counts pre-scaled BF16 qscale pairs at packed MXFP8 size and BF16 `output.weight` at packed head size.
+    pub fn resident_weight_bytes(&self) -> u64 {
+        let mut qscale_keys = BTreeSet::new();
+        for plan in self.qscale_plans.values() {
+            qscale_keys.insert(plan.qscale_key.as_str());
+        }
+        let mut total = 0u64;
+        for (key, tensor) in &self.tensors {
+            if is_skipped_non_trunk_key(key) || qscale_keys.contains(key.as_str()) {
+                continue;
+            }
+            if let Some(plan) = self.qscale_plans.get(key) {
+                let packed_w = (plan.rows as u64).saturating_mul(plan.cols as u64);
+                let packed_s = (plan.rows as u64).saturating_mul((plan.cols / 32) as u64);
+                total = total.saturating_add(packed_w).saturating_add(packed_s);
+                continue;
+            }
+            if key == "output.weight" && tensor.dtype == SafetensorDType::Bf16 && tensor.shape.len() == 2 {
+                let v = tensor.shape[0] as u64;
+                let d = tensor.shape[1] as u64;
+                let eligible = v >= 32
+                    && v.is_multiple_of(32)
+                    && d >= 128
+                    && d.is_multiple_of(128)
+                    && d <= u16::MAX as u64
+                    && v.saturating_mul(d) <= u32::MAX as u64;
+                let pack_enabled = std::env::var_os("VESPERFORGE_PACKED_HEAD")
+                    .is_none_or(|val| val != "0")
+                    && std::env::var_os("VESPERFORGE_DSV41_PACKED_HEAD")
+                        .is_none_or(|val| val != "0");
+                if eligible && pack_enabled {
+                    let blocks = v.saturating_mul(d).saturating_mul(3) / 2;
+                    let rare_at = (v + 1).saturating_mul(4);
+                    let rare_slack = (v.saturating_mul(d) / 1000).saturating_mul(4).max(64);
+                    total = total.saturating_add(blocks).saturating_add(rare_at).saturating_add(rare_slack);
+                    continue;
+                }
+            }
+            // Account for BF16 to F32 widening on small logits, decay parameters, and trellis rscales.
+            if tensor.dtype == SafetensorDType::Bf16
+                && (key.ends_with(".read_logit")
+                    || key.ends_with(".retention_logit")
+                    || key.ends_with(".write_logit")
+                    || key.ends_with(".decay.A_log")
+                    || key.ends_with(".decay.dt_bias")
+                    || key.ends_with(".e_score_correction_bias")
+                    || key.ends_with(".tq_rscale"))
+            {
+                total = total.saturating_add((tensor.bytes as u64).saturating_mul(2));
+                continue;
+            }
+            total = total.saturating_add(tensor.bytes as u64);
+        }
+        total
+    }
+
+    pub(crate) fn pin_source(
+        &self,
+        root: &Path,
+    ) -> Result<crate::session_cache::PinnedSource, String> {
+        let files = self
+            .shards
+            .iter()
+            .map(|shard| {
+                let pinned = PinnedShard::new(shard.open()?).map_err(|err| err.to_string())?;
+                shard.verify(&pinned.file)?;
+                let name = PathBuf::from(
+                    shard
+                        .path
+                        .file_name()
+                        .ok_or_else(|| "shard path has no filename".to_owned())?,
+                );
+                Ok((name, pinned))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let (config, index) = self.metadata.clone();
+        Ok(crate::session_cache::PinnedSource::safetensors(
+            root,
+            config,
+            index.unwrap_or_default(),
+            files,
+        ))
+    }
+
+    pub(crate) fn open_embedding(
+        &self,
+        cache_bytes: usize,
+    ) -> Result<Box<crate::engram_stream::StreamEmbed>, String> {
+        let tensor = self
+            .tensors
+            .get("tok_embeddings.weight")
+            .ok_or_else(|| "missing tok_embeddings.weight".to_owned())?;
+        let shard = &self.shards[tensor.shard];
+        let pinned = PinnedShard::new(shard.open()?).map_err(|err| err.to_string())?;
+        shard.verify(&pinned.file)?;
+        crate::glm_embed::dense_bf16(
+            &pinned,
+            tensor.range.start,
+            self.params.vocab_size,
+            self.params.dim,
+            cache_bytes,
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    pub fn with_tensor_file<T>(
+        &self,
+        name: &str,
+        read: impl FnOnce(&File, u64) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let tensor = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("unknown tensor {name}"))?;
+        let shard = &self.shards[tensor.shard];
+        let file = shard.open()?;
+        let result = read(&file, tensor.range.start);
+        shard.verify(&file)?;
+        result
+    }
+
+    pub(crate) fn read_tensor_into_with_scratch(
+        &self,
+        name: &str,
+        output: &mut [u8],
+        scratch: &mut AlignedScratch,
+    ) -> Result<(), String> {
+        let tensor = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("unknown tensor {name}"))?;
+        if output.len() != tensor.bytes {
+            return Err(format!("{name}: expected {} output bytes, got {}", tensor.bytes, output.len()));
+        }
+        let shard_size = self.shards[tensor.shard].identity.size;
+        self.with_tensor_file(name, |file, offset| {
+            pread_aligned(file, shard_size, offset, output, scratch)
+                .map_err(|err| format!("{name}: {err}"))
+        })
+    }
+
+    pub(crate) fn read_tensor_uninit_with_scratch(
+        &self,
+        name: &str,
+        output: &mut [MaybeUninit<u8>],
+        scratch: &mut AlignedScratch,
+    ) -> Result<(), String> {
+        let tensor = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("unknown tensor {name}"))?;
+        if output.len() != tensor.bytes {
+            return Err(format!("{name}: expected {} output bytes, got {}", tensor.bytes, output.len()));
+        }
+        let shard_size = self.shards[tensor.shard].identity.size;
+        self.with_tensor_file(name, |file, offset| {
+            pread_aligned_uninit(file, shard_size, offset, output, scratch)
+                .map_err(|err| format!("{name}: {err}"))
+        })
+    }
 }

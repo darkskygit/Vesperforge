@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 mod bailing_runtime;
 #[path = "ernie55_runtime.rs"]
 mod ernie55_runtime;
+#[path = "nemochonk_runtime.rs"]
+mod nemochonk_runtime;
 #[path = "inkling2_runtime.rs"]
 mod inkling2_runtime;
 
@@ -373,6 +375,15 @@ fn flash_prefill_chunk_for_cores(
     }
 }
 
+fn nemochonk_prefill_chunk(host_bytes: Option<u64>) -> usize {
+    const GIB_96: u64 = 96 << 30;
+    if host_bytes.is_some_and(|total| total < GIB_96) {
+        1024
+    } else {
+        2048
+    }
+}
+
 fn prefill_schedule_for_cores(kind: ModelKind, gpu_cores: usize) -> PrefillChunks {
     match kind {
         ModelKind::Qwen4Moe35B | ModelKind::FlashNext => {
@@ -381,6 +392,7 @@ fn prefill_schedule_for_cores(kind: ModelKind, gpu_cores: usize) -> PrefillChunk
         ModelKind::Qwen27 | ModelKind::Ernie55 => PrefillChunks::Full(1024),
         ModelKind::Inkling2 => PrefillChunks::Full(inkling2_prefill_chunk()),
         ModelKind::Bailing => PrefillChunks::Full(bailing_prefill_chunk(host_memory_bytes())),
+        ModelKind::NemoChonk => PrefillChunks::Full(nemochonk_prefill_chunk(host_memory_bytes())),
         _ => PrefillChunks::Full(PREFILL_CHUNK),
     }
 }
@@ -1605,6 +1617,11 @@ impl TextModel {
     pub fn probe_dflash2_target(
         path: &Path,
     ) -> Result<(ModelKind, crate::dflash2::TargetArchSpec), TextError> {
+        if !path.is_file() && crate::nemochonk_loader::is_nemochonk_dir(path) {
+            return Err(TextError::other(
+                "external DFlash2 drafting is not supported for NemoChonk checkpoints".into(),
+            ));
+        }
         let raw: serde_json::Value = if path.is_file() {
             gguf::Checkpoint::open(path)?.config()?
         } else {
@@ -1895,7 +1912,7 @@ impl TextModel {
             deepseek_cohort_layout(&pending, max_segment)
         } else if matches!(
             self.kind(),
-            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55 | ModelKind::NemoChonk
         )
             && pending.len() >= 2
             && pending.iter().all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= 1024))
@@ -2469,6 +2486,18 @@ impl TextModel {
         want_mtp: Option<bool>,
         deepseek_wired_limits_override: Option<[u64; 4]>,
     ) -> Result<Self, TextError> {
+        if gguf.is_none() && crate::nemochonk_loader::is_nemochonk_dir(path) {
+            before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
+            return Self::nemochonk_weight_steps(
+                path,
+                mode.streams(),
+                0,
+                options.wired_model_limit_bytes,
+                true,
+                options.force_stream_tables,
+            )
+            .await;
+        }
         let raw: serde_json::Value = match gguf {
             Some(checkpoint) => checkpoint.config()?,
             None => read_json(&path.join("config.json"))?,
@@ -5017,7 +5046,7 @@ impl TextModel {
         if lanes.len() > crate::scheduler::decode_width(self.kind) {
             return Err(TextError::other("batch sampling exceeds the model's decode width".into()));
         }
-        let exact_only = matches!(self.kind, ModelKind::Inkling2 | ModelKind::Ernie55 | ModelKind::Bailing);
+        let exact_only = matches!(self.kind, ModelKind::Inkling2 | ModelKind::Ernie55 | ModelKind::Bailing | ModelKind::NemoChonk);
         if lanes.len() == 1 || (exact_only && !lanes[0].0.plan.for_decode().is_exact()) {
             return Ok(lanes.iter_mut().zip(sampling).map(|((session, token), &(spec, mask))| {
                 session.decode_sampled(*token, spec, mask, None)
@@ -5044,7 +5073,7 @@ impl TextModel {
     ) -> Result<(Vec<u32>, [u8; crate::scheduler::MAX_DEEPSEEK_DECODE_LANES]), TextError> {
         use crate::scheduler::MAX_DEEPSEEK_DECODE_LANES;
         let width = lanes.len();
-        if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55) || self.is_glm())
+        if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55 | ModelKind::NemoChonk) || self.is_glm())
             || !(1..=crate::scheduler::decode_width(self.kind)).contains(&width) {
             return Err(TextError::other(
                 "invalid batch decode model or width".into(),
@@ -5160,7 +5189,7 @@ impl TextModel {
                     schedule, crate::glm53::decode_async_interval(), plan.bits(), health, err, cap,
                 )
             } else {
-                let decode = if matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55) { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
+                let decode = if matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55 | ModelKind::NemoChonk) { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
                 decode(inputs.as_ptr(), inputs.len(), output.as_mut_ptr(), margins, plan.bits(),
                        health, err, cap)
             }
@@ -5589,6 +5618,8 @@ impl TextModel {
             PrefillChunks::Full(inkling2_prefill_chunk())
         } else if self.kind == ModelKind::Ernie55 {
             PrefillChunks::Full(1024)
+        } else if self.kind == ModelKind::NemoChonk {
+            PrefillChunks::Full(nemochonk_prefill_chunk(host_memory_bytes()))
         } else if self.kind == ModelKind::Bailing {
             PrefillChunks::Full(bailing_prefill_chunk(host_memory_bytes()))
         } else {
@@ -8454,7 +8485,7 @@ impl TextSession<'_> {
                     plan, health, err, cap,
                 ),
                 ForwardMode::Decode
-                    if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55)
+                    if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55 | ModelKind::NemoChonk)
                         || self.model.is_flash_next() =>
                 {
                     vf_text_decode_p(
@@ -9401,6 +9432,13 @@ pub fn safetensors_checkpoint_bytes(
     raw: &serde_json::Value,
     accepts: &dyn Fn(&str) -> bool,
 ) -> Result<u64, TextError> {
+    if crate::nemochonk_loader::NemoChonkParams::recognizes(raw)
+        || crate::nemochonk_loader::is_nemochonk_dir(path)
+    {
+        return crate::nemochonk_loader::NemoChonkManifest::inspect(path)
+            .map(|manifest| manifest.resident_weight_bytes())
+            .map_err(|err| file_error(path, err));
+    }
     if crate::ernie55_loader::Ernie55Config::recognizes(raw) {
         crate::ernie55_loader::Ernie55Manifest::inspect(path).map_err(|err| file_error(path, err))?;
         return Ok(crate::load_policy::ernie55_weight_bytes(crate::load_policy::ernie55_mtp_enabled()));

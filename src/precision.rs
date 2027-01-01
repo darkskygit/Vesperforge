@@ -975,7 +975,7 @@ mod tests {
         for width in 1..=8 {
             assert_eq!(plan.for_decode_width(width), plan);
         }
-        for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
+        for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, NemoChonk, Moss] {
             assert_eq!(plan.allows_mtp(kind), matches!(kind, Qwen27 | Qwen4Moe35B | FlashNext));
             assert!(Plan::EXACT.allows_mtp(kind));
             assert_eq!(plan.allows_dflash2(kind), matches!(kind, Qwen27 | Qwen4Moe35B | FlashNext));
@@ -1026,7 +1026,7 @@ mod tests {
                     if width == 1 { Plan::DFLASH2_NAX_VERIFY } else { sdpa });
             }
         }
-        for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
+        for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, NemoChonk, Moss] {
             assert_eq!(sdpa.allows_mtp(kind), matches!(kind, Qwen27 | Inkling2));
             assert_eq!(combined.allows_mtp(kind), kind == Qwen27);
             assert_eq!(sdpa.allows_dflash2(kind), matches!(kind, Qwen27 | Inkling2));
@@ -1171,7 +1171,7 @@ mod tests {
     #[test]
     fn decode_strips_every_prefill_only_knob_and_keeps_mtp() {
         use ModelKind::*;
-        let kinds = [Qwen27, FlashNext, Qwen4Moe35B, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss];
+        let kinds = [Qwen27, FlashNext, Qwen4Moe35B, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, NemoChonk, Moss];
         for (bit, name) in Plan::KNOWN {
             let classes = [Plan::PREFILL_ONLY, Plan::DECODE_ONLY];
             assert_eq!(classes.iter().filter(|class| class.contains(bit)).count(), 1, "{name}");
