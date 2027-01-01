@@ -4782,6 +4782,12 @@ void test_has_flash_dflash2_nax_projections_cases() {
         CHECK(!m->has_flash_dflash2_nax_projections(),
               "shared_expert-only affine model must return false");
     }
+    // Unsupported affine linear_attn.out_proj stays on row-exact QMV and must not reject NAX.
+    {
+        auto m = make_model(true, true, "model.layers.1.linear_attn.out_proj");
+        CHECK(m->has_flash_dflash2_nax_projections() == nax_hw,
+              "unsupported linear_attn.out_proj must not reject has_flash_dflash2_nax_projections");
+    }
     mx::synchronize();
     mx::clear_cache();
     std::cout << "[PASS] test_has_flash_dflash2_nax_projections_cases\n";
@@ -4910,6 +4916,140 @@ void test_multi_qmv_narrow_exact_and_wide_nax_yield() {
     std::cout << "[PASS] test_multi_qmv_narrow_exact_and_wide_nax_yield\n";
 }
 
+void test_flash_gdn_out_proj_exact_under_nax_and_dense_qwen_control() {
+    using namespace vf::attention_detail;
+    constexpr int hidden = 2048;
+    constexpr int value_heads = 32;
+    constexpr int key_heads = 16;
+    constexpr int head_dim = 128;
+    constexpr int value_width = value_heads * head_dim;
+    constexpr int channels = 2 * key_heads * head_dim + value_width;
+
+    Weights w;
+    // Keep in_proj dense so gated_delta NAX call counts isolate out_proj dispatch.
+    dense(w, "gdn.in_proj_qkv.weight", normal({channels, hidden}, 53001, 0.02f));
+    dense(w, "gdn.in_proj_z.weight", normal({value_width, hidden}, 53002, 0.02f));
+    dense(w, "gdn.in_proj_a.weight", normal({value_heads, hidden}, 53003, 0.02f));
+    dense(w, "gdn.in_proj_b.weight", normal({value_heads, hidden}, 53004, 0.02f));
+    affine(w, "gdn.out_proj", {hidden, value_width}, 64, 4, 53005);
+    dense(w, "gdn.conv1d.weight", normal({channels, 4, 1}, 53006, 0.3f));
+    dense(w, "gdn.A_log", normal({value_heads}, 53007, 0.5f, mx::float32));
+    dense(w, "gdn.dt_bias", normal({value_heads}, 53008, 0.5f));
+    dense(w, "gdn.norm.weight",
+          mx::astype(mx::add(normal({head_dim}, 53009, 0.1f), Array(1.0f)), mx::bfloat16));
+
+    const Array y1 = normal({1, value_width}, 53101, 1.0f);
+    const Array y2 = normal({2, value_width}, 53102, 1.0f);
+    const Array y8_lo = normal({8, value_width}, 53103, 1.0f);
+    const Array y8_hi = normal({8, value_width}, 53104, 1.0f);
+    const Array y16 = mx::concatenate({y8_lo, y8_hi}, 0);
+    const Array x1 = normal({1, hidden}, 53105, 0.5f);
+    const Array x8 = normal({8, hidden}, 53106, 0.5f);
+    mx::eval(y1, y2, y16, x1, x8);
+
+    const bool nax_ready = w.ensure_nax_verify_qmv_ready();
+    CHECK(nax_ready || !vf::nax_verify_qmv::available(),
+          "nax_verify_qmv prevalidation failed for synthetic GDN out_proj weights");
+
+    vf::precision::Context exact_ctx{};
+    exact_ctx.plan = vf::precision::exact;
+    exact_ctx.phase = vf::precision::Phase::decode;
+    exact_ctx.default_row_exact_qmv = true;
+
+    Array ref1 = mx::zeros({1}, mx::bfloat16);
+    Array ref2 = mx::zeros({1}, mx::bfloat16);
+    Array ref8_lo = mx::zeros({1}, mx::bfloat16);
+    Array ref8_hi = mx::zeros({1}, mx::bfloat16);
+    Array ref16 = mx::zeros({1}, mx::bfloat16);
+    Array ref_gd1 = mx::zeros({1}, mx::bfloat16);
+    Array ref_gd8 = mx::zeros({1}, mx::bfloat16);
+    {
+        const vf::precision::Scope exact_scope(exact_ctx);
+        ref1 = w.linear(y1, "gdn.out_proj", false);
+        ref2 = w.linear(y2, "gdn.out_proj", true);
+        ref8_lo = w.linear(y8_lo, "gdn.out_proj", true);
+        ref8_hi = w.linear(y8_hi, "gdn.out_proj", true);
+        ref16 = w.linear(y16, "gdn.out_proj", true);
+        vf::AttentionCache c1, c8;
+        ref_gd1 = gated_delta(w, "gdn", x1, c1, DeltaVariant::FlashNext);
+        ref_gd8 = gated_delta(w, "gdn", x8, c8, DeltaVariant::FlashNext);
+        mx::eval(ref1, ref2, ref8_lo, ref8_hi, ref16, ref_gd1, ref_gd8);
+    }
+
+    std::optional<Array> captured_scores;
+    vf::precision::Health health_slot{};
+    vf::precision::Context nax_ctx{};
+    nax_ctx.plan = vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa;
+    nax_ctx.phase = vf::precision::Phase::decode;
+    nax_ctx.default_row_exact_qmv = true;
+    nax_ctx.scores = &captured_scores;
+    nax_ctx.health = &health_slot;
+    nax_ctx.health_lanes = 1;
+    nax_ctx.routing.row_exact_qmv = vf::precision::Override::enabled;
+    {
+        const vf::precision::Scope nax_scope(nax_ctx);
+        const auto calls_before = vf::nax_verify_qmv::calls;
+        const uint64_t wide_before = vf::nax_verify_qmv::wide_calls;
+
+        const Array got1 = flash_gdn_out_proj(w, y1, "gdn.out_proj", false);
+        const Array got2 = flash_gdn_out_proj(w, y2, "gdn.out_proj", true);
+        const Array got8_lo = flash_gdn_out_proj(w, y8_lo, "gdn.out_proj", true);
+        const Array got8_hi = flash_gdn_out_proj(w, y8_hi, "gdn.out_proj", true);
+        const Array got16 = flash_gdn_out_proj(w, y16, "gdn.out_proj", true);
+        vf::AttentionCache c_flash1, c_flash8;
+        const Array got_gd1 = gated_delta(w, "gdn", x1, c_flash1, DeltaVariant::FlashNext);
+        const Array got_gd8 = gated_delta(w, "gdn", x8, c_flash8, DeltaVariant::FlashNext);
+        mx::eval(got1, got2, got8_lo, got8_hi, got16, got_gd1, got_gd8);
+
+        CHECK(vf::nax_verify_qmv::calls == calls_before &&
+              vf::nax_verify_qmv::wide_calls == wide_before,
+              "flash_gdn_out_proj and FlashNext gated_delta must add zero nax_verify_qmv calls");
+        CHECK(mismatches(got1, ref1) == 0, "flash_gdn_out_proj rows=1 diverged from Plan::EXACT");
+        CHECK(mismatches(got2, ref2) == 0, "flash_gdn_out_proj rows=2 diverged from Plan::EXACT");
+        CHECK(mismatches(got8_lo, ref8_lo) == 0 && mismatches(got8_hi, ref8_hi) == 0,
+              "flash_gdn_out_proj rows=8 diverged from Plan::EXACT");
+        CHECK(mismatches(got16, ref16) == 0,
+              "flash_gdn_out_proj rows=16 diverged from Plan::EXACT");
+        CHECK(mismatches(mx::slice(got16, {0, 0}, {8, hidden}), ref8_lo) == 0 &&
+              mismatches(mx::slice(got16, {8, 0}, {16, hidden}), ref8_hi) == 0,
+              "flash_gdn_out_proj rows=16 diverged from rows=8 slice by slice");
+        CHECK(mismatches(got_gd1, ref_gd1) == 0 && mismatches(got_gd8, ref_gd8) == 0,
+              "FlashNext gated_delta diverged from Plan::EXACT under c_verify_nax_qmv");
+        CHECK(vf::precision::current().plan ==
+                  (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa) &&
+              vf::precision::current().scores == &captured_scores &&
+              vf::precision::current().health == &health_slot &&
+              vf::precision::current().health_lanes == 1 &&
+              vf::precision::current().routing.row_exact_qmv == vf::precision::Override::enabled,
+              "outer precision context fields must stay intact after flash_gdn_out_proj");
+
+        if (nax_ready) {
+            const uint64_t direct8_before = vf::nax_verify_qmv::calls[8];
+            const uint64_t direct16_before = vf::nax_verify_qmv::wide_calls;
+            const Array direct8 = w.linear(y8_lo, "gdn.out_proj", true);
+            const Array direct16 = w.linear(y16, "gdn.out_proj", true);
+            mx::eval(direct8, direct16);
+            CHECK(vf::nax_verify_qmv::calls[8] == direct8_before + 1 &&
+                  vf::nax_verify_qmv::wide_calls == direct16_before + 1,
+                  "positive control direct out_proj linear must hit nax_verify_qmv");
+
+            const uint64_t dense1_before = vf::nax_verify_qmv::calls[1];
+            const uint64_t dense8_before = vf::nax_verify_qmv::calls[8];
+            vf::AttentionCache c_dense1, c_dense8;
+            const Array dense_gd1 = gated_delta(w, "gdn", x1, c_dense1, DeltaVariant::DenseQwen);
+            const Array dense_gd8 = gated_delta(w, "gdn", x8, c_dense8, DeltaVariant::DenseQwen);
+            mx::eval(dense_gd1, dense_gd8);
+            CHECK(vf::nax_verify_qmv::calls[1] == dense1_before + 1 &&
+                  vf::nax_verify_qmv::calls[8] == dense8_before + 1,
+                  "DenseQwen gated_delta out_proj must still dispatch nax_verify_qmv");
+        }
+    }
+
+    mx::synchronize();
+    mx::clear_cache();
+    std::cout << "[PASS] test_flash_gdn_out_proj_exact_under_nax_and_dense_qwen_control\n";
+}
+
 }  // namespace
 
 int main() {
@@ -4959,6 +5099,7 @@ int main() {
         test_dflash2_repropose_exact_scope_and_width_parity(shared_model, dflash_model);
         test_has_flash_dflash2_nax_projections_cases();
         test_multi_qmv_narrow_exact_and_wide_nax_yield();
+        test_flash_gdn_out_proj_exact_under_nax_and_dense_qwen_control();
         test_dflash2_nocache_load_and_guards(handle);
         test_dflash2_c_ffi_smoke(handle);
 

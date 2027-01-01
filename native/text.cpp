@@ -275,7 +275,7 @@ struct Model {
             if (layer.linear) {
                 for (const char* suffix : {".linear_attn.in_proj_qkvz", ".linear_attn.in_proj_qkv",
                                            ".linear_attn.in_proj_z", ".linear_attn.in_proj_a",
-                                           ".linear_attn.in_proj_b", ".linear_attn.out_proj"}) {
+                                           ".linear_attn.in_proj_b"}) {
                     if (!accepts(layer.prefix + suffix)) return false;
                 }
             } else {
@@ -2805,7 +2805,7 @@ Array flash_cohort_attention(const Model& model, const Layer& layer, size_t inde
             if (!own_tails.empty()) {
                 flat = mx::depends({flat}, own_tails)[0];
             }
-            return weights.linear(flat, name + ".out_proj");
+            return attention_detail::flash_gdn_out_proj(weights, flat, name + ".out_proj");
         }
         for (const auto& view : views) {
             auto& state = view.session.layers[index].attention;
@@ -2903,8 +2903,10 @@ Array flash_cohort_attention(const Model& model, const Layer& layer, size_t inde
                 model.rotary, attention_detail::flash_kv_reuse_enabled()));
         }
     }
-    return weights.linear(mx::concatenate(std::move(states), 0),
-                          name + (layer.linear ? ".out_proj" : ".o_proj"));
+    auto merged = mx::concatenate(std::move(states), 0);
+    return layer.linear
+        ? attention_detail::flash_gdn_out_proj(weights, merged, name + ".out_proj")
+        : weights.linear(merged, name + ".o_proj");
 }
 
 Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortView> views) {
@@ -4667,7 +4669,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
                         [&](int, int r, const AttentionCache& row) {
                             after_row[i * marks + r] = transaction::capture(row);
                         })) {
-                    return w.linear(*all, name + ".out_proj", true);
+                    return attention_detail::flash_gdn_out_proj(w, *all, name + ".out_proj", true);
                 }
                 std::vector<Array> outputs;
                 for (int r = 0; r < rows; ++r) {
@@ -4678,7 +4680,8 @@ FlashVerifyOutput verify_flash_trunk_rows(
                         after_row[i * marks + r] = transaction::capture(state.attention);
                     }
                 }
-                return w.linear(mx::concatenate(outputs, 0), name + ".out_proj", true);
+                return attention_detail::flash_gdn_out_proj(
+                    w, mx::concatenate(outputs, 0), name + ".out_proj", true);
             }
             const auto name = prefix + ".self_attn";
             auto out = flash_mtp::full_attention_rows(
@@ -5658,7 +5661,7 @@ std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
                             [&](int lane, int r, const AttentionCache& row) {
                                 after_row[mark_idx(i, static_cast<size_t>(lane), r)] = transaction::capture(row);
                             })) {
-                        return w.linear(*all, name + ".out_proj", true);
+                        return attention_detail::flash_gdn_out_proj(w, *all, name + ".out_proj", true);
                     }
                     std::vector<Array> outs;
                     outs.reserve(static_cast<size_t>(rows));
@@ -5674,7 +5677,8 @@ std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
                             }
                         }
                     }
-                    return w.linear(mx::concatenate(std::move(outs), 0), name + ".out_proj", true);
+                    return attention_detail::flash_gdn_out_proj(
+                        w, mx::concatenate(std::move(outs), 0), name + ".out_proj", true);
                 }
                 const auto name = prefix + ".self_attn";
                 const auto inputs = attention_detail::full_inputs(w, name, mixed, true);
@@ -7256,7 +7260,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
                         [&](int n, int, const AttentionCache& row0) {
                             after_first[i * width + n] = transaction::capture(row0);
                         })) {
-                    return w.linear(*rows, name + ".out_proj", true);
+                    return attention_detail::flash_gdn_out_proj(w, *rows, name + ".out_proj", true);
                 }
                 for (size_t n = 0; n < width; ++n) {
                     auto& state = lanes[n].session->layers[i];
@@ -7269,7 +7273,8 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
                         w, name, projected.lane(r + 1), state.attention,
                         attention_detail::DeltaVariant::FlashNext, fused));
                 }
-                return w.linear(mx::concatenate(std::move(outs), 0), name + ".out_proj", true);
+                return attention_detail::flash_gdn_out_proj(
+                    w, mx::concatenate(std::move(outs), 0), name + ".out_proj", true);
             }
             const auto name = prefix + ".self_attn";
             const auto inputs = attention_detail::full_inputs(w, name, mixed, true);
@@ -8162,14 +8167,15 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
                 const bool fused = gdn::decode_enabled();
                 if (auto all = delta_state_rows(w, name, projected, lane_caches, lane_rows,
                                                 DeltaVariant::FlashNext, fused)) {
-                    return w.linear(*all, name + ".out_proj", exact);
+                    return flash_gdn_out_proj(w, *all, name + ".out_proj", exact);
                 }
                 std::vector<Array> outputs;
                 for (int r = 0; r < rows; ++r) {
                     outputs.push_back(delta_state(w, name, projected.lane(r), caches[r / lane_rows],
                                                   DeltaVariant::FlashNext, fused));
                 }
-                return w.linear(mx::concatenate(std::move(outputs), 0), name + ".out_proj", exact);
+                return flash_gdn_out_proj(w, mx::concatenate(std::move(outputs), 0),
+                                          name + ".out_proj", exact);
             }
             const auto name = prefix + ".self_attn";
             const auto projected = full_inputs(w, name, input, exact);

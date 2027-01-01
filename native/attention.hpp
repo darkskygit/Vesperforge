@@ -1692,12 +1692,28 @@ inline std::optional<Array> delta_state_rows(
     return out;
 }
 
+// Keep Flash GDN output projections on row-exact QMV under verify NAX.
+inline Array flash_gdn_out_proj(const Weights& w, const Array& y,
+                                const std::string& out_proj_name, bool exact = false) {
+    if (precision::detail::active != nullptr &&
+        precision::current().phase == precision::Phase::decode &&
+        precision::current().has(precision::c_verify_nax_qmv)) {
+        auto ctx = precision::current();
+        ctx.plan &= ~precision::c_verify_nax_qmv;
+        const precision::Scope exact_scope(ctx);
+        return w.linear(y, out_proj_name, exact);
+    }
+    return w.linear(y, out_proj_name, exact);
+}
+
 inline Array gated_delta(const Weights& weights, const std::string& prefix,
                          const Array& x, AttentionCache& cache,
                          DeltaVariant variant = DeltaVariant::FlashNext,
                          bool fused_decode = gdn::decode_enabled()) {
     auto out = delta_state(weights, prefix, delta_inputs(weights, prefix, x), cache, variant, fused_decode);
-    auto projected = weights.linear(out, prefix + ".out_proj");
+    auto projected = variant == DeltaVariant::FlashNext
+        ? flash_gdn_out_proj(weights, out, prefix + ".out_proj")
+        : weights.linear(out, prefix + ".out_proj");
     // The existing chunk evaluation also materializes the independent tail.
     return variant == DeltaVariant::FlashNext && x.shape(0) > 1 && own_prefill_tails()
         ? mx::depends({projected}, {*cache.conv_tail})[0] : projected;
