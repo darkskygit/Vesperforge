@@ -5440,8 +5440,7 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
                                     const Array& iq,
                                     const Array& u,
                                     const PagedBf16Pool& index_k_pool,
-                                    const std::vector<int>& query_positions,
-                                    bool exact_lanes = true) {
+                                    const std::vector<int>& query_positions) {
     const int seq = iq.shape(0);
     if (seq == 0) {
         return mx::zeros({0, 1}, mx::int32);
@@ -5593,9 +5592,9 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
             }
             if (batch_rows <= 0) break;
             const int batch_base = static_cast<int>(p0) * page_rows;
-            key_chunks.push_back(indexer_detail::score_pages_nax_or_simd(
+            key_chunks.push_back(indexer_detail::score_pages_simd(
                 iq_sub, u_sub, batch_pages, old_arr,
-                page_rows, batch_rows, batch_base, !exact_lanes && ernie55_indexer_nax_enabled()));
+                page_rows, batch_rows, batch_base));
         }
 
         tile_outs.push_back(indexer_detail::radix_select_chunks(
@@ -5660,7 +5659,7 @@ inline Array mla_dsa_latent_attn_from_proj(const Ernie55AttnConfig& cfg,
             Array u_s = (s0 == 0 && s1 == seq)
                             ? *u_all
                             : mx::slice(*u_all, {s0, 0}, {s1, cfg.index_n_heads});
-            selected = select_mla_dsa_indices(cfg, iq_s, u_s, state.index_k_pool, seg_pos, exact_lanes);
+            selected = select_mla_dsa_indices(cfg, iq_s, u_s, state.index_k_pool, seg_pos);
         }
 
         if (!exact_lanes && mx::metal::is_nax_available() && seg_len >= 16 &&

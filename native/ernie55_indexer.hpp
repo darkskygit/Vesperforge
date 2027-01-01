@@ -2,8 +2,7 @@
 
 // Paged Lightning Indexer scoring and single-launch 1024-thread radix top-K
 // selection for ERNIE 5.5 MLA-DSA. Preserves exact (score, ~idx) tie-breaking
-// in exact mode and uses Metal 4 MPP matmul2d(16, 32, 16) (BK=16, tail-NaN safe)
-// on NAX GPUs for non-exact prefill chunks.
+// across both SIMD and zero-ULP NAX cutoff-rescoring paths.
 
 #include "metal_kernel.hpp"
 #include "row_contiguous.hpp"
@@ -92,7 +91,6 @@ inline constexpr int kIndexerMaxPages = 16;
 inline constexpr int kRadixMaxChunks = 16;
 
 inline thread_local uint64_t indexer_bk32_dispatches = 0;
-inline thread_local uint64_t indexer_nax_dispatches = 0;
 inline thread_local uint64_t indexer_exact_nax_dispatches = 0;
 inline thread_local uint64_t indexer_pipe_lag_evals = 0;
 inline std::atomic<uint64_t> indexer_radix_chunk_loop_hits{0};
@@ -430,127 +428,6 @@ inline Array score_pages_simd(const Array& iq, const Array& u, const std::vector
     return simd_kernel(args, {{q_len, batch_rows}}, {mx::uint32},
                        {((batch_rows + 7) / 8) * 256, (q_len + bq - 1) / bq, 1}, {256, 1, 1},
                        {{"T", iq.dtype()}, {"H_IDX", h_idx}, {"D_IDX", d_idx}, {"BQ", bq}}, std::nullopt, false, {})[0];
-}
-
-// Metal 4 NAX prefill scorer using matmul2d(16, 32, 16) with zero-padded staging.
-inline Array score_pages_nax_or_simd(const Array& iq, const Array& u, const std::vector<Array>& page_rows_list,
-                                     const Array& old_counts, int page_rows, int batch_rows,
-                                     int batch_base_idx, bool allow_nax) {
-    const int q_len = iq.shape(0), h_idx = iq.shape(1), d_idx = iq.shape(2);
-    if (q_len == 0) return mx::zeros({0, batch_rows}, mx::uint32);
-    if (batch_rows == 0) return mx::zeros({q_len, 0}, mx::uint32);
-    validate_indexer_pages(d_idx, page_rows_list, page_rows, batch_rows);
-    if (!allow_nax || q_len <= 16 || d_idx != 128 || iq.dtype() != mx::bfloat16 ||
-        mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available()) {
-        return score_pages_simd(iq, u, page_rows_list, old_counts, page_rows, batch_rows, batch_base_idx);
-    }
-    static const auto nax_kernel = vf::metal_kernel(
-        "vf_ernie55_indexer_paged_nax",
-        paged_inputs("page", 4, {"iq", "u", "old_counts", "params"}, kIndexerMaxPages), {"keys"},
-        R"metal(
-        constexpr int D = 128, KPAD = 136;
-        const int S = params[0], B_ROWS = params[1], B_BASE = params[2], P_ROWS = params[3];
-        #if __METAL_VERSION__ >= 400
-        const uint tid = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-        const int sm0 = int(threadgroup_position_in_grid.y) * 64, sn0 = int(threadgroup_position_in_grid.x) * 64;
-        const int sm = sm0 + int(sg / 2u) * 32, sn = sn0 + int(sg % 2u) * 32;
-        const device bfloat* pp[16] = {page0,page1,page2,page3,page4,page5,page6,page7,page8,page9,page10,page11,page12,page13,page14,page15};
-        threadgroup bfloat k_shared[64 * KPAD];
-        for (uint idx = tid; idx < uint(64 * (D / 4)); idx += 128u) {
-            const int lp = int(idx / (D / 4)), kd = int(idx % (D / 4)) * 4, gp = sn0 + lp;
-            vec<bfloat, 4> v = vec<bfloat, 4>(bfloat(0.0f));
-            if (gp < B_ROWS) v = *(const device vec<bfloat, 4>*)(pp[gp / P_ROWS] + ulong(gp % P_ROWS) * D + kd);
-            *(threadgroup vec<bfloat, 4>*)(&k_shared[lp * KPAD + kd]) = v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const short qid = short(lane >> 2), fm = short((qid & 4) | ((lane >> 1) & 3)), fn = short(((qid & 2) | (lane & 1)) * 4);
-        int max_old_sg = 0;
-        for (int r = sm; r < min(sm + 32, S); ++r) max_old_sg = max(max_old_sg, old_counts[r]);
-        float acc[2][16] = {{0.0f}, {0.0f}};
-        int qrow[2][2];
-        for (short tm = 0; tm < 2; ++tm) for (short i = 0; i < 2; ++i) qrow[tm][i] = min(sm + tm * 16 + fm + i * 8, S - 1);
-        if (sm < S && sn < B_ROWS && (B_BASE + sn) < max_old_sg) {
-            constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
-            matmul2d<desc, execution_simdgroup> op;
-            const threadgroup bfloat* kb[2][2];
-            const int kl = int(sg % 2u) * 32;
-            for (short tn = 0; tn < 2; ++tn) for (short i = 0; i < 2; ++i) kb[tn][i] = &k_shared[(kl + tn * 16 + fm + i * 8) * KPAD + fn];
-            for (int h = 0; h < H_IDX; ++h) {
-                auto a0 = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-                auto a1 = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-                auto bt = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-                auto c0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(bt)>, float>();
-                auto c1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(bt)>, float>();
-                for (short e = 0; e < 16; ++e) { c0[e] = 0.0f; c1[e] = 0.0f; }
-                const int qs = H_IDX * D;
-                const device bfloat* p[4] = {iq + ulong(qrow[0][0]) * qs + h * D + fn, iq + ulong(qrow[0][1]) * qs + h * D + fn,
-                                             iq + ulong(qrow[1][0]) * qs + h * D + fn, iq + ulong(qrow[1][1]) * qs + h * D + fn};
-                for (short kk = 0; kk < D; kk += 16) {
-                    const vec<bfloat, 4> v0 = *(const device vec<bfloat, 4>*)(p[0] + kk), v1 = *(const device vec<bfloat, 4>*)(p[1] + kk);
-                    const vec<bfloat, 4> v2 = *(const device vec<bfloat, 4>*)(p[2] + kk), v3 = *(const device vec<bfloat, 4>*)(p[3] + kk);
-                    for (short j = 0; j < 4; ++j) { a0[j] = v0[j]; a0[4 + j] = v1[j]; a1[j] = v2[j]; a1[4 + j] = v3[j]; }
-                    for (short tn = 0; tn < 2; ++tn) for (short i = 0; i < 2; ++i) {
-                        const vec<bfloat, 4> vb = *(const threadgroup vec<bfloat, 4>*)(kb[tn][i] + kk);
-                        for (short j = 0; j < 4; ++j) bt[tn * 8 + i * 4 + j] = vb[j];
-                    }
-                    op.run(a0, bt, c0); op.run(a1, bt, c1);
-                }
-                for (short i = 0; i < 2; ++i) {
-                    const float w0 = u[ulong(qrow[0][i]) * H_IDX + h], w1 = u[ulong(qrow[1][i]) * H_IDX + h];
-                    for (short tn = 0; tn < 2; ++tn) for (short j = 0; j < 4; ++j) {
-                        const short e = tn * 8 + i * 4 + j;
-                        acc[0][e] += max(float(c0[e]), 0.0f) * w0; acc[1][e] += max(float(c1[e]), 0.0f) * w1;
-                    }
-                }
-            }
-        }
-        for (short tm = 0; tm < 2; ++tm) for (short i = 0; i < 2; ++i) {
-            const int s = sm + tm * 16 + fm + i * 8;
-            if (s >= S) continue;
-            const int old_cnt = old_counts[s];
-            for (short tn = 0; tn < 2; ++tn) for (short j = 0; j < 4; ++j) {
-                const int p = sn + tn * 16 + fn + j;
-                if (p >= B_ROWS) continue;
-                uint ok = 0xFFFFFFFFu;
-                if (B_BASE + p < old_cnt) {
-                    float val = acc[tm][tn * 8 + i * 4 + j];
-                    if (!metal::isnan(val)) {
-                        if (val == 0.0f) val = 0.0f;
-                        const uint bits = as_type<uint>(val);
-                        ok = ~((bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u));
-                    }
-                }
-                keys[ulong(s) * B_ROWS + p] = ok;
-            }
-        }
-        #else
-        (void)S; (void)B_ROWS; (void)B_BASE; (void)P_ROWS;
-        #endif
-        )metal",
-        "#if __METAL_VERSION__ >= 400\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#endif\n");
-    bool all_aligned = true;
-    for (const Array& p : page_rows_list) {
-        if (!is_bf16_vec4_aligned_2d(p, d_idx)) {
-            all_aligned = false;
-            break;
-        }
-    }
-    std::vector<Array> safe_pages;
-    const std::vector<Array>* bound_pages = &page_rows_list;
-    if (!all_aligned) {
-        safe_pages.reserve(page_rows_list.size());
-        for (const Array& p : page_rows_list) {
-            safe_pages.push_back(materialize_bf16_vec4_aligned_2d(p, d_idx));
-        }
-        bound_pages = &safe_pages;
-    }
-    const std::array<int32_t, 4> pvals{q_len, batch_rows, batch_base_idx, page_rows};
-    auto args = bind_pages({mx::contiguous(iq), mx::contiguous(u), old_counts, make_i32_arr(pvals.data(), {4})},
-                           *bound_pages, kIndexerMaxPages);
-    ++indexer_nax_dispatches;
-    return nax_kernel(args, {{q_len, batch_rows}}, {mx::uint32},
-                      {((batch_rows + 63) / 64) * 128, (q_len + 63) / 64, 1}, {128, 1, 1},
-                      {{"H_IDX", h_idx}}, std::nullopt, false, {})[0];
 }
 
 // Single-launch 1024-thread radix top-K over up to 16 scored key chunks.
