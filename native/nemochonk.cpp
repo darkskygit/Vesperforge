@@ -1698,8 +1698,8 @@ void NemoChonkModel::finish() {
             Array osign = take(prefix + ".tq_osign");
             lw.kind = LinearWeight::Kind::Trellis;
             lw.trellis = Weights::make_trellis_entry(
-                prefix, *tq_words, rscale, isign, osign,
-                2, 1, expected_out, expected_in, cfg.oqh_rot_block_in, TrellisCode::T3, false);
+                prefix, std::move(*tq_words), rscale, isign, osign,
+                2, 1, expected_out, expected_in, cfg.oqh_rot_block_in, TrellisCode::T3, false, true);
             return lw;
         }
 
@@ -1909,21 +1909,25 @@ void NemoChonkModel::finish() {
             return;
         }
         if (auto w1_tq = take_opt(p + "experts.w1.tq_words")) {
-            Array w1_rs = take(p + "experts.w1.tq_rscale");
-            Array w1_is = take(p + "experts.w1.tq_isign");
-            Array w1_os = take(p + "experts.w1.tq_osign");
-            Array w2_tq = take(p + "experts.w2.tq_words");
-            Array w2_rs = take(p + "experts.w2.tq_rscale");
-            Array w2_is = take(p + "experts.w2.tq_isign");
-            Array w2_os = take(p + "experts.w2.tq_osign");
-
             const int rot = cfg.oqh_rot_block_in > 0 ? cfg.oqh_rot_block_in : 256;
-            auto e1 = Weights::make_trellis_entry(
-                p + "experts.w1", *w1_tq, w1_rs, w1_is, w1_os,
-                3, E, n_hid, in_k, rot, TrellisCode::T3, true);
-            auto e2 = Weights::make_trellis_entry(
-                p + "experts.w2", w2_tq, w2_rs, w2_is, w2_os,
-                3, E, in_k, n_hid, rot, TrellisCode::T3, true);
+            auto e1 = [&]() {
+                Array w1_rs = take(p + "experts.w1.tq_rscale");
+                Array w1_is = take(p + "experts.w1.tq_isign");
+                Array w1_os = take(p + "experts.w1.tq_osign");
+                return Weights::make_trellis_entry(
+                    p + "experts.w1", std::move(*w1_tq), w1_rs, w1_is, w1_os,
+                    3, E, n_hid, in_k, rot, TrellisCode::T3, true, true);
+            }();
+            w1_tq.reset();
+            auto e2 = [&]() {
+                Array w2_tq = take(p + "experts.w2.tq_words");
+                Array w2_rs = take(p + "experts.w2.tq_rscale");
+                Array w2_is = take(p + "experts.w2.tq_isign");
+                Array w2_os = take(p + "experts.w2.tq_osign");
+                return Weights::make_trellis_entry(
+                    p + "experts.w2", std::move(w2_tq), w2_rs, w2_is, w2_os,
+                    3, E, in_k, n_hid, rot, TrellisCode::T3, true, true);
+            }();
             if (e2.isign.ndim() != 2) {
                 throw std::invalid_argument("per-expert tq_isign required for " + p + "experts.w2");
             }
@@ -1931,61 +1935,77 @@ void NemoChonkModel::finish() {
             moe.bank_kind = MoeWeights::BankKind::Trellis;
             moe.rot_block_in = rot;
             moe.trellis_bank = moe::TrellisMoe2MatBank{std::move(e1), std::move(e2), E, shared_w1};
+            mx::synchronize();
+            mx::clear_cache();
             return;
         }
         if (auto w1_oqh_sc = take_opt(p + "experts.w1.oqh_scales")) {
-            Array w1_w = take(p + "experts.w1.weight");
-            Array w1_b = take(p + "experts.w1.oqh_biases");
-            Array w1_s = take(p + "experts.w1.oqh_signs");
-            Array w2_w = take(p + "experts.w2.weight");
-            Array w2_sc = take(p + "experts.w2.oqh_scales");
-            Array w2_b = take(p + "experts.w2.oqh_biases");
-            Array w2_s = take(p + "experts.w2.oqh_signs");
+            {
+                Array w1_w = take(p + "experts.w1.weight");
+                Array w1_b = take(p + "experts.w1.oqh_biases");
+                Array w1_s = take(p + "experts.w1.oqh_signs");
+                Array w2_w = take(p + "experts.w2.weight");
+                Array w2_sc = take(p + "experts.w2.oqh_scales");
+                Array w2_b = take(p + "experts.w2.oqh_biases");
+                Array w2_s = take(p + "experts.w2.oqh_signs");
 
-            if (w1_w.ndim() != 3 || w1_w.shape(0) != E || w1_w.shape(1) != n_hid ||
-                w2_w.ndim() != 3 || w2_w.shape(0) != E || w2_w.shape(1) != in_k ||
-                w1_oqh_sc->ndim() != 3 || w1_oqh_sc->shape(2) <= 0 || in_k % w1_oqh_sc->shape(2) != 0) {
-                throw std::invalid_argument("invalid oQh V1 expert bank shape at " + p);
+                if (w1_w.ndim() != 3 || w1_w.shape(0) != E || w1_w.shape(1) != n_hid ||
+                    w2_w.ndim() != 3 || w2_w.shape(0) != E || w2_w.shape(1) != in_k ||
+                    w1_oqh_sc->ndim() != 3 || w1_oqh_sc->shape(2) <= 0 || in_k % w1_oqh_sc->shape(2) != 0) {
+                    throw std::invalid_argument("invalid oQh V1 expert bank shape at " + p);
+                }
+                const int gs = in_k / w1_oqh_sc->shape(2);
+                const int bits = static_cast<int>((int64_t(w1_w.shape(2)) * 32) / in_k);
+                const int rot = cfg.oqh_rot_block_in > 0 ? cfg.oqh_rot_block_in : 256;
+                moe.bank_kind = MoeWeights::BankKind::AffineRotated;
+                moe.affine_bits = bits;
+                moe.affine_group_size = gs;
+                moe.rot_block_in = rot;
+                moe.w1_weight = mx::contiguous(w1_w);
+                moe.w1_scales = as_bf16_contig(*w1_oqh_sc);
+                moe.w1_biases = as_bf16_contig(w1_b);
+                moe.w1_mask = build_oqh_mask(w1_s, in_k, rot, p + "experts.w1.oqh_signs");
+                moe.w2_weight = mx::contiguous(w2_w);
+                moe.w2_scales = as_bf16_contig(w2_sc);
+                moe.w2_biases = as_bf16_contig(w2_b);
+                moe.w2_mask = build_oqh_mask(w2_s, n_hid, rot, p + "experts.w2.oqh_signs");
+                mx::eval({*moe.w1_weight, *moe.w1_scales, *moe.w1_biases, moe.w1_mask->bits,
+                          *moe.w2_weight, *moe.w2_scales, *moe.w2_biases, moe.w2_mask->bits});
             }
-            const int gs = in_k / w1_oqh_sc->shape(2);
-            const int bits = static_cast<int>((int64_t(w1_w.shape(2)) * 32) / in_k);
-            const int rot = cfg.oqh_rot_block_in > 0 ? cfg.oqh_rot_block_in : 256;
-            moe.bank_kind = MoeWeights::BankKind::AffineRotated;
-            moe.affine_bits = bits;
-            moe.affine_group_size = gs;
-            moe.rot_block_in = rot;
-            moe.w1_weight = mx::contiguous(w1_w);
-            moe.w1_scales = as_bf16_contig(*w1_oqh_sc);
-            moe.w1_biases = as_bf16_contig(w1_b);
-            moe.w1_mask = build_oqh_mask(w1_s, in_k, rot, p + "experts.w1.oqh_signs");
-            moe.w2_weight = mx::contiguous(w2_w);
-            moe.w2_scales = as_bf16_contig(w2_sc);
-            moe.w2_biases = as_bf16_contig(w2_b);
-            moe.w2_mask = build_oqh_mask(w2_s, n_hid, rot, p + "experts.w2.oqh_signs");
+            w1_oqh_sc.reset();
+            mx::synchronize();
+            mx::clear_cache();
             return;
         }
         if (auto w1_w = take_opt(p + "experts.w1.weight")) {
-            Array w1_sc = take(p + "experts.w1.scales");
-            Array w1_b = take(p + "experts.w1.biases");
-            Array w2_w = take(p + "experts.w2.weight");
-            Array w2_sc = take(p + "experts.w2.scales");
-            Array w2_b = take(p + "experts.w2.biases");
-            if (w1_w->ndim() != 3 || w1_w->shape(0) != E || w1_w->shape(1) != n_hid ||
-                w2_w.ndim() != 3 || w2_w.shape(0) != E || w2_w.shape(1) != in_k ||
-                w1_sc.ndim() != 3 || w1_sc.shape(2) <= 0 || in_k % w1_sc.shape(2) != 0) {
-                throw std::invalid_argument("invalid affine expert bank shape at " + p);
+            {
+                Array w1_sc = take(p + "experts.w1.scales");
+                Array w1_b = take(p + "experts.w1.biases");
+                Array w2_w = take(p + "experts.w2.weight");
+                Array w2_sc = take(p + "experts.w2.scales");
+                Array w2_b = take(p + "experts.w2.biases");
+                if (w1_w->ndim() != 3 || w1_w->shape(0) != E || w1_w->shape(1) != n_hid ||
+                    w2_w.ndim() != 3 || w2_w.shape(0) != E || w2_w.shape(1) != in_k ||
+                    w1_sc.ndim() != 3 || w1_sc.shape(2) <= 0 || in_k % w1_sc.shape(2) != 0) {
+                    throw std::invalid_argument("invalid affine expert bank shape at " + p);
+                }
+                const int gs = in_k / w1_sc.shape(2);
+                const int bits = static_cast<int>((int64_t(w1_w->shape(2)) * 32) / in_k);
+                moe.bank_kind = MoeWeights::BankKind::Affine;
+                moe.affine_bits = bits;
+                moe.affine_group_size = gs;
+                moe.w1_weight = mx::contiguous(*w1_w);
+                moe.w1_scales = as_bf16_contig(w1_sc);
+                moe.w1_biases = as_bf16_contig(w1_b);
+                moe.w2_weight = mx::contiguous(w2_w);
+                moe.w2_scales = as_bf16_contig(w2_sc);
+                moe.w2_biases = as_bf16_contig(w2_b);
+                mx::eval({*moe.w1_weight, *moe.w1_scales, *moe.w1_biases,
+                          *moe.w2_weight, *moe.w2_scales, *moe.w2_biases});
             }
-            const int gs = in_k / w1_sc.shape(2);
-            const int bits = static_cast<int>((int64_t(w1_w->shape(2)) * 32) / in_k);
-            moe.bank_kind = MoeWeights::BankKind::Affine;
-            moe.affine_bits = bits;
-            moe.affine_group_size = gs;
-            moe.w1_weight = mx::contiguous(*w1_w);
-            moe.w1_scales = as_bf16_contig(w1_sc);
-            moe.w1_biases = as_bf16_contig(w1_b);
-            moe.w2_weight = mx::contiguous(w2_w);
-            moe.w2_scales = as_bf16_contig(w2_sc);
-            moe.w2_biases = as_bf16_contig(w2_b);
+            w1_w.reset();
+            mx::synchronize();
+            mx::clear_cache();
             return;
         }
         throw std::invalid_argument("missing routed expert bank at " + p);

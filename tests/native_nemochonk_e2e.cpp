@@ -1717,6 +1717,149 @@ void test_dsa_indexer_nax_zero_ulp_vs_env0() {
     restore_env();
 }
 
+void test_trellis_load_donate_zero_copy_and_cache_clear() {
+    std::mt19937 rng(9973);
+
+    // Verify donate_words=true reuses owned buffers in place for 3D and 4D shapes,
+    // preserves external aliases when shared, and matches donate_words=false at 0 ULP.
+    {
+        const int E = 16;
+        const int out_dim = 256;
+        const int in_dim = 256;
+        const int rot = 256;
+        const int cols_words = (in_dim * static_cast<int>(vf::TrellisCode::T3)) / 256;
+
+        Array base_words = make_rand_u32({E, out_dim, cols_words}, rng);
+        Array rscale = make_f32({E, out_dim}, rng, 0.2f);
+        Array isign = make_rand_u32({E, in_dim / 32}, rng);
+        Array osign = make_rand_u32({E, out_dim / 32}, rng);
+        mx::eval({base_words, rscale, isign, osign});
+
+        Array w_copy_src(base_words.data<uint32_t>(), base_words.shape(), mx::uint32);
+        Array w_donate_3d(base_words.data<uint32_t>(), base_words.shape(), mx::uint32);
+        Array w_donate_4d(
+            base_words.data<uint32_t>(),
+            {E, out_dim / 16, in_dim / 16, static_cast<int>(vf::TrellisCode::T3)},
+            mx::uint32);
+        Array w_shared(base_words.data<uint32_t>(), base_words.shape(), mx::uint32);
+        mx::eval({w_copy_src, w_donate_3d, w_donate_4d, w_shared});
+
+        const void* ptr_3d = w_donate_3d.data<uint32_t>();
+        const void* ptr_4d = w_donate_4d.data<uint32_t>();
+        Array alias = w_shared;
+        Array alias_snapshot(alias.data<uint32_t>(), alias.shape(), mx::uint32);
+        mx::eval(alias_snapshot);
+
+        auto ref = vf::Weights::make_trellis_entry(
+            "test.ref", w_copy_src, rscale, isign, osign,
+            3, E, out_dim, in_dim, rot, vf::TrellisCode::T3, true, false);
+        auto donated_3d = vf::Weights::make_trellis_entry(
+            "test.donate3d", std::move(w_donate_3d), rscale, isign, osign,
+            3, E, out_dim, in_dim, rot, vf::TrellisCode::T3, true, true);
+        auto donated_4d = vf::Weights::make_trellis_entry(
+            "test.donate4d", std::move(w_donate_4d), rscale, isign, osign,
+            3, E, out_dim, in_dim, rot, vf::TrellisCode::T3, true, true);
+        auto donated_shared = vf::Weights::make_trellis_entry(
+            "test.shared", std::move(w_shared), rscale, isign, osign,
+            3, E, out_dim, in_dim, rot, vf::TrellisCode::T3, true, true);
+
+        require(donated_3d.words.data<uint32_t>() == ptr_3d,
+                "3D donate_words=true must reuse owned buffer in place");
+        require(donated_4d.words.data<uint32_t>() == ptr_4d,
+                "4D donate_words=true must reuse reshaped owned buffer in place");
+        require(donated_shared.words.data<uint32_t>() != alias.data<uint32_t>(),
+                "shared alias must fall back to copy instead of mutating in place");
+        require_exact_bits(alias, alias_snapshot, "trellis_donate_shared_alias_unmodified");
+        require_exact_bits(donated_3d.words, ref.words, "trellis_donate_3d_vs_copy_words");
+        require_exact_bits(donated_4d.words, ref.words, "trellis_donate_4d_vs_copy_words");
+        require_exact_bits(donated_shared.words, ref.words, "trellis_donate_shared_vs_copy_words");
+        require_exact_bits(donated_3d.rscale, ref.rscale, "trellis_donate_3d_rscale");
+        require_exact_bits(donated_3d.isign, ref.isign, "trellis_donate_3d_isign");
+        require_exact_bits(donated_3d.osign, ref.osign, "trellis_donate_3d_osign");
+        require_exact_bits(donated_3d.signs_concat, ref.signs_concat, "trellis_donate_3d_signs");
+
+        // Verify 2D non-grouped linear donation also reuses owned buffer at 0 ULP.
+        Array lin_base = make_rand_u32({out_dim, cols_words}, rng);
+        Array lin_rs = make_f32({out_dim}, rng, 0.2f);
+        Array lin_is = make_rand_u32({in_dim / 32}, rng);
+        Array lin_os = make_rand_u32({out_dim / 32}, rng);
+        mx::eval({lin_base, lin_rs, lin_is, lin_os});
+        Array lin_donate(lin_base.data<uint32_t>(), lin_base.shape(), mx::uint32);
+        mx::eval(lin_donate);
+        const void* ptr_2d = lin_donate.data<uint32_t>();
+        auto ref_2d = vf::Weights::make_trellis_entry(
+            "test.lin_ref", lin_base, lin_rs, lin_is, lin_os,
+            2, 1, out_dim, in_dim, rot, vf::TrellisCode::T3, false, false);
+        auto don_2d = vf::Weights::make_trellis_entry(
+            "test.lin_donate", std::move(lin_donate), lin_rs, lin_is, lin_os,
+            2, 1, out_dim, in_dim, rot, vf::TrellisCode::T3, false, true);
+        require(don_2d.words.data<uint32_t>() == ptr_2d,
+                "2D donate_words=true must reuse owned buffer in place");
+        require_exact_bits(don_2d.words, ref_2d.words, "trellis_donate_2d_vs_copy_words");
+    }
+
+    // Verify full Trellis model finish() clears Metal buffer cache and avoids 2x load spike.
+    {
+        auto holder = make_synth_config(true);
+        holder.cfg.moe_num_experts = 64;
+        holder.cfg.moe_latent_dim = 512;
+        holder.cfg.moe_expert_hidden_dim = 512;
+        holder.cfg.oqh_rot_block_in = 256;
+
+        auto model_a = build_synth_model(
+            holder, SynthExpertMode::Trellis, SynthQscaleMode::U32Prepacked, 64, 9977,
+            false, false, nullptr, nullptr, false, false, true, false);
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t active_before = mx::get_active_memory();
+
+        model_a.finish();
+        const size_t cache_after = mx::get_cache_memory();
+        const size_t peak_during = mx::get_peak_memory();
+        const size_t active_after = mx::get_active_memory();
+
+        size_t total_trellis_word_bytes = 0;
+        for (const auto& blk : model_a.blocks) {
+            if (blk.moe.trellis_bank.has_value()) {
+                total_trellis_word_bytes += blk.moe.trellis_bank->w1.words.nbytes();
+                total_trellis_word_bytes += blk.moe.trellis_bank->w2.words.nbytes();
+            }
+        }
+        require(total_trellis_word_bytes > 0, "synthetic trellis model must contain trellis banks");
+        require(cache_after == 0, "trellis finish() must leave MLX buffer cache at 0");
+        const size_t baseline = std::max(active_before, active_after);
+        const size_t transient_spike = peak_during > baseline ? (peak_during - baseline) : 0;
+        require(transient_spike < total_trellis_word_bytes / 4,
+                "trellis finish() transient spike must stay well below full trellis copy size");
+
+        // Verify deterministic 0-ULP prefill and decode on a second identical model.
+        auto model_b = build_synth_model(
+            holder, SynthExpertMode::Trellis, SynthQscaleMode::U32Prepacked, 64, 9977,
+            false, false, nullptr, nullptr, false, false, false, false);
+        const std::vector<uint32_t> prompt = {5, 17, 41, 83, 127, 251, 509, 1021};
+        auto sa = NemoChonkSession::create(model_a, 128);
+        auto sb = NemoChonkSession::create(model_b, 128);
+        Array la = forward_prefill(model_a, sa, prompt);
+        Array lb = forward_prefill(model_b, sb, prompt);
+        require(all_finite(la), "trellis prefill logits must be finite");
+        require_exact_bits(la, lb, "trellis_load_prefill_0ulp");
+
+        std::array<NemoChonkSession*, 1> pa{&sa};
+        std::array<NemoChonkSession*, 1> pb{&sb};
+        std::array<uint32_t, 1> tok{argmax_row(la, 0)};
+        Array da = forward_decode_batch(model_a, pa, tok);
+        Array db = forward_decode_batch(model_b, pb, tok);
+        require_exact_bits(da, db, "trellis_load_decode_0ulp");
+
+        std::printf(
+            "PASS [trellis_load_donate_zero_copy_and_cache_clear]: words=%.2f MiB, spike=%.2f MiB, cache=%zu B, 0-ULP\n",
+            static_cast<double>(total_trellis_word_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(transient_spike) / (1024.0 * 1024.0),
+            cache_after);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1736,6 +1879,7 @@ int main() {
     test_nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp();
     test_mxfp8_gdp_w_in_fused_zero_ulp();
     test_dsa_indexer_nax_zero_ulp_vs_env0();
+    test_trellis_load_donate_zero_copy_and_cache_clear();
     std::puts("ALL native_nemochonk_e2e TESTS PASSED");
     return 0;
 }

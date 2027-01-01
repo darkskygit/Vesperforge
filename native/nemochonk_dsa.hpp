@@ -66,6 +66,65 @@ inline bool dsa_prefill_nax_enabled() {
     return !(env != nullptr && env[0] == '0' && env[1] == '\0');
 }
 
+inline Array dsa_slab_grow_prefix(const Array& old, int copy_len, int next_cap, int dim) {
+    const mx::Shape shape{next_cap, dim};
+    if (copy_len <= 0) {
+        return mx::zeros(shape, mx::uint8);
+    }
+    if (mx::default_device() == mx::Device::gpu &&
+        old.dtype() == mx::uint8 && old.ndim() == 2 &&
+        old.shape(0) >= copy_len && old.shape(1) == dim &&
+        copy_len <= next_cap) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_nemochonk_dsa_slab_grow", {"old_bytes", "params"}, {"out"}, R"(
+            const uint2 p = thread_position_in_grid.xy;
+            const uint col = p.x * VecBytes;
+            const uint row = p.y;
+            const uint copy_len = uint(params[0]);
+            const uint capacity = uint(params[1]);
+            const uint dim = uint(params[2]);
+            if (row >= capacity || col >= dim) return;
+            const size_t dst_off = size_t(row) * size_t(dim) + size_t(col);
+            device uchar* dst = out + dst_off;
+            if constexpr (VecBytes == 4) {
+                uint bits = 0u;
+                if (row < copy_len) {
+                    const long stride = old_bytes_strides[1];
+                    const device uchar* src =
+                        old_bytes + long(row) * old_bytes_strides[0] + long(col) * stride;
+                    if (stride == 1 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+                        bits = *reinterpret_cast<const device uint*>(src);
+                    } else {
+                        bits = uint(src[0]) |
+                               (uint(src[stride]) << 8) |
+                               (uint(src[2 * stride]) << 16) |
+                               (uint(src[3 * stride]) << 24);
+                    }
+                }
+                *reinterpret_cast<device uint*>(dst) = bits;
+            } else {
+                uchar bit = uchar(0);
+                if (row < copy_len) {
+                    const long i = long(row) * old_bytes_strides[0] + long(col) * old_bytes_strides[1];
+                    bit = old_bytes[i];
+                }
+                *dst = bit;
+            }
+        )", "", false);
+        const int vec_bytes = (dim % 4 == 0) ? 4 : 1;
+        const int columns = dim / vec_bytes;
+        const int tg_x = std::min(columns, 128);
+        const int tg_y = std::min(next_cap, std::max(1, 256 / tg_x));
+        const std::array<int32_t, 4> meta{copy_len, next_cap, dim, 0};
+        const Array params(meta.data(), {4}, mx::int32);
+        return kernel({old, params}, {shape}, {mx::uint8},
+                      {columns, next_cap, 1}, {tg_x, tg_y, 1},
+                      {{"VecBytes", vec_bytes}}, std::nullopt, false, {})[0];
+    }
+    Array next = mx::zeros(shape, mx::uint8);
+    return mx::slice_update(next, mx::slice(old, {0, 0}, {copy_len, dim}), {0, 0}, {copy_len, dim});
+}
+
 // Dynamically grown UE8M0 FP8 KV and Indexer K cache with no fixed context cap.
 struct DsaKvCache {
     Array k_cache;     // [capacity, 264] uint8
@@ -82,21 +141,20 @@ struct DsaKvCache {
     void ensure_capacity(int needed, int limit = 0) {
         if (needed <= capacity) return;
         const int next_cap = vf::kv_capacity(needed, limit);
-        Array new_k = mx::zeros({next_cap, kKvPlaneBytes}, mx::uint8);
-        Array new_v = mx::zeros({next_cap, kKvPlaneBytes}, mx::uint8);
-        Array new_ik = mx::zeros({next_cap, kIndexerKeyBytes}, mx::uint8);
-        if (length > 0) {
-            new_k = mx::slice_update(new_k, mx::slice(k_cache, {0, 0}, {length, kKvPlaneBytes}),
-                                     {0, 0}, {length, kKvPlaneBytes});
-            new_v = mx::slice_update(new_v, mx::slice(v_cache, {0, 0}, {length, kKvPlaneBytes}),
-                                     {0, 0}, {length, kKvPlaneBytes});
-            new_ik = mx::slice_update(new_ik, mx::slice(idx_k_cache, {0, 0}, {length, kIndexerKeyBytes}),
-                                      {0, 0}, {length, kIndexerKeyBytes});
-        }
+        const int copy_len = std::min(length, capacity);
+
+        Array new_k = dsa_slab_grow_prefix(k_cache, copy_len, next_cap, kKvPlaneBytes);
+        Array new_v = dsa_slab_grow_prefix(v_cache, copy_len, next_cap, kKvPlaneBytes);
+        Array new_ik = dsa_slab_grow_prefix(idx_k_cache, copy_len, next_cap, kIndexerKeyBytes);
+
+        // Materialize the new slabs, drop the old ones, and flush the buffer cache immediately.
+        mx::eval({new_k, new_v, new_ik});
         k_cache = std::move(new_k);
         v_cache = std::move(new_v);
         idx_k_cache = std::move(new_ik);
         capacity = next_cap;
+        mx::synchronize();
+        mx::clear_cache();
     }
 };
 

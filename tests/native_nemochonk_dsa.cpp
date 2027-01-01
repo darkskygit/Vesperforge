@@ -1921,6 +1921,187 @@ int run_bench() {
     return 0;
 }
 
+void test_dsa_kv_cache_single_pass_growth_and_slab_retire() {
+    auto run_device_growth = [](mx::Device dev, const char* tag) {
+        const mx::Device prev = mx::default_device();
+        mx::set_default_device(dev);
+        try {
+            std::mt19937 rng(dev == mx::Device::gpu ? 5201u : 5202u);
+            DsaKvCache cache;
+
+            // Verify multi-round growth across power-of-two jumps and 64K paging steps.
+            const std::vector<int> growth_targets = {137, 513, 4097, 70000};
+            const std::vector<int> write_lens = {100, 300, 1024, 1500};
+            std::vector<uint8_t> ref_k;
+            std::vector<uint8_t> ref_v;
+            std::vector<uint8_t> ref_ik;
+
+            auto require_zero_tail = [&](const Array& slab, int start_row, int end_row, int cols,
+                                         const std::string& label) {
+                if (start_row >= end_row) return;
+                Array tail = mx::contiguous(mx::slice(slab, {start_row, 0}, {end_row, cols}));
+                Array any_nz = mx::any(mx::not_equal(tail, Array(uint8_t(0), mx::uint8)));
+                mx::eval(any_nz);
+                require(!any_nz.item<bool>(), label + " tail must be zero-initialized with no NaN poison");
+            };
+
+            for (size_t step = 0; step < growth_targets.size(); ++step) {
+                const int target = growth_targets[step];
+                const int expected_cap = vf::kv_capacity(target, 0);
+                const int prev_len = cache.length;
+
+                // Poison the unused tail of the current slab before growing to verify clean zeroing.
+                if (cache.capacity > prev_len) {
+                    Array k_vis = mx::slice(cache.k_cache, {0, 0}, {prev_len, kKvPlaneBytes});
+                    Array v_vis = mx::slice(cache.v_cache, {0, 0}, {prev_len, kKvPlaneBytes});
+                    Array ik_vis = mx::slice(cache.idx_k_cache, {0, 0}, {prev_len, kIndexerKeyBytes});
+                    cache.k_cache = make_poisoned_pool(k_vis, cache.capacity, kHeadDim);
+                    cache.v_cache = make_poisoned_pool(v_vis, cache.capacity, kHeadDim);
+                    cache.idx_k_cache = make_poisoned_pool(ik_vis, cache.capacity, kIndexerHeadDim);
+                    mx::eval({cache.k_cache, cache.v_cache, cache.idx_k_cache});
+                }
+
+                cache.ensure_capacity(target, 0);
+                require(cache.capacity == expected_cap,
+                        std::string(tag) + " step " + std::to_string(step) + " capacity mismatch");
+                require(mx::get_cache_memory() == 0,
+                        std::string(tag) + " step " + std::to_string(step) + " must clear MLX cache");
+                require(cache.k_cache.shape() == mx::Shape{expected_cap, kKvPlaneBytes} &&
+                        cache.v_cache.shape() == mx::Shape{expected_cap, kKvPlaneBytes} &&
+                        cache.idx_k_cache.shape() == mx::Shape{expected_cap, kIndexerKeyBytes},
+                        std::string(tag) + " slab shape mismatch");
+
+                if (prev_len > 0) {
+                    Array rk(ref_k.data(), {prev_len, kKvPlaneBytes}, mx::uint8);
+                    Array rv(ref_v.data(), {prev_len, kKvPlaneBytes}, mx::uint8);
+                    Array rik(ref_ik.data(), {prev_len, kIndexerKeyBytes}, mx::uint8);
+                    require_exact_bytes(
+                        mx::slice(cache.k_cache, {0, 0}, {prev_len, kKvPlaneBytes}), rk,
+                        std::string(tag) + "_grow_k_step" + std::to_string(step));
+                    require_exact_bytes(
+                        mx::slice(cache.v_cache, {0, 0}, {prev_len, kKvPlaneBytes}), rv,
+                        std::string(tag) + "_grow_v_step" + std::to_string(step));
+                    require_exact_bytes(
+                        mx::slice(cache.idx_k_cache, {0, 0}, {prev_len, kIndexerKeyBytes}), rik,
+                        std::string(tag) + "_grow_ik_step" + std::to_string(step));
+                }
+                require_zero_tail(cache.k_cache, prev_len, expected_cap, kKvPlaneBytes,
+                                  std::string(tag) + "_k_step" + std::to_string(step));
+                require_zero_tail(cache.v_cache, prev_len, expected_cap, kKvPlaneBytes,
+                                  std::string(tag) + "_v_step" + std::to_string(step));
+                require_zero_tail(cache.idx_k_cache, prev_len, expected_cap, kIndexerKeyBytes,
+                                  std::string(tag) + "_ik_step" + std::to_string(step));
+
+                // Append new packed rows into [prev_len..next_len).
+                const int next_len = write_lens[step];
+                const int add = next_len - prev_len;
+                Array k_bf = make_bf16({add, kHeadDim}, rng, 2.0f);
+                Array v_bf = make_bf16({add, kHeadDim}, rng, 2.0f);
+                Array ik_bf = make_bf16({add, kIndexerHeadDim}, rng, 2.0f);
+                auto [kp, vp] = vf_nemochonk_dsa_write_kv_ue8m0(k_bf, v_bf);
+                Array ikp = vf_nemochonk_dsa_pack_128_ue8m0(ik_bf);
+                mx::eval({kp, vp, ikp});
+
+                cache.k_cache = mx::slice_update(cache.k_cache, kp, {prev_len, 0}, {next_len, kKvPlaneBytes});
+                cache.v_cache = mx::slice_update(cache.v_cache, vp, {prev_len, 0}, {next_len, kKvPlaneBytes});
+                cache.idx_k_cache = mx::slice_update(
+                    cache.idx_k_cache, ikp, {prev_len, 0}, {next_len, kIndexerKeyBytes});
+                mx::eval({cache.k_cache, cache.v_cache, cache.idx_k_cache});
+                cache.length = next_len;
+
+                const auto* kp_ptr = kp.data<uint8_t>();
+                const auto* vp_ptr = vp.data<uint8_t>();
+                const auto* ikp_ptr = ikp.data<uint8_t>();
+                ref_k.insert(ref_k.end(), kp_ptr, kp_ptr + kp.nbytes());
+                ref_v.insert(ref_v.end(), vp_ptr, vp_ptr + vp.nbytes());
+                ref_ik.insert(ref_ik.end(), ikp_ptr, ikp_ptr + ikp.nbytes());
+            }
+
+            // Verify rollback-then-grow preserves only [0..rolled_len) and zeros the rest.
+            const int rolled_len = 257;
+            cache.length = rolled_len;
+            cache.ensure_capacity(140000, 0);
+            require(cache.capacity == vf::kv_capacity(140000, 0),
+                    std::string(tag) + " rollback grow capacity mismatch");
+            require(mx::get_cache_memory() == 0,
+                    std::string(tag) + " rollback grow must clear MLX cache");
+            {
+                Array rk(ref_k.data(), {rolled_len, kKvPlaneBytes}, mx::uint8);
+                Array rv(ref_v.data(), {rolled_len, kKvPlaneBytes}, mx::uint8);
+                Array rik(ref_ik.data(), {rolled_len, kIndexerKeyBytes}, mx::uint8);
+                require_exact_bytes(
+                    mx::slice(cache.k_cache, {0, 0}, {rolled_len, kKvPlaneBytes}), rk,
+                    std::string(tag) + "_rollback_k");
+                require_exact_bytes(
+                    mx::slice(cache.v_cache, {0, 0}, {rolled_len, kKvPlaneBytes}), rv,
+                    std::string(tag) + "_rollback_v");
+                require_exact_bytes(
+                    mx::slice(cache.idx_k_cache, {0, 0}, {rolled_len, kIndexerKeyBytes}), rik,
+                    std::string(tag) + "_rollback_ik");
+                require_zero_tail(cache.k_cache, rolled_len, cache.capacity, kKvPlaneBytes,
+                                  std::string(tag) + "_rollback_k_tail");
+                require_zero_tail(cache.v_cache, rolled_len, cache.capacity, kKvPlaneBytes,
+                                  std::string(tag) + "_rollback_v_tail");
+                require_zero_tail(cache.idx_k_cache, rolled_len, cache.capacity, kIndexerKeyBytes,
+                                  std::string(tag) + "_rollback_ik_tail");
+            }
+
+            // Verify limit enforcement throws std::length_error without mutating cache.
+            bool threw = false;
+            try {
+                cache.ensure_capacity(cache.capacity + 100, cache.capacity + 50);
+            } catch (const std::length_error&) {
+                threw = true;
+            }
+            require(threw, std::string(tag) + " ensure_capacity past limit must throw std::length_error");
+        } catch (...) {
+            mx::set_default_device(prev);
+            throw;
+        }
+        mx::set_default_device(prev);
+    };
+
+    run_device_growth(mx::Device::gpu, "gpu");
+    run_device_growth(mx::Device::cpu, "cpu");
+
+    // Verify 8-layer GPU slab growth retires each layer's old slab immediately
+    // so peak transient overhead stays bounded to one layer instead of 8x.
+    {
+        mx::set_default_device(mx::Device::gpu);
+        constexpr int kLayers = 8;
+        constexpr int kOldCap = 65536;
+        constexpr int kNewNeed = 70000;
+        const int kNewCap = vf::kv_capacity(kNewNeed, 0);
+        const size_t one_layer_old_bytes =
+            static_cast<size_t>(kOldCap) * static_cast<size_t>(kKvTotalBytesPerToken + kIndexerKeyBytes);
+
+        std::vector<DsaKvCache> caches(kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+            caches[static_cast<size_t>(l)].ensure_capacity(kOldCap, 0);
+            caches[static_cast<size_t>(l)].length = kOldCap;
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+
+        for (int l = 0; l < kLayers; ++l) {
+            caches[static_cast<size_t>(l)].ensure_capacity(kNewNeed, 0);
+            require(caches[static_cast<size_t>(l)].capacity == kNewCap, "8L grown capacity mismatch");
+            require(mx::get_cache_memory() == 0, "8L per-layer ensure_capacity must flush MLX cache");
+        }
+        const size_t peak_bytes = mx::get_peak_memory();
+        const size_t active_after = mx::get_active_memory();
+        const size_t transient_over_steady = peak_bytes > active_after ? (peak_bytes - active_after) : 0;
+        require(transient_over_steady < 2 * one_layer_old_bytes,
+                "8L slab growth must retire old slabs per layer without 8x accumulation");
+
+        std::printf(
+            "PASS [dsa_kv_cache_single_pass_growth_and_slab_retire]: GPU+CPU 0-ULP + 0-tail + 8L peak_over=%.2f MiB (1L_old=%.2f MiB)\n",
+            static_cast<double>(transient_over_steady) / (1024.0 * 1024.0),
+            static_cast<double>(one_layer_old_bytes) / (1024.0 * 1024.0));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1941,6 +2122,7 @@ int main(int argc, char** argv) {
     test_adversarial_ties_overflow_and_nonfinite_200k();
     test_large_nan_poisoned_tail_sweep();
     test_prefill_nax_indexer_parity_and_nan_poison();
+    test_dsa_kv_cache_single_pass_growth_and_slab_retire();
     std::puts("ALL native_nemochonk_dsa TESTS PASSED");
     return 0;
 }

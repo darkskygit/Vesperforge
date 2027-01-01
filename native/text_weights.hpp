@@ -771,7 +771,7 @@ struct Weights {
 
     static TrellisLinearEntry make_trellis_entry(
         std::string_view key,
-        const Array& tq_words,
+        Array tq_words,
         const Array& tq_rscale,
         const Array& tq_isign,
         const Array& tq_osign,
@@ -781,7 +781,8 @@ struct Weights {
         int expected_in,
         int rot_block_in,
         TrellisCode expected_code = TrellisCode::T3,
-        bool group_words = true) {
+        bool group_words = true,
+        bool donate_words = false) {
         const auto invalid = [&](std::string_view reason) {
             return std::runtime_error(
                 "invalid trellis tensor layout for " + std::string(key) + ": " + std::string(reason));
@@ -856,9 +857,28 @@ struct Weights {
         const mx::Shape words_shape = bank
             ? mx::Shape{experts, expected_out, static_cast<int>(expected_cols_words)}
             : mx::Shape{expected_out, static_cast<int>(expected_cols_words)};
-        Array words_contig = mx::contiguous(mx::reshape(tq_words, words_shape));
+        mx::eval(tq_words);
+        Array words_contig = (tq_words.shape() == words_shape && tq_words.flags().row_contiguous)
+            ? std::move(tq_words)
+            : (tq_words.flags().row_contiguous
+                   ? mx::reshape(tq_words, words_shape, mx::Device::cpu)
+                   : mx::contiguous(mx::reshape(tq_words, words_shape)));
+        if (donate_words) {
+            // Release the parameter alias so an owned contiguous buffer can be reused in place.
+            (void)Array(std::move(tq_words));
+        }
         mx::eval(words_contig);
-        Array words(words_contig.data<uint32_t>(), words_shape, mx::uint32);
+        if (donate_words && group_words && bank && !words_contig.is_donatable()) {
+            mx::synchronize();
+        }
+        const bool can_reuse =
+            donate_words &&
+            words_contig.flags().row_contiguous &&
+            words_contig.dtype() == mx::uint32 &&
+            (!group_words || !bank || words_contig.is_donatable());
+        Array words = can_reuse
+            ? std::move(words_contig)
+            : Array(words_contig.data<uint32_t>(), words_shape, mx::uint32);
 
         Array scale = mx::contiguous(
             tq_rscale.dtype() == mx::float32 ? tq_rscale : mx::astype(tq_rscale, mx::float32));
