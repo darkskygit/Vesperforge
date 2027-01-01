@@ -15,12 +15,14 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -690,16 +692,564 @@ void test_decode_split_k_schedule_accuracy_and_cross_width_zero_ulp() {
     std::puts("PASS [decode_split_k_schedule_accuracy_and_cross_width_zero_ulp]: split_k in {1,2,4,8,16} + W=4 hetero 0-ULP");
 }
 
+uint32_t host_f32_to_desc_key(float score) {
+    if (score == 0.0f) score = 0.0f;
+    const uint32_t bits = std::bit_cast<uint32_t>(score);
+    const uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return ~ord;
+}
+
+std::vector<int32_t> host_exact_topk_row(const float* row_s, int vis, int top_k) {
+    std::vector<int32_t> out(static_cast<size_t>(top_k), -1);
+    if (vis <= top_k) {
+        for (int i = 0; i < vis; ++i) {
+            out[static_cast<size_t>(i)] = std::isfinite(row_s[i]) ? i : -1;
+        }
+        return out;
+    }
+    std::vector<int32_t> idx(static_cast<size_t>(vis));
+    std::iota(idx.begin(), idx.end(), 0);
+    auto cmp = [row_s](int32_t a, int32_t b) {
+        const uint32_t ka = host_f32_to_desc_key(row_s[a]);
+        const uint32_t kb = host_f32_to_desc_key(row_s[b]);
+        if (ka != kb) return ka < kb;
+        return a < b;
+    };
+    std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(), cmp);
+    std::sort(idx.begin(), idx.begin() + top_k);
+    for (int i = 0; i < top_k; ++i) {
+        const int32_t p = idx[static_cast<size_t>(i)];
+        out[static_cast<size_t>(i)] = std::isfinite(row_s[p]) ? p : -1;
+    }
+    return out;
+}
+
+// Bit-exact CPU reference for indexer scores matching the GPU binary tree reduction.
+Array host_indexer_score_exact_ref(
+    const Array& q_idx_fp8,
+    const Array& w_idx,
+    const Array& idx_k_cache,
+    const Array& pos_q,
+    int max_vis) {
+    #pragma clang fp reassociate(off) contract(off)
+    Array q_f32 = dsa_unpack_ue8m0_ref(q_idx_fp8, kIndexerHeadDim);
+    Array w_f32 = mx::contiguous(mx::astype(w_idx, mx::float32));
+    Array k_c = mx::contiguous(idx_k_cache);
+    Array pq_c = mx::contiguous(mx::astype(pos_q, mx::int32));
+    mx::eval({q_f32, w_f32, k_c, pq_c});
+
+    const int q_len = q_f32.shape(0);
+    const int h_idx = q_f32.shape(1);
+    const int cap = k_c.shape(0);
+    const float* qp = q_f32.data<float>();
+    const float* wp = w_f32.data<float>();
+    const uint8_t* kp = k_c.data<uint8_t>();
+    const int32_t* pqp = pq_c.data<int32_t>();
+
+    const float score_scale = 1.0f / std::sqrt(static_cast<float>(kIndexerHeadDim * h_idx));
+    std::vector<float> scores(
+        static_cast<size_t>(q_len) * static_cast<size_t>(max_vis),
+        -std::numeric_limits<float>::infinity());
+    std::vector<float> k_row(kIndexerHeadDim);
+
+    for (int q = 0; q < q_len; ++q) {
+        const int vis = std::min({pqp[q] + 1, cap, max_vis});
+        for (int s = 0; s < vis; ++s) {
+            const uint8_t* ksrc = kp + static_cast<size_t>(s) * kIndexerKeyBytes;
+            for (int g = 0; g < 4; ++g) {
+                const uint8_t sc_u8 = ksrc[128 + g];
+                for (int j = 0; j < 32; ++j) {
+                    if (sc_u8 == 0xFFu) {
+                        k_row[static_cast<size_t>(g * 32 + j)] = std::numeric_limits<float>::quiet_NaN();
+                    } else {
+                        const float v = vf::dsv41::quant::e4m3fn_to_f32(ksrc[g * 32 + j]);
+                        k_row[static_cast<size_t>(g * 32 + j)] = (sc_u8 == 0u)
+                            ? std::ldexp(v, -127)
+                            : (v * std::bit_cast<float>(static_cast<uint32_t>(sc_u8) << 23));
+                    }
+                }
+            }
+            float total = 0.0f;
+            for (int h = 0; h < h_idx; ++h) {
+                const float* qh = qp + (static_cast<size_t>(q) * h_idx + h) * kIndexerHeadDim;
+                float lanes[32];
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int c = lane * 4;
+                    const float p0 = qh[c + 0] * k_row[c + 0];
+                    const float p1 = qh[c + 1] * k_row[c + 1];
+                    const float p2 = qh[c + 2] * k_row[c + 2];
+                    const float p3 = qh[c + 3] * k_row[c + 3];
+                    lanes[lane] = ((p0 + p1) + p2) + p3;
+                }
+                for (int step = 1; step < 32; step <<= 1) {
+                    for (int i = 0; i < 32; i += step * 2) {
+                        lanes[i] = lanes[i] + lanes[i + step];
+                    }
+                }
+                const float dot = lanes[0];
+                const float relu = dot > 0.0f ? dot : 0.0f;
+                total = total + wp[static_cast<size_t>(q) * h_idx + h] * relu;
+            }
+            scores[static_cast<size_t>(q) * static_cast<size_t>(max_vis) + static_cast<size_t>(s)] =
+                total * score_scale;
+        }
+    }
+    return Array(scores.data(), {q_len, max_vis}, mx::float32);
+}
+
+void require_strict_ascending_valid(const Array& sel_in, const std::vector<int32_t>& vis_host, const std::string& label) {
+    Array sel = mx::contiguous(sel_in);
+    mx::eval(sel);
+    const int q_len = sel.shape(0);
+    const int top_k = sel.shape(1);
+    const int32_t* sp = sel.data<int32_t>();
+    for (int r = 0; r < q_len; ++r) {
+        const int rv = vis_host[static_cast<size_t>(r)];
+        int32_t prev = -1;
+        for (int i = 0; i < top_k; ++i) {
+            const int32_t idx = sp[static_cast<size_t>(r) * top_k + static_cast<size_t>(i)];
+            if (idx >= 0) {
+                require(idx < rv, label + " index out of visible range");
+                require(idx > prev, label + " indices not strictly ascending");
+                prev = idx;
+            }
+        }
+    }
+}
+
+void test_large_scale_zero_ulp_sweep() {
+    std::mt19937 rng(5107);
+    const int max_v = 200000;
+    const std::vector<int> v_sweep = {
+        1, 19, 32, 33, 2047, 2048, 2049, 8191, 8192, 8193, 32768, 65537, 200000
+    };
+    const std::vector<int> q_sweep = {1, 2, 4, 17, 64};
+
+    // Build deterministic 200K packed key pool once.
+    Array k_tile = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({1000, kIndexerHeadDim}, rng, 1.5f));
+    Array k_pool_200k = mx::contiguous(mx::tile(k_tile, {max_v / 1000, 1}));
+    mx::eval(k_pool_200k);
+
+    for (int h_idx : {4, 8}) {
+        Array q_all = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({64, h_idx, kIndexerHeadDim}, rng, 1.5f));
+        Array w_all = make_f32({64, h_idx}, rng, 1.0f);
+        mx::eval({q_all, w_all});
+
+        for (int v : v_sweep) {
+            for (int q_len : q_sweep) {
+                const int pos0 = std::max(0, v - q_len);
+                const int max_vis = pos0 + q_len;
+                const int top_k_eff = std::min(max_vis, kDefaultTopK);
+                if (max_vis > max_v) continue;
+
+                Array q_sub = mx::slice(q_all, {0, 0, 0}, {q_len, h_idx, kIndexerKeyBytes});
+                Array w_sub = mx::slice(w_all, {0, 0}, {q_len, h_idx});
+                std::vector<int32_t> pos_h(static_cast<size_t>(q_len));
+                std::vector<int32_t> vis_h(static_cast<size_t>(q_len));
+                for (int r = 0; r < q_len; ++r) {
+                    pos_h[static_cast<size_t>(r)] = pos0 + r;
+                    vis_h[static_cast<size_t>(r)] = pos0 + r + 1;
+                }
+                Array pos_q(pos_h.data(), {q_len}, mx::int32);
+                Array vis_lens(vis_h.data(), {q_len}, mx::int32);
+                const std::string tag =
+                    "sweep_h" + std::to_string(h_idx) + "_v" + std::to_string(v) + "_q" + std::to_string(q_len);
+
+                // Compare single-row decode scorer vs qtile32 scorer on q_len >= 4.
+                Array sc_single = vf_nemochonk_dsa_indexer_score_metal(
+                    q_sub, w_sub, k_pool_200k, pos_q, max_vis, true);
+                if (q_len >= 4) {
+                    Array sc_qtile = vf_nemochonk_dsa_indexer_score_metal(
+                        q_sub, w_sub, k_pool_200k, pos_q, max_vis, false);
+                    require_exact_bytes(sc_single, sc_qtile, tag + "_score_single_vs_qtile32");
+                }
+
+                // Compare fused score_and_topk_tiled vs standalone score + topk.
+                Array sel_fused = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                    q_sub, w_sub, k_pool_200k, pos_q, vis_lens, pos0, kDefaultTopK, 64, false);
+                Array sel_standalone = vf_nemochonk_dsa_indexer_topk_metal(sc_single, vis_lens, top_k_eff);
+                require_exact_bytes(sel_fused, sel_standalone, tag + "_fused_vs_standalone");
+                require_strict_ascending_valid(sel_fused, vis_h, tag);
+
+                // Exact CPU oracle parity on q_len == 1 across all V (and q_len == 2 for V <= 8193).
+                if (q_len == 1 || (q_len == 2 && v <= 8193)) {
+                    Array sc_ref = host_indexer_score_exact_ref(q_sub, w_sub, k_pool_200k, pos_q, max_vis);
+                    require_exact_bytes(sc_single, sc_ref, tag + "_score_gpu_vs_cpu_0ulp");
+                    mx::eval({sc_ref, sel_fused});
+                    const float* sr = sc_ref.data<float>();
+                    const int32_t* sg = sel_fused.data<int32_t>();
+                    for (int r = 0; r < q_len; ++r) {
+                        auto exp_row = host_exact_topk_row(
+                            sr + static_cast<size_t>(r) * static_cast<size_t>(max_vis),
+                            vis_h[static_cast<size_t>(r)],
+                            top_k_eff);
+                        for (int i = 0; i < top_k_eff; ++i) {
+                            require(sg[static_cast<size_t>(r) * top_k_eff + static_cast<size_t>(i)] ==
+                                        exp_row[static_cast<size_t>(i)],
+                                    tag + " topk CPU oracle mismatch at r=" + std::to_string(r) +
+                                        " i=" + std::to_string(i));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::puts("PASS [large_scale_zero_ulp_sweep]: V in {1..200000}, q_len in {1,2,4,17,64}, H_idx in {4,8}, 0-ULP");
+}
+
+void test_adversarial_ties_overflow_and_nonfinite_200k() {
+    std::mt19937 rng(5108);
+    const int V = 200000;
+    const int K = kDefaultTopK;
+
+    auto verify_case = [&](const std::vector<float>& row_data, const std::string& name) {
+        const auto expected = host_exact_topk_row(row_data.data(), V, K);
+
+        // Test Path A (multi-TG segmented, q_len = 1) and Path B (single-TG, q_len = 6).
+        for (int q_len : {1, 6}) {
+            std::vector<float> buf(static_cast<size_t>(q_len) * static_cast<size_t>(V));
+            for (int r = 0; r < q_len; ++r) {
+                std::memcpy(buf.data() + static_cast<size_t>(r) * V,
+                            row_data.data(),
+                            static_cast<size_t>(V) * sizeof(float));
+            }
+            std::vector<int32_t> vl_h(static_cast<size_t>(q_len), V);
+            Array scores(buf.data(), {q_len, V}, mx::float32);
+            Array vis_lens(vl_h.data(), {q_len}, mx::int32);
+
+            Array sel = vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, K);
+            mx::eval(sel);
+            const int32_t* got = sel.data<int32_t>();
+            for (int r = 0; r < q_len; ++r) {
+                if (std::memcmp(got + static_cast<size_t>(r) * K,
+                                expected.data(),
+                                static_cast<size_t>(K) * sizeof(int32_t)) != 0) {
+                    std::fprintf(stderr, "FAIL [%s] q_len=%d row=%d mismatch\n", name.c_str(), q_len, r);
+                    std::exit(1);
+                }
+            }
+        }
+    };
+
+    // Case 1: All +0.0f (singleton zero bin zero-overflow fast path, expects 0..2047).
+    verify_case(std::vector<float>(V, 0.0f), "all_zero_200k");
+
+    // Case 2: 199,500 zeros + 500 random positive values.
+    {
+        std::vector<float> v(V, 0.0f);
+        std::uniform_int_distribution<int> pos_dist(0, V - 1);
+        std::uniform_real_distribution<float> val_dist(0.01f, 100.0f);
+        std::set<int> used;
+        while (static_cast<int>(used.size()) < 500) {
+            const int p = pos_dist(rng);
+            if (used.insert(p).second) {
+                v[static_cast<size_t>(p)] = val_dist(rng);
+            }
+        }
+        verify_case(v, "sparse_500pos_199500zero_200k");
+    }
+
+    // Case 3: All equal non-zero 1.25f (forces non-singleton overflow == 1 fallback path).
+    verify_case(std::vector<float>(V, 1.25f), "all_equal_nonzero_overflow_200k");
+
+    // Case 4: All 200,000 values inside the same 15-bit cutoff bin with 17-bit mantissa variation and ties.
+    {
+        std::vector<float> v(V);
+        const uint32_t base_bits = std::bit_cast<uint32_t>(1.5f) & ~0x1FFFFu;
+        std::uniform_int_distribution<uint32_t> low_dist(0u, 0x1FFFFu);
+        for (int i = 0; i < V; ++i) {
+            const uint32_t low = (i % 7 == 0) ? 0x12345u : low_dist(rng);
+            v[static_cast<size_t>(i)] = std::bit_cast<float>(base_bits | low);
+        }
+        verify_case(v, "same_15bit_bin_17bit_mantissa_200k");
+    }
+
+    // Case 5: Mixed -0.0f, +0.0f, +INF, -INF, NaN, and negative finite values.
+    {
+        std::vector<float> v(V, -std::numeric_limits<float>::infinity());
+        for (int i = 0; i < V; ++i) {
+            if (i % 40000 == 13) {
+                v[static_cast<size_t>(i)] = std::numeric_limits<float>::infinity();
+            } else if (i % 50000 == 29) {
+                v[static_cast<size_t>(i)] = std::numeric_limits<float>::quiet_NaN();
+            } else if (i % 5 == 0) {
+                v[static_cast<size_t>(i)] = (i % 10 == 0) ? -0.0f : +0.0f;
+            } else if (i % 5 == 1) {
+                v[static_cast<size_t>(i)] = -0.5f - static_cast<float>(i % 1000) * 1e-4f;
+            }
+        }
+        verify_case(v, "mixed_signed_zero_inf_nan_200k");
+    }
+
+    // Case 6: All 200,000 values inside one 25-bit negative finite bin (exercises bit-24 refinement).
+    {
+        std::vector<float> v(V);
+        const uint32_t neg_base = 0xC0000000u;
+        std::uniform_int_distribution<uint32_t> low_dist(0u, 0x1FFFFFFu);
+        for (int i = 0; i < V; ++i) {
+            v[static_cast<size_t>(i)] = std::bit_cast<float>(neg_base | low_dist(rng));
+        }
+        verify_case(v, "same_negative_25bit_bin_200k");
+    }
+
+    // Case 7: Large top_k > 2048 fallback check.
+    {
+        const int V_lk = 10000;
+        const int K_lk = 2500;
+        std::vector<float> row(V_lk);
+        std::uniform_real_distribution<float> dist(-2.0f, 5.0f);
+        for (int i = 0; i < V_lk; ++i) row[static_cast<size_t>(i)] = (i % 3 == 0) ? 0.0f : dist(rng);
+        auto exp_lk = host_exact_topk_row(row.data(), V_lk, K_lk);
+        Array scores(row.data(), {1, V_lk}, mx::float32);
+        const int32_t vl_v = V_lk;
+        Array vis_lens(&vl_v, {1}, mx::int32);
+        Array sel = vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, K_lk);
+        mx::eval(sel);
+        require(std::memcmp(sel.data<int32_t>(), exp_lk.data(), static_cast<size_t>(K_lk) * sizeof(int32_t)) == 0,
+                "top_k > 2048 fallback mismatch");
+    }
+
+    std::puts("PASS [adversarial_ties_overflow_and_nonfinite_200k]: 6 x 200K adversarial cases (Path A + Path B) + top_k>2048");
+}
+
+void test_large_nan_poisoned_tail_sweep() {
+    std::mt19937 rng(5109);
+    const std::vector<int> v_sweep = {8191, 8192, 8193, 65535, 65537, 200000};
+    const int max_v = 200000;
+
+    Array k_tile = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({1000, kIndexerHeadDim}, rng, 1.5f));
+    Array k_valid_all = mx::contiguous(mx::tile(k_tile, {max_v / 1000, 1}));
+    mx::eval(k_valid_all);
+
+    for (int v : v_sweep) {
+        const int capacity = v + 128;
+        Array ik_pool = make_poisoned_pool(
+            mx::slice(k_valid_all, {0, 0}, {v, kIndexerKeyBytes}), capacity, kIndexerHeadDim);
+
+        for (int h_idx : {4, 8}) {
+            for (int q_len : {1, 4, 33}) {
+                const int pos0 = v - q_len;
+                Array q_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(
+                    make_bf16({q_len, h_idx, kIndexerHeadDim}, rng, 1.5f));
+                Array w_idx = make_f32({q_len, h_idx}, rng, 1.0f);
+                std::vector<int32_t> pos_h(static_cast<size_t>(q_len));
+                std::vector<int32_t> vis_h(static_cast<size_t>(q_len));
+                for (int r = 0; r < q_len; ++r) {
+                    pos_h[static_cast<size_t>(r)] = pos0 + r;
+                    vis_h[static_cast<size_t>(r)] = pos0 + r + 1;
+                }
+                Array pos_q(pos_h.data(), {q_len}, mx::int32);
+                Array vis_lens(vis_h.data(), {q_len}, mx::int32);
+
+                const std::string tag =
+                    "poison_v" + std::to_string(v) + "_h" + std::to_string(h_idx) + "_q" + std::to_string(q_len);
+                Array sc_single = vf_nemochonk_dsa_indexer_score_metal(
+                    q_fp8, w_idx, ik_pool, pos_q, v, true);
+                if (q_len >= 4) {
+                    Array sc_qtile = vf_nemochonk_dsa_indexer_score_metal(
+                        q_fp8, w_idx, ik_pool, pos_q, v, false);
+                    require_exact_bytes(sc_single, sc_qtile, tag + "_qtile_vs_single");
+                }
+
+                // Verify zero NaN leakage in valid scores and -INF in causal masked tail.
+                Array has_nan = mx::any(mx::isnan(sc_single));
+                mx::eval(has_nan);
+                require(!has_nan.item<bool>(), tag + " NaN leaked from poisoned capacity tail");
+
+                Array sel_fused = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                    q_fp8, w_idx, ik_pool, pos_q, vis_lens, pos0, kDefaultTopK, 64, false);
+                Array sel_sep = vf_nemochonk_dsa_indexer_topk_metal(sc_single, vis_lens, kDefaultTopK);
+                require_exact_bytes(sel_fused, sel_sep, tag + "_fused_vs_sep");
+                require_strict_ascending_valid(sel_fused, vis_h, tag);
+            }
+        }
+    }
+    std::puts("PASS [large_nan_poisoned_tail_sweep]: V in {8191..200000}, cap=V+128 0x7F/0xFF, H_idx in {4,8}, 0 NaN, 0-ULP");
+}
+
+int run_bench() {
+    std::mt19937 rng(7701);
+    const int V = 200000;
+    const int H = 4;
+    const int K = kDefaultTopK;
+    const int layers = 8;
+
+    auto median_ms = [](std::vector<double> xs) {
+        std::sort(xs.begin(), xs.end());
+        const size_t n = xs.size();
+        return (n % 2 == 1) ? xs[n / 2] : 0.5 * (xs[n / 2 - 1] + xs[n / 2]);
+    };
+
+    // Build 8 distinct 200K key caches (211.2 MB total) to model 8 layers streaming from DRAM.
+    std::vector<Array> k_layers;
+    k_layers.reserve(layers);
+    for (int l = 0; l < layers; ++l) {
+        Array k_tile = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({1000, kIndexerHeadDim}, rng, 1.5f));
+        Array k_full = mx::contiguous(mx::tile(k_tile, {V / 1000, 1}));
+        mx::eval(k_full);
+        k_layers.push_back(std::move(k_full));
+    }
+
+    auto bench_decode_8l = [&](int q_len, int warmup, int iters, const char* label) {
+        std::vector<Array> qs, ws;
+        qs.reserve(layers);
+        ws.reserve(layers);
+        for (int l = 0; l < layers; ++l) {
+            qs.push_back(vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({q_len, H, kIndexerHeadDim}, rng, 1.5f)));
+            ws.push_back(make_f32({q_len, H}, rng, 1.0f));
+        }
+        std::vector<int32_t> pq(static_cast<size_t>(q_len)), vl(static_cast<size_t>(q_len));
+        for (int i = 0; i < q_len; ++i) {
+            pq[static_cast<size_t>(i)] = V - q_len + i;
+            vl[static_cast<size_t>(i)] = V - q_len + i + 1;
+        }
+        Array pos_q(pq.data(), {q_len}, mx::int32);
+        Array vis_lens(vl.data(), {q_len}, mx::int32);
+        mx::eval({pos_q, vis_lens});
+        for (int l = 0; l < layers; ++l) mx::eval({qs[l], ws[l]});
+        mx::synchronize();
+
+        // Verify 0-ULP match between fused and standalone paths before timing.
+        {
+            Array sel_f = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                qs[0], ws[0], k_layers[0], pos_q, vis_lens, V - q_len, K, 64, false);
+            Array sc_u = vf_nemochonk_dsa_indexer_score_metal(qs[0], ws[0], k_layers[0], pos_q, V, false);
+            Array sel_u = vf_nemochonk_dsa_indexer_topk_metal(sc_u, vis_lens, K);
+            require_exact_bytes(sel_f, sel_u, std::string("bench_parity_") + label);
+        }
+
+        auto run_fused = [&]() -> double {
+            auto t0 = std::chrono::steady_clock::now();
+            std::vector<Array> outs;
+            outs.reserve(layers);
+            for (int l = 0; l < layers; ++l) {
+                outs.push_back(vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                    qs[l], ws[l], k_layers[l], pos_q, vis_lens, V - q_len, K, 64, false));
+            }
+            mx::eval(outs);
+            mx::synchronize();
+            auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+
+        auto run_unfused = [&](double* sc_ms, double* tk_ms) -> double {
+            auto t0 = std::chrono::steady_clock::now();
+            std::vector<Array> scs;
+            scs.reserve(layers);
+            for (int l = 0; l < layers; ++l) {
+                scs.push_back(vf_nemochonk_dsa_indexer_score_metal(qs[l], ws[l], k_layers[l], pos_q, V, false));
+            }
+            mx::eval(scs);
+            mx::synchronize();
+            auto t1 = std::chrono::steady_clock::now();
+            std::vector<Array> sels;
+            sels.reserve(layers);
+            for (int l = 0; l < layers; ++l) {
+                sels.push_back(vf_nemochonk_dsa_indexer_topk_metal(scs[l], vis_lens, K));
+            }
+            mx::eval(sels);
+            mx::synchronize();
+            auto t2 = std::chrono::steady_clock::now();
+            *sc_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            *tk_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            return *sc_ms + *tk_ms;
+        };
+
+        for (int i = 0; i < warmup; ++i) {
+            double s = 0.0, k = 0.0;
+            run_fused();
+            run_unfused(&s, &k);
+        }
+
+        // ABBA interleaved fused vs unfused timing.
+        std::vector<double> fused_ts, sc_ts, tk_ts;
+        for (int i = 0; i < iters; ++i) {
+            double s1 = 0.0, k1 = 0.0, s2 = 0.0, k2 = 0.0;
+            fused_ts.push_back(run_fused());
+            run_unfused(&s1, &k1);
+            run_unfused(&s2, &k2);
+            fused_ts.push_back(run_fused());
+            sc_ts.push_back(s1);
+            sc_ts.push_back(s2);
+            tk_ts.push_back(k1);
+            tk_ts.push_back(k2);
+        }
+        std::printf(
+            "BENCH [%s] V=%d H=%d K=%d 8L: fused_med=%.3f ms | unfused_score=%.3f ms + topk=%.3f ms = %.3f ms\n",
+            label, V, H, K, median_ms(fused_ts), median_ms(sc_ts), median_ms(tk_ts),
+            median_ms(sc_ts) + median_ms(tk_ts));
+    };
+
+    bench_decode_8l(1, 3, 10, "q1_8L");
+    bench_decode_8l(4, 3, 10, "q4_8L");
+
+    // Prefill 1 tile (q_len = 64).
+    {
+        const int q_len = 64;
+        Array q_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({q_len, H, kIndexerHeadDim}, rng, 1.5f));
+        Array w_idx = make_f32({q_len, H}, rng, 1.0f);
+        std::vector<int32_t> pq(q_len), vl(q_len);
+        for (int i = 0; i < q_len; ++i) {
+            pq[static_cast<size_t>(i)] = V - q_len + i;
+            vl[static_cast<size_t>(i)] = V - q_len + i + 1;
+        }
+        Array pos_q(pq.data(), {q_len}, mx::int32);
+        Array vis_lens(vl.data(), {q_len}, mx::int32);
+        mx::eval({q_fp8, w_idx, pos_q, vis_lens});
+        mx::synchronize();
+
+        for (int i = 0; i < 2; ++i) {
+            Array s = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                q_fp8, w_idx, k_layers[0], pos_q, vis_lens, V - q_len, K, 64, false);
+            mx::eval(s);
+            mx::synchronize();
+        }
+        std::vector<double> tiled_ts, sc_ts, tk_ts;
+        for (int i = 0; i < 5; ++i) {
+            auto t0 = std::chrono::steady_clock::now();
+            Array sel = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                q_fp8, w_idx, k_layers[0], pos_q, vis_lens, V - q_len, K, 64, false);
+            mx::eval(sel);
+            mx::synchronize();
+            auto t1 = std::chrono::steady_clock::now();
+            tiled_ts.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+
+            auto t2 = std::chrono::steady_clock::now();
+            Array sc = vf_nemochonk_dsa_indexer_score_metal(q_fp8, w_idx, k_layers[0], pos_q, V, false);
+            mx::eval(sc);
+            mx::synchronize();
+            auto t3 = std::chrono::steady_clock::now();
+            Array sel2 = vf_nemochonk_dsa_indexer_topk_metal(sc, vis_lens, K);
+            mx::eval(sel2);
+            mx::synchronize();
+            auto t4 = std::chrono::steady_clock::now();
+            sc_ts.push_back(std::chrono::duration<double, std::milli>(t3 - t2).count());
+            tk_ts.push_back(std::chrono::duration<double, std::milli>(t4 - t3).count());
+        }
+        std::printf(
+            "BENCH [q64_1tile] V=%d H=%d K=%d: tiled_med=%.3f ms | score=%.3f ms + topk=%.3f ms = %.3f ms\n",
+            V, H, K, median_ms(tiled_ts), median_ms(sc_ts), median_ms(tk_ts),
+            median_ms(sc_ts) + median_ms(tk_ts));
+    }
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+        return run_bench();
+    }
     test_ue8m0_kv_and_indexer_roundtrip();
     test_indexer_layernorm_and_topk_exactness();
     test_nan_poisoned_pool_adversarial();
     test_q_tiled_and_query_tile64_zero_ulp();
     test_large_max_vis_transient_peak_bound();
     test_decode_split_k_schedule_accuracy_and_cross_width_zero_ulp();
+    test_large_scale_zero_ulp_sweep();
+    test_adversarial_ties_overflow_and_nonfinite_200k();
+    test_large_nan_poisoned_tail_sweep();
     std::puts("ALL native_nemochonk_dsa TESTS PASSED");
     return 0;
 }

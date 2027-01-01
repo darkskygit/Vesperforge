@@ -402,9 +402,9 @@ Array run_dsa_batch_decode(
         Array pos_q(&pos, {1}, mx::int32);
         Array vis_lens(&vis, {1}, mx::int32);
 
-        Array scores = dsa::vf_nemochonk_dsa_indexer_score_metal(
-            q_idx_b, w_idx_b, cache.idx_k_cache, pos_q, vis);
-        Array sel = dsa::vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, top_k_eff);
+        Array sel = dsa::vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+            q_idx_b, w_idx_b, cache.idx_k_cache, pos_q, vis_lens, pos, cfg.dsa_idx_topk,
+            kPrefillIndexerQueryTile);
         Array attn_b = dsa::vf_nemochonk_dsa_sparse_mqa_metal(
             q_b, cache.k_cache, cache.v_cache, sel, vis_lens,
             make_dsa_attn_config(cfg, 1, top_k_eff));
