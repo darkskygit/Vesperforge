@@ -420,6 +420,9 @@ inline constexpr auto decode_union_finish_source = R"metal(
 // Threadgroups per expert that keep a decode_union launch from ending in a long single-wave tail.
 inline constexpr int union_target_tiles = 128;
 
+// Total threadgroups across active experts that cap redundant split-K launches.
+inline constexpr int union_target_total_tiles = 1024;
+
 // Widest batch that splits K in decode_union, with or without the compact route table.
 // Wider batches keep one part and the fused epilogue.
 inline constexpr int union_split_max_rows = 16;
@@ -434,11 +437,15 @@ inline bool decode_union_compact(int rows, int total_routes, int experts) {
 }
 
 // Number of K parts per expert tile. One part keeps the fused epilogue.
-inline int decode_union_parts(const TrellisLinearEntry& tr, int rows) {
+inline int decode_union_parts(const TrellisLinearEntry& tr, int rows, int u_cap = 1) {
     if (rows > union_split_max_rows) return 1;
     const int segments = tr.k / trellis::rotation_group(tr.rot_in);
     const int tiles = tr.n / 128;
-    return std::clamp((union_target_tiles + tiles / 2) / tiles, 1, segments);
+    const int per_expert = std::clamp((union_target_tiles + tiles / 2) / tiles, 1, segments);
+    if (u_cap <= 1) return per_expert;
+    const int total_tiles = tiles * u_cap;
+    const int capped = std::clamp((union_target_total_tiles + total_tiles / 2) / total_tiles, 1, segments);
+    return std::min(per_expert, capped);
 }
 
 inline const std::string& decode_union_header() {
@@ -462,7 +469,7 @@ inline Array decode_union(const TrellisLinearEntry& tr, const std::vector<Array>
     const auto spec = trellis::parameters(tr.code);
     const float rs_scale = trellis::rscale_normalizer(tr.rot_in);
     const auto output_type = dn ? mx::bfloat16 : mx::float32;
-    const int parts = decode_union_parts(tr, total_routes / routes.topk);
+    const int parts = decode_union_parts(tr, total_routes / routes.topk, u_cap);
     const int segments = tr.k / xg;
     const auto stage_type = parts == 1 ? output_type : mx::float32;
     auto out = kernel(
@@ -737,6 +744,9 @@ inline constexpr auto prefill_nax_source = R"metal(
             #pragma unroll
             for (int q = 0; q < 4; ++q) zz[q] *= rw;
             trellis_store_bf16_quad((device bfloat*)y + size_t(orig) * N + col + rb, zz);
+        } else if constexpr (OUT_BF16) {
+            const int slot = tile_begin + tile_r;
+            trellis_store_bf16_quad((device bfloat*)y + size_t(slot) * N + col + rb, zz);
         } else {
             const int slot = tile_begin + tile_r;
             *(device float4*)((device float*)y + size_t(slot) * N + col + rb) =
@@ -1150,9 +1160,11 @@ inline SortedBucketTiles sort_and_bucket_tiles(const Array& flat_ids, int num_ex
 class PrefillNaxPrimitive : public mx::Primitive {
 public:
     PrefillNaxPrimitive(mx::Stream stream, int n, int k, TrellisCode code, int rot_in, int topk,
-                        bool shared_x, bool dn, bool grouped, int routes, std::array<int, 2> max_tiles)
+                        bool shared_x, bool dn, bool grouped, int routes, std::array<int, 2> max_tiles,
+                        bool out_bf16 = false)
         : Primitive(stream), n_(n), k_(k), code_(code), rot_in_(rot_in), topk_(topk),
-          shared_x_(shared_x), dn_(dn), grouped_(grouped), routes_(routes), max_tiles_(max_tiles) {}
+          shared_x_(shared_x), dn_(dn), out_bf16_(!dn && out_bf16), grouped_(grouped),
+          routes_(routes), max_tiles_(max_tiles) {}
 
     void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
         throw std::runtime_error("trellis moe NAX prefill requires Metal");
@@ -1187,14 +1199,16 @@ public:
         const auto& rhs = static_cast<const PrefillNaxPrimitive&>(other);
         return n_ == rhs.n_ && k_ == rhs.k_ && code_ == rhs.code_ && rot_in_ == rhs.rot_in_ &&
                topk_ == rhs.topk_ && shared_x_ == rhs.shared_x_ && dn_ == rhs.dn_ &&
-               grouped_ == rhs.grouped_ && routes_ == rhs.routes_ && max_tiles_ == rhs.max_tiles_;
+               out_bf16_ == rhs.out_bf16_ && grouped_ == rhs.grouped_ &&
+               routes_ == rhs.routes_ && max_tiles_ == rhs.max_tiles_;
     }
 
 private:
     MTL::Library* library(mx::metal::Device& device) const {
         const int w = static_cast<int>(code_);
         const std::string name = std::string("vf_trellis_moe_prefill_nax_") + (dn_ ? "d" : "g") +
-                                 (shared_x_ ? "s" : "r") + "_n" + std::to_string(n_) +
+                                 (shared_x_ ? "s" : "r") + (out_bf16_ ? "_bf16" : "") +
+                                 "_n" + std::to_string(n_) +
                                  "_k" + std::to_string(k_) + "_w" + std::to_string(w) +
                                  "_r" + std::to_string(rot_in_) + "_t" + std::to_string(topk_) +
                                  (grouped_ ? "_grouped" : "");
@@ -1220,6 +1234,7 @@ private:
                    "constexpr constant int TOPK = " + std::to_string(topk_) + ";\n"
                    "constexpr constant bool SHARED_X = " + (shared_x_ ? "true" : "false") + ";\n"
                    "constexpr constant bool DN = " + (dn_ ? "true" : "false") + ";\n"
+                   "constexpr constant bool OUT_BF16 = " + (out_bf16_ ? "true" : "false") + ";\n"
                    "constexpr constant bool GROUPED = " + (grouped_ ? "true" : "false") + ";\n"
                    "constexpr constant int CENTRE_BITS = " +
                    std::to_string(std::bit_cast<int>(spec.centre)) + ";\n"
@@ -1257,6 +1272,7 @@ private:
     int topk_;
     bool shared_x_;
     bool dn_;
+    bool out_bf16_;
     bool grouped_;
     int routes_;
     std::array<int, 2> max_tiles_;
@@ -1264,13 +1280,15 @@ private:
 
 inline Array prefill_tiles_nax(const TrellisLinearEntry& tr, const std::vector<Array>& rotated,
                                const Routes& routes, const BucketTiles& tiles,
-                               bool shared_x, bool dn) {
+                               bool shared_x, bool dn, bool out_bf16 = false) {
     const int total_routes = routes.experts.shape(0);
+    const bool write_bf16 = dn || out_bf16;
     auto out = Array(
-        {total_routes, tr.n}, dn ? mx::bfloat16 : mx::float32,
+        {total_routes, tr.n}, write_bf16 ? mx::bfloat16 : mx::float32,
         std::make_shared<PrefillNaxPrimitive>(
             mx::to_stream(mx::Device::gpu), tr.n, tr.k, tr.code, tr.rot_in, routes.topk, shared_x, dn,
-            tr.grouped_words, total_routes, std::array<int, 2>{tiles.max_tiles[0], tiles.max_tiles[1]}),
+            tr.grouped_words, total_routes, std::array<int, 2>{tiles.max_tiles[0], tiles.max_tiles[1]},
+            out_bf16),
         {tr.words, rotated[0], rotated[1], tr.rscale, tr.osign, tiles.tiles, tiles.meta,
          routes.order, routes.weights});
     ++nax_launches;
@@ -1441,6 +1459,13 @@ inline constexpr auto prefill_exact_source = R"metal(
                     dst[1] = bfloat(zz[1] * rw);
                     dst[2] = bfloat(zz[2] * rw);
                     dst[3] = bfloat(zz[3] * rw);
+                } else if constexpr (OUT_BF16) {
+                    const int slot = tile_begin + m_base_g + r;
+                    device bfloat* dst = (device bfloat*)y + size_t(slot) * N + col + rb;
+                    dst[0] = bfloat(zz[0]);
+                    dst[1] = bfloat(zz[1]);
+                    dst[2] = bfloat(zz[2]);
+                    dst[3] = bfloat(zz[3]);
                 } else {
                     const int slot = tile_begin + m_base_g + r;
                     device float* dst = (device float*)y + size_t(slot) * N + col + rb;
@@ -1457,7 +1482,7 @@ inline constexpr auto prefill_exact_source = R"metal(
 
 inline Array prefill_tiles_exact(const TrellisLinearEntry& tr, const std::vector<Array>& rotated,
                                  const Routes& routes, const glm_prefill_moe::Tiles& tiles,
-                                 bool shared_x, bool dn) {
+                                 bool shared_x, bool dn, bool out_bf16 = false) {
     static const std::string header =
         std::string(trellis::signs_header) + trellis::codes_header +
         trellis::nax_rows_header + trellis::exact_prefill_header;
@@ -1473,7 +1498,8 @@ inline Array prefill_tiles_exact(const TrellisLinearEntry& tr, const std::vector
     const int xg = trellis::rotation_group(tr.rot_in);
     const auto spec = trellis::parameters(tr.code);
     const float rs_scale = trellis::rscale_normalizer(tr.rot_in);
-    const auto output_type = dn ? mx::bfloat16 : mx::float32;
+    const bool write_bf16 = dn || out_bf16;
+    const auto output_type = write_bf16 ? mx::bfloat16 : mx::float32;
     auto out = kernel(
         {tr.words, rotated[0], rotated[1], tr.rscale, tr.osign,
          tiles.tiles, tiles.count, routes.order, routes.weights},
@@ -1482,6 +1508,7 @@ inline Array prefill_tiles_exact(const TrellisLinearEntry& tr, const std::vector
         {{"Y", output_type}, {"N", tr.n}, {"K", tr.k}, {"BM", bm}, {"XG", xg},
          {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
          {"TOPK", routes.topk}, {"SHARED_X", shared_x}, {"DN", dn},
+         {"OUT_BF16", !dn && out_bf16},
          {"GROUPED", tr.grouped_words},
          {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
          {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},

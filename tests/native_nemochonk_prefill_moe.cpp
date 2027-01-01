@@ -689,13 +689,14 @@ void test_trellis_prefill_parity() {
     const int K_lat = 768;
     const int N_hid = 4096;
 
-    // Verify sub-chunk calculation for the 336 MiB h1 cap.
+    // Verify sub-chunk calculation for the 336 MiB BF16 h1 cap.
     require(trellis_prefill_sub_rows(1024, 10, N_hid) == 1024, "M=1024 topk=10 fits in 336 MiB");
     require(trellis_prefill_sub_rows(2048, 10, N_hid) == 2048, "M=2048 topk=10 fits in 336 MiB");
-    require(trellis_prefill_sub_rows(1024, 16, N_hid) == 1024, "M=1024 topk=16 fits in 336 MiB");
-    require(trellis_prefill_sub_rows(2048, 16, N_hid) == 1344, "M=2048 topk=16 sub-chunks to 1344");
-    require(trellis_prefill_sub_rows(2048, 10, N_hid, 192ull << 20) == 1228,
-            "explicit 192 MiB cap sub-chunks M=2048 topk=10 to 1228");
+    require(trellis_prefill_sub_rows(2048, 16, N_hid) == 2048, "M=2048 topk=16 fits in 336 MiB");
+    require(trellis_prefill_sub_rows(4096, 16, 2048) == 4096, "M=4096 topk=16 N=2048 fits in 336 MiB");
+    require(trellis_prefill_sub_rows(4096, 16, N_hid) == 2688, "M=4096 topk=16 N=4096 sub-chunks to 2688");
+    require(trellis_prefill_sub_rows(2048, 10, N_hid, 96ull << 20) == 1228,
+            "explicit 96 MiB cap sub-chunks M=2048 topk=10 to 1228");
 
     for (bool grouped : {true, false}) {
         TrellisMoe2MatBank bank{
@@ -735,10 +736,41 @@ void test_trellis_prefill_parity() {
             require_exact_bits(
                 got, ref,
                 "trellis_0ulp_R" + std::to_string(rows) + "_K" + std::to_string(topk));
+            if (grouped && rows == 32 && topk == 10) {
+                Array flat_ids = mx::contiguous(mx::reshape(ids, {-1}));
+                Array flat_w = mx::contiguous(mx::reshape(rw, {-1}));
+                auto [sorted_experts, order] = vf::trellis_moe::sort_routes(flat_ids, bank.num_experts);
+                const vf::trellis_moe::Routes routes{
+                    std::move(sorted_experts), std::move(order), std::move(flat_w), topk};
+                const auto tiles = vf::glm_prefill_moe::scan_tiles(
+                    routes.experts, bank.num_experts, {0, 32, 64, 0, 0}, mx::Device::gpu);
+                const auto xh_w1 = vf::trellis_moe::rotate_shared_prefill(bank.w1, z);
+                const Array h1_f32 = vf::trellis_moe::prefill_tiles_exact(
+                    bank.w1, xh_w1, routes, tiles, true, false, false);
+                const Array h1_bf16 = vf::trellis_moe::prefill_tiles_exact(
+                    bank.w1, xh_w1, routes, tiles, true, false, true);
+                require(h1_bf16.dtype() == mx::bfloat16, "prefill_tiles_exact out_bf16 dtype");
+                require_exact_bits(h1_bf16, mx::astype(h1_f32, mx::bfloat16),
+                                   "prefill_tiles_exact_out_bf16_0ulp");
+                if (mx::metal::is_nax_available()) {
+                    auto routed = vf::trellis_moe::sort_and_bucket_tiles(
+                        flat_ids, bank.num_experts, false, true);
+                    const vf::trellis_moe::Routes nax_routes{
+                        std::move(routed.sorted_experts), std::move(routed.order),
+                        mx::contiguous(mx::reshape(rw, {-1})), topk};
+                    const Array nax_f32 = vf::trellis_moe::prefill_tiles_nax(
+                        bank.w1, xh_w1, nax_routes, routed.tiles, true, false, false);
+                    const Array nax_bf16 = vf::trellis_moe::prefill_tiles_nax(
+                        bank.w1, xh_w1, nax_routes, routed.tiles, true, false, true);
+                    require(nax_bf16.dtype() == mx::bfloat16, "prefill_tiles_nax out_bf16 dtype");
+                    require_exact_bits(nax_bf16, mx::astype(nax_f32, mx::bfloat16),
+                                       "prefill_tiles_nax_out_bf16_0ulp");
+                }
+            }
             if (grouped && rows == 2048 && topk == 10) {
                 // Exercise explicit sub-chunking guard and verify 0-ULP parity with single-pass output.
                 Array got_chunked = nemochonk_prefill_moe_trellis(
-                    bank, z, ids, rw, 16.0f, false, nullptr, kDefaultNormEps, 192ull << 20);
+                    bank, z, ids, rw, 16.0f, false, nullptr, kDefaultNormEps, 96ull << 20);
                 require_exact_bits(got_chunked, ref, "trellis_subchunk_0ulp_R2048_K10");
             }
 

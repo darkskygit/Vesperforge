@@ -52,7 +52,7 @@ inline int trellis_prefill_sub_rows(
         return rows;
     }
     const size_t bytes_per_row =
-        static_cast<size_t>(topk) * static_cast<size_t>(n_hid) * sizeof(float);
+        static_cast<size_t>(topk) * static_cast<size_t>(n_hid) * sizeof(uint16_t);
     if (static_cast<size_t>(rows) * bytes_per_row <= max_h1_bytes) {
         return rows;
     }
@@ -463,7 +463,7 @@ inline Array nemochonk_prefill_moe_affine(
 }
 
 // Backend 3: Trellis T3 Prefill NAX MoE reusing trellis_moe tiled kernels with
-// a 336 MiB row sub-chunk cap on the FP32 intermediate buffer.
+// a 336 MiB row sub-chunk cap on the BF16 intermediate buffer.
 inline Array nemochonk_prefill_moe_trellis(
     const TrellisMoe2MatBank& bank,
     const Array& z_lat,
@@ -525,7 +525,7 @@ inline Array nemochonk_prefill_moe_trellis(
                 ? vf::trellis_moe::rotate_shared_prefill(bank.w1, x_in)
                 : vf::trellis_moe::rotate(bank.w1, x_in, routes, false, true, bank.w1.k / 32, 0.0f);
             const Array h1 = vf::trellis_moe::prefill_tiles_nax(
-                bank.w1, xh_w1, routes, routed.tiles, bank.shared_w1_isign, false);
+                bank.w1, xh_w1, routes, routed.tiles, bank.shared_w1_isign, false, true);
             const auto xh_w2 = vf_nemochonk_trellis_rotate_clamped_relu2_256(
                 h1, bank.w2.isign, routes.experts, bank.w2.k / 32, clamp_scale);
             y_routes = vf::trellis_moe::prefill_tiles_nax(
@@ -540,7 +540,7 @@ inline Array nemochonk_prefill_moe_trellis(
                 ? vf::trellis_moe::rotate_shared_prefill(bank.w1, x_in)
                 : vf::trellis_moe::rotate(bank.w1, x_in, routes, false, true, bank.w1.k / 32, 0.0f);
             const Array h1 = vf::trellis_moe::prefill_tiles_exact(
-                bank.w1, xh_w1, routes, tiles, bank.shared_w1_isign, false);
+                bank.w1, xh_w1, routes, tiles, bank.shared_w1_isign, false, true);
             const auto xh_w2 = vf_nemochonk_trellis_rotate_clamped_relu2_256(
                 h1, bank.w2.isign, routes.experts, bank.w2.k / 32, clamp_scale);
             y_routes = vf::trellis_moe::prefill_tiles_exact(

@@ -1348,6 +1348,21 @@ void check_decode_union_parts() {
         require(gpu::decode_union_parts(gu, c.rows) == c.gu_parts, "decode_union gu parts " + tag);
         require(gpu::decode_union_parts(dn, c.rows) == c.dn_parts, "decode_union dn parts " + tag);
     }
+    require(gpu::decode_union_parts(gu, 1, 6) == 5, "decode_union gu parts W=1 u_cap=6");
+    require(gpu::decode_union_parts(dn, 1, 6) == 3, "decode_union dn parts W=1 u_cap=6");
+    require(gpu::decode_union_parts(gu, 4, 24) == 2, "decode_union gu parts W=4 u_cap=24");
+    require(gpu::decode_union_parts(dn, 4, 24) == 1, "decode_union dn parts W=4 u_cap=24");
+    const auto entry256 = [](int n, int k) {
+        return TrellisLinearEntry{TrellisCode::T3, n, k, 256, Array(0u), Array(0u), Array(0u), Array(0u),
+                                  Array(0u), true};
+    };
+    const auto nc_w1 = entry256(2048, 768), nc_w2 = entry256(768, 2048);
+    require(gpu::decode_union_parts(nc_w1, 1, 16) == 3, "decode_union w1 parts W=1 u_cap=16");
+    require(gpu::decode_union_parts(nc_w2, 1, 16) == 8, "decode_union w2 parts W=1 u_cap=16");
+    require(gpu::decode_union_parts(nc_w1, 4, 64) == 1, "decode_union w1 parts W=4 u_cap=64");
+    require(gpu::decode_union_parts(nc_w2, 4, 64) == 3, "decode_union w2 parts W=4 u_cap=64");
+    require(gpu::decode_union_parts(nc_w1, 8, 128) == 1, "decode_union w1 parts W=8 u_cap=128");
+    require(gpu::decode_union_parts(nc_w2, 8, 128) == 1, "decode_union w2 parts W=8 u_cap=128");
     std::cout << "PASS decode_union K split up to 16 rows with or without the compact table\n";
 }
 
