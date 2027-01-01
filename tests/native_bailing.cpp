@@ -7703,6 +7703,123 @@ static void test_streamed_embedding_identity_and_bounds() {
     std::cout << "PASS test_streamed_embedding_identity_and_bounds\n";
 }
 
+void test_finish_weights_cache_cleanup_and_0ulp() {
+    auto cfg = BailingV3Config::mini_air();
+    cfg.vocab_size = 256;
+    cfg.hidden_size = 512;
+    cfg.num_hidden_layers = 12;
+    cfg.layer_group_size = 4;
+    cfg.first_k_dense_replace = 2;
+    cfg.num_heads = 8;
+    cfg.head_dim = 64;
+    cfg.dense_inter_size = 512;
+    cfg.moe_inter_size = 256;
+    cfg.num_experts = 4;
+    cfg.top_k = 2;
+    cfg.n_group = 1;
+    cfg.topk_group = 1;
+    cfg.kv_lora_rank = 256;
+    cfg.qk_nope_dim = 32;
+    cfg.qk_rope_dim = 32;
+    cfg.v_head_dim = 32;
+    cfg.num_nextn_layers = 1;
+    cfg.validate();
+
+    const size_t saved_cache_limit = mx::set_cache_limit(size_t{1} << 30);
+    struct CacheLimitGuard {
+        size_t limit;
+        ~CacheLimitGuard() { mx::set_cache_limit(limit); }
+    } guard{saved_cache_limit};
+
+    auto ref = build_synth_model(cfg, 4242, false);
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t ref_before = mx::get_active_memory();
+    const auto pack_mla_ref = [](MlaLayerWeights& m, bool keep_kv_view) {
+        LinearWeight* q_ptr = m.q_a_proj ? &*m.q_a_proj : (m.q_proj ? &*m.q_proj : nullptr);
+        if (!q_ptr) return;
+        const int q_dim = q_ptr->out_dim;
+        const int kv_dim = m.kv_a_proj_with_mqa.out_dim;
+        pack_fp8_parts(m.packed_qkv, std::array{q_ptr, &m.kv_a_proj_with_mqa}, false);
+        if (keep_kv_view && m.packed_qkv.out_dim == q_dim + kv_dim && q_dim % kFp8BlockSize == 0) {
+            m.kv_a_proj_with_mqa = fp8_part_view(m.packed_qkv, q_dim, q_dim + kv_dim);
+            mx::eval(m.kv_a_proj_with_mqa.weight, m.kv_a_proj_with_mqa.scales);
+        }
+    };
+    for (auto& layer : ref.layers) {
+        if (layer.kda) {
+            auto& w = *layer.kda;
+            pack_fp8_parts(w.qkvfg_proj, std::array{&w.q_proj, &w.k_proj, &w.v_proj, &w.f_proj, &w.g_proj});
+        }
+        if (layer.mla) pack_mla_ref(*layer.mla, false);
+        if (layer.dense_mlp) {
+            auto& w = *layer.dense_mlp;
+            pack_fp8_parts(layer.packed_dense_gate_up, std::array{&w.gate_proj, &w.up_proj});
+        }
+        if (layer.moe) {
+            auto& w = *layer.moe;
+            pack_fp8_parts(w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up});
+        }
+    }
+    if (ref.mtp) {
+        pack_mla_ref(ref.mtp->mla, true);
+        pack_fp8_parts(ref.mtp->moe.shared_gate_up,
+                       std::array{&ref.mtp->moe.shared_gate, &ref.mtp->moe.shared_up});
+    }
+    mx::synchronize();
+    const size_t ref_cache = mx::get_cache_memory();
+    const size_t ref_total = mx::get_active_memory() + ref_cache;
+    const size_t ref_overhead = ref_total > ref_before ? ref_total - ref_before : 0;
+
+    auto model = build_synth_model(cfg, 4242, false);
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t opt_before = mx::get_active_memory();
+    finish_weights(model, cfg.moe_inter_size);
+    const size_t opt_cache = mx::get_cache_memory();
+    const size_t opt_total = mx::get_active_memory() + opt_cache;
+    const size_t opt_overhead = opt_total > opt_before ? opt_total - opt_before : 0;
+
+    std::cout << "  finish_weights cache: baseline_cache=" << (double(ref_cache) / (1024.0 * 1024.0))
+              << " MiB, baseline_overhead=" << (double(ref_overhead) / (1024.0 * 1024.0))
+              << " MiB, opt_cache=" << opt_cache
+              << " B, opt_overhead=" << (double(opt_overhead) / (1024.0 * 1024.0)) << " MiB\n";
+
+    check(opt_cache == 0, "finish_weights must leave MLX cache memory at 0");
+    check(ref_cache >= (10u << 20), "baseline packing must accumulate at least 10 MiB in MLX cache");
+    check(opt_overhead * 2 < ref_overhead, "finish_weights memory overhead must be well below un-cleared baseline");
+
+    const auto check_linear_exact = [](const LinearWeight& a, const LinearWeight& b, const std::string& name) {
+        check(a.format == b.format && a.out_dim == b.out_dim && a.in_dim == b.in_dim,
+              name + " metadata mismatch");
+        check(bits_equal(a.weight, b.weight), name + " weight must match at 0 ULP");
+        if (a.format == WeightFormat::fp8_block_128) {
+            check(bits_equal(a.scales, b.scales), name + " scales must match at 0 ULP");
+        }
+    };
+    for (size_t i = 0; i < model.layers.size(); ++i) {
+        const auto tag = "layer " + std::to_string(i);
+        if (model.layers[i].kda) {
+            check_linear_exact(model.layers[i].kda->qkvfg_proj, ref.layers[i].kda->qkvfg_proj, tag + " qkvfg");
+        }
+        if (model.layers[i].mla) {
+            check_linear_exact(model.layers[i].mla->packed_qkv, ref.layers[i].mla->packed_qkv, tag + " packed_qkv");
+        }
+        if (model.layers[i].dense_mlp) {
+            check_linear_exact(model.layers[i].packed_dense_gate_up, ref.layers[i].packed_dense_gate_up,
+                               tag + " dense_gate_up");
+        }
+        if (model.layers[i].moe) {
+            check_linear_exact(model.layers[i].moe->shared_gate_up, ref.layers[i].moe->shared_gate_up,
+                               tag + " shared_gate_up");
+        }
+    }
+    check(model.mtp && ref.mtp, "MTP layer must exist");
+    check_linear_exact(model.mtp->mla.packed_qkv, ref.mtp->mla.packed_qkv, "mtp packed_qkv");
+    check_linear_exact(model.mtp->moe.shared_gate_up, ref.mtp->moe.shared_gate_up, "mtp shared_gate_up");
+    std::cout << "PASS test_finish_weights_cache_cleanup_and_0ulp\n";
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "narrow-decode" || mode == "narrow-draft") {
@@ -7759,6 +7876,7 @@ int main(int argc, char** argv) {
     test_affine_seg_moe_qualification();
     test_affine_seg_moe();
     test_grouped_affine_seg_moe();
+    test_finish_weights_cache_cleanup_and_0ulp();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

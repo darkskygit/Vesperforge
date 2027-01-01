@@ -326,6 +326,10 @@ void Ernie55Model::finish_weights() {
             load_moe(prefix, moe);
             moe.pack_shared_projections();
         }
+        if ((l + 1) % 4 == 0) {
+            mx::synchronize();
+            mx::clear_cache();
+        }
     }
     if (dspark) {
         linear("model.mtp.feature_projection.weight", dspark->feature_projection);
@@ -396,6 +400,7 @@ void Ernie55Model::finish_weights() {
         block.attention_mix.mapping_proj = Array(0.0f);
         block.mlp_mix.mapping_proj = Array(0.0f);
     }
+    mx::clear_cache();
     if (mx::default_device() == mx::Device::gpu && config.hc_mult == 4 && config.hidden_size == 4096 &&
         !layers.empty()) {
         prewarm_mhc_rows(layers.front().attention_mix, layers.front().attention_norm, contract, norm, config);
@@ -479,6 +484,8 @@ void Ernie55Model::finish_weights() {
         Array pw_c = concat_target_taps_bf16(pw_f, pw_f, pw_f);
         mx::eval(pw_f, pw_c);
     }
+    mx::synchronize();
+    mx::clear_cache();
 }
 
 Ernie55Session::Ernie55Session(const Ernie55Model& m, bool capture_enabled)

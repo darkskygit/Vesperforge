@@ -238,9 +238,14 @@ fn projection_id(projection: ExpertProjection) -> i32 {
     }
 }
 
+const BAILING_LOAD_CACHE_CEILING_BYTES: u64 = 512 << 20;
+
 async fn load_weights(
     handle: *mut c_void, manifest: &BailingManifest, source: &PinnedSource, streamed: bool,
 ) -> Result<(), String> {
+    let arbiter = crate::governor::WiredLimitArbiter::global();
+    let cooperative = crate::text::cooperative_load();
+    let mut load_cache = Some(arbiter.cache_ceiling_lease(BAILING_LOAD_CACHE_CEILING_BYTES)?);
     let packed_head = manifest.lm_head_packed_eligible();
     let paired_scales: std::collections::BTreeSet<_> = manifest
         .tensors
@@ -275,7 +280,13 @@ async fn load_weights(
         };
         for (offset, (key, tensor, layer, name)) in tensors.into_iter().enumerate() {
             if manifest.shards.len() == 1 && offset > 0 && offset % LOAD_TENSORS_PER_STEP == 0 {
-                yield_load_step().await;
+                crate::bailing_loader::yield_with_cache_ceiling(
+                    arbiter,
+                    &mut load_cache,
+                    cooperative,
+                    BAILING_LOAD_CACHE_CEILING_BYTES,
+                )
+                .await?;
             }
             if let Some(packed) = name.strip_prefix("mlp.experts.") {
                 let Some(projection) = packed
@@ -373,10 +384,24 @@ async fn load_weights(
             record_loaded_bytes((value.data.len() + scale.as_ref().map_or(0, |s| s.data.len())) as u64);
         }
         file.verify_unchanged()?;
-        yield_load_step().await;
+        crate::bailing_loader::yield_with_cache_ceiling(
+            arbiter,
+            &mut load_cache,
+            cooperative,
+            BAILING_LOAD_CACHE_CEILING_BYTES,
+        )
+        .await?;
     }
     manifest
-        .stream_expert_bank_steps(Some(source), |bank| {
+        .stream_expert_bank_steps(
+            Some(source),
+            Some((
+                arbiter,
+                &mut load_cache,
+                cooperative,
+                BAILING_LOAD_CACHE_CEILING_BYTES,
+            )),
+            |bank| {
             // The native call copies directly into the resident Metal arrays.
             let dims = |shape: [usize; 3]| {
                 shape
@@ -410,6 +435,9 @@ async fn load_weights(
         .await?;
     native_call(|err, cap| unsafe { vf_bailing_finish(handle, err, cap) })
         .map_err(|e| e.to_string())?;
+    if let Some(mut lease) = load_cache.take() {
+        lease.finish()?;
+    }
     Ok(())
 }
 
@@ -842,5 +870,72 @@ mod tests {
         assert!(err.contains("num_attention_heads"), "{err}");
         assert!(err.contains("32"), "{err}");
         assert!(err.contains("16"), "{err}");
+    }
+
+    #[test]
+    fn cooperative_yield_releases_and_reacquires_load_cache_ceiling() {
+        use std::sync::Mutex;
+        use std::task::{Context, Poll, Waker};
+
+        const BASE_CACHE: u64 = 4 << 30;
+        let cache_state = Arc::new(Mutex::new(BASE_CACHE));
+        struct TrackedLimits {
+            wired: Mutex<u64>,
+            cache: Arc<Mutex<u64>>,
+        }
+        impl crate::governor::LimitBackend for TrackedLimits {
+            fn exchange_wired_limit(&self, requested: u64) -> Result<u64, String> {
+                Ok(std::mem::replace(&mut *self.wired.lock().unwrap(), requested))
+            }
+            fn exchange_cache_limit(&self, requested: u64) -> Result<u64, String> {
+                Ok(std::mem::replace(&mut *self.cache.lock().unwrap(), requested))
+            }
+            fn purge_tls_caches(&self) {}
+            fn sync_all_streams(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn clear_cache(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn memory_counters(&self) -> Option<crate::governor::UnloadBarrierSnapshot> {
+                Some(crate::governor::UnloadBarrierSnapshot::default())
+            }
+        }
+
+        let arbiter = crate::governor::WiredLimitArbiter::with_backend(
+            TrackedLimits {
+                wired: Mutex::new(16 << 30),
+                cache: Arc::clone(&cache_state),
+            },
+            None,
+            None,
+        );
+        let mut lease = Some(
+            arbiter
+                .cache_ceiling_lease(BAILING_LOAD_CACHE_CEILING_BYTES)
+                .unwrap(),
+        );
+        assert_eq!(arbiter.current_limits().1, Some(BAILING_LOAD_CACHE_CEILING_BYTES));
+        assert_eq!(*cache_state.lock().unwrap(), BAILING_LOAD_CACHE_CEILING_BYTES);
+
+        {
+            let mut fut = std::pin::pin!(crate::bailing_loader::yield_with_cache_ceiling(
+                &arbiter,
+                &mut lease,
+                true,
+                BAILING_LOAD_CACHE_CEILING_BYTES,
+            ));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(arbiter.current_limits().1, None);
+            assert_eq!(*cache_state.lock().unwrap(), BASE_CACHE);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            assert_eq!(arbiter.current_limits().1, Some(BAILING_LOAD_CACHE_CEILING_BYTES));
+            assert_eq!(*cache_state.lock().unwrap(), BAILING_LOAD_CACHE_CEILING_BYTES);
+        }
+        lease.take().unwrap().finish().unwrap();
+        assert_eq!(arbiter.current_limits().1, None);
+        assert_eq!(*cache_state.lock().unwrap(), BASE_CACHE);
     }
 }

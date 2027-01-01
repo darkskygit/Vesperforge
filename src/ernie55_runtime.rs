@@ -99,12 +99,17 @@ impl NativeConfig {
     }
 }
 
+const ERNIE55_LOAD_CACHE_CEILING_BYTES: u64 = 512 << 20;
+
 async fn load_weights(
     native: *mut c_void,
     manifest: &Ernie55Manifest,
     with_dspark: bool,
     stream_embedding: bool,
 ) -> Result<(), String> {
+    let arbiter = crate::governor::WiredLimitArbiter::global();
+    let cooperative = crate::text::cooperative_load();
+    let mut load_cache = Some(arbiter.cache_ceiling_lease(ERNIE55_LOAD_CACHE_CEILING_BYTES)?);
     let mut scratch = crate::aligned_io::AlignedScratch::new();
     let mut data = Vec::new();
     let mut tensors: Vec<_> = manifest.tensors().iter().collect();
@@ -127,7 +132,13 @@ async fn load_weights(
             .replace(tensor.shard)
             .is_some_and(|last| last != tensor.shard)
         {
-            yield_load_step().await;
+            crate::bailing_loader::yield_with_cache_ceiling(
+                arbiter,
+                &mut load_cache,
+                cooperative,
+                ERNIE55_LOAD_CACHE_CEILING_BYTES,
+            )
+            .await?;
         }
         let dtype = match spec.dtype {
             DType::Bf16 => 0,
@@ -169,6 +180,11 @@ async fn load_weights(
         record_loaded_bytes(data.len() as u64);
     }
     drop(data);
+    // Release the cache ceiling lease before streaming expert banks into permanent resident
+    // allocations so internal cooperative yields never cap concurrent models.
+    if let Some(mut lease) = load_cache.take() {
+        lease.finish()?;
+    }
     yield_load_step().await;
     manifest
         .stream_expert_banks_into(
@@ -224,8 +240,13 @@ async fn load_weights(
             },
         )
         .await?;
+    let mut finish_cache = Some(arbiter.cache_ceiling_lease(ERNIE55_LOAD_CACHE_CEILING_BYTES)?);
     native_call(|err, cap| unsafe { vf_ernie55_finish(native, err, cap) })
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    if let Some(mut lease) = finish_cache.take() {
+        lease.finish()?;
+    }
+    Ok(())
 }
 
 impl TextModel {

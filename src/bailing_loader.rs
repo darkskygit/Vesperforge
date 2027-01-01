@@ -1417,12 +1417,27 @@ impl BailingManifest {
         &self,
         on_bank: impl FnMut(AssembledExpertBank) -> Result<(), String>,
     ) -> Result<AssemblerStats, String> {
-        crate::text::finish_steps(self.stream_expert_bank_steps(None, on_bank))
+        crate::text::finish_steps(self.stream_expert_bank_steps(
+            None,
+            None::<(
+                &crate::governor::WiredLimitArbiter,
+                &mut Option<crate::governor::WiredLease<'_>>,
+                bool,
+                u64,
+            )>,
+            on_bank,
+        ))
     }
 
-    pub(crate) async fn stream_expert_bank_steps(
+    pub(crate) async fn stream_expert_bank_steps<'a, B: crate::governor::LimitBackend>(
         &self,
         source: Option<&PinnedSource>,
+        mut cache_yield: Option<(
+            &'a crate::governor::WiredLimitArbiter<B>,
+            &mut Option<crate::governor::WiredLease<'a, B>>,
+            bool,
+            u64,
+        )>,
         mut on_bank: impl FnMut(AssembledExpertBank) -> Result<(), String>,
     ) -> Result<AssemblerStats, String> {
         let mut by_shard: Vec<Vec<(usize, usize, ExpertProjection, bool, &BailingTensor)>> =
@@ -1486,7 +1501,11 @@ impl BailingManifest {
                     && index > 0
                     && index % crate::text::LOAD_TENSORS_PER_STEP == 0
                 {
-                    crate::text::yield_load_step().await;
+                    if let Some((arbiter, cache, cooperative, ceiling_bytes)) = cache_yield.as_mut() {
+                        yield_with_cache_ceiling(*arbiter, cache, *cooperative, *ceiling_bytes).await?;
+                    } else {
+                        crate::text::yield_load_step().await;
+                    }
                 }
                 let bank_key = (layer, proj);
                 if !staging.contains_key(&bank_key) {
@@ -1578,7 +1597,11 @@ impl BailingManifest {
                 }
             }
             shard.verify_unchanged()?;
-            crate::text::yield_load_step().await;
+            if let Some((arbiter, cache, cooperative, ceiling_bytes)) = cache_yield.as_mut() {
+                yield_with_cache_ceiling(*arbiter, cache, *cooperative, *ceiling_bytes).await?;
+            } else {
+                crate::text::yield_load_step().await;
+            }
         }
 
         if let Some(((layer, proj), leftover)) = staging.into_iter().next() {
@@ -1595,6 +1618,22 @@ impl BailingManifest {
         }
         Ok(stats)
     }
+}
+
+pub(crate) async fn yield_with_cache_ceiling<'a, B: crate::governor::LimitBackend>(
+    arbiter: &'a crate::governor::WiredLimitArbiter<B>,
+    cache: &mut Option<crate::governor::WiredLease<'a, B>>,
+    cooperative: bool,
+    ceiling_bytes: u64,
+) -> Result<(), String> {
+    if cooperative && let Some(mut lease) = cache.take() {
+        lease.finish()?;
+        crate::text::yield_load_step().await;
+        *cache = Some(arbiter.cache_ceiling_lease(ceiling_bytes)?);
+    } else {
+        crate::text::yield_load_step().await;
+    }
+    Ok(())
 }
 
 fn validate_bailing_layer_shapes(

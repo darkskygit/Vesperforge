@@ -8,6 +8,8 @@
 #include "history_copy.hpp"
 #include "history_copy_fixture.hpp"
 
+#include <mlx/memory.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1735,6 +1737,263 @@ void test_wide_4096_cohort_prefill_parity_and_rollback() {
     std::cout << "wide 4096 cohort prefill parity and rollback passed\n";
 }
 
+void test_finish_weights_cache_cleanup_and_0ulp() {
+    auto make_cfg = []() {
+        auto cfg = fixture_config(false, 1100, 12, 128);
+        cfg.vocab_size = 256;
+        cfg.hidden_size = 512;
+        cfg.intermediate_size = 512;
+        cfg.num_attention_heads = 8;
+        cfg.head_dim = cfg.v_head_dim = 64;
+        cfg.qk_nope_head_dim = cfg.qk_rope_head_dim = 32;
+        cfg.q_lora_rank = 256;
+        cfg.kv_lora_rank = 256;
+        cfg.o_groups = 2;
+        cfg.o_lora_rank = 128;
+        cfg.vha_rank = 4;
+        cfg.hybrid_mla_num_attention_heads = cfg.hybrid_mla_num_key_value_heads = 8;
+        cfg.hybrid_mla_q_lora_rank = cfg.hybrid_mla_kv_lora_rank = 256;
+        cfg.hybrid_mla_qk_nope_head_dim = cfg.hybrid_mla_qk_rope_head_dim = 32;
+        cfg.hybrid_mla_v_head_dim = 32;
+        cfg.index_n_heads = 4;
+        cfg.index_head_dim = 64;
+        cfg.index_topk = 4;
+        cfg.moe_latent_size = cfg.moe_intermediate_size = 256;
+        cfg.n_routed_experts = 4;
+        cfg.num_experts_per_tok = 2;
+        return cfg;
+    };
+
+    struct RefLayer {
+        bool hca;
+        bool moe;
+        vf::bailing::LinearWeight a0, a1, a2;
+        vf::bailing::LinearWeight b0, b1;
+        vf::bailing::LinearWeight m0, m1, m2;
+        vf::bailing::LinearWeight packed_a, packed_b, packed_m;
+    };
+
+    auto populate_unpacked = [&](uint32_t seed, std::vector<RefLayer>* out_refs) {
+        Ernie55Model model(make_cfg(), false);
+        const auto& cfg = model.config;
+        std::mt19937 rng(seed);
+        const int d = cfg.hidden_size;
+        const int m = cfg.mhc_proj_dim();
+        const auto load = [&](std::string key, mx::Shape shape, mx::Dtype dtype = mx::bfloat16) {
+            model.load_tensor(std::move(key), random_array(shape, dtype, rng));
+        };
+        const auto norm = [&](std::string key, int dim) {
+            model.load_tensor(std::move(key), mx::ones({dim}, mx::bfloat16));
+        };
+        const auto fp8 = [&](std::string key, int out, int in) {
+            std::vector<uint8_t> values(static_cast<size_t>(out) * in);
+            const std::array<uint8_t, 8> codes = {0x14, 0x18, 0x20, 0x22, 0x94, 0x98, 0xA0, 0xA2};
+            for (auto& value : values) value = codes[rng() % codes.size()];
+            Array s = mx::full({(out + 127) / 128, (in + 127) / 128}, 0.3f);
+            Array w(values.data(), {out, in}, mx::uint8);
+            model.load_tensor(key + "_scale_inv", s);
+            model.load_tensor(std::move(key), w);
+            return vf::bailing::LinearWeight::make_fp8_block(w, s);
+        };
+
+        load("model.embed_tokens.weight", {cfg.vocab_size, d});
+        load("lm_head.weight", {cfg.vocab_size, d});
+        load("model.mhc_contract.hc_head_fn", {cfg.mhc_flat_dim(), cfg.hc_mult}, mx::float32);
+        load("model.mhc_contract.hc_head_base", {cfg.hc_mult}, mx::float32);
+        model.load_tensor("model.mhc_contract.hc_head_scale", Array({0.8f}));
+        norm("model.norm.weight", d);
+        model.load_tensor("model.lm_head.multimax_ranges",
+                          mx::astype(Array({0.1f, 0.25f, 0.3f, 0.0f}), mx::bfloat16));
+        model.load_tensor("model.lm_head.multimax_ts",
+                          mx::astype(Array({-0.13f, 0.28f, -0.10f, -0.03f}), mx::bfloat16));
+
+        if (out_refs) out_refs->resize(static_cast<size_t>(cfg.num_hidden_layers));
+        for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
+            const std::string prefix = "model.layers." + std::to_string(layer) + ".";
+            const auto attn = prefix + "self_attn.";
+            const auto core = attn + "core_attention.";
+            for (const std::string_view branch : {"self_attention_hyper_connection.", "mlp_hyper_connection."}) {
+                const auto mix = prefix + std::string(branch);
+                load(mix + "mapping_proj.weight", {cfg.mhc_flat_dim(), m}, mx::float32);
+                load(mix + "bias", {m}, mx::float32);
+                for (const char* alpha : {"alpha_pre", "alpha_post", "alpha_res"}) {
+                    model.load_tensor(mix + alpha, Array({1.0f}));
+                }
+            }
+            norm(prefix + "input_layernorm.weight", d);
+            norm(prefix + "post_attention_layernorm.weight", d);
+            load(attn + "vha_postmix_U", {4, 4});
+            load(attn + "vha_postmix_V", {4, 4});
+            RefLayer* rl = out_refs ? &(*out_refs)[static_cast<size_t>(layer)] : nullptr;
+            if (rl) {
+                rl->hca = cfg.is_hca_layer(layer);
+                rl->moe = cfg.is_moe_layer(layer);
+            }
+            if (cfg.is_hca_layer(layer)) {
+                auto q_down = fp8(attn + "linear_q_down_proj.weight", 256, d);
+                norm(attn + "q_layernorm.weight", 256);
+                fp8(attn + "linear_q_up_proj.weight", 512, 256);
+                auto kv_proj = fp8(attn + "linear_kv_proj.weight", 256, d);
+                norm(attn + "kv_layernorm.weight", 256);
+                load(core + "attn_sink", {8}, mx::float32);
+                load(core + "compressor.ape", {cfg.compress_ratios[layer], 256}, mx::float32);
+                auto wkv = fp8(core + "compressor.linear_wkv.weight", 256, d);
+                auto wgate = fp8(core + "compressor.linear_wgate.weight", 256, d);
+                norm(core + "compressor.norm.weight", 256);
+                fp8(attn + "linear_o_group_proj", 256, 256);
+                load(attn + "gate_proj.weight", {512, 256});
+                load(attn + "o_proj.weight", {d, 512});
+                if (rl) {
+                    rl->a0 = std::move(q_down);
+                    rl->a1 = std::move(kv_proj);
+                    rl->b0 = std::move(wkv);
+                    rl->b1 = std::move(wgate);
+                }
+            } else {
+                auto q_a = fp8(attn + "q_a_proj.weight", 256, d);
+                norm(attn + "q_a_layernorm.weight", 256);
+                auto q_b = fp8(attn + "q_b_proj.weight", 512, 256);
+                auto kv_a = fp8(attn + "kv_a_proj_with_mqa.weight", 288, d);
+                norm(attn + "kv_a_layernorm.weight", 256);
+                fp8(attn + "kv_b_proj.weight", 512, 256);
+                load(core + "softmax_offset", {8});
+                auto idx_q = fp8(core + "indexer.wq_b.weight", 256, 256);
+                auto idx_k = fp8(core + "indexer.wk.weight", 256, d);
+                norm(core + "indexer.k_norm.weight", 64);
+                load(core + "indexer.k_norm.bias", {64});
+                load(core + "indexer.weights_proj.weight", {4, d});
+                load(attn + "gate_proj.weight", {256, 256});
+                load(attn + "o_proj.weight", {d, 256});
+                if (rl) {
+                    rl->a0 = std::move(q_a);
+                    rl->a1 = std::move(idx_k);
+                    rl->a2 = std::move(kv_a);
+                    rl->b0 = std::move(q_b);
+                    rl->b1 = std::move(idx_q);
+                }
+            }
+            if (cfg.is_moe_layer(layer)) {
+                const auto moe = prefix + "block_sparse_moe.";
+                load(moe + "gate.weight", {4, d});
+                load(moe + "gate.weight_1", {4, d});
+                load(moe + "e_score_correction_bias", {4}, mx::float32);
+                model.load_tensor(moe + "gate.routed_scaling_factor_param", Array({1.0f, 1.7f, 2.1f, 3.0f}));
+                auto fc1 = fp8(moe + "fc1_latent_proj.weight", 256, d);
+                load(moe + "fc2_latent_proj.weight", {d, 256});
+                norm(moe + "latent_norm.weight", 256);
+                auto sw1 = fp8(moe + "shared_experts.w1.weight", 256, d);
+                load(moe + "shared_experts.w2.weight", {d, 256});
+                auto sw3 = fp8(moe + "shared_experts.w3.weight", 256, d);
+                if (rl) {
+                    rl->m0 = std::move(fc1);
+                    rl->m1 = std::move(sw1);
+                    rl->m2 = std::move(sw3);
+                }
+                for (int projection = 0; projection < 3; ++projection) {
+                    std::vector<uint32_t> packed(4 * 256 * 32);
+                    for (auto& word : packed) word = rng();
+                    const auto scales = mx::full({4, 256, 8}, Array(uint8_t{122}), mx::uint8);
+                    model.load_expert_bank(layer, projection, Array(packed.data(), {4, 256, 32}), scales);
+                }
+            } else {
+                auto mg = fp8(prefix + "mlp.gate_proj.weight", 512, d);
+                auto mu = fp8(prefix + "mlp.up_proj.weight", 512, d);
+                load(prefix + "mlp.down_proj.weight", {d, 512});
+                if (rl) {
+                    rl->m0 = std::move(mg);
+                    rl->m1 = std::move(mu);
+                }
+            }
+        }
+        return model;
+    };
+
+    const size_t saved_cache_limit = mx::set_cache_limit(size_t{1} << 30);
+    struct CacheLimitGuard {
+        size_t limit;
+        ~CacheLimitGuard() { mx::set_cache_limit(limit); }
+    } guard{saved_cache_limit};
+
+    // Baseline: pack identical FP8 projections across 12 layers without clearing the MLX cache.
+    std::vector<RefLayer> ref_layers;
+    {
+        auto discard_model = populate_unpacked(9191, &ref_layers);
+    }
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t ref_before = mx::get_active_memory();
+    for (auto& rl : ref_layers) {
+        if (rl.hca) {
+            vf::bailing::pack_fp8_parts(rl.packed_a, std::array{&rl.a0, &rl.a1}, false);
+            vf::bailing::pack_fp8_parts(rl.packed_b, std::array{&rl.b0, &rl.b1});
+        } else {
+            vf::bailing::pack_fp8_parts(rl.packed_a, std::array{&rl.a0, &rl.a1, &rl.a2}, false);
+            vf::bailing::pack_fp8_parts(rl.packed_b, std::array{&rl.b0, &rl.b1}, false);
+        }
+        if (rl.moe) {
+            vf::bailing::pack_fp8_parts(rl.packed_m, std::array{&rl.m0, &rl.m1, &rl.m2});
+        } else {
+            vf::bailing::pack_fp8_parts(rl.packed_m, std::array{&rl.m0, &rl.m1});
+        }
+    }
+    mx::synchronize();
+    const size_t ref_cache = mx::get_cache_memory();
+    const size_t ref_total = mx::get_active_memory() + ref_cache;
+    const size_t ref_overhead = ref_total > ref_before ? ref_total - ref_before : 0;
+
+    // Now run Ernie55Model::finish_weights() on the identical seed and verify cache cleanup and 0-ULP parity.
+    auto model_a = populate_unpacked(9191, nullptr);
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t opt_before = mx::get_active_memory();
+    model_a.finish_weights();
+    const size_t opt_cache = mx::get_cache_memory();
+    const size_t opt_total = mx::get_active_memory() + opt_cache;
+    const size_t opt_overhead = opt_total > opt_before ? opt_total - opt_before : 0;
+
+    std::cout << "  ERNIE 5.5 finish_weights cache: baseline_cache="
+              << (double(ref_cache) / (1024.0 * 1024.0))
+              << " MiB, baseline_overhead=" << (double(ref_overhead) / (1024.0 * 1024.0))
+              << " MiB, opt_cache=" << opt_cache
+              << " B, opt_overhead=" << (double(opt_overhead) / (1024.0 * 1024.0)) << " MiB\n";
+
+    check(opt_cache == 0, "ERNIE 5.5 finish_weights must leave MLX cache memory at 0");
+    check(ref_cache >= (8u << 20), "baseline packing must accumulate at least 8 MiB in MLX cache");
+    check(opt_overhead * 2 < ref_overhead,
+          "ERNIE 5.5 finish_weights memory overhead must be well below un-cleared baseline");
+
+    const auto check_linear_exact = [](const vf::bailing::LinearWeight& x,
+                                       const vf::bailing::LinearWeight& y,
+                                       std::string_view label) {
+        check(x.format == y.format && x.out_dim == y.out_dim && x.in_dim == y.in_dim, label);
+        check(x.out_dim > 0, label);
+        identical(x.weight, y.weight, label);
+        if (x.format == vf::bailing::WeightFormat::fp8_block_128) {
+            identical(x.scales, y.scales, label);
+        }
+    };
+    for (size_t l = 0; l < model_a.layers.size(); ++l) {
+        const auto& rl = ref_layers[l];
+        if (auto* ha = std::get_if<Ernie55HcaWeights>(&model_a.layers[l].attention)) {
+            check_linear_exact(ha->packed_qkv, rl.packed_a, "hca packed_qkv");
+            check_linear_exact(ha->packed_compressor, rl.packed_b, "hca packed_compressor");
+        } else {
+            const auto& ma = std::get<Ernie55MlaDsaWeights>(model_a.layers[l].attention);
+            check_linear_exact(ma.packed_qkv, rl.packed_a, "mla packed_qkv");
+            check_linear_exact(ma.packed_q_b_idx, rl.packed_b, "mla packed_q_b_idx");
+        }
+        if (auto* da = std::get_if<DenseSituMlpWeights>(&model_a.layers[l].mlp)) {
+            check_linear_exact(da->packed_gate_up, rl.packed_m, "dense packed_gate_up");
+        } else {
+            const auto& moa = std::get<LatentMoeWeights>(model_a.layers[l].mlp);
+            check_linear_exact(moa.packed_latent_shared, rl.packed_m, "moe packed_latent_shared");
+            check(moa.fc1_latent_proj.out_dim == 0 && moa.shared_w1.out_dim == 0 && moa.shared_w3.out_dim == 0,
+                  "moe shared source projections must be released after packing");
+        }
+    }
+    std::cout << "PASS test_finish_weights_cache_cleanup_and_0ulp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1757,6 +2016,7 @@ int main() {
         test_copy_rejection_across_ring_block_and_page_boundaries();
         test_incremental_roots_parity_and_rollback();
         test_wide_4096_cohort_prefill_parity_and_rollback();
+        test_finish_weights_cache_cleanup_and_0ulp();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ERNIE 5.5 trunk test failed: " << error.what() << '\n';

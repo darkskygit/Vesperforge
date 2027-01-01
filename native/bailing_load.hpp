@@ -456,7 +456,8 @@ inline void finish_weights(BailingModel& model, int shared_size) {
             mx::eval(m.kv_a_proj_with_mqa.weight, m.kv_a_proj_with_mqa.scales);
         }
     };
-    for (auto& layer : model.layers) {
+    for (size_t i = 0; i < model.layers.size(); ++i) {
+        auto& layer = model.layers[i];
         if (layer.kda) {
             auto& w = *layer.kda;
             pack_fp8_parts(w.qkvfg_proj, std::array{&w.q_proj, &w.k_proj, &w.v_proj, &w.f_proj, &w.g_proj});
@@ -471,6 +472,10 @@ inline void finish_weights(BailingModel& model, int shared_size) {
         if (layer.moe) {
             auto& w = *layer.moe;
             pack_fp8_parts(w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up});
+        }
+        if ((i + 1) % 4 == 0) {
+            mx::synchronize();
+            mx::clear_cache();
         }
     }
     if (model.mtp) {
@@ -498,6 +503,8 @@ inline void finish_weights(BailingModel& model, int shared_size) {
             std::fprintf(stderr, "vesperforge: Bailing packed head prewarm failed: %s\n", error.what());
         }
     }
+    mx::synchronize();
+    mx::clear_cache();
     model.weights_finished = true;
 }
 
