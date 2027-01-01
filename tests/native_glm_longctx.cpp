@@ -2001,6 +2001,181 @@ int main(int argc, char** argv) {
                 check_prefill_idx("above_radix_cap", s, context - 1, context);
             }
         }
+
+        // Exact 0-ULP NAX prefill pool scoring and cutoff band rescoring parity.
+        if (mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
+            auto rand_bf16 = [](mx::Shape shape, uint64_t seed, float scale = 1.f) {
+                return mx::astype(
+                    mx::random::normal(std::move(shape), mx::float32, 0.f, scale,
+                                       mx::random::key(seed)),
+                    mx::bfloat16);
+            };
+            auto check_nax_exact = [&](const std::string& label, const Array& q, const Array& w,
+                                       const Array& bank, int past, int context) {
+                auto ref_scores = vf::glm_mla_prefill::pool_scores(q, w, bank);
+                auto ref_ids = glm::prefill_pool_indices(ref_scores, past, context);
+                auto got_ids = vf::glm_mla_prefill::nax_select_indices(q, w, bank, past, context);
+                mx::eval(ref_ids, got_ids);
+                check(mx::array_equal(got_ids, ref_ids).item<bool>(),
+                      "nax_select_indices " + label + " 0-ULP");
+            };
+
+            // Regular sizes, tail slices, pools <= pool_budget, and non-multiples.
+            for (int pools : {128, 512, 513, 1029, 4099, 16384}) {
+                auto bank = rand_bf16({pools, glm::index_dim}, 0x71001000u + pools);
+                mx::eval(bank);
+                for (int rows : {1, 7, 16, 35, 65, 130}) {
+                    const uint64_t seed = 0x71002000u + static_cast<uint64_t>(pools) * 37u +
+                                          static_cast<uint64_t>(rows);
+                    auto q = rand_bf16({rows, glm::index_heads, glm::index_dim}, seed);
+                    auto w = rand_bf16({rows, glm::index_heads}, seed + 1u, 0.1f);
+                    mx::eval(q, w);
+                    const int context = pools * glm::pool_width + 2;
+                    const int past_full = std::max(0, pools * glm::pool_width - rows);
+                    check_nax_exact("full R=" + std::to_string(rows) + " P=" + std::to_string(pools),
+                                    q, w, bank, past_full, context);
+                    if (pools >= 513 && rows == 35) {
+                        check_nax_exact("ramped P=" + std::to_string(pools),
+                                        q, w, bank, 2040, context);
+                    }
+                }
+            }
+
+            // High-16-bit collisions and large tie bands (> 2048 candidates forcing exact fallback).
+            {
+                constexpr int rows = 18;
+                constexpr int pools = 4096;
+                constexpr int context = pools * glm::pool_width;
+                std::vector<float> bank_host(static_cast<size_t>(pools) * glm::index_dim, 0.5f);
+                for (int p = 0; p < pools; ++p) {
+                    const float bump = (p % 17 == 0) ? 0.5078125f : ((p % 19 == 0) ? 0.4921875f : 0.5f);
+                    bank_host[static_cast<size_t>(p) * glm::index_dim] = bump;
+                }
+                auto bank = mx::astype(Array(bank_host.data(), {pools, glm::index_dim}, mx::float32),
+                                       mx::bfloat16);
+                auto q = rand_bf16({rows, glm::index_heads, glm::index_dim}, 0x71003001u, 0.5f);
+                auto w = rand_bf16({rows, glm::index_heads}, 0x71003002u, 0.1f);
+                mx::eval(bank, q, w);
+                check_nax_exact("ties_and_band_overflow", q, w, bank, context - rows, context);
+            }
+
+            // Severe cancellation across the ReLU boundary.
+            {
+                constexpr int rows = 20;
+                constexpr int pools = 2053;
+                constexpr int context = pools * glm::pool_width;
+                std::vector<float> q_host(static_cast<size_t>(rows) * glm::index_heads * glm::index_dim);
+                std::vector<float> b_host(static_cast<size_t>(pools) * glm::index_dim);
+                for (int r = 0; r < rows; ++r) {
+                    for (int h = 0; h < glm::index_heads; ++h) {
+                        for (int d = 0; d < glm::index_dim; ++d) {
+                            const size_t idx = (static_cast<size_t>(r) * glm::index_heads + h) * glm::index_dim + d;
+                            q_host[idx] = (d < 64) ? 64.0f : -64.0f;
+                            if (d == (r + h) % 64) q_host[idx] += 0.25f;
+                        }
+                    }
+                }
+                for (int p = 0; p < pools; ++p) {
+                    for (int d = 0; d < glm::index_dim; ++d) {
+                        const float eps = ((p + d) % 7 == 0) ? 0.0625f : -0.0625f;
+                        b_host[static_cast<size_t>(p) * glm::index_dim + d] = 1.0f + eps;
+                    }
+                }
+                auto q = mx::astype(Array(q_host.data(), {rows, glm::index_heads, glm::index_dim}, mx::float32),
+                                    mx::bfloat16);
+                auto bank = mx::astype(Array(b_host.data(), {pools, glm::index_dim}, mx::float32),
+                                       mx::bfloat16);
+                auto w = rand_bf16({rows, glm::index_heads}, 0x71004001u, 0.25f);
+                mx::eval(q, bank, w);
+                check_nax_exact("severe_cancellation_relu", q, w, bank, context - rows, context);
+            }
+
+            // Extreme scales, subnormals, overflow, negative weights, and NaN poisoning.
+            {
+                constexpr int rows = 8;
+                constexpr int pools = 1024;
+                constexpr int context = pools * glm::pool_width;
+                auto base_q = rand_bf16({rows, glm::index_heads, glm::index_dim}, 0x71005001u, 1.f);
+                auto base_w = rand_bf16({rows, glm::index_heads}, 0x71005002u, 0.1f);
+                auto base_b = rand_bf16({pools, glm::index_dim}, 0x71005003u, 1.f);
+                mx::eval(base_q, base_w, base_b);
+
+                // All non-positive weights.
+                auto neg_w = -mx::abs(base_w);
+                mx::eval(neg_w);
+                check_nax_exact("all_nonpos_weights", base_q, neg_w, base_b, context - rows, context);
+
+                // NaN and Inf poisoning in bank and query.
+                std::vector<float> b_poison(static_cast<size_t>(pools) * glm::index_dim, 0.25f);
+                b_poison[13 * glm::index_dim + 5] = std::numeric_limits<float>::quiet_NaN();
+                b_poison[77 * glm::index_dim + 9] = std::numeric_limits<float>::infinity();
+                b_poison[129 * glm::index_dim + 3] = 1e-38f;
+                b_poison[257 * glm::index_dim + 7] = 1e25f;
+                auto bank_poison = mx::astype(Array(b_poison.data(), {pools, glm::index_dim}, mx::float32),
+                                              mx::bfloat16);
+                mx::eval(bank_poison);
+                check_nax_exact("nan_inf_subnormal_extreme", base_q, base_w, bank_poison,
+                                context - rows, context);
+
+                // Tiny normal weights (2^-70) paired with 2^-62 query and 2^60 bank must trigger
+                // exact fallback instead of flushing sg_norms to zero before multiplying by K_max.
+                std::vector<float> q_ftz(static_cast<size_t>(rows) * glm::index_heads * glm::index_dim);
+                std::vector<float> b_ftz(static_cast<size_t>(pools) * glm::index_dim);
+                std::vector<float> w_ftz(static_cast<size_t>(rows) * glm::index_heads, 0x1.0p-70f);
+                for (size_t i = 0; i < q_ftz.size(); ++i) {
+                    const float sign = (i % 128 < 64) ? 1.0f : -1.0f;
+                    q_ftz[i] = sign * 0x1.0p-62f * (1.0f + static_cast<float>((i * 13) % 7) * 0x1.0p-6f);
+                }
+                for (size_t i = 0; i < b_ftz.size(); ++i) {
+                    b_ftz[i] = 0x1.0p60f * (1.0f + static_cast<float>((i * 17) % 11) * 0x1.0p-6f);
+                }
+                auto q_tiny = mx::astype(
+                    Array(q_ftz.data(), {rows, glm::index_heads, glm::index_dim}, mx::float32),
+                    mx::bfloat16);
+                auto b_huge = mx::astype(
+                    Array(b_ftz.data(), {pools, glm::index_dim}, mx::float32), mx::bfloat16);
+                auto w_tiny = mx::astype(
+                    Array(w_ftz.data(), {rows, glm::index_heads}, mx::float32), mx::bfloat16);
+                mx::eval(q_tiny, b_huge, w_tiny);
+                check_nax_exact("tiny_weight_ftz_fallback", q_tiny, w_tiny, b_huge,
+                                context - rows, context);
+            }
+
+            // A/B env switch parity: VESPERFORGE_GLM_INDEXER_NAX=0 vs 1 on attend_sparse.
+            {
+                constexpr int rows = 48;
+                constexpr int pools = 1024;
+                constexpr int total = pools * glm::pool_width;
+                constexpr int past = total - rows;
+                auto q = rand_bf16({rows, glm::heads, glm::rank}, 0x71006001u, 0.5f);
+                auto latent = rand_bf16({total, glm::rank}, 0x71006002u, 0.5f);
+                auto iq = rand_bf16({rows, glm::index_heads, glm::index_dim}, 0x71006003u, 1.f);
+                auto iw = rand_bf16({rows, glm::index_heads}, 0x71006004u, 0.1f);
+                auto bank = rand_bf16({pools, glm::index_dim}, 0x71006005u, 1.f);
+                mx::eval(q, latent, iq, iw, bank);
+
+                Array out_off(0.0f);
+                Array out_on(0.0f);
+                {
+                    ScopedOptEnv e_off("VESPERFORGE_GLM_INDEXER_NAX", "0");
+                    const auto before = vf::glm_mla_prefill::counts.nax_select_calls;
+                    out_off = glm::prefill_sparse_attention(q, latent, iq, iw, bank, past, false);
+                    mx::eval(out_off);
+                    check(vf::glm_mla_prefill::counts.nax_select_calls == before,
+                          "VESPERFORGE_GLM_INDEXER_NAX=0 skips NAX path");
+                }
+                {
+                    ScopedOptEnv e_on("VESPERFORGE_GLM_INDEXER_NAX", "1");
+                    const auto before = vf::glm_mla_prefill::counts.nax_select_calls;
+                    out_on = glm::prefill_sparse_attention(q, latent, iq, iw, bank, past, false);
+                    mx::eval(out_on);
+                    check(vf::glm_mla_prefill::counts.nax_select_calls > before,
+                          "VESPERFORGE_GLM_INDEXER_NAX=1 uses NAX path");
+                }
+                check(bit_eq(out_off, out_on),
+                      "VESPERFORGE_GLM_INDEXER_NAX=0 vs 1 attend_sparse 0-ULP");
+            }
+        }
     }
     if (argc > 1 && std::string_view(argv[1]) == "--sweep") {
         sweep_head_tiles(200'000);
