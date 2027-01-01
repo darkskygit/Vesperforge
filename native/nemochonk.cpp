@@ -1,4 +1,5 @@
 #include "nemochonk.hpp"
+#include "nemochonk_prefill_moe.hpp"
 #include "row_exact_qmv.hpp"
 
 #include <algorithm>
@@ -743,22 +744,50 @@ Array dispatch_moe_bank(
     const int rows = z_lat.shape(0);
     const int k_lat = z_lat.shape(1);
     const int topk = ids.shape(1);
+    const bool use_prefill_nax = moe::should_use_prefill_moe_nax(rows, exact_lanes);
     auto run_one = [&](const Array& z, const Array& r_ids, const Array& r_w) -> Array {
         switch (moe.bank_kind) {
         case MoeWeights::BankKind::Mxfp4:
+            if (use_prefill_nax) {
+                return moe::nemochonk_prefill_moe_mxfp4(
+                    z, *moe.w1_weight, *moe.w1_scales, *moe.w2_weight, *moe.w2_scales,
+                    r_ids, r_w, cfg.clamp_scale, false, routed_norm_w, cfg.norm_eps);
+            }
             return moe::nemochonk_moe_mxfp4(
                 z, *moe.w1_weight, *moe.w1_scales, *moe.w2_weight, *moe.w2_scales,
                 r_ids, r_w, cfg.clamp_scale, routed_norm_w, cfg.norm_eps);
         case MoeWeights::BankKind::Affine:
+            if (use_prefill_nax) {
+                return moe::nemochonk_prefill_moe_affine(
+                    z, *moe.w1_weight, *moe.w1_scales, *moe.w1_biases,
+                    *moe.w2_weight, *moe.w2_scales, *moe.w2_biases,
+                    r_ids, r_w, moe.affine_bits, moe.affine_group_size, cfg.clamp_scale,
+                    false, nullptr, nullptr, routed_norm_w, cfg.norm_eps);
+            }
             return moe::nemochonk_moe_affine(
                 z, *moe.w1_weight, *moe.w1_scales, *moe.w1_biases,
                 *moe.w2_weight, *moe.w2_scales, *moe.w2_biases,
                 r_ids, r_w, moe.affine_bits, moe.affine_group_size, cfg.clamp_scale,
                 routed_norm_w, cfg.norm_eps);
         case MoeWeights::BankKind::AffineRotated:
+            if (use_prefill_nax) {
+                return moe::nemochonk_prefill_moe_affine(
+                    z, *moe.w1_weight, *moe.w1_scales, *moe.w1_biases,
+                    *moe.w2_weight, *moe.w2_scales, *moe.w2_biases,
+                    r_ids, r_w, moe.affine_bits, moe.affine_group_size, cfg.clamp_scale,
+                    false,
+                    moe.w1_mask ? &(*moe.w1_mask) : nullptr,
+                    moe.w2_mask ? &(*moe.w2_mask) : nullptr,
+                    routed_norm_w, cfg.norm_eps);
+            }
             return run_affine_rotated_moe(
                 moe, z, r_ids, r_w, cfg.clamp_scale, routed_norm_w, cfg.norm_eps);
         case MoeWeights::BankKind::Trellis:
+            if (use_prefill_nax) {
+                return moe::nemochonk_prefill_moe_trellis(
+                    *moe.trellis_bank, z, r_ids, r_w, cfg.clamp_scale,
+                    false, routed_norm_w, cfg.norm_eps);
+            }
             return moe::nemochonk_moe_trellis(
                 *moe.trellis_bank, z, r_ids, r_w, cfg.clamp_scale, routed_norm_w, cfg.norm_eps);
         case MoeWeights::BankKind::None:
