@@ -2419,7 +2419,8 @@ fn verify_step_spot_check(
                             let scales: Vec<u16> = sb.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                             let biases: Vec<u16> = bb.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                             let recon = dequant_affine_3bit_matrix(&words, &scales, &biases, rows, cols, nc_opts.group_size)?;
-                            check_rel_l2_bound(&format!("{prefix} expert {e} oQ3e"), &ref_w, &recon, 0.22)?;
+                            let bound = if nc_opts.group_size <= 64 { 0.30 } else { 0.35 };
+                            check_rel_l2_bound(&format!("{prefix} expert {e} oQ3e"), &ref_w, &recon, bound)?;
                         }
                     }
                     _ => {}

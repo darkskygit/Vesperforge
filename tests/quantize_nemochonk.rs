@@ -1251,3 +1251,143 @@ fn rejects_malformed_source_tensor_shapes_dtypes_and_lengths() {
         assert!(err.contains("unsupported MXFP4 scale dtype"), "{err}");
     }
 }
+
+fn overwrite_shard_tensors(path: &Path, replacements: &[(&str, &[u8])]) {
+    let raw = fs::read(path).unwrap();
+    let hlen = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, Value> = serde_json::from_slice(&raw[8..8 + hlen]).unwrap();
+    let mut payload = raw[8 + hlen..].to_vec();
+    for (name, bytes) in replacements {
+        let entry = header[*name].as_object().unwrap();
+        let offsets = entry["data_offsets"].as_array().unwrap();
+        let start = offsets[0].as_u64().unwrap() as usize;
+        let end = offsets[1].as_u64().unwrap() as usize;
+        assert_eq!(end - start, bytes.len(), "replacement length mismatch for {name}");
+        payload[start..end].copy_from_slice(bytes);
+    }
+    let mut updated = Vec::with_capacity(8 + hlen + payload.len());
+    updated.extend_from_slice(&raw[..8 + hlen]);
+    updated.extend_from_slice(&payload);
+    fs::write(path, updated).unwrap();
+}
+
+fn make_cross_block_heavy_tail_mxfp4_expert(
+    rng: &mut Rng,
+    rows: usize,
+    cols: usize,
+    outlier_mag: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    let blocks = cols / 32;
+    let mut w_bytes = Vec::with_capacity(rows * (cols / 2));
+    let mut s_bytes = Vec::with_capacity(rows * blocks);
+    for _ in 0..rows {
+        for b in 0..blocks {
+            let mut vals = [0.0f32; 32];
+            let mut max_abs = 0.0f32;
+            for v in &mut vals {
+                *v = rng.next_gaussian() * 0.25;
+                max_abs = max_abs.max(v.abs());
+            }
+            if b % 2 == 1 {
+                vals[0] = outlier_mag;
+                vals[1] = -outlier_mag;
+                max_abs = max_abs.max(outlier_mag);
+            }
+            let raw_exp = if max_abs > 0.0 {
+                (max_abs / 6.0).log2().ceil() as i32
+            } else {
+                -8
+            };
+            let ue8m0 = (raw_exp + 127).clamp(1, 254) as u8;
+            let scale = decode_e8m0(ue8m0);
+            s_bytes.push(ue8m0);
+            for j in 0..16 {
+                let lo = quantize_e2m1_nibble(vals[2 * j] / scale);
+                let hi = quantize_e2m1_nibble(vals[2 * j + 1] / scale);
+                w_bytes.push(lo | (hi << 4));
+            }
+        }
+    }
+    (w_bytes, s_bytes)
+}
+
+#[test]
+fn verify_oq3e_heavy_tail_passes_and_corrupted_fails() {
+    let dir = ScratchDir::new("oq3e_heavy_tail_verify");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    build_synthetic_nemochonk_checkpoint(&src);
+
+    // Replace expert 0 w2 with cross block 32 scale jumps and heavy tail outliers.
+    let mut rng = Rng::new(0x7a11_0e3e_5eed_1234);
+    let (tail_w, tail_s) = make_cross_block_heavy_tail_mxfp4_expert(&mut rng, 256, 256, 1.0);
+    let shard2 = src.join("consolidated-00002-of-00002.safetensors");
+    overwrite_shard_tensors(
+        &shard2,
+        &[
+            ("layers.3.experts.0.w2.weight", &tail_w),
+            ("layers.3.experts.0.w2.weight_scale", &tail_s),
+        ],
+    );
+    let ref_w = dequant_mxfp4_matrix(&tail_w, &tail_s, 256, 256).unwrap();
+
+    for (gs, bound) in [(128usize, 0.35f64), (64usize, 0.30f64)] {
+        let (words, scales, biases) = quantize_affine_3bit_matrix(&ref_w, 256, 256, gs).unwrap();
+        let recon = dequant_affine_3bit_matrix(&words, &scales, &biases, 256, 256, gs).unwrap();
+        let err = rel_l2(&ref_w, &recon);
+        assert!(
+            err > 0.22 && err < 0.30,
+            "expected heavy tail oQ3e g={gs} rel_L2 in (0.22, 0.30), got {err:.4}"
+        );
+
+        let out = dir.path().join(format!("out_g{gs}"));
+        let mut opts = Options::new(Source::Model(src.clone()), Target::Out(out));
+        opts.calibration.recipe = Recipe::Oq3e;
+        opts.calibration.verify = true;
+        opts.nemochonk.group_size = gs;
+        let mut log = Vec::new();
+        quantize::run(&opts, &mut log)
+            .unwrap_or_else(|e| panic!("g={gs} verify failed: {e}\n{}", String::from_utf8_lossy(&log)));
+
+        // Corrupt packed words to simulate misaligned or damaged output weights.
+        let corrupt_words: Vec<u32> = words.iter().map(|w| w ^ 0x5555_5555).collect();
+        let corrupt_recon =
+            dequant_affine_3bit_matrix(&corrupt_words, &scales, &biases, 256, 256, gs).unwrap();
+        let corrupt_err = rel_l2(&ref_w, &corrupt_recon);
+        assert!(
+            corrupt_err > 0.35,
+            "expected corrupted oQ3e g={gs} rel_L2 > 0.35, got {corrupt_err:.4}"
+        );
+        assert!(check_rel_l2_bound("corrupt oQ3e", &ref_w, &corrupt_recon, bound).is_err());
+    }
+
+    // Confirm verify rejects an expert whose oQ3e reconstruction error exceeds the bound.
+    let (extreme_w, extreme_s) =
+        make_cross_block_heavy_tail_mxfp4_expert(&mut rng, 256, 256, 2.5);
+    let extreme_ref = dequant_mxfp4_matrix(&extreme_w, &extreme_s, 256, 256).unwrap();
+    overwrite_shard_tensors(
+        &shard2,
+        &[
+            ("layers.3.experts.0.w2.weight", &extreme_w),
+            ("layers.3.experts.0.w2.weight_scale", &extreme_s),
+        ],
+    );
+    for (gs, bound_str) in [(128usize, "0.35"), (64usize, "0.3")] {
+        let (words, scales, biases) =
+            quantize_affine_3bit_matrix(&extreme_ref, 256, 256, gs).unwrap();
+        let recon = dequant_affine_3bit_matrix(&words, &scales, &biases, 256, 256, gs).unwrap();
+        let err = rel_l2(&extreme_ref, &recon);
+        assert!(err > 0.35, "expected extreme oQ3e g={gs} rel_L2 > 0.35, got {err:.4}");
+
+        let out = dir.path().join(format!("out_fail_g{gs}"));
+        let mut opts = Options::new(Source::Model(src.clone()), Target::Out(out));
+        opts.calibration.recipe = Recipe::Oq3e;
+        opts.calibration.verify = true;
+        opts.nemochonk.group_size = gs;
+        let err_msg = quantize::run(&opts, &mut std::io::sink()).unwrap_err();
+        assert!(
+            err_msg.contains("oQ3e rel_L2") && err_msg.contains(&format!("exceeds {bound_str}")),
+            "unexpected verify error for g={gs}: {err_msg}"
+        );
+    }
+}
