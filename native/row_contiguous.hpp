@@ -149,7 +149,8 @@ inline bool is_known_row_contiguous(const mlx::core::array& a, int depth = 0) {
     if (!lazy_custom_row_contiguous_enabled()) {
         return false;
     }
-    return op == "TrellisFoldedMoE" || op == "TrellisNaxRowsGroup" ||
+    return op == "TrellisFoldedMoE" || op == "NemoChonkTrellisFoldedMoE" ||
+           op == "TrellisNaxRowsGroup" ||
            op == "TrellisNaxPairedSwiglu" || op == "TrellisMoePrefillNax" ||
            op == "Metal41NAXMatmul" ||
            op == "Metal41NAXFp8Scaled" || op == "Metal41NAXFp8Block128" ||

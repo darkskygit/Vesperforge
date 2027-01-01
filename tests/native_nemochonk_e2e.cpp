@@ -2536,6 +2536,100 @@ void test_disk_kv_snapshot_zero_ulp_and_corruption_matrix() {
     std::puts("PASS [disk_kv_snapshot_zero_ulp_and_corruption_matrix]: 512/300 0-ULP + corruption matrix + embed identity verified");
 }
 
+void test_trellis_folded_moe_e2e_zero_ulp() {
+    if (!mx::metal::is_nax_available()) {
+        std::puts("SKIP [trellis_folded_moe_e2e_zero_ulp]: NAX unavailable");
+        return;
+    }
+
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* name, const char* value) : key(name) {
+            if (const char* cur = std::getenv(name)) {
+                prev = std::string(cur);
+            }
+            setenv(name, value, 1);
+        }
+        ~ScopedEnv() {
+            if (prev.has_value()) {
+                setenv(key.c_str(), prev->c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+
+    for (int shortcut_pos1 : {0, 1}) {
+        for (int has_norm : {1, 0}) {
+            auto holder = make_synth_config(false);
+            holder.cfg.shortcut_moe_pos1 = shortcut_pos1;
+            holder.cfg.moe_latent_rms_norm = has_norm;
+            auto model = build_synth_model(
+                holder, SynthExpertMode::Trellis, SynthQscaleMode::U32Prepacked,
+                64, 9993 + static_cast<uint64_t>(shortcut_pos1 * 17 + has_norm * 3));
+
+            for (int width : {1, 2, 4, 8, 16}) {
+                std::vector<NemoChonkSession> sess_fold;
+                std::vector<NemoChonkSession> sess_ref;
+                sess_fold.reserve(static_cast<size_t>(width));
+                sess_ref.reserve(static_cast<size_t>(width));
+                for (int w = 0; w < width; ++w) {
+                    sess_fold.push_back(NemoChonkSession::create(model, 256));
+                    sess_ref.push_back(NemoChonkSession::create(model, 256));
+                    const std::vector<uint32_t> prompt = {
+                        static_cast<uint32_t>(11 + w * 3),
+                        static_cast<uint32_t>(23 + w * 5),
+                        static_cast<uint32_t>(37 + w * 7),
+                    };
+                    forward_prefill(model, sess_fold.back(), prompt);
+                    forward_prefill(model, sess_ref.back(), prompt);
+                }
+
+                std::vector<NemoChonkSession*> ptrs_fold;
+                std::vector<NemoChonkSession*> ptrs_ref;
+                std::vector<uint32_t> step_tokens;
+                ptrs_fold.reserve(static_cast<size_t>(width));
+                ptrs_ref.reserve(static_cast<size_t>(width));
+                step_tokens.reserve(static_cast<size_t>(width));
+                for (int w = 0; w < width; ++w) {
+                    ptrs_fold.push_back(&sess_fold[static_cast<size_t>(w)]);
+                    ptrs_ref.push_back(&sess_ref[static_cast<size_t>(w)]);
+                    step_tokens.push_back(static_cast<uint32_t>(101 + w * 13));
+                }
+
+                Array logits_ref(0.0f);
+                {
+                    ScopedEnv env_off("VESPERFORGE_NEMOCHONK_TRELLIS_FOLD", "0");
+                    const uint64_t before = moe::trellis_folded_calls;
+                    logits_ref = forward_decode_batch(model, ptrs_ref, step_tokens);
+                    mx::eval(logits_ref);
+                    require(moe::trellis_folded_calls == before,
+                            "folded path must not run when VESPERFORGE_NEMOCHONK_TRELLIS_FOLD=0");
+                }
+
+                Array logits_fold(0.0f);
+                {
+                    ScopedEnv env_on("VESPERFORGE_NEMOCHONK_TRELLIS_FOLD", "1");
+                    const uint64_t before = moe::trellis_folded_calls;
+                    logits_fold = forward_decode_batch(model, ptrs_fold, step_tokens);
+                    mx::eval(logits_fold);
+                    require(moe::trellis_folded_calls > before,
+                            "folded path must run when VESPERFORGE_NEMOCHONK_TRELLIS_FOLD=1");
+                }
+
+                const std::string tag =
+                    "e2e_trellis_fold_sc" + std::to_string(shortcut_pos1) +
+                    "_nm" + std::to_string(has_norm) +
+                    "_W" + std::to_string(width);
+                require_exact_bits(logits_fold, logits_ref, tag);
+            }
+        }
+    }
+
+    std::puts("PASS [trellis_folded_moe_e2e_zero_ulp]: shortcut_moe_pos1=0/1 has_norm=0/1 W=1/2/4/8/16 0-ULP");
+}
+
 } // namespace
 
 int main() {
@@ -2558,6 +2652,7 @@ int main() {
     test_dsa_indexer_nax_zero_ulp_vs_env0();
     test_trellis_load_donate_zero_copy_and_cache_clear();
     test_disk_kv_snapshot_zero_ulp_and_corruption_matrix();
+    test_trellis_folded_moe_e2e_zero_ulp();
     std::puts("ALL native_nemochonk_e2e TESTS PASSED");
     return 0;
 }

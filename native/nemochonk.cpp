@@ -1189,9 +1189,53 @@ BlockEndOutput run_moe_and_finish_block(
     bool fuse_final_readout) {
     const auto& cfg = model.cfg;
     const auto& blk = model.blocks[blk_idx];
-    Array y_shared = run_dense_ffn(cfg, blk.moe.shared_w1, blk.moe.shared_w2, x_ffn, exact_lanes);
     const Array& x_moe_in = (cfg.shortcut_moe_pos1 != 0 && x_routed.has_value()) ? *x_routed : x_ffn;
-    Array y_routed = run_routed_moe(cfg, blk.moe, x_moe_in, exact_lanes);
+
+    std::optional<Array> y_shared_opt;
+    std::optional<Array> y_routed_opt;
+    if (exact_lanes &&
+        x_ffn.ndim() == 2 && x_ffn.shape(0) >= 1 &&
+        x_ffn.shape(0) <= vf::trellis_moe::union_split_max_rows &&
+        blk.moe.bank_kind == MoeWeights::BankKind::Trellis &&
+        blk.moe.trellis_bank.has_value() &&
+        blk.moe.shared_w1.kind == LinearWeight::Kind::Mxfp8 &&
+        blk.moe.shared_w2.kind == LinearWeight::Kind::Mxfp8 &&
+        blk.moe.shared_w1.valid() && blk.moe.shared_w2.valid()) {
+        auto sel = route_experts(cfg, blk.moe, x_moe_in, exact_lanes);
+        Array z_lat = (cfg.moe_latent_dim > 0)
+            ? blk.moe.routed_down_proj.project(x_moe_in, exact_lanes)
+            : x_moe_in;
+        const Array* norm_w = (cfg.moe_latent_dim > 0 && cfg.moe_latent_rms_norm != 0 &&
+                               blk.moe.routed_expert_norm.has_value())
+            ? &(*blk.moe.routed_expert_norm)
+            : nullptr;
+        if (auto folded = moe::try_forward_nemochonk_trellis_folded(
+                *blk.moe.trellis_bank,
+                *blk.moe.shared_w1.weight, *blk.moe.shared_w1.scales,
+                *blk.moe.shared_w2.weight, *blk.moe.shared_w2.scales,
+                x_ffn, z_lat, sel.ids, sel.weights,
+                cfg.clamp_scale, norm_w, cfg.norm_eps)) {
+            y_routed_opt = (cfg.moe_latent_dim > 0)
+                ? blk.moe.routed_up_proj.project((*folded)[0], exact_lanes)
+                : std::move((*folded)[0]);
+            y_shared_opt = std::move((*folded)[1]);
+        } else {
+            Array y_lat = dispatch_moe_bank(
+                cfg, blk.moe, z_lat, sel.ids, sel.weights, exact_lanes, norm_w);
+            y_routed_opt = (cfg.moe_latent_dim > 0)
+                ? blk.moe.routed_up_proj.project(y_lat, exact_lanes)
+                : std::move(y_lat);
+            y_shared_opt = run_dense_ffn(
+                cfg, blk.moe.shared_w1, blk.moe.shared_w2, x_ffn, exact_lanes);
+        }
+    }
+
+    Array y_shared = y_shared_opt.has_value()
+        ? std::move(*y_shared_opt)
+        : run_dense_ffn(cfg, blk.moe.shared_w1, blk.moe.shared_w2, x_ffn, exact_lanes);
+    Array y_routed = y_routed_opt.has_value()
+        ? std::move(*y_routed_opt)
+        : run_routed_moe(cfg, blk.moe, x_moe_in, exact_lanes);
     if (blk.shortcut_moe_wr_logit.has_value()) {
         Array s_sh = wide_residual::vf_nemochonk_wide_res_write(
             s_mid, y_shared, *blk.ffn_ret_logit, *blk.ffn_wr_logit, cfg.wide_max_forget);

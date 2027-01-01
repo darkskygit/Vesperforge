@@ -710,6 +710,129 @@ void test_moe_single_row_and_fused_norm_zero_ulp() {
     std::puts("PASS [moe_single_row_and_fused_norm_zero_ulp]: MXFP4/Affine single_row + Trellis fused norm 0-ULP");
 }
 
+struct ScopedEnvOverride {
+    std::string key;
+    std::optional<std::string> prev;
+
+    ScopedEnvOverride(const char* name, const char* value) : key(name) {
+        if (const char* cur = std::getenv(name)) {
+            prev = std::string(cur);
+        }
+        setenv(name, value, 1);
+    }
+
+    ~ScopedEnvOverride() {
+        if (prev.has_value()) {
+            setenv(key.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(key.c_str());
+        }
+    }
+};
+
+void test_trellis_folded_five_wave_zero_ulp_and_fallback() {
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available()) {
+        std::puts("SKIP [trellis_folded_five_wave_zero_ulp_and_fallback]: NAX unavailable");
+        return;
+    }
+
+    std::mt19937 rng(6110);
+    const int E = 64;
+    const int dim = 512;
+    const int k_lat = 768;
+    const int n_exp = 1024;
+    const int sh_hid = 512;
+    const int topk = 8;
+
+    auto rand_u32 = [&](const mx::Shape& s, uint64_t seed) {
+        auto lo = mx::random::randint(0, 65536, s, mx::uint32, mx::random::key(seed));
+        auto hi = mx::random::randint(0, 65536, s, mx::uint32, mx::random::key(seed + 1u));
+        return mx::contiguous(mx::bitwise_or(lo, mx::left_shift(hi, Array(16u, mx::uint32))));
+    };
+    auto rand_e8m0 = [&](const mx::Shape& s, uint64_t seed) {
+        return mx::contiguous(mx::astype(
+            mx::random::randint(120, 128, s, mx::int32, mx::random::key(seed)), mx::uint8));
+    };
+
+    Array sh_w1_w = rand_u32({sh_hid, dim / 4}, 9901);
+    Array sh_w1_sc = rand_e8m0({sh_hid, dim / 32}, 9903);
+    Array sh_w2_w = rand_u32({dim, sh_hid / 4}, 9905);
+    Array sh_w2_sc = rand_e8m0({dim, sh_hid / 32}, 9907);
+    Array nw = make_bf16({k_lat}, rng, 0.25f) + Array(1.0f, mx::bfloat16);
+
+    for (bool shared_w1_isign : {true, false}) {
+        for (bool grouped : {true, false}) {
+            TrellisMoe2MatBank bank{
+                make_trellis_t3_bank(E, n_exp, k_lat, 256, shared_w1_isign, grouped,
+                                     9911 + (shared_w1_isign ? 0 : 100) + (grouped ? 10 : 0)),
+                make_trellis_t3_bank(E, k_lat, n_exp, 256, false, grouped,
+                                     9921 + (shared_w1_isign ? 0 : 100) + (grouped ? 10 : 0)),
+                E,
+                shared_w1_isign,
+            };
+
+            for (bool has_norm : {true, false}) {
+                for (int rows : {1, 2, 4, 8, 16}) {
+                    Array x_ffn = make_bf16({rows, dim}, rng, 0.4f);
+                    Array z_lat = make_bf16({rows, k_lat}, rng, 0.4f);
+                    Array ids = make_route_ids(rows, topk, E, rng);
+                    Array rw = make_route_weights(rows, topk, rng);
+                    const Array* norm_ptr = has_norm ? &nw : nullptr;
+
+                    const uint64_t calls_before = trellis_folded_calls;
+                    auto folded = try_forward_nemochonk_trellis_folded(
+                        bank, sh_w1_w, sh_w1_sc, sh_w2_w, sh_w2_sc,
+                        x_ffn, z_lat, ids, rw, 16.0f, norm_ptr, 1e-5f);
+                    require(folded.has_value() && folded->size() == 2,
+                            "folded trellis path must activate for eligible shapes");
+                    require(trellis_folded_calls == calls_before + 1,
+                            "trellis_folded_calls must increment");
+                    require(vf::is_known_row_contiguous((*folded)[0]),
+                            "folded routed output must be known row contiguous");
+                    require(vf::is_known_row_contiguous((*folded)[1]),
+                            "folded shared output must be known row contiguous");
+
+                    Array ref_routed = nemochonk_moe_trellis(bank, z_lat, ids, rw, 16.0f, norm_ptr, 1e-5f);
+                    Array ref_shared = nemochonk_dense_clamped_relu2_ffn(
+                        x_ffn, sh_w1_w, sh_w2_w, 16.0f, &sh_w1_sc, &sh_w2_sc);
+
+                    const std::string tag =
+                        "folded_sx" + std::to_string(shared_w1_isign ? 1 : 0) +
+                        "_g" + std::to_string(grouped ? 1 : 0) +
+                        "_nm" + std::to_string(has_norm ? 1 : 0) +
+                        "_W" + std::to_string(rows);
+                    require_exact_bits((*folded)[0], ref_routed, tag + "_routed");
+                    require_exact_bits((*folded)[1], ref_shared, tag + "_shared");
+                }
+            }
+        }
+    }
+
+    // Verify VESPERFORGE_NEMOCHONK_TRELLIS_FOLD=0 disables the folded path cleanly.
+    {
+        TrellisMoe2MatBank bank{
+            make_trellis_t3_bank(E, n_exp, k_lat, 256, true, true, 9981),
+            make_trellis_t3_bank(E, k_lat, n_exp, 256, false, true, 9991),
+            E,
+            true,
+        };
+        Array x_ffn = make_bf16({4, dim}, rng, 0.4f);
+        Array z_lat = make_bf16({4, k_lat}, rng, 0.4f);
+        Array ids = make_route_ids(4, topk, E, rng);
+        Array rw = make_route_weights(4, topk, rng);
+
+        ScopedEnvOverride disable_fold("VESPERFORGE_NEMOCHONK_TRELLIS_FOLD", "0");
+        require(!trellis_fold_enabled(), "env=0 must disable trellis_fold_enabled");
+        auto fallback = try_forward_nemochonk_trellis_folded(
+            bank, sh_w1_w, sh_w1_sc, sh_w2_w, sh_w2_sc,
+            x_ffn, z_lat, ids, rw, 16.0f, &nw, 1e-5f);
+        require(!fallback.has_value(), "env=0 must return nullopt");
+    }
+    require(trellis_fold_enabled(), "RAII restore must re-enable trellis_fold_enabled");
+
+    std::puts("PASS [trellis_folded_five_wave_zero_ulp_and_fallback]: W=1/2/4/8/16 has_norm/shared_w1_isign/grouped 0-ULP + env=0 fallback");
+}
+
 }  // namespace
 
 int main() {
@@ -724,6 +847,7 @@ int main() {
     test_trellis_w2_1d_isign_rejected_and_multirow_collision_zero_ulp();
     test_rms_norm_and_weighted_reduce_norm_zero_ulp();
     test_moe_single_row_and_fused_norm_zero_ulp();
+    test_trellis_folded_five_wave_zero_ulp_and_fallback();
     std::puts("ALL native_nemochonk_moe TESTS PASSED");
     return 0;
 }
