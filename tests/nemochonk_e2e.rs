@@ -666,3 +666,69 @@ fn nemochonk_streamed_embedding_matches_resident_and_drops_wired_bytes() {
         d_str.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
     );
 }
+
+#[test]
+fn nemochonk_flash_normalized_sigmoid_logit_and_post_expert_norm() {
+    let prompt = [1u32, 3, 1072, 1101, 1108, 1108, 1111, 4];
+
+    let patch_params = |dir: &Path, renorm: &str, bias_space: &str, routed_scale: f32| {
+        let p = dir.join("params.json");
+        let mut val: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        let moe = val.get_mut("moe").unwrap().as_object_mut().unwrap();
+        moe.insert("renorm_strategy".into(), json!(renorm));
+        moe.insert("router_bias_space".into(), json!(bias_space));
+        moe.insert("routed_scale".into(), json!(routed_scale));
+        fs::write(&p, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+    };
+
+    // 1. NORMALIZED_SIGMOID + logit matches explicit unbiased renorm at 0 ULP
+    // and differs from after_bias under logit bias space.
+    let dir_norm_sig = ScratchDir::new("norm_sig_logit");
+    let dir_unbiased = ScratchDir::new("unbiased_logit");
+    let dir_after = ScratchDir::new("after_bias_logit");
+    for d in [&dir_norm_sig, &dir_unbiased, &dir_after] {
+        build_synthetic_checkpoint(d.path(), Variant::Mxfp4PrepackedU32Qscale, 5401);
+    }
+    patch_params(dir_norm_sig.path(), "NORMALIZED_SIGMOID", "logit", 3.16);
+    patch_params(dir_unbiased.path(), "unbiased", "logit", 3.16);
+    patch_params(dir_after.path(), "after_bias", "logit", 3.16);
+
+    let m_ns = TextModel::load_nemochonk_for_context(dir_norm_sig.path(), 1, 256, None).unwrap();
+    let m_ub = TextModel::load_nemochonk_for_context(dir_unbiased.path(), 1, 256, None).unwrap();
+    let m_ab = TextModel::load_nemochonk_for_context(dir_after.path(), 1, 256, None).unwrap();
+    let o_ns = m_ns.session(128).unwrap().prefill(&prompt).unwrap();
+    let o_ub = m_ub.session(128).unwrap().prefill(&prompt).unwrap();
+    let o_ab = m_ab.session(128).unwrap().prefill(&prompt).unwrap();
+    assert_eq!(
+        o_ns.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        o_ub.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "NORMALIZED_SIGMOID with logit bias space must match unbiased renorm at 0 ULP"
+    );
+    let diff_ab = o_ns
+        .logits
+        .iter()
+        .zip(o_ab.logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        diff_ab > 1e-5,
+        "NORMALIZED_SIGMOID with logit bias space must differ from biased renorm (diff={diff_ab})"
+    );
+
+    // 2. Post-expert RMSNorm absorbs routed_scale rescaling before up_proj.
+    let dir_s2 = ScratchDir::new("post_norm_s2");
+    build_synthetic_checkpoint(dir_s2.path(), Variant::Mxfp4PrepackedU32Qscale, 5401);
+    patch_params(dir_s2.path(), "NORMALIZED_SIGMOID", "logit", 6.32);
+    let m_s2 = TextModel::load_nemochonk_for_context(dir_s2.path(), 1, 256, None).unwrap();
+    let o_s2 = m_s2.session(128).unwrap().prefill(&prompt).unwrap();
+    let scale_diff = o_ns
+        .logits
+        .iter()
+        .zip(o_s2.logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        scale_diff < 2e-2,
+        "post-expert RMSNorm must absorb routed_scale rescaling (diff={scale_diff})"
+    );
+}

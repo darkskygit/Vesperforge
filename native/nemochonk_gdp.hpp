@@ -40,7 +40,7 @@ struct GdpConfig {
     float q_scale = 0.08838834764831845f;
     float l2_eps = 1e-6f;
     float norm_eps = 1e-5f;
-    float beta_scale = 2.0f;
+    float beta_scale = 1.0f;
     std::optional<float> decay_lower_bound = std::nullopt;
     HouseholderAxisOrder axis_order = HouseholderAxisOrder::HeadMajor;
 };

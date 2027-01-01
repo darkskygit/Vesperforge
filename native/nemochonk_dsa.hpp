@@ -49,7 +49,7 @@ struct DsaIndexerConfig {
     int top_k = kDefaultTopK;
     float layernorm_eps = kDefaultLayerNormEps;
     bool fp8_indexer = true;
-    bool weights_use_input_norm = true;
+    bool weights_use_input_norm = false;
 };
 
 struct DsaAttnConfig {
@@ -521,7 +521,7 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
 
     static const auto single_kernel = vf::metal_kernel(
         "vf_nemochonk_dsa_indexer_score_metal",
-        {"q_fp8", "w_idx", "k_cache", "pos_q", "dims"},
+        {"q_fp8", "w_idx", "k_cache", "pos_q", "dims", "scale_buf"},
         {"scores"},
         R"metal(
         #pragma clang fp reassociate(off) contract(off)
@@ -539,6 +539,7 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
         const int pq = pos_q[q];
         const int vis = min(pq + 1, int(CAP));
         const uint tile_base = tile * 32u;
+        const float score_scale = scale_buf[0];
 
         // Cooperatively dequantize 32 candidate keys into k_sram[32][128] (16 KiB).
         // Out-of-bounds or masked slots never touch k_cache and explicitly zero-fill k_sram.
@@ -594,7 +595,7 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
                 total = total + w_reg[h] * relu;
             }
             if (lane == 0u) {
-                scores[size_t(q) * MAX_VIS + s] = total;
+                scores[size_t(q) * MAX_VIS + s] = total * score_scale;
             }
         }
         )metal",
@@ -603,7 +604,7 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
     // Q-tiled kernel sharing one 32-key k_sram load across up to 16 query rows (2 rows per simdgroup).
     static const auto qtile_kernel = vf::metal_kernel(
         "vf_nemochonk_dsa_indexer_score_qtile16_metal",
-        {"q_fp8", "w_idx", "k_cache", "pos_q", "dims"},
+        {"q_fp8", "w_idx", "k_cache", "pos_q", "dims", "scale_buf"},
         {"scores"},
         R"metal(
         #pragma clang fp reassociate(off) contract(off)
@@ -621,6 +622,7 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
         if (q_base >= Q) return;
         const uint q_end = min(q_base + BQ, Q);
         const uint tile_base = tile * 32u;
+        const float score_scale = scale_buf[0];
 
         int group_max_vis = 0;
         for (uint qr = q_base; qr < q_end; ++qr) {
@@ -689,7 +691,7 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
                     total = total + w_reg[h] * relu;
                 }
                 if (lane == 0u) {
-                    row_out[kt] = total;
+                    row_out[kt] = total * score_scale;
                 }
             }
         }
@@ -698,7 +700,9 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
 
     const int tiles = (max_vis + 31) / 32;
     const std::array<int32_t, 3> dims_host = {q_len, max_vis, idx_k_cache.shape(0)};
+    const float score_scale = 1.0f / std::sqrt(static_cast<float>(kIndexerHeadDim * h_idx));
     Array dims(dims_host.data(), {3}, mx::int32);
+    Array scale_buf(&score_scale, {1}, mx::float32);
     Array q_in = mx::contiguous(q_idx_fp8);
     Array w_in = mx::contiguous(w_idx.dtype() == mx::float32 ? w_idx : mx::astype(w_idx, mx::float32));
     Array k_in = mx::contiguous(idx_k_cache);
@@ -707,7 +711,7 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
     if (!force_single_row && q_len >= 4) {
         const int q_groups = (q_len + 15) / 16;
         return qtile_kernel(
-            {q_in, w_in, k_in, p_in, dims},
+            {q_in, w_in, k_in, p_in, dims, scale_buf},
             {{q_len, max_vis}},
             {mx::float32},
             {tiles * 256, q_groups, 1}, {256, 1, 1},
@@ -715,7 +719,7 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
     }
 
     return single_kernel(
-        {q_in, w_in, k_in, p_in, dims},
+        {q_in, w_in, k_in, p_in, dims, scale_buf},
         {{q_len, max_vis}},
         {mx::float32},
         {tiles * 256, q_len, 1}, {256, 1, 1},
@@ -1372,6 +1376,7 @@ inline std::pair<Array, Array> dsa_indexer_score_and_topk_ref(
         return tmp[0];
     };
 
+    const float score_scale = 1.0f / std::sqrt(static_cast<float>(kIndexerHeadDim * h_idx));
     std::vector<float> scores(static_cast<size_t>(q_len) * max_vis, -std::numeric_limits<float>::infinity());
     std::vector<int32_t> sel(static_cast<size_t>(q_len) * top_k, -1);
     std::vector<float> k_row(kIndexerHeadDim);
@@ -1401,7 +1406,7 @@ inline std::pair<Array, Array> dsa_indexer_score_and_topk_ref(
                 const float relu = dot > 0.0f ? dot : 0.0f;
                 total = total + wp[static_cast<size_t>(q) * h_idx + h] * relu;
             }
-            scores[static_cast<size_t>(q) * max_vis + s] = total;
+            scores[static_cast<size_t>(q) * max_vis + s] = total * score_scale;
         }
 
         if (vis <= top_k) {

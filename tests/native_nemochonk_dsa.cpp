@@ -220,10 +220,11 @@ void test_indexer_layernorm_and_topk_exactness() {
         require(diff.item<float>() < 2e-2f && all_finite(got), "LayerNorm mismatch");
     }
 
-    // 2. Verify dsa_indexer_prepare runs q_input_norm BEFORE wq_b.
+    // 2. Verify dsa_indexer_prepare runs q_input_norm BEFORE wq_b while weights_proj reads raw x.
     {
         const int D = 3072;
         DsaIndexerConfig icfg;
+        require(!icfg.weights_use_input_norm, "DsaIndexerConfig default must feed raw x to weights_proj");
         icfg.num_heads = 4;
         Array x = make_bf16({2, D}, rng, 1.0f) + Array(5.0f, mx::bfloat16);
         Array qnw = make_bf16({D}, rng, 1.0f);
@@ -241,9 +242,31 @@ void test_indexer_layernorm_and_topk_exactness() {
         // Verify un-normalized x gives different q_idx_fp8 (confirming q_input_norm applied before wq_b).
         Array raw_q = vf_nemochonk_dsa_pack_128_ue8m0(
             mx::reshape(dsa_linear_bf16_or_mxfp8(x, wq_b), {2, 4, 128}));
-        mx::eval({prep.q_idx_fp8, raw_q});
+        Array raw_w = mx::astype(dsa_linear_bf16_or_mxfp8(x, wp), mx::float32);
+        Array x_ln = vf_nemochonk_layernorm_bf16(x, qnw, qnb, icfg.layernorm_eps);
+        Array norm_w = mx::astype(dsa_linear_bf16_or_mxfp8(x_ln, wp), mx::float32);
+        mx::eval({prep.q_idx_fp8, raw_q, prep.w_idx, raw_w, norm_w});
         require(std::memcmp(prep.q_idx_fp8.data<char>(), raw_q.data<char>(), raw_q.nbytes()) != 0,
                 "q_input_norm must transform x before wq_b");
+        require_exact_bytes(prep.w_idx, raw_w, "indexer_weights_proj_reads_raw_x");
+        require(std::memcmp(prep.w_idx.data<char>(), norm_w.data<char>(), prep.w_idx.nbytes()) != 0,
+                "weights_proj must not read q_input_norm output");
+    }
+
+    // 2b. Verify analytic 1 / sqrt(head_dim * n_heads) indexer score scaling for H_idx in {4, 8}.
+    for (int h_idx : {4, 8}) {
+        Array q_ones = vf_nemochonk_dsa_pack_128_ue8m0(mx::ones({1, h_idx, 128}, mx::bfloat16));
+        Array k_ones = vf_nemochonk_dsa_pack_128_ue8m0(mx::ones({1, 128}, mx::bfloat16));
+        Array w_ones = mx::ones({1, h_idx}, mx::float32);
+        const int32_t pq0 = 0;
+        Array pos_q(&pq0, {1}, mx::int32);
+        Array sc_gpu = vf_nemochonk_dsa_indexer_score_metal(q_ones, w_ones, k_ones, pos_q, 1);
+        auto [sc_ref, _] = dsa_indexer_score_and_topk_ref(q_ones, w_ones, k_ones, pos_q, 1, 1);
+        require_exact_bytes(sc_gpu, sc_ref, "indexer_scale_gpu_vs_ref_h" + std::to_string(h_idx));
+        mx::eval(sc_gpu);
+        const float expected = static_cast<float>(128 * h_idx) / std::sqrt(static_cast<float>(128 * h_idx));
+        require(std::fabs(sc_gpu.data<float>()[0] - expected) < 1e-5f,
+                "indexer score scaling mismatch for H_idx=" + std::to_string(h_idx));
     }
 
     // 3. Sweep V in {1, 19, 32, 33, 512, 2047, 2048, 2049, 8192} for H_idx in {4, 8}.
@@ -269,6 +292,19 @@ void test_indexer_layernorm_and_topk_exactness() {
                 q_fp8, w_idx, k_all_fp8, pos_q, vis, kDefaultTopK);
 
             mx::eval({scores_gpu, scores_ref, sel_gpu, sel_ref});
+            const float* sg_f = scores_gpu.data<float>();
+            const float* sr_f = scores_ref.data<float>();
+            for (size_t i = 0; i < scores_gpu.size(); ++i) {
+                if (std::isinf(sr_f[i]) && sr_f[i] < 0.0f) {
+                    require(std::isinf(sg_f[i]) && sg_f[i] < 0.0f,
+                            "indexer masked score mismatch at H_idx=" + std::to_string(h_idx));
+                } else {
+                    const float tol = 1e-4f * std::max(1.0f, std::fabs(sr_f[i]));
+                    require(std::isfinite(sg_f[i]) && std::fabs(sg_f[i] - sr_f[i]) <= tol,
+                            "indexer scaled score drift at H_idx=" + std::to_string(h_idx) +
+                                " V=" + std::to_string(vis));
+                }
+            }
 
             // Check causal mask on row 1 (pos_q = vis - 2 -> slot vis - 1 must be -INF when vis >= 2).
             if (vis >= 2) {

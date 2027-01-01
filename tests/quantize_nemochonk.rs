@@ -1091,6 +1091,84 @@ fn verify_bound_check_rejects_nan_and_inf() {
     }
 }
 
+#[test]
+fn verify_accepts_unrounded_bf16_mxfp8_within_threshold() {
+    let dir = ScratchDir::new("unrounded_bf16_verify");
+    let src = dir.path().join("src");
+    let out = dir.path().join("out");
+    fs::create_dir_all(&src).unwrap();
+    build_synthetic_nemochonk_checkpoint(&src);
+
+    // Replace one BF16 projection with unrounded Gaussian BF16 weights and calibrated UE8M0 scales.
+    let shard1 = src.join("consolidated-00001-of-00002.safetensors");
+    let raw = fs::read(&shard1).unwrap();
+    let hlen = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, Value> = serde_json::from_slice(&raw[8..8 + hlen]).unwrap();
+    let mut payload = raw[8 + hlen..].to_vec();
+
+    let w_entry = header["layers.1.ffn.ffn.w1.weight"].as_object().unwrap();
+    let s_entry = header["layers.1.ffn.ffn.w1.qscale_weight"].as_object().unwrap();
+    let w_off = w_entry["data_offsets"].as_array().unwrap();
+    let s_off = s_entry["data_offsets"].as_array().unwrap();
+    let w_start = w_off[0].as_u64().unwrap() as usize;
+    let s_start = s_off[0].as_u64().unwrap() as usize;
+
+    let mut rng = Rng::new(0x1234_9999);
+    let mut ref_vals = Vec::with_capacity(64 * 256);
+    let mut w_u16 = Vec::with_capacity(64 * 256);
+    let mut s_f32 = Vec::with_capacity(64 * 8);
+    for r in 0..64 {
+        for b in 0..8 {
+            let mut blk = [0.0f32; 32];
+            let mut amax = 0.0f32;
+            for v in &mut blk {
+                let u = f32_to_bf16_rne(rng.next_gaussian() * 0.5);
+                *v = bf16_to_f32(u);
+                amax = amax.max(v.abs());
+                w_u16.push(u);
+                ref_vals.push(*v);
+            }
+            let exp = if amax > 0.0 {
+                (amax / 448.0).log2().ceil() as i32
+            } else {
+                -8
+            };
+            let ue8m0 = (exp + 127).clamp(1, 254) as u8;
+            let sc = decode_e8m0(ue8m0);
+            s_f32.push(sc);
+            let s_pos = s_start + (r * 8 + b) * 4;
+            payload[s_pos..s_pos + 4].copy_from_slice(&sc.to_le_bytes());
+        }
+    }
+    for (idx, &u) in w_u16.iter().enumerate() {
+        let w_pos = w_start + idx * 2;
+        payload[w_pos..w_pos + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    let mut updated = Vec::with_capacity(8 + hlen + payload.len());
+    updated.extend_from_slice(&raw[..8 + hlen]);
+    updated.extend_from_slice(&payload);
+    fs::write(&shard1, updated).unwrap();
+
+    // Confirm natural E4M3FN quantization rel_L2 sits between 1e-2 and 5e-2.
+    let (packed, scales) =
+        vesperforge::nemochonk_loader::pack_block_fp8_to_mxfp8(&w_u16, &s_f32, 64, 256).unwrap();
+    let mut recon = Vec::with_capacity(64 * 256);
+    for r in 0..64 {
+        for c in 0..256 {
+            let v = vesperforge::nemochonk_loader::dequant_fp8_e4m3(packed[r * 256 + c])
+                * vesperforge::nemochonk_loader::ue8m0_to_f32(scales[r * 8 + c / 32]);
+            recon.push(v);
+        }
+    }
+    let err = rel_l2(&ref_vals, &recon);
+    assert!(err > 1e-2 && err < 5e-2, "expected natural E4M3FN rel_L2 in (1e-2, 5e-2), got {err}");
+
+    let mut opts = Options::new(Source::Model(src), Target::Out(out));
+    opts.calibration.recipe = Recipe::Oq3e;
+    opts.calibration.verify = true;
+    quantize::run(&opts, &mut std::io::sink()).unwrap();
+}
+
 fn rewrite_safetensors_header(path: &Path, mutate: impl FnOnce(&mut serde_json::Map<String, Value>)) {
     let raw = fs::read(path).unwrap();
     let hlen = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;

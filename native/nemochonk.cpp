@@ -308,7 +308,7 @@ PreparedDsa prepare_dsa(
     Array q_idx_proj = w.idx_wq_b.project(x_ln, exact_lanes);
     Array q_idx_fp8 = dsa::vf_nemochonk_dsa_pack_128_ue8m0(
         mx::reshape(q_idx_proj, {rows, h_idx, idx_dim}));
-    Array w_idx = mx::astype(w.idx_weights_proj.project(x_ln, exact_lanes), mx::float32);
+    Array w_idx = mx::astype(w.idx_weights_proj.project(x_attn, exact_lanes), mx::float32);
 
     Array k_idx_raw = w.idx_wk.project(x_attn, exact_lanes);
     Array k_idx_ln = dsa::vf_nemochonk_layernorm_bf16(
@@ -655,15 +655,14 @@ Array run_routed_moe(
     const Array& x_moe_in,
     bool exact_lanes) {
     auto sel = route_experts(cfg, moe, x_moe_in, exact_lanes);
-    Array z_lat = x_moe_in;
-    if (cfg.moe_latent_dim > 0) {
-        z_lat = moe.routed_down_proj.project(x_moe_in, exact_lanes);
-        if (cfg.moe_latent_rms_norm != 0 && moe.routed_down_norm.has_value()) {
-            z_lat = moe::nemochonk_rms_norm_bf16(z_lat, *moe.routed_down_norm, cfg.norm_eps);
-        }
-    }
+    Array z_lat = (cfg.moe_latent_dim > 0)
+        ? moe.routed_down_proj.project(x_moe_in, exact_lanes)
+        : x_moe_in;
     Array y_lat = dispatch_moe_bank(cfg, moe, z_lat, sel.ids, sel.weights, exact_lanes);
     if (cfg.moe_latent_dim > 0) {
+        if (cfg.moe_latent_rms_norm != 0 && moe.routed_expert_norm.has_value()) {
+            y_lat = moe::nemochonk_rms_norm_bf16(y_lat, *moe.routed_expert_norm, cfg.norm_eps);
+        }
         return moe.routed_up_proj.project(y_lat, exact_lanes);
     }
     return y_lat;
@@ -1410,10 +1409,12 @@ void NemoChonkModel::finish() {
 
         if (cfg.moe_latent_dim > 0) {
             moe.routed_down_proj = take_linear(p + "routed_expert_down_proj.weight", in_k, D);
-            if (auto dn = take_opt(p + "routed_expert_norm.weight")) {
-                moe.routed_down_norm = as_bf16_contig(*dn);
+            if (auto norm = take_opt(p + "routed_expert_norm.weight")) {
+                moe.routed_expert_norm = as_bf16_contig(*norm);
             } else if (auto ln = take_opt(p + "expert_latent_rms_norm.weight")) {
-                moe.routed_down_norm = as_bf16_contig(*ln);
+                moe.routed_expert_norm = as_bf16_contig(*ln);
+            } else if (auto un = take_opt(p + "routed_expert_up_norm.weight")) {
+                moe.routed_expert_norm = as_bf16_contig(*un);
             }
             (void)take_opt(p + "routed_expert_up_norm.weight");
             moe.routed_up_proj = take_linear(p + "routed_expert_up_proj.weight", D, in_k);
@@ -1603,7 +1604,7 @@ void NemoChonkModel::finish() {
         bytes += blk.dense_ffn.w1.nbytes() + blk.dense_ffn.w2.nbytes();
         bytes += blk.moe.gate.nbytes() + optional_nbytes(blk.moe.expert_biases) +
                  blk.moe.shared_w1.nbytes() + blk.moe.shared_w2.nbytes() +
-                 blk.moe.routed_down_proj.nbytes() + optional_nbytes(blk.moe.routed_down_norm) +
+                 blk.moe.routed_down_proj.nbytes() + optional_nbytes(blk.moe.routed_expert_norm) +
                  blk.moe.routed_up_proj.nbytes() +
                  optional_nbytes(blk.moe.w1_weight) + optional_nbytes(blk.moe.w1_scales) +
                  optional_nbytes(blk.moe.w1_biases) +

@@ -441,6 +441,35 @@ void test_wide_residual_fusion() {
             require_exact_bits(s_fused, s_cpu, "wr_wtr_s_cpu_D" + std::to_string(dim) + "_R" + std::to_string(rows));
             require_exact_bits(x_fused, x_sep, "wr_wtr_x_D" + std::to_string(dim) + "_R" + std::to_string(rows));
         }
+
+        // Verify analytic formula: retention = 1 - max_forget * sigmoid(-r) and write_scale = 2 * sigmoid(w).
+        {
+            const std::array<float, 3> r_vals = {-41.0f, 0.0f, 16.75f};
+            const std::array<float, 3> w_vals = {16.75f, 0.0f, -41.0f};
+            const float mf = 0.2f;
+            Array s_one = mx::ones({1, 3, dim}, mx::bfloat16);
+            Array y_one = mx::ones({1, dim}, mx::bfloat16);
+            Array r_arr(r_vals.data(), {3}, mx::float32);
+            Array w_arr(w_vals.data(), {3}, mx::float32);
+            Array out_sep = vf_nemochonk_wide_res_write(s_one, y_one, r_arr, w_arr, mf);
+            Array out_cpu = wide_res_write_ref(s_one, y_one, r_arr, w_arr, mf);
+            auto [out_fused, _] = vf_nemochonk_wide_res_write_then_read_norm(
+                s_one, y_one, r_arr, w_arr, rb, nb, mf);
+            require_exact_bits(out_sep, out_cpu, "wr_formula_sep_vs_cpu_D" + std::to_string(dim));
+            require_exact_bits(out_fused, out_cpu, "wr_formula_fused_vs_cpu_D" + std::to_string(dim));
+            Array out_f32 = mx::contiguous(mx::astype(out_sep, mx::float32));
+            mx::eval(out_f32);
+            const float* p = out_f32.data<float>();
+            const std::array<float, 3> expected = {
+                static_cast<float>(mx::bfloat16_t((1.0f - mf * host_sigmoid_f32(-r_vals[0])) + 2.0f * host_sigmoid_f32(w_vals[0]))),
+                static_cast<float>(mx::bfloat16_t((1.0f - mf * host_sigmoid_f32(-r_vals[1])) + 2.0f * host_sigmoid_f32(w_vals[1]))),
+                static_cast<float>(mx::bfloat16_t((1.0f - mf * host_sigmoid_f32(-r_vals[2])) + 2.0f * host_sigmoid_f32(w_vals[2]))),
+            };
+            for (int st = 0; st < 3; ++st) {
+                require(p[static_cast<size_t>(st) * static_cast<size_t>(dim)] == expected[static_cast<size_t>(st)],
+                        "wide_residual write formula mismatch on stream " + std::to_string(st));
+            }
+        }
     }
     std::puts("PASS [wide_residual_fusion]: D in {3072,5632}, extreme logits [-41,+16.75], dual-read & write-then-read 0-ULP");
 }

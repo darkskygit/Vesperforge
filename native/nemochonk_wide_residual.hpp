@@ -133,8 +133,8 @@ inline Array wide_res_write_ref(
     float gamma[3];
     float omega[3];
     for (int r = 0; r < 3; ++r) {
-        gamma[r] = 1.0f - max_forget * host_sigmoid_f32(retp[r]);
-        omega[r] = host_sigmoid_f32(wrp[r]);
+        gamma[r] = 1.0f - max_forget * host_sigmoid_f32(-retp[r]);
+        omega[r] = 2.0f * host_sigmoid_f32(wrp[r]);
     }
 
     std::vector<mx::bfloat16_t> out(static_cast<size_t>(rows) * 3u * static_cast<size_t>(d));
@@ -272,12 +272,12 @@ inline Array vf_nemochonk_wide_res_write(
         if (row >= rows) return;
 
         const float mf = params[0];
-        const float g0 = 1.0f - mf * nc_wr_sigmoid(float(ret_logit[0]));
-        const float g1 = 1.0f - mf * nc_wr_sigmoid(float(ret_logit[1]));
-        const float g2 = 1.0f - mf * nc_wr_sigmoid(float(ret_logit[2]));
-        const float w0 = nc_wr_sigmoid(float(wr_logit[0]));
-        const float w1 = nc_wr_sigmoid(float(wr_logit[1]));
-        const float w2 = nc_wr_sigmoid(float(wr_logit[2]));
+        const float g0 = 1.0f - mf * nc_wr_sigmoid(-float(ret_logit[0]));
+        const float g1 = 1.0f - mf * nc_wr_sigmoid(-float(ret_logit[1]));
+        const float g2 = 1.0f - mf * nc_wr_sigmoid(-float(ret_logit[2]));
+        const float w0 = 2.0f * nc_wr_sigmoid(float(wr_logit[0]));
+        const float w1 = 2.0f * nc_wr_sigmoid(float(wr_logit[1]));
+        const float w2 = 2.0f * nc_wr_sigmoid(float(wr_logit[2]));
 
         const size_t s_base = size_t(row) * 3u * size_t(D);
         const size_t y_base = size_t(row) * size_t(D);
@@ -478,12 +478,12 @@ inline std::pair<Array, Array> vf_nemochonk_wide_res_write_then_read_norm(
 
         const float mf = params[0];
         const float eps = params[1];
-        const float g0 = 1.0f - mf * nc_wr_sigmoid(float(ret_logit[0]));
-        const float g1 = 1.0f - mf * nc_wr_sigmoid(float(ret_logit[1]));
-        const float g2 = 1.0f - mf * nc_wr_sigmoid(float(ret_logit[2]));
-        const float w0 = nc_wr_sigmoid(float(wr_logit[0]));
-        const float w1 = nc_wr_sigmoid(float(wr_logit[1]));
-        const float w2 = nc_wr_sigmoid(float(wr_logit[2]));
+        const float g0 = 1.0f - mf * nc_wr_sigmoid(-float(ret_logit[0]));
+        const float g1 = 1.0f - mf * nc_wr_sigmoid(-float(ret_logit[1]));
+        const float g2 = 1.0f - mf * nc_wr_sigmoid(-float(ret_logit[2]));
+        const float w0 = 2.0f * nc_wr_sigmoid(float(wr_logit[0]));
+        const float w1 = 2.0f * nc_wr_sigmoid(float(wr_logit[1]));
+        const float w2 = 2.0f * nc_wr_sigmoid(float(wr_logit[2]));
         const float a0 = nc_wr_sigmoid(float(read_logit[0]));
         const float a1 = nc_wr_sigmoid(float(read_logit[1]));
         const float a2 = nc_wr_sigmoid(float(read_logit[2]));

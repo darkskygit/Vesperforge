@@ -133,7 +133,9 @@ fn build_native_config(
     let dsa_head_dim = 256usize;
     let dsa_n_heads = manifest.dsa_n_heads();
     let shared_hidden_dim = manifest.shared_hidden_dim();
-    let unbiased_renorm = matches!(p.moe.renorm_strategy.as_str(), "before_bias" | "unbiased");
+    let unbiased_renorm = matches!(p.moe.renorm_strategy.as_str(), "before_bias" | "unbiased")
+        || (p.moe.renorm_strategy.eq_ignore_ascii_case("NORMALIZED_SIGMOID")
+            && p.moe.router_bias_space == RouterBiasSpace::Logit);
 
     Ok(NativeConfig {
         vocab_size: dim(p.vocab_size)?,
@@ -157,7 +159,7 @@ fn build_native_config(
         gdp_num_householder: dim(p.gdp.num_householder)?,
         gdp_conv_kernel_size: dim(p.gdp.conv_kernel_size)?,
         gdp_l2_eps: 1e-6,
-        gdp_beta_scale: 2.0,
+        gdp_beta_scale: 1.0,
         gdp_decay_lower_bound: p.gdp.decay.lower_bound.unwrap_or(0.0),
         gdp_has_decay_lower_bound: i32::from(p.gdp.decay.lower_bound.is_some()),
 

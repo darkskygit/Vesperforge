@@ -199,7 +199,7 @@ SynthConfigHolder make_synth_config(bool flash_422b_style = false) {
     h.cfg.gdp_num_householder = 3;
     h.cfg.gdp_conv_kernel_size = 4;
     h.cfg.gdp_l2_eps = 1e-6f;
-    h.cfg.gdp_beta_scale = 2.0f;
+    h.cfg.gdp_beta_scale = 1.0f;
     h.cfg.gdp_has_decay_lower_bound = flash_422b_style ? 1 : 0;
     h.cfg.gdp_decay_lower_bound = flash_422b_style ? -20.0f : 0.0f;
 
@@ -218,7 +218,7 @@ SynthConfigHolder make_synth_config(bool flash_422b_style = false) {
     h.cfg.moe_route_scale = 2.5f;
     h.cfg.moe_norm_topk_prob = 1;
     h.cfg.moe_router_bias_space = flash_422b_style ? 1 : 0;
-    h.cfg.moe_unbiased_renorm = 0;
+    h.cfg.moe_unbiased_renorm = flash_422b_style ? 1 : 0;
     h.cfg.moe_latent_dim = 256;
     h.cfg.moe_latent_rms_norm = 1;
     h.cfg.moe_expert_hidden_dim = 256;
@@ -824,50 +824,150 @@ void test_nan_poisoned_kv_and_indexer_tail_isolation() {
 }
 
 void test_flash_422b_config_compatibility() {
-    auto holder_logit = make_synth_config(true);
-    auto holder_score = holder_logit;
+    auto holder_logit_unbiased = make_synth_config(true);
+    auto holder_logit_biased = holder_logit_unbiased;
+    holder_logit_biased.cfg.moe_unbiased_renorm = 0;
+    auto holder_score = holder_logit_unbiased;
     holder_score.cfg.moe_router_bias_space = 0;
+    holder_score.cfg.moe_unbiased_renorm = 0;
 
-    auto m_logit = build_synth_model(holder_logit, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9601);
+    auto m_logit = build_synth_model(holder_logit_unbiased, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9601);
+    auto m_logit_b = build_synth_model(holder_logit_biased, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9601);
     auto m_score = build_synth_model(holder_score, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9601);
 
-    // Push GDP decay pre-activations sharply negative so lower_bound=-20.0 clamping is exercised.
-    for (auto& blk : m_logit.blocks) {
-        if (blk.gdp.a_log.has_value()) {
-            blk.gdp.a_log = mx::full(blk.gdp.a_log->shape(), 6.0f, mx::float32);
-            blk.gdp.dt_bias = mx::full(blk.gdp.dt_bias->shape(), 12.0f, mx::float32);
-            mx::eval({*blk.gdp.a_log, *blk.gdp.dt_bias});
+    auto apply_stress = [&](NemoChonkModel& m) {
+        for (auto& blk : m.blocks) {
+            if (blk.gdp.a_log.has_value()) {
+                blk.gdp.a_log = mx::full(blk.gdp.a_log->shape(), 6.0f, mx::float32);
+                blk.gdp.dt_bias = mx::full(blk.gdp.dt_bias->shape(), 12.0f, mx::float32);
+                mx::eval({*blk.gdp.a_log, *blk.gdp.dt_bias});
+            }
+            if (blk.moe.expert_biases.has_value()) {
+                std::vector<float> b(static_cast<size_t>(holder_logit_unbiased.cfg.moe_num_experts));
+                for (size_t e = 0; e < b.size(); ++e) b[e] = (e % 2 == 0) ? 2.5f : -2.5f;
+                blk.moe.expert_biases = Array(b.data(), {static_cast<int>(b.size())}, mx::float32);
+                mx::eval(*blk.moe.expert_biases);
+            }
         }
-        if (blk.moe.expert_biases.has_value()) {
-            std::vector<float> b(static_cast<size_t>(holder_logit.cfg.moe_num_experts));
-            for (size_t e = 0; e < b.size(); ++e) b[e] = (e % 2 == 0) ? 2.5f : -2.5f;
-            blk.moe.expert_biases = Array(b.data(), {static_cast<int>(b.size())}, mx::float32);
-            mx::eval(*blk.moe.expert_biases);
-        }
-    }
-    for (auto& blk : m_score.blocks) {
-        if (blk.gdp.a_log.has_value()) {
-            blk.gdp.a_log = mx::full(blk.gdp.a_log->shape(), 6.0f, mx::float32);
-            blk.gdp.dt_bias = mx::full(blk.gdp.dt_bias->shape(), 12.0f, mx::float32);
-            mx::eval({*blk.gdp.a_log, *blk.gdp.dt_bias});
-        }
-        if (blk.moe.expert_biases.has_value()) {
-            std::vector<float> b(static_cast<size_t>(holder_score.cfg.moe_num_experts));
-            for (size_t e = 0; e < b.size(); ++e) b[e] = (e % 2 == 0) ? 2.5f : -2.5f;
-            blk.moe.expert_biases = Array(b.data(), {static_cast<int>(b.size())}, mx::float32);
-            mx::eval(*blk.moe.expert_biases);
-        }
-    }
+    };
+    apply_stress(m_logit);
+    apply_stress(m_logit_b);
+    apply_stress(m_score);
 
     const std::vector<uint32_t> prompt = {7, 13, 29, 61, 127, 251, 509, 1021};
     auto s_logit = NemoChonkSession::create(m_logit, 512);
+    auto s_logit_b = NemoChonkSession::create(m_logit_b, 512);
     auto s_score = NemoChonkSession::create(m_score, 512);
     Array l_logit = forward_prefill(m_logit, s_logit, prompt);
+    Array l_logit_b = forward_prefill(m_logit_b, s_logit_b, prompt);
     Array l_score = forward_prefill(m_score, s_score, prompt);
-    require(all_finite(l_logit) && all_finite(l_score), "Flash-422B style logits must be finite");
+    require(all_finite(l_logit) && all_finite(l_logit_b) && all_finite(l_score),
+            "Flash-422B style logits must be finite");
     require(max_abs_diff(l_logit, l_score) > 1e-4f,
             "Logit vs Score router bias spaces must produce distinct outputs under asymmetric biases");
-    std::puts("PASS [flash_422b_config_compatibility]: 12-block trunk + Logit bias space + decay lower_bound=-20.0 verified");
+    require(max_abs_diff(l_logit, l_logit_b) > 1e-4f,
+            "Logit unbiased renorm must differ from biased renorm under asymmetric biases");
+    std::puts("PASS [flash_422b_config_compatibility]: 12-block trunk + Logit unbiased renorm + decay lower_bound=-20.0 verified");
+}
+
+void test_forward_math_alignment() {
+    require(NativeConfig{}.gdp_beta_scale == 1.0f, "NativeConfig default gdp_beta_scale must be 1.0f");
+
+    // Verify routed_expert_norm.weight applies after expert weighted sum and before up_proj.
+    // Scaling routed_scale by 2 before RMSNorm changes the normalized latent by only O(eps),
+    // whereas disabling post-expert RMSNorm exposes a large linear scaling difference.
+    auto holder_a = make_synth_config();
+    holder_a.blocks = {{static_cast<int32_t>(BlockKind::DsaMoe), 0, 1}};
+    holder_a.cfg.n_layers = 2;
+    holder_a.cfg.num_blocks = 1;
+    holder_a.cfg.blocks = holder_a.blocks.data();
+    holder_a.cfg.moe_route_scale = 3.16f;
+
+    auto holder_b = holder_a;
+    holder_b.cfg.moe_route_scale = 6.32f;
+
+    const std::vector<uint32_t> prompt = {3, 19, 44, 102, 255, 7, 88, 12};
+    for (auto mode : {SynthExpertMode::Mxfp4, SynthExpertMode::Affine,
+                      SynthExpertMode::AffineRotated, SynthExpertMode::Trellis}) {
+        auto m_a = build_synth_model(holder_a, mode, SynthQscaleMode::U32Prepacked, 64, 9801);
+        auto m_b = build_synth_model(holder_b, mode, SynthQscaleMode::U32Prepacked, 64, 9801);
+        auto m_2w = build_synth_model(holder_a, mode, SynthQscaleMode::U32Prepacked, 64, 9801);
+        m_2w.blocks[0].moe.routed_expert_norm = mx::contiguous(
+            mx::astype(mx::astype(*m_2w.blocks[0].moe.routed_expert_norm, mx::float32) * Array(2.0f),
+                       mx::bfloat16));
+        mx::eval(*m_2w.blocks[0].moe.routed_expert_norm);
+
+        auto s_a = NemoChonkSession::create(m_a, 256);
+        auto s_b = NemoChonkSession::create(m_b, 256);
+        auto s_2w = NemoChonkSession::create(m_2w, 256);
+        Array la = forward_prefill(m_a, s_a, prompt);
+        Array lb = forward_prefill(m_b, s_b, prompt);
+        Array l2w = forward_prefill(m_2w, s_2w, prompt);
+
+        const float scale_diff = max_abs_diff(la, lb);
+        const float norm_w_diff = max_abs_diff(la, l2w);
+        require(scale_diff < 2e-2f,
+                "post-expert RMSNorm must absorb routed_scale rescaling before up_proj");
+        require(norm_w_diff > 1e-2f,
+                "scaling routed_expert_norm.weight must change post-norm up_proj output");
+    }
+
+    // Counter-proof: disabling routed_expert_norm exposes routed_scale 2x change directly.
+    {
+        auto holder_no_a = holder_a;
+        auto holder_no_b = holder_b;
+        holder_no_a.cfg.moe_latent_rms_norm = 0;
+        holder_no_b.cfg.moe_latent_rms_norm = 0;
+        auto ma = build_synth_model(holder_no_a, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9801);
+        auto mb = build_synth_model(holder_no_b, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9801);
+        auto sa = NemoChonkSession::create(ma, 256);
+        auto sb = NemoChonkSession::create(mb, 256);
+        const float no_norm_diff = max_abs_diff(
+            forward_prefill(ma, sa, prompt), forward_prefill(mb, sb, prompt));
+        require(no_norm_diff > 5e-2f,
+                "disabling post-expert RMSNorm must expose routed_scale rescaling");
+    }
+
+    // Verify DSA indexer weights_proj reads x_attn directly rather than q_input_norm(x_attn).
+    // With q_input_norm output fixed to constant 1.0 and zero-sum weights_proj rows,
+    // weights_proj(x_ln) is identically 0 while weights_proj(x_attn) is non-zero and sign-sensitive.
+    {
+        auto m_pos = build_synth_model(holder_a, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9802);
+        auto m_neg = build_synth_model(holder_a, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9802);
+        const int h_idx = holder_a.cfg.dsa_idx_n_heads;
+        const int dim = holder_a.cfg.dim;
+        std::vector<mx::bfloat16_t> w_pos(static_cast<size_t>(h_idx) * static_cast<size_t>(dim));
+        std::vector<mx::bfloat16_t> w_neg(static_cast<size_t>(h_idx) * static_cast<size_t>(dim));
+        for (int h = 0; h < h_idx; ++h) {
+            for (int d = 0; d < dim; ++d) {
+                const float v = (((h + d) & 1) == 0) ? 0.5f : -0.5f;
+                w_pos[static_cast<size_t>(h) * dim + d] = mx::bfloat16_t(v);
+                w_neg[static_cast<size_t>(h) * dim + d] = mx::bfloat16_t(-v);
+            }
+        }
+        Array zero_w = mx::zeros({dim}, mx::bfloat16);
+        Array one_b = mx::ones({dim}, mx::bfloat16);
+        m_pos.blocks[0].dsa.idx_q_input_norm_w = zero_w;
+        m_pos.blocks[0].dsa.idx_q_input_norm_b = one_b;
+        m_pos.blocks[0].dsa.idx_weights_proj.weight = Array(w_pos.data(), {h_idx, dim}, mx::bfloat16);
+        m_neg.blocks[0].dsa.idx_q_input_norm_w = zero_w;
+        m_neg.blocks[0].dsa.idx_q_input_norm_b = one_b;
+        m_neg.blocks[0].dsa.idx_weights_proj.weight = Array(w_neg.data(), {h_idx, dim}, mx::bfloat16);
+        mx::eval({*m_pos.blocks[0].dsa.idx_weights_proj.weight, *m_neg.blocks[0].dsa.idx_weights_proj.weight});
+
+        std::vector<uint32_t> long_prompt(40);
+        for (size_t i = 0; i < long_prompt.size(); ++i) {
+            long_prompt[i] = static_cast<uint32_t>((i * 29u + 13u) % 2048u);
+        }
+        auto sp = NemoChonkSession::create(m_pos, 256);
+        auto sn = NemoChonkSession::create(m_neg, 256);
+        Array l_pos = forward_prefill(m_pos, sp, long_prompt);
+        Array l_neg = forward_prefill(m_neg, sn, long_prompt);
+        require(max_abs_diff(l_pos, l_neg) > 1e-4f,
+                "DSA indexer weights_proj must read raw x_attn rather than constant q_input_norm output");
+    }
+
+    std::puts("PASS [forward_math_alignment]: routed_expert_norm placement, GDP beta_scale=1, DSA weights_proj raw x verified");
 }
 
 void test_prefill_cohort_mixed_lengths() {
@@ -1162,6 +1262,7 @@ int main() {
     test_session_transaction_nested_zero_bit_rollback_and_no_leak();
     test_nan_poisoned_kv_and_indexer_tail_isolation();
     test_flash_422b_config_compatibility();
+    test_forward_math_alignment();
     test_prefill_cohort_mixed_lengths();
     test_prefill_tile64_and_periodic_eval_invariance();
     test_affine_trunk_and_heterogeneous_split_k_w1_to_w4_zero_ulp();

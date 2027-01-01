@@ -105,7 +105,7 @@ struct NativeConfig {
     int32_t gdp_num_householder = 0;
     int32_t gdp_conv_kernel_size = 0;
     float gdp_l2_eps = 1e-6f;
-    float gdp_beta_scale = 2.0f;
+    float gdp_beta_scale = 1.0f;
     float gdp_decay_lower_bound = 0.0f;
     int32_t gdp_has_decay_lower_bound = 0;
 
@@ -215,7 +215,7 @@ struct MoeWeights {
     LinearWeight shared_w1;
     LinearWeight shared_w2;
     LinearWeight routed_down_proj;
-    std::optional<Array> routed_down_norm;
+    std::optional<Array> routed_expert_norm;
     LinearWeight routed_up_proj;
 
     BankKind bank_kind = BankKind::None;

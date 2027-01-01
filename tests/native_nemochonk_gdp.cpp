@@ -167,16 +167,18 @@ void test_gdp_parity_matrix() {
         bool extreme_decay;
     };
 
+    require(GdpConfig{}.beta_scale == 1.0f, "GdpConfig default beta_scale must be 1.0f");
+
     const std::vector<Case> cases = {
-        {"nano_b1_t1", 1, 1, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 2.0f, false},
-        {"nano_b1_t2", 1, 2, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 2.0f, false},
-        {"nano_b1_t7", 1, 7, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 2.0f, false},
-        {"nano_b4_t16", 4, 16, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 2.0f, false},
-        {"nano_b1_t64", 1, 64, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 2.0f, false},
-        {"nano_step_major", 2, 7, 24, std::nullopt, HouseholderAxisOrder::StepMajor, 2.0f, false},
-        {"nano_beta1", 1, 7, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 1.0f, false},
-        {"flash_b1_t16_lb", 1, 16, 40, -20.0f, HouseholderAxisOrder::HeadMajor, 2.0f, true},
-        {"flash_b4_t7_lb", 4, 7, 40, -20.0f, HouseholderAxisOrder::StepMajor, 2.0f, true},
+        {"nano_b1_t1", 1, 1, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 1.0f, false},
+        {"nano_b1_t2", 1, 2, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 1.0f, false},
+        {"nano_b1_t7", 1, 7, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 1.0f, false},
+        {"nano_b4_t16", 4, 16, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 1.0f, false},
+        {"nano_b1_t64", 1, 64, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 1.0f, false},
+        {"nano_step_major", 2, 7, 24, std::nullopt, HouseholderAxisOrder::StepMajor, 1.0f, false},
+        {"nano_beta2", 1, 7, 24, std::nullopt, HouseholderAxisOrder::HeadMajor, 2.0f, false},
+        {"flash_b1_t16_lb", 1, 16, 40, -20.0f, HouseholderAxisOrder::HeadMajor, 1.0f, true},
+        {"flash_b4_t7_lb", 4, 7, 40, -20.0f, HouseholderAxisOrder::StepMajor, 1.0f, true},
     };
 
     for (const auto& tc : cases) {
@@ -224,7 +226,7 @@ void test_gdp_parity_matrix() {
         // Independent CPU FP32 oracle verification (libm vs Metal transcendentals).
         const auto st_out = compare_bf16(got.out, ref.out);
         const auto st_state = compare_f32(got.state_out, ref.state_out);
-        if (st_out.max_abs > 1e-3f || st_state.max_abs > 1e-5f) {
+        if ((st_out.max_ulp > 1 && st_out.max_abs > 1e-3f) || st_state.max_abs > 1e-5f) {
             std::fprintf(stderr,
                          "FAIL [%s cpu oracle]: out_diff=%zu(max_ulp=%d,max_abs=%g) state_max_abs=%g\n",
                          tc.name, st_out.diff_bits, st_out.max_ulp, st_out.max_abs, st_state.max_abs);

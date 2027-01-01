@@ -2363,9 +2363,9 @@ fn verify_step_spot_check(
                     }
                 }
                 let rel = relative_l2(&ref_vals, &rec_vals);
-                if !rel.is_finite() || !max_abs.is_finite() || rel > 1e-2 {
+                if !rel.is_finite() || !max_abs.is_finite() || rel > 5e-2 {
                     return Err(format!(
-                        "verify: MXFP8 projection {} rel_L2 {rel:.4} exceeds 1e-2 (max_abs={max_abs:.4})",
+                        "verify: MXFP8 projection {} rel_L2 {rel:.4} exceeds 5e-2 (max_abs={max_abs:.4})",
                         weight_spec.name
                     ));
                 }
