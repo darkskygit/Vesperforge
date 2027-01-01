@@ -141,12 +141,19 @@ enum Submission {
         memory: Memory,
         reply: oneshot::Sender<Result<Lease>>,
     },
+    Wake,
 }
 
 impl Submission {
     /// Whether someone waits for the device thread to take this submission.
     fn awaited(&self) -> bool {
-        !matches!(self, Self::CancelTicket { .. } | Self::ActivateGrant { .. } | Self::ReleaseGrant { .. })
+        !matches!(
+            self,
+            Self::CancelTicket { .. }
+                | Self::ActivateGrant { .. }
+                | Self::ReleaseGrant { .. }
+                | Self::Wake
+        )
     }
 }
 
@@ -1044,6 +1051,8 @@ impl Coordinator {
             ticks: Default::default(),
         });
         let (tx, rx) = mailbox();
+        let tx = Arc::new(tx);
+        let wake_tx = Arc::downgrade(&tx);
         let health = shared.clone();
         let (started, ready) = mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
@@ -1100,7 +1109,13 @@ impl Coordinator {
                             let ready = admission.is_ok();
                             if started.send(admission).is_ok() && ready {
                                 let mut batches = BTreeMap::new();
-                                if let Some(batch) = text {
+                                if let Some(mut batch) = text {
+                                    let wake_outbox = wake_tx.clone();
+                                    batch.set_wake(Arc::new(move || {
+                                        if let Some(tx) = wake_outbox.upgrade() {
+                                            let _ = tx.send(Submission::Wake);
+                                        }
+                                    }));
                                     batches.insert(DEFAULT_MODEL_KEY.to_owned(), batch);
                                 }
                                 run_single(rx, &health, max_wait, batches);
@@ -1120,7 +1135,7 @@ impl Coordinator {
                 Ok(Self {
                     preload_models: Vec::new(),
                     shared,
-                    tx: Some(Arc::new(tx)),
+                    tx: Some(tx),
                     handle: Some(handle),
                     clock: Arc::new(move || started_at.elapsed().as_millis() as u64),
                     // A single-model device takes no checks.
@@ -1337,6 +1352,17 @@ impl Coordinator {
     pub(crate) fn reserve_text_for_resume(&self, memory: Memory) -> Result<Lease> {
         self.shared.reserve_for_resume(memory)?;
         Ok(Lease::from_single_resume(self.shared.clone(), memory))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_multi_resume_lease(&self, grant: &AdmittedGrant) -> Lease {
+        let tx = self.tx.as_ref().expect("coordinator outbox").as_ref().clone();
+        Lease::from_multi_resume(self.shared.clone(), grant, tx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_external_usage(&self) -> (usize, u64, u64) {
+        self.shared.external_usage()
     }
 
     pub(crate) async fn reserve_text_async(&self, memory: Memory) -> Result<Lease> {
@@ -2730,6 +2756,7 @@ fn run_multi(
             Submission::SuspendAndReserve { reply, .. } => {
                 let _ = reply.send(Err(memory_fault()));
             }
+            Submission::Wake => {}
         }
     };
 
@@ -3470,6 +3497,12 @@ fn run_multi(
                         );
                         if accepted {
                             let mut batch = TextBatch::new(device, options.stall_limit);
+                            let wake_outbox = resume_tx.clone();
+                            batch.set_wake(Arc::new(move || {
+                                if let Some(tx) = wake_outbox.upgrade() {
+                                    let _ = tx.send(Submission::Wake);
+                                }
+                            }));
                             if let Some(min_tokens) = state.suspend_min_tokens {
                                 batch.set_suspend_min_tokens(min_tokens);
                             }

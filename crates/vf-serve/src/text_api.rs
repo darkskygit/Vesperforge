@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -29,6 +30,7 @@ use crate::{
 use vesperforge::{
     chat::GenerationDefaults,
     precision::{Plan, PrecisionMode},
+    text::TextError,
     text_engine::{self, Device, Interrupts, LaneId, Opened, SuspendedLaneState, TextEngine},
 };
 
@@ -543,6 +545,17 @@ struct SuspendedHost {
     state: SuspendedLaneState,
 }
 
+type ResumePrepOutcome =
+    std::result::Result<Option<vesperforge::session_cache::Restored>, TextError>;
+
+struct ResumingHost {
+    host: SuspendedHost,
+    lease: Lease,
+    rx: std::sync::mpsc::Receiver<ResumePrepOutcome>,
+    ready: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+}
+
 /// Every text lane of the device thread. One step is one engine tick with the boundary work
 /// around it: cancellations, event delivery, stall expiry and memory growth before the tick,
 /// and the protocol after it.
@@ -555,6 +568,9 @@ pub(crate) struct TextBatch {
     retired_leases: Vec<Lease>,
     /// Paused long prefill lanes spilled to disk while waiting for memory headroom.
     suspended: VecDeque<SuspendedHost>,
+    /// Resuming lanes currently running off-thread snapshot preparation while holding a lease.
+    resuming: BTreeMap<u64, ResumingHost>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     next_suspended_id: u64,
     suspend_min_tokens: u64,
     resume_backoff_until: Option<Instant>,
@@ -604,12 +620,18 @@ impl TextBatch {
             retained_leases: BTreeMap::new(),
             retired_leases: Vec::new(),
             suspended: VecDeque::new(),
+            resuming: BTreeMap::new(),
+            wake: None,
             next_suspended_id: 0,
             suspend_min_tokens: DEFAULT_SUSPEND_MIN_TOKENS,
             resume_backoff_until: None,
             resume_timeout: stall_limit,
             stall_limit,
         }
+    }
+
+    pub(crate) fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
     }
 
     pub(crate) fn set_suspend_min_tokens(&mut self, min_tokens: u64) {
@@ -621,7 +643,7 @@ impl TextBatch {
     }
 
     pub(crate) fn has_active_hosts(&self) -> bool {
-        !self.hosts.is_empty()
+        !self.hosts.is_empty() || !self.resuming.is_empty()
     }
 
     pub(crate) fn has_spillable_paused_lane(&self) -> bool {
@@ -651,13 +673,25 @@ impl TextBatch {
     }
 
     pub(crate) fn idle(&self) -> bool {
-        self.hosts.is_empty() && self.retained_leases.is_empty() && self.suspended.is_empty()
+        self.hosts.is_empty()
+            && self.retained_leases.is_empty()
+            && self.suspended.is_empty()
+            && self.resuming.is_empty()
     }
 
-    /// Clean up all suspended lanes and retired state on server shutdown.
+    /// Clean up all suspended and resuming lanes and retired state on server shutdown.
     /// Returns the exact suspended ids dropped.
     pub(crate) fn shutdown(&mut self) -> Vec<u64> {
         let mut dropped = Vec::new();
+        while let Some((_, mut entry)) = self.resuming.pop_first() {
+            entry.cancel.store(true, std::sync::atomic::Ordering::Release);
+            drop(entry.rx);
+            drop(entry.lease);
+            entry.host.run.interrupt();
+            let fault = Fault::new("device_unavailable", "The server is shutting down");
+            let event = failed(&fault);
+            entry.host.link.finish(event, Some(fault), 0, None);
+        }
         while let Some(mut host) = self.suspended.pop_front() {
             dropped.push(host.suspended_id);
             host.run.interrupt();
@@ -777,7 +811,7 @@ impl TextBatch {
             else {
                 continue;
             };
-            let _ = self.resume_suspended_at(idx, on_event);
+            let _ = self.resume_suspended_at(idx, false, on_event);
         }
     }
 
@@ -829,26 +863,102 @@ impl TextBatch {
         }
     }
 
-    fn resume_suspended_at(
+    fn poll_resuming(&mut self, on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>) {
+        if self.resuming.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let ids: Vec<u64> = self.resuming.keys().copied().collect();
+        for suspended_id in ids {
+            let Some(entry) = self.resuming.get_mut(&suspended_id) else {
+                continue;
+            };
+            if entry.host.link.cancelled() {
+                let mut entry = self.resuming.remove(&suspended_id).unwrap();
+                entry.cancel.store(true, std::sync::atomic::Ordering::Release);
+                drop(entry.rx);
+                self.release_lease(entry.lease, on_event);
+                let terminal = entry.host.run.interrupt();
+                entry.host.link.finish(terminal, None, 0, None);
+                continue;
+            }
+            if entry.host.link.can_flush() {
+                entry.host.link.flush();
+                if entry.host.link.pending.is_empty() {
+                    entry.host.stalled_since = None;
+                }
+            }
+            if entry
+                .host
+                .stalled_since
+                .is_some_and(|since| now.duration_since(since) >= self.stall_limit)
+            {
+                let mut entry = self.resuming.remove(&suspended_id).unwrap();
+                entry.cancel.store(true, std::sync::atomic::Ordering::Release);
+                drop(entry.rx);
+                self.release_lease(entry.lease, on_event);
+                entry.host.run.interrupt();
+                let fault = Fault::new("client_stalled", "The client stopped reading events");
+                let event = failed(&fault);
+                entry.host.link.finish(event, Some(fault), 0, None);
+                continue;
+            }
+            if now.duration_since(entry.host.suspended_at) >= self.resume_timeout {
+                let mut entry = self.resuming.remove(&suspended_id).unwrap();
+                entry.cancel.store(true, std::sync::atomic::Ordering::Release);
+                drop(entry.rx);
+                self.release_lease(entry.lease, on_event);
+                entry.host.run.interrupt();
+                let fault = Fault::new(
+                    "memory_pressure",
+                    "The suspended request timed out waiting for memory headroom to resume",
+                );
+                let event = failed(&fault);
+                entry.host.link.finish(event, Some(fault), 0, None);
+                continue;
+            }
+            match entry.rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let mut entry = self.resuming.remove(&suspended_id).unwrap();
+                    entry.cancel.store(true, std::sync::atomic::Ordering::Release);
+                    self.release_lease(entry.lease, on_event);
+                    entry.host.run.interrupt();
+                    let fault = Fault::internal();
+                    let event = failed(&fault);
+                    entry.host.link.finish(event, Some(fault), 0, None);
+                }
+                Ok(Err(error)) => {
+                    let mut entry = self.resuming.remove(&suspended_id).unwrap();
+                    self.release_lease(entry.lease, on_event);
+                    entry.host.run.interrupt();
+                    let fault = text_fault(error);
+                    let event = failed(&fault);
+                    entry.host.link.finish(event, Some(fault), 0, None);
+                }
+                Ok(Ok(restored)) => {
+                    let entry = self.resuming.remove(&suspended_id).unwrap();
+                    self.finish_resumed_host(entry.host, entry.lease, Some(restored), on_event);
+                }
+            }
+        }
+    }
+
+    fn finish_resumed_host(
         &mut self,
-        idx: usize,
+        mut host: SuspendedHost,
+        lease: Lease,
+        prepared: Option<Option<vesperforge::session_cache::Restored>>,
         on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
-    ) -> bool {
-        let suspended_id = self.suspended[idx].suspended_id;
-        let memory = self.suspended[idx].memory;
-        let mut acquired = None;
-        let _ = on_event(BatchEvent::TryAcquireResume {
-            suspended_id,
-            memory,
-            out: &mut acquired,
-        });
-        let Some(lease) = acquired else {
-            return false;
-        };
-        self.resume_backoff_until = None;
-        let mut host = self.suspended.remove(idx).unwrap();
+    ) {
         let before_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
-        let outcome = self.engine.resume_lane(host.state, Some(host.reserved as usize));
+        let outcome = match prepared {
+            Some(restored) => {
+                self.engine
+                    .resume_lane_prepared(host.state, restored, Some(host.reserved as usize))
+            }
+            None => self.engine.resume_lane(host.state, Some(host.reserved as usize)),
+        };
         self.drop_retired_leases();
         let evicted = self.engine.take_evicted_table_bytes();
         let after_cache = self.engine.host_cache_memory().map_or(0, |(limit, _)| limit);
@@ -899,6 +1009,76 @@ impl TextBatch {
                 host.link.finish(event, Some(fault), 0, None);
             }
         }
+    }
+
+    fn resume_suspended_at(
+        &mut self,
+        idx: usize,
+        allow_async: bool,
+        on_event: &mut impl FnMut(BatchEvent<'_>) -> Result<()>,
+    ) -> bool {
+        let suspended_id = self.suspended[idx].suspended_id;
+        let memory = self.suspended[idx].memory;
+        let mut acquired = None;
+        let _ = on_event(BatchEvent::TryAcquireResume {
+            suspended_id,
+            memory,
+            out: &mut acquired,
+        });
+        let Some(lease) = acquired else {
+            return false;
+        };
+        self.resume_backoff_until = None;
+        let host = self.suspended.remove(idx).unwrap();
+        if allow_async && let Some(prep) = self.engine.prepare_resume(&host.state.device) {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<ResumePrepOutcome>(1);
+            let ready = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let wake = self.wake.clone();
+            let bg_ready = Arc::clone(&ready);
+            let bg_cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                struct SignalOnExit {
+                    ready: Arc<AtomicBool>,
+                    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+                }
+                impl Drop for SignalOnExit {
+                    fn drop(&mut self) {
+                        self.ready.store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(wake) = &self.wake {
+                            wake();
+                        }
+                    }
+                }
+                let _signal = SignalOnExit {
+                    ready: bg_ready,
+                    wake,
+                };
+                if bg_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let outcome = prep();
+                if bg_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    drop(outcome);
+                    return;
+                }
+                if let Err(err) = tx.send(outcome) {
+                    drop(err.0);
+                }
+            });
+            self.resuming.insert(
+                suspended_id,
+                ResumingHost {
+                    host,
+                    lease,
+                    rx,
+                    ready,
+                    cancel,
+                },
+            );
+            return true;
+        }
+        self.finish_resumed_host(host, lease, None, on_event);
         true
     }
 
@@ -914,7 +1094,7 @@ impl TextBatch {
             else {
                 break;
             };
-            if !self.resume_suspended_at(idx, on_event) {
+            if !self.resume_suspended_at(idx, true, on_event) {
                 self.resume_backoff_until = Some(Instant::now() + Duration::from_millis(2));
                 break;
             }
@@ -926,6 +1106,9 @@ impl TextBatch {
     }
 
     pub(crate) fn unload(&mut self) -> std::result::Result<(), String> {
+        if !self.idle() {
+            return Err("text model still has active, resuming, or suspended lanes".into());
+        }
         self.engine.unload()
     }
 
@@ -1016,11 +1199,22 @@ impl TextBatch {
     pub(crate) fn cancelled(&self) -> bool {
         self.hosts.values().any(|host| host.link.cancelled())
             || self.suspended.iter().any(|host| host.link.cancelled())
+            || self.resuming.values().any(|entry| entry.host.link.cancelled())
     }
 
     pub(crate) fn runnable(&self) -> bool {
         let now = Instant::now();
         self.engine.has_work()
+            || self.resuming.values().any(|entry| {
+                entry.ready.load(std::sync::atomic::Ordering::Acquire)
+                    || entry.host.link.cancelled()
+                    || entry.host.link.can_flush()
+                    || entry
+                        .host
+                        .stalled_since
+                        .is_some_and(|since| now.duration_since(since) >= self.stall_limit)
+                    || now.duration_since(entry.host.suspended_at) >= self.resume_timeout
+            })
             || self.suspended.iter().any(|host| {
                 host.link.cancelled()
                     || host.link.can_flush()
@@ -1045,6 +1239,7 @@ impl TextBatch {
     pub(crate) fn tick(
         &mut self, waiting: impl Fn() -> bool, mut on_event: impl FnMut(BatchEvent<'_>) -> Result<()>,
     ) {
+        self.poll_resuming(&mut on_event);
         self.poll_suspended(&mut on_event);
         let ids: Vec<LaneId> = self.hosts.keys().copied().collect();
         for id in ids {
@@ -1971,15 +2166,43 @@ pub(crate) async fn start(
         };
     }
     // Phase C: bind resident-generation layout, plan, MTP, and snapshot probe before reading .seg.
-    if let Err(fault) = app.text.finalize_loaded(
-        &model_id,
-        &ctx_scope,
-        app.context_store.as_ref(),
-        &mut prepared,
-    ) {
-        drop(lease);
-        return Err(fault);
-    }
+    let finalize_result = {
+        let backend = app.text.clone();
+        let finalize_model_id = model_id.clone();
+        let finalize_scope = ctx_scope.clone();
+        let finalize_store = app.context_store.clone();
+        let tracked = app.tasks.token();
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let _tracked = tracked;
+            backend.finalize_loaded(
+                &finalize_model_id,
+                &finalize_scope,
+                finalize_store.as_ref(),
+                &mut prepared,
+            )?;
+            Ok::<_, Fault>(prepared)
+        });
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                drop(lease);
+                return Err(Fault::new("request_cancelled", "The request was cancelled"));
+            }
+            joined = &mut handle => {
+                match joined {
+                    Ok(result) => result,
+                    Err(_) => Err(Fault::internal()),
+                }
+            }
+        }
+    };
+    prepared = match finalize_result {
+        Ok(prepared) => prepared,
+        Err(fault) => {
+            drop(lease);
+            return Err(fault);
+        }
+    };
     let finalized_memory = prepared
         .budget.memory(reserved)
         .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
@@ -5840,5 +6063,1567 @@ mod tests {
                 "plan": {"mask": "0x0", "names": []}
             })
         );
+    }
+
+    #[test]
+    fn resume_background_load_does_not_block_active_text_decode() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vesperforge::context_store::memory::MemoryStore;
+        use vesperforge::session_cache::{CacheScope, Domain, Restored};
+        use vesperforge::text::{CohortPrefill, CopyStep, DFlash2Step, MtpStep, SNAPSHOT_BLOCK, SnapshotRecord};
+        use vesperforge::text_engine::{
+            Facts, QsaPagingPolicy, Readout, ResumePrepTask, SessionOpen, SuspendedDeviceState,
+        };
+
+        struct GatedResumeDevice {
+            slots: BTreeMap<usize, (u32, u64)>,
+            decode_ticks: Arc<AtomicUsize>,
+            prepared_calls: Arc<AtomicUsize>,
+            sync_calls: Arc<AtomicUsize>,
+            entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl Device for GatedResumeDevice {
+            fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+                self.slots.insert(slot, (open.prompt[0], 0));
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) {
+                self.slots.remove(&slot);
+            }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+                Ok(())
+            }
+            fn facts(&self, slot: usize) -> Facts {
+                let (_, emitted) = self.slots.get(&slot).copied().unwrap_or((0, 0));
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: if emitted == 0 { 1 } else { 0 },
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+                let (tag, emitted) = self.slots.get_mut(&slot).expect("slot");
+                *emitted += 1;
+                Ok(Some(*tag))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+                Vec::new()
+            }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+                self.decode_ticks.fetch_add(1, Ordering::AcqRel);
+                lanes
+                    .iter()
+                    .map(|&(slot, _)| {
+                        let (tag, emitted) = self.slots.get_mut(&slot).expect("slot");
+                        *emitted += 1;
+                        Ok(*tag)
+                    })
+                    .collect()
+            }
+            fn decode_one(&mut self, slot: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> {
+                self.decode_ticks.fetch_add(1, Ordering::AcqRel);
+                let (tag, emitted) = self.slots.get_mut(&slot).expect("slot");
+                *emitted += 1;
+                Ok(*tag)
+            }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+                Vec::new()
+            }
+            fn mtp_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: u32,
+                _: usize,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<MtpStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: usize,
+                _: &Readout,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+                Ok(None)
+            }
+            fn prepare_resume(&self, state: &SuspendedDeviceState) -> Option<ResumePrepTask> {
+                let scope = state.scope.clone();
+                let plan = state.plan.clone();
+                let entered_tx = self.entered_tx.lock().unwrap().take();
+                let release_rx = self.release_rx.lock().unwrap().take();
+                Some(Box::new(move || {
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx {
+                        let _ = rx.recv();
+                    }
+                    Ok(scope.load_resident(&plan))
+                }))
+            }
+            fn resume_slot(
+                &mut self,
+                _: usize,
+                _: SuspendedDeviceState,
+                _: Option<usize>,
+            ) -> std::result::Result<Opened, TextError> {
+                self.sync_calls.fetch_add(1, Ordering::AcqRel);
+                Err(TextError::from("expected async prepared resume"))
+            }
+            fn resume_slot_prepared(
+                &mut self,
+                slot: usize,
+                state: SuspendedDeviceState,
+                restored: Option<Restored>,
+                _: Option<usize>,
+            ) -> std::result::Result<Opened, TextError> {
+                self.prepared_calls.fetch_add(1, Ordering::AcqRel);
+                let restored = restored.expect("prepared snapshot");
+                self.slots.insert(slot, (state.prompt[0], 0));
+                Ok(Opened {
+                    cached_tokens: restored.end,
+                    tip: Some(restored.tip.0),
+                    ragged: false,
+                })
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        struct FixedRun {
+            limit: u64,
+            produced: u64,
+        }
+        impl TextRun for FixedRun {
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+                self.produced += 1;
+                if self.produced >= self.limit {
+                    Ok(TextStep::Finished {
+                        events: Vec::new(),
+                        terminal: SemanticEvent::Completed {
+                            output_tokens: self.produced,
+                            stop_reason: StopReason::EndTurn,
+                            replay_segments: Vec::new(),
+                            tip_block_key: None,
+                        },
+                    })
+                } else {
+                    Ok(TextStep::Decode(Vec::new()))
+                }
+            }
+            fn accept(&mut self, _: u32) -> Result<TextStep> {
+                self.produced += 1;
+                if self.produced >= self.limit {
+                    Ok(TextStep::Finished {
+                        events: Vec::new(),
+                        terminal: SemanticEvent::Completed {
+                            output_tokens: self.produced,
+                            stop_reason: StopReason::EndTurn,
+                            replay_segments: Vec::new(),
+                            tip_block_key: None,
+                        },
+                    })
+                } else {
+                    Ok(TextStep::Decode(Vec::new()))
+                }
+            }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> { Err(fault) }
+            fn interrupt(&mut self) -> SemanticEvent { failed(&Fault::new("cancelled", "interrupted")) }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(4);
+        let decode_ticks = Arc::new(AtomicUsize::new(0));
+        let prepared_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+
+        let mem = Memory { wired: 1024, peak: 1024 };
+        let budget = DualGateBudget {
+            metal_cap_bytes: 4096,
+            policy_cap_bytes: 4096,
+            os_reserve_bytes: 0,
+            max_active_lanes: 4,
+        };
+        let coord = Coordinator::new(budget, Duration::from_secs(1), || 8192)
+            .unwrap()
+            .with_memory_pressure_sampler(|| 0);
+
+        let mut batch = TextBatch::new(
+            Box::new(GatedResumeDevice {
+                slots: BTreeMap::new(),
+                decode_ticks: Arc::clone(&decode_ticks),
+                prepared_calls: Arc::clone(&prepared_calls),
+                sync_calls: Arc::clone(&sync_calls),
+                entered_tx: Mutex::new(Some(entered_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+            }),
+            Duration::from_secs(30),
+        );
+        batch.set_wake(Arc::new(move || {
+            let _ = wake_tx.try_send(());
+        }));
+
+        // Join an active decode lane that needs 6 tokens.
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let (active_term_tx, mut active_term_rx) = oneshot::channel();
+        let active_lane = TextLane {
+            prepared: PreparedText {
+                vision_bytes: 0,
+                lane: LaneSpec {
+                    open: SessionOpen {
+                        prompt: vec![7, 8],
+                        context: Some(64),
+                        stop_ids: Vec::new(),
+                        mode: PrecisionMode::Exact,
+                        plan: Plan::EXACT,
+                        mtp: false,
+                        dflash2: false,
+                        snapshots: None,
+                        media: Vec::new(),
+                        qsa_paging: QsaPagingPolicy::Disabled,
+                    },
+                    readout: Readout { spec: SamplingSpec::default(), mask: None },
+                    limit: 6,
+                },
+                budget: LaneBudget {
+                    base: 1024,
+                    per_token: 0,
+                    step_tokens: 8,
+                    max_tokens: 128,
+                    growth_peak_per_token: 0,
+                    deepseek41: None,
+                    qsa_paged: None,
+                },
+                run: Box::new(FixedRun { limit: 6, produced: 0 }),
+            },
+            reserved: 64,
+            link: Link {
+                cancel: CancellationToken::new(),
+                events: ev_tx,
+                terminal: Some(active_term_tx),
+                bytes: Arc::new(Semaphore::new(4096)),
+                max_bytes: 4096,
+                pending: VecDeque::new(),
+                pending_terminal: None,
+                output_bytes: 0,
+                output_cap: 4096,
+                stop: None,
+                progress: false,
+                queued_at: Instant::now(),
+                _scope: None,
+            },
+        };
+        let active_lease = coord.reserve_text(mem).unwrap();
+        batch.join(active_lane, active_lease, 0);
+
+        // Push a suspended lane backed by a valid in-memory snapshot.
+        let store = MemoryStore::new(1 << 20);
+        let scope = CacheScope::memory(store);
+        let domain = Domain::new([61; 32], b"bg-resume-nonblocking".to_vec());
+        let prompt: Vec<u32> = (0..SNAPSHOT_BLOCK as u32).collect();
+        let _ = scope.store(&domain, &prompt, SNAPSHOT_BLOCK, |ends, sink| {
+            ends.iter().all(|&end| {
+                sink(SnapshotRecord::Block { end: end as usize, bytes: &[3; 16], cells: 0 })
+            }) && sink(SnapshotRecord::Anchor { end: SNAPSHOT_BLOCK, bytes: b"a" })
+        });
+        let plan = scope.probe(&domain, &prompt, &[SNAPSHOT_BLOCK]).unwrap();
+        let (s_ev_tx, _s_ev_rx) = mpsc::channel(16);
+        let (resumed_term_tx, mut resumed_term_rx) = oneshot::channel();
+        batch.suspended.push_back(SuspendedHost {
+            suspended_id: 1,
+            suspended_at: Instant::now(),
+            run: Box::new(FixedRun { limit: 2, produced: 0 }),
+            link: Link {
+                cancel: CancellationToken::new(),
+                events: s_ev_tx,
+                terminal: Some(resumed_term_tx),
+                bytes: Arc::new(Semaphore::new(4096)),
+                max_bytes: 4096,
+                pending: VecDeque::new(),
+                pending_terminal: None,
+                output_bytes: 0,
+                output_cap: 4096,
+                stop: None,
+                progress: false,
+                queued_at: Instant::now(),
+                _scope: None,
+            },
+            budget: LaneBudget {
+                base: 1024,
+                per_token: 0,
+                step_tokens: 8,
+                max_tokens: 512,
+                growth_peak_per_token: 0,
+                deepseek41: None,
+                qsa_paged: None,
+            },
+            reserved: 512,
+            memory: mem,
+            opened: Opened::default(),
+            engine_constraint: false,
+            stalled_since: None,
+            generated: 0,
+            prefill_at: None,
+            state: SuspendedLaneState {
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                constraint: None,
+                prompt: prompt.len() as u64,
+                limit: 2,
+                produced: 0,
+                prefilled: 0,
+                draft: None,
+                dflash2_armed: false,
+                ragged: false,
+                long: true,
+                snapshot_restarted: false,
+                device: SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: Vec::new(),
+                    mtp: false,
+                    dflash2: false,
+                    scope,
+                    canonical: domain.clone(),
+                    ragged_domain: domain,
+                    anchor_at: Some(SNAPSHOT_BLOCK),
+                    from_ragged: false,
+                    live_qsa_paging_disabled: false,
+                    qsa_paging: QsaPagingPolicy::Disabled,
+                },
+            },
+        });
+
+        let mut on_event = |event: BatchEvent<'_>| match event {
+            BatchEvent::TryAcquireResume { memory, out, .. } => {
+                *out = Some(coord.reserve_text(memory)?);
+                Ok(())
+            }
+            BatchEvent::ReleaseResident { .. }
+            | BatchEvent::LaneSuspended { .. }
+            | BatchEvent::SuspendedDropped { .. }
+            | BatchEvent::GrantReleased { .. } => Ok(()),
+            BatchEvent::TryGrow { .. } => Err(Fault::new("memory_pressure", "grow")),
+        };
+
+        // First tick starts background resume preparation and prefills the active lane.
+        batch.tick(|| false, &mut on_event);
+        entered_rx.recv().expect("background prepare_resume entered gate");
+        assert!(batch.has_active_hosts());
+        assert!(!batch.idle());
+        assert!(batch.unload().is_err(), "resuming lane must block model unload");
+
+        // While prepare_resume is gated, active decode lane advances >= 3 ticks without blocking.
+        for _ in 0..3 {
+            batch.tick(|| false, &mut on_event);
+        }
+        assert!(
+            decode_ticks.load(Ordering::Acquire) >= 3,
+            "active decode lane must advance at least 3 ticks while background resume prepares"
+        );
+        assert_eq!(prepared_calls.load(Ordering::Acquire), 0);
+
+        // Release gate, wait for wake notification, then finish both lanes cleanly.
+        release_tx.send(()).unwrap();
+        wake_rx.recv().expect("wake signal after prepare_resume completes");
+        assert!(batch.runnable());
+
+        for _ in 0..16 {
+            if batch.idle() {
+                break;
+            }
+            batch.tick(|| false, &mut on_event);
+        }
+        assert!(batch.idle());
+        assert_eq!(prepared_calls.load(Ordering::Acquire), 1);
+        assert_eq!(sync_calls.load(Ordering::Acquire), 0);
+        assert!(active_term_rx.try_recv().expect("active finished").fault.is_none());
+        assert!(resumed_term_rx.try_recv().expect("resumed finished").fault.is_none());
+    }
+
+    #[test]
+    fn resume_cancelled_while_preparing_releases_grant_before_terminal_and_no_double_drop() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::admission::{Action, AdmissionConfig, AdmissionEngine, QueueRequest};
+        use crate::registry::{ModelKind, ModelRegistry, ModelSpec, ResidencyMode};
+        use vesperforge::context_store::{CELL_BYTES, ContextStore};
+        use vesperforge::session_cache::{
+            BlockChain, CacheScope, Domain, SessionCache, inflight_resident_restore_bytes,
+        };
+        use vesperforge::text::{CohortPrefill, CopyStep, DFlash2Step, MtpStep, SNAPSHOT_BLOCK, SnapshotRecord};
+        use vesperforge::text_engine::{
+            Facts, QsaPagingPolicy, Readout, ResumePrepTask, SessionOpen, SuspendedDeviceState,
+        };
+
+        struct CancelWhilePreparingDevice {
+            entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl Device for CancelWhilePreparingDevice {
+            fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+                Ok(Opened::default())
+            }
+            fn close(&mut self, _: usize) {}
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> { Ok(()) }
+            fn facts(&self, _: usize) -> Facts {
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: 0,
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> { Ok(None) }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn prepare_resume(&self, state: &SuspendedDeviceState) -> Option<ResumePrepTask> {
+                let scope = state.scope.clone();
+                let plan = state.plan.clone();
+                let entered_tx = self.entered_tx.lock().unwrap().take();
+                let release_rx = self.release_rx.lock().unwrap().take();
+                Some(Box::new(move || {
+                    let restored = scope.load(&plan);
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx {
+                        let _ = rx.recv();
+                    }
+                    Ok(restored)
+                }))
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        struct NoopRun;
+        impl TextRun for NoopRun {
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> { Ok(TextStep::Decode(Vec::new())) }
+            fn accept(&mut self, _: u32) -> Result<TextStep> { Ok(TextStep::Decode(Vec::new())) }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> { Err(fault) }
+            fn interrupt(&mut self) -> SemanticEvent { failed(&Fault::new("cancelled", "interrupted")) }
+        }
+
+        // Create a disk-backed pageable snapshot so scope.load(&plan) reserves ResidentRestoreGuard.
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContextStore::open(dir.path()).unwrap();
+        let cache = Arc::new(SessionCache::new(store).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let domain = Domain::new([62; 32], b"cancel-preparing-test".to_vec());
+        let prompt: Vec<u32> = (0..SNAPSHOT_BLOCK as u32).collect();
+        let mut chain = BlockChain::default();
+        const QSA_CELLS_PER_LAYER: usize = 8;
+        let hot = vec![0xAAu8; vesperforge::context_store::segment::PAGE_BYTES];
+        let mut block_payload = hot;
+        block_payload.extend(std::iter::repeat_n(0xBBu8, QSA_CELLS_PER_LAYER * CELL_BYTES));
+        let plan = scope
+            .store_durable_with_chains(
+                &domain,
+                Some(&mut chain),
+                None,
+                &prompt,
+                SNAPSHOT_BLOCK,
+                Duration::from_secs(5),
+                |ends, sink| {
+                    ends.iter().all(|&end| {
+                        sink(SnapshotRecord::Block {
+                            end: end as usize,
+                            bytes: &block_payload,
+                            cells: QSA_CELLS_PER_LAYER,
+                        })
+                    }) && sink(SnapshotRecord::Anchor {
+                        end: SNAPSHOT_BLOCK,
+                        bytes: b"cancel-anchor",
+                    })
+                },
+            )
+            .expect("durable pageable snapshot");
+
+        // Set up real AdmissionEngine with exact capacity for one resident model + one lane.
+        let resident_bytes = 2048u64;
+        let lane_mem = Memory { wired: 1024, peak: 1024 };
+        let cap = resident_bytes + lane_mem.peak;
+        let dual = DualGateBudget {
+            metal_cap_bytes: cap,
+            policy_cap_bytes: cap,
+            os_reserve_bytes: 0,
+            max_active_lanes: 2,
+        };
+        let spec = ModelSpec {
+            id: "m".into(),
+            kind: ModelKind::Text,
+            family: "test".into(),
+            path: dir.path().to_path_buf(),
+            max_position_embeddings: 4096,
+            weights_digest: "digest".into(),
+            disk_fingerprint: None,
+            precision: PrecisionMode::Exact,
+            convert_target: String::new(),
+            quant_cache_dir: None,
+            residency_mode: ResidencyMode::Auto,
+            preload: true,
+            pinned: false,
+            idle_ttl_ms: 60_000,
+            switch_aging_ms: 1000,
+            queue_wait_timeout_ms: 60_000,
+            load_timeout_ms: 60_000,
+            min_residency_override_ms: None,
+            estimate_available: true,
+            full_wired_bytes: resident_bytes,
+            full_peak_bytes: resident_bytes,
+            min_wired_bytes: resident_bytes,
+            min_peak_bytes: resident_bytes,
+            load_peak_wired_bytes: resident_bytes,
+            load_peak_bytes: resident_bytes,
+            l1_reclaimable_bytes: 0,
+            lane_base_bytes: lane_mem.wired,
+            lane_bytes_per_token: 0,
+            lane_reserve_tokens: 0,
+            default_for: Vec::new(),
+            image_profile: None,
+        };
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: dual,
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 10_000,
+                native_working_set_bytes: None,
+            },
+            ModelRegistry::new(vec![spec]).unwrap(),
+        )
+        .unwrap();
+        engine
+            .mark_preloaded("m", resident_bytes, resident_bytes, 0, 0, 0)
+            .unwrap();
+        let (_, admit_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "m".into(),
+                    lane_memory: lane_mem,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 1,
+                },
+                1,
+                cap,
+            )
+            .unwrap();
+        let initial_grant = admit_acts
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Admit(grant) => Some(grant),
+                _ => None,
+            })
+            .unwrap();
+        // Move the lane into suspended state inside AdmissionEngine.
+        engine
+            .release_grant_for_suspend_deferred(initial_grant.grant_id, 1, 3, 3)
+            .unwrap();
+
+        let coord = Coordinator::new(dual, Duration::from_secs(1), move || cap)
+            .unwrap()
+            .with_memory_pressure_sampler(|| 0);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(4);
+
+        let mut batch = TextBatch::new(
+            Box::new(CancelWhilePreparingDevice {
+                entered_tx: Mutex::new(Some(entered_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+            }),
+            Duration::from_secs(30),
+        );
+        batch.set_wake(Arc::new(move || {
+            let _ = wake_tx.try_send(());
+        }));
+
+        let cancel = CancellationToken::new();
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let (term_tx, mut term_rx) = oneshot::channel();
+        batch.suspended.push_back(SuspendedHost {
+            suspended_id: 1,
+            suspended_at: Instant::now(),
+            run: Box::new(NoopRun),
+            link: Link {
+                cancel: cancel.clone(),
+                events: ev_tx,
+                terminal: Some(term_tx),
+                bytes: Arc::new(Semaphore::new(4096)),
+                max_bytes: 4096,
+                pending: VecDeque::new(),
+                pending_terminal: None,
+                output_bytes: 0,
+                output_cap: 4096,
+                stop: None,
+                progress: false,
+                queued_at: Instant::now(),
+                _scope: None,
+            },
+            budget: LaneBudget {
+                base: 1024,
+                per_token: 0,
+                step_tokens: 8,
+                max_tokens: 512,
+                growth_peak_per_token: 0,
+                deepseek41: None,
+                qsa_paged: None,
+            },
+            reserved: 512,
+            memory: lane_mem,
+            opened: Opened::default(),
+            engine_constraint: false,
+            stalled_since: None,
+            generated: 0,
+            prefill_at: None,
+            state: SuspendedLaneState {
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                constraint: None,
+                prompt: prompt.len() as u64,
+                limit: 1,
+                produced: 0,
+                prefilled: 0,
+                draft: None,
+                dflash2_armed: false,
+                ragged: false,
+                long: true,
+                snapshot_restarted: false,
+                device: SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: Vec::new(),
+                    mtp: false,
+                    dflash2: false,
+                    scope,
+                    canonical: domain.clone(),
+                    ragged_domain: domain,
+                    anchor_at: Some(SNAPSHOT_BLOCK),
+                    from_ragged: false,
+                    live_qsa_paging_disabled: false,
+                    qsa_paging: QsaPagingPolicy::Auto,
+                },
+            },
+        });
+
+        // Tick 1: acquire resume grant and enter background prepare_resume.
+        batch.tick(|| false, |event| match event {
+            BatchEvent::TryAcquireResume { suspended_id, memory, out } => {
+                let grant = engine
+                    .try_admit_resume("m", suspended_id, memory, 10, 10, cap)
+                    .expect("resume grant");
+                *out = Some(coord.test_multi_resume_lease(&grant));
+                Ok(())
+            }
+            _ => Ok(()),
+        });
+        entered_rx.recv().expect("entered prepare_resume gate");
+
+        // Cancel while preparing.
+        cancel.cancel();
+        assert!(batch.cancelled());
+        assert!(batch.runnable());
+
+        let grant_released_count = AtomicUsize::new(0);
+        let suspended_dropped_count = AtomicUsize::new(0);
+        batch.tick(|| false, |event| match event {
+            BatchEvent::GrantReleased { grant_id } => {
+                grant_released_count.fetch_add(1, Ordering::AcqRel);
+                // Terminal response must NOT be delivered before grant release completes.
+                assert!(
+                    term_rx.try_recv().is_err(),
+                    "terminal response must be sent strictly after GrantReleased"
+                );
+                let (el, ew, ep) = coord.test_external_usage();
+                assert_eq!((el, ew, ep), (0, 0, 0));
+                engine.set_external_usage(el, ew, ep);
+                let _ = engine.release_grant(grant_id, 11, 11, cap);
+                Ok(())
+            }
+            BatchEvent::SuspendedDropped { .. } => {
+                suspended_dropped_count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            _ => Ok(()),
+        });
+
+        assert_eq!(grant_released_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            suspended_dropped_count.load(Ordering::Acquire),
+            0,
+            "cancelling a resuming lane must never emit SuspendedDropped"
+        );
+        assert!(
+            term_rx.try_recv().is_ok(),
+            "terminal response must be sent after GrantReleased"
+        );
+        assert!(batch.idle());
+
+        // New full-capacity request must be admitted immediately with zero wait.
+        let (_, follow_acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "m".into(),
+                    lane_memory: lane_mem,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 12,
+                },
+                12,
+                cap,
+            )
+            .unwrap();
+        assert!(
+            follow_acts.iter().any(|a| matches!(a, Action::Admit(_))),
+            "released grant must allow immediate admission of a new request"
+        );
+
+        // Release background gate and wait for thread exit, then assert zero inflight restore bytes.
+        release_tx.send(()).unwrap();
+        wake_rx.recv().expect("background prepare thread exited");
+        assert_eq!(
+            inflight_resident_restore_bytes(),
+            0,
+            "abandoned Restored handle must drop immediately on background thread"
+        );
+    }
+
+    #[test]
+    fn resume_timeout_and_missing_snapshot_while_preparing_release_grant_cleanly() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use vesperforge::context_store::memory::MemoryStore;
+        use vesperforge::session_cache::{CacheScope, Domain, Restored};
+        use vesperforge::text::{CohortPrefill, CopyStep, DFlash2Step, MtpStep, SNAPSHOT_BLOCK, SnapshotRecord};
+        use vesperforge::text_engine::{
+            Facts, QsaPagingPolicy, Readout, ResumePrepTask, SessionOpen, SuspendedDeviceState,
+        };
+
+        enum PrepMode {
+            Gated(
+                Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+                Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            ),
+            MissingSnapshot,
+        }
+
+        struct OutcomeDevice {
+            mode: PrepMode,
+            slots: BTreeMap<usize, bool>,
+        }
+
+        impl Device for OutcomeDevice {
+            fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) {
+                self.slots.remove(&slot);
+            }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> { Ok(()) }
+            fn facts(&self, slot: usize) -> Facts {
+                let done = self.slots.get(&slot).copied().unwrap_or(true);
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: if done { 0 } else { 1 },
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, slot: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+                self.slots.insert(slot, true);
+                Ok(Some(42))
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn prepare_resume(&self, _: &SuspendedDeviceState) -> Option<ResumePrepTask> {
+                match &self.mode {
+                    PrepMode::Gated(entered, release) => {
+                        let entered_tx = entered.lock().unwrap().take();
+                        let release_rx = release.lock().unwrap().take();
+                        Some(Box::new(move || {
+                            if let Some(tx) = entered_tx {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx {
+                                let _ = rx.recv();
+                            }
+                            Ok(None)
+                        }))
+                    }
+                    PrepMode::MissingSnapshot => Some(Box::new(|| Ok(None))),
+                }
+            }
+            fn resume_slot_prepared(
+                &mut self,
+                slot: usize,
+                state: SuspendedDeviceState,
+                restored: Option<Restored>,
+                _: Option<usize>,
+            ) -> std::result::Result<Opened, TextError> {
+                assert!(restored.is_none());
+                if matches!(state.qsa_paging, QsaPagingPolicy::Required { .. }) {
+                    return Err(TextError::from(
+                        "suspended snapshot missing for required live QSA paging lane",
+                    ));
+                }
+                self.slots.insert(slot, false);
+                Ok(Opened::default())
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        struct MissTrackingRun {
+            saw_miss: Arc<AtomicBool>,
+        }
+        impl TextRun for MissTrackingRun {
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+                Ok(TextStep::Finished {
+                    events: Vec::new(),
+                    terminal: SemanticEvent::Completed {
+                        output_tokens: 1,
+                        stop_reason: StopReason::EndTurn,
+                        replay_segments: Vec::new(),
+                        tip_block_key: None,
+                    },
+                })
+            }
+            fn accept(&mut self, _: u32) -> Result<TextStep> { Ok(TextStep::Decode(Vec::new())) }
+            fn snapshot_miss(&mut self) {
+                self.saw_miss.store(true, Ordering::Release);
+            }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> { Err(fault) }
+            fn interrupt(&mut self) -> SemanticEvent { failed(&Fault::new("cancelled", "interrupted")) }
+        }
+
+        let make_suspended = |qsa_paging: QsaPagingPolicy, saw_miss: Arc<AtomicBool>| {
+            let store = MemoryStore::new(1 << 20);
+            let scope = CacheScope::memory(store);
+            let domain = Domain::new([63; 32], b"timeout-missing-test".to_vec());
+            let prompt: Vec<u32> = (0..SNAPSHOT_BLOCK as u32).collect();
+            let _ = scope.store(&domain, &prompt, SNAPSHOT_BLOCK, |ends, sink| {
+                ends.iter().all(|&end| {
+                    sink(SnapshotRecord::Block { end: end as usize, bytes: &[1; 16], cells: 0 })
+                }) && sink(SnapshotRecord::Anchor { end: SNAPSHOT_BLOCK, bytes: b"a" })
+            });
+            let plan = scope.probe(&domain, &prompt, &[SNAPSHOT_BLOCK]).unwrap();
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (term_tx, term_rx) = oneshot::channel();
+            let mem = Memory { wired: 1024, peak: 1024 };
+            let host = SuspendedHost {
+                suspended_id: 1,
+                suspended_at: Instant::now(),
+                run: Box::new(MissTrackingRun { saw_miss }),
+                link: Link {
+                    cancel: CancellationToken::new(),
+                    events: ev_tx,
+                    terminal: Some(term_tx),
+                    bytes: Arc::new(Semaphore::new(4096)),
+                    max_bytes: 4096,
+                    pending: VecDeque::new(),
+                    pending_terminal: None,
+                    output_bytes: 0,
+                    output_cap: 4096,
+                    stop: None,
+                    progress: false,
+                    queued_at: Instant::now(),
+                    _scope: None,
+                },
+                budget: LaneBudget {
+                    base: 1024,
+                    per_token: 0,
+                    step_tokens: 8,
+                    max_tokens: 512,
+                    growth_peak_per_token: 0,
+                    deepseek41: None,
+                    qsa_paged: None,
+                },
+                reserved: 512,
+                memory: mem,
+                opened: Opened { cached_tokens: 64, tip: None, ragged: false },
+                engine_constraint: false,
+                stalled_since: None,
+                generated: 0,
+                prefill_at: None,
+                state: SuspendedLaneState {
+                    readout: Readout { spec: SamplingSpec::default(), mask: None },
+                    constraint: None,
+                    prompt: prompt.len() as u64,
+                    limit: 1,
+                    produced: 0,
+                    prefilled: 0,
+                    draft: None,
+                    dflash2_armed: false,
+                    ragged: false,
+                    long: true,
+                    snapshot_restarted: false,
+                    device: SuspendedDeviceState {
+                        plan,
+                        prompt,
+                        mode: PrecisionMode::Exact,
+                        scheduled_plan: Plan::EXACT,
+                        stop_ids: Vec::new(),
+                        mtp: false,
+                        dflash2: false,
+                        scope,
+                        canonical: domain.clone(),
+                        ragged_domain: domain,
+                        anchor_at: Some(SNAPSHOT_BLOCK),
+                        from_ragged: false,
+                        live_qsa_paging_disabled: false,
+                        qsa_paging,
+                    },
+                },
+            };
+            (host, ev_rx, term_rx, mem)
+        };
+
+        // Case 1: timeout while Preparing returns memory_pressure and releases lease without SuspendedDropped.
+        {
+            let mem = Memory { wired: 1024, peak: 1024 };
+            let budget = DualGateBudget {
+                metal_cap_bytes: 1024,
+                policy_cap_bytes: 1024,
+                os_reserve_bytes: 0,
+                max_active_lanes: 1,
+            };
+            let coord = Coordinator::new(budget, Duration::from_secs(1), || 4096)
+                .unwrap()
+                .with_memory_pressure_sampler(|| 0);
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(4);
+            let mut batch = TextBatch::new(
+                Box::new(OutcomeDevice {
+                    mode: PrepMode::Gated(
+                        Mutex::new(Some(entered_tx)),
+                        Mutex::new(Some(release_rx)),
+                    ),
+                    slots: BTreeMap::new(),
+                }),
+                Duration::from_secs(30),
+            );
+            batch.set_wake(Arc::new(move || {
+                let _ = wake_tx.try_send(());
+            }));
+            let (host, _ev_rx, mut term_rx, _) =
+                make_suspended(QsaPagingPolicy::Auto, Arc::new(AtomicBool::new(false)));
+            batch.suspended.push_back(host);
+
+            batch.tick(|| false, |ev| {
+                if let BatchEvent::TryAcquireResume { memory, out, .. } = ev {
+                    *out = Some(coord.reserve_text(memory).expect("case 1 reserve_text"));
+                }
+                Ok(())
+            });
+            entered_rx.recv().unwrap();
+
+            // Expire resume_timeout deterministically without sleeping.
+            batch.set_resume_timeout(Duration::ZERO);
+            assert!(batch.runnable());
+            let dropped = AtomicUsize::new(0);
+            batch.tick(|| false, |ev| {
+                if matches!(ev, BatchEvent::SuspendedDropped { .. }) {
+                    dropped.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(())
+            });
+            assert_eq!(dropped.load(Ordering::Acquire), 0);
+            let terminal = term_rx.try_recv().expect("timeout terminal");
+            assert_eq!(terminal.fault.expect("timeout fault").code, "memory_pressure");
+            drop(coord.reserve_text(mem).expect("lease must be released after timeout"));
+            release_tx.send(()).unwrap();
+            wake_rx.recv().unwrap();
+        }
+
+        // Case 2: missing snapshot for non-Required falls back to recompute.
+        {
+            let mem = Memory { wired: 1024, peak: 1024 };
+            let budget = DualGateBudget {
+                metal_cap_bytes: 1024,
+                policy_cap_bytes: 1024,
+                os_reserve_bytes: 0,
+                max_active_lanes: 1,
+            };
+            let coord = Coordinator::new(budget, Duration::from_secs(1), || 4096)
+                .unwrap()
+                .with_memory_pressure_sampler(|| 0);
+            let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(4);
+            let mut batch = TextBatch::new(
+                Box::new(OutcomeDevice {
+                    mode: PrepMode::MissingSnapshot,
+                    slots: BTreeMap::new(),
+                }),
+                Duration::from_secs(30),
+            );
+            batch.set_wake(Arc::new(move || {
+                let _ = wake_tx.try_send(());
+            }));
+            let saw_miss = Arc::new(AtomicBool::new(false));
+            let (host, _ev_rx, mut term_rx, _) =
+                make_suspended(QsaPagingPolicy::Auto, Arc::clone(&saw_miss));
+            batch.suspended.push_back(host);
+
+            batch.tick(|| false, |ev| {
+                if let BatchEvent::TryAcquireResume { memory, out, .. } = ev {
+                    *out = Some(coord.reserve_text(memory).expect("case 2 reserve_text"));
+                }
+                Ok(())
+            });
+            wake_rx.recv().unwrap();
+            for _ in 0..8 {
+                if batch.idle() {
+                    break;
+                }
+                batch.tick(|| false, |_| Ok(()));
+            }
+            assert!(batch.idle());
+            assert!(saw_miss.load(Ordering::Acquire));
+            assert!(term_rx.try_recv().expect("fallback terminal").fault.is_none());
+            drop(coord.reserve_text(mem).expect("lease released after fallback completion"));
+        }
+
+        // Case 3: missing snapshot for Required fails closed and releases lease cleanly.
+        {
+            let mem = Memory { wired: 1024, peak: 1024 };
+            let budget = DualGateBudget {
+                metal_cap_bytes: 1024,
+                policy_cap_bytes: 1024,
+                os_reserve_bytes: 0,
+                max_active_lanes: 1,
+            };
+            let coord = Coordinator::new(budget, Duration::from_secs(1), || 4096)
+                .unwrap()
+                .with_memory_pressure_sampler(|| 0);
+            let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(4);
+            let mut batch = TextBatch::new(
+                Box::new(OutcomeDevice {
+                    mode: PrepMode::MissingSnapshot,
+                    slots: BTreeMap::new(),
+                }),
+                Duration::from_secs(30),
+            );
+            batch.set_wake(Arc::new(move || {
+                let _ = wake_tx.try_send(());
+            }));
+            let (host, _ev_rx, mut term_rx, _) = make_suspended(
+                QsaPagingPolicy::Required { pages: 64 },
+                Arc::new(AtomicBool::new(false)),
+            );
+            batch.suspended.push_back(host);
+
+            batch.tick(|| false, |ev| {
+                if let BatchEvent::TryAcquireResume { memory, out, .. } = ev {
+                    *out = Some(coord.reserve_text(memory).expect("case 3 reserve_text"));
+                }
+                Ok(())
+            });
+            wake_rx.recv().unwrap();
+            let dropped = AtomicUsize::new(0);
+            batch.tick(|| false, |ev| {
+                if matches!(ev, BatchEvent::SuspendedDropped { .. }) {
+                    dropped.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(())
+            });
+            assert_eq!(dropped.load(Ordering::Acquire), 0);
+            assert!(batch.idle());
+            assert!(term_rx.try_recv().expect("required fail terminal").fault.is_some());
+            drop(coord.reserve_text(mem).expect("lease released after Required fail-closed"));
+        }
+    }
+
+    #[test]
+    fn rollback_spilled_ids_keeps_synchronous_readmission_semantics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vesperforge::context_store::memory::MemoryStore;
+        use vesperforge::session_cache::{CacheScope, Domain};
+        use vesperforge::text::{CohortPrefill, CopyStep, DFlash2Step, MtpStep, SNAPSHOT_BLOCK, SnapshotRecord};
+        use vesperforge::text_engine::{
+            Facts, QsaPagingPolicy, Readout, ResumePrepTask, SessionOpen, SuspendedDeviceState,
+        };
+
+        struct SyncRollbackDevice {
+            prepare_calls: Arc<AtomicUsize>,
+            sync_resume_calls: Arc<AtomicUsize>,
+        }
+
+        impl Device for SyncRollbackDevice {
+            fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+                Ok(Opened::default())
+            }
+            fn close(&mut self, _: usize) {}
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> { Ok(()) }
+            fn facts(&self, _: usize) -> Facts {
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: 1,
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> { Ok(None) }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn prepare_resume(&self, _: &SuspendedDeviceState) -> Option<ResumePrepTask> {
+                self.prepare_calls.fetch_add(1, Ordering::AcqRel);
+                Some(Box::new(|| Ok(None)))
+            }
+            fn resume_slot(
+                &mut self,
+                _: usize,
+                _: SuspendedDeviceState,
+                _: Option<usize>,
+            ) -> std::result::Result<Opened, TextError> {
+                self.sync_resume_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(Opened {
+                    cached_tokens: SNAPSHOT_BLOCK,
+                    ..Opened::default()
+                })
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        struct NoopRun;
+        impl TextRun for NoopRun {
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> { Ok(TextStep::Decode(Vec::new())) }
+            fn accept(&mut self, _: u32) -> Result<TextStep> { Ok(TextStep::Decode(Vec::new())) }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> { Err(fault) }
+            fn interrupt(&mut self) -> SemanticEvent { failed(&Fault::new("cancelled", "interrupted")) }
+        }
+
+        let store = MemoryStore::new(1 << 20);
+        let scope = CacheScope::memory(store);
+        let domain = Domain::new([64; 32], b"sync-rollback-test".to_vec());
+        let prompt: Vec<u32> = (0..SNAPSHOT_BLOCK as u32).collect();
+        let _ = scope.store(&domain, &prompt, SNAPSHOT_BLOCK, |ends, sink| {
+            ends.iter().all(|&end| {
+                sink(SnapshotRecord::Block { end: end as usize, bytes: &[1; 16], cells: 0 })
+            }) && sink(SnapshotRecord::Anchor { end: SNAPSHOT_BLOCK, bytes: b"a" })
+        });
+        let plan = scope.probe(&domain, &prompt, &[SNAPSHOT_BLOCK]).unwrap();
+
+        let mem = Memory { wired: 1024, peak: 1024 };
+        let budget = DualGateBudget {
+            metal_cap_bytes: 2048,
+            policy_cap_bytes: 2048,
+            os_reserve_bytes: 0,
+            max_active_lanes: 2,
+        };
+        let coord = Coordinator::new(budget, Duration::from_secs(1), || 4096)
+            .unwrap()
+            .with_memory_pressure_sampler(|| 0);
+
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let sync_resume_calls = Arc::new(AtomicUsize::new(0));
+        let mut batch = TextBatch::new(
+            Box::new(SyncRollbackDevice {
+                prepare_calls: Arc::clone(&prepare_calls),
+                sync_resume_calls: Arc::clone(&sync_resume_calls),
+            }),
+            Duration::from_secs(30),
+        );
+
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let (term_tx, _term_rx) = oneshot::channel();
+        batch.suspended.push_back(SuspendedHost {
+            suspended_id: 7,
+            suspended_at: Instant::now(),
+            run: Box::new(NoopRun),
+            link: Link {
+                cancel: CancellationToken::new(),
+                events: ev_tx,
+                terminal: Some(term_tx),
+                bytes: Arc::new(Semaphore::new(4096)),
+                max_bytes: 4096,
+                pending: VecDeque::new(),
+                pending_terminal: None,
+                output_bytes: 0,
+                output_cap: 4096,
+                stop: None,
+                progress: false,
+                queued_at: Instant::now(),
+                _scope: None,
+            },
+            budget: LaneBudget {
+                base: 1024,
+                per_token: 0,
+                step_tokens: 8,
+                max_tokens: 512,
+                growth_peak_per_token: 0,
+                deepseek41: None,
+                qsa_paged: None,
+            },
+            reserved: 512,
+            memory: mem,
+            opened: Opened::default(),
+            engine_constraint: false,
+            stalled_since: None,
+            generated: 0,
+            prefill_at: None,
+            state: SuspendedLaneState {
+                readout: Readout { spec: SamplingSpec::default(), mask: None },
+                constraint: None,
+                prompt: prompt.len() as u64,
+                limit: 1,
+                produced: 0,
+                prefilled: 0,
+                draft: None,
+                dflash2_armed: false,
+                ragged: false,
+                long: true,
+                snapshot_restarted: false,
+                device: SuspendedDeviceState {
+                    plan,
+                    prompt,
+                    mode: PrecisionMode::Exact,
+                    scheduled_plan: Plan::EXACT,
+                    stop_ids: Vec::new(),
+                    mtp: false,
+                    dflash2: false,
+                    scope,
+                    canonical: domain.clone(),
+                    ragged_domain: domain,
+                    anchor_at: Some(SNAPSHOT_BLOCK),
+                    from_ragged: false,
+                    live_qsa_paging_disabled: false,
+                    qsa_paging: QsaPagingPolicy::Auto,
+                },
+            },
+        });
+
+        batch.poll_suspended_ids_now(&[7], &mut |ev| {
+            if let BatchEvent::TryAcquireResume { memory, out, .. } = ev {
+                *out = Some(coord.reserve_text(memory)?);
+            }
+            Ok(())
+        });
+
+        assert_eq!(prepare_calls.load(Ordering::Acquire), 0);
+        assert_eq!(sync_resume_calls.load(Ordering::Acquire), 1);
+        assert!(batch.resuming.is_empty());
+        assert_eq!(batch.hosts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_loaded_cancelled_in_spawn_blocking_releases_lease_immediately() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::Config;
+        use crate::backend::{ContextStoreBackend, Model, TextEngineBackend};
+        use crate::native::NoImages;
+        use vesperforge::text::{CohortPrefill, CopyStep, DFlash2Step, MtpStep};
+        use vesperforge::text_engine::{Facts, Readout, SessionOpen};
+
+        #[derive(Default)]
+        struct SingleShotDevice;
+        impl Device for SingleShotDevice {
+            fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+                Ok(Opened::default())
+            }
+            fn close(&mut self, _: usize) {}
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> { Ok(()) }
+            fn facts(&self, _: usize) -> Facts {
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Exact,
+                    context_left: 4096,
+                    prefill_remaining: 1,
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> { Ok(Some(7)) }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(7) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(7) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<DFlash2Step, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                Err(TextError::from("unused"))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        struct DoneRun;
+        impl TextRun for DoneRun {
+            fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+                Ok(TextStep::Finished {
+                    events: Vec::new(),
+                    terminal: SemanticEvent::Completed {
+                        output_tokens: 1,
+                        stop_reason: StopReason::EndTurn,
+                        replay_segments: Vec::new(),
+                        tip_block_key: None,
+                    },
+                })
+            }
+            fn accept(&mut self, _: u32) -> Result<TextStep> { Ok(TextStep::Decode(Vec::new())) }
+            fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> { Err(fault) }
+            fn interrupt(&mut self) -> SemanticEvent { failed(&Fault::new("cancelled", "interrupted")) }
+        }
+
+        struct GatedFinalizeBackend {
+            calls: AtomicUsize,
+            entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            exited_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        }
+
+        impl TextEngineBackend for GatedFinalizeBackend {
+            fn models(&self) -> Vec<Model> {
+                vec![Model {
+                    id: "finalize-model".into(),
+                    max_position_embeddings: 4096,
+                }]
+            }
+            fn default_precision(&self, _: &str) -> PrecisionMode {
+                PrecisionMode::Exact
+            }
+            fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+                Ok(PreparedText {
+                    vision_bytes: 0,
+                    lane: LaneSpec {
+                        open: SessionOpen {
+                            prompt: vec![1],
+                            context: None,
+                            stop_ids: Vec::new(),
+                            mode: PrecisionMode::Exact,
+                            plan: Plan::EXACT,
+                            mtp: false,
+                            dflash2: false,
+                            snapshots: None,
+                            media: Vec::new(),
+                            qsa_paging: Default::default(),
+                        },
+                        readout: Readout { spec: request.sampling, mask: None },
+                        limit: 4,
+                    },
+                    budget: LaneBudget {
+                        base: 1024,
+                        per_token: 0,
+                        step_tokens: 8,
+                        max_tokens: 16,
+                        growth_peak_per_token: 0,
+                        deepseek41: None,
+                        qsa_paged: None,
+                    },
+                    run: Box::new(DoneRun),
+                })
+            }
+            fn finalize_loaded(
+                &self,
+                _: &str,
+                _: &ContextScope,
+                _: &dyn ContextStoreBackend,
+                _: &mut PreparedText,
+            ) -> Result<()> {
+                if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    if let Some(tx) = self.exited_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let (exited_tx, exited_rx) = std::sync::mpsc::sync_channel(1);
+        let backend = Arc::new(GatedFinalizeBackend {
+            calls: AtomicUsize::new(0),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            exited_tx: Mutex::new(Some(exited_tx)),
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            database: dir.path().join("finalize.sqlite"),
+            ..Config::default()
+        };
+        // Capacity fits exactly 1 lane so leaking lease blocks request 2.
+        let budget = DualGateBudget {
+            metal_cap_bytes: 1024,
+            policy_cap_bytes: 1024,
+            os_reserve_bytes: 0,
+            max_active_lanes: 1,
+        };
+        let device = Coordinator::with_text(
+            budget,
+            Duration::from_secs(1),
+            || 4096,
+            Memory::default(),
+            Memory::default(),
+            config.text_options(),
+            || Ok(Box::new(SingleShotDevice)),
+        )
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
+        let app = App::new(config, None, backend, Arc::new(NoImages), device)
+            .await
+            .unwrap();
+
+        let make_req = || -> Create {
+            serde_json::from_value(json!({
+                "model": "finalize-model",
+                "input": "hello",
+                "precision": "exact"
+            }))
+            .unwrap()
+        };
+
+        let token1 = CancellationToken::new();
+        let app1 = Arc::clone(&app);
+        let t1 = token1.clone();
+        let req1 = make_req();
+        let first = tokio::spawn(async move { start(app1, req1, None, t1, None).await });
+
+        // Wait until request 1 enters spawn_blocking(finalize_loaded) while holding the sole lease.
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // Cancel request 1 and verify start() returns immediately and releases the lease.
+        token1.cancel();
+        let err = match first.await.unwrap() {
+            Ok(_) => panic!("cancelled request must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "request_cancelled");
+
+        // Request 2 must be admitted and complete immediately while request 1's blocking task is still gated.
+        let exec2 = start(Arc::clone(&app), make_req(), None, CancellationToken::new(), None)
+            .await
+            .expect("released lease must allow immediate admission of request 2");
+        let stream = exec2.frames(false);
+        pin_mut!(stream);
+        let terminal = stream
+            .fold(None, |_, frame| std::future::ready(Some(frame)))
+            .await
+            .unwrap();
+        assert_eq!(terminal.wire["response"]["status"], json!("completed"));
+
+        // Release request 1's blocking task and confirm clean exit.
+        release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || exited_rx.recv().unwrap())
+            .await
+            .unwrap();
     }
 }

@@ -369,6 +369,11 @@ const DEFAULT_FALLBACK_RESIDENT_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 static INFLIGHT_RESIDENT_RESTORE_BYTES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Current resident restore bytes reserved across in-flight [`Restored`] handles.
+pub fn inflight_resident_restore_bytes() -> u64 {
+    INFLIGHT_RESIDENT_RESTORE_BYTES.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[derive(Debug)]
 struct ResidentRestoreGuard {
     counter: &'static std::sync::atomic::AtomicU64,
@@ -490,6 +495,7 @@ pub struct Restored {
     pub canonical_prefix: usize,
     scope: CacheScope,
     block_keys: Vec<BlockKey>,
+    resident_leases: Vec<BlockLease>,
     paging: Option<PagedFaultContext>,
     anchor: Vec<u8>,
     _resident_guard: Option<ResidentRestoreGuard>,
@@ -508,8 +514,18 @@ impl Restored {
             match lease.read_hot() {
                 Ok(payload) => Some(Arc::new(payload)),
                 Err(error) => {
-                    if CacheScope::damaged(&error) {
+                    if !self.scope.read_only && CacheScope::damaged(&error) {
                         self.scope.invalidate(&lease);
+                    }
+                    None
+                }
+            }
+        } else if let Some(lease) = self.resident_leases.get(index) {
+            match lease.read() {
+                Ok(payload) => Some(Arc::new(payload)),
+                Err(error) => {
+                    if !self.scope.read_only && CacheScope::damaged(&error) {
+                        self.scope.invalidate(lease);
                     }
                     None
                 }
@@ -569,18 +585,54 @@ impl Restored {
         forced_pages: Option<usize>,
         allow_paging: bool,
     ) -> Result<(), TextError> {
+        let block_count = self.block_keys.len();
+        let paging = if allow_paging {
+            self.paging.as_ref().map(PagedFaultContext::fork_for_session)
+        } else {
+            None
+        };
+        let live_promote = live_promote && allow_paging;
+        let forced_pages = if allow_paging { forced_pages } else { None };
+        if block_count > 1 && matches!(self.scope.records, Records::Disk { .. }) {
+            // Bounded cap=2 sequential prefetch overlaps disk reads with native block staging
+            // without holding the full snapshot in RAM.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Arc<Payload>>>(2);
+            return std::thread::scope(|thread_scope| {
+                thread_scope.spawn(move || {
+                    for index in 0..block_count {
+                        let payload = self.read_block(index);
+                        if tx.send(payload).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let result = session.start_text_prefill_snapshot(
+                    tokens,
+                    self.end,
+                    block_count,
+                    &self.anchor,
+                    paging,
+                    live_promote,
+                    forced_pages,
+                    |index, stage| {
+                        let payload = rx.recv().ok().flatten().ok_or_else(|| {
+                            TextError::other(format!("failed to read snapshot block {index}"))
+                        })?;
+                        stage((*payload).as_ref())
+                    },
+                );
+                drop(rx);
+                result
+            });
+        }
         session.start_text_prefill_snapshot(
             tokens,
             self.end,
-            self.block_keys.len(),
+            block_count,
             &self.anchor,
-            if allow_paging {
-                self.paging.as_ref().map(PagedFaultContext::fork_for_session)
-            } else {
-                None
-            },
-            live_promote && allow_paging,
-            if allow_paging { forced_pages } else { None },
+            paging,
+            live_promote,
+            forced_pages,
             |index, stage| {
                 let payload = self.read_block(index).ok_or_else(|| {
                     TextError::other(format!("failed to read snapshot block {index}"))
@@ -1323,7 +1375,9 @@ impl CacheScope {
         total_prompt_tokens: usize,
     ) -> Option<Restored> {
         let anchor = self.read_anchor(&plan.domain, plan.parent, plan.end)?;
+        let disk_backed = matches!(self.records, Records::Disk { .. });
         let mut resident_guard = None;
+        let mut resident_leases = Vec::new();
         let paging = if paged != Some(false) {
             let leases = plan.blocks.iter().map(|&key| self.lease(key)).collect::<Option<Vec<_>>>()?;
             let cells_per_block = leases.first()?.cell_count().ok()?;
@@ -1331,6 +1385,9 @@ impl CacheScope {
                 && cells_per_block.is_multiple_of(QSA_CELLS_PER_LAYER)
                 && leases.iter().all(|lease| lease.cell_count().ok() == Some(cells_per_block));
             if !pageable {
+                if disk_backed {
+                    resident_leases = leases;
+                }
                 None
             } else if paged == Some(true) {
                 Some(PagedFaultContext::with_leases(self.clone(), leases, cells_per_block))
@@ -1361,15 +1418,25 @@ impl CacheScope {
                         counter: &INFLIGHT_RESIDENT_RESTORE_BYTES,
                         bytes: projected_cold_kv_bytes,
                     });
+                    if disk_backed {
+                        resident_leases = leases;
+                    }
                     None
                 } else {
                     Some(PagedFaultContext::with_leases(self.clone(), leases, cells_per_block))
                 }
             }
         } else {
+            if disk_backed {
+                resident_leases =
+                    plan.blocks.iter().map(|&key| self.lease(key)).collect::<Option<Vec<_>>>()?;
+            }
             None
         };
-        if paging.is_none() && !plan.blocks.iter().all(|&key| self.present(key)) {
+        if paging.is_none()
+            && resident_leases.is_empty()
+            && !plan.blocks.iter().all(|&key| self.present(key))
+        {
             return None;
         }
         self.refresh(&plan.keys());
@@ -1379,6 +1446,7 @@ impl CacheScope {
             canonical_prefix: plan.canonical_prefix,
             scope: self.clone(),
             block_keys: plan.blocks.clone(),
+            resident_leases,
             paging,
             anchor,
             _resident_guard: resident_guard,
@@ -4759,6 +4827,103 @@ mod tests {
             "load_resident must never attach PagedFaultContext even for pageable blocks"
         );
         drop(resident);
+        drop(scope);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resident_restore_pins_block_leases_against_concurrent_gc() {
+        use crate::context_store::gc::Watermarks;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vf-resident-pin-gc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ContextStore::open(&dir).unwrap();
+        let cache = Arc::new(SessionCache::new(store).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let domain = Domain::new([47; 32], b"resident-pin-gc".to_vec());
+        let tokens: Vec<u32> = (0..(SNAPSHOT_BLOCK * 3) as u32).collect();
+        let mut chain = BlockChain::default();
+        let plan = scope
+            .store_durable_with_chains(
+                &domain,
+                Some(&mut chain),
+                None,
+                &tokens,
+                SNAPSHOT_BLOCK * 3,
+                Duration::from_secs(5),
+                |ends, sink| {
+                    ends.iter().all(|&end| {
+                        let tag = (end / SNAPSHOT_BLOCK as u64) as u8;
+                        sink(SnapshotRecord::Block {
+                            end: end as usize,
+                            bytes: &[tag; 128],
+                            cells: 0,
+                        })
+                    }) && sink(SnapshotRecord::Anchor {
+                        end: SNAPSHOT_BLOCK * 3,
+                        bytes: b"resident-pin-anchor",
+                    })
+                },
+            )
+            .expect("durable multi-block plan");
+
+        let restored = scope.load_resident(&plan).expect("load_resident must succeed");
+        assert!(restored.paging.is_none());
+        assert_eq!(restored.block_count(), 3);
+        assert_eq!(restored.resident_leases.len(), 3);
+
+        // Advance generation and force GC across all segments while Restored is alive.
+        cache.store().advance_generation();
+        let pinned_gc = cache
+            .store()
+            .collect(Watermarks {
+                high_bytes: 0,
+                low_bytes: 0,
+                keep_generations: 1,
+            })
+            .expect("gc while pinned");
+        assert!(
+            pinned_gc.leased_segments >= 1,
+            "resident_leases must keep backing segments leased during GC"
+        );
+        assert_eq!(
+            pinned_gc.segments_removed, 0,
+            "GC must not remove segments pinned by resident_leases"
+        );
+
+        // Every block must remain readable through its pinned lease.
+        for index in 0..restored.block_count() {
+            let expected = [(index + 1) as u8; 128];
+            let payload = restored
+                .read_block(index)
+                .expect("pinned resident block must remain readable after GC");
+            assert_eq!((*payload).as_ref(), &expected);
+        }
+
+        // Dropping Restored releases every BlockLease so GC reclaims the old segment.
+        drop(restored);
+        let unpinned_gc = cache
+            .store()
+            .collect(Watermarks {
+                high_bytes: 0,
+                low_bytes: 0,
+                keep_generations: 1,
+            })
+            .expect("gc after drop");
+        assert_eq!(unpinned_gc.leased_segments, 0);
+        assert!(
+            unpinned_gc.segments_removed >= 1,
+            "old segment must be reclaimed once Restored drops"
+        );
+
         drop(scope);
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);

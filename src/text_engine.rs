@@ -239,6 +239,9 @@ pub struct MediaAttachment {
 /// Bounded wait for a suspended prefill snapshot to reach disk durability.
 pub const SUSPEND_DURABLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Off-thread Phase 1 preparation task for resuming a suspended lane.
+pub type ResumePrepTask = Box<dyn FnOnce() -> Result<Option<Restored>, TextError> + Send>;
+
 /// Device-side state saved when a paused prefill lane is spilled to disk.
 pub struct SuspendedDeviceState {
     pub plan: SnapshotPlan,
@@ -485,6 +488,11 @@ pub trait Device {
     ) -> Result<Option<SuspendedDeviceState>, TextError> {
         Ok(None)
     }
+    /// Build an off-thread preparation job for resuming a suspended slot. Returning `None`
+    /// keeps resume synchronous on the device thread.
+    fn prepare_resume(&self, _state: &SuspendedDeviceState) -> Option<ResumePrepTask> {
+        None
+    }
     /// Restore a previously suspended slot from its disk snapshot. Non-required lanes fall back
     /// to recomputing the prompt from zero if disk blocks were externally damaged, while
     /// `QsaPagingPolicy::Required` lanes fail closed with an error instead of falling back to
@@ -496,6 +504,16 @@ pub trait Device {
         _context: Option<usize>,
     ) -> Result<Opened, TextError> {
         Err(TextError::other("this device does not support resuming suspended slots".into()))
+    }
+    /// Restore a previously suspended slot using an off-thread prepared snapshot handle.
+    fn resume_slot_prepared(
+        &mut self,
+        slot: usize,
+        state: SuspendedDeviceState,
+        _restored: Option<Restored>,
+        context: Option<usize>,
+    ) -> Result<Opened, TextError> {
+        self.resume_slot(slot, state, context)
     }
     /// Export the snapshot records due at the lane's prefill boundary, under the ragged keys
     /// when `ragged`. Returns the final anchor key once it is stored or queued. A
@@ -1010,10 +1028,34 @@ impl TextEngine {
         }))
     }
 
+    /// Build an off-thread preparation job for resuming `state`, if the device supports it.
+    pub fn prepare_resume(&self, state: &SuspendedDeviceState) -> Option<ResumePrepTask> {
+        self.device.prepare_resume(state)
+    }
+
     /// Restore a previously suspended lane into a free slot with `reserved` context limit.
     pub fn resume_lane(
         &mut self,
         suspended: SuspendedLaneState,
+        reserved: Option<usize>,
+    ) -> Result<(LaneId, Opened), TextError> {
+        self.resume_lane_inner(suspended, None, reserved)
+    }
+
+    /// Restore a previously suspended lane using an off-thread prepared snapshot handle.
+    pub fn resume_lane_prepared(
+        &mut self,
+        suspended: SuspendedLaneState,
+        restored: Option<Restored>,
+        reserved: Option<usize>,
+    ) -> Result<(LaneId, Opened), TextError> {
+        self.resume_lane_inner(suspended, Some(restored), reserved)
+    }
+
+    fn resume_lane_inner(
+        &mut self,
+        suspended: SuspendedLaneState,
+        prepared: Option<Option<Restored>>,
         reserved: Option<usize>,
     ) -> Result<(LaneId, Opened), TextError> {
         let slot = self.lanes.iter().position(Option::is_none).unwrap_or(self.lanes.len());
@@ -1021,7 +1063,10 @@ impl TextEngine {
         self.release_retired("admission");
         let qsa_paging_required = matches!(suspended.device.qsa_paging, QsaPagingPolicy::Required { .. })
             && !suspended.device.live_qsa_paging_disabled;
-        let opened = self.device.resume_slot(slot, suspended.device, reserved)?;
+        let opened = match prepared {
+            Some(restored) => self.device.resume_slot_prepared(slot, suspended.device, restored, reserved)?,
+            None => self.device.resume_slot(slot, suspended.device, reserved)?,
+        };
         if opened.cached_tokens == 0 && suspended.snapshot_restarted {
             self.device.close(slot);
             return Err(TextError::other(
@@ -2233,6 +2278,97 @@ impl<'m> ModelDevice<'m> {
             self.lanes.iter_mut().map(Option::as_mut).collect();
         slots.iter().map(|&slot| open[slot].take().expect("distinct open lanes")).collect()
     }
+
+    fn resume_slot_with_restored(
+        &mut self,
+        slot: usize,
+        state: SuspendedDeviceState,
+        restored: Option<Restored>,
+        context: Option<usize>,
+    ) -> Result<Opened, TextError> {
+        let mut session = match context {
+            Some(context) => {
+                let mut session = self.model.session(context)?;
+                session.set_context_limit(context)?;
+                session
+            }
+            None => self.model.session_unbounded()?,
+        };
+        session.set_precision_mode(state.mode);
+        session.set_scheduled_plan(state.scheduled_plan)?;
+        session.set_stop_ids(&state.stop_ids);
+        if state.dflash2 {
+            session.enable_dflash2()?;
+        } else if state.mtp {
+            session.enable_mtp()?;
+        }
+        let mut opened = Opened::default();
+        let mut canonical_prefix = 0;
+        let mut live_qsa_paging_disabled = state.live_qsa_paging_disabled;
+        if let Some(restored) = restored {
+            let start_result = if live_qsa_paging_disabled
+                || matches!(state.qsa_paging, QsaPagingPolicy::Disabled)
+            {
+                restored.start_resident(&mut session, state.prompt.clone())
+            } else {
+                let forced_pages = match state.qsa_paging {
+                    QsaPagingPolicy::Required { pages } => Some(pages),
+                    QsaPagingPolicy::Auto | QsaPagingPolicy::Disabled => None,
+                };
+                restored.start_live_paged_with_pages(&mut session, state.prompt.clone(), forced_pages)
+            };
+            match start_result {
+                Ok(()) => {
+                    canonical_prefix = restored.canonical_prefix;
+                    opened = Opened {
+                        cached_tokens: restored.end,
+                        tip: Some(restored.tip.0),
+                        ragged: state.from_ragged,
+                    };
+                }
+                Err(_) => self.model.verify_streaming_weights()?,
+            }
+        }
+        if opened.cached_tokens == 0 {
+            if live_qsa_paging_disabled {
+                return Err(TextError::other(
+                    "repeated snapshot fault after disabling live QSA paging".into(),
+                ));
+            }
+            if matches!(state.qsa_paging, QsaPagingPolicy::Required { .. }) {
+                return Err(TextError::other(
+                    "suspended snapshot missing for required live QSA paging lane".into(),
+                ));
+            }
+            live_qsa_paging_disabled = true;
+            session.start_text_prefill(state.prompt.clone())?;
+        }
+        let capture = Some(Capture::from_opened(
+            state.scope,
+            state.canonical,
+            state.ragged_domain,
+            state.anchor_at,
+            opened.cached_tokens,
+            canonical_prefix,
+        ));
+        session.hold_snapshot_point();
+        if slot >= self.lanes.len() {
+            self.lanes.resize_with(slot + 1, || None);
+        }
+        self.lanes[slot] = Some(ModelLane {
+            session,
+            prompt: state.prompt,
+            capture,
+            live_qsa_paging_disabled,
+            qsa_paging: state.qsa_paging,
+            mode: state.mode,
+            scheduled_plan: state.scheduled_plan,
+            stop_ids: state.stop_ids,
+            mtp: state.mtp,
+            dflash2: state.dflash2,
+        });
+        Ok(opened)
+    }
 }
 
 /// Session operations of a lossy decode step. Tests drive the step logic with a fake.
@@ -3004,6 +3140,25 @@ impl Device for ModelDevice<'_> {
         }))
     }
 
+    fn prepare_resume(&self, state: &SuspendedDeviceState) -> Option<ResumePrepTask> {
+        let streaming = self.model.streaming_weights();
+        let scope = state.scope.clone();
+        let plan = state.plan.clone();
+        let live_qsa_paging_disabled = state.live_qsa_paging_disabled;
+        let qsa_paging = state.qsa_paging;
+        Some(Box::new(move || {
+            streaming.verify()?;
+            let restored = if live_qsa_paging_disabled || matches!(qsa_paging, QsaPagingPolicy::Disabled) {
+                scope.load_resident(&plan)
+            } else if matches!(qsa_paging, QsaPagingPolicy::Required { .. }) {
+                scope.load_paged(&plan)
+            } else {
+                scope.load(&plan)
+            };
+            Ok(restored)
+        }))
+    }
+
     fn resume_slot(
         &mut self,
         slot: usize,
@@ -3011,93 +3166,24 @@ impl Device for ModelDevice<'_> {
         context: Option<usize>,
     ) -> Result<Opened, TextError> {
         self.model.verify_streaming_weights()?;
-        let mut session = match context {
-            Some(context) => {
-                let mut session = self.model.session(context)?;
-                session.set_context_limit(context)?;
-                session
-            }
-            None => self.model.session_unbounded()?,
-        };
-        session.set_precision_mode(state.mode);
-        session.set_scheduled_plan(state.scheduled_plan)?;
-        session.set_stop_ids(&state.stop_ids);
-        if state.dflash2 {
-            session.enable_dflash2()?;
-        } else if state.mtp {
-            session.enable_mtp()?;
-        }
-        let mut opened = Opened::default();
-        let mut canonical_prefix = 0;
-        let mut live_qsa_paging_disabled = state.live_qsa_paging_disabled;
-        let restored = if live_qsa_paging_disabled || matches!(state.qsa_paging, QsaPagingPolicy::Disabled) {
+        let restored = if state.live_qsa_paging_disabled || matches!(state.qsa_paging, QsaPagingPolicy::Disabled) {
             state.scope.load_resident(&state.plan)
         } else if matches!(state.qsa_paging, QsaPagingPolicy::Required { .. }) {
             state.scope.load_paged(&state.plan)
         } else {
             state.scope.load(&state.plan)
         };
-        if let Some(restored) = restored {
-            let start_result = if live_qsa_paging_disabled || matches!(state.qsa_paging, QsaPagingPolicy::Disabled) {
-                restored.start_resident(&mut session, state.prompt.clone())
-            } else {
-                let forced_pages = match state.qsa_paging {
-                    QsaPagingPolicy::Required { pages } => Some(pages),
-                    QsaPagingPolicy::Auto | QsaPagingPolicy::Disabled => None,
-                };
-                restored.start_live_paged_with_pages(&mut session, state.prompt.clone(), forced_pages)
-            };
-            match start_result {
-                Ok(()) => {
-                    canonical_prefix = restored.canonical_prefix;
-                    opened = Opened {
-                        cached_tokens: restored.end,
-                        tip: Some(restored.tip.0),
-                        ragged: state.from_ragged,
-                    };
-                }
-                Err(_) => self.model.verify_streaming_weights()?,
-            }
-        }
-        if opened.cached_tokens == 0 {
-            if live_qsa_paging_disabled {
-                return Err(TextError::other(
-                    "repeated snapshot fault after disabling live QSA paging".into(),
-                ));
-            }
-            if matches!(state.qsa_paging, QsaPagingPolicy::Required { .. }) {
-                return Err(TextError::other(
-                    "suspended snapshot missing for required live QSA paging lane".into(),
-                ));
-            }
-            live_qsa_paging_disabled = true;
-            session.start_text_prefill(state.prompt.clone())?;
-        }
-        let capture = Some(Capture::from_opened(
-            state.scope,
-            state.canonical,
-            state.ragged_domain,
-            state.anchor_at,
-            opened.cached_tokens,
-            canonical_prefix,
-        ));
-        session.hold_snapshot_point();
-        if slot >= self.lanes.len() {
-            self.lanes.resize_with(slot + 1, || None);
-        }
-        self.lanes[slot] = Some(ModelLane {
-            session,
-            prompt: state.prompt,
-            capture,
-            live_qsa_paging_disabled,
-            qsa_paging: state.qsa_paging,
-            mode: state.mode,
-            scheduled_plan: state.scheduled_plan,
-            stop_ids: state.stop_ids,
-            mtp: state.mtp,
-            dflash2: state.dflash2,
-        });
-        Ok(opened)
+        self.resume_slot_with_restored(slot, state, restored, context)
+    }
+
+    fn resume_slot_prepared(
+        &mut self,
+        slot: usize,
+        state: SuspendedDeviceState,
+        restored: Option<Restored>,
+        context: Option<usize>,
+    ) -> Result<Opened, TextError> {
+        self.resume_slot_with_restored(slot, state, restored, context)
     }
 
     fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
