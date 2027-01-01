@@ -2108,7 +2108,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
     let config = Config { database: dir.path().join("response.sqlite"), ..Config::default() };
     let device = Coordinator::new(
         DualGateBudget::for_host_memory(64 << 30), Duration::from_secs(1), || 64 << 30,
-    ).unwrap();
+    ).unwrap().with_memory_pressure_sampler(|| 0);
     let app = App::new(config, None, Arc::new(NoText), Arc::new(NoImages), device).await.unwrap();
     let request = serde_json::from_value(json!({"model":"test", "stream":true})).unwrap();
     let (send, events_rx) = mpsc::channel(events.len().max(1));
@@ -3329,7 +3329,7 @@ mod tests {
         if !multi {
             return Coordinator::with_text(
                 budget, timeout, available, resident, resident, options, move || Ok(Box::new(device)),
-            ).unwrap();
+            ).unwrap().with_memory_pressure_sampler(|| 0);
         }
         let config = crate::config::Config::parse_toml(
             "[models.alpha]\npath = \"/example/alpha\"\nkind = \"text\"\n",
@@ -3352,7 +3352,7 @@ mod tests {
             },
             timeout, available, options, crate::registry::ModelRegistry::new(vec![spec]).unwrap(),
             Arc::new(VisionTestLoader(std::sync::Mutex::new(Some(device)))),
-        ).unwrap()
+        ).unwrap().with_memory_pressure_sampler(|| 0)
     }
 
     fn vision_test_lane(
@@ -3715,7 +3715,8 @@ mod tests {
             Duration::from_secs(1),
             || 1 << 20,
         )
-        .unwrap();
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
         let mem = Memory { wired: 100, peak: 100 };
         let lease = coord.reserve_text(mem).unwrap();
         assert_eq!(coord.reserve_text(mem).err().unwrap().code, "lane_limit");
@@ -4127,7 +4128,7 @@ mod tests {
                 os_reserve_bytes: 0,
                 max_active_lanes: 4,
             };
-            let coord = Coordinator::new(budget, Duration::from_secs(1), || 8192).unwrap();
+            let coord = Coordinator::new(budget, Duration::from_secs(1), || 8192).unwrap().with_memory_pressure_sampler(|| 0);
             let lease_a = coord.reserve_text(mem).unwrap();
             let lease_b = coord.reserve_text(mem).unwrap();
 
@@ -4440,7 +4441,7 @@ mod tests {
             os_reserve_bytes: 0,
             max_active_lanes: 4,
         };
-        let coord = crate::coordinator::Coordinator::new(budget, Duration::from_secs(60), || 64 << 30).unwrap();
+        let coord = crate::coordinator::Coordinator::new(budget, Duration::from_secs(60), || 64 << 30).unwrap().with_memory_pressure_sampler(|| 0);
         let lease_a = coord.reserve_text(Memory { wired: 1024, peak: 1024 }).unwrap();
         let lease_b = coord.reserve_text(Memory { wired: 1024, peak: 1024 }).unwrap();
 
@@ -4883,7 +4884,8 @@ mod tests {
             Duration::from_secs(60),
             || 64 << 30,
         )
-        .unwrap();
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
         let make_lane = |queued_at: Instant| {
             let (events_tx, events_rx) = mpsc::channel(4);
             let (terminal_tx, terminal_rx) = oneshot::channel();
@@ -5197,7 +5199,8 @@ mod tests {
                 Duration::from_secs(1),
                 move || cap,
             )
-            .unwrap();
+            .unwrap()
+            .with_memory_pressure_sampler(|| 0);
             let lease = coord.reserve_text(paged_mem).unwrap();
             let restart_calls = Arc::new(AtomicUsize::new(0));
             let snapshot_misses = Arc::new(AtomicUsize::new(0));
@@ -5411,7 +5414,7 @@ mod tests {
             os_reserve_bytes: 0,
             max_active_lanes: 4,
         };
-        let coord = Coordinator::new(dual, Duration::from_secs(1), move || cap).unwrap();
+        let coord = Coordinator::new(dual, Duration::from_secs(1), move || cap).unwrap().with_memory_pressure_sampler(|| 0);
         let resume_calls = Arc::new(AtomicUsize::new(0));
         let mut batch = TextBatch::new(
             Box::new(FailClosedResumeDevice {
@@ -5706,7 +5709,8 @@ mod tests {
             config.text_options(),
             || Ok(Box::new(SingleShotDevice::default())),
         )
-        .unwrap();
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
         let app = App::new(config, None, backend, Arc::new(NoImages), device)
             .await
             .unwrap();

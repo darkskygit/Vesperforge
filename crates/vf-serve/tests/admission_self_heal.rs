@@ -632,7 +632,8 @@ async fn coordinator_virtual_clock_drives_l3_fast_fail_deterministically_without
         Arc::new(NoopLoader),
         clock,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
 
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
@@ -1247,7 +1248,8 @@ async fn phase_c_finalize_loaded_qsa_downgrade_tops_up_or_rejects_without_grant_
             registry,
             Arc::new(ReadyLoader),
         )
-        .unwrap();
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
         let backend = Arc::new(DowngradingQsaBackend {
             downgrade_next: AtomicBool::new(true),
             paged_budget,

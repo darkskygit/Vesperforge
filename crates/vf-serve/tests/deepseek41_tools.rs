@@ -747,7 +747,8 @@ async fn vf_serve_dsml_http_sse_and_ws_multiturn_tool_loop_preserves_think() {
             }))
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
 
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
@@ -1173,7 +1174,7 @@ fn wide_deepseek_startup_selects_dspark_at_its_wired_floor_and_keeps_one_cone_re
         wide.startup_preflight_memory(),
         TextOptions { stall_limit: Duration::ZERO },
         move || startup.start_device(None, None, 32),
-    ).unwrap();
+    ).unwrap().with_memory_pressure_sampler(|| 0);
     assert_eq!(wide.resident_memory().wired, weights + cone);
     assert_eq!(coordinator.resident_memory().wired, weights + cone);
 }
@@ -2023,7 +2024,8 @@ async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes()
             Ok(Box::new(spy))
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let (gate, cohorts) = gate.lock().unwrap().clone().expect("a started device");
     let open_lanes = || cohorts.lock().unwrap().len();
 
@@ -2134,7 +2136,8 @@ async fn native_long_prefill_step_stops_for_a_short_request_and_a_cancelled_clie
             Ok(Box::new(spy))
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let (stops, steps) = shared.lock().unwrap().clone().expect("a started device");
     let dir = tempfile::tempdir().unwrap();
     let config = Config { database: dir.path().join("serve.db"), websocket: true, ..Config::default() };

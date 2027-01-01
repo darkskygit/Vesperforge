@@ -1288,7 +1288,8 @@ async fn scenario_6_disk_region_refresh_control_plane_ws_switch_and_handoff() {
         registry,
         loader,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let text_backend = Arc::new(MultiTextBackend {
         models: vec![
             Model {
@@ -1733,7 +1734,8 @@ async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
         reg,
         loader,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let config = Config {
         database: dir.path().join("grow.sqlite"),
         ..Config::default()
@@ -1908,7 +1910,8 @@ async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
         reg,
         multi.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         database: dir.path().join("native-cold.sqlite"),
@@ -2175,7 +2178,8 @@ async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
         reg,
         Arc::new(RetiringEvictLoader),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         database: dir.path().join("retire.sqlite"),
@@ -2317,7 +2321,8 @@ async fn resident_decode_runs_between_cold_load_steps() {
         registry,
         loader.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     device.control_load("model-a".into()).await.unwrap();
     let probe = probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     *loader.warm_probe.lock().unwrap() = Some(probe.clone());
@@ -2473,7 +2478,8 @@ kind = "text""#,
             hold_next_model_a: Arc::new(Mutex::new(None)),
         }),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let text = Arc::new(MultiTextBackend {
         models: vec![Model {
             id: "model-a".into(),
@@ -2880,7 +2886,8 @@ async fn queued_request_cancellation_and_single_model_l1_evict_once() {
         },
         move || Ok(Box::new(mock_s)),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let single_app = App::new(
         Config {
             database: dir_s.path().join("single.sqlite"),
@@ -2940,7 +2947,8 @@ async fn queued_request_cancellation_and_single_model_l1_evict_once() {
         reg,
         loader,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let (text_backend, release) = HoldTextGrant::new(MultiTextBackend {
         models: vec![
             Model {
@@ -3092,7 +3100,8 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
         reg,
         loader,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let text_backend = Arc::new(MultiTextBackend {
         models: vec![Model {
             id: "model-a".into(),
@@ -3302,7 +3311,7 @@ async fn readiness_waits_for_preloads_and_rejects_permanent_model_failure() {
             TextOptions { stall_limit: Duration::from_secs(5) },
             registry,
             Arc::new(ProbeLoader { release: release.clone(), fail }),
-        ).unwrap();
+        ).unwrap().with_memory_pressure_sampler(|| 0);
         let dir = tempfile::tempdir().unwrap();
         let config = Config { database: dir.path().join("probe.db"), ..Config::default() };
         let app = App::new(config, None, Arc::new(vf_serve::native::NoText), Arc::new(NoImages), device)
@@ -3380,7 +3389,8 @@ async fn models_api_exposes_load_progress_pct_while_loading_and_omits_when_loade
         registry,
         Arc::new(ProgressLoader { release: release.clone() }),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let dir = tempfile::tempdir().unwrap();
     let config = Config { database: dir.path().join("progress.db"), ..Config::default() };
     let app = App::new(config, None, Arc::new(vf_serve::native::NoText), Arc::new(NoImages), device)
@@ -3479,7 +3489,8 @@ async fn queue_time_counts_the_wait_for_a_lane_grant() {
             hold_next_model_a: Arc::new(Mutex::new(None)),
         }),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let temp = tempfile::tempdir().unwrap();
     let config = Config { database: temp.path().join("serve.sqlite"), ..Default::default() };
     let (text, release) = HoldTextGrant::new(MultiTextBackend {
@@ -3622,7 +3633,8 @@ async fn cold_reload_refreshes_generation_defaults_from_disk() {
         reg,
         multi.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         database: dir.path().join("native-gen-defaults.sqlite"),
@@ -3822,7 +3834,8 @@ async fn sampling_revision_race_between_resolve_and_prepare_reprepares() {
         reg,
         multi.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         database: dir.path().join("native-race-gen-defaults.sqlite"),

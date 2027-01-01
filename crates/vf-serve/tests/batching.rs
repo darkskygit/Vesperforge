@@ -314,7 +314,8 @@ impl Harness {
             options,
             move || Ok(Box::new(mock)),
         )
-        .unwrap();
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
         let cache = Arc::new(SessionCache::open(&dir.path().join("context")).unwrap());
         let backend = Arc::new(Backend { cache: cache.clone(), _dir: dir });
         let config = Config { database: backend._dir.path().join("test.db"), max_preparations: 16, ..config };
@@ -858,7 +859,8 @@ fn startup_rejects_before_loading_when_minimum_resident_exceeds_headroom() {
         TextOptions { stall_limit: Duration::from_secs(30) },
         move || Ok(Box::new(mock)),
     )
-    .expect("streaming lower bound fits within OS headroom");
+    .expect("streaming lower bound fits within OS headroom")
+    .with_memory_pressure_sampler(|| 0);
     drop(device);
 }
 

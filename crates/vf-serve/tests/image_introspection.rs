@@ -193,7 +193,8 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
         registry.clone(),
         images.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let app = App::with_context_and_registry(
         config,
         None,
@@ -599,7 +600,7 @@ async fn open_test_app(db: &Path, images: Arc<dyn ImageEngineBackend>) -> Arc<Ap
         max_preparations: 2,
         ..Config::default()
     };
-    let device = Coordinator::new(budget(), Duration::from_millis(25), || 128 * GIB).unwrap();
+    let device = Coordinator::new(budget(), Duration::from_millis(25), || 128 * GIB).unwrap().with_memory_pressure_sampler(|| 0);
     App::new(config, None, Arc::new(NoText), images, device)
         .await
         .unwrap()

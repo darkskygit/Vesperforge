@@ -900,7 +900,8 @@ async fn scenario_1_cross_modal_llm_moss_l1_l2_mutual_eviction() {
         registry,
         loader,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
 
     let text_backend = Arc::new(MockTextBackend {
         models: vec![Model {
@@ -1250,7 +1251,8 @@ async fn scenario_2_resident_dit_vs_staged_streaming_auto_selection() {
         reg,
         loader,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let image_backend = Arc::new(MockImageBackend {
         moss_id: "moss-image".into(),
         moss_lane_memory: moss_auto.image_lane_memory(ResidencyMode::StagedStreaming),
@@ -1393,7 +1395,8 @@ async fn scenario_3_native_upscaler_lifecycle_and_zero_residual_barrier() {
         registry,
         native_images.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let app = App::with_context_and_registry(
         config,
         None,
@@ -1557,7 +1560,8 @@ async fn scenario_4_concurrent_gen_to_upscale_handoff_no_deadlock() {
         registry,
         loader,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
 
     let fail_upscale = Arc::new(AtomicBool::new(false));
     let peak_handoff_observed = Arc::new(AtomicUsize::new(0));
@@ -2052,7 +2056,8 @@ async fn scenario_6_image_l1_zero_fallback_and_oversized_staged_load_rejects() {
         reg_big,
         loader,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let app = App::with_context_and_registry(
         Config {
             database: dir.path().join("big.sqlite"),
@@ -2341,7 +2346,8 @@ async fn scenario_7_async_image_jobs_sync_rejection_and_handoff_bounds() {
         registry,
         loader,
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let app = App::with_context_and_registry(
         Config {
             database: dir.path().join("sync_reject.sqlite"),
@@ -2594,7 +2600,8 @@ async fn scenario_8_single_model_resident_accounting_and_spec_sync() {
         },
         || Ok(Box::new(Mock::new().0)),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     assert_eq!(device.resident_memory().wired, GIB);
 
     let app = App::with_context(
@@ -2908,7 +2915,7 @@ async fn image_phase_a_rejects_unsupported_requests_without_loading_models() {
         TextOptions { stall_limit: Duration::from_secs(5) },
         registry.clone(),
         images.clone(),
-    ).unwrap();
+    ).unwrap().with_memory_pressure_sampler(|| 0);
     let app = App::with_context_and_registry(
         config, None, Arc::new(vf_serve::native::NoText), images, device,
         Arc::new(vf_serve::backend::NoContextStore), Some(Arc::new(registry)),

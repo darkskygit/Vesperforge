@@ -278,7 +278,8 @@ async fn native_context_store_and_native_images_end_to_end_over_loopback() {
             TextOptions { stall_limit: Duration::from_secs(30) },
             || Ok(Box::new(support::Mock::new().0)),
         )
-        .unwrap();
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
     let config = Config {
         database: dir.path().join("serve.db"),
         websocket: true,
@@ -577,7 +578,8 @@ async fn text_server(checkpoint: &std::path::Path, database: &std::path::Path, c
         TextOptions { stall_limit: Duration::from_secs(30) },
         move || init.start_device(None, None, 4),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     let config = Config { database: database.to_path_buf(), websocket: true, ..Config::default() };
     let store = vf_serve::native::open_context_store(context, true, 0).unwrap();
     let app = App::with_context(config, Some("native-e2e-token"), text, Arc::new(vf_serve::native::NoImages),

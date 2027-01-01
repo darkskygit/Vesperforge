@@ -775,7 +775,8 @@ async fn spawn_spill_server(
         loader,
         Arc::new(move || clock_read.load(Ordering::Acquire)),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     coordinator.set_suspend_min_tokens((SNAPSHOT_BLOCK * 2) as u64);
 
     let backend = Arc::new(SpillBackend {
@@ -1444,7 +1445,8 @@ async fn single_model_multi_victim_spill_and_anti_starvation() {
         },
         move || Ok(Box::new(device)),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     coordinator.set_suspend_min_tokens((SNAPSHOT_BLOCK * 2) as u64);
 
     let backend = Arc::new(SpillBackend {
@@ -1620,7 +1622,8 @@ async fn cross_model_spill_frees_memory_for_cold_model_and_resumes_bit_exact() {
         loader,
         Arc::new(move || clock_read.load(Ordering::Acquire)),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     coordinator.set_suspend_min_tokens((SNAPSHOT_BLOCK * 2) as u64);
 
     let mut model_lane_bytes = BTreeMap::new();
@@ -1774,7 +1777,8 @@ async fn multi_model_concurrent_manual_unload_drain_has_no_deadlock() {
         loader,
         Arc::new(move || clock_read.load(Ordering::Acquire)),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     coordinator.set_suspend_min_tokens((SNAPSHOT_BLOCK * 2) as u64);
 
     let backend = Arc::new(SpillBackend {
@@ -1930,7 +1934,8 @@ async fn dual_drain_three_models_evicts_idle_resident_b_and_drains_a_c() {
         loader,
         Arc::new(move || clock_read.load(Ordering::Acquire)),
     )
-    .unwrap();
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
     coordinator.set_suspend_min_tokens((SNAPSHOT_BLOCK * 2) as u64);
 
     let mut model_lane_bytes = BTreeMap::new();

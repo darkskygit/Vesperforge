@@ -1363,7 +1363,7 @@ mod tests {
                 Duration::from_secs(1), || CAP * 2,
                 TextOptions { stall_limit: Duration::from_secs(1) },
                 registry.clone(), images.clone(),
-            ).unwrap();
+            ).unwrap().with_memory_pressure_sampler(|| 0);
             let app = App::with_context_and_registry(
                 config, None, Arc::new(IdleText), images, device, Arc::new(NoContextStore), Some(Arc::new(registry)),
             ).await.unwrap();

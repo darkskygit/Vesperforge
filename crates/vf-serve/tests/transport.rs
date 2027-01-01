@@ -48,6 +48,7 @@ struct StepState {
 struct StepGate {
     state: Mutex<StepState>,
     changed: Condvar,
+    arrived: tokio::sync::Notify,
 }
 
 impl StepGate {
@@ -55,6 +56,7 @@ impl StepGate {
         let mut state = self.state.lock().unwrap();
         state.arrivals += 1;
         self.changed.notify_all();
+        self.arrived.notify_waiters();
         while !state.open && state.permits == 0 {
             state = self.changed.wait(state).unwrap();
         }
@@ -65,6 +67,20 @@ impl StepGate {
 
     fn arrivals(&self) -> usize {
         self.state.lock().unwrap().arrivals
+    }
+
+    async fn wait_arrivals(&self, target: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.arrived.notified();
+                if self.arrivals() >= target {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("step gate arrival timed out");
     }
 
     fn step(&self) {
@@ -568,7 +584,8 @@ impl Harness {
             TextOptions { stall_limit: Duration::from_secs(30) },
             || Ok(Box::new(device)),
         )
-        .unwrap();
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
         let backend = Arc::new(Backend(mock.clone()));
         let app = App::with_context(
             config,
@@ -930,6 +947,39 @@ async fn ws_send(ws: &mut Socket, value: Value) {
         .unwrap();
 }
 
+async fn ws_sync_after_send(ws: &mut Socket) {
+    let payload = b"sync".to_vec();
+    ws.send(Message::Ping(payload.clone().into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await.expect("socket closed").unwrap() {
+                Message::Pong(pong) if pong.as_ref() == payload.as_slice() => return,
+                Message::Text(text) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    assert!(
+                        !matches!(
+                            frame["type"].as_str(),
+                            Some(
+                                "response.completed"
+                                    | "response.incomplete"
+                                    | "response.failed"
+                                    | "error"
+                            )
+                        ),
+                        "unexpected terminal frame while syncing WebSocket: {frame}"
+                    );
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected WebSocket frame while syncing: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn ws_next(ws: &mut Socket) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -995,12 +1045,18 @@ async fn websocket_is_idle_free_and_supports_private_prewarm_and_rollback() {
         }
     }
     for kind in ["response.interrupt", "response.cancel"] {
+        if kind == "response.interrupt" {
+            h.mock.slow_text.wait_arrivals(1).await;
+        }
         ws_send(
             &mut ws,
             json!({"type":kind,"response_id":id,"mode":"discard_partial_items"}),
         )
         .await;
-        h.mock.slow_text.release();
+        if kind == "response.interrupt" {
+            ws_sync_after_send(&mut ws).await;
+            h.mock.slow_text.release();
+        }
         loop {
             let frame = ws_next(&mut ws).await;
             if frame["type"] == "response.interrupt.accepted" {
@@ -1239,11 +1295,13 @@ async fn websocket_queue_is_bounded_and_drains_fifo() {
         }
     }
     assert_eq!(h.app.device.active_lanes(), 1);
+    h.mock.slow_text.wait_arrivals(1).await;
     ws_send(
         &mut socket,
         json!({"type":"response.cancel","response_id":id}),
     )
     .await;
+    ws_sync_after_send(&mut socket).await;
     h.mock.slow_text.release();
     assert_eq!(
         ws_terminal(&mut socket).await["type"],

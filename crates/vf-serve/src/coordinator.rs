@@ -234,6 +234,7 @@ struct Reserved {
 struct Shared {
     budget: DualGateBudget,
     available: Box<dyn Fn() -> u64 + Send + Sync>,
+    memory_pressure: RwLock<MemoryPressureFn>,
     process_memory: fn() -> Option<[u64; 2]>,
     reserved: Mutex<Reserved>,
     retired_leases: AtomicUsize,
@@ -314,6 +315,11 @@ impl Shared {
         }
         reserved.lanes += lanes;
         Ok(())
+    }
+
+    fn sample_memory_pressure(&self) -> u64 {
+        let sampler = self.memory_pressure.read().unwrap().clone();
+        sampler()
     }
 
     fn has_suspended_lanes(&self) -> bool {
@@ -857,6 +863,9 @@ pub struct TextOptions {
 /// Virtual or real monotonic millisecond clock injected into `Coordinator`.
 pub type MonotonicMsFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// Memory pressure level sampler injected into `Coordinator`.
+pub type MemoryPressureFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 pub struct Coordinator {
     preload_models: Vec<String>,
     shared: Arc<Shared>,
@@ -959,6 +968,7 @@ impl Coordinator {
         let shared = Arc::new(Shared {
             budget,
             available: Box::new(move || available()),
+            memory_pressure: RwLock::new(Arc::new(sample_memory_pressure_level)),
             process_memory: vesperforge::bench_memory::live_process_memory,
             reserved: Mutex::new(Reserved::default()),
             retired_leases: AtomicUsize::new(0),
@@ -1019,6 +1029,7 @@ impl Coordinator {
         let shared = Arc::new(Shared {
             budget,
             available: Box::new(available),
+            memory_pressure: RwLock::new(Arc::new(sample_memory_pressure_level)),
             process_memory: vesperforge::bench_memory::live_process_memory,
             reserved: Mutex::new(Reserved {
                 resident,
@@ -1131,6 +1142,23 @@ impl Coordinator {
 
     pub fn is_multi_model(&self) -> bool {
         self.shared.multi_model
+    }
+
+    /// Replace the host memory pressure sampler used by admission ticks.
+    pub fn with_memory_pressure_sampler(
+        self,
+        sampler: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        self.set_memory_pressure_sampler(sampler);
+        self
+    }
+
+    /// Update the host memory pressure sampler used by admission ticks.
+    pub fn set_memory_pressure_sampler(
+        &self,
+        sampler: impl Fn() -> u64 + Send + Sync + 'static,
+    ) {
+        *self.shared.memory_pressure.write().unwrap() = Arc::new(sampler);
     }
 
     pub fn model_snapshots(&self) -> Vec<ModelSnapshot> {
@@ -2795,7 +2823,7 @@ fn run_multi(
             let (el, ew, ep) = shared.external_usage();
             engine.set_external_usage(el, ew, ep);
             let now_ms = (clock)();
-            let actions = engine.tick(now_ms, (shared.available)(), sample_memory_pressure_level());
+            let actions = engine.tick(now_ms, (shared.available)(), shared.sample_memory_pressure());
             if !actions.is_empty() {
                 process_actions(actions, &mut engine, &mut state);
             }
@@ -3291,7 +3319,7 @@ fn run_multi(
                     engine.set_external_usage(el, ew, ep);
                     let now_ms = (clock)();
                     let actions =
-                        engine.tick(now_ms, (shared.available)(), sample_memory_pressure_level());
+                        engine.tick(now_ms, (shared.available)(), shared.sample_memory_pressure());
                     if !actions.is_empty() {
                         process_actions(actions, &mut engine, &mut state);
                     }
@@ -3553,7 +3581,8 @@ mod tests {
                     })),
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .with_memory_pressure_sampler(|| 0);
 
             let cancel = CancellationToken::new();
             // Keep the admission waiter unpolled until the device observes cancellation itself.
@@ -3634,7 +3663,8 @@ mod tests {
             ModelRegistry::from_config(&config).unwrap(),
             Arc::new(Mutex::new(Some(WaitingLoad { polls, aborted: Some(aborted) }))),
         )
-        .unwrap();
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
         let enqueue = |cancel| device.enqueue_model("text".into(), Memory::default(), 20, None, cancel);
         let wait = Duration::from_secs(5);
         let first = tokio::time::timeout(wait, enqueue(CancellationToken::new())).await.unwrap().unwrap();
@@ -3724,7 +3754,7 @@ mod tests {
             Duration::from_secs(1), move || capacity * 2,
             TextOptions { stall_limit: Duration::from_secs(1) },
             registry, Arc::new(RecordingLoader(drops.clone())),
-        ).unwrap();
+        ).unwrap().with_memory_pressure_sampler(|| 0);
         let admit = || device.admit_model("moss".into(), Memory::default(), 1, None, CancellationToken::new());
         drop(admit().await.unwrap());
         let initial = &device.model_snapshots()[0];
@@ -3816,7 +3846,7 @@ mod tests {
                 move || capacity * 2,
                 TextOptions { stall_limit: Duration::from_secs(1) },
                 registry, loader.clone(),
-            ).unwrap();
+            ).unwrap().with_memory_pressure_sampler(|| 0);
             resize(&weights, 65 << 20);
             let admitted = device.admit_model("up".into(), stale, 1, None, CancellationToken::new()).await;
             assert_eq!(loader.refreshes.load(Ordering::Relaxed), 2);
@@ -3842,6 +3872,7 @@ mod tests {
                 max_active_lanes: 2,
             },
             available: Box::new(|| 60),
+            memory_pressure: RwLock::new(Arc::new(|| 0)),
             process_memory: || Some([200, 200]),
             reserved: Mutex::new(Reserved {
                 wired: 200,
@@ -3926,6 +3957,7 @@ mod tests {
                 max_active_lanes: 4,
             },
             available: Box::new(|| 100),
+            memory_pressure: RwLock::new(Arc::new(|| 0)),
             process_memory: || Some([180, 160]),
             reserved: Mutex::new(Reserved {
                 wired: 140,
@@ -4271,7 +4303,8 @@ mod tests {
             },
             move || Ok(Box::new(device)),
         )
-        .unwrap();
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
 
         assert_eq!(arbiter.active_slot_count(), 1);
         drop(coord);
@@ -4291,7 +4324,7 @@ mod tests {
             os_reserve_bytes: 8 * GIB,
             max_active_lanes: 4,
         };
-        let coord = Coordinator::new(budget, Duration::from_millis(5), || 0).unwrap();
+        let coord = Coordinator::new(budget, Duration::from_millis(5), || 0).unwrap().with_memory_pressure_sampler(|| 0);
         let err = coord
             .lease(Memory { wired: 1, peak: 1 })
             .err()
@@ -4421,7 +4454,8 @@ mod tests {
                 registry,
                 loader,
             )
-            .unwrap();
+            .unwrap()
+            .with_memory_pressure_sampler(|| 0);
             // Ensure the release sender drops before `device` so Coordinator::drop
             // cannot deadlock if an assertion panics while the loader is parked.
             let second_release_tx = second_release_tx;
@@ -4458,5 +4492,141 @@ mod tests {
             second_release_tx.send(()).unwrap();
             let _second_lease = second_pending.wait().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn injected_memory_pressure_sampler_drives_admission_ticks() {
+        use std::sync::atomic::AtomicU64;
+
+        struct ImmediateImageLoader;
+
+        impl ModelLoader for ImmediateImageLoader {
+            fn start_load(&self, _: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+                Ok(Box::new(ImmediateImageLoader))
+            }
+        }
+
+        struct ReadyImageStub;
+        impl ImageDevice for ReadyImageStub {
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        impl ShardLoader for ImmediateImageLoader {
+            fn advance(&mut self) -> Result<LoadStep> {
+                Ok(LoadStep::ReadyImage {
+                    device: Box::new(ReadyImageStub),
+                    resident_wired: 32 << 20,
+                    resident_peak: 32 << 20,
+                })
+            }
+        }
+
+        struct OneShotWork {
+            done: Option<oneshot::Sender<()>>,
+        }
+
+        impl Work for OneShotWork {
+            fn class(&self) -> WorkClass {
+                WorkClass::ModelLoadShard
+            }
+            fn runnable(&self) -> bool {
+                true
+            }
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn advance(&mut self) -> bool {
+                if let Some(done) = self.done.take() {
+                    let _ = done.send(());
+                }
+                true
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let weights = directory.path().join("first.safetensors");
+        std::fs::File::create(&weights).unwrap().set_len(128 << 20).unwrap();
+        let config = crate::config::Config::parse_toml(&format!(
+            "[models.first]\nkind = \"moss-image\"\nresidency_mode = \"resident_dit\"\npath = {:?}\ntransformer = {weights:?}",
+            directory.path(),
+        ))
+        .unwrap();
+        let registry = ModelRegistry::from_config(&config).unwrap();
+        let peak = registry.get("first").unwrap().load_peak_bytes;
+        let capacity = peak * 2;
+        let pressure = Arc::new(AtomicU64::new(0));
+        let samples = Arc::new(AtomicUsize::new(0));
+        let sampler_pressure = pressure.clone();
+        let sampler_calls = samples.clone();
+
+        let device = Coordinator::with_multi_model(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: capacity,
+                    policy_cap_bytes: capacity,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 2,
+                },
+                max_queued: 4,
+                max_queue_bytes: 1024,
+                max_stall_ms: 1000,
+                native_working_set_bytes: None,
+            },
+            Duration::from_secs(1),
+            move || capacity * 2,
+            TextOptions {
+                stall_limit: Duration::from_secs(1),
+            },
+            registry,
+            Arc::new(ImmediateImageLoader),
+        )
+        .unwrap()
+        .with_memory_pressure_sampler(move || {
+            sampler_calls.fetch_add(1, Ordering::Relaxed);
+            sampler_pressure.load(Ordering::Acquire)
+        });
+
+        async fn run_one_tick(device: &Coordinator) {
+            let lease = device
+                .enqueue_model("first".into(), Memory::default(), 1, None, CancellationToken::new())
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            let (done_tx, done_rx) = oneshot::channel();
+            device
+                .submit_with_lease(lease, move || Box::new(OneShotWork { done: Some(done_tx) }))
+                .unwrap();
+            done_rx.await.unwrap();
+            device.device_barrier().await;
+        }
+
+        // Zero injected pressure keeps the resident model loaded.
+        run_one_tick(&device).await;
+        let after_zero = samples.load(Ordering::Relaxed);
+        assert!(after_zero >= 1);
+        let snap = device.model_snapshots().into_iter().find(|s| s.id == "first").unwrap();
+        assert_eq!(snap.state, "loaded");
+        assert_eq!(snap.load_count, 1);
+
+        // Warning level 2 runs through the injected sampler without evicting the model.
+        pressure.store(2, Ordering::Release);
+        run_one_tick(&device).await;
+        let after_warn = samples.load(Ordering::Relaxed);
+        assert!(after_warn > after_zero);
+        let snap = device.model_snapshots().into_iter().find(|s| s.id == "first").unwrap();
+        assert_eq!(snap.state, "loaded");
+
+        // Critical level 4 triggers passive eviction of the idle resident model.
+        pressure.store(4, Ordering::Release);
+        run_one_tick(&device).await;
+        let after_crit = samples.load(Ordering::Relaxed);
+        assert!(after_crit > after_warn);
+        let snap = device.model_snapshots().into_iter().find(|s| s.id == "first").unwrap();
+        assert_eq!(snap.state, "cold");
+        assert_eq!(snap.resident_wired_bytes, 0);
     }
 }
