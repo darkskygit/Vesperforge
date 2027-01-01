@@ -4304,7 +4304,7 @@ inline std::array<Array, 3> ernie55_project_mla_qkv_ik(const Array& x,
     const int kv_w = cfg.mla_kv_lora_rank + cfg.mla_qk_rope_head_dim;
     if (w.packed_qkv.out_dim == q_w + ik_w + kv_w) {
         const int rows = x.shape(0);
-        if ((rows == 16 || rows == 64 || rows == 4096) &&
+        if ((rows == 16 || rows == 64 || rows == 2048 || rows == 4096) &&
             w.packed_qkv.in_dim == 4096 && q_w == 1024 && ik_w == 128 && kv_w == 576 &&
             ernie55_packed_attn_proj_enabled() &&
             ernie55_use_fp8_packed_prefill(x, w.packed_qkv, exact_lanes)) {
@@ -4347,7 +4347,7 @@ inline std::pair<Array, std::optional<Array>> ernie55_project_mla_qb_idx(
                 std::nullopt};
     }
     const int rows = qr.shape(0);
-    if ((rows == 512 || rows == 2048) && w.packed_q_b_idx.in_dim == 1024 &&
+    if ((rows == 512 || rows == 2048 || rows == 4096) && w.packed_q_b_idx.in_dim == 1024 &&
         q_b_width == 16384 && w.packed_q_b_idx.out_dim == 24576 &&
         ernie55_packed_attn_proj_enabled() &&
         ernie55_use_fp8_packed_prefill(qr, w.packed_q_b_idx, exact_lanes)) {

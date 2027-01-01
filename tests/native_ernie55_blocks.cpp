@@ -3441,7 +3441,7 @@ void test_stacked_o_dequant_and_prefill_readout_pruning() {
 
         // Prewarm numel>=8 zero counter leak + W=4 heterogeneous cohort readout pruning.
         const uint64_t d_before_load = ernie55_stacked_o_dequant_dispatches();
-        Ernie55Model model = make_tiny_ernie55_model_for_readout_test(2500);
+        Ernie55Model model = make_tiny_ernie55_model_for_readout_test(5000);
         check(ernie55_stacked_o_dequant_dispatches() == d_before_load,
               "finish_weights prewarm must not leak stacked_o_dequant dispatch counter");
 
@@ -3450,10 +3450,10 @@ void test_stacked_o_dequant_and_prefill_readout_pruning() {
             for (int i = 0; i < len; ++i) toks[static_cast<size_t>(i)] = (seed + i * 7) % 96;
             return toks;
         };
-        const std::vector<int32_t> t0 = make_tokens(512, 3);
-        const std::vector<int32_t> t1 = make_tokens(1536, 11);
-        const std::vector<int32_t> t2 = make_tokens(1024, 23);
-        const std::vector<int32_t> t3 = make_tokens(2048, 37);
+        const std::vector<int32_t> t0 = make_tokens(1536, 3);
+        const std::vector<int32_t> t1 = make_tokens(3072, 11);
+        const std::vector<int32_t> t2 = make_tokens(2048, 23);
+        const std::vector<int32_t> t3 = make_tokens(4096, 37);
 
         for (bool exact_prefill : {false, true}) {
             Ernie55Session s0_off(model), s1_off(model), s2_off(model), s3_off(model);
@@ -3494,11 +3494,11 @@ void test_stacked_o_dequant_and_prefill_readout_pruning() {
             }
             check(memcmp_equal(logits_on, logits_off),
                   "W=4 heterogeneous prefill readout pruning must be 0-ULP bit-identical");
-            check(s0_on.position() == 512 && s1_on.position() == 1536 &&
-                  s2_on.position() == 1024 && s3_on.position() == 2048,
+            check(s0_on.position() == 1536 && s1_on.position() == 3072 &&
+                  s2_on.position() == 2048 && s3_on.position() == 4096,
                   "W=4 heterogeneous prefill must advance all session positions");
-            check(lm_off == 8u && lm_on == 4u && pruned_rows == 16u,
-                  "W=4 heterogeneous prefill must skip lm_head on all 4 intermediate chunks and prune 16 rows");
+            check(lm_off == 4u && lm_on == 3u && pruned_rows == 7u,
+                  "W=4 heterogeneous prefill must skip lm_head on intermediate chunk and prune 7 rows");
         }
 
         // All want_readout=false must skip lm_head on every chunk (0 dispatches).

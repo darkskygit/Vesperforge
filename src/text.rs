@@ -481,6 +481,14 @@ fn bailing_prefill_chunk(host_memory: Option<u64>) -> usize {
     }
 }
 
+fn ernie55_cohort_rows(host_memory: Option<u64>) -> usize {
+    if host_memory.unwrap_or(0) >= LARGE_FLASH_HOST_MEMORY {
+        4096
+    } else {
+        2048
+    }
+}
+
 /// Larger hosts use wider prefill chunks.
 const LARGE_FLASH_HOST_MEMORY: u64 = 128 << 30;
 const WIDE_FLASH_NEXT_PREFILL_HOST_MEMORY: u64 = 192 << 30;
@@ -1866,7 +1874,7 @@ impl TextModel {
                 (1, 4096.max(chunk.saturating_mul(sessions.len())), chunk)
             }
             ModelKind::Inkling2 => (1, 4096, inkling2_prefill_chunk()),
-            ModelKind::Ernie55 => (1, 1024, 1024),
+            ModelKind::Ernie55 => (1, ernie55_cohort_rows(host_memory_bytes()), 1024),
             ModelKind::Bailing => {
                 // Offline cohorts take the host's prefill chunk: 4096 at 128 GiB and above, 1024 below.
                 let seg = if sessions.len() > 1 && order == CohortOrder::Fair {
@@ -12887,7 +12895,8 @@ mod tests {
             (ModelKind::Qwen4Moe35B, 1, 4096, 4096, true),
             (ModelKind::FlashNext, 2, 2048, 1024, true),
             (ModelKind::Qwen27, 1, 1024, 1024, false),
-            (ModelKind::Ernie55, 1, 1024, 1024, false),
+            (ModelKind::Ernie55, 1, 4096, 1024, false),
+            (ModelKind::Ernie55, 1, 2048, 1024, false),
             (ModelKind::Glm53, 4, 4096, 1024, false),
             (ModelKind::Bailing, 1, 4096, 2048, false),
             (ModelKind::Inkling2, 1, 4096, 2048, false),
@@ -12917,6 +12926,12 @@ mod tests {
                 if kind == ModelKind::DeepSeek41 {
                     assert_eq!(offline, lengths.into_iter().enumerate()
                         .map(|(lane, len)| (lane, 0..len.min(segment))).collect::<Vec<_>>());
+                } else if rounds == 1 && rows > (4 - short_count) * segment && short_count == 1 && lengths[0] == segment {
+                    assert_eq!(
+                        offline,
+                        [(0, 0..segment), (1, 0..segment), (2, 0..segment), (3, 0..segment)],
+                        "{kind:?}",
+                    );
                 } else {
                     assert!(offline.iter().all(|(lane, _)| *lane >= short_count), "{kind:?}: {offline:?}");
                 }
@@ -19149,6 +19164,34 @@ mod tests {
         assert_eq!(inkling2_prefill_chunk_from_env(Some(OsStr::new("2048"))), 2048);
         assert_eq!(inkling2_prefill_chunk_from_env(Some(OsStr::new("512"))), 2048);
         assert_eq!(prefill_schedule_for_cores(ModelKind::Ernie55, 80), PrefillChunks::Full(1024));
+        assert_eq!(ernie55_cohort_rows(None), 2048);
+        assert_eq!(ernie55_cohort_rows(Some(64 << 30)), 2048);
+        assert_eq!(ernie55_cohort_rows(Some(128 << 30)), 4096);
+        assert_eq!(ernie55_cohort_rows(Some(256 << 30)), 4096);
+
+        let equal_16k = [16 * 1024; 4].map(|len| pending_prompt(len, 1024));
+        let pending_16k = equal_16k.each_ref();
+        assert_eq!(
+            longest_remaining_layout(&pending_16k, 1, 4096, 1024, false),
+            [(0, 0..1024), (1, 0..1024), (2, 0..1024), (3, 0..1024)],
+        );
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Ernie55, &pending_16k, 1, 4096, 1024, false),
+            [(0, 0..1024), (1, 0..1024), (2, 0..1024), (3, 0..1024)],
+        );
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Ernie55, &pending_16k, 1, 2048, 1024, false),
+            [(0, 0..1024), (1, 0..1024)],
+        );
+        let ragged_tails = [900, 700, 500, 300].map(|len| pending_prompt(len, 1024));
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Ernie55, &ragged_tails.each_ref(), 1, 4096, 1024, false),
+            [(0, 0..900), (1, 0..700), (2, 0..500), (3, 0..300)],
+        );
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Ernie55, &ragged_tails.each_ref(), 1, 2048, 1024, false),
+            [(0, 0..900), (1, 0..700), (3, 0..300)],
+        );
 
         let weights = [0x42_u8; 32];
         let layout_1024 = TextLayout {

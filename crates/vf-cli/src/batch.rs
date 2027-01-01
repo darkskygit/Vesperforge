@@ -3431,7 +3431,7 @@ fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool, glm_mtp: bool) 
             prefill_tokens: GLM53_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
-        DeepSeek41 | Bailing | Inkling2 | Ernie55 => Some(SiblingConverge {
+        DeepSeek41 | Bailing | Inkling2 | Ernie55 | NemoChonk => Some(SiblingConverge {
             prefill_tokens: DEEPSEEK41_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
@@ -3581,6 +3581,9 @@ fn decode_budget_drains_short_tails_and_respects_slice_max() {
     assert_eq!(sibling_converge(precision::ModelKind::DeepSeek41, true, false), Some(dsv41));
     assert_eq!(sibling_converge(precision::ModelKind::Bailing, false, false), Some(dsv41));
     assert_eq!(sibling_converge(precision::ModelKind::Bailing, true, true), Some(dsv41));
+    assert_eq!(sibling_converge(precision::ModelKind::Ernie55, false, false), Some(dsv41));
+    assert_eq!(sibling_converge(precision::ModelKind::NemoChonk, false, false), Some(dsv41));
+    assert_eq!(sibling_converge(precision::ModelKind::NemoChonk, true, true), Some(dsv41));
     assert_eq!(sibling_converge_decode_budget(Some(2_158), [127], 256, dsv41), Some(0));
     assert_eq!(sibling_converge_decode_budget(Some(4_096), [127], 256, dsv41), Some(0));
     assert_eq!(sibling_converge_decode_budget(Some(12_000), [127], 256, dsv41), Some(127));

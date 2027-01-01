@@ -839,7 +839,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
                 }
             }
         }
-        const size_t stage_layers = rows >= 64 ? 6 : 8;
+        const size_t stage_layers = rows >= 2048 ? 2 : (rows >= 64 ? 6 : 8);
         if ((l + 1) % stage_layers == 0 && has_next_layer) {
             std::vector<Array> stage;
             stage.push_back(x);
@@ -970,59 +970,72 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
     if (exact_prefill) {
         tf32.emplace(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     }
-    constexpr size_t chunk_rows = 1024;
-    const size_t per_lane = chunk_rows / lanes.size();
+    const size_t top_k = static_cast<size_t>(std::max(1, model.config.num_experts_per_tok));
+    const size_t max_route_rows = 65535u / top_k;
+    const size_t chunk_rows =
+        std::min<size_t>(4096u, std::max<size_t>(lanes.size(), max_route_rows));
+    const size_t per_lane = std::min<size_t>(1024u, std::max<size_t>(1u, chunk_rows / lanes.size()));
     const bool prune_readout = !full_logits && ernie55_prune_prefill_readout_enabled();
     const bool inc_roots = ernie55_incremental_roots_enabled();
+    std::vector<Ernie55Mark> marks;
+    marks.reserve(lanes.size());
+    for (const auto& lane : lanes) marks.push_back(lane.session->capture_mark());
     std::vector<std::vector<Array>> outputs(lanes.size());
-    for (const auto& lane : lanes) lane.session->capture.reset();
-    for (size_t offset = 0;; offset += per_lane) {
-        std::vector<PrefillLane> chunk;
-        std::vector<size_t> active;
-        std::vector<size_t> remaining_after;
-        std::vector<int> chunk_start_pos;
-        bool more = false;
+    try {
+        for (const auto& lane : lanes) lane.session->capture.reset();
+        for (size_t offset = 0;; offset += per_lane) {
+            std::vector<PrefillLane> chunk;
+            std::vector<size_t> active;
+            std::vector<size_t> remaining_after;
+            std::vector<int> chunk_start_pos;
+            bool more = false;
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                const auto& lane = lanes[i];
+                if (offset >= lane.tokens.size()) continue;
+                const size_t count = std::min(per_lane, lane.tokens.size() - offset);
+                const size_t rem = lane.tokens.size() - (offset + count);
+                more |= rem > 0;
+                chunk.push_back({lane.session, lane.tokens.subspan(offset, count), lane.want_readout});
+                active.push_back(i);
+                remaining_after.push_back(rem);
+                chunk_start_pos.push_back(lane.session->position());
+            }
+            size_t tail_stage_start = 0;
+            const auto logits = run_chunk(model, chunk, full_logits, exact_prefill, draft_exact_lanes,
+                                          false, nullptr, remaining_after, prune_readout, false,
+                                          &tail_stage_start);
+            int start = 0;
+            std::vector<Array> roots;
+            for (size_t i = 0; i < chunk.size(); ++i) {
+                const int count = full_logits ? static_cast<int>(chunk[i].tokens.size()) : 1;
+                const auto lane_index = active[i];
+                const bool emit = full_logits ||
+                                  (lanes[lane_index].want_readout &&
+                                   offset + chunk[i].tokens.size() == lanes[lane_index].tokens.size());
+                if (emit) {
+                    auto scores = (start == 0 && logits.shape(0) == count)
+                        ? logits
+                        : mx::slice(logits, {start, 0}, {start + count, model.config.vocab_size});
+                    outputs[lane_index].push_back(scores);
+                    roots.push_back(scores);
+                }
+                if (!prune_readout || emit) {
+                    start += count;
+                }
+                collect_session_tail_roots(*chunk[i].session, chunk_start_pos[i], tail_stage_start,
+                                           roots, inc_roots);
+            }
+            if (!more) {
+                vf::async_eval(roots);
+                break;
+            }
+            mx::eval(roots);
+        }
+    } catch (...) {
         for (size_t i = 0; i < lanes.size(); ++i) {
-            const auto& lane = lanes[i];
-            if (offset >= lane.tokens.size()) continue;
-            const size_t count = std::min(per_lane, lane.tokens.size() - offset);
-            const size_t rem = lane.tokens.size() - (offset + count);
-            more |= rem > 0;
-            chunk.push_back({lane.session, lane.tokens.subspan(offset, count), lane.want_readout});
-            active.push_back(i);
-            remaining_after.push_back(rem);
-            chunk_start_pos.push_back(lane.session->position());
+            lanes[i].session->restore_mark(marks[i]);
         }
-        size_t tail_stage_start = 0;
-        const auto logits = run_chunk(model, chunk, full_logits, exact_prefill, draft_exact_lanes,
-                                      false, nullptr, remaining_after, prune_readout, false,
-                                      &tail_stage_start);
-        int start = 0;
-        std::vector<Array> roots;
-        for (size_t i = 0; i < chunk.size(); ++i) {
-            const int count = full_logits ? static_cast<int>(chunk[i].tokens.size()) : 1;
-            const auto lane_index = active[i];
-            const bool emit = full_logits ||
-                              (lanes[lane_index].want_readout &&
-                               offset + chunk[i].tokens.size() == lanes[lane_index].tokens.size());
-            if (emit) {
-                auto scores = (start == 0 && logits.shape(0) == count)
-                    ? logits
-                    : mx::slice(logits, {start, 0}, {start + count, model.config.vocab_size});
-                outputs[lane_index].push_back(scores);
-                roots.push_back(scores);
-            }
-            if (!prune_readout || emit) {
-                start += count;
-            }
-            collect_session_tail_roots(*chunk[i].session, chunk_start_pos[i], tail_stage_start,
-                                       roots, inc_roots);
-        }
-        if (!more) {
-            vf::async_eval(roots);
-            break;
-        }
-        mx::eval(roots);
+        throw;
     }
     const bool any_output = std::any_of(
         outputs.begin(), outputs.end(), [](const auto& lane) { return !lane.empty(); });

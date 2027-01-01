@@ -1642,6 +1642,99 @@ void test_snapshot_rejects_corrupt_records() {
     check(target.position() == 0, "abandoned import leaves target reset");
 }
 
+void test_wide_4096_cohort_prefill_parity_and_rollback() {
+    auto model = fixture(true, 4200, 8);
+
+    // 1. Exact W=4 ragged cohort (1920 rows) and equal W=4 cohort (4096 rows) match W=1 at 0 ULP.
+    for (const std::array<size_t, 4>& lens :
+         {std::array<size_t, 4>{1024, 512, 256, 128},
+          std::array<size_t, 4>{1024, 1024, 1024, 1024}}) {
+        std::vector<std::vector<int32_t>> prompts(4);
+        std::vector<Ernie55Session> cohort_sessions;
+        std::vector<Ernie55Session> single_sessions;
+        std::vector<Array> single_logits;
+        cohort_sessions.reserve(4);
+        single_sessions.reserve(4);
+        for (size_t w = 0; w < 4; ++w) {
+            prompts[w].resize(lens[w]);
+            for (size_t i = 0; i < lens[w]; ++i) {
+                prompts[w][i] = static_cast<int32_t>((17 * i + 23 * w + 5) % model.config.vocab_size);
+            }
+            cohort_sessions.emplace_back(model, false);
+            single_sessions.emplace_back(model, false);
+            single_logits.push_back(forward_prefill(
+                model, single_sessions.back(), prompts[w], vf::precision::exact, false, true, true));
+        }
+        std::array<Ernie55Mark, 4> init_marks{
+            cohort_sessions[0].capture_mark(), cohort_sessions[1].capture_mark(),
+            cohort_sessions[2].capture_mark(), cohort_sessions[3].capture_mark()};
+        std::array<PrefillLane, 4> lanes{
+            PrefillLane{&cohort_sessions[0], prompts[0], true},
+            PrefillLane{&cohort_sessions[1], prompts[1], true},
+            PrefillLane{&cohort_sessions[2], prompts[2], true},
+            PrefillLane{&cohort_sessions[3], prompts[3], true}};
+        const Array cohort_out = forward_prefill_cohort(model, lanes, vf::precision::exact, false, true);
+        const Array ref_out = mx::concatenate(single_logits, 0);
+        identical(cohort_out, ref_out, "wide 4096 cohort exact prefill matches W=1 at 0 ULP");
+        for (size_t w = 0; w < 4; ++w) {
+            assert_session_state_equal(cohort_sessions[w], single_sessions[w],
+                                       "wide 4096 cohort session state matches W=1 at 0 ULP");
+        }
+        // Roll back all four lanes to position 0 and replay once to verify lossless mark restore.
+        for (size_t w = 0; w < 4; ++w) cohort_sessions[w].restore_mark(init_marks[w]);
+        const Array replay_out = forward_prefill_cohort(model, lanes, vf::precision::exact, false, true);
+        identical(replay_out, ref_out, "wide 4096 cohort replay after rollback matches at 0 ULP");
+    }
+
+    // 2. NAX prefill on W=4 4x512 (2048 rows) and 4x1024 (4096 rows) matches exact reference.
+    auto nax_model = fixture(false, 4200, 4);
+    for (const size_t len : {size_t{512}, size_t{1024}}) {
+        std::vector<std::vector<int32_t>> prompts(4);
+        std::vector<Ernie55Session> exact_sessions;
+        std::vector<Ernie55Session> nax_sessions;
+        exact_sessions.reserve(4);
+        nax_sessions.reserve(4);
+        for (size_t w = 0; w < 4; ++w) {
+            prompts[w].resize(len);
+            for (size_t i = 0; i < len; ++i) {
+                prompts[w][i] = static_cast<int32_t>((13 * i + 19 * w + 3) % nax_model.config.vocab_size);
+            }
+            exact_sessions.emplace_back(nax_model, false);
+            nax_sessions.emplace_back(nax_model, false);
+        }
+        std::array<PrefillLane, 4> exact_lanes{
+            PrefillLane{&exact_sessions[0], prompts[0], true},
+            PrefillLane{&exact_sessions[1], prompts[1], true},
+            PrefillLane{&exact_sessions[2], prompts[2], true},
+            PrefillLane{&exact_sessions[3], prompts[3], true}};
+        std::array<PrefillLane, 4> nax_lanes{
+            PrefillLane{&nax_sessions[0], prompts[0], true},
+            PrefillLane{&nax_sessions[1], prompts[1], true},
+            PrefillLane{&nax_sessions[2], prompts[2], true},
+            PrefillLane{&nax_sessions[3], prompts[3], true}};
+        const auto ex = mx::contiguous(mx::astype(
+            forward_prefill_cohort(nax_model, exact_lanes, vf::precision::exact, false, true), mx::float32));
+        const auto nx = mx::contiguous(mx::astype(
+            forward_prefill_cohort(nax_model, nax_lanes, vf::precision::exact, false, false), mx::float32));
+        mx::eval(ex, nx);
+        check(ex.shape() == nx.shape(), "wide nax cohort shape");
+        double sum_abs = 0.0;
+        for (size_t i = 0; i < ex.size(); ++i) {
+            const float a = ex.data<float>()[i];
+            const float b = nx.data<float>()[i];
+            check(std::isfinite(a) && std::isfinite(b), "wide nax cohort nonfinite output");
+            sum_abs += std::abs(a - b);
+        }
+        const double mean_abs = sum_abs / static_cast<double>(ex.size());
+        check(mean_abs < 0.05, "wide nax cohort mean abs within tolerance");
+        for (int w = 0; w < 4; ++w) {
+            check(greedy_id(slice(ex, w, w + 1)) == greedy_id(slice(nx, w, w + 1)),
+                  "wide nax cohort greedy token matches exact");
+        }
+    }
+    std::cout << "wide 4096 cohort prefill parity and rollback passed\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1663,6 +1756,7 @@ int main() {
         test_copy_drafts_match_single_row_decode();
         test_copy_rejection_across_ring_block_and_page_boundaries();
         test_incremental_roots_parity_and_rollback();
+        test_wide_4096_cohort_prefill_parity_and_rollback();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ERNIE 5.5 trunk test failed: " << error.what() << '\n';
