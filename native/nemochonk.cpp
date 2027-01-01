@@ -481,13 +481,14 @@ Array run_dsa_single(
     const int max_vis = pos0 + L;
     const int top_k_eff = std::min(max_vis, cfg.dsa_idx_topk);
 
-    const bool allow_nax = !exact_lanes && dsa_prefill_nax_active_for_plan();
+    const bool allow_indexer_nax = !exact_lanes;
+    const bool allow_mqa_nax = !exact_lanes && dsa_prefill_nax_active_for_plan();
     Array sel = dsa::vf_nemochonk_dsa_indexer_score_and_topk_tiled(
         prep.q_idx_fp8, prep.w_idx, cache.idx_k_cache,
-        pos_q, vis_lens, pos0, cfg.dsa_idx_topk, kPrefillIndexerQueryTile, false, allow_nax);
+        pos_q, vis_lens, pos0, cfg.dsa_idx_topk, kPrefillIndexerQueryTile, false, allow_indexer_nax);
     Array attn = dsa::vf_nemochonk_dsa_sparse_mqa_metal(
         prep.q, cache.k_cache, cache.v_cache, sel, vis_lens,
-        make_dsa_attn_config(cfg, L, top_k_eff, allow_nax));
+        make_dsa_attn_config(cfg, L, top_k_eff, allow_mqa_nax));
     return w.wo.project(mx::reshape(attn, {L, cfg.dsa_n_heads * dsa::kHeadDim}), exact_lanes);
 }
 

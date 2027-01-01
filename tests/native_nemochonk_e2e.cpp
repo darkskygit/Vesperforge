@@ -1476,6 +1476,16 @@ void test_dsa_prefill_nax_plan_bit_and_env_override() {
         Array l_exact = forward_prefill(model, s_exact, prompt);
         require(all_finite(l_exact), "exact prefill logits must be finite");
 
+        // Exact plan with default 0-ULP NAX indexer matches env=0 pure FP32 at 0 ULP
+        // across prompts with vis > top_k (48 > 16).
+        setenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX", "0", 1);
+        {
+            auto s_exact_env0 = NemoChonkSession::create(model, 256);
+            Array l_exact_env0 = forward_prefill(model, s_exact_env0, prompt);
+            require_exact_bits(l_exact, l_exact_env0, "exact_plan_indexer_nax_vs_env0_0ulp");
+        }
+        unsetenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX");
+
         // Explicit c_nemochonk_prefill in prefill phase runs finite and stays close to exact.
         Array l_nax(0.0f);
         {

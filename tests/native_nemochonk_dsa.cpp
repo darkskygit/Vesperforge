@@ -1075,9 +1075,9 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
 
     std::mt19937 rng(5110);
 
-    // 1. NAX Indexer + fused global histogram Top-K parity, NaN tail poison, and env toggle.
+    // 1. NAX Indexer + exact cutoff-band Top-K 0-ULP parity, NaN tail poison, and env toggle.
     const std::vector<std::pair<int, int>> shapes = {
-        {16, 19}, {16, 64}, {33, 512}, {64, 2048}, {64, 4096}, {130, 8192}
+        {16, 19}, {16, 64}, {33, 512}, {64, 2048}, {64, 4096}, {130, 8192}, {64, 16384}
     };
     for (int h_idx : {4, 8}) {
         for (const auto& [q_len, max_vis] : shapes) {
@@ -1102,14 +1102,14 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
             const std::string tag =
                 "nax_idx_h" + std::to_string(h_idx) + "_q" + std::to_string(q_len) + "_v" + std::to_string(max_vis);
 
-            // Check single-tile score parity directly when q_len <= 64.
-            if (q_len <= 64) {
+            // Check single-tile score parity directly when q_len <= 64 and max_vis <= 4096.
+            if (q_len <= 64 && max_vis <= 4096) {
                 Array q_bf16 = vf_nemochonk_dsa_unpack_q_bf16(q_fp8);
-                auto [sc_nax, gh_nax] = vf_nemochonk_dsa_indexer_score_and_hist_nax_metal(
+                auto [sc_nax, gh_nax, ks_nax] = vf_nemochonk_dsa_indexer_score_and_hist_nax_metal(
                     q_bf16, w_idx, ik_pool, pos_q, vis_lens, max_vis);
                 Array sc_ref = vf_nemochonk_dsa_indexer_score_metal(
                     q_fp8, w_idx, ik_pool, pos_q, max_vis, false);
-                mx::eval({sc_nax, gh_nax, sc_ref});
+                mx::eval({sc_nax, gh_nax, ks_nax, sc_ref});
                 const float* sn = sc_nax.data<float>();
                 const float* sr = sc_ref.data<float>();
                 const uint32_t* ghp = gh_nax.data<uint32_t>();
@@ -1135,6 +1135,10 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
                 Array sel_tk = vf_nemochonk_dsa_indexer_topk_metal(
                     sc_nax, vis_lens, top_k_eff);
                 require_exact_bytes(sel_gh, sel_tk, tag + "_global_hist_vs_topk_0ulp");
+                Array sel_gh_exact = vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
+                    sc_nax, vis_lens, gh_nax, q_fp8, w_idx, ik_pool, pos_q, ks_nax, top_k_eff);
+                Array sel_ref_tk = vf_nemochonk_dsa_indexer_topk_metal(sc_ref, vis_lens, top_k_eff);
+                require_exact_bytes(sel_gh_exact, sel_ref_tk, tag + "_global_hist_exact_0ulp");
             }
 
             Array sel_nax = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
@@ -1142,28 +1146,7 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
             Array sel_exact = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
                 q_fp8, w_idx, ik_pool, pos_q, vis_lens, pos0, kDefaultTopK, 64, false, false);
             require_strict_ascending_valid(sel_nax, vis_h, tag + "_nax");
-
-            mx::eval({sel_nax, sel_exact});
-            const int32_t* pn = sel_nax.data<int32_t>();
-            const int32_t* pe = sel_exact.data<int32_t>();
-            size_t total_valid = 0u;
-            size_t total_overlap = 0u;
-            for (int r = 0; r < q_len; ++r) {
-                std::set<int32_t> ref_set;
-                for (int i = 0; i < top_k_eff; ++i) {
-                    const int32_t v = pe[static_cast<size_t>(r) * static_cast<size_t>(top_k_eff) + static_cast<size_t>(i)];
-                    if (v >= 0) ref_set.insert(v);
-                }
-                for (int i = 0; i < top_k_eff; ++i) {
-                    const int32_t v = pn[static_cast<size_t>(r) * static_cast<size_t>(top_k_eff) + static_cast<size_t>(i)];
-                    if (v >= 0) {
-                        ++total_valid;
-                        if (ref_set.count(v)) ++total_overlap;
-                    }
-                }
-            }
-            const double overlap = total_valid > 0 ? static_cast<double>(total_overlap) / static_cast<double>(total_valid) : 1.0;
-            require(overlap >= 0.999, tag + " top-k overlap below 99.9%: " + std::to_string(overlap));
+            require_exact_bytes(sel_nax, sel_exact, tag + "_0ulp");
 
             // Verify env override VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX=0 forces exact 0-ULP match.
             setenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX", "0", 1);
@@ -1171,6 +1154,195 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
                 q_fp8, w_idx, ik_pool, pos_q, vis_lens, pos0, kDefaultTopK, 64, false, true);
             unsetenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX");
             require_exact_bytes(sel_off, sel_exact, tag + "_env_off_0ulp");
+        }
+    }
+
+    // 1b. Five adversarial 0-ULP indexer NAX suites covering edge cases and fallback branches.
+    {
+        auto check_adv_0ulp = [&](
+            const Array& q_fp8, const Array& w_idx, const Array& k_pool,
+            int pos0, const std::string& label) {
+            const int q_len = q_fp8.shape(0);
+            std::vector<int32_t> pos_h(static_cast<size_t>(q_len));
+            std::vector<int32_t> vis_h(static_cast<size_t>(q_len));
+            for (int r = 0; r < q_len; ++r) {
+                pos_h[static_cast<size_t>(r)] = pos0 + r;
+                vis_h[static_cast<size_t>(r)] = pos0 + r + 1;
+            }
+            Array pos_q(pos_h.data(), {q_len}, mx::int32);
+            Array vis_lens(vis_h.data(), {q_len}, mx::int32);
+            Array sel_nax = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                q_fp8, w_idx, k_pool, pos_q, vis_lens, pos0, kDefaultTopK, 64, false, true);
+            Array sel_exact = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                q_fp8, w_idx, k_pool, pos_q, vis_lens, pos0, kDefaultTopK, 64, false, false);
+            require_exact_bytes(sel_nax, sel_exact, "adv_" + label);
+        };
+
+        auto make_raw_packed = [&](int rows, uint8_t sc_lo, uint8_t sc_hi) {
+            std::vector<uint8_t> buf(static_cast<size_t>(rows) * kIndexerKeyBytes);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            std::uniform_int_distribution<int> sc_dist(sc_lo, sc_hi);
+            for (int r = 0; r < rows; ++r) {
+                uint8_t* p = buf.data() + static_cast<size_t>(r) * kIndexerKeyBytes;
+                for (int c = 0; c < kIndexerHeadDim; ++c) {
+                    uint8_t b = static_cast<uint8_t>(byte_dist(rng));
+                    if ((b & 0x7Fu) == 0x7Fu) b &= 0xFEu;
+                    p[c] = b;
+                }
+                for (int g = 0; g < kIndexerScaleBytes; ++g) {
+                    p[kIndexerHeadDim + g] = static_cast<uint8_t>(sc_dist(rng));
+                }
+            }
+            return buf;
+        };
+
+        for (int h_idx : {4, 8}) {
+            const std::string htag = "h" + std::to_string(h_idx);
+
+            // Case 1: Full-entropy FP8 keys and queries with mixed-sign w_idx.
+            {
+                const int q_len = 32;
+                const int max_vis = 4096;
+                auto kb = make_raw_packed(max_vis, 118, 134);
+                auto qb = make_raw_packed(q_len * h_idx, 118, 134);
+                Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+                Array q_arr(qb.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+                Array w_arr = make_f32({q_len, h_idx}, rng, 3.0f);
+                check_adv_0ulp(q_arr, w_arr, k_arr, max_vis - q_len, "full_entropy_mixed_w_" + htag);
+            }
+
+            // Case 2: Heavy ReLU(0) zero-crossing cancellation.
+            {
+                const int q_len = 16;
+                const int max_vis = 4096;
+                std::vector<float> k_f32(static_cast<size_t>(max_vis) * kIndexerHeadDim);
+                std::uniform_real_distribution<float> base_d(-2.0f, 2.0f);
+                std::uniform_real_distribution<float> eps_d(-0.02f, 0.02f);
+                for (int r = 0; r < max_vis; ++r) {
+                    for (int d = 0; d < 64; ++d) {
+                        const float v = base_d(rng);
+                        k_f32[static_cast<size_t>(r) * kIndexerHeadDim + d] = v;
+                        k_f32[static_cast<size_t>(r) * kIndexerHeadDim + 64 + d] = -v + eps_d(rng);
+                    }
+                }
+                std::vector<float> q_f32(static_cast<size_t>(q_len) * h_idx * kIndexerHeadDim);
+                for (int r = 0; r < q_len * h_idx; ++r) {
+                    for (int d = 0; d < 64; ++d) {
+                        const float v = base_d(rng);
+                        q_f32[static_cast<size_t>(r) * kIndexerHeadDim + d] = v;
+                        q_f32[static_cast<size_t>(r) * kIndexerHeadDim + 64 + d] = v;
+                    }
+                }
+                Array k_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(
+                    mx::astype(Array(k_f32.data(), {max_vis, kIndexerHeadDim}, mx::float32), mx::bfloat16));
+                Array q_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(
+                    mx::astype(Array(q_f32.data(), {q_len, h_idx, kIndexerHeadDim}, mx::float32), mx::bfloat16));
+                Array w_arr = make_f32({q_len, h_idx}, rng, 2.0f);
+                check_adv_0ulp(q_fp8, w_arr, k_fp8, max_vis - q_len, "relu0_cancel_" + htag);
+            }
+
+            // Case 3: Dense ties >3000 forcing n_band > 2048 fallback.
+            {
+                const int q_len = 16;
+                const int max_vis = 4096;
+                auto kb = make_raw_packed(max_vis, 124, 128);
+                for (int r = 500; r < 3700; ++r) {
+                    std::memcpy(
+                        kb.data() + static_cast<size_t>(r) * kIndexerKeyBytes,
+                        kb.data() + static_cast<size_t>(500) * kIndexerKeyBytes,
+                        kIndexerKeyBytes);
+                }
+                auto qb = make_raw_packed(q_len * h_idx, 124, 128);
+                Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+                Array q_arr(qb.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+                Array w_arr = make_f32({q_len, h_idx}, rng, 1.0f);
+                check_adv_0ulp(q_arr, w_arr, k_arr, max_vis - q_len, "dense_ties_gt3000_" + htag);
+            }
+
+            // Case 4: Single-bucket overflow and extreme K_max scale spike.
+            {
+                const int q_len = 16;
+                const int max_vis = 4096;
+                auto kb = make_raw_packed(max_vis, 124, 126);
+                for (int g = 0; g < kIndexerScaleBytes; ++g) {
+                    kb[static_cast<size_t>(17) * kIndexerKeyBytes + kIndexerHeadDim + g] = 230u;
+                    kb[static_cast<size_t>(18) * kIndexerKeyBytes + kIndexerHeadDim + g] = 254u;
+                }
+                auto qb = make_raw_packed(q_len * h_idx, 124, 126);
+                Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+                Array q_arr(qb.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+                Array w_arr = make_f32({q_len, h_idx}, rng, 1.0f);
+                check_adv_0ulp(q_arr, w_arr, k_arr, max_vis - q_len, "extreme_kmax_overflow_" + htag);
+            }
+
+            // Case 5: NaN and sc_u8=0 subnormal poisoning at vis <= 2048 and vis = 4096.
+            for (int max_vis : {1024, 4096}) {
+                const int q_len = 16;
+                auto kb = make_raw_packed(max_vis, 124, 128);
+                auto qb = make_raw_packed(q_len * h_idx, 124, 128);
+                // Inject sc_u8=0 subnormals and sc_u8=0xFF NaN into keys and queries.
+                for (int g = 0; g < kIndexerScaleBytes; ++g) {
+                    kb[static_cast<size_t>(3) * kIndexerKeyBytes + kIndexerHeadDim + g] = 0u;
+                    kb[static_cast<size_t>(11) * kIndexerKeyBytes + kIndexerHeadDim + g] = 0xFFu;
+                    qb[static_cast<size_t>(0) * kIndexerKeyBytes + kIndexerHeadDim + g] = 0u;
+                }
+                Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+                Array q_arr(qb.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+                std::vector<float> wh(static_cast<size_t>(q_len) * h_idx, 0.5f);
+                wh[0] = std::numeric_limits<float>::quiet_NaN();
+                wh[h_idx] = -0.75f;
+                Array w_arr(wh.data(), {q_len, h_idx}, mx::float32);
+                check_adv_0ulp(
+                    q_arr, w_arr, k_arr, max_vis - q_len,
+                    "nan_subnormal_v" + std::to_string(max_vis) + "_" + htag);
+            }
+
+            // Case 6: Small normal BF16 key scales (sc_u8 in [45, 62]) with normal and large q scales.
+            {
+                const int q_len = 16;
+                const int max_vis = 4096;
+                auto kb = make_raw_packed(max_vis, 45, 62);
+                Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+                auto qb_norm = make_raw_packed(q_len * h_idx, 127, 127);
+                Array q_norm(qb_norm.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+                Array w_norm = make_f32({q_len, h_idx}, rng, 1.0f);
+                check_adv_0ulp(q_norm, w_norm, k_arr, max_vis - q_len, "small_norm_k_normal_q_" + htag);
+
+                auto qb_big = make_raw_packed(q_len * h_idx, 185, 185);
+                Array q_big(qb_big.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+                std::vector<float> wh_big(static_cast<size_t>(q_len) * h_idx, 2048.0f);
+                Array w_big(wh_big.data(), {q_len, h_idx}, mx::float32);
+                check_adv_0ulp(q_big, w_big, k_arr, max_vis - q_len, "small_norm_k_large_q_" + htag);
+            }
+
+            // Case 7: Near-overflow unscaled score (q_w_norm * K_max > FLT_MAX, +Inf -> -1 0-ULP).
+            {
+                const int q_len = 16;
+                const int max_vis = 4096;
+                auto kb = make_raw_packed(max_vis, 185, 185);
+                auto qb = make_raw_packed(q_len * h_idx, 185, 185);
+                Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+                Array q_arr(qb.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+                std::vector<float> wh(static_cast<size_t>(q_len) * h_idx, 32768.0f);
+                Array w_arr(wh.data(), {q_len, h_idx}, mx::float32);
+                check_adv_0ulp(q_arr, w_arr, k_arr, max_vis - q_len, "near_overflow_inf_" + htag);
+            }
+
+            // Case 8: All non-positive weights (w_idx <= 0.0f) exercising early-exit zero collection.
+            {
+                const int q_len = 16;
+                const int max_vis = 4096;
+                auto kb = make_raw_packed(max_vis, 120, 122);
+                auto qb = make_raw_packed(q_len * h_idx, 120, 122);
+                Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+                Array q_arr(qb.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+                std::uniform_real_distribution<float> neg_d(-2.0f, 0.0f);
+                std::vector<float> wh(static_cast<size_t>(q_len) * h_idx);
+                for (float& v : wh) v = neg_d(rng);
+                wh[0] = 0.0f;
+                Array w_arr(wh.data(), {q_len, h_idx}, mx::float32);
+                check_adv_0ulp(q_arr, w_arr, k_arr, max_vis - q_len, "all_nonpos_w_" + htag);
+            }
         }
     }
 
