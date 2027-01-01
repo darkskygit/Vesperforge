@@ -65,6 +65,25 @@ inline bool sparse(int layer) { return layer % 4 == 3; }
 // Mode 1 forces fused append where supported and evaluates each replacement.
 // Auto (-1) evaluates the copied prefix on each replacement, then appends new rows lazily.
 inline std::atomic<uint64_t> rows_grow_fused_hits{0};
+inline std::atomic<uint64_t> rows_slab_retire_flushes{0};
+
+inline void flush_retired_rows_slabs() {
+    mx::synchronize();
+    mx::clear_cache();
+    rows_slab_retire_flushes.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void retire_grown_rows_slabs(std::vector<Array>& release_slabs, bool retired_slab) {
+    bool flush = retired_slab;
+    if (!release_slabs.empty()) {
+        mx::eval(release_slabs);
+        release_slabs.clear();
+        flush = true;
+    }
+    if (flush) {
+        flush_retired_rows_slabs();
+    }
+}
 
 inline int fused_kv_grow_mode() {
     const char* flag = std::getenv("VESPERFORGE_GLM_FUSED_KV_GROW");
@@ -193,25 +212,45 @@ public:
 
     void set_max_capacity(int capacity) { max_capacity = capacity; }
 
-    void append(const Array& input) {
+    void append(const Array& input, std::vector<Array>* release_slabs = nullptr,
+                bool* retired_slab = nullptr) {
         const auto rows = promoted ? mx::astype(input, mx::float32) : input;
         const int end = length + rows.shape(0);
-        if (!data || data->shape(0) < end) {
-            const bool replacing = data.has_value();
+        const int old_cap = data ? static_cast<int>(data->shape(0)) : 0;
+        if (!data || old_cap < end) {
             const int cap = kv_capacity(end, max_capacity);
+            const bool replacing = old_cap > 0 && cap > old_cap;
             const int mode = fused_kv_grow_mode();
             const bool eager = replacing && mode != 0;
             if (eager && mode == -1 && length == 0) {
+                data.reset();
+                if (retired_slab != nullptr) {
+                    *retired_slab = true;
+                } else {
+                    flush_retired_rows_slabs();
+                }
                 data = rows_grow_append(std::nullopt, rows, 0, cap);
             } else if (eager && mode == -1 && data->dtype() == rows.dtype()) {
                 Array grown = rows_grow_prefix(*data, length, cap, mode);
-                mx::eval(grown);
-                Array next = mx::slice_update(grown, rows, {length, 0}, {end, rows.shape(1)});
-                data = std::move(next);
+                data.reset();
+                if (release_slabs != nullptr) {
+                    release_slabs->push_back(grown);
+                } else {
+                    mx::eval(grown);
+                    flush_retired_rows_slabs();
+                }
+                data = mx::slice_update(std::move(grown), rows, {length, 0}, {end, rows.shape(1)});
             } else {
                 Array next = rows_grow_append(data, rows, length, cap);
-                if (eager) mx::eval(next);
                 data = std::move(next);
+                if (eager) {
+                    if (release_slabs != nullptr) {
+                        release_slabs->push_back(*data);
+                    } else {
+                        mx::eval(*data);
+                        flush_retired_rows_slabs();
+                    }
+                }
             }
         } else {
             data = mx::slice_update(*data, rows, {length, 0}, {end, rows.shape(1)});
@@ -224,12 +263,16 @@ public:
     }
 
     Array float32_active(bool persist) {
-        if (persist && data->dtype() == mx::bfloat16) {
+        if (persist && data && data->dtype() == mx::bfloat16) {
             // Change the backing type once, without keeping a BF16 mirror.
             // Future writes convert only newly completed BF16 pool rows.
+            const bool replacing = data->shape(0) > 0;
             Array promoted_buf = mx::astype(*data, mx::float32);
-            if (fused_kv_grow_mode() != 0) mx::eval(promoted_buf);
             data = std::move(promoted_buf);
+            if (replacing && fused_kv_grow_mode() != 0) {
+                mx::eval(*data);
+                flush_retired_rows_slabs();
+            }
             promoted = true;
         }
         return mx::astype(stored(), mx::float32);
@@ -262,7 +305,7 @@ public:
     }
 
     int capacity() const {
-        return data ? std::max(max_capacity, static_cast<int>(data->shape(0))) : max_capacity;
+        return data ? static_cast<int>(data->shape(0)) : 0;
     }
 
     bool float32_backing() const { return promoted; }
@@ -1768,7 +1811,9 @@ inline bool cohort_pools_enabled() {
 }
 
 inline bool try_append_pools_cohort(const Array& keys, const Array& gate, const Array& ape,
-                                    std::span<const PoolSegment> segments) {
+                                    std::span<const PoolSegment> segments,
+                                    std::vector<Array>* release_slabs = nullptr,
+                                    bool* retired_slab = nullptr) {
     const auto supported = [](const Array& a) {
         return a.ndim() == 2 && a.shape(0) > 0 && a.shape(1) == index_dim &&
                a.dtype() == mx::bfloat16 && is_known_row_contiguous(a);
@@ -1891,11 +1936,17 @@ inline bool try_append_pools_cohort(const Array& keys, const Array& gate, const 
         {mx::bfloat16, mx::bfloat16, mx::bfloat16},
         {32, pools + tail_rows, 1}, {32, 1, 1}, {},
         std::nullopt, false, {});
+    std::vector<Array> local_slabs;
+    bool local_retired = false;
+    auto* slabs = release_slabs ? release_slabs : &local_slabs;
+    auto* retired = retired_slab ? retired_slab : &local_retired;
     int pool_start = 0;
     for (size_t n = 0; n < segments.size(); ++n) {
         auto& cache = *segments[n].cache;
         const int end = meta[n * 4 + 2];
-        if (end > pool_start) cache.pools.append(row_slice(out[0], pool_start, end));
+        if (end > pool_start) {
+            cache.pools.append(row_slice(out[0], pool_start, end), slabs, retired);
+        }
         pool_start = end;
         const int tail_start = meta[n * 4 + 3];
         const int tail_end = n + 1 < segments.size() ? meta[n * 4 + 7] : tail_rows;
@@ -1906,6 +1957,9 @@ inline bool try_append_pools_cohort(const Array& keys, const Array& gate, const 
             cache.keys_tail.reset();
             cache.gate_tail.reset();
         }
+    }
+    if (release_slabs == nullptr && retired_slab == nullptr) {
+        retire_grown_rows_slabs(local_slabs, local_retired);
     }
     pool_compress_fused_hits.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -1934,12 +1988,14 @@ inline void prewarm_cohort_pools() {
 }
 
 inline void append_pools_normed(const Weights& w, const std::string& name, Array keys,
-                                Array gate, Cache& cache) {
+                                Array gate, Cache& cache,
+                                std::vector<Array>* release_slabs = nullptr,
+                                bool* retired_slab = nullptr) {
     if (cache.keys_tail && keys.ndim() == 2 && keys.shape(0) >= pool_width &&
         cohort_pools_enabled()) {
         const std::array segments{PoolSegment{&cache, 0, keys.shape(0)}};
         if (try_append_pools_cohort(keys, gate, w.get(name + ".index_kpool_compress_ape"),
-                                    segments)) {
+                                    segments, release_slabs, retired_slab)) {
             return;
         }
     }
@@ -1952,7 +2008,9 @@ inline void append_pools_normed(const Weights& w, const std::string& name, Array
     if (complete > 0) {
         auto k_comp = (complete == n) ? keys : row_slice(keys, 0, complete);
         auto g_comp = (complete == n) ? gate : row_slice(gate, 0, complete);
-        cache.pools.append(compress_pools_4(k_comp, g_comp, w.get(name + ".index_kpool_compress_ape")));
+        cache.pools.append(
+            compress_pools_4(k_comp, g_comp, w.get(name + ".index_kpool_compress_ape")),
+            release_slabs, retired_slab);
     }
     if (n > complete) {
         cache.keys_tail = row_slice(keys, complete, n);
@@ -1964,9 +2022,12 @@ inline void append_pools_normed(const Weights& w, const std::string& name, Array
 }
 
 inline void append_pools(const Weights& w, const std::string& name, const Array& raw,
-                         Array gate, Cache& cache) {
+                         Array gate, Cache& cache,
+                         std::vector<Array>* release_slabs = nullptr,
+                         bool* retired_slab = nullptr) {
     auto keys = mx::fast::layer_norm(raw, w.get(name + ".k_norm.weight"), w.get(name + ".k_norm.bias"), 1e-6f);
-    append_pools_normed(w, name, std::move(keys), std::move(gate), cache);
+    append_pools_normed(w, name, std::move(keys), std::move(gate), cache,
+                        release_slabs, retired_slab);
 }
 
 struct PoolFirstSnapshot {
@@ -2228,6 +2289,8 @@ inline void append_pools_lanes(const Weights& w, const std::string& name, const 
     const auto& tails_k_out = outs[1];
     const auto& tails_g_out = outs[2];
 
+    std::vector<Array> release_slabs;
+    bool retired_slab = false;
     for (int l = 0; l < width; ++l) {
         auto& cache = *caches[l];
         const int t = meta_host[static_cast<size_t>(l)];
@@ -2237,7 +2300,8 @@ inline void append_pools_lanes(const Weights& w, const std::string& name, const 
         const bool pools_present_before = cache.pools.storage().has_value();
         if (rpl == 1) {
             if (pool_off >= 0) {
-                cache.pools.append(row_slice(pools_out, pool_off, pool_off + 1));
+                cache.pools.append(row_slice(pools_out, pool_off, pool_off + 1),
+                                   &release_slabs, &retired_slab);
                 cache.keys_tail.reset();
                 cache.gate_tail.reset();
             } else {
@@ -2273,11 +2337,13 @@ inline void append_pools_lanes(const Weights& w, const std::string& name, const 
                         row_slice(tails_g_out, base, base + 3),
                     };
                 }
-                cache.pools.append(row_slice(pools_out, pool_off, pool_off + 1));
+                cache.pools.append(row_slice(pools_out, pool_off, pool_off + 1),
+                                   &release_slabs, &retired_slab);
                 cache.keys_tail.reset();
                 cache.gate_tail.reset();
             } else {
-                cache.pools.append(row_slice(pools_out, pool_off, pool_off + 1));
+                cache.pools.append(row_slice(pools_out, pool_off, pool_off + 1),
+                                   &release_slabs, &retired_slab);
                 if (need_first) {
                     first_snaps[l] = {
                         pools_before + 1, cache.pools.storage().has_value(),
@@ -2289,6 +2355,7 @@ inline void append_pools_lanes(const Weights& w, const std::string& name, const 
             }
         }
     }
+    retire_grown_rows_slabs(release_slabs, retired_slab);
 }
 
 inline Array expand_pool_indices(Array chosen, const Array& valid, const Array& end,
@@ -5052,13 +5119,18 @@ Array mla_attention(const Weights& w, const std::string& p,
                     bool decode, Indices&& indices, bool pool_keys_normed = false) {
     const int rows = latent_rows.shape(0);
     const int past = cache.latent.size();
-    cache.latent.append(latent_rows);
+    std::vector<Array> release_slabs;
+    bool retired_slab = false;
+    cache.latent.append(latent_rows, &release_slabs, &retired_slab);
     auto latent = cache.latent.active();
     if (pool_keys_normed) {
-        append_pools_normed(w, p + "indexer", pool_keys, pool_gate, cache);
+        append_pools_normed(w, p + "indexer", pool_keys, pool_gate, cache,
+                            &release_slabs, &retired_slab);
     } else {
-        append_pools(w, p + "indexer", pool_keys, pool_gate, cache);
+        append_pools(w, p + "indexer", pool_keys, pool_gate, cache,
+                     &release_slabs, &retired_slab);
     }
+    retire_grown_rows_slabs(release_slabs, retired_slab);
     if (glm_prefill_phases::enabled()) {
         std::vector<Array> roots{latent, cache.pools.active()};
         if (cache.keys_tail) roots.push_back(*cache.keys_tail);

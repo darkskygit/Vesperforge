@@ -104,7 +104,277 @@ void check_selection(const std::string& name, const Inputs& in, int rows) {
     check(mx::array_equal(heads, stock).item<bool>(), name + " head-tiled indices == stock");
 }
 
+void check_rows_slab_retirement() {
+    struct ScopedGrowEnv {
+        std::optional<std::string> prev;
+        explicit ScopedGrowEnv(const char* val) {
+            if (const char* p = std::getenv("VESPERFORGE_GLM_FUSED_KV_GROW")) {
+                prev = p;
+            }
+            if (val != nullptr) {
+                setenv("VESPERFORGE_GLM_FUSED_KV_GROW", val, 1);
+            } else {
+                unsetenv("VESPERFORGE_GLM_FUSED_KV_GROW");
+            }
+        }
+        ~ScopedGrowEnv() {
+            if (prev) {
+                setenv("VESPERFORGE_GLM_FUSED_KV_GROW", prev->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_GLM_FUSED_KV_GROW");
+            }
+        }
+    };
+
+    auto same_raw_bits = [](const Array& a, const Array& b) {
+        Array ca = mx::contiguous(a);
+        Array cb = mx::contiguous(b);
+        mx::eval(ca, cb);
+        mx::synchronize();
+        if (ca.shape() != cb.shape() || ca.dtype() != cb.dtype() || ca.nbytes() != cb.nbytes()) {
+            return false;
+        }
+        return std::memcmp(ca.data<void>(), cb.data<void>(), ca.nbytes()) == 0;
+    };
+
+    // 1. Multi-round doubling 0-ULP parity, capacity() reporting, and flush counts.
+    for (const char* mode : {static_cast<const char*>(nullptr), "1"}) {
+        constexpr int dim = 32;
+        constexpr int max_cap = 1048576;
+        auto make_block = [&](int past, int count, uint16_t salt) {
+            std::vector<uint16_t> bits(static_cast<size_t>(count) * static_cast<size_t>(dim));
+            for (size_t i = 0; i < bits.size(); ++i) {
+                bits[i] = static_cast<uint16_t>(0x3e00u + (i * 19u + past * 13u + salt * 7u) % 1024u);
+            }
+            bits[0] = 0x8000u;
+            bits[1] = 0x7fc7u;
+            bits[2] = 0x7f80u;
+            bits[3] = 0xff80u;
+            return mx::contiguous(
+                mx::view(Array(bits.begin(), {count, dim}, mx::uint16), mx::bfloat16));
+        };
+
+        struct Step {
+            int count;
+            int expected_cap;
+            uint64_t expected_flushes;
+        };
+        const std::array<Step, 6> steps{{
+            {128, 256, 0u},
+            {64, 256, 0u},
+            {65, 512, 1u},
+            {100, 512, 0u},
+            {200, 1024, 1u},
+            {500, 2048, 1u},
+        }};
+
+        glm::Rows retired(max_cap);
+        glm::Rows stock(max_cap);
+        const std::string tag = mode ? "mode=1" : "mode=auto";
+        check(retired.capacity() == 0, "Rows::capacity() == 0 before first append (" + tag + ")");
+
+        int past = 0;
+        for (const auto& s : steps) {
+            auto blk = make_block(past, s.count, 1);
+            mx::eval(blk);
+
+            {
+                ScopedGrowEnv env(mode);
+                glm::rows_slab_retire_flushes.store(0, std::memory_order_relaxed);
+                retired.append(blk);
+                const uint64_t flushes =
+                    glm::rows_slab_retire_flushes.load(std::memory_order_relaxed);
+                check(flushes == s.expected_flushes,
+                      "Rows::append flush count " + tag + " cap=" + std::to_string(s.expected_cap));
+                if (s.expected_flushes > 0) {
+                    check(mx::get_cache_memory() == 0,
+                          "Rows::append cache memory == 0 after growth (" + tag + " cap=" +
+                              std::to_string(s.expected_cap) + ")");
+                }
+            }
+            {
+                ScopedGrowEnv env("0");
+                stock.append(blk);
+            }
+            past += s.count;
+            check(retired.capacity() == s.expected_cap,
+                  "Rows::capacity() matches allocated slab (" + tag + " cap=" +
+                      std::to_string(s.expected_cap) + ")");
+            check(same_raw_bits(retired.active(), stock.active()),
+                  "Rows::append 0-ULP parity (" + tag + " len=" + std::to_string(past) + ")");
+        }
+
+        // Rollback to length 0 then grow beyond current slab capacity.
+        retired.truncate(0);
+        stock.truncate(0);
+        auto big = make_block(0, 2049, 9);
+        mx::eval(big);
+        {
+            ScopedGrowEnv env(mode);
+            glm::rows_slab_retire_flushes.store(0, std::memory_order_relaxed);
+            retired.append(big);
+            check(glm::rows_slab_retire_flushes.load(std::memory_order_relaxed) == 1u,
+                  "Rows::append after truncate(0) flushes replaced slab (" + tag + ")");
+            check(mx::get_cache_memory() == 0,
+                  "Rows::append after truncate(0) clears cache (" + tag + ")");
+        }
+        {
+            ScopedGrowEnv env("0");
+            stock.append(big);
+        }
+        check(retired.capacity() == 4096,
+              "Rows::capacity() after truncate(0) growth (" + tag + ")");
+        check(same_raw_bits(retired.active(), stock.active()),
+              "Rows::append after truncate(0) 0-ULP parity (" + tag + ")");
+    }
+
+    // 2. float32_active(true) promotion retires the old BF16 slab once.
+    {
+        auto seed = bf16(normal({256, glm::index_dim}, 0x70726f6du));
+        mx::eval(seed);
+        glm::Rows retired(1024);
+        glm::Rows stock(1024);
+        {
+            ScopedGrowEnv env(nullptr);
+            retired.append(seed);
+            mx::eval(*retired.storage());
+        }
+        {
+            ScopedGrowEnv env("0");
+            stock.append(seed);
+            mx::eval(*stock.storage());
+        }
+        mx::synchronize();
+        mx::clear_cache();
+
+        std::optional<Array> retired_f32;
+        std::optional<Array> stock_f32;
+        {
+            ScopedGrowEnv env(nullptr);
+            glm::rows_slab_retire_flushes.store(0, std::memory_order_relaxed);
+            retired_f32 = retired.float32_active(true);
+            check(glm::rows_slab_retire_flushes.load(std::memory_order_relaxed) == 1u,
+                  "float32_active(true) flushes replaced BF16 slab once");
+            check(mx::get_cache_memory() == 0,
+                  "float32_active(true) clears cache memory");
+            check(retired.float32_backing(), "float32_active(true) sets float32_backing");
+            glm::rows_slab_retire_flushes.store(0, std::memory_order_relaxed);
+            (void)retired.float32_active(true);
+            (void)retired.float32_active(false);
+            check(glm::rows_slab_retire_flushes.load(std::memory_order_relaxed) == 0u,
+                  "float32_active repeated calls do not flush");
+        }
+        {
+            ScopedGrowEnv env("0");
+            stock_f32 = stock.float32_active(true);
+        }
+        check(same_raw_bits(*retired_f32, *stock_f32), "float32_active(true) 0-ULP parity");
+    }
+
+    // 3. 11-layer GLM Rows paired latent + pools doubling growth memory comparison.
+    {
+        constexpr int mla_layers = 11;
+        constexpr int past = 16384;
+        constexpr int past_pools = past / glm::pool_width;
+        constexpr int max_ctx = 65536;
+
+        auto lat_add = bf16(normal({4, glm::rank}, 0x6c617431u));
+        auto pool_add = bf16(normal({1, glm::index_dim}, 0x706f6f31u));
+        mx::eval(lat_add, pool_add);
+
+        auto measure_layers = [&](bool retire_enabled, size_t& out_cache_after,
+                                  size_t& out_peak_resident, uint64_t& out_flushes) {
+            std::vector<glm::Cache> layers;
+            layers.reserve(mla_layers);
+            for (int l = 0; l < mla_layers; ++l) {
+                layers.emplace_back(max_ctx);
+                auto lat_seed = mx::contiguous(
+                    mx::full({past, glm::rank}, Array(float(l + 1) * 0.125f), mx::bfloat16));
+                auto pool_seed = mx::contiguous(
+                    mx::full({past_pools, glm::index_dim}, Array(float(l + 1) * -0.125f),
+                             mx::bfloat16));
+                layers[l].latent.append(lat_seed);
+                layers[l].pools.append(pool_seed);
+                mx::eval(*layers[l].latent.storage(), *layers[l].pools.storage());
+            }
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            glm::rows_slab_retire_flushes.store(0, std::memory_order_relaxed);
+            out_peak_resident = mx::get_active_memory() + mx::get_cache_memory();
+
+            ScopedGrowEnv env(retire_enabled ? nullptr : "0");
+            for (int l = 0; l < mla_layers; ++l) {
+                std::vector<Array> release_slabs;
+                bool retired_slab = false;
+                layers[l].latent.append(lat_add, &release_slabs, &retired_slab);
+                layers[l].pools.append(pool_add, &release_slabs, &retired_slab);
+                if (retire_enabled) {
+                    glm::retire_grown_rows_slabs(release_slabs, retired_slab);
+                    check(mx::get_cache_memory() == 0,
+                          "11-layer glm rows cache == 0 after layer " + std::to_string(l));
+                    check(glm::rows_slab_retire_flushes.load(std::memory_order_relaxed) ==
+                              static_cast<uint64_t>(l + 1),
+                          "11-layer glm rows paired latent+pools merged to 1 flush at layer " +
+                              std::to_string(l));
+                } else {
+                    mx::eval(*layers[l].latent.storage(), *layers[l].pools.storage());
+                    mx::synchronize();
+                }
+                const size_t resident = mx::get_active_memory() + mx::get_cache_memory();
+                if (resident > out_peak_resident) {
+                    out_peak_resident = resident;
+                }
+            }
+            out_cache_after = mx::get_cache_memory();
+            out_flushes = glm::rows_slab_retire_flushes.load(std::memory_order_relaxed);
+            const size_t peak_active = mx::get_peak_memory();
+            layers.clear();
+            mx::synchronize();
+            mx::clear_cache();
+            return peak_active;
+        };
+
+        size_t baseline_cache = 0;
+        size_t baseline_peak_resident = 0;
+        uint64_t baseline_flushes = 0;
+        const size_t baseline_peak_active =
+            measure_layers(false, baseline_cache, baseline_peak_resident, baseline_flushes);
+
+        size_t retired_cache = 0;
+        size_t retired_peak_resident = 0;
+        uint64_t retired_flushes = 0;
+        const size_t retired_peak_active =
+            measure_layers(true, retired_cache, retired_peak_resident, retired_flushes);
+
+        const size_t old_slabs_bytes =
+            static_cast<size_t>(mla_layers) *
+            (static_cast<size_t>(past) * static_cast<size_t>(glm::rank) +
+             static_cast<size_t>(past_pools) * static_cast<size_t>(glm::index_dim)) *
+            sizeof(uint16_t);
+        std::printf(
+            "11-layer glm rows slab retirement: baseline_resident=%.2f MiB (%zu B) "
+            "retired_resident=%.2f MiB (%zu B) baseline_active=%.2f MiB retired_active=%.2f MiB "
+            "baseline_cache=%.2f MiB (%zu B) retired_cache=%.2f MiB (%zu B)\n",
+            static_cast<double>(baseline_peak_resident) / (1024.0 * 1024.0), baseline_peak_resident,
+            static_cast<double>(retired_peak_resident) / (1024.0 * 1024.0), retired_peak_resident,
+            static_cast<double>(baseline_peak_active) / (1024.0 * 1024.0),
+            static_cast<double>(retired_peak_active) / (1024.0 * 1024.0),
+            static_cast<double>(baseline_cache) / (1024.0 * 1024.0), baseline_cache,
+            static_cast<double>(retired_cache) / (1024.0 * 1024.0), retired_cache);
+        check(baseline_flushes == 0u, "11-layer glm rows baseline flushes == 0");
+        check(retired_flushes == static_cast<uint64_t>(mla_layers),
+              "11-layer glm rows retired flushes == 11");
+        check(retired_cache == 0u, "11-layer glm rows retired cache == 0");
+        check(baseline_cache >= old_slabs_bytes,
+              "11-layer glm rows baseline retains old slabs in cache");
+        check(retired_peak_resident + old_slabs_bytes / 2u < baseline_peak_resident,
+              "11-layer glm rows retired peak resident is lower than baseline");
+    }
+}
+
 void run_checks() {
+    check_rows_slab_retirement();
     for (int rows = 1; rows <= 4; ++rows) {
         for (int pools : {513, 4099, 50'000, 65'536}) {
             const auto tag = "rows=" + std::to_string(rows) + " pools=" + std::to_string(pools);
