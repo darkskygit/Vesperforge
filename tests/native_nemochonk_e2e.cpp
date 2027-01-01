@@ -1021,8 +1021,54 @@ void test_prefill_cohort_mixed_lengths() {
     Array dec_c0 = forward_decode_batch(model, b0, tok);
     require(max_abs_diff(dec_r0, dec_c0) <= 5e-2f, "cohort lane0 post-decode drift too large");
     require(argmax_row(dec_r0, 0) == argmax_row(dec_c0, 0), "cohort lane0 post-decode argmax mismatch");
+
+    // Verify VESPERFORGE_NEMOCHONK_COHORT_SERIAL=1 matches serial forward_prefill at 0 ULP.
+    {
+        struct EnvGuard {
+            const char* name;
+            bool had_prev = false;
+            std::string prev;
+            explicit EnvGuard(const char* n) : name(n) {
+                if (const char* v = std::getenv(name)) {
+                    had_prev = true;
+                    prev = v;
+                }
+            }
+            EnvGuard(const EnvGuard&) = delete;
+            EnvGuard& operator=(const EnvGuard&) = delete;
+            ~EnvGuard() {
+                if (had_prev) {
+                    setenv(name, prev.c_str(), 1);
+                } else {
+                    unsetenv(name);
+                }
+            }
+        };
+        EnvGuard guard("VESPERFORGE_NEMOCHONK_COHORT_SERIAL");
+        setenv("VESPERFORGE_NEMOCHONK_COHORT_SERIAL", "1", 1);
+
+        auto s0 = NemoChonkSession::create(model, 512);
+        auto s1 = NemoChonkSession::create(model, 512);
+        auto s2 = NemoChonkSession::create(model, 512);
+        std::array<PrefillLane, 3> serial_lanes = {{
+            {&s0, p0, false},
+            {&s1, p1, true},
+            {&s2, p2, true},
+        }};
+        auto serial_outs = forward_prefill_cohort(model, serial_lanes);
+        require(serial_outs.size() == 3 && !serial_outs[0].has_value() &&
+                serial_outs[1].has_value() && serial_outs[2].has_value(),
+                "cohort serial override must respect logits_needed flags");
+        require_exact_bits(ref1, *serial_outs[1], "cohort_serial_env_lane1_0ulp");
+        require_exact_bits(ref2, *serial_outs[2], "cohort_serial_env_lane2_0ulp");
+
+        std::array<NemoChonkSession*, 1> s0_ptr{&s0};
+        Array dec_s0 = forward_decode_batch(model, s0_ptr, tok);
+        require_exact_bits(dec_r0, dec_s0, "cohort_serial_env_lane0_post_decode_0ulp");
+    }
+
     std::printf(
-        "PASS [prefill_cohort_mixed_lengths]: 3 mixed lanes (32/19/48) max_diff=%.3e/%.3e, argmax exact\n",
+        "PASS [prefill_cohort_mixed_lengths]: 3 mixed lanes (32/19/48) max_diff=%.3e/%.3e, argmax exact, serial env 0-ULP\n",
         d1, d2);
 }
 
