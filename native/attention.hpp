@@ -1782,7 +1782,12 @@ inline void append_pooled_index(AttentionCache& cache, const Array& pooled, bool
             if (idx_mode == -1 && replacing && mx::default_device() == mx::Device::gpu &&
                 capacity >= eager_min) {
                 if (start == 0) {
+                    const bool had_rows = cache.index_keys->shape(0) > 0;
                     cache.index_keys.reset();
+                    if (had_rows) {
+                        mx::synchronize();
+                        mx::clear_cache();
+                    }
                     auto grown = kv_grow_append(std::nullopt, mx::expand_dims(block, 0), 0,
                                                 capacity, 16384, idx_mode);
                     cache.index_keys = mx::squeeze(std::move(grown), 0);
@@ -1793,6 +1798,8 @@ inline void append_pooled_index(AttentionCache& cache, const Array& pooled, bool
                     old3d = Array(0.0f);
                     cache.index_keys.reset();
                     mx::eval(bank2d);
+                    mx::synchronize();
+                    mx::clear_cache();
                     cache.index_keys = mx::slice_update(std::move(bank2d), block, {start, 0},
                                                         {end, index_head_dim});
                 }
@@ -1803,11 +1810,14 @@ inline void append_pooled_index(AttentionCache& cache, const Array& pooled, bool
                 }
                 auto grown = kv_grow_append(old, mx::expand_dims(block, 0), start, capacity,
                                             16384, idx_mode);
+                old.reset();
                 cache.index_keys = mx::squeeze(std::move(grown), 0);
                 // Retire the old bank before advancing to the next layer when memory is tight.
                 if (replacing && mx::default_device() == mx::Device::gpu &&
                     capacity >= eager_min) {
                     mx::eval(*cache.index_keys);
+                    mx::synchronize();
+                    mx::clear_cache();
                 }
             }
             ++qsa_singleton::bank_grows;
@@ -2759,6 +2769,31 @@ inline bool is_exclusive_contiguous_block(const Array& block) {
 // release at capacity >= 65536. Auto decouples prefix growth and release from the incoming
 // block when capacity reaches the working-set-dependent threshold below.
 inline std::atomic<uint64_t> kv_grow_fused_hits{0};
+inline std::atomic<uint64_t> kv_slab_retire_flushes{0};
+
+inline void flush_retired_kv_slabs() {
+    mx::synchronize();
+    mx::clear_cache();
+    kv_slab_retire_flushes.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void retire_grown_kv_slabs(std::vector<Array>& release_slabs, bool grew, bool retired_slab,
+                                  const std::optional<Array>& keys,
+                                  const std::optional<Array>& values) {
+    bool flush = retired_slab;
+    if (!release_slabs.empty()) {
+        mx::eval(release_slabs);
+        release_slabs.clear();
+        flush = true;
+    }
+    if (grew) {
+        mx::eval(*keys, *values);
+        flush = true;
+    }
+    if (flush) {
+        flush_retired_kv_slabs();
+    }
+}
 
 inline uint64_t kv_grow_working_set_bytes() {
     return vf::gpu_working_set_bytes();
@@ -2913,7 +2948,8 @@ inline Array kv_grow_prefix(const Array& old, int past, int capacity,
 // Keep head-major storage and give attention only the initialized prefix.
 inline Array append_kv(std::optional<Array>& buffer, const Array& block, int past, bool reuse,
                        int max_capacity = 0, bool* large_replacement = nullptr,
-                       std::vector<Array>* async_release = nullptr, int eager_min_override = -1) {
+                       std::vector<Array>* async_release = nullptr, int eager_min_override = -1,
+                       bool* retired_slab = nullptr) {
     if (!reuse) {
         buffer = buffer ? mx::concatenate({kv_prefix(*buffer, past), block}, 1) : block;
         return *buffer;
@@ -2921,7 +2957,7 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
     const int end = past + block.shape(1);
     if (!buffer || buffer->shape(1) < end) {
         const int capacity = kv_capacity(end, max_capacity);
-        const bool replacing = buffer.has_value();
+        const bool replacing = buffer.has_value() && buffer->shape(1) > 0;
         const int mode = kv_fused_grow_mode();
         const int eager_min = mode != 0 && eager_min_override >= 0
             ? eager_min_override
@@ -2932,6 +2968,11 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
         if (eager && mode == -1 && gpu) {
             if (past == 0) {
                 buffer.reset();
+                if (retired_slab != nullptr) {
+                    *retired_slab = true;
+                } else {
+                    flush_retired_kv_slabs();
+                }
                 buffer = kv_grow_append(std::nullopt, block, 0, capacity);
             } else {
                 Array grown = kv_grow_prefix(*buffer, past, capacity);
@@ -2940,6 +2981,7 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
                     async_release->push_back(grown);
                 } else {
                     mx::eval(grown);
+                    flush_retired_kv_slabs();
                 }
                 buffer = mx::slice_update(std::move(grown), block, {0, past, 0},
                                           {block.shape(0), end, block.shape(2)});
@@ -2948,8 +2990,12 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
             buffer = kv_grow_append(buffer, block, past, capacity);
             // Retire the old allocation before advancing to the next layer when memory is tight.
             if (eager) {
-                if (large_replacement) *large_replacement = true;
-                else mx::eval(*buffer);
+                if (large_replacement) {
+                    *large_replacement = true;
+                } else {
+                    mx::eval(*buffer);
+                    flush_retired_kv_slabs();
+                }
             }
         }
     } else {
@@ -2970,14 +3016,13 @@ inline void append_attention_kv(AttentionCache& cache, Array& k, Array& v, int p
     const bool reuse = reuse_kv && can_reuse_kv(cache, k, v);
     if (reuse) ++flash_kv_reuse_calls;
     bool grew = false;
+    bool retired_slab = false;
     std::vector<Array> release_slabs;
-    k = append_kv(cache.keys, k, past, reuse, cache.max_capacity, &grew, &release_slabs);
-    v = append_kv(cache.values, v, past, reuse, cache.max_capacity, &grew, &release_slabs);
-    if (!release_slabs.empty()) {
-        mx::eval(release_slabs);
-        release_slabs.clear();
-    }
-    if (grew) mx::eval(*cache.keys, *cache.values);
+    k = append_kv(cache.keys, k, past, reuse, cache.max_capacity, &grew, &release_slabs, -1,
+                  &retired_slab);
+    v = append_kv(cache.values, v, past, reuse, cache.max_capacity, &grew, &release_slabs, -1,
+                  &retired_slab);
+    retire_grown_kv_slabs(release_slabs, grew, retired_slab, cache.keys, cache.values);
 }
 
 inline std::pair<Array, Array> visible_kv(const Array& k, const Array& v, int end, qsa_paged::Pool* pool,

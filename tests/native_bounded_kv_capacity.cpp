@@ -6,6 +6,7 @@
 #include <array>
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -1257,6 +1258,230 @@ void check_kv_fused_grow_three_state() {
         }
     }
 }
+void check_contiguous_kv_slab_retirement() {
+    mx::set_default_device(mx::Device::gpu);
+
+    auto same_raw_bits = [](const Array& a, const Array& b) {
+        Array ca = mx::contiguous(a);
+        Array cb = mx::contiguous(b);
+        mx::eval(ca, cb);
+        mx::synchronize();
+        if (ca.shape() != cb.shape() || ca.dtype() != cb.dtype() || ca.nbytes() != cb.nbytes()) {
+            return false;
+        }
+        return std::memcmp(ca.data<void>(), cb.data<void>(), ca.nbytes()) == 0;
+    };
+
+    // 1. Multi-round doubling parity (256 -> 512 -> 1024) and flush counts on paired qwen35 KV.
+    {
+        constexpr int heads = qwen35::kv_heads;
+        constexpr int dim = 32;
+        constexpr int max_cap = 2048;
+        auto make_block = [&](int past, int count, uint16_t salt) {
+            std::vector<uint16_t> bits(size_t(heads) * size_t(count) * size_t(dim));
+            for (size_t i = 0; i < bits.size(); ++i) {
+                bits[i] = static_cast<uint16_t>(0x3e00 + (i * 19 + past * 13 + salt * 7) % 1024);
+            }
+            bits[0] = 0x8000;
+            bits[1] = 0x7fc7;
+            bits[2] = 0x7f80;
+            bits[3] = 0xff80;
+            return mx::contiguous(
+                mx::view(Array(bits.begin(), {heads, count, dim}, mx::uint16), mx::bfloat16));
+        };
+
+        struct Step {
+            int count;
+            int expected_cap;
+            uint64_t expected_flushes;
+        };
+        const std::array<Step, 5> steps{{
+            {128, 256, 0u},
+            {64, 256, 0u},
+            {65, 512, 1u},
+            {100, 512, 0u},
+            {200, 1024, 1u},
+        }};
+
+        qwen35::Cache retired_cache;
+        retired_cache.max_capacity = max_cap;
+        qwen35::Cache stock_cache;
+        stock_cache.max_capacity = max_cap;
+
+        int past = 0;
+        for (const auto& s : steps) {
+            auto k_blk = make_block(past, s.count, 1);
+            auto v_blk = make_block(past, s.count, 2);
+            mx::eval(k_blk, v_blk);
+
+            {
+                ScopedKvFusedGrowEnv env(nullptr);
+                attention_detail::kv_slab_retire_flushes.store(0, std::memory_order_relaxed);
+                bool grew = false;
+                bool retired_slab = false;
+                std::vector<Array> release_slabs;
+                qwen35::append_kv(retired_cache.keys, k_blk, past, retired_cache.max_capacity,
+                                  &grew, &release_slabs, &retired_slab);
+                qwen35::append_kv(retired_cache.values, v_blk, past, retired_cache.max_capacity,
+                                  &grew, &release_slabs, &retired_slab);
+                attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab,
+                                                        retired_cache.keys, retired_cache.values);
+                const uint64_t flushes =
+                    attention_detail::kv_slab_retire_flushes.load(std::memory_order_relaxed);
+                assert(flushes == s.expected_flushes);
+                if (s.expected_flushes > 0) {
+                    assert(mx::get_cache_memory() == 0);
+                }
+            }
+            {
+                ScopedKvFusedGrowEnv env("0");
+                qwen35::append_kv(stock_cache.keys, k_blk, past, stock_cache.max_capacity);
+                qwen35::append_kv(stock_cache.values, v_blk, past, stock_cache.max_capacity);
+            }
+            past += s.count;
+            assert(retired_cache.keys->shape(1) == s.expected_cap);
+            assert(retired_cache.values->shape(1) == s.expected_cap);
+            assert(same_raw_bits(attention_detail::kv_prefix(*retired_cache.keys, past),
+                                 attention_detail::kv_prefix(*stock_cache.keys, past)));
+            assert(same_raw_bits(attention_detail::kv_prefix(*retired_cache.values, past),
+                                 attention_detail::kv_prefix(*stock_cache.values, past)));
+        }
+    }
+
+    // 2. Paired K and V growth in append_attention_kv flushes once and clears cache.
+    for (const char* mode : {static_cast<const char*>(nullptr), "1"}) {
+        constexpr int heads = 2;
+        constexpr int dim = 32;
+        const int eager_min = attention_detail::kv_eager_release_min_capacity(
+            mode ? 1 : -1, attention_detail::kv_grow_working_set_bytes());
+        const int past = eager_min;
+        const int max_cap = eager_min * 2;
+
+        auto k_seed = mx::contiguous(mx::full({heads, past, dim}, Array(1.25f), mx::bfloat16));
+        auto v_seed = mx::contiguous(mx::full({heads, past, dim}, Array(-0.75f), mx::bfloat16));
+        auto k_add = mx::contiguous(mx::full({heads, 2, dim}, Array(0.5f), mx::bfloat16));
+        auto v_add = mx::contiguous(mx::full({heads, 2, dim}, Array(-1.5f), mx::bfloat16));
+        mx::eval(k_seed, v_seed, k_add, v_add);
+        mx::synchronize();
+        mx::clear_cache();
+
+        AttentionCache actual;
+        actual.max_capacity = max_cap;
+        actual.keys = std::move(k_seed);
+        actual.values = std::move(v_seed);
+        actual.kv_length = past;
+
+        {
+            ScopedKvFusedGrowEnv env(mode);
+            attention_detail::kv_slab_retire_flushes.store(0, std::memory_order_relaxed);
+            Array k_in = k_add;
+            Array v_in = v_add;
+            attention_detail::append_attention_kv(actual, k_in, v_in, past, true);
+            assert(attention_detail::kv_slab_retire_flushes.load(std::memory_order_relaxed) == 1u);
+            assert(mx::get_cache_memory() == 0);
+
+            // Steady-state append without growth must never flush.
+            Array k_next = k_add;
+            Array v_next = v_add;
+            attention_detail::append_attention_kv(actual, k_next, v_next, past + 2, true);
+            assert(attention_detail::kv_slab_retire_flushes.load(std::memory_order_relaxed) == 1u);
+        }
+        actual.keys.reset();
+        actual.values.reset();
+        mx::synchronize();
+        mx::clear_cache();
+    }
+
+    // 3. Sixteen-layer contiguous KV doubling clears old slabs per layer and cuts peak memory.
+    {
+        constexpr int num_layers = 16;
+        constexpr int heads = qwen35::kv_heads;
+        constexpr int dim = qwen35::head_dim;
+        constexpr int past = 4096;
+        constexpr int next_cap = 8192;
+        const auto k_blk = mx::contiguous(mx::full({heads, 1, dim}, Array(0.25f), mx::bfloat16));
+        const auto v_blk = mx::contiguous(mx::full({heads, 1, dim}, Array(-0.25f), mx::bfloat16));
+        mx::eval(k_blk, v_blk);
+
+        auto measure_layers = [&](bool retire_enabled, size_t& out_cache_after,
+                                  size_t& out_peak_resident, uint64_t& out_flushes) {
+            std::vector<qwen35::Cache> layers(num_layers);
+            for (int l = 0; l < num_layers; ++l) {
+                layers[l].max_capacity = next_cap;
+                layers[l].keys = mx::contiguous(
+                    mx::full({heads, past, dim}, Array(float(l + 1) * 0.125f), mx::bfloat16));
+                layers[l].values = mx::contiguous(
+                    mx::full({heads, past, dim}, Array(float(l + 1) * -0.125f), mx::bfloat16));
+                layers[l].length = past;
+                mx::eval(*layers[l].keys, *layers[l].values);
+            }
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            attention_detail::kv_slab_retire_flushes.store(0, std::memory_order_relaxed);
+            out_peak_resident = mx::get_active_memory() + mx::get_cache_memory();
+
+            ScopedKvFusedGrowEnv env(retire_enabled ? nullptr : "0");
+            for (int l = 0; l < num_layers; ++l) {
+                bool grew = false;
+                bool retired_slab = false;
+                std::vector<Array> release_slabs;
+                qwen35::append_kv(layers[l].keys, k_blk, past, layers[l].max_capacity, &grew,
+                                  &release_slabs, &retired_slab);
+                qwen35::append_kv(layers[l].values, v_blk, past, layers[l].max_capacity, &grew,
+                                  &release_slabs, &retired_slab);
+                if (retire_enabled) {
+                    attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab,
+                                                            layers[l].keys, layers[l].values);
+                    assert(mx::get_cache_memory() == 0);
+                    assert(attention_detail::kv_slab_retire_flushes.load(
+                               std::memory_order_relaxed) == static_cast<uint64_t>(l + 1));
+                } else {
+                    mx::eval(*layers[l].keys, *layers[l].values);
+                    mx::synchronize();
+                }
+                const size_t resident = mx::get_active_memory() + mx::get_cache_memory();
+                if (resident > out_peak_resident) {
+                    out_peak_resident = resident;
+                }
+            }
+            out_cache_after = mx::get_cache_memory();
+            out_flushes = attention_detail::kv_slab_retire_flushes.load(std::memory_order_relaxed);
+            const size_t peak_active = mx::get_peak_memory();
+            layers.clear();
+            mx::synchronize();
+            mx::clear_cache();
+            return peak_active;
+        };
+
+        size_t baseline_cache = 0;
+        size_t baseline_peak_resident = 0;
+        uint64_t baseline_flushes = 0;
+        const size_t baseline_peak_active =
+            measure_layers(false, baseline_cache, baseline_peak_resident, baseline_flushes);
+
+        size_t retired_cache = 0;
+        size_t retired_peak_resident = 0;
+        uint64_t retired_flushes = 0;
+        const size_t retired_peak_active =
+            measure_layers(true, retired_cache, retired_peak_resident, retired_flushes);
+
+        const size_t old_slabs_bytes =
+            static_cast<size_t>(num_layers) * 2u * static_cast<size_t>(heads) *
+            static_cast<size_t>(past) * static_cast<size_t>(dim) * sizeof(uint16_t);
+        std::cout << "16-layer kv slab retirement: baseline_resident=" << baseline_peak_resident
+                  << " retired_resident=" << retired_peak_resident
+                  << " baseline_active=" << baseline_peak_active
+                  << " retired_active=" << retired_peak_active
+                  << " baseline_cache=" << baseline_cache
+                  << " retired_cache=" << retired_cache << "\n";
+        assert(baseline_flushes == 0u);
+        assert(retired_flushes == static_cast<uint64_t>(num_layers));
+        assert(retired_cache == 0u);
+        assert(baseline_cache >= old_slabs_bytes);
+        assert(retired_peak_resident + old_slabs_bytes / 2u < baseline_peak_resident);
+    }
+}
 }  // namespace
 
 int main() {
@@ -1264,6 +1489,7 @@ int main() {
     check_grow_append(mx::Device::gpu);
     check_exact_first_chunk_zero_copy();
     check_kv_fused_grow_three_state();
+    check_contiguous_kv_slab_retirement();
     check_qwen_dense_eager_release_below_threshold(mx::Device::cpu);
     check_qwen_dense_eager_release_below_threshold(mx::Device::gpu);
     const auto lazy_peak = layered_growth_peak(false);

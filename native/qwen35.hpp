@@ -43,10 +43,12 @@ struct Cache {
 
 // Keep native MLX head-major K/V storage and feed SDPA only the initialized prefix.
 inline Array append_kv(std::optional<Array>& buffer, const Array& block, int past,
-                       int max_capacity = 0, bool* large_replacement = nullptr) {
+                       int max_capacity = 0, bool* large_replacement = nullptr,
+                       std::vector<Array>* async_release = nullptr,
+                       bool* retired_slab = nullptr) {
     // Admission reserves one old KV layer, so retire replacements at every capacity.
     return attention_detail::append_kv(buffer, block, past, true, max_capacity, large_replacement,
-                                       nullptr, /*eager_min_override=*/0);
+                                       async_release, /*eager_min_override=*/0, retired_slab);
 }
 
 inline Array norm(const Weights& weights, const Array& x, const std::string& name) {
@@ -359,7 +361,10 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
     auto v = mx::reshape(inputs.v, {rows, kv_heads, head_dim});
     const int past = cache.length;
     bool grew = false;
-    auto k = append_kv(cache.keys, k_hm, past, cache.max_capacity, &grew);
+    bool retired_slab = false;
+    std::vector<Array> release_slabs;
+    auto k = append_kv(cache.keys, k_hm, past, cache.max_capacity, &grew, &release_slabs,
+                       &retired_slab);
     if (rows > 8 && cache.values) {
         constexpr int tile_rows = 32;
         const int end = k.shape(1);
@@ -374,8 +379,10 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
                                             {kv_heads, end + padding, head_dim});
         }
     }
-    v = append_kv(cache.values, mx::transpose(v, {1, 0, 2}), past, cache.max_capacity, &grew);
-    if (grew) mx::eval(*cache.keys, *cache.values);
+    v = append_kv(cache.values, mx::transpose(v, {1, 0, 2}), past, cache.max_capacity, &grew,
+                  &release_slabs, &retired_slab);
+    attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab, cache.keys,
+                                            cache.values);
     cache.length += rows;
 
     if (rows == 1 && precision::current().phase == precision::Phase::decode &&
@@ -458,9 +465,13 @@ inline Array full_state_pair(const Weights& weights, const std::string& name,
     auto v = mx::reshape(inputs.v, {rows, kv_heads, head_dim});
     const int past = cache.length;
     bool grew = false;
-    append_kv(cache.keys, k_hm, past, cache.max_capacity, &grew);
-    append_kv(cache.values, mx::transpose(v, {1, 0, 2}), past, cache.max_capacity, &grew);
-    if (grew) mx::eval(*cache.keys, *cache.values);
+    bool retired_slab = false;
+    std::vector<Array> release_slabs;
+    append_kv(cache.keys, k_hm, past, cache.max_capacity, &grew, &release_slabs, &retired_slab);
+    append_kv(cache.values, mx::transpose(v, {1, 0, 2}), past, cache.max_capacity, &grew,
+              &release_slabs, &retired_slab);
+    attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab, cache.keys,
+                                            cache.values);
     return full_state_pair_attend(q, inputs.qg, cache, past, causal);
 }
 
@@ -496,11 +507,14 @@ inline Array full_state_pair_batch(const Weights& weights, const std::string& na
         auto& cache = *lanes[n].cache;
         pasts[n] = cache.length;
         bool grew = false;
+        bool retired_slab = false;
+        std::vector<Array> release_slabs;
         append_kv(cache.keys, mx::slice(k_hm, {0, 2 * n, 0}, {kv_heads, 2 * n + 2, head_dim}),
-                  pasts[n], cache.max_capacity, &grew);
+                  pasts[n], cache.max_capacity, &grew, &release_slabs, &retired_slab);
         append_kv(cache.values, mx::slice(v_hm, {0, 2 * n, 0}, {kv_heads, 2 * n + 2, head_dim}),
-                  pasts[n], cache.max_capacity, &grew);
-        if (grew) mx::eval(*cache.keys, *cache.values);
+                  pasts[n], cache.max_capacity, &grew, &release_slabs, &retired_slab);
+        attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab, cache.keys,
+                                                cache.values);
         ks[n] = &*cache.keys;
         vs[n] = &*cache.values;
         all_causal &= lanes[n].causal;
@@ -550,11 +564,14 @@ inline Array full_state_rows_batch(const Weights& weights, const std::string& na
         const int first = n * rows_per_lane, end = first + rows_per_lane;
         pasts[n] = cache.length;
         bool grew = false;
+        bool retired_slab = false;
+        std::vector<Array> release_slabs;
         append_kv(cache.keys, mx::slice(k_hm, {0, first, 0}, {kv_heads, end, head_dim}),
-                  cache.length, cache.max_capacity, &grew);
+                  cache.length, cache.max_capacity, &grew, &release_slabs, &retired_slab);
         append_kv(cache.values, mx::slice(v_hm, {0, first, 0}, {kv_heads, end, head_dim}),
-                  cache.length, cache.max_capacity, &grew);
-        if (grew) mx::eval(*cache.keys, *cache.values);
+                  cache.length, cache.max_capacity, &grew, &release_slabs, &retired_slab);
+        attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab, cache.keys,
+                                                cache.values);
         ks[n] = &*cache.keys;
         vs[n] = &*cache.values;
     }
@@ -1291,14 +1308,17 @@ inline Array batch_attention(const Weights& weights, const std::string& prefix, 
             auto& cache = *lanes[n].cache;
             pasts[n] = cache.length;
             bool grew = false;
+            bool retired_slab = false;
+            std::vector<Array> release_slabs;
             append_kv(cache.keys, mx::slice(k_hm, {0, n, 0}, {kv_heads, n + 1, head_dim}),
-                      pasts[n], cache.max_capacity, &grew);
+                      pasts[n], cache.max_capacity, &grew, &release_slabs, &retired_slab);
             auto v_lane = mx::reshape(
                 mx::slice(projected.v, {n, 0}, {n + 1, kv_heads * head_dim}),
                 {1, kv_heads, head_dim});
             append_kv(cache.values, mx::transpose(v_lane, {1, 0, 2}),
-                      pasts[n], cache.max_capacity, &grew);
-            if (grew) mx::eval(*cache.keys, *cache.values);
+                      pasts[n], cache.max_capacity, &grew, &release_slabs, &retired_slab);
+            attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab, cache.keys,
+                                                    cache.values);
             cache.length = pasts[n] + 1;
             ks[n] = &*cache.keys;
             vs[n] = &*cache.values;
@@ -1483,7 +1503,10 @@ inline Array prefill_attention(const Weights& weights, const std::string& prefix
                 auto k_slice = mx::slice(k_hm_all, {0, offset, 0},
                                          {kv_heads, offset + rows, head_dim});
                 bool grew = false;
-                auto k = append_kv(cache.keys, k_slice, past, cache.max_capacity, &grew);
+                bool retired_slab = false;
+                std::vector<Array> release_slabs;
+                auto k = append_kv(cache.keys, k_slice, past, cache.max_capacity, &grew,
+                                   &release_slabs, &retired_slab);
                 if (rows > 8 && cache.values) {
                     constexpr int tile_rows = 32;
                     const int end = k.shape(1);
@@ -1503,8 +1526,9 @@ inline Array prefill_attention(const Weights& weights, const std::string& prefix
                                          {offset + rows, kv_heads * head_dim});
                 auto v_lane = mx::reshape(v_slice, {rows, kv_heads, head_dim});
                 auto v = append_kv(cache.values, mx::transpose(v_lane, {1, 0, 2}),
-                                   past, cache.max_capacity, &grew);
-                if (grew) mx::eval(*cache.keys, *cache.values);
+                                   past, cache.max_capacity, &grew, &release_slabs, &retired_slab);
+                attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab,
+                                                        cache.keys, cache.values);
                 cache.length += rows;
 
                 const bool short_fused_available =
