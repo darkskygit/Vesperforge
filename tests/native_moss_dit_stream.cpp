@@ -1136,6 +1136,326 @@ bool test_lazy_fd_and_weight_queries(const std::filesystem::path& dir) {
     return true;
 }
 
+bool test_finalize_peak_memory_and_zero_ulp(const std::filesystem::path& dir) {
+    constexpr int num_layers = 12;
+    constexpr int hidden = 512;
+    constexpr int head_dim = 64;
+    constexpr int ffn = 1536;
+    constexpr int text_in = 128;
+    constexpr int latent_ch = 32;
+
+    const auto st_path = dir / "moss_finalize_peak.safetensors";
+    size_t bf16_block_bytes = 0;
+    {
+        auto synth = make_synthetic_dit_weights(num_layers, hidden, head_dim, ffn, text_in, latent_ch);
+        for (const auto& [name, arr] : synth.tensors) {
+            if (name.starts_with("layers.") && name.ends_with(".weight")
+                && name.find(".proj.") != std::string::npos) {
+                bf16_block_bytes += arr.nbytes();
+            }
+        }
+        save_weights_safetensors(synth, st_path);
+    }
+    mx::synchronize();
+    mx::clear_cache();
+
+    const size_t fp32_block_bytes = bf16_block_bytes * 2;
+    const size_t int8_block_bytes = bf16_block_bytes / 2;
+    const auto open_ro = [](const std::filesystem::path& p) {
+        int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error("open failed for " + p.string());
+        }
+        return fd;
+    };
+
+    // 1. Exact FP32 finalize_dit_weights peak memory and 0-ULP parity.
+    {
+        ScopedEnv env_res("VESPERFORGE_MOSS_RESIDENT_LAYERS", "12");
+        DenoiseOptions opts_exact;
+        opts_exact.bf16_fused = false;
+
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t base_active = mx::get_active_memory();
+
+        MossModel model(std::nullopt, "", opts_exact, true);
+        const int fd = open_ro(st_path);
+        model.load_lazy_dit_fd(fd, st_path.string());
+        ::close(fd);
+        model.finalize_dit_weights(false);
+
+        const size_t peak_delta = mx::get_peak_memory() > base_active
+            ? mx::get_peak_memory() - base_active
+            : 0;
+        const size_t cache_after = mx::get_cache_memory();
+        std::printf(
+            "METRIC finalize_exact_fp32 bf16_mib=%.2f fp32_mib=%.2f peak_delta_mib=%.2f cache_mib=%.2f\n",
+            static_cast<double>(bf16_block_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(fp32_block_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(peak_delta) / (1024.0 * 1024.0),
+            static_cast<double>(cache_after) / (1024.0 * 1024.0));
+        if (cache_after != 0) {
+            return fail("finalize_exact_fp32 must leave MLX cache memory at 0");
+        }
+        if (peak_delta >= fp32_block_bytes + bf16_block_bytes / 2) {
+            return fail("finalize_exact_fp32 peak must stay below FP32 + half BF16");
+        }
+
+        // Verify 0-ULP parity against reference BF16 -> FP32 cast on sampled layers.
+        auto ref = make_synthetic_dit_weights(num_layers, hidden, head_dim, ffn, text_in, latent_ch);
+        for (int l : {0, 5, num_layers - 1}) {
+            for (const char* suf : {".proj.qkv.weight", ".proj.o.weight", ".proj.ffn_up_gate.weight", ".proj.ffn_down.weight"}) {
+                const std::string key = "layers." + std::to_string(l) + suf;
+                const Array expected = mx::astype(ref.get(key), mx::float32);
+                const Array actual = model.dit_weights().get(key);
+                if (!assert_bitwise_equal(("finalize_exact_fp32." + key).c_str(), actual, expected)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 2. Non-streaming online_convrot finalize_dit_weights peak memory and 0-ULP parity.
+    if (vf::image_proj::w8a8_nax_available(mx::Device::gpu)) {
+        ScopedEnv env_w8a8("VESPERFORGE_MOSS_W8A8", "1");
+        DenoiseOptions opts_auto;
+        opts_auto.bf16_fused = true;
+
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t base_active = mx::get_active_memory();
+
+        MossModel model(std::nullopt, "", opts_auto, false);
+        const int fd = open_ro(st_path);
+        model.load_lazy_dit_fd(fd, st_path.string());
+        ::close(fd);
+        model.finalize_dit_weights(false);
+
+        const size_t peak_delta = mx::get_peak_memory() > base_active
+            ? mx::get_peak_memory() - base_active
+            : 0;
+        const size_t cache_after = mx::get_cache_memory();
+        std::printf(
+            "METRIC finalize_online_convrot bf16_mib=%.2f int8_mib=%.2f peak_delta_mib=%.2f cache_mib=%.2f\n",
+            static_cast<double>(bf16_block_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(int8_block_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(peak_delta) / (1024.0 * 1024.0),
+            static_cast<double>(cache_after) / (1024.0 * 1024.0));
+        if (cache_after != 0) {
+            return fail("finalize_online_convrot must leave MLX cache memory at 0");
+        }
+        if (peak_delta >= int8_block_bytes + (bf16_block_bytes * 3) / 4) {
+            return fail("finalize_online_convrot peak must stay below INT8 + 3/4 BF16");
+        }
+
+        auto ref = make_synthetic_dit_weights(num_layers, hidden, head_dim, ffn, text_in, latent_ch);
+        for (int l : {0, 5, num_layers - 1}) {
+            for (const char* suf : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
+                const std::string pfx = "layers." + std::to_string(l) + suf;
+                auto q = vf::image_proj::rotate_quantize_h256(ref.get(pfx + ".weight"));
+                const Array expected_scale = mx::contiguous(mx::reshape(q.x_scale, {ref.get(pfx + ".weight").shape(0)}));
+                if (!assert_bitwise_equal(("finalize_convrot_w." + pfx).c_str(), model.dit_weights().get(pfx + ".weight"), q.x_q)) {
+                    return false;
+                }
+                if (!assert_bitwise_equal(("finalize_convrot_s." + pfx).c_str(), model.dit_weights().get(pfx + ".weight_scale"), expected_scale)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 3. commit_exact_restore peak memory and atomic rollback.
+    {
+        ScopedEnv env_res("VESPERFORGE_MOSS_RESIDENT_LAYERS", "12");
+        DenoiseOptions opts_exact;
+        opts_exact.bf16_fused = false;
+
+        MossModel model(std::nullopt, "", opts_exact, true);
+        {
+            const int fd = open_ro(st_path);
+            model.load_lazy_dit_fd(fd, st_path.string());
+            ::close(fd);
+            model.finalize_dit_weights(false);
+        }
+        model.release_dit_weights();
+
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t base_active = mx::get_active_memory();
+
+        {
+            const int fd = open_ro(st_path);
+            model.begin_exact_restore_lazy_fd(fd, st_path.string());
+            ::close(fd);
+            model.commit_exact_restore();
+        }
+
+        const size_t peak_delta = mx::get_peak_memory() > base_active
+            ? mx::get_peak_memory() - base_active
+            : 0;
+        const size_t cache_after = mx::get_cache_memory();
+        std::printf(
+            "METRIC commit_exact_restore bf16_mib=%.2f fp32_mib=%.2f peak_delta_mib=%.2f cache_mib=%.2f\n",
+            static_cast<double>(bf16_block_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(fp32_block_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(peak_delta) / (1024.0 * 1024.0),
+            static_cast<double>(cache_after) / (1024.0 * 1024.0));
+        if (cache_after != 0) {
+            return fail("commit_exact_restore must leave MLX cache memory at 0");
+        }
+        if (peak_delta >= fp32_block_bytes + bf16_block_bytes / 2) {
+            return fail("commit_exact_restore peak must stay below FP32 + half BF16");
+        }
+
+        // Atomic rollback check: failed commit_exact_restore leaves published dit_weights_ intact.
+        const size_t published_count = model.dit_weights().tensors.size();
+        const Array before_w = model.dit_weights().get("layers.0.proj.o.weight");
+        bool threw = false;
+        {
+            const int fd = open_ro(st_path);
+            model.begin_exact_restore_lazy_fd(fd, st_path.string());
+            ::close(fd);
+            ScopedEnv bad_env("VESPERFORGE_MOSS_RESIDENT_LAYERS", "not_a_number");
+            try {
+                model.commit_exact_restore();
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            model.abort_exact_restore();
+        }
+        if (!threw || model.dit_weights().tensors.size() != published_count) {
+            return fail("commit_exact_restore rollback must keep published dit_weights_ intact");
+        }
+        if (!assert_bitwise_equal("commit_exact_restore_rollback", model.dit_weights().get("layers.0.proj.o.weight"), before_w)) {
+            return false;
+        }
+    }
+
+    // 4. exact -> auto MossRun requant peak memory and failure self-healing.
+    if (vf::image_proj::w8a8_nax_available(mx::Device::gpu)) {
+        ScopedEnv env_w8a8("VESPERFORGE_MOSS_W8A8", "1");
+        DenoiseOptions opts_auto;
+        opts_auto.bf16_fused = true;
+
+        const auto pos_enc = mx::random::normal({4, text_in}, mx::float32, mx::random::key(91));
+        const auto noise = mx::random::normal({1, latent_ch, 2, 2}, mx::float32, mx::random::key(92));
+        mx::eval(pos_enc, noise);
+        const std::vector<float> sigmas{1.0f, 0.0f};
+
+        MossModel model(std::nullopt, "", opts_auto, false);
+        {
+            const int fd = open_ro(st_path);
+            model.load_lazy_dit_fd(fd, st_path.string());
+            ::close(fd);
+            model.finalize_dit_weights(false);
+        }
+        model.release_dit_weights();
+
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t base_empty = mx::get_active_memory();
+
+        {
+            const int fd = open_ro(st_path);
+            model.begin_exact_restore_lazy_fd(fd, st_path.string());
+            ::close(fd);
+            model.commit_exact_restore();
+        }
+        if (model.online_convrot_active() || !model.has_exact_dit_weights()) {
+            return fail("exact restore on auto model must leave exact weights active");
+        }
+
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        size_t peak_delta = 0;
+        size_t cache_after = 0;
+        {
+            MossRun auto_run(
+                model, pos_enc, nullptr, noise, sigmas, 2, 2,
+                1.0f, false, false, false, false, Sampler::euler, false);
+            (void)auto_run;
+            peak_delta = mx::get_peak_memory() > base_empty
+                ? mx::get_peak_memory() - base_empty
+                : 0;
+            cache_after = mx::get_cache_memory();
+        }
+
+        std::printf(
+            "METRIC exact_to_auto_requant bf16_mib=%.2f int8_mib=%.2f peak_delta_mib=%.2f cache_mib=%.2f\n",
+            static_cast<double>(bf16_block_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(int8_block_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(peak_delta) / (1024.0 * 1024.0),
+            static_cast<double>(cache_after) / (1024.0 * 1024.0));
+        if (!model.online_convrot_active()) {
+            return fail("exact -> auto MossRun must activate online convrot");
+        }
+        if (cache_after != 0) {
+            return fail("exact -> auto MossRun requant must leave MLX cache memory at 0");
+        }
+        if (peak_delta >= int8_block_bytes + (bf16_block_bytes * 3) / 4) {
+            return fail("exact -> auto MossRun requant peak must stay below INT8 + 3/4 BF16");
+        }
+
+        // Quantization failure mid-way must flush cache, leave empty recoverable state,
+        // and self-heal cleanly on a subsequent exact restore from pristine weights.
+        const auto nan_path = dir / "moss_nan_convrot.safetensors";
+        {
+            auto corrupt = make_synthetic_dit_weights(num_layers, hidden, head_dim, ffn, text_in, latent_ch);
+            const auto shape = corrupt.get("layers.4.proj.o.weight").shape();
+            Array nan_w = mx::full(shape, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+            mx::eval(nan_w);
+            corrupt.tensors.insert_or_assign("layers.4.proj.o.weight", std::move(nan_w));
+            save_weights_safetensors(corrupt, nan_path);
+        }
+        model.release_dit_weights();
+        {
+            const int fd = open_ro(nan_path);
+            model.begin_exact_restore_lazy_fd(fd, nan_path.string());
+            ::close(fd);
+            model.commit_exact_restore();
+        }
+        bool threw = false;
+        try {
+            model.ensure_online_convrot_weights(false);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        if (!threw) {
+            return fail("NaN weight must throw during online convrot requant");
+        }
+        if (mx::get_cache_memory() != 0) {
+            return fail("failed online convrot requant must flush MLX cache to 0");
+        }
+        if (model.online_convrot_active() || !model.dit_weights().tensors.empty()) {
+            return fail("failed online convrot requant must leave clean empty dit_weights_");
+        }
+        {
+            const int fd = open_ro(st_path);
+            model.begin_exact_restore_lazy_fd(fd, st_path.string());
+            ::close(fd);
+            model.commit_exact_restore();
+        }
+        {
+            MossRun recovered_run(
+                model, pos_enc, nullptr, noise, sigmas, 2, 2,
+                1.0f, false, false, false, false, Sampler::euler, false);
+            (void)recovered_run;
+            if (!model.online_convrot_active() || mx::get_cache_memory() != 0) {
+                return fail("exact restore after failed requant must self-heal to active online convrot");
+            }
+        }
+        std::printf("PASS exact_to_auto_requant_and_failure_recovery\n");
+    }
+
+    std::printf("PASS finalize_peak_memory_and_zero_ulp\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1148,6 +1468,7 @@ int main() {
     if (!test_stage3_w8a8_h3072_parity(dir.path)) return 1;
     if (!test_lifecycle_and_lora_reattach(dir.path)) return 1;
     if (!test_lazy_fd_and_weight_queries(dir.path)) return 1;
+    if (!test_finalize_peak_memory_and_zero_ulp(dir.path)) return 1;
     std::printf("ALL native_moss_dit_stream TESTS PASSED\n");
     return 0;
 }

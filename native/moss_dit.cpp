@@ -1536,6 +1536,7 @@ void materialize_dit_weights_for_config(
         throw std::runtime_error("FP32 residency layer limit out of range");
     }
     size_t resident_count = 0;
+    size_t converted_blocks = 0;
     size_t original_bytes = 0;
     size_t resident_bytes = 0;
     const size_t expected = static_cast<size_t>(limit) * 4;
@@ -1556,6 +1557,11 @@ void materialize_dit_weights_for_config(
                 auto converted = mx::astype(weight, mx::float32);
                 mx::eval(converted);
                 weight = std::move(converted);
+                ++converted_blocks;
+                if ((converted_blocks % 16) == 0) {
+                    mx::synchronize();
+                    mx::clear_cache();
+                }
             }
             continue;
         }
@@ -1583,6 +1589,15 @@ void materialize_dit_weights_for_config(
         resident_bytes += converted.size() * converted.itemsize();
         weight = std::move(converted);
         ++resident_count;
+        ++converted_blocks;
+        if ((converted_blocks % 16) == 0) {
+            mx::synchronize();
+            mx::clear_cache();
+        }
+    }
+    if (converted_blocks > 0 && (converted_blocks % 16) != 0) {
+        mx::synchronize();
+        mx::clear_cache();
     }
     if (resident_count != expected) {
         throw std::runtime_error("FP32 residency expects 4 * resident_layers MOSS block weights");
@@ -2621,9 +2636,43 @@ void MossModel::compute_config() {
 }
 
 void MossModel::finalize_dit_weights(bool timing) {
-    // Shallow-copy ref-counted mx::array handles into a local candidate map so any
-    // failure (invalid env, prepare, split, or eval) leaves dit_weights_ untouched.
-    auto next = clone_dit_weights(*dit_weights_);
+    // Validate read-only invariants before taking ownership of dit_weights_ so env or
+    // metadata errors leave dit_weights_ untouched. When block weights will be rewritten
+    // in place (online convrot or exact FP32) and dit_weights_ has a single owner, move it
+    // directly so replaced BF16 handles drop to refcount zero immediately.
+    for (const auto& [name, tensor] : dit_weights_->tensors) {
+        if (tensor.dtype() == mx::uint8 && !is_moss_u8_metadata_key(name)) {
+            throw std::runtime_error(
+                "Unsupported uint8 MOSS DiT tensor " + name
+                + " (only .comfy_quant or .comfy_attention.config metadata may be uint8)");
+        }
+    }
+    const auto pre_cfg = DitConfig::from_weights(*dit_weights_);
+    const bool pre_bf16 = supports_bf16_projections_for_config(*dit_weights_, pre_cfg);
+    const bool will_streaming_convrot = streaming_online_convrot_ && streaming_convrot_blocks_ > 0;
+    const bool will_online_convrot = !will_streaming_convrot
+        && online_convrot_enabled_for_config(*dit_weights_, pre_cfg, options_);
+    const bool will_bf16_fused = !will_streaming_convrot && !will_online_convrot
+        && options_.bf16_fused && supports_bf16_fused_for_config(*dit_weights_, pre_cfg);
+    const bool will_exact_fp32 = !will_streaming_convrot && !will_online_convrot
+        && precast_f32_ && !will_bf16_fused && pre_bf16;
+    if (will_online_convrot) {
+        validate_online_convrot_block_shapes(*dit_weights_, pre_cfg);
+    }
+    if (will_exact_fp32 && has_streamable_moss_blocks(*dit_weights_, pre_cfg)) {
+        const size_t act_bytes = stream_activation_bytes_ > 0
+            ? stream_activation_bytes_
+            : moss_dit_activation_bytes(4096 + 512, pre_cfg);
+        (void)resolve_moss_resident_layers(*dit_weights_, pre_cfg, true, act_bytes);
+    }
+
+    std::shared_ptr<Weights> next;
+    if ((will_online_convrot || will_exact_fp32) && dit_weights_.use_count() == 1) {
+        next = std::move(dit_weights_);
+        dit_weights_ = std::make_shared<Weights>();
+    } else {
+        next = clone_dit_weights(*dit_weights_);
+    }
     std::shared_ptr<const MossDitLayerStream> next_stream;
     validate_and_prepare_dit_weights(*next);
     const auto cfg = DitConfig::from_weights(*next);
@@ -2681,7 +2730,11 @@ void MossModel::finalize_dit_weights(bool timing) {
         materialize_dit_weights_for_config(*next, cfg, timing, limit);
     }
     eval_unevaluated_weights(*next);
-    // All fallible steps succeeded; commit state via noexcept moves/assignments.
+    if (online_convrot || exact_fp32) {
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    // Commit finalized state after all fallible steps succeed.
     streaming_online_convrot_ = false;
     streaming_convrot_blocks_ = 0;
     streaming_convrot_seconds_ = 0.0;
@@ -2713,16 +2766,42 @@ void MossModel::ensure_online_convrot_weights(bool timing) {
     if (!needs_online_convrot_requant()) {
         return;
     }
-    auto next = clone_dit_weights(*dit_weights_);
-    if (dit_stream_ && dit_stream_->active()) {
-        reattach_stream_sources(*next, *dit_stream_);
+    std::shared_ptr<Weights> next;
+    if (dit_weights_.use_count() == 1) {
+        if (dit_stream_ && dit_stream_->active()) {
+            auto check = clone_dit_weights(*dit_weights_);
+            reattach_stream_sources(*check, *dit_stream_);
+            validate_online_convrot_block_shapes(*check, cfg_);
+        } else {
+            validate_online_convrot_block_shapes(*dit_weights_, cfg_);
+        }
+        next = std::move(dit_weights_);
+        dit_weights_ = std::make_shared<Weights>();
+        if (dit_stream_ && dit_stream_->active()) {
+            reattach_stream_sources(*next, *dit_stream_);
+            dit_stream_.reset();
+        }
+    } else {
+        next = clone_dit_weights(*dit_weights_);
+        if (dit_stream_ && dit_stream_->active()) {
+            reattach_stream_sources(*next, *dit_stream_);
+        }
     }
     const auto quant_start = std::chrono::steady_clock::now();
-    quantize_dit_blocks_to_convrot_in_place(*next, cfg_);
+    try {
+        quantize_dit_blocks_to_convrot_in_place(*next, cfg_);
+    } catch (...) {
+        next.reset();
+        mx::synchronize();
+        mx::clear_cache();
+        throw;
+    }
     if (timing) {
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - quant_start;
         std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", elapsed.count());
     }
+    mx::synchronize();
+    mx::clear_cache();
     dit_weights_ = std::move(next);
     dit_stream_.reset();
     online_convrot_active_ = true;
@@ -2795,7 +2874,13 @@ void MossModel::begin_exact_restore_lazy_fd(int fd, const std::string& label) {
 }
 
 void MossModel::commit_exact_restore() {
-    auto next = staged_weights_ ? clone_dit_weights(*staged_weights_) : clone_dit_weights(*dit_weights_);
+    std::shared_ptr<Weights> next;
+    if (staged_weights_) {
+        next = std::move(staged_weights_);
+        exact_restore_tx_active_ = false;
+    } else {
+        next = clone_dit_weights(*dit_weights_);
+    }
     if (online_convrot_capable_) {
         clear_online_convrot_metadata(*next);
     }
@@ -2818,6 +2903,10 @@ void MossModel::commit_exact_restore() {
         materialize_dit_weights_for_config(*next, cfg_, false, limit);
     }
     eval_unevaluated_weights(*next);
+    if (resident_block_fp32_) {
+        mx::synchronize();
+        mx::clear_cache();
+    }
     // Atomic noexcept publish after all fallible steps succeed.
     dit_weights_ = std::move(next);
     dit_stream_ = std::move(next_stream);
@@ -2869,6 +2958,10 @@ void MossModel::restore_exact_weights(Weights loaded) {
         materialize_dit_weights_for_config(*next, cfg_, false, limit);
     }
     eval_unevaluated_weights(*next);
+    if (resident_block_fp32_) {
+        mx::synchronize();
+        mx::clear_cache();
+    }
     dit_weights_ = std::move(next);
     dit_stream_ = std::move(next_stream);
     staged_weights_.reset();
@@ -3104,6 +3197,8 @@ MossRun::MossRun(
         awaiting_exact_weights_ = !model_.has_exact_dit_weights();
     } else if (use_bf16_fused_ && model_.online_convrot_capable() && !model_.online_convrot_active()) {
         if (model_.active_exact_replays() == 0) {
+            run_weights_.reset();
+            run_stream_.reset();
             model_.ensure_online_convrot_weights(timing_);
             run_weights_ = model_.dit_weights_snapshot();
             run_stream_ = model_.dit_stream_snapshot();

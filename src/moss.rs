@@ -837,6 +837,8 @@ impl MossModel {
             dit_released: false,
         };
         let tensor_names = collect_dit_loadable_tensors(model.pristine.header())?;
+        let _finalize_cache = crate::governor::WiredLimitArbiter::global()
+            .cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)?;
         if unsafe { vf_moss_model_streaming_online_convrot(model.ptr.as_ptr()) } {
             for name in tensor_names {
                 let t = model.pristine.read_tensor(&name)?;
@@ -887,6 +889,7 @@ impl MossModel {
                 error.len(),
             )
         };
+        drop(_finalize_cache);
         if fin_rc != 0 {
             return Err(c_error_string(&error).into());
         }
@@ -974,13 +977,24 @@ impl MossModel {
         if self.dit_released {
             return Err("MOSS DiT weights were already released by a single-shot run".into());
         }
+        let needs_empty_recovery = self.weight_dtype("layers.0.proj.o.weight").is_err();
         match self.leases.begin_acquire(plan.variant_key)? {
             crate::moss_lora::AcquireOutcome::Hit(lease) => {
+                if needs_empty_recovery {
+                    self.restore_exact_weights_for_plan(&plan, bound_sources.as_ref())?;
+                }
                 self.active_plan = plan;
                 self.active_lora_sources = bound_sources;
                 Ok(lease)
             }
             crate::moss_lora::AcquireOutcome::NeedsSwap(pending) => {
+                if needs_empty_recovery {
+                    self.restore_exact_weights_for_plan(&plan, bound_sources.as_ref())?;
+                    let new_touched = plan.touched_tensors.clone();
+                    self.active_plan = plan;
+                    self.active_lora_sources = bound_sources;
+                    return Ok(pending.commit(new_touched));
+                }
                 unsafe { vf_moss_model_gpu_fence(self.ptr.as_ptr()) };
                 let refresh = pending.tensors_to_restore(&plan.touched_tensors);
                 let ops_by_target = group_ops_by_target(&plan);
@@ -1049,17 +1063,25 @@ impl MossModel {
     /// LoRA plan fused again, inside a single atomic staging transaction. Any failure mid-restore leaves
     /// the previously published DiT weights, streaming state, and active LoRA variant untouched.
     pub fn restore_exact_weights(&self) -> Result<()> {
+        self.restore_exact_weights_for_plan(&self.active_plan, self.active_lora_sources.as_ref())
+    }
+
+    fn restore_exact_weights_for_plan(
+        &self,
+        plan: &LoraPlan,
+        bound_sources: Option<&HashMap<PathBuf, PristineSource>>,
+    ) -> Result<()> {
         unsafe {
             vf_moss_model_gpu_fence(self.ptr.as_ptr());
         }
-        let ops_by_target = group_ops_by_target(&self.active_plan);
+        let ops_by_target = group_ops_by_target(plan);
         let reopened;
-        let lora_sources = if self.active_plan.ops.is_empty() {
+        let lora_sources = if plan.ops.is_empty() {
             None
-        } else if let Some(sources) = &self.active_lora_sources {
+        } else if let Some(sources) = bound_sources {
             Some(sources)
         } else {
-            reopened = open_lora_sources(&self.active_plan)?;
+            reopened = open_lora_sources(plan)?;
             Some(&reopened)
         };
         struct ExactRestoreTxGuard {
@@ -1100,6 +1122,8 @@ impl MossModel {
             }
         }
         let mut commit_error = [0u8; 2048];
+        let _restore_cache = crate::governor::WiredLimitArbiter::global()
+            .cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)?;
         let commit_rc = unsafe {
             vf_moss_model_commit_exact_restore(
                 self.ptr.as_ptr(),
@@ -1107,6 +1131,7 @@ impl MossModel {
                 commit_error.len(),
             )
         };
+        drop(_restore_cache);
         if commit_rc != 0 {
             return Err(c_error_string(&commit_error).into());
         }
@@ -1406,6 +1431,8 @@ impl MossModel {
         let c_noise = request.noise.map(path_arg).transpose()?;
         let mut raw_run = ptr::null_mut();
         let mut error = [0u8; 2048];
+        let _create_cache = crate::governor::WiredLimitArbiter::global()
+            .cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)?;
         let rc = unsafe {
             vf_moss_run_create(
                 self.ptr.as_ptr(),
@@ -1426,6 +1453,7 @@ impl MossModel {
                 error.len(),
             )
         };
+        drop(_create_cache);
         if rc != 0 {
             return Err(c_error_string(&error).into());
         }
@@ -1457,6 +1485,8 @@ impl MossModel {
         Ok(run)
     }
 }
+
+const MOSS_FINALIZE_CACHE_CEILING_BYTES: u64 = 512 << 20;
 
 fn image_cache_lease(width: i32, height: i32) -> Result<crate::governor::WiredLease<'static>> {
     const GIB: u64 = 1 << 30;
@@ -2314,5 +2344,16 @@ mod tests {
         assert!(validate_sigmas(&[1.0, f32::INFINITY, 0.0]).is_err());
         assert!(validate_sigmas(&[0.9, 0.5, 0.0]).is_err());
         assert!(validate_sigmas(&[1.0, 0.5, 0.1]).is_err());
+    }
+
+    #[test]
+    fn finalize_cache_ceiling_lease_is_512_mib_and_nestable() {
+        assert_eq!(MOSS_FINALIZE_CACHE_CEILING_BYTES, 512 << 20);
+        let outer = image_cache_lease(1024, 1024).unwrap();
+        let inner = crate::governor::WiredLimitArbiter::global()
+            .cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)
+            .unwrap();
+        drop(inner);
+        drop(outer);
     }
 }
