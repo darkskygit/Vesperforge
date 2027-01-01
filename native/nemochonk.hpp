@@ -188,7 +188,7 @@ struct GdpWeights {
     LinearWeight w_decay;
     LinearWeight wo_gate;
     LinearWeight wo;
-    std::optional<Array> w_in_fused;
+    LinearWeight w_in_fused;
     int in_q_end = 0;
     int in_k_end = 0;
     int in_v_end = 0;

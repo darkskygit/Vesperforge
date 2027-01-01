@@ -208,15 +208,47 @@ Array run_gdp_single(
     const auto gdp_cfg = make_gdp_config(cfg);
 
     gdp::GdpOutput out{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
-    if (w.w_in_fused.has_value()) {
-        Array x2d = as_bf16_contig(x_attn);
-        Array all_in = project_bf16_matrix(x2d, *w.w_in_fused, exact_lanes);
+    if (w.w_in_fused.valid()) {
         if (L == 1 && mx::default_device() == mx::Device::gpu) {
+            Array all_in = w.w_in_fused.project(x_attn, exact_lanes);
             out = gdp::vf_nemochonk_gdp_decode_fused_t1_metal(
                 all_in, *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
                 *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
                 *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+        } else if (!exact_lanes && L > 8 &&
+                   w.w_in_fused.kind == LinearWeight::Kind::Mxfp8 &&
+                   (w.in_gate_end % 64) != 0 &&
+                   (w.in_v_end % 64) == 0 &&
+                   ((w.in_gate_end - w.in_beta_end) % 64) == 0) {
+            // Keep large MXFP8 prefill slices aligned to 64 rows so quantized_matmul avoids
+            // unaligned tail stores across the whole fused matrix.
+            Array x2d = as_bf16_contig(x_attn);
+            const int w_cols = w.w_in_fused.weight->shape(1);
+            const int s_cols = w.w_in_fused.scales->shape(1);
+            auto proj_slice = [&](int r0, int r1) {
+                Array ws = mx::slice(*w.w_in_fused.weight, {r0, 0}, {r1, w_cols});
+                Array ss = mx::slice(*w.w_in_fused.scales, {r0, 0}, {r1, s_cols});
+                return mx::quantized_matmul(
+                    x2d, ws, ss, std::nullopt, true,
+                    w.w_in_fused.group_size, w.w_in_fused.bits, "mxfp8");
+            };
+            Array qkv = proj_slice(0, w.in_v_end);
+            Array w_decay_2d = proj_slice(w.in_v_end, w.in_decay_end);
+            Array w_beta_2d = proj_slice(w.in_decay_end, w.in_beta_end);
+            Array gate_2d = proj_slice(w.in_beta_end, w.in_gate_end);
+            Array q_raw = mx::reshape(mx::slice(qkv, {0, 0}, {L, w.in_q_end}), {1, L, h_qk * dk});
+            Array k_raw = mx::reshape(mx::slice(qkv, {0, w.in_q_end}, {L, w.in_k_end}), {1, L, hh * h_qk * dk});
+            Array v_raw = mx::reshape(mx::slice(qkv, {0, w.in_k_end}, {L, w.in_v_end}), {1, L, hh * h_v * dv});
+            Array w_decay = mx::reshape(w_decay_2d, {1, L, h_v});
+            Array w_beta = mx::reshape(w_beta_2d, {1, L, hh * h_v});
+            Array gate = mx::reshape(gate_2d, {1, L, h_v * dv});
+            out = gdp::gdp_fused_metal(
+                q_raw, k_raw, v_raw, w_decay, w_beta, gate,
+                *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
+                *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
         } else {
+            Array all_in = w.w_in_fused.project(x_attn, exact_lanes);
             Array q_raw = mx::reshape(mx::slice(all_in, {0, 0}, {L, w.in_q_end}), {1, L, h_qk * dk});
             Array k_raw = mx::reshape(mx::slice(all_in, {0, w.in_q_end}, {L, w.in_k_end}), {1, L, hh * h_qk * dk});
             Array v_raw = mx::reshape(mx::slice(all_in, {0, w.in_k_end}, {L, w.in_v_end}), {1, L, hh * h_v * dv});
@@ -280,8 +312,8 @@ Array run_gdp_batch_decode(
     Array w_beta(0.0f);
     Array gate(0.0f);
 
-    if (w.w_in_fused.has_value()) {
-        Array all_in = project_bf16_matrix(as_bf16_contig(x_attn), *w.w_in_fused, true);
+    if (w.w_in_fused.valid()) {
+        Array all_in = w.w_in_fused.project(x_attn, true);
         if (mx::default_device() == mx::Device::gpu) {
             const int total_in = all_in.shape(1);
             auto run_fused_chunk = [&](int b0, int cw) -> Array {
@@ -1706,19 +1738,66 @@ void NemoChonkModel::finish() {
         g.wo_gate = take_linear(p + "attention.wo_gate.weight", h_v * dv, D);
         g.wo = take_linear(p + "attention.wo.weight", D, h_v * dv);
 
-        // Concatenate all six BF16 input projections per block and free source weights immediately
-        // so resident bytes stay flat and transient memory stays bounded to one block.
-        if (g.wq.kind == LinearWeight::Kind::Bf16 &&
+        // Concatenate all six BF16 or MXFP8 input projections per block and free source weights
+        // immediately so resident bytes stay flat and transient memory stays bounded to one block.
+        const bool all_bf16 =
+            g.wq.kind == LinearWeight::Kind::Bf16 &&
             g.wk.kind == LinearWeight::Kind::Bf16 &&
             g.wv.kind == LinearWeight::Kind::Bf16 &&
             g.w_decay.kind == LinearWeight::Kind::Bf16 &&
             g.w_beta.kind == LinearWeight::Kind::Bf16 &&
-            g.wo_gate.kind == LinearWeight::Kind::Bf16) {
-            Array fused = mx::contiguous(mx::concatenate(
-                {*g.wq.weight, *g.wk.weight, *g.wv.weight,
-                 *g.w_decay.weight, *g.w_beta.weight, *g.wo_gate.weight},
-                0));
-            mx::eval(fused);
+            g.wo_gate.kind == LinearWeight::Kind::Bf16;
+        const bool all_mxfp8 =
+            g.wq.kind == LinearWeight::Kind::Mxfp8 &&
+            g.wk.kind == LinearWeight::Kind::Mxfp8 &&
+            g.wv.kind == LinearWeight::Kind::Mxfp8 &&
+            g.w_decay.kind == LinearWeight::Kind::Mxfp8 &&
+            g.w_beta.kind == LinearWeight::Kind::Mxfp8 &&
+            g.wo_gate.kind == LinearWeight::Kind::Mxfp8 &&
+            g.wq.valid() && g.wk.valid() && g.wv.valid() &&
+            g.w_decay.valid() && g.w_beta.valid() && g.wo_gate.valid() &&
+            g.wq.bits == 8 && g.wk.bits == 8 && g.wv.bits == 8 &&
+            g.w_decay.bits == 8 && g.w_beta.bits == 8 && g.wo_gate.bits == 8 &&
+            g.wq.group_size == 32 && g.wk.group_size == 32 && g.wv.group_size == 32 &&
+            g.w_decay.group_size == 32 && g.w_beta.group_size == 32 && g.wo_gate.group_size == 32 &&
+            g.wq.weight->shape(1) == g.wk.weight->shape(1) &&
+            g.wq.weight->shape(1) == g.wv.weight->shape(1) &&
+            g.wq.weight->shape(1) == g.w_decay.weight->shape(1) &&
+            g.wq.weight->shape(1) == g.w_beta.weight->shape(1) &&
+            g.wq.weight->shape(1) == g.wo_gate.weight->shape(1) &&
+            g.wq.scales->shape(1) == g.wk.scales->shape(1) &&
+            g.wq.scales->shape(1) == g.wv.scales->shape(1) &&
+            g.wq.scales->shape(1) == g.w_decay.scales->shape(1) &&
+            g.wq.scales->shape(1) == g.w_beta.scales->shape(1) &&
+            g.wq.scales->shape(1) == g.wo_gate.scales->shape(1);
+        if (all_bf16 || all_mxfp8) {
+            const int total_out = g.wq.out_features + g.wk.out_features + g.wv.out_features +
+                                  g.w_decay.out_features + g.w_beta.out_features +
+                                  g.wo_gate.out_features;
+            LinearWeight fused;
+            fused.out_features = total_out;
+            fused.in_features = D;
+            if (all_bf16) {
+                fused.kind = LinearWeight::Kind::Bf16;
+                fused.weight = mx::contiguous(mx::concatenate(
+                    {*g.wq.weight, *g.wk.weight, *g.wv.weight,
+                     *g.w_decay.weight, *g.w_beta.weight, *g.wo_gate.weight},
+                    0));
+                mx::eval(*fused.weight);
+            } else {
+                fused.kind = LinearWeight::Kind::Mxfp8;
+                fused.bits = g.wq.bits;
+                fused.group_size = g.wq.group_size;
+                fused.weight = mx::contiguous(mx::concatenate(
+                    {*g.wq.weight, *g.wk.weight, *g.wv.weight,
+                     *g.w_decay.weight, *g.w_beta.weight, *g.wo_gate.weight},
+                    0));
+                fused.scales = mx::contiguous(mx::concatenate(
+                    {*g.wq.scales, *g.wk.scales, *g.wv.scales,
+                     *g.w_decay.scales, *g.w_beta.scales, *g.wo_gate.scales},
+                    0));
+                mx::eval({*fused.weight, *fused.scales});
+            }
             g.w_in_fused = std::move(fused);
             g.in_q_end = g.wq.out_features;
             g.in_k_end = g.in_q_end + g.wk.out_features;
@@ -2004,7 +2083,7 @@ void NemoChonkModel::finish() {
         bytes += blk.gdp.wq.nbytes() + blk.gdp.wk.nbytes() + blk.gdp.wv.nbytes() +
                  blk.gdp.w_beta.nbytes() + blk.gdp.w_decay.nbytes() +
                  blk.gdp.wo_gate.nbytes() + blk.gdp.wo.nbytes() +
-                 optional_nbytes(blk.gdp.w_in_fused) +
+                 blk.gdp.w_in_fused.nbytes() +
                  optional_nbytes(blk.gdp.q_conv1d) + optional_nbytes(blk.gdp.k_conv1d) +
                  optional_nbytes(blk.gdp.v_conv1d) + optional_nbytes(blk.gdp.a_log) +
                  optional_nbytes(blk.gdp.dt_bias) + optional_nbytes(blk.gdp.o_norm);

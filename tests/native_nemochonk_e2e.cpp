@@ -244,7 +244,8 @@ NemoChonkModel build_synth_model(
     Array* out_head = nullptr,
     bool affine_trunk = false,
     bool shared_w2_isign = false,
-    bool skip_finish = false) {
+    bool skip_finish = false,
+    bool mxfp8_gdp_inputs = false) {
     std::mt19937 rng(seed);
     NemoChonkModel model(holder.cfg);
     const auto& c = holder.cfg;
@@ -287,12 +288,21 @@ NemoChonkModel build_synth_model(
         const int dk = c.gdp_qk_head_dim;
         const int dv = c.gdp_v_head_dim;
         const int hh = c.gdp_num_householder;
-        load_affine_or_bf16(p + "attention.wq.weight", h_qk * dk, c.dim);
-        load_affine_or_bf16(p + "attention.wk.weight", hh * h_qk * dk, c.dim);
-        load_affine_or_bf16(p + "attention.wv.weight", hh * h_v * dv, c.dim);
-        model.load_array(p + "attention.w_beta.weight", make_bf16({hh * h_v, c.dim}, rng, 0.08f));
-        model.load_array(p + "attention.w_decay.weight", make_bf16({h_v, c.dim}, rng, 0.08f));
-        model.load_array(p + "attention.wo_gate.weight", make_bf16({h_v * dv, c.dim}, rng, 0.08f));
+        auto load_gdp_in = [&](const std::string& wkey, int out_d, int in_d, bool allow_affine) {
+            if (mxfp8_gdp_inputs) {
+                load_qscale_linear(wkey, out_d, in_d);
+            } else if (allow_affine) {
+                load_affine_or_bf16(wkey, out_d, in_d);
+            } else {
+                model.load_array(wkey, make_bf16({out_d, in_d}, rng, 0.08f));
+            }
+        };
+        load_gdp_in(p + "attention.wq.weight", h_qk * dk, c.dim, true);
+        load_gdp_in(p + "attention.wk.weight", hh * h_qk * dk, c.dim, true);
+        load_gdp_in(p + "attention.wv.weight", hh * h_v * dv, c.dim, true);
+        load_gdp_in(p + "attention.w_beta.weight", hh * h_v, c.dim, false);
+        load_gdp_in(p + "attention.w_decay.weight", h_v, c.dim, false);
+        load_gdp_in(p + "attention.wo_gate.weight", h_v * dv, c.dim, false);
         load_affine_or_bf16(p + "attention.wo.weight", c.dim, h_v * dv);
         model.load_array(p + "attention.q_conv1d.weight", make_bf16({h_qk * dk, c.gdp_conv_kernel_size}, rng, 0.1f));
         model.load_array(p + "attention.k_conv1d.weight", make_bf16({hh * h_qk * dk, c.gdp_conv_kernel_size}, rng, 0.1f));
@@ -1328,12 +1338,13 @@ void test_nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp() {
         auto& gu = m_unfused.blocks[i].gdp;
         if (m_fused.blocks[i].kind == BlockKind::DsaMoe) continue;
         ++fused_gdp_blocks;
-        require(gf.w_in_fused.has_value(), "BF16 GDP block must build w_in_fused on finish()");
+        require(gf.w_in_fused.valid() && gf.w_in_fused.kind == LinearWeight::Kind::Bf16,
+                "BF16 GDP block must build BF16 w_in_fused on finish()");
         require(!gf.wq.valid() && !gf.wk.valid() && !gf.wv.valid() &&
                 !gf.w_decay.valid() && !gf.w_beta.valid() && !gf.wo_gate.valid(),
                 "source GDP LinearWeight entries must be empty and invalid once w_in_fused is built");
         const int d = holder.cfg.dim;
-        Array wf = *gu.w_in_fused;
+        Array wf = *gu.w_in_fused.weight;
         auto restore_bf16 = [&](LinearWeight& dst, int r0, int r1) {
             dst.kind = LinearWeight::Kind::Bf16;
             dst.out_features = r1 - r0;
@@ -1346,12 +1357,12 @@ void test_nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp() {
         restore_bf16(gu.w_decay, gu.in_v_end, gu.in_decay_end);
         restore_bf16(gu.w_beta, gu.in_decay_end, gu.in_beta_end);
         restore_bf16(gu.wo_gate, gu.in_beta_end, gu.in_gate_end);
-        gu.w_in_fused.reset();
+        gu.w_in_fused = LinearWeight{};
         mx::eval({*gu.wq.weight, *gu.wk.weight, *gu.wv.weight,
                   *gu.w_decay.weight, *gu.w_beta.weight, *gu.wo_gate.weight});
         const size_t split_bytes = gu.wq.nbytes() + gu.wk.nbytes() + gu.wv.nbytes() +
                                    gu.w_decay.nbytes() + gu.w_beta.nbytes() + gu.wo_gate.nbytes();
-        require(gf.w_in_fused->nbytes() == split_bytes, "w_in_fused byte size must match sum of six weights");
+        require(gf.w_in_fused.nbytes() == split_bytes, "w_in_fused byte size must match sum of six weights");
     }
     require(fused_gdp_blocks == 3, "expected 3 GDP blocks in synthetic model");
 
@@ -1405,7 +1416,7 @@ void test_nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp() {
         try {
             auto m_cpu = build_synth_model(
                 cpu_holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9963);
-            require(m_cpu.blocks[0].gdp.w_in_fused.has_value() && !m_cpu.blocks[0].gdp.wq.valid(),
+            require(m_cpu.blocks[0].gdp.w_in_fused.valid() && !m_cpu.blocks[0].gdp.wq.valid(),
                     "CPU GDP model must materialize w_in_fused and invalidate source weights");
 
             const std::array<uint32_t, 4> init_toks = {11u, 37u, 73u, 149u};
@@ -1447,6 +1458,219 @@ void test_nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp() {
         mx::set_default_device(mx::Device::gpu);
     }
     std::puts("PASS [nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp]: all N/K shapes + alignment + cache=0 + GPU/CPU W=1..4 0-ULP");
+}
+
+void test_mxfp8_gdp_w_in_fused_zero_ulp() {
+    auto holder = make_synth_config();
+    auto unfuse_mxfp8_gdp = [&](NemoChonkModel& model) {
+        const int d = holder.cfg.dim;
+        for (size_t i = 0; i < model.blocks.size(); ++i) {
+            if (model.blocks[i].kind == BlockKind::DsaMoe) continue;
+            auto& g = model.blocks[i].gdp;
+            require(g.w_in_fused.valid() && g.w_in_fused.kind == LinearWeight::Kind::Mxfp8,
+                    "MXFP8 GDP block must build MXFP8 w_in_fused on finish()");
+            Array wf = *g.w_in_fused.weight;
+            Array sf = *g.w_in_fused.scales;
+            auto restore_mxfp8 = [&](LinearWeight& dst, int r0, int r1) {
+                dst.kind = LinearWeight::Kind::Mxfp8;
+                dst.out_features = r1 - r0;
+                dst.in_features = d;
+                dst.bits = 8;
+                dst.group_size = 32;
+                dst.weight = mx::contiguous(mx::slice(wf, {r0, 0}, {r1, d / 4}));
+                dst.scales = mx::contiguous(mx::slice(sf, {r0, 0}, {r1, d / 32}));
+            };
+            restore_mxfp8(g.wq, 0, g.in_q_end);
+            restore_mxfp8(g.wk, g.in_q_end, g.in_k_end);
+            restore_mxfp8(g.wv, g.in_k_end, g.in_v_end);
+            restore_mxfp8(g.w_decay, g.in_v_end, g.in_decay_end);
+            restore_mxfp8(g.w_beta, g.in_decay_end, g.in_beta_end);
+            restore_mxfp8(g.wo_gate, g.in_beta_end, g.in_gate_end);
+            g.w_in_fused = LinearWeight{};
+            mx::eval({*g.wq.weight, *g.wq.scales, *g.wk.weight, *g.wk.scales,
+                      *g.wv.weight, *g.wv.scales, *g.w_decay.weight, *g.w_decay.scales,
+                      *g.w_beta.weight, *g.w_beta.scales, *g.wo_gate.weight, *g.wo_gate.scales});
+        }
+    };
+
+    for (auto qmode : {SynthQscaleMode::U32Prepacked, SynthQscaleMode::Bf16Online}) {
+        const std::string qtag = (qmode == SynthQscaleMode::U32Prepacked) ? "prepack" : "online";
+        auto m_fused = build_synth_model(
+            holder, SynthExpertMode::Mxfp4, qmode, 64, 9965,
+            false, false, nullptr, nullptr, false, false, true, true);
+        mx::synchronize();
+        mx::clear_cache();
+        m_fused.finish();
+        require(mx::get_cache_memory() == 0,
+                "finish() must clear MLX buffer cache after building MXFP8 w_in_fused");
+
+        auto m_unfused = build_synth_model(
+            holder, SynthExpertMode::Mxfp4, qmode, 64, 9965,
+            false, false, nullptr, nullptr, false, false, false, true);
+        unfuse_mxfp8_gdp(m_unfused);
+
+        size_t fused_blocks = 0;
+        for (size_t i = 0; i < m_fused.blocks.size(); ++i) {
+            if (m_fused.blocks[i].kind == BlockKind::DsaMoe) continue;
+            ++fused_blocks;
+            const auto& gf = m_fused.blocks[i].gdp;
+            const auto& gu = m_unfused.blocks[i].gdp;
+            require(gf.w_in_fused.valid() && gf.w_in_fused.kind == LinearWeight::Kind::Mxfp8 &&
+                    gf.w_in_fused.bits == 8 && gf.w_in_fused.group_size == 32,
+                    "MXFP8 GDP block must materialize valid MXFP8 w_in_fused");
+            require(!gf.wq.valid() && !gf.wk.valid() && !gf.wv.valid() &&
+                    !gf.w_decay.valid() && !gf.w_beta.valid() && !gf.wo_gate.valid(),
+                    "source MXFP8 GDP LinearWeight entries must be empty once w_in_fused is built");
+            const size_t split_bytes = gu.wq.nbytes() + gu.wk.nbytes() + gu.wv.nbytes() +
+                                       gu.w_decay.nbytes() + gu.w_beta.nbytes() + gu.wo_gate.nbytes();
+            require(gf.w_in_fused.nbytes() == split_bytes,
+                    "MXFP8 w_in_fused byte size must match sum of six source weights");
+        }
+        require(fused_blocks == 3, "expected 3 MXFP8 GDP blocks in synthetic model");
+
+        // Verify GPU prefill bit-exact parity for short and multi-tile prompt lengths.
+        for (int plen : {17, 64}) {
+            std::vector<uint32_t> prompt(static_cast<size_t>(plen));
+            for (int t = 0; t < plen; ++t) {
+                prompt[static_cast<size_t>(t)] = static_cast<uint32_t>((t * 37 + 13) % 2048);
+            }
+            auto sf_p = NemoChonkSession::create(m_fused, 256);
+            auto su_p = NemoChonkSession::create(m_unfused, 256);
+            Array lf_p = forward_prefill(m_fused, sf_p, prompt);
+            Array lu_p = forward_prefill(m_unfused, su_p, prompt);
+            require(all_finite(lf_p), "MXFP8 w_in_fused prefill logits must be finite");
+            require_exact_bits(lf_p, lu_p, "mxfp8_w_in_fused_" + qtag + "_prefill_L" + std::to_string(plen));
+        }
+
+        // Verify GPU W=1 and W=2..4 decode bit-exact parity against unfused six-projection baseline.
+        const std::array<std::vector<uint32_t>, 4> prompts = {{
+            {3, 11, 29, 71, 149, 257, 509, 1021},
+            {5, 17, 43, 89, 173, 307, 613, 1229},
+            {7, 23, 59, 101, 211, 409, 821, 1601},
+            {13, 31, 67, 127, 251, 503, 997, 1999},
+        }};
+        std::vector<NemoChonkSession> sf, su;
+        sf.reserve(4);
+        su.reserve(4);
+        std::array<uint32_t, 4> toks{};
+        for (int b = 0; b < 4; ++b) {
+            sf.push_back(NemoChonkSession::create(m_fused, 256));
+            su.push_back(NemoChonkSession::create(m_unfused, 256));
+            Array lf(0.0f);
+            for (uint32_t tk : prompts[static_cast<size_t>(b)]) {
+                std::array<NemoChonkSession*, 1> pf{&sf[static_cast<size_t>(b)]};
+                std::array<NemoChonkSession*, 1> pu{&su[static_cast<size_t>(b)]};
+                std::array<uint32_t, 1> in{tk};
+                lf = forward_decode_batch(m_fused, pf, in);
+                Array lu = forward_decode_batch(m_unfused, pu, in);
+                require_exact_bits(lf, lu, "mxfp8_w_in_fused_" + qtag + "_W1_b" + std::to_string(b));
+            }
+            toks[static_cast<size_t>(b)] = argmax_row(lf, 0);
+        }
+
+        for (int W : {2, 3, 4}) {
+            std::vector<NemoChonkSession*> pfw, puw;
+            for (int b = 0; b < W; ++b) {
+                pfw.push_back(&sf[static_cast<size_t>(b)]);
+                puw.push_back(&su[static_cast<size_t>(b)]);
+            }
+            for (int step = 0; step < 3; ++step) {
+                Array df = forward_decode_batch(
+                    m_fused, pfw, std::span<const uint32_t>(toks.data(), static_cast<size_t>(W)));
+                Array du = forward_decode_batch(
+                    m_unfused, puw, std::span<const uint32_t>(toks.data(), static_cast<size_t>(W)));
+                require_exact_bits(df, du,
+                                   "mxfp8_w_in_fused_" + qtag + "_W" + std::to_string(W) +
+                                   "_step" + std::to_string(step));
+                for (int b = 0; b < W; ++b) toks[static_cast<size_t>(b)] = argmax_row(df, b);
+            }
+        }
+    }
+
+    // Verify CPU device prefill and W=1..4 decode use MXFP8 w_in_fused slice fallback at 0 ULP.
+    {
+        auto cpu_holder = make_synth_config();
+        cpu_holder.blocks = {
+            {static_cast<int32_t>(BlockKind::GdpOnly), 0, -1},
+            {static_cast<int32_t>(BlockKind::GdpOnly), 1, -1},
+        };
+        cpu_holder.cfg.n_layers = 2;
+        cpu_holder.cfg.num_blocks = 2;
+        cpu_holder.cfg.blocks = cpu_holder.blocks.data();
+
+        mx::set_default_device(mx::Device::cpu);
+        try {
+            auto m_cpu_fused = build_synth_model(
+                cpu_holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9966,
+                false, false, nullptr, nullptr, false, false, true, true);
+            mx::synchronize();
+            mx::clear_cache();
+            m_cpu_fused.finish();
+            require(mx::get_cache_memory() == 0,
+                    "CPU finish() must clear MLX buffer cache after building MXFP8 w_in_fused");
+            require(m_cpu_fused.blocks[0].gdp.w_in_fused.valid() &&
+                    m_cpu_fused.blocks[0].gdp.w_in_fused.kind == LinearWeight::Kind::Mxfp8 &&
+                    !m_cpu_fused.blocks[0].gdp.wq.valid(),
+                    "CPU MXFP8 GDP model must materialize w_in_fused and invalidate source weights");
+
+            auto m_cpu_unfused = build_synth_model(
+                cpu_holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9966,
+                false, false, nullptr, nullptr, false, false, false, true);
+            unfuse_mxfp8_gdp(m_cpu_unfused);
+
+            const std::vector<uint32_t> cpu_prompt = {7, 19, 43, 89, 131, 211, 307, 509, 701, 1009, 1229, 1511, 1777, 1999, 11, 29, 53};
+            auto sp_f = NemoChonkSession::create(m_cpu_fused, 64);
+            auto sp_u = NemoChonkSession::create(m_cpu_unfused, 64);
+            require_exact_bits(forward_prefill(m_cpu_fused, sp_f, cpu_prompt),
+                               forward_prefill(m_cpu_unfused, sp_u, cpu_prompt),
+                               "cpu_mxfp8_w_in_fused_prefill");
+
+            const std::array<uint32_t, 4> init_toks = {11u, 37u, 73u, 149u};
+            const std::array<uint32_t, 4> next_toks = {19u, 53u, 97u, 193u};
+            std::vector<NemoChonkSession> s1_f, s1_u;
+            std::vector<Array> ref_step1, ref_step2;
+            for (int b = 0; b < 4; ++b) {
+                s1_f.push_back(NemoChonkSession::create(m_cpu_fused, 64));
+                s1_u.push_back(NemoChonkSession::create(m_cpu_unfused, 64));
+                std::array<NemoChonkSession*, 1> pf1{&s1_f[static_cast<size_t>(b)]};
+                std::array<NemoChonkSession*, 1> pu1{&s1_u[static_cast<size_t>(b)]};
+                std::array<uint32_t, 1> t1{init_toks[static_cast<size_t>(b)]};
+                std::array<uint32_t, 1> t2{next_toks[static_cast<size_t>(b)]};
+                Array f1 = forward_decode_batch(m_cpu_fused, pf1, t1);
+                Array u1 = forward_decode_batch(m_cpu_unfused, pu1, t1);
+                require_exact_bits(f1, u1, "cpu_mxfp8_W1_s1_b" + std::to_string(b));
+                Array f2 = forward_decode_batch(m_cpu_fused, pf1, t2);
+                Array u2 = forward_decode_batch(m_cpu_unfused, pu1, t2);
+                require_exact_bits(f2, u2, "cpu_mxfp8_W1_s2_b" + std::to_string(b));
+                ref_step1.push_back(std::move(f1));
+                ref_step2.push_back(std::move(f2));
+            }
+
+            for (int W : {2, 3, 4}) {
+                std::vector<NemoChonkSession> sb;
+                std::vector<NemoChonkSession*> pb;
+                for (int b = 0; b < W; ++b) sb.push_back(NemoChonkSession::create(m_cpu_fused, 64));
+                for (int b = 0; b < W; ++b) pb.push_back(&sb[static_cast<size_t>(b)]);
+                Array out1 = forward_decode_batch(
+                    m_cpu_fused, pb, std::span<const uint32_t>(init_toks.data(), static_cast<size_t>(W)));
+                Array out2 = forward_decode_batch(
+                    m_cpu_fused, pb, std::span<const uint32_t>(next_toks.data(), static_cast<size_t>(W)));
+                for (int b = 0; b < W; ++b) {
+                    require_exact_bits(mx::slice(out1, {b, 0}, {b + 1, cpu_holder.cfg.vocab_size}),
+                                       ref_step1[static_cast<size_t>(b)],
+                                       "cpu_mxfp8_decode_W" + std::to_string(W) + "_s1_b" + std::to_string(b));
+                    require_exact_bits(mx::slice(out2, {b, 0}, {b + 1, cpu_holder.cfg.vocab_size}),
+                                       ref_step2[static_cast<size_t>(b)],
+                                       "cpu_mxfp8_decode_W" + std::to_string(W) + "_s2_b" + std::to_string(b));
+                }
+            }
+        } catch (...) {
+            mx::set_default_device(mx::Device::gpu);
+            throw;
+        }
+        mx::set_default_device(mx::Device::gpu);
+    }
+    std::puts("PASS [mxfp8_gdp_w_in_fused_zero_ulp]: prepack+online + cache=0 + GPU/CPU prefill & W=1..4 0-ULP");
 }
 
 void test_dsa_prefill_nax_plan_bit_and_env_override() {
@@ -1560,6 +1784,7 @@ int main() {
     test_affine_trunk_and_heterogeneous_split_k_w1_to_w4_zero_ulp();
     test_trellis_w2_shared_isign_rejected_on_finish();
     test_nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp();
+    test_mxfp8_gdp_w_in_fused_zero_ulp();
     test_dsa_prefill_nax_plan_bit_and_env_override();
     std::puts("ALL native_nemochonk_e2e TESTS PASSED");
     return 0;
