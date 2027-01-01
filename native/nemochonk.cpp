@@ -734,6 +734,27 @@ Array run_dsa_batch_decode(
     }
 
     auto prep = prepare_dsa(cfg, w, x_attn, true);
+    if (dsa::dsa_batch_decode_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        W >= 2 && W <= 16 &&
+        (cfg.dsa_n_heads == 16 || cfg.dsa_n_heads == 32) &&
+        (cfg.dsa_idx_n_heads == 4 || cfg.dsa_idx_n_heads == 8) &&
+        cfg.dsa_idx_topk <= dsa::kDefaultTopK) {
+        std::array<int, 16> split_ks{};
+        for (int b = 0; b < W; ++b) {
+            const int vis = positions[static_cast<size_t>(b)] + 1;
+            const int top_k_eff = std::min(vis, cfg.dsa_idx_topk);
+            split_ks[static_cast<size_t>(b)] = dsa_decode_split_k(top_k_eff);
+        }
+        Array attn = dsa::vf_nemochonk_dsa_batch_decode_metal(
+            prep.q, prep.k_plane, prep.v_plane,
+            prep.q_idx_fp8, prep.w_idx, prep.k_idx_fp8,
+            caches, positions, max_contexts,
+            std::span<const int>(split_ks.data(), static_cast<size_t>(W)),
+            cfg.dsa_idx_topk, cfg.dsa_softmax_scale);
+        return w.wo.project(mx::reshape(attn, {W, cfg.dsa_n_heads * dsa::kHeadDim}), true);
+    }
+
     std::vector<Array> attn_lanes;
     attn_lanes.reserve(static_cast<size_t>(W));
 

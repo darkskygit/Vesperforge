@@ -2630,6 +2630,115 @@ void test_trellis_folded_moe_e2e_zero_ulp() {
     std::puts("PASS [trellis_folded_moe_e2e_zero_ulp]: shortcut_moe_pos1=0/1 has_norm=0/1 W=1/2/4/8/16 0-ULP");
 }
 
+void test_dsa_batch_decode_e2e_zero_ulp() {
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* name, const char* value) : key(name) {
+            if (const char* cur = std::getenv(name)) {
+                prev = std::string(cur);
+            }
+            setenv(name, value, 1);
+        }
+        ScopedEnv(const ScopedEnv&) = delete;
+        ScopedEnv& operator=(const ScopedEnv&) = delete;
+        ~ScopedEnv() {
+            if (prev.has_value()) {
+                setenv(key.c_str(), prev->c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+
+    auto holder = make_synth_config(false);
+    // Use a small topk so mixed prompt lengths exercise both vis <= topk and vis > topk.
+    holder.cfg.dsa_idx_topk = 16;
+    auto model = build_synth_model(
+        holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9997);
+
+    const std::vector<std::vector<int>> len_sets = {
+        {10, 34},
+        {8, 16, 24, 72},
+        {6, 12, 16, 20, 32, 48, 66, 80},
+    };
+
+    for (const auto& lens : len_sets) {
+        const int W = static_cast<int>(lens.size());
+        std::vector<NemoChonkSession> sess_bat;
+        std::vector<NemoChonkSession> sess_ser;
+        std::vector<NemoChonkSession> sess_single;
+        sess_bat.reserve(static_cast<size_t>(W));
+        sess_ser.reserve(static_cast<size_t>(W));
+        sess_single.reserve(static_cast<size_t>(W));
+
+        for (int b = 0; b < W; ++b) {
+            sess_bat.push_back(NemoChonkSession::create(model, 256));
+            sess_ser.push_back(NemoChonkSession::create(model, 256));
+            sess_single.push_back(NemoChonkSession::create(model, 256));
+            std::vector<uint32_t> prompt(static_cast<size_t>(lens[static_cast<size_t>(b)]));
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                prompt[i] = static_cast<uint32_t>((i * 19u + static_cast<size_t>(b) * 7u + 5u) % 2048u);
+            }
+            forward_prefill(model, sess_bat.back(), prompt);
+            forward_prefill(model, sess_ser.back(), prompt);
+            forward_prefill(model, sess_single.back(), prompt);
+        }
+
+        std::vector<NemoChonkSession*> ptrs_bat(static_cast<size_t>(W));
+        std::vector<NemoChonkSession*> ptrs_ser(static_cast<size_t>(W));
+        for (int b = 0; b < W; ++b) {
+            ptrs_bat[static_cast<size_t>(b)] = &sess_bat[static_cast<size_t>(b)];
+            ptrs_ser[static_cast<size_t>(b)] = &sess_ser[static_cast<size_t>(b)];
+        }
+
+        for (int step = 0; step < 3; ++step) {
+            std::vector<uint32_t> toks(static_cast<size_t>(W));
+            for (int b = 0; b < W; ++b) {
+                toks[static_cast<size_t>(b)] = static_cast<uint32_t>(120 + step * 31 + b * 11);
+            }
+
+            Array logits_ser(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE", "0");
+                const uint64_t before = dsa::dsa_batch_decode_calls.load(std::memory_order_relaxed);
+                logits_ser = forward_decode_batch(model, ptrs_ser, toks);
+                mx::eval(logits_ser);
+                require(dsa::dsa_batch_decode_calls.load(std::memory_order_relaxed) == before,
+                        "DSA batch decode must not run when VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE=0");
+            }
+
+            Array logits_bat(0.0f);
+            {
+                ScopedEnv on("VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE", "1");
+                const uint64_t before = dsa::dsa_batch_decode_calls.load(std::memory_order_relaxed);
+                logits_bat = forward_decode_batch(model, ptrs_bat, toks);
+                mx::eval(logits_bat);
+                require(dsa::dsa_batch_decode_calls.load(std::memory_order_relaxed) > before,
+                        "DSA batch decode must run when VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE=1");
+            }
+
+            const std::string tag =
+                "e2e_dsa_batch_W" + std::to_string(W) + "_step" + std::to_string(step);
+            require_exact_bits(logits_bat, logits_ser, tag + "_vs_serial");
+
+            if (W == 4 && step == 0) {
+                std::vector<Array> single_rows;
+                single_rows.reserve(static_cast<size_t>(W));
+                for (int b = 0; b < W; ++b) {
+                    std::array<NemoChonkSession*, 1> sp{&sess_single[static_cast<size_t>(b)]};
+                    std::array<uint32_t, 1> st{toks[static_cast<size_t>(b)]};
+                    single_rows.push_back(forward_decode_batch(model, sp, st));
+                }
+                Array logits_single = mx::concatenate(std::move(single_rows), 0);
+                require_exact_bits(logits_bat, logits_single, tag + "_vs_single");
+            }
+        }
+    }
+
+    std::puts("PASS [dsa_batch_decode_e2e_zero_ulp]: W=2/4/8 het 3-step vs serial and W=1 0-ULP");
+}
+
 } // namespace
 
 int main() {
@@ -2653,6 +2762,7 @@ int main() {
     test_trellis_load_donate_zero_copy_and_cache_clear();
     test_disk_kv_snapshot_zero_ulp_and_corruption_matrix();
     test_trellis_folded_moe_e2e_zero_ulp();
+    test_dsa_batch_decode_e2e_zero_ulp();
     std::puts("ALL native_nemochonk_e2e TESTS PASSED");
     return 0;
 }

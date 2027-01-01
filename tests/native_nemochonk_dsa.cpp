@@ -1985,6 +1985,234 @@ void test_dsa_kv_cache_single_pass_growth_and_slab_retire() {
     }
 }
 
+void test_batch_decode_single_encoder_zero_ulp_and_env_toggle() {
+    struct ScopedEnv {
+        std::string key;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* name, const char* value) : key(name) {
+            if (const char* cur = std::getenv(name)) {
+                had_prev = true;
+                prev = cur;
+            }
+            if (value != nullptr) {
+                setenv(name, value, 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+        ScopedEnv(const ScopedEnv&) = delete;
+        ScopedEnv& operator=(const ScopedEnv&) = delete;
+        ~ScopedEnv() {
+            if (had_prev) {
+                setenv(key.c_str(), prev.c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+
+    // Verify VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE RAII toggle behavior.
+    {
+        ScopedEnv unset_guard("VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE", nullptr);
+        require(dsa_batch_decode_enabled(), "DSA batch decode must be enabled by default");
+        {
+            ScopedEnv off_guard("VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE", "0");
+            require(!dsa_batch_decode_enabled(), "VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE=0 must disable batch decode");
+        }
+        require(dsa_batch_decode_enabled(), "DSA batch decode must restore after RAII guard exit");
+        {
+            ScopedEnv on_guard("VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE", "1");
+            require(dsa_batch_decode_enabled(), "VESPERFORGE_NEMOCHONK_DSA_BATCH_DECODE=1 must enable batch decode");
+        }
+    }
+
+    mx::set_default_device(mx::Device::gpu);
+    std::mt19937 rng(6401);
+
+    struct BatchCase {
+        const char* name;
+        int h_q;
+        int h_idx;
+        std::vector<int> vis_lens;
+    };
+
+    const std::vector<BatchCase> cases = {
+        {"nano_w2_mixed", 16, 4, {2048, 8192}},
+        {"nano_w4_het_128_8192", 16, 4, {128, 1024, 4096, 8192}},
+        {"nano_w4_split1_and_splitk", 16, 4, {16, 64, 192, 2049}},
+        {"flash_w4_het_128_8192", 32, 8, {128, 1024, 4096, 8192}},
+        {"nano_w8_full_mix", 16, 4, {32, 128, 512, 1024, 2048, 2049, 4096, 8192}},
+        {"nano_w16_multichunk", 16, 4, {16, 32, 64, 128, 192, 256, 512, 768, 1024, 1536, 2048, 2049, 2500, 3000, 4096, 4200}},
+    };
+
+    for (const auto& tc : cases) {
+        const int W = static_cast<int>(tc.vis_lens.size());
+        std::vector<DsaKvCache> caches_ref(static_cast<size_t>(W));
+        std::vector<DsaKvCache> caches_bat(static_cast<size_t>(W));
+        std::vector<int> positions(static_cast<size_t>(W));
+        std::vector<int> max_contexts(static_cast<size_t>(W), 0);
+        std::vector<int> split_ks(static_cast<size_t>(W));
+
+        for (int b = 0; b < W; ++b) {
+            const int vis = tc.vis_lens[static_cast<size_t>(b)];
+            const int pos = vis - 1;
+            const int cap = vf::kv_capacity(vis + 16, 0);
+            positions[static_cast<size_t>(b)] = pos;
+            split_ks[static_cast<size_t>(b)] = vf::nemochonk::dsa_decode_split_k(std::min(vis, kDefaultTopK));
+
+            auto [kp_pre, vp_pre] = vf_nemochonk_dsa_write_kv_ue8m0(
+                make_bf16({pos, kHeadDim}, rng, 1.5f),
+                make_bf16({pos, kHeadDim}, rng, 1.5f));
+            Array ik_pre = vf_nemochonk_dsa_pack_128_ue8m0(
+                make_bf16({pos, kIndexerHeadDim}, rng, 1.5f));
+
+            // Fill [pos..cap) with FP8/UE8M0 NaN poison to verify tail isolation.
+            Array k_pool = make_poisoned_pool(kp_pre, cap, kHeadDim);
+            Array v_pool = make_poisoned_pool(vp_pre, cap, kHeadDim);
+            Array ik_pool = make_poisoned_pool(ik_pre, cap, kIndexerHeadDim);
+            mx::eval({k_pool, v_pool, ik_pool});
+
+            caches_ref[static_cast<size_t>(b)].k_cache = k_pool;
+            caches_ref[static_cast<size_t>(b)].v_cache = v_pool;
+            caches_ref[static_cast<size_t>(b)].idx_k_cache = ik_pool;
+            caches_ref[static_cast<size_t>(b)].capacity = cap;
+            caches_ref[static_cast<size_t>(b)].length = pos;
+
+            caches_bat[static_cast<size_t>(b)].k_cache = mx::copy(k_pool);
+            caches_bat[static_cast<size_t>(b)].v_cache = mx::copy(v_pool);
+            caches_bat[static_cast<size_t>(b)].idx_k_cache = mx::copy(ik_pool);
+            caches_bat[static_cast<size_t>(b)].capacity = cap;
+            caches_bat[static_cast<size_t>(b)].length = pos;
+            mx::eval({
+                caches_bat[static_cast<size_t>(b)].k_cache,
+                caches_bat[static_cast<size_t>(b)].v_cache,
+                caches_bat[static_cast<size_t>(b)].idx_k_cache,
+            });
+        }
+
+        Array q = make_bf16({W, tc.h_q, kHeadDim}, rng, 1.5f);
+        auto [k_plane, v_plane] = vf_nemochonk_dsa_write_kv_ue8m0(
+            make_bf16({W, kHeadDim}, rng, 1.5f),
+            make_bf16({W, kHeadDim}, rng, 1.5f));
+        Array q_idx = vf_nemochonk_dsa_pack_128_ue8m0(
+            make_bf16({W, tc.h_idx, kIndexerHeadDim}, rng, 1.5f));
+        Array w_idx = make_f32({W, tc.h_idx}, rng, 1.0f);
+        Array k_idx = vf_nemochonk_dsa_pack_128_ue8m0(
+            make_bf16({W, kIndexerHeadDim}, rng, 1.5f));
+        mx::eval({q, k_plane, v_plane, q_idx, w_idx, k_idx});
+
+        // Hold an extra reference to lane 0 before batched update to verify copy-on-write safety.
+        Array snap_k0 = caches_bat[0].k_cache;
+        Array snap_k0_orig = mx::copy(snap_k0);
+        mx::eval(snap_k0_orig);
+
+        std::vector<DsaKvCache*> ptrs_bat(static_cast<size_t>(W));
+        for (int b = 0; b < W; ++b) ptrs_bat[static_cast<size_t>(b)] = &caches_bat[static_cast<size_t>(b)];
+
+        const uint64_t calls_before = dsa_batch_decode_calls.load(std::memory_order_relaxed);
+        Array out_bat = vf_nemochonk_dsa_batch_decode_metal(
+            q, k_plane, v_plane, q_idx, w_idx, k_idx,
+            ptrs_bat, positions, max_contexts, split_ks, kDefaultTopK, kDefaultAttnScale);
+        mx::eval(out_bat);
+        require(dsa_batch_decode_calls.load(std::memory_order_relaxed) == calls_before + 1u,
+                "batched decode call counter must increment");
+        require_exact_bytes(snap_k0, snap_k0_orig, std::string(tc.name) + "_snapshot_unmutated");
+
+        // Serial reference lane by lane.
+        std::vector<Array> ref_lanes;
+        ref_lanes.reserve(static_cast<size_t>(W));
+        for (int b = 0; b < W; ++b) {
+            auto& c = caches_ref[static_cast<size_t>(b)];
+            const int pos = positions[static_cast<size_t>(b)];
+            const int vis = pos + 1;
+            Array kr = mx::slice(k_plane, {b, 0}, {b + 1, kKvPlaneBytes});
+            Array vr = mx::slice(v_plane, {b, 0}, {b + 1, kKvPlaneBytes});
+            Array ikr = mx::slice(k_idx, {b, 0}, {b + 1, kIndexerKeyBytes});
+            c.k_cache = mx::slice_update(c.k_cache, kr, {pos, 0}, {vis, kKvPlaneBytes});
+            c.v_cache = mx::slice_update(c.v_cache, vr, {pos, 0}, {vis, kKvPlaneBytes});
+            c.idx_k_cache = mx::slice_update(c.idx_k_cache, ikr, {pos, 0}, {vis, kIndexerKeyBytes});
+            c.length = vis;
+
+            Array qb = mx::slice(q, {b, 0, 0}, {b + 1, tc.h_q, kHeadDim});
+            Array qib = mx::slice(q_idx, {b, 0, 0}, {b + 1, tc.h_idx, kIndexerKeyBytes});
+            Array wib = mx::slice(w_idx, {b, 0}, {b + 1, tc.h_idx});
+            Array pq(&pos, {1}, mx::int32);
+            Array vl(&vis, {1}, mx::int32);
+
+            Array sel = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                qib, wib, c.idx_k_cache, pq, vl, pos, kDefaultTopK, 128);
+            DsaAttnConfig acfg{};
+            acfg.num_heads = tc.h_q;
+            acfg.num_kv_heads = 1;
+            acfg.head_dim = kHeadDim;
+            acfg.scale = kDefaultAttnScale;
+            acfg.split_k = split_ks[static_cast<size_t>(b)];
+            ref_lanes.push_back(vf_nemochonk_dsa_sparse_mqa_metal(
+                qb, c.k_cache, c.v_cache, sel, vl, acfg));
+        }
+        Array out_ref = mx::concatenate(std::move(ref_lanes), 0);
+        require(all_finite(out_bat), std::string(tc.name) + " batched output must be finite");
+        require_exact_bf16(out_bat, out_ref, std::string(tc.name) + "_attn_zero_ulp");
+
+        for (int b = 0; b < W; ++b) {
+            const int vis = tc.vis_lens[static_cast<size_t>(b)];
+            require(caches_bat[static_cast<size_t>(b)].length == vis,
+                    std::string(tc.name) + " updated cache length mismatch");
+            require_exact_bytes(
+                mx::slice(caches_bat[static_cast<size_t>(b)].k_cache, {0, 0}, {vis, kKvPlaneBytes}),
+                mx::slice(caches_ref[static_cast<size_t>(b)].k_cache, {0, 0}, {vis, kKvPlaneBytes}),
+                std::string(tc.name) + "_k_cache_lane" + std::to_string(b));
+            require_exact_bytes(
+                mx::slice(caches_bat[static_cast<size_t>(b)].v_cache, {0, 0}, {vis, kKvPlaneBytes}),
+                mx::slice(caches_ref[static_cast<size_t>(b)].v_cache, {0, 0}, {vis, kKvPlaneBytes}),
+                std::string(tc.name) + "_v_cache_lane" + std::to_string(b));
+            require_exact_bytes(
+                mx::slice(caches_bat[static_cast<size_t>(b)].idx_k_cache, {0, 0}, {vis, kIndexerKeyBytes}),
+                mx::slice(caches_ref[static_cast<size_t>(b)].idx_k_cache, {0, 0}, {vis, kIndexerKeyBytes}),
+                std::string(tc.name) + "_ik_cache_lane" + std::to_string(b));
+        }
+    }
+
+    // Verify single-layer transient peak stays strictly under 8 MiB at W=4 8K.
+    {
+        const int W = 4;
+        const int vis = 8192;
+        const int cap = vf::kv_capacity(vis + 16, 0);
+        std::vector<DsaKvCache> caches(static_cast<size_t>(W));
+        std::vector<DsaKvCache*> ptrs(static_cast<size_t>(W));
+        std::vector<int> positions(static_cast<size_t>(W), vis - 1);
+        std::vector<int> max_ctx(static_cast<size_t>(W), 0);
+        std::vector<int> split_ks(static_cast<size_t>(W), vf::nemochonk::dsa_decode_split_k(kDefaultTopK));
+        for (int b = 0; b < W; ++b) {
+            caches[static_cast<size_t>(b)].ensure_capacity(cap, 0);
+            caches[static_cast<size_t>(b)].length = vis - 1;
+            ptrs[static_cast<size_t>(b)] = &caches[static_cast<size_t>(b)];
+        }
+        Array q = make_bf16({W, 32, kHeadDim}, rng, 1.0f);
+        auto [kp, vp] = vf_nemochonk_dsa_write_kv_ue8m0(
+            make_bf16({W, kHeadDim}, rng, 1.0f), make_bf16({W, kHeadDim}, rng, 1.0f));
+        Array qi = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({W, 8, kIndexerHeadDim}, rng, 1.0f));
+        Array wi = make_f32({W, 8}, rng, 1.0f);
+        Array ki = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({W, kIndexerHeadDim}, rng, 1.0f));
+        mx::eval({q, kp, vp, qi, wi, ki});
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t base_active = mx::get_active_memory();
+        Array out = vf_nemochonk_dsa_batch_decode_metal(
+            q, kp, vp, qi, wi, ki, ptrs, positions, max_ctx, split_ks, kDefaultTopK, kDefaultAttnScale);
+        mx::eval(out);
+        mx::synchronize();
+        const size_t peak = mx::get_peak_memory();
+        const size_t transient = (peak > base_active) ? (peak - base_active) : 0;
+        require(transient < 8u * 1024u * 1024u,
+                "single-layer DSA batch decode transient must stay under 8 MiB");
+    }
+
+    std::puts("PASS [batch_decode_single_encoder_zero_ulp_and_env_toggle]: W=2/4/8/16 Nano+Flash het+poison+COW 0-ULP + transient < 8 MiB");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2006,6 +2234,7 @@ int main(int argc, char** argv) {
     test_large_nan_poisoned_tail_sweep();
     test_prefill_nax_indexer_parity_and_nan_poison();
     test_dsa_kv_cache_single_pass_growth_and_slab_retire();
+    test_batch_decode_single_encoder_zero_ulp_and_env_toggle();
     std::puts("ALL native_nemochonk_dsa TESTS PASSED");
     return 0;
 }
