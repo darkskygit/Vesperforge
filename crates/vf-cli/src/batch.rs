@@ -4160,12 +4160,8 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     let loaded_dflash2 = draft_setup
         .map(|(manifest, quant, target_spec)| model.load_dflash2(manifest, quant, &target_spec))
         .transpose()?;
-    let context_cache = if checkpoint.nemochonk {
-        None
-    } else {
-        options.context_cache.as_deref()
-            .map(|dir| crate::open_context_cache(dir, options.quiet)).transpose()?.flatten()
-    };
+    let context_cache = options.context_cache.as_deref()
+        .map(|dir| crate::open_context_cache(dir, options.quiet)).transpose()?.flatten();
     let snapshot_scope = context_cache.as_ref().map(|cache| -> CliResult<_> {
         let weights = model.fingerprint_source_weights(options.convert.cache.as_deref())?;
         Ok((CacheScope::durable(cache.clone()).waiting_for_ring(), weights))

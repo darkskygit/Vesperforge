@@ -11,6 +11,7 @@
 //   /tmp/native_nemochonk_e2e
 
 #include "nemochonk.hpp"
+#include "nemochonk_snapshot.hpp"
 #include "precision_env.hpp"
 
 #include <mlx/mlx.h>
@@ -1860,6 +1861,239 @@ void test_trellis_load_donate_zero_copy_and_cache_clear() {
     }
 }
 
+void test_disk_kv_snapshot_zero_ulp_and_corruption_matrix() {
+    auto holder = make_synth_config();
+    holder.cfg.max_position_embeddings = 1024;
+    Array emb_ref(0.0f);
+    Array head_ref(0.0f);
+    auto m_res = build_synth_model(
+        holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9801,
+        false, false, &emb_ref, &head_ref);
+    const auto id_res = compute_identity(m_res);
+
+    // Verify resident vs streamed mmap embedding and packed lm_head produce identical identity.
+    {
+        mx::eval({emb_ref, head_ref});
+        emb_ref = mx::contiguous(emb_ref);
+        head_ref = mx::contiguous(head_ref);
+        mx::eval({emb_ref, head_ref});
+
+        char tmpl[] = "/tmp/vf_nc_snap_head_XXXXXX";
+        const int fd = mkstemp(tmpl);
+        require(fd >= 0, "mkstemp failed");
+        unlink(tmpl);
+        const ssize_t written = pwrite(fd, head_ref.data<uint8_t>(), head_ref.nbytes(), 0);
+        require(written == static_cast<ssize_t>(head_ref.nbytes()), "pwrite output.weight failed");
+
+        auto m_stream = build_synth_model(
+            holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9801,
+            true, true);
+        StreamBufCtx ctx{emb_ref.data<uint8_t>(), static_cast<size_t>(holder.cfg.dim) * sizeof(uint16_t)};
+        vf::glm_mmap_embed::Source src{};
+        src.stream_tables = &ctx;
+        src.stream_lookup = &test_stream_lookup;
+        src.prefix = "tok_embeddings";
+        src.vocab_size = holder.cfg.vocab_size;
+        src.hidden_size = holder.cfg.dim;
+        src.bits = 0;
+        require(m_stream.install_embedding(src, true), "install_embedding failed");
+        require(m_stream.try_load_packed_lm_head(fd, 0), "try_load_packed_lm_head failed");
+        close(fd);
+        m_stream.finish();
+        const auto id_stream = compute_identity(m_stream);
+        require(id_res == id_stream,
+                "resident vs streamed mmap embedding and packed head must produce identical SnapshotIdentity");
+
+        // Also verify evicting embed_tokens on a resident model preserves SnapshotIdentity.
+        auto m_evict = build_synth_model(
+            holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9801,
+            false, false);
+        require(m_evict.install_embedding(src, false), "standby install_embedding failed");
+        const auto id_before_evict = compute_identity(m_evict);
+        require(m_evict.evict_embedding() > 0, "evict_embedding must free resident embedding");
+        const auto id_after_evict = compute_identity(m_evict);
+        require(id_before_evict == id_res && id_after_evict == id_res,
+                "evicting embed_tokens must preserve SnapshotIdentity");
+    }
+
+    auto make_tokens = [](int count, uint32_t offset) {
+        std::vector<uint32_t> out(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            out[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 41u + offset) % 2048u);
+        }
+        return out;
+    };
+
+    // 1. 256-aligned (512) and non-aligned tail (300) export -> import -> continue prefill + decode 0-ULP.
+    for (int prefix_len : {512, 300}) {
+        const auto prefix = make_tokens(prefix_len, 17);
+        const auto suffix = make_tokens(37, 509);
+
+        auto ref = NemoChonkSession::create(m_res, 1024);
+        forward_prefill(m_res, ref, prefix, false, false);
+        prepare_export_eval(ref);
+
+        const int num_blocks = prefix_len / kBlockTokens;
+        std::vector<std::vector<uint8_t>> blocks;
+        for (int b = 0; b < num_blocks; ++b) {
+            blocks.push_back(export_block(ref, id_res, (b + 1) * kBlockTokens));
+        }
+        const auto anchor = export_anchor(ref, m_res, id_res);
+
+        // Continue reference session with suffix prefill and 3 decode steps.
+        Array ref_prefill = forward_prefill(m_res, ref, suffix);
+        std::vector<uint32_t> ref_tokens;
+        std::vector<Array> ref_decode_logits;
+        uint32_t tok = argmax_row(ref_prefill, 0);
+        for (int step = 0; step < 3; ++step) {
+            ref_tokens.push_back(tok);
+            std::array<NemoChonkSession*, 1> lanes{&ref};
+            std::array<uint32_t, 1> in_tok{tok};
+            Array dl = forward_decode_batch(m_res, lanes, in_tok);
+            tok = argmax_row(dl, 0);
+            ref_decode_logits.push_back(std::move(dl));
+        }
+
+        // Import into a fresh session (preserving its max_context=768) and verify 0-ULP parity.
+        auto restored = NemoChonkSession::create(m_res, 768);
+        {
+            SnapshotImporter imp(restored, m_res, anchor, id_res, prefix_len);
+            for (int b = num_blocks - 1; b >= 0; --b) {
+                imp.stage_block(static_cast<size_t>(b), blocks[static_cast<size_t>(b)]);
+            }
+            imp.finish();
+        }
+        require(restored.position == prefix_len, "restored position mismatch");
+        require(restored.max_context == 768, "restored max_context must be preserved");
+
+        Array rest_prefill = forward_prefill(m_res, restored, suffix);
+        require_exact_bits(rest_prefill, ref_prefill,
+                           "snapshot_prefill_0ulp_len" + std::to_string(prefix_len));
+        for (int step = 0; step < 3; ++step) {
+            std::array<NemoChonkSession*, 1> lanes{&restored};
+            std::array<uint32_t, 1> in_tok{ref_tokens[static_cast<size_t>(step)]};
+            Array dl = forward_decode_batch(m_res, lanes, in_tok);
+            require_exact_bits(dl, ref_decode_logits[static_cast<size_t>(step)],
+                               "snapshot_decode_0ulp_len" + std::to_string(prefix_len) +
+                               "_step" + std::to_string(step));
+        }
+    }
+
+    // 2. Corruption, bounds, and failure-cleanup matrix.
+    const auto prefix = make_tokens(512, 73);
+    auto src_sess = NemoChonkSession::create(m_res, 1024);
+    forward_prefill(m_res, src_sess, prefix, false, false);
+    prepare_export_eval(src_sess);
+    const auto blk0 = export_block(src_sess, id_res, 256);
+    const auto blk1 = export_block(src_sess, id_res, 512);
+    const auto anchor = export_anchor(src_sess, m_res, id_res);
+
+    auto expect_throw = [&](auto&& fn, const std::string& label, const char* substr = nullptr) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::exception& e) {
+            threw = true;
+            if (substr && std::string(e.what()).find(substr) == std::string::npos) {
+                require(false, label + " unexpected error: " + e.what());
+            }
+        }
+        require(threw, label + " must throw");
+    };
+
+    // Anchor corruption cases.
+    {
+        auto s = NemoChonkSession::create(m_res, 1024);
+        auto bad_magic = anchor;
+        bad_magic[0] ^= 0xFFu;
+        expect_throw([&] { SnapshotImporter imp(s, m_res, bad_magic, id_res, 512); }, "bad_anchor_magic");
+
+        auto bad_ver = anchor;
+        bad_ver[4] ^= 0x01u;
+        expect_throw([&] { SnapshotImporter imp(s, m_res, bad_ver, id_res, 512); }, "bad_anchor_version");
+
+        auto bad_cfg = anchor;
+        bad_cfg[8] ^= 0x01u;
+        expect_throw([&] { SnapshotImporter imp(s, m_res, bad_cfg, id_res, 512); }, "bad_anchor_config_digest");
+
+        auto bad_wt = anchor;
+        bad_wt[16] ^= 0x01u;
+        expect_throw([&] { SnapshotImporter imp(s, m_res, bad_wt, id_res, 512); }, "bad_anchor_weight_digest");
+
+        auto trunc = anchor;
+        trunc.pop_back();
+        expect_throw([&] { SnapshotImporter imp(s, m_res, trunc, id_res, 512); }, "truncated_anchor_1b");
+
+        auto trail = anchor;
+        trail.push_back(0xAAu);
+        expect_throw([&] { SnapshotImporter imp(s, m_res, trail, id_res, 512); }, "trailing_anchor_1b");
+
+        auto small = NemoChonkSession::create(m_res, 511);
+        expect_throw([&] { SnapshotImporter imp(small, m_res, anchor, id_res, 512); },
+                     "exceeds_max_context", "NemoChonk snapshot does not fit this session");
+    }
+
+    // Block corruption, duplicate, missing, poisoning, and cleanup cases.
+    {
+        auto run_bad_block = [&](const std::vector<uint8_t>& bad_blk, size_t idx, const std::string& label) {
+            auto s = NemoChonkSession::create(m_res, 1024);
+            {
+                auto imp = std::make_unique<SnapshotImporter>(s, m_res, anchor, id_res, 512);
+                expect_throw([&] { imp->stage_block(idx, bad_blk); }, label);
+                // Poisoned importer must reject subsequent valid blocks and finish.
+                expect_throw([&] { imp->stage_block(0, blk0); }, label + "_poisoned_block");
+                expect_throw([&] { imp->finish(); }, label + "_poisoned_finish");
+                imp.reset();
+            }
+            s.reset();
+            require(s.position == 0, label + " position must be 0 after cleanup");
+            require(mx::get_cache_memory() == 0, label + " cache must be 0 after cleanup");
+        };
+
+        auto b_magic = blk0; b_magic[0] ^= 0xFFu;
+        run_bad_block(b_magic, 0, "bad_block_magic");
+
+        auto b_ver = blk0; b_ver[4] ^= 0x01u;
+        run_bad_block(b_ver, 0, "bad_block_version");
+
+        auto b_cfg = blk0; b_cfg[8] ^= 0x01u;
+        run_bad_block(b_cfg, 0, "bad_block_config_digest");
+
+        auto b_wt = blk0; b_wt[16] ^= 0x01u;
+        run_bad_block(b_wt, 0, "bad_block_weight_digest");
+
+        auto b_trunc = blk0; b_trunc.pop_back();
+        run_bad_block(b_trunc, 0, "truncated_block_1b");
+
+        auto b_trail = blk0; b_trail.push_back(0x55u);
+        run_bad_block(b_trail, 0, "trailing_block_1b");
+
+        // Duplicate block.
+        {
+            auto s = NemoChonkSession::create(m_res, 1024);
+            auto imp = std::make_unique<SnapshotImporter>(s, m_res, anchor, id_res, 512);
+            imp->stage_block(0, blk0);
+            expect_throw([&] { imp->stage_block(0, blk0); }, "duplicate_block");
+            imp.reset();
+            s.reset();
+            require(s.position == 0 && mx::get_cache_memory() == 0, "duplicate_block cleanup");
+        }
+
+        // Missing block on finish.
+        {
+            auto s = NemoChonkSession::create(m_res, 1024);
+            auto imp = std::make_unique<SnapshotImporter>(s, m_res, anchor, id_res, 512);
+            imp->stage_block(0, blk0);
+            expect_throw([&] { imp->finish(); }, "missing_block_on_finish");
+            imp.reset();
+            s.reset();
+            require(s.position == 0 && mx::get_cache_memory() == 0, "missing_block cleanup");
+        }
+    }
+
+    std::puts("PASS [disk_kv_snapshot_zero_ulp_and_corruption_matrix]: 512/300 0-ULP + corruption matrix + embed identity verified");
+}
+
 } // namespace
 
 int main() {
@@ -1880,6 +2114,7 @@ int main() {
     test_mxfp8_gdp_w_in_fused_zero_ulp();
     test_dsa_indexer_nax_zero_ulp_vs_env0();
     test_trellis_load_donate_zero_copy_and_cache_clear();
+    test_disk_kv_snapshot_zero_ulp_and_corruption_matrix();
     std::puts("ALL native_nemochonk_e2e TESTS PASSED");
     return 0;
 }

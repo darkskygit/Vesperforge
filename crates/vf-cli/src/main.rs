@@ -1830,19 +1830,12 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         session.enable_dflash2()?;
     }
     let mut decoder = Decoder::new(mtp, loaded_dflash2.is_some(), sampling.clone());
-    let cache = if checkpoint.nemochonk {
-        if options.context_cache.is_some() && !options.quiet {
-            eprintln!("vesperforge: note: disk context snapshots are disabled for hybrid recurrent NemoChonk checkpoints");
-        }
-        None
-    } else {
-        options
-            .context_cache
-            .as_deref()
-            .map(|dir| open_context_cache(dir, options.quiet))
-            .transpose()?
-            .flatten()
-    };
+    let cache = options
+        .context_cache
+        .as_deref()
+        .map(|dir| open_context_cache(dir, options.quiet))
+        .transpose()?
+        .flatten();
     let weights = if multimodal.is_none() && cache.is_some() {
         Some(model.fingerprint_source_weights(options.convert.cache.as_deref())?)
     } else {

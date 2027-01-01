@@ -42,6 +42,7 @@
 #include "precision.hpp"
 #include "session_transaction.hpp"
 #include "ernie55_snapshot.hpp"
+#include "nemochonk_snapshot.hpp"
 #include "session_snapshot.hpp"
 #include "plan_compare.hpp"
 #include "pinned_fd_reader.hpp"
@@ -217,6 +218,7 @@ struct Model {
     bailing::LatentKvMode bailing_kv_mode = bailing::LatentKvMode::bf16;
     bailing::SnapshotIdentity bailing_identity;
     ernie55::SnapshotIdentity ernie55_identity{};
+    nemochonk::SnapshotIdentity nemochonk_identity{};
     int bailing_shared_size = 0;
     bool bailing_finished = false;
     const void* deepseek_reader = nullptr;
@@ -9382,6 +9384,7 @@ extern "C" int vf_nemochonk_finish(void* handle, char* error, size_t capacity) n
     return vf::call(error, capacity, [&] {
         auto& model = nemochonk_loading_model(handle);
         model.nemochonk->finish();
+        model.nemochonk_identity = vf::nemochonk::compute_identity(*model.nemochonk);
         model.nemochonk_finished = true;
     });
 }
@@ -13751,7 +13754,8 @@ extern "C" int vf_text_session_snapshot_export(
         } else if (session.ernie55) {
             vf::snapshot::export_ernie55(*session.ernie55, session.model.ernie55_identity, length, {ends, count}, anchor, write);
         } else if (session.nemochonk) {
-            throw std::invalid_argument("NemoChonk disk KV snapshots are not supported");
+            vf::snapshot::export_nemochonk(*session.nemochonk, *session.model.nemochonk,
+                session.model.nemochonk_identity, length, {ends, count}, anchor, write);
         } else {
             vf::snapshot::export_session(session, static_cast<int64_t>(length), {ends, count}, anchor, write);
         }
@@ -13766,6 +13770,7 @@ struct SnapshotImporterHandle {
     std::unique_ptr<vf::inkling2::SnapshotImporter> inkling2;
     std::unique_ptr<vf::snapshot::Importer<vf::Session>> regular;
     std::unique_ptr<vf::ernie55::SnapshotImporter> ernie55;
+    std::unique_ptr<vf::nemochonk::SnapshotImporter> nemochonk;
 };
 
 // Begin an incremental snapshot import at `length` tokens from `anchor`. Callers then feed
@@ -13789,7 +13794,7 @@ extern "C" int vf_text_session_snapshot_begin(
         if (session.active_snapshot_importer) {
             throw std::invalid_argument("another snapshot import is already active on this session");
         }
-        auto importer = std::make_unique<SnapshotImporterHandle>(SnapshotImporterHandle{session, length, {}, {}, {}, {}, {}});
+        auto importer = std::make_unique<SnapshotImporterHandle>(SnapshotImporterHandle{session, length, {}, {}, {}, {}, {}, {}});
         if (session.deepseek) {
             if (fault) throw std::invalid_argument("DeepSeek snapshots have no QSA cells");
             auto& state = *session.deepseek;
@@ -13831,7 +13836,16 @@ extern "C" int vf_text_session_snapshot_begin(
                 *session.ernie55, std::span<const uint8_t>{anchor, anchor_size},
                 session.model.ernie55_identity, static_cast<int>(length));
         } else if (session.nemochonk) {
-            throw std::invalid_argument("NemoChonk disk KV snapshots are not supported");
+            if (fault) throw std::invalid_argument("NemoChonk snapshots have no QSA cells");
+            const uint64_t limit = session.context_len > 0 ? session.context_len : session.model.max_context;
+            if (length > limit) {
+                throw std::invalid_argument("NemoChonk snapshot does not fit this session");
+            }
+            session.reset();
+            importer->nemochonk = std::make_unique<vf::nemochonk::SnapshotImporter>(
+                *session.nemochonk, *session.model.nemochonk,
+                std::span<const uint8_t>{anchor, anchor_size},
+                session.model.nemochonk_identity, static_cast<int>(length));
         } else {
             session.reset();
             const int limit = session.limit_snapshot_capacity ? session.context_len : 0;
@@ -13865,6 +13879,8 @@ extern "C" int vf_text_session_snapshot_block(
             importer.inkling2->stage_block(index, record);
         } else if (importer.ernie55) {
             importer.ernie55->stage_block(index, record);
+        } else if (importer.nemochonk) {
+            importer.nemochonk->stage_block(index, record);
         } else {
             importer.regular->stage_block(index, record);
         }
@@ -13916,6 +13932,16 @@ extern "C" int vf_text_session_snapshot_finish(
                 session.bailing_copy->rebuild({tokens + skip, n - skip});
                 session.bailing_copy_base = static_cast<int64_t>(session.bailing->position()) -
                     static_cast<int64_t>(n - skip);
+            }
+            return;
+        }
+        if (importer->nemochonk) {
+            try {
+                importer->nemochonk->finish();
+            } catch (...) {
+                importer->nemochonk.reset();
+                session.reset();
+                throw;
             }
             return;
         }

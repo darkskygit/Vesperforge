@@ -2,7 +2,10 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use serde_json::{json, Value};
@@ -13,8 +16,11 @@ use vesperforge::{
         dequant_fp8_e4m3, f32_to_bf16_rne, pack_block_fp8_to_mxfp8, NemoChonkManifest,
         RoutedExpertStorage,
     },
-    precision::ModelKind,
+    precision::{ModelKind, Plan, PrecisionMode},
+    protocol::SamplingSpec,
+    session_cache::{CacheScope, SessionCache},
     text::TextModel,
+    text_engine::{Device, ModelDevice, Readout, SessionOpen, Snapshots, SUSPEND_DURABLE_TIMEOUT},
 };
 
 struct ScratchDir(PathBuf);
@@ -731,4 +737,109 @@ fn nemochonk_flash_normalized_sigmoid_logit_and_post_expert_norm() {
         scale_diff < 2e-2,
         "post-expert RMSNorm must absorb routed_scale rescaling (diff={scale_diff})"
     );
+}
+
+#[test]
+fn nemochonk_disk_snapshots_round_trip_and_suspend_slots() {
+    let dir = ScratchDir::new("disk_snap");
+    build_synthetic_checkpoint(dir.path(), Variant::Mxfp4PrepackedU32Qscale, 5501);
+    let model = TextModel::load_nemochonk_for_context(dir.path(), 2, 4096, None).unwrap();
+    let weights = model.fingerprint_source_weights(None).unwrap();
+    assert_ne!(weights, [0; 32]);
+    assert_eq!(model.source_weight_fingerprint(), Some(weights));
+
+    let layout = model.layout();
+    let chunk = layout.prefill_boundaries(4096)[0];
+    let domain = layout.session_cache_domain(weights, Plan::EXACT, false, false);
+    let ragged = layout.session_cache_domain(weights, Plan::EXACT, false, true);
+    let prompt: Vec<u32> = (0..(chunk + 7)).map(|i| 7 + ((i as u32) * 13) % 2000).collect();
+
+    let scope = CacheScope::durable(Arc::new(
+        SessionCache::open(&dir.path().join("nemochonk-kv")).unwrap(),
+    ));
+    let open = |context, snapshots| SessionOpen {
+        prompt: prompt.clone(),
+        context,
+        stop_ids: Vec::new(),
+        mode: PrecisionMode::Exact,
+        plan: Plan::EXACT,
+        mtp: false,
+        dflash2: false,
+        snapshots,
+        media: Vec::new(),
+        qsa_paging: Default::default(),
+    };
+    let snapshots = |plan| Snapshots {
+        scope: scope.clone(),
+        canonical: domain.clone(),
+        ragged: ragged.clone(),
+        plan,
+        restored: None,
+        weights: model.streaming_weights(),
+    };
+    let readout = Readout {
+        spec: SamplingSpec {
+            temperature: 0.0,
+            ..SamplingSpec::default()
+        },
+        mask: None,
+    };
+
+    let mut device = ModelDevice::new(&model);
+    device
+        .open(0, open(Some(chunk * 2), Some(snapshots(None))))
+        .unwrap();
+    assert_eq!(device.prefill(0, &readout).unwrap(), None);
+    assert!(device.can_suspend_slot(0));
+    let deadline = std::time::Instant::now() + SUSPEND_DURABLE_TIMEOUT;
+    let suspended = device
+        .suspend_slot(0, false, deadline)
+        .unwrap()
+        .expect("disk spill");
+    assert!(!device.can_suspend_slot(0));
+    assert_eq!(
+        device.resume_slot(0, suspended, None).unwrap().cached_tokens,
+        chunk
+    );
+    let seed = device.prefill(0, &readout).unwrap().unwrap();
+
+    // Cross-slot disk prefix reopen must match baseline at 0 ULP.
+    let plan = scope.probe(&domain, &prompt, &[chunk]).unwrap();
+    assert!(scope.verify_durable_plan(&plan));
+    let mut from_disk = snapshots(Some((plan, false)));
+    from_disk.load_restored().unwrap();
+    assert_eq!(
+        device.open(1, open(None, Some(from_disk))).unwrap().cached_tokens,
+        chunk
+    );
+    assert_eq!(device.prefill(1, &readout).unwrap(), Some(seed));
+
+    let mut reference = model.session(chunk * 2).unwrap();
+    reference.set_precision_mode(PrecisionMode::Exact);
+    let expected_prefill = reference.prefill(&prompt).unwrap();
+    assert_eq!(seed, expected_prefill.token_id);
+    let expected_decode = reference.decode(seed).unwrap();
+
+    // Bad block must fail cleanly and leave restored.consumed() == 0.
+    let loaded_plan = scope.probe(&domain, &prompt, &[chunk]).unwrap();
+    let loaded = scope.load(&loaded_plan).unwrap();
+    let mut restored = model.session_unbounded().unwrap();
+    restored.set_precision_mode(PrecisionMode::Exact);
+    let first = loaded.read_block(0).unwrap();
+    let bad_blocks: &[&[u8]] = &[(*first).as_ref(), &[]];
+    assert!(restored
+        .start_text_prefill_restored(prompt.clone(), chunk, bad_blocks, loaded.anchor())
+        .is_err());
+    assert_eq!(restored.consumed(), 0);
+
+    // Valid restore must match baseline decode logits bit-for-bit.
+    loaded.start(&mut restored, prompt).unwrap();
+    assert_eq!(restored.prefill_step_greedy().unwrap(), Some(seed));
+    assert!(restored
+        .decode(seed)
+        .unwrap()
+        .logits
+        .into_iter()
+        .map(f32::to_bits)
+        .eq(expected_decode.logits.into_iter().map(f32::to_bits)));
 }

@@ -240,6 +240,7 @@ const DEEPSEEK_PREFILL_VERSION: u8 = 6;
 const INKLING2_SNAPSHOT_VERSION: u8 = 5;
 const BAILING_SNAPSHOT_VERSION: u8 = 2;
 const ERNIE55_SNAPSHOT_VERSION: u8 = 1;
+const NEMOCHONK_SNAPSHOT_VERSION: u8 = 1;
 
 // An explicit bounded schedule (`512` / `1024`) narrows chunks after this prefix.
 const FLASH_WIDE_PREFILL_PREFIX: usize = 8 * 1024;
@@ -5902,6 +5903,8 @@ impl TextLayout {
             bytes.push(BAILING_SNAPSHOT_VERSION);
         } else if self.kind == ModelKind::Ernie55 {
             bytes.push(ERNIE55_SNAPSHOT_VERSION);
+        } else if self.kind == ModelKind::NemoChonk {
+            bytes.push(NEMOCHONK_SNAPSHOT_VERSION);
         }
         if ragged {
             bytes.push(1);
@@ -19550,6 +19553,27 @@ mod tests {
         assert_eq!(inkling_id.len(), base_id.len() + 1);
         assert_eq!(&inkling_id[..base_id.len()], base_id.as_slice());
         assert_eq!(inkling_id[base_id.len()], INKLING2_SNAPSHOT_VERSION);
+    }
+
+    #[test]
+    fn nemochonk_snapshot_identity_includes_format_version_byte() {
+        let weights = [0x44_u8; 32];
+        let base = TextLayout {
+            kind: ModelKind::Qwen27,
+            mtp: false,
+            schedule: PrefillChunks::Full(1024),
+            source_weights: Some(weights),
+            effective_weights: weights,
+            bos_sink_guard: false,
+        };
+        let nemochonk = TextLayout { kind: ModelKind::NemoChonk, ..base };
+        let base_id = base.snapshot_identity_with_qsa_override(Plan::EXACT, false, false, None);
+        let nc_id = nemochonk.snapshot_identity_with_qsa_override(Plan::EXACT, false, false, None);
+        let nc_ragged = nemochonk.snapshot_identity_with_qsa_override(Plan::EXACT, false, true, None);
+        assert_eq!(nc_id.len(), base_id.len() + 1);
+        assert_eq!(&nc_id[..base_id.len()], base_id.as_slice());
+        assert_eq!(nc_id[base_id.len()], NEMOCHONK_SNAPSHOT_VERSION);
+        assert_ne!(nc_id, nc_ragged);
     }
 
     #[test]
