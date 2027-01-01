@@ -1,4 +1,5 @@
 #include "nemochonk.hpp"
+#include "row_exact_qmv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -145,13 +146,13 @@ gdp::GdpConfig make_gdp_config(const NativeConfig& cfg) {
     return g;
 }
 
-dsa::DsaAttnConfig make_dsa_attn_config(const NativeConfig& cfg) {
+dsa::DsaAttnConfig make_dsa_attn_config(const NativeConfig& cfg, int q_len, int active_keys) {
     dsa::DsaAttnConfig a{};
     a.num_heads = cfg.dsa_n_heads;
     a.num_kv_heads = 1;
     a.head_dim = cfg.dsa_head_dim;
     a.scale = cfg.dsa_softmax_scale;
-    a.split_k = 1;
+    a.split_k = (q_len == 1) ? dsa_decode_split_k(active_keys) : 1;
     return a;
 }
 
@@ -206,25 +207,10 @@ Array run_gdp_batch_decode(
     const int dk = cfg.gdp_qk_head_dim;
     const int dv = cfg.gdp_v_head_dim;
     const int hh = cfg.gdp_num_householder;
-    const int tail = cfg.gdp_conv_kernel_size - 1;
 
-    std::vector<Array> s_list, cq_list, ck_list, cv_list;
-    s_list.reserve(static_cast<size_t>(W));
-    cq_list.reserve(static_cast<size_t>(W));
-    ck_list.reserve(static_cast<size_t>(W));
-    cv_list.reserve(static_cast<size_t>(W));
     for (int b = 0; b < W; ++b) {
         ensure_gdp_state(cfg, *states[static_cast<size_t>(b)]);
-        s_list.push_back(*states[static_cast<size_t>(b)]->s_state);
-        cq_list.push_back(*states[static_cast<size_t>(b)]->conv_q);
-        ck_list.push_back(*states[static_cast<size_t>(b)]->conv_k);
-        cv_list.push_back(*states[static_cast<size_t>(b)]->conv_v);
     }
-
-    Array s_in = mx::concatenate(std::move(s_list), 0);
-    Array cq_in = mx::concatenate(std::move(cq_list), 0);
-    Array ck_in = mx::concatenate(std::move(ck_list), 0);
-    Array cv_in = mx::concatenate(std::move(cv_list), 0);
 
     Array q_raw = mx::reshape(w.wq.project(x_attn, true), {W, 1, h_qk * dk});
     Array k_raw = mx::reshape(w.wk.project(x_attn, true), {W, 1, hh * h_qk * dk});
@@ -233,22 +219,63 @@ Array run_gdp_batch_decode(
     Array w_beta = mx::reshape(w.w_beta.project(x_attn, true), {W, 1, hh * h_v});
     Array gate = mx::reshape(w.wo_gate.project(x_attn, true), {W, 1, h_v * dv});
 
-    auto out = gdp::gdp_fused_metal(
-        q_raw, k_raw, v_raw, w_decay, w_beta, gate,
-        cq_in, ck_in, cv_in, s_in,
-        *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
-        *w.a_log, *w.dt_bias, *w.o_norm,
-        make_gdp_config(cfg));
+    const auto gdp_cfg = make_gdp_config(cfg);
+    auto run_chunk = [&](int b0, int cw,
+                         const Array& qr, const Array& kr, const Array& vr,
+                         const Array& wd, const Array& wb, const Array& gt) -> Array {
+        if (cw == 1) {
+            auto* st = states[static_cast<size_t>(b0)];
+            auto single = gdp::gdp_fused_metal(
+                qr, kr, vr, wd, wb, gt,
+                *st->conv_q, *st->conv_k, *st->conv_v, *st->s_state,
+                *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+            st->s_state = std::move(single.state_out);
+            st->conv_q = std::move(single.conv_q_out);
+            st->conv_k = std::move(single.conv_k_out);
+            st->conv_v = std::move(single.conv_v_out);
+            return mx::reshape(single.out, {1, h_v * dv});
+        }
+        std::array<gdp::GdpLaneStatePtrs, 4> ptrs{};
+        for (int i = 0; i < cw; ++i) {
+            const auto* st = states[static_cast<size_t>(b0 + i)];
+            ptrs[static_cast<size_t>(i)] = {
+                &(*st->conv_q), &(*st->conv_k), &(*st->conv_v), &(*st->s_state)};
+        }
+        auto batch_out = gdp::gdp_decode_batch_metal(
+            qr, kr, vr, wd, wb, gt,
+            std::span<const gdp::GdpLaneStatePtrs>(ptrs.data(), static_cast<size_t>(cw)),
+            *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+            *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+        for (int i = 0; i < cw; ++i) {
+            auto* st = states[static_cast<size_t>(b0 + i)];
+            st->s_state = std::move(batch_out.state_out[static_cast<size_t>(i)]);
+            st->conv_q = std::move(batch_out.conv_q_out[static_cast<size_t>(i)]);
+            st->conv_k = std::move(batch_out.conv_k_out[static_cast<size_t>(i)]);
+            st->conv_v = std::move(batch_out.conv_v_out[static_cast<size_t>(i)]);
+        }
+        return mx::reshape(batch_out.out, {cw, h_v * dv});
+    };
 
-    for (int b = 0; b < W; ++b) {
-        auto* st = states[static_cast<size_t>(b)];
-        st->s_state = mx::contiguous(mx::slice(out.state_out, {b, 0, 0, 0}, {b + 1, h_v, dv, dk}));
-        st->conv_q = mx::contiguous(mx::slice(out.conv_q_out, {b, 0, 0}, {b + 1, h_qk * dk, tail}));
-        st->conv_k = mx::contiguous(mx::slice(out.conv_k_out, {b, 0, 0}, {b + 1, hh * h_qk * dk, tail}));
-        st->conv_v = mx::contiguous(mx::slice(out.conv_v_out, {b, 0, 0}, {b + 1, hh * h_v * dv, tail}));
+    Array y_in(0);
+    if (W <= 4) {
+        y_in = run_chunk(0, W, q_raw, k_raw, v_raw, w_decay, w_beta, gate);
+    } else {
+        std::vector<Array> y_parts;
+        y_parts.reserve(static_cast<size_t>((W + 3) / 4));
+        for (int b0 = 0; b0 < W; b0 += 4) {
+            const int cw = std::min(4, W - b0);
+            y_parts.push_back(run_chunk(
+                b0, cw,
+                mx::slice(q_raw, {b0, 0, 0}, {b0 + cw, 1, h_qk * dk}),
+                mx::slice(k_raw, {b0, 0, 0}, {b0 + cw, 1, hh * h_qk * dk}),
+                mx::slice(v_raw, {b0, 0, 0}, {b0 + cw, 1, hh * h_v * dv}),
+                mx::slice(w_decay, {b0, 0, 0}, {b0 + cw, 1, h_v}),
+                mx::slice(w_beta, {b0, 0, 0}, {b0 + cw, 1, hh * h_v}),
+                mx::slice(gate, {b0, 0, 0}, {b0 + cw, 1, h_v * dv})));
+        }
+        y_in = mx::concatenate(std::move(y_parts), 0);
     }
-
-    Array y_in = mx::reshape(out.out, {W, h_v * dv});
     return w.wo.project(y_in, true);
 }
 
@@ -325,12 +352,14 @@ Array run_dsa_single(
     Array pos_q(pos_host.data(), {L}, mx::int32);
     Array vis_lens(vis_host.data(), {L}, mx::int32);
     const int max_vis = pos0 + L;
+    const int top_k_eff = std::min(max_vis, cfg.dsa_idx_topk);
 
-    Array scores = dsa::vf_nemochonk_dsa_indexer_score_metal(
-        prep.q_idx_fp8, prep.w_idx, cache.idx_k_cache, pos_q, max_vis);
-    Array sel = dsa::vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, cfg.dsa_idx_topk);
+    Array sel = dsa::vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+        prep.q_idx_fp8, prep.w_idx, cache.idx_k_cache,
+        pos_q, vis_lens, pos0, cfg.dsa_idx_topk, kPrefillIndexerQueryTile);
     Array attn = dsa::vf_nemochonk_dsa_sparse_mqa_metal(
-        prep.q, cache.k_cache, cache.v_cache, sel, vis_lens, make_dsa_attn_config(cfg));
+        prep.q, cache.k_cache, cache.v_cache, sel, vis_lens,
+        make_dsa_attn_config(cfg, L, top_k_eff));
     return w.wo.project(mx::reshape(attn, {L, cfg.dsa_n_heads * dsa::kHeadDim}), exact_lanes);
 }
 
@@ -347,7 +376,6 @@ Array run_dsa_batch_decode(
     }
 
     auto prep = prepare_dsa(cfg, w, x_attn, true);
-    const auto attn_cfg = make_dsa_attn_config(cfg);
     std::vector<Array> attn_lanes;
     attn_lanes.reserve(static_cast<size_t>(W));
 
@@ -355,6 +383,7 @@ Array run_dsa_batch_decode(
         auto& cache = *caches[static_cast<size_t>(b)];
         const int pos = positions[static_cast<size_t>(b)];
         const int vis = pos + 1;
+        const int top_k_eff = std::min(vis, cfg.dsa_idx_topk);
         cache.ensure_capacity(vis, max_contexts[static_cast<size_t>(b)]);
 
         Array k_row = mx::slice(prep.k_plane, {b, 0}, {b + 1, dsa::kKvPlaneBytes});
@@ -375,9 +404,10 @@ Array run_dsa_batch_decode(
 
         Array scores = dsa::vf_nemochonk_dsa_indexer_score_metal(
             q_idx_b, w_idx_b, cache.idx_k_cache, pos_q, vis);
-        Array sel = dsa::vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, cfg.dsa_idx_topk);
+        Array sel = dsa::vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, top_k_eff);
         Array attn_b = dsa::vf_nemochonk_dsa_sparse_mqa_metal(
-            q_b, cache.k_cache, cache.v_cache, sel, vis_lens, attn_cfg);
+            q_b, cache.k_cache, cache.v_cache, sel, vis_lens,
+            make_dsa_attn_config(cfg, 1, top_k_eff));
         attn_lanes.push_back(mx::reshape(attn_b, {1, cfg.dsa_n_heads * dsa::kHeadDim}));
     }
 
@@ -601,14 +631,17 @@ Array dispatch_moe_bank(
         throw std::invalid_argument("unknown MoE expert bank kind");
     };
 
-    if (exact_lanes && rows > 1) {
-        // Keep single-row union buckets so identical routes across lanes match W=1 at 0 ULP.
+    if (exact_lanes && moe.bank_kind == MoeWeights::BankKind::Trellis &&
+        rows > vf::trellis_moe::union_split_max_rows) {
+        // Keep decode_union_parts invariant if an exact-lane caller exceeds 16 rows.
+        constexpr int chunk = vf::trellis_moe::union_split_max_rows;
         std::vector<Array> parts;
-        parts.reserve(static_cast<size_t>(rows));
-        for (int r = 0; r < rows; ++r) {
-            Array zr = mx::contiguous(mx::slice(z_lat, {r, 0}, {r + 1, k_lat}));
-            Array ir = mx::contiguous(mx::slice(ids, {r, 0}, {r + 1, topk}));
-            Array wr = mx::contiguous(mx::slice(weights, {r, 0}, {r + 1, topk}));
+        parts.reserve(static_cast<size_t>((rows + chunk - 1) / chunk));
+        for (int r0 = 0; r0 < rows; r0 += chunk) {
+            const int r1 = std::min(r0 + chunk, rows);
+            Array zr = mx::contiguous(mx::slice(z_lat, {r0, 0}, {r1, k_lat}));
+            Array ir = mx::contiguous(mx::slice(ids, {r0, 0}, {r1, topk}));
+            Array wr = mx::contiguous(mx::slice(weights, {r0, 0}, {r1, topk}));
             parts.push_back(run_one(zr, ir, wr));
         }
         return mx::concatenate(std::move(parts), 0);
@@ -853,6 +886,13 @@ Array LinearWeight::project(const Array& x, bool exact_lanes) const {
         break;
     case Kind::Affine:
         if (exact_lanes && rows > 1) {
+            if (mx::default_device() == mx::Device::gpu && vf::row_exact_qmv::enabled()) {
+                if (auto shared = vf::row_exact_qmv::project(
+                        x2d, *weight, *scales, *biases, group_size, bits)) {
+                    y2d = std::move(*shared);
+                    break;
+                }
+            }
             std::vector<Array> parts;
             parts.reserve(static_cast<size_t>(rows));
             for (int r = 0; r < rows; ++r) {
@@ -1402,6 +1442,9 @@ void NemoChonkModel::finish() {
             auto e2 = Weights::make_trellis_entry(
                 p + "experts.w2", w2_tq, w2_rs, w2_is, w2_os,
                 3, E, in_k, n_hid, rot, TrellisCode::T3, true);
+            if (e2.isign.ndim() != 2) {
+                throw std::invalid_argument("per-expert tq_isign required for " + p + "experts.w2");
+            }
             const bool shared_w1 = (e1.isign.ndim() == 1);
             moe.bank_kind = MoeWeights::BankKind::Trellis;
             moe.rot_block_in = rot;
@@ -1768,6 +1811,8 @@ Array forward_prefill(
         Array h0 = model.embed_ids(tokens);
         Array s = wide_residual::wide_residual_init_broadcast(h0);
         const int pos0 = session.position;
+        std::vector<Array> pending_state;
+        pending_state.reserve(24);
 
         for (size_t i = 0; i < model.blocks.size(); ++i) {
             const auto& blk = model.blocks[i];
@@ -1839,6 +1884,28 @@ Array forward_prefill(
                 s = run_moe_and_write(cfg, blk, s_mid, x_ffn, x_routed, false);
                 break;
             }
+            }
+
+            if (L > 1) {
+                if (blk.kind == BlockKind::DsaMoe) {
+                    const auto& dc = session.dsa_caches[static_cast<size_t>(ord)];
+                    pending_state.push_back(dc.k_cache);
+                    pending_state.push_back(dc.v_cache);
+                    pending_state.push_back(dc.idx_k_cache);
+                } else {
+                    const auto& gs = session.gdp_states[static_cast<size_t>(ord)];
+                    pending_state.push_back(*gs.s_state);
+                    pending_state.push_back(*gs.conv_q);
+                    pending_state.push_back(*gs.conv_k);
+                    pending_state.push_back(*gs.conv_v);
+                }
+                if (i + 1 < model.blocks.size() &&
+                    (blk.kind == BlockKind::DsaMoe ||
+                     ((i + 1) % static_cast<size_t>(kPrefillEvalBlockInterval) == 0))) {
+                    pending_state.push_back(s);
+                    mx::eval(pending_state);
+                    pending_state.clear();
+                }
             }
         }
 

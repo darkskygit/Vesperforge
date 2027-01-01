@@ -11,6 +11,7 @@
 //   /tmp/native_nemochonk_e2e
 
 #include "nemochonk.hpp"
+#include "precision_env.hpp"
 
 #include <mlx/mlx.h>
 
@@ -240,12 +241,35 @@ NemoChonkModel build_synth_model(
     bool skip_embed = false,
     bool skip_lm_head = false,
     Array* out_embed = nullptr,
-    Array* out_head = nullptr) {
+    Array* out_head = nullptr,
+    bool affine_trunk = false,
+    bool shared_w2_isign = false,
+    bool skip_finish = false) {
     std::mt19937 rng(seed);
     NemoChonkModel model(holder.cfg);
     const auto& c = holder.cfg;
 
+    auto load_affine_or_bf16 = [&](const std::string& wkey, int out_d, int in_d) {
+        if (affine_trunk) {
+            const int bits = 3;
+            const int gs = 64;
+            model.load_affine_arrays(
+                wkey,
+                make_rand_u32({out_d, (in_d * bits) / 32}, rng),
+                make_bf16({out_d, in_d / gs}, rng, 0.02f),
+                make_bf16({out_d, in_d / gs}, rng, 0.02f),
+                bits,
+                gs);
+        } else {
+            model.load_array(wkey, make_bf16({out_d, in_d}, rng, 0.08f));
+        }
+    };
+
     auto load_qscale_linear = [&](const std::string& wkey, int out_d, int in_d) {
+        if (affine_trunk) {
+            load_affine_or_bf16(wkey, out_d, in_d);
+            return;
+        }
         auto [w_bf16, qs_f32] = make_prescaled_bf16_qscale(out_d, in_d, rng);
         const std::string qkey = wkey.substr(0, wkey.size() - 7) + ".qscale_weight";
         if (qscale_mode == SynthQscaleMode::Bf16Online) {
@@ -263,13 +287,13 @@ NemoChonkModel build_synth_model(
         const int dk = c.gdp_qk_head_dim;
         const int dv = c.gdp_v_head_dim;
         const int hh = c.gdp_num_householder;
-        model.load_array(p + "attention.wq.weight", make_bf16({h_qk * dk, c.dim}, rng, 0.08f));
-        model.load_array(p + "attention.wk.weight", make_bf16({hh * h_qk * dk, c.dim}, rng, 0.08f));
-        model.load_array(p + "attention.wv.weight", make_bf16({hh * h_v * dv, c.dim}, rng, 0.08f));
+        load_affine_or_bf16(p + "attention.wq.weight", h_qk * dk, c.dim);
+        load_affine_or_bf16(p + "attention.wk.weight", hh * h_qk * dk, c.dim);
+        load_affine_or_bf16(p + "attention.wv.weight", hh * h_v * dv, c.dim);
         model.load_array(p + "attention.w_beta.weight", make_bf16({hh * h_v, c.dim}, rng, 0.08f));
         model.load_array(p + "attention.w_decay.weight", make_bf16({h_v, c.dim}, rng, 0.08f));
         model.load_array(p + "attention.wo_gate.weight", make_bf16({h_v * dv, c.dim}, rng, 0.08f));
-        model.load_array(p + "attention.wo.weight", make_bf16({c.dim, h_v * dv}, rng, 0.08f));
+        load_affine_or_bf16(p + "attention.wo.weight", c.dim, h_v * dv);
         model.load_array(p + "attention.q_conv1d.weight", make_bf16({h_qk * dk, c.gdp_conv_kernel_size}, rng, 0.1f));
         model.load_array(p + "attention.k_conv1d.weight", make_bf16({hh * h_qk * dk, c.gdp_conv_kernel_size}, rng, 0.1f));
         model.load_array(p + "attention.v_conv1d.weight", make_bf16({hh * h_v * dv, c.gdp_conv_kernel_size}, rng, 0.1f));
@@ -308,10 +332,10 @@ NemoChonkModel build_synth_model(
         model.load_array(p + "router_biases", make_f32({E}, rng, 0.15f));
         load_qscale_linear(p + "shared_experts.w1.weight", c.moe_shared_hidden_dim, c.dim);
         load_qscale_linear(p + "shared_experts.w2.weight", c.dim, c.moe_shared_hidden_dim);
-        model.load_array(p + "routed_expert_down_proj.weight", make_bf16({k_lat, c.dim}, rng, 0.08f));
+        load_affine_or_bf16(p + "routed_expert_down_proj.weight", k_lat, c.dim);
         model.load_array(p + "routed_expert_norm.weight",
                          make_bf16({k_lat}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
-        model.load_array(p + "routed_expert_up_proj.weight", make_bf16({c.dim, k_lat}, rng, 0.08f));
+        load_affine_or_bf16(p + "routed_expert_up_proj.weight", c.dim, k_lat);
 
         if (expert_mode == SynthExpertMode::Mxfp4) {
             for (int m = 0; m < 2; ++m) {
@@ -356,7 +380,11 @@ NemoChonkModel build_synth_model(
             model.load_array(p + "experts.w2.tq_words", make_rand_u32({E, k_lat, (n_hid * wpt) / 256}, rng));
             model.load_array(p + "experts.w2.tq_rscale",
                              mx::abs(make_f32({E, k_lat}, rng, 0.002f)) + Array(0.0005f));
-            model.load_array(p + "experts.w2.tq_isign", make_rand_u32({E, n_hid / 256, 256 / 32}, rng));
+            if (shared_w2_isign) {
+                model.load_array(p + "experts.w2.tq_isign", make_rand_u32({n_hid / 256, 256 / 32}, rng));
+            } else {
+                model.load_array(p + "experts.w2.tq_isign", make_rand_u32({E, n_hid / 256, 256 / 32}, rng));
+            }
             model.load_array(p + "experts.w2.tq_osign", make_rand_u32({E, k_lat / 128, 4}, rng));
         }
     };
@@ -407,7 +435,7 @@ NemoChonkModel build_synth_model(
         }
     }
 
-    if (!skip_embed && !skip_lm_head) {
+    if (!skip_embed && !skip_lm_head && !skip_finish) {
         model.finish();
     }
     return model;
@@ -880,6 +908,249 @@ void test_prefill_cohort_mixed_lengths() {
     std::puts("PASS [prefill_cohort_mixed_lengths]: 3 mixed lanes (32/19/48) 0-ULP vs single-lane prefill");
 }
 
+void test_prefill_tile64_and_periodic_eval_invariance() {
+    auto holder = make_synth_config();
+    // 6-block topology triggers both kPrefillEvalBlockInterval (4) and 2 DsaMoe eval barriers.
+    holder.blocks = {
+        {static_cast<int32_t>(BlockKind::GdpDense), 0, 1},
+        {static_cast<int32_t>(BlockKind::GdpOnly), 2, -1},
+        {static_cast<int32_t>(BlockKind::DsaMoe), 3, 4},
+        {static_cast<int32_t>(BlockKind::GdpMoe), 5, 6},
+        {static_cast<int32_t>(BlockKind::GdpMoe), 7, 8},
+        {static_cast<int32_t>(BlockKind::DsaMoe), 9, 10},
+    };
+    holder.cfg.n_layers = 11;
+    holder.cfg.num_blocks = static_cast<int32_t>(holder.blocks.size());
+    holder.cfg.max_position_embeddings = 512;
+    holder.cfg.dsa_idx_topk = 64;
+    holder.cfg.blocks = holder.blocks.data();
+
+    auto model = build_synth_model(holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9801);
+
+    std::vector<uint32_t> p193(193);
+    for (size_t i = 0; i < p193.size(); ++i) {
+        p193[i] = static_cast<uint32_t>((i * 43u + 7u) % 2048u);
+    }
+    std::vector<uint32_t> p71(71);
+    for (size_t i = 0; i < p71.size(); ++i) {
+        p71[i] = static_cast<uint32_t>((i * 29u + 13u) % 2048u);
+    }
+
+    auto s_all = NemoChonkSession::create(model, 512);
+    auto s_last = NemoChonkSession::create(model, 512);
+    Array l_all = forward_prefill(model, s_all, p193, true, true);
+    Array l_last = forward_prefill(model, s_last, p193, false, true);
+    require(l_all.shape() == mx::Shape({193, 2048}) && l_last.shape() == mx::Shape({1, 2048}),
+            "tile64 prefill logits shape mismatch");
+    require(all_finite(l_all) && all_finite(l_last), "tile64 prefill logits must be finite");
+    require_exact_bits(mx::slice(l_all, {192, 0}, {193, 2048}), l_last, "tile64_all_vs_last_row");
+
+    // Capture savepoint after L=193, run L=71 second prefill, then 4 steps of W=1 vs W=4 decode.
+    auto mark_193 = s_last.capture_mark();
+    Array l_264 = forward_prefill(model, s_last, p71, false, true);
+    require(all_finite(l_264) && s_last.position == 264, "second prefill L=71 failed");
+
+    std::vector<NemoChonkSession> s_batch;
+    s_batch.reserve(4);
+    std::array<uint32_t, 4> toks{};
+    for (int b = 0; b < 4; ++b) {
+        s_batch.push_back(NemoChonkSession::create(model, 512));
+        (void)forward_prefill(model, s_batch[static_cast<size_t>(b)], p193, false, false);
+        Array lb = forward_prefill(model, s_batch[static_cast<size_t>(b)], p71, false, true);
+        toks[static_cast<size_t>(b)] = argmax_row(lb, 0);
+    }
+
+    uint32_t tok_single = argmax_row(l_264, 0);
+    std::array<NemoChonkSession*, 1> p_one{&s_last};
+    std::array<NemoChonkSession*, 4> p_four{&s_batch[0], &s_batch[1], &s_batch[2], &s_batch[3]};
+    for (int step = 0; step < 4; ++step) {
+        std::array<uint32_t, 1> in1{tok_single};
+        Array d1 = forward_decode_batch(model, p_one, in1);
+        Array d4 = forward_decode_batch(model, p_four, toks);
+        for (int b = 0; b < 4; ++b) {
+            require_exact_bits(mx::slice(d4, {b, 0}, {b + 1, 2048}), d1,
+                               "tile64_post_decode_step" + std::to_string(step) + "_b" + std::to_string(b));
+            toks[static_cast<size_t>(b)] = argmax_row(d4, b);
+        }
+        tok_single = argmax_row(d1, 0);
+    }
+
+    // Roll back to L=193 and verify 0-ULP replay and zero active-memory leak.
+    s_last.restore_mark(mark_193);
+    require(s_last.position == 193, "tile64 rollback position must be 193");
+    Array l_replay = forward_prefill(model, s_last, p71, false, true);
+    require_exact_bits(l_264, l_replay, "tile64_rollback_replay");
+
+    s_last.restore_mark(mark_193);
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t mem_before = mx::get_active_memory();
+    for (int i = 0; i < 8; ++i) {
+        auto m = s_last.capture_mark();
+        std::array<uint32_t, 1> in{static_cast<uint32_t>(10 + i)};
+        (void)forward_decode_batch(model, p_one, in);
+        s_last.restore_mark(m);
+    }
+    mx::synchronize();
+    mx::clear_cache();
+    require(mx::get_active_memory() == mem_before, "tile64 rollback leaked GPU active memory");
+    std::puts("PASS [prefill_tile64_and_periodic_eval_invariance]: L=193+71, 6 blocks periodic eval, W=1..4 + rollback 0-ULP");
+}
+
+void test_affine_trunk_and_heterogeneous_split_k_w1_to_w4_zero_ulp() {
+    auto holder = make_synth_config();
+    holder.cfg.dim = 512;
+    holder.cfg.dense_hidden_dim = 512;
+    holder.cfg.moe_latent_dim = 512;
+    holder.cfg.moe_expert_hidden_dim = 512;
+    holder.cfg.moe_shared_hidden_dim = 512;
+    holder.cfg.max_position_embeddings = 2048;
+    holder.cfg.dsa_idx_topk = 1200;
+
+    // 4 lanes span split_k tiers 1 (18), 2 (73), 4 (261), and 16 (1101) in one W=4 step.
+    const std::array<size_t, 4> lens = {17, 72, 260, 1100};
+    require(dsa_decode_split_k(18) == 1 && dsa_decode_split_k(73) == 2 &&
+            dsa_decode_split_k(261) == 4 && dsa_decode_split_k(1101) == 16,
+            "heterogeneous lengths must cover split_k tiers {1, 2, 4, 16}");
+
+    std::array<std::vector<uint32_t>, 4> prompts;
+    for (size_t b = 0; b < 4; ++b) {
+        prompts[b].resize(lens[b]);
+        for (size_t t = 0; t < lens[b]; ++t) {
+            prompts[b][t] = static_cast<uint32_t>(((b + 3u) * 97u + t * 31u) % 2048u);
+        }
+    }
+
+    const std::array<std::pair<const char*, SynthExpertMode>, 2> modes = {{
+        {"affine_trunk_affine_moe", SynthExpertMode::Affine},
+        {"affine_trunk_trellis_moe", SynthExpertMode::Trellis},
+    }};
+
+    for (size_t mi = 0; mi < modes.size(); ++mi) {
+        const auto [label, mode] = modes[mi];
+        auto model = build_synth_model(
+            holder, mode, SynthQscaleMode::U32Prepacked, 64, 9900 + static_cast<uint32_t>(mi),
+            false, false, nullptr, nullptr, true, false, false);
+
+        vf::precision::Context ctx_on;
+        ctx_on.default_row_exact_qmv = true;
+        vf::precision::Scope scope_on(ctx_on);
+
+        // Run A: 4 independent W=1 reference sessions over 8 decode steps.
+        std::vector<NemoChonkSession> ref_sessions;
+        ref_sessions.reserve(4);
+        std::array<uint32_t, 4> cur_tok{};
+        std::array<std::vector<Array>, 4> ref_logits;
+        for (size_t b = 0; b < 4; ++b) {
+            ref_sessions.push_back(NemoChonkSession::create(model, 2048));
+            Array l0 = forward_prefill(model, ref_sessions[b], prompts[b]);
+            cur_tok[b] = argmax_row(l0, 0);
+            for (int step = 0; step < 8; ++step) {
+                std::array<NemoChonkSession*, 1> ptr{&ref_sessions[b]};
+                std::array<uint32_t, 1> in{cur_tok[b]};
+                Array l = forward_decode_batch(model, ptr, in);
+                cur_tok[b] = argmax_row(l, 0);
+                ref_logits[b].push_back(std::move(l));
+            }
+        }
+
+        // Run B: W=2, W=3, W=4 with row_exact_qmv active (confirming kernel counter advances).
+        auto check_group = [&](const std::vector<size_t>& group, const std::string& tag, bool expect_qmv) {
+            std::vector<NemoChonkSession> sess;
+            sess.reserve(group.size());
+            std::vector<uint32_t> toks(group.size());
+            for (size_t i = 0; i < group.size(); ++i) {
+                sess.push_back(NemoChonkSession::create(model, 2048));
+                Array l0 = forward_prefill(model, sess[i], prompts[group[i]]);
+                toks[i] = argmax_row(l0, 0);
+            }
+            std::vector<NemoChonkSession*> ptrs(group.size());
+            for (size_t i = 0; i < group.size(); ++i) ptrs[i] = &sess[i];
+            const uint64_t qmv_before = vf::row_exact_qmv::calls[group.size()];
+            for (int step = 0; step < 8; ++step) {
+                Array batch_l = forward_decode_batch(model, ptrs, toks);
+                for (size_t i = 0; i < group.size(); ++i) {
+                    Array row_l = mx::slice(batch_l, {static_cast<int>(i), 0}, {static_cast<int>(i + 1), 2048});
+                    require_exact_bits(row_l, ref_logits[group[i]][static_cast<size_t>(step)],
+                                       std::string(label) + "_" + tag + "_step" + std::to_string(step));
+                    toks[i] = argmax_row(row_l, 0);
+                }
+            }
+            const uint64_t qmv_after = vf::row_exact_qmv::calls[group.size()];
+            if (expect_qmv) {
+                require(qmv_after > qmv_before, std::string(label) + "_" + tag + " did not invoke row_exact_qmv");
+            } else {
+                require(qmv_after == qmv_before, std::string(label) + "_" + tag + " invoked row_exact_qmv while disabled");
+            }
+        };
+
+        check_group({0, 3}, "W2", true);
+        check_group({0, 1, 3}, "W3", true);
+        check_group({0, 1, 2, 3}, "W4_qmv", true);
+
+        // Expert-collision W=4 with identical lane 0 and lane 3 state under row_exact_qmv.
+        {
+            std::vector<NemoChonkSession> col_sess;
+            col_sess.reserve(4);
+            std::array<uint32_t, 4> col_toks{};
+            for (size_t i = 0; i < 4; ++i) {
+                const size_t src = (i == 3) ? 0 : i;
+                col_sess.push_back(NemoChonkSession::create(model, 2048));
+                Array l0 = forward_prefill(model, col_sess[i], prompts[src]);
+                col_toks[i] = argmax_row(l0, 0);
+            }
+            std::array<NemoChonkSession*, 4> col_ptrs{&col_sess[0], &col_sess[1], &col_sess[2], &col_sess[3]};
+            for (int step = 0; step < 4; ++step) {
+                Array batch_l = forward_decode_batch(model, col_ptrs, col_toks);
+                require_exact_bits(mx::slice(batch_l, {0, 0}, {1, 2048}),
+                                   ref_logits[0][static_cast<size_t>(step)], std::string(label) + "_col_r0");
+                require_exact_bits(mx::slice(batch_l, {3, 0}, {4, 2048}),
+                                   ref_logits[0][static_cast<size_t>(step)], std::string(label) + "_col_r3");
+                for (size_t i = 0; i < 4; ++i) col_toks[i] = argmax_row(batch_l, static_cast<int>(i));
+            }
+        }
+
+        // Run C: verify VESPERFORGE_BATCH_ROW_EXACT_QMV=0 fallback matches row_exact_qmv at 0-ULP.
+        {
+            const char* prev_env = std::getenv("VESPERFORGE_BATCH_ROW_EXACT_QMV");
+            std::string saved = prev_env ? std::string(prev_env) : std::string();
+            const bool had_env = (prev_env != nullptr);
+            setenv("VESPERFORGE_BATCH_ROW_EXACT_QMV", "0", 1);
+            vf::precision::Context ctx_off = vf::precision::testing::context_from_env();
+            ctx_off.default_row_exact_qmv = true;
+            {
+                vf::precision::Scope scope_off(ctx_off);
+                check_group({0, 1, 2, 3}, "W4_fallback", false);
+            }
+            if (had_env) {
+                setenv("VESPERFORGE_BATCH_ROW_EXACT_QMV", saved.c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_BATCH_ROW_EXACT_QMV");
+            }
+        }
+    }
+    std::puts("PASS [affine_trunk_and_heterogeneous_split_k_w1_to_w4_zero_ulp]: row_exact_qmv + fallback + split_k {1,2,4,16} 0-ULP");
+}
+
+void test_trellis_w2_shared_isign_rejected_on_finish() {
+    auto holder = make_synth_config();
+    auto model = build_synth_model(
+        holder, SynthExpertMode::Trellis, SynthQscaleMode::U32Prepacked, 64, 9951,
+        false, false, nullptr, nullptr, false, true, true);
+    bool rejected = false;
+    std::string err_msg;
+    try {
+        model.finish();
+    } catch (const std::invalid_argument& e) {
+        rejected = true;
+        err_msg = e.what();
+    }
+    require(rejected, "shared 1D w2 tq_isign must throw std::invalid_argument in finish()");
+    require(err_msg.find("per-expert tq_isign") != std::string::npos,
+            "unexpected finish() error message: " + err_msg);
+    std::puts("PASS [trellis_w2_shared_isign_rejected_on_finish]: 1D shared experts.w2.tq_isign rejected");
+}
+
 } // namespace
 
 int main() {
@@ -892,6 +1163,9 @@ int main() {
     test_nan_poisoned_kv_and_indexer_tail_isolation();
     test_flash_422b_config_compatibility();
     test_prefill_cohort_mixed_lengths();
+    test_prefill_tile64_and_periodic_eval_invariance();
+    test_affine_trunk_and_heterogeneous_split_k_w1_to_w4_zero_ulp();
+    test_trellis_w2_shared_isign_rejected_on_finish();
     std::puts("ALL native_nemochonk_e2e TESTS PASSED");
     return 0;
 }

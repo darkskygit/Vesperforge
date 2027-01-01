@@ -502,10 +502,11 @@ inline DsaIndexerPrepared dsa_indexer_prepare(
 // Returns scores [Q, max_vis] FP32.
 inline Array vf_nemochonk_dsa_indexer_score_metal(
     const Array& q_idx_fp8,    // [Q, H_idx, 132] uint8
-    const Array& w_idx,        // [Q, H_idx] FP32
-    const Array& idx_k_cache,  // [cap, 132] uint8
+    const Array& w_idx,        // [Q, H_idx] FP32 or BF16
+    const Array& idx_k_cache,  // [capacity, 132] uint8
     const Array& pos_q,        // [Q] int32 (causal position, visible = pos_q + 1)
-    int max_vis) {
+    int max_vis,
+    bool force_single_row = false) {
     if (q_idx_fp8.ndim() != 3 || q_idx_fp8.shape(2) != kIndexerKeyBytes ||
         w_idx.ndim() != 2 || idx_k_cache.ndim() != 2 ||
         idx_k_cache.shape(1) != kIndexerKeyBytes || pos_q.ndim() != 1) {
@@ -518,7 +519,7 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
         throw std::invalid_argument("vf_nemochonk_dsa_indexer_score_metal invalid shapes");
     }
 
-    static const auto kernel = vf::metal_kernel(
+    static const auto single_kernel = vf::metal_kernel(
         "vf_nemochonk_dsa_indexer_score_metal",
         {"q_fp8", "w_idx", "k_cache", "pos_q", "dims"},
         {"scores"},
@@ -574,8 +575,14 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
         for (uint kt = sg; kt < 32u; kt += 8u) {
             const uint s = tile_base + kt;
             if (s >= MAX_VIS) continue;
-            float total = 0.0f;
             const bool valid = (int(s) < vis) && (int(s) <= pq);
+            if (!valid) {
+                if (lane == 0u) {
+                    scores[size_t(q) * MAX_VIS + s] = -INFINITY;
+                }
+                continue;
+            }
+            float total = 0.0f;
             #pragma unroll
             for (uint h = 0u; h < uint(H_IDX); ++h) {
                 const float p0 = q_reg[h][0] * k_sram[kt][c_base + 0u];
@@ -587,7 +594,103 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
                 total = total + w_reg[h] * relu;
             }
             if (lane == 0u) {
-                scores[size_t(q) * MAX_VIS + s] = valid ? total : -INFINITY;
+                scores[size_t(q) * MAX_VIS + s] = total;
+            }
+        }
+        )metal",
+        dsa_metal_header());
+
+    // Q-tiled kernel sharing one 32-key k_sram load across up to 16 query rows (2 rows per simdgroup).
+    static const auto qtile_kernel = vf::metal_kernel(
+        "vf_nemochonk_dsa_indexer_score_qtile16_metal",
+        {"q_fp8", "w_idx", "k_cache", "pos_q", "dims"},
+        {"scores"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        constexpr uint BQ = 16u;
+        const uint tile = threadgroup_position_in_grid.x;
+        const uint q_group = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+
+        const uint Q = uint(dims[0]);
+        const uint MAX_VIS = uint(dims[1]);
+        const uint CAP = uint(dims[2]);
+        const uint q_base = q_group * BQ;
+        if (q_base >= Q) return;
+        const uint q_end = min(q_base + BQ, Q);
+        const uint tile_base = tile * 32u;
+
+        int group_max_vis = 0;
+        for (uint qr = q_base; qr < q_end; ++qr) {
+            const int pq_r = pos_q[qr];
+            const int vis_r = min(pq_r + 1, int(CAP));
+            group_max_vis = max(group_max_vis, vis_r);
+        }
+
+        // Cooperatively dequantize 32 candidate keys once for up to 16 query rows.
+        // Slots at or past group_max_vis never touch k_cache to preserve NaN tail isolation.
+        threadgroup float k_sram[32][128];
+        for (uint elem = tid; elem < 32u * 128u; elem += 256u) {
+            const uint t = elem >> 7;
+            const uint d = elem & 127u;
+            const int slot = int(tile_base + t);
+            float val = 0.0f;
+            if (slot >= 0 && slot < group_max_vis && slot < int(MAX_VIS)) {
+                const auto kp = k_cache + size_t(slot) * 132u;
+                val = nc_dsa_dequant_e4m3_ue8m0(kp[d], kp[128u + (d >> 5)]);
+            }
+            k_sram[t][d] = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint c_base = lane * 4u;
+        const uint k_cnt = (tile_base < MAX_VIS) ? min(32u, MAX_VIS - tile_base) : 0u;
+        if (k_cnt == 0u) return;
+
+        // Each of the 8 simdgroups processes up to 2 query rows (q_base + sg and q_base + sg + 8).
+        for (uint q_row = q_base + sg; q_row < q_end; q_row += 8u) {
+            const int pq = pos_q[q_row];
+            const int vis = min(pq + 1, int(CAP));
+
+            float q_reg[H_IDX][4];
+            float w_reg[H_IDX];
+            #pragma unroll
+            for (uint h = 0u; h < uint(H_IDX); ++h) {
+                const auto qp = q_fp8 + (size_t(q_row) * uint(H_IDX) + h) * 132u;
+                const uchar sc_u8 = qp[128u + (c_base >> 5)];
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    q_reg[h][i] = nc_dsa_dequant_e4m3_ue8m0(qp[c_base + i], sc_u8);
+                }
+                w_reg[h] = w_idx[size_t(q_row) * uint(H_IDX) + h];
+            }
+
+            device float* row_out = scores + size_t(q_row) * MAX_VIS + tile_base;
+            for (uint kt = 0u; kt < k_cnt; ++kt) {
+                const int s = int(tile_base + kt);
+                const bool valid = (s < vis) && (s <= pq);
+                if (!valid) {
+                    if (lane == 0u) {
+                        row_out[kt] = -INFINITY;
+                    }
+                    continue;
+                }
+                float total = 0.0f;
+                #pragma unroll
+                for (uint h = 0u; h < uint(H_IDX); ++h) {
+                    const float p0 = q_reg[h][0] * k_sram[kt][c_base + 0u];
+                    const float p1 = q_reg[h][1] * k_sram[kt][c_base + 1u];
+                    const float p2 = q_reg[h][2] * k_sram[kt][c_base + 2u];
+                    const float p3 = q_reg[h][3] * k_sram[kt][c_base + 3u];
+                    const float dot = simd_sum(((p0 + p1) + p2) + p3);
+                    const float relu = (dot > 0.0f) ? dot : 0.0f;
+                    total = total + w_reg[h] * relu;
+                }
+                if (lane == 0u) {
+                    row_out[kt] = total;
+                }
             }
         }
         )metal",
@@ -596,12 +699,23 @@ inline Array vf_nemochonk_dsa_indexer_score_metal(
     const int tiles = (max_vis + 31) / 32;
     const std::array<int32_t, 3> dims_host = {q_len, max_vis, idx_k_cache.shape(0)};
     Array dims(dims_host.data(), {3}, mx::int32);
-    return kernel(
-        {mx::contiguous(q_idx_fp8),
-         mx::contiguous(w_idx.dtype() == mx::float32 ? w_idx : mx::astype(w_idx, mx::float32)),
-         mx::contiguous(idx_k_cache),
-         mx::contiguous(pos_q.dtype() == mx::int32 ? pos_q : mx::astype(pos_q, mx::int32)),
-         dims},
+    Array q_in = mx::contiguous(q_idx_fp8);
+    Array w_in = mx::contiguous(w_idx.dtype() == mx::float32 ? w_idx : mx::astype(w_idx, mx::float32));
+    Array k_in = mx::contiguous(idx_k_cache);
+    Array p_in = mx::contiguous(pos_q.dtype() == mx::int32 ? pos_q : mx::astype(pos_q, mx::int32));
+
+    if (!force_single_row && q_len >= 4) {
+        const int q_groups = (q_len + 15) / 16;
+        return qtile_kernel(
+            {q_in, w_in, k_in, p_in, dims},
+            {{q_len, max_vis}},
+            {mx::float32},
+            {tiles * 256, q_groups, 1}, {256, 1, 1},
+            {{"H_IDX", h_idx}}, std::nullopt, false, {})[0];
+    }
+
+    return single_kernel(
+        {q_in, w_in, k_in, p_in, dims},
         {{q_len, max_vis}},
         {mx::float32},
         {tiles * 256, q_len, 1}, {256, 1, 1},
@@ -746,6 +860,59 @@ inline Array vf_nemochonk_dsa_indexer_topk_metal(
         {mx::contiguous(scores), mx::contiguous(vis_lens), dims},
         {{q_len, top_k}}, {mx::int32},
         {q_len * 256, 1, 1}, {256, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+// Tile prefill indexer scoring and exact radix Top-K by query_tile rows so transient FP32
+// scores never exceed [query_tile, tile_max_vis] (at most 256 MiB at 1M context for tile 64).
+// Scoping scores_tile before mx::eval(sel_tile) drops its host reference so MLX recycles
+// the transient score buffer immediately after each tile.
+inline Array vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+    const Array& q_idx_fp8,   // [Q, H_idx, 132] uint8
+    const Array& w_idx,       // [Q, H_idx] FP32 or BF16
+    const Array& idx_k_cache, // [capacity, 132] uint8
+    const Array& pos_q,       // [Q] int32
+    const Array& vis_lens,    // [Q] int32
+    int pos0,
+    int top_k = kDefaultTopK,
+    int query_tile = 64,
+    bool force_single_row = false) {
+    if (q_idx_fp8.ndim() != 3 || w_idx.ndim() != 2 || pos_q.ndim() != 1 || vis_lens.ndim() != 1) {
+        throw std::invalid_argument("vf_nemochonk_dsa_indexer_score_and_topk_tiled invalid ranks");
+    }
+    const int q_len = q_idx_fp8.shape(0);
+    const int h_idx = q_idx_fp8.shape(1);
+    if (q_len <= 0 || pos0 < 0 || top_k <= 0 || query_tile <= 0 ||
+        pos_q.shape(0) != q_len || vis_lens.shape(0) != q_len) {
+        throw std::invalid_argument("vf_nemochonk_dsa_indexer_score_and_topk_tiled invalid args");
+    }
+    const int max_vis = pos0 + q_len;
+    const int top_k_eff = std::min(max_vis, top_k);
+
+    if (q_len <= query_tile) {
+        Array scores = vf_nemochonk_dsa_indexer_score_metal(
+            q_idx_fp8, w_idx, idx_k_cache, pos_q, max_vis, force_single_row);
+        return vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, top_k_eff);
+    }
+
+    std::vector<Array> sel_tiles;
+    sel_tiles.reserve(static_cast<size_t>((q_len + query_tile - 1) / query_tile));
+    for (int q0 = 0; q0 < q_len; q0 += query_tile) {
+        const int q1 = std::min(q0 + query_tile, q_len);
+        const int tile_max_vis = pos0 + q1;
+        Array q_tile = mx::slice(q_idx_fp8, {q0, 0, 0}, {q1, h_idx, kIndexerKeyBytes});
+        Array w_tile = mx::slice(w_idx, {q0, 0}, {q1, h_idx});
+        Array pos_tile = mx::slice(pos_q, {q0}, {q1});
+        Array vis_tile = mx::slice(vis_lens, {q0}, {q1});
+        Array sel_tile(0);
+        {
+            Array scores_tile = vf_nemochonk_dsa_indexer_score_metal(
+                q_tile, w_tile, idx_k_cache, pos_tile, tile_max_vis, force_single_row);
+            sel_tile = vf_nemochonk_dsa_indexer_topk_metal(scores_tile, vis_tile, top_k_eff);
+        }
+        mx::eval(sel_tile);
+        sel_tiles.push_back(std::move(sel_tile));
+    }
+    return mx::concatenate(std::move(sel_tiles), 0);
 }
 
 // Shared-KV SRAM Sparse NoPE MQA kernel (16:1 or 32:1, head_dim = 256, optional Split-K).

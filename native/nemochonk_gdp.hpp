@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -529,6 +530,424 @@ inline GdpOutput gdp_fused_metal(
         gate, o_norm, state_in, cfg);
     return {std::move(out), std::move(state_out),
             std::move(pre.conv_q_out), std::move(pre.conv_k_out), std::move(pre.conv_v_out)};
+}
+
+struct GdpLaneStatePtrs {
+    const Array* conv_q = nullptr; // [1, H * 128, 3] BF16
+    const Array* conv_k = nullptr; // [1, 3 * H * 128, 3] BF16
+    const Array* conv_v = nullptr; // [1, 3 * H * 64, 3] BF16
+    const Array* state = nullptr;  // [1, H, 64, 128] FP32
+};
+
+struct GdpBatchDecodeOutput {
+    Array out;                     // [W, 1, H * 64] BF16
+    std::vector<Array> state_out;  // W standalone [1, H, 64, 128] FP32 arrays
+    std::vector<Array> conv_q_out; // W standalone [1, H * 128, 3] BF16 arrays
+    std::vector<Array> conv_k_out; // W standalone [1, 3 * H * 128, 3] BF16 arrays
+    std::vector<Array> conv_v_out; // W standalone [1, 3 * H * 64, 3] BF16 arrays
+};
+
+// Direct per-lane W=2..4 T=1 GDP batch decode without state concat or slice copies.
+// Keeps every kernel at <= 24 Metal buffer bindings (well under the 31-buffer limit)
+// and emits standalone [1, ...] state arrays per lane at 0 ULP vs W=1 gdp_fused_metal.
+inline GdpBatchDecodeOutput gdp_decode_batch_metal(
+    const Array& q_raw,   // [W, 1, H * 128] BF16
+    const Array& k_raw,   // [W, 1, 3 * H * 128] BF16
+    const Array& v_raw,   // [W, 1, 3 * H * 64] BF16
+    const Array& w_decay, // [W, 1, H] BF16
+    const Array& w_beta,  // [W, 1, 3 * H] BF16
+    const Array& gate,    // [W, 1, H * 64] BF16
+    std::span<const GdpLaneStatePtrs> lanes,
+    const Array& q_conv_w,
+    const Array& k_conv_w,
+    const Array& v_conv_w,
+    const Array& a_log,
+    const Array& dt_bias,
+    const Array& o_norm,
+    const GdpConfig& cfg) {
+    const int W = static_cast<int>(lanes.size());
+    if (W < 2 || W > 4) {
+        throw std::invalid_argument("gdp_decode_batch_metal requires W in 2..4");
+    }
+    if (cfg.num_heads <= 0 || cfg.head_dim_k != 128 || cfg.head_dim_v != 64 ||
+        cfg.num_householder != 3 || cfg.conv_kernel != 4) {
+        throw std::invalid_argument("gdp_decode_batch_metal requires H>0, dk=128, dv=64, U=3, K=4");
+    }
+    const int H = cfg.num_heads;
+    const int q_dim = H * 128;
+    const int k_dim = 3 * H * 128;
+    const int v_dim = 3 * H * 64;
+    if (q_raw.shape() != mx::Shape{W, 1, q_dim} ||
+        k_raw.shape() != mx::Shape{W, 1, k_dim} ||
+        v_raw.shape() != mx::Shape{W, 1, v_dim} ||
+        w_decay.shape() != mx::Shape{W, 1, H} ||
+        w_beta.shape() != mx::Shape{W, 1, 3 * H} ||
+        gate.shape() != mx::Shape{W, 1, H * 64} ||
+        q_conv_w.shape() != mx::Shape{q_dim, 4} ||
+        k_conv_w.shape() != mx::Shape{k_dim, 4} ||
+        v_conv_w.shape() != mx::Shape{v_dim, 4} ||
+        a_log.size() != static_cast<size_t>(H) ||
+        dt_bias.size() != static_cast<size_t>(H) ||
+        o_norm.size() != static_cast<size_t>(H * 64)) {
+        throw std::invalid_argument("gdp_decode_batch_metal input shape mismatch");
+    }
+
+    auto as_bf16 = [](const Array& a) {
+        return mx::contiguous(a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16));
+    };
+    auto as_f32 = [](const Array& a) {
+        return mx::contiguous(a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32));
+    };
+
+    std::array<Array, 4> cq_in = {Array(0), Array(0), Array(0), Array(0)};
+    std::array<Array, 4> ck_in = {Array(0), Array(0), Array(0), Array(0)};
+    std::array<Array, 4> cv_in = {Array(0), Array(0), Array(0), Array(0)};
+    std::array<Array, 4> st_in = {Array(0), Array(0), Array(0), Array(0)};
+    for (int b = 0; b < W; ++b) {
+        const auto& ln = lanes[static_cast<size_t>(b)];
+        if (!ln.conv_q || !ln.conv_k || !ln.conv_v || !ln.state) {
+            throw std::invalid_argument("gdp_decode_batch_metal null lane state pointer");
+        }
+        if (ln.conv_q->shape() != mx::Shape{1, q_dim, 3} ||
+            ln.conv_k->shape() != mx::Shape{1, k_dim, 3} ||
+            ln.conv_v->shape() != mx::Shape{1, v_dim, 3} ||
+            ln.state->shape() != mx::Shape{1, H, 64, 128}) {
+            throw std::invalid_argument("gdp_decode_batch_metal lane state shape mismatch");
+        }
+        cq_in[static_cast<size_t>(b)] = as_bf16(*ln.conv_q);
+        ck_in[static_cast<size_t>(b)] = as_bf16(*ln.conv_k);
+        cv_in[static_cast<size_t>(b)] = as_bf16(*ln.conv_v);
+        st_in[static_cast<size_t>(b)] = as_f32(*ln.state);
+    }
+    for (int b = W; b < 4; ++b) {
+        cq_in[static_cast<size_t>(b)] = cq_in[0];
+        ck_in[static_cast<size_t>(b)] = ck_in[0];
+        cv_in[static_cast<size_t>(b)] = cv_in[0];
+        st_in[static_cast<size_t>(b)] = st_in[0];
+    }
+
+    // Kernel 1 (14 inputs + 10 outputs = 24 buffers): Q and K conv1d + SiLU + L2 norm.
+    static const auto prework_qk_kernel = vf::metal_kernel(
+        "vf_nemochonk_gdp_prework_qk_decode_batch_metal",
+        {"q_raw", "k_raw",
+         "cq0", "cq1", "cq2", "cq3",
+         "ck0", "ck1", "ck2", "ck3",
+         "q_conv_w", "k_conv_w", "dims", "params"},
+        {"q_hat", "k_hat",
+         "cq_out0", "cq_out1", "cq_out2", "cq_out3",
+         "ck_out0", "ck_out1", "ck_out2", "ck_out3"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint h = threadgroup_position_in_grid.x;
+        const uint b = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+
+        const uint W = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint step_major = uint(dims[2]);
+        if (h >= H || b >= W) return;
+
+        const float q_scale = params[0];
+        const float l2_eps = params[1];
+        const uint q_dim = H * 128u;
+        const uint k_dim = 3u * H * 128u;
+
+        const device bfloat16_t* cq_in = (b == 0u) ? cq0 : ((b == 1u) ? cq1 : ((b == 2u) ? cq2 : cq3));
+        const device bfloat16_t* ck_in = (b == 0u) ? ck0 : ((b == 1u) ? ck1 : ((b == 2u) ? ck2 : ck3));
+        device bfloat16_t* cq_out = (b == 0u) ? cq_out0 : ((b == 1u) ? cq_out1 : ((b == 2u) ? cq_out2 : cq_out3));
+        device bfloat16_t* ck_out = (b == 0u) ? ck_out0 : ((b == 1u) ? ck_out1 : ((b == 2u) ? ck_out2 : ck_out3));
+
+        threadgroup float scratch[5];
+
+        {
+            const uint c = h * 128u + tid;
+            const bfloat16_t h0 = cq_in[size_t(c) * 3u + 0u];
+            const bfloat16_t h1 = cq_in[size_t(c) * 3u + 1u];
+            const bfloat16_t h2 = cq_in[size_t(c) * 3u + 2u];
+            const bfloat16_t x3 = q_raw[size_t(b) * q_dim + c];
+            float z = 0.0f;
+            z = z + float(q_conv_w[size_t(c) * 4u + 0u]) * float(h0);
+            z = z + float(q_conv_w[size_t(c) * 4u + 1u]) * float(h1);
+            z = z + float(q_conv_w[size_t(c) * 4u + 2u]) * float(h2);
+            z = z + float(q_conv_w[size_t(c) * 4u + 3u]) * float(x3);
+            const float qs = nc_gdp_silu(z);
+            const float sum_sq = nc_gdp_sum_128(qs * qs, lane, sg, scratch);
+            const float inv = metal::precise::rsqrt(sum_sq + l2_eps);
+            q_hat[(size_t(b) * H + h) * 128u + tid] = (qs * inv) * q_scale;
+
+            cq_out[size_t(c) * 3u + 0u] = h1;
+            cq_out[size_t(c) * 3u + 1u] = h2;
+            cq_out[size_t(c) * 3u + 2u] = x3;
+        }
+
+        #pragma unroll
+        for (uint u = 0u; u < 3u; ++u) {
+            const uint hu = (step_major != 0u) ? (u * H + h) : (h * 3u + u);
+            const uint c = hu * 128u + tid;
+            const bfloat16_t h0 = ck_in[size_t(c) * 3u + 0u];
+            const bfloat16_t h1 = ck_in[size_t(c) * 3u + 1u];
+            const bfloat16_t h2 = ck_in[size_t(c) * 3u + 2u];
+            const bfloat16_t x3 = k_raw[size_t(b) * k_dim + c];
+            float z = 0.0f;
+            z = z + float(k_conv_w[size_t(c) * 4u + 0u]) * float(h0);
+            z = z + float(k_conv_w[size_t(c) * 4u + 1u]) * float(h1);
+            z = z + float(k_conv_w[size_t(c) * 4u + 2u]) * float(h2);
+            z = z + float(k_conv_w[size_t(c) * 4u + 3u]) * float(x3);
+            const float ks = nc_gdp_silu(z);
+            const float sum_sq = nc_gdp_sum_128(ks * ks, lane, sg, scratch);
+            const float inv = metal::precise::rsqrt(sum_sq + l2_eps);
+            k_hat[((size_t(b) * H + h) * 3u + u) * 128u + tid] = ks * inv;
+
+            ck_out[size_t(c) * 3u + 0u] = h1;
+            ck_out[size_t(c) * 3u + 1u] = h2;
+            ck_out[size_t(c) * 3u + 2u] = x3;
+        }
+        )metal",
+        kGdpMetalHeader);
+
+    // Kernel 2 (12 inputs + 7 outputs = 19 buffers): V conv1d + SiLU + alpha + beta (64-thread TG).
+    static const auto prework_v_ab_kernel = vf::metal_kernel(
+        "vf_nemochonk_gdp_prework_v_ab_decode_batch_metal",
+        {"v_raw", "w_decay", "w_beta",
+         "cv0", "cv1", "cv2", "cv3",
+         "v_conv_w", "a_log", "dt_bias", "dims", "params"},
+        {"v_act", "alpha", "beta",
+         "cv_out0", "cv_out1", "cv_out2", "cv_out3"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint h = threadgroup_position_in_grid.x;
+        const uint b = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+
+        const uint W = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint step_major = uint(dims[2]);
+        if (h >= H || b >= W || tid >= 64u) return;
+
+        const float beta_scale = params[0];
+        const float has_lb = params[1];
+        const float lower_bound = params[2];
+        const uint v_dim = 3u * H * 64u;
+        const uint beta_dim = 3u * H;
+
+        const device bfloat16_t* cv_in = (b == 0u) ? cv0 : ((b == 1u) ? cv1 : ((b == 2u) ? cv2 : cv3));
+        device bfloat16_t* cv_out = (b == 0u) ? cv_out0 : ((b == 1u) ? cv_out1 : ((b == 2u) ? cv_out2 : cv_out3));
+
+        #pragma unroll
+        for (uint u = 0u; u < 3u; ++u) {
+            const uint hu = (step_major != 0u) ? (u * H + h) : (h * 3u + u);
+            const uint c = hu * 64u + tid;
+            const bfloat16_t h0 = cv_in[size_t(c) * 3u + 0u];
+            const bfloat16_t h1 = cv_in[size_t(c) * 3u + 1u];
+            const bfloat16_t h2 = cv_in[size_t(c) * 3u + 2u];
+            const bfloat16_t x3 = v_raw[size_t(b) * v_dim + c];
+            float z = 0.0f;
+            z = z + float(v_conv_w[size_t(c) * 4u + 0u]) * float(h0);
+            z = z + float(v_conv_w[size_t(c) * 4u + 1u]) * float(h1);
+            z = z + float(v_conv_w[size_t(c) * 4u + 2u]) * float(h2);
+            z = z + float(v_conv_w[size_t(c) * 4u + 3u]) * float(x3);
+            v_act[((size_t(b) * H + h) * 3u + u) * 64u + tid] = nc_gdp_silu(z);
+
+            cv_out[size_t(c) * 3u + 0u] = h1;
+            cv_out[size_t(c) * 3u + 1u] = h2;
+            cv_out[size_t(c) * 3u + 2u] = x3;
+        }
+
+        if (tid == 0u) {
+            const float d_raw = float(w_decay[size_t(b) * H + h]);
+            const float a_val = metal::precise::exp(float(a_log[h]));
+            const float sp = nc_gdp_softplus(d_raw + float(dt_bias[h]));
+            float g_h = -a_val * sp;
+            if (has_lb > 0.5f) {
+                g_h = max(g_h, lower_bound);
+            }
+            alpha[size_t(b) * H + h] = metal::precise::exp(g_h);
+
+            #pragma unroll
+            for (uint u = 0u; u < 3u; ++u) {
+                const uint hu = (step_major != 0u) ? (u * H + h) : (h * 3u + u);
+                const float b_raw = float(w_beta[size_t(b) * beta_dim + hu]);
+                beta[(size_t(b) * H + h) * 3u + u] = beta_scale * nc_gdp_sigmoid(b_raw);
+            }
+        }
+        )metal",
+        kGdpMetalHeader);
+
+    // Kernel 3 (13 inputs + 5 outputs = 18 buffers): T=1 3-Householder update + reverse gated RMSNorm.
+    static const auto recurrence_batch_kernel = vf::metal_kernel(
+        "vf_nemochonk_gdp_recurrence_decode_batch_metal",
+        {"q_hat", "k_hat", "v_act", "alpha", "beta", "gate", "o_norm",
+         "s_in0", "s_in1", "s_in2", "s_in3", "dims", "eps_buf"},
+        {"out", "s_out0", "s_out1", "s_out2", "s_out3"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint h = threadgroup_position_in_grid.x;
+        const uint b = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+
+        const uint W = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        if (h >= H || b >= W) return;
+
+        const float norm_eps = eps_buf[0];
+        const uint r_base = sg * 8u;
+        const uint c_base = lane * 4u;
+
+        const device float* state_in = (b == 0u) ? s_in0 : ((b == 1u) ? s_in1 : ((b == 2u) ? s_in2 : s_in3));
+        device float* state_out = (b == 0u) ? s_out0 : ((b == 1u) ? s_out1 : ((b == 2u) ? s_out2 : s_out3));
+        const size_t state_head = size_t(h) * (64u * 128u);
+
+        float4 s[8];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            s[i] = *(const device float4*)(state_in + state_head + size_t(r_base + i) * 128u + c_base);
+        }
+
+        threadgroup float tg_yg[64];
+        const size_t bh = size_t(b) * H + h;
+        const float a_t = alpha[bh];
+        const size_t k_step = bh * 3u * 128u;
+        const size_t v_step = bh * 3u * 64u;
+        const size_t b_step = bh * 3u;
+        const size_t gate_head = size_t(b) * (size_t(H) * 64u) + size_t(h) * 64u;
+
+        {
+            const float4 k0 = *(const device float4*)(k_hat + k_step + c_base);
+            const float b0 = beta[b_step + 0u];
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                s[i] = s[i] * a_t;
+                const float4 p = s[i] * k0;
+                const float dot = ((p.x + p.y) + p.z) + p.w;
+                const float sk = simd_sum(dot);
+                const float r0 = v_act[v_step + r_base + i] - sk;
+                s[i] = s[i] + (b0 * r0) * k0;
+            }
+        }
+        {
+            const float4 k1 = *(const device float4*)(k_hat + k_step + 128u + c_base);
+            const float b1 = beta[b_step + 1u];
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                const float4 p = s[i] * k1;
+                const float dot = ((p.x + p.y) + p.z) + p.w;
+                const float sk = simd_sum(dot);
+                const float r1 = v_act[v_step + 64u + r_base + i] - sk;
+                s[i] = s[i] + (b1 * r1) * k1;
+            }
+        }
+        {
+            const float4 k2 = *(const device float4*)(k_hat + k_step + 256u + c_base);
+            const float b2 = beta[b_step + 2u];
+            const float4 qv = *(const device float4*)(q_hat + bh * 128u + c_base);
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                const float4 p = s[i] * k2;
+                const float dot = ((p.x + p.y) + p.z) + p.w;
+                const float sk = simd_sum(dot);
+                const float r2 = v_act[v_step + 128u + r_base + i] - sk;
+                s[i] = s[i] + (b2 * r2) * k2;
+
+                const float4 qp = s[i] * qv;
+                const float qdot = ((qp.x + qp.y) + qp.z) + qp.w;
+                const float y_i = simd_sum(qdot);
+                if (lane == 0u) {
+                    const float g_val = float(gate[gate_head + r_base + i]);
+                    tg_yg[r_base + i] = y_i * nc_gdp_silu(g_val);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float v0 = tg_yg[lane];
+            const float v1 = tg_yg[lane + 32u];
+            const float sum_sq = simd_sum(v0 * v0 + v1 * v1);
+            const float rrms = metal::precise::rsqrt(sum_sq * (1.0f / 64.0f) + norm_eps);
+            const size_t w_head = size_t(h) * 64u;
+            out[gate_head + lane] = bfloat16_t((v0 * rrms) * float(o_norm[w_head + lane]));
+            out[gate_head + lane + 32u] = bfloat16_t((v1 * rrms) * float(o_norm[w_head + lane + 32u]));
+        }
+
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            *(device float4*)(state_out + state_head + size_t(r_base + i) * 128u + c_base) = s[i];
+        }
+        )metal",
+        kGdpMetalHeader);
+
+    const std::array<int32_t, 3> dims3_host = {
+        W, H, cfg.axis_order == HouseholderAxisOrder::StepMajor ? 1 : 0};
+    const std::array<float, 2> qk_params_host = {cfg.q_scale, cfg.l2_eps};
+    const std::array<float, 3> v_params_host = {
+        cfg.beta_scale,
+        cfg.decay_lower_bound.has_value() ? 1.0f : 0.0f,
+        cfg.decay_lower_bound.value_or(0.0f),
+    };
+    const std::array<int32_t, 2> rdims_host = {W, H};
+    Array dims3(dims3_host.data(), {3}, mx::int32);
+    Array qk_params(qk_params_host.data(), {2}, mx::float32);
+    Array v_params(v_params_host.data(), {3}, mx::float32);
+    Array rdims(rdims_host.data(), {2}, mx::int32);
+    Array eps_buf(&cfg.norm_eps, {1}, mx::float32);
+
+    auto cq_shape = [&](int b) { return b < W ? mx::Shape{1, q_dim, 3} : mx::Shape{1}; };
+    auto ck_shape = [&](int b) { return b < W ? mx::Shape{1, k_dim, 3} : mx::Shape{1}; };
+    auto cv_shape = [&](int b) { return b < W ? mx::Shape{1, v_dim, 3} : mx::Shape{1}; };
+    auto st_shape = [&](int b) { return b < W ? mx::Shape{1, H, 64, 128} : mx::Shape{1}; };
+
+    auto qk_outs = prework_qk_kernel(
+        {as_bf16(q_raw), as_bf16(k_raw),
+         cq_in[0], cq_in[1], cq_in[2], cq_in[3],
+         ck_in[0], ck_in[1], ck_in[2], ck_in[3],
+         as_bf16(q_conv_w), as_bf16(k_conv_w), dims3, qk_params},
+        {{W, 1, H, 128}, {W, 1, H, 3, 128},
+         cq_shape(0), cq_shape(1), cq_shape(2), cq_shape(3),
+         ck_shape(0), ck_shape(1), ck_shape(2), ck_shape(3)},
+        {mx::float32, mx::float32,
+         mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16,
+         mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16},
+        {H * 128, W, 1}, {128, 1, 1}, {}, std::nullopt, false, {});
+
+    auto v_outs = prework_v_ab_kernel(
+        {as_bf16(v_raw), as_bf16(w_decay), as_bf16(w_beta),
+         cv_in[0], cv_in[1], cv_in[2], cv_in[3],
+         as_bf16(v_conv_w), as_f32(a_log), as_f32(dt_bias), dims3, v_params},
+        {{W, 1, H, 3, 64}, {W, 1, H}, {W, 1, H, 3},
+         cv_shape(0), cv_shape(1), cv_shape(2), cv_shape(3)},
+        {mx::float32, mx::float32, mx::float32,
+         mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16},
+        {H * 64, W, 1}, {64, 1, 1}, {}, std::nullopt, false, {});
+
+    auto rec_outs = recurrence_batch_kernel(
+        {qk_outs[0], qk_outs[1], v_outs[0], v_outs[1], v_outs[2],
+         as_bf16(gate), as_bf16(o_norm),
+         st_in[0], st_in[1], st_in[2], st_in[3], rdims, eps_buf},
+        {{W, 1, H * 64}, st_shape(0), st_shape(1), st_shape(2), st_shape(3)},
+        {mx::bfloat16, mx::float32, mx::float32, mx::float32, mx::float32},
+        {H * 256, W, 1}, {256, 1, 1}, {}, std::nullopt, false, {});
+
+    GdpBatchDecodeOutput res{
+        std::move(rec_outs[0]),
+        {},
+        {},
+        {},
+        {},
+    };
+    res.state_out.reserve(static_cast<size_t>(W));
+    res.conv_q_out.reserve(static_cast<size_t>(W));
+    res.conv_k_out.reserve(static_cast<size_t>(W));
+    res.conv_v_out.reserve(static_cast<size_t>(W));
+    for (int b = 0; b < W; ++b) {
+        res.state_out.push_back(std::move(rec_outs[static_cast<size_t>(1 + b)]));
+        res.conv_q_out.push_back(std::move(qk_outs[static_cast<size_t>(2 + b)]));
+        res.conv_k_out.push_back(std::move(qk_outs[static_cast<size_t>(6 + b)]));
+        res.conv_v_out.push_back(std::move(v_outs[static_cast<size_t>(3 + b)]));
+    }
+    return res;
 }
 
 inline float host_sigmoid(float z) {

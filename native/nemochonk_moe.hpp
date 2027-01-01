@@ -570,6 +570,9 @@ inline std::vector<Array> vf_nemochonk_trellis_rotate_clamped_relu2_256(
     if (x.ndim() != 2 || experts.ndim() != 1 || experts.shape(0) != x.shape(0) || sign_stride < 0) {
         throw std::invalid_argument("vf_nemochonk_trellis_rotate_clamped_relu2_256 invalid shapes");
     }
+    if (sign_stride > 0 && (isign.ndim() != 2 || isign.shape(1) < sign_stride)) {
+        throw std::invalid_argument("vf_nemochonk_trellis_rotate_clamped_relu2_256 requires 2D per-expert isign");
+    }
     const int total_routes = x.shape(0);
     const int k = x.shape(1);
     if (k <= 0 || (k % 256) != 0) {

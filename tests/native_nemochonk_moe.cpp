@@ -445,6 +445,114 @@ void test_wide_residual_fusion() {
     std::puts("PASS [wide_residual_fusion]: D in {3072,5632}, extreme logits [-41,+16.75], dual-read & write-then-read 0-ULP");
 }
 
+void test_trellis_w2_1d_isign_rejected_and_multirow_collision_zero_ulp() {
+    std::mt19937 rng(6107);
+
+    // 1. 1D shared isign must be rejected by vf_nemochonk_trellis_rotate_clamped_relu2_256.
+    {
+        const int k = 512;
+        const int total_routes = 4;
+        Array h1 = make_bf16({total_routes, k}, rng, 0.5f);
+        Array bad_isign_1d = mx::zeros({k / 32}, mx::uint32);
+        const std::array<uint32_t, 4> exp_host = {0u, 1u, 2u, 3u};
+        Array experts(exp_host.data(), {total_routes}, mx::uint32);
+        bool rejected = false;
+        try {
+            (void)vf_nemochonk_trellis_rotate_clamped_relu2_256(h1, bad_isign_1d, experts, k / 32);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected, "1D isign must throw std::invalid_argument in trellis rotate");
+    }
+
+    // 2. Full route collision across rows=4 must match rows=1 at 0-ULP for MXFP4, Affine, and Trellis.
+    const int E = 32;
+    const int K_lat = 768;
+    const int N_hid = 1024;
+    const int topk = 10;
+    const int rows = 4;
+
+    Array z4 = make_bf16({rows, K_lat}, rng, 0.4f);
+    Array base_ids = make_route_ids(1, topk, E, rng);
+    Array ids4 = mx::contiguous(mx::tile(base_ids, {rows, 1}));
+    Array rw4 = make_route_weights(rows, topk, rng);
+
+    auto rand_u32 = [&](const mx::Shape& s, uint64_t seed) {
+        auto lo = mx::random::randint(0, 65536, s, mx::uint32, mx::random::key(seed));
+        auto hi = mx::random::randint(0, 65536, s, mx::uint32, mx::random::key(seed + 1u));
+        return mx::contiguous(mx::bitwise_or(lo, mx::left_shift(hi, Array(16u, mx::uint32))));
+    };
+    auto rand_e8m0 = [&](const mx::Shape& s, uint64_t seed) {
+        return mx::contiguous(mx::astype(
+            mx::random::randint(120, 128, s, mx::int32, mx::random::key(seed)), mx::uint8));
+    };
+    auto rand_sb = [&](const mx::Shape& s, uint64_t seed) {
+        return mx::contiguous(mx::astype(
+            mx::random::normal(s, mx::float32, 0.0f, 0.04f, mx::random::key(seed)), mx::bfloat16));
+    };
+
+    // MXFP4 full collision.
+    {
+        Array w1 = rand_u32({E, N_hid, K_lat / 8}, 9501);
+        Array s1 = rand_e8m0({E, N_hid, K_lat / 32}, 9503);
+        Array w2 = rand_u32({E, K_lat, N_hid / 8}, 9505);
+        Array s2 = rand_e8m0({E, K_lat, N_hid / 32}, 9507);
+        Array bat = nemochonk_moe_mxfp4(z4, w1, s1, w2, s2, ids4, rw4, 16.0f);
+        for (int r = 0; r < rows; ++r) {
+            Array ref = nemochonk_moe_mxfp4(
+                mx::slice(z4, {r, 0}, {r + 1, K_lat}), w1, s1, w2, s2,
+                mx::slice(ids4, {r, 0}, {r + 1, topk}),
+                mx::slice(rw4, {r, 0}, {r + 1, topk}), 16.0f);
+            require_exact_bits(mx::slice(bat, {r, 0}, {r + 1, K_lat}), ref,
+                               "collision_mxfp4_r" + std::to_string(r));
+        }
+    }
+
+    // Affine full collision.
+    {
+        const int bits = 3;
+        const int gs = 64;
+        Array w1 = rand_u32({E, N_hid, (K_lat * bits) / 32}, 9601);
+        Array s1 = rand_sb({E, N_hid, K_lat / gs}, 9603);
+        Array b1 = rand_sb({E, N_hid, K_lat / gs}, 9605);
+        Array w2 = rand_u32({E, K_lat, (N_hid * bits) / 32}, 9607);
+        Array s2 = rand_sb({E, K_lat, N_hid / gs}, 9609);
+        Array b2 = rand_sb({E, K_lat, N_hid / gs}, 9611);
+        Array bat = nemochonk_moe_affine(z4, w1, s1, b1, w2, s2, b2, ids4, rw4, bits, gs, 16.0f);
+        for (int r = 0; r < rows; ++r) {
+            Array ref = nemochonk_moe_affine(
+                mx::slice(z4, {r, 0}, {r + 1, K_lat}), w1, s1, b1, w2, s2, b2,
+                mx::slice(ids4, {r, 0}, {r + 1, topk}),
+                mx::slice(rw4, {r, 0}, {r + 1, topk}), bits, gs, 16.0f);
+            require_exact_bits(mx::slice(bat, {r, 0}, {r + 1, K_lat}), ref,
+                               "collision_affine_r" + std::to_string(r));
+        }
+    }
+
+    // Trellis full collision.
+    for (bool grouped : {false, true}) {
+        TrellisMoe2MatBank bank{
+            make_trellis_t3_bank(E, N_hid, K_lat, 256, true, grouped, grouped ? 9751 : 9701),
+            make_trellis_t3_bank(E, K_lat, N_hid, 256, false, grouped, grouped ? 9771 : 9721),
+            E,
+            true,
+        };
+        Array bat = nemochonk_moe_trellis(bank, z4, ids4, rw4, 16.0f);
+        for (int r = 0; r < rows; ++r) {
+            Array ref = nemochonk_moe_trellis(
+                bank,
+                mx::slice(z4, {r, 0}, {r + 1, K_lat}),
+                mx::slice(ids4, {r, 0}, {r + 1, topk}),
+                mx::slice(rw4, {r, 0}, {r + 1, topk}), 16.0f);
+            require_exact_bits(mx::slice(bat, {r, 0}, {r + 1, K_lat}), ref,
+                               std::string("collision_trellis_") + (grouped ? "grouped" : "plain") +
+                                   "_r" + std::to_string(r));
+        }
+    }
+
+    std::puts("PASS [trellis_w2_1d_isign_rejected_and_multirow_collision_zero_ulp]: 1D isign rejected + MXFP4/Affine/Trellis collision 0-ULP");
+}
+
 }  // namespace
 
 int main() {
@@ -456,6 +564,7 @@ int main() {
     test_moe_oq3h_trellis_backend();
     test_dense_clamped_relu2_ffn();
     test_wide_residual_fusion();
+    test_trellis_w2_1d_isign_rejected_and_multirow_collision_zero_ulp();
     std::puts("ALL native_nemochonk_moe TESTS PASSED");
     return 0;
 }

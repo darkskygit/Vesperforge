@@ -30,6 +30,25 @@ namespace vf::nemochonk {
 namespace mx = mlx::core;
 using Array = mx::array;
 
+inline constexpr int kPrefillIndexerQueryTile = 64;
+inline constexpr int kPrefillEvalBlockInterval = 4;
+
+inline int dsa_decode_split_k(int active_keys) noexcept {
+    if (active_keys <= 64) {
+        return 1;
+    }
+    if (active_keys <= 192) {
+        return 2;
+    }
+    if (active_keys <= 512) {
+        return 4;
+    }
+    if (active_keys <= 1024) {
+        return 8;
+    }
+    return 16;
+}
+
 enum class TensorDType : uint32_t {
     Bf16 = 0,
     F32 = 1,

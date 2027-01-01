@@ -8,6 +8,7 @@
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_nemochonk_dsa
 //   /tmp/native_nemochonk_dsa
 
+#include "nemochonk.hpp"
 #include "nemochonk_dsa.hpp"
 
 #include <mlx/config.h>
@@ -407,6 +408,252 @@ void test_nan_poisoned_pool_adversarial() {
     std::puts("PASS [nan_poisoned_pool_adversarial]: 0x7F/0xFF tail + -1 slots across vis in {1..2051}, 0 NaN, 0-ULP");
 }
 
+void test_q_tiled_and_query_tile64_zero_ulp() {
+    std::mt19937 rng(5104);
+    const int q_len = 193;
+
+    for (int h_idx : {4, 8}) {
+        for (int pos0 : {0, 2100}) {
+            const int max_vis = pos0 + q_len;
+            const int capacity = max_vis + 96;
+            const int top_k_eff = std::min(max_vis, kDefaultTopK);
+
+            Array k_valid = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({max_vis, kIndexerHeadDim}, rng, 1.5f));
+            Array ik_pool = make_poisoned_pool(k_valid, capacity, kIndexerHeadDim);
+            Array q_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({q_len, h_idx, kIndexerHeadDim}, rng, 1.5f));
+            Array w_idx = make_f32({q_len, h_idx}, rng, 1.0f);
+
+            std::vector<int32_t> pos_host(static_cast<size_t>(q_len));
+            std::vector<int32_t> vis_host(static_cast<size_t>(q_len));
+            for (int t = 0; t < q_len; ++t) {
+                pos_host[static_cast<size_t>(t)] = pos0 + t;
+                vis_host[static_cast<size_t>(t)] = pos0 + t + 1;
+            }
+            Array pos_q(pos_host.data(), {q_len}, mx::int32);
+            Array vis_lens(vis_host.data(), {q_len}, mx::int32);
+
+            Array scores_qtile = vf_nemochonk_dsa_indexer_score_metal(
+                q_fp8, w_idx, ik_pool, pos_q, max_vis, false);
+            Array scores_single = vf_nemochonk_dsa_indexer_score_metal(
+                q_fp8, w_idx, ik_pool, pos_q, max_vis, true);
+            const std::string tag = "qtile_h" + std::to_string(h_idx) + "_pos" + std::to_string(pos0);
+            require_exact_bytes(scores_qtile, scores_single, tag + "_scores");
+
+            mx::eval(scores_qtile);
+            const float* sp = scores_qtile.data<float>();
+            for (int r = 0; r < q_len; ++r) {
+                const int pq = pos0 + r;
+                const float* row_s = sp + static_cast<size_t>(r) * static_cast<size_t>(max_vis);
+                for (int s = 0; s < max_vis; ++s) {
+                    if (s <= pq) {
+                        require(std::isfinite(row_s[s]), tag + " non-finite valid score");
+                    } else {
+                        require(std::isinf(row_s[s]) && row_s[s] < 0.0f, tag + " masked slot not -INF");
+                    }
+                }
+            }
+
+            Array sel_tiled = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                q_fp8, w_idx, ik_pool, pos_q, vis_lens, pos0, kDefaultTopK,
+                vf::nemochonk::kPrefillIndexerQueryTile, false);
+            Array sel_untiled = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                q_fp8, w_idx, ik_pool, pos_q, vis_lens, pos0, kDefaultTopK, q_len, true);
+            require(sel_tiled.shape() == mx::Shape({q_len, top_k_eff}), tag + " tiled shape mismatch");
+            require_exact_bytes(sel_tiled, sel_untiled, tag + "_topk");
+        }
+    }
+    std::puts("PASS [q_tiled_and_query_tile64_zero_ulp]: H_idx in {4,8}, L=193, pos0 in {0,2100}, 0-ULP + NaN tail safe");
+}
+
+void test_large_max_vis_transient_peak_bound() {
+    std::mt19937 rng(5105);
+    const int q_len = 512;
+    const int h_idx = 4;
+    const int pos0 = 130560;
+    const int max_vis = pos0 + q_len;
+    const int capacity = 131200;
+
+    // Warm up Metal pipelines with a small call before peak memory measurement.
+    {
+        Array kw = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({32, kIndexerHeadDim}, rng, 1.0f));
+        Array qw = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({16, h_idx, kIndexerHeadDim}, rng, 1.0f));
+        Array ww = make_f32({16, h_idx}, rng, 1.0f);
+        std::vector<int32_t> pw(16), vw(16);
+        for (int t = 0; t < 16; ++t) {
+            pw[static_cast<size_t>(t)] = t;
+            vw[static_cast<size_t>(t)] = t + 1;
+        }
+        Array warm = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+            qw, ww, kw, Array(pw.data(), {16}, mx::int32), Array(vw.data(), {16}, mx::int32),
+            0, kDefaultTopK, vf::nemochonk::kPrefillIndexerQueryTile);
+        mx::eval(warm);
+        mx::synchronize();
+    }
+
+    // Build deterministic 131072 valid packed keys plus NaN-poisoned tail up to 131200.
+    Array k_base = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({256, kIndexerHeadDim}, rng, 1.5f));
+    Array k_valid = mx::contiguous(mx::tile(k_base, {max_vis / 256, 1}));
+    Array ik_pool = make_poisoned_pool(k_valid, capacity, kIndexerHeadDim);
+    Array q_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({q_len, h_idx, kIndexerHeadDim}, rng, 1.5f));
+    Array w_idx = make_f32({q_len, h_idx}, rng, 1.0f);
+
+    std::vector<int32_t> pos_host(static_cast<size_t>(q_len));
+    std::vector<int32_t> vis_host(static_cast<size_t>(q_len));
+    for (int t = 0; t < q_len; ++t) {
+        pos_host[static_cast<size_t>(t)] = pos0 + t;
+        vis_host[static_cast<size_t>(t)] = pos0 + t + 1;
+    }
+    Array pos_q(pos_host.data(), {q_len}, mx::int32);
+    Array vis_lens(vis_host.data(), {q_len}, mx::int32);
+
+    mx::eval({q_fp8, w_idx, ik_pool, pos_q, vis_lens});
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t baseline = mx::get_active_memory();
+    mx::reset_peak_memory();
+
+    Array sel = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+        q_fp8, w_idx, ik_pool, pos_q, vis_lens, pos0, kDefaultTopK,
+        vf::nemochonk::kPrefillIndexerQueryTile);
+    mx::eval(sel);
+    mx::synchronize();
+    const size_t peak_mem = mx::get_peak_memory();
+    const size_t peak_delta = peak_mem > baseline ? (peak_mem - baseline) : 0u;
+
+    require(sel.shape() == mx::Shape({q_len, kDefaultTopK}), "large max_vis sel shape mismatch");
+    const int32_t* sp = sel.data<int32_t>();
+    for (int r : {0, q_len - 1}) {
+        const int rv = pos0 + r + 1;
+        for (int i = 0; i < kDefaultTopK; ++i) {
+            const int32_t idx = sp[static_cast<size_t>(r) * kDefaultTopK + static_cast<size_t>(i)];
+            require(idx >= 0 && idx < rv, "large max_vis selected index out of range");
+        }
+    }
+    require(peak_delta < 64ULL * 1024ULL * 1024ULL,
+            "tiled indexer transient peak exceeded 64 MiB: " + std::to_string(peak_delta));
+    std::printf("PASS [large_max_vis_transient_peak_bound]: L=512 max_vis=131072 peak_delta=%.2f MiB (< 64 MiB)\n",
+                static_cast<double>(peak_delta) / (1024.0 * 1024.0));
+}
+
+void test_decode_split_k_schedule_accuracy_and_cross_width_zero_ulp() {
+    std::mt19937 rng(5106);
+    const std::vector<int> vis_sweep = {17, 64, 65, 192, 193, 512, 513, 1024, 1025, 2048, 2500};
+    const int max_vis = 2500;
+    const int capacity = 2600;
+
+    std::set<int> seen_splits;
+    for (int vis : vis_sweep) {
+        const int top_k_eff = std::min(vis, kDefaultTopK);
+        seen_splits.insert(vf::nemochonk::dsa_decode_split_k(top_k_eff));
+    }
+    require(seen_splits == std::set<int>({1, 2, 4, 8, 16}),
+            "dsa_decode_split_k must cover {1, 2, 4, 8, 16}");
+
+    auto [k_valid_all, v_valid_all] = vf_nemochonk_dsa_write_kv_ue8m0(
+        make_bf16({max_vis, kHeadDim}, rng, 1.4f),
+        make_bf16({max_vis, kHeadDim}, rng, 1.4f));
+    Array ik_valid_all = vf_nemochonk_dsa_pack_128_ue8m0(
+        make_bf16({max_vis, kIndexerHeadDim}, rng, 1.4f));
+    mx::eval({k_valid_all, v_valid_all, ik_valid_all});
+
+    for (int vis : vis_sweep) {
+        const int top_k_eff = std::min(vis, kDefaultTopK);
+        const int split_k = vf::nemochonk::dsa_decode_split_k(top_k_eff);
+
+        Array k_pool = make_poisoned_pool(
+            mx::slice(k_valid_all, {0, 0}, {vis, kKvPlaneBytes}), capacity, kHeadDim);
+        Array v_pool = make_poisoned_pool(
+            mx::slice(v_valid_all, {0, 0}, {vis, kKvPlaneBytes}), capacity, kHeadDim);
+        Array ik_pool = make_poisoned_pool(
+            mx::slice(ik_valid_all, {0, 0}, {vis, kIndexerKeyBytes}), capacity, kIndexerHeadDim);
+
+        Array q_idx = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({1, 4, kIndexerHeadDim}, rng, 1.4f));
+        Array w_idx = make_f32({1, 4}, rng, 1.0f);
+        const int32_t pq_val = vis - 1;
+        const int32_t vl_val = vis;
+        Array pos_q(&pq_val, {1}, mx::int32);
+        Array vis_lens(&vl_val, {1}, mx::int32);
+
+        Array scores = vf_nemochonk_dsa_indexer_score_metal(q_idx, w_idx, ik_pool, pos_q, vis);
+        Array sel = vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, top_k_eff);
+        require(sel.shape() == mx::Shape({1, top_k_eff}), "decode sel shape mismatch");
+
+        for (int h_q : {16, 32}) {
+            Array q = make_bf16({1, h_q, kHeadDim}, rng, 1.2f);
+            DsaAttnConfig cfg_s1{};
+            cfg_s1.num_heads = h_q;
+            cfg_s1.split_k = 1;
+            DsaAttnConfig cfg_sk = cfg_s1;
+            cfg_sk.split_k = split_k;
+
+            Array out_s1 = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel, vis_lens, cfg_s1);
+            Array out_sk1 = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel, vis_lens, cfg_sk);
+            Array out_sk2 = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel, vis_lens, cfg_sk);
+            require(all_finite(out_sk1), "decode split_k output must be finite");
+            require_exact_bf16(out_sk1, out_sk2,
+                               "split_k_determinism_h" + std::to_string(h_q) + "_v" + std::to_string(vis));
+            if (split_k == 1) {
+                require_exact_bf16(out_sk1, out_s1,
+                                   "split_k1_exact_h" + std::to_string(h_q) + "_v" + std::to_string(vis));
+            } else {
+                Array diff = mx::max(mx::abs(
+                    mx::astype(out_sk1, mx::float32) - mx::astype(out_s1, mx::float32)));
+                mx::eval(diff);
+                require(diff.item<float>() < 2e-3f,
+                        "decode split_k accuracy drift at h=" + std::to_string(h_q) +
+                            " vis=" + std::to_string(vis));
+            }
+        }
+    }
+
+    // Heterogeneous W=4 group verifies W=1 vs W=4 per-lane split_k matching at 0-ULP.
+    const std::array<int, 4> vis_group = {17, 193, 700, 2048};
+    Array q_batch = make_bf16({4, 16, kHeadDim}, rng, 1.2f);
+    Array q_idx_batch = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({4, 4, kIndexerHeadDim}, rng, 1.4f));
+    Array w_idx_batch = make_f32({4, 4}, rng, 1.0f);
+
+    std::vector<Array> single_outs;
+    std::vector<Array> batch_outs;
+    single_outs.reserve(4);
+    batch_outs.reserve(4);
+    for (int b = 0; b < 4; ++b) {
+        const int vis = vis_group[static_cast<size_t>(b)];
+        const int top_k_eff = std::min(vis, kDefaultTopK);
+        Array k_pool = make_poisoned_pool(
+            mx::slice(k_valid_all, {0, 0}, {vis, kKvPlaneBytes}), capacity, kHeadDim);
+        Array v_pool = make_poisoned_pool(
+            mx::slice(v_valid_all, {0, 0}, {vis, kKvPlaneBytes}), capacity, kHeadDim);
+        Array ik_pool = make_poisoned_pool(
+            mx::slice(ik_valid_all, {0, 0}, {vis, kIndexerKeyBytes}), capacity, kIndexerHeadDim);
+
+        Array qb = mx::slice(q_batch, {b, 0, 0}, {b + 1, 16, kHeadDim});
+        Array qib = mx::slice(q_idx_batch, {b, 0, 0}, {b + 1, 4, kIndexerKeyBytes});
+        Array wib = mx::slice(w_idx_batch, {b, 0}, {b + 1, 4});
+        const int32_t pq_val = vis - 1;
+        const int32_t vl_val = vis;
+        Array pos_q(&pq_val, {1}, mx::int32);
+        Array vis_lens(&vl_val, {1}, mx::int32);
+
+        DsaAttnConfig acfg{};
+        acfg.num_heads = 16;
+        acfg.split_k = vf::nemochonk::dsa_decode_split_k(top_k_eff);
+
+        Array sel_single = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+            qib, wib, ik_pool, pos_q, vis_lens, pq_val, kDefaultTopK,
+            vf::nemochonk::kPrefillIndexerQueryTile);
+        single_outs.push_back(vf_nemochonk_dsa_sparse_mqa_metal(qb, k_pool, v_pool, sel_single, vis_lens, acfg));
+
+        Array sc_b = vf_nemochonk_dsa_indexer_score_metal(qib, wib, ik_pool, pos_q, vis);
+        Array sel_b = vf_nemochonk_dsa_indexer_topk_metal(sc_b, vis_lens, top_k_eff);
+        batch_outs.push_back(vf_nemochonk_dsa_sparse_mqa_metal(qb, k_pool, v_pool, sel_b, vis_lens, acfg));
+    }
+    for (int b = 0; b < 4; ++b) {
+        require_exact_bf16(single_outs[static_cast<size_t>(b)], batch_outs[static_cast<size_t>(b)],
+                           "hetero_w4_lane_" + std::to_string(b));
+    }
+    std::puts("PASS [decode_split_k_schedule_accuracy_and_cross_width_zero_ulp]: split_k in {1,2,4,8,16} + W=4 hetero 0-ULP");
+}
+
 }  // namespace
 
 int main() {
@@ -414,6 +661,9 @@ int main() {
     test_ue8m0_kv_and_indexer_roundtrip();
     test_indexer_layernorm_and_topk_exactness();
     test_nan_poisoned_pool_adversarial();
+    test_q_tiled_and_query_tile64_zero_ulp();
+    test_large_max_vis_transient_peak_bound();
+    test_decode_split_k_schedule_accuracy_and_cross_width_zero_ulp();
     std::puts("ALL native_nemochonk_dsa TESTS PASSED");
     return 0;
 }

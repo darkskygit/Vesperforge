@@ -348,6 +348,149 @@ void test_chunk_vs_single_step_associativity() {
     std::puts("PASS [chunk_vs_single_step_associativity]: T=17+5 matches 22xT=1 at 0-ULP on out, state, and conv tails");
 }
 
+void test_gdp_decode_batch_w2_to_w4_zero_ulp_and_standalone_state() {
+    std::mt19937 rng(4204);
+    const int steps = 8;
+
+    for (int W : {2, 3, 4}) {
+        for (int H : {4, 24}) {
+            for (auto order : {HouseholderAxisOrder::HeadMajor, HouseholderAxisOrder::StepMajor}) {
+                for (std::optional<float> lb : {std::optional<float>{}, std::optional<float>{-20.0f}}) {
+                    GdpConfig cfg;
+                    cfg.num_heads = H;
+                    cfg.axis_order = order;
+                    cfg.decay_lower_bound = lb;
+
+                    auto in = make_gdp_inputs(W, steps, H, rng);
+
+                    std::vector<Array> ref_s, ref_cq, ref_ck, ref_cv;
+                    std::vector<Array> bat_s, bat_cq, bat_ck, bat_cv;
+                    ref_s.reserve(static_cast<size_t>(W));
+                    ref_cq.reserve(static_cast<size_t>(W));
+                    ref_ck.reserve(static_cast<size_t>(W));
+                    ref_cv.reserve(static_cast<size_t>(W));
+                    bat_s.reserve(static_cast<size_t>(W));
+                    bat_cq.reserve(static_cast<size_t>(W));
+                    bat_ck.reserve(static_cast<size_t>(W));
+                    bat_cv.reserve(static_cast<size_t>(W));
+
+                    const int q_dim = H * 128;
+                    const int k_dim = 3 * H * 128;
+                    const int v_dim = 3 * H * 64;
+                    for (int b = 0; b < W; ++b) {
+                        Array s0 = mx::contiguous(mx::slice(in.state_in, {b, 0, 0, 0}, {b + 1, H, 64, 128}));
+                        Array cq0 = mx::contiguous(mx::slice(in.conv_q_in, {b, 0, 0}, {b + 1, q_dim, 3}));
+                        Array ck0 = mx::contiguous(mx::slice(in.conv_k_in, {b, 0, 0}, {b + 1, k_dim, 3}));
+                        Array cv0 = mx::contiguous(mx::slice(in.conv_v_in, {b, 0, 0}, {b + 1, v_dim, 3}));
+                        ref_s.push_back(s0);
+                        ref_cq.push_back(cq0);
+                        ref_ck.push_back(ck0);
+                        ref_cv.push_back(cv0);
+                        bat_s.push_back(s0);
+                        bat_cq.push_back(cq0);
+                        bat_ck.push_back(ck0);
+                        bat_cv.push_back(cv0);
+                    }
+
+                    for (int t = 0; t < steps; ++t) {
+                        Array qr = mx::contiguous(mx::slice(in.q_raw, {0, t, 0}, {W, t + 1, q_dim}));
+                        Array kr = mx::contiguous(mx::slice(in.k_raw, {0, t, 0}, {W, t + 1, k_dim}));
+                        Array vr = mx::contiguous(mx::slice(in.v_raw, {0, t, 0}, {W, t + 1, v_dim}));
+                        Array wd = mx::contiguous(mx::slice(in.w_decay, {0, t, 0}, {W, t + 1, H}));
+                        Array wb = mx::contiguous(mx::slice(in.w_beta, {0, t, 0}, {W, t + 1, 3 * H}));
+                        Array gt = mx::contiguous(mx::slice(in.gate, {0, t, 0}, {W, t + 1, H * 64}));
+
+                        std::array<GdpLaneStatePtrs, 4> ptrs{};
+                        for (int b = 0; b < W; ++b) {
+                            ptrs[static_cast<size_t>(b)] = {
+                                &bat_cq[static_cast<size_t>(b)],
+                                &bat_ck[static_cast<size_t>(b)],
+                                &bat_cv[static_cast<size_t>(b)],
+                                &bat_s[static_cast<size_t>(b)],
+                            };
+                        }
+                        auto got = gdp_decode_batch_metal(
+                            qr, kr, vr, wd, wb, gt,
+                            std::span<const GdpLaneStatePtrs>(ptrs.data(), static_cast<size_t>(W)),
+                            in.q_conv_w, in.k_conv_w, in.v_conv_w,
+                            in.a_log, in.dt_bias, in.o_norm, cfg);
+
+                        std::vector<Array> ref_outs;
+                        ref_outs.reserve(static_cast<size_t>(W));
+                        for (int b = 0; b < W; ++b) {
+                            auto single = gdp_fused_metal(
+                                mx::slice(qr, {b, 0, 0}, {b + 1, 1, q_dim}),
+                                mx::slice(kr, {b, 0, 0}, {b + 1, 1, k_dim}),
+                                mx::slice(vr, {b, 0, 0}, {b + 1, 1, v_dim}),
+                                mx::slice(wd, {b, 0, 0}, {b + 1, 1, H}),
+                                mx::slice(wb, {b, 0, 0}, {b + 1, 1, 3 * H}),
+                                mx::slice(gt, {b, 0, 0}, {b + 1, 1, H * 64}),
+                                ref_cq[static_cast<size_t>(b)],
+                                ref_ck[static_cast<size_t>(b)],
+                                ref_cv[static_cast<size_t>(b)],
+                                ref_s[static_cast<size_t>(b)],
+                                in.q_conv_w, in.k_conv_w, in.v_conv_w,
+                                in.a_log, in.dt_bias, in.o_norm, cfg);
+                            ref_outs.push_back(std::move(single.out));
+                            ref_s[static_cast<size_t>(b)] = std::move(single.state_out);
+                            ref_cq[static_cast<size_t>(b)] = std::move(single.conv_q_out);
+                            ref_ck[static_cast<size_t>(b)] = std::move(single.conv_k_out);
+                            ref_cv[static_cast<size_t>(b)] = std::move(single.conv_v_out);
+
+                            bat_s[static_cast<size_t>(b)] = std::move(got.state_out[static_cast<size_t>(b)]);
+                            bat_cq[static_cast<size_t>(b)] = std::move(got.conv_q_out[static_cast<size_t>(b)]);
+                            bat_ck[static_cast<size_t>(b)] = std::move(got.conv_k_out[static_cast<size_t>(b)]);
+                            bat_cv[static_cast<size_t>(b)] = std::move(got.conv_v_out[static_cast<size_t>(b)]);
+
+                            const std::string tag = "gdp_batch_W" + std::to_string(W) +
+                                "_H" + std::to_string(H) + "_t" + std::to_string(t) +
+                                "_b" + std::to_string(b);
+                            require_exact_f32(bat_s[static_cast<size_t>(b)], ref_s[static_cast<size_t>(b)], tag + "_s");
+                            require_exact_bf16(bat_cq[static_cast<size_t>(b)], ref_cq[static_cast<size_t>(b)], tag + "_cq");
+                            require_exact_bf16(bat_ck[static_cast<size_t>(b)], ref_ck[static_cast<size_t>(b)], tag + "_ck");
+                            require_exact_bf16(bat_cv[static_cast<size_t>(b)], ref_cv[static_cast<size_t>(b)], tag + "_cv");
+                        }
+                        Array ref_out_cat = mx::concatenate(std::move(ref_outs), 0);
+                        require_exact_bf16(got.out, ref_out_cat,
+                                           "gdp_batch_W" + std::to_string(W) + "_H" + std::to_string(H) +
+                                               "_t" + std::to_string(t) + "_out");
+                    }
+
+                    // Verify each lane state is an independent standalone [1, H, 64, 128] buffer.
+                    const size_t expected_elems = static_cast<size_t>(H) * 64u * 128u;
+                    const size_t expected_bytes = expected_elems * sizeof(float);
+                    for (int b = 0; b < W; ++b) {
+                        mx::eval({bat_s[static_cast<size_t>(b)], bat_cq[static_cast<size_t>(b)],
+                                  bat_ck[static_cast<size_t>(b)], bat_cv[static_cast<size_t>(b)]});
+                        require(bat_s[static_cast<size_t>(b)].nbytes() == expected_bytes &&
+                                bat_s[static_cast<size_t>(b)].data_size() == expected_elems,
+                                "batch decode state_out must be a standalone lane buffer");
+                    }
+                    if (W == 4 && H == 24 && order == HouseholderAxisOrder::HeadMajor && !lb.has_value()) {
+                        ref_s.clear();
+                        ref_cq.clear();
+                        ref_ck.clear();
+                        ref_cv.clear();
+                        mx::synchronize();
+                        mx::clear_cache();
+                        const size_t mem_before = mx::get_active_memory();
+                        bat_s.erase(bat_s.begin() + 1, bat_s.end());
+                        bat_cq.erase(bat_cq.begin() + 1, bat_cq.end());
+                        bat_ck.erase(bat_ck.begin() + 1, bat_ck.end());
+                        bat_cv.erase(bat_cv.begin() + 1, bat_cv.end());
+                        mx::synchronize();
+                        mx::clear_cache();
+                        const size_t mem_after = mx::get_active_memory();
+                        require(mem_before > mem_after && (mem_before - mem_after) >= 3u * expected_bytes,
+                                "releasing 3 GDP batch decode lanes must free 3 standalone state buffers");
+                    }
+                }
+            }
+        }
+    }
+    std::puts("PASS [gdp_decode_batch_w2_to_w4_zero_ulp_and_standalone_state]: W in {2,3,4}, H in {4,24}, 8 steps 0-ULP + standalone memory");
+}
+
 }  // namespace
 
 int main() {
@@ -355,6 +498,7 @@ int main() {
     test_gdp_parity_matrix();
     test_reverse_gate_counter_proof();
     test_chunk_vs_single_step_associativity();
+    test_gdp_decode_batch_w2_to_w4_zero_ulp_and_standalone_state();
     std::puts("ALL native_nemochonk_gdp TESTS PASSED");
     return 0;
 }
