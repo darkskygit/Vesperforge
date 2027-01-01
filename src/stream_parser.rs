@@ -754,6 +754,48 @@ impl Inkling2Arguments {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mistral5Stage {
+    Name,
+    CallId,
+    Args,
+}
+
+#[derive(Clone, Debug)]
+struct Mistral5Call {
+    stage: Mistral5Stage,
+    utf8: Utf8Pending,
+    name: String,
+    explicit_call_id: Option<String>,
+    call_id: String,
+    item_index: u32,
+    args: String,
+    started: bool,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    broken: Option<String>,
+}
+
+impl Mistral5Call {
+    fn new() -> Self {
+        Self {
+            stage: Mistral5Stage::Name,
+            utf8: Utf8Pending::default(),
+            name: String::new(),
+            explicit_call_id: None,
+            call_id: String::new(),
+            item_index: u32::MAX,
+            args: String::new(),
+            started: false,
+            depth: 0,
+            quoted: false,
+            escaped: false,
+            broken: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StreamParser {
     cfg: ParserConfig,
@@ -767,6 +809,7 @@ pub struct StreamParser {
     reasoning_item: Option<u32>,
     message_item: Option<u32>,
     call: Option<CallState>,
+    mistral5_call: Option<Mistral5Call>,
     calls: Vec<ToolCallItem>,
     errors: Vec<String>,
     segs: Vec<(SegBuilder, Vec<u32>, Option<ToolCallItem>)>,
@@ -821,6 +864,7 @@ impl StreamParser {
             reasoning_item: None,
             message_item: None,
             call: None,
+            mistral5_call: None,
             calls: Vec::new(),
             errors: Vec::new(),
             segs: Vec::new(),
@@ -886,6 +930,9 @@ impl StreamParser {
         }
         if self.cfg.dialect.kind == DialectKind::Inkling2 {
             return self.inkling2_push(id, bytes);
+        }
+        if self.cfg.dialect.kind == DialectKind::Mistral5 {
+            return self.mistral5_push(id, bytes);
         }
         let ids = self.cfg.dialect.ids.clone();
         if id == ids.think_open && matches!(self.mode, Mode::Content | Mode::AfterCall)
@@ -1001,6 +1048,18 @@ impl StreamParser {
             }
         } else if self.cfg.dialect.kind == DialectKind::Inkling2 {
             self.inkling2_finish_frame();
+        } else if self.cfg.dialect.kind == DialectKind::Mistral5 {
+            self.flush_text();
+            if let Some(call) = self.mistral5_call.take() {
+                let reason = call
+                    .broken
+                    .map(|b| format!(" ({b})"))
+                    .unwrap_or_default();
+                self.errors.push(format!(
+                    "Mistral 5 tool call {} ended before balanced JSON arguments{reason}",
+                    if call.name.is_empty() { "<unnamed>" } else { call.name.as_str() }
+                ));
+            }
         } else {
             self.flush_text();
         }
@@ -1352,6 +1411,309 @@ impl StreamParser {
             self.mode = Mode::Done;
             Step::StopAfterFirstCall
         }
+    }
+
+    fn mistral5_push(&mut self, id: u32, bytes: &[u8]) -> Step {
+        let ids = self.cfg.dialect.ids.clone();
+        let m5 = *self.cfg.dialect.mistral5_ids();
+
+        if id == m5.eos || ids.stop.contains(&id) {
+            self.flush_text();
+            return Step::Continue;
+        }
+        if id == ids.think_open
+            && matches!(self.mode, Mode::Content | Mode::AfterCall)
+            && self.content.trim().is_empty()
+            && self.calls.is_empty()
+            && self.mistral5_call.is_none()
+        {
+            self.flush_text();
+            if self.content.trim().is_empty() {
+                self.content.clear();
+                self.held_space.clear();
+                self.loose.clear();
+                if self.reasoning.is_empty() {
+                    self.segs.clear();
+                }
+                self.mode = Mode::Reasoning;
+                self.open_seg(SegBuilder::Reasoning);
+                self.record(id);
+                return Step::Continue;
+            }
+        }
+        if id == ids.think_close && self.mode == Mode::Reasoning {
+            self.flush_text();
+            self.record(id);
+            self.mode = Mode::Content;
+            self.open_seg(SegBuilder::Content);
+            return Step::Continue;
+        }
+        if id == ids.tool_open
+            && self.cfg.tools_enabled
+            && matches!(self.mode, Mode::Reasoning | Mode::Content | Mode::AfterCall | Mode::Call)
+        {
+            if let Some(prev) = self.mistral5_call.take() {
+                self.errors.push(format!(
+                    "Mistral 5 tool call {} interrupted by another [TOOL_CALLS]",
+                    if prev.name.is_empty() { "<unnamed>" } else { prev.name.as_str() }
+                ));
+            }
+            self.flush_text();
+            self.held_space.clear();
+            self.open_seg(SegBuilder::ToolCall);
+            self.record(id);
+            self.mistral5_call = Some(Mistral5Call::new());
+            self.mode = Mode::Call;
+            return Step::Continue;
+        }
+        if self.mode == Mode::Call {
+            self.record(id);
+            if m5.tool_call_id == Some(id) {
+                if let Some(call) = self.mistral5_call.as_mut() {
+                    if call.stage == Mistral5Stage::Name {
+                        let tail = call.utf8.finish();
+                        call.name.push_str(&tail);
+                        call.explicit_call_id = Some(String::new());
+                        call.stage = Mistral5Stage::CallId;
+                    } else {
+                        call.broken.get_or_insert_with(|| "unexpected [CALL_ID]".into());
+                    }
+                }
+                return Step::Continue;
+            }
+            if id == m5.tool_args {
+                let mut added_event = None;
+                if let Some(call) = self.mistral5_call.as_mut() {
+                    match call.stage {
+                        Mistral5Stage::Name => {
+                            let tail = call.utf8.finish();
+                            call.name.push_str(&tail);
+                        }
+                        Mistral5Stage::CallId => {
+                            let tail = call.utf8.finish();
+                            if let Some(cid) = call.explicit_call_id.as_mut() {
+                                cid.push_str(&tail);
+                            }
+                        }
+                        Mistral5Stage::Args => {
+                            call.broken.get_or_insert_with(|| "unexpected [ARGS]".into());
+                            return Step::Continue;
+                        }
+                    }
+                    let name = call.name.trim().to_owned();
+                    let known = self.cfg.tools.is_empty()
+                        || self.cfg.tools.iter().any(|tool| tool.name == name);
+                    if name.is_empty() || !known {
+                        call.broken.get_or_insert_with(|| format!("unknown tool `{name}`"));
+                    } else {
+                        let call_id = call
+                            .explicit_call_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("{}_{}", self.cfg.call_id_prefix, self.calls.len()));
+                        let item_index = self.next_item;
+                        self.next_item += 1;
+                        call.name = name.clone();
+                        call.call_id = call_id.clone();
+                        call.item_index = item_index;
+                        call.stage = Mistral5Stage::Args;
+                        added_event = Some(SemanticEvent::ToolCallAdded {
+                            item_index,
+                            call_id,
+                            name,
+                        });
+                    }
+                }
+                if let Some(event) = added_event {
+                    self.events.push(event);
+                }
+                return Step::Continue;
+            }
+            if ids.is_control(id) {
+                if let Some(call) = self.mistral5_call.as_mut() {
+                    call.broken
+                        .get_or_insert_with(|| format!("unexpected control token {id} inside tool call"));
+                }
+                return Step::Continue;
+            }
+            return self.mistral5_call_bytes(bytes);
+        }
+
+        let control = ids.is_control(id);
+        if self.mode == Mode::AfterCall {
+            let text = if control { String::new() } else { self.text_utf8.push(bytes) };
+            if text.chars().all(char::is_whitespace) {
+                self.loose.push(id);
+                self.held_space.push_str(&text);
+                return Step::Continue;
+            }
+            self.mode = Mode::Content;
+            self.open_seg(SegBuilder::Content);
+            self.record(id);
+            self.emit_visible(&text);
+            return Step::Continue;
+        }
+        self.record(id);
+        if control {
+            return Step::Continue;
+        }
+        let text = self.text_utf8.push(bytes);
+        match self.mode {
+            Mode::Reasoning => self.emit_reasoning(&text),
+            Mode::Content => self.emit_visible(&text),
+            _ => {}
+        }
+        Step::Continue
+    }
+
+    fn mistral5_call_bytes(&mut self, bytes: &[u8]) -> Step {
+        let mut delta_event = None;
+        let mut finished_call = None;
+        let mut trailing_text = String::new();
+        let mut trailing_utf8 = Utf8Pending::default();
+
+        if let Some(call) = self.mistral5_call.as_mut() {
+            if call.broken.is_some() {
+                return Step::Continue;
+            }
+            let text = call.utf8.push(bytes);
+            if text.is_empty() {
+                return Step::Continue;
+            }
+            match call.stage {
+                Mistral5Stage::Name => call.name.push_str(&text),
+                Mistral5Stage::CallId => {
+                    if let Some(cid) = call.explicit_call_id.as_mut() {
+                        cid.push_str(&text);
+                    }
+                }
+                Mistral5Stage::Args => {
+                    let mut consumed = 0usize;
+                    let mut start_in_text = None;
+                    let mut completed = false;
+                    for (idx, ch) in text.char_indices() {
+                        let next_idx = idx + ch.len_utf8();
+                        if !call.started {
+                            if ch.is_whitespace() {
+                                continue;
+                            }
+                            if ch != '{' {
+                                call.broken
+                                    .get_or_insert_with(|| "tool arguments must start with '{'".into());
+                                break;
+                            }
+                            call.started = true;
+                            call.depth = 1;
+                            start_in_text = Some(idx);
+                            consumed = next_idx;
+                            continue;
+                        }
+                        if start_in_text.is_none() {
+                            start_in_text = Some(idx);
+                        }
+                        consumed = next_idx;
+                        if call.quoted {
+                            if call.escaped {
+                                call.escaped = false;
+                            } else if ch == '\\' {
+                                call.escaped = true;
+                            } else if ch == '"' {
+                                call.quoted = false;
+                            }
+                        } else {
+                            match ch {
+                                '"' => call.quoted = true,
+                                '{' => call.depth += 1,
+                                '}' => {
+                                    call.depth -= 1;
+                                    if call.depth == 0 {
+                                        completed = true;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if call.broken.is_none()
+                        && let Some(start) = start_in_text
+                        && consumed > start
+                    {
+                        let slice = &text[start..consumed];
+                        call.args.push_str(slice);
+                        delta_event = Some(SemanticEvent::ToolCallArgsDelta {
+                            item_index: call.item_index,
+                            call_id: call.call_id.clone(),
+                            delta: slice.to_owned(),
+                        });
+                    }
+                    if completed && call.broken.is_none() {
+                        if consumed < text.len() {
+                            trailing_text.push_str(&text[consumed..]);
+                        }
+                        trailing_utf8 = std::mem::take(&mut call.utf8);
+                        finished_call = Some((
+                            call.item_index,
+                            call.call_id.clone(),
+                            call.name.clone(),
+                            call.args.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(event) = delta_event {
+            self.events.push(event);
+        }
+        if let Some((item_index, call_id, name, arguments_json)) = finished_call {
+            self.mistral5_call = None;
+            let valid = match serde_json::from_str::<Value>(&arguments_json) {
+                Ok(Value::Object(_)) => {
+                    self.events.push(SemanticEvent::ToolCallDone {
+                        item_index,
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        arguments_json: arguments_json.clone(),
+                    });
+                    let item = ToolCallItem {
+                        call_id,
+                        name,
+                        arguments_json,
+                    };
+                    if let Some((_, _, slot)) = self.segs.last_mut() {
+                        *slot = Some(item.clone());
+                    }
+                    self.calls.push(item);
+                    true
+                }
+                _ => {
+                    self.errors.push(format!(
+                        "Mistral 5 tool call {name} produced invalid JSON arguments"
+                    ));
+                    false
+                }
+            };
+            if valid && !self.cfg.parallel_tool_calls {
+                self.mode = Mode::Done;
+                return Step::StopAfterFirstCall;
+            }
+            self.mode = Mode::AfterCall;
+            self.text_utf8 = trailing_utf8;
+            if !trailing_text.is_empty() {
+                if trailing_text.chars().all(char::is_whitespace) {
+                    self.held_space.push_str(&trailing_text);
+                } else {
+                    self.mode = Mode::Content;
+                    self.open_seg(SegBuilder::Content);
+                    self.emit_visible(&trailing_text);
+                }
+            }
+            return Step::Continue;
+        }
+        Step::Continue
     }
 
     // -- segments ------------------------------------------------------------------------

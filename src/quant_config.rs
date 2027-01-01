@@ -252,18 +252,24 @@ impl OqhConfig {
     }
 }
 
-/// `<mlp>.switch_mlp.gate_proj`, `up_proj` or `down_proj`, or DeepSeek
-/// `<ffn>.experts.w1`, `w3` or `w2` (gate, up and down).
+/// `<mlp>.switch_mlp.gate_proj`, `up_proj` or `down_proj`, DeepSeek
+/// `<ffn>.experts.w1`, `w3` or `w2`, or Megatron `<layer>.experts.w1`, `w2`.
+pub fn is_routed_expert_bank_prefix(prefix: &str) -> bool {
+    is_routed_bank_projection(prefix)
+}
+
 fn is_routed_bank_projection(prefix: &str) -> bool {
     let bank = |bank: &str, projections: &[&str]| {
         projections.iter().any(|projection| {
             prefix
                 .strip_suffix(projection)
                 .and_then(|head| head.strip_suffix(bank))
-                .is_some_and(|head| !head.is_empty())
+                .is_some_and(|head| !head.is_empty() && !head.starts_with('.') && !head.ends_with('.'))
         })
     };
-    bank(".switch_mlp.", &["gate_proj", "up_proj", "down_proj"]) || bank(".ffn.experts.", &["w1", "w3", "w2"])
+    bank(".switch_mlp.", &["gate_proj", "up_proj", "down_proj"])
+        || bank(".ffn.experts.", &["w1", "w3", "w2"])
+        || bank(".experts.", &["w1", "w2"])
 }
 
 /// Quantization settings of one checkpoint.

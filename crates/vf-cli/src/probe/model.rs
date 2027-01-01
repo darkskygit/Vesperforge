@@ -154,6 +154,7 @@ fn family(kind: ModelKind) -> &'static str {
         ModelKind::Inkling2 => "inkling2",
         ModelKind::Ernie55 => "ernie55",
         ModelKind::Moss => "moss",
+        ModelKind::NemoChonk => "nemochonk",
     }
 }
 

@@ -816,6 +816,7 @@ fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchR
         ModelKind::Inkling2 => return Err(TextError::other("Inkling 2 uses DSpark copy steps".into())),
         ModelKind::Ernie55 => return Err(TextError::other("ERNIE 5.5 uses DSpark copy steps".into())),
         ModelKind::Moss => return Err(TextError::other("MOSS has no text sessions".into())),
+        ModelKind::NemoChonk => return Err(TextError::other("NemoChonk MTP is not wired yet".into())),
     };
     let positions = lanes.iter().map(|lane| match route {
         MtpBatchRoute::Glm { .. } | MtpBatchRoute::Bailing => {
@@ -1877,6 +1878,7 @@ impl TextModel {
                 (1, rows, 1024)
             }
             ModelKind::Moss => unreachable!("MOSS has no text sessions"),
+            ModelKind::NemoChonk => (1, 4096, 1024),
         };
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
         let mut layout = if order == CohortOrder::Fair {
@@ -10097,6 +10099,7 @@ fn projected_kv_growth(
             );
             (11 + mtp) * (rows * 512 * 2 + pools * 128 * 2)
         }
+        ModelKind::NemoChonk => rows * 5280,
         _ => 0,
     }
 }

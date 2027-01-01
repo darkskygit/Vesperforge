@@ -72,6 +72,8 @@ pub enum DialectKind {
     Inkling2,
     /// ERNIE 5.5 typed role, reasoning and tool records.
     Ernie55,
+    /// Mistral 5 V15 wire format with Tekken v15 control tokens.
+    Mistral5,
 }
 
 impl DialectKind {
@@ -87,6 +89,7 @@ impl DialectKind {
             "bailing_moe_v3_vl" | "bailing_hybrid" | "bailing_moe_v3" => Some(Self::Bailing),
             "inkling2_loop" | "inkling2_loop_text" => Some(Self::Inkling2),
             "ernie5_5_moe" => Some(Self::Ernie55),
+            "nemochonk" | "mistral5" => Some(Self::Mistral5),
             _ => None,
         }
     }
@@ -160,6 +163,28 @@ pub struct ControlIds {
     pub vision: Option<VisionControlIds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deepseek41: Option<DeepSeek41ControlIds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mistral5: Option<Mistral5ControlIds>,
+}
+
+/// Dedicated Tekken v15 control token IDs for the Mistral 5 dialect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mistral5ControlIds {
+    pub bos: u32,
+    pub eos: u32,
+    pub inst_open: u32,
+    pub inst_close: u32,
+    pub tools_open: u32,
+    pub tools_close: u32,
+    pub tool_results_open: u32,
+    pub tool_results_close: u32,
+    pub tool_args: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<u32>,
+    pub system_open: u32,
+    pub system_close: u32,
+    pub model_settings_open: u32,
+    pub model_settings_close: u32,
 }
 
 /// DeepSeek-V4.1 grounding markers. The assistant may generate them, so only assistant text
@@ -295,6 +320,12 @@ impl ControlIds {
                 lookup("<tool_call>").unwrap_or(u32::MAX),
                 lookup("</tool_call>").unwrap_or(u32::MAX),
             ),
+            DialectKind::Mistral5 => (
+                need("[THINK]")?,
+                need("[/THINK]")?,
+                need("[TOOL_CALLS]")?,
+                u32::MAX,
+            ),
             _ => (
                 need("<think>")?,
                 need("</think>")?,
@@ -328,6 +359,7 @@ impl ControlIds {
             inkling2: None,
             vision: None,
             deepseek41: None,
+            mistral5: None,
         };
         match kind {
             DialectKind::Qwen4 | DialectKind::Qwen38 => {
@@ -430,6 +462,31 @@ impl ControlIds {
                     ids.stop.push(eos);
                 }
             }
+            DialectKind::Mistral5 => {
+                let bos = need("<s>")?;
+                let eos = need("</s>")?;
+                ids.mistral5 = Some(Mistral5ControlIds {
+                    bos,
+                    eos,
+                    inst_open: need("[INST]")?,
+                    inst_close: need("[/INST]")?,
+                    tools_open: need("[AVAILABLE_TOOLS]")?,
+                    tools_close: need("[/AVAILABLE_TOOLS]")?,
+                    tool_results_open: need("[TOOL_RESULTS]")?,
+                    tool_results_close: need("[/TOOL_RESULTS]")?,
+                    tool_args: need("[ARGS]")?,
+                    tool_call_id: lookup("[CALL_ID]"),
+                    system_open: need("[SYSTEM_PROMPT]")?,
+                    system_close: need("[/SYSTEM_PROMPT]")?,
+                    model_settings_open: need("[MODEL_SETTINGS]")?,
+                    model_settings_close: need("[/MODEL_SETTINGS]")?,
+                });
+                ids.turn_end = Some(eos);
+                ids.prompt_prefix = vec![bos];
+                if !ids.stop.contains(&eos) {
+                    ids.stop.push(eos);
+                }
+            }
         }
         if ids.stop.is_empty() {
             return Err(error("a dialect needs at least one stop token"));
@@ -453,6 +510,25 @@ impl ControlIds {
             || self.inkling2.as_ref().is_some_and(|extra| {
                 [extra.text, extra.tool_text, extra.tool_error, extra.xml, extra.eos].contains(&id)
                     || self.prompt_prefix.contains(&id)
+            })
+            || self.mistral5.as_ref().is_some_and(|m5| {
+                [
+                    m5.bos,
+                    m5.eos,
+                    m5.inst_open,
+                    m5.inst_close,
+                    m5.tools_open,
+                    m5.tools_close,
+                    m5.tool_results_open,
+                    m5.tool_results_close,
+                    m5.tool_args,
+                    m5.system_open,
+                    m5.system_close,
+                    m5.model_settings_open,
+                    m5.model_settings_close,
+                ]
+                .contains(&id)
+                    || m5.tool_call_id == Some(id)
             })
     }
 }
@@ -843,6 +919,11 @@ impl Dialect {
                     return Err(error("Inkling 2 dialect needs BOS, role, and content control tokens"));
                 }
             }
+            DialectKind::Mistral5 => {
+                if ids.mistral5.is_none() || ids.prompt_prefix.is_empty() || ids.stop.is_empty() {
+                    return Err(error("Mistral 5 dialect needs Tekken v15 control tokens"));
+                }
+            }
         }
         Ok(Self { kind, ids })
     }
@@ -889,7 +970,11 @@ impl Dialect {
             (_, true) | (HistoryReasoning::Preserve, _) => ThinkingRetention::Keep,
             (HistoryReasoning::ClearBeforeLastUser, false) => match self.kind {
                 DialectKind::Glm53 | DialectKind::Bailing | DialectKind::Ernie55 => ThinkingRetention::EmptyPair,
-                DialectKind::Qwen4 | DialectKind::Qwen38 | DialectKind::DeepSeek41 | DialectKind::Inkling2 => ThinkingRetention::Drop,
+                DialectKind::Qwen4
+                | DialectKind::Qwen38
+                | DialectKind::DeepSeek41
+                | DialectKind::Inkling2
+                | DialectKind::Mistral5 => ThinkingRetention::Drop,
             },
         }
     }
@@ -970,6 +1055,7 @@ impl Dialect {
                 out.text("\n");
             }
             DialectKind::Ernie55 => unreachable!("ERNIE 5.5 takes typed chat messages"),
+            DialectKind::Mistral5 => unreachable!("Mistral 5 renders tools before the first user turn"),
             DialectKind::Inkling2 => {
                 self.role(out, "system");
                 out.text("tool_declare");
@@ -988,6 +1074,10 @@ impl Dialect {
 
     pub(crate) fn inkling2_ids(&self) -> &Inkling2ControlIds {
         self.ids.inkling2.as_ref().expect("Inkling 2 control tokens")
+    }
+
+    pub(crate) fn mistral5_ids(&self) -> &Mistral5ControlIds {
+        self.ids.mistral5.as_ref().expect("Mistral 5 control tokens")
     }
 
     fn ctrl_or_text(out: &mut Pieces<'_>, id: Option<u32>, fallback: &str) {
@@ -1065,6 +1155,15 @@ impl Dialect {
             out.ctrl(self.ids.tool_close);
             return Ok(());
         }
+        if self.kind == DialectKind::Mistral5 {
+            let m5 = self.mistral5_ids();
+            let args = canonical_arguments(&call.arguments_json)?;
+            out.ctrl(self.ids.tool_open);
+            out.text(&call.name);
+            out.ctrl(m5.tool_args);
+            out.text(&args);
+            return Ok(());
+        }
         if self.kind == DialectKind::DeepSeek41 {
             self.ds41_template(out, "<｜DSML｜ calls>\n");
             self.dsml_invoke(out, call)?;
@@ -1127,7 +1226,11 @@ impl Dialect {
                     out.ctrl(self.ids.arg_value_close.expect("GLM ids"));
                 }
             }
-            DialectKind::DeepSeek41 | DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55 => unreachable!(),
+            DialectKind::DeepSeek41
+            | DialectKind::Bailing
+            | DialectKind::Inkling2
+            | DialectKind::Ernie55
+            | DialectKind::Mistral5 => unreachable!(),
         }
         out.ctrl(self.ids.tool_close);
         Ok(())
@@ -1178,6 +1281,7 @@ impl Dialect {
                 out.ctrl(id.expect("Inkling 2 role token"));
             }
             DialectKind::Ernie55 => unreachable!("ERNIE 5.5 takes typed chat messages"),
+            DialectKind::Mistral5 => unreachable!("Mistral 5 renders explicit turn control tags"),
             DialectKind::Bailing => {
                 let tag = match role {
                     "system" => "<role>SYSTEM</role>",
@@ -1247,6 +1351,9 @@ impl Dialect {
         }
         if self.kind == DialectKind::Inkling2 {
             return self.assemble_inkling2(history, options, reasoning_effort, codec);
+        }
+        if self.kind == DialectKind::Mistral5 {
+            return self.assemble_mistral5(history, options, reasoning_effort, None, codec);
         }
         let mut out = Pieces::new(codec);
         let mut plan = PromptPlan::default();
@@ -1591,6 +1698,252 @@ impl Dialect {
         }).map_err(error)
     }
 
+    /// Render a prompt with explicit reasoning effort and optional structured output JSON schema.
+    pub fn assemble_with_model_settings(
+        &self,
+        history: &[HistoryItem],
+        options: &RenderOptions,
+        reasoning_effort: Option<&str>,
+        json_schema: Option<&Value>,
+        codec: &dyn Codec,
+    ) -> Result<PromptPlan, DialectError> {
+        if self.kind == DialectKind::Mistral5 {
+            return self.assemble_mistral5(history, options, reasoning_effort, json_schema, codec);
+        }
+        self.assemble_with_effort(history, options, reasoning_effort, codec)
+    }
+
+    fn assemble_mistral5(
+        &self,
+        history: &[HistoryItem],
+        options: &RenderOptions,
+        reasoning_effort: Option<&str>,
+        json_schema: Option<&Value>,
+        codec: &dyn Codec,
+    ) -> Result<PromptPlan, DialectError> {
+        let m5 = *self.mistral5_ids();
+        let effort = match (options.thinking, reasoning_effort.map(str::trim)) {
+            (false, None | Some("none" | "off")) => None,
+            (false, Some(other)) => {
+                return Err(error(format!("invalid reasoning_effort: {other}")));
+            }
+            (true, None) => Some("high"),
+            (true, Some("none" | "off")) => None,
+            (true, Some("low" | "high" | "max")) => reasoning_effort.map(str::trim),
+            (true, Some(other)) => {
+                return Err(error(format!("invalid reasoning_effort: {other}")));
+            }
+        };
+
+        let mut out = Pieces::new(codec);
+        let mut plan = PromptPlan::default();
+        out.ctrl(m5.bos);
+
+        let last_user = history
+            .iter()
+            .rposition(|item| matches!(item, HistoryItem::User(_) | HistoryItem::UserParts(_)));
+        let mut first_user_emitted = false;
+        let mut pending_calls: Vec<String> = Vec::new();
+        let mut i = 0;
+
+        while i < history.len() {
+            match &history[i] {
+                HistoryItem::System(text) => {
+                    out.ctrl(m5.system_open);
+                    out.text(text);
+                    out.ctrl(m5.system_close);
+                }
+                HistoryItem::User(text) => {
+                    if !first_user_emitted {
+                        self.mistral5_first_user_prefix(&mut out, options, effort, json_schema);
+                        first_user_emitted = true;
+                    }
+                    out.ctrl(m5.inst_open);
+                    out.text(text);
+                    out.ctrl(m5.inst_close);
+                }
+                HistoryItem::UserParts(parts) => {
+                    if !first_user_emitted {
+                        self.mistral5_first_user_prefix(&mut out, options, effort, json_schema);
+                        first_user_emitted = true;
+                    }
+                    out.ctrl(m5.inst_open);
+                    for part in parts {
+                        match part {
+                            ContentPart::Text(text) => out.text(text),
+                            ContentPart::Image { .. } | ContentPart::Video { .. } => {
+                                return Err(error(
+                                    "Multimodal inputs are not supported in Mistral 5 text prompts",
+                                ));
+                            }
+                        }
+                    }
+                    out.ctrl(m5.inst_close);
+                }
+                HistoryItem::Assistant(turn) => {
+                    let after_last_user = last_user.is_none_or(|user| i > user);
+                    let retention = self.retention(options.history_reasoning, after_last_user);
+                    plan.retention.push(retention);
+                    if self.mistral5_assistant(&mut out, turn, retention)? {
+                        plan.replayed_turns += 1;
+                    } else {
+                        plan.rendered_turns += 1;
+                    }
+                    pending_calls = turn.tool_calls.iter().map(|call| call.call_id.clone()).collect();
+                }
+                HistoryItem::ToolResult { .. }
+                | HistoryItem::ToolResultParts { .. }
+                | HistoryItem::ToolError { .. } => {
+                    let start = i;
+                    while i + 1 < history.len()
+                        && matches!(
+                            history[i + 1],
+                            HistoryItem::ToolResult { .. }
+                                | HistoryItem::ToolResultParts { .. }
+                                | HistoryItem::ToolError { .. }
+                        )
+                    {
+                        i += 1;
+                    }
+                    let mut results: Vec<(&str, &str)> = Vec::new();
+                    for item in &history[start..=i] {
+                        match item {
+                            HistoryItem::ToolResult { call_id, output }
+                            | HistoryItem::ToolError { call_id, output } => {
+                                results.push((call_id.as_str(), output.as_str()));
+                            }
+                            HistoryItem::ToolResultParts { .. } => {
+                                return Err(error(
+                                    "Multimodal tool responses are not supported on Mistral 5",
+                                ));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    for (call_id, _) in &results {
+                        if !pending_calls.is_empty() && !pending_calls.iter().any(|id| id == call_id) {
+                            return Err(error(format!(
+                                "tool result {call_id} answers no preceding call"
+                            )));
+                        }
+                    }
+                    if !pending_calls.is_empty() {
+                        results.sort_by_key(|(call_id, _)| {
+                            pending_calls.iter().position(|id| id == call_id)
+                        });
+                    }
+                    for (_, output) in results {
+                        out.ctrl(m5.tool_results_open);
+                        out.text(output);
+                        out.ctrl(m5.tool_results_close);
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        plan.turn_start = out.len();
+        plan.starts_in_reasoning = false;
+        plan.replayed_tokens = out.replayed;
+        plan.ids = out.ids;
+        Ok(plan)
+    }
+
+    fn mistral5_first_user_prefix(
+        &self,
+        out: &mut Pieces<'_>,
+        options: &RenderOptions,
+        effort: Option<&str>,
+        json_schema: Option<&Value>,
+    ) {
+        let m5 = *self.mistral5_ids();
+        if !options.tools.is_empty() {
+            let specs: Vec<Value> = options
+                .tools
+                .iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": tool.canonical,
+                    })
+                })
+                .collect();
+            out.ctrl(m5.tools_open);
+            out.text(&template_json(&Value::Array(specs)));
+            out.ctrl(m5.tools_close);
+        }
+        let mut settings = Map::new();
+        if let Some(schema) = json_schema {
+            settings.insert("json_schema".into(), schema.clone());
+        }
+        if let Some(effort) = effort {
+            settings.insert("reasoning_effort".into(), Value::String(effort.into()));
+        }
+        if !settings.is_empty() {
+            out.ctrl(m5.model_settings_open);
+            out.text(&template_json(&Value::Object(settings)));
+            out.ctrl(m5.model_settings_close);
+        }
+    }
+
+    fn mistral5_assistant(
+        &self,
+        out: &mut Pieces<'_>,
+        turn: &AssistantTurn,
+        retention: ThinkingRetention,
+    ) -> Result<bool, DialectError> {
+        let m5 = *self.mistral5_ids();
+        let reasoning_seg = turn.replay.iter().find(|seg| seg.kind == ReplaySegKind::Reasoning);
+        let reasoning_text = turn.reasoning.as_deref().unwrap_or("");
+        let has_reasoning = turn
+            .reasoning
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+            || reasoning_seg.is_some();
+
+        if retention == ThinkingRetention::Keep && has_reasoning {
+            match reasoning_seg {
+                Some(seg) if seg.item_hash == reasoning_item_hash(reasoning_text) => {
+                    out.replay(&seg.token_ids);
+                }
+                _ => {
+                    out.ctrl(self.ids.think_open);
+                    out.text(reasoning_text);
+                    out.ctrl(self.ids.think_close);
+                }
+            }
+        }
+
+        if self.replay_matches(turn) {
+            let mut ended = false;
+            for seg in &turn.replay {
+                match &seg.kind {
+                    ReplaySegKind::Reasoning => {}
+                    ReplaySegKind::Content | ReplaySegKind::ToolCall { .. } => {
+                        out.replay(&seg.token_ids);
+                    }
+                    ReplaySegKind::End => {
+                        out.replay(&seg.token_ids);
+                        ended = true;
+                    }
+                }
+            }
+            if !ended {
+                out.ctrl(m5.eos);
+            }
+            return Ok(true);
+        }
+
+        if !turn.content.is_empty() {
+            out.text(&turn.content);
+        }
+        for call in &turn.tool_calls {
+            self.tool_call(out, call)?;
+        }
+        out.ctrl(m5.eos);
+        Ok(false)
+    }
+
     fn assemble_inkling2(
         &self,
         history: &[HistoryItem],
@@ -1916,6 +2269,7 @@ impl Dialect {
             }
             DialectKind::Inkling2 => unreachable!("Inkling 2 renders tool results in message order"),
             DialectKind::Ernie55 => unreachable!("ERNIE 5.5 takes typed chat messages"),
+            DialectKind::Mistral5 => unreachable!("Mistral 5 renders tool results directly"),
         }
     }
 

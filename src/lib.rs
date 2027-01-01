@@ -29,6 +29,7 @@ pub mod load_policy;
 mod mapped_safetensors;
 pub mod moss;
 pub mod moss_lora;
+pub mod nemochonk_loader;
 mod oqh;
 mod ple;
 pub mod paths;

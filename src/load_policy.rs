@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::{
     deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, EngramFormat},
+    nemochonk_loader::NemoChonkParams,
     precision::PrecisionMode,
     text::{TextError, TextModel},
 };
@@ -179,6 +180,9 @@ pub struct Checkpoint {
     pub bailing: bool,
     pub inkling2: bool,
     pub ernie55: bool,
+    pub nemochonk: bool,
+    pub nemochonk_flash_422b: bool,
+    pub max_position_embeddings: Option<usize>,
 }
 
 impl Checkpoint {
@@ -191,7 +195,39 @@ impl Checkpoint {
         let read = |name: &str| -> Option<Value> {
             serde_json::from_reader(BufReader::new(File::open(path.join(name)).ok()?)).ok()
         };
+        if let Some(params) = read("params.json")
+            && NemoChonkParams::recognizes(&params)
+        {
+            let flash_422b =
+                params["dim"].as_u64() == Some(5632) && params["n_layers"].as_u64() == Some(92);
+            let max_pos = params["max_position_embeddings"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(1_048_576);
+            return Self {
+                nemochonk: true,
+                nemochonk_flash_422b: flash_422b,
+                max_position_embeddings: Some(max_pos),
+                ..Self::default()
+            };
+        }
         let config = read("config.json").unwrap_or_default();
+        if config["model_type"].as_str() == Some("nemochonk") {
+            let dim = config["dim"].as_u64().or_else(|| config["hidden_size"].as_u64());
+            let layers = config["n_layers"]
+                .as_u64()
+                .or_else(|| config["num_hidden_layers"].as_u64());
+            let max_pos = config["max_position_embeddings"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(1_048_576);
+            return Self {
+                nemochonk: true,
+                nemochonk_flash_422b: dim == Some(5632) && layers == Some(92),
+                max_position_embeddings: Some(max_pos),
+                ..Self::default()
+            };
+        }
         if crate::ernie55_loader::Ernie55Config::recognizes(&config) {
             return Self { ernie55: true, ..Self::default() };
         }
@@ -217,6 +253,7 @@ impl Checkpoint {
             glm, flash_next: model_type == Some("qwen4_exp"), qwen4_moe: model_type == Some("qwen4_moe"),
             glm_nextn, deepseek41, deepseek41_trellis: deepseek41 && deepseek41_declares_trellis(&config), bailing,
             inkling2: false, ernie55: false,
+            nemochonk: false, nemochonk_flash_422b: false, max_position_embeddings: None,
         }
     }
 
@@ -249,6 +286,9 @@ impl Checkpoint {
             bailing: false,
             inkling2: false,
             ernie55: false,
+            nemochonk: false,
+            nemochonk_flash_422b: false,
+            max_position_embeddings: None,
         }
     }
 }
@@ -438,6 +478,16 @@ pub fn resolve_for_host(
     host_total_bytes: u64,
 ) -> ResolvedLoadPolicy {
     let text_cache_limit = text_cache_limit_for_host(host_total_bytes);
+    if checkpoint.nemochonk {
+        return ResolvedLoadPolicy {
+            auto_mtp: false,
+            flash_mtp: false,
+            glm_mtp: false,
+            load: ModelLoad::Plain,
+            wired_candidates_gib: None,
+            cache_limit_bytes: Some(text_cache_limit),
+        };
+    }
     if checkpoint.ernie55 {
         let mtp = !input.no_mtp && (input.mtp || (!env.mtp_disabled() && !input.comparison));
         return ResolvedLoadPolicy {
@@ -1079,6 +1129,98 @@ type MemoryLease = crate::governor::WiredLease<'static>;
 pub(crate) fn wired_lease(bytes: u64, family: &str) -> Result<MemoryLease, TextError> {
     crate::governor::WiredLimitArbiter::global().wired_lease(bytes)
         .map_err(|error| TextError::wired_admission(format!("{family}: {error}")))
+}
+
+/// Extra Metal scratch allowance reserved alongside NemoChonk weights and KV caches.
+pub const NEMOCHONK_RUNTIME_SCRATCH_BYTES: u64 = 512 << 20;
+
+/// Per-lane NemoChonk recurrent state and dynamic DSA cache growth bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NemoChonkLaneMemory {
+    pub recurrent_state_bytes: u64,
+    pub kv_bytes_per_token: u64,
+}
+
+impl NemoChonkLaneMemory {
+    /// Total per-lane dynamic KV plus fixed recurrent state bytes for `context_tokens`.
+    pub fn lane_bytes(self, context_tokens: usize) -> u64 {
+        self.recurrent_state_bytes.saturating_add(
+            self.kv_bytes_per_token
+                .saturating_mul(context_tokens as u64),
+        )
+    }
+
+    /// Total dynamic KV plus fixed recurrent state bytes across `streams` lanes.
+    pub fn batch_bytes(self, context_tokens: usize, streams: usize) -> u64 {
+        self.lane_bytes(context_tokens)
+            .saturating_mul(streams as u64)
+    }
+}
+
+/// Wired memory admission result for one NemoChonk checkpoint geometry and host snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NemoChonkAdmission {
+    pub wired_limit_bytes: u64,
+    pub floor_bytes: u64,
+    pub weight_bytes: u64,
+    pub recurrent_state_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub scratch_bytes: u64,
+}
+
+/// Compute exact NemoChonk recurrent state and DSA KV growth bytes from `params`.
+pub fn nemochonk_lane_memory(params: &NemoChonkParams) -> NemoChonkLaneMemory {
+    NemoChonkLaneMemory {
+        recurrent_state_bytes: params.recurrent_state_bytes_per_lane(),
+        kv_bytes_per_token: params.kv_bytes_per_token(),
+    }
+}
+
+/// Plan a wired Metal memory budget for a NemoChonk checkpoint against one host headroom snapshot.
+pub fn plan_nemochonk_wired(
+    params: &NemoChonkParams,
+    weight_bytes: u64,
+    context_tokens: usize,
+    streams: usize,
+    limits: [u64; 4],
+) -> Result<NemoChonkAdmission, TextError> {
+    if streams == 0 {
+        return Err(TextError::other("NemoChonk admission requires at least one stream".into()));
+    }
+    params
+        .validate()
+        .map_err(|err| TextError::other(err.to_string()))?;
+    if context_tokens > params.max_position_embeddings {
+        return Err(TextError::context_limit(format!(
+            "requested context {context_tokens} exceeds NemoChonk limit {}",
+            params.max_position_embeddings
+        )));
+    }
+    let lane = nemochonk_lane_memory(params);
+    let streams_u64 = streams as u64;
+    let recurrent_state_bytes = lane.recurrent_state_bytes.saturating_mul(streams_u64);
+    let kv_cache_bytes = lane
+        .kv_bytes_per_token
+        .saturating_mul(context_tokens as u64)
+        .saturating_mul(streams_u64);
+    let scratch_bytes = NEMOCHONK_RUNTIME_SCRATCH_BYTES;
+    let floor_bytes = weight_bytes
+        .saturating_add(recurrent_state_bytes)
+        .saturating_add(kv_cache_bytes)
+        .saturating_add(scratch_bytes);
+    let wired_limit_bytes = wired_limit_for_floor(floor_bytes, limits).ok_or_else(|| {
+        TextError::wired_admission(format!(
+            "NemoChonk checkpoint needs {floor_bytes} bytes ({weight_bytes} weight + {kv_cache_bytes} KV + {recurrent_state_bytes} recurrent + {scratch_bytes} scratch), exceeding available unified memory"
+        ))
+    })?;
+    Ok(NemoChonkAdmission {
+        wired_limit_bytes,
+        floor_bytes,
+        weight_bytes,
+        recurrent_state_bytes,
+        kv_cache_bytes,
+        scratch_bytes,
+    })
 }
 
 /// Apply the host-admitted DeepSeek wired pool before loading weights.
@@ -3088,10 +3230,10 @@ mod tests {
         }
     }
 
-    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: true, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };
-    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };
-    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, qwen4_moe: false, glm_nextn: false, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };
-    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };
+    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: true, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false, nemochonk: false, nemochonk_flash_422b: false, max_position_embeddings: None };
+    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false, nemochonk: false, nemochonk_flash_422b: false, max_position_embeddings: None };
+    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, qwen4_moe: false, glm_nextn: false, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false, nemochonk: false, nemochonk_flash_422b: false, max_position_embeddings: None };
+    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false, nemochonk: false, nemochonk_flash_422b: false, max_position_embeddings: None };
 
     fn input(entry: Entry) -> LoadPolicyInput {
         LoadPolicyInput {

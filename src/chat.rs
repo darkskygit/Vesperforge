@@ -31,6 +31,7 @@ const QWEN4_PATTERN: &str = concat!(
 pub enum ChatTokenizer {
     Hf(Tokenizer),
     Tiktoken(Qwen4Tiktoken),
+    Tekken(TekkenTokenizer),
 }
 
 pub enum EncodedIds {
@@ -121,6 +122,9 @@ impl ChatTokenizer {
             Self::Tiktoken(tokenizer) => {
                 EncodedIds::Tiktoken(tokenizer.encode_segment(text, add_special_tokens)?)
             }
+            Self::Tekken(tokenizer) => {
+                EncodedIds::Tiktoken(tokenizer.encode_segment(text, add_special_tokens)?)
+            }
         })
     }
 
@@ -132,11 +136,12 @@ impl ChatTokenizer {
                 .get(token)
                 .or_else(|| tokenizer.ranks.get(token.as_bytes()))
                 .copied(),
+            Self::Tekken(tokenizer) => tokenizer.token_to_id(token),
         }
     }
 
     /// Exact raw bytes of an ordinary (non-special) token ID, including incomplete UTF-8 byte
-    /// pieces in byte-level BPE / Tiktoken vocabularies; returns `None` for special or out-of-range IDs.
+    /// pieces in byte-level BPE / Tiktoken / Tekken vocabularies, or `None` for special or out-of-range IDs.
     pub fn raw_token_bytes(&self, id: u32) -> Option<Vec<u8>> {
         match self {
             Self::Hf(tokenizer) => {
@@ -153,6 +158,7 @@ impl ChatTokenizer {
                 let bytes = tokenizer.token_bytes(id, true).ok()?;
                 (!bytes.is_empty()).then(|| bytes.to_vec())
             }
+            Self::Tekken(tokenizer) => tokenizer.raw_token_bytes(id),
         }
     }
 
@@ -166,6 +172,7 @@ impl ChatTokenizer {
                 }
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             }
+            Self::Tekken(tokenizer) => tokenizer.decode(ids, skip_special_tokens),
         }
     }
 
@@ -175,13 +182,18 @@ impl ChatTokenizer {
     ) -> ChatDecodeStream<impl FnMut(u32) -> CliResult<Option<String>> + '_> {
         let mut hf = match self {
             Self::Hf(tokenizer) => Some(tokenizer.decode_stream(skip_special_tokens)),
-            Self::Tiktoken(_) => None,
+            Self::Tiktoken(_) | Self::Tekken(_) => None,
         };
         let mut pending = Vec::new();
         ChatDecodeStream(move |id| match self {
             Self::Hf(_) => hf.as_mut().unwrap().step(id),
-            Self::Tiktoken(tokenizer) => {
-                pending.extend_from_slice(tokenizer.token_bytes(id, skip_special_tokens)?);
+            Self::Tiktoken(_) | Self::Tekken(_) => {
+                let piece = match self {
+                    Self::Tiktoken(tokenizer) => tokenizer.token_bytes(id, skip_special_tokens)?,
+                    Self::Tekken(tokenizer) => tokenizer.token_bytes(id, skip_special_tokens)?,
+                    Self::Hf(_) => unreachable!(),
+                };
+                pending.extend_from_slice(piece);
                 // Keep a trailing incomplete code point for the next token. The
                 // final whole-response decode handles any incomplete tail.
                 let mut consumed = 0;
@@ -363,46 +375,568 @@ impl Qwen4Tiktoken {
     }
 
     fn encode_piece(&self, piece: &[u8], ids: &mut Vec<u32>) {
-        if let Some(&id) = self.ranks.get(piece) {
-            ids.push(id);
-            return;
+        bpe_encode_piece(&self.ranks, 0, piece, ids);
+    }
+}
+
+/// Shared BPE merge engine ordered by lowest rank with leftmost tie-breaking.
+fn bpe_encode_piece(ranks: &HashMap<Vec<u8>, u32>, id_offset: u32, piece: &[u8], ids: &mut Vec<u32>) {
+    if let Some(&rank) = ranks.get(piece) {
+        ids.push(id_offset + rank);
+        return;
+    }
+
+    let len = piece.len();
+    let mut next: Vec<_> = (1..=len + 1).collect();
+    let mut previous: Vec<_> = (0..=len).map(|i| i.saturating_sub(1)).collect();
+    let mut pairs = BinaryHeap::new();
+    let queue_pair = |pairs: &mut BinaryHeap<_>, next: &[usize], left: usize| {
+        let middle = next[left];
+        if middle < len {
+            let end = next[middle];
+            if let Some(&rank) = ranks.get(&piece[left..end]) {
+                pairs.push(Reverse((rank, left, middle, end)));
+            }
+        }
+    };
+    for left in 0..len {
+        queue_pair(&mut pairs, &next, left);
+    }
+    while let Some(Reverse((_, left, middle, end))) = pairs.pop() {
+        if next[left] != middle || next[middle] != end {
+            continue;
+        }
+        next[left] = end;
+        next[middle] = usize::MAX;
+        previous[end] = left;
+        if left != 0 {
+            queue_pair(&mut pairs, &next, previous[left]);
+        }
+        queue_pair(&mut pairs, &next, left);
+    }
+    let mut start = 0;
+    while start < len {
+        let end = next[start];
+        ids.push(id_offset + ranks[&piece[start..end]]);
+        start = end;
+    }
+}
+
+/// Numeric run grouping strategy for the zero-backtracking Unicode pre-tokenizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DigitGrouping {
+    LeftAlignedTriples,
+    RightAlignedTriples,
+}
+
+/// Complete Unicode General Category Mark (`Mn`, `Mc`, `Me`) code point ranges.
+const COMBINING_MARK_RANGES: [(u32, u32); 310] = [
+    (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x05BF, 0x05BF),
+    (0x05C1, 0x05C2), (0x05C4, 0x05C5), (0x05C7, 0x05C7), (0x0610, 0x061A),
+    (0x064B, 0x065F), (0x0670, 0x0670), (0x06D6, 0x06DC), (0x06DF, 0x06E4),
+    (0x06E7, 0x06E8), (0x06EA, 0x06ED), (0x0711, 0x0711), (0x0730, 0x074A),
+    (0x07A6, 0x07B0), (0x07EB, 0x07F3), (0x07FD, 0x07FD), (0x0816, 0x0819),
+    (0x081B, 0x0823), (0x0825, 0x0827), (0x0829, 0x082D), (0x0859, 0x085B),
+    (0x0898, 0x089F), (0x08CA, 0x08E1), (0x08E3, 0x0903), (0x093A, 0x093C),
+    (0x093E, 0x094F), (0x0951, 0x0957), (0x0962, 0x0963), (0x0981, 0x0983),
+    (0x09BC, 0x09BC), (0x09BE, 0x09C4), (0x09C7, 0x09C8), (0x09CB, 0x09CD),
+    (0x09D7, 0x09D7), (0x09E2, 0x09E3), (0x09FE, 0x09FE), (0x0A01, 0x0A03),
+    (0x0A3C, 0x0A3C), (0x0A3E, 0x0A42), (0x0A47, 0x0A48), (0x0A4B, 0x0A4D),
+    (0x0A51, 0x0A51), (0x0A70, 0x0A71), (0x0A75, 0x0A75), (0x0A81, 0x0A83),
+    (0x0ABC, 0x0ABC), (0x0ABE, 0x0AC5), (0x0AC7, 0x0AC9), (0x0ACB, 0x0ACD),
+    (0x0AE2, 0x0AE3), (0x0AFA, 0x0AFF), (0x0B01, 0x0B03), (0x0B3C, 0x0B3C),
+    (0x0B3E, 0x0B44), (0x0B47, 0x0B48), (0x0B4B, 0x0B4D), (0x0B55, 0x0B57),
+    (0x0B62, 0x0B63), (0x0B82, 0x0B82), (0x0BBE, 0x0BC2), (0x0BC6, 0x0BC8),
+    (0x0BCA, 0x0BCD), (0x0BD7, 0x0BD7), (0x0C00, 0x0C04), (0x0C3C, 0x0C3C),
+    (0x0C3E, 0x0C44), (0x0C46, 0x0C48), (0x0C4A, 0x0C4D), (0x0C55, 0x0C56),
+    (0x0C62, 0x0C63), (0x0C81, 0x0C83), (0x0CBC, 0x0CBC), (0x0CBE, 0x0CC4),
+    (0x0CC6, 0x0CC8), (0x0CCA, 0x0CCD), (0x0CD5, 0x0CD6), (0x0CE2, 0x0CE3),
+    (0x0CF3, 0x0CF3), (0x0D00, 0x0D03), (0x0D3B, 0x0D3C), (0x0D3E, 0x0D44),
+    (0x0D46, 0x0D48), (0x0D4A, 0x0D4D), (0x0D57, 0x0D57), (0x0D62, 0x0D63),
+    (0x0D81, 0x0D83), (0x0DCA, 0x0DCA), (0x0DCF, 0x0DD4), (0x0DD6, 0x0DD6),
+    (0x0DD8, 0x0DDF), (0x0DF2, 0x0DF3), (0x0E31, 0x0E31), (0x0E34, 0x0E3A),
+    (0x0E47, 0x0E4E), (0x0EB1, 0x0EB1), (0x0EB4, 0x0EBC), (0x0EC8, 0x0ECE),
+    (0x0F18, 0x0F19), (0x0F35, 0x0F35), (0x0F37, 0x0F37), (0x0F39, 0x0F39),
+    (0x0F3E, 0x0F3F), (0x0F71, 0x0F84), (0x0F86, 0x0F87), (0x0F8D, 0x0F97),
+    (0x0F99, 0x0FBC), (0x0FC6, 0x0FC6), (0x102B, 0x103E), (0x1056, 0x1059),
+    (0x105E, 0x1060), (0x1062, 0x1064), (0x1067, 0x106D), (0x1071, 0x1074),
+    (0x1082, 0x108D), (0x108F, 0x108F), (0x109A, 0x109D), (0x135D, 0x135F),
+    (0x1712, 0x1715), (0x1732, 0x1734), (0x1752, 0x1753), (0x1772, 0x1773),
+    (0x17B4, 0x17D3), (0x17DD, 0x17DD), (0x180B, 0x180D), (0x180F, 0x180F),
+    (0x1885, 0x1886), (0x18A9, 0x18A9), (0x1920, 0x192B), (0x1930, 0x193B),
+    (0x1A17, 0x1A1B), (0x1A55, 0x1A5E), (0x1A60, 0x1A7C), (0x1A7F, 0x1A7F),
+    (0x1AB0, 0x1ACE), (0x1B00, 0x1B04), (0x1B34, 0x1B44), (0x1B6B, 0x1B73),
+    (0x1B80, 0x1B82), (0x1BA1, 0x1BAD), (0x1BE6, 0x1BF3), (0x1C24, 0x1C37),
+    (0x1CD0, 0x1CD2), (0x1CD4, 0x1CE8), (0x1CED, 0x1CED), (0x1CF4, 0x1CF4),
+    (0x1CF7, 0x1CF9), (0x1DC0, 0x1DFF), (0x20D0, 0x20F0), (0x2CEF, 0x2CF1),
+    (0x2D7F, 0x2D7F), (0x2DE0, 0x2DFF), (0x302A, 0x302F), (0x3099, 0x309A),
+    (0xA66F, 0xA672), (0xA674, 0xA67D), (0xA69E, 0xA69F), (0xA6F0, 0xA6F1),
+    (0xA802, 0xA802), (0xA806, 0xA806), (0xA80B, 0xA80B), (0xA823, 0xA827),
+    (0xA82C, 0xA82C), (0xA880, 0xA881), (0xA8B4, 0xA8C5), (0xA8E0, 0xA8F1),
+    (0xA8FF, 0xA8FF), (0xA926, 0xA92D), (0xA947, 0xA953), (0xA980, 0xA983),
+    (0xA9B3, 0xA9C0), (0xA9E5, 0xA9E5), (0xAA29, 0xAA36), (0xAA43, 0xAA43),
+    (0xAA4C, 0xAA4D), (0xAA7B, 0xAA7D), (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4),
+    (0xAAB7, 0xAAB8), (0xAABE, 0xAABF), (0xAAC1, 0xAAC1), (0xAAEB, 0xAAEF),
+    (0xAAF5, 0xAAF6), (0xABE3, 0xABEA), (0xABEC, 0xABED), (0xFB1E, 0xFB1E),
+    (0xFE00, 0xFE0F), (0xFE20, 0xFE2F), (0x101FD, 0x101FD), (0x102E0, 0x102E0),
+    (0x10376, 0x1037A), (0x10A01, 0x10A03), (0x10A05, 0x10A06), (0x10A0C, 0x10A0F),
+    (0x10A38, 0x10A3A), (0x10A3F, 0x10A3F), (0x10AE5, 0x10AE6), (0x10D24, 0x10D27),
+    (0x10EAB, 0x10EAC), (0x10EFD, 0x10EFF), (0x10F46, 0x10F50), (0x10F82, 0x10F85),
+    (0x11000, 0x11002), (0x11038, 0x11046), (0x11070, 0x11070), (0x11073, 0x11074),
+    (0x1107F, 0x11082), (0x110B0, 0x110BA), (0x110C2, 0x110C2), (0x11100, 0x11102),
+    (0x11127, 0x11134), (0x11145, 0x11146), (0x11173, 0x11173), (0x11180, 0x11182),
+    (0x111B3, 0x111C0), (0x111C9, 0x111CC), (0x111CE, 0x111CF), (0x1122C, 0x11237),
+    (0x1123E, 0x1123E), (0x11241, 0x11241), (0x112DF, 0x112EA), (0x11300, 0x11303),
+    (0x1133B, 0x1133C), (0x1133E, 0x11344), (0x11347, 0x11348), (0x1134B, 0x1134D),
+    (0x11357, 0x11357), (0x11362, 0x11363), (0x11366, 0x1136C), (0x11370, 0x11374),
+    (0x11435, 0x11446), (0x1145E, 0x1145E), (0x114B0, 0x114C3), (0x115AF, 0x115B5),
+    (0x115B8, 0x115C0), (0x115DC, 0x115DD), (0x11630, 0x11640), (0x116AB, 0x116B7),
+    (0x1171D, 0x1172B), (0x1182C, 0x1183A), (0x11930, 0x11935), (0x11937, 0x11938),
+    (0x1193B, 0x1193E), (0x11940, 0x11940), (0x11942, 0x11943), (0x119D1, 0x119D7),
+    (0x119DA, 0x119E0), (0x119E4, 0x119E4), (0x11A01, 0x11A0A), (0x11A33, 0x11A39),
+    (0x11A3B, 0x11A3E), (0x11A47, 0x11A47), (0x11A51, 0x11A5B), (0x11A8A, 0x11A99),
+    (0x11C2F, 0x11C36), (0x11C38, 0x11C3F), (0x11C92, 0x11CA7), (0x11CA9, 0x11CB6),
+    (0x11D31, 0x11D36), (0x11D3A, 0x11D3A), (0x11D3C, 0x11D3D), (0x11D3F, 0x11D45),
+    (0x11D47, 0x11D47), (0x11D8A, 0x11D8E), (0x11D90, 0x11D91), (0x11D93, 0x11D97),
+    (0x11EF3, 0x11EF6), (0x11F00, 0x11F01), (0x11F03, 0x11F03), (0x11F34, 0x11F3A),
+    (0x11F3E, 0x11F42), (0x13440, 0x13440), (0x13447, 0x13455), (0x16AF0, 0x16AF4),
+    (0x16B30, 0x16B36), (0x16F4F, 0x16F4F), (0x16F51, 0x16F87), (0x16F8F, 0x16F92),
+    (0x16FE4, 0x16FE4), (0x16FF0, 0x16FF1), (0x1BC9D, 0x1BC9E), (0x1CF00, 0x1CF2D),
+    (0x1CF30, 0x1CF46), (0x1D165, 0x1D169), (0x1D16D, 0x1D172), (0x1D17B, 0x1D182),
+    (0x1D185, 0x1D18B), (0x1D1AA, 0x1D1AD), (0x1D242, 0x1D244), (0x1DA00, 0x1DA36),
+    (0x1DA3B, 0x1DA6C), (0x1DA75, 0x1DA75), (0x1DA84, 0x1DA84), (0x1DA9B, 0x1DA9F),
+    (0x1DAA1, 0x1DAAF), (0x1E000, 0x1E006), (0x1E008, 0x1E018), (0x1E01B, 0x1E021),
+    (0x1E023, 0x1E024), (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F), (0x1E130, 0x1E136),
+    (0x1E2AE, 0x1E2AE), (0x1E2EC, 0x1E2EF), (0x1E4EC, 0x1E4EF), (0x1E8D0, 0x1E8D6),
+    (0x1E944, 0x1E94A), (0xE0100, 0xE01EF),
+];
+
+fn is_combining_mark(c: char) -> bool {
+    let cp = c as u32;
+    if cp < 0x0300 {
+        return false;
+    }
+    COMBINING_MARK_RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+#[inline]
+fn is_unicode_number(c: char) -> bool {
+    c.is_numeric()
+}
+
+#[inline]
+fn is_unicode_letter(c: char) -> bool {
+    c.is_alphabetic() && !c.is_numeric()
+}
+
+#[inline]
+fn is_upper_or_title(c: char) -> bool {
+    is_unicode_letter(c) && (c.is_uppercase() || (!c.is_lowercase() && c.to_lowercase().next() != Some(c)))
+}
+
+#[inline]
+fn is_lower_only(c: char) -> bool {
+    is_unicode_letter(c) && c.is_lowercase()
+}
+
+#[inline]
+fn is_shared_letter_or_mark(c: char) -> bool {
+    (is_unicode_letter(c) && !is_upper_or_title(c) && !is_lower_only(c)) || is_combining_mark(c)
+}
+
+#[inline]
+fn in_upper_class(c: char) -> bool {
+    is_upper_or_title(c) || is_shared_letter_or_mark(c)
+}
+
+#[inline]
+fn in_lower_class(c: char) -> bool {
+    is_lower_only(c) || is_shared_letter_or_mark(c)
+}
+
+/// Zero-backtracking Unicode pre-tokenizer matching the Tekken v15 split pattern in linear time.
+pub fn pretokenize_tekken_v15(text: &str, digits: DigitGrouping) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut i = 0;
+    let len = text.len();
+
+    while i < len {
+        let rest = &text[i..];
+        let c0 = rest.chars().next().expect("non-empty tail");
+        let c0_end = i + c0.len_utf8();
+
+        // Branches 1 and 2: optional non-newline non-letter non-number prefix plus word run.
+        let word_start = if in_upper_class(c0) || in_lower_class(c0) {
+            Some(i)
+        } else if !matches!(c0, '\r' | '\n') && !is_unicode_number(c0) {
+            text[c0_end..]
+                .chars()
+                .next()
+                .filter(|&next| in_upper_class(next) || in_lower_class(next))
+                .map(|_| c0_end)
+        } else {
+            None
+        };
+
+        if let Some(start) = word_start {
+            let mut u_end = start;
+            let mut last_shared_end = None;
+            for (rel, ch) in text[start..].char_indices() {
+                if !in_upper_class(ch) {
+                    break;
+                }
+                let end = start + rel + ch.len_utf8();
+                if is_shared_letter_or_mark(ch) {
+                    last_shared_end = Some(end);
+                }
+                u_end = end;
+            }
+            let mut l_end = u_end;
+            for (rel, ch) in text[u_end..].char_indices() {
+                if !in_lower_class(ch) {
+                    break;
+                }
+                l_end = u_end + rel + ch.len_utf8();
+            }
+            let piece_end = if l_end > u_end {
+                l_end
+            } else if let Some(shared_end) = last_shared_end {
+                shared_end
+            } else {
+                u_end
+            };
+            pieces.push(&text[i..piece_end]);
+            i = piece_end;
+            continue;
         }
 
-        let len = piece.len();
-        let mut next: Vec<_> = (1..=len + 1).collect();
-        let mut previous: Vec<_> = (0..=len).map(|i| i.saturating_sub(1)).collect();
-        let mut pairs = BinaryHeap::new();
-        let queue_pair = |pairs: &mut BinaryHeap<_>, next: &[usize], left: usize| {
-            let middle = next[left];
-            if middle < len {
-                let end = next[middle];
-                if let Some(&rank) = self.ranks.get(&piece[left..end]) {
-                    pairs.push(Reverse((rank, left, middle, end)));
+        // Branch 3: contiguous numeric run grouped in triples.
+        if is_unicode_number(c0) {
+            let mut offsets = Vec::new();
+            let mut end = i;
+            for (rel, ch) in rest.char_indices() {
+                if !is_unicode_number(ch) {
+                    break;
+                }
+                offsets.push(i + rel);
+                end = i + rel + ch.len_utf8();
+            }
+            offsets.push(end);
+            let count = offsets.len() - 1;
+            match digits {
+                DigitGrouping::RightAlignedTriples => {
+                    let rem = count % 3;
+                    if rem > 0 {
+                        pieces.push(&text[offsets[0]..offsets[rem]]);
+                    }
+                    let mut pos = rem;
+                    while pos < count {
+                        pieces.push(&text[offsets[pos]..offsets[pos + 3]]);
+                        pos += 3;
+                    }
+                }
+                DigitGrouping::LeftAlignedTriples => {
+                    let mut pos = 0;
+                    while pos < count {
+                        let next_pos = (pos + 3).min(count);
+                        pieces.push(&text[offsets[pos]..offsets[next_pos]]);
+                        pos = next_pos;
+                    }
                 }
             }
-        };
-        for left in 0..len {
-            queue_pair(&mut pairs, &next, left);
+            i = end;
+            continue;
         }
-        // The lowest ranked adjacent pair wins, with leftmost ties. Stale
-        // candidates are discarded when either of their two spans changes.
-        while let Some(Reverse((_, left, middle, end))) = pairs.pop() {
-            if next[left] != middle || next[middle] != end {
+
+        // Branch 4: optional single ASCII space plus punctuation/symbol run plus trailing [\r\n/]*.
+        let punct_start = if c0 == ' ' {
+            text[c0_end..]
+                .chars()
+                .next()
+                .filter(|&c| !c.is_whitespace() && !is_unicode_letter(c) && !is_unicode_number(c))
+                .map(|_| c0_end)
+        } else if !c0.is_whitespace() && !is_unicode_letter(c0) && !is_unicode_number(c0) {
+            Some(i)
+        } else {
+            None
+        };
+
+        if let Some(start) = punct_start {
+            let mut end = start;
+            for (rel, ch) in text[start..].char_indices() {
+                if ch.is_whitespace() || is_unicode_letter(ch) || is_unicode_number(ch) {
+                    break;
+                }
+                end = start + rel + ch.len_utf8();
+            }
+            for (rel, ch) in text[end..].char_indices() {
+                if !matches!(ch, '\r' | '\n' | '/') {
+                    break;
+                }
+                end = end + rel + ch.len_utf8();
+            }
+            pieces.push(&text[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Branches 5, 6 and 7: whitespace runs (\s*[\r\n]+ | \s+(?!\S) | \s+).
+        let mut ws_end = i;
+        let mut last_nl_end = None;
+        let mut prev_ws_start = None;
+        let mut ws_chars = 0usize;
+        for (rel, ch) in rest.char_indices() {
+            if !ch.is_whitespace() {
+                break;
+            }
+            if ws_chars >= 1 {
+                prev_ws_start = Some(i + rel);
+            }
+            ws_chars += 1;
+            ws_end = i + rel + ch.len_utf8();
+            if matches!(ch, '\r' | '\n') {
+                last_nl_end = Some(ws_end);
+            }
+        }
+        let end = if let Some(nl_end) = last_nl_end {
+            nl_end
+        } else if ws_end < len && let Some(penult) = prev_ws_start {
+            penult
+        } else {
+            ws_end
+        };
+        pieces.push(&text[i..end]);
+        i = end;
+    }
+
+    pieces
+}
+
+pub const TEKKEN_DEFAULT_VOCAB_SIZE: usize = 262_144;
+pub const TEKKEN_DEFAULT_NUM_SPECIAL_TOKENS: usize = 1_000;
+
+/// Tekken v15 BPE tokenizer loaded from `tekken.json`.
+pub struct TekkenTokenizer {
+    vocab_size: usize,
+    num_special_tokens: usize,
+    ranks: HashMap<Vec<u8>, u32>,
+    tokens: Vec<Vec<u8>>,
+    special: HashMap<String, u32>,
+    special_is_control: Vec<bool>,
+    version: String,
+}
+
+impl TekkenTokenizer {
+    pub fn from_file(path: &Path) -> CliResult<Self> {
+        let file = fs::File::open(path)?;
+        Self::from_reader(BufReader::new(file))
+    }
+
+    pub fn from_reader(reader: impl io::Read) -> CliResult<Self> {
+        let raw: Value = serde_json::from_reader(reader)?;
+        Self::from_json(&raw)
+    }
+
+    pub fn from_json(raw: &Value) -> CliResult<Self> {
+        let config = raw
+            .get("config")
+            .and_then(Value::as_object)
+            .ok_or("tekken.json missing config object")?;
+        let vocab_size = config
+            .get("default_vocab_size")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(TEKKEN_DEFAULT_VOCAB_SIZE);
+        let num_special_tokens = config
+            .get("default_num_special_tokens")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(TEKKEN_DEFAULT_NUM_SPECIAL_TOKENS);
+        if vocab_size <= num_special_tokens {
+            return Err("tekken.json default_vocab_size must exceed default_num_special_tokens".into());
+        }
+        let max_vocab = vocab_size - num_special_tokens;
+        let version = config
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("v15")
+            .to_owned();
+
+        let mut tokens = vec![Vec::new(); vocab_size];
+        let mut special = HashMap::with_capacity(num_special_tokens);
+        let mut special_is_control = vec![true; num_special_tokens];
+
+        for rank in 0..num_special_tokens {
+            let placeholder = format!("<SPECIAL_{rank}>");
+            tokens[rank] = placeholder.as_bytes().to_vec();
+        }
+
+        if let Some(entries) = raw.get("special_tokens").and_then(Value::as_array) {
+            for entry in entries {
+                let rank = entry
+                    .get("rank")
+                    .and_then(Value::as_u64)
+                    .ok_or("tekken.json special_tokens entry missing rank")?
+                    as usize;
+                if rank >= num_special_tokens {
+                    continue;
+                }
+                let token_str = entry
+                    .get("token_str")
+                    .and_then(Value::as_str)
+                    .ok_or("tekken.json special_tokens entry missing token_str")?;
+                let is_control = entry
+                    .get("is_control")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                tokens[rank] = token_str.as_bytes().to_vec();
+                special_is_control[rank] = is_control;
+            }
+        }
+
+        for (rank, bytes) in tokens.iter().enumerate().take(num_special_tokens) {
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|_| format!("invalid UTF-8 special token at rank {rank}"))?;
+            special.insert(text, rank as u32);
+        }
+
+        let vocab_entries = raw
+            .get("vocab")
+            .and_then(Value::as_array)
+            .ok_or("tekken.json missing vocab array")?;
+        let mut ranks = HashMap::with_capacity(max_vocab.min(vocab_entries.len()));
+
+        for entry in vocab_entries {
+            let rank = entry
+                .get("rank")
+                .and_then(Value::as_u64)
+                .ok_or("tekken.json vocab entry missing rank")? as usize;
+            // Truncate BPE vocabulary to default_vocab_size - default_num_special_tokens
+            // so shifted token IDs never overflow vocab_size.
+            if rank >= max_vocab {
                 continue;
             }
-            next[left] = end;
-            next[middle] = usize::MAX;
-            previous[end] = left;
-            if left != 0 {
-                queue_pair(&mut pairs, &next, previous[left]);
-            }
-            queue_pair(&mut pairs, &next, left);
+            let encoded = entry
+                .get("token_bytes")
+                .and_then(Value::as_str)
+                .ok_or("tekken.json vocab entry missing token_bytes")?;
+            let bytes = decode_base64(encoded)
+                .ok_or_else(|| format!("invalid base64 token_bytes at tekken rank {rank}"))?;
+            let token_id = num_special_tokens + rank;
+            tokens[token_id] = bytes.clone();
+            ranks.entry(bytes).or_insert(rank as u32);
         }
-        let mut start = 0;
-        while start < len {
-            let end = next[start];
-            ids.push(self.ranks[&piece[start..end]]);
-            start = end;
+
+        if (0..=u8::MAX).any(|byte| !ranks.contains_key(&[byte][..])) {
+            return Err("tekken.json vocabulary is missing one or more single-byte tokens".into());
+        }
+
+        Ok(Self {
+            vocab_size,
+            num_special_tokens,
+            ranks,
+            tokens,
+            special,
+            special_is_control,
+            version,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    pub fn num_special_tokens(&self) -> usize {
+        self.num_special_tokens
+    }
+
+    pub fn max_bpe_vocab(&self) -> usize {
+        self.vocab_size - self.num_special_tokens
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn is_control_token(&self, id: u32) -> bool {
+        self.special_is_control.get(id as usize).copied().unwrap_or(false)
+    }
+
+    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.special.get(token).copied().or_else(|| {
+            self.ranks
+                .get(token.as_bytes())
+                .map(|&rank| self.num_special_tokens as u32 + rank)
+        })
+    }
+
+    pub fn raw_token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        let idx = id as usize;
+        if idx < self.num_special_tokens || idx >= self.vocab_size {
+            return None;
+        }
+        let bytes = &self.tokens[idx];
+        (!bytes.is_empty()).then(|| bytes.clone())
+    }
+
+    pub fn token_bytes(&self, id: u32, skip_control: bool) -> CliResult<&[u8]> {
+        let idx = id as usize;
+        let bytes = self
+            .tokens
+            .get(idx)
+            .ok_or_else(|| format!("Unknown tekken token ID {id}"))?;
+        if idx < self.num_special_tokens && skip_control && self.special_is_control[idx] {
+            Ok(&[])
+        } else {
+            Ok(bytes)
+        }
+    }
+
+    pub fn decode(&self, ids: &[u32], skip_control: bool) -> CliResult<String> {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            bytes.extend_from_slice(self.token_bytes(id, skip_control)?);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub fn encode_segment(&self, mut text: &str, allow_special: bool) -> CliResult<Vec<u32>> {
+        let mut ids = Vec::new();
+        if allow_special {
+            while let Some((offset, length, id)) = self
+                .special
+                .iter()
+                .filter_map(|(literal, &id)| {
+                    text.find(literal).map(|offset| (offset, literal.len(), id))
+                })
+                .min_by_key(|&(offset, length, _)| (offset, Reverse(length)))
+            {
+                self.encode_ordinary(&text[..offset], &mut ids);
+                ids.push(id);
+                text = &text[offset + length..];
+            }
+        }
+        self.encode_ordinary(text, &mut ids);
+        Ok(ids)
+    }
+
+    pub fn encode_ordinary(&self, text: &str, ids: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        let offset = self.num_special_tokens as u32;
+        for piece in pretokenize_tekken_v15(text, DigitGrouping::RightAlignedTriples) {
+            bpe_encode_piece(&self.ranks, offset, piece.as_bytes(), ids);
         }
     }
 }
@@ -503,6 +1037,7 @@ enum ChatTemplate {
     DeepSeek41,
     Inkling2,
     Ernie55(crate::ernie55_chat::ErnieChatTokenizer),
+    Mistral5,
     Raw,
 }
 
@@ -653,6 +1188,47 @@ impl Chat {
             let rendered = render_deepseek41(messages, None, Some(thinking), None, true, true)?;
             return self.encode_deepseek41_prompt(&rendered);
         }
+        if let ChatTemplate::Mistral5 = self.template {
+            let kind = DialectKind::Mistral5;
+            let ids = ControlIds::resolve(
+                kind,
+                |token| self.tokenizer.token_to_id(token),
+                &self.eos_token_ids,
+            )?;
+            let dialect = Dialect::new(kind, ids)?;
+            let mut history = Vec::with_capacity(messages.len());
+            for msg in messages {
+                let role = msg["role"]
+                    .as_str()
+                    .ok_or("Chat message needs a string role")?;
+                let content = msg["content"]
+                    .as_str()
+                    .ok_or("Chat message needs string content")?;
+                match role {
+                    "system" => history.push(HistoryItem::System(content.to_owned())),
+                    "user" => history.push(HistoryItem::User(content.to_owned())),
+                    "assistant" => history.push(HistoryItem::Assistant(
+                        crate::dialect::AssistantTurn {
+                            reasoning: msg["reasoning_content"].as_str().map(str::to_owned),
+                            content: content.to_owned(),
+                            tool_calls: Vec::new(),
+                            replay: Vec::new(),
+                        },
+                    )),
+                    "tool" => history.push(HistoryItem::ToolResult {
+                        call_id: msg["tool_call_id"].as_str().unwrap_or("").to_owned(),
+                        output: content.to_owned(),
+                    }),
+                    other => return Err(format!("Unsupported Mistral 5 role {other:?}").into()),
+                }
+            }
+            let options = RenderOptions {
+                thinking,
+                ..RenderOptions::default()
+            };
+            let plan = dialect.assemble(&history, &options, &PromptCodec(self))?;
+            return Ok(plan.ids);
+        }
         let ChatTemplate::Jinja(template, path) = &self.template else {
             return Err("This chat template does not render text transcripts".into());
         };
@@ -672,6 +1248,7 @@ impl Chat {
             | ChatTemplate::DeepSeek41
             | ChatTemplate::Inkling2
             | ChatTemplate::Ernie55(_)
+            | ChatTemplate::Mistral5
             | ChatTemplate::Raw => None,
         }
     }
@@ -682,6 +1259,7 @@ impl Chat {
             ChatTemplate::Inkling2 => Some(DialectKind::Inkling2),
             ChatTemplate::Qwen4 => Some(DialectKind::Qwen4),
             ChatTemplate::DeepSeek41 => Some(DialectKind::DeepSeek41),
+            ChatTemplate::Mistral5 => Some(DialectKind::Mistral5),
             ChatTemplate::Jinja(src, _) => {
                 if self.is_deepseek41 {
                     Some(DialectKind::DeepSeek41)
@@ -712,7 +1290,57 @@ impl Chat {
         let compat_config = read_optional_json(&compat_config_path)?;
 
         let root_tokenizer = model.join("tokenizer.json");
+        let tekken_path = model.join("tekken.json");
         let ranks_path = model.join("tiktoken.model");
+        let params_config = if config.is_null() {
+            read_optional_json(&model.join("params.json"))?
+        } else {
+            Value::Null
+        };
+        let has_hf = root_tokenizer.try_exists()?;
+        let has_tekken = tekken_path.is_file();
+
+        if has_tekken && !has_hf {
+            let tekken = TekkenTokenizer::from_file(&tekken_path)
+                .map_err(|error| format!("Load {}: {error}", tekken_path.display()))?;
+            let tokenizer = ChatTokenizer::Tekken(tekken);
+            let eos = if !generation_config["eos_token_id"].is_null() {
+                eos_token_ids(
+                    &generation_config,
+                    &config,
+                    [&tokenizer_config, &compat_config],
+                    &tokenizer,
+                )?
+            } else {
+                vec![2]
+            };
+            let template = if raw {
+                ChatTemplate::Raw
+            } else {
+                ChatTemplate::Mistral5
+            };
+            if !raw {
+                ControlIds::resolve(
+                    DialectKind::Mistral5,
+                    |token| tokenizer.token_to_id(token),
+                    &eos,
+                )?;
+            }
+            let _ = &params_config;
+            let generation_defaults = parse_generation_defaults(&generation_config);
+            return Ok(Self {
+                tokenizer,
+                eos_token_ids: eos,
+                generation_defaults,
+                template,
+                gguf_tokens: None,
+                image_token: "[IMG]",
+                is_deepseek41: false,
+                inkling2_ordinary: None,
+                deepseek41_literal: None,
+            });
+        }
+
         let is_inkling2 = Inkling2Config::recognizes(&config);
         let is_ernie55 = crate::ernie55_loader::Ernie55Config::recognizes(&config);
         let root_template = if raw {
@@ -725,7 +1353,6 @@ impl Chat {
             load_template(&tokenizer_config_path, &tokenizer_config)?
         };
         let qwen4 = tokenizer_config["tokenizer_class"] == "Qwen4Tokenizer";
-        let has_hf = root_tokenizer.try_exists()?;
         let native = (!has_hf || qwen4 && root_template.is_none()) && ranks_path.try_exists()?;
         let tokenizer = if native {
             let reader = BufReader::new(fs::File::open(&ranks_path)?);
@@ -948,6 +1575,34 @@ impl Chat {
                 let plan = dialect.assemble_with_effort(&history, &options, effort, &PromptCodec(self))?;
                 (self.tokenizer.decode(&plan.ids, false)?, plan.ids)
             }
+            ChatTemplate::Mistral5 => {
+                if image_count != 0 {
+                    return Err("Mistral 5 accepts text prompts only".into());
+                }
+                let kind = DialectKind::Mistral5;
+                let ids = ControlIds::resolve(
+                    kind,
+                    |token| self.tokenizer.token_to_id(token),
+                    &self.eos_token_ids,
+                )?;
+                let dialect = Dialect::new(kind, ids)?;
+                let mut history = Vec::new();
+                if let Some(text) = system {
+                    history.push(HistoryItem::System(text.into()));
+                }
+                history.push(HistoryItem::User(user.into()));
+                let options = RenderOptions {
+                    thinking: thinking != Some(false),
+                    ..RenderOptions::default()
+                };
+                let plan = dialect.assemble_with_effort(
+                    &history,
+                    &options,
+                    reasoning_effort,
+                    &PromptCodec(self),
+                )?;
+                (self.tokenizer.decode(&plan.ids, false)?, plan.ids)
+            }
             ChatTemplate::DeepSeek41 | ChatTemplate::Jinja(..) if self.is_deepseek41 => {
                 let mut messages = Vec::new();
                 if let Some(system) = system {
@@ -1045,6 +1700,7 @@ impl Chat {
                 }
                 tokenizer.encode_segment(prompt, true)
             }
+            ChatTokenizer::Tekken(tokenizer) => tokenizer.encode_segment(prompt, true),
         }
     }
 

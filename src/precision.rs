@@ -331,6 +331,7 @@ pub enum ModelKind {
     Inkling2,
     Ernie55,
     Moss,
+    NemoChonk,
 }
 
 /// Context buckets of the certification table. A request belongs to the smallest bucket

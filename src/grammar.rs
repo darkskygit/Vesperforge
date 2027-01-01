@@ -979,6 +979,7 @@ struct WireTool {
     params: Vec<(Vec<u8>, u32, bool)>,
     required: u64,
     inkling2: Option<(Vec<u8>, u32)>,
+    mistral5_obj: Option<u32>,
 }
 
 const QWEN_HEAD: &[u8] = b"\n<function=";
@@ -1071,6 +1072,10 @@ pub enum GrammarState {
     Inkling2CallJson { stack: Vec<Frame>, trailing: u8 },
     Inkling2CallEnd,
     Inkling2After,
+    M5JsonStart,
+    M5BeforeCall { ws: u8 },
+    M5Name { buf: Vec<u8> },
+    M5Json { stack: Vec<Frame>, trailing: u8 },
     Dead,
 }
 
@@ -1083,6 +1088,7 @@ pub struct Grammar {
     reasoning_kind: Option<DialectKind>,
     json_reasoning: JsonReasoning,
     json_think_close: Option<u32>,
+    mistral5_json: Option<(u32, u32)>,
     inkling2: Option<Dialect>,
     vocab: Arc<Vocabulary>,
     stop: Vec<u32>,
@@ -1119,6 +1125,7 @@ impl Grammar {
             reasoning_kind: dialect.map(|dialect| dialect.kind),
             json_reasoning: JsonReasoning::None,
             json_think_close: None,
+            mistral5_json: None,
             inkling2: dialect.filter(|dialect| dialect.kind == DialectKind::Inkling2).cloned(),
             vocab,
             stop: stop.to_vec(),
@@ -1154,13 +1161,19 @@ impl Grammar {
         match spec {
             GrammarSpec::Json { schema, strict } => {
                 grammar.json_reasoning = json_reasoning;
-                grammar.json_think_close = match json_reasoning {
-                    JsonReasoning::ThinkTags { close, .. } => close,
-                    JsonReasoning::DialectPrefix => dialect.map(|dialect| dialect.ids.think_close),
-                    JsonReasoning::None => None,
-                }.filter(|id| *id != u32::MAX);
-                if matches!(json_reasoning, JsonReasoning::DialectPrefix) {
-                    grammar.starts_in_reasoning = true;
+                if let Some(d) = dialect.filter(|d| d.kind == DialectKind::Mistral5) {
+                    grammar.mistral5_json = Some((d.ids.think_open, d.ids.think_close));
+                    grammar.json_think_close =
+                        Some(d.ids.think_close).filter(|&id| id != u32::MAX);
+                } else {
+                    grammar.json_think_close = match json_reasoning {
+                        JsonReasoning::ThinkTags { close, .. } => close,
+                        JsonReasoning::DialectPrefix => dialect.map(|dialect| dialect.ids.think_close),
+                        JsonReasoning::None => None,
+                    }.filter(|id| *id != u32::MAX);
+                    if matches!(json_reasoning, JsonReasoning::DialectPrefix) {
+                        grammar.starts_in_reasoning = true;
+                    }
                 }
                 grammar.root = match schema {
                     Some(schema) => schemas.compile(schema, *strict, 0)?,
@@ -1225,7 +1238,12 @@ impl Grammar {
                         let node = schemas.push(Node::Object { props, required: mask, additional: None });
                         (inkling2_call_head(&tool.name).into_bytes(), node)
                     });
-                    wire.push(WireTool { name: tool.name.as_bytes().to_vec(), params, required: mask, inkling2 });
+                    let mistral5_obj = (dialect.kind == DialectKind::Mistral5).then(|| {
+                        let props = names.iter().zip(&params)
+                            .map(|(name, (_, node, _))| (json_body(name), *node)).collect();
+                        schemas.push(Node::Object { props, required: mask, additional: None })
+                    });
+                    wire.push(WireTool { name: tool.name.as_bytes().to_vec(), params, required: mask, inkling2, mistral5_obj });
                 }
                 grammar.tool_mode = Some((dialect, wire, *parallel));
                 grammar.starts_in_reasoning = *starts_in_reasoning;
@@ -1248,6 +1266,9 @@ impl Grammar {
             JsonReasoning::ThinkTags { starts_in_reasoning: false, .. } => return GrammarState::JsonThinkOpen { pos: 0, ws: 0 },
             _ => {}
         }
+        if self.mistral5_json.is_some() {
+            return GrammarState::M5JsonStart;
+        }
         if !self.starts_in_reasoning {
             return self.after_reasoning();
         }
@@ -1268,7 +1289,9 @@ impl Grammar {
 
     pub fn accepting(&self, state: &GrammarState) -> bool {
         match state {
-            GrammarState::Json { stack, .. } => self.schemas.can_end(stack),
+            GrammarState::Json { stack, .. } | GrammarState::M5Json { stack, .. } => {
+                self.schemas.can_end(stack)
+            }
             GrammarState::After { .. } | GrammarState::Inkling2After => true,
             _ => false,
         }
@@ -1289,6 +1312,7 @@ impl Grammar {
             DialectKind::DeepSeek41 => GrammarState::DCallsHead { pos: 0 },
             DialectKind::Ernie55 => GrammarState::ErnieInvokeStart { ws: 0 },
             DialectKind::Inkling2 => unreachable!("Inkling 2 tool name precedes its content token"),
+            DialectKind::Mistral5 => GrammarState::M5Name { buf: Vec::new() },
             DialectKind::Qwen4 | DialectKind::Qwen38 => GrammarState::QHead { pos: 0 },
         }
     }
@@ -1334,6 +1358,11 @@ impl Grammar {
         let is_stop = self.stop.contains(&id);
         let Some((dialect, tools, parallel)) = &self.tool_mode else {
             return match state {
+                GrammarState::M5JsonStart
+                    if matches!(self.mistral5_json, Some((open, _)) if open != u32::MAX && id == open) =>
+                {
+                    Some(GrammarState::Reasoning)
+                }
                 GrammarState::Json { stack, .. } if is_stop && self.schemas.can_end(stack) => Some(GrammarState::Dead),
                 GrammarState::Reasoning | GrammarState::DReason { .. } | GrammarState::BReason { .. }
                     if Some(id) == self.json_think_close =>
@@ -1357,7 +1386,47 @@ impl Grammar {
             GrammarState::Reasoning | GrammarState::DReason { .. } | GrammarState::BReason { .. }
                 if id != u32::MAX && id == ids.think_close =>
             {
-                Some(GrammarState::Before { ws: 0 })
+                if dialect.kind == DialectKind::Mistral5 {
+                    Some(GrammarState::M5BeforeCall { ws: 0 })
+                } else {
+                    Some(GrammarState::Before { ws: 0 })
+                }
+            }
+            GrammarState::Before { ws: 0 }
+                if dialect.kind == DialectKind::Mistral5
+                    && id != u32::MAX
+                    && id == ids.think_open =>
+            {
+                Some(GrammarState::Reasoning)
+            }
+            GrammarState::M5BeforeCall { .. }
+                if dialect.kind == DialectKind::Mistral5
+                    && id != u32::MAX
+                    && id == ids.tool_open =>
+            {
+                Some(GrammarState::M5Name { buf: Vec::new() })
+            }
+            GrammarState::M5Name { buf }
+                if dialect.kind == DialectKind::Mistral5
+                    && id == dialect.mistral5_ids().tool_args =>
+            {
+                let tool = tools.iter().position(|t| t.name == *buf)?;
+                let node = tools[tool].mistral5_obj?;
+                Some(GrammarState::M5Json {
+                    stack: vec![Frame::Value { node, ws: 0 }],
+                    trailing: 0,
+                })
+            }
+            GrammarState::M5Json { stack, .. }
+                if dialect.kind == DialectKind::Mistral5 && self.schemas.can_end(stack) =>
+            {
+                if is_stop {
+                    Some(GrammarState::Dead)
+                } else if id == ids.tool_open && *parallel {
+                    Some(GrammarState::M5Name { buf: Vec::new() })
+                } else {
+                    None
+                }
             }
             GrammarState::BReason { .. }
                 if dialect.kind == DialectKind::Bailing
@@ -2011,6 +2080,29 @@ impl Grammar {
                     }
                 })
             }
+            S::M5JsonStart => self.step_byte(&self.after_reasoning(), b),
+            S::M5BeforeCall { ws: count } => {
+                (ws(b) && *count < MAX_WS).then(|| S::M5BeforeCall { ws: count + 1 })
+            }
+            S::M5Name { buf } => {
+                let mut next = buf.clone();
+                next.push(b);
+                self.tools()
+                    .iter()
+                    .any(|t| t.name.starts_with(&next))
+                    .then_some(S::M5Name { buf: next })
+            }
+            S::M5Json { stack, trailing } => {
+                let mut stack = stack.clone();
+                if stack.is_empty() {
+                    return (ws(b) && *trailing < MAX_WS).then(|| S::M5Json { stack, trailing: trailing + 1 });
+                }
+                match self.schemas.feed(&mut stack, b) {
+                    Fed::Ok => Some(S::M5Json { stack, trailing: 0 }),
+                    Fed::Replay => (ws(b) && *trailing < MAX_WS).then(|| S::M5Json { stack, trailing: 1 }),
+                    Fed::Reject => None,
+                }
+            }
         }
     }
 
@@ -2031,7 +2123,7 @@ impl Grammar {
                 }
                 true
             }
-            S::Json { stack, trailing } => {
+            S::Json { stack, trailing } | S::M5Json { stack, trailing } => {
                 if stack.is_empty() {
                     if ws(b) && *trailing < MAX_WS {
                         *trailing += 1;
@@ -2244,6 +2336,7 @@ impl Grammar {
             GrammarState::DStr { k: 0, utf8: 0, .. }
             | GrammarState::BStr { k: 0, utf8: 0, .. } => Some(FLAG_NO_LT | FLAG_UTF8),
             GrammarState::Json { stack, .. }
+            | GrammarState::M5Json { stack, .. }
             | GrammarState::Inkling2CallJson { stack, .. }
             | GrammarState::QJson { stack, .. }
             | GrammarState::GJson { stack, .. }
