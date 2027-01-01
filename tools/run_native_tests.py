@@ -91,6 +91,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
         (["{work}"], {"VESPERFORGE_BATCH_ROW_EXACT_QMV": "1"}),
     ],
     "native_glm_batch_mtp": [([], {}), (["narrow-tail"], {})],
+    "native_glm_mtp_pair": [(["--synthetic"], {})],
     "native_session_transaction": [
         (["--structural", "--qwen-synthetic", "--flash-synthetic", "--glm"], {}),
     ],
@@ -117,7 +118,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
 NEEDS_WEIGHTS: dict[str, str] = {
     "native_1m_context_parity": "oMLX 0.8.4 metallibs in an omlx/custom_kernels directory above libmlx",
     "native_attention": "FIXTURE.safetensors from tools/attention_reference.py (default and --cpu, --gdn-ab)",
-    "native_glm_mtp_pair": "CHECKPOINT_MANIFEST of a GLM checkpoint",
+    "native_glm_mtp_pair": "CHECKPOINT_MANIFEST of a GLM checkpoint (synthetic mode runs)",
     "native_qwen35": "FIXTURE.safetensors from tools/qwen35_reference.py",
     "native_qwen35_checkpoint_qmv": "manifest of a Qwen3.5 checkpoint",
     "native_session_transaction": "--qwen and --flash fixtures (synthetic modes run)",

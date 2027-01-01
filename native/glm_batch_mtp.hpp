@@ -30,101 +30,6 @@ struct BatchVerifyLane {
 
 namespace detail {
 
-inline Array hc_mix_rows(const Array& residual, const Array& weight, float eps) {
-    return glm_hc_mix::project_rows(residual, weight, eps, residual.shape(0) <= 4);
-}
-
-inline const glm_hc_decode::Status* batch_hc_v2_status(
-    const Weights& w, const std::string& prefix, const glm53::Hidden& carry,
-    const Array& norm_weight, const glm_schedule::Decode& decode) {
-    const auto& residual = carry.pending ? carry.pending->residual : carry.x;
-    const int rows = residual.ndim() == 3 ? residual.shape(0) : 0;
-    if (rows <= 4) {
-        return glm53::hc_decode_v2(w, prefix, carry, norm_weight, &decode);
-    }
-    if (!decode.fused_hc() || decode.verify_g6() ||
-        mx::default_device() != mx::Device::gpu || glm_decode_profile::hc_v2_widths() == 0) {
-        return nullptr;
-    }
-    const auto& fn = w.get(prefix + "fn");
-    const auto& scale = w.get(prefix + "scale");
-    const auto& base = w.get(prefix + "base");
-    if (!glm_hc_mix::supports_residual(residual) || !glm_hc_mix::supports_weight(fn) ||
-        scale.size() != 3 || base.size() != glm_hc_decode::mixes ||
-        norm_weight.dtype() != residual.dtype() ||
-        norm_weight.shape() != mx::Shape{glm53::hidden}) {
-        return nullptr;
-    }
-    const glm_hc_decode::Weights4 weights{
-        fn, glm53::fp32_weight(scale), glm53::fp32_weight(base), norm_weight};
-    const uint64_t gen = precision::current().model_generation
-        ? precision::current().model_generation
-        : w.generation;
-    const auto& on = glm_hc_decode::status(
-        weights, glm53::eps,
-        [&](const Array& row) {
-            glm_schedule::Decode stock(32, 1);
-            --glm_schedule::counts.decode_steps;
-            return glm53::prepare_hyper(w, prefix, row, norm_weight, &stock);
-        },
-        [&](const glm53::HyperInput& input, const Array& out) {
-            glm_schedule::Decode stock(32, 1);
-            --glm_schedule::counts.decode_steps;
-            return glm53::finish_hyper(input, out, norm_weight, &stock);
-        },
-        gen);
-    return on.enabled ? &on : nullptr;
-}
-
-template<class Branch>
-inline void batch_hc_site(const Weights& w, const std::string& prefix, glm53::Hidden& carry,
-                          const Array& norm_weight, const glm_schedule::Decode& schedule,
-                          Branch&& branch) {
-    const auto& residual = carry.pending ? carry.pending->residual : carry.x;
-    const int rows = residual.shape(0);
-    if (rows <= 4) {
-        if (glm53::hc_decode_v2(w, prefix, carry, norm_weight, &schedule)) {
-            glm53::hyper_decode(w, prefix, carry, norm_weight, &schedule, branch);
-        } else {
-            carry.x = glm53::batch_hyper(w, prefix, carry.value(), norm_weight, schedule, branch);
-        }
-        return;
-    }
-    if (const auto* on = batch_hc_v2_status(w, prefix, carry, norm_weight, schedule)) {
-        const auto& fn = w.get(prefix + "fn");
-        const auto scale = glm53::fp32_weight(w.get(prefix + "scale"));
-        const auto base = glm53::fp32_weight(w.get(prefix + "base"));
-        std::optional<Array> scores;
-        std::optional<Array> h;
-        if (carry.pending) {
-            Array next = carry.pending->residual;
-            scores = glm_hc_decode::fold_mix(
-                *carry.pending, fn, glm53::eps, on->expand_mode, on->expand_fused,
-                glm_hc_decode::default_columns, &next);
-            h = std::move(next);
-            ++glm_hc_decode::counts.deferred;
-            glm_hc_mix::calls += rows;
-        } else {
-            h = mx::contiguous(carry.x);
-            scores = hc_mix_rows(*h, fn, glm53::eps);
-        }
-        auto collapsed = glm_hc_prefill::collapse(
-            *scores, *h, scale, base, norm_weight, glm53::eps, on->collapse_order);
-        --glm_hc_prefill::counts.collapse;
-        ++glm_hc_decode::counts.sites;
-        glm_hc_decode::counts.rows += rows;
-        auto out = branch(collapsed.branch);
-        if (out.dtype() != h->dtype() || out.shape() != mx::Shape{rows, glm53::hidden}) {
-            throw std::logic_error("GLM batch MTP branch returned an unexpected shape");
-        }
-        carry.pending = glm_hc_decode::Pending{
-            std::move(out), std::move(*h), std::move(collapsed.post), std::move(collapsed.comb)};
-        carry.status = on;
-        return;
-    }
-    carry.x = glm53::batch_hyper(w, prefix, carry.value(), norm_weight, schedule, branch);
-}
-
 inline glm_kda_decode::Inputs batch_kda_project(
     const Array& x, const std::array<glm_kda_decode::Projection, 6>& p) {
     const int rows = x.shape(0);
@@ -459,165 +364,6 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
         return mx::reshape(mx::concatenate(std::move(parts), 0), {rows, heads * q_dim});
     }();
     return linear(values, p + "o_proj");
-}
-
-inline std::optional<glm_router::Selection> batch_router_rows(
-    const Weights& w, const std::string& name, const Array& x, int layer, int profile_width) {
-    if (!glm_router::enabled(profile_width)) {
-        return std::nullopt;
-    }
-    const auto& weight = w.get(name + ".gate.weight");
-    const auto& bias = w.get(name + ".gate.e_score_correction_bias");
-    const int rows = x.shape(0);
-    if (x.ndim() != 2 || rows < 1 || rows > 8 || x.shape(1) != glm_router::hidden ||
-        weight.shape() != mx::Shape{glm_router::experts, glm_router::hidden} ||
-        bias.shape() != mx::Shape{glm_router::experts} ||
-        x.dtype() != mx::bfloat16 || !glm_router::supports_weight_dtype(weight.dtype()) ||
-        !glm_router::supports_weight_dtype(bias.dtype()) ||
-        mx::default_device() != mx::Device::gpu || !glm_decode_profile::exact_fp32()) {
-        return std::nullopt;
-    }
-    const bool witness = glm_router::verify_enabled();
-    auto scores = glm_router::score(x, weight, bias, witness);
-    auto selected = glm_router::select(scores[0], scores[1]);
-    if (rows <= 4) {
-        auto& row = glm_router::counters[rows];
-        ++row[glm_router::calls];
-        row[glm_router::layer_mask] |= uint64_t{1} << layer;
-        if (witness) {
-            const auto diffs = glm_router::compare(x, weight, bias, scores, selected);
-            ++row[glm_router::checks];
-            for (size_t i = 0; i < diffs.size(); ++i) {
-                row[glm_router::raw_diff + i] += diffs[i];
-            }
-        }
-    }
-    return selected;
-}
-
-inline Array batch_moe_rows(const Weights& w, const std::string& name, const Array& x,
-                            glm_decode_moe::State& plan_state,
-                            std::span<glm_decode_moe::State* const> fallback_states,
-                            int layer, const glm_schedule::Decode& decode) {
-    using namespace glm53;
-    const int rows = x.shape(0);
-    const int profile_width = (rows >= 2 && rows <= 4) ? rows : 4;
-    const bool batched = mx::default_device() == mx::Device::gpu &&
-        glm_decode_moe::batched_enabled(profile_width) &&
-        decode.fused_moe() && x.dtype() == mx::bfloat16;
-    const glm_decode_moe::Plan* bound = nullptr;
-    if (batched) {
-        if (const auto& plan = plan_state.plans.get(precision::current().effective(),
-                                                    [&] { return glm_decode_moe::make_plan(w, name); })) {
-            bound = &*plan;
-        }
-    }
-    const bool fuse_shared = bound && bound->fuses_shared(
-        !w.has_fast_mlp(name + ".shared_experts") &&
-        ((rows == 2 && glm_decode_moe::batch_shared_enabled(2)) ||
-         (rows == 4 && glm_decode_moe::batch_shared_enabled(4))));
-    std::optional<Array> shared;
-    if (!fuse_shared) {
-        shared = batch_shared_expert(w, name, x);
-    }
-    auto separate = [&](const Array& routed) {
-        if (!shared) {
-            shared = batch_shared_expert(w, name, x);
-        }
-        return routed + *shared;
-    };
-
-    const glm_decode_moe::V2Status* v2 =
-        bound ? moe_decode_v2(w, name, *bound, profile_width, decode) : nullptr;
-
-    auto selection = batch_router_rows(w, name, x, layer, profile_width);
-    const auto ensure_selection = [&] {
-        if (!selection) {
-            const auto& gate = w.get(name + ".gate.weight");
-            const auto& bias = w.get(name + ".gate.e_score_correction_bias");
-            const auto inputs = mx::split(x, rows, 0);
-            std::vector<Array> ids, weights;
-            ids.reserve(rows);
-            weights.reserve(rows);
-            for (const auto& row : inputs) {
-                auto selected = glm_router::stock(row, gate, bias).selected;
-                ids.push_back(std::move(selected.ids));
-                weights.push_back(std::move(selected.weights));
-            }
-            selection.emplace(glm_router::Selection{
-                mx::concatenate(std::move(ids), 0), mx::concatenate(std::move(weights), 0)});
-        }
-    };
-
-    if (!bound && decode.fused_moe() && !decode.verify_moe() &&
-        (rows >= 2 && rows <= 8) && glm_decode_moe::union_input(x)) {
-        if (const auto plan = glm_decode_moe::make_union_plan(w, name)) {
-            if (const auto launch = plan->launch(rows, true)) {
-                ensure_selection();
-                if (glm_decode_moe::union_routes(x, selection->ids, selection->weights)) {
-                    return separate(glm_decode_moe::union_routed_moe(
-                        *plan, x, selection->ids, selection->weights, *launch));
-                }
-            }
-        }
-    }
-
-    auto singleton = [&] {
-        return map_rows(x, [&](int r, const Array& row) {
-            std::optional<glm_router::Selection> selected;
-            if (selection) {
-                selected.emplace(glm_router::Selection{
-                    row_slice(selection->ids, r, r + 1),
-                    row_slice(selection->weights, r, r + 1)});
-            }
-            auto& st = r < static_cast<int>(fallback_states.size()) ? *fallback_states[r] : plan_state;
-            return moe(w, name, row, layer, false, st, &decode, true, std::move(selected));
-        });
-    };
-
-    if (v2) {
-        ensure_selection();
-        auto active = glm_decode_moe::activate_rows(
-            *bound, x, &selection->ids, fuse_shared);
-        auto result = glm_decode_moe::combine_rows(
-            *bound, active.out, selection->ids, selection->weights, fuse_shared, v2->down_rows);
-        if (rows <= 4) {
-            ++glm_decode_moe::v2_counts.layers[rows];
-            ++glm_decode_moe::counts.batched_layers[rows];
-            if (fuse_shared) {
-                ++glm_decode_moe::counts.shared_layers[rows];
-            }
-        }
-        return fuse_shared ? result : separate(result);
-    }
-
-    if (!bound) {
-        return separate(singleton());
-    }
-    ensure_selection();
-    auto activated = glm_decode_moe::activate(*bound, x, selection->ids, fuse_shared);
-    auto result = glm_decode_moe::combine(*bound, activated, selection->ids,
-                                          selection->weights, fuse_shared);
-    if (rows <= 4) {
-        ++glm_decode_moe::counts.batched_layers[rows];
-        if (fuse_shared) {
-            ++glm_decode_moe::counts.shared_layers[rows];
-        }
-    }
-    if (decode.verify_moe()) {
-        const auto routed = singleton();
-        const auto reference = fuse_shared ? separate(routed) : routed;
-        if (!glm_g6::same_bits(result, reference)) {
-            throw std::runtime_error("GLM batched MTP experts differ from the separate expert path");
-        }
-        if (rows <= 4) {
-            ++glm_decode_moe::counts.batched_verified[rows];
-            if (fuse_shared) {
-                ++glm_decode_moe::counts.shared_verified[rows];
-            }
-        }
-    }
-    return fuse_shared ? result : separate(result);
 }
 
 // The stream mean and final norm of every row in two dispatches.
@@ -1069,6 +815,9 @@ inline void draft_batch(const Weights& w, Parameters& params,
         auto& st = *lanes[n].state;
         proposals[n] = picked[d];
         st.drafted_input = draft_tokens[d];
+        st.pending_drafts.fill(0);
+        st.pending_drafts[0] = picked[d];
+        st.pending_draft_count = 1;
         ++st.stats.drafts;
         ++st.stats.draft_rows;
     }
@@ -1662,6 +1411,7 @@ std::vector<Step> verify_mtp2_batch(
             const int last_row = static_cast<int>(2 * n + committed - 1);
             lane.state->pending = glm53::row_slice(rows.raw, last_row, last_row + 1);
             lane.state->drafted_input.reset();
+            clear_pending_drafts(*lane.state);
             if (draft_next) {
                 draft_indices.push_back(n);
                 draft_tokens.push_back(current);
@@ -1685,7 +1435,9 @@ std::vector<Step> verify_mtp2_batch(
             ++st.stats.verify_steps;
             st.stats.accepted += lane_accepted[n];
             st.stats.committed += lane_committed[n];
-            steps.push_back({{next_tok[n], lane_current[n]}, lane_committed[n], proposals[n]});
+            steps.push_back(
+                {{next_tok[n], lane_committed[n] == 2u ? lane_current[n] : 0u},
+                 lane_committed[n], proposals[n]});
         }
         return steps;
     } catch (...) {

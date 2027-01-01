@@ -114,6 +114,7 @@ every model. Heads work with greedy decoding.
 
 - Supported models also verify tokens copied from earlier in the session. `VESPERFORGE_COPY_DRAFT=0` turns this off,
   except on DeepSeek-V4.1-Flash.
+- On GLM-5.3-Flash, `VESPERFORGE_GLM_MTP_K` sets the chained NextN draft depth for single-stream verification (`1`, `2`, `3`, `4` or `auto`, default `3`).
 - `--mtp-file PATH` adds a GGUF head to a Qwen4-35B-A3B or Qwen3.8-Flash-Next GGUF that has none and turns it on. It
   needs greedy decoding and excludes `--no-mtp` and `--draft-model`.
 - `--mtp-probe` reports how often the head is right without using it. It works with one prompt on Qwen3.8-27B,

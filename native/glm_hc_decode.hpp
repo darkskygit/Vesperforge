@@ -321,7 +321,9 @@ inline Site pre(const Weights4& w, const Array& residual, const Pending* pending
         ++counts.deferred;
         // The pre-score receipt counts one projection per lane and site.
         glm_hc_mix::calls += rows;
-        ++glm_hc_mix::dispatches_by_width.at(rows);
+        if (rows >= 0 && rows < static_cast<int>(glm_hc_mix::dispatches_by_width.size())) {
+            ++glm_hc_mix::dispatches_by_width.at(rows);
+        }
     } else {
         h = mx::contiguous(residual);
         scores = glm_hc_mix::project(*h, w.fn, eps);
@@ -331,7 +333,9 @@ inline Site pre(const Weights4& w, const Array& residual, const Pending* pending
     --glm_hc_prefill::counts.collapse;
     ++counts.sites;
     counts.rows += rows;
-    ++counts.sites_by_width.at(rows);
+    if (rows >= 0 && rows < static_cast<int>(counts.sites_by_width.size())) {
+        ++counts.sites_by_width.at(rows);
+    }
     return {collapsed.branch, *h, collapsed.post, collapsed.comb};
 }
 

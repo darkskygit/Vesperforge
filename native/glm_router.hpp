@@ -145,14 +145,16 @@ inline std::optional<Selection> candidate(const Array& x, const Array& weight, c
     const bool witness = verify_enabled();
     auto scores = score(x, weight, bias, witness);
     auto selected = select(scores[0], scores[1]);
-    auto& row = counters[x.shape(0)];
-    ++row[calls];
-    row[layer_mask] |= uint64_t{1} << layer;
-    if (witness) {
-        const auto diffs = compare(x, weight, bias, scores, selected);
-        ++row[checks];
-        for (size_t i = 0; i < diffs.size(); ++i) {
-            row[raw_diff + i] += diffs[i];
+    if (x.shape(0) >= 0 && x.shape(0) < static_cast<int>(counters.size())) {
+        auto& row = counters[x.shape(0)];
+        ++row[calls];
+        row[layer_mask] |= uint64_t{1} << layer;
+        if (witness) {
+            const auto diffs = compare(x, weight, bias, scores, selected);
+            ++row[checks];
+            for (size_t i = 0; i < diffs.size(); ++i) {
+                row[raw_diff + i] += diffs[i];
+            }
         }
     }
     return selected;

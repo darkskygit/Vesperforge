@@ -346,8 +346,8 @@ inline std::unordered_map<std::uintptr_t, std::pair<Array, Array>>& fp32_weight_
     return cache;
 }
 
-inline std::array<std::optional<bool>, 16>& select_decode_qualified_cache() {
-    static thread_local std::array<std::optional<bool>, 16> qualified;
+inline std::array<std::optional<bool>, 32>& select_decode_qualified_cache() {
+    static thread_local std::array<std::optional<bool>, 32> qualified;
     return qualified;
 }
 
@@ -968,10 +968,14 @@ inline Array moe_decode_v2_apply(const Weights& w, const std::string& name, cons
         active = glm_decode_moe::activate_rows(plan, x, nullptr, fuse_shared,
                                                &scores[0], &scores[1]);
         routes.emplace(glm_router::Selection{*active.ids, *active.weights});
-        auto& row = glm_router::counters[lanes];
-        ++row[glm_router::calls];
-        row[glm_router::layer_mask] |= uint64_t{1} << layer;
-        ++glm_decode_moe::v2_counts.selected[lanes];
+        if (lanes >= 0 && lanes < static_cast<int>(glm_router::counters.size())) {
+            auto& row = glm_router::counters[lanes];
+            ++row[glm_router::calls];
+            row[glm_router::layer_mask] |= uint64_t{1} << layer;
+        }
+        if (lanes >= 0 && lanes < static_cast<int>(glm_decode_moe::v2_counts.selected.size())) {
+            ++glm_decode_moe::v2_counts.selected[lanes];
+        }
     } else {
         if (!routes) {
             routes = decode_router(w, name, x, layer);
@@ -987,7 +991,9 @@ inline Array moe_decode_v2_apply(const Weights& w, const std::string& name, cons
         }
         active = glm_decode_moe::activate_rows(plan, x, &routes->ids, fuse_shared);
     }
-    ++glm_decode_moe::v2_counts.layers[lanes];
+    if (lanes >= 0 && lanes < static_cast<int>(glm_decode_moe::v2_counts.layers.size())) {
+        ++glm_decode_moe::v2_counts.layers[lanes];
+    }
     return glm_decode_moe::combine_rows(plan, active.out, routes->ids, routes->weights, fuse_shared,
                                         on.down_rows);
 }
@@ -2610,9 +2616,10 @@ inline Array decode_pool_scores_heads(const Array& q, const Array& weights, cons
         )metal", decode_pool_scores_vec_header);
     const int rows = q.shape(0), pools = bank.shape(0);
     const bool staged = stage < 0 ? decode_head_tiles_stage : stage != 0;
+    const int row_denom = rows <= 2 ? rows : (rows <= 4 ? 4 : 8);
     if (!decode_head_tiles_vec_enabled()) {
         // Threadgroup memory: dots take ROWS * 32 * P floats, staged keys P * 129 elements.
-        const int limit = (staged ? 32 : 64) / (rows <= 2 ? rows : 4);
+        const int limit = std::max(8, (staged ? 32 : 64) / row_denom);
         const int per_group = std::min(pools_per_group > 0 ? pools_per_group
                                                            : decode_head_tiles_pools, limit);
         return scalar_kernel({q, weights, bank}, {{rows, pools}}, {q.dtype()},
@@ -2623,9 +2630,9 @@ inline Array decode_pool_scores_heads(const Array& q, const Array& weights, cons
                              std::nullopt, false, {})[0];
     }
     const bool bf16_bank = bank.dtype() == mx::bfloat16;
-    const int limit = staged
-        ? ((bf16_bank ? 64 : 32) / (rows <= 2 ? rows : 4))
-        : (64 / (rows <= 2 ? rows : 4));
+    const int limit = std::max(8, staged
+        ? ((bf16_bank ? 64 : 32) / row_denom)
+        : (64 / row_denom));
     const int default_pools = (bf16_bank && rows <= 2) ? 32 : decode_head_tiles_pools;
     const int per_group = std::min(pools_per_group > 0 ? pools_per_group : default_pools, limit);
     return vec_kernel({q, weights, bank}, {{rows, pools}}, {q.dtype()},
@@ -3993,9 +4000,9 @@ inline bool probe_decode_pool_selection(int rows, mx::Dtype bank_dtype, bool hea
             }
         } drain{stream};
         const mx::StreamContext scope(stream);
-        constexpr int pools = pool_budget + 1;
+        const int pools = pool_budget + (rows + pool_width - 1) / pool_width;
         constexpr int past = pool_budget * pool_width;
-        constexpr int context = pools * pool_width;
+        const int context = pools * pool_width;
         auto probe_q = mx::astype(
             mx::random::normal({rows, index_heads, index_dim}, mx::float32, 0.f, 1.f,
                                mx::random::key(0x676c7031u)),
@@ -4523,7 +4530,7 @@ inline Array select_decode(const Array& q, const Array& weights, const Array& ba
                            int past, int rows, int context) {
     const int pools = bank.shape(0);
     if (glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_FAST_SELECT", true) &&
-        mx::default_device() == mx::Device::gpu && rows <= 4 &&
+        mx::default_device() == mx::Device::gpu && rows <= 8 &&
         q.dtype() == mx::bfloat16 && weights.dtype() == q.dtype() &&
         (bank.dtype() == mx::float32 || bank.dtype() == mx::bfloat16) &&
         pools >= pool_budget &&
@@ -4560,7 +4567,7 @@ inline Array attend_sparse(const Array& q, const Array& latent, const Array& ind
                            int prefill_tiles, bool decode) {
     const int rows = q.shape(0);
     const int total = latent.shape(0);
-    const bool decode_rows = decode && rows <= 4;
+    const bool decode_rows = decode && rows <= 8;
     const auto bank = decode_rows && decode_bf16_bank() && !pools.float32_backing()
         ? pools.active()
         : pools.float32_active(decode_rows && persist_decode_pool_scores());
