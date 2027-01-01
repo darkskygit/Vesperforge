@@ -1,0 +1,1027 @@
+#pragma once
+
+// Gated Delta Product (GDP) 3-Householder recurrent attention operator.
+// Fuses separate depthwise causal K=4 conv1d, SiLU, L2 norm, scalar u=0 decay,
+// 3-step Householder state transition on FP32 S_h [64, 128], and reverse-order
+// Mamba-2 gated RMSNorm with per-channel o_norm [H * 64].
+
+#include "metal_kernel.hpp"
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vf::nemochonk::gdp {
+
+namespace mx = mlx::core;
+using Array = mx::array;
+
+enum class HouseholderAxisOrder : uint8_t {
+    HeadMajor = 0,
+    StepMajor = 1,
+};
+
+struct GdpConfig {
+    int num_heads = 24;
+    int head_dim_k = 128;
+    int head_dim_v = 64;
+    int num_householder = 3;
+    int conv_kernel = 4;
+    float q_scale = 0.08838834764831845f;
+    float l2_eps = 1e-6f;
+    float norm_eps = 1e-5f;
+    float beta_scale = 2.0f;
+    std::optional<float> decay_lower_bound = std::nullopt;
+    HouseholderAxisOrder axis_order = HouseholderAxisOrder::HeadMajor;
+};
+
+struct GdpPreworkOutput {
+    Array q_hat;      // [B, T, H, 128] FP32
+    Array k_hat;      // [B, T, H, 3, 128] FP32
+    Array v_act;      // [B, T, H, 3, 64] FP32
+    Array alpha;      // [B, T, H] FP32
+    Array beta;       // [B, T, H, 3] FP32
+    Array conv_q_out; // [B, H * 128, 3] BF16
+    Array conv_k_out; // [B, 3 * H * 128, 3] BF16
+    Array conv_v_out; // [B, 3 * H * 64, 3] BF16
+};
+
+struct GdpOutput {
+    Array out;        // [B, T, H * 64] BF16
+    Array state_out;  // [B, H, 64, 128] FP32
+    Array conv_q_out; // [B, H * 128, 3] BF16
+    Array conv_k_out; // [B, 3 * H * 128, 3] BF16
+    Array conv_v_out; // [B, 3 * H * 64, 3] BF16
+};
+
+inline constexpr const char* kGdpMetalHeader = R"metal(
+inline float nc_gdp_sigmoid(float z) {
+    #pragma clang fp reassociate(off) contract(off)
+    const float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(z)));
+    return (z < 0.0f) ? tail : (1.0f - tail);
+}
+
+inline float nc_gdp_silu(float z) {
+    #pragma clang fp reassociate(off) contract(off)
+    return z * nc_gdp_sigmoid(z);
+}
+
+inline float nc_gdp_softplus(float z) {
+    #pragma clang fp reassociate(off) contract(off)
+    return (z > 20.0f) ? z : metal::precise::log(1.0f + metal::precise::exp(z));
+}
+
+// Broadcast uses scratch[4] so back-to-back calls never collide with scratch[0..3].
+inline float nc_gdp_sum_128(float v, uint lane, uint sg, threadgroup float* scratch) {
+    #pragma clang fp reassociate(off) contract(off)
+    const float sg_sum = simd_sum(v);
+    if (lane == 0u) {
+        scratch[sg] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float t = (lane < 4u) ? scratch[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0u) {
+            scratch[4] = t;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return scratch[4];
+}
+)metal";
+
+inline GdpPreworkOutput vf_nemochonk_gdp_prework_metal(
+    const Array& q_raw,
+    const Array& k_raw,
+    const Array& v_raw,
+    const Array& w_decay,
+    const Array& w_beta,
+    const Array& conv_q_in,
+    const Array& conv_k_in,
+    const Array& conv_v_in,
+    const Array& q_conv_w,
+    const Array& k_conv_w,
+    const Array& v_conv_w,
+    const Array& a_log,
+    const Array& dt_bias,
+    const GdpConfig& cfg) {
+    if (cfg.num_heads <= 0 || cfg.head_dim_k != 128 || cfg.head_dim_v != 64 ||
+        cfg.num_householder != 3 || cfg.conv_kernel != 4) {
+        throw std::invalid_argument("vf_nemochonk_gdp_prework_metal requires H>0, dk=128, dv=64, U=3, K=4");
+    }
+    if (q_raw.ndim() != 3 || k_raw.ndim() != 3 || v_raw.ndim() != 3 ||
+        w_decay.ndim() != 3 || w_beta.ndim() != 3) {
+        throw std::invalid_argument("vf_nemochonk_gdp_prework_metal expects 3D [B, T, C] inputs");
+    }
+    const int B = q_raw.shape(0);
+    const int T = q_raw.shape(1);
+    const int H = cfg.num_heads;
+    const int q_dim = H * 128;
+    const int k_dim = 3 * H * 128;
+    const int v_dim = 3 * H * 64;
+    if (B <= 0 || T <= 0 ||
+        q_raw.shape(2) != q_dim || k_raw.shape() != mx::Shape{B, T, k_dim} ||
+        v_raw.shape() != mx::Shape{B, T, v_dim} ||
+        w_decay.shape() != mx::Shape{B, T, H} || w_beta.shape() != mx::Shape{B, T, 3 * H} ||
+        conv_q_in.shape() != mx::Shape{B, q_dim, 3} ||
+        conv_k_in.shape() != mx::Shape{B, k_dim, 3} ||
+        conv_v_in.shape() != mx::Shape{B, v_dim, 3} ||
+        q_conv_w.shape() != mx::Shape{q_dim, 4} ||
+        k_conv_w.shape() != mx::Shape{k_dim, 4} ||
+        v_conv_w.shape() != mx::Shape{v_dim, 4} ||
+        a_log.size() != static_cast<size_t>(H) || dt_bias.size() != static_cast<size_t>(H)) {
+        throw std::invalid_argument("vf_nemochonk_gdp_prework_metal input shape mismatch");
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_gdp_prework_metal",
+        {"q_raw", "k_raw", "v_raw", "w_decay", "w_beta",
+         "conv_q_in", "conv_k_in", "conv_v_in",
+         "q_conv_w", "k_conv_w", "v_conv_w",
+         "a_log", "dt_bias", "dims", "params"},
+        {"q_hat", "k_hat", "v_act", "alpha", "beta",
+         "conv_q_out", "conv_k_out", "conv_v_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint h = threadgroup_position_in_grid.x;
+        const uint bt = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+
+        const uint B = uint(dims[0]);
+        const uint T = uint(dims[1]);
+        const uint H = uint(dims[2]);
+        const uint step_major = uint(dims[3]);
+        if (h >= H || bt >= B * T) return;
+        const uint b = bt / T;
+        const uint t = bt % T;
+
+        const float q_scale = params[0];
+        const float l2_eps = params[1];
+        const float beta_scale = params[2];
+        const float has_lb = params[3];
+        const float lower_bound = params[4];
+
+        const uint q_dim = H * 128u;
+        const uint k_dim = 3u * H * 128u;
+        const uint v_dim = 3u * H * 64u;
+        const uint beta_dim = 3u * H;
+
+        threadgroup float scratch[5];
+
+        // 1. Q depthwise causal conv1d (K=4) + SiLU + L2 norm scaled by 1/sqrt(128).
+        {
+            const uint c = h * 128u + tid;
+            float z = 0.0f;
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int pos = int(t) - 3 + m;
+                const float xval = (pos < 0)
+                    ? float(conv_q_in[(size_t(b) * q_dim + c) * 3u + uint(pos + 3)])
+                    : float(q_raw[(size_t(b) * T + uint(pos)) * q_dim + c]);
+                const float wval = float(q_conv_w[size_t(c) * 4u + uint(m)]);
+                z = z + wval * xval;
+            }
+            const float qs = nc_gdp_silu(z);
+            const float sum_sq = nc_gdp_sum_128(qs * qs, lane, sg, scratch);
+            const float inv = metal::precise::rsqrt(sum_sq + l2_eps);
+            q_hat[((size_t(b) * T + t) * H + h) * 128u + tid] = (qs * inv) * q_scale;
+
+            if (t + 1u == T) {
+                #pragma unroll
+                for (int s = 0; s < 3; ++s) {
+                    const int pos = int(T) - 3 + s;
+                    const bfloat16_t raw_v = (pos < 0)
+                        ? conv_q_in[(size_t(b) * q_dim + c) * 3u + uint(pos + 3)]
+                        : q_raw[(size_t(b) * T + uint(pos)) * q_dim + c];
+                    conv_q_out[(size_t(b) * q_dim + c) * 3u + uint(s)] = raw_v;
+                }
+            }
+        }
+
+        // 2. K depthwise causal conv1d (K=4) + SiLU + unit L2 norm for u = 0, 1, 2.
+        #pragma unroll
+        for (uint u = 0u; u < 3u; ++u) {
+            const uint hu = (step_major != 0u) ? (u * H + h) : (h * 3u + u);
+            const uint c = hu * 128u + tid;
+            float z = 0.0f;
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int pos = int(t) - 3 + m;
+                const float xval = (pos < 0)
+                    ? float(conv_k_in[(size_t(b) * k_dim + c) * 3u + uint(pos + 3)])
+                    : float(k_raw[(size_t(b) * T + uint(pos)) * k_dim + c]);
+                const float wval = float(k_conv_w[size_t(c) * 4u + uint(m)]);
+                z = z + wval * xval;
+            }
+            const float ks = nc_gdp_silu(z);
+            const float sum_sq = nc_gdp_sum_128(ks * ks, lane, sg, scratch);
+            const float inv = metal::precise::rsqrt(sum_sq + l2_eps);
+            k_hat[(((size_t(b) * T + t) * H + h) * 3u + u) * 128u + tid] = ks * inv;
+
+            if (t + 1u == T) {
+                #pragma unroll
+                for (int s = 0; s < 3; ++s) {
+                    const int pos = int(T) - 3 + s;
+                    const bfloat16_t raw_v = (pos < 0)
+                        ? conv_k_in[(size_t(b) * k_dim + c) * 3u + uint(pos + 3)]
+                        : k_raw[(size_t(b) * T + uint(pos)) * k_dim + c];
+                    conv_k_out[(size_t(b) * k_dim + c) * 3u + uint(s)] = raw_v;
+                }
+            }
+        }
+
+        // 3. V depthwise causal conv1d (K=4) + SiLU for u = 0, 1, 2 (dv = 64).
+        if (tid < 64u) {
+            #pragma unroll
+            for (uint u = 0u; u < 3u; ++u) {
+                const uint hu = (step_major != 0u) ? (u * H + h) : (h * 3u + u);
+                const uint c = hu * 64u + tid;
+                float z = 0.0f;
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const int pos = int(t) - 3 + m;
+                    const float xval = (pos < 0)
+                        ? float(conv_v_in[(size_t(b) * v_dim + c) * 3u + uint(pos + 3)])
+                        : float(v_raw[(size_t(b) * T + uint(pos)) * v_dim + c]);
+                    const float wval = float(v_conv_w[size_t(c) * 4u + uint(m)]);
+                    z = z + wval * xval;
+                }
+                v_act[(((size_t(b) * T + t) * H + h) * 3u + u) * 64u + tid] = nc_gdp_silu(z);
+
+                if (t + 1u == T) {
+                    #pragma unroll
+                    for (int s = 0; s < 3; ++s) {
+                        const int pos = int(T) - 3 + s;
+                        const bfloat16_t raw_v = (pos < 0)
+                            ? conv_v_in[(size_t(b) * v_dim + c) * 3u + uint(pos + 3)]
+                            : v_raw[(size_t(b) * T + uint(pos)) * v_dim + c];
+                        conv_v_out[(size_t(b) * v_dim + c) * 3u + uint(s)] = raw_v;
+                    }
+                }
+            }
+        }
+
+        // 4. Scalar decay alpha (u = 0 only) and Householder step sizes beta (u = 0, 1, 2).
+        if (tid == 0u) {
+            const float d_raw = float(w_decay[(size_t(b) * T + t) * H + h]);
+            const float a_val = metal::precise::exp(float(a_log[h]));
+            const float sp = nc_gdp_softplus(d_raw + float(dt_bias[h]));
+            float g_h = -a_val * sp;
+            if (has_lb > 0.5f) {
+                g_h = max(g_h, lower_bound);
+            }
+            alpha[(size_t(b) * T + t) * H + h] = metal::precise::exp(g_h);
+
+            #pragma unroll
+            for (uint u = 0u; u < 3u; ++u) {
+                const uint hu = (step_major != 0u) ? (u * H + h) : (h * 3u + u);
+                const float b_raw = float(w_beta[(size_t(b) * T + t) * beta_dim + hu]);
+                beta[((size_t(b) * T + t) * H + h) * 3u + u] = beta_scale * nc_gdp_sigmoid(b_raw);
+            }
+        }
+        )metal",
+        kGdpMetalHeader);
+
+    auto as_bf16 = [](const Array& a) {
+        return mx::contiguous(a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16));
+    };
+    auto as_f32 = [](const Array& a) {
+        return mx::contiguous(a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32));
+    };
+
+    const std::array<int32_t, 4> dims_host = {
+        B, T, H, cfg.axis_order == HouseholderAxisOrder::StepMajor ? 1 : 0};
+    const std::array<float, 5> params_host = {
+        cfg.q_scale,
+        cfg.l2_eps,
+        cfg.beta_scale,
+        cfg.decay_lower_bound.has_value() ? 1.0f : 0.0f,
+        cfg.decay_lower_bound.value_or(0.0f),
+    };
+    Array dims(dims_host.data(), {4}, mx::int32);
+    Array params(params_host.data(), {5}, mx::float32);
+
+    auto outs = kernel(
+        {as_bf16(q_raw), as_bf16(k_raw), as_bf16(v_raw), as_bf16(w_decay), as_bf16(w_beta),
+         as_bf16(conv_q_in), as_bf16(conv_k_in), as_bf16(conv_v_in),
+         as_bf16(q_conv_w), as_bf16(k_conv_w), as_bf16(v_conv_w),
+         as_f32(a_log), as_f32(dt_bias), dims, params},
+        {{B, T, H, 128}, {B, T, H, 3, 128}, {B, T, H, 3, 64},
+         {B, T, H}, {B, T, H, 3},
+         {B, q_dim, 3}, {B, k_dim, 3}, {B, v_dim, 3}},
+        {mx::float32, mx::float32, mx::float32,
+         mx::float32, mx::float32,
+         mx::bfloat16, mx::bfloat16, mx::bfloat16},
+        {H * 128, B * T, 1}, {128, 1, 1},
+        {}, std::nullopt, false, {});
+
+    return {outs[0], outs[1], outs[2], outs[3], outs[4], outs[5], outs[6], outs[7]};
+}
+
+// Fused 3-Householder state transition plus reverse-order Mamba-2 gated RMSNorm.
+// TG = 256 (8 simdgroups x 32 lanes). Each thread holds float4 s[8] = 32 FP32 regs.
+// Zero threadgroup barriers inside the 3-Householder update loop.
+inline std::pair<Array, Array> vf_nemochonk_gdp_recurrence_gated_metal(
+    const Array& q_hat,
+    const Array& k_hat,
+    const Array& v_act,
+    const Array& alpha,
+    const Array& beta,
+    const Array& gate,
+    const Array& o_norm,
+    const Array& state_in,
+    const GdpConfig& cfg) {
+    if (cfg.num_heads <= 0 || cfg.head_dim_k != 128 || cfg.head_dim_v != 64 ||
+        cfg.num_householder != 3) {
+        throw std::invalid_argument("vf_nemochonk_gdp_recurrence_gated_metal requires H>0, dk=128, dv=64, U=3");
+    }
+    if (q_hat.ndim() != 4 || q_hat.shape(0) <= 0 || q_hat.shape(1) <= 0) {
+        throw std::invalid_argument("vf_nemochonk_gdp_recurrence_gated_metal invalid q_hat shape");
+    }
+    const int B = q_hat.shape(0);
+    const int T = q_hat.shape(1);
+    const int H = cfg.num_heads;
+    if (q_hat.shape() != mx::Shape{B, T, H, 128} ||
+        k_hat.shape() != mx::Shape{B, T, H, 3, 128} ||
+        v_act.shape() != mx::Shape{B, T, H, 3, 64} ||
+        alpha.shape() != mx::Shape{B, T, H} ||
+        beta.shape() != mx::Shape{B, T, H, 3} ||
+        gate.shape() != mx::Shape{B, T, H * 64} ||
+        o_norm.size() != static_cast<size_t>(H * 64) ||
+        state_in.shape() != mx::Shape{B, H, 64, 128}) {
+        throw std::invalid_argument("vf_nemochonk_gdp_recurrence_gated_metal input shape mismatch");
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_gdp_recurrence_gated_metal",
+        {"q_hat", "k_hat", "v_act", "alpha", "beta", "gate", "o_norm", "state_in", "dims", "eps_buf"},
+        {"out", "state_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint h = threadgroup_position_in_grid.x;
+        const uint b = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+
+        const uint B = uint(dims[0]);
+        const uint T = uint(dims[1]);
+        const uint H = uint(dims[2]);
+        if (h >= H || b >= B) return;
+
+        const float norm_eps = eps_buf[0];
+        const uint r_base = sg * 8u;
+        const uint c_base = lane * 4u;
+
+        // Load FP32 state S_h [64, 128] once into 32 scalar registers per thread.
+        const size_t state_head = (size_t(b) * H + h) * (64u * 128u);
+        float4 s[8];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const size_t off = state_head + size_t(r_base + i) * 128u + c_base;
+            s[i] = *(const device float4*)(state_in + off);
+        }
+
+        threadgroup float tg_yg[64];
+
+        for (uint t = 0u; t < T; ++t) {
+            const size_t bth = (size_t(b) * T + t) * H + h;
+            const float a_t = alpha[bth];
+            const size_t k_step = bth * 3u * 128u;
+            const size_t v_step = bth * 3u * 64u;
+            const size_t b_step = bth * 3u;
+            const size_t gate_head = (size_t(b) * T + t) * (size_t(H) * 64u) + size_t(h) * 64u;
+
+            // u = 0: decay S_h once then apply first Householder update.
+            {
+                const float4 k0 = *(const device float4*)(k_hat + k_step + c_base);
+                const float b0 = beta[b_step + 0u];
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    s[i] = s[i] * a_t;
+                    const float4 p = s[i] * k0;
+                    const float dot = ((p.x + p.y) + p.z) + p.w;
+                    const float sk = simd_sum(dot);
+                    const float r0 = v_act[v_step + r_base + i] - sk;
+                    s[i] = s[i] + (b0 * r0) * k0;
+                }
+            }
+
+            // u = 1: second Householder update with no decay.
+            {
+                const float4 k1 = *(const device float4*)(k_hat + k_step + 128u + c_base);
+                const float b1 = beta[b_step + 1u];
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    const float4 p = s[i] * k1;
+                    const float dot = ((p.x + p.y) + p.z) + p.w;
+                    const float sk = simd_sum(dot);
+                    const float r1 = v_act[v_step + 64u + r_base + i] - sk;
+                    s[i] = s[i] + (b1 * r1) * k1;
+                }
+            }
+
+            // u = 2: third Householder update and query readout.
+            {
+                const float4 k2 = *(const device float4*)(k_hat + k_step + 256u + c_base);
+                const float b2 = beta[b_step + 2u];
+                const float4 qv = *(const device float4*)(q_hat + bth * 128u + c_base);
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    const float4 p = s[i] * k2;
+                    const float dot = ((p.x + p.y) + p.z) + p.w;
+                    const float sk = simd_sum(dot);
+                    const float r2 = v_act[v_step + 128u + r_base + i] - sk;
+                    s[i] = s[i] + (b2 * r2) * k2;
+
+                    const float4 qp = s[i] * qv;
+                    const float qdot = ((qp.x + qp.y) + qp.z) + qp.w;
+                    const float y_i = simd_sum(qdot);
+                    if (lane == 0u) {
+                        const float g_val = float(gate[gate_head + r_base + i]);
+                        tg_yg[r_base + i] = y_i * nc_gdp_silu(g_val);
+                    }
+                }
+            }
+
+            // Fused reverse-order Mamba-2 RMSNorm_64 over y * SiLU(gate) with per-channel o_norm.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                const float v0 = tg_yg[lane];
+                const float v1 = tg_yg[lane + 32u];
+                const float sum_sq = simd_sum(v0 * v0 + v1 * v1);
+                const float rrms = metal::precise::rsqrt(sum_sq * (1.0f / 64.0f) + norm_eps);
+                const size_t w_head = size_t(h) * 64u;
+                out[gate_head + lane] = bfloat16_t((v0 * rrms) * float(o_norm[w_head + lane]));
+                out[gate_head + lane + 32u] = bfloat16_t((v1 * rrms) * float(o_norm[w_head + lane + 32u]));
+            }
+            if (t + 1u < T) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        // Write updated FP32 state S_h [64, 128] once at chunk exit.
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const size_t off = state_head + size_t(r_base + i) * 128u + c_base;
+            *(device float4*)(state_out + off) = s[i];
+        }
+        )metal",
+        kGdpMetalHeader);
+
+    auto as_f32 = [](const Array& a) {
+        return mx::contiguous(a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32));
+    };
+    auto as_bf16 = [](const Array& a) {
+        return mx::contiguous(a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16));
+    };
+
+    const std::array<int32_t, 3> dims_host = {B, T, H};
+    Array dims(dims_host.data(), {3}, mx::int32);
+    Array eps_buf(&cfg.norm_eps, {1}, mx::float32);
+
+    auto outs = kernel(
+        {as_f32(q_hat), as_f32(k_hat), as_f32(v_act), as_f32(alpha), as_f32(beta),
+         as_bf16(gate), as_bf16(o_norm), as_f32(state_in), dims, eps_buf},
+        {{B, T, H * 64}, {B, H, 64, 128}},
+        {mx::bfloat16, mx::float32},
+        {H * 256, B, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {});
+    return {outs[0], outs[1]};
+}
+
+inline GdpOutput gdp_fused_metal(
+    const Array& q_raw,
+    const Array& k_raw,
+    const Array& v_raw,
+    const Array& w_decay,
+    const Array& w_beta,
+    const Array& gate,
+    const Array& conv_q_in,
+    const Array& conv_k_in,
+    const Array& conv_v_in,
+    const Array& state_in,
+    const Array& q_conv_w,
+    const Array& k_conv_w,
+    const Array& v_conv_w,
+    const Array& a_log,
+    const Array& dt_bias,
+    const Array& o_norm,
+    const GdpConfig& cfg) {
+    auto pre = vf_nemochonk_gdp_prework_metal(
+        q_raw, k_raw, v_raw, w_decay, w_beta,
+        conv_q_in, conv_k_in, conv_v_in,
+        q_conv_w, k_conv_w, v_conv_w,
+        a_log, dt_bias, cfg);
+    auto [out, state_out] = vf_nemochonk_gdp_recurrence_gated_metal(
+        pre.q_hat, pre.k_hat, pre.v_act, pre.alpha, pre.beta,
+        gate, o_norm, state_in, cfg);
+    return {std::move(out), std::move(state_out),
+            std::move(pre.conv_q_out), std::move(pre.conv_k_out), std::move(pre.conv_v_out)};
+}
+
+inline float host_sigmoid(float z) {
+    const float tail = 1.0f / (1.0f + std::exp(std::fabs(z)));
+    return (z < 0.0f) ? tail : (1.0f - tail);
+}
+
+inline float host_silu(float z) {
+    return z * host_sigmoid(z);
+}
+
+inline float host_softplus(float z) {
+    return (z > 20.0f) ? z : std::log(1.0f + std::exp(z));
+}
+
+// Standalone reverse-order Mamba-2 gated RMSNorm_64 GPU reference kernel.
+inline Array gdp_reverse_gate_rmsnorm_gpu_ref(
+    const Array& y,      // [B, T, H, 64] FP32
+    const Array& gate,   // [B, T, H * 64] BF16
+    const Array& o_norm, // [H * 64] BF16
+    float norm_eps) {
+    const int B = y.shape(0);
+    const int T = y.shape(1);
+    const int H = y.shape(2);
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_gdp_reverse_gate_rmsnorm_ref",
+        {"y", "gate", "o_norm", "dims", "eps_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint h = threadgroup_position_in_grid.x;
+        const uint bt = threadgroup_position_in_grid.y;
+        const uint lane = thread_index_in_simdgroup;
+        const uint B = uint(dims[0]);
+        const uint T = uint(dims[1]);
+        const uint H = uint(dims[2]);
+        if (h >= H || bt >= B * T) return;
+
+        const size_t y_head = (size_t(bt) * H + h) * 64u;
+        const size_t g_head = size_t(bt) * (size_t(H) * 64u) + size_t(h) * 64u;
+        const size_t w_head = size_t(h) * 64u;
+
+        const float v0 = y[y_head + lane] * nc_gdp_silu(float(gate[g_head + lane]));
+        const float v1 = y[y_head + lane + 32u] * nc_gdp_silu(float(gate[g_head + lane + 32u]));
+        const float sum_sq = simd_sum(v0 * v0 + v1 * v1);
+        const float rrms = metal::precise::rsqrt(sum_sq * (1.0f / 64.0f) + eps_buf[0]);
+        out[g_head + lane] = bfloat16_t((v0 * rrms) * float(o_norm[w_head + lane]));
+        out[g_head + lane + 32u] = bfloat16_t((v1 * rrms) * float(o_norm[w_head + lane + 32u]));
+        )metal",
+        kGdpMetalHeader);
+
+    const std::array<int32_t, 3> dims_host = {B, T, H};
+    Array dims(dims_host.data(), {3}, mx::int32);
+    Array eps_buf(&norm_eps, {1}, mx::float32);
+    return kernel(
+        {mx::contiguous(mx::astype(y, mx::float32)),
+         mx::contiguous(gate.dtype() == mx::bfloat16 ? gate : mx::astype(gate, mx::bfloat16)),
+         mx::contiguous(o_norm.dtype() == mx::bfloat16 ? o_norm : mx::astype(o_norm, mx::bfloat16)),
+         dims, eps_buf},
+        {{B, T, H * 64}}, {mx::bfloat16},
+        {H * 32, B * T, 1}, {32, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+// Unfused step-by-step GPU reference (1 token per dispatch + separate gated RMSNorm)
+// to verify 0-ULP fusion parity across multi-step chunks.
+inline GdpOutput gdp_unfused_step_gpu_ref(
+    const Array& q_raw,
+    const Array& k_raw,
+    const Array& v_raw,
+    const Array& w_decay,
+    const Array& w_beta,
+    const Array& gate,
+    const Array& conv_q_in,
+    const Array& conv_k_in,
+    const Array& conv_v_in,
+    const Array& state_in,
+    const Array& q_conv_w,
+    const Array& k_conv_w,
+    const Array& v_conv_w,
+    const Array& a_log,
+    const Array& dt_bias,
+    const Array& o_norm,
+    const GdpConfig& cfg) {
+    const int B = q_raw.shape(0);
+    const int T = q_raw.shape(1);
+    const int H = cfg.num_heads;
+
+    static const auto step_kernel = vf::metal_kernel(
+        "vf_nemochonk_gdp_single_step_ref",
+        {"q_hat", "k_hat", "v_act", "alpha", "beta", "state_in", "dims"},
+        {"y_out", "state_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint h = threadgroup_position_in_grid.x;
+        const uint b = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint B = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        if (h >= H || b >= B) return;
+
+        const uint r_base = sg * 8u;
+        const uint c_base = lane * 4u;
+        const size_t state_head = (size_t(b) * H + h) * (64u * 128u);
+        const size_t bh = size_t(b) * H + h;
+        const float a_t = alpha[bh];
+
+        float4 s[8];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            s[i] = *(const device float4*)(state_in + state_head + size_t(r_base + i) * 128u + c_base);
+        }
+
+        const float4 k0 = *(const device float4*)(k_hat + bh * 3u * 128u + c_base);
+        const float b0 = beta[bh * 3u + 0u];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            s[i] = s[i] * a_t;
+            const float4 p = s[i] * k0;
+            const float sk = simd_sum(((p.x + p.y) + p.z) + p.w);
+            s[i] = s[i] + (b0 * (v_act[bh * 3u * 64u + r_base + i] - sk)) * k0;
+        }
+
+        const float4 k1 = *(const device float4*)(k_hat + bh * 3u * 128u + 128u + c_base);
+        const float b1 = beta[bh * 3u + 1u];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const float4 p = s[i] * k1;
+            const float sk = simd_sum(((p.x + p.y) + p.z) + p.w);
+            s[i] = s[i] + (b1 * (v_act[bh * 3u * 64u + 64u + r_base + i] - sk)) * k1;
+        }
+
+        const float4 k2 = *(const device float4*)(k_hat + bh * 3u * 128u + 256u + c_base);
+        const float b2 = beta[bh * 3u + 2u];
+        const float4 qv = *(const device float4*)(q_hat + bh * 128u + c_base);
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const float4 p = s[i] * k2;
+            const float sk = simd_sum(((p.x + p.y) + p.z) + p.w);
+            s[i] = s[i] + (b2 * (v_act[bh * 3u * 64u + 128u + r_base + i] - sk)) * k2;
+            const float4 qp = s[i] * qv;
+            const float yi = simd_sum(((qp.x + qp.y) + qp.z) + qp.w);
+            if (lane == 0u) y_out[bh * 64u + r_base + i] = yi;
+            *(device float4*)(state_out + state_head + size_t(r_base + i) * 128u + c_base) = s[i];
+        }
+        )metal");
+
+    auto slice_t = [](const Array& a, int t) {
+        return mx::contiguous(mx::slice(a, {0, t, 0}, {a.shape(0), t + 1, a.shape(2)}));
+    };
+
+    Array st = mx::contiguous(mx::astype(state_in, mx::float32));
+    Array cq = conv_q_in;
+    Array ck = conv_k_in;
+    Array cv = conv_v_in;
+    std::vector<Array> ys;
+    ys.reserve(static_cast<size_t>(T));
+    const std::array<int32_t, 2> dims_host = {B, H};
+    Array dims(dims_host.data(), {2}, mx::int32);
+
+    for (int t = 0; t < T; ++t) {
+        auto pre = vf_nemochonk_gdp_prework_metal(
+            slice_t(q_raw, t), slice_t(k_raw, t), slice_t(v_raw, t),
+            slice_t(w_decay, t), slice_t(w_beta, t),
+            cq, ck, cv, q_conv_w, k_conv_w, v_conv_w, a_log, dt_bias, cfg);
+        auto step = step_kernel(
+            {mx::reshape(pre.q_hat, {B, H, 128}),
+             mx::reshape(pre.k_hat, {B, H, 3, 128}),
+             mx::reshape(pre.v_act, {B, H, 3, 64}),
+             mx::reshape(pre.alpha, {B, H}),
+             mx::reshape(pre.beta, {B, H, 3}),
+             st, dims},
+            {{B, 1, H, 64}, {B, H, 64, 128}},
+            {mx::float32, mx::float32},
+            {H * 256, B, 1}, {256, 1, 1}, {}, std::nullopt, false, {});
+        ys.push_back(step[0]);
+        st = step[1];
+        cq = pre.conv_q_out;
+        ck = pre.conv_k_out;
+        cv = pre.conv_v_out;
+    }
+
+    Array y_all = (ys.size() == 1) ? std::move(ys[0]) : mx::concatenate(std::move(ys), 1);
+    Array out = gdp_reverse_gate_rmsnorm_gpu_ref(y_all, gate, o_norm, cfg.norm_eps);
+    return {std::move(out), std::move(st), std::move(cq), std::move(ck), std::move(cv)};
+}
+
+// Explicit step-by-step FP32 reference for GDP (supports both reverse Mamba-2 gating
+// and standard forward gating for counter-proof tests).
+inline GdpOutput gdp_reference_fp32(
+    const Array& q_raw,
+    const Array& k_raw,
+    const Array& v_raw,
+    const Array& w_decay,
+    const Array& w_beta,
+    const Array& gate,
+    const Array& conv_q_in,
+    const Array& conv_k_in,
+    const Array& conv_v_in,
+    const Array& state_in,
+    const Array& q_conv_w,
+    const Array& k_conv_w,
+    const Array& v_conv_w,
+    const Array& a_log,
+    const Array& dt_bias,
+    const Array& o_norm,
+    const GdpConfig& cfg,
+    bool reverse_gate = true) {
+    auto eval_bf16 = [](const Array& a) {
+        Array c = mx::contiguous(a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16));
+        mx::eval(c);
+        return c;
+    };
+    auto eval_f32 = [](const Array& a) {
+        Array c = mx::contiguous(a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32));
+        mx::eval(c);
+        return c;
+    };
+
+    Array qr = eval_bf16(q_raw);
+    Array kr = eval_bf16(k_raw);
+    Array vr = eval_bf16(v_raw);
+    Array wd = eval_bf16(w_decay);
+    Array wb = eval_bf16(w_beta);
+    Array gt = eval_bf16(gate);
+    Array cqi = eval_bf16(conv_q_in);
+    Array cki = eval_bf16(conv_k_in);
+    Array cvi = eval_bf16(conv_v_in);
+    Array si = eval_f32(state_in);
+    Array qcw = eval_bf16(q_conv_w);
+    Array kcw = eval_bf16(k_conv_w);
+    Array vcw = eval_bf16(v_conv_w);
+    Array al = eval_f32(a_log);
+    Array dtb = eval_f32(dt_bias);
+    Array onw = eval_bf16(o_norm);
+
+    const int B = qr.shape(0);
+    const int T = qr.shape(1);
+    const int H = cfg.num_heads;
+    const int dk = cfg.head_dim_k;
+    const int dv = cfg.head_dim_v;
+    const int q_dim = H * dk;
+    const int k_dim = 3 * H * dk;
+    const int v_dim = 3 * H * dv;
+    const int beta_dim = 3 * H;
+    const bool step_major = (cfg.axis_order == HouseholderAxisOrder::StepMajor);
+
+    const auto* qr_p = qr.data<mx::bfloat16_t>();
+    const auto* kr_p = kr.data<mx::bfloat16_t>();
+    const auto* vr_p = vr.data<mx::bfloat16_t>();
+    const auto* wd_p = wd.data<mx::bfloat16_t>();
+    const auto* wb_p = wb.data<mx::bfloat16_t>();
+    const auto* gt_p = gt.data<mx::bfloat16_t>();
+    const auto* cqi_p = cqi.data<mx::bfloat16_t>();
+    const auto* cki_p = cki.data<mx::bfloat16_t>();
+    const auto* cvi_p = cvi.data<mx::bfloat16_t>();
+    const float* si_p = si.data<float>();
+    const auto* qcw_p = qcw.data<mx::bfloat16_t>();
+    const auto* kcw_p = kcw.data<mx::bfloat16_t>();
+    const auto* vcw_p = vcw.data<mx::bfloat16_t>();
+    const float* al_p = al.data<float>();
+    const float* dtb_p = dtb.data<float>();
+    const auto* onw_p = onw.data<mx::bfloat16_t>();
+
+    std::vector<mx::bfloat16_t> out_h(static_cast<size_t>(B) * T * H * dv);
+    std::vector<float> state_h(si_p, si_p + static_cast<size_t>(B) * H * dv * dk);
+    std::vector<mx::bfloat16_t> cq_out(static_cast<size_t>(B) * q_dim * 3u);
+    std::vector<mx::bfloat16_t> ck_out(static_cast<size_t>(B) * k_dim * 3u);
+    std::vector<mx::bfloat16_t> cv_out(static_cast<size_t>(B) * v_dim * 3u);
+
+    auto tree_sum_32 = [](const float vals[32]) -> float {
+        float tmp[32];
+        for (int i = 0; i < 32; ++i) tmp[i] = vals[i];
+        for (int step = 1; step < 32; step <<= 1) {
+            for (int i = 0; i < 32; i += step * 2) {
+                tmp[i] = tmp[i] + tmp[i + step];
+            }
+        }
+        return tmp[0];
+    };
+
+    auto dot128 = [&](const float* a, const float* b) -> float {
+        float lane_sums[32];
+        for (int lane = 0; lane < 32; ++lane) {
+            const int c = lane * 4;
+            const float p0 = a[c + 0] * b[c + 0];
+            const float p1 = a[c + 1] * b[c + 1];
+            const float p2 = a[c + 2] * b[c + 2];
+            const float p3 = a[c + 3] * b[c + 3];
+            lane_sums[lane] = ((p0 + p1) + p2) + p3;
+        }
+        return tree_sum_32(lane_sums);
+    };
+
+    std::vector<float> q_vec(static_cast<size_t>(dk));
+    std::vector<float> k_vec(static_cast<size_t>(3 * dk));
+    std::vector<float> v_vec(static_cast<size_t>(3 * dv));
+    std::vector<float> y_vec(static_cast<size_t>(dv));
+    std::vector<float> yg_vec(static_cast<size_t>(dv));
+
+    for (int b = 0; b < B; ++b) {
+        // Update rolling conv states.
+        for (int c = 0; c < q_dim; ++c) {
+            for (int s = 0; s < 3; ++s) {
+                const int pos = T - 3 + s;
+                cq_out[(static_cast<size_t>(b) * q_dim + c) * 3u + s] = (pos < 0)
+                    ? cqi_p[(static_cast<size_t>(b) * q_dim + c) * 3u + (pos + 3)]
+                    : qr_p[(static_cast<size_t>(b) * T + pos) * q_dim + c];
+            }
+        }
+        for (int c = 0; c < k_dim; ++c) {
+            for (int s = 0; s < 3; ++s) {
+                const int pos = T - 3 + s;
+                ck_out[(static_cast<size_t>(b) * k_dim + c) * 3u + s] = (pos < 0)
+                    ? cki_p[(static_cast<size_t>(b) * k_dim + c) * 3u + (pos + 3)]
+                    : kr_p[(static_cast<size_t>(b) * T + pos) * k_dim + c];
+            }
+        }
+        for (int c = 0; c < v_dim; ++c) {
+            for (int s = 0; s < 3; ++s) {
+                const int pos = T - 3 + s;
+                cv_out[(static_cast<size_t>(b) * v_dim + c) * 3u + s] = (pos < 0)
+                    ? cvi_p[(static_cast<size_t>(b) * v_dim + c) * 3u + (pos + 3)]
+                    : vr_p[(static_cast<size_t>(b) * T + pos) * v_dim + c];
+            }
+        }
+
+        for (int h = 0; h < H; ++h) {
+            float* s_head = state_h.data() + (static_cast<size_t>(b) * H + h) * (dv * dk);
+            for (int t = 0; t < T; ++t) {
+                // Q conv1d + SiLU + L2 norm.
+                float q_sg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int sg = 0; sg < 4; ++sg) {
+                    float lanes[32];
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int j = sg * 32 + lane;
+                        const int c = h * dk + j;
+                        float z = 0.0f;
+                        for (int m = 0; m < 4; ++m) {
+                            const int pos = t - 3 + m;
+                            const float xv = (pos < 0)
+                                ? static_cast<float>(cqi_p[(static_cast<size_t>(b) * q_dim + c) * 3u + (pos + 3)])
+                                : static_cast<float>(qr_p[(static_cast<size_t>(b) * T + pos) * q_dim + c]);
+                            z = z + static_cast<float>(qcw_p[static_cast<size_t>(c) * 4u + m]) * xv;
+                        }
+                        const float qs = host_silu(z);
+                        q_vec[static_cast<size_t>(j)] = qs;
+                        lanes[lane] = qs * qs;
+                    }
+                    q_sg[sg] = tree_sum_32(lanes);
+                }
+                const float q_sum_sq = (q_sg[0] + q_sg[1]) + (q_sg[2] + q_sg[3]);
+                const float q_inv = 1.0f / std::sqrt(q_sum_sq + cfg.l2_eps);
+                for (int j = 0; j < dk; ++j) {
+                    q_vec[static_cast<size_t>(j)] = (q_vec[static_cast<size_t>(j)] * q_inv) * cfg.q_scale;
+                }
+
+                // K conv1d + SiLU + unit L2 norm for u = 0..2.
+                for (int u = 0; u < 3; ++u) {
+                    const int hu = step_major ? (u * H + h) : (h * 3 + u);
+                    float k_sg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (int sg = 0; sg < 4; ++sg) {
+                        float lanes[32];
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const int j = sg * 32 + lane;
+                            const int c = hu * dk + j;
+                            float z = 0.0f;
+                            for (int m = 0; m < 4; ++m) {
+                                const int pos = t - 3 + m;
+                                const float xv = (pos < 0)
+                                    ? static_cast<float>(cki_p[(static_cast<size_t>(b) * k_dim + c) * 3u + (pos + 3)])
+                                    : static_cast<float>(kr_p[(static_cast<size_t>(b) * T + pos) * k_dim + c]);
+                                z = z + static_cast<float>(kcw_p[static_cast<size_t>(c) * 4u + m]) * xv;
+                            }
+                            const float ks = host_silu(z);
+                            k_vec[static_cast<size_t>(u * dk + j)] = ks;
+                            lanes[lane] = ks * ks;
+                        }
+                        k_sg[sg] = tree_sum_32(lanes);
+                    }
+                    const float k_sum_sq = (k_sg[0] + k_sg[1]) + (k_sg[2] + k_sg[3]);
+                    const float k_inv = 1.0f / std::sqrt(k_sum_sq + cfg.l2_eps);
+                    for (int j = 0; j < dk; ++j) {
+                        k_vec[static_cast<size_t>(u * dk + j)] *= k_inv;
+                    }
+                }
+
+                // V conv1d + SiLU for u = 0..2.
+                for (int u = 0; u < 3; ++u) {
+                    const int hu = step_major ? (u * H + h) : (h * 3 + u);
+                    for (int i = 0; i < dv; ++i) {
+                        const int c = hu * dv + i;
+                        float z = 0.0f;
+                        for (int m = 0; m < 4; ++m) {
+                            const int pos = t - 3 + m;
+                            const float xv = (pos < 0)
+                                ? static_cast<float>(cvi_p[(static_cast<size_t>(b) * v_dim + c) * 3u + (pos + 3)])
+                                : static_cast<float>(vr_p[(static_cast<size_t>(b) * T + pos) * v_dim + c]);
+                            z = z + static_cast<float>(vcw_p[static_cast<size_t>(c) * 4u + m]) * xv;
+                        }
+                        v_vec[static_cast<size_t>(u * dv + i)] = host_silu(z);
+                    }
+                }
+
+                // Decay alpha (u = 0 only) and beta (u = 0..2).
+                const float d_raw = static_cast<float>(wd_p[(static_cast<size_t>(b) * T + t) * H + h]);
+                float g_h = -std::exp(al_p[h]) * host_softplus(d_raw + dtb_p[h]);
+                if (cfg.decay_lower_bound.has_value()) {
+                    g_h = std::max(g_h, *cfg.decay_lower_bound);
+                }
+                const float alpha_h = std::exp(g_h);
+
+                float beta_h[3];
+                for (int u = 0; u < 3; ++u) {
+                    const int hu = step_major ? (u * H + h) : (h * 3 + u);
+                    const float b_raw = static_cast<float>(wb_p[(static_cast<size_t>(b) * T + t) * beta_dim + hu]);
+                    beta_h[u] = cfg.beta_scale * host_sigmoid(b_raw);
+                }
+
+                // 3-Householder state transition.
+                for (int u = 0; u < 3; ++u) {
+                    const float* ku = k_vec.data() + u * dk;
+                    const float* vu = v_vec.data() + u * dv;
+                    const float bu = beta_h[u];
+                    for (int i = 0; i < dv; ++i) {
+                        float* row = s_head + i * dk;
+                        if (u == 0) {
+                            for (int j = 0; j < dk; ++j) row[j] *= alpha_h;
+                        }
+                        const float sk = dot128(row, ku);
+                        const float ru = vu[i] - sk;
+                        const float scale = bu * ru;
+                        for (int j = 0; j < dk; ++j) {
+                            row[j] = row[j] + scale * ku[j];
+                        }
+                    }
+                }
+
+                // Query readout after u = 2.
+                for (int i = 0; i < dv; ++i) {
+                    y_vec[static_cast<size_t>(i)] = dot128(s_head + i * dk, q_vec.data());
+                }
+
+                const size_t gate_head = (static_cast<size_t>(b) * T + t) * (static_cast<size_t>(H) * dv) +
+                                         static_cast<size_t>(h) * dv;
+                const size_t w_head = static_cast<size_t>(h) * dv;
+
+                if (reverse_gate) {
+                    // Reverse Mamba-2 order: RMSNorm_64(y * SiLU(gate)) * o_norm.
+                    float sq_lanes[32];
+                    for (int i = 0; i < dv; ++i) {
+                        const float g_val = static_cast<float>(gt_p[gate_head + i]);
+                        yg_vec[static_cast<size_t>(i)] = y_vec[static_cast<size_t>(i)] * host_silu(g_val);
+                    }
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const float v0 = yg_vec[static_cast<size_t>(lane)];
+                        const float v1 = yg_vec[static_cast<size_t>(lane + 32)];
+                        sq_lanes[lane] = v0 * v0 + v1 * v1;
+                    }
+                    const float sum_sq = tree_sum_32(sq_lanes);
+                    const float rrms = 1.0f / std::sqrt(sum_sq * (1.0f / 64.0f) + cfg.norm_eps);
+                    for (int i = 0; i < dv; ++i) {
+                        const float w = static_cast<float>(onw_p[w_head + i]);
+                        out_h[gate_head + i] = mx::bfloat16_t((yg_vec[static_cast<size_t>(i)] * rrms) * w);
+                    }
+                } else {
+                    // Standard forward order: RMSNorm_64(y) * o_norm * SiLU(gate).
+                    float sq_lanes[32];
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const float v0 = y_vec[static_cast<size_t>(lane)];
+                        const float v1 = y_vec[static_cast<size_t>(lane + 32)];
+                        sq_lanes[lane] = v0 * v0 + v1 * v1;
+                    }
+                    const float sum_sq = tree_sum_32(sq_lanes);
+                    const float rrms = 1.0f / std::sqrt(sum_sq * (1.0f / 64.0f) + cfg.norm_eps);
+                    for (int i = 0; i < dv; ++i) {
+                        const float w = static_cast<float>(onw_p[w_head + i]);
+                        const float g_val = static_cast<float>(gt_p[gate_head + i]);
+                        out_h[gate_head + i] = mx::bfloat16_t(((y_vec[static_cast<size_t>(i)] * rrms) * w) * host_silu(g_val));
+                    }
+                }
+            }
+        }
+    }
+
+    return {
+        Array(out_h.data(), {B, T, H * dv}, mx::bfloat16),
+        Array(state_h.data(), {B, H, dv, dk}, mx::float32),
+        Array(cq_out.data(), {B, q_dim, 3}, mx::bfloat16),
+        Array(ck_out.data(), {B, k_dim, 3}, mx::bfloat16),
+        Array(cv_out.data(), {B, v_dim, 3}, mx::bfloat16),
+    };
+}
+
+}  // namespace vf::nemochonk::gdp

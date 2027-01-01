@@ -1,0 +1,419 @@
+// Offline UE8M0 FP8 KV/Indexer round-trip, ReLU FP8 Lightning Indexer Top-2048,
+// and NaN-poisoned capacity tail adversarial tests for DSA Sparse NoPE MQA.
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native \
+//     -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
+//     tests/native_nemochonk_dsa.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_nemochonk_dsa
+//   /tmp/native_nemochonk_dsa
+
+#include "nemochonk_dsa.hpp"
+
+#include <mlx/config.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace mx = mlx::core;
+using namespace vf::nemochonk::dsa;
+
+void require(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+Array make_f32(const mx::Shape& shape, std::mt19937& rng, float scale) {
+    size_t n = 1;
+    for (int d : shape) n *= static_cast<size_t>(d);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> buf(n);
+    for (size_t i = 0; i < n; ++i) buf[i] = dist(rng);
+    return Array(buf.data(), shape, mx::float32);
+}
+
+Array make_bf16(const mx::Shape& shape, std::mt19937& rng, float scale) {
+    return mx::contiguous(mx::astype(make_f32(shape, rng, scale), mx::bfloat16));
+}
+
+bool all_finite(const Array& a) {
+    Array ok = mx::all(mx::isfinite(mx::astype(a, mx::float32)));
+    mx::eval(ok);
+    return ok.item<bool>();
+}
+
+void require_exact_bytes(const Array& a_in, const Array& b_in, const std::string& label) {
+    Array a = mx::contiguous(a_in);
+    Array b = mx::contiguous(b_in);
+    mx::eval({a, b});
+    require(a.shape() == b.shape() && a.dtype() == b.dtype(), label + " metadata mismatch");
+    if (std::memcmp(a.data<char>(), b.data<char>(), a.nbytes()) != 0) {
+        std::fprintf(stderr, "FAIL [%s]: byte mismatch\n", label.c_str());
+        std::exit(1);
+    }
+}
+
+void require_exact_bf16(const Array& a_in, const Array& b_in, const std::string& label) {
+    Array a = mx::contiguous(mx::astype(a_in, mx::bfloat16));
+    Array b = mx::contiguous(mx::astype(b_in, mx::bfloat16));
+    mx::eval({a, b});
+    require(a.shape() == b.shape(), label + " shape mismatch");
+    const auto* pa = reinterpret_cast<const uint16_t*>(a.data<mx::bfloat16_t>());
+    const auto* pb = reinterpret_cast<const uint16_t*>(b.data<mx::bfloat16_t>());
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (pa[i] != pb[i]) {
+            const int ulp = static_cast<int>(pa[i] > pb[i] ? (pa[i] - pb[i]) : (pb[i] - pa[i]));
+            std::fprintf(stderr, "FAIL [%s]: idx=%zu a=0x%04x b=0x%04x ulp=%d\n",
+                         label.c_str(), i, pa[i], pb[i], ulp);
+            std::exit(1);
+        }
+    }
+}
+
+// Fill [visible..cap) of a packed UE8M0 FP8 buffer with 0x7F (FP8 E4M3 NaN) and 0xFF (UE8M0 NaN scale).
+Array make_poisoned_pool(const Array& valid_rows, int capacity, int dim) {
+    const int groups = dim / kKvGroupSize;
+    const int stride = dim + groups;
+    Array vc = mx::contiguous(valid_rows);
+    mx::eval(vc);
+    const int visible = vc.shape(0);
+    require(visible <= capacity && vc.shape(1) == stride, "poisoned pool shape");
+
+    std::vector<uint8_t> buf(static_cast<size_t>(capacity) * stride);
+    if (visible > 0) {
+        std::memcpy(buf.data(), vc.data<uint8_t>(), static_cast<size_t>(visible) * stride);
+    }
+    for (int r = visible; r < capacity; ++r) {
+        uint8_t* dst = buf.data() + static_cast<size_t>(r) * stride;
+        std::memset(dst, 0x7F, static_cast<size_t>(dim));
+        std::memset(dst + dim, 0xFF, static_cast<size_t>(groups));
+    }
+    return Array(buf.data(), {capacity, stride}, mx::uint8);
+}
+
+void test_ue8m0_kv_and_indexer_roundtrip() {
+    std::mt19937 rng(5101);
+    const int n = 37;
+    Array k_bf = make_bf16({n, kHeadDim}, rng, 3.0f);
+    Array v_bf = make_bf16({n, kHeadDim}, rng, 3.0f);
+    Array ik_bf = make_bf16({n, kIndexerHeadDim}, rng, 3.0f);
+
+    // Inject boundary rows: zero, 0x1.0p-126f, 0x1.0p-118f (FTZ-sensitive), 1e-7f, and 448 saturation.
+    {
+        mx::eval({k_bf, v_bf, ik_bf});
+        std::vector<mx::bfloat16_t> kh(k_bf.data<mx::bfloat16_t>(), k_bf.data<mx::bfloat16_t>() + k_bf.size());
+        std::vector<mx::bfloat16_t> vh(v_bf.data<mx::bfloat16_t>(), v_bf.data<mx::bfloat16_t>() + v_bf.size());
+        std::vector<mx::bfloat16_t> ih(ik_bf.data<mx::bfloat16_t>(), ik_bf.data<mx::bfloat16_t>() + ik_bf.size());
+        for (int j = 0; j < kHeadDim; ++j) {
+            kh[0 * kHeadDim + j] = mx::bfloat16_t(0.0f);
+            vh[0 * kHeadDim + j] = mx::bfloat16_t(0.0f);
+            kh[1 * kHeadDim + j] = mx::bfloat16_t((j & 1) ? 0x1.0p-126f : -0x1.0p-126f);
+            vh[1 * kHeadDim + j] = mx::bfloat16_t((j & 1) ? -0x1.0p-126f : 0x1.0p-126f);
+            kh[2 * kHeadDim + j] = mx::bfloat16_t((j & 1) ? 0x1.0p-118f : -0x1.0p-118f);
+            vh[2 * kHeadDim + j] = mx::bfloat16_t((j & 1) ? -0x1.0p-118f : 0x1.0p-118f);
+            kh[3 * kHeadDim + j] = mx::bfloat16_t(1e-7f);
+            vh[3 * kHeadDim + j] = mx::bfloat16_t(-1e-7f);
+            kh[4 * kHeadDim + j] = mx::bfloat16_t((j & 1) ? 1e38f : -1e38f);
+            vh[4 * kHeadDim + j] = mx::bfloat16_t((j & 1) ? -5000.0f : 5000.0f);
+        }
+        for (int j = 0; j < kIndexerHeadDim; ++j) {
+            ih[0 * kIndexerHeadDim + j] = mx::bfloat16_t(0.0f);
+            ih[1 * kIndexerHeadDim + j] = mx::bfloat16_t((j & 1) ? 0x1.0p-126f : -0x1.0p-126f);
+            ih[2 * kIndexerHeadDim + j] = mx::bfloat16_t((j & 1) ? 0x1.0p-118f : -0x1.0p-118f);
+            ih[3 * kIndexerHeadDim + j] = mx::bfloat16_t(1e-7f);
+            ih[4 * kIndexerHeadDim + j] = mx::bfloat16_t((j & 1) ? 1e38f : -1e38f);
+        }
+        k_bf = Array(kh.data(), {n, kHeadDim}, mx::bfloat16);
+        v_bf = Array(vh.data(), {n, kHeadDim}, mx::bfloat16);
+        ik_bf = Array(ih.data(), {n, kIndexerHeadDim}, mx::bfloat16);
+    }
+
+    auto [kp, vp] = vf_nemochonk_dsa_write_kv_ue8m0(k_bf, v_bf);
+    Array ikp = vf_nemochonk_dsa_pack_128_ue8m0(ik_bf);
+
+    require(kp.shape() == mx::Shape({n, 264}) && vp.shape() == mx::Shape({n, 264}),
+            "KV byte stride must be 264 + 264 = 528 B/tok");
+    require(kp.nbytes() + vp.nbytes() == static_cast<size_t>(n) * 528u,
+            "KV total bytes per token must equal 528");
+    require(ikp.shape() == mx::Shape({n, 132}) && ikp.nbytes() == static_cast<size_t>(n) * 132u,
+            "Indexer K byte stride must equal 132 B/tok");
+
+    Array kp_ref = dsa_pack_ue8m0_ref(k_bf);
+    Array vp_ref = dsa_pack_ue8m0_ref(v_bf);
+    Array ikp_ref = dsa_pack_ue8m0_ref(ik_bf);
+
+    require_exact_bytes(kp, kp_ref, "kv_k_pack_ue8m0");
+    require_exact_bytes(vp, vp_ref, "kv_v_pack_ue8m0");
+    require_exact_bytes(ikp, ikp_ref, "indexer_k_pack_ue8m0");
+
+    // Verify zero row, 0x1.0p-126f, and 0x1.0p-118f round-trip exactly without FTZ drift.
+    Array k_unp = dsa_unpack_ue8m0_ref(kp, kHeadDim);
+    Array v_unp = dsa_unpack_ue8m0_ref(vp, kHeadDim);
+    Array ik_unp = dsa_unpack_ue8m0_ref(ikp, kIndexerHeadDim);
+    require(all_finite(k_unp) && all_finite(v_unp) && all_finite(ik_unp),
+            "unpacked UE8M0 records including zero, tiny, and saturated rows must be finite");
+    mx::eval({kp, ikp, k_unp, ik_unp});
+    for (int j = 0; j < kHeadDim; ++j) {
+        require(k_unp.data<float>()[0 * kHeadDim + j] == 0.0f, "zero row must round-trip to exact 0.0f");
+        const float expected_126 = (j & 1) ? 0x1.0p-126f : -0x1.0p-126f;
+        const float expected_118 = (j & 1) ? 0x1.0p-118f : -0x1.0p-118f;
+        require(k_unp.data<float>()[1 * kHeadDim + j] == expected_126,
+                "0x1.0p-126f KV row must round-trip exactly");
+        require(k_unp.data<float>()[2 * kHeadDim + j] == expected_118,
+                "0x1.0p-118f KV row must round-trip exactly");
+    }
+    for (int g = 0; g < kKvScaleBytes; ++g) {
+        require(kp.data<uint8_t>()[1 * kKvPlaneBytes + kHeadDim + g] == 0u,
+                "0x1.0p-126f UE8M0 scale byte must be 0");
+        require(kp.data<uint8_t>()[2 * kKvPlaneBytes + kHeadDim + g] == 1u,
+                "0x1.0p-118f UE8M0 scale byte must be 1");
+    }
+    for (int j = 0; j < kIndexerHeadDim; ++j) {
+        const float expected_126 = (j & 1) ? 0x1.0p-126f : -0x1.0p-126f;
+        const float expected_118 = (j & 1) ? 0x1.0p-118f : -0x1.0p-118f;
+        require(ik_unp.data<float>()[1 * kIndexerHeadDim + j] == expected_126,
+                "0x1.0p-126f indexer K row must round-trip exactly");
+        require(ik_unp.data<float>()[2 * kIndexerHeadDim + j] == expected_118,
+                "0x1.0p-118f indexer K row must round-trip exactly");
+    }
+
+    // Verify DsaKvCache grows via vf::kv_capacity without fixed cap.
+    DsaKvCache cache;
+    cache.ensure_capacity(512);
+    require(cache.capacity == vf::kv_capacity(512, 0), "cache growth 512");
+    cache.ensure_capacity(4096);
+    require(cache.capacity == vf::kv_capacity(4096, 0), "cache growth 4096");
+    require(vf::kv_capacity(100000, 0) == 131072, "kv_capacity 64K paging above 64K");
+    require(vf::kv_capacity(6000, 8192) == 8192, "kv_capacity limit cap");
+
+    std::puts("PASS [ue8m0_kv_and_indexer_roundtrip]: 528 B/tok KV + 132 B/tok Indexer K 0-ULP + 0x1p-126/0x1p-118 + 448 saturation");
+}
+
+void test_indexer_layernorm_and_topk_exactness() {
+    std::mt19937 rng(5102);
+
+    // 1. Verify q_input_norm [3072] and k_norm [128] LayerNorm (mean + var + bias, eps=1e-6).
+    for (int dim : {128, 3072}) {
+        Array x = make_bf16({5, dim}, rng, 2.5f) + Array(3.0f, mx::bfloat16);
+        Array w = make_bf16({dim}, rng, 1.0f);
+        Array b = make_bf16({dim}, rng, 0.5f);
+        Array got = vf_nemochonk_layernorm_bf16(x, w, b, kDefaultLayerNormEps);
+        Array ref = dsa_layernorm_ref(x, w, b, kDefaultLayerNormEps);
+        Array diff = mx::max(mx::abs(mx::astype(got, mx::float32) - mx::astype(ref, mx::float32)));
+        mx::eval(diff);
+        require(diff.item<float>() < 2e-2f && all_finite(got), "LayerNorm mismatch");
+    }
+
+    // 2. Verify dsa_indexer_prepare runs q_input_norm BEFORE wq_b.
+    {
+        const int D = 3072;
+        DsaIndexerConfig icfg;
+        icfg.num_heads = 4;
+        Array x = make_bf16({2, D}, rng, 1.0f) + Array(5.0f, mx::bfloat16);
+        Array qnw = make_bf16({D}, rng, 1.0f);
+        Array qnb = make_bf16({D}, rng, 0.5f);
+        Array wq_b = make_bf16({4 * 128, D}, rng, 0.1f);
+        Array wk = make_bf16({128, D}, rng, 0.1f);
+        Array knw = make_bf16({128}, rng, 1.0f);
+        Array knb = make_bf16({128}, rng, 0.5f);
+        Array wp = make_bf16({4, D}, rng, 0.1f);
+        auto prep = dsa_indexer_prepare(x, qnw, qnb, wq_b, wk, knw, knb, wp, icfg);
+        require(prep.q_idx_fp8.shape() == mx::Shape({2, 4, 132}) &&
+                prep.w_idx.shape() == mx::Shape({2, 4}) &&
+                prep.k_idx_fp8.shape() == mx::Shape({2, 132}),
+                "dsa_indexer_prepare output shapes");
+        // Verify un-normalized x gives different q_idx_fp8 (confirming q_input_norm applied before wq_b).
+        Array raw_q = vf_nemochonk_dsa_pack_128_ue8m0(
+            mx::reshape(dsa_linear_bf16_or_mxfp8(x, wq_b), {2, 4, 128}));
+        mx::eval({prep.q_idx_fp8, raw_q});
+        require(std::memcmp(prep.q_idx_fp8.data<char>(), raw_q.data<char>(), raw_q.nbytes()) != 0,
+                "q_input_norm must transform x before wq_b");
+    }
+
+    // 3. Sweep V in {1, 19, 32, 33, 512, 2047, 2048, 2049, 8192} for H_idx in {4, 8}.
+    const std::vector<int> vis_sweep = {1, 19, 32, 33, 512, 2047, 2048, 2049, 8192};
+    for (int h_idx : {4, 8}) {
+        const int max_cap = 8192;
+        Array k_all_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({max_cap, 128}, rng, 1.5f));
+        mx::eval(k_all_fp8);
+
+        for (int vis : vis_sweep) {
+            const int q_len = 2;
+            Array q_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({q_len, h_idx, 128}, rng, 1.5f));
+            Array w_idx = make_f32({q_len, h_idx}, rng, 1.0f);
+            const std::array<int32_t, 2> pq_host = {vis - 1, std::max(0, vis - 2)};
+            const std::array<int32_t, 2> vl_host = {vis, std::max(1, vis - 1)};
+            Array pos_q(pq_host.data(), {q_len}, mx::int32);
+            Array vis_lens(vl_host.data(), {q_len}, mx::int32);
+
+            Array scores_gpu = vf_nemochonk_dsa_indexer_score_metal(
+                q_fp8, w_idx, k_all_fp8, pos_q, vis);
+            Array sel_gpu = vf_nemochonk_dsa_indexer_topk_metal(scores_gpu, vis_lens, kDefaultTopK);
+            auto [scores_ref, sel_ref] = dsa_indexer_score_and_topk_ref(
+                q_fp8, w_idx, k_all_fp8, pos_q, vis, kDefaultTopK);
+
+            mx::eval({scores_gpu, scores_ref, sel_gpu, sel_ref});
+
+            // Check causal mask on row 1 (pos_q = vis - 2 -> slot vis - 1 must be -INF when vis >= 2).
+            if (vis >= 2) {
+                const float masked_score = scores_gpu.data<float>()[1 * vis + (vis - 1)];
+                require(std::isinf(masked_score) && masked_score < 0.0f,
+                        "causal mask must emit -INF for s > pos_q");
+            }
+
+            // Verify exact Top-2048 index set match.
+            const int32_t* sg = sel_gpu.data<int32_t>();
+            const int32_t* sr = sel_ref.data<int32_t>();
+            for (int r = 0; r < q_len; ++r) {
+                const int rv = vl_host[static_cast<size_t>(r)];
+                const int expected_valid = std::min(rv, kDefaultTopK);
+                std::set<int32_t> set_gpu, set_ref;
+                for (int i = 0; i < kDefaultTopK; ++i) {
+                    const int32_t g = sg[r * kDefaultTopK + i];
+                    const int32_t e = sr[r * kDefaultTopK + i];
+                    if (g >= 0) {
+                        require(g < rv, "selected index exceeds visible range");
+                        set_gpu.insert(g);
+                    }
+                    if (e >= 0) set_ref.insert(e);
+                }
+                require(static_cast<int>(set_gpu.size()) == expected_valid,
+                        "valid count mismatch at V=" + std::to_string(vis));
+                require(set_gpu == set_ref,
+                        "exact Top-2048 index set mismatch at H_idx=" + std::to_string(h_idx) +
+                            " V=" + std::to_string(vis));
+            }
+        }
+    }
+    std::puts("PASS [indexer_layernorm_and_topk_exactness]: H_idx in {4,8}, V in {1..8192}, exact Top-2048 set");
+}
+
+void test_nan_poisoned_pool_adversarial() {
+    std::mt19937 rng(5103);
+    const int capacity = 4096;
+    const std::vector<int> vis_sweep = {
+        1, 3, 15, 16, 17, 31, 32, 33, 63, 511, 2047, 2048, 2051
+    };
+
+    // Pre-generate valid base rows up to 2051 so each sweep step slices [0..visible) and poisons [visible..4096).
+    const int max_vis_test = 2051;
+    auto [k_valid_all, v_valid_all] = vf_nemochonk_dsa_write_kv_ue8m0(
+        make_bf16({max_vis_test, kHeadDim}, rng, 1.5f),
+        make_bf16({max_vis_test, kHeadDim}, rng, 1.5f));
+    Array ik_valid_all = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({max_vis_test, kIndexerHeadDim}, rng, 1.5f));
+    mx::eval({k_valid_all, v_valid_all, ik_valid_all});
+
+    for (int vis : vis_sweep) {
+        Array k_pool = make_poisoned_pool(
+            mx::slice(k_valid_all, {0, 0}, {vis, kKvPlaneBytes}), capacity, kHeadDim);
+        Array v_pool = make_poisoned_pool(
+            mx::slice(v_valid_all, {0, 0}, {vis, kKvPlaneBytes}), capacity, kHeadDim);
+        Array ik_pool = make_poisoned_pool(
+            mx::slice(ik_valid_all, {0, 0}, {vis, kIndexerKeyBytes}), capacity, kIndexerHeadDim);
+
+        // 1. Test Indexer scorer + Top-K against NaN-poisoned tail (with max_vis > vis to exercise tile tail).
+        const int max_vis_pad = std::min(capacity, ((vis + 31) / 32) * 32 + 16);
+        for (int h_idx : {4, 8}) {
+            Array q_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(make_bf16({1, h_idx, 128}, rng, 1.5f));
+            Array w_idx = make_f32({1, h_idx}, rng, 1.0f);
+            const int32_t pq_val = vis - 1;
+            const int32_t vl_val = vis;
+            Array pos_q(&pq_val, {1}, mx::int32);
+            Array vis_lens(&vl_val, {1}, mx::int32);
+
+            Array scores = vf_nemochonk_dsa_indexer_score_metal(
+                q_fp8, w_idx, ik_pool, pos_q, max_vis_pad);
+            mx::eval(scores);
+            const float* sp = scores.data<float>();
+            for (int s = 0; s < max_vis_pad; ++s) {
+                require(!std::isnan(sp[s]), "Indexer NaN leak at vis=" + std::to_string(vis));
+                if (s < vis) {
+                    require(std::isfinite(sp[s]), "Indexer non-finite valid score");
+                } else {
+                    require(std::isinf(sp[s]) && sp[s] < 0.0f, "Indexer masked slot not -INF");
+                }
+            }
+
+            Array sel = vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, kDefaultTopK);
+            mx::eval(sel);
+            const int32_t* selp = sel.data<int32_t>();
+            for (int i = 0; i < kDefaultTopK; ++i) {
+                if (i < std::min(vis, kDefaultTopK)) {
+                    require(selp[i] >= 0 && selp[i] < vis, "Indexer selected poisoned slot");
+                } else {
+                    require(selp[i] == -1, "Indexer failed to pad -1");
+                }
+            }
+
+            // 2. Test Sparse NoPE MQA (16:1 Nano and 32:1 Flash, split_k = 1 and 8) on NaN-poisoned K/V pools
+            //    and -1 padded sel slots (also inject an OOB poisoned index >= vis in the last test slot).
+            if (h_idx == 4) {
+                for (int h_q : {16, 32}) {
+                    Array q = make_bf16({1, h_q, kHeadDim}, rng, 1.2f);
+                    DsaAttnConfig acfg;
+                    acfg.num_heads = h_q;
+                    acfg.split_k = 1;
+
+                    Array out_s1 = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel, vis_lens, acfg);
+                    Array gpu_ref = dsa_sparse_mqa_gpu_ref(q, k_pool, v_pool, sel, vis_lens, acfg);
+                    Array cpu_ref = dsa_sparse_mqa_ref(q, k_pool, v_pool, sel, vis_lens, acfg);
+                    require(all_finite(out_s1), "MQA split=1 NaN/Inf leak at vis=" + std::to_string(vis));
+                    require_exact_bf16(out_s1, gpu_ref,
+                                       "mqa_poison_h" + std::to_string(h_q) + "_v" + std::to_string(vis));
+                    Array cpu_diff = mx::max(mx::abs(
+                        mx::astype(out_s1, mx::float32) - mx::astype(cpu_ref, mx::float32)));
+                    mx::eval(cpu_diff);
+                    require(cpu_diff.item<float>() < 1e-3f,
+                            "MQA CPU oracle drift at vis=" + std::to_string(vis));
+
+                    acfg.split_k = 8;
+                    Array out_s8 = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel, vis_lens, acfg);
+                    require(all_finite(out_s8), "MQA split=8 NaN/Inf leak at vis=" + std::to_string(vis));
+                    Array diff = mx::max(mx::abs(mx::astype(out_s8, mx::float32) - mx::astype(gpu_ref, mx::float32)));
+                    mx::eval(diff);
+                    require(diff.item<float>() < 2e-2f,
+                            "MQA split=8 drift at vis=" + std::to_string(vis));
+
+                    // Inject explicit poisoned OOB indices (>= vis) into unused slots to confirm 0*NaN immunity.
+                    if (vis < kDefaultTopK) {
+                        std::vector<int32_t> sel_oob(selp, selp + kDefaultTopK);
+                        sel_oob[static_cast<size_t>(vis)] = std::min(vis + 7, capacity - 1);
+                        Array sel_bad(sel_oob.data(), {1, kDefaultTopK}, mx::int32);
+                        acfg.split_k = 1;
+                        Array out_oob = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel_bad, vis_lens, acfg);
+                        require(all_finite(out_oob), "MQA OOB poisoned slot leaked NaN");
+                        require_exact_bf16(out_oob, gpu_ref,
+                                           "mqa_oob_poison_h" + std::to_string(h_q) + "_v" + std::to_string(vis));
+                    }
+                }
+            }
+        }
+    }
+    std::puts("PASS [nan_poisoned_pool_adversarial]: 0x7F/0xFF tail + -1 slots across vis in {1..2051}, 0 NaN, 0-ULP");
+}
+
+}  // namespace
+
+int main() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    test_ue8m0_kv_and_indexer_roundtrip();
+    test_indexer_layernorm_and_topk_exactness();
+    test_nan_poisoned_pool_adversarial();
+    std::puts("ALL native_nemochonk_dsa TESTS PASSED");
+    return 0;
+}

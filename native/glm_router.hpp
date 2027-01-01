@@ -160,4 +160,288 @@ inline std::optional<Selection> candidate(const Array& x, const Array& weight, c
     return selected;
 }
 
+enum class RouterBiasSpace : uint8_t {
+    Score = 0,
+    Logit = 1,
+};
+
+inline constexpr const char* kRoutedLogitsSource = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const uint lane = thread_index_in_simdgroup;
+    const uint expert = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+    const uint base_row = threadgroup_position_in_grid.y * uint(ROWS);
+    const uint total_rows = uint(hidden_shape[0]);
+    if (expert >= uint(EXPERTS)) return;
+    const auto matrix = weight + size_t(expert) * size_t(DIM);
+
+    float dot[ROWS];
+    #pragma unroll
+    for (uint r = 0; r < uint(ROWS); ++r) {
+        dot[r] = 0.0f;
+    }
+    for (uint offset = lane * 4u; offset < uint(DIM); offset += 128u) {
+        const float w0 = float(matrix[offset + 0u]);
+        const float w1 = float(matrix[offset + 1u]);
+        const float w2 = float(matrix[offset + 2u]);
+        const float w3 = float(matrix[offset + 3u]);
+        #pragma unroll
+        for (uint r = 0; r < uint(ROWS); ++r) {
+            const uint row = min(base_row + r, total_rows - 1u);
+            const device bfloat16_t* vec = hidden + size_t(row) * size_t(DIM) + offset;
+            dot[r] += w0 * float(vec[0]);
+            dot[r] += w1 * float(vec[1]);
+            dot[r] += w2 * float(vec[2]);
+            dot[r] += w3 * float(vec[3]);
+        }
+    }
+    const float b = float(bias[expert]);
+    #pragma unroll
+    for (uint r = 0; r < uint(ROWS); ++r) {
+        float d = dot[r];
+        for (ushort off = 16; off >= 1; off >>= 1) {
+            d += simd_shuffle_down(d, off);
+        }
+        if (lane == 0u && base_row + r < total_rows) {
+            const uint i = (base_row + r) * uint(EXPERTS) + expert;
+            const float y_raw = 1.0f / (1.0f + metal::precise::exp(metal::abs(d)));
+            const float s_raw = d < 0.0f ? y_raw : 1.0f - y_raw;
+            if constexpr (BIAS_LOGIT) {
+                const float db = d + b;
+                const float y_b = 1.0f / (1.0f + metal::precise::exp(metal::abs(db)));
+                const float s_b = db < 0.0f ? y_b : 1.0f - y_b;
+                choice[i] = s_b;
+                score[i] = UNBIASED_RENORM ? s_raw : s_b;
+            } else {
+                score[i] = s_raw;
+                choice[i] = s_raw + b;
+            }
+        }
+    }
+)metal";
+
+inline constexpr const char* kRoutedSelectSource = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const uint lane = thread_index_in_simdgroup;
+    const uint row = threadgroup_position_in_grid.x;
+    const device float* row_choice = choice + size_t(row) * size_t(EXPERTS);
+    const device float* row_score = score + size_t(row) * size_t(EXPERTS);
+    constexpr uint CHUNKS = uint(EXPERTS) / 32u;
+    float local_choice[CHUNKS];
+    bool used[CHUNKS];
+    #pragma unroll
+    for (uint j = 0; j < CHUNKS; ++j) {
+        local_choice[j] = row_choice[j * 32u + lane];
+        used[j] = false;
+    }
+    uint picked[TOPK];
+    for (uint rank = 0; rank < uint(TOPK); ++rank) {
+        float best = -INFINITY;
+        uint index = 0x7fffffffu;
+        for (uint j = 0; j < CHUNKS; ++j) {
+            const uint e = j * 32u + lane;
+            const float s = local_choice[j];
+            if (!used[j] && !isnan(s) &&
+                (index == 0x7fffffffu || s > best || (s == best && e < index))) {
+                best = s;
+                index = e;
+            }
+        }
+        for (ushort off = 16; off >= 1; off >>= 1) {
+            const float other = simd_shuffle_xor(best, off);
+            const uint other_index = simd_shuffle_xor(index, off);
+            if (other_index != 0x7fffffffu &&
+                (index == 0x7fffffffu || other > best ||
+                 (other == best && other_index < index))) {
+                best = other;
+                index = other_index;
+            }
+        }
+        if (index == 0x7fffffffu) {
+            for (uint j = 0; j < CHUNKS; ++j) {
+                if (!used[j]) {
+                    index = min(index, j * 32u + lane);
+                }
+            }
+            for (ushort off = 16; off >= 1; off >>= 1) {
+                index = min(index, simd_shuffle_xor(index, off));
+            }
+        }
+        picked[rank] = index;
+        if ((index & 31u) == lane) {
+            used[index >> 5] = true;
+        }
+    }
+    if (lane == 0u) {
+        const float scale = routed_scale[0];
+        float total = 0.0f;
+        float gathered[TOPK];
+        for (uint rank = 0; rank < uint(TOPK); ++rank) {
+            gathered[rank] = row_score[picked[rank]];
+            total = gathered[rank] + total;
+        }
+        for (uint rank = 0; rank < uint(TOPK); ++rank) {
+            ids[size_t(row) * size_t(TOPK) + rank] = picked[rank];
+            weights[size_t(row) * size_t(TOPK) + rank] = (gathered[rank] / total) * scale;
+        }
+    }
+)metal";
+
+inline Stock select_routed_stock(
+    const Array& x,
+    const Array& gate_weight,
+    const Array& bias,
+    int k,
+    float routed_scale,
+    RouterBiasSpace bias_space,
+    bool unbiased_renorm = false) {
+    auto x_f32 = mx::astype(x, mx::float32);
+    auto w_f32 = mx::astype(gate_weight, mx::float32);
+    auto b_f32 = mx::astype(bias, mx::float32);
+    const int rows = x.shape(0);
+    const int num_experts = gate_weight.shape(0);
+
+    // Match single-row GEMV reduction order for every row in the batch.
+    Array raw(0.0f);
+    if (rows == 1) {
+        raw = mx::matmul(x_f32, mx::transpose(w_f32));
+    } else {
+        std::vector<Array> parts;
+        parts.reserve(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            auto xr = mx::slice(x_f32, {r, 0}, {r + 1, x.shape(1)});
+            parts.push_back(mx::matmul(xr, mx::transpose(w_f32)));
+        }
+        raw = mx::concatenate(std::move(parts), 0);
+    }
+
+    Array score_arr(0.0f);
+    Array choice_arr(0.0f);
+    if (bias_space == RouterBiasSpace::Logit) {
+        auto biased_logits = raw + b_f32;
+        auto sig_b = mx::sigmoid(biased_logits);
+        choice_arr = sig_b;
+        score_arr = unbiased_renorm ? mx::sigmoid(raw) : sig_b;
+    } else {
+        auto sig = mx::sigmoid(raw);
+        score_arr = sig;
+        choice_arr = sig + b_f32;
+    }
+
+    // Deterministic top-k selection with smallest expert id tie-break.
+    auto c_eval = mx::contiguous(choice_arr);
+    auto s_eval = mx::contiguous(score_arr);
+    mx::eval({c_eval, s_eval});
+    const float* c_ptr = c_eval.data<float>();
+    const float* s_ptr = s_eval.data<float>();
+    std::vector<uint32_t> ids_host(static_cast<size_t>(rows) * static_cast<size_t>(k));
+    std::vector<float> weights_host(static_cast<size_t>(rows) * static_cast<size_t>(k));
+    std::vector<uint8_t> used(static_cast<size_t>(num_experts), 0);
+    for (int r = 0; r < rows; ++r) {
+        std::fill(used.begin(), used.end(), 0);
+        const float* cr = c_ptr + static_cast<size_t>(r) * static_cast<size_t>(num_experts);
+        const float* sr = s_ptr + static_cast<size_t>(r) * static_cast<size_t>(num_experts);
+        float total = 0.0f;
+        std::vector<float> gathered(static_cast<size_t>(k));
+        for (int rank = 0; rank < k; ++rank) {
+            float best = -std::numeric_limits<float>::infinity();
+            int best_idx = -1;
+            for (int e = 0; e < num_experts; ++e) {
+                if (used[static_cast<size_t>(e)]) continue;
+                const float v = cr[e];
+                if (!std::isnan(v) && (best_idx < 0 || v > best)) {
+                    best = v;
+                    best_idx = e;
+                }
+            }
+            if (best_idx < 0) {
+                for (int e = 0; e < num_experts; ++e) {
+                    if (!used[static_cast<size_t>(e)]) {
+                        best_idx = e;
+                        break;
+                    }
+                }
+            }
+            used[static_cast<size_t>(best_idx)] = 1;
+            ids_host[static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(rank)] =
+                static_cast<uint32_t>(best_idx);
+            gathered[static_cast<size_t>(rank)] = sr[best_idx];
+            total = gathered[static_cast<size_t>(rank)] + total;
+        }
+        for (int rank = 0; rank < k; ++rank) {
+            weights_host[static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(rank)] =
+                (gathered[static_cast<size_t>(rank)] / total) * routed_scale;
+        }
+    }
+    Array ids(ids_host.data(), {rows, k}, mx::uint32);
+    Array w_out(weights_host.data(), {rows, k}, mx::float32);
+    return {raw, score_arr, choice_arr, {ids, w_out}};
+}
+
+inline bool supports_routed(const Array& x, const Array& gate_weight, const Array& bias, int k) {
+    if (mx::default_device() != mx::Device::gpu) return false;
+    if (x.ndim() != 2 || gate_weight.ndim() != 2 || bias.ndim() != 1) return false;
+    const int rows = x.shape(0);
+    const int dim = x.shape(1);
+    const int num_experts = gate_weight.shape(0);
+    if (rows <= 0 || dim <= 0 || (dim % 128) != 0) return false;
+    if (gate_weight.shape(1) != dim || bias.shape(0) != num_experts) return false;
+    if (num_experts <= 0 || (num_experts % 32) != 0 || num_experts > 1024) return false;
+    if (k <= 0 || k > 16 || k > num_experts) return false;
+    return x.dtype() == mx::bfloat16 && supports_weight_dtype(gate_weight.dtype()) &&
+           supports_weight_dtype(bias.dtype());
+}
+
+inline Selection select_routed(
+    const Array& x,
+    const Array& gate_weight,
+    const Array& bias,
+    int k = 10,
+    float routed_scale = 3.16f,
+    RouterBiasSpace bias_space = RouterBiasSpace::Score,
+    bool unbiased_renorm = false) {
+    if (!supports_routed(x, gate_weight, bias, k)) {
+        return select_routed_stock(x, gate_weight, bias, k, routed_scale, bias_space, unbiased_renorm)
+            .selected;
+    }
+
+    static const auto score_kernel = vf::metal_kernel(
+        "vf_routed_router_gemv_sigmoid",
+        {"hidden", "weight", "bias"},
+        {"score", "choice"},
+        kRoutedLogitsSource);
+    static const auto select_kernel = vf::metal_kernel(
+        "vf_routed_router_select",
+        {"score", "choice", "routed_scale"},
+        {"ids", "weights"},
+        kRoutedSelectSource);
+
+    const int rows = x.shape(0);
+    const int dim = x.shape(1);
+    const int num_experts = gate_weight.shape(0);
+    const int rtile = (rows >= 1 && rows <= 8) ? rows : 1;
+    const int grid_y = (rows + rtile - 1) / rtile;
+    const bool bias_logit = (bias_space == RouterBiasSpace::Logit);
+
+    auto scored = score_kernel(
+        {x, gate_weight, bias},
+        {{rows, num_experts}, {rows, num_experts}},
+        {mx::float32, mx::float32},
+        {128 * (num_experts / 4), grid_y, 1},
+        {128, 1, 1},
+        {{"ROWS", rtile}, {"DIM", dim}, {"EXPERTS", num_experts},
+         {"BIAS_LOGIT", bias_logit}, {"UNBIASED_RENORM", unbiased_renorm}},
+        std::nullopt, false, {});
+
+    Array scale_arr(&routed_scale, {1}, mx::float32);
+    auto picked = select_kernel(
+        {scored[0], scored[1], scale_arr},
+        {{rows, k}, {rows, k}},
+        {mx::uint32, mx::float32},
+        {32 * rows, 1, 1},
+        {32, 1, 1},
+        {{"EXPERTS", num_experts}, {"TOPK", k}},
+        std::nullopt, false, {});
+    return {picked[0], picked[1]};
+}
+
 }  // namespace vf::glm_router
