@@ -1449,6 +1449,90 @@ void test_nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp() {
     std::puts("PASS [nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp]: all N/K shapes + alignment + cache=0 + GPU/CPU W=1..4 0-ULP");
 }
 
+void test_dsa_prefill_nax_plan_bit_and_env_override() {
+    auto holder = make_synth_config();
+    auto model = build_synth_model(holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9971);
+
+    std::vector<uint32_t> prompt(48);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<uint32_t>((i * 31u + 17u) % 2048u);
+    }
+
+    const char* prev_env = std::getenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX");
+    const bool had_env = (prev_env != nullptr);
+    const std::string saved = had_env ? std::string(prev_env) : std::string();
+    auto restore_env = [&]() {
+        if (had_env) {
+            setenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX", saved.c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX");
+        }
+    };
+
+    try {
+        unsetenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX");
+
+        auto s_exact = NemoChonkSession::create(model, 256);
+        Array l_exact = forward_prefill(model, s_exact, prompt);
+        require(all_finite(l_exact), "exact prefill logits must be finite");
+
+        // Explicit c_nemochonk_prefill in prefill phase runs finite and stays close to exact.
+        Array l_nax(0.0f);
+        {
+            vf::precision::Context ctx{};
+            ctx.plan = vf::precision::c_nemochonk_prefill;
+            ctx.phase = vf::precision::Phase::prefill;
+            vf::precision::Scope scope(ctx);
+            auto s_nax = NemoChonkSession::create(model, 256);
+            l_nax = forward_prefill(model, s_nax, prompt);
+        }
+        require(all_finite(l_nax), "c_nemochonk_prefill prefill logits must be finite");
+        const float nax_diff = max_abs_diff(l_nax, l_exact);
+        require(nax_diff <= 1e-1f, "c_nemochonk_prefill drift from exact exceeded tolerance");
+
+        // Decode phase strips prefill-only bits so c_nemochonk_prefill stays bit-exact.
+        {
+            vf::precision::Context ctx{};
+            ctx.plan = vf::precision::c_nemochonk_prefill;
+            ctx.phase = vf::precision::Phase::decode;
+            vf::precision::Scope scope(ctx);
+            auto s_dec = NemoChonkSession::create(model, 256);
+            Array l_dec = forward_prefill(model, s_dec, prompt);
+            require_exact_bits(l_dec, l_exact, "c_nemochonk_prefill_stripped_in_decode_phase");
+        }
+
+        // VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX=0 forces exact FP32 even under c_nemochonk_prefill.
+        setenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX", "0", 1);
+        {
+            vf::precision::Context ctx{};
+            ctx.plan = vf::precision::c_nemochonk_prefill;
+            ctx.phase = vf::precision::Phase::prefill;
+            vf::precision::Scope scope(ctx);
+            auto s_off = NemoChonkSession::create(model, 256);
+            Array l_off = forward_prefill(model, s_off, prompt);
+            require_exact_bits(l_off, l_exact, "c_nemochonk_prefill_env0_forces_exact");
+        }
+
+        // VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX=1 never bypasses the exact plan.
+        setenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX", "1", 1);
+        {
+            vf::precision::Context ctx{};
+            ctx.plan = vf::precision::exact;
+            ctx.phase = vf::precision::Phase::prefill;
+            vf::precision::Scope scope(ctx);
+            auto s_env1 = NemoChonkSession::create(model, 256);
+            Array l_env1 = forward_prefill(model, s_env1, prompt);
+            require_exact_bits(l_env1, l_exact, "exact_plan_ignores_env1_override");
+        }
+        std::printf("PASS [dsa_prefill_nax_plan_bit_and_env_override]: max_diff=%.3e env=0 exact env=1 ignored\n",
+                    nax_diff);
+    } catch (...) {
+        restore_env();
+        throw;
+    }
+    restore_env();
+}
+
 } // namespace
 
 int main() {
@@ -1466,6 +1550,7 @@ int main() {
     test_affine_trunk_and_heterogeneous_split_k_w1_to_w4_zero_ulp();
     test_trellis_w2_shared_isign_rejected_on_finish();
     test_nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp();
+    test_dsa_prefill_nax_plan_bit_and_env_override();
     std::puts("ALL native_nemochonk_e2e TESTS PASSED");
     return 0;
 }

@@ -19,6 +19,7 @@ C_DS41_PREFILL = 1 << 22
 CATALOG = {
     "plans": {
         "EXACT": 0,
+        "C_NEMOCHONK_PREFILL": 0x8,
         "C_BAILING_PREFILL": 0x20,
         "C_ERNIE55_PREFILL": 0x40,
         "C_QWEN_DFLASH_QMM": 0x80,

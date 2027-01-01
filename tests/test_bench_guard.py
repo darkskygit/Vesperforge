@@ -161,6 +161,7 @@ class BenchGuardTest(unittest.TestCase):
                 self.assertIsNone(bits)
                 self.assertTrue(reason)
         for plan, bits in (
+            ("C_NEMOCHONK_PREFILL", 0x8),
             ("C_BAILING_PREFILL", 0x20),
             ("C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA", 0x30_0000),
             ("Plan(0x30_0000: C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA)", 0x30_0000),

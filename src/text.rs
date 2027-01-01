@@ -1676,6 +1676,11 @@ impl TextModel {
         self.kind == ModelKind::DeepSeek41 && crate::session_cache::is_nax_available()
     }
 
+    /// Check whether this model can use the NemoChonk NAX prefill plan.
+    pub fn has_nemochonk_prefill_nax(&self) -> bool {
+        self.kind == ModelKind::NemoChonk && crate::session_cache::is_nax_available()
+    }
+
     /// Check whether this model can use the NAX verify projection.
     pub fn has_nax_verify(&self) -> bool {
         unsafe { vf_text_model_has_nax_verify(self.native.as_ptr()) }
@@ -6540,6 +6545,7 @@ impl TextSession<'_> {
         }
         plan = plan.admit_nax_sdpa(|| self.model.has_nax_sdpa());
         plan = plan.admit_dsv41_prefill(self.model.kind, self.model.has_dsv41_prefill_nax());
+        plan = plan.admit_nemochonk_prefill(self.model.kind, self.model.has_nemochonk_prefill_nax());
         self.plan = plan;
         self.guard_nax_width = guard;
         Ok(())

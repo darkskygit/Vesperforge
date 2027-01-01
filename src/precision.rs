@@ -125,6 +125,8 @@ impl Plan {
     pub const EXACT: Self = Self(0);
 
     // C class.
+    /// Metal 4 NAX sparse attention and indexer top-k for NemoChonk prefill chunks.
+    pub const C_NEMOCHONK_PREFILL: Self = Self(1 << 3);
     pub const C_BAILING_PREFILL: Self = Self(1 << 5);
     pub const C_ERNIE55_PREFILL: Self = Self(1 << 6);
     pub const C_QWEN_DFLASH_QMM: Self = Self(1 << 7);
@@ -146,7 +148,8 @@ impl Plan {
 
     /// Knobs that act only in prefill. Decode ignores them, so they never block MTP.
     pub const PREFILL_ONLY: Self = Self(
-        Self::C_BAILING_PREFILL.0
+        Self::C_NEMOCHONK_PREFILL.0
+            | Self::C_BAILING_PREFILL.0
             | Self::C_ERNIE55_PREFILL.0
             | Self::C_DS41_PREFILL.0,
     );
@@ -158,7 +161,8 @@ impl Plan {
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 6] = [
+    pub const KNOWN: [(Self, &'static str); 7] = [
+        (Self::C_NEMOCHONK_PREFILL, "C_NEMOCHONK_PREFILL"),
         (Self::C_BAILING_PREFILL, "C_BAILING_PREFILL"),
         (Self::C_ERNIE55_PREFILL, "C_ERNIE55_PREFILL"),
         (Self::C_QWEN_DFLASH_QMM, "C_QWEN_DFLASH_QMM"),
@@ -258,6 +262,15 @@ impl Plan {
             self
         } else {
             self.without(Self::C_DS41_PREFILL)
+        }
+    }
+
+    /// Strip NemoChonk NAX prefill plans when the model is not NemoChonk or the device lacks NAX.
+    pub const fn admit_nemochonk_prefill(self, model: ModelKind, has_nax: bool) -> Self {
+        if matches!(model, ModelKind::NemoChonk) && has_nax {
+            self
+        } else {
+            self.without(Self::C_NEMOCHONK_PREFILL)
         }
     }
 
@@ -551,7 +564,7 @@ pub fn effective_decode_plans(plans: &[Plan]) -> Vec<Plan> {
 pub fn effective_decode_plans_with_nax_guard(
     plans: &[Plan], guard_nax: impl Fn(usize) -> bool,
 ) -> Vec<Plan> {
-    let prefill_only_decode_exact = Plan::C_DS41_PREFILL;
+    let prefill_only_decode_exact = Plan::C_DS41_PREFILL | Plan::C_NEMOCHONK_PREFILL;
     plans.iter().enumerate().map(|(lane, &plan)| {
         let plan = plan.without(prefill_only_decode_exact);
         if plan.intersects(Plan::C_VERIFY_NAX_QMV) {
@@ -884,7 +897,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 6);
+        assert_eq!(Plan::KNOWN.len(), 7);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -1132,6 +1145,44 @@ mod tests {
                     let expected = if mode == PrecisionMode::Exact { Plan::EXACT } else { plan };
                     assert_eq!(resolve_with_candidate(mode, ModelKind::DeepSeek41, context, width, false, None), expected);
                     assert_eq!(resolve_with_candidate(mode, ModelKind::DeepSeek41, context, width, true, None), Plan::EXACT);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_nax_plan_is_prefill_only_and_explicit_candidate() {
+        let plan = Plan::C_NEMOCHONK_PREFILL;
+        assert_eq!(plan.bits(), 1 << 3);
+        assert!(Plan::C_MASK.contains(plan));
+        assert!(Plan::PREFILL_ONLY.contains(plan));
+        assert_eq!(plan.names(), ["C_NEMOCHONK_PREFILL"]);
+        assert_eq!(plan.validate(), Ok(plan));
+        assert_eq!(plan.for_prefill(), plan);
+        assert_eq!(plan.for_decode(), Plan::EXACT);
+        assert_eq!(parse_candidate_plan_override(Some("C_NEMOCHONK_PREFILL")), Ok(Some(plan)));
+        assert_eq!(parse_candidate_plan_override(Some("0x8")), Ok(Some(plan)));
+        assert_eq!(effective_decode_plans(&[plan, Plan::EXACT]), [Plan::EXACT; 2]);
+        assert_eq!(plan.admit_nemochonk_prefill(ModelKind::NemoChonk, true), plan);
+        assert_eq!(plan.admit_nemochonk_prefill(ModelKind::NemoChonk, false), Plan::EXACT);
+        assert_eq!(plan.admit_nemochonk_prefill(ModelKind::DeepSeek41, true), Plan::EXACT);
+        assert_eq!(
+            (plan | Plan::C_DS41_PREFILL).admit_nemochonk_prefill(ModelKind::DeepSeek41, true),
+            Plan::C_DS41_PREFILL
+        );
+        for width in [1, 2, 4] {
+            for context in CONTEXT_BUCKETS {
+                assert_eq!(auto_plan_for(ModelKind::NemoChonk, context, width), Plan::EXACT);
+                for mode in [PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::Exact] {
+                    assert_eq!(
+                        resolve_with_candidate(mode, ModelKind::NemoChonk, context, width, false, None),
+                        Plan::EXACT
+                    );
+                    let expected = if mode == PrecisionMode::Exact { Plan::EXACT } else { plan };
+                    assert_eq!(
+                        resolve_with_candidate(mode, ModelKind::NemoChonk, context, width, false, Some(plan)),
+                        expected
+                    );
                 }
             }
         }
@@ -1400,7 +1451,10 @@ mod tests {
                         "0x1", "0x2", "0x4", "0x10", "0x400", "0x1000", "0x2000", "0x4000"] {
             assert!(parse_candidate_plan_override(Some(retired)).is_err(), "{retired}");
         }
-        assert!(parse_candidate_plan_override(Some("0x8")).is_err());
+        assert_eq!(
+            parse_candidate_plan_override(Some("0x8")),
+            Ok(Some(Plan::C_NEMOCHONK_PREFILL))
+        );
         assert!(parse_candidate_plan_override(Some("0x100")).is_err());
         assert!(parse_candidate_plan_override(Some("abc")).is_err());
         assert!(parse_candidate_plan_override(Some("0x40000000")).is_err());

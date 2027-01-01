@@ -1907,7 +1907,8 @@ void nemochonk_forward(Session& state, std::span<const uint32_t> ids, const int3
                        std::span<float> logits, uint32_t* seed, bool decoding) {
     nemochonk_validate(state, ids, positions, 3);
     const auto plan = precision::current().effective();
-    if (plan != precision::exact || (decoding && ids.size() != 1)) {
+    const auto allowed = decoding ? precision::exact : precision::c_nemochonk_prefill;
+    if ((plan & ~allowed) != precision::exact || (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid NemoChonk decode length or precision plan");
     }
     const auto& model = *state.model.nemochonk;
@@ -3237,7 +3238,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     }
     if (model.nemochonk) {
         const auto plan = precision::current().effective();
-        if (plan != precision::exact || segments.size() > 4) {
+        if ((plan & ~precision::c_nemochonk_prefill) != precision::exact || segments.size() > 4) {
             throw std::invalid_argument("invalid NemoChonk prefill plan or width");
         }
         std::vector<nemochonk::PrefillLane> lanes;
@@ -8731,6 +8732,11 @@ void visit_recurrent(Session& session, Visit&& visit) {
         const auto& config = session.bailing->config();
         for (int layer = 0; layer < config.num_hidden_layers; ++layer) {
             if (config.is_kda_layer(layer)) visit(session.bailing->kda_state(layer).recurrent);
+        }
+    }
+    if (session.nemochonk) {
+        for (const auto& gdp : session.nemochonk->gdp_states) {
+            if (gdp.s_state) visit(*gdp.s_state);
         }
     }
     for (auto& cache : session.layers) {

@@ -149,15 +149,11 @@ gdp::GdpConfig make_gdp_config(const NativeConfig& cfg) {
     return g;
 }
 
-// VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX=1 enables Metal 4 NAX prefill indexer and sparse MQA for probes.
 // VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX=0 forces the exact FP32 path.
 bool dsa_prefill_nax_active_for_plan() {
     const char* env = std::getenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX");
-    if (env != nullptr) {
-        if (env[0] == '0' && env[1] == '\0') return false;
-        if (env[0] == '1' && env[1] == '\0') return true;
-    }
-    return vf::precision::current().effective() != vf::precision::exact;
+    if (env != nullptr && env[0] == '0' && env[1] == '\0') return false;
+    return vf::precision::current().has(vf::precision::c_nemochonk_prefill);
 }
 
 dsa::DsaAttnConfig make_dsa_attn_config(
