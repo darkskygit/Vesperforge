@@ -18,8 +18,6 @@ namespace vf::glm_mtp {
 
 inline constexpr int layer = glm53::layers;
 inline constexpr uint32_t no_draft = std::numeric_limits<uint32_t>::max();
-inline constexpr int max_draft_k = 4;
-inline constexpr int max_verify_rows = max_draft_k + 1;
 inline const std::string prefix = glm53::layer_name(layer) + ".";
 inline const std::string attention = prefix + "self_attn.";
 
@@ -34,8 +32,6 @@ struct Stats {
     uint64_t committed = 0;
     uint64_t folded_rows = 0;
     uint64_t draft_rows = 0;
-    std::array<uint64_t, max_verify_rows + 1> verify_steps_by_rows{};
-    std::array<uint64_t, max_draft_k> accepted_by_depth{};
 };
 
 struct State {
@@ -44,55 +40,14 @@ struct State {
     glm53::Cache cache;
     std::optional<Array> pending;
     std::optional<uint32_t> drafted_input;
-    std::array<uint32_t, max_draft_k> pending_drafts{};
-    int pending_draft_count = 0;
-    float ema_accept = 0.50f;
     Stats stats;
     bool valid = true;
 };
-
-inline void clear_pending_drafts(State& state) {
-    state.pending_drafts.fill(0);
-    state.pending_draft_count = 0;
-}
 
 inline void invalidate(State& state) {
     state.valid = false;
     state.pending.reset();
     state.drafted_input.reset();
-    clear_pending_drafts(state);
-}
-
-// VESPERFORGE_GLM_MTP_K selects the NextN chain draft depth (1, 2, 3, 4 or auto).
-inline int configured_k(const State& state) {
-    const auto* value = std::getenv("VESPERFORGE_GLM_MTP_K");
-    if (!value || value[0] == '\0') {
-        return 1;
-    }
-    const std::string_view setting(value);
-    if (setting == "1") return 1;
-    if (setting == "2") return 2;
-    if (setting == "3") return 3;
-    if (setting == "4") return 4;
-    if (setting == "auto") {
-        if (state.ema_accept >= 0.50f) return 3;
-        if (state.ema_accept >= 0.25f) return 2;
-        return 1;
-    }
-    return 1;
-}
-
-inline uint32_t verify_row_count(const State& state, uint32_t draft1, uint32_t max_rows,
-                                 int position, int context) {
-    const int capped_max = std::min<int>(static_cast<int>(max_rows), max_verify_rows);
-    int rows = 2;
-    if (state.pending_draft_count > 0 && draft1 == state.pending_drafts[0]) {
-        rows = std::min<int>(capped_max, 1 + state.pending_draft_count);
-    }
-    if (context > 0) {
-        rows = std::min<int>(rows, std::max(2, context - position));
-    }
-    return static_cast<uint32_t>(std::max(2, rows));
 }
 
 struct NonFiniteLogits : std::runtime_error {
@@ -103,24 +58,21 @@ struct Mark {
     transaction::GlmMark cache;
     std::optional<Array> pending;
     std::optional<uint32_t> drafted_input;
-    float ema_accept = 0.50f;
     Stats stats;
     bool valid;
 };
 
 inline Mark capture(const State& state) {
     return {transaction::capture(state.cache), state.pending, state.drafted_input,
-            state.ema_accept, state.stats, state.valid};
+            state.stats, state.valid};
 }
 
 inline void restore(State& state, const Mark& mark) {
     transaction::restore(state.cache, mark.cache);
     state.pending = mark.pending;
     state.drafted_input = mark.drafted_input;
-    state.ema_accept = mark.ema_accept;
     state.stats = mark.stats;
     state.valid = mark.valid;
-    clear_pending_drafts(state);
 }
 
 inline void prewarm_pair(Weights& w);
@@ -651,29 +603,6 @@ inline void prime(const Weights& w, State& state, const Array& hidden, const Arr
         project_observation(w, norm(w, fuse(w, hidden, next_embedding), "input_layernorm")));
 }
 
-// Multi-row exact priming for accepted draft prefixes in [1, 4], matching
-// sequential singleton prime bit for bit.
-inline void prime_exact_rows(const Weights& w, State& state, const Array& hidden,
-                             const Array& next_embedding) {
-    if (hidden.shape(0) <= 1) {
-        prime(w, state, hidden, next_embedding);
-        return;
-    }
-    const auto fused = fuse_norms(w, hidden, next_embedding);
-    const auto projected = glm53::batch_linear(
-        w, prefix + "eh_proj", fused, glm53::ProjectionFamily::dense);
-    const auto local = norm(w, projected, "input_layernorm");
-    const auto indexer = attention + "indexer";
-    const auto latent = mx::fast::rms_norm(
-        glm53::batch_linear(w, attention + "kv_a_proj_with_mqa", local, glm53::ProjectionFamily::mla),
-        w.get(attention + "kv_a_layernorm.weight"), glm53::eps);
-    const auto keys = glm53::batch_linear(
-        w, indexer + ".wk", local, glm53::ProjectionFamily::mla);
-    const auto gate = glm53::lane_matmul(
-        local, mx::transpose(w.get(indexer + ".index_kpool_compress_gate")));
-    append_observation(w, state, {latent, keys, gate});
-}
-
 // raw[i] pairs with embedding[i+1]. The first embedding finishes the preceding
 // chunk's pending row (unless draft already appended it).
 inline void observe(const Weights& w, State& state, const Array& raw, const Array& embedding,
@@ -711,7 +640,6 @@ inline void observe(const Weights& w, State& state, const Array& raw, const Arra
         }
         state.pending = std::move(pending);
         state.drafted_input.reset();
-        clear_pending_drafts(state);
     } catch (...) {
         restore(state, before);
         throw;
@@ -921,7 +849,6 @@ inline void observe_cohort(const Weights& w, std::span<const ObserveView> views)
             }
             state.pending = mx::gather(view.raw, Array(rows - 1), 0, {1, glm53::hidden});
             state.drafted_input.reset();
-            clear_pending_drafts(state);
         }
         const auto indexer = attention + "indexer";
         const auto kv = attention + "kv_a_proj_with_mqa";
@@ -1073,116 +1000,9 @@ inline uint32_t draft(const Weights& w, Parameters& params, State& state, uint32
         evaluate(state.cache, {pick});
         const auto result = pick.item<uint32_t>();
         state.drafted_input = token;
-        state.pending_drafts.fill(0);
-        state.pending_drafts[0] = result;
-        state.pending_draft_count = 1;
         ++state.stats.drafts;
         ++state.stats.draft_rows;
         return result;
-    } catch (...) {
-        restore(state, before);
-        throw;
-    }
-}
-
-// Run K autoregressive NextN steps in a single GPU evaluation.
-// Step 0 writes the ground-truth slot to state.cache and captures after_d1.
-// Speculative steps 1..K-1 chain on device without intermediate evals and restore
-// state.cache back to after_d1 before returning.
-template <class Embed>
-inline uint32_t draft_chain(const Weights& w, Parameters& params, State& state, uint32_t token,
-                            const Array& embedding, const glm_schedule::Decode& schedule, int k,
-                            std::span<const uint32_t> eos, [[maybe_unused]] Embed&& embed,
-                            int context = 0, std::vector<Array> extra_roots = {}) {
-    if (!state.valid || !state.pending || state.drafted_input || token >= glm53::vocabulary ||
-        embedding.shape() != mx::Shape{1, glm53::hidden}) {
-        throw std::logic_error("GLM NextN draft needs one undrafted trunk row");
-    }
-    const std::string embed_name = std::string(glm53::trunk) + "embed_tokens";
-    const bool device_weight_embed =
-        w.has(embed_name + ".weight") && !w.has_streamed_embedding(embed_name);
-    int k_eff = std::clamp(k, 1, max_draft_k);
-    if constexpr (!std::is_invocable_v<Embed&, const Array&>) {
-        if (!device_weight_embed) {
-            k_eff = 1;
-        }
-    }
-    if (context > 0) {
-        const int next_pos = state.cache.latent.size() + 1;
-        const int max_useful = std::max(1, context - next_pos - 1);
-        k_eff = std::min(k_eff, max_useful);
-    }
-    const auto before = capture(state);
-    std::weak_ptr<Array::Data> latent_data, pools_data;
-    if (const auto& storage = state.cache.latent.storage()) {
-        latent_data = storage->data_shared_ptr();
-    }
-    if (const auto& storage = state.cache.pools.storage()) {
-        pools_data = storage->data_shared_ptr();
-    }
-    const int pools_before = state.cache.pools.size();
-    try {
-        auto x = fuse(w, *state.pending, embedding);
-        auto branch = norm(w, x, "input_layernorm");
-        x = x + glm53::mla_with_weights(w, params.absorb_key, params.absorb_value,
-            attention, branch, state.cache, true, 1, true);
-        x = x + glm53::moe(w, prefix + "mlp", norm(w, x, "post_attention_layernorm"),
-                          layer, false, state.cache.decode_moe, &schedule);
-        std::vector<Array> picks;
-        picks.reserve(static_cast<size_t>(k_eff));
-        picks.push_back(mx::argmax(w.linear(norm(w, x, "shared_head.norm"), "lm_head"), 1));
-        const auto after_d1 = transaction::capture(state.cache);
-
-        for (int j = 1; j < k_eff; ++j) {
-            Array next_emb = [&]() -> Array {
-                if constexpr (std::is_invocable_v<Embed&, const Array&>) {
-                    return embed(picks.back());
-                } else {
-                    return w.embedding(picks.back(), embed_name);
-                }
-            }();
-            x = fuse(w, x, next_emb);
-            auto step_branch = norm(w, x, "input_layernorm");
-            x = x + glm53::mla_with_weights(w, params.absorb_key, params.absorb_value,
-                attention, step_branch, state.cache, true, 1, true);
-            x = x + glm53::moe(w, prefix + "mlp", norm(w, x, "post_attention_layernorm"),
-                              layer, false, state.cache.decode_moe, &schedule);
-            picks.push_back(mx::argmax(w.linear(norm(w, x, "shared_head.norm"), "lm_head"), 1));
-        }
-
-        Array picks_concat = (k_eff == 1) ? picks[0] : mx::concatenate(picks, 0);
-        if (latent_data.use_count() > 1 ||
-            (state.cache.pools.size() > pools_before && pools_data.use_count() > 1)) {
-            mx::synchronize();
-        }
-        std::vector<Array> roots = std::move(extra_roots);
-        roots.push_back(picks_concat);
-        if (after_d1.keys_tail) {
-            roots.push_back(*after_d1.keys_tail);
-        }
-        if (after_d1.gate_tail) {
-            roots.push_back(*after_d1.gate_tail);
-        }
-        evaluate(state.cache, std::move(roots));
-
-        const auto* picked = picks_concat.data<uint32_t>();
-        state.pending_drafts.fill(0);
-        state.pending_draft_count = 0;
-        for (int j = 0; j < k_eff; ++j) {
-            const uint32_t tok = picked[j];
-            state.pending_drafts[static_cast<size_t>(j)] = tok;
-            ++state.pending_draft_count;
-            if (std::find(eos.begin(), eos.end(), tok) != eos.end()) {
-                break;
-            }
-        }
-        if (k_eff >= 2) {
-            transaction::restore(state.cache, after_d1);
-        }
-        state.drafted_input = token;
-        ++state.stats.drafts;
-        state.stats.draft_rows += static_cast<uint64_t>(k_eff);
-        return state.pending_drafts[0];
     } catch (...) {
         restore(state, before);
         throw;
@@ -1448,63 +1268,19 @@ inline Array batch_moe_rows(const Weights& w, const std::string& name, const Arr
 
 using TrunkMark = std::array<transaction::GlmMark, glm53::layers>;
 
-struct KdaChainLayer {
-    bool active = false;
-    std::optional<Array> tail;
-    std::optional<Array> state1;
-    std::optional<Array> factors;
-};
-
-struct TrunkRollback {
-    int rows = 0;
-    std::array<TrunkMark, max_verify_rows - 1> marks{};
-    std::array<KdaChainLayer, glm53::layers> kda_chain{};
-};
-
 struct TrunkRows {
     Array raw;
     Array scores;
 };
 
-inline void commit_trunk(std::span<glm53::Cache> cache, const TrunkRollback& rollback,
-                         int committed, std::vector<Array>& eval_roots) {
-    namespace kda = glm_kda_decode;
-    for (int i = 0; i < glm53::layers; ++i) {
-        if (rollback.kda_chain[i].active) {
-            const auto& ch = rollback.kda_chain[i];
-            cache[i].conv = mx::slice(*ch.tail, {committed - 1, 0},
-                                      {committed + 2, kda::channels});
-            cache[i].recurrent = kda::materialize_chain_state(
-                *ch.state1, *ch.factors, committed);
-            eval_roots.push_back(*cache[i].conv);
-            if (committed >= 2) {
-                eval_roots.push_back(*cache[i].recurrent);
-            }
-        } else if (committed < rollback.rows) {
-            transaction::restore(cache[i], rollback.marks[static_cast<size_t>(committed - 1)][i]);
-            if (cache[i].keys_tail) {
-                eval_roots.push_back(*cache[i].keys_tail);
-            }
-            if (cache[i].gate_tail) {
-                eval_roots.push_back(*cache[i].gate_tail);
-            }
-        }
-    }
-}
-
 // Use the same qualified projections and gate arithmetic as singleton KDA.
-// The chain kernel stores S1 and compact rank-1 factors so commit_trunk
-// materializes only the final committed state.
-inline std::optional<Array> advance_chain_kda(Weights& w, glm53::Parameters& params, int layer_idx,
-                                              const std::string& p, const Array& x,
-                                              glm53::Cache& cache, TrunkRollback& rollback,
-                                              const glm_schedule::Decode& schedule) {
+// The temporal kernel returns a separate state after each token for rollback.
+inline std::optional<Array> advance_pair_kda(Weights& w, glm53::Parameters& params, int layer_idx,
+                                             const std::string& p, const Array& x,
+                                             glm53::Cache& cache, transaction::GlmMark& first,
+                                             const glm_schedule::Decode& schedule) {
     namespace kda = glm_kda_decode;
-    const int rows = x.shape(0);
-    if (!schedule.fused_kda() || schedule.verify_g6() ||
-        mx::default_device() != mx::Device::gpu || x.dtype() != mx::bfloat16 ||
-        glm_decode_profile::kda_v2_widths() == 0 || x.shape(1) != glm53::hidden ||
-        rows < 2 || rows > max_verify_rows || !cache.conv || !cache.recurrent) {
+    if (!glm53::kda_decode_v2_enabled(x, &schedule) || !cache.conv || !cache.recurrent) {
         return std::nullopt;
     }
     const kda::Lane lane{*cache.conv, *cache.recurrent};
@@ -1518,26 +1294,15 @@ inline std::optional<Array> advance_chain_kda(Weights& w, glm53::Parameters& par
     const auto projected = kda::project(x, bound->inputs);
     const auto& desc = bound->layer;
     const auto mode = bound->fb_mode;
-    if (kda::chain_ready(bound->inputs, desc, mode)) {
-        auto out = kda::step_chain_rows(projected, lane, desc, mode, rows);
-        auto& ch = rollback.kda_chain[layer_idx];
-        ch.active = true;
-        ch.tail = std::move(out.tail);
-        ch.state1 = std::move(out.state1);
-        ch.factors = std::move(out.factors);
-        glm_g6::counts[glm_g6::kda_calls] += rows;
-        return std::move(out.mixed);
-    }
-    auto out = kda::step_sequential(projected, lane, desc, mode);
-    for (int r = 0; r < rows - 1; ++r) {
-        auto& mark = rollback.marks[static_cast<size_t>(r)][layer_idx];
-        mark = transaction::capture(cache);
-        mark.conv = std::move(out.conv[static_cast<size_t>(r)]);
-        mark.recurrent = std::move(out.state[static_cast<size_t>(r)]);
-    }
-    cache.conv = std::move(out.conv[static_cast<size_t>(rows - 1)]);
-    cache.recurrent = std::move(out.state[static_cast<size_t>(rows - 1)]);
-    glm_g6::counts[glm_g6::kda_calls] += rows;
+    auto out = kda::pair_ready(bound->inputs, desc, mode)
+        ? kda::step(projected, {&lane, 1}, desc, mode, true)
+        : kda::step_sequential(projected, lane, desc, mode);
+    first = transaction::capture(cache);
+    first.conv = std::move(out.conv[0]);
+    first.recurrent = std::move(out.state[0]);
+    cache.conv = std::move(out.conv[1]);
+    cache.recurrent = std::move(out.state[1]);
+    glm_g6::counts[glm_g6::kda_calls] += 2;
     return std::move(out.mixed);
 }
 
@@ -1649,32 +1414,27 @@ inline void prewarm_pair(Weights& w) {
         // tokens pays no synchronous qualification probe or Metal JIT stall.
         if (mx::default_device() == mx::Device::gpu) {
             prewarm_observe_and_readout(w);
-            constexpr int prewarm_pools = pool_budget + 2;
+            constexpr int prewarm_pools = pool_budget + 1;
             constexpr int prewarm_past = pool_budget * pool_width;
             constexpr int prewarm_context = prewarm_pools * pool_width;
-            const auto idx_q = glm_proj::random_rows({5, index_heads, index_dim}, 0x6d747033u);
-            const auto idx_w = glm_proj::random_rows({5, index_heads}, 0x6d747034u);
+            const auto idx_q = glm_proj::random_rows({2, index_heads, index_dim}, 0x6d747033u);
+            const auto idx_w = glm_proj::random_rows({2, index_heads}, 0x6d747034u);
+            const auto idx_q1 = mx::slice(idx_q, {0, 0, 0}, {1, index_heads, index_dim});
+            const auto idx_w1 = mx::slice(idx_w, {0, 0}, {1, index_heads});
             const auto bank = mx::random::normal(
                 {prewarm_pools, index_dim}, mx::float32, 0.f, 1.f, mx::random::key(0x6d747035u));
             const auto bank16 = mx::astype(bank, mx::bfloat16);
             mx::eval(idx_q, idx_w, bank, bank16);
             std::vector<Array> sparse_outputs;
-            Array ids2 = select_decode(
-                mx::slice(idx_q, {0, 0, 0}, {2, index_heads, index_dim}),
-                mx::slice(idx_w, {0, 0}, {2, index_heads}), bank16, prewarm_past, 2, prewarm_context);
-            sparse_outputs.push_back(ids2);
-            sparse_outputs.push_back(select_decode(
-                mx::slice(idx_q, {0, 0, 0}, {2, index_heads, index_dim}),
-                mx::slice(idx_w, {0, 0}, {2, index_heads}), bank, prewarm_past, 2, prewarm_context));
-            for (int r : {1, 3, 4, 5}) {
-                auto rq = mx::slice(idx_q, {0, 0, 0}, {r, index_heads, index_dim});
-                auto rw = mx::slice(idx_w, {0, 0}, {r, index_heads});
-                sparse_outputs.push_back(select_decode(rq, rw, bank16, prewarm_past, r, prewarm_context));
-                sparse_outputs.push_back(select_decode(rq, rw, bank, prewarm_past, r, prewarm_context));
-            }
+            auto ids16 = select_decode(idx_q, idx_w, bank16, prewarm_past, 2, prewarm_context);
+            auto ids32 = select_decode(idx_q, idx_w, bank, prewarm_past, 2, prewarm_context);
+            sparse_outputs.push_back(ids16);
+            sparse_outputs.push_back(std::move(ids32));
+            sparse_outputs.push_back(select_decode(idx_q1, idx_w1, bank16, prewarm_past, 1, prewarm_context));
+            sparse_outputs.push_back(select_decode(idx_q1, idx_w1, bank, prewarm_past, 1, prewarm_context));
             const auto query = glm_proj::random_rows({2, heads, rank}, 0x6d747036u);
             const auto latent = glm_proj::random_rows({prewarm_context, rank}, 0x6d747037u);
-            sparse_outputs.push_back(glm_mla_decode_sdpa::run(query, latent, ids2));
+            sparse_outputs.push_back(glm_mla_decode_sdpa::run(query, latent, ids16));
             mx::eval(std::move(sparse_outputs));
         }
         // Materialize only scratch activations and decode bindings. Session
@@ -1700,7 +1460,6 @@ inline void prewarm_pair(Weights& w) {
             if (!sparse(i)) {
                 if (const auto bound = bind_kda_decode(w, scratch, i, p)) {
                     glm_kda_decode::pair_ready(bound->inputs, bound->layer, bound->fb_mode, w.generation);
-                    glm_kda_decode::chain_ready(bound->inputs, bound->layer, bound->fb_mode, w.generation);
                 }
                 continue;
             }
@@ -1756,32 +1515,35 @@ inline void prewarm_pair(Weights& w) {
     glm_hc_prefill::counts = saved_hc_prefill;
 }
 
-inline TrunkRows trunk_rows(Weights& w, glm53::Parameters& params, std::span<glm53::Cache> cache,
+inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm53::Cache> cache,
                             const Array& embedded, glm_schedule::Decode& schedule,
-                            TrunkRollback& rollback) {
+                            TrunkMark& first) {
     using namespace glm53;
-    const int rows = embedded.shape(0);
-    if (rows < 2 || rows > max_verify_rows) {
-        throw std::invalid_argument("GLM NextN trunk_rows requires 2 to 5 rows");
-    }
-    rollback = TrunkRollback{};
-    rollback.rows = rows;
-    Hidden hidden_state{mx::broadcast_to(mx::expand_dims(embedded, 1), {rows, streams, hidden})};
+    Hidden hidden_state{mx::broadcast_to(mx::expand_dims(embedded, 1), {2, streams, hidden})};
+    const auto site = [&](const std::string& p, const Array& norm_weight, auto&& branch) {
+        if (hc_decode_v2(w, p, hidden_state, norm_weight, &schedule)) {
+            hyper_decode(w, p, hidden_state, norm_weight, &schedule, branch);
+        } else {
+            hidden_state.x = batch_hyper(w, p, hidden_state.value(), norm_weight, schedule, branch);
+        }
+    };
     auto& roots = schedule.roots();
     roots.reserve(layers * 6 + 1);
+    // Both MoE rows share the same weight-derived bindings. These views carry
+    // no array handles, and temporal advancement is confined to attention below.
+    const std::array lanes{cache, cache};
     for (int i = 0; i < layers; ++i) {
         const auto name = layer_name(i);
         const auto p = name + ".self_attn.";
         auto& state = cache[i];
-        detail::batch_hc_site(w, name + ".hc_attn_", hidden_state,
-            w.get(name + ".input_layernorm.weight"), schedule,
+        site(name + ".hc_attn_", w.get(name + ".input_layernorm.weight"),
             [&](const Array& input) {
                 const auto linear = [&](const Array& a, const std::string& proj) {
                     return batch_linear(w, proj, a,
                         sparse(i) ? ProjectionFamily::mla : ProjectionFamily::kda);
                 };
                 if (!sparse(i)) {
-                    if (auto out = advance_chain_kda(w, params, i, p, input, state, rollback, schedule)) {
+                    if (auto out = advance_pair_kda(w, params, i, p, input, state, first[i], schedule)) {
                         return linear(*out, p + "o_proj");
                     }
                     const auto flat = project_kda(p, input, linear);
@@ -1791,15 +1553,10 @@ inline TrunkRows trunk_rows(Weights& w, glm53::Parameters& params, std::span<glm
                             row_slice(flat.gate, row, row + 1)};
                         return advance_kda(w, params, i, p, step, input.dtype(), state, &schedule);
                     };
-                    std::vector<Array> parts;
-                    parts.reserve(static_cast<size_t>(rows));
-                    for (int r = 0; r < rows; ++r) {
-                        parts.push_back(advance(r));
-                        if (r + 1 < rows) {
-                            rollback.marks[static_cast<size_t>(r)][i] = transaction::capture(state);
-                        }
-                    }
-                    return linear(mx::concatenate(std::move(parts), 0), p + "o_proj");
+                    auto first_value = advance(0);
+                    first[i] = transaction::capture(state);
+                    auto second_value = advance(1);
+                    return linear(mx::concatenate({first_value, second_value}, 0), p + "o_proj");
                 }
 
                 const auto indexer = p + "indexer";
@@ -1819,7 +1576,7 @@ inline TrunkRows trunk_rows(Weights& w, glm53::Parameters& params, std::span<glm
                     return hoist ? norm(x) : map_rows(x, [&](int, const Array& row) { return norm(row); });
                 };
                 const int past = state.latent.size();
-                const bool sparse_step = past + rows > 2048;
+                const bool sparse_step = past + 2 > 2048;
                 const std::array input_names{p + "q_a_proj", p + "kv_a_proj_with_mqa",
                                              indexer + ".wk", indexer + ".weights_proj"};
                 const auto projected = mla_pair_projections(
@@ -1835,77 +1592,38 @@ inline TrunkRows trunk_rows(Weights& w, glm53::Parameters& params, std::span<glm
                     return views[idx] ? *views[idx] : linear(q_norm, query_names[idx]);
                 };
                 auto q = query(0);
-                auto kv_rows = norm_rows(projection(1), w.get(p + "kv_a_layernorm.weight"));
-                auto raw_keys = projection(2);
+                auto kv_pair = norm_rows(projection(1), w.get(p + "kv_a_layernorm.weight"));
+                auto keys = projection(2);
                 const auto gate_weight = mx::transpose(w.get(indexer + ".index_kpool_compress_gate"));
-                auto gate_rows = hoist ? lane_matmul(input, gate_weight)
+                auto gate_pair = hoist ? lane_matmul(input, gate_weight)
                     : map_rows(input, [&](int, const Array& row) { return mx::matmul(row, gate_weight); });
 
-                // Single in-place append of all latent rows and at most one pool append,
-                // then construct intermediate rollback marks from pure slices and lengths.
-                state.latent.append(kv_rows);
+                // Single in-place append of both latent rows. At most one of (past+1, past+2)
+                // completes a 4-token pool block, so both banks donate in place without mid-step eval.
+                state.latent.append(kv_pair);
                 auto latent_all = state.latent.active();
-                const int old_pools_len = state.pools.size();
-                const int old_tail_len = state.keys_tail ? state.keys_tail->shape(0) : 0;
-                auto normed_keys = mx::fast::layer_norm(
-                    raw_keys, w.get(indexer + ".k_norm.weight"),
-                    w.get(indexer + ".k_norm.bias"), 1e-6f);
-                Array all_keys = state.keys_tail
-                    ? mx::concatenate({*state.keys_tail, normed_keys}, 0)
-                    : normed_keys;
-                Array all_gate = state.gate_tail
-                    ? mx::concatenate({*state.gate_tail, gate_rows}, 0)
-                    : gate_rows;
-                const int total_n = old_tail_len + rows;
-                const int complete = (total_n / pool_width) * pool_width;
-                if (complete > 0) {
-                    auto k_comp = (complete == total_n) ? all_keys : row_slice(all_keys, 0, complete);
-                    auto g_comp = (complete == total_n) ? all_gate : row_slice(all_gate, 0, complete);
-                    state.pools.append(compress_pools_4(
-                        k_comp, g_comp, w.get(indexer + ".index_kpool_compress_ape")));
-                }
-                if (total_n > complete) {
-                    state.keys_tail = row_slice(all_keys, complete, total_n);
-                    state.gate_tail = row_slice(all_gate, complete, total_n);
-                } else {
-                    state.keys_tail.reset();
-                    state.gate_tail.reset();
-                }
-                const bool pools_present = state.pools.storage().has_value();
-                for (int r = 0; r < rows - 1; ++r) {
-                    const int committed_c = r + 1;
-                    const int n_c = old_tail_len + committed_c;
-                    const int pools_c = old_pools_len + (n_c / pool_width);
-                    const int rem_start = (n_c / pool_width) * pool_width;
-                    auto& mark = rollback.marks[static_cast<size_t>(r)][i];
-                    mark = transaction::GlmMark{};
-                    mark.latent = {past + committed_c, true};
-                    mark.pools = {pools_c, pools_present && pools_c > 0};
-                    if (n_c > rem_start) {
-                        mark.keys_tail = row_slice(all_keys, rem_start, n_c);
-                        mark.gate_tail = row_slice(all_gate, rem_start, n_c);
-                    }
-                }
+                append_pools(w, indexer, row_slice(keys, 0, 1), row_slice(gate_pair, 0, 1), state);
+                first[i] = transaction::capture(state);
+                first[i].latent.length = past + 1;
+                append_pools(w, indexer, row_slice(keys, 1, 2), row_slice(gate_pair, 1, 2), state);
 
                 // Preserve singleton head contractions and their accumulation order.
-                const auto project = [&](const Array& in_rows, bool unembed) -> Array {
+                const auto project = [&](const Array& rows, bool unembed) -> Array {
                     if (absorb_rows) {
-                        if (auto fast = mla_absorb_bf16_rows(in_rows, unembed ? *value : *key, unembed)) {
+                        if (auto fast = mla_absorb_bf16_rows(rows, unembed ? *value : *key, unembed)) {
                             return std::move(*fast);
                         }
                     }
-                    const int width_dim = unembed ? rank : q_dim;
-                    auto parts = mx::split(in_rows, rows, 0);
-                    std::vector<Array> out_parts;
-                    out_parts.reserve(static_cast<size_t>(rows));
-                    for (int r = 0; r < rows; ++r) {
-                        auto part = mx::reshape(parts[static_cast<size_t>(r)], {heads, 1, width_dim});
-                        auto out_r = mla_head_projection(packed, key, value, part, unembed);
-                        out_parts.push_back(mx::transpose(out_r, {1, 0, 2}));
-                    }
-                    return mx::concatenate(std::move(out_parts), 0);
+                    const int width = unembed ? rank : q_dim;
+                    auto parts = mx::split(rows, 2, 0);
+                    auto part0 = mx::reshape(parts[0], {heads, 1, width});
+                    auto part1 = mx::reshape(parts[1], {heads, 1, width});
+                    auto out0 = mla_head_projection(packed, key, value, part0, unembed);
+                    auto out1 = mla_head_projection(packed, key, value, part1, unembed);
+                    return mx::concatenate({mx::transpose(out0, {1, 0, 2}),
+                                            mx::transpose(out1, {1, 0, 2})}, 0);
                 };
-                auto queries = project(mx::reshape(q, {rows, heads, q_dim}), false);
+                auto queries = project(mx::reshape(q, {2, heads, q_dim}), false);
                 const auto query_row = [&](int row) {
                     return mx::slice(queries, {row, 0, 0}, {row + 1, heads, rank});
                 };
@@ -1918,39 +1636,25 @@ inline TrunkRows trunk_rows(Weights& w, glm53::Parameters& params, std::span<glm
                 };
 
                 auto attended = [&] {
-                    if (past + rows <= 2048) {
-                        std::vector<Array> parts;
-                        parts.reserve(static_cast<size_t>(rows));
-                        for (int r = 0; r < rows; ++r) {
-                            parts.push_back(dense_row(r));
-                        }
-                        return mx::concatenate(std::move(parts), 0);
+                    if (past + 2 <= 2048) {
+                        return mx::concatenate({dense_row(0), dense_row(1)}, 0);
                     }
-                    auto index_q = mx::reshape(query(1), {rows, index_heads, index_dim});
+                    auto index_q = mx::reshape(query(1), {2, index_heads, index_dim});
                     auto idx_w = mla_index_weights(projection(3));
                     if (past >= 2048) {
                         return attend_sparse(queries, latent_all, index_q, idx_w, state.pools, past,
                                              schedule.defer_sparse(), 1, true);
                     }
-                    const int dense_count = 2048 - past;
-                    std::vector<Array> parts;
-                    parts.reserve(static_cast<size_t>(dense_count) + 1);
-                    for (int r = 0; r < dense_count; ++r) {
-                        parts.push_back(dense_row(r));
-                    }
-                    auto sparse_q = mx::slice(queries, {dense_count, 0, 0}, {rows, heads, rank});
-                    auto sparse_iq = mx::slice(index_q, {dense_count, 0, 0}, {rows, index_heads, index_dim});
-                    auto sparse_iw = row_slice(idx_w, dense_count, rows);
-                    parts.push_back(attend_sparse(sparse_q, latent_all, sparse_iq, sparse_iw,
-                                                  state.pools, past + dense_count,
-                                                  schedule.defer_sparse(), 1, true));
-                    return mx::concatenate(std::move(parts), 0);
+                    // Row 0 ends at the dense limit. Row 1 attends sparsely.
+                    auto out1 = attend_sparse(query_row(1), latent_all,
+                        mx::slice(index_q, {1, 0, 0}, {2, index_heads, index_dim}), row_slice(idx_w, 1, 2), state.pools, past + 1,
+                        schedule.defer_sparse(), 1, true);
+                    return mx::concatenate({dense_row(0), out1}, 0);
                 }();
-                auto values = mx::reshape(project(attended, true), {rows, heads * q_dim});
+                auto values = mx::reshape(project(attended, true), {2, heads * q_dim});
                 return linear(values, p + "o_proj");
             });
-        detail::batch_hc_site(w, name + ".hc_ffn_", hidden_state,
-            w.get(name + ".post_attention_layernorm.weight"), schedule,
+        site(name + ".hc_ffn_", w.get(name + ".post_attention_layernorm.weight"),
             [&](const Array& input) {
                 if (i < 3) {
                     const auto linear = [&](const Array& a, const char* proj) {
@@ -1959,21 +1663,13 @@ inline TrunkRows trunk_rows(Weights& w, glm53::Parameters& params, std::span<glm
                     return linear(swiglu(linear(input, "gate_proj"), linear(input, "up_proj")),
                                   "down_proj");
                 }
-                return detail::batch_moe_rows(w, name + ".mlp", input, cache[i].decode_moe,
-                                              {}, i, schedule);
+                return batch_moe(w, name + ".mlp", input, lanes, i, schedule);
             });
 
         schedule.start_layer(i, layers);
-        if (rollback.kda_chain[i].active) {
-            roots.push_back(*rollback.kda_chain[i].tail);
-            schedule.remember(glm_schedule::Root::conv);
-            roots.push_back(*rollback.kda_chain[i].state1);
-            schedule.remember(glm_schedule::Root::recurrent);
-            roots.push_back(*rollback.kda_chain[i].factors);
-            schedule.remember(glm_schedule::Root::recurrent);
-        } else {
-            retain_cache(state, roots, &schedule);
-        }
+        retain_cache(state, roots, &schedule);
+        // A stock or recurrent mark may still be lazy even if S2 uses a fused route.
+        // S1 conv and state are read by S2, so readout also materializes them.
         if (schedule.grouped()) {
             schedule.submit(i + 1, layers, hidden_state.handle());
         } else {
@@ -1989,49 +1685,25 @@ inline TrunkRows trunk_rows(Weights& w, glm53::Parameters& params, std::span<glm
     return {std::move(*raw_opt), batch_linear(w, "lm_head", normed, ProjectionFamily::head)};
 }
 
-inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm53::Cache> cache,
-                            const Array& embedded, glm_schedule::Decode& schedule,
-                            TrunkMark& first) {
-    TrunkRollback rollback;
-    auto out = trunk_rows(w, params, cache, embedded, schedule, rollback);
-    namespace kda = glm_kda_decode;
-    for (int i = 0; i < glm53::layers; ++i) {
-        if (rollback.kda_chain[i].active) {
-            const auto& ch = rollback.kda_chain[i];
-            first[i] = transaction::capture(cache[i]);
-            first[i].conv = mx::slice(*ch.tail, {0, 0}, {3, kda::channels});
-            first[i].recurrent = *ch.state1;
-            cache[i].conv = mx::slice(*ch.tail, {1, 0}, {4, kda::channels});
-            cache[i].recurrent = kda::materialize_chain_state(*ch.state1, *ch.factors, 2);
-        } else {
-            first[i] = rollback.marks[0][i];
-        }
-    }
-    return out;
-}
-
 struct Step {
-    std::array<uint32_t, max_verify_rows> tokens{};
-    uint32_t count = 0;
-    uint32_t next_draft = no_draft;
+    std::array<uint32_t, 2> tokens;
+    uint32_t count;
+    uint32_t next_draft;
 };
 
-// Verify tok0 plus up to K in [1, 4] chained drafts in one trunk forward pass,
-// roll back rejected trunk rows at 0 bits, and draft the next chain.
-// Pass draft_k_override > 0 to pin the follow-up draft depth (used by verify_mtp2).
+// embed(ids) uses the trunk lookup, including its mmap embedding option.
 template<class Embed>
-Step verify_mtp_k(Weights& w, glm53::Parameters& trunk, Parameters& params,
-                  std::span<glm53::Cache> cache, State& state,
-                  uint32_t tok0, uint32_t draft1, int position, int context,
-                  uint32_t max_rows, std::span<const uint32_t> eos,
-                  glm_schedule::Decode& schedule, Embed&& embed,
-                  std::span<float> logits = {}, int draft_k_override = 0) {
+Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
+                 std::span<glm53::Cache> cache, State& state,
+                 uint32_t tok0, uint32_t draft1, int position, int context,
+                 std::span<const uint32_t> eos, glm_schedule::Decode& schedule, Embed&& embed,
+                 std::span<float> logits = {}) {
     using namespace glm53;
     if (cache.size() != layers || !state.valid || !state.pending ||
         state.drafted_input != tok0 || state.cache.latent.size() != position ||
-        position < 1 || max_rows < 2 || (context > 0 && position >= context - 1) ||
-        tok0 >= vocabulary || draft1 >= vocabulary ||
-        mx::default_device() != mx::Device::gpu) {
+        position < 1 || (context > 0 && position >= context - 1) || tok0 >= vocabulary || draft1 >= vocabulary ||
+        mx::default_device() != mx::Device::gpu ||
+        (!logits.empty() && logits.size() != 2 * vocabulary)) {
         throw std::invalid_argument("invalid GLM NextN verification frontier");
     }
     if (std::any_of(trunk.experts_ready.begin() + 3, trunk.experts_ready.end(),
@@ -2044,25 +1716,10 @@ Step verify_mtp_k(Weights& w, glm53::Parameters& trunk, Parameters& params,
             throw std::logic_error("GLM NextN and trunk MLA positions disagree");
         }
     }
-
-    const int rows_count = static_cast<int>(verify_row_count(state, draft1, max_rows, position, context));
-    if (!logits.empty() && logits.size() != static_cast<size_t>(rows_count) * vocabulary) {
-        throw std::invalid_argument("invalid GLM NextN verification logits buffer size");
-    }
-    std::array<uint32_t, max_verify_rows> ids{};
-    ids[0] = tok0;
-    ids[1] = draft1;
-    for (int r = 2; r < rows_count; ++r) {
-        const uint32_t tok = state.pending_drafts[static_cast<size_t>(r - 1)];
-        if (tok >= vocabulary) {
-            throw std::invalid_argument("invalid GLM NextN chained draft token");
-        }
-        ids[static_cast<size_t>(r)] = tok;
-    }
-
-    auto input = embed(std::span<const uint32_t>(ids.data(), static_cast<size_t>(rows_count)));
-    if (input.shape() != mx::Shape{rows_count, hidden} || input.dtype() != mx::bfloat16) {
-        throw std::runtime_error("GLM NextN verification requires BF16 embedding rows");
+    const std::array ids{tok0, draft1};
+    auto input = embed(std::span<const uint32_t>(ids));
+    if (input.shape() != mx::Shape{2, hidden} || input.dtype() != mx::bfloat16) {
+        throw std::runtime_error("GLM NextN verification requires 2 BF16 embedding rows");
     }
     const bool verify_donation =
         glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_MTP_VERIFY_DONATION", false);
@@ -2074,8 +1731,7 @@ Step verify_mtp_k(Weights& w, glm53::Parameters& trunk, Parameters& params,
         mx::Dtype pools_dtype = mx::bfloat16;
     };
     std::array<BankProbe, layers> probes{};
-    TrunkMark before;
-    TrunkRollback rollback;
+    TrunkMark before, first;
     for (int i = 0; i < layers; ++i) {
         before[i] = transaction::capture(cache[i]);
         if (verify_donation && sparse(i)) {
@@ -2092,8 +1748,8 @@ Step verify_mtp_k(Weights& w, glm53::Parameters& trunk, Parameters& params,
     }
     const auto head_before = capture(state);
     try {
-        auto rows = trunk_rows(w, trunk, cache, input, schedule, rollback);
-        if (rows.scores.shape() != mx::Shape{rows_count, vocabulary}) {
+        auto rows = trunk_pair(w, trunk, cache, input, schedule, first);
+        if (rows.scores.shape() != mx::Shape{2, vocabulary}) {
             throw std::runtime_error("invalid GLM NextN verification logits shape");
         }
         const bool use_device_readout = logits.empty() && !host_verify_readout();
@@ -2115,7 +1771,7 @@ Step verify_mtp_k(Weights& w, glm53::Parameters& trunk, Parameters& params,
                     continue;
                 }
                 const auto& lb = cache[i].latent.storage();
-                if (probes[i].latent_ptr && probes[i].latent_cap >= position + rows_count &&
+                if (probes[i].latent_ptr && probes[i].latent_cap >= position + 2 &&
                     (!lb || lb->buffer().raw_ptr() != probes[i].latent_ptr)) {
                     throw std::runtime_error("GLM NextN verify copied a fixed-capacity MLA latent bank");
                 }
@@ -2127,89 +1783,60 @@ Step verify_mtp_k(Weights& w, glm53::Parameters& trunk, Parameters& params,
                 }
             }
         }
-        std::array<uint32_t, max_verify_rows> picks{};
+        uint32_t next = 0;
+        uint32_t row1_pick = 0;
         if (use_device_readout) {
             const auto* words = readout.data<uint32_t>();
-            for (int r = 0; r < rows_count; ++r) {
-                if (!words[2 * r]) {
-                    throw NonFiniteLogits();
-                }
-                picks[static_cast<size_t>(r)] = words[2 * r + 1];
-            }
-        } else {
-            const auto* values = host_scores->data<float>();
-            if (!std::all_of(values, values + static_cast<size_t>(rows_count) * vocabulary,
-                             [](float v) { return std::isfinite(v); })) {
+            if (!words[0] || !words[2]) {
                 throw NonFiniteLogits();
             }
-            for (int r = 0; r < rows_count; ++r) {
-                const auto* start = values + static_cast<size_t>(r) * vocabulary;
-                picks[static_cast<size_t>(r)] = static_cast<uint32_t>(
-                    std::max_element(start, start + vocabulary) - start);
+            next = words[1];
+            row1_pick = words[3];
+        } else {
+            const auto* values = host_scores->data<float>();
+            if (!std::all_of(values, values + 2 * vocabulary, [](float v) { return std::isfinite(v); })) {
+                throw NonFiniteLogits();
             }
+            const auto pick = [&](int row) {
+                const auto* start = values + row * vocabulary;
+                return static_cast<uint32_t>(std::max_element(start, start + vocabulary) - start);
+            };
+            next = pick(0);
+            row1_pick = pick(1);
         }
         const auto terminal = [&](uint32_t token) {
             return std::find(eos.begin(), eos.end(), token) != eos.end();
         };
-        int accepted = 0;
-        while (accepted < rows_count - 1 &&
-               picks[static_cast<size_t>(accepted)] == ids[static_cast<size_t>(accepted + 1)] &&
-               !terminal(picks[static_cast<size_t>(accepted)])) {
-            ++accepted;
-        }
-        const int committed = accepted + 1;
-        const uint32_t current = picks[static_cast<size_t>(committed - 1)];
-        const bool draft_next =
-            !terminal(current) && (context <= 0 || position + committed < context);
+        const bool accepted = next == draft1 && !terminal(next);
+        const int committed = accepted ? 2 : 1;
+        const auto current = accepted ? row1_pick : next;
 
-        std::vector<Array> trunk_roots;
-        commit_trunk(cache, rollback, committed, trunk_roots);
-
-        if (accepted >= 1) {
-            prime_exact_rows(w, state, row_slice(rows.raw, 0, accepted),
-                             row_slice(input, 1, accepted + 1));
-        }
-
-        const float step_rate =
-            static_cast<float>(accepted) / static_cast<float>(rows_count - 1);
-        state.ema_accept = 0.8f * state.ema_accept + 0.2f * step_rate;
-        state.pending = glm53::row_slice(rows.raw, committed - 1, committed);
-        state.drafted_input.reset();
-        clear_pending_drafts(state);
-
-        uint32_t proposal = no_draft;
-        if (draft_next) {
-            const int k_next = draft_k_override > 0 ? draft_k_override : configured_k(state);
-            proposal = draft_chain(
-                w, params, state, current,
-                embed(std::span<const uint32_t>(&current, 1)),
-                schedule, k_next, eos, embed, context, std::move(trunk_roots));
+        const bool draft_next = !terminal(current) && (context <= 0 || position + committed < context);
+        if (accepted) {
+            prime(w, state, row_slice(rows.raw, 0, 1), row_slice(input, 1, 2));
+            if (!draft_next) {
+                evaluate(state.cache);
+            }
         } else {
-            if (accepted >= 1) {
-                evaluate(state.cache, std::move(trunk_roots));
-            } else if (!trunk_roots.empty()) {
-                mx::eval(std::move(trunk_roots));
+            for (int i = 0; i < layers; ++i) {
+                transaction::restore(cache[i], first[i]);
             }
         }
+
+        state.pending = glm53::row_slice(rows.raw, committed - 1, committed);
+        state.drafted_input.reset();
+        uint32_t proposal = no_draft;
+        if (draft_next) {
+            proposal = draft(w, params, state, current,
+                embed(std::span<const uint32_t>(&current, 1)), schedule);
+        }
         ++state.stats.verify_steps;
-        state.stats.accepted += static_cast<uint64_t>(accepted);
-        state.stats.committed += static_cast<uint64_t>(committed);
-        if (rows_count >= 0 && rows_count <= max_verify_rows) {
-            ++state.stats.verify_steps_by_rows[static_cast<size_t>(rows_count)];
-        }
-        for (int j = 0; j < accepted && j < max_draft_k; ++j) {
-            ++state.stats.accepted_by_depth[static_cast<size_t>(j)];
-        }
+        state.stats.accepted += accepted;
+        state.stats.committed += committed;
         if (!logits.empty() && host_scores) {
             std::copy_n(host_scores->data<float>(), logits.size(), logits.data());
         }
-        Step result{};
-        for (int r = 0; r < committed; ++r) {
-            result.tokens[static_cast<size_t>(r)] = picks[static_cast<size_t>(r)];
-        }
-        result.count = static_cast<uint32_t>(committed);
-        result.next_draft = proposal;
-        return result;
+        return {{next, current}, static_cast<uint32_t>(committed), proposal};
     } catch (...) {
         schedule.roots().clear();
         for (int i = 0; i < layers; ++i) {
@@ -2218,17 +1845,6 @@ Step verify_mtp_k(Weights& w, glm53::Parameters& trunk, Parameters& params,
         restore(state, head_before);
         throw;
     }
-}
-
-// Legacy 2-row verification entry point used by batch parity checks and W=1 batch fallback.
-template<class Embed>
-Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
-                 std::span<glm53::Cache> cache, State& state,
-                 uint32_t tok0, uint32_t draft1, int position, int context,
-                 std::span<const uint32_t> eos, glm_schedule::Decode& schedule, Embed&& embed,
-                 std::span<float> logits = {}) {
-    return verify_mtp_k(w, trunk, params, cache, state, tok0, draft1, position, context,
-                        2u, eos, schedule, std::forward<Embed>(embed), logits, 1);
 }
 
 }  // namespace vf::glm_mtp

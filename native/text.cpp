@@ -12906,25 +12906,18 @@ extern "C" int vf_glm_mtp_draft_p(void* handle, uint32_t token, uint32_t* output
         vf::glm_exact_fp32_scope(tf32);
         const vf::DecodeHotWeightsScope hot(model.weights, true, 1, false);
         const vf::glm_schedule::Decode schedule(flags, interval);
-        std::vector<uint32_t> stops = model.glm_mtp_eos;
-        stops.insert(stops.end(), session.stop_ids.begin(), session.stop_ids.end());
-        const int draft_k = vf::glm_mtp::configured_k(*session.glm_mtp_state);
-        *output = vf::glm_mtp::draft_chain(
-            model.weights, *model.glm_nextn, *session.glm_mtp_state,
-            token, vf::glm_embedding(model, {&token, 1}), schedule, draft_k, stops,
-            [&](std::span<const uint32_t> ids) { return vf::glm_embedding(model, ids); },
-            session.context_len);
+        *output = vf::glm_mtp::draft(model.weights, *model.glm_nextn, *session.glm_mtp_state,
+                                     token, vf::glm_embedding(model, {&token, 1}), schedule);
     });
 }
 
 extern "C" int vf_glm_verify_mtp2_p(void* handle, uint32_t tok0, uint32_t draft1, int32_t consumed,
-                                    uint32_t max_rows, vf::MtpStep* output, uint32_t flags,
-                                    uint32_t interval, char* error, size_t capacity) noexcept {
+                                    vf::MtpStep* output, uint32_t flags, uint32_t interval,
+                                    char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& session = *static_cast<vf::Session*>(handle);
         const auto& model = session.model;
-        if (!model.glm || !model.glm_nextn || !session.glm_mtp_state || !output || !interval ||
-            max_rows < 2) {
+        if (!model.glm || !model.glm_nextn || !session.glm_mtp_state || !output || !interval) {
             throw std::invalid_argument("invalid GLM NextN verification");
         }
         vf::precision::Scope exact(vf::call_context(&model, vf::precision::exact,
@@ -12932,26 +12925,16 @@ extern "C" int vf_glm_verify_mtp2_p(void* handle, uint32_t tok0, uint32_t draft1
                                                     nullptr, 1, &session));
         std::optional<vf::mx::config::ScopedUpdate> tf32;
         vf::glm_exact_fp32_scope(tf32);
-        const uint32_t effective_rows = vf::glm_mtp::verify_row_count(
-            *session.glm_mtp_state, draft1, max_rows, consumed, session.context_len);
-        const vf::DecodeHotWeightsScope hot(model.weights, true, effective_rows, false);
+        const vf::DecodeHotWeightsScope hot(model.weights, true, 2, false);
         vf::glm_schedule::Decode schedule(flags, interval);
         std::vector<uint32_t> stops = model.glm_mtp_eos;
         stops.insert(stops.end(), session.stop_ids.begin(), session.stop_ids.end());
-        const auto step = vf::glm_mtp::verify_mtp_k(
-            model.weights, *model.glm, *model.glm_nextn,
+        const auto step = vf::glm_mtp::verify_mtp2(model.weights, *model.glm, *model.glm_nextn,
             session.glm, *session.glm_mtp_state, tok0, draft1, consumed, session.context_len,
-            max_rows, stops, schedule, [&](std::span<const uint32_t> ids) {
+            stops, schedule, [&](std::span<const uint32_t> ids) {
                 return vf::glm_embedding(model, ids);
             });
-        vf::MtpStep result{};
-        const uint32_t copy_count = std::min<uint32_t>(step.count, vf::flash_mtp::max_verify_rows);
-        for (uint32_t i = 0; i < copy_count; ++i) {
-            result.tokens[i] = step.tokens[i];
-        }
-        result.count = step.count;
-        result.draft = step.next_draft;
-        *output = result;
+        *output = {{step.tokens[0], step.tokens[1]}, step.count, step.next_draft};
     });
 }
 
@@ -12982,39 +12965,6 @@ extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count
                                                     nullptr, count, lanes[0].session));
         std::optional<vf::mx::config::ScopedUpdate> tf32;
         vf::glm_exact_fp32_scope(tf32);
-        if (count == 1) {
-            const auto& lane = lanes[0];
-            auto& session = *lane.session;
-            const uint32_t clamped_max =
-                std::min<uint32_t>(lane.max_rows, vf::flash_mtp::max_verify_rows);
-            const uint32_t effective_rows = vf::glm_mtp::verify_row_count(
-                *session.glm_mtp_state, lane.draft1, clamped_max, lane.position, session.context_len);
-            const vf::DecodeHotWeightsScope hot(model.weights, true, effective_rows, false);
-            vf::glm_schedule::Decode schedule(flags, interval);
-            std::vector<uint32_t> stops = model.glm_mtp_eos;
-            stops.insert(stops.end(), session.stop_ids.begin(), session.stop_ids.end());
-            try {
-                const auto step = vf::glm_mtp::verify_mtp_k(
-                    model.weights, *model.glm, *model.glm_nextn,
-                    session.glm, *session.glm_mtp_state, lane.tok0, lane.draft1,
-                    lane.position, session.context_len, clamped_max, stops, schedule,
-                    [&](std::span<const uint32_t> ids) { return vf::glm_embedding(model, ids); });
-                vf::MtpStep result{};
-                const uint32_t copy_count =
-                    std::min<uint32_t>(step.count, vf::flash_mtp::max_verify_rows);
-                for (uint32_t i = 0; i < copy_count; ++i) {
-                    result.tokens[i] = step.tokens[i];
-                }
-                result.count = step.count;
-                result.draft = step.next_draft;
-                steps[0] = result;
-            } catch (const vf::glm_mtp::NonFiniteLogits&) {
-                vf::glm_mtp::invalidate(*session.glm_mtp_state);
-                steps[0] = {{}, 0, vf::glm_mtp::no_draft};
-            }
-            ++vf::mtp_batch_steps_by_width[count];
-            return;
-        }
         const vf::DecodeHotWeightsScope hot(model.weights, true, 2 * count, false);
         vf::glm_schedule::Decode schedule(flags, interval);
         std::vector<vf::glm_mtp::BatchVerifyLane> batch_lanes;
@@ -13077,38 +13027,6 @@ extern "C" void vf_text_mtp_stats(const void* handle, uint64_t* out) noexcept {
     out[4] = stats.folded_rows;
     out[5] = stats.draft_rows;
     out[6] = session.mtp->valid;
-}
-
-// GLM NextN detail telemetry: counts[0..5] = verify_steps_by_rows,
-// counts[6..9] = accepted_by_depth, counts[10] = configured_k (0 when absent).
-extern "C" void vf_text_glm_mtp_detail_stats(const void* handle, uint64_t* counts,
-                                             float* ema_accept) noexcept {
-    if (counts) {
-        std::fill_n(counts, 11, 0);
-    }
-    if (ema_accept) {
-        *ema_accept = 0.0f;
-    }
-    if (!handle) {
-        return;
-    }
-    const auto& session = *static_cast<const vf::Session*>(handle);
-    if (!session.glm_mtp_state) {
-        return;
-    }
-    const auto& head = *session.glm_mtp_state;
-    if (counts) {
-        for (size_t i = 0; i < head.stats.verify_steps_by_rows.size(); ++i) {
-            counts[i] = head.stats.verify_steps_by_rows[i];
-        }
-        for (size_t i = 0; i < head.stats.accepted_by_depth.size(); ++i) {
-            counts[6 + i] = head.stats.accepted_by_depth[i];
-        }
-        counts[10] = static_cast<uint64_t>(vf::glm_mtp::configured_k(head));
-    }
-    if (ema_accept) {
-        *ema_accept = head.ema_accept;
-    }
 }
 
 // Whether the next decode step of this session can draft: an MTP timeline that follows

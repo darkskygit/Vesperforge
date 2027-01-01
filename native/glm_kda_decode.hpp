@@ -19,11 +19,6 @@
 //             (step_pairs). It reads the state S0 once and writes S1 once. The state S2
 //             after the second token stays a rank-one update of S1 (see Deferred state).
 //
-//   chain   : the step kernel over two to five consecutive tokens of one lane
-//             (step_chain). It reads the state S0 once, writes S1 once, and stores
-//             compact rank-1 factors for tokens 1..M-1 so materialize_chain_state
-//             forms only the committed state Sc.
-//
 // Each bit-width signature probes both stages against stock on the first layer
 // using that signature, for all four lane counts on a separate GPU stream.
 // A failed probe or VESPERFORGE_GLM_DECODE_KDA_V2=0 keeps the stock path.
@@ -87,11 +82,10 @@ struct Status {
 
 struct Counts {
     uint64_t layers = 0;
-    std::array<uint64_t, 9> layers_by_width{};
+    std::array<uint64_t, 5> layers_by_width{};
     uint64_t probes = 0;
     uint64_t probe_failures = 0;
     uint64_t temporal_pairs = 0;
-    uint64_t temporal_chains = 0;
 };
 inline thread_local Counts counts;
 
@@ -146,7 +140,6 @@ METAL_FUNC void tile(
     device T* y,
     int y_stride,
     int tile,
-    int skip,
     uint simd_gid,
     uint simd_lid) {
   constexpr int K_SIZE = 4096;
@@ -191,7 +184,8 @@ METAL_FUNC void tile(
     bs += BLOCK_SIZE / GS;
     xp += BLOCK_SIZE;
   }
-  for (int i = skip; i < ROWS; i++) {
+  ROW_EXACT_UNROLL
+  for (int i = 0; i < ROWS; i++) {
     ROW_EXACT_UNROLL
     for (int r = 0; r < RPS; r++) {
       float v = simd_sum(result[i][r]);
@@ -217,25 +211,23 @@ inline const KernelFunction& project_kernel() {
         {"combined", "fa", "ga", "beta"},
         R"metal(
         // Tiles of 8 output rows: q, k, v 1024 each, f_a and g_a 16 each, b 8.
-        const int raw_row = int(threadgroup_position_in_grid.y) * ROWS;
-        const int row = (raw_row + ROWS > TOTAL) ? (TOTAL - ROWS) : raw_row;
-        const int skip = raw_row - row;
+        const int row = int(threadgroup_position_in_grid.y) * ROWS;
         const device T* xr = x + size_t(row) * 4096;
         const int z = int(threadgroup_position_in_grid.z);
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
         if (z < 1024) {
-          vf_kda_tile<B0, G0, T, ROWS>(xr, qw, qs, qb, combined + size_t(row) * 24576, 24576, z, skip, sg, lane);
+          vf_kda_tile<B0, G0, T, ROWS>(xr, qw, qs, qb, combined + size_t(row) * 24576, 24576, z, sg, lane);
         } else if (z < 2048) {
-          vf_kda_tile<B1, G1, T, ROWS>(xr, kw, ks, kb, combined + size_t(row) * 24576 + 8192, 24576, z - 1024, skip, sg, lane);
+          vf_kda_tile<B1, G1, T, ROWS>(xr, kw, ks, kb, combined + size_t(row) * 24576 + 8192, 24576, z - 1024, sg, lane);
         } else if (z < 3072) {
-          vf_kda_tile<B2, G2, T, ROWS>(xr, vw, vs, vb, combined + size_t(row) * 24576 + 16384, 24576, z - 2048, skip, sg, lane);
+          vf_kda_tile<B2, G2, T, ROWS>(xr, vw, vs, vb, combined + size_t(row) * 24576 + 16384, 24576, z - 2048, sg, lane);
         } else if (z < 3088) {
-          vf_kda_tile<B3, G3, T, ROWS>(xr, aw, as, ab, fa + size_t(row) * 128, 128, z - 3072, skip, sg, lane);
+          vf_kda_tile<B3, G3, T, ROWS>(xr, aw, as, ab, fa + size_t(row) * 128, 128, z - 3072, sg, lane);
         } else if (z < 3104) {
-          vf_kda_tile<B4, G4, T, ROWS>(xr, gw, gs, gb, ga + size_t(row) * 128, 128, z - 3088, skip, sg, lane);
+          vf_kda_tile<B4, G4, T, ROWS>(xr, gw, gs, gb, ga + size_t(row) * 128, 128, z - 3088, sg, lane);
         } else {
-          vf_kda_tile<B5, G5, T, ROWS>(xr, bw, bs, bb, beta + size_t(row) * 64, 64, z - 3104, skip, sg, lane);
+          vf_kda_tile<B5, G5, T, ROWS>(xr, bw, bs, bb, beta + size_t(row) * 64, 64, z - 3104, sg, lane);
         }
         )metal", std::string("#define ROW_EXACT_UNROLL\n") +
             row_exact_header(4, 32, true, true) + row_exact_header(5, 32, true, true) +
@@ -247,38 +239,38 @@ inline const KernelFunction& project_kernel() {
         template<int Bits, int Group, typename T, int Rows>
         METAL_FUNC void vf_kda_tile(
             const device T* x, const device uint32_t* w, const device T* scales,
-            const device T* biases, device T* y, int stride, int tile, int skip, uint sg, uint lane) {
+            const device T* biases, device T* y, int stride, int tile, uint sg, uint lane) {
           if constexpr (Bits == 4) {
             if constexpr (Group == 32) {
-              q4g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q4g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             } else if constexpr (Group == 64) {
-              q4g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q4g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             } else {
-              q4g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q4g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             }
           } else if constexpr (Bits == 5) {
             if constexpr (Group == 32) {
-              q5g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q5g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             } else if constexpr (Group == 64) {
-              q5g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q5g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             } else {
-              q5g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q5g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             }
           } else if constexpr (Bits == 6) {
             if constexpr (Group == 32) {
-              q6g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q6g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             } else if constexpr (Group == 64) {
-              q6g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q6g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             } else {
-              q6g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q6g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             }
           } else {
             if constexpr (Group == 32) {
-              q8g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q8g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             } else if constexpr (Group == 64) {
-              q8g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q8g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             } else {
-              q8g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, skip, sg, lane);
+              q8g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             }
           }
         }
@@ -288,12 +280,7 @@ inline const KernelFunction& project_kernel() {
 
 inline Inputs project(const Array& x, const std::array<Projection, 6>& p, int tile_rows = 0) {
     const int rows = x.shape(0);
-    if (tile_rows == 0) {
-        tile_rows = rows <= 4 ? rows : (rows % 4 == 0 ? 4 : (rows + 1) / 2);
-    } else if (tile_rows > rows) {
-        tile_rows = rows;
-    }
-    const int row_tiles = (rows + tile_rows - 1) / tile_rows;
+    tile_rows = tile_rows == 0 ? rows : tile_rows;
     std::vector<Array> inputs{mx::contiguous(x)};
     inputs.reserve(19);
     for (const auto& projection : p) {
@@ -301,8 +288,8 @@ inline Inputs project(const Array& x, const std::array<Projection, 6>& p, int ti
     }
     auto out = project_kernel()(inputs, {{rows, channels}, {rows, dim}, {rows, dim}, {rows, heads}},
                                 {x.dtype(), x.dtype(), x.dtype(), x.dtype()},
-                                {32, 2 * row_tiles, 3112}, {32, 2, 1},
-                                {{"T", x.dtype()}, {"ROWS", tile_rows}, {"TOTAL", rows},
+                                {32, 2 * (rows / tile_rows), 3112}, {32, 2, 1},
+                                {{"T", x.dtype()}, {"ROWS", tile_rows},
                                  {"B0", p[0].quant.bits}, {"G0", p[0].quant.group_size}, {"B1", p[1].quant.bits}, {"G1", p[1].quant.group_size},
                                  {"B2", p[2].quant.bits}, {"G2", p[2].quant.group_size}, {"B3", p[3].quant.bits}, {"G3", p[3].quant.group_size},
                                  {"B4", p[4].quant.bits}, {"G4", p[4].quant.group_size}, {"B5", p[5].quant.bits}, {"G5", p[5].quant.group_size}},
@@ -659,38 +646,24 @@ inline Result step(const Inputs& in, std::span<const Lane> lanes, const Layer& l
         result.state.push_back(out[1 + rows + row]);
     }
     ++counts.layers;
-    if (rows >= 0 && rows < static_cast<int>(counts.layers_by_width.size())) {
-        ++counts.layers_by_width.at(rows);
-    }
+    ++counts.layers_by_width.at(rows);
     counts.temporal_pairs += pair;
     return result;
 }
 
-// Advance the same cache across all input rows using the qualified singleton step.
+// Advance the same cache twice using the qualified singleton step.
 inline Result step_sequential(const Inputs& in, const Lane& lane, const Layer& layer, int mode) {
-    const int rows = in.combined.shape(0);
     const auto input = [&](int row) {
         const auto slice = [row](const Array& x) {
             return mx::slice(x, {row, 0}, {row + 1, x.shape(1)});
         };
         return Inputs{slice(in.combined), slice(in.fa), slice(in.ga), slice(in.beta)};
     };
-    std::vector<Array> mixed, convs, states;
-    mixed.reserve(rows);
-    convs.reserve(rows);
-    states.reserve(rows);
-    Array cur_conv = lane.conv;
-    Array cur_state = lane.state;
-    for (int row = 0; row < rows; ++row) {
-        const Lane current{cur_conv, cur_state};
-        auto out = step(input(row), {&current, 1}, layer, mode);
-        mixed.push_back(std::move(out.mixed));
-        cur_conv = out.conv[0];
-        cur_state = out.state[0];
-        convs.push_back(cur_conv);
-        states.push_back(cur_state);
-    }
-    return {mx::concatenate(std::move(mixed), 0), std::move(convs), std::move(states)};
+    auto first = step(input(0), {&lane, 1}, layer, mode);
+    const Lane next{first.conv[0], first.state[0]};
+    auto second = step(input(1), {&next, 1}, layer, mode);
+    return {mx::concatenate({first.mixed, second.mixed}, 0),
+            {first.conv[0], second.conv[0]}, {first.state[0], second.state[0]}};
 }
 
 // --- Deferred state --------------------------------------------------------------
@@ -774,317 +747,6 @@ inline const Array* deferred_record(const Array& state) {
     }
     const auto& record = state.inputs()[0];
     return record.shape() == mx::Shape{record_size} ? &record : nullptr;
-}
-
-struct ChainResult {
-    Array mixed;   // [M, 8192]
-    Array tail;    // [M + 2, 24576] conv history slice [c - 1, c + 2) for committed c
-    Array state1;  // [64, 128, 128] FP32 state after token 0
-    Array factors; // [M - 1, 3, 64, 128] FP32 rank-1 factors for tokens 1..M-1
-};
-
-inline const KernelFunction& chain_kernel() {
-    static const auto kernel = [] {
-        const auto header = std::string("#define ROW_EXACT_UNROLL\n") +
-            row_exact_header(4, false) + row_exact_header(5, false) +
-            row_exact_header(6, false) + row_exact_header(8, false) +
-            step_header + advance_header;
-        return vf::metal_kernel(
-            "vf_glm_kda_decode_step_chain",
-            {"qkv_all", "fa", "ga", "beta", "fbw", "fbs", "fbb",
-             "gbw", "gbs", "gbb", "conv_weight", "a_log", "dt_bias", "norm",
-             "conv0", "state0"},
-            {"mixed", "tail", "state1", "factors"},
-            R"metal(
-        constexpr uint width = 8192, channels = 24576;
-        const uint tid = thread_position_in_threadgroup.x;
-        const uint lane = thread_index_in_simdgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint head = threadgroup_position_in_grid.x;
-        threadgroup T forget[128];
-        threadgroup T gate[128];
-        threadgroup T signal[3][128];
-        threadgroup T output[128];
-        threadgroup float decay[128];
-
-        float previous[8][4];
-        for (uint token = 0; token < TOKENS; ++token) {
-            const device T* qkv = qkv_all + size_t(token) * channels;
-            const device T* fa_row = fa + size_t(token) * 128;
-            const device T* ga_row = ga + size_t(token) * 128;
-            if constexpr (FB == 0 && BITS != 5 && BITS != 6) {
-              const uint quad = tid / 4;
-              const uint quad_lid = tid % 4;
-              const T f = vf_kda_gate_qmv<T, BITS, true, FG>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
-              const T g = vf_kda_gate_qmv<T, BITS, true, GG>(gbw, gbs, gbb, ga_row, head * 128 + quad, quad_lid);
-              if (quad_lid == 0) {
-                forget[quad] = f;
-                gate[quad] = g;
-              }
-            } else {
-              for (uint r = sg; r < 128; r += 16) {
-                const T f = vf_kda_gate_qmv<T, BITS, false, FG>(fbw, fbs, fbb, fa_row, head * 128 + r, lane);
-                const T g = vf_kda_gate_qmv<T, BITS, false, GG>(gbw, gbs, gbb, ga_row, head * 128 + r, lane);
-                if (lane == 0) {
-                  forget[r] = f;
-                  gate[r] = g;
-                }
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (tid < 384) {
-                const uint part = tid / 128;
-                const uint d = tid % 128;
-                const uint c = part * width + head * 128 + d;
-                const T input0 = token < 3 ? conv0[size_t(token) * channels + c]
-                                           : qkv_all[size_t(token - 3) * channels + c];
-                const T input1 = token < 2 ? conv0[size_t(token + 1) * channels + c]
-                                           : qkv_all[size_t(token - 2) * channels + c];
-                const T input2 = token < 1 ? conv0[size_t(token + 2) * channels + c]
-                                           : qkv_all[size_t(token - 1) * channels + c];
-                const T input3 = qkv[c];
-                const T input[4] = {input0, input1, input2, input3};
-                float value = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    value += float(input[t]) * float(conv_weight[c * 4 + t]);
-                }
-                const T cval = static_cast<T>(value);
-                signal[part][d] = cval * vf_glm_sigmoid<T>(cval);
-                if (token == 0) {
-                    tail[c] = input1;
-                    tail[channels + c] = input2;
-                }
-                tail[size_t(2 + token) * channels + c] = input3;
-            }
-            if (tid < 128) {
-                const uint c = head * 128 + tid;
-                const float rate = metal::precise::exp(float(a_log[head]));
-                const float offset = float(forget[tid]) + float(dt_bias[c]);
-                decay[tid] = metal::precise::exp(-5.0f * vf_glm_sigmoid<float>(offset * rate));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg < 2) {
-                float v[4];
-                float sum = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    v[t] = float(signal[sg][4 * lane + t]);
-                    sum += v[t] * v[t];
-                }
-                const float inv = metal::precise::rsqrt(simd_sum(sum) + 1e-6f);
-                for (uint t = 0; t < 4; ++t) {
-                    const float normalized = v[t] * inv;
-                    signal[sg][4 * lane + t] = static_cast<T>(
-                        normalized * (sg == 0 ? 0.0883883461356163f : 1.0f));
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const float b = float(vf_glm_sigmoid<T>(beta[token * 64 + head]));
-            const uint key = 4 * lane;
-            const size_t fbase = token > 0 ? size_t(token - 1) * (3 * width) : 0ul;
-            if (token > 0 && sg == 0) {
-                if constexpr (VEC4 != 0) {
-                    if ((uintptr_t(factors) & 15ul) == 0ul) {
-                        *(device float4*)(factors + fbase + head * 128 + key) = float4(
-                            decay[key + 0], decay[key + 1], decay[key + 2], decay[key + 3]);
-                        *(device float4*)(factors + fbase + width + head * 128 + key) = float4(
-                            float(signal[1][key + 0]), float(signal[1][key + 1]),
-                            float(signal[1][key + 2]), float(signal[1][key + 3]));
-                    } else {
-                        for (uint t = 0; t < 4; ++t) {
-                            factors[fbase + head * 128 + key + t] = decay[key + t];
-                            factors[fbase + width + head * 128 + key + t] = float(signal[1][key + t]);
-                        }
-                    }
-                } else {
-                    for (uint t = 0; t < 4; ++t) {
-                        factors[fbase + head * 128 + key + t] = decay[key + t];
-                        factors[fbase + width + head * 128 + key + t] = float(signal[1][key + t]);
-                    }
-                }
-            }
-            {
-                #pragma clang fp reassociate(off)
-                #pragma clang fp contract(off)
-                const bool aligned16 = VEC4 != 0 && ((uintptr_t(state0) | uintptr_t(state1)) & 15ul) == 0ul;
-                for (uint c = sg; c < 128; c += 16) {
-                    const uint base = (head * 128 + c) * 128 + key;
-                    float stored[4];
-                    if (token == 0) {
-                        if (aligned16) {
-                            const float4 s4 = *(const device float4*)(state0 + base);
-                            stored[0] = s4.x; stored[1] = s4.y; stored[2] = s4.z; stored[3] = s4.w;
-                        } else {
-                            for (uint t = 0; t < 4; ++t) stored[t] = state0[base + t];
-                        }
-                    } else {
-                        for (uint t = 0; t < 4; ++t) stored[t] = previous[c / 16][t];
-                    }
-                    float memory[4];
-                    float prediction = 0.0f;
-                    for (uint t = 0; t < 4; ++t) {
-                        memory[t] = vf_kda_decay(stored[t], decay[key + t]);
-                        prediction = metal::fma(memory[t], float(signal[1][key + t]), prediction);
-                    }
-                    const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
-                    float value = 0.0f;
-                    for (uint t = 0; t < 4; ++t) {
-                        memory[t] = vf_kda_advance(memory[t], float(signal[1][key + t]), delta);
-                        value = metal::fma(memory[t], float(signal[0][key + t]), value);
-                    }
-                    if (token == 0) {
-                        if (aligned16) {
-                            *(device float4*)(state1 + base) =
-                                float4(memory[0], memory[1], memory[2], memory[3]);
-                        } else {
-                            for (uint t = 0; t < 4; ++t) state1[base + t] = memory[t];
-                        }
-                    }
-                    if (token + 1 < TOKENS) {
-                        for (uint t = 0; t < 4; ++t) previous[c / 16][t] = memory[t];
-                    }
-                    value = simd_sum(value);
-                    if (lane == 0) {
-                        output[c] = static_cast<T>(value);
-                        if (token > 0) {
-                            factors[fbase + 2 * width + head * 128 + c] = delta;
-                        }
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (sg == 0) {
-                float v[4];
-                float sum = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    v[t] = float(output[4 * lane + t]);
-                    sum += v[t] * v[t];
-                }
-                const float inv = metal::precise::rsqrt(simd_sum(sum) / 128.0f + 1e-5f);
-                for (uint t = 0; t < 4; ++t) {
-                    const uint c = 4 * lane + t;
-                    const float normalized = v[t] * inv;
-                    const float weighted = float(norm[c]) * normalized;
-                    const float gated = weighted * vf_glm_sigmoid<float>(float(gate[c]));
-                    mixed[size_t(token) * width + head * 128 + c] = static_cast<T>(gated);
-                }
-            }
-            if (token + 1 < TOKENS) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-            )metal", header);
-    }();
-    return kernel;
-}
-
-template <int M>
-inline ChainResult step_chain(const Inputs& in, const Lane& lane, const Layer& layer, int fb_mode) {
-    static_assert(M >= 2 && M <= 5, "step_chain supports M in [2, 5]");
-    std::vector<Array> inputs{in.combined, in.fa, in.ga, in.beta,
-                              layer.fb.weight, layer.fb.scales, layer.fb.biases,
-                              layer.gb.weight, layer.gb.scales, layer.gb.biases,
-                              layer.conv_weight, layer.a_log, layer.dt_bias, layer.norm,
-                              lane.conv, lane.state};
-    const int vec4 = state_vec4_enabled() ? 1 : 0;
-    auto out = chain_kernel()(
-        inputs,
-        {{M, width}, {M + 2, channels}, {heads, dim, dim}, {M - 1, 3, heads, dim}},
-        {in.combined.dtype(), in.combined.dtype(), mx::float32, mx::float32},
-        {512 * heads, 1, 1}, {512, 1, 1},
-        {{"T", in.combined.dtype()}, {"FB", fb_mode},
-         {"BITS", layer.fb.quant.bits}, {"FG", layer.fb.quant.group_size},
-         {"GG", layer.gb.quant.group_size}, {"TOKENS", M}, {"VEC4", vec4}},
-        std::nullopt, false, {});
-    ++counts.layers;
-    if (M < static_cast<int>(counts.layers_by_width.size())) {
-        ++counts.layers_by_width.at(M);
-    }
-    ++counts.temporal_pairs;
-    ++counts.temporal_chains;
-    return {std::move(out[0]), std::move(out[1]), std::move(out[2]), std::move(out[3])};
-}
-
-inline ChainResult step_chain_rows(const Inputs& in, const Lane& lane, const Layer& layer,
-                                   int fb_mode, int rows) {
-    switch (rows) {
-        case 2: return step_chain<2>(in, lane, layer, fb_mode);
-        case 3: return step_chain<3>(in, lane, layer, fb_mode);
-        case 4: return step_chain<4>(in, lane, layer, fb_mode);
-        case 5: return step_chain<5>(in, lane, layer, fb_mode);
-        default: throw std::invalid_argument("GLM KDA step_chain requires 2 to 5 rows");
-    }
-}
-
-inline Array materialize_chain_state(const Array& state1, const Array& factors, int committed) {
-    if (committed <= 1) {
-        return state1;
-    }
-    const int steps = committed - 1;
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm_kda_materialize_chain", {"state1", "factors"}, {"state"}, R"metal(
-        #pragma clang fp reassociate(off)
-        #pragma clang fp contract(off)
-        constexpr uint width = 8192;
-        if constexpr (VEC4 != 0) {
-            const uint j = thread_position_in_grid.x;
-            const uint base = j * 4;
-            const uint head = j / 4096, row = j / 32;
-            const uint key = head * 128 + (j & 31u) * 4;
-            const bool aligned16 =
-                ((uintptr_t(state1) | uintptr_t(factors) | uintptr_t(state)) & 15ul) == 0ul;
-            float s[4];
-            if (aligned16) {
-                const float4 s1 = *(const device float4*)(state1 + base);
-                s[0] = s1.x; s[1] = s1.y; s[2] = s1.z; s[3] = s1.w;
-            } else {
-                for (uint t = 0; t < 4; ++t) s[t] = state1[base + t];
-            }
-            for (uint step = 0; step < STEPS; ++step) {
-                const size_t fbase = size_t(step) * (3 * width);
-                const device float* decay = factors + fbase;
-                const device float* keys = decay + width;
-                const device float* delta = keys + width;
-                const float dl = delta[row];
-                if (aligned16) {
-                    const float4 d4 = *(const device float4*)(decay + key);
-                    const float4 k4 = *(const device float4*)(keys + key);
-                    s[0] = vf_kda_advance(vf_kda_decay(s[0], d4.x), k4.x, dl);
-                    s[1] = vf_kda_advance(vf_kda_decay(s[1], d4.y), k4.y, dl);
-                    s[2] = vf_kda_advance(vf_kda_decay(s[2], d4.z), k4.z, dl);
-                    s[3] = vf_kda_advance(vf_kda_decay(s[3], d4.w), k4.w, dl);
-                } else {
-                    for (uint t = 0; t < 4; ++t) {
-                        s[t] = vf_kda_advance(vf_kda_decay(s[t], decay[key + t]), keys[key + t], dl);
-                    }
-                }
-            }
-            if (aligned16) {
-                *(device float4*)(state + base) = float4(s[0], s[1], s[2], s[3]);
-            } else {
-                for (uint t = 0; t < 4; ++t) state[base + t] = s[t];
-            }
-        } else {
-            const uint i = thread_position_in_grid.x;
-            const uint head = i / 16384, row = i / 128;
-            const uint key = head * 128 + i % 128;
-            float s = state1[i];
-            for (uint step = 0; step < STEPS; ++step) {
-                const size_t fbase = size_t(step) * (3 * width);
-                const device float* decay = factors + fbase;
-                const device float* keys = decay + width;
-                const device float* delta = keys + width;
-                s = vf_kda_advance(vf_kda_decay(s, decay[key]), keys[key], delta[row]);
-            }
-            state[i] = s;
-        }
-        )metal", advance_header);
-    const bool vec4 = state_vec4_enabled();
-    return kernel({state1, factors}, {{heads, dim, dim}}, {mx::float32},
-                  {vec4 ? state_size / 4 : state_size, 1, 1}, {256, 1, 1},
-                  {{"STEPS", steps}, {"VEC4", vec4 ? 1 : 0}}, std::nullopt, false, {})[0];
 }
 
 inline std::string pairs_source(int lanes) {
@@ -1485,8 +1147,6 @@ struct Probe {
     Status result;
     std::once_flag pair_once;
     bool pair_enabled = false;
-    std::once_flag chain_once;
-    bool chain_enabled = false;
     std::once_flag pairs_once;
     bool pairs_enabled = false;
 };
@@ -1683,47 +1343,6 @@ inline bool pair_ready(const std::array<Projection, 6>& p, const Layer& layer, i
         }
     });
     return probe->pair_enabled;
-}
-
-inline bool chain_ready(const std::array<Projection, 6>& p, const Layer& layer, int mode,
-                        uint64_t generation = 0) {
-    auto probe = probe_for(p, layer, generation);
-    std::call_once(probe->chain_once, [&] {
-        const auto saved = counts;
-        try {
-            const auto stream = vf::new_stream(mx::Device::gpu);
-            mx::StreamContext context(stream);
-            const auto normal = [](mx::Shape shape, uint64_t seed, float scale, mx::Dtype dtype) {
-                return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
-                                                      mx::random::key(seed)), dtype);
-            };
-            bool ok = true;
-            for (int rows = 2; rows <= 5 && ok; ++rows) {
-                const auto x = normal({rows, hidden}, 0x6b646700u + rows, 1.f, mx::bfloat16);
-                const auto conv = normal({3, channels}, 0x6b646710u + rows, 1.f, mx::bfloat16);
-                const auto recurrent = normal({heads, dim, dim}, 0x6b646720u + rows, 0.05f, mx::float32);
-                const Lane lane{conv, recurrent};
-                const auto projected = project(x, p);
-                const auto expected = step_sequential(projected, lane, layer, mode);
-                const auto candidate = step_chain_rows(projected, lane, layer, mode, rows);
-                ok = same_bits(candidate.mixed, expected.mixed);
-                for (int c = 1; c <= rows && ok; ++c) {
-                    auto conv_c = mx::slice(candidate.tail, {c - 1, 0}, {c + 2, channels});
-                    auto state_c = materialize_chain_state(candidate.state1, candidate.factors, c);
-                    ok = same_bits(conv_c, expected.conv[c - 1]) &&
-                         same_bits(state_c, expected.state[c - 1]);
-                }
-            }
-            probe->chain_enabled = ok;
-        } catch (const std::exception&) {
-            probe->chain_enabled = false;
-        }
-        counts = saved;
-        if (!probe->chain_enabled) {
-            std::fprintf(stderr, "vesperforge: GLM KDA chain probe failed, using sequential steps.\n");
-        }
-    });
-    return probe->chain_enabled;
 }
 
 // step_pairs against the singleton step for two to four lanes. The second round starts from

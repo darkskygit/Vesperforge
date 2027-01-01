@@ -815,9 +815,6 @@ inline void draft_batch(const Weights& w, Parameters& params,
         auto& st = *lanes[n].state;
         proposals[n] = picked[d];
         st.drafted_input = draft_tokens[d];
-        st.pending_drafts.fill(0);
-        st.pending_drafts[0] = picked[d];
-        st.pending_draft_count = 1;
         ++st.stats.drafts;
         ++st.stats.draft_rows;
     }
@@ -1410,7 +1407,6 @@ std::vector<Step> verify_mtp2_batch(
             const int last_row = static_cast<int>(2 * n + committed - 1);
             lane.state->pending = glm53::row_slice(rows.raw, last_row, last_row + 1);
             lane.state->drafted_input.reset();
-            clear_pending_drafts(*lane.state);
             if (draft_next) {
                 draft_indices.push_back(n);
                 draft_tokens.push_back(current);
@@ -1434,14 +1430,7 @@ std::vector<Step> verify_mtp2_batch(
             ++st.stats.verify_steps;
             st.stats.accepted += lane_accepted[n];
             st.stats.committed += lane_committed[n];
-            ++st.stats.verify_steps_by_rows[2];
-            if (lane_accepted[n]) {
-                ++st.stats.accepted_by_depth[0];
-            }
-            st.ema_accept = 0.8f * st.ema_accept + 0.2f * (lane_accepted[n] ? 1.0f : 0.0f);
-            steps.push_back(
-                {{next_tok[n], lane_committed[n] == 2u ? lane_current[n] : 0u},
-                 lane_committed[n], proposals[n]});
+            steps.push_back({{next_tok[n], lane_current[n]}, lane_committed[n], proposals[n]});
         }
         return steps;
     } catch (...) {

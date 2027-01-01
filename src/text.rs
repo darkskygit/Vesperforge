@@ -680,14 +680,6 @@ pub struct MtpStats {
     pub norm_repairs: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
-pub struct GlmMtpStats {
-    pub configured_k: u64,
-    pub ema_accept: f32,
-    pub verify_steps_by_rows: [u64; 6],
-    pub accepted_by_depth: [u64; 4],
-}
-
 // Mirrors MAX_SINGLE_VERIFY_ROWS in native/deepseek41_state.hpp.
 const DEEPSEEK_COPY_ROWS: usize = 16;
 
@@ -7910,7 +7902,6 @@ impl TextSession<'_> {
                     token,
                     draft,
                     self.consumed as i32,
-                    rows as u32,
                     &mut step,
                     flags,
                     crate::glm53::decode_async_interval(),
@@ -8364,33 +8355,6 @@ impl TextSession<'_> {
             valid: out[6] != 0,
             norm_repairs: out[7],
         }
-    }
-
-    /// Detailed GLM NextN verification telemetry for this session.
-    pub fn glm_mtp_stats(&self) -> Option<GlmMtpStats> {
-        if self.model.kind != ModelKind::Glm53 || !self.model.mtp_loaded() {
-            return None;
-        }
-        let mut counts = [0u64; 11];
-        let mut ema_accept = 0.0f32;
-        unsafe {
-            vf_text_glm_mtp_detail_stats(
-                self.native.as_ptr(),
-                counts.as_mut_ptr(),
-                &mut ema_accept,
-            )
-        };
-        if counts[10] == 0 {
-            return None;
-        }
-        Some(GlmMtpStats {
-            configured_k: counts[10],
-            ema_accept,
-            verify_steps_by_rows: [
-                counts[0], counts[1], counts[2], counts[3], counts[4], counts[5],
-            ],
-            accepted_by_depth: [counts[6], counts[7], counts[8], counts[9]],
-        })
     }
 
     fn output(&self) -> TextOutput {
@@ -10651,7 +10615,6 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vf_text_mtp_stats(session: *const c_void, out: *mut u64);
-    fn vf_text_glm_mtp_detail_stats(session: *const c_void, counts: *mut u64, ema_accept: *mut f32);
     fn vf_flash_verify_mtp2_batch(
         lanes: *const NativeMtpLane,
         count: usize,
@@ -10728,7 +10691,6 @@ unsafe extern "C" {
         token: u32,
         draft: u32,
         consumed: i32,
-        max_rows: u32,
         step: *mut NativeMtpStep,
         flags: u32,
         interval: u32,

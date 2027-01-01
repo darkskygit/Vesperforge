@@ -455,7 +455,7 @@ std::vector<uint32_t> glm_speculate(void* session, uint32_t token, int position,
     uint32_t draft = 0;
     check(vf_glm_mtp_draft_p(session, token, &draft, 0, 1, error, sizeof error), "GLM draft");
     vf::MtpStep step{};
-    check(vf_glm_verify_mtp2_p(session, token, draft, position, 2u, &step, 0, 1, error, sizeof error), "GLM verify");
+    check(vf_glm_verify_mtp2_p(session, token, draft, position, &step, 0, 1, error, sizeof error), "GLM verify");
     return {draft, step.tokens[0], step.tokens[1], step.count, step.draft};
 }
 

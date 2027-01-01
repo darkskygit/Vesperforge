@@ -1,4 +1,4 @@
-// GLM NextN chained drafting and multi-row exact verification parity suite.
+// GLM NextN pair verification parity suite.
 // Compile with the same MLX headers and library as build.rs:
 // c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
 //   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_glm_mtp_pair.cpp \
@@ -528,460 +528,319 @@ struct EnvGuard {
     }
 };
 
-// Test 1: trunk_rows for M in {2, 3, 4, 5} matches M sequential M=1 steps at 0 ULP.
-void test_trunk_rows_parity(SyntheticModel& model) {
+// Test 1: trunk_pair matches two sequential M=1 steps at 0 ULP.
+void test_trunk_pair_parity(SyntheticModel& model) {
     for (const int past : {65, 2050}) {
-        for (const int rows : {2, 3, 4, 5}) {
-            std::vector<glm::Cache> ref_cache, cand_cache;
-            for (int i = 0; i < glm::layers; ++i) {
-                ref_cache.push_back(seed_cache(i, past, past + 64, 4100 + past));
-                cand_cache.push_back(seed_cache(i, past, past + 64, 4100 + past));
-            }
-            auto inputs = values({rows, glm::hidden}, 5200 + past + rows, 0.1f);
-            mx::eval(inputs);
-
-            std::vector<Array> ref_raws, ref_scores;
-            std::vector<uint32_t> ref_picks;
-            for (int r = 0; r < rows; ++r) {
-                auto [raw_r, scores_r] = single(
-                    model.weights, model.trunk, ref_cache, glm::row_slice(inputs, r, r + 1));
-                ref_picks.push_back(greedy_pick(scores_r));
-                ref_raws.push_back(std::move(raw_r));
-                ref_scores.push_back(std::move(scores_r));
-            }
-
-            const auto chains_before = glm_kda_decode::counts.temporal_chains;
-            const auto select_before = glm::fast_select_counts.calls;
-            glm_schedule::Decode schedule(schedule_flags, 8);
-            glm_mtp::TrunkRollback rollback;
-            auto out = glm_mtp::trunk_rows(
-                model.weights, model.trunk, cand_cache, inputs, schedule, rollback);
-            schedule.readout(out.raw, out.scores);
-            std::vector<Array> commit_roots;
-            glm_mtp::commit_trunk(cand_cache, rollback, rows, commit_roots);
-            if (!commit_roots.empty()) {
-                mx::eval(std::move(commit_roots));
-            }
-            const auto chains_ran = glm_kda_decode::counts.temporal_chains - chains_before;
-            require(chains_ran == 34, "trunk_rows must run KDA step_chain on all 34 KDA layers");
-            if (past >= 2048) {
-                const auto fast_sel = glm::fast_select_counts.calls - select_before;
-                require(fast_sel == 11,
-                        "sparse trunk_rows must keep fast_decode_select on all 11 MLA layers for M=" +
-                            std::to_string(rows));
-            }
-
-            auto cand_readout = verify_readout(out.scores);
-            mx::eval(cand_readout);
-            const auto* words = cand_readout.data<uint32_t>();
-            for (int r = 0; r < rows; ++r) {
-                compare(glm::row_slice(out.raw, r, r + 1), ref_raws[static_cast<size_t>(r)],
-                        "trunk_rows raw past=" + std::to_string(past) + " M=" + std::to_string(rows) +
-                            " r=" + std::to_string(r));
-                compare(glm::row_slice(out.scores, r, r + 1), ref_scores[static_cast<size_t>(r)],
-                        "trunk_rows scores past=" + std::to_string(past) + " M=" + std::to_string(rows) +
-                            " r=" + std::to_string(r));
-                require(words[2 * r] != 0u && words[2 * r + 1] == ref_picks[static_cast<size_t>(r)],
-                        "trunk_rows pick mismatch");
-            }
-            compare_caches(cand_cache, ref_cache, "trunk_rows final");
-            std::printf("PASS test_trunk_rows_parity past=%d M=%d chains=%llu 0 ULP\n",
-                        past, rows, static_cast<unsigned long long>(chains_ran));
+        std::vector<glm::Cache> ref_cache, cand_cache;
+        for (int i = 0; i < glm::layers; ++i) {
+            ref_cache.push_back(seed_cache(i, past, past + 64, 4100 + past));
+            cand_cache.push_back(seed_cache(i, past, past + 64, 4100 + past));
         }
+        auto inputs = values({2, glm::hidden}, 5200 + past + 2, 0.1f);
+        mx::eval(inputs);
+
+        std::vector<Array> ref_raws, ref_scores;
+        std::vector<uint32_t> ref_picks;
+        for (int r = 0; r < 2; ++r) {
+            auto [raw_r, scores_r] = single(
+                model.weights, model.trunk, ref_cache, glm::row_slice(inputs, r, r + 1));
+            ref_picks.push_back(greedy_pick(scores_r));
+            ref_raws.push_back(std::move(raw_r));
+            ref_scores.push_back(std::move(scores_r));
+        }
+
+        const auto pairs_before = glm_kda_decode::counts.temporal_pairs;
+        const auto select_before = glm::fast_select_counts.calls;
+        glm_schedule::Decode schedule(schedule_flags, 8);
+        glm_mtp::TrunkMark first;
+        auto out = glm_mtp::trunk_pair(
+            model.weights, model.trunk, cand_cache, inputs, schedule, first);
+        schedule.readout(out.raw, out.scores);
+        const auto pairs_ran = glm_kda_decode::counts.temporal_pairs - pairs_before;
+        require(pairs_ran == 34, "trunk_pair must run temporal KDA on all 34 KDA layers");
+        if (past >= 2048) {
+            const auto fast_sel = glm::fast_select_counts.calls - select_before;
+            require(fast_sel == 11,
+                    "sparse trunk_pair must keep fast_decode_select on all 11 MLA layers");
+        }
+
+        auto cand_readout = verify_readout(out.scores);
+        mx::eval(cand_readout);
+        const auto* words = cand_readout.data<uint32_t>();
+        for (int r = 0; r < 2; ++r) {
+            compare(glm::row_slice(out.raw, r, r + 1), ref_raws[static_cast<size_t>(r)],
+                    "trunk_pair raw past=" + std::to_string(past) + " r=" + std::to_string(r));
+            compare(glm::row_slice(out.scores, r, r + 1), ref_scores[static_cast<size_t>(r)],
+                    "trunk_pair scores past=" + std::to_string(past) + " r=" + std::to_string(r));
+            require(words[2 * r] != 0u && words[2 * r + 1] == ref_picks[static_cast<size_t>(r)],
+                    "trunk_pair pick mismatch");
+        }
+        compare_caches(cand_cache, ref_cache, "trunk_pair final");
+        std::printf("PASS test_trunk_pair_parity past=%d pairs=%llu 0 ULP\n",
+                    past, static_cast<unsigned long long>(pairs_ran));
     }
 }
 
-// Test 2: full, partial and zero acceptance rollback for K=3 (M=4) and K=4 (M=5),
+// Test 2: accept and reject rollback for K=1 (M=2),
 // followed by 8 plain M=1 decode steps verified at 0 bits against pure M=1.
 void test_rollback_and_continue(SyntheticModel& model) {
     const auto embed_fn = [&](std::span<const uint32_t> ids) { return model.embed(ids); };
-    for (const int k : {3, 4}) {
-        const std::string k_str = std::to_string(k);
-        EnvGuard env_k("VESPERFORGE_GLM_MTP_K", k_str.c_str());
-        const int past = 67;
-        const int context = 256;
-        const uint32_t tok0 = 42;
-        const uint64_t seed_base = 6100 + static_cast<uint64_t>(k) * 100;
+    const int past = 67;
+    const int context = 256;
+    const uint32_t tok0 = 42;
+    const uint64_t seed_base = 6200;
 
-        // Precompute K+9 ground-truth tokens from tok0 via pure M=1 decoding.
-        std::vector<uint32_t> gt_tokens{tok0};
-        {
-            Frontier gt(past, context, seed_base, tok0);
-            for (int step = 0; step < k + 9; ++step) {
-                const uint32_t t = gt_tokens.back();
-                auto [raw, scores] = single(model.weights, model.trunk, gt.trunk,
-                                            model.embed({&t, 1}));
-                gt_tokens.push_back(greedy_pick(scores));
-            }
-        }
-
-        for (int want_accept = 0; want_accept <= k; ++want_accept) {
-            const int expected_commit = want_accept + 1;
-            Frontier cand(past, context, seed_base, tok0);
-            Frontier ref(past, context, seed_base, tok0);
-
-            cand.head.pending_drafts.fill(0);
-            cand.head.pending_draft_count = k;
-            for (int j = 0; j < k; ++j) {
-                const uint32_t truth = gt_tokens[static_cast<size_t>(j + 1)];
-                cand.head.pending_drafts[static_cast<size_t>(j)] =
-                    (j < want_accept) ? truth : ((truth + 1u) % glm::vocabulary);
-            }
-            const uint32_t draft1 = cand.head.pending_drafts[0];
-
-            glm_schedule::Decode sched(schedule_flags, 8);
-            const auto step = glm_mtp::verify_mtp_k(
-                model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
-                tok0, draft1, past, context, static_cast<uint32_t>(k + 1),
-                {}, sched, embed_fn);
-
-            require(step.count == static_cast<uint32_t>(expected_commit),
-                    "rollback committed count mismatch for K=" + std::to_string(k) +
-                        " accept=" + std::to_string(want_accept));
-            for (int r = 0; r < expected_commit; ++r) {
-                require(step.tokens[static_cast<size_t>(r)] == gt_tokens[static_cast<size_t>(r + 1)],
-                        "rollback committed token mismatch");
-            }
-            require(cand.head.cache.latent.size() == past + expected_commit,
-                    "head cache latent size invariant violated after verify_mtp_k");
-
-            // Advance pure M=1 reference by expected_commit tokens and mirror NextN cache.
-            for (int r = 0; r < expected_commit; ++r) {
-                const uint32_t inp = gt_tokens[static_cast<size_t>(r)];
-                auto emb = model.embed({&inp, 1});
-                auto [raw, scores] = single(model.weights, model.trunk, ref.trunk, emb);
-                const uint32_t picked = greedy_pick(scores);
-                require(picked == gt_tokens[static_cast<size_t>(r + 1)], "ref token mismatch");
-                glm_mtp::observe(model.weights, ref.head, raw, emb, inp);
-            }
-            {
-                const uint32_t cur = gt_tokens[static_cast<size_t>(expected_commit)];
-                glm_schedule::Decode dsched(schedule_flags, 8);
-                const uint32_t ref_d1 = glm_mtp::draft(
-                    model.weights, model.nextn, ref.head, cur, model.embed({&cur, 1}), dsched);
-                require(step.next_draft == ref_d1, "next_draft mismatch against serial M=1 reference");
-            }
-
-            compare_caches(cand.trunk, ref.trunk, "rollback trunk");
-            compare_head_state(cand.head, ref.head, "rollback head");
-
-            // Continue 8 plain M=1 steps after rollback and assert 0-bit parity.
-            for (int cont = 0; cont < 8; ++cont) {
-                const uint32_t inp = gt_tokens[static_cast<size_t>(expected_commit + cont)];
-                auto emb = model.embed({&inp, 1});
-                auto [c_raw, c_scores] = single(model.weights, model.trunk, cand.trunk, emb);
-                auto [r_raw, r_scores] = single(model.weights, model.trunk, ref.trunk, emb);
-                compare(c_raw, r_raw, "continue raw");
-                compare(c_scores, r_scores, "continue scores");
-                require(greedy_pick(c_scores) == greedy_pick(r_scores), "continue pick mismatch");
-            }
-            compare_caches(cand.trunk, ref.trunk, "post-8-step continue");
-            std::printf("PASS test_rollback_and_continue K=%d accepted=%d committed=%d (+8 M=1 steps 0 ULP)\n",
-                        k, want_accept, expected_commit);
-        }
-    }
-}
-
-// Test 3: sparse MLA 2048 crossing and past=2051 M=5 double pool completion rollback.
-void test_sparse_mla_boundaries(SyntheticModel& model) {
-    // Part A: past in {2044..2048} x M in {3, 4, 5}.
-    for (const int past : {2044, 2045, 2046, 2047, 2048}) {
-        for (const int rows : {3, 4, 5}) {
-            std::vector<glm::Cache> ref_cache, cand_cache;
-            for (int i = 0; i < glm::layers; ++i) {
-                ref_cache.push_back(seed_cache(i, past, past + 32, 7100 + past));
-                cand_cache.push_back(seed_cache(i, past, past + 32, 7100 + past));
-            }
-            auto inputs = values({rows, glm::hidden}, 7300 + past + rows, 0.1f);
-            mx::eval(inputs);
-
-            std::vector<Array> ref_raws, ref_scores;
-            for (int r = 0; r < rows; ++r) {
-                auto [raw_r, scores_r] = single(
-                    model.weights, model.trunk, ref_cache, glm::row_slice(inputs, r, r + 1));
-                ref_raws.push_back(std::move(raw_r));
-                ref_scores.push_back(std::move(scores_r));
-            }
-
-            glm_schedule::Decode sched(schedule_flags, 8);
-            glm_mtp::TrunkRollback rollback;
-            auto out = glm_mtp::trunk_rows(
-                model.weights, model.trunk, cand_cache, inputs, sched, rollback);
-            sched.readout(out.raw, out.scores);
-            std::vector<Array> commit_roots;
-            glm_mtp::commit_trunk(cand_cache, rollback, rows, commit_roots);
-            if (!commit_roots.empty()) {
-                mx::eval(std::move(commit_roots));
-            }
-            for (int r = 0; r < rows; ++r) {
-                compare(glm::row_slice(out.raw, r, r + 1), ref_raws[static_cast<size_t>(r)],
-                        "cross2048 raw");
-                compare(glm::row_slice(out.scores, r, r + 1), ref_scores[static_cast<size_t>(r)],
-                        "cross2048 scores");
-            }
-            compare_caches(cand_cache, ref_cache, "cross2048 caches");
-        }
-    }
-    std::printf("PASS test_sparse_mla_boundaries cross-2048 (past=2044..2048 x M=3..5 0 ULP)\n");
-
-    // Part B: past = 2051 (past % 4 == 3) x M = 5 double pool completion, accepted in {0, 1, 3, 4}.
-    const int past = 2051;
-    const int context = 2120;
-    const uint32_t tok0 = 77;
-    const auto embed_fn = [&](std::span<const uint32_t> ids) { return model.embed(ids); };
-    EnvGuard env_k("VESPERFORGE_GLM_MTP_K", "4");
-    EnvGuard env_don("VESPERFORGE_GLM_MTP_VERIFY_DONATION", "1");
-
+    // Precompute 10 ground-truth tokens from tok0 via pure M=1 decoding.
     std::vector<uint32_t> gt_tokens{tok0};
     {
-        Frontier gt(past, context, 8200, tok0);
-        for (int s = 0; s < 10; ++s) {
+        Frontier gt(past, context, seed_base, tok0);
+        for (int step = 0; step < 10; ++step) {
             const uint32_t t = gt_tokens.back();
-            auto [raw, scores] = single(model.weights, model.trunk, gt.trunk, model.embed({&t, 1}));
+            auto [raw, scores] = single(model.weights, model.trunk, gt.trunk,
+                                        model.embed({&t, 1}));
             gt_tokens.push_back(greedy_pick(scores));
         }
     }
 
-    for (const int want_accept : {0, 1, 3, 4}) {
+    for (const int want_accept : {0, 1}) {
         const int expected_commit = want_accept + 1;
-        Frontier cand(past, context, 8200, tok0);
-        Frontier ref(past, context, 8200, tok0);
-        cand.head.pending_draft_count = 4;
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t truth = gt_tokens[static_cast<size_t>(j + 1)];
-            cand.head.pending_drafts[static_cast<size_t>(j)] =
-                (j < want_accept) ? truth : ((truth + 1u) % glm::vocabulary);
-        }
-        glm_schedule::Decode sched(schedule_flags, 8);
-        const auto step = glm_mtp::verify_mtp_k(
-            model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
-            tok0, cand.head.pending_drafts[0], past, context, 5u, {}, sched, embed_fn);
-        require(step.count == static_cast<uint32_t>(expected_commit),
-                "double-pool rollback count mismatch");
+        Frontier cand(past, context, seed_base, tok0);
+        Frontier ref(past, context, seed_base, tok0);
 
+        const uint32_t draft1 = want_accept
+            ? gt_tokens[1]
+            : ((gt_tokens[1] + 1u) % glm::vocabulary);
+
+        glm_schedule::Decode sched(schedule_flags, 8);
+        const auto step = glm_mtp::verify_mtp2(
+            model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
+            tok0, draft1, past, context, {}, sched, embed_fn);
+
+        require(step.count == static_cast<uint32_t>(expected_commit),
+                "rollback committed count mismatch for accept=" + std::to_string(want_accept));
+        for (int r = 0; r < expected_commit; ++r) {
+            require(step.tokens[static_cast<size_t>(r)] == gt_tokens[static_cast<size_t>(r + 1)],
+                    "rollback committed token mismatch");
+        }
+        require(cand.head.cache.latent.size() == past + expected_commit,
+                "head cache latent size invariant violated after verify_mtp2");
+
+        // Advance pure M=1 reference by expected_commit tokens and mirror NextN cache.
         for (int r = 0; r < expected_commit; ++r) {
             const uint32_t inp = gt_tokens[static_cast<size_t>(r)];
-            single(model.weights, model.trunk, ref.trunk, model.embed({&inp, 1}));
+            auto emb = model.embed({&inp, 1});
+            auto [raw, scores] = single(model.weights, model.trunk, ref.trunk, emb);
+            const uint32_t picked = greedy_pick(scores);
+            require(picked == gt_tokens[static_cast<size_t>(r + 1)], "ref token mismatch");
+            glm_mtp::observe(model.weights, ref.head, raw, emb, inp);
         }
-        compare_caches(cand.trunk, ref.trunk, "double-pool rollback");
+        {
+            const uint32_t cur = gt_tokens[static_cast<size_t>(expected_commit)];
+            glm_schedule::Decode dsched(schedule_flags, 8);
+            const uint32_t ref_d1 = glm_mtp::draft(
+                model.weights, model.nextn, ref.head, cur, model.embed({&cur, 1}), dsched);
+            require(step.next_draft == ref_d1, "next_draft mismatch against serial M=1 reference");
+        }
 
-        // Run 4 follow-up M=1 steps across another pool boundary.
-        for (int cont = 0; cont < 4; ++cont) {
+        compare_caches(cand.trunk, ref.trunk, "rollback trunk");
+        compare_head_state(cand.head, ref.head, "rollback head");
+
+        // Continue 8 plain M=1 steps after rollback and assert 0-bit parity.
+        for (int cont = 0; cont < 8; ++cont) {
             const uint32_t inp = gt_tokens[static_cast<size_t>(expected_commit + cont)];
             auto emb = model.embed({&inp, 1});
             auto [c_raw, c_scores] = single(model.weights, model.trunk, cand.trunk, emb);
             auto [r_raw, r_scores] = single(model.weights, model.trunk, ref.trunk, emb);
-            compare(c_raw, r_raw, "double-pool continue raw");
-            compare(c_scores, r_scores, "double-pool continue scores");
+            compare(c_raw, r_raw, "continue raw");
+            compare(c_scores, r_scores, "continue scores");
+            require(greedy_pick(c_scores) == greedy_pick(r_scores), "continue pick mismatch");
         }
-        compare_caches(cand.trunk, ref.trunk, "double-pool post-continue");
-        std::printf("PASS test_sparse_mla_boundaries past=2051 M=5 accepted=%d committed=%d 0 ULP\n",
+        compare_caches(cand.trunk, ref.trunk, "post-8-step continue");
+        std::printf("PASS test_rollback_and_continue K=1 accepted=%d committed=%d (+8 M=1 steps 0 ULP)\n",
                     want_accept, expected_commit);
     }
 }
 
-// Test 4: control flow and exception boundaries.
+// Test 3: sparse MLA 2048 crossing and pool boundary rollback for M=2.
+void test_sparse_mla_boundaries(SyntheticModel& model) {
+    // Part A: past in {2046, 2047, 2048} with M=2 crossing the dense to sparse limit.
+    for (const int past : {2046, 2047, 2048}) {
+        std::vector<glm::Cache> ref_cache, cand_cache;
+        for (int i = 0; i < glm::layers; ++i) {
+            ref_cache.push_back(seed_cache(i, past, past + 32, 7100 + past));
+            cand_cache.push_back(seed_cache(i, past, past + 32, 7100 + past));
+        }
+        auto inputs = values({2, glm::hidden}, 7300 + past + 2, 0.1f);
+        mx::eval(inputs);
+
+        std::vector<Array> ref_raws, ref_scores;
+        for (int r = 0; r < 2; ++r) {
+            auto [raw_r, scores_r] = single(
+                model.weights, model.trunk, ref_cache, glm::row_slice(inputs, r, r + 1));
+            ref_raws.push_back(std::move(raw_r));
+            ref_scores.push_back(std::move(scores_r));
+        }
+
+        glm_schedule::Decode sched(schedule_flags, 8);
+        glm_mtp::TrunkMark first;
+        auto out = glm_mtp::trunk_pair(
+            model.weights, model.trunk, cand_cache, inputs, sched, first);
+        sched.readout(out.raw, out.scores);
+        for (int r = 0; r < 2; ++r) {
+            compare(glm::row_slice(out.raw, r, r + 1), ref_raws[static_cast<size_t>(r)],
+                    "cross2048 raw");
+            compare(glm::row_slice(out.scores, r, r + 1), ref_scores[static_cast<size_t>(r)],
+                    "cross2048 scores");
+        }
+        compare_caches(cand_cache, ref_cache, "cross2048 caches");
+    }
+    std::printf("PASS test_sparse_mla_boundaries cross-2048 (past=2046..2048 M=2 0 ULP)\n");
+
+    // Part B: past = 2050 and 2051 (pool completion boundaries) with verify_mtp2 donation check.
+    const int context = 2120;
+    const uint32_t tok0 = 77;
+    const auto embed_fn = [&](std::span<const uint32_t> ids) { return model.embed(ids); };
+    EnvGuard env_don("VESPERFORGE_GLM_MTP_VERIFY_DONATION", "1");
+
+    for (const int past : {2050, 2051}) {
+        std::vector<uint32_t> gt_tokens{tok0};
+        {
+            Frontier gt(past, context, 8200 + past, tok0);
+            for (int s = 0; s < 6; ++s) {
+                const uint32_t t = gt_tokens.back();
+                auto [raw, scores] = single(model.weights, model.trunk, gt.trunk, model.embed({&t, 1}));
+                gt_tokens.push_back(greedy_pick(scores));
+            }
+        }
+
+        for (const int want_accept : {0, 1}) {
+            const int expected_commit = want_accept + 1;
+            Frontier cand(past, context, 8200 + past, tok0);
+            Frontier ref(past, context, 8200 + past, tok0);
+            const uint32_t draft1 = want_accept
+                ? gt_tokens[1]
+                : ((gt_tokens[1] + 1u) % glm::vocabulary);
+            glm_schedule::Decode sched(schedule_flags, 8);
+            const auto step = glm_mtp::verify_mtp2(
+                model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
+                tok0, draft1, past, context, {}, sched, embed_fn);
+            require(step.count == static_cast<uint32_t>(expected_commit),
+                    "pool-boundary rollback count mismatch");
+
+            for (int r = 0; r < expected_commit; ++r) {
+                const uint32_t inp = gt_tokens[static_cast<size_t>(r)];
+                single(model.weights, model.trunk, ref.trunk, model.embed({&inp, 1}));
+            }
+            compare_caches(cand.trunk, ref.trunk, "pool-boundary rollback");
+
+            // Run 4 follow-up M=1 steps across another pool boundary.
+            for (int cont = 0; cont < 4; ++cont) {
+                const uint32_t inp = gt_tokens[static_cast<size_t>(expected_commit + cont)];
+                auto emb = model.embed({&inp, 1});
+                auto [c_raw, c_scores] = single(model.weights, model.trunk, cand.trunk, emb);
+                auto [r_raw, r_scores] = single(model.weights, model.trunk, ref.trunk, emb);
+                compare(c_raw, r_raw, "pool-boundary continue raw");
+                compare(c_scores, r_scores, "pool-boundary continue scores");
+            }
+            compare_caches(cand.trunk, ref.trunk, "pool-boundary post-continue");
+            std::printf("PASS test_sparse_mla_boundaries past=%d M=2 accepted=%d committed=%d 0 ULP\n",
+                        past, want_accept, expected_commit);
+        }
+    }
+}
+
+// Test 4: EOS stopping, consecutive M=2 steps and NaN transaction rollback.
 void test_control_flow_and_exceptions(SyntheticModel& model) {
     const auto embed_fn = [&](std::span<const uint32_t> ids) { return model.embed(ids); };
     const int past = 70;
     const int context = 256;
     const uint32_t tok0 = 19;
 
-    // 4a. draft_chain clean invariant across pos % 4 in {0, 1, 2, 3} and K in {1..4}.
-    for (const int pos : {68, 69, 70, 71}) {
-        Frontier base(pos - 1, context, 9100 + pos, tok0);
-        base.head.drafted_input.reset();
-        glm_schedule::Decode dsched(schedule_flags, 8);
-        const uint32_t d1_ref = glm_mtp::draft(
-            model.weights, model.nextn, base.head, tok0, model.embed({&tok0, 1}), dsched);
-
-        for (const int k : {1, 2, 3, 4}) {
-            Frontier f(pos - 1, context, 9100 + pos, tok0);
-            f.head.drafted_input.reset();
-            glm_schedule::Decode csched(schedule_flags, 8);
-            const uint32_t d1 = glm_mtp::draft_chain(
-                model.weights, model.nextn, f.head, tok0, model.embed({&tok0, 1}),
-                csched, k, {}, embed_fn, context);
-            require(d1 == d1_ref, "draft_chain d1 mismatch against draft()");
-            require(f.head.cache.latent.size() == pos,
-                    "draft_chain violated state.cache.latent.size() == pos");
-            require(f.head.pending_draft_count == k, "draft_chain pending_draft_count mismatch");
-            compare_single_cache(f.head.cache, base.head.cache, "draft_chain restored cache", true);
-
-            if (k == 4) {
-                // EOS truncation inside draft_chain at index 1.
-                const std::array<uint32_t, 1> eos_at_1{f.head.pending_drafts[1]};
-                Frontier f_eos(pos - 1, context, 9100 + pos, tok0);
-                f_eos.head.drafted_input.reset();
-                glm_schedule::Decode esched(schedule_flags, 8);
-                glm_mtp::draft_chain(
-                    model.weights, model.nextn, f_eos.head, tok0, model.embed({&tok0, 1}),
-                    esched, 4, eos_at_1, embed_fn, context);
-                const int expected_len = (f.head.pending_drafts[0] == eos_at_1[0]) ? 1 : 2;
-                require(f_eos.head.pending_draft_count == expected_len,
-                        "draft_chain did not truncate on terminal draft");
-                require(f_eos.head.cache.latent.size() == pos,
-                        "draft_chain EOS violated state.cache.latent.size() == pos");
-            }
-        }
-    }
-    std::printf("PASS test_control_flow draft_chain invariant (pos%%4=0..3, K=1..4, EOS truncation)\n");
-
     // Precompute ground-truth tokens from past=70.
     std::vector<uint32_t> gt{tok0};
     {
         Frontier f(past, context, 9300, tok0);
-        for (int s = 0; s < 6; ++s) {
+        for (int s = 0; s < 8; ++s) {
             const uint32_t t = gt.back();
             auto [raw, scores] = single(model.weights, model.trunk, f.trunk, model.embed({&t, 1}));
             gt.push_back(greedy_pick(scores));
         }
     }
 
-    // 4b. In-chain EOS during verify_mtp_k: commits through EOS and stops drafting.
-    {
-        EnvGuard env_k("VESPERFORGE_GLM_MTP_K", "4");
+    // 4a. EOS on row 0 or row 1 commits through EOS and stops drafting.
+    for (const int eos_row : {0, 1}) {
         Frontier cand(past, context, 9300, tok0);
         Frontier ref(past, context, 9300, tok0);
-        cand.head.pending_draft_count = 4;
-        for (int j = 0; j < 4; ++j) {
-            cand.head.pending_drafts[static_cast<size_t>(j)] = gt[static_cast<size_t>(j + 1)];
-        }
-        const std::array<uint32_t, 1> eos{gt[2]};
-        const int expected_commit = (gt[1] == eos[0]) ? 1 : 2;
+        const std::array<uint32_t, 1> eos{gt[static_cast<size_t>(eos_row + 1)]};
+        const int expected_commit = (eos_row == 0 || gt[1] == eos[0]) ? 1 : 2;
         glm_schedule::Decode sched(schedule_flags, 8);
-        const auto step = glm_mtp::verify_mtp_k(
+        const auto step = glm_mtp::verify_mtp2(
             model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
-            tok0, cand.head.pending_drafts[0], past, context, 5u, eos, sched, embed_fn);
-        require(step.count == static_cast<uint32_t>(expected_commit), "in-chain EOS commit count mismatch");
-        require(step.next_draft == glm_mtp::no_draft, "in-chain EOS must not draft next");
-        require(cand.head.pending_draft_count == 0, "in-chain EOS must clear pending_draft_count");
+            tok0, gt[1], past, context, eos, sched, embed_fn);
+        require(step.count == static_cast<uint32_t>(expected_commit), "EOS commit count mismatch");
+        require(step.next_draft == glm_mtp::no_draft, "EOS must not draft next");
         for (int r = 0; r < expected_commit; ++r) {
             const uint32_t inp = gt[static_cast<size_t>(r)];
-            single(model.weights, model.trunk, ref.trunk, model.embed({&inp, 1}));
+            auto emb = model.embed({&inp, 1});
+            auto [raw, scores] = single(model.weights, model.trunk, ref.trunk, emb);
+            glm_mtp::observe(model.weights, ref.head, raw, emb, inp);
         }
-        compare_caches(cand.trunk, ref.trunk, "in-chain EOS trunk");
-        std::printf("PASS test_control_flow in-chain EOS committed=%u next_draft=no_draft\n",
-                    step.count);
+        compare_caches(cand.trunk, ref.trunk, "EOS trunk");
+        compare_head_state(cand.head, ref.head, "EOS head");
+        std::printf("PASS test_control_flow EOS row=%d committed=%u next_draft=no_draft\n",
+                    eos_row, step.count);
     }
 
-    // 4c. max_rows in {2, 3} truncates K = 4 pending drafts.
-    for (const uint32_t max_rows : {2u, 3u}) {
-        EnvGuard env_k("VESPERFORGE_GLM_MTP_K", "4");
+    // 4b. Consecutive verify_mtp2 steps maintain 0-ULP state parity with serial M=1.
+    {
         Frontier cand(past, context, 9300, tok0);
         Frontier ref(past, context, 9300, tok0);
-        cand.head.pending_draft_count = 4;
-        for (int j = 0; j < 4; ++j) {
-            cand.head.pending_drafts[static_cast<size_t>(j)] = gt[static_cast<size_t>(j + 1)];
+        cand.head.cache = seed_cache(glm::layers, past - 1, context, 9300 + 777, true);
+        ref.head.cache = seed_cache(glm::layers, past - 1, context, 9300 + 777, true);
+        cand.head.drafted_input.reset();
+        ref.head.drafted_input.reset();
+        glm_schedule::Decode dsched(schedule_flags, 8);
+        uint32_t cur = tok0;
+        uint32_t cur_draft = glm_mtp::draft(
+            model.weights, model.nextn, cand.head, cur, model.embed({&cur, 1}), dsched);
+        int pos = past;
+        int total_committed = 0;
+        for (int step_idx = 0; step_idx < 3; ++step_idx) {
+            glm_schedule::Decode sched(schedule_flags, 8);
+            const auto step = glm_mtp::verify_mtp2(
+                model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
+                cur, cur_draft, pos, context, {}, sched, embed_fn);
+            require(step.count == 1u || step.count == 2u, "verify_mtp2 count must be 1 or 2");
+            require(step.next_draft != glm_mtp::no_draft, "consecutive step must propose next draft");
+            for (uint32_t r = 0; r < step.count; ++r) {
+                const uint32_t inp = (r == 0) ? cur : step.tokens[0];
+                auto emb = model.embed({&inp, 1});
+                auto [raw, scores] = single(model.weights, model.trunk, ref.trunk, emb);
+                require(greedy_pick(scores) == step.tokens[r], "consecutive token mismatch");
+                glm_mtp::observe(model.weights, ref.head, raw, emb, inp);
+            }
+            cur = step.tokens[step.count - 1];
+            cur_draft = step.next_draft;
+            pos += static_cast<int>(step.count);
+            total_committed += static_cast<int>(step.count);
         }
-        glm_schedule::Decode sched(schedule_flags, 8);
-        const auto step = glm_mtp::verify_mtp_k(
-            model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
-            tok0, cand.head.pending_drafts[0], past, context, max_rows, {}, sched, embed_fn);
-        require(step.count == max_rows, "max_rows truncation count mismatch");
-        for (uint32_t r = 0; r < max_rows; ++r) {
-            require(step.tokens[r] == gt[r + 1], "max_rows truncation token mismatch");
-            const uint32_t inp = gt[r];
-            single(model.weights, model.trunk, ref.trunk, model.embed({&inp, 1}));
-        }
-        compare_caches(cand.trunk, ref.trunk, "max_rows truncation");
-        std::printf("PASS test_control_flow max_rows=%u truncated K=4\n", max_rows);
+        glm_schedule::Decode ref_dsched(schedule_flags, 8);
+        const uint32_t ref_draft = glm_mtp::draft(
+            model.weights, model.nextn, ref.head, cur, model.embed({&cur, 1}), ref_dsched);
+        require(cur_draft == ref_draft, "consecutive final draft mismatch");
+        require(cand.head.stats.verify_steps == 3u, "consecutive verify_steps mismatch");
+        require(cand.head.stats.committed == static_cast<uint64_t>(total_committed),
+                "consecutive committed counter mismatch");
+        compare_caches(cand.trunk, ref.trunk, "consecutive trunk");
+        compare_head_state(cand.head, ref.head, "consecutive head");
+        std::printf("PASS test_control_flow consecutive M=2 steps=3 committed=%d 0 ULP\n",
+                    total_committed);
     }
 
-    // 4d. Tampered draft1 degrades safely to M = 2.
+    // 4c. NaN logits injection rolls back the entire transaction to before.
     {
-        EnvGuard env_k("VESPERFORGE_GLM_MTP_K", "4");
         Frontier cand(past, context, 9300, tok0);
         Frontier ref(past, context, 9300, tok0);
-        cand.head.pending_draft_count = 4;
-        // pending_drafts[0] differs from passed draft1 == gt[1], so verify_mtp_k must degrade to M=2.
-        cand.head.pending_drafts[0] = (gt[1] + 7u) % glm::vocabulary;
-        cand.head.pending_drafts[1] = gt[2];
-        cand.head.pending_drafts[2] = gt[3];
-        cand.head.pending_drafts[3] = gt[4];
-        require(glm_mtp::verify_row_count(cand.head, gt[1], 5u, past, context) == 2u,
-                "tampered draft1 must degrade verify_row_count to 2");
-        glm_schedule::Decode sched(schedule_flags, 8);
-        const auto step = glm_mtp::verify_mtp_k(
-            model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
-            tok0, gt[1], past, context, 5u, {}, sched, embed_fn);
-        require(step.count == 2u, "tampered draft1 degraded M=2 must commit at most 2 tokens");
-        for (int r = 0; r < 2; ++r) {
-            const uint32_t inp = gt[static_cast<size_t>(r)];
-            single(model.weights, model.trunk, ref.trunk, model.embed({&inp, 1}));
-        }
-        compare_caches(cand.trunk, ref.trunk, "tampered draft1 degraded M=2");
-        std::printf("PASS test_control_flow tampered draft1 degraded to M=2\n");
-    }
-
-    // 4e. Default K=1, invalid fallback K=1, explicit K=4, and auto cap at K=3.
-    {
-        {
-            EnvGuard env_unset("VESPERFORGE_GLM_MTP_K", nullptr);
-            glm_mtp::State st(64);
-            require(st.ema_accept == 0.50f, "initial ema_accept must be 0.50");
-            require(glm_mtp::configured_k(st) == 1, "unset VESPERFORGE_GLM_MTP_K must default to 1");
-        }
-        {
-            EnvGuard env_bad("VESPERFORGE_GLM_MTP_K", "bogus");
-            glm_mtp::State st(64);
-            require(glm_mtp::configured_k(st) == 1, "invalid VESPERFORGE_GLM_MTP_K must fall back to 1");
-        }
-        {
-            EnvGuard env_four("VESPERFORGE_GLM_MTP_K", "4");
-            glm_mtp::State st(64);
-            require(glm_mtp::configured_k(st) == 4, "explicit VESPERFORGE_GLM_MTP_K=4 must remain selectable");
-        }
-        EnvGuard env_k("VESPERFORGE_GLM_MTP_K", "auto");
-        glm_mtp::State st(64);
-        st.ema_accept = 0.85f;
-        require(glm_mtp::configured_k(st) == 3, "auto K at ema=0.85 must cap at 3");
-        st.ema_accept = 0.60f;
-        require(glm_mtp::configured_k(st) == 3, "auto K at ema=0.60");
-        st.ema_accept = 0.50f;
-        require(glm_mtp::configured_k(st) == 3, "auto K at ema=0.50");
-        st.ema_accept = 0.35f;
-        require(glm_mtp::configured_k(st) == 2, "auto K at ema=0.35");
-        st.ema_accept = 0.10f;
-        require(glm_mtp::configured_k(st) == 1, "auto K at ema=0.10");
-        std::printf("PASS test_control_flow VESPERFORGE_GLM_MTP_K default=1 and auto cap=3\n");
-    }
-
-    // 4e2. Per-row verify histogram and per-depth acceptance counters match verify_mtp_k.
-    {
-        EnvGuard env_k("VESPERFORGE_GLM_MTP_K", "3");
-        Frontier cand(past, context, 9300, tok0);
-        cand.head.pending_draft_count = 3;
-        cand.head.pending_drafts[0] = gt[1];
-        cand.head.pending_drafts[1] = gt[2];
-        cand.head.pending_drafts[2] = (gt[3] + 5u) % glm::vocabulary;
-        glm_schedule::Decode sched(schedule_flags, 8);
-        const auto step = glm_mtp::verify_mtp_k(
-            model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
-            tok0, gt[1], past, context, 4u, {}, sched, embed_fn);
-        require(step.count == 3u, "expected 2 accepted drafts and 3 committed tokens");
-        require(cand.head.stats.verify_steps_by_rows[4] == 1u &&
-                    cand.head.stats.verify_steps_by_rows[2] == 0u &&
-                    cand.head.stats.verify_steps_by_rows[3] == 0u &&
-                    cand.head.stats.verify_steps_by_rows[5] == 0u,
-                "verify_steps_by_rows must record M=4");
-        require(cand.head.stats.accepted_by_depth[0] == 1u &&
-                    cand.head.stats.accepted_by_depth[1] == 1u &&
-                    cand.head.stats.accepted_by_depth[2] == 0u &&
-                    cand.head.stats.accepted_by_depth[3] == 0u,
-                "accepted_by_depth must record depths 1 and 2");
-        std::printf("PASS test_control_flow verify_steps_by_rows and accepted_by_depth\n");
-    }
-
-    // 4f. NaN logits injection rolls back the entire transaction to before.
-    {
-        EnvGuard env_k("VESPERFORGE_GLM_MTP_K", "3");
-        Frontier cand(past, context, 9300, tok0);
-        Frontier ref(past, context, 9300, tok0);
-        cand.head.pending_draft_count = 3;
-        for (int j = 0; j < 3; ++j) {
-            cand.head.pending_drafts[static_cast<size_t>(j)] = gt[static_cast<size_t>(j + 1)];
-        }
         const std::string norm_key = std::string(glm::trunk) + "norm.weight";
         const Array saved_norm = model.weights.get(norm_key);
         model.weights.tensors.insert_or_assign(
@@ -991,18 +850,16 @@ void test_control_flow_and_exceptions(SyntheticModel& model) {
         bool threw = false;
         try {
             glm_schedule::Decode sched(schedule_flags, 8);
-            glm_mtp::verify_mtp_k(
+            glm_mtp::verify_mtp2(
                 model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
-                tok0, cand.head.pending_drafts[0], past, context, 4u, {}, sched, embed_fn);
+                tok0, gt[1], past, context, {}, sched, embed_fn);
         } catch (const glm_mtp::NonFiniteLogits&) {
             threw = true;
         }
         model.weights.tensors.insert_or_assign(norm_key, saved_norm);
         require(threw, "NaN injection must throw NonFiniteLogits");
-        require(cand.head.pending_draft_count == 0, "rollback restore must clear pending_draft_count");
-        require(cand.head.stats.verify_steps_by_rows[4] == 0u &&
-                    cand.head.stats.accepted_by_depth[0] == 0u,
-                "NaN rollback must keep detail telemetry unchanged");
+        require(cand.head.stats.verify_steps == 0u && cand.head.stats.committed == 0u,
+                "NaN rollback must keep stats unchanged");
         compare_caches(cand.trunk, ref.trunk, "NaN rollback trunk");
         compare_head_state(cand.head, ref.head, "NaN rollback head");
 
@@ -1021,7 +878,7 @@ void run_synthetic_suite() {
     auto model = build_synthetic_model();
     mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     precision::Scope scope(precision::testing::context_from_env());
-    test_trunk_rows_parity(model);
+    test_trunk_pair_parity(model);
     test_rollback_and_continue(model);
     test_sparse_mla_boundaries(model);
     test_control_flow_and_exceptions(model);

@@ -1121,97 +1121,6 @@ void test_decode_state_vec4() {
                     env_diff, pair_diff, pairs_env_diff, off_diff, sp_diff);
     }
 }
-
-void test_decode_chain() {
-    using namespace decode;
-    const std::string prefix = glm::layer_name(0) + ".self_attn.";
-    constexpr std::array names{"q_proj", "k_proj", "v_proj", "f_a_proj", "g_a_proj",
-                               "b_proj", "f_b_proj", "g_b_proj", "o_proj"};
-    constexpr int h = hidden, w = width, d = dim, hd = heads;
-    const std::array out_dims{w, w, w, d, d, hd, w, w, h};
-    const std::array in_dims{h, h, h, h, h, h, d, d, w};
-
-    for (const int gate_bits : {4, 6, 8}) {
-        const std::array<int, 9> bits{4, 4, 4, 8, 8, 8, gate_bits, gate_bits, 4};
-        vf::Weights weights;
-        for (size_t i = 0; i < names.size(); ++i) {
-            const auto name = prefix + names[i];
-            auto packed = mx::random::bits({out_dims[i], in_dims[i] * bits[i] / 32}, 4,
-                                           mx::random::key(700 + gate_bits * 20 + i));
-            auto scales = mx::astype(mx::random::uniform(
-                Array(0.02f / (1 << bits[i])), Array(0.08f / (1 << bits[i])),
-                {out_dims[i], in_dims[i] / 64}, mx::float32,
-                mx::random::key(720 + gate_bits * 20 + i)), mx::bfloat16);
-            auto biases = mx::astype(
-                mx::astype(scales, mx::float32) * (-0.5f * ((1 << bits[i]) - 1)), mx::bfloat16);
-            mx::eval(packed, scales, biases);
-            weights.tensors.emplace(name + ".weight", packed);
-            weights.tensors.emplace(name + ".scales", scales);
-            weights.tensors.emplace(name + ".biases", biases);
-            weights.overrides.emplace(name, vf::Quant{64, bits[i]});
-        }
-        int seed = 760 + gate_bits * 10;
-        for (const auto* conv : {"q_conv1d", "k_conv1d", "v_conv1d"}) {
-            weights.tensors.emplace(prefix + conv + ".weight", normal({w, 1, 4}, seed++, 0.5f));
-        }
-        weights.tensors.emplace(prefix + "A_log", normal({hd}, seed++, 0.5f, mx::float32));
-        weights.tensors.emplace(prefix + "dt_bias", normal({w}, seed++, 0.5f, mx::float32));
-        weights.tensors.emplace(prefix + "o_norm.weight", normal({d}, seed++, 0.5f));
-        for (const auto& [name, data] : weights.tensors) mx::eval(data);
-
-        glm::Parameters params;
-        const auto bound = glm::bind_kda_decode(weights, params, 0, prefix);
-        check(bound.has_value(), "bind_kda_decode for step_chain");
-        if (!bound) continue;
-        check(chain_ready(bound->inputs, bound->layer, bound->fb_mode, params.generation),
-              "chain_ready must pass for step_chain");
-
-        for (const int rows : {2, 3, 4, 5}) {
-            auto x = normal({rows, h}, 800 + gate_bits * 16 + rows);
-            auto conv = normal({3, channels}, 820 + gate_bits * 16 + rows);
-            auto recurrent = normal({hd, d, d}, 840 + gate_bits * 16 + rows, 0.05f, mx::float32);
-            mx::eval(x, conv, recurrent);
-
-            // Check project(M) against M singleton project(1) calls at 0 ULP.
-            const auto proj = project(x, bound->inputs);
-            std::vector<Array> c_parts, fa_parts, ga_parts, b_parts;
-            for (int r = 0; r < rows; ++r) {
-                auto p1 = project(glm::row_slice(x, r, r + 1), bound->inputs);
-                c_parts.push_back(std::move(p1.combined));
-                fa_parts.push_back(std::move(p1.fa));
-                ga_parts.push_back(std::move(p1.ga));
-                b_parts.push_back(std::move(p1.beta));
-            }
-            const int proj_diff =
-                differences(proj.combined, mx::concatenate(std::move(c_parts), 0)) +
-                differences(proj.fa, mx::concatenate(std::move(fa_parts), 0)) +
-                differences(proj.ga, mx::concatenate(std::move(ga_parts), 0)) +
-                differences(proj.beta, mx::concatenate(std::move(b_parts), 0));
-            check(proj_diff == 0, "kda::project M=2..5 matches singleton project at 0 ULP");
-
-            const Lane lane{conv, recurrent};
-            const auto expected = step_sequential(proj, lane, bound->layer, bound->fb_mode);
-            for (const int vec4 : {1, 0}) {
-                if (vec4 == 0) {
-                    setenv("VESPERFORGE_GLM_KDA_STATE_VEC4", "0", 1);
-                } else {
-                    unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
-                }
-                const auto ch = step_chain_rows(proj, lane, bound->layer, bound->fb_mode, rows);
-                int diff = differences(ch.mixed, expected.mixed);
-                for (int c = 1; c <= rows; ++c) {
-                    auto conv_c = mx::slice(ch.tail, {c - 1, 0}, {c + 2, channels});
-                    auto state_c = materialize_chain_state(ch.state1, ch.factors, c);
-                    diff += differences(conv_c, expected.conv[static_cast<size_t>(c - 1)]);
-                    diff += differences(state_c, expected.state[static_cast<size_t>(c - 1)]);
-                }
-                check(diff == 0, "step_chain and materialize_chain_state match step_sequential at 0 ULP");
-            }
-            unsetenv("VESPERFORGE_GLM_KDA_STATE_VEC4");
-        }
-        std::printf("PASS test_decode_chain gate_bits=%d M=2..5 vec4={1,0} 0 ULP\n", gate_bits);
-    }
-}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1225,7 +1134,6 @@ int main(int argc, char** argv) {
     test_decode("layer-20", {6, 8, 6, 8, 8, 8, 8, 8, 8});
     test_decode("all-4", {4, 4, 4, 4, 4, 4, 4, 4, 4});
     test_decode_state_vec4();
-    test_decode_chain();
     test_prefill_entry();
     test_prefill_qnan_poison_and_isolated_specials();
     test_prefill_4byte_offset_alignment();
