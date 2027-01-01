@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <span>
@@ -500,6 +501,276 @@ inline std::pair<Array, Array> vf_nemochonk_gdp_recurrence_gated_metal(
         {H * 256, B, 1}, {256, 1, 1},
         {}, std::nullopt, false, {});
     return {outs[0], outs[1]};
+}
+
+// Set VESPERFORGE_NEMOCHONK_GDP_PREFILL_SPLIT=0 to use the single-TG recurrence path.
+inline bool gdp_prefill_split_enabled() {
+    const char* v = std::getenv("VESPERFORGE_NEMOCHONK_GDP_PREFILL_SPLIT");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+// Split-TG 0-ULP 3-Householder recurrence for prefill chunks (T >= 16).
+// Splits the 64 value rows across G = 4 threadgroups per head (128 threads,
+// 4 rows per simdgroup) with zero threadgroup barriers and zero threadgroup
+// SRAM while preserving the exact FP32 reduction order.
+inline std::pair<Array, Array> vf_nemochonk_gdp_recurrence_split_metal(
+    const Array& q_hat,
+    const Array& k_hat,
+    const Array& v_act,
+    const Array& alpha,
+    const Array& beta,
+    const Array& state_in,
+    const GdpConfig& cfg) {
+    if (cfg.num_heads <= 0 || cfg.head_dim_k != 128 || cfg.head_dim_v != 64 ||
+        cfg.num_householder != 3) {
+        throw std::invalid_argument("vf_nemochonk_gdp_recurrence_split_metal requires H>0, dk=128, dv=64, U=3");
+    }
+    if (q_hat.ndim() != 4 || q_hat.shape(0) <= 0 || q_hat.shape(1) <= 0) {
+        throw std::invalid_argument("vf_nemochonk_gdp_recurrence_split_metal invalid q_hat shape");
+    }
+    const int B = q_hat.shape(0);
+    const int T = q_hat.shape(1);
+    const int H = cfg.num_heads;
+    if (q_hat.shape() != mx::Shape{B, T, H, 128} ||
+        k_hat.shape() != mx::Shape{B, T, H, 3, 128} ||
+        v_act.shape() != mx::Shape{B, T, H, 3, 64} ||
+        alpha.shape() != mx::Shape{B, T, H} ||
+        beta.shape() != mx::Shape{B, T, H, 3} ||
+        state_in.shape() != mx::Shape{B, H, 64, 128}) {
+        throw std::invalid_argument("vf_nemochonk_gdp_recurrence_split_metal input shape mismatch");
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_gdp_recurrence_split_metal",
+        {"q_hat", "k_hat", "v_act", "alpha", "beta", "state_in", "dims"},
+        {"y_raw", "state_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        constexpr uint G = 4u;
+        constexpr uint ROWS_PER_TG = 16u;
+        constexpr uint ROWS_PER_SG = 4u;
+
+        const uint tg_x = threadgroup_position_in_grid.x;
+        const uint b = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+
+        const uint B = uint(dims[0]);
+        const uint T = uint(dims[1]);
+        const uint H = uint(dims[2]);
+        const uint h = tg_x / G;
+        const uint g = tg_x % G;
+        if (h >= H || b >= B) return;
+
+        const uint r_base = g * ROWS_PER_TG + sg * ROWS_PER_SG;
+        const uint c_base = lane * 4u;
+
+        const size_t state_head = (size_t(b) * H + h) * (64u * 128u);
+        float4 s0 = *(const device float4*)(state_in + state_head + size_t(r_base + 0u) * 128u + c_base);
+        float4 s1 = *(const device float4*)(state_in + state_head + size_t(r_base + 1u) * 128u + c_base);
+        float4 s2 = *(const device float4*)(state_in + state_head + size_t(r_base + 2u) * 128u + c_base);
+        float4 s3 = *(const device float4*)(state_in + state_head + size_t(r_base + 3u) * 128u + c_base);
+
+        const size_t stride_q4 = size_t(H) * 32u;
+        const size_t stride_k4 = size_t(H) * 96u;
+        const size_t stride_v = size_t(H) * 192u;
+        const size_t stride_a = size_t(H);
+        const size_t stride_b = size_t(H) * 3u;
+        const size_t stride_y = size_t(H) * 64u;
+
+        const size_t head_base = size_t(b) * T * H + h;
+        const device float4* q_ptr = (const device float4*)(q_hat + head_base * 128u + c_base);
+        const device float4* k_ptr = (const device float4*)(k_hat + head_base * 384u + c_base);
+        const device float* v_ptr = v_act + head_base * 192u + r_base;
+        const device float* a_ptr = alpha + head_base;
+        const device float* b_ptr = beta + head_base * 3u;
+        device float* y_ptr = y_raw + head_base * 64u + r_base;
+
+        for (uint t = 0u; t < T; ++t) {
+            const float a_t = *a_ptr;
+            const float b0 = b_ptr[0];
+            const float b1 = b_ptr[1];
+            const float b2 = b_ptr[2];
+
+            // u = 0: decay S_h once then apply first Householder update.
+            {
+                const float4 k0 = k_ptr[0];
+                const float4 v0 = *(const device float4*)(v_ptr);
+                s0 = s0 * a_t;
+                const float4 p0 = s0 * k0;
+                const float d0 = ((p0.x + p0.y) + p0.z) + p0.w;
+                s1 = s1 * a_t;
+                const float4 p1 = s1 * k0;
+                const float d1 = ((p1.x + p1.y) + p1.z) + p1.w;
+                s2 = s2 * a_t;
+                const float4 p2 = s2 * k0;
+                const float d2 = ((p2.x + p2.y) + p2.z) + p2.w;
+                s3 = s3 * a_t;
+                const float4 p3 = s3 * k0;
+                const float d3 = ((p3.x + p3.y) + p3.z) + p3.w;
+                s0 = s0 + (b0 * (v0.x - simd_sum(d0))) * k0;
+                s1 = s1 + (b0 * (v0.y - simd_sum(d1))) * k0;
+                s2 = s2 + (b0 * (v0.z - simd_sum(d2))) * k0;
+                s3 = s3 + (b0 * (v0.w - simd_sum(d3))) * k0;
+            }
+
+            // u = 1: second Householder update with no decay.
+            {
+                const float4 k1 = k_ptr[32];
+                const float4 v1 = *(const device float4*)(v_ptr + 64u);
+                const float4 p0 = s0 * k1;
+                const float d0 = ((p0.x + p0.y) + p0.z) + p0.w;
+                const float4 p1 = s1 * k1;
+                const float d1 = ((p1.x + p1.y) + p1.z) + p1.w;
+                const float4 p2 = s2 * k1;
+                const float d2 = ((p2.x + p2.y) + p2.z) + p2.w;
+                const float4 p3 = s3 * k1;
+                const float d3 = ((p3.x + p3.y) + p3.z) + p3.w;
+                s0 = s0 + (b1 * (v1.x - simd_sum(d0))) * k1;
+                s1 = s1 + (b1 * (v1.y - simd_sum(d1))) * k1;
+                s2 = s2 + (b1 * (v1.z - simd_sum(d2))) * k1;
+                s3 = s3 + (b1 * (v1.w - simd_sum(d3))) * k1;
+            }
+
+            // u = 2: third Householder update and raw query readout.
+            {
+                const float4 k2 = k_ptr[64];
+                const float4 qv = q_ptr[0];
+                const float4 v2 = *(const device float4*)(v_ptr + 128u);
+                const float4 p0 = s0 * k2;
+                const float d0 = ((p0.x + p0.y) + p0.z) + p0.w;
+                const float4 p1 = s1 * k2;
+                const float d1 = ((p1.x + p1.y) + p1.z) + p1.w;
+                const float4 p2 = s2 * k2;
+                const float d2 = ((p2.x + p2.y) + p2.z) + p2.w;
+                const float4 p3 = s3 * k2;
+                const float d3 = ((p3.x + p3.y) + p3.z) + p3.w;
+
+                s0 = s0 + (b2 * (v2.x - simd_sum(d0))) * k2;
+                const float4 qp0 = s0 * qv;
+                const float qd0 = ((qp0.x + qp0.y) + qp0.z) + qp0.w;
+
+                s1 = s1 + (b2 * (v2.y - simd_sum(d1))) * k2;
+                const float4 qp1 = s1 * qv;
+                const float qd1 = ((qp1.x + qp1.y) + qp1.z) + qp1.w;
+
+                s2 = s2 + (b2 * (v2.z - simd_sum(d2))) * k2;
+                const float4 qp2 = s2 * qv;
+                const float qd2 = ((qp2.x + qp2.y) + qp2.z) + qp2.w;
+
+                s3 = s3 + (b2 * (v2.w - simd_sum(d3))) * k2;
+                const float4 qp3 = s3 * qv;
+                const float qd3 = ((qp3.x + qp3.y) + qp3.z) + qp3.w;
+
+                const float y0 = simd_sum(qd0);
+                const float y1 = simd_sum(qd1);
+                const float y2 = simd_sum(qd2);
+                const float y3 = simd_sum(qd3);
+                if (lane == 0u) {
+                    *(device float4*)(y_ptr) = float4(y0, y1, y2, y3);
+                }
+            }
+
+            q_ptr += stride_q4;
+            k_ptr += stride_k4;
+            v_ptr += stride_v;
+            a_ptr += stride_a;
+            b_ptr += stride_b;
+            y_ptr += stride_y;
+        }
+
+        *(device float4*)(state_out + state_head + size_t(r_base + 0u) * 128u + c_base) = s0;
+        *(device float4*)(state_out + state_head + size_t(r_base + 1u) * 128u + c_base) = s1;
+        *(device float4*)(state_out + state_head + size_t(r_base + 2u) * 128u + c_base) = s2;
+        *(device float4*)(state_out + state_head + size_t(r_base + 3u) * 128u + c_base) = s3;
+        )metal",
+        kGdpMetalHeader);
+
+    auto as_f32 = [](const Array& a) {
+        return mx::contiguous(a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32));
+    };
+
+    const std::array<int32_t, 3> dims_host = {B, T, H};
+    Array dims(dims_host.data(), {3}, mx::int32);
+
+    auto outs = kernel(
+        {as_f32(q_hat), as_f32(k_hat), as_f32(v_act), as_f32(alpha), as_f32(beta),
+         as_f32(state_in), dims},
+        {{B, T, H, 64}, {B, H, 64, 128}},
+        {mx::float32, mx::float32},
+        {H * 4 * 128, B, 1}, {128, 1, 1},
+        {}, std::nullopt, false, {});
+    return {std::move(outs[0]), std::move(outs[1])};
+}
+
+// Standalone 0-barrier reverse-order Mamba-2 gated RMSNorm over [B, T, H, 64] FP32 y_raw.
+inline Array vf_nemochonk_gdp_gated_rmsnorm_metal(
+    const Array& y_raw,
+    const Array& gate,
+    const Array& o_norm,
+    const GdpConfig& cfg) {
+    if (cfg.num_heads <= 0 || cfg.head_dim_v != 64) {
+        throw std::invalid_argument("vf_nemochonk_gdp_gated_rmsnorm_metal requires H>0, dv=64");
+    }
+    if (y_raw.ndim() != 4 || y_raw.shape(0) <= 0 || y_raw.shape(1) <= 0) {
+        throw std::invalid_argument("vf_nemochonk_gdp_gated_rmsnorm_metal invalid y_raw shape");
+    }
+    const int B = y_raw.shape(0);
+    const int T = y_raw.shape(1);
+    const int H = cfg.num_heads;
+    if (y_raw.shape() != mx::Shape{B, T, H, 64} ||
+        gate.shape() != mx::Shape{B, T, H * 64} ||
+        o_norm.size() != static_cast<size_t>(H * 64)) {
+        throw std::invalid_argument("vf_nemochonk_gdp_gated_rmsnorm_metal input shape mismatch");
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_nemochonk_gdp_gated_rmsnorm_metal",
+        {"y_raw", "gate", "o_norm", "dims", "eps_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint h = threadgroup_position_in_grid.x;
+        const uint bt = threadgroup_position_in_grid.y;
+        const uint lane = thread_index_in_simdgroup;
+
+        const uint B = uint(dims[0]);
+        const uint T = uint(dims[1]);
+        const uint H = uint(dims[2]);
+        if (h >= H || bt >= B * T) return;
+
+        const float norm_eps = eps_buf[0];
+        const size_t head_off = (size_t(bt) * H + h) * 64u;
+        const size_t w_head = size_t(h) * 64u;
+
+        const float v0 = y_raw[head_off + lane] * nc_gdp_silu(float(gate[head_off + lane]));
+        const float v1 = y_raw[head_off + lane + 32u] * nc_gdp_silu(float(gate[head_off + lane + 32u]));
+        const float sum_sq = simd_sum(v0 * v0 + v1 * v1);
+        const float rrms = metal::precise::rsqrt(sum_sq * (1.0f / 64.0f) + norm_eps);
+
+        out[head_off + lane] = bfloat16_t((v0 * rrms) * float(o_norm[w_head + lane]));
+        out[head_off + lane + 32u] = bfloat16_t((v1 * rrms) * float(o_norm[w_head + lane + 32u]));
+        )metal",
+        kGdpMetalHeader);
+
+    auto as_f32 = [](const Array& a) {
+        return mx::contiguous(a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32));
+    };
+    auto as_bf16 = [](const Array& a) {
+        return mx::contiguous(a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16));
+    };
+
+    const std::array<int32_t, 3> dims_host = {B, T, H};
+    Array dims(dims_host.data(), {3}, mx::int32);
+    Array eps_buf(&cfg.norm_eps, {1}, mx::float32);
+
+    auto outs = kernel(
+        {as_f32(y_raw), as_bf16(gate), as_bf16(o_norm), dims, eps_buf},
+        {{B, T, H * 64}},
+        {mx::bfloat16},
+        {H * 32, B * T, 1}, {32, 1, 1},
+        {}, std::nullopt, false, {});
+    return std::move(outs[0]);
 }
 
 // Single-kernel T=1 fused GDP decode reading packed [1, N_total] input buffer directly.
@@ -1115,6 +1386,14 @@ inline GdpOutput gdp_fused_metal(
         conv_q_in, conv_k_in, conv_v_in,
         q_conv_w, k_conv_w, v_conv_w,
         a_log, dt_bias, cfg);
+    if (q_raw.shape(1) >= 16 && gdp_prefill_split_enabled()) {
+        auto [y_raw, state_out] = vf_nemochonk_gdp_recurrence_split_metal(
+            pre.q_hat, pre.k_hat, pre.v_act, pre.alpha, pre.beta,
+            state_in, cfg);
+        Array out = vf_nemochonk_gdp_gated_rmsnorm_metal(y_raw, gate, o_norm, cfg);
+        return {std::move(out), std::move(state_out),
+                std::move(pre.conv_q_out), std::move(pre.conv_k_out), std::move(pre.conv_v_out)};
+    }
     auto [out, state_out] = vf_nemochonk_gdp_recurrence_gated_metal(
         pre.q_hat, pre.k_hat, pre.v_act, pre.alpha, pre.beta,
         gate, o_norm, state_in, cfg);

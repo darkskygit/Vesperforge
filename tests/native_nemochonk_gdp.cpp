@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -636,15 +637,287 @@ void test_gdp_decode_fused_t1_zero_ulp() {
     std::puts("PASS [gdp_decode_fused_t1_zero_ulp]: W=1 packed/split + W in {2,3,4} batch fused T=1 0-ULP");
 }
 
+struct ScopedEnv {
+    std::string key;
+    std::optional<std::string> prev;
+
+    ScopedEnv(const char* k, const char* val) : key(k) {
+        if (const char* old = std::getenv(k)) {
+            prev = std::string(old);
+        }
+        setenv(k, val, 1);
+    }
+    ~ScopedEnv() {
+        if (prev.has_value()) {
+            setenv(key.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(key.c_str());
+        }
+    }
+};
+
+void test_gdp_prefill_split_zero_ulp() {
+    std::mt19937 rng(4206);
+
+    struct SplitCase {
+        int B;
+        int T;
+        int H;
+        HouseholderAxisOrder order;
+        std::optional<float> lower_bound;
+    };
+    const std::vector<SplitCase> cases = {
+        {1, 1, 24, HouseholderAxisOrder::HeadMajor, std::nullopt},
+        {1, 15, 24, HouseholderAxisOrder::HeadMajor, std::nullopt},
+        {1, 16, 24, HouseholderAxisOrder::HeadMajor, std::nullopt},
+        {1, 17, 24, HouseholderAxisOrder::HeadMajor, std::nullopt},
+        {2, 63, 24, HouseholderAxisOrder::StepMajor, -20.0f},
+        {1, 64, 24, HouseholderAxisOrder::HeadMajor, std::nullopt},
+        {1, 257, 24, HouseholderAxisOrder::HeadMajor, std::nullopt},
+        {1, 1024, 24, HouseholderAxisOrder::HeadMajor, std::nullopt},
+        {1, 33, 40, HouseholderAxisOrder::HeadMajor, -20.0f},
+    };
+
+    for (const auto& tc : cases) {
+        GdpConfig cfg;
+        cfg.num_heads = tc.H;
+        cfg.axis_order = tc.order;
+        cfg.decay_lower_bound = tc.lower_bound;
+        auto in = make_gdp_inputs(tc.B, tc.T, tc.H, rng);
+
+        GdpOutput ref_single{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnv env("VESPERFORGE_NEMOCHONK_GDP_PREFILL_SPLIT", "0");
+            ref_single = gdp_fused_metal(
+                in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta, in.gate,
+                in.conv_q_in, in.conv_k_in, in.conv_v_in, in.state_in,
+                in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+        }
+        GdpOutput got_split{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnv env("VESPERFORGE_NEMOCHONK_GDP_PREFILL_SPLIT", "1");
+            got_split = gdp_fused_metal(
+                in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta, in.gate,
+                in.conv_q_in, in.conv_k_in, in.conv_v_in, in.state_in,
+                in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+        }
+
+        const std::string tag = "split_B" + std::to_string(tc.B) + "_T" + std::to_string(tc.T) +
+            "_H" + std::to_string(tc.H);
+        require(all_finite(got_split.out) && all_finite(got_split.state_out), tag + " finite");
+        require_exact_bf16(got_split.out, ref_single.out, tag + "_out");
+        require_exact_f32(got_split.state_out, ref_single.state_out, tag + "_state");
+        require_exact_bf16(got_split.conv_q_out, ref_single.conv_q_out, tag + "_cq");
+        require_exact_bf16(got_split.conv_k_out, ref_single.conv_k_out, tag + "_ck");
+        require_exact_bf16(got_split.conv_v_out, ref_single.conv_v_out, tag + "_cv");
+    }
+
+    // NaN isolation across heads and batches on the split-TG path.
+    {
+        GdpConfig cfg;
+        cfg.num_heads = 24;
+        const int B = 2;
+        const int T = 35;
+        auto in = make_gdp_inputs(B, T, cfg.num_heads, rng);
+        Array st_cpu = mx::contiguous(in.state_in);
+        mx::eval(st_cpu);
+        std::vector<float> st_vec(st_cpu.data<float>(), st_cpu.data<float>() + st_cpu.size());
+        // Poison head 0 of batch 0 with NaN and verify all other heads and batch 1 stay finite and 0-ULP.
+        for (size_t i = 0; i < 64u * 128u; ++i) {
+            st_vec[i] = std::numeric_limits<float>::quiet_NaN();
+        }
+        in.state_in = Array(st_vec.data(), {B, cfg.num_heads, 64, 128}, mx::float32);
+
+        GdpOutput ref_nan{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+        GdpOutput got_nan{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnv env("VESPERFORGE_NEMOCHONK_GDP_PREFILL_SPLIT", "0");
+            ref_nan = gdp_fused_metal(
+                in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta, in.gate,
+                in.conv_q_in, in.conv_k_in, in.conv_v_in, in.state_in,
+                in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+        }
+        {
+            ScopedEnv env("VESPERFORGE_NEMOCHONK_GDP_PREFILL_SPLIT", "1");
+            got_nan = gdp_fused_metal(
+                in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta, in.gate,
+                in.conv_q_in, in.conv_k_in, in.conv_v_in, in.state_in,
+                in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+        }
+        Array clean_out_got = mx::slice(got_nan.out, {0, 0, 64}, {1, T, cfg.num_heads * 64});
+        Array clean_out_ref = mx::slice(ref_nan.out, {0, 0, 64}, {1, T, cfg.num_heads * 64});
+        Array b1_out_got = mx::slice(got_nan.out, {1, 0, 0}, {2, T, cfg.num_heads * 64});
+        Array b1_out_ref = mx::slice(ref_nan.out, {1, 0, 0}, {2, T, cfg.num_heads * 64});
+        Array clean_st_got = mx::slice(got_nan.state_out, {0, 1, 0, 0}, {1, cfg.num_heads, 64, 128});
+        Array clean_st_ref = mx::slice(ref_nan.state_out, {0, 1, 0, 0}, {1, cfg.num_heads, 64, 128});
+        require(all_finite(clean_out_got) && all_finite(b1_out_got) && all_finite(clean_st_got),
+                "NaN in head 0 must not leak into other heads or batches");
+        require_exact_bf16(clean_out_got, clean_out_ref, "nan_isolation_b0_clean_heads");
+        require_exact_bf16(b1_out_got, b1_out_ref, "nan_isolation_b1_all_heads");
+        require_exact_f32(clean_st_got, clean_st_ref, "nan_isolation_b0_clean_state");
+    }
+
+    // CPU fallback stays 0-ULP identical to gdp_reference_fp32.
+    {
+        GdpConfig cfg;
+        cfg.num_heads = 4;
+        auto in = make_gdp_inputs(1, 17, cfg.num_heads, rng);
+        const auto prev_dev = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        auto got_cpu = gdp_fused_metal(
+            in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta, in.gate,
+            in.conv_q_in, in.conv_k_in, in.conv_v_in, in.state_in,
+            in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+        auto ref_cpu = gdp_reference_fp32(
+            in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta, in.gate,
+            in.conv_q_in, in.conv_k_in, in.conv_v_in, in.state_in,
+            in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg, true);
+        mx::set_default_device(prev_dev);
+        require_exact_bf16(got_cpu.out, ref_cpu.out, "cpu_fallback_out");
+        require_exact_f32(got_cpu.state_out, ref_cpu.state_out, "cpu_fallback_state");
+    }
+
+    mx::synchronize();
+    mx::clear_cache();
+    std::puts("PASS [gdp_prefill_split_zero_ulp]: T in {1,15,16,17,63,64,257,1024} + NaN isolation + CPU fallback 0-ULP");
+}
+
+void run_prefill_split_bench() {
+    std::mt19937 rng(4207);
+    GdpConfig cfg;
+    cfg.num_heads = 24;
+    const int layers = 32;
+    const int repeats = 6;
+
+    auto median_ms = [](std::vector<double> vals) {
+        std::sort(vals.begin(), vals.end());
+        return vals[vals.size() / 2];
+    };
+
+    for (int T : {1024, 2048}) {
+        auto in = make_gdp_inputs(1, T, cfg.num_heads, rng);
+        auto pre = vf_nemochonk_gdp_prework_metal(
+            in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta,
+            in.conv_q_in, in.conv_k_in, in.conv_v_in,
+            in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, cfg);
+        mx::eval({pre.q_hat, pre.k_hat, pre.v_act, pre.alpha, pre.beta, in.gate, in.o_norm, in.state_in});
+        mx::synchronize();
+
+        auto run_rec_base = [&]() {
+            Array st = in.state_in;
+            Array out(0.0f);
+            for (int l = 0; l < layers; ++l) {
+                auto [o, s] = vf_nemochonk_gdp_recurrence_gated_metal(
+                    pre.q_hat, pre.k_hat, pre.v_act, pre.alpha, pre.beta,
+                    in.gate, in.o_norm, st, cfg);
+                out = std::move(o);
+                st = std::move(s);
+            }
+            mx::eval({out, st});
+            mx::synchronize();
+            return std::pair<Array, Array>{std::move(out), std::move(st)};
+        };
+
+        auto run_rec_split = [&]() {
+            Array st = in.state_in;
+            Array out(0.0f);
+            for (int l = 0; l < layers; ++l) {
+                auto [yr, s] = vf_nemochonk_gdp_recurrence_split_metal(
+                    pre.q_hat, pre.k_hat, pre.v_act, pre.alpha, pre.beta, st, cfg);
+                out = vf_nemochonk_gdp_gated_rmsnorm_metal(yr, in.gate, in.o_norm, cfg);
+                st = std::move(s);
+            }
+            mx::eval({out, st});
+            mx::synchronize();
+            return std::pair<Array, Array>{std::move(out), std::move(st)};
+        };
+
+        // Warmup + exact 0-ULP check on full 32L chain.
+        auto [base_o, base_s] = run_rec_base();
+        auto [sp_o, sp_s] = run_rec_split();
+        require_exact_bf16(sp_o, base_o, "bench_32L_split_out");
+        require_exact_f32(sp_s, base_s, "bench_32L_split_state");
+
+        std::vector<double> t_base, t_split;
+        auto time_fn = [](auto&& fn) {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)fn();
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+        for (int r = 0; r < repeats; ++r) {
+            t_base.push_back(time_fn(run_rec_base));
+            t_split.push_back(time_fn(run_rec_split));
+            t_split.push_back(time_fn(run_rec_split));
+            t_base.push_back(time_fn(run_rec_base));
+        }
+
+        const double m_base = median_ms(t_base);
+        const double m_split = median_ms(t_split);
+        std::printf("BENCH [32L recurrence L=%d H=24]: base=%.2f ms, split=%.2f ms (%.2fx), 0-ULP=PASS\n",
+                    T, m_base, m_split, m_base / m_split);
+
+        // Full gdp_fused_metal ABBA (prework + recurrence + rmsnorm) via env toggle.
+        auto run_full = [&](const char* flag) {
+            ScopedEnv env("VESPERFORGE_NEMOCHONK_GDP_PREFILL_SPLIT", flag);
+            Array st = in.state_in;
+            Array cq = in.conv_q_in;
+            Array ck = in.conv_k_in;
+            Array cv = in.conv_v_in;
+            Array out(0.0f);
+            for (int l = 0; l < layers; ++l) {
+                auto res = gdp_fused_metal(
+                    in.q_raw, in.k_raw, in.v_raw, in.w_decay, in.w_beta, in.gate,
+                    cq, ck, cv, st,
+                    in.q_conv_w, in.k_conv_w, in.v_conv_w, in.a_log, in.dt_bias, in.o_norm, cfg);
+                out = std::move(res.out);
+                st = std::move(res.state_out);
+                cq = std::move(res.conv_q_out);
+                ck = std::move(res.conv_k_out);
+                cv = std::move(res.conv_v_out);
+            }
+            mx::eval({out, st, cq, ck, cv});
+            mx::synchronize();
+            return std::pair<Array, Array>{std::move(out), std::move(st)};
+        };
+        auto [fo0, fs0] = run_full("0");
+        auto [fo1, fs1] = run_full("1");
+        require_exact_bf16(fo1, fo0, "bench_32L_full_out");
+        require_exact_f32(fs1, fs0, "bench_32L_full_state");
+
+        std::vector<double> tf0, tf1;
+        for (int r = 0; r < repeats; ++r) {
+            tf0.push_back(time_fn([&]() { return run_full("0"); }));
+            tf1.push_back(time_fn([&]() { return run_full("1"); }));
+            tf1.push_back(time_fn([&]() { return run_full("1"); }));
+            tf0.push_back(time_fn([&]() { return run_full("0"); }));
+        }
+        const double mf0 = median_ms(tf0);
+        const double mf1 = median_ms(tf1);
+        std::printf("BENCH [32L full_gdp  L=%d H=24]: split=0=%.2f ms, split=1=%.2f ms (%.2fx), 0-ULP=PASS\n",
+                    T, mf0, mf1, mf0 / mf1);
+
+        mx::synchronize();
+        mx::clear_cache();
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            run_prefill_split_bench();
+            return 0;
+        }
+    }
     test_gdp_parity_matrix();
     test_reverse_gate_counter_proof();
     test_chunk_vs_single_step_associativity();
     test_gdp_decode_batch_w2_to_w4_zero_ulp_and_standalone_state();
     test_gdp_decode_fused_t1_zero_ulp();
+    test_gdp_prefill_split_zero_ulp();
     std::puts("ALL native_nemochonk_gdp TESTS PASSED");
     return 0;
 }
