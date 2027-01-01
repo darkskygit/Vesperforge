@@ -990,8 +990,7 @@ inline void prewarm_batch_shapes(Weights& w) {
 
     // Deduplicate (K, N, bits, group) linear shapes across layers 0, 3, 45, and lm_head.
     // Prewarm rows = 2, 3, 4 for every shape, plus rows = 6 and 8 when row_exact_qmv builds
-    // distinct pipelines at those widths (N >= 512, N % 8 == 0, excluding 4-bit N >= 1536
-    // where 3-row and 4-row blocked tiles already cover rows = 6 and 8).
+    // distinct pipelines at those widths (N >= 512, N % 8 == 0).
     struct LinearShape {
         std::string name;
         int k;
@@ -1043,7 +1042,7 @@ inline void prewarm_batch_shapes(Weights& w) {
         std::vector<Array> out;
         for (int r : {2, 3, 4, 6, 8}) {
             for (const auto& s : shapes) {
-                if (r >= 6 && !(s.n >= 512 && s.n % 8 == 0 && !(s.bits == 4 && s.n >= 1536))) {
+                if (r >= 6 && !(s.n >= 512 && s.n % 8 == 0)) {
                     continue;
                 }
                 const auto x = glm_proj::random_rows({r, s.k}, 0x6d747041u + r);
@@ -1435,6 +1434,11 @@ std::vector<Step> verify_mtp2_batch(
             ++st.stats.verify_steps;
             st.stats.accepted += lane_accepted[n];
             st.stats.committed += lane_committed[n];
+            ++st.stats.verify_steps_by_rows[2];
+            if (lane_accepted[n]) {
+                ++st.stats.accepted_by_depth[0];
+            }
+            st.ema_accept = 0.8f * st.ema_accept + 0.2f * (lane_accepted[n] ? 1.0f : 0.0f);
             steps.push_back(
                 {{next_tok[n], lane_committed[n] == 2u ? lane_current[n] : 0u},
                  lane_committed[n], proposals[n]});

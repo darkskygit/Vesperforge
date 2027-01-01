@@ -12866,6 +12866,38 @@ extern "C" void vf_text_mtp_stats(const void* handle, uint64_t* out) noexcept {
     out[6] = session.mtp->valid;
 }
 
+// GLM NextN detail telemetry: counts[0..5] = verify_steps_by_rows,
+// counts[6..9] = accepted_by_depth, counts[10] = configured_k (0 when absent).
+extern "C" void vf_text_glm_mtp_detail_stats(const void* handle, uint64_t* counts,
+                                             float* ema_accept) noexcept {
+    if (counts) {
+        std::fill_n(counts, 11, 0);
+    }
+    if (ema_accept) {
+        *ema_accept = 0.0f;
+    }
+    if (!handle) {
+        return;
+    }
+    const auto& session = *static_cast<const vf::Session*>(handle);
+    if (!session.glm_mtp_state) {
+        return;
+    }
+    const auto& head = *session.glm_mtp_state;
+    if (counts) {
+        for (size_t i = 0; i < head.stats.verify_steps_by_rows.size(); ++i) {
+            counts[i] = head.stats.verify_steps_by_rows[i];
+        }
+        for (size_t i = 0; i < head.stats.accepted_by_depth.size(); ++i) {
+            counts[6 + i] = head.stats.accepted_by_depth[i];
+        }
+        counts[10] = static_cast<uint64_t>(vf::glm_mtp::configured_k(head));
+    }
+    if (ema_accept) {
+        *ema_accept = head.ema_accept;
+    }
+}
+
 // Whether the next decode step of this session can draft: an MTP timeline that follows
 // the trunk and holds its newest row. Rollback or failed readout ends it.
 extern "C" bool vf_text_mtp_ready(const void* handle) noexcept {

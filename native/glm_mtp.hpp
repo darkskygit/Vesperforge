@@ -34,6 +34,8 @@ struct Stats {
     uint64_t committed = 0;
     uint64_t folded_rows = 0;
     uint64_t draft_rows = 0;
+    std::array<uint64_t, max_verify_rows + 1> verify_steps_by_rows{};
+    std::array<uint64_t, max_draft_k> accepted_by_depth{};
 };
 
 struct State {
@@ -44,7 +46,7 @@ struct State {
     std::optional<uint32_t> drafted_input;
     std::array<uint32_t, max_draft_k> pending_drafts{};
     int pending_draft_count = 0;
-    float ema_accept = 0.75f;
+    float ema_accept = 0.50f;
     Stats stats;
     bool valid = true;
 };
@@ -65,7 +67,7 @@ inline void invalidate(State& state) {
 inline int configured_k(const State& state) {
     const auto* value = std::getenv("VESPERFORGE_GLM_MTP_K");
     if (!value || value[0] == '\0') {
-        return 3;
+        return 1;
     }
     const std::string_view setting(value);
     if (setting == "1") return 1;
@@ -73,12 +75,11 @@ inline int configured_k(const State& state) {
     if (setting == "3") return 3;
     if (setting == "4") return 4;
     if (setting == "auto") {
-        if (state.ema_accept >= 0.72f) return 4;
         if (state.ema_accept >= 0.50f) return 3;
         if (state.ema_accept >= 0.25f) return 2;
         return 1;
     }
-    return 3;
+    return 1;
 }
 
 inline uint32_t verify_row_count(const State& state, uint32_t draft1, uint32_t max_rows,
@@ -102,7 +103,7 @@ struct Mark {
     transaction::GlmMark cache;
     std::optional<Array> pending;
     std::optional<uint32_t> drafted_input;
-    float ema_accept = 0.75f;
+    float ema_accept = 0.50f;
     Stats stats;
     bool valid;
 };
@@ -2193,6 +2194,12 @@ Step verify_mtp_k(Weights& w, glm53::Parameters& trunk, Parameters& params,
         ++state.stats.verify_steps;
         state.stats.accepted += static_cast<uint64_t>(accepted);
         state.stats.committed += static_cast<uint64_t>(committed);
+        if (rows_count >= 0 && rows_count <= max_verify_rows) {
+            ++state.stats.verify_steps_by_rows[static_cast<size_t>(rows_count)];
+        }
+        for (int j = 0; j < accepted && j < max_draft_k; ++j) {
+            ++state.stats.accepted_by_depth[static_cast<size_t>(j)];
+        }
         if (!logits.empty() && host_scores) {
             std::copy_n(host_scores->data<float>(), logits.size(), logits.data());
         }

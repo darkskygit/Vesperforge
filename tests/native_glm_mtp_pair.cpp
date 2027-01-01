@@ -914,19 +914,63 @@ void test_control_flow_and_exceptions(SyntheticModel& model) {
         std::printf("PASS test_control_flow tampered draft1 degraded to M=2\n");
     }
 
-    // 4e. VESPERFORGE_GLM_MTP_K=auto selects K from ema_accept.
+    // 4e. Default K=1, invalid fallback K=1, explicit K=4, and auto cap at K=3.
     {
+        {
+            EnvGuard env_unset("VESPERFORGE_GLM_MTP_K", nullptr);
+            glm_mtp::State st(64);
+            require(st.ema_accept == 0.50f, "initial ema_accept must be 0.50");
+            require(glm_mtp::configured_k(st) == 1, "unset VESPERFORGE_GLM_MTP_K must default to 1");
+        }
+        {
+            EnvGuard env_bad("VESPERFORGE_GLM_MTP_K", "bogus");
+            glm_mtp::State st(64);
+            require(glm_mtp::configured_k(st) == 1, "invalid VESPERFORGE_GLM_MTP_K must fall back to 1");
+        }
+        {
+            EnvGuard env_four("VESPERFORGE_GLM_MTP_K", "4");
+            glm_mtp::State st(64);
+            require(glm_mtp::configured_k(st) == 4, "explicit VESPERFORGE_GLM_MTP_K=4 must remain selectable");
+        }
         EnvGuard env_k("VESPERFORGE_GLM_MTP_K", "auto");
         glm_mtp::State st(64);
         st.ema_accept = 0.85f;
-        require(glm_mtp::configured_k(st) == 4, "auto K at ema=0.85");
+        require(glm_mtp::configured_k(st) == 3, "auto K at ema=0.85 must cap at 3");
         st.ema_accept = 0.60f;
         require(glm_mtp::configured_k(st) == 3, "auto K at ema=0.60");
+        st.ema_accept = 0.50f;
+        require(glm_mtp::configured_k(st) == 3, "auto K at ema=0.50");
         st.ema_accept = 0.35f;
         require(glm_mtp::configured_k(st) == 2, "auto K at ema=0.35");
         st.ema_accept = 0.10f;
         require(glm_mtp::configured_k(st) == 1, "auto K at ema=0.10");
-        std::printf("PASS test_control_flow VESPERFORGE_GLM_MTP_K=auto\n");
+        std::printf("PASS test_control_flow VESPERFORGE_GLM_MTP_K default=1 and auto cap=3\n");
+    }
+
+    // 4e2. Per-row verify histogram and per-depth acceptance counters match verify_mtp_k.
+    {
+        EnvGuard env_k("VESPERFORGE_GLM_MTP_K", "3");
+        Frontier cand(past, context, 9300, tok0);
+        cand.head.pending_draft_count = 3;
+        cand.head.pending_drafts[0] = gt[1];
+        cand.head.pending_drafts[1] = gt[2];
+        cand.head.pending_drafts[2] = (gt[3] + 5u) % glm::vocabulary;
+        glm_schedule::Decode sched(schedule_flags, 8);
+        const auto step = glm_mtp::verify_mtp_k(
+            model.weights, model.trunk, model.nextn, cand.trunk, cand.head,
+            tok0, gt[1], past, context, 4u, {}, sched, embed_fn);
+        require(step.count == 3u, "expected 2 accepted drafts and 3 committed tokens");
+        require(cand.head.stats.verify_steps_by_rows[4] == 1u &&
+                    cand.head.stats.verify_steps_by_rows[2] == 0u &&
+                    cand.head.stats.verify_steps_by_rows[3] == 0u &&
+                    cand.head.stats.verify_steps_by_rows[5] == 0u,
+                "verify_steps_by_rows must record M=4");
+        require(cand.head.stats.accepted_by_depth[0] == 1u &&
+                    cand.head.stats.accepted_by_depth[1] == 1u &&
+                    cand.head.stats.accepted_by_depth[2] == 0u &&
+                    cand.head.stats.accepted_by_depth[3] == 0u,
+                "accepted_by_depth must record depths 1 and 2");
+        std::printf("PASS test_control_flow verify_steps_by_rows and accepted_by_depth\n");
     }
 
     // 4f. NaN logits injection rolls back the entire transaction to before.
@@ -956,6 +1000,9 @@ void test_control_flow_and_exceptions(SyntheticModel& model) {
         model.weights.tensors.insert_or_assign(norm_key, saved_norm);
         require(threw, "NaN injection must throw NonFiniteLogits");
         require(cand.head.pending_draft_count == 0, "rollback restore must clear pending_draft_count");
+        require(cand.head.stats.verify_steps_by_rows[4] == 0u &&
+                    cand.head.stats.accepted_by_depth[0] == 0u,
+                "NaN rollback must keep detail telemetry unchanged");
         compare_caches(cand.trunk, ref.trunk, "NaN rollback trunk");
         compare_head_state(cand.head, ref.head, "NaN rollback head");
 

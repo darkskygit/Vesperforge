@@ -413,7 +413,10 @@ void compare_lane_state(std::span<const glm::Cache> a_trunk, const glm_mtp::Stat
           a_state.stats.accepted == b_state.stats.accepted &&
           a_state.stats.committed == b_state.stats.committed &&
           a_state.stats.folded_rows == b_state.stats.folded_rows &&
-          a_state.stats.draft_rows == b_state.stats.draft_rows,
+          a_state.stats.draft_rows == b_state.stats.draft_rows &&
+          a_state.stats.verify_steps_by_rows == b_state.stats.verify_steps_by_rows &&
+          a_state.stats.accepted_by_depth == b_state.stats.accepted_by_depth &&
+          a_state.ema_accept == b_state.ema_accept,
           tag + " stats mismatch");
 }
 

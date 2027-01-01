@@ -1325,6 +1325,11 @@ struct Stats {
     mtp_committed: u64,
     mtp_folded_rows: u64,
     mtp_draft_rows: u64,
+    glm_mtp_configured_k: u64,
+    glm_mtp_ema_sum: f64,
+    glm_mtp_ema_lanes: u64,
+    glm_mtp_verify_steps_by_rows: [u64; 6],
+    glm_mtp_accepted_by_depth: [u64; 4],
     deepseek_copy_steps: u64,
     deepseek_copy_draft_steps: u64,
     deepseek_copy_draft_tokens: u64,
@@ -1370,6 +1375,66 @@ impl Stats {
             self.timed_ticks[width] += 1;
             self.timed_decode_seconds_by_width[width] += elapsed;
         }
+    }
+
+    /// Record speculative MTP counters from one finished lane outside warm-up.
+    fn record_mtp(&mut self, mtp: vesperforge::text::MtpStats, glm: Option<vesperforge::text::GlmMtpStats>) {
+        self.mtp_drafts += mtp.drafts;
+        self.mtp_verify_steps += mtp.verify_steps;
+        self.mtp_accepted += mtp.accepted;
+        self.mtp_committed += mtp.committed;
+        self.mtp_folded_rows += mtp.folded_rows;
+        self.mtp_draft_rows += mtp.draft_rows;
+        if let Some(detail) = glm {
+            self.glm_mtp_configured_k = detail.configured_k;
+            if mtp.verify_steps > 0 {
+                self.glm_mtp_ema_sum += f64::from(detail.ema_accept);
+                self.glm_mtp_ema_lanes += 1;
+            }
+            for (dst, src) in self.glm_mtp_verify_steps_by_rows.iter_mut().zip(detail.verify_steps_by_rows) {
+                *dst += src;
+            }
+            for (dst, src) in self.glm_mtp_accepted_by_depth.iter_mut().zip(detail.accepted_by_depth) {
+                *dst += src;
+            }
+        }
+    }
+
+    fn mtp_summary(&self) -> Value {
+        json!({
+            "enabled": true,
+            "drafts": self.mtp_drafts,
+            "verify_steps": self.mtp_verify_steps,
+            "accepted": self.mtp_accepted,
+            "committed": self.mtp_committed,
+            "folded_rows": self.mtp_folded_rows,
+            "draft_rows": self.mtp_draft_rows,
+            "acceptance": (self.mtp_verify_steps > 0)
+                .then(|| self.mtp_accepted as f64 / self.mtp_verify_steps as f64),
+            "tokens_per_step": (self.mtp_verify_steps > 0)
+                .then(|| self.mtp_committed as f64 / self.mtp_verify_steps as f64),
+            "per_draft_acceptance": (self.mtp_draft_rows > 0)
+                .then(|| self.mtp_accepted as f64 / self.mtp_draft_rows as f64),
+        })
+    }
+
+    fn glm_mtp_summary(&self) -> Value {
+        let configured_k = if self.glm_mtp_configured_k > 0 {
+            self.glm_mtp_configured_k
+        } else {
+            1
+        };
+        json!({
+            "configured_k": configured_k,
+            "ema_accept": (self.glm_mtp_ema_lanes > 0)
+                .then(|| self.glm_mtp_ema_sum / self.glm_mtp_ema_lanes as f64),
+            "tokens_per_step": (self.mtp_verify_steps > 0)
+                .then(|| self.mtp_committed as f64 / self.mtp_verify_steps as f64),
+            "per_draft_acceptance": (self.mtp_draft_rows > 0)
+                .then(|| self.mtp_accepted as f64 / self.mtp_draft_rows as f64),
+            "verify_steps_by_rows": self.glm_mtp_verify_steps_by_rows,
+            "accepted_by_depth": self.glm_mtp_accepted_by_depth,
+        })
     }
 
     /// Count one committed token of a lane.
@@ -1617,16 +1682,10 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             token_window,
             mut core,
         } = lane;
-        if session.model().mtp_loaded() {
-            let mtp = session.mtp_stats();
-            self.stats.mtp_drafts += mtp.drafts;
-            self.stats.mtp_verify_steps += mtp.verify_steps;
-            self.stats.mtp_accepted += mtp.accepted;
-            self.stats.mtp_committed += mtp.committed;
-            self.stats.mtp_folded_rows += mtp.folded_rows;
-            self.stats.mtp_draft_rows += mtp.draft_rows;
-        }
         if !warmup {
+            if session.model().mtp_loaded() {
+                self.stats.record_mtp(session.mtp_stats(), session.glm_mtp_stats());
+            }
             let dsv_copy = session.deepseek_copy_stats();
             self.stats.deepseek_copy_steps += dsv_copy.steps;
             self.stats.deepseek_copy_draft_steps += dsv_copy.draft_steps;
@@ -4486,17 +4545,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     summary["qsa_decode_topk_rows"] = json!(flash_mtp[7]);
     summary["qsa_index_f32_mirror"] = json!({"builds": flash_mtp[8], "rows_converted": flash_mtp[9]});
     if model.mtp_loaded() {
-        summary["mtp"] = json!({
-            "enabled": true,
-            "drafts": stats.mtp_drafts,
-            "verify_steps": stats.mtp_verify_steps,
-            "accepted": stats.mtp_accepted,
-            "committed": stats.mtp_committed,
-            "folded_rows": stats.mtp_folded_rows,
-            "draft_rows": stats.mtp_draft_rows,
-            "acceptance": (stats.mtp_verify_steps > 0)
-                .then(|| stats.mtp_accepted as f64 / stats.mtp_verify_steps as f64),
-        });
+        summary["mtp"] = stats.mtp_summary();
     }
     if model.kind() == precision::ModelKind::DeepSeek41 {
         let calls = vesperforge::text::dsv41_nax_sparse_prefill_calls();
@@ -4682,6 +4731,9 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
             "mla_lanes_by_width":&routes[55..60],
             "routed_singleton_layers_by_width":&routes[60..65],
         });
+        if model.mtp_loaded() {
+            summary["glm_mtp"] = stats.glm_mtp_summary();
+        }
     }
     if let Some(memory) = glm_post_load_memory {
         summary["glm_post_load_memory"] = json!(memory);
@@ -6409,4 +6461,76 @@ fn batch_snapshot_restart_is_bounded_to_one_attempt() {
     assert!(snapshot.snapshot_restarted);
     let second = snapshot.begin_restart().unwrap_err();
     assert!(second.contains("repeated snapshot fault"));
+}
+
+#[test]
+fn mtp_and_glm_mtp_summaries_compute_ratios_and_histograms() {
+    let mut stats = Stats::with_streams(2);
+    let lane_a = vesperforge::text::MtpStats {
+        drafts: 10,
+        verify_steps: 10,
+        accepted: 7,
+        committed: 17,
+        folded_rows: 7,
+        draft_rows: 10,
+        valid: true,
+        norm_repairs: 0,
+    };
+    let glm_a = vesperforge::text::GlmMtpStats {
+        configured_k: 1,
+        ema_accept: 0.60,
+        verify_steps_by_rows: [0, 0, 10, 0, 0, 0],
+        accepted_by_depth: [7, 0, 0, 0],
+    };
+    let lane_b = vesperforge::text::MtpStats {
+        drafts: 10,
+        verify_steps: 10,
+        accepted: 13,
+        committed: 23,
+        folded_rows: 13,
+        draft_rows: 20,
+        valid: true,
+        norm_repairs: 0,
+    };
+    let glm_b = vesperforge::text::GlmMtpStats {
+        configured_k: 2,
+        ema_accept: 0.80,
+        verify_steps_by_rows: [0, 0, 2, 8, 0, 0],
+        accepted_by_depth: [9, 4, 0, 0],
+    };
+    let lane_zero = vesperforge::text::MtpStats {
+        drafts: 0,
+        verify_steps: 0,
+        accepted: 0,
+        committed: 0,
+        folded_rows: 0,
+        draft_rows: 0,
+        valid: true,
+        norm_repairs: 0,
+    };
+    let glm_zero = vesperforge::text::GlmMtpStats {
+        configured_k: 2,
+        ema_accept: 0.50,
+        verify_steps_by_rows: [0; 6],
+        accepted_by_depth: [0; 4],
+    };
+    stats.record_mtp(lane_a, Some(glm_a));
+    stats.record_mtp(lane_b, Some(glm_b));
+    stats.record_mtp(lane_zero, Some(glm_zero));
+
+    let mtp = stats.mtp_summary();
+    assert_eq!(mtp["verify_steps"], json!(20));
+    assert_eq!(mtp["accepted"], json!(20));
+    assert_eq!(mtp["committed"], json!(40));
+    assert_eq!(mtp["draft_rows"], json!(30));
+    assert!((mtp["tokens_per_step"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+    assert!((mtp["per_draft_acceptance"].as_f64().unwrap() - (20.0 / 30.0)).abs() < 1e-9);
+
+    let glm_mtp = stats.glm_mtp_summary();
+    assert_eq!(glm_mtp["configured_k"], json!(2));
+    assert!((glm_mtp["ema_accept"].as_f64().unwrap() - 0.70).abs() < 1e-6);
+    assert!((glm_mtp["tokens_per_step"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+    assert!((glm_mtp["per_draft_acceptance"].as_f64().unwrap() - (20.0 / 30.0)).abs() < 1e-9);
+    assert_eq!(glm_mtp["verify_steps_by_rows"], json!([0, 0, 12, 8, 0, 0]));
+    assert_eq!(glm_mtp["accepted_by_depth"], json!([16, 4, 0, 0]));
 }
