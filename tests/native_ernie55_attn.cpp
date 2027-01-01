@@ -7974,6 +7974,383 @@ int bench_splitk_pipe_gate(const char* cell_filter = nullptr) {
     return 0;
 }
 
+void test_indexer_exact_nax_0ulp_and_adversarial() {
+    std::cout << "[test] ERNIE 5.5 zero-ULP NAX sparse indexer parity and adversarial cases\n";
+    std::mt19937 rng(8472027);
+
+    auto count_diffs = [](const Array& a, const Array& b) -> uint64_t {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype()) return UINT64_MAX;
+        const int32_t* pa = ac.data<int32_t>();
+        const int32_t* pb = bc.data<int32_t>();
+        uint64_t diffs = 0;
+        const size_t n = ac.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (pa[i] != pb[i]) ++diffs;
+        }
+        return diffs;
+    };
+
+    auto run_and_check = [&](const std::string& label,
+                             const Ernie55AttnConfig& cfg,
+                             const Array& iq,
+                             const Array& u,
+                             const PagedBf16Pool& pool,
+                             const std::vector<int>& q_pos,
+                             bool exact_lanes,
+                             bool expect_dispatch) {
+        const uint64_t before_off = indexer_detail::indexer_exact_nax_dispatches;
+        Array ref_out = [&] {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_INDEXER_NAX", "0");
+            Array out = select_mla_dsa_indices(cfg, iq, u, pool, q_pos, exact_lanes);
+            mx::eval(out);
+            mx::synchronize();
+            return out;
+        }();
+        check(indexer_detail::indexer_exact_nax_dispatches == before_off,
+              label + " must not dispatch exact NAX when VESPERFORGE_ERNIE55_INDEXER_NAX=0");
+
+        const uint64_t before_on = indexer_detail::indexer_exact_nax_dispatches;
+        Array got_out = [&] {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_INDEXER_NAX", "1");
+            Array out = select_mla_dsa_indices(cfg, iq, u, pool, q_pos, exact_lanes);
+            mx::eval(out);
+            mx::synchronize();
+            return out;
+        }();
+        if (expect_dispatch && mx::metal::is_nax_available()) {
+            check(indexer_detail::indexer_exact_nax_dispatches > before_on,
+                  label + " must dispatch exact NAX kernel by default");
+        }
+        const uint64_t diffs = count_diffs(got_out, ref_out);
+        check(diffs == 0u, label + " exact NAX must match SIMD reference with 0 differences");
+    };
+
+    // 1. Multi-shape parity: rows = 1, 8, 16, 17, 64, 128 across single-chunk,
+    //    multi-chunk (>16 pages), non-aligned tail pages, and causal boundaries.
+    struct ShapeCase {
+        const char* name;
+        int rows;
+        int h_idx;
+        int page_rows;
+        int start_pos;
+        int topk;
+        int win;
+    };
+    const std::vector<ShapeCase> shape_cases{
+        {"rows1_1page_short", 1, 64, 256, 300, 2048, 128},
+        {"rows1_multi_tail", 1, 64, 256, 4371, 2048, 128},
+        {"rows8_nonaligned", 8, 64, 256, 2613, 2048, 128},
+        {"rows16_exact_boundary", 16, 64, 256, 2170, 2048, 128},
+        {"rows17_straddle_topk", 17, 64, 256, 2168, 2048, 128},
+        {"rows64_h64_17pages", 64, 64, 256, 4219, 2048, 128},
+        {"rows128_h16_nonaligned", 128, 16, 192, 3107, 2048, 128},
+        {"rows17_topk64_small", 17, 64, 64, 1111, 64, 32},
+    };
+    for (const ShapeCase& sc : shape_cases) {
+        Ernie55AttnConfig cfg;
+        cfg.mla_sliding_window = sc.win;
+        cfg.index_n_heads = sc.h_idx;
+        cfg.index_head_dim = 128;
+        cfg.index_topk = sc.topk;
+        cfg.mla_page_rows = sc.page_rows;
+
+        const int total_k = sc.start_pos + sc.rows;
+        PagedBf16Pool pool(128, sc.page_rows,
+                           ((total_k + sc.page_rows - 1) / sc.page_rows) * sc.page_rows);
+        for (int off = 0; off < total_k; off += sc.page_rows) {
+            const int take = std::min(sc.page_rows, total_k - off);
+            Array pg = rand_bf16({take, 128}, rng, 0.35f);
+            mx::eval(pg);
+            pool.append(pg);
+        }
+        std::vector<Array> roots;
+        pool.collect_roots(roots);
+        mx::eval(roots);
+
+        Array iq = rand_bf16({sc.rows, sc.h_idx, 128}, rng, 0.35f);
+        Array u = rand_f32({sc.rows, sc.h_idx}, rng, 0.35f);
+        mx::eval({iq, u});
+        std::vector<int> q_pos(static_cast<size_t>(sc.rows));
+        for (int i = 0; i < sc.rows; ++i) q_pos[static_cast<size_t>(i)] = sc.start_pos + i;
+
+        run_and_check(std::string(sc.name) + "_exact", cfg, iq, u, pool, q_pos, true, true);
+        run_and_check(std::string(sc.name) + "_auto", cfg, iq, u, pool, q_pos, false, true);
+    }
+
+    // 2. Adversarial cases across both single-chunk and 17-page multi-chunk pools.
+    for (const bool multi_chunk : {false, true}) {
+        const std::string tag = multi_chunk ? "multi17p_" : "single_";
+        Ernie55AttnConfig cfg;
+        cfg.mla_sliding_window = 64;
+        cfg.index_n_heads = 64;
+        cfg.index_head_dim = 128;
+        cfg.index_topk = 256;
+        cfg.mla_page_rows = multi_chunk ? 64 : 256;
+
+        constexpr int rows = 17;
+        const int start_pos = multi_chunk ? (16 * 64 + 37) : 600;
+        const int total_k = start_pos + rows;
+        std::vector<int> q_pos(static_cast<size_t>(rows));
+        for (int i = 0; i < rows; ++i) q_pos[static_cast<size_t>(i)] = start_pos + i;
+
+        auto make_pool = [&](const std::vector<float>& k_f32) {
+            PagedBf16Pool pool(128, cfg.mla_page_rows,
+                               ((total_k + cfg.mla_page_rows - 1) / cfg.mla_page_rows) * cfg.mla_page_rows);
+            Array k_all = mx::astype(Array(k_f32.data(), {total_k, 128}, mx::float32), mx::bfloat16);
+            mx::eval(k_all);
+            for (int off = 0; off < total_k; off += cfg.mla_page_rows) {
+                const int take = std::min(cfg.mla_page_rows, total_k - off);
+                Array pg = mx::contiguous(mx::slice(k_all, {off, 0}, {off + take, 128}));
+                mx::eval(pg);
+                pool.append(pg);
+            }
+            std::vector<Array> roots;
+            pool.collect_roots(roots);
+            mx::eval(roots);
+            return pool;
+        };
+
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<float> base_k(static_cast<size_t>(total_k) * 128u);
+        for (float& v : base_k) v = dist(rng);
+        PagedBf16Pool base_pool = make_pool(base_k);
+        Array base_iq = rand_bf16({rows, 64, 128}, rng, 0.4f);
+        Array base_u = rand_f32({rows, 64}, rng, 0.4f);
+        mx::eval({base_iq, base_u});
+
+        // 2a. Metal FTZ underflow weight u = 2^-70 (lossy_k == 0, lossy_q == 1).
+        {
+            std::vector<float> u_ftz(static_cast<size_t>(rows) * 64u, std::ldexp(1.0f, -70));
+            Array u_arr(u_ftz.data(), {rows, 64}, mx::float32);
+            mx::eval(u_arr);
+            run_and_check(tag + "ftz_u_2m70", cfg, base_iq, u_arr, base_pool, q_pos, true, true);
+        }
+
+        // 2b. Large scale |x| > 2^60 on q, u, and k.
+        {
+            std::vector<float> q_big(static_cast<size_t>(rows) * 64u * 128u, 0.25f);
+            q_big[0] = std::ldexp(1.0f, 62);
+            Array iq_big = mx::astype(Array(q_big.data(), {rows, 64, 128}, mx::float32), mx::bfloat16);
+            mx::eval(iq_big);
+            run_and_check(tag + "scale_q_2p62", cfg, iq_big, base_u, base_pool, q_pos, true, true);
+
+            std::vector<float> u_big(static_cast<size_t>(rows) * 64u, 0.25f);
+            u_big[5] = std::ldexp(1.0f, 62);
+            Array u_big_arr(u_big.data(), {rows, 64}, mx::float32);
+            mx::eval(u_big_arr);
+            run_and_check(tag + "scale_u_2p62", cfg, base_iq, u_big_arr, base_pool, q_pos, true, true);
+
+            std::vector<float> k_big = base_k;
+            k_big[128u * 17u + 3u] = std::ldexp(1.0f, 62);
+            PagedBf16Pool big_pool = make_pool(k_big);
+            run_and_check(tag + "scale_k_2p62", cfg, base_iq, base_u, big_pool, q_pos, true, true);
+        }
+
+        // 2c. Severe positive and negative cancellation around ReLU(0).
+        {
+            std::vector<float> q_can(static_cast<size_t>(rows) * 64u * 128u, 0.0f);
+            std::vector<float> k_can(static_cast<size_t>(total_k) * 128u, 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int h = 0; h < 64; ++h) {
+                    for (int d = 0; d < 128; ++d) {
+                        const float s = (d < 64) ? 16.0f : -16.0f;
+                        q_can[(static_cast<size_t>(r) * 64u + static_cast<size_t>(h)) * 128u +
+                              static_cast<size_t>(d)] = s;
+                    }
+                }
+            }
+            for (int p = 0; p < total_k; ++p) {
+                for (int d = 0; d < 128; ++d) {
+                    float v = 1.0f;
+                    if (d == 0) v = (p % 3 == 0) ? 1.0f : ((p % 3 == 1) ? 1.0078125f : 0.9921875f);
+                    k_can[static_cast<size_t>(p) * 128u + static_cast<size_t>(d)] = v;
+                }
+            }
+            Array iq_can = mx::astype(Array(q_can.data(), {rows, 64, 128}, mx::float32), mx::bfloat16);
+            mx::eval(iq_can);
+            PagedBf16Pool can_pool = make_pool(k_can);
+            run_and_check(tag + "relu_cancellation", cfg, iq_can, base_u, can_pool, q_pos, true, true);
+        }
+
+        // 2d. Exact tie-break with identical scores (forces band overflow fallback).
+        {
+            std::vector<float> k_tie(static_cast<size_t>(total_k) * 128u, 0.25f);
+            PagedBf16Pool tie_pool = make_pool(k_tie);
+            Array iq_tie = mx::full({rows, 64, 128}, 0.5f, mx::bfloat16);
+            Array u_tie = mx::full({rows, 64}, 1.0f, mx::float32);
+            mx::eval({iq_tie, u_tie});
+            run_and_check(tag + "all_ties", cfg, iq_tie, u_tie, tie_pool, q_pos, true, true);
+        }
+
+        // 2e. NaN and Inf poisoning in q, u, and k.
+        {
+            std::vector<float> q_nan(static_cast<size_t>(rows) * 64u * 128u, 0.25f);
+            q_nan[128u * 3u + 7u] = std::numeric_limits<float>::quiet_NaN();
+            q_nan[128u * 64u * 2u + 5u] = std::numeric_limits<float>::infinity();
+            Array iq_nan = mx::astype(Array(q_nan.data(), {rows, 64, 128}, mx::float32), mx::bfloat16);
+            mx::eval(iq_nan);
+            run_and_check(tag + "nan_inf_q", cfg, iq_nan, base_u, base_pool, q_pos, true, true);
+
+            std::vector<float> u_nan(static_cast<size_t>(rows) * 64u, 0.25f);
+            u_nan[64u * 1u + 9u] = std::numeric_limits<float>::quiet_NaN();
+            u_nan[64u * 4u + 2u] = -std::numeric_limits<float>::infinity();
+            Array u_nan_arr(u_nan.data(), {rows, 64}, mx::float32);
+            mx::eval(u_nan_arr);
+            run_and_check(tag + "nan_inf_u", cfg, base_iq, u_nan_arr, base_pool, q_pos, true, true);
+
+            std::vector<float> k_nan = base_k;
+            k_nan[128u * 11u + 4u] = std::numeric_limits<float>::quiet_NaN();
+            k_nan[128u * 29u + 8u] = std::numeric_limits<float>::infinity();
+            PagedBf16Pool nan_pool = make_pool(k_nan);
+            run_and_check(tag + "nan_inf_k", cfg, base_iq, base_u, nan_pool, q_pos, true, true);
+        }
+
+        // 2f. Non-contiguous lazy-sliced iq and u inputs.
+        {
+            Array iq_big = rand_bf16({rows * 2, 64, 128}, rng, 0.35f);
+            Array u_big = rand_f32({rows * 2, 64}, rng, 0.35f);
+            mx::eval({iq_big, u_big});
+            Array iq_strided = mx::slice(iq_big, {0, 0, 0}, {rows * 2, 64, 128}, {2, 1, 1});
+            Array u_strided = mx::slice(u_big, {0, 0}, {rows * 2, 64}, {2, 1});
+            run_and_check(tag + "noncontig_qu", cfg, iq_strided, u_strided, base_pool, q_pos, true, true);
+        }
+    }
+
+    std::cout << "[PASS] test_indexer_exact_nax_0ulp_and_adversarial\n";
+}
+
+int bench_indexer_nax_gate() {
+    if (!mx::metal::is_nax_available()) {
+        std::cerr << "FAIL: NAX GPU is required for indexer gate benchmark\n";
+        return 1;
+    }
+    constexpr double kMiB = 1024.0 * 1024.0;
+    constexpr int kRounds = 3;
+    std::mt19937 rng(20270101);
+
+    auto median_ms = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+
+    struct Cell {
+        const char* label;
+        int v_len;
+        int q_len;
+    };
+    const std::vector<Cell> cells{
+        {"64K_Q1024", 65536, 1024},
+        {"64K_Q2048", 65536, 2048},
+        {"200K_Q1024", 200000, 1024},
+        {"200K_Q2048", 200000, 2048},
+    };
+
+    std::cout << "cell,v_len,q_len,simd_ms,nax_ms,speedup,peak_simd_mib,peak_nax_mib,delta_peak_mib,diffs\n"
+              << std::flush;
+
+    for (const Cell& cell : cells) {
+        Ernie55AttnConfig cfg;
+        cfg.mla_sliding_window = 128;
+        cfg.index_n_heads = 64;
+        cfg.index_head_dim = 128;
+        cfg.index_topk = 2048;
+        cfg.mla_page_rows = 4096;
+
+        const int total_k = cell.v_len + cell.q_len;
+        PagedBf16Pool pool(128, cfg.mla_page_rows,
+                           ((total_k + cfg.mla_page_rows - 1) / cfg.mla_page_rows) * cfg.mla_page_rows);
+        for (int off = 0; off < total_k; off += cfg.mla_page_rows) {
+            const int take = std::min(cfg.mla_page_rows, total_k - off);
+            Array pg = rand_bf16({take, 128}, rng, 0.3f);
+            mx::eval(pg);
+            pool.append(pg);
+        }
+        std::vector<Array> roots;
+        pool.collect_roots(roots);
+        mx::eval(roots);
+
+        Array iq = rand_bf16({cell.q_len, 64, 128}, rng, 0.3f);
+        Array u = rand_f32({cell.q_len, 64}, rng, 0.3f);
+        mx::eval({iq, u});
+        std::vector<int> q_pos(static_cast<size_t>(cell.q_len));
+        for (int i = 0; i < cell.q_len; ++i) q_pos[static_cast<size_t>(i)] = cell.v_len + i;
+
+        auto run_arm = [&](bool nax_on, Array* capture_out) -> double {
+            ScopedEnv env("VESPERFORGE_ERNIE55_INDEXER_NAX", nax_on ? "1" : "0");
+            mx::synchronize();
+            const auto t0 = std::chrono::steady_clock::now();
+            Array out = select_mla_dsa_indices(cfg, iq, u, pool, q_pos, true);
+            mx::eval(out);
+            mx::synchronize();
+            const auto t1 = std::chrono::steady_clock::now();
+            if (capture_out != nullptr) *capture_out = std::move(out);
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+
+        // Warmup both arms.
+        (void)run_arm(false, nullptr);
+        (void)run_arm(true, nullptr);
+
+        Array out_simd(0.0f), out_nax(0.0f);
+        mx::synchronize();
+        mx::clear_cache();
+        const uint64_t base_simd = mx::get_active_memory();
+        mx::reset_peak_memory();
+        (void)run_arm(false, &out_simd);
+        const uint64_t peak_simd = mx::get_peak_memory();
+        const uint64_t delta_simd = (peak_simd > base_simd) ? (peak_simd - base_simd) : 0u;
+
+        mx::synchronize();
+        mx::clear_cache();
+        const uint64_t base_nax = mx::get_active_memory();
+        mx::reset_peak_memory();
+        (void)run_arm(true, &out_nax);
+        const uint64_t peak_nax = mx::get_peak_memory();
+        const uint64_t delta_nax = (peak_nax > base_nax) ? (peak_nax - base_nax) : 0u;
+
+        uint64_t diffs = 0;
+        {
+            Array ac = mx::contiguous(out_simd);
+            Array bc = mx::contiguous(out_nax);
+            mx::eval({ac, bc});
+            const int32_t* pa = ac.data<int32_t>();
+            const int32_t* pb = bc.data<int32_t>();
+            for (size_t i = 0; i < ac.size(); ++i) {
+                if (pa[i] != pb[i]) ++diffs;
+            }
+        }
+        out_simd = Array(0.0f);
+        out_nax = Array(0.0f);
+
+        std::vector<double> simd_ms, nax_ms;
+        simd_ms.reserve(kRounds * 2);
+        nax_ms.reserve(kRounds * 2);
+        for (int r = 0; r < kRounds; ++r) {
+            simd_ms.push_back(run_arm(false, nullptr));
+            nax_ms.push_back(run_arm(true, nullptr));
+            nax_ms.push_back(run_arm(true, nullptr));
+            simd_ms.push_back(run_arm(false, nullptr));
+        }
+
+        const double med_simd = median_ms(simd_ms);
+        const double med_nax = median_ms(nax_ms);
+        const double speedup = med_simd / med_nax;
+        const double peak_simd_mib = static_cast<double>(delta_simd) / kMiB;
+        const double peak_nax_mib = static_cast<double>(delta_nax) / kMiB;
+        std::cout << std::fixed << std::setprecision(3)
+                  << cell.label << "," << cell.v_len << "," << cell.q_len << ","
+                  << med_simd << "," << med_nax << "," << speedup << ","
+                  << peak_simd_mib << "," << peak_nax_mib << "," << (peak_nax_mib - peak_simd_mib) << ","
+                  << diffs << "\n"
+                  << std::flush;
+        if (diffs != 0u) return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (mx::default_device() != mx::Device::gpu) {
         std::cerr << "FAIL: Metal GPU device is required\n";
@@ -7984,6 +8361,9 @@ int main(int argc, char** argv) {
         if (std::string_view(argv[i]) == "--bench-splitk-pipe-gate") {
             const char* filter = (i + 1 < argc) ? argv[i + 1] : nullptr;
             return bench_splitk_pipe_gate(filter);
+        }
+        if (std::string_view(argv[i]) == "--bench-indexer-nax-gate") {
+            return bench_indexer_nax_gate();
         }
     }
 
@@ -8017,6 +8397,7 @@ int main(int argc, char** argv) {
     test_mla_absorb_rows_0ulp_and_guards();
     test_vha_and_mla_absorb_lanes_0ulp_and_guards();
     test_vha_head_major_and_mla_prefill_uv_lanes();
+    test_indexer_exact_nax_0ulp_and_adversarial();
 
     mx::synchronize();
 

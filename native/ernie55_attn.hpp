@@ -5524,8 +5524,63 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
             continue;
         }
 
-        std::vector<Array> key_chunks;
+        const bool use_exact_nax =
+            ernie55_indexer_nax_enabled() && on_gpu && mx::metal::is_nax_available() &&
+            iq_sub.dtype() == mx::bfloat16 && u_sub.dtype() == mx::float32 &&
+            cfg.index_head_dim == 128 && cfg.index_n_heads > 0 &&
+            (cfg.index_n_heads % 8) == 0 && cfg.index_n_heads <= 64 &&
+            topk > 0 && topk <= 2048;
+
         const size_t total_pages = index_k_pool.page_count();
+        if (use_exact_nax) {
+            Array iq_c = is_known_row_contiguous(iq_sub) ? iq_sub : mx::contiguous(iq_sub);
+            Array u_c = is_known_row_contiguous(u_sub) ? u_sub : mx::contiguous(u_sub);
+            Array iq_hm = mx::contiguous(mx::transpose(iq_c, {1, 0, 2}));
+            Array u_hm = mx::contiguous(mx::transpose(u_c, {1, 0}));
+            std::vector<std::vector<Array>> chunk_pages_list;
+            std::vector<int> chunk_rows_list;
+            std::vector<int> chunk_bases_list;
+            std::vector<Array> score_u16_chunks;
+            std::optional<Array> global_hist;
+            std::optional<Array> k_stats;
+            for (size_t p0 = 0; p0 < total_pages; p0 += indexer_detail::kIndexerMaxPages) {
+                int batch_rows = 0;
+                std::vector<Array> batch_pages;
+                const size_t p_end = std::min(total_pages, p0 + indexer_detail::kIndexerMaxPages);
+                for (size_t p = p0; p < p_end; ++p) {
+                    const int valid = index_k_pool.page_valid_rows(p, tile_max_old);
+                    if (valid <= 0) break;
+                    batch_rows += valid;
+                    batch_pages.push_back(index_k_pool.page_ptr(p)->rows);
+                }
+                if (batch_rows <= 0) break;
+                const int batch_base = static_cast<int>(p0) * page_rows;
+                auto [sc_u16, gh, ks] = indexer_detail::score_pages_exact_nax_key16_hist(
+                    iq_hm, u_hm, batch_pages, old_arr,
+                    page_rows, batch_rows, batch_base);
+                score_u16_chunks.push_back(std::move(sc_u16));
+                if (!global_hist) {
+                    global_hist = std::move(gh);
+                    k_stats = std::move(ks);
+                } else {
+                    global_hist = mx::add(*global_hist, gh);
+                    Array k_max = mx::maximum(mx::slice(*k_stats, {0}, {1}), mx::slice(ks, {0}, {1}));
+                    Array k_lossy = mx::bitwise_or(mx::slice(*k_stats, {1}, {2}), mx::slice(ks, {1}, {2}));
+                    k_stats = mx::concatenate({k_max, k_lossy}, 0);
+                }
+                chunk_pages_list.push_back(std::move(batch_pages));
+                chunk_rows_list.push_back(batch_rows);
+                chunk_bases_list.push_back(batch_base);
+            }
+            tile_outs.push_back(indexer_detail::select_exact_nax_chunks(
+                iq_c, u_c, chunk_pages_list, chunk_rows_list, chunk_bases_list,
+                score_u16_chunks, *global_hist, *k_stats, old_arr, pos_arr,
+                page_rows, chunk_stride, topk, topk_w, near_w));
+            schedule_tile(tile_outs.back());
+            continue;
+        }
+
+        std::vector<Array> key_chunks;
         for (size_t p0 = 0; p0 < total_pages; p0 += indexer_detail::kIndexerMaxPages) {
             int batch_rows = 0;
             std::vector<Array> batch_pages;
@@ -5540,7 +5595,7 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
             const int batch_base = static_cast<int>(p0) * page_rows;
             key_chunks.push_back(indexer_detail::score_pages_nax_or_simd(
                 iq_sub, u_sub, batch_pages, old_arr,
-                page_rows, batch_rows, batch_base, !exact_lanes));
+                page_rows, batch_rows, batch_base, !exact_lanes && ernie55_indexer_nax_enabled()));
         }
 
         tile_outs.push_back(indexer_detail::radix_select_chunks(
