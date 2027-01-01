@@ -68,14 +68,23 @@
             }
           },
           "1536×1536": {
-            "status": "ok",
-            "engineVersion": "0.0.24",
             "metrics": {
-              "seconds": 656.6,
-              "memory": 23.3
+              "seconds": 532.921875916,
+              "memory": 23.390259839594364
             },
+            "status": "ok",
+            "engineVersion": "0.0.82",
+            "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.82",
+              "tarballSha256": "780d13239f2805144d557f6c6fe7f66db4feb227ad7eae2159dcf4f17a5afe4f",
+              "binarySha256": "92625afdaba71a63717de9f100999798a17a74e3d7e09b8564bf06ea01011ddd",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 533.1899957500864,
+              "measuredAt": "2027-01-01T02:01:11.249969Z",
+              "cellDigest": "5bbd0234d30b1931dc3d0c8328543847ff6d4f872ce8b0c6735a23ae3e46be8c"
             }
           }
         }
