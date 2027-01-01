@@ -9,33 +9,42 @@
         "1": {
           "512×512": {
             "metrics": {
-              "seconds": 41.499762333,
-              "memory": 15.869091145694256
+              "seconds": 53.539307166,
+              "memory": 15.85621266067028
             },
             "status": "ok",
-            "engineVersion": "0.0.81",
+            "engineVersion": "0.0.82",
             "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.81",
-              "tarballSha256": "e5d3ad07f10c7096316391bdfb7c4b5f465b7ab2a8e372816d20db20f1446f72",
-              "binarySha256": "1504ad161fd6515a86d4afd8d120dcccd1b155dc099b1214bcd00808807f666a",
+              "releaseTag": "v0.0.82",
+              "tarballSha256": "780d13239f2805144d557f6c6fe7f66db4feb227ad7eae2159dcf4f17a5afe4f",
+              "binarySha256": "92625afdaba71a63717de9f100999798a17a74e3d7e09b8564bf06ea01011ddd",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 41.775828875019215,
-              "measuredAt": "2026-12-30T16:11:44.504555Z",
-              "cellDigest": "3877ea8d8262297b7fae0c634993fd472362a0442dfe84bdd386b5f063cad4de"
+              "wallSeconds": 54.13371100020595,
+              "measuredAt": "2026-12-31T19:23:53.164600Z",
+              "cellDigest": "9f8d5789c9f28e1d0196194e2f22a0c5d06bfe70e78fbbd4b89196cc83060158"
             }
           },
           "768×768": {
-            "status": "ok",
-            "engineVersion": "0.0.24",
             "metrics": {
-              "seconds": 120.3,
-              "memory": 15.8
+              "seconds": 117.027219209,
+              "memory": 15.857570692896843
             },
+            "status": "ok",
+            "engineVersion": "0.0.82",
+            "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.82",
+              "tarballSha256": "780d13239f2805144d557f6c6fe7f66db4feb227ad7eae2159dcf4f17a5afe4f",
+              "binarySha256": "92625afdaba71a63717de9f100999798a17a74e3d7e09b8564bf06ea01011ddd",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 117.60587387508713,
+              "measuredAt": "2026-12-31T19:25:56.117457Z",
+              "cellDigest": "051e88412800badcddbdabca8a9ff1ef7b0aabddd52069c1657ae9c22802f6d3"
             }
           },
           "1024×1024": {

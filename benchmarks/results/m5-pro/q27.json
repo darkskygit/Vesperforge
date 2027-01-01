@@ -8,19 +8,34 @@
       "streams": {
         "1": {
           "8K": {
-            "status": "ok",
-            "engineVersion": "0.0.19",
             "metrics": {
-              "prefill": 453.3,
-              "decode": 17.3,
-              "memory": 17.1,
-              "tg_active": 17.3,
-              "e2e": 29.2,
-              "ttft_min": 21.9,
-              "ttft_max": 21.9
+              "prefill": 540.6804777157283,
+              "decode": 26.843558905393852,
+              "memory": 18.894299536943436,
+              "tg_active": 26.84538389267405,
+              "e2e": 18.922492416999997,
+              "ttft_min": 14.191376082999998,
+              "ttft_max": 14.191376082999998
             },
+            "status": "ok",
+            "engineVersion": "0.0.82",
+            "checkpoint": "Jundot/Qwen3.8-27B-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.82",
+              "tarballSha256": "780d13239f2805144d557f6c6fe7f66db4feb227ad7eae2159dcf4f17a5afe4f",
+              "binarySha256": "92625afdaba71a63717de9f100999798a17a74e3d7e09b8564bf06ea01011ddd",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 30.74309629201889,
+              "measuredAt": "2026-12-31T20:22:34.732538Z",
+              "cellDigest": "066f13cc7108c849333d8a07678e2d653a0e4d8b755d6733f7dd6b5ddeb2a443",
+              "inputTokens": [
+                7673
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "64K": {
