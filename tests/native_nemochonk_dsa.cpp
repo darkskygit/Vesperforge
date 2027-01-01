@@ -1482,6 +1482,46 @@ void test_prefill_nax_indexer_parity_and_nan_poison() {
             const std::string tag = "mqa_h" + std::to_string(h_q) + "_q" + std::to_string(q_len);
             require_exact_bf16(out_exact, ref_gpu, tag + "_exact_clut4_0ulp");
         }
+
+        // Full-width k_sel=2048 and non-multiple-of-16 k_sel with empty middle tiles and vis=0 row.
+        for (int k_sel : {37, kDefaultTopK}) {
+            const int q_len = 8;
+            const int vis = 300;
+            const int capacity = vis + 128;
+            auto [k_valid, v_valid] = vf_nemochonk_dsa_write_kv_ue8m0(
+                make_bf16({vis, kHeadDim}, rng, 1.5f),
+                make_bf16({vis, kHeadDim}, rng, 1.5f));
+            Array k_pool = make_poisoned_pool(k_valid, capacity, kHeadDim);
+            Array v_pool = make_poisoned_pool(v_valid, capacity, kHeadDim);
+            Array q = make_bf16({q_len, h_q, kHeadDim}, rng, 1.2f);
+
+            std::vector<int32_t> vis_h(static_cast<size_t>(q_len), vis);
+            vis_h[0] = 0;
+            std::vector<int32_t> sel_h(static_cast<size_t>(q_len) * static_cast<size_t>(k_sel), -1);
+            std::uniform_int_distribution<int32_t> idx_dist(0, vis - 1);
+            for (int r = 0; r < q_len; ++r) {
+                for (int i = 0; i < k_sel; ++i) {
+                    if (r == 1 && i >= 16 && i < 32) {
+                        sel_h[static_cast<size_t>(r) * static_cast<size_t>(k_sel) + static_cast<size_t>(i)] =
+                            (i == 20) ? (vis + 9) : -1;
+                        continue;
+                    }
+                    sel_h[static_cast<size_t>(r) * static_cast<size_t>(k_sel) + static_cast<size_t>(i)] = idx_dist(rng);
+                }
+            }
+            Array vis_lens(vis_h.data(), {q_len}, mx::int32);
+            Array sel(sel_h.data(), {q_len, k_sel}, mx::int32);
+
+            DsaAttnConfig acfg_full;
+            acfg_full.num_heads = h_q;
+            acfg_full.split_k = 1;
+
+            Array out_full = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel, vis_lens, acfg_full);
+            Array ref_full = dsa_sparse_mqa_gpu_ref(q, k_pool, v_pool, sel, vis_lens, acfg_full);
+            require(all_finite(out_full), "mqa_single full-width output must be finite");
+            const std::string tag = "mqa_full_h" + std::to_string(h_q) + "_k" + std::to_string(k_sel);
+            require_exact_bf16(out_full, ref_full, tag + "_0ulp");
+        }
     }
 
     // 3. Dedicated 0-ULP branch coverage for vf_nemochonk_dsa_topk_from_global_hist_metal.

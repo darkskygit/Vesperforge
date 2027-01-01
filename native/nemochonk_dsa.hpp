@@ -5705,7 +5705,10 @@ inline Array vf_nemochonk_dsa_sparse_mqa_metal(
         const int vis = min(vis_lens[q_row], int(CAP));
         const float scale = scale_buf[0];
 
-        constexpr uint H_PER_SG = uint(H_Q) / 8u;
+        constexpr uint H_PER_SG = 4u;
+        constexpr uint NUM_TG_THREADS = (uint(H_Q) / H_PER_SG) * 32u;
+        constexpr uint K_STRIDE = NUM_TG_THREADS >> 6;
+        constexpr uint K_ITERS = 16u / K_STRIDE;
         const uint d_base = lane * 8u;
 
         // Load Q for this simdgroup's heads once into registers.
@@ -5726,79 +5729,105 @@ inline Array vf_nemochonk_dsa_sparse_mqa_metal(
             l_reg[hh] = 0.0f;
         }
 
-        // Shared KV tile SRAM: 16 keys x 256 dims FP32 = 16 KiB, reused across all H_Q heads.
+        // Shared KV tile SRAM (16 KiB) and per-head softmax probabilities.
         threadgroup float kv_sram[16][256];
-        threadgroup int tg_idx[16];
-        threadgroup uchar tg_valid[16];
+        threadgroup float p_sh[H_Q][16];
 
         const auto row_sel = sel + size_t(q_row) * K_SEL;
+        const uint t0 = tid >> 6;
+        const uint c4 = tid & 63u;
+        const uint d_load = c4 * 4u;
+        const uint sc_off = 256u + (c4 >> 3);
 
         for (uint base = 0u; base < K_SEL; base += 16u) {
-            if (tid < 16u) {
-                const uint k_slot = base + tid;
+            int my_idx = -1;
+            bool my_ok = false;
+            if (lane < 16u) {
+                const uint k_slot = base + lane;
                 const int idx = (k_slot < K_SEL) ? row_sel[k_slot] : -1;
-                const bool ok = (idx >= 0) && (idx < vis);
-                tg_idx[tid] = ok ? idx : -1;
-                tg_valid[tid] = ok ? uchar(1u) : uchar(0u);
+                my_ok = (idx >= 0) && (idx < vis);
+                my_idx = my_ok ? idx : -1;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // Early skip if the entire 16-key tile is invalid/padded.
-            bool any_valid = false;
-            #pragma unroll
-            for (uint t = 0u; t < 16u; ++t) {
-                any_valid = any_valid || (tg_valid[t] != 0u);
-            }
-            if (!any_valid) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint valid_mask = uint(simd_vote::vote_t(simd_ballot(my_ok))) & 0xFFFFu;
+            if (valid_mask == 0u) {
                 continue;
             }
 
             // 1. Load and dequantize K tile into kv_sram, zero-filling invalid lanes explicitly.
-            for (uint u = tid; u < 16u * 64u; u += 256u) {
-                const uint t = u >> 6;
-                const uint c4 = u & 63u;
-                const uint d = c4 * 4u;
+            #pragma unroll
+            for (uint k = 0u; k < K_ITERS; ++k) {
+                const uint t = t0 + k * K_STRIDE;
+                const int idx = simd_shuffle(my_idx, t);
                 float4 val = float4(0.0f);
-                if (tg_valid[t] != 0u) {
-                    const auto kp = k_cache + size_t(tg_idx[t]) * 264u;
+                if (idx >= 0) {
+                    const auto kp = k_cache + size_t(idx) * 264u;
                     val = nc_dsa_dequant_clut4(
-                        nc_dsa_load_u32(kp + d), kp[256u + (c4 >> 3)], kDsaE4m3Lut);
+                        nc_dsa_load_u32(kp + d_load), kp[sc_off], kDsaE4m3Lut);
                 }
-                *(threadgroup float4*)(&kv_sram[t][d]) = val;
+                *(threadgroup float4*)(&kv_sram[t][d_load]) = val;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // 2. Compute QK^T and online softmax for all H_PER_SG heads in this simdgroup.
-            float p_tile[H_PER_SG][16];
+            // 2. Interleaved QK^T across H_PER_SG heads reading kv_sram once per key.
+            float my_s[H_PER_SG];
+            #pragma unroll
+            for (uint hh = 0u; hh < H_PER_SG; ++hh) {
+                my_s[hh] = -INFINITY;
+            }
+            #pragma unroll
+            for (uint t = 0u; t < 16u; ++t) {
+                const float4 k0 = *(const threadgroup float4*)(&kv_sram[t][d_base]);
+                const float4 k1 = *(const threadgroup float4*)(&kv_sram[t][d_base + 4u]);
+                const bool t_ok = ((valid_mask >> t) & 1u) != 0u;
+                float acc[H_PER_SG];
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) acc[hh] = 0.0f;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) acc[hh] = acc[hh] + q_reg[hh][0] * k0.x;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) acc[hh] = acc[hh] + q_reg[hh][1] * k0.y;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) acc[hh] = acc[hh] + q_reg[hh][2] * k0.z;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) acc[hh] = acc[hh] + q_reg[hh][3] * k0.w;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) acc[hh] = acc[hh] + q_reg[hh][4] * k1.x;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) acc[hh] = acc[hh] + q_reg[hh][5] * k1.y;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) acc[hh] = acc[hh] + q_reg[hh][6] * k1.z;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) acc[hh] = acc[hh] + q_reg[hh][7] * k1.w;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) {
+                    const float dot = simd_sum(acc[hh]);
+                    if (lane == t) {
+                        my_s[hh] = t_ok ? (dot * scale) : -INFINITY;
+                    }
+                }
+            }
+
+            // Online softmax with one SFU exp wave per head (lanes 0..15 for p, lane 16 for alpha).
             float alpha_tile[H_PER_SG];
             #pragma unroll
             for (uint hh = 0u; hh < H_PER_SG; ++hh) {
-                float s_tile[16];
-                float m_block = -INFINITY;
-                #pragma unroll
-                for (uint t = 0u; t < 16u; ++t) {
-                    float acc = 0.0f;
-                    #pragma unroll
-                    for (uint i = 0u; i < 8u; ++i) {
-                        acc = acc + q_reg[hh][i] * kv_sram[t][d_base + i];
-                    }
-                    const float dot = simd_sum(acc);
-                    const float sc_val = (tg_valid[t] != 0u) ? (dot * scale) : -INFINITY;
-                    s_tile[t] = sc_val;
-                    m_block = max(m_block, sc_val);
-                }
+                const float m_block = simd_max(lane < 16u ? my_s[hh] : -INFINITY);
                 const float m_old = m_reg[hh];
                 const float m_new = max(m_old, m_block);
-                const float alpha = (m_old == -INFINITY) ? 0.0f : metal::precise::exp(m_old - m_new);
+                const bool is_p = (lane < 16u);
+                const bool do_exp = is_p
+                    ? (my_ok && m_new > -INFINITY)
+                    : ((lane == 16u) && (m_old != -INFINITY));
+                const float exp_arg = is_p ? (my_s[hh] - m_new) : (m_old - m_new);
+                const float exp_val = do_exp ? metal::precise::exp(exp_arg) : 0.0f;
+                if (is_p) {
+                    p_sh[sg * H_PER_SG + hh][lane] = exp_val;
+                }
+                const float alpha = simd_broadcast(exp_val, 16u);
                 float l_add = 0.0f;
                 #pragma unroll
                 for (uint t = 0u; t < 16u; ++t) {
-                    const float p = (tg_valid[t] != 0u && m_new > -INFINITY)
-                        ? metal::precise::exp(s_tile[t] - m_new)
-                        : 0.0f;
-                    p_tile[hh][t] = p;
-                    l_add = l_add + p;
+                    l_add = l_add + simd_shuffle(exp_val, t);
                 }
                 m_reg[hh] = m_new;
                 l_reg[hh] = l_reg[hh] * alpha + l_add;
@@ -5807,21 +5836,21 @@ inline Array vf_nemochonk_dsa_sparse_mqa_metal(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             // 3. Load and dequantize V tile into kv_sram, zero-filling invalid lanes explicitly.
-            for (uint u = tid; u < 16u * 64u; u += 256u) {
-                const uint t = u >> 6;
-                const uint c4 = u & 63u;
-                const uint d = c4 * 4u;
+            #pragma unroll
+            for (uint k = 0u; k < K_ITERS; ++k) {
+                const uint t = t0 + k * K_STRIDE;
+                const int idx = simd_shuffle(my_idx, t);
                 float4 val = float4(0.0f);
-                if (tg_valid[t] != 0u) {
-                    const auto vp = v_cache + size_t(tg_idx[t]) * 264u;
+                if (idx >= 0) {
+                    const auto vp = v_cache + size_t(idx) * 264u;
                     val = nc_dsa_dequant_clut4(
-                        nc_dsa_load_u32(vp + d), vp[256u + (c4 >> 3)], kDsaE4m3Lut);
+                        nc_dsa_load_u32(vp + d_load), vp[sc_off], kDsaE4m3Lut);
                 }
-                *(threadgroup float4*)(&kv_sram[t][d]) = val;
+                *(threadgroup float4*)(&kv_sram[t][d_load]) = val;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // 4. Accumulate PV across all H_PER_SG heads reading kv_sram once.
+            // 4. Accumulate PV across all H_PER_SG heads reading kv_sram once per key.
             #pragma unroll
             for (uint hh = 0u; hh < H_PER_SG; ++hh) {
                 const float alpha = alpha_tile[hh];
@@ -5829,14 +5858,32 @@ inline Array vf_nemochonk_dsa_sparse_mqa_metal(
                 for (uint i = 0u; i < 8u; ++i) {
                     o_reg[hh][i] = o_reg[hh][i] * alpha;
                 }
+            }
+            #pragma unroll
+            for (uint t = 0u; t < 16u; ++t) {
+                const float4 v0 = *(const threadgroup float4*)(&kv_sram[t][d_base]);
+                const float4 v1 = *(const threadgroup float4*)(&kv_sram[t][d_base + 4u]);
+                float p_h[H_PER_SG];
                 #pragma unroll
-                for (uint t = 0u; t < 16u; ++t) {
-                    const float p = p_tile[hh][t];
-                    #pragma unroll
-                    for (uint i = 0u; i < 8u; ++i) {
-                        o_reg[hh][i] = o_reg[hh][i] + p * kv_sram[t][d_base + i];
-                    }
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) {
+                    p_h[hh] = p_sh[sg * H_PER_SG + hh][t];
                 }
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) o_reg[hh][0] = o_reg[hh][0] + p_h[hh] * v0.x;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) o_reg[hh][1] = o_reg[hh][1] + p_h[hh] * v0.y;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) o_reg[hh][2] = o_reg[hh][2] + p_h[hh] * v0.z;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) o_reg[hh][3] = o_reg[hh][3] + p_h[hh] * v0.w;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) o_reg[hh][4] = o_reg[hh][4] + p_h[hh] * v1.x;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) o_reg[hh][5] = o_reg[hh][5] + p_h[hh] * v1.y;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) o_reg[hh][6] = o_reg[hh][6] + p_h[hh] * v1.z;
+                #pragma unroll
+                for (uint hh = 0u; hh < H_PER_SG; ++hh) o_reg[hh][7] = o_reg[hh][7] + p_h[hh] * v1.w;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -5863,11 +5910,12 @@ inline Array vf_nemochonk_dsa_sparse_mqa_metal(
     Array scale_buf(&cfg.scale, {1}, mx::float32);
 
     if (splits == 1) {
+        const int tg_threads = (h_q / 4) * 32;
         const std::array<int32_t, 3> dims_host = {q_len, k_sel, cap};
         Array dims(dims_host.data(), {3}, mx::int32);
         return mqa_single({qc, kc, vc, sc, vlc, dims, scale_buf},
                           {{q_len, h_q, kHeadDim}}, {mx::bfloat16},
-                          {256, q_len, 1}, {256, 1, 1},
+                          {tg_threads, q_len, 1}, {tg_threads, 1, 1},
                           {{"H_Q", h_q}}, std::nullopt, false, {})[0];
     }
 
