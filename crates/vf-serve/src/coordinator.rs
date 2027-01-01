@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -245,6 +245,7 @@ struct Shared {
     process_memory: fn() -> Option<[u64; 2]>,
     reserved: Mutex<Reserved>,
     retired_leases: AtomicUsize,
+    submitted_text_lanes: AtomicIsize,
     device_failed: AtomicBool,
     spillable_paused_lanes: AtomicBool,
     multi_model: bool,
@@ -645,6 +646,7 @@ impl PendingAdmission {
             active: false,
             retired: false,
             handed_off: false,
+            submitted_text: false,
             is_multi: true,
             multi_grant: Some((outcome.grant_id, tx)),
         })
@@ -680,6 +682,8 @@ pub(crate) struct Lease {
     retired: bool,
     /// True when a single-model lease's reservation was detached for atomic handoff.
     handed_off: bool,
+    /// True after the lane enters the device text submission channel until retire or drop.
+    submitted_text: bool,
     /// True when this lease is governed by multi-model `AdmissionEngine` rather than `Shared`.
     is_multi: bool,
     /// Present while the multi-model grant has not yet been returned to `AdmissionEngine`.
@@ -705,10 +709,19 @@ impl Lease {
         self.active = true;
     }
 
+    fn release_submitted_text(&mut self) {
+        if std::mem::replace(&mut self.submitted_text, false) {
+            self.shared
+                .submitted_text_lanes
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     /// Give back the reservation of a lane whose device state waits for its release. The device
     /// frees that state before it runs new work, so new requests can reserve the memory now.
     /// The lease still counts as active, because live headroom lacks the memory until then.
     pub(crate) fn retire(&mut self) {
+        self.release_submitted_text();
         if !std::mem::replace(&mut self.retired, true) {
             self.shared.retired_leases.fetch_add(1, Ordering::Release);
             if self.is_multi {
@@ -753,24 +766,28 @@ impl Lease {
     }
 
     fn from_single_resume(shared: Arc<Shared>, memory: Memory) -> Self {
+        shared.submitted_text_lanes.fetch_add(1, Ordering::Release);
         Self {
             shared,
             memory,
             active: true,
             retired: false,
             handed_off: false,
+            submitted_text: true,
             is_multi: false,
             multi_grant: None,
         }
     }
 
     fn from_multi_resume(shared: Arc<Shared>, grant: &AdmittedGrant, tx: Outbox) -> Self {
+        shared.submitted_text_lanes.fetch_add(1, Ordering::Release);
         Self {
             shared,
             memory: grant.lane_memory,
             active: true,
             retired: false,
             handed_off: false,
+            submitted_text: true,
             is_multi: true,
             multi_grant: Some((grant.grant_id, tx)),
         }
@@ -836,6 +853,7 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        self.release_submitted_text();
         if self.handed_off {
             return;
         }
@@ -979,6 +997,7 @@ impl Coordinator {
             process_memory: vesperforge::bench_memory::live_process_memory,
             reserved: Mutex::new(Reserved::default()),
             retired_leases: AtomicUsize::new(0),
+            submitted_text_lanes: AtomicIsize::new(0),
             device_failed: AtomicBool::new(false),
             spillable_paused_lanes: AtomicBool::new(false),
             multi_model: true,
@@ -1043,6 +1062,7 @@ impl Coordinator {
                 ..Reserved::default()
             }),
             retired_leases: AtomicUsize::new(0),
+            submitted_text_lanes: AtomicIsize::new(0),
             device_failed: AtomicBool::new(false),
             spillable_paused_lanes: AtomicBool::new(false),
             multi_model: false,
@@ -1218,6 +1238,14 @@ impl Coordinator {
         reserved.lanes + reserved.multi_lanes
     }
 
+    /// Number of active text lanes already submitted to the device channel.
+    pub fn submitted_text_lanes(&self) -> usize {
+        self.shared
+            .submitted_text_lanes
+            .load(Ordering::Acquire)
+            .max(0) as usize
+    }
+
     pub fn reserved_lane_wired(&self) -> u64 {
         let reserved = self.shared.reserved.lock().unwrap();
         reserved.wired + reserved.multi_wired
@@ -1249,6 +1277,7 @@ impl Coordinator {
             active: false,
             retired: false,
             handed_off: false,
+            submitted_text: false,
             is_multi: false,
             multi_grant: None,
         })
@@ -1515,17 +1544,22 @@ impl Coordinator {
             .await
     }
 
-    pub(crate) fn enqueue_text(&self, model_id: String, lease: Lease, lane: TextLane) -> Result<()> {
+    pub(crate) fn enqueue_text(&self, model_id: String, mut lease: Lease, lane: TextLane) -> Result<()> {
         let key = if self.shared.multi_model {
             model_id
         } else {
             DEFAULT_MODEL_KEY.to_owned()
         };
-        self.send(Submission::Text {
+        lease.submitted_text = true;
+        let result = self.send(Submission::Text {
             model_id: key,
             lane: Box::new(lane),
             lease,
-        })
+        });
+        self.shared
+            .submitted_text_lanes
+            .fetch_add(1, Ordering::Release);
+        result
     }
 
     /// Control-plane `POST /vf/v1/models/{id}/load`.
@@ -1829,6 +1863,7 @@ fn run_single(
                         active: false,
                         retired: false,
                         handed_off: false,
+                        submitted_text: false,
                         is_multi: false,
                         multi_grant: None,
                     }),
@@ -1872,6 +1907,7 @@ fn run_single(
                                             active: false,
                                             retired: false,
                                             handed_off: false,
+                                            submitted_text: false,
                                             is_multi: false,
                                             multi_grant: None,
                                         });
@@ -3989,6 +4025,7 @@ mod tests {
                 ..Reserved::default()
             }),
             retired_leases: AtomicUsize::new(0),
+            submitted_text_lanes: AtomicIsize::new(0),
             device_failed: AtomicBool::new(false),
             spillable_paused_lanes: AtomicBool::new(false),
             multi_model: false,
@@ -4006,6 +4043,7 @@ mod tests {
             active: true,
             retired: false,
             handed_off: false,
+            submitted_text: false,
             is_multi: false,
             multi_grant: None,
         };
@@ -4074,6 +4112,7 @@ mod tests {
                 ..Reserved::default()
             }),
             retired_leases: AtomicUsize::new(0),
+            submitted_text_lanes: AtomicIsize::new(0),
             device_failed: AtomicBool::new(false),
             spillable_paused_lanes: AtomicBool::new(false),
             multi_model: false,

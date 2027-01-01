@@ -352,7 +352,12 @@ impl Harness {
     }
 
     async fn idle(&self) {
-        until(|| self.app.device.active_lanes() == 0 && self.probe.open_lanes() == 0).await;
+        until(|| {
+            self.app.device.active_lanes() == 0
+                && self.app.device.submitted_text_lanes() == 0
+                && self.probe.open_lanes() == 0
+        })
+        .await;
     }
 }
 
@@ -385,7 +390,7 @@ fn output(response: &Value) -> String {
 /// Admit requests while the device waits in its first open, so they start together.
 async fn together(h: &Harness, inputs: &[String]) -> Vec<Value> {
     let pending: Vec<_> = inputs.iter().map(|input| h.respond(input)).collect();
-    until(|| h.app.device.active_lanes() == inputs.len() && h.probe.gate.reached()).await;
+    until(|| h.app.device.submitted_text_lanes() == inputs.len() && h.probe.gate.reached()).await;
     h.probe.gate.open();
     let mut responses = Vec::new();
     for response in pending {
@@ -431,7 +436,7 @@ async fn staggered_lanes_widen_from_one_to_four_and_narrow_back_to_one() {
         .iter()
         .map(|(tag, limit)| h.respond(&format!("tag={tag} prompt=300 limit={limit}")))
         .collect();
-    until(|| h.app.device.active_lanes() == 4).await;
+    until(|| h.app.device.submitted_text_lanes() == 4).await;
     h.probe.gate.open();
     assert_eq!(output(&first.await.unwrap()), text(1, 1..=41));
     for ((tag, limit), response) in [(2, 11), (3, 21), (4, 31)].into_iter().zip(later) {
@@ -463,7 +468,7 @@ async fn ended_lanes_wait_for_their_release_until_a_new_lane_opens_or_none_decod
     .await;
     let long = h.respond(&lane(2, 61));
     let short = h.respond(&lane(1, 5));
-    until(|| h.app.device.active_lanes() == 2 && h.probe.gate.reached()).await;
+    until(|| h.app.device.submitted_text_lanes() == 2 && h.probe.gate.reached()).await;
     h.probe.gate.open();
     assert_eq!(output(&short.await.unwrap()), text(1, 1..=5));
     until(|| h.probe.gate.reached()).await;
@@ -472,7 +477,7 @@ async fn ended_lanes_wait_for_their_release_until_a_new_lane_opens_or_none_decod
     assert_eq!(h.probe.open_lanes(), 2);
     assert_eq!(h.app.device.active_lanes(), 1, "the ended lane gave back its slot");
     let next = h.respond(&lane(3, 5));
-    until(|| h.app.device.active_lanes() == 2).await;
+    until(|| h.app.device.submitted_text_lanes() == 2).await;
     h.probe.gate.open();
     assert_eq!(output(&next.await.unwrap()), text(3, 1..=5));
     assert_eq!(output(&long.await.unwrap()), text(2, 1..=61));
@@ -545,7 +550,7 @@ async fn cancelling_one_lane_at_any_stage_leaves_its_siblings_and_leases_intact(
             until(|| h.probe.gate.reached()).await;
         }
         let siblings: Vec<_> = (1..=3).map(|tag| h.respond(&format!("tag={tag} prompt=300 limit=21"))).collect();
-        until(|| h.app.device.active_lanes() == 4 && h.probe.gate.reached()).await;
+        until(|| h.app.device.submitted_text_lanes() == 4 && h.probe.gate.reached()).await;
         drop(victim);
         h.probe.gate.open();
         for (tag, sibling) in (1..=3).zip(siblings) {
@@ -907,7 +912,7 @@ async fn cancelled_cohort_lane_retains_lease_until_shared_cohort_flushes() {
     let siblings: Vec<_> = (2..=4)
         .map(|tag| h.respond(&format!("tag={tag} prompt=500 limit=1 bytes=1")))
         .collect();
-    until(|| h.app.device.active_lanes() == 4).await;
+    until(|| h.app.device.submitted_text_lanes() == 4).await;
     // Release Hold::Open so all four lanes enter one W=4 prefill cohort.
     h.probe.gate.open();
 
@@ -964,7 +969,7 @@ async fn cancelling_every_lane_in_a_cohort_releases_all_retained_leases() {
     for tag in 2..=4 {
         streams.push(h.stream(&format!("tag={tag} prompt=500 limit=1 bytes=1")).await);
     }
-    until(|| h.app.device.active_lanes() == 4).await;
+    until(|| h.app.device.submitted_text_lanes() == 4).await;
     h.probe.gate.open();
 
     until(|| h.probe.gate.reached()).await;
@@ -1021,7 +1026,7 @@ async fn snapshot_restore_drains_retired_state_before_disk_read() {
 
     let long = h.respond(&lane(2, 100, 61, ""));
     let short = h.respond(&lane(1, 100, 5, ""));
-    until(|| h.app.device.active_lanes() == 2 && h.probe.gate.reached()).await;
+    until(|| h.app.device.submitted_text_lanes() == 2 && h.probe.gate.reached()).await;
     h.probe.gate.open();
     assert_eq!(output(&short.await.unwrap()), text(1, 1..=5));
     until(|| h.probe.gate.reached()).await;
@@ -1089,7 +1094,7 @@ async fn cancelling_during_drain_retired_releases_lease_without_disk_read() {
 
     let long = h.respond(&lane(2, 100, 61, ""));
     let short = h.respond(&lane(1, 100, 5, ""));
-    until(|| h.app.device.active_lanes() == 2 && h.probe.gate.reached()).await;
+    until(|| h.app.device.submitted_text_lanes() == 2 && h.probe.gate.reached()).await;
     h.probe.gate.open();
     assert_eq!(output(&short.await.unwrap()), text(1, 1..=5));
     until(|| h.probe.gate.reached()).await;

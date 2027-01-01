@@ -2051,7 +2051,7 @@ async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes()
     ws.send(Message::Text(create.to_string().into())).await.unwrap();
     until(|| gate.reached()).await;
     let peers: Vec<_> = (2..=4).map(respond).collect();
-    until(|| app.device.active_lanes() == 4).await;
+    until(|| app.device.submitted_text_lanes() == 4).await;
     gate.open();
 
     // The four lanes share one cohort after their first chunk.
@@ -2079,7 +2079,12 @@ async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes()
     for peer in peers {
         assert_eq!(peer.await.unwrap().status(), reqwest::StatusCode::OK);
     }
-    until(|| app.device.active_lanes() == 0 && open_lanes() == 0).await;
+    until(|| {
+        app.device.active_lanes() == 0
+            && app.device.submitted_text_lanes() == 0
+            && open_lanes() == 0
+    })
+    .await;
 
     app.begin_shutdown();
     server.abort();
