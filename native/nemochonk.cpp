@@ -1,11 +1,13 @@
 #include "nemochonk.hpp"
 #include "nemochonk_prefill_moe.hpp"
+#include "precision.hpp"
 #include "row_exact_qmv.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -147,13 +149,26 @@ gdp::GdpConfig make_gdp_config(const NativeConfig& cfg) {
     return g;
 }
 
-dsa::DsaAttnConfig make_dsa_attn_config(const NativeConfig& cfg, int q_len, int active_keys) {
+// VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX=1 enables Metal 4 NAX prefill indexer and sparse MQA for probes.
+// VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX=0 forces the exact FP32 path.
+bool dsa_prefill_nax_active_for_plan() {
+    const char* env = std::getenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX");
+    if (env != nullptr) {
+        if (env[0] == '0' && env[1] == '\0') return false;
+        if (env[0] == '1' && env[1] == '\0') return true;
+    }
+    return vf::precision::current().effective() != vf::precision::exact;
+}
+
+dsa::DsaAttnConfig make_dsa_attn_config(
+    const NativeConfig& cfg, int q_len, int active_keys, bool allow_nax = false) {
     dsa::DsaAttnConfig a{};
     a.num_heads = cfg.dsa_n_heads;
     a.num_kv_heads = 1;
     a.head_dim = cfg.dsa_head_dim;
     a.scale = cfg.dsa_softmax_scale;
     a.split_k = (q_len == 1) ? dsa_decode_split_k(active_keys) : 1;
+    a.allow_nax = allow_nax && (q_len >= 4);
     return a;
 }
 
@@ -470,12 +485,13 @@ Array run_dsa_single(
     const int max_vis = pos0 + L;
     const int top_k_eff = std::min(max_vis, cfg.dsa_idx_topk);
 
+    const bool allow_nax = !exact_lanes && dsa_prefill_nax_active_for_plan();
     Array sel = dsa::vf_nemochonk_dsa_indexer_score_and_topk_tiled(
         prep.q_idx_fp8, prep.w_idx, cache.idx_k_cache,
-        pos_q, vis_lens, pos0, cfg.dsa_idx_topk, kPrefillIndexerQueryTile);
+        pos_q, vis_lens, pos0, cfg.dsa_idx_topk, kPrefillIndexerQueryTile, false, allow_nax);
     Array attn = dsa::vf_nemochonk_dsa_sparse_mqa_metal(
         prep.q, cache.k_cache, cache.v_cache, sel, vis_lens,
-        make_dsa_attn_config(cfg, L, top_k_eff));
+        make_dsa_attn_config(cfg, L, top_k_eff, allow_nax));
     return w.wo.project(mx::reshape(attn, {L, cfg.dsa_n_heads * dsa::kHeadDim}), exact_lanes);
 }
 
