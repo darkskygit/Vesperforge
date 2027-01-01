@@ -138,14 +138,14 @@ pub const MOE_CORE_SUFFIXES: [&str; 13] = [
     "ffn_connection.writer.discount.retention_logit",
     "ffn_connection.writer.write_logit",
     "gate.weight",
-    "gate.e_score_correction_bias",
+    "router_biases",
     "shared_experts.w1.weight",
     "shared_experts.w2.weight",
     "routed_expert_down_proj.weight",
     "routed_expert_up_proj.weight",
-    "routed_expert_down_norm.weight",
-    "shortcut_moe_connection.reader.read_logit",
-    "shortcut_moe_norm.weight",
+    "routed_expert_norm.weight",
+    "shortcut_moe_reader.read_logit",
+    "shortcut_moe_pre_norm.weight",
 ];
 
 /// Optional alias suffixes accepted inside MoE sublayers across checkpoint exports.
@@ -1940,7 +1940,7 @@ impl NemoChonkManifest {
                     || key.ends_with(".write_logit")
                     || key.ends_with(".decay.A_log")
                     || key.ends_with(".decay.dt_bias")
-                    || key.ends_with(".e_score_correction_bias")
+                    || key.ends_with(".router_biases")
                     || key.ends_with(".tq_rscale"))
             {
                 total = total.saturating_add((tensor.bytes as u64).saturating_mul(2));

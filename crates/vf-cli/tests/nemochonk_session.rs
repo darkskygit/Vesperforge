@@ -354,14 +354,14 @@ fn write_synthetic_cli_checkpoint(dir: &Path, seed: u64) {
         tensors.insert(format!("{p}ffn_connection.reader.read_logit"), f32_buf(&[3], &mut rng, 0.3, 0.0));
         tensors.insert(format!("{p}ffn_connection.writer.discount.retention_logit"), f32_buf(&[3], &mut rng, 0.3, 0.0));
         tensors.insert(format!("{p}ffn_connection.writer.write_logit"), f32_buf(&[3], &mut rng, 0.3, 0.0));
-        tensors.insert(format!("{p}shortcut_moe_norm.weight"), bf16_buf(&[DIM], &mut rng, 0.1, 1.0));
-        tensors.insert(format!("{p}shortcut_moe_connection.reader.read_logit"), f32_buf(&[3], &mut rng, 0.3, 0.0));
+        tensors.insert(format!("{p}shortcut_moe_pre_norm.weight"), bf16_buf(&[DIM], &mut rng, 0.1, 1.0));
+        tensors.insert(format!("{p}shortcut_moe_reader.read_logit"), f32_buf(&[3], &mut rng, 0.3, 0.0));
         tensors.insert(format!("{p}gate.weight"), bf16_buf(&[EXPERTS, DIM], &mut rng, 0.1, 0.0));
-        tensors.insert(format!("{p}gate.e_score_correction_bias"), f32_buf(&[EXPERTS], &mut rng, 0.15, 0.0));
+        tensors.insert(format!("{p}router_biases"), f32_buf(&[EXPERTS], &mut rng, 0.15, 0.0));
         insert_mxfp8(&format!("{p}shared_experts.w1"), SH_HID, DIM, &mut tensors, &mut rng);
         insert_mxfp8(&format!("{p}shared_experts.w2"), DIM, SH_HID, &mut tensors, &mut rng);
         tensors.insert(format!("{p}routed_expert_down_proj.weight"), bf16_buf(&[K_LAT, DIM], &mut rng, 0.08, 0.0));
-        tensors.insert(format!("{p}routed_expert_down_norm.weight"), bf16_buf(&[K_LAT], &mut rng, 0.1, 1.0));
+        tensors.insert(format!("{p}routed_expert_norm.weight"), bf16_buf(&[K_LAT], &mut rng, 0.1, 1.0));
         tensors.insert(format!("{p}routed_expert_up_proj.weight"), bf16_buf(&[DIM, K_LAT], &mut rng, 0.08, 0.0));
         for e in 0..EXPERTS {
             let mut mk_mxfp4 = |proj: &str, out_d: usize, in_d: usize| {

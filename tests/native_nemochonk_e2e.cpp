@@ -302,14 +302,14 @@ NemoChonkModel build_synth_model(
         model.load_array(p + "ffn_connection.reader.read_logit", make_f32({3}, rng, 0.3f));
         model.load_array(p + "ffn_connection.writer.discount.retention_logit", make_f32({3}, rng, 0.3f));
         model.load_array(p + "ffn_connection.writer.write_logit", make_f32({3}, rng, 0.3f));
-        model.load_array(p + "shortcut_moe_norm.weight", make_bf16({c.dim}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
-        model.load_array(p + "shortcut_moe_connection.reader.read_logit", make_f32({3}, rng, 0.3f));
+        model.load_array(p + "shortcut_moe_pre_norm.weight", make_bf16({c.dim}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
+        model.load_array(p + "shortcut_moe_reader.read_logit", make_f32({3}, rng, 0.3f));
         model.load_array(p + "gate.weight", make_bf16({E, c.dim}, rng, 0.1f));
-        model.load_array(p + "gate.e_score_correction_bias", make_f32({E}, rng, 0.15f));
+        model.load_array(p + "router_biases", make_f32({E}, rng, 0.15f));
         load_qscale_linear(p + "shared_experts.w1.weight", c.moe_shared_hidden_dim, c.dim);
         load_qscale_linear(p + "shared_experts.w2.weight", c.dim, c.moe_shared_hidden_dim);
         model.load_array(p + "routed_expert_down_proj.weight", make_bf16({k_lat, c.dim}, rng, 0.08f));
-        model.load_array(p + "routed_expert_down_norm.weight",
+        model.load_array(p + "routed_expert_norm.weight",
                          make_bf16({k_lat}, rng, 0.1f) + Array(1.0f, mx::bfloat16));
         model.load_array(p + "routed_expert_up_proj.weight", make_bf16({c.dim, k_lat}, rng, 0.08f));
 

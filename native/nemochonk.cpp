@@ -1338,13 +1338,13 @@ void NemoChonkModel::finish() {
         blk.ffn_wr_logit = as_f32_contig(take(p + "ffn_connection.writer.write_logit"));
 
         if (cfg.shortcut_moe_pos1 != 0) {
-            blk.shortcut_moe_norm = as_bf16_contig(take(p + "shortcut_moe_norm.weight"));
-            blk.shortcut_moe_read_logit = as_f32_contig(take(p + "shortcut_moe_connection.reader.read_logit"));
+            blk.shortcut_moe_norm = as_bf16_contig(take(p + "shortcut_moe_pre_norm.weight"));
+            blk.shortcut_moe_read_logit = as_f32_contig(take(p + "shortcut_moe_reader.read_logit"));
         } else {
-            if (auto norm = take_opt(p + "shortcut_moe_norm.weight")) {
+            if (auto norm = take_opt(p + "shortcut_moe_pre_norm.weight")) {
                 blk.shortcut_moe_norm = as_bf16_contig(*norm);
             }
-            if (auto rd = take_opt(p + "shortcut_moe_connection.reader.read_logit")) {
+            if (auto rd = take_opt(p + "shortcut_moe_reader.read_logit")) {
                 blk.shortcut_moe_read_logit = as_f32_contig(*rd);
             }
         }
@@ -1357,7 +1357,7 @@ void NemoChonkModel::finish() {
 
         auto& moe = blk.moe;
         moe.gate = take_linear(p + "gate.weight", E, D);
-        if (auto b = take_opt(p + "gate.e_score_correction_bias")) {
+        if (auto b = take_opt(p + "router_biases")) {
             moe.expert_biases = as_f32_contig(*b);
         } else if (auto b2 = take_opt(p + "gate.bias")) {
             moe.expert_biases = as_f32_contig(*b2);
@@ -1370,7 +1370,7 @@ void NemoChonkModel::finish() {
 
         if (cfg.moe_latent_dim > 0) {
             moe.routed_down_proj = take_linear(p + "routed_expert_down_proj.weight", in_k, D);
-            if (auto dn = take_opt(p + "routed_expert_down_norm.weight")) {
+            if (auto dn = take_opt(p + "routed_expert_norm.weight")) {
                 moe.routed_down_norm = as_bf16_contig(*dn);
             } else if (auto ln = take_opt(p + "expert_latent_rms_norm.weight")) {
                 moe.routed_down_norm = as_bf16_contig(*ln);
