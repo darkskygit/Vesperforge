@@ -2872,21 +2872,6 @@ inline thread_local uint64_t hca_splitk_pipe_fences = 0;
 inline thread_local uint64_t mla_splitk_pipe_fences = 0;
 inline thread_local uint64_t mla_splitk_reduce_dispatches = 0;
 
-inline bool& decode_attn_dispatch_counters_paused() noexcept {
-    thread_local bool paused = false;
-    return paused;
-}
-
-struct PauseDecodeAttnDispatchCounters {
-    bool saved = decode_attn_dispatch_counters_paused();
-    PauseDecodeAttnDispatchCounters() noexcept {
-        decode_attn_dispatch_counters_paused() = true;
-    }
-    ~PauseDecodeAttnDispatchCounters() noexcept {
-        decode_attn_dispatch_counters_paused() = saved;
-    }
-};
-
 // Set VESPERFORGE_ERNIE55_DECODE_FAST=0 to select the stock vec4 + scalar TG-read
 // HCA and MLA decode attention path for A/B comparison.
 inline bool decode_fast_enabled() {
@@ -3239,7 +3224,7 @@ inline Array run_hca_global_splitk(const Array& q, const Array& sink, const Arra
               {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, n_splits}, {256, 1, 1},
               {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"HAS_PREV", has_prev}},
               std::nullopt, false, {});
-    if (use_vec && !decode_attn_dispatch_counters_paused()) {
+    if (use_vec) {
         ++hca_global_vec_dispatches;
         if (use_vec8) ++hca_global_vec8_dispatches;
     }
@@ -3458,7 +3443,7 @@ inline Array run_hca_swa_merge(const Array& q, const Array& sink, const Array& p
         {mx::contiguous(q), mx::contiguous(sink), positions, lane_of_q, swa_meta, make_int32_array(pvals, {8}),
          has_splits ? *m_part : dummy_f32, has_splits ? *l_part : dummy_f32, has_splits ? *acc_part : dummy_f32},
         swa_arrays, kMaxSwaLanes);
-    if (use_vec && !decode_attn_dispatch_counters_paused()) {
+    if (use_vec) {
         ++hca_swa_vec_dispatches;
         if (use_vec8) ++hca_swa_vec8_dispatches;
     }
@@ -4959,7 +4944,7 @@ inline Array reduce_mla_splitk_batches(std::vector<Array> inputs, int seq, int h
             inputs.push_back(inputs[2 + slot]);
         }
     }
-    if (!decode_attn_dispatch_counters_paused()) ++mla_splitk_reduce_dispatches;
+    ++mla_splitk_reduce_dispatches;
     return kernel(inputs, {{seq, heads, last ? rank : rank + 2}}, {dtype},
                   {seq * 256, (heads - 1) / 8 + 1, 1}, {256, 1, 1},
                   {{"O", dtype}, {"R_KV", rank}, {"FIRST", first}, {"LAST", last}},
@@ -5376,7 +5361,7 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
                   {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, splits_per_batch}, {256, 1, 1},
                   {{"T", q_abs.dtype()}, {"R_KV", r_kv}, {"ROPE_DIM", rope_dim}, {"PAGE_ROWS", page_rows}},
                   std::nullopt, false, {});
-        if (use_vec && !decode_attn_dispatch_counters_paused()) {
+        if (use_vec) {
             ++mla_sparse_vec_dispatches;
             if (use_vec8) ++mla_sparse_vec8_dispatches;
         }
@@ -6470,71 +6455,6 @@ inline Array mla_dsa_forward_batch(const Ernie55AttnConfig& cfg,
                                    bool exact_lanes = true) {
     const std::vector<int> row_counts(states.size(), 1);
     return mla_dsa_forward_cohort(cfg, w, states, x, start_positions, row_counts, exact_lanes);
-}
-
-// Prewarm HCA global/SWA and MLA sparse decode vec PSOs without polluting dispatch counters.
-// All probe tensors keep numel >= 8 to satisfy Metal device buffer alignment guards.
-inline void prewarm_ernie55_decode_attn(const Ernie55AttnConfig& cfg = Ernie55AttnConfig::production()) {
-    if (mx::default_device() != mx::Device::gpu || !ernie55_vec_decode_enabled()) {
-        return;
-    }
-    const detail::PauseDecodeAttnDispatchCounters pause_counters;
-    constexpr int pw_seq = 8;
-    constexpr int pw_rows = 8;
-    const int hca_heads = cfg.num_attention_heads;
-    const int hca_dim = cfg.head_dim;
-    const int mla_heads = cfg.mla_num_attention_heads;
-    const int r_kv = cfg.mla_kv_lora_rank;
-    const int rope_dim = cfg.mla_qk_rope_head_dim;
-
-    if (hca_heads > 0 && hca_dim > 0 && (hca_dim % 32) == 0) {
-        Array q_hca = mx::zeros({pw_seq, hca_heads, hca_dim}, mx::bfloat16);
-        Array sink_hca = mx::zeros({std::max(8, hca_heads)}, mx::float32);
-        const int32_t pos_v[pw_seq] = {256, 256, 256, 256, 256, 256, 256, 256};
-        const int32_t lq_v[pw_seq] = {0, 0, 0, 0, 0, 0, 0, 0};
-        const int32_t lpo_v[8] = {0, 1, 1, 1, 1, 1, 1, 1};
-        const int32_t swa_meta_v[8] = {1, 0, 1, 0, 1, 0, 1, 0};
-        Array pos = detail::make_int32_array(pos_v, {pw_seq});
-        Array lq = detail::make_int32_array(lq_v, {pw_seq});
-        Array lpo = detail::make_int32_array(lpo_v, {8});
-        Array swa_meta = detail::make_int32_array(swa_meta_v, {4, 2});
-        Array page0 = mx::zeros({pw_rows, hca_dim}, mx::bfloat16);
-        Array swa0 = mx::zeros({pw_rows, hca_dim}, mx::bfloat16);
-        mx::eval({q_hca, sink_hca, page0, swa0});
-
-        Array m0(0.0f), l0(0.0f);
-        Array a0 = detail::run_hca_global_splitk(
-            q_hca, sink_hca, pos, lq, lpo, {page0}, pw_rows, cfg.compress_ratio, hca_dim, 1, 0, pw_rows,
-            nullptr, nullptr, nullptr, m0, l0);
-        Array m0_sq = mx::squeeze(m0, 2);
-        Array l0_sq = mx::squeeze(l0, 2);
-        Array a0_sq = mx::squeeze(a0, 2);
-        Array m1(0.0f), l1(0.0f);
-        Array a1 = detail::run_hca_global_splitk(
-            q_hca, sink_hca, pos, lq, lpo, {page0}, pw_rows, cfg.compress_ratio, hca_dim, 1, 0, pw_rows,
-            &m0_sq, &l0_sq, &a0_sq, m1, l1);
-        Array o_swa = detail::run_hca_swa_merge(
-            q_hca, sink_hca, pos, lq, swa_meta, {swa0},
-            cfg.sliding_window, pw_rows, hca_dim, 1, &m1, &l1, &a1);
-        mx::eval({o_swa});
-    }
-
-    if (mla_heads > 0 && r_kv > 0 && (r_kv % 32) == 0 && rope_dim > 0 && (rope_dim % 32) == 0) {
-        Array qa = mx::zeros({pw_seq, mla_heads, r_kv}, mx::bfloat16);
-        Array qr = mx::zeros({pw_seq, mla_heads, rope_dim}, mx::bfloat16);
-        Array sink_mla = mx::zeros({std::max(8, mla_heads)}, mx::float32);
-        const int32_t pos_v[pw_seq] = {7, 7, 7, 7, 7, 7, 7, 7};
-        Array pos = detail::make_int32_array(pos_v, {pw_seq});
-        Array sel = mx::zeros({pw_seq, 8}, mx::int32);
-        PagedBf16Page pg(pw_rows, r_kv + rope_dim);
-        pg.rows = mx::zeros({pw_rows, r_kv + rope_dim}, mx::bfloat16);
-        mx::eval({qa, qr, sink_mla, sel, pg.rows});
-        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(
-            cfg.mla_qk_nope_head_dim + cfg.mla_qk_rope_head_dim));
-        Array o_mla = detail::run_mla_sparse_splitk_decode(
-            qa, qr, sink_mla, sel, pos, {&pg}, cfg.mla_page_rows, pw_rows, 4, r_kv, rope_dim, sm_scale);
-        mx::eval({o_mla});
-    }
 }
 
 }  // namespace vf::ernie55

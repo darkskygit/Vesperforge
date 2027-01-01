@@ -7090,27 +7090,7 @@ void test_decode_vec8_reg_reuse_0ulp_and_guards() {
         return a;
     };
 
-    // 1. Prewarm must warm PSOs with numel >= 8 tensors without polluting any dispatch counter.
-    {
-        const uint64_t hg_v = detail::hca_global_vec_dispatches;
-        const uint64_t hg_v8 = detail::hca_global_vec8_dispatches;
-        const uint64_t hs_v = detail::hca_swa_vec_dispatches;
-        const uint64_t hs_v8 = detail::hca_swa_vec8_dispatches;
-        const uint64_t m_v = detail::mla_sparse_vec_dispatches;
-        const uint64_t m_v8 = detail::mla_sparse_vec8_dispatches;
-        const uint64_t m_red = detail::mla_splitk_reduce_dispatches;
-        prewarm_ernie55_decode_attn();
-        mx::synchronize();
-        check(detail::hca_global_vec_dispatches == hg_v, "prewarm must not increment hca_global_vec_dispatches");
-        check(detail::hca_global_vec8_dispatches == hg_v8, "prewarm must not increment hca_global_vec8_dispatches");
-        check(detail::hca_swa_vec_dispatches == hs_v, "prewarm must not increment hca_swa_vec_dispatches");
-        check(detail::hca_swa_vec8_dispatches == hs_v8, "prewarm must not increment hca_swa_vec8_dispatches");
-        check(detail::mla_sparse_vec_dispatches == m_v, "prewarm must not increment mla_sparse_vec_dispatches");
-        check(detail::mla_sparse_vec8_dispatches == m_v8, "prewarm must not increment mla_sparse_vec8_dispatches");
-        check(detail::mla_splitk_reduce_dispatches == m_red, "prewarm must not increment mla_splitk_reduce_dispatches");
-    }
-
-    // 2. Non-16B-aligned row-contiguous slices (+2B, +4B, +8B) vs 16B-aligned across HCA global, HCA SWA, MLA sparse.
+    // 1. Non-16B-aligned row-contiguous slices (+2B, +4B, +8B) vs 16B-aligned across HCA global, HCA SWA, MLA sparse.
     {
         constexpr int seq = 2, H = 16, D = 512, page_rows = 32, ring_size = 32;
         constexpr int R_KV = 512, ROPE = 64, STRIDE = R_KV + ROPE;

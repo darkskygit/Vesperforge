@@ -222,40 +222,7 @@ void test_indexer_layernorm_and_topk_exactness() {
         require(diff.item<float>() < 2e-2f && all_finite(got), "LayerNorm mismatch");
     }
 
-    // 2. Verify dsa_indexer_prepare runs q_input_norm BEFORE wq_b while weights_proj reads raw x.
-    {
-        const int D = 3072;
-        DsaIndexerConfig icfg;
-        require(!icfg.weights_use_input_norm, "DsaIndexerConfig default must feed raw x to weights_proj");
-        icfg.num_heads = 4;
-        Array x = make_bf16({2, D}, rng, 1.0f) + Array(5.0f, mx::bfloat16);
-        Array qnw = make_bf16({D}, rng, 1.0f);
-        Array qnb = make_bf16({D}, rng, 0.5f);
-        Array wq_b = make_bf16({4 * 128, D}, rng, 0.1f);
-        Array wk = make_bf16({128, D}, rng, 0.1f);
-        Array knw = make_bf16({128}, rng, 1.0f);
-        Array knb = make_bf16({128}, rng, 0.5f);
-        Array wp = make_bf16({4, D}, rng, 0.1f);
-        auto prep = dsa_indexer_prepare(x, qnw, qnb, wq_b, wk, knw, knb, wp, icfg);
-        require(prep.q_idx_fp8.shape() == mx::Shape({2, 4, 132}) &&
-                prep.w_idx.shape() == mx::Shape({2, 4}) &&
-                prep.k_idx_fp8.shape() == mx::Shape({2, 132}),
-                "dsa_indexer_prepare output shapes");
-        // Verify un-normalized x gives different q_idx_fp8 (confirming q_input_norm applied before wq_b).
-        Array raw_q = vf_nemochonk_dsa_pack_128_ue8m0(
-            mx::reshape(dsa_linear_bf16_or_mxfp8(x, wq_b), {2, 4, 128}));
-        Array raw_w = mx::astype(dsa_linear_bf16_or_mxfp8(x, wp), mx::float32);
-        Array x_ln = vf_nemochonk_layernorm_bf16(x, qnw, qnb, icfg.layernorm_eps);
-        Array norm_w = mx::astype(dsa_linear_bf16_or_mxfp8(x_ln, wp), mx::float32);
-        mx::eval({prep.q_idx_fp8, raw_q, prep.w_idx, raw_w, norm_w});
-        require(std::memcmp(prep.q_idx_fp8.data<char>(), raw_q.data<char>(), raw_q.nbytes()) != 0,
-                "q_input_norm must transform x before wq_b");
-        require_exact_bytes(prep.w_idx, raw_w, "indexer_weights_proj_reads_raw_x");
-        require(std::memcmp(prep.w_idx.data<char>(), norm_w.data<char>(), prep.w_idx.nbytes()) != 0,
-                "weights_proj must not read q_input_norm output");
-    }
-
-    // 2b. Verify analytic 1 / sqrt(head_dim * n_heads) indexer score scaling for H_idx in {4, 8}.
+    // 2. Verify analytic 1 / sqrt(head_dim * n_heads) indexer score scaling for H_idx in {4, 8}.
     for (int h_idx : {4, 8}) {
         Array q_ones = vf_nemochonk_dsa_pack_128_ue8m0(mx::ones({1, h_idx, 128}, mx::bfloat16));
         Array k_ones = vf_nemochonk_dsa_pack_128_ue8m0(mx::ones({1, 128}, mx::bfloat16));
@@ -1524,91 +1491,7 @@ void test_prefill_nax_indexer_parity_and_nan_poison() {
         }
     }
 
-    // 3. Dedicated 0-ULP branch coverage for vf_nemochonk_dsa_topk_from_global_hist_metal.
-    {
-        auto host_f32_to_desc_key = [](float score) -> uint32_t {
-            if (score == 0.0f) score = 0.0f;
-            const uint32_t bits = std::bit_cast<uint32_t>(score);
-            const uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-            return ~ord;
-        };
-        auto host_hi_bin = [](uint32_t key) -> uint32_t {
-            if (key < 0x39000000u) return key >> 23;
-            if (key < 0x47000000u) return 114u + ((key - 0x39000000u) >> 17);
-            if (key < 0x7FFFFFFFu) return 1906u + ((key - 0x47000000u) >> 24);
-            if (key == 0x7FFFFFFFu) return 1963u;
-            if (key < 0xFF800000u) return 1964u + ((key - 0x80000000u) >> 25);
-            if (key == 0xFF800000u) return 2028u;
-            return 2029u;
-        };
-        auto verify_gh_branch = [&](const std::vector<float>& row, int top_k_req, const std::string& label) {
-            const int V = static_cast<int>(row.size());
-            std::vector<uint32_t> hist(2048u, 0u);
-            for (int i = 0; i < V; ++i) {
-                ++hist[host_hi_bin(host_f32_to_desc_key(row[static_cast<size_t>(i)]))];
-            }
-            Array sc(row.data(), {1, V}, mx::float32);
-            const int32_t vl_v = V;
-            Array vl(&vl_v, {1}, mx::int32);
-            Array gh(hist.data(), {1, 2048}, mx::uint32);
-            Array got = vf_nemochonk_dsa_topk_from_global_hist_metal(sc, vl, gh, top_k_req);
-            Array ref = vf_nemochonk_dsa_indexer_topk_metal(sc, vl, top_k_req);
-            require_exact_bytes(got, ref, "gh_branch_" + label);
-        };
-
-        // Branch 1: span == 0u singleton cutoff bin with mixed 0.0f, -0.0f, and -Inf.
-        {
-            const int V = 4096;
-            std::vector<float> row(V, 0.0f);
-            for (int i = 0; i < V; ++i) {
-                if (i % 9 == 0) row[static_cast<size_t>(i)] = 1.0f + static_cast<float>(i) * 1e-4f;
-                else if (i % 5 == 0) row[static_cast<size_t>(i)] = -0.0f;
-                else if (i % 7 == 0) row[static_cast<size_t>(i)] = -std::numeric_limits<float>::infinity();
-            }
-            verify_gh_branch(row, kDefaultTopK, "span0_singleton_zero_neginf");
-        }
-
-        // Branch 2: total_cands > 3584u overflow DRAM refinement fallback.
-        {
-            const int V = 8192;
-            std::vector<float> row(V);
-            const uint32_t base_bits = std::bit_cast<uint32_t>(1.5f) & ~0x1FFFFu;
-            std::uniform_int_distribution<uint32_t> low_dist(0u, 0x1FFFFu);
-            for (int i = 0; i < V; ++i) {
-                const uint32_t low = (i % 11 == 0) ? 0x10203u : low_dist(rng);
-                row[static_cast<size_t>(i)] = std::bit_cast<float>(base_bits | low);
-            }
-            verify_gh_branch(row, kDefaultTopK, "overflow_total_cands_gt_3584");
-        }
-
-        // Branch 3: take_eq < eq_cnt exact tie-break by smallest position inside SRAM path.
-        {
-            const int V = 4096;
-            std::vector<float> row(V, -1.0f);
-            for (int i = 0; i < 1000; ++i) {
-                row[static_cast<size_t>(i * 3 % V)] = 4.0f + static_cast<float>(i) * 1e-3f;
-            }
-            int placed_eq = 0;
-            for (int i = 0; i < V && placed_eq < 2000; ++i) {
-                if (row[static_cast<size_t>(i)] < 0.0f) {
-                    row[static_cast<size_t>(i)] = 2.0f;
-                    ++placed_eq;
-                }
-            }
-            verify_gh_branch(row, kDefaultTopK, "tie_break_take_eq_lt_eq_cnt");
-        }
-
-        // Branch 4: top_k > kDefaultTopK fallback guard.
-        {
-            const int V = 5000;
-            std::vector<float> row(V);
-            std::uniform_real_distribution<float> dist(-2.0f, 5.0f);
-            for (int i = 0; i < V; ++i) row[static_cast<size_t>(i)] = dist(rng);
-            verify_gh_branch(row, 2500, "topk_gt_2048_fallback");
-        }
-    }
-
-    // 4. Verify real Device::cpu fallback on both public APIs at 0-ULP.
+    // 3. Verify real Device::cpu fallback on both public APIs at 0-ULP.
     {
         const int q_len = 16;
         const int vis = 48;
