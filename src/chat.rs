@@ -679,11 +679,12 @@ pub fn pretokenize_tekken_v15(text: &str, digits: DigitGrouping) -> Vec<&str> {
                 }
                 end = start + rel + ch.len_utf8();
             }
-            for (rel, ch) in text[end..].char_indices() {
+            let trail_base = end;
+            for (rel, ch) in text[trail_base..].char_indices() {
                 if !matches!(ch, '\r' | '\n' | '/') {
                     break;
                 }
-                end = end + rel + ch.len_utf8();
+                end = trail_base + rel + ch.len_utf8();
             }
             pieces.push(&text[i..end]);
             i = end;
@@ -3001,6 +3002,13 @@ mod tests {
         assert!(raw_chat.prompt("a", Some("sys"), 0, false).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tekken_split_handles_multi_newline_before_multibyte_utf8() {
+        let sample = "hello.\n\n机器//中文\r\n\r\n测试";
+        let pieces = pretokenize_tekken_v15(sample, DigitGrouping::RightAlignedTriples);
+        assert_eq!(pieces.concat(), sample);
     }
 
     #[test]
