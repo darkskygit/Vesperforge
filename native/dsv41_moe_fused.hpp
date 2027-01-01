@@ -1231,7 +1231,7 @@ inline void dsv41_w2_tile(const device bfloat* x, const device uint32_t* w,
     constexpr size_t W_STRIDE = size_t(K) * size_t(BITS) / 8;
     constexpr size_t G_STRIDE = size_t(K) / size_t(GS);
     const size_t row = size_t(expert) * size_t(N) + size_t(col);
-    const auto* wl = (const device uint8_t*)w + row * W_STRIDE + size_t(lane) * size_t(V * BITS / 8);
+    const device uint8_t* wl = (const device uint8_t*)w + row * W_STRIDE + size_t(lane) * size_t(V * BITS / 8);
     const size_t group = row * G_STRIDE + size_t(lane / (GS / V));
     uint routes[H];
     size_t inputs[H];
@@ -1415,7 +1415,7 @@ inline void dsv41_w2_mxfp4_tile(const device bfloat* x, const device uint32_t* w
     constexpr uint STEP = 32 * V;
     constexpr uint K_ALIGNED = K / STEP * STEP;
     const size_t row = size_t(expert) * N + col;
-    const auto* wl = (const device uint8_t*)w + row * (K / 2) + lane * (V / 2);
+    const device uint8_t* wl = (const device uint8_t*)w + row * (K / 2) + lane * (V / 2);
     const size_t group = row * (K / 32) + lane / (32 / V);
     uint routes[H];
     uint inputs[H];
