@@ -806,8 +806,8 @@ inline void draft_batch(const Weights& w, Parameters& params,
         auto& st = *lanes[n].state;
         auto x = fuse(w, *st.pending, embeddings);
         auto branch = norm(w, x, "input_layernorm");
-        x = x + mla_with_weights(w, params.absorb_key, params.absorb_value, false,
-            attention, branch, st.cache, schedule.defer_sparse(), 1, false, true);
+        x = x + mla_with_weights(w, params.absorb_key, params.absorb_value,
+            attention, branch, st.cache, schedule.defer_sparse(), 1, true);
         x = x + moe(w, prefix + "mlp", norm(w, x, "post_attention_layernorm"),
                     layer, false, st.cache.decode_moe, &schedule);
         auto pick = mx::argmax(w.linear(norm(w, x, "shared_head.norm"), "lm_head"), 1);

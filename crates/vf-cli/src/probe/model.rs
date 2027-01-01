@@ -219,7 +219,7 @@ impl batch::Observer for Probe {
             "effective_layout_fingerprint": (layout != [0; 32]).then(|| hex_sha256(&layout)),
             "source_fingerprint": model.source_weight_fingerprint().map(|d| hex_sha256(&d)),
             "speculative_head": {
-                "selected_by_policy": flash_mtp || !matches!(load, ModelLoad::Plain | ModelLoad::GlmSparseNax { mtp: false }),
+                "selected_by_policy": flash_mtp || !matches!(load, ModelLoad::Plain),
                 "loaded": model.mtp_loaded(),
                 "kind": match model.kind() {
                     ModelKind::Inkling2 | ModelKind::Ernie55 | ModelKind::DeepSeek41 => "dspark",
@@ -342,7 +342,7 @@ fn worker_document(path: PathBuf) -> Value {
     let options = batch::Options {
         model: Some(path.clone()), requests: PathBuf::new(), streams: 1, max_tokens: OUTPUT_TOKENS,
         quiet: true, precision: precision::PrecisionMode::Auto, sentinel: Default::default(),
-        context_length: None, wired_gib: None, glm_sparse_nax: false, mtp: false, no_mtp: false,
+        context_length: None, wired_gib: None, mtp: false, no_mtp: false,
         mtp_file: None, draft_model: None, draft_quant: None, stream: false,
         convert: Default::default(), quant_cache_from_cli: false,
         context_cache: None, context_cache_max_gib: None,

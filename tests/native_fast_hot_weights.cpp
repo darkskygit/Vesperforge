@@ -117,7 +117,7 @@ void check_mla_absorption() {
     const auto run = [&](bool decoding) {
         const DecodeHotWeightsScope scope(w, decoding, 1, true);
         Cache cache;
-        return advance_mla(w, params, 3, prefix, q, latent, pool, pool, cache, false, 1, false, decoding, [] {
+        return advance_mla(w, params, 3, prefix, q, latent, pool, pool, cache, false, 1, decoding, [] {
             throw std::logic_error("one-row MLA should use dense attention");
             return std::pair{mx::zeros({1}), mx::zeros({1})};
         });

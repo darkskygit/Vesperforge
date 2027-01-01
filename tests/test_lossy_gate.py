@@ -19,7 +19,6 @@ C_DS41_PREFILL = 1 << 22
 CATALOG = {
     "plans": {
         "EXACT": 0,
-        "C_GLM_SPARSE_NAX": 0x10,
         "C_BAILING_PREFILL": 0x20,
         "C_ERNIE55_PREFILL": 0x40,
         "C_QWEN_DFLASH_QMM": 0x80,
@@ -140,15 +139,15 @@ def dflash_suite_records(rows=8, teacher_blocks=64, fr_committed=None):
 
 class PlanClassTest(unittest.TestCase):
     def test_loosest_class_decides(self):
-        self.assertEqual(plan_class(0x10), "C")
+        self.assertEqual(plan_class(0x20), "C")
         self.assertEqual(plan_class(0x400), "K")
-        self.assertEqual(plan_class(0x1000 | 0x10), "W")
-        self.assertEqual(plan_class(0x410), "K")
+        self.assertEqual(plan_class(0x1000 | 0x20), "W")
+        self.assertEqual(plan_class(0x420), "K")
         with self.assertRaises(ValueError):
             plan_class(0)
         with self.assertRaises(ValueError):
             plan_class(1 << 24)
-        for retired in ("W_HOT_HI6", "0x1", "0x400", "0x1000", "4096"):
+        for retired in ("W_HOT_HI6", "0x1", "0x10", "0x400", "0x1000", "4096"):
             with self.subTest(retired=retired), self.assertRaises(ValueError):
                 parse_plan(retired)
         synthetic_w = {
@@ -991,7 +990,7 @@ class SuiteAndCliTest(unittest.TestCase):
             self.assertEqual(receipt["class"], "auto")
             for retired in (
                 "C_QWEN_WIDE_M4", "C_FLASH_WIDE_QMV", "W_HOT_HI6", "W_HOT_HI5", "W_HOT_HI4",
-                "0x1", "0x2", "0x4", "0x400", "0x1000", "0x2000", "0x4000",
+                "0x1", "0x2", "0x4", "0x10", "0x400", "0x1000", "0x2000", "0x4000",
             ):
                 with self.subTest(retired=retired):
                     bad = subprocess.run(

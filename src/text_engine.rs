@@ -4337,12 +4337,12 @@ mod tests {
         engine.tick();
         assert_eq!(calls.borrow()[0], Call::Cohort(vec![0, 1]));
 
-        // Divergent prefill plans (`EXACT` vs `C_GLM_SPARSE_NAX`) stay isolated.
+        // Divergent prefill plans (`EXACT` vs `C_DS41_PREFILL`) stay isolated.
         let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
         let mut auto_lane = spec(1024, 1, PrecisionMode::Auto, true, false);
         auto_lane.open.plan = Plan::EXACT;
         let mut fast_lane = spec(2048, 1, PrecisionMode::Fast, true, false);
-        fast_lane.open.plan = Plan::C_GLM_SPARSE_NAX;
+        fast_lane.open.plan = Plan::C_DS41_PREFILL;
         engine.admit(auto_lane).unwrap();
         engine.admit(fast_lane).unwrap();
         engine.tick();

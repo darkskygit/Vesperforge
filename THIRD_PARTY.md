@@ -11,7 +11,7 @@ source.
 | Path | License | What |
 | --- | --- | --- |
 | everything not listed below | AGPL-3.0-only | Rust runtime, C++20/Metal operators, tests and tools |
-| `native/vendor/omlx_glm/` | Apache-2.0 | GLM KDA prework, NAX indexer, sparse MLA, router and HC mix kernels from oMLX |
+| `native/vendor/omlx_glm/` | Apache-2.0 | GLM KDA prework, router and HC mix kernels from oMLX |
 | `native/vendor/omlx_qsa/` | Apache-2.0; parts MIT | QSA dispatch, NAX, simdgroup, decode-select and indexed-decode kernels from oMLX; indexed reduction adapts Apple MLX `sdpa_vector.h` (MIT, `MLX_LICENSE.txt`); MLX-Serve notice in `MLX_SERVE_LICENSE.txt` |
 | `native/vendor/omlx_hc/` | Apache-2.0 | Singleton hyper-connection kernels from oMLX |
 | `native/vendor/omlx_router/` | Apache-2.0 | MoE router GEMV and precise softmax from oMLX |
@@ -155,8 +155,6 @@ Chat templates and encoder test cases copied verbatim from `deepseek-ai/DeepSeek
 | `omlx_row_exact_qmv/source.hpp` | `omlx/patches/row_exact_qmv.py`, `omlx/patches/moe_verify_gather.py` | in header |
 | `omlx_router/*.hpp` | `omlx/patches/qwen35_moe_router.py` | `7ae83d75…9d72` |
 | `omlx_glm/kda_prework.hpp` | `omlx/patches/glm53_kda_prework.py` | in header |
-| `omlx_glm/indexer_nax.hpp` | `omlx/patches/glm_moe_dsa/indexer_nax.py` (with threadgroup-staged `64x128` BF16 pool-key variant `indexer_nax_score_staged` keeping upstream reduction order) | in header |
-| `omlx_glm/sparse_mla_nax.hpp` | `omlx/patches/glm_moe_dsa/sparse_mla_nax.py` | in header |
 | `omlx_glm/router_source.hpp`, `omlx_glm/hc_mix_source.hpp` | `omlx/patches/mlx_vlm_glm5_next_compat/decode_kernels.py` | in header |
 
 The adaptations keep upstream arithmetic and reduction order unless the header

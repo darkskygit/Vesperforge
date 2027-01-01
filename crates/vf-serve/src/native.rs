@@ -763,7 +763,6 @@ fn request_lane_plan(
 fn select_lane_plan(
     kind: precision::ModelKind,
     mtp_loaded: bool,
-    default_glm_sparse_nax: bool,
     mode: PrecisionMode,
     width: usize,
     budget: &LaneBudget,
@@ -814,10 +813,7 @@ fn select_lane_plan(
         }
         return Ok((plan, false, true));
     }
-    let mut plan = request_lane_plan(kind, mode, budget, width, greedy)?;
-    if mode != PrecisionMode::Exact && !dflash2_loaded && default_glm_sparse_nax {
-        plan = plan | Plan::C_GLM_SPARSE_NAX;
-    }
+    let plan = request_lane_plan(kind, mode, budget, width, greedy)?;
     let mtp = !dflash2_loaded
         && !matches!(
             kind,
@@ -1863,7 +1859,7 @@ impl NativeText {
             && !deepseek41
         {
             let candidates = match loaded_tier {
-                load_policy::ModelLoad::GlmSparseNax { mtp: true }
+                load_policy::ModelLoad::Mtp
                     if checkpoint.glm && checkpoint.glm_nextn =>
                 {
                     Some(load_policy::GLM_NEXTN_WIRED_GIB)
@@ -3368,7 +3364,6 @@ impl NativeText {
         select_lane_plan(
             layout.kind(),
             layout.mtp_loaded(),
-            layout.default_glm_sparse_nax(),
             mode,
             width,
             budget,
@@ -11246,7 +11241,6 @@ mod multimodal_tests {
             select_lane_plan(
                 ModelKind::Qwen27,
                 false,
-                false,
                 PrecisionMode::Auto,
                 4,
                 &budget,
@@ -11261,7 +11255,6 @@ mod multimodal_tests {
         assert_eq!(
             select_lane_plan(
                 ModelKind::Qwen27,
-                false,
                 false,
                 PrecisionMode::Exact,
                 4,
@@ -11278,7 +11271,6 @@ mod multimodal_tests {
             select_lane_plan(
                 ModelKind::Qwen27,
                 false,
-                false,
                 PrecisionMode::Auto,
                 4,
                 &budget,
@@ -11294,7 +11286,6 @@ mod multimodal_tests {
             select_lane_plan(
                 ModelKind::Qwen27,
                 false,
-                false,
                 PrecisionMode::Auto,
                 4,
                 &budget,
@@ -11309,7 +11300,6 @@ mod multimodal_tests {
         let (_, mtp, dflash2) = select_lane_plan(
             ModelKind::Qwen27,
             true,
-            false,
             PrecisionMode::Auto,
             4,
             &budget,
@@ -11323,7 +11313,7 @@ mod multimodal_tests {
     }
 
     #[test]
-    fn native_lane_plan_glm_sparse_nax_opt_in_respects_exact_and_media() {
+    fn native_lane_plan_glm_uses_exact_and_respects_media() {
         use vesperforge::precision::{ModelKind, Plan, PrecisionMode};
 
         if vesperforge::precision::candidate_plan_override() != Ok(None) {
@@ -11336,7 +11326,6 @@ mod multimodal_tests {
                     select_lane_plan(
                         ModelKind::Glm53,
                         true,
-                        false,
                         mode,
                         4,
                         &budget,
@@ -11347,31 +11336,10 @@ mod multimodal_tests {
                     .unwrap(),
                     (Plan::EXACT, greedy, false)
                 );
-                let expected = if mode == PrecisionMode::Exact {
-                    Plan::EXACT
-                } else {
-                    Plan::C_GLM_SPARSE_NAX
-                };
-                assert_eq!(
-                    select_lane_plan(
-                        ModelKind::Glm53,
-                        true,
-                        true,
-                        mode,
-                        4,
-                        &budget,
-                        greedy,
-                        false,
-                        (false, false, false),
-                    )
-                    .unwrap(),
-                    (expected, greedy, false)
-                );
             }
             assert_eq!(
                 select_lane_plan(
                     ModelKind::Glm53,
-                    true,
                     true,
                     mode,
                     4,

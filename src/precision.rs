@@ -125,8 +125,6 @@ impl Plan {
     pub const EXACT: Self = Self(0);
 
     // C class.
-    /// Metal 4 NAX sparse prefill attention for GLM-5.3.
-    pub const C_GLM_SPARSE_NAX: Self = Self(1 << 4);
     pub const C_BAILING_PREFILL: Self = Self(1 << 5);
     pub const C_ERNIE55_PREFILL: Self = Self(1 << 6);
     pub const C_QWEN_DFLASH_QMM: Self = Self(1 << 7);
@@ -148,8 +146,7 @@ impl Plan {
 
     /// Knobs that act only in prefill. Decode ignores them, so they never block MTP.
     pub const PREFILL_ONLY: Self = Self(
-        Self::C_GLM_SPARSE_NAX.0
-            | Self::C_BAILING_PREFILL.0
+        Self::C_BAILING_PREFILL.0
             | Self::C_ERNIE55_PREFILL.0
             | Self::C_DS41_PREFILL.0,
     );
@@ -161,8 +158,7 @@ impl Plan {
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 7] = [
-        (Self::C_GLM_SPARSE_NAX, "C_GLM_SPARSE_NAX"),
+    pub const KNOWN: [(Self, &'static str); 6] = [
         (Self::C_BAILING_PREFILL, "C_BAILING_PREFILL"),
         (Self::C_ERNIE55_PREFILL, "C_ERNIE55_PREFILL"),
         (Self::C_QWEN_DFLASH_QMM, "C_QWEN_DFLASH_QMM"),
@@ -262,15 +258,6 @@ impl Plan {
             self
         } else {
             self.without(Self::C_DS41_PREFILL)
-        }
-    }
-
-    /// Strip GLM sparse NAX prefill when the model is not GLM-5.3 or the runtime lacks support.
-    pub const fn admit_glm_sparse_nax(self, model: ModelKind, supported: bool) -> Self {
-        if matches!(model, ModelKind::Glm53) && supported {
-            self
-        } else {
-            self.without(Self::C_GLM_SPARSE_NAX)
         }
     }
 
@@ -563,7 +550,7 @@ pub fn effective_decode_plans(plans: &[Plan]) -> Vec<Plan> {
 pub fn effective_decode_plans_with_nax_guard(
     plans: &[Plan], guard_nax: impl Fn(usize) -> bool,
 ) -> Vec<Plan> {
-    let prefill_only_decode_exact = Plan::C_DS41_PREFILL.union(Plan::C_GLM_SPARSE_NAX);
+    let prefill_only_decode_exact = Plan::C_DS41_PREFILL;
     plans.iter().enumerate().map(|(lane, &plan)| {
         let plan = plan.without(prefill_only_decode_exact);
         if plan.intersects(Plan::C_VERIFY_NAX_QMV) {
@@ -884,7 +871,7 @@ mod tests {
         assert!(plan.allows_dflash2(ModelKind::Qwen27));
         for kind in [ModelKind::Qwen27, ModelKind::FlashNext, ModelKind::Qwen4Moe35B] {
             assert!(Plan::EXACT.allows_dflash2(kind));
-            assert!(!Plan::C_GLM_SPARSE_NAX.allows_dflash2(kind));
+            assert!(!Plan::C_BAILING_PREFILL.allows_dflash2(kind));
             assert!(!(plan | Plan::C_VERIFY_NAX_QMV).allows_dflash2(kind));
         }
         assert!(!plan.allows_dflash2(ModelKind::FlashNext));
@@ -896,7 +883,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 7);
+        assert_eq!(Plan::KNOWN.len(), 6);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -913,8 +900,8 @@ mod tests {
     #[test]
     fn validation_rejects_unknown_and_retired_bits() {
         assert!(Plan::EXACT.validate().is_ok());
-        assert!((Plan::C_GLM_SPARSE_NAX | Plan::C_VERIFY_NAX_QMV).validate().is_ok());
-        for retired in [1u32 << 0, 1 << 1, 1 << 2, 1 << 10, 1 << 12, 1 << 13, 1 << 14] {
+        assert!((Plan::C_BAILING_PREFILL | Plan::C_VERIFY_NAX_QMV).validate().is_ok());
+        for retired in [1u32 << 0, 1 << 1, 1 << 2, 1 << 4, 1 << 10, 1 << 12, 1 << 13, 1 << 14] {
             assert!(Plan(retired).validate().is_err(), "{retired:#x}");
             assert!((Plan::C_VERIFY_NAX_QMV | Plan(retired)).validate().is_err(), "{retired:#x}");
         }
@@ -1107,8 +1094,8 @@ mod tests {
             Plan::C_QWEN_DFLASH_QMM | Plan::C_VERIFY_NAX_QMV,
             Plan::C_QWEN_DFLASH_QMM | Plan::C_VERIFY_NAX_SDPA,
             Plan::C_QWEN_DFLASH_QMM | Plan::DFLASH2_NAX_VERIFY,
-            Plan::C_GLM_SPARSE_NAX | Plan::C_VERIFY_NAX_QMV,
-            Plan::C_GLM_SPARSE_NAX | Plan::DFLASH2_NAX_VERIFY,
+            Plan::C_BAILING_PREFILL | Plan::C_VERIFY_NAX_QMV,
+            Plan::C_BAILING_PREFILL | Plan::DFLASH2_NAX_VERIFY,
         ] {
             assert!(!bad.allows_dflash2(Qwen27));
             assert!(!bad.allows_single_dflash2(Qwen27));
@@ -1162,7 +1149,7 @@ mod tests {
 
     #[test]
     fn prefill_strips_decode_only_knobs() {
-        let plan = Plan::C_GLM_SPARSE_NAX
+        let plan = Plan::C_BAILING_PREFILL
             | Plan::C_QWEN_DFLASH_QMM
             | Plan::C_VERIFY_NAX_QMV
             | Plan::C_VERIFY_NAX_SDPA
@@ -1174,7 +1161,7 @@ mod tests {
                 | Plan::C_VERIFY_NAX_QMV
                 | Plan::C_VERIFY_NAX_SDPA
         );
-        assert_eq!(plan.for_prefill(), Plan::C_GLM_SPARSE_NAX | Plan::C_DS41_PREFILL);
+        assert_eq!(plan.for_prefill(), Plan::C_BAILING_PREFILL | Plan::C_DS41_PREFILL);
         assert_eq!(Plan::C_QWEN_DFLASH_QMM.for_prefill(), Plan::EXACT);
         assert_eq!(Plan::C_VERIFY_NAX_QMV.for_prefill(), Plan::EXACT);
         assert_eq!(Plan::EXACT.for_prefill(), Plan::EXACT);
@@ -1196,16 +1183,14 @@ mod tests {
             }
         }
 
-        let glm = Plan::C_GLM_SPARSE_NAX;
-        for plan in [glm, Plan::PREFILL_ONLY] {
+        for plan in [Plan::C_BAILING_PREFILL, Plan::PREFILL_ONLY] {
             assert!(plan.allows_mtp(ModelKind::Glm53), "{plan:?}");
             assert!(!plan.for_decode().intersects(Plan::PREFILL_ONLY), "{plan:?}");
             let lossy = plan | Plan::C_QWEN_DFLASH_QMM;
             assert_eq!(lossy.for_decode(), Plan::C_QWEN_DFLASH_QMM);
             assert!(!lossy.allows_mtp(ModelKind::Glm53), "{plan:?}");
         }
-        assert!((glm | Plan::C_VERIFY_NAX_SDPA).allows_mtp(ModelKind::Qwen27));
-        assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.plan.intersects(glm)));
+        assert!((Plan::C_BAILING_PREFILL | Plan::C_VERIFY_NAX_SDPA).allows_mtp(ModelKind::Qwen27));
     }
 
     #[test]
@@ -1384,10 +1369,10 @@ mod tests {
 
     #[test]
     fn plan_names_and_debug_are_stable() {
-        let plan = Plan::C_GLM_SPARSE_NAX | Plan::C_BAILING_PREFILL;
-        assert_eq!(plan.names(), ["C_GLM_SPARSE_NAX", "C_BAILING_PREFILL"]);
+        let plan = Plan::C_BAILING_PREFILL | Plan::C_ERNIE55_PREFILL;
+        assert_eq!(plan.names(), ["C_BAILING_PREFILL", "C_ERNIE55_PREFILL"]);
         assert_eq!(format!("{:?}", Plan::EXACT), "Plan::EXACT");
-        assert_eq!(serde_json::to_string(&plan).unwrap(), "48");
+        assert_eq!(serde_json::to_string(&plan).unwrap(), "96");
     }
 
     #[test]
@@ -1411,13 +1396,9 @@ mod tests {
             Ok(Some(Plan::C_BAILING_PREFILL))
         );
         for retired in ["C_QWEN_WIDE_M4", "C_FLASH_WIDE_QMV", "W_HOT_HI6", "W_HOT_HI5", "W_HOT_HI4",
-                        "0x1", "0x2", "0x4", "0x400", "0x1000", "0x2000", "0x4000"] {
+                        "0x1", "0x2", "0x4", "0x10", "0x400", "0x1000", "0x2000", "0x4000"] {
             assert!(parse_candidate_plan_override(Some(retired)).is_err(), "{retired}");
         }
-        assert_eq!(
-            parse_candidate_plan_override(Some("0x10")),
-            Ok(Some(Plan::C_GLM_SPARSE_NAX))
-        );
         assert!(parse_candidate_plan_override(Some("0x8")).is_err());
         assert!(parse_candidate_plan_override(Some("0x100")).is_err());
         assert!(parse_candidate_plan_override(Some("abc")).is_err());
@@ -1427,64 +1408,5 @@ mod tests {
             try_resolve(PrecisionMode::Exact, ModelKind::Qwen27, 8192, 4),
             Ok(Plan::EXACT)
         );
-    }
-
-    #[test]
-    fn glm53_sparse_nax_plan_contract() {
-        let plan = Plan::C_GLM_SPARSE_NAX;
-        assert_eq!(plan.bits(), 1 << 4);
-        assert!(Plan::C_MASK.contains(plan));
-        assert!(Plan::PREFILL_ONLY.contains(plan));
-        assert!(!Plan::DECODE_ONLY.contains(plan));
-        assert_eq!(plan.validate(), Ok(plan));
-        assert_eq!(plan.names(), ["C_GLM_SPARSE_NAX"]);
-        assert_eq!(plan.for_prefill(), plan);
-        assert_eq!(plan.for_decode(), Plan::EXACT);
-        assert!(plan.allows_mtp(ModelKind::Glm53));
-        assert_eq!(plan.for_sampled_decode(), plan);
-        assert_eq!(plan.for_decode().for_sampled_decode(), Plan::EXACT);
-        assert_eq!(effective_decode_plans(&[plan, Plan::EXACT]), [Plan::EXACT; 2]);
-        assert_eq!(plan.admit_glm_sparse_nax(ModelKind::Glm53, true), plan);
-        assert_eq!(plan.admit_glm_sparse_nax(ModelKind::Glm53, false), Plan::EXACT);
-        assert_eq!(plan.admit_glm_sparse_nax(ModelKind::Qwen27, true), Plan::EXACT);
-        assert_eq!(
-            (plan | Plan::C_BAILING_PREFILL).admit_glm_sparse_nax(ModelKind::Qwen27, true),
-            Plan::C_BAILING_PREFILL
-        );
-        assert_eq!(
-            parse_candidate_plan_override(Some("C_GLM_SPARSE_NAX")),
-            Ok(Some(plan))
-        );
-        assert_eq!(parse_candidate_plan_override(Some("0x10")), Ok(Some(plan)));
-        for context in [8192, 65_536, 1_048_576] {
-            for width in 1..=4 {
-                assert_eq!(auto_plan_for(ModelKind::Glm53, context, width), Plan::EXACT);
-                assert_eq!(auto_plan_for_draft(ModelKind::Glm53, context, width, true), Plan::EXACT);
-                assert_eq!(
-                    resolve_with_candidate(PrecisionMode::Exact, ModelKind::Glm53, context, width, false, None),
-                    Plan::EXACT
-                );
-                assert_eq!(
-                    resolve_with_candidate(PrecisionMode::Exact, ModelKind::Glm53, context, width, false, Some(plan)),
-                    Plan::EXACT
-                );
-                assert_eq!(
-                    resolve_with_candidate(PrecisionMode::Auto, ModelKind::Glm53, context, width, false, None),
-                    Plan::EXACT
-                );
-                assert_eq!(
-                    resolve_with_candidate(PrecisionMode::Fast, ModelKind::Glm53, context, width, false, None),
-                    Plan::EXACT
-                );
-                assert_eq!(
-                    resolve_with_candidate(PrecisionMode::Auto, ModelKind::Glm53, context, width, false, Some(plan)),
-                    plan
-                );
-                assert_eq!(
-                    resolve_with_candidate(PrecisionMode::Fast, ModelKind::Glm53, context, width, false, Some(plan)),
-                    plan
-                );
-            }
-        }
     }
 }

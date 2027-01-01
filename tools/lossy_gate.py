@@ -1080,7 +1080,6 @@ def main(argv=None):
     run.add_argument("--draft-model")
     run.add_argument("--draft-quant", choices=("q4", "q8", "bf16"), default="q4")
     run.add_argument("--dflash-block-rows", type=int, choices=range(2, 9))
-    run.add_argument("--glm-sparse-nax", action="store_true")
     run.add_argument("--wired-gib", type=int)
     run.add_argument("--mlx-cache-gib", type=int)
     run.add_argument("--widths", help="override width probe widths with a comma-separated list")
@@ -1127,7 +1126,7 @@ def main(argv=None):
                     else "DFlash2 NAX projection cannot run with native MTP probes"
                 )
             probes = [probe for probe in probes if probe["op"] not in forbidden]
-        extra = ["--glm-sparse-nax"] if args.glm_sparse_nax else []
+        extra = []
         if args.wired_gib is not None:
             extra.extend(["--wired-gib", str(args.wired_gib)])
         if args.mlx_cache_gib is not None:

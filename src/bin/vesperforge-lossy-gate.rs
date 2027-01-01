@@ -1,7 +1,7 @@
 //! Same-process exact/candidate probes for `tools/lossy_gate.py`.
 //!
 //! usage: vesperforge-lossy-gate --list-plans
-//!    or: vesperforge-lossy-gate --model PATH --plan BITS [--widths N[,N]] [--glm-sparse-nax]
+//!    or: vesperforge-lossy-gate --model PATH --plan BITS [--widths N[,N]]
 //!        [--mlx-cache-gib N] [--wired-gib N]
 //!
 //! Reads one JSON probe per stdin line and writes one JSON result per stdout line:
@@ -262,7 +262,6 @@ fn shrinking_inputs(prompt: &[u32], steps: usize, width: usize, mtp: bool) -> Re
 
 struct Gate {
     model_path: PathBuf,
-    sparse_nax: bool,
     wired_limit: Option<u64>,
     model: OnceCell<TextModel>,
     chat: Option<chat::Chat>,
@@ -341,9 +340,7 @@ impl Gate {
             return Ok(m);
         }
         let checkpoint = load_policy::Checkpoint::probe(&self.model_path);
-        let mut loaded = if self.sparse_nax {
-            TextModel::load_glm_sparse_nax(&self.model_path)?
-        } else if let Some(limit) = self.wired_limit.filter(|_| checkpoint.manages_wired_budget()) {
+        let mut loaded = if let Some(limit) = self.wired_limit.filter(|_| checkpoint.manages_wired_budget()) {
             checkpoint.load_with_family_wired_budget(&self.model_path, limit)?
         } else {
             TextModel::load(&self.model_path)?
@@ -959,9 +956,7 @@ impl Gate {
         if !self.model.get().is_some_and(TextModel::mtp_loaded) {
             // Release the previous model first so the two copies of its weights never overlap.
             drop(self.model.take());
-            let loaded = if self.sparse_nax {
-                TextModel::load_glm_sparse_nax_mtp(&self.model_path)?
-            } else if let Some(limit) = self.wired_limit
+            let loaded = if let Some(limit) = self.wired_limit
                 .filter(|_| load_policy::Checkpoint::probe(&self.model_path).bailing)
             {
                 TextModel::load_bailing_for_context(&self.model_path, 1, true, 0, Some(limit))?
@@ -1547,7 +1542,6 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
     let mut quant = DraftQuant::Q4;
     let mut rows = None;
     let mut width_defaults = None;
-    let mut sparse_nax = false;
     let mut cache_gib = 4_u64;
     let mut wired_gib: Option<u64> = None;
     let mut iter = args.iter();
@@ -1575,7 +1569,6 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
             }
             "--draft-quant" => quant = iter.next().ok_or("--draft-quant requires a value")?.parse()?,
             "--dflash-block-rows" => rows = Some(iter.next().ok_or("--dflash-block-rows requires a value")?.parse()?),
-            "--glm-sparse-nax" => sparse_nax = true,
             "--wired-gib" => {
                 wired_gib = Some(iter.next().ok_or("--wired-gib requires a value")?.parse()?);
             }
@@ -1624,7 +1617,6 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
     let chat_opt = chat::Chat::load(&model).ok();
     let mut gate = Gate {
         model_path: model,
-        sparse_nax,
         wired_limit,
         model: OnceCell::new(),
         chat: chat_opt,
@@ -1809,7 +1801,6 @@ mod tests {
     fn probes_validate_steps_and_batch_width_before_loading() {
         let mut gate = Gate {
             model_path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
-            sparse_nax: false,
             wired_limit: None,
             model: OnceCell::new(),
             chat: None,
@@ -1884,15 +1875,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "unknown option --glm-wired-gib");
-    }
-
-    #[test]
-    fn plan_catalog_lists_glm_sparse_nax() {
-        let catalog = plan_catalog();
-        assert_eq!(
-            catalog["plans"]["C_GLM_SPARSE_NAX"].as_u64(),
-            Some(u64::from(Plan::C_GLM_SPARSE_NAX.bits()))
-        );
     }
 
     #[test]

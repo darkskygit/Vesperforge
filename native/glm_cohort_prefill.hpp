@@ -317,22 +317,10 @@ inline Array kda(const Weights& w, Parameters& params, int layer, const Array& x
 // finds the cache buffer still referenced by the previous segment's pending
 // attention, so MLX copies the whole [context, 512] latent (and the pool bank)
 // instead of updating it in place: three ~200 MB copies per MLA layer at 200K.
-// Past 2,048 cached rows (all segments on the indexed NAX route) the run's
-// appends are issued first, chained so each update consumes the last, then
-// every segment attends through leading-row views of the cache cut at its own
-// end. Each kernel sees the shapes and values the per-segment calls give it.
-inline constexpr int merged_mla_min_past = 2048;
-
 struct MlaCounts {
-    uint64_t merged_runs = 0;
-    uint64_t merged_segments = 0;
     uint64_t transpose_join_calls = 0;
 };
 inline thread_local MlaCounts mla_counts;
-
-inline bool merged_mla_requested() {
-    return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_PREFILL_MLA_MERGE", true);
-}
 
 // Dynamic stock control for the fused multi-lane MLA transpose + join kernel.
 inline bool mla_join_requested() {
@@ -473,43 +461,6 @@ inline Array mla_transpose_join_lanes(std::span<const Array> lanes) {
     return join(std::move(chunks));
 }
 
-// The row counts of a run whose segments all take the indexed NAX route. A segment of up
-// to eight rows stays on the tiled SIMD route of mla_attention, and one such segment (the
-// tail of a ragged cohort) keeps its whole run unmerged.
-inline bool merged_mla_rows(int past, std::span<const Span> run, bool long_route) {
-    int context = past;
-    for (const auto& span : run) {
-        context += span.rows;
-        const int pools = context / pool_width;
-        if (span.rows < glm_sparse_nax::min_queries || span.rows > glm_sparse_nax::max_queries ||
-            pools > glm_sparse_nax::max_long_pools ||
-            (pools > glm_sparse_nax::max_pools && !long_route)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// True when every segment of the run would take the indexed NAX route of
-// mla_attention with the cache it sees.
-inline bool merged_mla_supported(const Parameters& params, const Cache& cache, mx::Dtype dtype,
-                                 std::span<const Span> run) {
-    if (run.size() < 2 || !merged_mla_requested() || cache.latent.size() < merged_mla_min_past ||
-        dtype != mx::bfloat16 || mx::default_device() != mx::Device::gpu ||
-        !mx::metal::is_nax_available() || cache.latent.active().dtype() != dtype ||
-        cache.pools.active().dtype() != dtype) {
-        return false;
-    }
-    if (!sparse_nax_prefill_enabled(params)) {
-        return false;
-    }
-    const int tail = cache.keys_tail ? cache.keys_tail->shape(0) : 0;
-    if (cache.pools.size() * pool_width + tail != cache.latent.size()) {
-        return false;
-    }
-    return merged_mla_rows(cache.latent.size(), run, long_sparse_nax_prefill_enabled(params));
-}
-
 inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x,
                  std::span<const GlmSegmentView> segments, std::span<const Span> spans) {
     const auto p = layer_name(layer) + ".self_attn.";
@@ -556,90 +507,14 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
         mx::default_device() == mx::Device::gpu && (q_dim % 4 == 0);
     std::vector<Array> parts;
     parts.reserve(segments.size());
-    for (std::size_t s = 0; s < segments.size();) {
-        auto& cache = segments[s].states[layer];
-        std::size_t last = s + 1;
-        while (last < segments.size() && segments[last].states.data() == segments[s].states.data() &&
-               spans[last].offset == spans[last - 1].offset + spans[last - 1].rows) {
-            ++last;
-        }
-        const std::span<const Span> run(spans.data() + s, last - s);
-        if (merged_mla_supported(params, cache, x.dtype(), run)) {
-            // Appends first, chained; then one attention per segment on views.
-            std::vector<int> past(run.size()), pools(run.size());
-            for (std::size_t r = 0; r < run.size(); ++r) {
-                const int begin = run[r].offset;
-                const int end = begin + run[r].rows;
-                past[r] = cache.latent.size();
-                cache.latent.append(row_slice(latent_rows, begin, end));
-                if (hoist_k_norm) {
-                    append_pools_normed(w, name, row_slice(pool_keys, begin, end),
-                                        row_slice(pool_gate, begin, end), cache);
-                } else {
-                    append_pools(w, name, row_slice(pool_keys, begin, end),
-                                 row_slice(pool_gate, begin, end), cache);
-                }
-                pools[r] = cache.pools.size();
-            }
-            const auto latent = cache.latent.active();
-            const auto bank = cache.pools.active();
-            const auto packed = packed_kv_b(w, p);
-            if (!packed) {
-                prepare_mla_weights(w, params.absorb_key[layer], params.absorb_value[layer], p);
-            }
-            if (phases::enabled()) {
-                std::vector<Array> roots{latent, bank};
-                if (cache.keys_tail) roots.push_back(*cache.keys_tail);
-                if (cache.gate_tail) roots.push_back(*cache.gate_tail);
-                if (params.absorb_key[layer]) roots.push_back(*params.absorb_key[layer]);
-                if (params.absorb_value[layer]) roots.push_back(*params.absorb_value[layer]);
-                phases::charge_all(phases::mla_attn, std::move(roots));
-            }
-            for (std::size_t r = 0; r < run.size(); ++r) {
-                const int begin = run[r].offset;
-                const int rows = run[r].rows;
-                const int end = begin + rows;
-                auto embedded = mla_head_projection(packed, params.absorb_key[layer],
-                                                    params.absorb_value[layer],
-                                                    head_query(begin, end), false);
-                phases::charge(phases::mla_absorb_q, embedded);
-                auto [segment_q, segment_weights] = indices(begin, end);
-                const auto latent_view = cohort::leading_rows(latent, 0, past[r] + rows);
-                const auto bank_view = cohort::leading_rows(bank, 0, pools[r]);
-                const bool compact = pools[r] > glm_sparse_nax::max_pools;
-                if (!glm_sparse_nax::supported(embedded, latent_view) ||
-                    (compact && !glm_sparse_nax::supports_long_selector(segment_q, segment_weights,
-                                                                        bank_view))) {
-                    throw std::logic_error("GLM merged MLA run left the indexed NAX route");
-                }
-                auto output = indexed_prefill(embedded, latent_view, segment_q, segment_weights,
-                                              bank_view, past[r], compact);
-                auto projected = mla_head_projection(packed, params.absorb_key[layer],
-                                                     params.absorb_value[layer], output, true);
-                if (fuse_transpose_join) {
-                    phases::charge(phases::mla_absorb_v, projected);
-                    parts.push_back(std::move(projected));
-                } else {
-                    auto part = mx::reshape(mx::transpose(projected, {1, 0, 2}), {rows, heads * q_dim});
-                    phases::charge(phases::mla_absorb_v, part);
-                    parts.push_back(std::move(part));
-                }
-            }
-            ++mla_counts.merged_runs;
-            mla_counts.merged_segments += run.size();
-            s = last;
-            continue;
-        }
-        for (; s < last; ++s) {
-            const int begin = spans[s].offset;
-            const int end = begin + spans[s].rows;
-            parts.push_back(advance_mla(
-                w, params, layer, p, head_query(begin, end), row_slice(latent_rows, begin, end),
-                row_slice(pool_keys, begin, end), row_slice(pool_gate, begin, end),
-                segments[s].states[layer], false, params.sparse_prefill_tiles,
-                sparse_nax_prefill_enabled(params), false, [&] { return indices(begin, end); },
-                hoist_k_norm, !fuse_transpose_join));
-        }
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        const int begin = spans[s].offset;
+        const int end = begin + spans[s].rows;
+        parts.push_back(advance_mla(
+            w, params, layer, p, head_query(begin, end), row_slice(latent_rows, begin, end),
+            row_slice(pool_keys, begin, end), row_slice(pool_gate, begin, end),
+            segments[s].states[layer], false, params.sparse_prefill_tiles, false,
+            [&] { return indices(begin, end); }, hoist_k_norm, !fuse_transpose_join));
     }
     auto joined = fuse_transpose_join ? mla_transpose_join_lanes(parts) : join(std::move(parts));
     if (fuse_transpose_join) {
@@ -896,12 +771,11 @@ inline std::vector<Array> prefill_readout(const Weights& w, PrefillHidden& carry
 
 } // namespace cohort
 
-// One-time warm-up at the end of the first cohort call (the server's warm-up
+// One-time warm-up at the end of the first cohort call (the server warm-up
 // request): compiles and probes the kernels a full 4,096-row cohort uses (the
-// HC chain at 4,096 and 2,048 rows, the 128-row segmented MoE, the long and
-// short pool selectors and the indexed sparse attention) on synthetic inputs,
-// so their JIT and probe cost lands in warm-up instead of the first timed
-// cohort. Nothing here touches a cache. VESPERFORGE_GLM_PREFILL_PREWARM=0
+// HC chain at 4,096 and 2,048 rows and the 128-row segmented MoE) on synthetic
+// inputs, so their JIT and probe cost lands in warm-up instead of the first
+// timed cohort. Nothing here touches a cache. VESPERFORGE_GLM_PREFILL_PREWARM=0
 // turns it off.
 inline thread_local bool prewarmed = false;
 inline thread_local double prewarm_ms = 0;
@@ -969,29 +843,6 @@ inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state
             auto mixed = moe(w, name, x, 3, params.sort_prefill, state, nullptr, false,
                              cohort::route(w, name, x, spans));
             mx::eval(mixed);
-        }
-        // Long (compact) pool selector and the indexed attention.
-        {
-            constexpr int rows = 1024;
-            auto q = normal({rows, index_heads, index_dim}, 4, 1.f, mx::bfloat16);
-            auto weights = normal({rows, index_heads}, 5, 0.1f, mx::bfloat16);
-            std::vector<Array> roots;
-            const int long_past = 4 * (glm_sparse_nax::max_pools + 256);
-            auto long_bank = normal({(long_past + rows) / pool_width, index_dim}, 6, 1.f, mx::bfloat16);
-            if (glm_sparse_nax::supports_long_selector(q, weights, long_bank)) {
-                auto ids = select_long_nax(q, weights, long_bank, long_past, long_past + rows);
-                auto embedded = normal({glm_sparse_nax::q_heads, rows, glm_sparse_nax::latent_width},
-                                       7, 1.f, mx::bfloat16);
-                auto latent = normal({long_past + rows, glm_sparse_nax::latent_width}, 8, 1.f,
-                                     mx::bfloat16);
-                if (glm_sparse_nax::supported(embedded, latent)) {
-                    roots.push_back(glm_sparse_nax::attention(embedded, latent, ids, long_past,
-                                                              0.0625f));
-                } else {
-                    roots.push_back(ids);
-                }
-            }
-            mx::eval(roots);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: GLM prefill prewarm skipped: %s\n", error.what());

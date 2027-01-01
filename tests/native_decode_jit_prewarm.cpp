@@ -466,7 +466,6 @@ void test_glm_mtp_dual_row_sparse_prewarm() {
     const auto saved_batch = glm53::batch_counts;
     const auto saved_rows = row_exact_qmv::calls;
     const auto saved_select = glm53::fast_select_counts;
-    const auto saved_prefill_select = glm_prefill_select::calls;
     const auto saved_sdpa = glm_mla_decode_sdpa::counts;
     const auto saved_proj = glm_proj::counts;
     const auto saved_dense = dense_stock_m4_projection_calls;
@@ -494,8 +493,6 @@ void test_glm_mtp_dual_row_sparse_prewarm() {
               glm53::fast_select_counts.disabled == saved_select.disabled &&
               glm53::fast_select_counts.calls == saved_select.calls,
           "glm53::fast_select_counts mutated by prewarm_pair");
-    check(glm_prefill_select::calls == saved_prefill_select,
-          "glm_prefill_select::calls mutated by prewarm_pair");
     check(glm_mla_decode_sdpa::counts.calls == saved_sdpa.calls &&
               glm_mla_decode_sdpa::counts.rows == saved_sdpa.rows &&
               glm_mla_decode_sdpa::counts.stock_calls == saved_sdpa.stock_calls &&

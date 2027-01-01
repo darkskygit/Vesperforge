@@ -376,7 +376,7 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
             auto head_query = mx::transpose(mx::reshape(query, {1,heads,q_dim}), {1,0,2});
             auto gate = mx::matmul(lane(x, r), gate_t);
             return advance_mla(w, params, layer, prefix, head_query, kv, lane(pool_keys, r), gate,
-                               caches[r][layer], decode.defer_sparse(), 1, false, true, indices(r));
+                               caches[r][layer], decode.defer_sparse(), 1, true, indices(r));
         });
         return linear(out, prefix + "o_proj");
     }

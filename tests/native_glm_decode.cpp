@@ -1880,7 +1880,7 @@ void mla() {
             std::vector<Array> rows;
             for (int r = 0; r < width; ++r) {
                 rows.push_back(glm::mla(w, lane_params, 3, row_slice(x, r, r + 1), lane_caches[r][3],
-                                        true, 1, false, true));
+                                        true, 1, true));
             }
             const auto lanes = mx::concatenate(rows, 0);
             mx::eval(batched, lanes);
@@ -1967,7 +1967,7 @@ void mla_sparse_batch() {
             std::vector<Array> rows;
             for (int r = 0; r < width; ++r) {
                 rows.push_back(glm::mla(w, lane_params, 3, row_slice(x, r, r + 1), lane_caches[r][3],
-                                        true, 1, false, true));
+                                        true, 1, true));
             }
             const auto serial = mx::concatenate(rows, 0);
             mx::eval(batched, serial);
@@ -2010,7 +2010,7 @@ void mla_sparse_batch() {
             std::vector<Array> rows;
             for (int r = 0; r < 4; ++r) {
                 rows.push_back(glm::mla(w, lane_params, 3, row_slice(x, r, r + 1), lane_caches[r][3],
-                                        true, 1, false, true));
+                                        true, 1, true));
             }
             const auto serial = mx::concatenate(rows, 0);
             mx::eval(batched, serial);

@@ -469,174 +469,6 @@ Weights mla_weights(int width) {
     return w;
 }
 
-void test_mla() {
-    using namespace glm53;
-    if (!mx::metal::is_nax_available()) {
-        std::cout << "C4 skipped: no NAX on this GPU" << std::endl;
-        return;
-    }
-    constexpr int width = 512, segment = 1024, warm = 9 * segment, run = 4;
-    auto w = mla_weights(width);
-    Parameters params;
-    params.indexed_prefill = true;
-    params.long_indexed_prefill = true;
-    auto x = random_array({warm + run * segment, width}, 399, mx::bfloat16, 1.f);
-    mx::eval(x);
-    std::vector<Cache> session(layers);
-    auto call = [&](std::vector<Cache>& states, int begin, int segments) {
-        std::vector<GlmSegmentView> views;
-        std::vector<cohort::Span> spans;
-        for (int s = 0; s < segments; ++s) {
-            views.push_back({std::span<Cache>(states), segment, false});
-            spans.push_back({s * segment, segment});
-        }
-        auto rows = cohort::leading_rows(cohort::leading_rows(x, 0, begin + segments * segment), begin,
-                                         begin + segments * segment);
-        return cohort::mla(w, params, 3, rows, views, spans);
-    };
-    setenv("VESPERFORGE_GLM_PREFILL_MLA_MERGE", "0", 1);
-    for (int b = 0; b < warm; b += segment) {
-        auto out = call(session, b, 1);
-        std::vector<Array> roots{out};
-        retain_cache(session[3], roots, nullptr);
-        mx::eval(roots);
-    }
-    auto stock_states = session;
-    auto merged_states = session;
-    auto stock = call(stock_states, warm, run);
-    setenv("VESPERFORGE_GLM_PREFILL_MLA_MERGE", "1", 1);
-    cohort::mla_counts = {};
-    auto merged = call(merged_states, warm, run);
-    mx::eval(stock, merged);
-    check(cohort::mla_counts.merged_runs == 1, "C4 merged MLA path not taken");
-    auto& a = stock_states[3];
-    auto& b = merged_states[3];
-    const int differences = count_differences(merged, stock) +
-        count_differences(b.latent.active(), a.latent.active()) +
-        count_differences(b.pools.active(), a.pools.active()) +
-        (a.keys_tail.has_value() != b.keys_tail.has_value());
-    auto timed = [&](const char* on) {
-        setenv("VESPERFORGE_GLM_PREFILL_MLA_MERGE", on, 1);
-        return median_ms([&] {
-            auto states = session;
-            auto out = call(states, warm, run);
-            std::vector<Array> roots{out};
-            retain_cache(states[3], roots, nullptr);
-            mx::eval(roots);
-        }, 5);
-    };
-    const double stock_ms = timed("0");
-    const double merged_ms = timed("1");
-    unsetenv("VESPERFORGE_GLM_PREFILL_MLA_MERGE");
-    std::cout << "C4 mla past=" << warm << " segments=" << run << " differences=" << differences
-              << " per_segment_ms=" << stock_ms << " merged_ms=" << merged_ms << std::endl;
-    check(differences == 0, "C4 merged MLA changed the output or the caches");
-}
-
-void test_mla_plan_isolation() {
-    using namespace glm53;
-    constexpr int width = 512, seg = 64, warm = 2048 + seg, run = 2;
-    auto w = mla_weights(width);
-    Parameters base_params;
-    base_params.indexed_prefill = false;
-    base_params.long_indexed_prefill = false;
-    Parameters nax_params;
-    nax_params.indexed_prefill = true;
-    nax_params.long_indexed_prefill = true;
-
-    auto x = random_array({warm + run * seg, width}, 411, mx::bfloat16, 1.f);
-    mx::eval(x);
-
-    std::vector<Cache> session(layers);
-    for (int b = 0; b < warm; b += 1024) {
-        const int len = std::min(1024, warm - b);
-        std::vector<GlmSegmentView> views{{std::span<Cache>(session), len, false}};
-        std::vector<cohort::Span> spans{{0, len}};
-        auto out = cohort::mla(w, base_params, 3, row_slice(x, b, b + len), views, spans);
-        std::vector<Array> roots{out};
-        retain_cache(session[3], roots, nullptr);
-        mx::eval(roots);
-    }
-
-    auto chunk = row_slice(x, warm, warm + run * seg);
-    const std::array<cohort::Span, run> spans{{{0, seg}, {seg, seg}}};
-    auto run_two = [&](std::vector<Cache>& states, Parameters& params) {
-        std::vector<GlmSegmentView> views{
-            {std::span<Cache>(states), seg, false},
-            {std::span<Cache>(states), seg, false},
-        };
-        return cohort::mla(w, params, 3, chunk, views, spans);
-    };
-
-    // Baseline with indexed_prefill=false.
-    auto base_states = session;
-    cohort::mla_counts = {};
-    indexed_prefill_counts = {};
-    long_indexed_prefill_counts = {};
-    auto base_out = run_two(base_states, base_params);
-    mx::eval(base_out);
-    check(cohort::mla_counts.merged_runs == 0 && indexed_prefill_counts.layers == 0 &&
-          long_indexed_prefill_counts.layers == 0,
-          "non-NAX cohort baseline unexpectedly used NAX");
-
-    // Same model under Scope(exact, prefill): merged_mla_supported is false and output is 0-bit identical.
-    {
-        precision::Context exact_ctx;
-        exact_ctx.plan = precision::exact;
-        exact_ctx.phase = precision::Phase::prefill;
-        precision::Scope scope(exact_ctx);
-
-        auto exact_states = session;
-        check(!cohort::merged_mla_supported(nax_params, exact_states[3], mx::bfloat16, spans),
-              "exact prefill scope must disable merged_mla_supported");
-        cohort::mla_counts = {};
-        indexed_prefill_counts = {};
-        long_indexed_prefill_counts = {};
-        auto exact_out = run_two(exact_states, nax_params);
-        mx::eval(exact_out);
-        check(cohort::mla_counts.merged_runs == 0 && indexed_prefill_counts.layers == 0 &&
-              long_indexed_prefill_counts.layers == 0,
-              "exact prefill scope must not hit merged or per-segment NAX");
-        check(count_differences(exact_out, base_out) == 0,
-              "exact prefill scope cohort output diverged from non-NAX baseline");
-        check(count_differences(exact_states[3].latent.active(), base_states[3].latent.active()) == 0 &&
-              count_differences(exact_states[3].pools.active(), base_states[3].pools.active()) == 0,
-              "exact prefill scope cohort caches diverged from non-NAX baseline");
-    }
-
-    // Same model under Scope(c_glm_sparse_nax, decode): merged_mla_supported must stay false.
-    {
-        precision::Context decode_ctx;
-        decode_ctx.plan = precision::c_glm_sparse_nax;
-        decode_ctx.phase = precision::Phase::decode;
-        precision::Scope scope(decode_ctx);
-        check(!cohort::merged_mla_supported(nax_params, session[3], mx::bfloat16, spans),
-              "decode phase must disable merged_mla_supported");
-    }
-
-    // Same model under Scope(c_glm_sparse_nax, prefill): takes merged NAX on NAX GPUs.
-    if (mx::metal::is_nax_available()) {
-        precision::Context nax_ctx;
-        nax_ctx.plan = precision::c_glm_sparse_nax;
-        nax_ctx.phase = precision::Phase::prefill;
-        precision::Scope scope(nax_ctx);
-
-        auto nax_states = session;
-        check(cohort::merged_mla_supported(nax_params, nax_states[3], mx::bfloat16, spans),
-              "c_glm_sparse_nax prefill scope must enable merged_mla_supported");
-        cohort::mla_counts = {};
-        indexed_prefill_counts = {};
-        long_indexed_prefill_counts = {};
-        auto nax_out = run_two(nax_states, nax_params);
-        mx::eval(nax_out);
-        check(cohort::mla_counts.merged_runs == 1 && cohort::mla_counts.merged_segments == run,
-              "c_glm_sparse_nax prefill scope did not take merged MLA run");
-        check(indexed_prefill_counts.layers == run && long_indexed_prefill_counts.layers == run,
-              "c_glm_sparse_nax prefill scope did not hit long indexed NAX on both segments");
-    }
-    std::cout << "mla_plan 2-segment cohort isolation OK" << std::endl;
-}
-
 // ---------------------------------------------------------------- C4b MLA transpose+join & k_norm
 
 void test_mla_join() {
@@ -789,15 +621,13 @@ void test_mla_join() {
                      "mismatched heads must throw");
     }
 
-    // 5. Real production cohort::mla W=1 (merged 4 segments) and W=4 (4 distinct sessions)
+    // 5. Real production cohort::mla W=1 (4 adjacent segments) and W=4 (4 distinct sessions)
     //    0-ULP parity against VESPERFORGE_GLM_PREFILL_MLA_JOIN=0 and single-segment reference
     //    (verifies both fused transpose+join and hoisted k_norm).
-    if (mx::metal::is_nax_available()) {
+    {
         constexpr int width = 512, seg = 64, warm = 2048 + seg, S = 4;
         auto w = mla_weights(width);
         Parameters params;
-        params.indexed_prefill = true;
-        params.long_indexed_prefill = true;
         auto x = random_array({warm + S * seg, width}, 960, mx::bfloat16, 1.f);
         mx::eval(x);
 
@@ -813,7 +643,7 @@ void test_mla_join() {
             mx::eval(roots);
         }
 
-        // W=1: 4 adjacent segments on one session (merged_mla_supported path).
+        // W=1: 4 adjacent segments on one session.
         {
             auto s_on = base, s_off = base;
             std::vector<GlmSegmentView> v_on, v_off;
@@ -958,93 +788,6 @@ void test_dense() {
 }
 
 
-// ------------------------------------------------- C6 short-context select
-
-void test_select() {
-    using namespace vf::glm53;
-    struct Case { int rows, past; };
-
-    // Transition-band indexed_prefill vectorization (VESPERFORGE_GLM_SHORT_TILED_BATCH)
-    // vs the stock 8-row selector loop, including tie-break pools and full attention output.
-    // Up to 2,048 rows the batched radix run must take the custom selector. The 4,096-row case
-    // checks the argpartition path past that limit.
-    for (const auto c : {Case{1024, 1500}, Case{1024, 3072}, Case{1024, 4096}, Case{2048, 4096},
-                         Case{4096, 4096}, Case{1024, 7168}, Case{16, 8191}}) {
-        const int context = c.past + c.rows;
-        const int pools = context / pool_width;
-        auto embedded = random_array({heads, c.rows, rank}, 21 + c.past);
-        auto latent = random_array({context, rank}, 22 + c.past);
-        auto q = random_array({c.rows, index_heads, index_dim}, 23 + c.past);
-        auto weights = random_array({c.rows, index_heads}, 24 + c.past, mx::bfloat16, 0.1f);
-        auto bank = random_array({pools, index_dim}, 25 + c.past, mx::bfloat16, 1.f);
-        bank = mx::where(mx::expand_dims(mx::arange(pools) % 5 == 2, 1),
-                         Array(0.f, mx::bfloat16), bank);
-        mx::eval(embedded, latent, q, weights, bank);
-
-        auto run_indexed = [&](const char* batch, const char* fast_sel) {
-            setenv("VESPERFORGE_GLM_SHORT_TILED_BATCH", batch, 1);
-            setenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT", fast_sel, 1);
-            indexed_prefill_counts = {};
-            return indexed_prefill(embedded, latent, q, weights, bank, c.past, false);
-        };
-        auto stock = run_indexed("0", "1");
-        const auto stock_tiles = indexed_prefill_counts.selector_tiles;
-        const auto calls_before = glm_prefill_select::calls;
-        auto batched_radix = run_indexed("1", "1");
-        const auto radix_tiles = indexed_prefill_counts.selector_tiles;
-        const auto radix_calls = glm_prefill_select::calls - calls_before;
-        check(radix_calls == (c.rows <= 2048 ? 1u : 0u),
-              "C6 transition-band radix selector routing mismatch");
-        auto batched_argp = run_indexed("1", "0");
-        const auto argp_tiles = indexed_prefill_counts.selector_tiles;
-        mx::eval(stock, batched_radix, batched_argp);
-        const int radix_diff = count_differences(batched_radix, stock);
-        const int argp_diff = count_differences(batched_argp, stock);
-        check(stock_tiles == static_cast<uint64_t>((c.rows + 7) / 8) &&
-              radix_tiles == 1 && argp_tiles == 1,
-              "C6 transition-band tile count mismatch");
-        check(radix_diff == 0 && argp_diff == 0,
-              "C6 transition-band indexed_prefill output changed");
-        const double stock_ms = median_ms([&] { mx::eval(run_indexed("0", "1")); }, 3);
-        const double radix_ms = median_ms([&] { mx::eval(run_indexed("1", "1")); }, 5);
-        const double argp_ms = median_ms([&] { mx::eval(run_indexed("1", "0")); }, 5);
-        std::cout << "C6 transition rows=" << c.rows << " past=" << c.past << " pools=" << pools
-                  << " radix_calls=" << radix_calls << " radix_diff=" << radix_diff
-                  << " argp_diff=" << argp_diff
-                  << " stock_8row_ms=" << stock_ms << " batch_radix_ms=" << radix_ms
-                  << " batch_argp_ms=" << argp_ms << std::endl;
-    }
-    unsetenv("VESPERFORGE_GLM_SHORT_TILED_BATCH");
-    unsetenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
-
-    // Long-context radix selector past 65,536 pools (1, 2 and 4 words), 0-ULP
-    // against stock argpartition on scores with ties at the cutoff.
-    check(glm_prefill_select::probe(), "C6 radix probe failed");
-    for (const int pools : {60000, 65536, 65537, 100000, 262144}) {
-        constexpr int rows = 64;
-        const int past = pools * pool_width - rows;
-        const int context = past + rows;
-        auto raw = mx::astype(mx::round(mx::multiply(
-            mx::random::normal({rows, pools}, mx::float32, 0.f, 1.f, mx::random::key(pools)),
-            Array(3.f))), mx::bfloat16);
-        auto end = mx::arange(past + 1, past + rows + 1, mx::int32);
-        auto visible = mx::arange(pools, mx::int32) <
-            mx::expand_dims(mx::floor_divide(end, Array(pool_width)), 1);
-        auto scores = mx::where(visible, raw,
-            Array(std::numeric_limits<float>::infinity(), mx::bfloat16));
-        auto fast = glm_prefill_select::radix(scores, past, context);
-        auto stock = glm_prefill_select::stock(scores, past, context);
-        mx::eval(fast, stock);
-        const int differences = count_differences(fast, stock);
-        const double radix_ms = median_ms([&] { mx::eval(glm_prefill_select::radix(scores, past, context)); }, 5);
-        const double stock_ms = median_ms([&] { mx::eval(glm_prefill_select::stock(scores, past, context)); }, 3);
-        std::cout << "C6 radix pools=" << pools << " words=" << glm_prefill_select::words_for(pools)
-                  << " differences=" << differences << " radix_ms=" << radix_ms
-                  << " stock_ms=" << stock_ms << std::endl;
-        check(differences == 0, "C6 radix changed indices");
-    }
-}
-
 void test_phases() {
     namespace pm = glm_prefill_moe;
     namespace ph = glm_prefill_phases;
@@ -1084,9 +827,8 @@ int main(int argc, char** argv) {
               << " nax=" << mx::metal::is_nax_available() << std::endl;
     std::vector<std::pair<std::string, void (*)()>> tests{
         {"moe", &test_moe}, {"hc", &test_hc}, {"router", &test_router},
-        {"mla", &test_mla}, {"mla_plan", &test_mla_plan_isolation},
         {"mla_join", &test_mla_join}, {"dense", &test_dense},
-        {"select", &test_select}, {"phases", &test_phases}, {"readout", &test_prefill_readout}};
+        {"phases", &test_phases}, {"readout", &test_prefill_readout}};
     std::set<std::string> selected(argv + 1, argv + argc);
     try {
         for (const auto& [name, test] : tests) {

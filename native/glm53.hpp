@@ -12,9 +12,7 @@
 #include "glm_hc_prefill.hpp"
 #include "glm_kda_prefill.hpp"
 #include "glm_mla_decode_sdpa.hpp"
-#include "glm_prefill_select.hpp"
 #include "glm_schedule.hpp"
-#include "glm_sparse_nax.hpp"
 #include "glm_mla_proj.hpp"
 #include "glm_router.hpp"
 #include "kv_capacity.hpp"
@@ -303,28 +301,9 @@ struct Parameters {
     bool own_conv_tail = false;
     bool verify_conv_tail = false;
     int sparse_prefill_tiles = 1;
-    bool indexed_prefill = false;
-    bool long_indexed_prefill = false;
     bool kda_prefill_prework = false;
     bool pair_prefill_layers = false;
 };
-
-inline bool sparse_nax_plan_allowed() {
-    if (!precision::detail::active) {
-        return true;
-    }
-    const auto& ctx = precision::current();
-    return ctx.phase == precision::Phase::prefill &&
-           ctx.has(precision::c_glm_sparse_nax);
-}
-
-inline bool sparse_nax_prefill_enabled(const Parameters& params) {
-    return params.indexed_prefill && sparse_nax_plan_allowed();
-}
-
-inline bool long_sparse_nax_prefill_enabled(const Parameters& params) {
-    return params.long_indexed_prefill && sparse_nax_plan_allowed();
-}
 
 struct ConvTailCounts {
     uint64_t copies = 0;
@@ -349,20 +328,6 @@ struct SparsePrefillCounts {
 };
 inline thread_local SparsePrefillCounts sparse_prefill_counts;
 inline thread_local std::array<uint64_t,2> kda_prefill_counts{};
-
-struct IndexedPrefillCounts {
-    uint64_t layers = 0;
-    uint64_t rows = 0;
-    uint64_t selector_tiles = 0;
-};
-inline thread_local IndexedPrefillCounts indexed_prefill_counts;
-struct LongIndexedPrefillCounts {
-    uint64_t layers = 0;
-    uint64_t rows = 0;
-    uint64_t max_pools = 0;
-    uint64_t max_score_bytes = 0;
-};
-inline thread_local LongIndexedPrefillCounts long_indexed_prefill_counts;
 
 inline Array row_slice(const Array& x, int start, int end) {
     return mx::slice(x, {start, 0}, {end, x.shape(1)});
@@ -4590,85 +4555,6 @@ inline Array select_decode(const Array& q, const Array& weights, const Array& ba
     return select(q, weights, fp32(bank), past, rows, context);
 }
 
-inline int long_pool_bucket(int pools, int capacity_pools = 0) {
-    constexpr int pool_bucket_granularity = 4096;
-    if (capacity_pools > 0) {
-        const int aligned = (std::max(pools, capacity_pools) + 63) & ~63;
-        return std::min(glm_sparse_nax::max_long_pools, aligned);
-    }
-    const int aligned =
-        ((pools + pool_bucket_granularity - 1) / pool_bucket_granularity) * pool_bucket_granularity;
-    return std::min(glm_sparse_nax::max_long_pools, std::max(pools, aligned));
-}
-
-inline Array select_long_nax_rows(const Array& q, const Array& weights, const Array& bank,
-                                 int past, int context, int bucket) {
-    const int rows = q.shape(0), pools = bank.shape(0);
-    auto scores = glm_sparse_nax::long_negative_scores(q, weights, bank, past, pool_width, bucket);
-    glm_prefill_phases::charge(glm_prefill_phases::mla_score, scores);
-    if (auto fast = glm_prefill_select::try_select(scores, past, rows, pools, pool_width, pool_budget, context)) {
-        glm_prefill_phases::charge(glm_prefill_phases::mla_radix, *fast);
-        return *fast;
-    }
-    auto chosen = mx::astype(columns(mx::argpartition(scores,pool_budget-1,-1),0,pool_budget),mx::int32);
-    auto end = mx::arange(past+1,past+rows+1,mx::int32);
-    auto complete = mx::floor_divide(end,Array(pool_width));
-    auto valid = chosen < mx::expand_dims(complete,1);
-    auto ids = expand_pool_indices(std::move(chosen),valid,end,complete,pools,pool_budget,rows,context);
-    glm_prefill_phases::charge(glm_prefill_phases::mla_radix, ids);
-    return ids;
-}
-
-inline int long_select_tile_rows(int rows, int bucket, int max_tiles) {
-    constexpr int row_tile = 64;
-    constexpr int64_t target_bytes = 32LL * 1024 * 1024;
-    constexpr int64_t score_bytes = sizeof(float);
-    const int tile_from_bytes =
-        static_cast<int>(target_bytes / (score_bytes * bucket * row_tile)) * row_tile;
-    const int min_tile_rows = (rows + max_tiles * row_tile - 1) / (max_tiles * row_tile) * row_tile;
-    return std::max(tile_from_bytes, min_tile_rows);
-}
-
-inline Array select_long_nax_tiled(const Array& q, const Array& weights, const Array& bank,
-                                  int past, int context, int bucket, int tile_rows) {
-    const int rows = q.shape(0);
-    std::vector<Array> tiles;
-    tiles.reserve((rows + tile_rows - 1) / tile_rows);
-    for (int r0 = 0; r0 < rows; r0 += tile_rows) {
-        const int r1 = std::min(r0 + tile_rows, rows);
-        tiles.push_back(select_long_nax_rows(
-            mx::slice(q, {r0, 0, 0}, {r1, q.shape(1), q.shape(2)}),
-            mx::slice(weights, {r0, 0}, {r1, weights.shape(1)}),
-            bank, past + r0, context, bucket));
-        vf::async_eval(tiles.back());
-        if (tiles.size() > 1) {
-            mx::eval(tiles[tiles.size() - 2]);
-        }
-    }
-    return mx::concatenate(tiles, 0);
-}
-
-inline Array select_long_nax(const Array& q, const Array& weights, const Array& bank,
-                            int past, int context, int capacity_pools = 0) {
-    constexpr int64_t threshold_bytes = 128LL * 1024 * 1024;
-    constexpr int64_t score_bytes = sizeof(float);
-    constexpr int max_tiles = 16;
-    const int rows = q.shape(0);
-    if (rows == 0) {
-        return mx::zeros({0, glm_prefill_select::output_width}, mx::int32);
-    }
-    const int bucket = long_pool_bucket(bank.shape(0), capacity_pools);
-    if (rows > 64 && score_bytes * rows * bucket > threshold_bytes) {
-        // Set VESPERFORGE_GLM_LONG_SELECT_TILE=0 to score all rows in one launch.
-        const auto* flag = std::getenv("VESPERFORGE_GLM_LONG_SELECT_TILE");
-        if (!flag || std::string_view(flag) != "0") {
-            return select_long_nax_tiled(q, weights, bank, past, context, bucket,
-                                         long_select_tile_rows(rows, bucket, max_tiles));
-        }
-    }
-    return select_long_nax_rows(q, weights, bank, past, context, bucket);
-}
-
 inline Array attend_sparse(const Array& q, const Array& latent, const Array& index_q,
                            const Array& index_weights, Rows& pools, int past, bool defer_sync,
                            int prefill_tiles, bool decode) {
@@ -4773,72 +4659,6 @@ inline Array attend_sparse_batch(const Array& q,
         mx::eval(out);
         glm_schedule::counts.sparse_sync += width;
     }
-    return out;
-}
-
-static_assert(glm_sparse_nax::max_long_pools <= glm_prefill_select::max_radix_pools);
-
-// Batch the short selector (up to max_pools pools) across all segment rows
-// instead of looping over 8-row slices. Set VESPERFORGE_GLM_SHORT_TILED_BATCH=0
-// for the stock 8-row loop.
-inline bool short_tiled_batch_requested() {
-    const auto* flag = std::getenv("VESPERFORGE_GLM_SHORT_TILED_BATCH");
-    return !flag || std::string_view(flag) != "0";
-}
-
-inline Array indexed_prefill(const Array& embedded, const Array& latent, const Array& index_q,
-                             const Array& weights, const Array& pool_bank, int past,
-                             bool compact_selector, int capacity_pools = 0) {
-    constexpr int selector_tile = 8;
-    const int rows = index_q.shape(0);
-    ++indexed_prefill_counts.layers;
-    indexed_prefill_counts.rows += rows;
-    if (compact_selector) {
-        auto& counts = long_indexed_prefill_counts;
-        ++counts.layers;
-        counts.rows += rows;
-        const auto pools = static_cast<uint64_t>(pool_bank.shape(0));
-        counts.max_pools = std::max(counts.max_pools,pools);
-        counts.max_score_bytes =
-            std::max(counts.max_score_bytes, uint64_t{sizeof(float)} * rows * pools);
-        auto ids = select_long_nax(index_q, weights, pool_bank, past, latent.shape(0), capacity_pools);
-        auto out = glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
-        glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
-        return out;
-    }
-    auto bank = fp32(pool_bank);
-    glm_prefill_phases::charge(glm_prefill_phases::mla_score, bank);
-    const int context = latent.shape(0);
-    auto tiled_loop = [&] {
-        std::vector<Array> indices;
-        indices.reserve((rows + selector_tile - 1) / selector_tile);
-        for (int start = 0; start < rows; start += selector_tile) {
-            const int end = std::min(rows, start + selector_tile);
-            auto query = mx::slice(index_q, {start, 0, 0}, {end, index_heads, index_dim});
-            indices.push_back(select(query, row_slice(weights, start, end), bank,
-                                     past + start, end - start, context));
-        }
-        indexed_prefill_counts.selector_tiles += indices.size();
-        return mx::concatenate(indices, 0);
-    };
-    auto tiled = [&] {
-        if (rows <= selector_tile || !short_tiled_batch_requested()) {
-            return tiled_loop();
-        }
-        auto scores = mx::astype(pool_scores(index_q, weights, bank), index_q.dtype());
-        glm_prefill_phases::charge(glm_prefill_phases::mla_score, scores);
-        ++indexed_prefill_counts.selector_tiles;
-        if (auto fast = glm_prefill_select::try_select(
-                mx::negative(scores), past, rows, bank.shape(0), pool_width, pool_budget, context)) {
-            glm_prefill_phases::charge(glm_prefill_phases::mla_radix, *fast);
-            return *fast;
-        }
-        return select_from_scores(std::move(scores), past, rows, context);
-    };
-    // One device-side attention consumes all selected rows.
-    auto ids = tiled();
-    auto out = glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
-    glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
     return out;
 }
 
@@ -5096,13 +4916,13 @@ inline bool dense_mla_fused(int rows, mx::Dtype dtype) {
         mx::metal::is_nax_available();
 }
 
-// Cache appends and attention for embedded [heads, rows, rank] queries; returns the
+// Cache appends and attention for embedded [heads, rows, rank] queries. Returns the
 // attention output [heads, rows, rank] before unembed_out.
 template<class Indices>
-Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::string& p,
+Array mla_attention(const Weights& w, const std::string& p,
                     const Array& embedded, const Array& latent_rows, const Array& pool_keys,
                     const Array& pool_gate, Cache& cache, bool defer_sync, int prefill_tiles,
-                    bool indexed, bool decode, Indices&& indices, bool pool_keys_normed = false) {
+                    bool decode, Indices&& indices, bool pool_keys_normed = false) {
     const int rows = latent_rows.shape(0);
     const int past = cache.latent.size();
     cache.latent.append(latent_rows);
@@ -5128,18 +4948,6 @@ Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::stri
         return out;
     }
     auto [index_q, weights] = indices();
-    if (indexed && sparse_nax_plan_allowed() && glm_sparse_nax::supported(embedded, latent)) {
-        if (cache.pools.size() <= glm_sparse_nax::max_pools) {
-            return indexed_prefill(embedded,latent,index_q,weights,cache.pools.active(),past,false);
-        }
-        if (long_indexed_prefill && cache.pools.size() <= glm_sparse_nax::max_long_pools) {
-            auto bank = cache.pools.active();
-            if (glm_sparse_nax::supports_long_selector(index_q,weights,bank)) {
-                return indexed_prefill(embedded, latent, index_q, weights, bank, past, true,
-                                       cache.pools.capacity());
-            }
-        }
-    }
     auto out = attend_sparse(mx::transpose(embedded,{1,0,2}), latent, index_q,
                              weights, cache.pools, past, defer_sync, prefill_tiles, decode);
     return mx::transpose(out,{1,0,2});
@@ -5147,10 +4955,10 @@ Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::stri
 
 template<class Indices>
 Array advance_mla_with_weights(const Weights& w, std::optional<Array>& key_weight,
-                  std::optional<Array>& value_weight, bool long_indexed_prefill,
+                  std::optional<Array>& value_weight,
                   const std::string& p, const Array& q, const Array& latent_rows, const Array& pool_keys,
                   const Array& pool_gate, Cache& cache, bool defer_sync, int prefill_tiles,
-                  bool indexed, bool decode, Indices&& indices, bool pool_keys_normed = false,
+                  bool decode, Indices&& indices, bool pool_keys_normed = false,
                   bool transpose_out = true) {
     const auto packed = packed_kv_b(w, p);
     if (!packed) {
@@ -5162,8 +4970,8 @@ Array advance_mla_with_weights(const Weights& w, std::optional<Array>& key_weigh
     const int rows = latent_rows.shape(0);
     auto embedded = mla_head_projection(packed, key_weight, value_weight, q, false);
     glm_prefill_phases::charge(glm_prefill_phases::mla_absorb_q, embedded);
-    auto output = mla_attention(w, long_indexed_prefill, p, embedded, latent_rows, pool_keys,
-                                pool_gate, cache, defer_sync, prefill_tiles, indexed, decode,
+    auto output = mla_attention(w, p, embedded, latent_rows, pool_keys,
+                                pool_gate, cache, defer_sync, prefill_tiles, decode,
                                 std::forward<Indices>(indices), pool_keys_normed);
     auto projected = mla_head_projection(packed, key_weight, value_weight, output, true);
     if (!transpose_out) {
@@ -5179,11 +4987,11 @@ template<class Indices>
 Array advance_mla(const Weights& w, Parameters& params, int layer, const std::string& p,
                   const Array& q, const Array& latent_rows, const Array& pool_keys,
                   const Array& pool_gate, Cache& cache, bool defer_sync, int prefill_tiles,
-                  bool indexed, bool decode, Indices&& indices, bool pool_keys_normed = false,
+                  bool decode, Indices&& indices, bool pool_keys_normed = false,
                   bool transpose_out = true) {
     return advance_mla_with_weights(w, params.absorb_key[layer], params.absorb_value[layer],
-        long_sparse_nax_prefill_enabled(params), p, q, latent_rows, pool_keys, pool_gate, cache,
-        defer_sync, prefill_tiles, indexed, decode, std::forward<Indices>(indices),
+        p, q, latent_rows, pool_keys, pool_gate, cache,
+        defer_sync, prefill_tiles, decode, std::forward<Indices>(indices),
         pool_keys_normed, transpose_out);
 }
 
@@ -5216,9 +5024,9 @@ inline std::optional<std::vector<Array>> mla_projections_fused(const Weights& w,
 }
 
 inline Array mla_with_weights(const Weights& w, std::optional<Array>& key_weight,
-                 std::optional<Array>& value_weight, bool long_indexed_prefill,
+                 std::optional<Array>& value_weight,
                  const std::string& p, const Array& x, Cache& cache,
-                 bool defer_sync, int prefill_tiles, bool indexed, bool decode) {
+                 bool defer_sync, int prefill_tiles, bool decode) {
     const auto name = p + "indexer";
     const int rows = x.shape(0);
     const bool sparse_step = cache.latent.size() + rows > 2048;
@@ -5232,8 +5040,8 @@ inline Array mla_with_weights(const Weights& w, std::optional<Array>& key_weight
                                          w.get(p+"kv_a_layernorm.weight"),eps);
     auto pool_keys = w.linear(x, name + ".wk");
     auto pool_gate = mx::matmul(x, mx::transpose(w.get(name + ".index_kpool_compress_gate")));
-    auto out = advance_mla_with_weights(w, key_weight, value_weight, long_indexed_prefill,
-        p, q, latent_rows, pool_keys, pool_gate, cache, defer_sync, prefill_tiles, indexed, decode, [&] {
+    auto out = advance_mla_with_weights(w, key_weight, value_weight,
+        p, q, latent_rows, pool_keys, pool_gate, cache, defer_sync, prefill_tiles, decode, [&] {
             auto index_q = mx::reshape(sparse_step && resid ? (*resid)[1]
                                                             : w.linear(q_resid,name+".wq_b"),
                                        {rows,index_heads,index_dim});
@@ -5243,10 +5051,9 @@ inline Array mla_with_weights(const Weights& w, std::optional<Array>& key_weight
 }
 
 inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x, Cache& cache,
-                 bool defer_sync, int prefill_tiles, bool indexed, bool decode) {
+                 bool defer_sync, int prefill_tiles, bool decode) {
     return mla_with_weights(w, params.absorb_key[layer], params.absorb_value[layer],
-        long_sparse_nax_prefill_enabled(params), layer_name(layer) + ".self_attn.", x, cache,
-        defer_sync, prefill_tiles, indexed, decode);
+        layer_name(layer) + ".self_attn.", x, cache, defer_sync, prefill_tiles, decode);
 }
 
 inline void retain_cache(const Cache& cache, std::vector<Array>& roots, glm_schedule::Decode* decode) {
@@ -5481,8 +5288,7 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
         auto& cache = states[i];
         site(prefix+".hc_attn_",w.get(prefix+".input_layernorm.weight"),
             [&](const Array& h) {
-                return sparse(i) ? mla(w, params, i, h, cache, sparse_lazy, prefill_tiles,
-                                         !decode && sparse_nax_prefill_enabled(params), is_decode)
+                return sparse(i) ? mla(w, params, i, h, cache, sparse_lazy, prefill_tiles, is_decode)
                                  : kda(w, params, i, h, cache, decode);
             });
         if (i >= 3 && !params.experts_ready[i]) {

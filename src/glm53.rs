@@ -102,10 +102,6 @@ pub(crate) fn own_conv_tail(width: usize) -> bool {
     width > 256 || env::var_os("VESPERFORGE_GLM_PREFILL_OWN_CONV_TAIL").is_some_and(|v| v == "1")
 }
 
-pub(crate) fn indexed_prefill(width: usize) -> bool {
-    (width == 1024 || width == 2048) && flag("VESPERFORGE_GLM_PREFILL_INDEXED_NAX", false)
-}
-
 pub(crate) fn kda_prefill_prework(width: usize) -> bool {
     (width == 1024 || width == 2048) && flag("VESPERFORGE_GLM_KDA_PREFILL_PREWORK", true)
 }

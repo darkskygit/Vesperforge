@@ -372,45 +372,6 @@ void bench_embed() {
                 median(resident_us));
 }
 
-// One 1,024-row prefill chunk at depth `context`: the long indexer (BF16 scores after
-// FP32 accumulation), top-512 radix selection and indexed NAX attention for one MLA
-// layer (the --glm-sparse-nax route).
-void bench_prefill(int context) {
-    constexpr int rows = 1024;
-    const int pools = context / glm::pool_width;
-    const int past = context - rows;
-    auto in = inputs(rows, pools, 0x70726566u + context);
-    auto latent = bf16(normal({context, glm::rank}, 0x6c6174u, 0.5f));
-    auto embedded = bf16(normal({glm::heads, rows, glm::rank}, 0x656d62u, 0.5f));
-    mx::eval(latent);
-    mx::eval(embedded);
-    if (!vf::glm_sparse_nax::supported(embedded, latent) ||
-        !vf::glm_sparse_nax::supports_long_selector(in.q, in.weights, in.bank)) {
-        std::printf("\nprefill L=%d: NAX long route unavailable here\n", context);
-        return;
-    }
-    auto scores = vf::glm_sparse_nax::long_negative_scores(in.q, in.weights, in.bank, past,
-                                                           glm::pool_width);
-    mx::eval(scores);
-    auto ids = vf::glm_prefill_select::radix(scores, past, context);
-    mx::eval(ids);
-    const auto t_score = time_us([&] {
-        return std::vector<Array>{vf::glm_sparse_nax::long_negative_scores(
-            in.q, in.weights, in.bank, past, glm::pool_width)}; }, 1, 9);
-    const auto t_select = time_us([&] {
-        return std::vector<Array>{vf::glm_prefill_select::radix(scores, past, context)}; }, 1, 9);
-    const auto t_attn = time_us([&] {
-        return std::vector<Array>{vf::glm_sparse_nax::attention(embedded, latent, ids, past,
-                                                                0.0625f)}; }, 1, 9);
-    const double tflop = 2.0 * rows * pools * glm::index_heads * glm::index_dim / 1e12;
-    std::printf("\nprefill chunk Q=%d at L=%d (per MLA layer; x11 per chunk)\n", rows, context);
-    std::printf("  indexer scores [%d x %d]  %9.1f us  %5.2f TFLOP/s\n", rows, pools, t_score,
-                tflop / t_score * 1e6);
-    std::printf("  top-512 radix select       %9.1f us\n", t_select);
-    std::printf("  indexed NAX attention      %9.1f us\n", t_attn);
-    std::printf("  total x11                  %9.3f ms\n", (t_score + t_select + t_attn) * 11 / 1e3);
-}
-
 }  // namespace
 
 int bench_decode_refine() {
@@ -1890,9 +1851,6 @@ int main(int argc, char** argv) {
     if (bench) {
         for (int context : {65'536, 131'072, 200'000}) {
             bench_depth(context);
-        }
-        for (int context : {65'536, 131'072, 200'000}) {
-            bench_prefill(context);
         }
         bench_embed();
     }

@@ -65,9 +65,6 @@ Options:
       --raw              Encode the prompt without applying a chat template
       --hide-thinking    Hide reasoning tokens on stdout in --prompt runs
   -q, --quiet            Suppress non-error status and note lines on stderr
-      --glm-sparse-nax   Enable GLM long indexed NAX prefill on non-exact runs (overrides
-                         VESPERFORGE_GLM_SPARSE_NAX=0, requires 1024 or 2048 chunk, cannot be
-                         combined with --precision exact)
       --wired-gib N      Process-local Metal wired limit in GiB
       --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
       --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
@@ -129,7 +126,6 @@ struct Options {
     hide_thinking: bool,
     quiet: bool,
     wired_gib: Option<u64>,
-    glm_sparse_nax: bool,
     thinking: bool,
     json: bool,
     dry_run: bool,
@@ -550,7 +546,6 @@ fn parse_args_with_env(
     let mut hide_thinking = false;
     let mut quiet = false;
     let mut wired_gib = None;
-    let mut glm_sparse_nax = false;
     let mut thinking = false;
     let mut json = false;
     let mut dry_run = false;
@@ -698,10 +693,6 @@ fn parse_args_with_env(
                         .ok_or("--streams must be between 1 and 32")?,
                 );
             }
-            "--glm-sparse-nax" => {
-                reject_inline(inline)?;
-                glm_sparse_nax = true;
-            }
             "--wired-gib" => {
                 wired_gib = Some(
                     text()?
@@ -785,9 +776,6 @@ fn parse_args_with_env(
     if context_cache_max_gib.is_some() && context_cache.is_none() {
         return Err("--context-cache-max-gib requires --context-cache".into());
     }
-    if glm_sparse_nax && precision == PrecisionMode::Exact {
-        return Err("--glm-sparse-nax cannot be combined with --precision exact".into());
-    }
     let quant_cache_from_cli = convert.cache.is_some();
     convert.cache = resolve_quant_cache(convert.cache, quant_cache_env);
 
@@ -814,7 +802,6 @@ fn parse_args_with_env(
             context_length,
             quiet,
             wired_gib,
-            glm_sparse_nax,
             mtp: draft_model.is_none() && mtp == Some(MtpMode::Draft),
             no_mtp: mtp == Some(MtpMode::Off) || draft_model.is_some(),
             mtp_file,
@@ -900,7 +887,6 @@ fn parse_args_with_env(
         hide_thinking,
         quiet,
         wired_gib,
-        glm_sparse_nax,
         thinking,
         json,
         dry_run,
@@ -1104,10 +1090,7 @@ fn open_cli_gguf(
 }
 
 fn gguf_prompt_loads_mtp(load: load_policy::ModelLoad) -> bool {
-    matches!(
-        load,
-        load_policy::ModelLoad::Mtp | load_policy::ModelLoad::GlmSparseNax { mtp: true }
-    )
+    matches!(load, load_policy::ModelLoad::Mtp)
 }
 
 fn context_len(prompt_tokens: usize, max_tokens: usize) -> CliResult<usize> {
@@ -1649,7 +1632,6 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             precision: options.precision,
             mtp: effective_mtp_override == Some(true),
             no_mtp: effective_no_mtp,
-            glm_sparse_nax: options.glm_sparse_nax,
             comparison: false,
         },
         &checkpoint,
@@ -1724,12 +1706,10 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
                 |_| Ok(()),
             )?
         } else if let Some(checkpoint) = &gguf {
-            let sparse_nax = matches!(policy.load, load_policy::ModelLoad::GlmSparseNax { .. });
             vesperforge::text::TextModel::load_gguf_prompt_with_options(
                 &model_path,
                 checkpoint,
                 &options.convert,
-                sparse_nax,
                 gguf_prompt_loads_mtp(policy.load),
             )?
         } else if checkpoint.ernie55 {
@@ -1822,13 +1802,6 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     };
     let plan = normalize_prompt_plan(plan, model.kind(), loaded_dflash2.is_some(), non_greedy,
         explicit_bits, || model.has_qwen27_dflash2_nax_qmv(), || model.has_nax_sdpa())?;
-    let plan = apply_default_glm_sparse_nax(
-        plan,
-        options.precision,
-        multimodal.is_some(),
-        loaded_dflash2.is_some(),
-        model.default_glm_sparse_nax(),
-    );
     session.set_precision_mode(options.precision);
     session.set_scheduled_plan(plan)?;
     let plan = session.plan();
@@ -2255,13 +2228,11 @@ mod batch_cli_tests {
         assert!(parse(&["--prompt", "hello", "--streams", "2"]).is_err());
         assert!(parse(&["--requests", "-", "--image", "photo.png"]).is_err());
         let Command::Batch(glm) = parse(&[
-            "--requests", "-", "--streams", "2", "--wired-gib", "184", "--glm-sparse-nax",
+            "--requests", "-", "--streams", "2", "--wired-gib", "184",
         ]).unwrap() else {
             panic!("expected GLM batch options");
         };
         assert_eq!(glm.wired_gib, Some(184));
-        assert!(glm.glm_sparse_nax);
-        assert!(!options.glm_sparse_nax);
         assert!(parse(&["--requests", "-", "--wired-gib", "0"]).is_err());
         assert!(parse(&["--requests", "-", "--glm-wired-gib", "184"]).is_err());
         assert_eq!(options.precision, PrecisionMode::Auto);
@@ -2289,30 +2260,11 @@ mod batch_cli_tests {
     }
 
     #[test]
-    fn glm_sparse_nax_flag_defaults_false_and_parses_explicitly() {
+    fn prompt_max_tokens_defaults_unbounded_and_parses_explicitly() {
         let Command::Run(default) = parse(&["--prompt", "hello"]).unwrap() else {
             panic!("expected single chat");
         };
-        let Command::Run(nax) = parse(&["--prompt", "hello", "--glm-sparse-nax"]).unwrap() else {
-            panic!("expected single chat");
-        };
-        assert!(!default.glm_sparse_nax);
-        assert!(nax.glm_sparse_nax);
         assert_eq!(default.max_tokens, None);
-        let Err(prompt_err) = parse(&["--prompt", "hello", "--glm-sparse-nax", "--precision", "exact"]) else {
-            panic!("expected conflict error for --prompt");
-        };
-        assert_eq!(
-            prompt_err.to_string(),
-            "--glm-sparse-nax cannot be combined with --precision exact"
-        );
-        let Err(batch_err) = parse(&["--requests", "-", "--glm-sparse-nax", "--precision", "exact"]) else {
-            panic!("expected conflict error for --requests");
-        };
-        assert_eq!(
-            batch_err.to_string(),
-            "--glm-sparse-nax cannot be combined with --precision exact"
-        );
         let Command::Run(capped) = parse(&["--prompt", "hello", "--max-tokens", "4096"]).unwrap() else {
             panic!("expected single chat");
         };
@@ -2336,21 +2288,18 @@ mod batch_cli_tests {
         assert!(parse(&["--requests", "-", "--mtp-probe"]).is_err());
         assert!(parse(&["--prompt", "hello", "--image", "photo.png", "--mtp"]).is_err());
         let Command::Run(glm_mtp) = parse(&[
-            "--prompt", "hello", "--wired-gib", "192", "--glm-sparse-nax", "--mtp",
+            "--prompt", "hello", "--wired-gib", "192", "--mtp",
         ]).unwrap() else {
             panic!("expected GLM single chat with MTP");
         };
         assert_eq!(glm_mtp.mtp, MtpMode::Draft);
-        assert!(glm_mtp.glm_sparse_nax);
         assert_eq!(glm_mtp.wired_gib, Some(192));
         let Command::Batch(glm_batch_mtp) = parse(&[
-            "--requests", "-", "--streams", "4", "--wired-gib", "192",
-            "--glm-sparse-nax", "--mtp",
+            "--requests", "-", "--streams", "4", "--wired-gib", "192", "--mtp",
         ]).unwrap() else {
             panic!("expected GLM batch with MTP");
         };
         assert!(glm_batch_mtp.mtp);
-        assert!(glm_batch_mtp.glm_sparse_nax);
         assert_eq!(glm_batch_mtp.wired_gib, Some(192));
         assert_eq!(MtpMode::from_env(None).unwrap(), MtpMode::Off);
         assert_eq!(MtpMode::from_env(Some("0".into())).unwrap(), MtpMode::Off);
@@ -2575,11 +2524,9 @@ mod batch_cli_tests {
     }
 
     #[test]
-    fn gguf_prompt_loads_mtp_includes_glm_sparse_nax_with_mtp() {
+    fn gguf_prompt_loads_mtp_matches_explicit_mtp_load() {
         use vesperforge::load_policy::ModelLoad;
         assert!(gguf_prompt_loads_mtp(ModelLoad::Mtp));
-        assert!(gguf_prompt_loads_mtp(ModelLoad::GlmSparseNax { mtp: true }));
-        assert!(!gguf_prompt_loads_mtp(ModelLoad::GlmSparseNax { mtp: false }));
         assert!(!gguf_prompt_loads_mtp(ModelLoad::Plain));
         assert!(!gguf_prompt_loads_mtp(ModelLoad::AutoMtp {
             dense: true,
@@ -3172,20 +3119,6 @@ fn normalize_prompt_plan(
     Ok(plan)
 }
 
-fn apply_default_glm_sparse_nax(
-    plan: Plan,
-    mode: PrecisionMode,
-    has_media: bool,
-    has_dflash2: bool,
-    default_glm_sparse_nax: bool,
-) -> Plan {
-    if mode != PrecisionMode::Exact && !has_media && !has_dflash2 && default_glm_sparse_nax {
-        plan | Plan::C_GLM_SPARSE_NAX
-    } else {
-        plan
-    }
-}
-
 fn prompt_mtp_for_plan(mtp: MtpMode, plan: Plan, kind: precision::ModelKind) -> MtpMode {
     if mtp != MtpMode::Off && !plan.for_decode_width(1).allows_mtp(kind) {
         MtpMode::Off
@@ -3225,13 +3158,7 @@ fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
         for mode in [PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::Exact] {
             let base = precision::try_resolve_for_draft(mode, Glm53, 8192, 1, false).unwrap();
             assert_eq!(base, Plan::EXACT);
-            assert_eq!(apply_default_glm_sparse_nax(base, mode, false, false, false), Plan::EXACT);
-            let opted = apply_default_glm_sparse_nax(base, mode, false, false, true);
-            let expected = if mode == PrecisionMode::Exact { Plan::EXACT } else { Plan::C_GLM_SPARSE_NAX };
-            assert_eq!(opted, expected);
-            assert_eq!(apply_default_glm_sparse_nax(base, mode, true, false, true), Plan::EXACT);
-            assert_eq!(apply_default_glm_sparse_nax(base, mode, false, true, true), Plan::EXACT);
-            assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, opted, Glm53), MtpMode::Draft);
+            assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, base, Glm53), MtpMode::Draft);
         }
     }
     // Unset candidate and candidate=0 resolve and admit identically through the real chain.

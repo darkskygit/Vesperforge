@@ -990,8 +990,8 @@ inline uint32_t draft(const Weights& w, Parameters& params, State& state, uint32
     try {
         auto x = fuse(w, *state.pending, embedding);
         auto branch = norm(w, x, "input_layernorm");
-        x = x + glm53::mla_with_weights(w, params.absorb_key, params.absorb_value, false,
-            attention, branch, state.cache, true, 1, false, true);
+        x = x + glm53::mla_with_weights(w, params.absorb_key, params.absorb_value,
+            attention, branch, state.cache, true, 1, true);
         x = x + glm53::moe(w, prefix + "mlp", norm(w, x, "post_attention_layernorm"),
                           layer, false, state.cache.decode_moe, &schedule);
         auto pick = mx::argmax(w.linear(norm(w, x, "shared_head.norm"), "lm_head"), 1);
@@ -1142,7 +1142,6 @@ inline void prewarm_pair(Weights& w) {
     const auto saved_rows = row_exact_qmv::calls;
     const auto saved_reg = row_exact_qmv::register_tile_calls;
     const auto saved_select = fast_select_counts;
-    const auto saved_prefill_select = glm_prefill_select::calls;
     const auto saved_sdpa = glm_mla_decode_sdpa::counts;
     const auto saved_proj = glm_proj::counts;
     const auto saved_dense = dense_stock_m4_projection_calls;
@@ -1251,7 +1250,6 @@ inline void prewarm_pair(Weights& w) {
     row_exact_qmv::calls = saved_rows;
     row_exact_qmv::register_tile_calls = saved_reg;
     fast_select_counts = saved_select;
-    glm_prefill_select::calls = saved_prefill_select;
     glm_mla_decode_sdpa::counts = saved_sdpa;
     glm_proj::counts = saved_proj;
     dense_stock_m4_projection_calls = saved_dense;

@@ -1,7 +1,7 @@
 //! Checkpoint load policy shared by the prompt, batch and server entry points.
 //!
 //! One resolver turns the checkpoint, the caller's explicit choices and the environment into
-//! the loader (long indexed NAX prefill, MTP head), the default Metal wired budget and the
+//! the loader (MTP head), the default Metal wired budget and the
 //! default MLX buffer-cache limit. Every entry point keeps its explicit flags; the policy only
 //! fills what the caller left open.
 
@@ -262,8 +262,6 @@ pub struct EnvKnobs {
     pub flash_mtp: Option<OsString>,
     /// `VESPERFORGE_GLM_MTP`.
     pub glm_mtp: Option<OsString>,
-    /// `VESPERFORGE_GLM_SPARSE_NAX`.
-    pub glm_sparse_nax: Option<OsString>,
     /// `VESPERFORGE_CANDIDATE_PLAN` is set.
     pub candidate_plan: bool,
     /// `VESPERFORGE_DSV41_DSPARK`.
@@ -276,7 +274,6 @@ impl EnvKnobs {
             mtp: std::env::var_os("VESPERFORGE_MTP"),
             flash_mtp: std::env::var_os("VESPERFORGE_FLASH_MTP"),
             glm_mtp: std::env::var_os("VESPERFORGE_GLM_MTP"),
-            glm_sparse_nax: std::env::var_os("VESPERFORGE_GLM_SPARSE_NAX"),
             candidate_plan: std::env::var_os("VESPERFORGE_CANDIDATE_PLAN").is_some(),
             dsv41_dspark: std::env::var_os("VESPERFORGE_DSV41_DSPARK"),
         }
@@ -327,8 +324,6 @@ pub struct LoadPolicyInput {
     pub mtp: bool,
     /// `--no-mtp`.
     pub no_mtp: bool,
-    /// `--glm-sparse-nax`.
-    pub glm_sparse_nax: bool,
     /// A token-comparison harness is attached (batch only): no opportunistic defaults.
     pub comparison: bool,
 }
@@ -357,7 +352,6 @@ impl LoadPolicyInput {
             precision,
             mtp: false,
             no_mtp,
-            glm_sparse_nax: false,
             comparison: false,
         }
     }
@@ -371,8 +365,6 @@ impl LoadPolicyInput {
 /// Loader variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelLoad {
-    /// GLM with long indexed NAX prefill, optionally with its NextN head.
-    GlmSparseNax { mtp: bool },
     /// The checkpoint's MTP head is required.
     Mtp,
     /// Load the MTP head whenever the checkpoint ships one (batch only).
@@ -390,12 +382,6 @@ impl ModelLoad {
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<TextModel, TextError> {
         match self {
-            Self::GlmSparseNax { mtp: true } => {
-                TextModel::load_glm_sparse_nax_mtp_with_options(path, convert, before_weights)
-            }
-            Self::GlmSparseNax { mtp: false } => {
-                TextModel::load_glm_sparse_nax_with_options(path, convert, before_weights)
-            }
             Self::Mtp => TextModel::load_batch_streams_mtp_with_options(path, streams, convert, before_weights),
             Self::AutoMtp { dense, flash } => {
                 TextModel::load_batch_streams_auto_mtp_with_options(path, streams, dense, flash, convert, before_weights)
@@ -415,11 +401,10 @@ impl ModelLoad {
         self.load_batch_with_options(path, 1, convert, |_| Ok(()))
     }
 
-    /// The next weaker loader to try when this one fails: drop the head, then the NAX route.
+    /// The next weaker loader to try when this one fails: drop the speculative head.
     pub fn degrade(self) -> Option<Self> {
         match self {
-            Self::GlmSparseNax { mtp: true } => Some(Self::GlmSparseNax { mtp: false }),
-            Self::GlmSparseNax { mtp: false } | Self::Mtp | Self::AutoMtp { .. } => Some(Self::Plain),
+            Self::Mtp | Self::AutoMtp { .. } => Some(Self::Plain),
             Self::Plain => None,
         }
     }
@@ -434,8 +419,6 @@ pub struct ResolvedLoadPolicy {
     pub flash_mtp: bool,
     /// GLM NextN MTP.
     pub glm_mtp: bool,
-    /// GLM long indexed NAX prefill.
-    pub glm_sparse_nax: bool,
     pub load: ModelLoad,
     /// Default Metal wired budgets in GiB, best first. An empty ladder uses dynamic sizing.
     pub wired_candidates_gib: Option<&'static [u64]>,
@@ -461,7 +444,6 @@ pub fn resolve_for_host(
             auto_mtp: mtp && !input.mtp,
             flash_mtp: false,
             glm_mtp: false,
-            glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
             wired_candidates_gib: None,
             cache_limit_bytes: Some(text_cache_limit),
@@ -473,7 +455,6 @@ pub fn resolve_for_host(
             auto_mtp: mtp && !input.mtp,
             flash_mtp: false,
             glm_mtp: false,
-            glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
             wired_candidates_gib: None,
             cache_limit_bytes: Some(text_cache_limit),
@@ -489,7 +470,6 @@ pub fn resolve_for_host(
             auto_mtp: mtp && !input.mtp,
             flash_mtp: false,
             glm_mtp: false,
-            glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
             wired_candidates_gib: None,
             cache_limit_bytes: Some(text_cache_limit),
@@ -513,7 +493,6 @@ pub fn resolve_for_host(
             auto_mtp: mtp && !input.mtp,
             flash_mtp: false,
             glm_mtp: false,
-            glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
             wired_candidates_gib: None,
             cache_limit_bytes: Some(deepseek41_prefill_cache_limit_for_host(host_total_bytes)),
@@ -548,14 +527,7 @@ pub fn resolve_for_host(
             (auto, false, false, glm_mtp, !input.no_mtp && (!checkpoint.glm || glm_mtp))
         }
     };
-    let glm_sparse_nax = if input.glm_sparse_nax {
-        true
-    } else {
-        switch(env.glm_sparse_nax.as_deref()).unwrap_or(false)
-    };
-    let load = if glm_sparse_nax {
-        ModelLoad::GlmSparseNax { mtp: load_mtp }
-    } else if load_mtp {
+    let load = if load_mtp {
         ModelLoad::Mtp
     } else if auto_mtp || flash_mtp {
         ModelLoad::AutoMtp { dense: auto_mtp, flash: flash_mtp }
@@ -586,7 +558,6 @@ pub fn resolve_for_host(
         auto_mtp,
         flash_mtp,
         glm_mtp,
-        glm_sparse_nax,
         load,
         wired_candidates_gib,
         cache_limit_bytes,
@@ -3128,7 +3099,6 @@ mod tests {
             precision: PrecisionMode::Auto,
             mtp: false,
             no_mtp: false,
-            glm_sparse_nax: false,
             comparison: false,
         }
     }
@@ -3159,16 +3129,14 @@ mod tests {
             let exact_pol = resolve(&exact_in, &checkpoint, &env);
 
             assert_eq!(fast_pol, auto_pol, "fast must match auto defaults for {entry:?} / {checkpoint:?}");
-            assert!(!auto_pol.glm_sparse_nax, "auto must not enable glm_sparse_nax for {entry:?}");
             assert!(!exact_pol.auto_mtp, "exact must not enable auto_mtp for {entry:?}");
             assert!(!exact_pol.flash_mtp, "exact must not enable flash_mtp for {entry:?}");
-            assert!(!exact_pol.glm_sparse_nax, "exact must not enable glm_sparse_nax for {entry:?}");
         }
-        // Spot-check that GLM batch turns on certified MTP defaults under Auto and Fast without sparse NAX.
+        // Spot-check that GLM batch turns on certified MTP defaults under Auto and Fast.
         let mut glm_fast = input(Entry::Batch { streams: 4 });
         glm_fast.precision = PrecisionMode::Fast;
         let pol = resolve(&glm_fast, &GLM, &env);
-        assert!(pol.auto_mtp && pol.glm_mtp && !pol.glm_sparse_nax);
+        assert!(pol.auto_mtp && pol.glm_mtp);
     }
 
     #[test]
@@ -3203,17 +3171,17 @@ mod tests {
     fn batch_defaults_keep_flags_and_env_precedence() {
         let env = EnvKnobs::default();
         let quad = input(Entry::Batch { streams: 4 });
-        // GLM auto: NextN MTP for one to four streams without uncertified sparse NAX prefill.
+        // GLM auto: NextN MTP for one to four streams.
         let glm = resolve(&quad, &GLM, &env);
-        assert!(glm.auto_mtp && glm.glm_mtp && !glm.glm_sparse_nax);
+        assert!(glm.auto_mtp && glm.glm_mtp);
         assert_eq!(glm.load, ModelLoad::Mtp);
         assert_eq!(glm.wired_candidates_gib, Some(GLM_NEXTN_WIRED_GIB));
         assert_eq!(glm.cache_limit_bytes, Some(GLM_CACHE_LIMIT_BYTES));
         let single = resolve(&input(Entry::Batch { streams: 1 }), &GLM, &env);
-        assert!(single.glm_mtp && !single.glm_sparse_nax);
-        // No NextN head: no sparse NAX and the smaller wired list.
+        assert!(single.glm_mtp);
+        // No NextN head: uses the smaller wired list.
         let plain = resolve(&quad, &GLM_NO_NEXTN, &env);
-        assert!(!plain.glm_mtp && !plain.glm_sparse_nax);
+        assert!(!plain.glm_mtp);
         assert_eq!(plain.load, ModelLoad::AutoMtp { dense: true, flash: true });
         assert_eq!(plain.wired_candidates_gib, Some(GLM_WIRED_GIB));
         // Exact precision, a comparison harness or a candidate plan turn the defaults off;
@@ -3223,25 +3191,23 @@ mod tests {
         {
             let env = EnvKnobs { candidate_plan, ..EnvKnobs::default() };
             let off = resolve(&LoadPolicyInput { precision, comparison, ..quad }, &GLM, &env);
-            assert!(!off.auto_mtp && !off.glm_mtp && !off.glm_sparse_nax && !off.flash_mtp);
+            assert!(!off.auto_mtp && !off.glm_mtp && !off.flash_mtp);
             assert_eq!(off.load, ModelLoad::Plain);
             assert_eq!(off.wired_candidates_gib, Some(GLM_WIRED_GIB));
         }
         // Explicit flags still apply under exact.
         let explicit = resolve(
-            &LoadPolicyInput { precision: PrecisionMode::Exact, mtp: true, glm_sparse_nax: true, ..quad },
+            &LoadPolicyInput { precision: PrecisionMode::Exact, mtp: true, ..quad },
             &GLM,
             &env,
         );
-        assert_eq!(explicit.load, ModelLoad::GlmSparseNax { mtp: true });
+        assert_eq!(explicit.load, ModelLoad::Mtp);
         assert_eq!(explicit.wired_candidates_gib, Some(GLM_NEXTN_WIRED_GIB));
         // Environment switches win over defaults.
-        let env_off = EnvKnobs { glm_mtp: os("0"), glm_sparse_nax: os("0"), ..EnvKnobs::default() };
+        let env_off = EnvKnobs { glm_mtp: os("0"), ..EnvKnobs::default() };
         assert_eq!(resolve(&quad, &GLM, &env_off).load, ModelLoad::AutoMtp { dense: true, flash: true });
         let mtp_off = EnvKnobs { mtp: os("0"), ..EnvKnobs::default() };
         assert_eq!(resolve(&quad, &GLM, &mtp_off).load, ModelLoad::Plain);
-        let env_nax = EnvKnobs { glm_sparse_nax: os("1"), ..EnvKnobs::default() };
-        assert_eq!(resolve(&quad, &GLM, &env_nax).load, ModelLoad::GlmSparseNax { mtp: true });
         let forced = EnvKnobs { glm_mtp: os("1"), ..EnvKnobs::default() };
         assert_eq!(resolve(&quad, &DENSE, &forced).load, ModelLoad::Mtp);
     }
@@ -3272,20 +3238,16 @@ mod tests {
     fn prompt_defaults_apply_under_auto_and_fast() {
         let env = EnvKnobs::default();
         let auto = resolve(&input(Entry::Prompt), &GLM, &env);
-        assert!(!auto.glm_sparse_nax);
         assert_eq!(auto.load, ModelLoad::Plain);
         assert_eq!(auto.wired_candidates_gib, Some(GLM_WIRED_GIB));
         assert_eq!(auto.cache_limit_bytes, Some(GLM_CACHE_LIMIT_BYTES));
         let draft = resolve(&LoadPolicyInput { mtp: true, ..input(Entry::Prompt) }, &GLM, &env);
-        assert!(!draft.glm_sparse_nax);
         assert_eq!(draft.load, ModelLoad::Mtp);
         assert_eq!(draft.wired_candidates_gib, Some(GLM_NEXTN_WIRED_GIB));
         let exact = resolve(&LoadPolicyInput { precision: PrecisionMode::Exact, ..input(Entry::Prompt) }, &GLM, &env);
         assert_eq!(exact.load, ModelLoad::Plain);
         assert!(exact.wired_candidates_gib.is_none());
         assert_eq!(exact.cache_limit_bytes, None);
-        let exact_nax = LoadPolicyInput { precision: PrecisionMode::Exact, glm_sparse_nax: true, ..input(Entry::Prompt) };
-        assert_eq!(resolve(&exact_nax, &GLM, &env).load, ModelLoad::GlmSparseNax { mtp: false });
         // Flash also caps the MLX cache for prompt runs.
         let flash = resolve(&input(Entry::Prompt), &FLASH, &env);
         assert_eq!(flash.load, ModelLoad::Plain);
@@ -3318,16 +3280,12 @@ mod tests {
     fn serve_defaults_follow_the_checkpoint() {
         let env = EnvKnobs::default();
         let glm = resolve(&LoadPolicyInput::serve(), &GLM, &env);
-        assert!(!glm.glm_sparse_nax);
         assert_eq!(glm.load, ModelLoad::Mtp);
         assert_eq!(glm.wired_candidates_gib, Some(GLM_NEXTN_WIRED_GIB));
         assert_eq!(glm.cache_limit_bytes, Some(GLM_CACHE_LIMIT_BYTES));
         let no_head = resolve(&LoadPolicyInput::serve(), &GLM_NO_NEXTN, &env);
-        assert!(!no_head.glm_sparse_nax);
         assert_eq!(no_head.load, ModelLoad::Plain);
-        let nax_on = EnvKnobs { glm_sparse_nax: os("1"), ..EnvKnobs::default() };
-        assert_eq!(resolve(&LoadPolicyInput::serve(), &GLM, &nax_on).load, ModelLoad::GlmSparseNax { mtp: true });
-        let off = EnvKnobs { glm_mtp: os("0"), glm_sparse_nax: os("0"), ..EnvKnobs::default() };
+        let off = EnvKnobs { glm_mtp: os("0"), ..EnvKnobs::default() };
         assert_eq!(resolve(&LoadPolicyInput::serve(), &GLM, &off).load, ModelLoad::Plain);
         let flash = resolve(&LoadPolicyInput::serve(), &FLASH, &env);
         assert_eq!(flash.load, ModelLoad::Mtp);
@@ -3344,8 +3302,6 @@ mod tests {
 
     #[test]
     fn loaders_degrade_to_plain() {
-        assert_eq!(ModelLoad::GlmSparseNax { mtp: true }.degrade(), Some(ModelLoad::GlmSparseNax { mtp: false }));
-        assert_eq!(ModelLoad::GlmSparseNax { mtp: false }.degrade(), Some(ModelLoad::Plain));
         assert_eq!(ModelLoad::Mtp.degrade(), Some(ModelLoad::Plain));
         assert_eq!(ModelLoad::Plain.degrade(), None);
     }
@@ -4014,7 +3970,6 @@ mod tests {
             mtp: os("0"),
             flash_mtp: os("0"),
             glm_mtp: os("0"),
-            glm_sparse_nax: os("0"),
             dsv41_dspark: os("0"),
             ..EnvKnobs::default()
         };
@@ -4044,20 +3999,11 @@ mod tests {
 
         let glm_cli = LoadPolicyInput {
             mtp: true,
-            glm_sparse_nax: true,
             ..input(Entry::Batch { streams: 4 })
         };
         let resolved_glm = resolve(&glm_cli, &GLM, &env_off);
-        assert_eq!(resolved_glm.load, ModelLoad::GlmSparseNax { mtp: true });
-        assert!(resolved_glm.glm_sparse_nax);
+        assert_eq!(resolved_glm.load, ModelLoad::Mtp);
         assert!(resolved_glm.glm_mtp);
-
-        // Prompt explicit --glm-sparse-nax overrides VESPERFORGE_GLM_SPARSE_NAX=0.
-        let glm_prompt = LoadPolicyInput {
-            glm_sparse_nax: true,
-            ..input(Entry::Prompt)
-        };
-        assert!(resolve(&glm_prompt, &GLM, &env_off).glm_sparse_nax);
 
         // DeepSeek-V4.1 tri-state want_dspark check.
         assert!(!deepseek41_want_dspark(Some(false), 1, false, &EnvKnobs::default()));
@@ -4102,7 +4048,6 @@ mod tests {
         );
         let glm_probe = resolve(&input(Entry::Prompt), &GLM, &env_probe);
         assert_eq!(glm_probe.load, ModelLoad::Mtp);
-        assert!(!glm_probe.glm_sparse_nax);
     }
 
     #[test]

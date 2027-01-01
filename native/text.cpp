@@ -8803,8 +8803,8 @@ void vf_flash_moe_route_counts(uint64_t* out) noexcept {
 }
 
 int vf_glm_model_prefill_options(void* handle, bool sort_experts, bool own_conv_tail,
-                                 bool verify_conv_tail, int sparse_prefill_tiles, bool indexed_prefill,
-                                 bool kda_prefill_prework, bool pair_prefill_layers, bool long_indexed_prefill,
+                                 bool verify_conv_tail, int sparse_prefill_tiles,
+                                 bool kda_prefill_prework, bool pair_prefill_layers,
                                  char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& model = *static_cast<vf::Model*>(handle);
@@ -8818,10 +8818,8 @@ int vf_glm_model_prefill_options(void* handle, bool sort_experts, bool own_conv_
             throw std::runtime_error("invalid GLM sparse prefill tile group");
         }
         model.glm->sparse_prefill_tiles = sparse_prefill_tiles;
-        model.glm->indexed_prefill = indexed_prefill;
         model.glm->kda_prefill_prework = kda_prefill_prework;
         model.glm->pair_prefill_layers = pair_prefill_layers;
-        model.glm->long_indexed_prefill = long_indexed_prefill;
     });
 }
 
@@ -12071,21 +12069,6 @@ extern "C" int vf_glm_decode_p(void* handle, uint32_t input, float* logits, size
     });
 }
 
-extern "C" void vf_glm_indexed_prefill_counts(uint64_t* out) noexcept {
-    const auto& counts = vf::glm53::indexed_prefill_counts;
-    out[0] = counts.layers;
-    out[1] = counts.rows;
-    out[2] = counts.selector_tiles;
-}
-
-extern "C" void vf_glm_long_indexed_prefill_counts(uint64_t* out) noexcept {
-    const auto& counts = vf::glm53::long_indexed_prefill_counts;
-    out[0] = counts.layers;
-    out[1] = counts.rows;
-    out[2] = counts.max_pools;
-    out[3] = counts.max_score_bytes;
-}
-
 extern "C" void vf_glm_kda_prefill_counts(uint64_t* out) noexcept {
     std::copy(vf::glm53::kda_prefill_counts.begin(),vf::glm53::kda_prefill_counts.end(),out);
 }
@@ -13502,22 +13485,21 @@ extern "C" void vf_batch_kernel_counts(uint64_t* out) noexcept {
 }
 
 extern "C" void vf_fused_kernel_counts(uint64_t* out) noexcept {
-    out[0] = vf::glm_prefill_select::calls;
     const auto& hc = vf::glm_hc_decode::counts;
-    out[1] = hc.sites;
-    out[2] = hc.deferred;
-    out[3] = hc.flushes;
+    out[0] = hc.sites;
+    out[1] = hc.deferred;
+    out[2] = hc.flushes;
     const auto& kda = vf::glm_kda_decode::counts;
-    out[4] = kda.layers;
+    out[3] = kda.layers;
     const auto& moe = vf::glm_decode_moe::v2_counts;
-    out[5] = moe.layers[1] + moe.layers[2] + moe.layers[3] + moe.layers[4];
-    out[6] = moe.selected[1] + moe.selected[2] + moe.selected[3] + moe.selected[4];
-    out[7] = vf::glm53::mla_hoisted_layers[2] + vf::glm53::mla_hoisted_layers[3] +
+    out[4] = moe.layers[1] + moe.layers[2] + moe.layers[3] + moe.layers[4];
+    out[5] = moe.selected[1] + moe.selected[2] + moe.selected[3] + moe.selected[4];
+    out[6] = vf::glm53::mla_hoisted_layers[2] + vf::glm53::mla_hoisted_layers[3] +
              vf::glm53::mla_hoisted_layers[4];
-    out[8] = vf::qsa_singleton::pair_rows;
-    out[9] = vf::ple_pair_gathers;
-    out[10] = vf::verify_device_readouts;
-    out[11] = vf::glm_hc_prefill::counts.stock_tree;
+    out[7] = vf::qsa_singleton::pair_rows;
+    out[8] = vf::ple_pair_gathers;
+    out[9] = vf::verify_device_readouts;
+    out[10] = vf::glm_hc_prefill::counts.stock_tree;
 }
 
 // Snapshot export at `length` tokens: one sink call per block end in `ends` (kind 0), then

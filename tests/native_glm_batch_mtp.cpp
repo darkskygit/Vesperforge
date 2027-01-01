@@ -589,7 +589,7 @@ void test_mla_lane_pairs() {
             for (int r = 2 * n; r < 2 * n + 2; ++r) {
                 compare_bits(glm::row_slice(out, r, r + 1),
                              glm::mla(w, params, layer, glm::row_slice(x, r, r + 1), b,
-                                      schedule.defer_sparse(), 1, false, true),
+                                      schedule.defer_sparse(), 1, true),
                              tag + " output row " + std::to_string(r));
             }
             compare_bits(a.latent.active(), b.latent.active(), tag + " latent");
@@ -860,98 +860,6 @@ void test_batch_mtp_parity(SyntheticModel& model) {
                     sc.name.c_str(), width, sc.steps);
     }
     unsetenv("VESPERFORGE_GLM_MTP_VERIFY_DONATION");
-}
-
-void test_long_selector_bucket_reuse() {
-    constexpr int rows = 1024;
-    const auto q = random_bf16({rows, glm::index_heads, glm::index_dim}, 7001, 0.5f);
-    const auto weights = random_bf16({rows, glm::index_heads}, 7002, 0.1f);
-    const auto full_bank = random_bf16({8192, glm::index_dim}, 7003, 0.5f);
-    mx::eval(q, weights, full_bank);
-
-    // 1. Verify Metal buffer reuse for bucketed long_negative_scores across growing pools.
-    constexpr int bucket = 4096;
-    const void* first_ptr = nullptr;
-    size_t first_buf_bytes = 0;
-    mx::clear_cache();
-    for (const int pools : {2304, 2560, 3072, 4096}) {
-        const int past = pools * glm::pool_width - rows;
-        const int context = pools * glm::pool_width;
-        auto bank = mx::slice(full_bank, {0, 0}, {pools, glm::index_dim});
-        auto ref_scores = glm_sparse_nax::long_negative_scores(
-            q, weights, bank, past, glm::pool_width, 0);
-        auto bucket_scores = glm_sparse_nax::long_negative_scores(
-            q, weights, bank, past, glm::pool_width, bucket);
-        mx::eval(ref_scores, bucket_scores);
-
-        check(bucket_scores.shape() == mx::Shape{rows, pools}, "bucket scores shape");
-        compare_bits(bucket_scores, ref_scores,
-                     "long_negative_scores pools=" + std::to_string(pools));
-
-        if (!first_ptr) {
-            first_ptr = bucket_scores.buffer().raw_ptr();
-            first_buf_bytes = bucket_scores.buffer_size();
-            check(first_buf_bytes >= static_cast<size_t>(rows) * bucket * 2,
-                  "bucket allocation smaller than bucket size");
-        } else {
-            check(bucket_scores.buffer_size() == first_buf_bytes,
-                  "bucket buffer_size changed at pools=" + std::to_string(pools));
-        }
-
-        // Verify select_long_nax (both 4096-bucket and session-capacity bucket) matches stock.
-        setenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT", "0", 1);
-        auto stock_ids = glm::select_long_nax(q, weights, bank, past, context, 0);
-        unsetenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
-        auto fast_ids_4096 = glm::select_long_nax(q, weights, bank, past, context, 0);
-        auto fast_ids_cap = glm::select_long_nax(q, weights, bank, past, context, 8192);
-        mx::eval(stock_ids, fast_ids_4096, fast_ids_cap);
-
-        compare_bits(fast_ids_4096, stock_ids,
-                     "select_long_nax(4096 bucket) pools=" + std::to_string(pools));
-        compare_bits(fast_ids_cap, stock_ids,
-                     "select_long_nax(cap=8192) pools=" + std::to_string(pools));
-    }
-
-    // Also test 8192 pools (next 4096 bucket).
-    {
-        constexpr int pools = 8192;
-        const int past = pools * glm::pool_width - rows;
-        const int context = pools * glm::pool_width;
-        setenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT", "0", 1);
-        auto stock_ids = glm::select_long_nax(q, weights, full_bank, past, context, 0);
-        unsetenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
-        auto fast_ids = glm::select_long_nax(q, weights, full_bank, past, context, 8192);
-        mx::eval(stock_ids, fast_ids);
-        compare_bits(fast_ids, stock_ids, "select_long_nax pools=8192");
-    }
-
-    // Measure buffer reuse strictly in sequence (eval + release back to BufferCache between calls).
-    mx::synchronize();
-    mx::clear_cache();
-    mx::reset_peak_memory();
-    const void* reused_ptr = nullptr;
-    size_t peak_after_first = 0;
-    int reuse_hits = 0;
-    for (const int pools : {2304, 2560, 3072, 3584, 4096}) {
-        const int past = pools * glm::pool_width - rows;
-        auto bank = mx::slice(full_bank, {0, 0}, {pools, glm::index_dim});
-        auto s = glm_sparse_nax::long_negative_scores(
-            q, weights, bank, past, glm::pool_width, bucket);
-        mx::eval(s);
-        mx::synchronize();
-        const void* ptr = s.buffer().raw_ptr();
-        if (!reused_ptr) {
-            reused_ptr = ptr;
-            peak_after_first = mx::get_peak_memory();
-        } else if (ptr == reused_ptr) {
-            ++reuse_hits;
-        }
-    }
-    check(mx::get_peak_memory() == peak_after_first,
-          "peak memory grew across bucketed calls");
-    check(reuse_hits == 4, "expected 100% BufferCache reuse across growing pools");
-    std::printf("PASS long_selector_bucket_reuse (2304->2560->3072->3584->4096 reuse_hits=%d/4, 0 ULP)\n",
-                reuse_hits);
 }
 
 void test_grouped_decode_donation_stress(int steps = 200) {
@@ -2634,7 +2542,7 @@ void test_append_pools_and_mixed_mla_mechanical() {
             transaction::restore(batch[n][layer], first[n][layer]);
             // Advance serial by 1 row only (matching rejected draft).
             auto ref_out = glm::mla(w, params, layer, glm::row_slice(x0, 2 * n, 2 * n + 1),
-                                    serial[n][layer], schedule.defer_sparse(), 1, false, true);
+                                    serial[n][layer], schedule.defer_sparse(), 1, true);
             mx::eval(ref_out);
             const auto tag = "rollback phase=" + std::to_string(positions[n] % 4);
             compare_bits(batch[n][layer].latent.active(), serial[n][layer].latent.active(),
@@ -2653,7 +2561,7 @@ void test_append_pools_and_mixed_mla_mechanical() {
         for (int n = 0; n < width; ++n) {
             for (int r = 2 * n; r < 2 * n + 2; ++r) {
                 auto ref_r = glm::mla(w, params, layer, glm::row_slice(x1, r, r + 1),
-                                      serial[n][layer], schedule.defer_sparse(), 1, false, true);
+                                      serial[n][layer], schedule.defer_sparse(), 1, true);
                 compare_bits(glm::row_slice(out1, r, r + 1), ref_r,
                              "post-rollback out lane=" + std::to_string(n) +
                                  " r=" + std::to_string(r));
@@ -2705,7 +2613,7 @@ void test_append_pools_and_mixed_mla_mechanical() {
                 for (int n = 0; n < width; ++n) {
                     for (int r = 2 * n; r < 2 * n + 2; ++r) {
                         auto ref_r = glm::mla(w, params, layer, glm::row_slice(x, r, r + 1),
-                                              serial[n][layer], schedule.defer_sparse(), 1, false, true);
+                                              serial[n][layer], schedule.defer_sparse(), 1, true);
                         compare_bits(glm::row_slice(out, r, r + 1), ref_r,
                                      "mixed-length out lane=" + std::to_string(n));
                     }
@@ -3905,7 +3813,6 @@ int main(int argc, char** argv) {
             return 0;
         }
         test_inflight_draft(model);
-        test_long_selector_bucket_reuse();
         const uint64_t prod_k_before = glm::absorb_bf16_rows_counts.key_calls;
         const uint64_t prod_v_before = glm::absorb_bf16_rows_counts.value_calls;
         test_batch_mtp_parity(model);

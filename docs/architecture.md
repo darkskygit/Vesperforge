@@ -21,7 +21,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 
 - **Prefill chunking**: Full chunks (`4,096` tokens on `Qwen4-35B-A3B`, `1,024` tokens on `GLM-5.3-Flash`, `Qwen3.8-27B` and on `Qwen3.8-Flash-Next` on smaller hosts) and 8-layer grouped evaluation remain active across the model's full `config.json` `max_position_embeddings` (`1,000,000` to `1,048,576+` tokens).
 - **Sparse block selection and zero-mirror BF16 QSA scoring**:
-  - Both `qsa_singleton` / `flash_batch_qsa` (4-token QSA blocks) and `glm53` / `glm_sparse_nax` (sparse MLA pools) generalize beyond single 64-bit bitmasks to multi-word selection masks (`262,144+` blocks/pools, `>= 1,048,576` tokens) while keeping single-word fast paths when `blocks <= 65,536`.
+  - Both `qsa_singleton` / `flash_batch_qsa` (4-token QSA blocks) and `glm53` (sparse MLA pools) generalize beyond single 64-bit bitmasks to multi-word selection masks (`262,144+` blocks/pools, `>= 1,048,576` tokens) while keeping single-word fast paths when `blocks <= 65,536`.
   - `qsa_block_keys` reads the resident `BF16` index bank directly in a single pass (matching MLX's TF32 NAX / Steel FP32 dot products at `0 ULP`) and emits one ordered `uint32` rank key per block across `W = 1..4` (`1` or `2` rows/lane), eliminating `1.34` to `6.44 GiB` of `FP32` index mirrors and 4-head score sheets. Above `32,768` blocks, `qsa_block_keys` and `flash_batch_qsa` switch to a two-stage `8,192`-block tiled `TG = 512` selection and merge at `0 ULP` up to `2M` tokens (`524,288` blocks).
   - Long-context QSA bounds prefill scoring by tiles. NAX with TF32 enabled
     and the SIMD-group fallback use the same rank ordering.

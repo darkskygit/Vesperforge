@@ -401,7 +401,7 @@ bool check_glm() {
         const int prompt = sparse_layer ? 2402 : 10;
         const auto forward = [&](int begin, int end) {
             auto x = rows_of(inputs, begin, end);
-            return sparse_layer ? mla(weights, params, 3, x, cache, false, 1, false, end - begin <= 4)
+            return sparse_layer ? mla(weights, params, 3, x, cache, false, 1, end - begin <= 4)
                                 : kda(weights, params, 0, x, cache, nullptr);
         };
         for (int start = 0; start < prompt; start += 1024) {

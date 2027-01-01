@@ -47,7 +47,6 @@ pub struct Options {
     pub context_length: Option<usize>,
     pub quiet: bool,
     pub wired_gib: Option<u64>,
-    pub glm_sparse_nax: bool,
     pub mtp: bool,
     pub no_mtp: bool,
     pub mtp_file: Option<PathBuf>,
@@ -1009,19 +1008,6 @@ fn lane_plan(
     Ok((plan_for_batch_lane(plan, use_external_draft), use_external_draft))
 }
 
-fn apply_default_glm_sparse_nax(
-    plan: Plan,
-    mode: PrecisionMode,
-    use_external_draft: bool,
-    default_glm_sparse_nax: bool,
-) -> Plan {
-    if mode != PrecisionMode::Exact && !use_external_draft && default_glm_sparse_nax {
-        plan | Plan::C_GLM_SPARSE_NAX
-    } else {
-        plan
-    }
-}
-
 pub(crate) fn check_batch_mtp_file(
     kind: precision::ModelKind,
     plan: Plan,
@@ -1198,12 +1184,6 @@ fn admit<'model>(
         || model.has_qwen27_dflash2_nax_qmv(),
         || model.has_nax_sdpa(),
     )?;
-    let plan = apply_default_glm_sparse_nax(
-        plan,
-        mode,
-        use_external_draft,
-        model.default_glm_sparse_nax(),
-    );
     let mut session = model
         .session(context)
         .map_err(|err| ("context_limit", err.to_string()))?;
@@ -1462,8 +1442,6 @@ unsafe extern "C" {
     fn vf_glm_batched_shared_moe_counts(out: *mut u64);
     fn vf_glm_batch_shared_moe_width_mask() -> u64;
     fn vf_glm_sparse_prefill_counts(out: *mut u64);
-    fn vf_glm_indexed_prefill_counts(out: *mut u64);
-    fn vf_glm_long_indexed_prefill_counts(out: *mut u64);
     fn vf_glm_kda_prefill_counts(out: *mut u64);
     fn vf_glm_moe_counts(out: *mut u64);
     fn vf_flash_hc_bulk_counts(out: *mut u64);
@@ -3906,9 +3884,6 @@ pub(crate) fn run_observed(options: Options, output: &mut dyn Write, observer: &
 
 fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer: &mut O) -> CliResult<()> {
     precision::candidate_plan_override()?;
-    if options.glm_sparse_nax && options.precision == PrecisionMode::Exact {
-        return Err("--glm-sparse-nax cannot be combined with --precision exact".into());
-    }
     crate::quant_convert::set_quiet(options.quiet);
     let path = crate::model_path(options.model)?;
     crate::validate_model_path(&path)?;
@@ -3973,7 +3948,6 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
             precision: options.precision,
             mtp: options.mtp && options.draft_model.is_none(),
             no_mtp: options.no_mtp || options.draft_model.is_some(),
-            glm_sparse_nax: options.glm_sparse_nax,
             comparison: comparison.is_some(),
         },
         &checkpoint,
@@ -4593,22 +4567,21 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
             "combine_calls": batch_kernels[15], "routed_rows": batch_kernels[16],
         },
     });
-    let mut fused_kernels = [0u64; 12];
+    let mut fused_kernels = [0u64; 11];
     unsafe { vf_fused_kernel_counts(fused_kernels.as_mut_ptr()) };
     summary["fused_kernels"] = json!({
-        "glm_prefill_radix_select_calls": fused_kernels[0],
-        "glm_hc_prefill_stock_tree_calls": fused_kernels[11],
+        "glm_hc_prefill_stock_tree_calls": fused_kernels[10],
         "glm_hc_decode": {
-            "sites": fused_kernels[1], "deferred": fused_kernels[2], "flushes": fused_kernels[3],
+            "sites": fused_kernels[0], "deferred": fused_kernels[1], "flushes": fused_kernels[2],
         },
-        "glm_kda_decode_layers": fused_kernels[4],
+        "glm_kda_decode_layers": fused_kernels[3],
         "glm_moe_decode_v2": {
-            "layers": fused_kernels[5], "in_kernel_selected": fused_kernels[6],
+            "layers": fused_kernels[4], "in_kernel_selected": fused_kernels[5],
         },
-        "glm_mla_hoisted_layers": fused_kernels[7],
-        "flash_qsa_pair_rows": fused_kernels[8],
-        "flash_ple_pair_gathers": fused_kernels[9],
-        "verify_device_readouts": fused_kernels[10],
+        "glm_mla_hoisted_layers": fused_kernels[6],
+        "flash_qsa_pair_rows": fused_kernels[7],
+        "flash_ple_pair_gathers": fused_kernels[8],
+        "verify_device_readouts": fused_kernels[9],
     });
     summary["qsa_indexed_batch_lane_calls_by_width"] = json!(&batch_qsa[..5]);
     summary["qk_prep_batch_dispatches_by_width"] = json!(&batch_qsa[5..]);
@@ -4662,18 +4635,16 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
                 (name.to_string(), json!(&routes[offset..offset + 5]))
             }).collect()
         };
-        let (mut sparse, mut indexed, mut long, mut kda, mut moe, mut convolution) =
-            ([0; 3], [0; 3], [0; 4], [0; 2], [0; 4], [0; 4]);
+        let (mut sparse, mut kda, mut moe, mut convolution) =
+            ([0; 3], [0; 2], [0; 4], [0; 4]);
         unsafe {
             vf_glm_sparse_prefill_counts(sparse.as_mut_ptr());
-            vf_glm_indexed_prefill_counts(indexed.as_mut_ptr());
-            vf_glm_long_indexed_prefill_counts(long.as_mut_ptr());
             vf_glm_kda_prefill_counts(kda.as_mut_ptr());
             vf_glm_moe_counts(moe.as_mut_ptr());
             vf_glm_conv_tail_counts(convolution.as_mut_ptr());
         }
         summary["glm_prefill"] = json!({
-            "sparse":sparse, "indexed":indexed, "long_indexed":long, "kda_prework":kda,
+            "sparse":sparse, "kda_prework":kda,
             "sorted_moe_layers":moe[0], "sorted_moe_routes":moe[1],
             "owned_convolution_tails":convolution[0],
         });
@@ -4845,7 +4816,6 @@ mod tests {
             (Bailing, Plan::C_BAILING_PREFILL, false, true),
             (Ernie55, Plan::C_ERNIE55_PREFILL, false, true),
             (Glm53, Plan::EXACT, false, true),
-            (Glm53, Plan::C_GLM_SPARSE_NAX, false, true),
             (Inkling2, Plan::EXACT, false, true),
             (Bailing, Plan::C_VERIFY_NAX_QMV, false, false),
             (Ernie55, Plan::C_VERIFY_NAX_QMV, false, false),
@@ -4856,38 +4826,6 @@ mod tests {
         ] {
             assert_eq!(can_batch_sampled(kind, plan, external_draft), expected);
         }
-    }
-
-    #[test]
-    fn batch_rejects_glm_sparse_nax_with_exact_precision() {
-        let options = Options {
-            model: None,
-            requests: PathBuf::from("-"),
-            streams: 1,
-            max_tokens: 16,
-            context_length: None,
-            quiet: true,
-            wired_gib: None,
-            glm_sparse_nax: true,
-            mtp: false,
-            no_mtp: false,
-            mtp_file: None,
-            draft_model: None,
-            draft_quant: None,
-            stream: false,
-            precision: PrecisionMode::Exact,
-            sentinel: SentinelMode::Shadow,
-            convert: crate::quant_convert::Options::default(),
-            quant_cache_from_cli: false,
-            context_cache: None,
-            context_cache_max_gib: None,
-        };
-        let mut out = Vec::new();
-        let err = run(options, &mut out).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "--glm-sparse-nax cannot be combined with --precision exact"
-        );
     }
 
     #[test]
@@ -4917,24 +4855,6 @@ mod tests {
                             (base, external_draft),
                             (Plan::EXACT, false),
                             "mode {mode:?} context {context:?} width {width} special {special}"
-                        );
-                        assert_eq!(
-                            apply_default_glm_sparse_nax(base, mode, external_draft, false),
-                            Plan::EXACT
-                        );
-                        let opted = apply_default_glm_sparse_nax(base, mode, external_draft, true);
-                        let expected = if mode == PrecisionMode::Exact {
-                            Plan::EXACT
-                        } else {
-                            Plan::C_GLM_SPARSE_NAX
-                        };
-                        assert_eq!(
-                            opted, expected,
-                            "opt-in mode {mode:?} context {context:?} width {width} special {special}"
-                        );
-                        assert_eq!(
-                            apply_default_glm_sparse_nax(base, mode, true, true),
-                            Plan::EXACT
                         );
                     }
                 }
@@ -5908,7 +5828,6 @@ mod tests {
                             precision: mode,
                             mtp: false,
                             no_mtp: true,
-                            glm_sparse_nax: false,
                             comparison: false,
                         },
                         &checkpoint,

@@ -147,6 +147,7 @@ class BenchGuardTest(unittest.TestCase):
             "0x1",
             "0x2",
             "0x4",
+            "0x10",
             "0x400",
             "0x1000",
             "0x2000",
@@ -160,7 +161,7 @@ class BenchGuardTest(unittest.TestCase):
                 self.assertIsNone(bits)
                 self.assertTrue(reason)
         for plan, bits in (
-            ("C_GLM_SPARSE_NAX", 0x10),
+            ("C_BAILING_PREFILL", 0x20),
             ("C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA", 0x30_0000),
             ("Plan(0x30_0000: C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA)", 0x30_0000),
             ("C_DS41_PREFILL", 0x40_0000),
