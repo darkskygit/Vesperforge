@@ -1673,7 +1673,7 @@ void test_mxfp8_gdp_w_in_fused_zero_ulp() {
     std::puts("PASS [mxfp8_gdp_w_in_fused_zero_ulp]: prepack+online + cache=0 + GPU/CPU prefill & W=1..4 0-ULP");
 }
 
-void test_dsa_prefill_nax_plan_bit_and_env_override() {
+void test_dsa_indexer_nax_zero_ulp_vs_env0() {
     auto holder = make_synth_config();
     auto model = build_synth_model(holder, SynthExpertMode::Mxfp4, SynthQscaleMode::U32Prepacked, 64, 9971);
 
@@ -1709,57 +1709,7 @@ void test_dsa_prefill_nax_plan_bit_and_env_override() {
             require_exact_bits(l_exact, l_exact_env0, "exact_plan_indexer_nax_vs_env0_0ulp");
         }
         unsetenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX");
-
-        // Explicit c_nemochonk_prefill in prefill phase runs finite and stays close to exact.
-        Array l_nax(0.0f);
-        {
-            vf::precision::Context ctx{};
-            ctx.plan = vf::precision::c_nemochonk_prefill;
-            ctx.phase = vf::precision::Phase::prefill;
-            vf::precision::Scope scope(ctx);
-            auto s_nax = NemoChonkSession::create(model, 256);
-            l_nax = forward_prefill(model, s_nax, prompt);
-        }
-        require(all_finite(l_nax), "c_nemochonk_prefill prefill logits must be finite");
-        const float nax_diff = max_abs_diff(l_nax, l_exact);
-        require(nax_diff <= 1e-1f, "c_nemochonk_prefill drift from exact exceeded tolerance");
-
-        // Decode phase strips prefill-only bits so c_nemochonk_prefill stays bit-exact.
-        {
-            vf::precision::Context ctx{};
-            ctx.plan = vf::precision::c_nemochonk_prefill;
-            ctx.phase = vf::precision::Phase::decode;
-            vf::precision::Scope scope(ctx);
-            auto s_dec = NemoChonkSession::create(model, 256);
-            Array l_dec = forward_prefill(model, s_dec, prompt);
-            require_exact_bits(l_dec, l_exact, "c_nemochonk_prefill_stripped_in_decode_phase");
-        }
-
-        // VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX=0 forces exact FP32 even under c_nemochonk_prefill.
-        setenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX", "0", 1);
-        {
-            vf::precision::Context ctx{};
-            ctx.plan = vf::precision::c_nemochonk_prefill;
-            ctx.phase = vf::precision::Phase::prefill;
-            vf::precision::Scope scope(ctx);
-            auto s_off = NemoChonkSession::create(model, 256);
-            Array l_off = forward_prefill(model, s_off, prompt);
-            require_exact_bits(l_off, l_exact, "c_nemochonk_prefill_env0_forces_exact");
-        }
-
-        // VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX=1 never bypasses the exact plan.
-        setenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX", "1", 1);
-        {
-            vf::precision::Context ctx{};
-            ctx.plan = vf::precision::exact;
-            ctx.phase = vf::precision::Phase::prefill;
-            vf::precision::Scope scope(ctx);
-            auto s_env1 = NemoChonkSession::create(model, 256);
-            Array l_env1 = forward_prefill(model, s_env1, prompt);
-            require_exact_bits(l_env1, l_exact, "exact_plan_ignores_env1_override");
-        }
-        std::printf("PASS [dsa_prefill_nax_plan_bit_and_env_override]: max_diff=%.3e env=0 exact env=1 ignored\n",
-                    nax_diff);
+        std::puts("PASS [dsa_indexer_nax_zero_ulp_vs_env0]: default NAX indexer matches env=0 at 0 ULP");
     } catch (...) {
         restore_env();
         throw;
@@ -1785,7 +1735,7 @@ int main() {
     test_trellis_w2_shared_isign_rejected_on_finish();
     test_nc_bf16_gemv_row_exact_and_w_in_fused_zero_ulp();
     test_mxfp8_gdp_w_in_fused_zero_ulp();
-    test_dsa_prefill_nax_plan_bit_and_env_override();
+    test_dsa_indexer_nax_zero_ulp_vs_env0();
     std::puts("ALL native_nemochonk_e2e TESTS PASSED");
     return 0;
 }

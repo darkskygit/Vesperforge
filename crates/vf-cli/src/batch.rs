@@ -4838,12 +4838,11 @@ mod tests {
 
     #[test]
     fn sampled_batch_eligibility_excludes_serial_plans_and_external_draft_tails() {
-        use precision::ModelKind::{Bailing, Ernie55, Glm53, Inkling2, NemoChonk, Qwen27};
+        use precision::ModelKind::{Bailing, Ernie55, Glm53, Inkling2, Qwen27};
 
         for (kind, plan, external_draft, expected) in [
             (Bailing, Plan::C_BAILING_PREFILL, false, true),
             (Ernie55, Plan::C_ERNIE55_PREFILL, false, true),
-            (NemoChonk, Plan::C_NEMOCHONK_PREFILL, false, true),
             (Glm53, Plan::EXACT, false, true),
             (Inkling2, Plan::EXACT, false, true),
             (Bailing, Plan::C_VERIFY_NAX_QMV, false, false),

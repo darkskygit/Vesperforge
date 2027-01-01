@@ -340,7 +340,6 @@ ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES: frozenset[str] = frozenset(
 )
 _SUCCESS_REQUEST_STATUSES: frozenset[str] = frozenset({"completed", "ok", "succeeded"})
 KNOWN_PLAN_BITS: dict[str, int] = {
-    "C_NEMOCHONK_PREFILL": 1 << 3,
     "C_BAILING_PREFILL": 1 << 5,
     "C_ERNIE55_PREFILL": 1 << 6,
     "C_QWEN_DFLASH_QMM": 1 << 7,

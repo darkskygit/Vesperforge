@@ -1907,8 +1907,7 @@ void nemochonk_forward(Session& state, std::span<const uint32_t> ids, const int3
                        std::span<float> logits, uint32_t* seed, bool decoding) {
     nemochonk_validate(state, ids, positions, 3);
     const auto plan = precision::current().effective();
-    const auto allowed = decoding ? precision::exact : precision::c_nemochonk_prefill;
-    if ((plan & ~allowed) != precision::exact || (decoding && ids.size() != 1)) {
+    if (plan != precision::exact || (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid NemoChonk decode length or precision plan");
     }
     const auto& model = *state.model.nemochonk;
@@ -3238,7 +3237,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     }
     if (model.nemochonk) {
         const auto plan = precision::current().effective();
-        if ((plan & ~precision::c_nemochonk_prefill) != precision::exact || segments.size() > 4) {
+        if (plan != precision::exact || segments.size() > 4) {
             throw std::invalid_argument("invalid NemoChonk prefill plan or width");
         }
         std::vector<nemochonk::PrefillLane> lanes;

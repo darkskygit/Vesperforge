@@ -1067,7 +1067,7 @@ void test_large_nan_poisoned_tail_sweep() {
     std::puts("PASS [large_nan_poisoned_tail_sweep]: V in {8191..200000}, cap=V+128 0x7F/0xFF, H_idx in {4,8}, 0 NaN, 0-ULP");
 }
 
-void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
+void test_prefill_nax_indexer_parity_and_nan_poison() {
     if (mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available()) {
         std::puts("SKIP [prefill_nax_indexer_and_mqa_parity_and_nan_poison]: NAX GPU unavailable");
         return;
@@ -1443,7 +1443,7 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
         }
     }
 
-    // 2. NAX Sparse MQA parity, NaN tail poison, OOB index immunity, and env toggle.
+    // 2. Exact Sparse MQA parity, NaN tail poison, and OOB index immunity.
     for (int h_q : {16, 32}) {
         for (int q_len : {4, 17, 64}) {
             const int vis = 256;
@@ -1475,26 +1475,12 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
             DsaAttnConfig acfg_exact;
             acfg_exact.num_heads = h_q;
             acfg_exact.split_k = 1;
-            acfg_exact.allow_nax = false;
-            DsaAttnConfig acfg_nax = acfg_exact;
-            acfg_nax.allow_nax = true;
 
             Array out_exact = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel, vis_lens, acfg_exact);
-            Array out_nax = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel, vis_lens, acfg_nax);
             Array ref_gpu = dsa_sparse_mqa_gpu_ref(q, k_pool, v_pool, sel, vis_lens, acfg_exact);
 
-            const std::string tag = "nax_mqa_h" + std::to_string(h_q) + "_q" + std::to_string(q_len);
+            const std::string tag = "mqa_h" + std::to_string(h_q) + "_q" + std::to_string(q_len);
             require_exact_bf16(out_exact, ref_gpu, tag + "_exact_clut4_0ulp");
-            require(all_finite(out_nax), tag + " NAX MQA leaked NaN/Inf");
-            Array diff = mx::max(mx::abs(mx::astype(out_nax, mx::float32) - mx::astype(ref_gpu, mx::float32)));
-            mx::eval(diff);
-            require(diff.item<float>() <= 1e-2f,
-                    tag + " NAX MQA max_abs exceeded 1e-2: " + std::to_string(diff.item<float>()));
-
-            setenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX", "0", 1);
-            Array out_off = vf_nemochonk_dsa_sparse_mqa_metal(q, k_pool, v_pool, sel, vis_lens, acfg_nax);
-            unsetenv("VESPERFORGE_NEMOCHONK_DSA_PREFILL_NAX");
-            require_exact_bf16(out_off, out_exact, tag + "_env_off_0ulp");
         }
     }
 
@@ -1610,7 +1596,6 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
         DsaAttnConfig acfg_cpu;
         acfg_cpu.num_heads = h_q;
         acfg_cpu.split_k = 1;
-        acfg_cpu.allow_nax = true;
         Array mqa_ref = dsa_sparse_mqa_ref(q_mqa, k_kv, v_kv, sel_gpu, vis_lens, acfg_cpu);
         mx::eval({q_idx_fp8, k_idx_fp8, w_idx, k_kv, v_kv, q_mqa, pos_q, vis_lens, sel_gpu, mqa_ref});
 
@@ -1631,7 +1616,7 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
 
     mx::synchronize();
     mx::clear_cache();
-    std::puts("PASS [prefill_nax_indexer_and_mqa_parity_and_nan_poison]: H_idx in {4,8}, H_q in {16,32}, NaN tail, 3-branch TopK 0-ULP, env toggle, CPU API 0-ULP");
+    std::puts("PASS [prefill_nax_indexer_parity_and_nan_poison]: H_idx in {4,8}, H_q in {16,32}, NaN tail, 3-branch TopK 0-ULP, env toggle, CPU API 0-ULP");
 }
 
 int run_bench_prefill() {
@@ -1723,77 +1708,6 @@ int run_bench_prefill() {
         k_layers.clear();
         qs.clear();
         ws.clear();
-        mx::synchronize();
-        mx::clear_cache();
-    }
-
-    // Prefill sparse MQA q=1024, topk=2048, H=16 (8L chain, same-process ABBA).
-    {
-        const int q_len = 1024;
-        const int H_q = 16;
-        const int vis = 16384;
-        std::vector<Array> ks, vs, qs, sels;
-        ks.reserve(layers);
-        vs.reserve(layers);
-        qs.reserve(layers);
-        sels.reserve(layers);
-        std::uniform_int_distribution<int32_t> idx_dist(0, vis - 1);
-        for (int l = 0; l < layers; ++l) {
-            ks.push_back(make_full_entropy_packed(vis, kKvPlaneBytes));
-            vs.push_back(make_full_entropy_packed(vis, kKvPlaneBytes));
-            qs.push_back(make_bf16({q_len, H_q, kHeadDim}, rng, 1.2f));
-            std::vector<int32_t> sel_h(static_cast<size_t>(q_len) * static_cast<size_t>(K));
-            for (size_t i = 0; i < sel_h.size(); ++i) sel_h[i] = idx_dist(rng);
-            sels.push_back(Array(sel_h.data(), {q_len, K}, mx::int32));
-        }
-        std::vector<int32_t> vl(q_len, vis);
-        Array vis_lens(vl.data(), {q_len}, mx::int32);
-        mx::eval(vis_lens);
-        for (int l = 0; l < layers; ++l) mx::eval({ks[l], vs[l], qs[l], sels[l]});
-        mx::synchronize();
-
-        DsaAttnConfig acfg_base;
-        acfg_base.num_heads = H_q;
-        acfg_base.split_k = 1;
-        acfg_base.allow_nax = false;
-        DsaAttnConfig acfg_nax = acfg_base;
-        acfg_nax.allow_nax = true;
-
-        auto run_mqa_8l = [&](const DsaAttnConfig& cfg) -> double {
-            auto t0 = std::chrono::steady_clock::now();
-            std::vector<Array> outs;
-            outs.reserve(layers);
-            for (int l = 0; l < layers; ++l) {
-                outs.push_back(vf_nemochonk_dsa_sparse_mqa_metal(
-                    qs[l], ks[l], vs[l], sels[l], vis_lens, cfg));
-            }
-            mx::eval(outs);
-            mx::synchronize();
-            auto t1 = std::chrono::steady_clock::now();
-            return std::chrono::duration<double, std::milli>(t1 - t0).count();
-        };
-
-        for (int i = 0; i < 2; ++i) {
-            run_mqa_8l(acfg_base);
-            run_mqa_8l(acfg_nax);
-        }
-
-        std::vector<double> base_ts, nax_ts;
-        for (int i = 0; i < 4; ++i) {
-            base_ts.push_back(run_mqa_8l(acfg_base));
-            nax_ts.push_back(run_mqa_8l(acfg_nax));
-            nax_ts.push_back(run_mqa_8l(acfg_nax));
-            base_ts.push_back(run_mqa_8l(acfg_base));
-        }
-        const double b_med = median_ms(base_ts);
-        const double n_med = median_ms(nax_ts);
-        std::printf(
-            "BENCH [sparse_mqa_q1024_8L] Q=%d K=%d H=%d: clut4_med=%.3f ms | nax_med=%.3f ms | nax_vs_clut4=%.2fx\n",
-            q_len, K, H_q, b_med, n_med, b_med / n_med);
-        ks.clear();
-        vs.clear();
-        qs.clear();
-        sels.clear();
         mx::synchronize();
         mx::clear_cache();
     }
@@ -1986,7 +1900,7 @@ int main(int argc, char** argv) {
     test_large_scale_zero_ulp_sweep();
     test_adversarial_ties_overflow_and_nonfinite_200k();
     test_large_nan_poisoned_tail_sweep();
-    test_prefill_nax_indexer_and_mqa_parity_and_nan_poison();
+    test_prefill_nax_indexer_parity_and_nan_poison();
     std::puts("ALL native_nemochonk_dsa TESTS PASSED");
     return 0;
 }
