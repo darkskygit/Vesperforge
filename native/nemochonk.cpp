@@ -277,6 +277,146 @@ Array run_gdp_single(
     return w.wo.project(y_in, exact_lanes);
 }
 
+Array run_gdp_cohort(
+    const NativeConfig& cfg,
+    const GdpWeights& w,
+    std::span<GdpBlockState* const> states,
+    std::span<const int> offsets,
+    const Array& x_attn,
+    bool exact_lanes) {
+    const int W = static_cast<int>(states.size());
+    if (W == 1) {
+        return run_gdp_single(cfg, w, *states[0], x_attn, exact_lanes);
+    }
+    const int total_rows = x_attn.shape(0);
+    const int h_qk = cfg.gdp_n_qk_heads;
+    const int h_v = cfg.gdp_n_v_heads;
+    const int dk = cfg.gdp_qk_head_dim;
+    const int dv = cfg.gdp_v_head_dim;
+    const int hh = cfg.gdp_num_householder;
+    const auto gdp_cfg = make_gdp_config(cfg);
+
+    for (int b = 0; b < W; ++b) {
+        ensure_gdp_state(cfg, *states[static_cast<size_t>(b)]);
+    }
+
+    std::vector<Array> y_parts;
+    y_parts.reserve(static_cast<size_t>(W));
+
+    if (w.w_in_fused.valid()) {
+        if (!exact_lanes && total_rows > 8 &&
+            w.w_in_fused.kind == LinearWeight::Kind::Mxfp8 &&
+            (w.in_gate_end % 64) != 0 &&
+            (w.in_v_end % 64) == 0 &&
+            ((w.in_gate_end - w.in_beta_end) % 64) == 0) {
+            Array x2d = as_bf16_contig(x_attn);
+            const int w_cols = w.w_in_fused.weight->shape(1);
+            const int s_cols = w.w_in_fused.scales->shape(1);
+            auto proj_slice = [&](int r0, int r1) {
+                Array ws = mx::slice(*w.w_in_fused.weight, {r0, 0}, {r1, w_cols});
+                Array ss = mx::slice(*w.w_in_fused.scales, {r0, 0}, {r1, s_cols});
+                return mx::quantized_matmul(
+                    x2d, ws, ss, std::nullopt, true,
+                    w.w_in_fused.group_size, w.w_in_fused.bits, "mxfp8");
+            };
+            Array qkv = proj_slice(0, w.in_v_end);
+            Array w_decay_2d = proj_slice(w.in_v_end, w.in_decay_end);
+            Array w_beta_2d = proj_slice(w.in_decay_end, w.in_beta_end);
+            Array gate_2d = proj_slice(w.in_beta_end, w.in_gate_end);
+
+            for (int b = 0; b < W; ++b) {
+                auto& st = *states[static_cast<size_t>(b)];
+                const int r0 = offsets[static_cast<size_t>(b)];
+                const int r1 = offsets[static_cast<size_t>(b + 1)];
+                const int L_b = r1 - r0;
+                Array q_raw = mx::reshape(mx::slice(qkv, {r0, 0}, {r1, w.in_q_end}), {1, L_b, h_qk * dk});
+                Array k_raw = mx::reshape(mx::slice(qkv, {r0, w.in_q_end}, {r1, w.in_k_end}), {1, L_b, hh * h_qk * dk});
+                Array v_raw = mx::reshape(mx::slice(qkv, {r0, w.in_k_end}, {r1, w.in_v_end}), {1, L_b, hh * h_v * dv});
+                Array w_decay = mx::reshape(mx::slice(w_decay_2d, {r0, 0}, {r1, h_v}), {1, L_b, h_v});
+                Array w_beta = mx::reshape(mx::slice(w_beta_2d, {r0, 0}, {r1, hh * h_v}), {1, L_b, hh * h_v});
+                Array gate = mx::reshape(mx::slice(gate_2d, {r0, 0}, {r1, h_v * dv}), {1, L_b, h_v * dv});
+                auto out = gdp::gdp_fused_metal(
+                    q_raw, k_raw, v_raw, w_decay, w_beta, gate,
+                    *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
+                    *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                    *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+                st.s_state = std::move(out.state_out);
+                st.conv_q = std::move(out.conv_q_out);
+                st.conv_k = std::move(out.conv_k_out);
+                st.conv_v = std::move(out.conv_v_out);
+                y_parts.push_back(mx::reshape(out.out, {L_b, h_v * dv}));
+            }
+        } else {
+            Array all_in = w.w_in_fused.project(x_attn, exact_lanes);
+            const int total_in = all_in.shape(1);
+            for (int b = 0; b < W; ++b) {
+                auto& st = *states[static_cast<size_t>(b)];
+                const int r0 = offsets[static_cast<size_t>(b)];
+                const int r1 = offsets[static_cast<size_t>(b + 1)];
+                const int L_b = r1 - r0;
+                gdp::GdpOutput out{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+                if (L_b == 1 && mx::default_device() == mx::Device::gpu) {
+                    Array row_in = mx::contiguous(mx::slice(all_in, {r0, 0}, {r1, total_in}));
+                    out = gdp::vf_nemochonk_gdp_decode_fused_t1_metal(
+                        row_in, *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
+                        *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                        *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+                } else {
+                    Array q_raw = mx::reshape(mx::slice(all_in, {r0, 0}, {r1, w.in_q_end}), {1, L_b, h_qk * dk});
+                    Array k_raw = mx::reshape(mx::slice(all_in, {r0, w.in_q_end}, {r1, w.in_k_end}), {1, L_b, hh * h_qk * dk});
+                    Array v_raw = mx::reshape(mx::slice(all_in, {r0, w.in_k_end}, {r1, w.in_v_end}), {1, L_b, hh * h_v * dv});
+                    Array w_decay = mx::reshape(mx::slice(all_in, {r0, w.in_v_end}, {r1, w.in_decay_end}), {1, L_b, h_v});
+                    Array w_beta = mx::reshape(mx::slice(all_in, {r0, w.in_decay_end}, {r1, w.in_beta_end}), {1, L_b, hh * h_v});
+                    Array gate = mx::reshape(mx::slice(all_in, {r0, w.in_beta_end}, {r1, w.in_gate_end}), {1, L_b, h_v * dv});
+                    out = gdp::gdp_fused_metal(
+                        q_raw, k_raw, v_raw, w_decay, w_beta, gate,
+                        *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
+                        *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                        *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+                }
+                st.s_state = std::move(out.state_out);
+                st.conv_q = std::move(out.conv_q_out);
+                st.conv_k = std::move(out.conv_k_out);
+                st.conv_v = std::move(out.conv_v_out);
+                y_parts.push_back(mx::reshape(out.out, {L_b, h_v * dv}));
+            }
+        }
+    } else {
+        Array q_all = w.wq.project(x_attn, exact_lanes);
+        Array k_all = w.wk.project(x_attn, exact_lanes);
+        Array v_all = w.wv.project(x_attn, exact_lanes);
+        Array d_all = w.w_decay.project(x_attn, exact_lanes);
+        Array b_all = w.w_beta.project(x_attn, exact_lanes);
+        Array g_all = w.wo_gate.project(x_attn, exact_lanes);
+
+        for (int b = 0; b < W; ++b) {
+            auto& st = *states[static_cast<size_t>(b)];
+            const int r0 = offsets[static_cast<size_t>(b)];
+            const int r1 = offsets[static_cast<size_t>(b + 1)];
+            const int L_b = r1 - r0;
+            Array q_raw = mx::reshape(mx::slice(q_all, {r0, 0}, {r1, h_qk * dk}), {1, L_b, h_qk * dk});
+            Array k_raw = mx::reshape(mx::slice(k_all, {r0, 0}, {r1, hh * h_qk * dk}), {1, L_b, hh * h_qk * dk});
+            Array v_raw = mx::reshape(mx::slice(v_all, {r0, 0}, {r1, hh * h_v * dv}), {1, L_b, hh * h_v * dv});
+            Array w_decay = mx::reshape(mx::slice(d_all, {r0, 0}, {r1, h_v}), {1, L_b, h_v});
+            Array w_beta = mx::reshape(mx::slice(b_all, {r0, 0}, {r1, hh * h_v}), {1, L_b, hh * h_v});
+            Array gate = mx::reshape(mx::slice(g_all, {r0, 0}, {r1, h_v * dv}), {1, L_b, h_v * dv});
+            auto out = gdp::gdp_fused_metal(
+                q_raw, k_raw, v_raw, w_decay, w_beta, gate,
+                *st.conv_q, *st.conv_k, *st.conv_v, *st.s_state,
+                *w.q_conv1d, *w.k_conv1d, *w.v_conv1d,
+                *w.a_log, *w.dt_bias, *w.o_norm, gdp_cfg);
+            st.s_state = std::move(out.state_out);
+            st.conv_q = std::move(out.conv_q_out);
+            st.conv_k = std::move(out.conv_k_out);
+            st.conv_v = std::move(out.conv_v_out);
+            y_parts.push_back(mx::reshape(out.out, {L_b, h_v * dv}));
+        }
+    }
+
+    Array y_in = mx::concatenate(std::move(y_parts), 0);
+    return w.wo.project(y_in, exact_lanes);
+}
+
 Array run_gdp_batch_decode(
     const NativeConfig& cfg,
     const GdpWeights& w,
@@ -513,6 +653,72 @@ Array run_dsa_single(
         prep.q, cache.k_cache, cache.v_cache, sel, vis_lens,
         make_dsa_attn_config(cfg, L, top_k_eff));
     return w.wo.project(mx::reshape(attn, {L, cfg.dsa_n_heads * dsa::kHeadDim}), exact_lanes);
+}
+
+Array run_dsa_cohort(
+    const NativeConfig& cfg,
+    const DsaWeights& w,
+    std::span<dsa::DsaKvCache* const> caches,
+    std::span<const int> positions,
+    std::span<const int> max_contexts,
+    std::span<const int> offsets,
+    const Array& x_attn,
+    bool exact_lanes) {
+    const int W = static_cast<int>(caches.size());
+    if (W == 1) {
+        return run_dsa_single(
+            cfg, w, *caches[0], positions[0], max_contexts[0], x_attn, exact_lanes);
+    }
+
+    auto prep = prepare_dsa(cfg, w, x_attn, exact_lanes);
+    const bool allow_indexer_nax = !exact_lanes;
+    std::vector<Array> attn_lanes;
+    attn_lanes.reserve(static_cast<size_t>(W));
+
+    for (int b = 0; b < W; ++b) {
+        auto& cache = *caches[static_cast<size_t>(b)];
+        const int r0 = offsets[static_cast<size_t>(b)];
+        const int r1 = offsets[static_cast<size_t>(b + 1)];
+        const int L_b = r1 - r0;
+        const int pos0 = positions[static_cast<size_t>(b)];
+        const int max_vis = pos0 + L_b;
+        const int top_k_eff = std::min(max_vis, cfg.dsa_idx_topk);
+
+        cache.ensure_capacity(max_vis, max_contexts[static_cast<size_t>(b)]);
+        Array k_slice = mx::slice(prep.k_plane, {r0, 0}, {r1, dsa::kKvPlaneBytes});
+        Array v_slice = mx::slice(prep.v_plane, {r0, 0}, {r1, dsa::kKvPlaneBytes});
+        Array ik_slice = mx::slice(prep.k_idx_fp8, {r0, 0}, {r1, dsa::kIndexerKeyBytes});
+        cache.k_cache = mx::slice_update(cache.k_cache, k_slice, {pos0, 0}, {max_vis, dsa::kKvPlaneBytes});
+        cache.v_cache = mx::slice_update(cache.v_cache, v_slice, {pos0, 0}, {max_vis, dsa::kKvPlaneBytes});
+        cache.idx_k_cache = mx::slice_update(
+            cache.idx_k_cache, ik_slice, {pos0, 0}, {max_vis, dsa::kIndexerKeyBytes});
+        cache.length = max_vis;
+
+        std::vector<int32_t> pos_host(static_cast<size_t>(L_b));
+        std::vector<int32_t> vis_host(static_cast<size_t>(L_b));
+        for (int t = 0; t < L_b; ++t) {
+            pos_host[static_cast<size_t>(t)] = pos0 + t;
+            vis_host[static_cast<size_t>(t)] = pos0 + t + 1;
+        }
+        Array pos_q(pos_host.data(), {L_b}, mx::int32);
+        Array vis_lens(vis_host.data(), {L_b}, mx::int32);
+
+        Array q_b = mx::slice(prep.q, {r0, 0, 0}, {r1, cfg.dsa_n_heads, dsa::kHeadDim});
+        Array q_idx_b = mx::slice(
+            prep.q_idx_fp8, {r0, 0, 0}, {r1, cfg.dsa_idx_n_heads, dsa::kIndexerKeyBytes});
+        Array w_idx_b = mx::slice(prep.w_idx, {r0, 0}, {r1, cfg.dsa_idx_n_heads});
+
+        Array sel = dsa::vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+            q_idx_b, w_idx_b, cache.idx_k_cache,
+            pos_q, vis_lens, pos0, cfg.dsa_idx_topk, kPrefillIndexerQueryTile, false, allow_indexer_nax);
+        Array attn_b = dsa::vf_nemochonk_dsa_sparse_mqa_metal(
+            q_b, cache.k_cache, cache.v_cache, sel, vis_lens,
+            make_dsa_attn_config(cfg, L_b, top_k_eff));
+        attn_lanes.push_back(mx::reshape(attn_b, {L_b, cfg.dsa_n_heads * dsa::kHeadDim}));
+    }
+
+    Array attn_cat = mx::concatenate(std::move(attn_lanes), 0);
+    return w.wo.project(attn_cat, exact_lanes);
 }
 
 Array run_dsa_batch_decode(
@@ -2433,20 +2639,289 @@ Array forward_prefill(
 std::vector<std::optional<Array>> forward_prefill_cohort(
     const NemoChonkModel& model,
     std::span<const PrefillLane> lanes) {
-    std::vector<std::optional<Array>> results;
-    results.reserve(lanes.size());
-    for (const auto& lane : lanes) {
+    if (lanes.empty()) {
+        return {};
+    }
+
+    // Set VESPERFORGE_NEMOCHONK_COHORT_SERIAL=1 for serial lane-by-lane prefill A/B runs.
+    const char* serial_env = std::getenv("VESPERFORGE_NEMOCHONK_COHORT_SERIAL");
+    const bool force_serial = serial_env != nullptr && std::strcmp(serial_env, "1") == 0;
+
+    const size_t total_lanes = lanes.size();
+    std::vector<NemoChonkMark> guards;
+    guards.reserve(total_lanes);
+    for (size_t i = 0; i < total_lanes; ++i) {
+        const auto& lane = lanes[i];
         if (!lane.session) {
             throw std::invalid_argument("null session in NemoChonk prefill cohort");
         }
-        if (lane.logits_needed) {
-            results.emplace_back(forward_prefill(model, *lane.session, lane.tokens, false, true));
-        } else {
-            (void)forward_prefill(model, *lane.session, lane.tokens, false, false);
-            results.emplace_back(std::nullopt);
+        if (lane.tokens.empty()) {
+            throw std::invalid_argument("forward_prefill requires at least one token");
         }
+        for (size_t j = 0; j < i; ++j) {
+            if (lanes[j].session == lane.session) {
+                throw std::invalid_argument("duplicate session in NemoChonk prefill cohort");
+            }
+        }
+        const int L = static_cast<int>(lane.tokens.size());
+        if (lane.session->position + L > lane.session->max_context) {
+            throw std::invalid_argument("NemoChonk prefill exceeds session max_context");
+        }
+        guards.push_back(lane.session->capture_mark());
     }
-    return results;
+
+    try {
+        std::vector<std::optional<Array>> results(total_lanes);
+        if (total_lanes == 1 || force_serial) {
+            for (size_t i = 0; i < total_lanes; ++i) {
+                const auto& lane = lanes[i];
+                if (lane.logits_needed) {
+                    results[i] = forward_prefill(model, *lane.session, lane.tokens, false, true);
+                } else {
+                    (void)forward_prefill(model, *lane.session, lane.tokens, false, false);
+                }
+            }
+            return results;
+        }
+
+        const auto& cfg = model.cfg;
+        std::vector<size_t> cursor(total_lanes, 0);
+
+        while (true) {
+            std::vector<size_t> active_indices;
+            active_indices.reserve(total_lanes);
+            for (size_t i = 0; i < total_lanes; ++i) {
+                if (cursor[i] < lanes[i].tokens.size()) {
+                    active_indices.push_back(i);
+                }
+            }
+            if (active_indices.empty()) {
+                break;
+            }
+
+            // Cap total rows per cohort step to kPrefillCohortMaxRows while packing slack fairly.
+            std::vector<size_t> chunk_lens(active_indices.size(), 0);
+            size_t budget = static_cast<size_t>(kPrefillCohortMaxRows);
+            size_t undecided = active_indices.size();
+            while (budget > 0 && undecided > 0) {
+                const size_t share = std::max<size_t>(1, budget / undecided);
+                size_t progress = 0;
+                undecided = 0;
+                for (size_t a = 0; a < active_indices.size(); ++a) {
+                    const size_t idx = active_indices[a];
+                    const size_t rem = lanes[idx].tokens.size() - cursor[idx] - chunk_lens[a];
+                    if (rem == 0) {
+                        continue;
+                    }
+                    const size_t add = std::min(rem, std::min(share, budget));
+                    chunk_lens[a] += add;
+                    budget -= add;
+                    progress += add;
+                    if (rem > add) {
+                        ++undecided;
+                    }
+                    if (budget == 0) {
+                        break;
+                    }
+                }
+                if (progress == 0) {
+                    break;
+                }
+            }
+
+            const int W = static_cast<int>(active_indices.size());
+            if (W == 1) {
+                const size_t idx = active_indices[0];
+                const size_t len = chunk_lens[0];
+                const bool is_final = (cursor[idx] + len == lanes[idx].tokens.size());
+                const bool emit = is_final && lanes[idx].logits_needed;
+                auto slice_tokens = lanes[idx].tokens.subspan(cursor[idx], len);
+                if (emit) {
+                    results[idx] = forward_prefill(model, *lanes[idx].session, slice_tokens, false, true);
+                } else {
+                    (void)forward_prefill(model, *lanes[idx].session, slice_tokens, false, false);
+                }
+                cursor[idx] += len;
+                continue;
+            }
+
+            std::vector<uint32_t> flat_tokens;
+            std::vector<int> offsets(static_cast<size_t>(W) + 1, 0);
+            std::vector<int> positions(static_cast<size_t>(W), 0);
+            std::vector<int> max_contexts(static_cast<size_t>(W), 0);
+            size_t total_rows = 0;
+            for (int b = 0; b < W; ++b) {
+                total_rows += chunk_lens[static_cast<size_t>(b)];
+            }
+            flat_tokens.reserve(total_rows);
+            for (int b = 0; b < W; ++b) {
+                const size_t idx = active_indices[static_cast<size_t>(b)];
+                const size_t len = chunk_lens[static_cast<size_t>(b)];
+                auto seg = lanes[idx].tokens.subspan(cursor[idx], len);
+                flat_tokens.insert(flat_tokens.end(), seg.begin(), seg.end());
+                offsets[static_cast<size_t>(b + 1)] = offsets[static_cast<size_t>(b)] + static_cast<int>(len);
+                positions[static_cast<size_t>(b)] = lanes[idx].session->position;
+                max_contexts[static_cast<size_t>(b)] = lanes[idx].session->max_context;
+            }
+
+            Array h0 = model.embed_ids(flat_tokens);
+            Array s = wide_residual::wide_residual_init_broadcast(h0);
+            std::vector<GdpBlockState*> gdp_ptrs(static_cast<size_t>(W));
+            std::vector<dsa::DsaKvCache*> dsa_ptrs(static_cast<size_t>(W));
+            std::vector<Array> pending_state;
+            pending_state.reserve(static_cast<size_t>(W) * 8u + 4u);
+
+            const int eval_interval = std::max(1, kPrefillEvalBlockInterval / W);
+            BlockInputs cur_in = read_block_inputs(cfg, model.blocks[0], s);
+
+            for (size_t i = 0; i < model.blocks.size(); ++i) {
+                const auto& blk = model.blocks[i];
+                const int ord = lanes[active_indices[0]].session->block_state_ordinal[i];
+                BlockEndOutput end_out;
+
+                switch (blk.kind) {
+                case BlockKind::GdpOnly: {
+                    for (int b = 0; b < W; ++b) {
+                        gdp_ptrs[static_cast<size_t>(b)] =
+                            &lanes[active_indices[static_cast<size_t>(b)]].session->gdp_states[static_cast<size_t>(ord)];
+                    }
+                    Array y_attn = run_gdp_cohort(cfg, blk.gdp, gdp_ptrs, offsets, cur_in.x_attn, false);
+                    end_out = finish_block_write(
+                        model, i, s, y_attn, nullptr, *blk.attn_ret_logit, *blk.attn_wr_logit, false);
+                    break;
+                }
+                case BlockKind::GdpDense: {
+                    for (int b = 0; b < W; ++b) {
+                        gdp_ptrs[static_cast<size_t>(b)] =
+                            &lanes[active_indices[static_cast<size_t>(b)]].session->gdp_states[static_cast<size_t>(ord)];
+                    }
+                    Array y_attn = run_gdp_cohort(cfg, blk.gdp, gdp_ptrs, offsets, cur_in.x_attn, false);
+                    auto [s_mid, x_ffn] = wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
+                        s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit,
+                        *blk.ffn_read_logit, *blk.ffn_norm, cfg.wide_max_forget, cfg.norm_eps);
+                    Array y_ffn = run_dense_ffn(cfg, blk.dense_ffn.w1, blk.dense_ffn.w2, x_ffn, false);
+                    end_out = finish_block_write(
+                        model, i, s_mid, y_ffn, nullptr, *blk.ffn_ret_logit, *blk.ffn_wr_logit, false);
+                    break;
+                }
+                case BlockKind::GdpMoe: {
+                    for (int b = 0; b < W; ++b) {
+                        gdp_ptrs[static_cast<size_t>(b)] =
+                            &lanes[active_indices[static_cast<size_t>(b)]].session->gdp_states[static_cast<size_t>(ord)];
+                    }
+                    Array y_attn = run_gdp_cohort(cfg, blk.gdp, gdp_ptrs, offsets, cur_in.x_attn, false);
+                    auto [s_mid, x_ffn] = wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
+                        s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit,
+                        *blk.ffn_read_logit, *blk.ffn_norm, cfg.wide_max_forget, cfg.norm_eps);
+                    end_out = run_moe_and_finish_block(
+                        model, i, s_mid, x_ffn, cur_in.x_routed, false, false);
+                    break;
+                }
+                case BlockKind::DsaMoe: {
+                    for (int b = 0; b < W; ++b) {
+                        dsa_ptrs[static_cast<size_t>(b)] =
+                            &lanes[active_indices[static_cast<size_t>(b)]].session->dsa_caches[static_cast<size_t>(ord)];
+                    }
+                    Array y_attn = run_dsa_cohort(
+                        cfg, blk.dsa, dsa_ptrs, positions, max_contexts, offsets, cur_in.x_attn, false);
+                    auto [s_mid, x_ffn] = wide_residual::vf_nemochonk_wide_res_write_then_read_norm(
+                        s, y_attn, *blk.attn_ret_logit, *blk.attn_wr_logit,
+                        *blk.ffn_read_logit, *blk.ffn_norm, cfg.wide_max_forget, cfg.norm_eps);
+                    end_out = run_moe_and_finish_block(
+                        model, i, s_mid, x_ffn, cur_in.x_routed, false, false);
+                    break;
+                }
+                }
+
+                s = std::move(end_out.streams);
+                if (end_out.next_inputs.has_value()) {
+                    cur_in = std::move(*end_out.next_inputs);
+                }
+
+                if (blk.kind == BlockKind::DsaMoe) {
+                    for (int b = 0; b < W; ++b) {
+                        const auto& dc = lanes[active_indices[static_cast<size_t>(b)]].session->dsa_caches[static_cast<size_t>(ord)];
+                        pending_state.push_back(dc.k_cache);
+                        pending_state.push_back(dc.v_cache);
+                        pending_state.push_back(dc.idx_k_cache);
+                    }
+                } else {
+                    for (int b = 0; b < W; ++b) {
+                        const auto& gs = lanes[active_indices[static_cast<size_t>(b)]].session->gdp_states[static_cast<size_t>(ord)];
+                        pending_state.push_back(*gs.s_state);
+                        pending_state.push_back(*gs.conv_q);
+                        pending_state.push_back(*gs.conv_k);
+                        pending_state.push_back(*gs.conv_v);
+                    }
+                }
+                if (i + 1 < model.blocks.size() &&
+                    (blk.kind == BlockKind::DsaMoe ||
+                     ((i + 1) % static_cast<size_t>(eval_interval) == 0))) {
+                    pending_state.push_back(s);
+                    pending_state.push_back(cur_in.x_attn);
+                    if (cur_in.x_routed.has_value()) {
+                        pending_state.push_back(*cur_in.x_routed);
+                    }
+                    mx::eval(pending_state);
+                    pending_state.clear();
+                }
+            }
+
+            std::vector<size_t> emit_lane_indices;
+            std::vector<Array> last_streams;
+            emit_lane_indices.reserve(static_cast<size_t>(W));
+            last_streams.reserve(static_cast<size_t>(W));
+            for (int b = 0; b < W; ++b) {
+                const size_t idx = active_indices[static_cast<size_t>(b)];
+                const size_t len = chunk_lens[static_cast<size_t>(b)];
+                if (cursor[idx] + len == lanes[idx].tokens.size() && lanes[idx].logits_needed) {
+                    const int last_row = offsets[static_cast<size_t>(b + 1)] - 1;
+                    emit_lane_indices.push_back(idx);
+                    last_streams.push_back(mx::contiguous(
+                        mx::slice(s, {last_row, 0, 0}, {last_row + 1, cfg.wide_n_streams, cfg.dim})));
+                }
+            }
+
+            std::vector<Array> roots;
+            if (!emit_lane_indices.empty()) {
+                Array s_emit = (last_streams.size() == 1)
+                    ? last_streams[0]
+                    : mx::concatenate(std::move(last_streams), 0);
+                Array logits_emit = finalize_readout(model, s_emit, true);
+                roots.push_back(logits_emit);
+                for (size_t e = 0; e < emit_lane_indices.size(); ++e) {
+                    Array row_logits = (emit_lane_indices.size() == 1)
+                        ? logits_emit
+                        : mx::contiguous(mx::slice(
+                              logits_emit,
+                              {static_cast<int>(e), 0},
+                              {static_cast<int>(e + 1), cfg.vocab_size}));
+                    results[emit_lane_indices[e]] = row_logits;
+                    roots.push_back(row_logits);
+                }
+            }
+            for (int b = 0; b < W; ++b) {
+                const size_t idx = active_indices[static_cast<size_t>(b)];
+                lanes[idx].session->visit_state_arrays([&](const Array& a) { roots.push_back(a); });
+            }
+            if (!roots.empty()) {
+                mx::eval(roots);
+            }
+            for (int b = 0; b < W; ++b) {
+                const size_t idx = active_indices[static_cast<size_t>(b)];
+                const size_t len = chunk_lens[static_cast<size_t>(b)];
+                lanes[idx].session->position += static_cast<int>(len);
+                cursor[idx] += len;
+            }
+        }
+
+        return results;
+    } catch (...) {
+        for (size_t i = 0; i < total_lanes; ++i) {
+            lanes[i].session->restore_mark(guards[i]);
+        }
+        throw;
+    }
 }
 
 Array forward_decode_batch(

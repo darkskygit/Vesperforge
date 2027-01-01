@@ -32,6 +32,7 @@ using Array = mx::array;
 
 inline constexpr int kPrefillIndexerQueryTile = 128;
 inline constexpr int kPrefillEvalBlockInterval = 4;
+inline constexpr int kPrefillCohortMaxRows = 4096;
 
 inline int dsa_decode_split_k(int active_keys) noexcept {
     if (active_keys <= 64) {
