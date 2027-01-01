@@ -1102,15 +1102,16 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
             const std::string tag =
                 "nax_idx_h" + std::to_string(h_idx) + "_q" + std::to_string(q_len) + "_v" + std::to_string(max_vis);
 
-            // Check single-tile score parity directly when q_len <= 64 and max_vis <= 4096.
+            // Check single-tile key16 parity directly when q_len <= 64 and max_vis <= 4096.
             if (q_len <= 64 && max_vis <= 4096) {
                 Array q_bf16 = vf_nemochonk_dsa_unpack_q_bf16(q_fp8);
                 auto [sc_nax, gh_nax, ks_nax] = vf_nemochonk_dsa_indexer_score_and_hist_nax_metal(
                     q_bf16, w_idx, ik_pool, pos_q, vis_lens, max_vis);
                 Array sc_ref = vf_nemochonk_dsa_indexer_score_metal(
                     q_fp8, w_idx, ik_pool, pos_q, max_vis, false);
+                require(sc_nax.dtype() == mx::uint16, tag + " NAX scores must be uint16 key16");
                 mx::eval({sc_nax, gh_nax, ks_nax, sc_ref});
-                const float* sn = sc_nax.data<float>();
+                const uint16_t* sn = sc_nax.data<uint16_t>();
                 const float* sr = sc_ref.data<float>();
                 const uint32_t* ghp = gh_nax.data<uint32_t>();
                 for (int r = 0; r < q_len; ++r) {
@@ -1122,19 +1123,15 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
                     require(static_cast<int>(hsum) == vis,
                             tag + " global_hist sum mismatch row=" + std::to_string(r));
                     for (int s = 0; s < vis; ++s) {
-                        const float vn = sn[static_cast<size_t>(r) * static_cast<size_t>(max_vis) + static_cast<size_t>(s)];
+                        const uint16_t k16 = sn[static_cast<size_t>(r) * static_cast<size_t>(max_vis) + static_cast<size_t>(s)];
                         const float vr = sr[static_cast<size_t>(r) * static_cast<size_t>(max_vis) + static_cast<size_t>(s)];
-                        require(std::isfinite(vn), tag + " NAX score non-finite");
-                        const float tol = 2e-5f * std::max(1.0f, std::fabs(vr));
-                        require(std::fabs(vn - vr) <= tol,
-                                tag + " NAX score rel err exceeded 2e-5");
+                        require(k16 >= 0x0080u && k16 <= 0xFF7Fu, tag + " NAX key16 non-finite");
+                        const uint32_t rk = host_f32_to_desc_key(vr);
+                        const uint16_t rk16 = static_cast<uint16_t>(rk >> 16);
+                        const int diff16 = std::abs(static_cast<int>(k16) - static_cast<int>(rk16));
+                        require(diff16 <= 1, tag + " NAX key16 drifted by more than 1 bucket");
                     }
                 }
-                Array sel_gh = vf_nemochonk_dsa_topk_from_global_hist_metal(
-                    sc_nax, vis_lens, gh_nax, top_k_eff);
-                Array sel_tk = vf_nemochonk_dsa_indexer_topk_metal(
-                    sc_nax, vis_lens, top_k_eff);
-                require_exact_bytes(sel_gh, sel_tk, tag + "_global_hist_vs_topk_0ulp");
                 Array sel_gh_exact = vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                     sc_nax, vis_lens, gh_nax, q_fp8, w_idx, ik_pool, pos_q, ks_nax, top_k_eff);
                 Array sel_ref_tk = vf_nemochonk_dsa_indexer_topk_metal(sc_ref, vis_lens, top_k_eff);
@@ -1343,6 +1340,106 @@ void test_prefill_nax_indexer_and_mqa_parity_and_nan_poison() {
                 Array w_arr(wh.data(), {q_len, h_idx}, mx::float32);
                 check_adv_0ulp(q_arr, w_arr, k_arr, max_vis - q_len, "all_nonpos_w_" + htag);
             }
+
+            // Case 9: Dense key16 high-16-bit collisions near the cutoff differing only in low 16 bits.
+            {
+                const int q_len = 32;
+                const int max_vis = 6144;
+                std::vector<float> k_f32(static_cast<size_t>(max_vis) * kIndexerHeadDim, 0.0f);
+                for (int r = 0; r < max_vis; ++r) {
+                    float* dst = k_f32.data() + static_cast<size_t>(r) * kIndexerHeadDim;
+                    for (int d = 0; d < 32; ++d) dst[d] = 1.0f;
+                    // Group 3 holds small perturbations so scores share the same top 16 bits.
+                    const float eps = (r < 1800) ? 0.5f : ((r < 4200) ? (static_cast<float>(r - 1800) * 1e-6f) : -0.5f);
+                    for (int d = 96; d < 128; ++d) dst[d] = eps;
+                }
+                std::vector<float> q_f32(static_cast<size_t>(q_len) * h_idx * kIndexerHeadDim, 0.0f);
+                for (int r = 0; r < q_len * h_idx; ++r) {
+                    float* dst = q_f32.data() + static_cast<size_t>(r) * kIndexerHeadDim;
+                    for (int d = 0; d < 32; ++d) dst[d] = 1.0f;
+                    for (int d = 96; d < 128; ++d) dst[d] = 1.0f;
+                }
+                Array k_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(
+                    Array(k_f32.data(), {max_vis, kIndexerHeadDim}, mx::float32));
+                Array q_fp8 = vf_nemochonk_dsa_pack_128_ue8m0(
+                    Array(q_f32.data(), {q_len, h_idx, kIndexerHeadDim}, mx::float32));
+                Array w_arr = mx::ones({q_len, h_idx}, mx::float32);
+                check_adv_0ulp(q_fp8, w_arr, k_fp8, max_vis - q_len, "key16_shared_hi16_lo16_diff_" + htag);
+            }
+
+            // Case 10: u16_lo == 0 and u16_hi == 0xFFFF boundary saturation with extreme weights and NaNs.
+            {
+                const int q_len = 16;
+                const int max_vis = 4096;
+                auto kb = make_raw_packed(max_vis, 120, 122);
+                auto qb = make_raw_packed(q_len * h_idx, 120, 122);
+                Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+                Array q_arr(qb.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+                std::vector<float> wh(static_cast<size_t>(q_len) * h_idx, 1.0f);
+                for (int h = 0; h < h_idx; ++h) {
+                    wh[0 * h_idx + h] = 1e35f;
+                    wh[1 * h_idx + h] = -1e35f;
+                    wh[2 * h_idx + h] = 0.0f;
+                }
+                Array w_arr(wh.data(), {q_len, h_idx}, mx::float32);
+                check_adv_0ulp(q_arr, w_arr, k_arr, max_vis - q_len, "key16_u16_0_and_ffff_extremes_" + htag);
+            }
+        }
+
+        // Case 11: Non-multiple of 64 and 128 query lengths covering NAX and tail tiles.
+        for (int q_len : {17, 65, 127, 129, 143, 144, 257}) {
+            const int h_idx = 4;
+            const int max_vis = 3072 + q_len;
+            const int pos0 = max_vis - q_len;
+            auto kb = make_raw_packed(max_vis, 120, 122);
+            auto qb = make_raw_packed(q_len * h_idx, 120, 122);
+            Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+            Array q_arr(qb.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+            Array w_arr = make_f32({q_len, h_idx}, rng, 1.5f);
+            std::vector<int32_t> pos_h(static_cast<size_t>(q_len));
+            std::vector<int32_t> vis_h(static_cast<size_t>(q_len));
+            for (int r = 0; r < q_len; ++r) {
+                pos_h[static_cast<size_t>(r)] = pos0 + r;
+                vis_h[static_cast<size_t>(r)] = pos0 + r + 1;
+            }
+            Array pos_q(pos_h.data(), {q_len}, mx::int32);
+            Array vis_lens(vis_h.data(), {q_len}, mx::int32);
+            Array sel_nax = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                q_arr, w_arr, k_arr, pos_q, vis_lens, pos0, kDefaultTopK,
+                vf::nemochonk::kPrefillIndexerQueryTile, false, true);
+            Array sel_exact = vf_nemochonk_dsa_indexer_score_and_topk_tiled(
+                q_arr, w_arr, k_arr, pos_q, vis_lens, pos0, kDefaultTopK,
+                vf::nemochonk::kPrefillIndexerQueryTile, false, false);
+            require_exact_bytes(sel_nax, sel_exact, "adv_tail_q" + std::to_string(q_len));
+        }
+
+        // Case 12: Direct top_k > kDefaultTopK guard on exact global-hist kernel with uint16 key16 scores.
+        {
+            const int q_len = 16;
+            const int h_idx = 4;
+            const int max_vis = 3000;
+            const int pos0 = max_vis - q_len;
+            auto kb = make_raw_packed(max_vis, 120, 122);
+            auto qb = make_raw_packed(q_len * h_idx, 120, 122);
+            Array k_arr(kb.data(), {max_vis, kIndexerKeyBytes}, mx::uint8);
+            Array q_arr(qb.data(), {q_len, h_idx, kIndexerKeyBytes}, mx::uint8);
+            Array w_arr = make_f32({q_len, h_idx}, rng, 1.0f);
+            std::vector<int32_t> pos_h(static_cast<size_t>(q_len));
+            std::vector<int32_t> vis_h(static_cast<size_t>(q_len));
+            for (int r = 0; r < q_len; ++r) {
+                pos_h[static_cast<size_t>(r)] = pos0 + r;
+                vis_h[static_cast<size_t>(r)] = pos0 + r + 1;
+            }
+            Array pos_q(pos_h.data(), {q_len}, mx::int32);
+            Array vis_lens(vis_h.data(), {q_len}, mx::int32);
+            Array q_bf16 = vf_nemochonk_dsa_unpack_q_bf16(q_arr);
+            auto [sc_k16, gh, ks] = vf_nemochonk_dsa_indexer_score_and_hist_nax_metal(
+                q_bf16, w_arr, k_arr, pos_q, vis_lens, max_vis);
+            Array got = vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
+                sc_k16, vis_lens, gh, q_arr, w_arr, k_arr, pos_q, ks, 2500);
+            Array sc_ref = vf_nemochonk_dsa_indexer_score_metal(q_arr, w_arr, k_arr, pos_q, max_vis, false);
+            Array ref = vf_nemochonk_dsa_indexer_topk_metal(sc_ref, vis_lens, 2500);
+            require_exact_bytes(got, ref, "adv_key16_topk_gt_2048_exact");
         }
     }
 

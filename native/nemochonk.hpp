@@ -30,7 +30,7 @@ namespace vf::nemochonk {
 namespace mx = mlx::core;
 using Array = mx::array;
 
-inline constexpr int kPrefillIndexerQueryTile = 64;
+inline constexpr int kPrefillIndexerQueryTile = 128;
 inline constexpr int kPrefillEvalBlockInterval = 4;
 
 inline int dsa_decode_split_k(int active_keys) noexcept {

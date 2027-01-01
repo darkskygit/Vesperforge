@@ -138,6 +138,10 @@ inline float nc_dsa_desc_key_to_f32(uint key) {
     return as_type<float>(bits);
 }
 
+inline bool nc_dsa_key16_is_finite(ushort k16) {
+    return k16 >= 0x0080u && k16 <= 0xFF7Fu;
+}
+
 inline bool nc_dsa_bf16_norm_unsafe(float x, bfloat bx) {
     const float ax = fabs(x);
     return (float(bx) != x) || (ax > 0.0f && ax < 0x1.0p-62f) || (ax > 0x1.0p60f);
@@ -233,6 +237,10 @@ inline float4 nc_dsa_load_f4(const device float* p) {
 
 inline float4 nc_dsa_load_f4(const constant float* p) {
     return float4(*(const constant packed_float4*)p);
+}
+
+inline ushort4 nc_dsa_load_u16x4(const device ushort* p) {
+    return ushort4(*(const device packed_ushort4*)p);
 }
 
 inline uint nc_dsa_load_u32(const device uchar* p) {
@@ -3302,8 +3310,8 @@ inline std::tuple<Array, Array, Array> vf_nemochonk_dsa_indexer_score_and_hist_n
         const uint tid = thread_index_in_threadgroup;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
-        const int sm0 = int(threadgroup_position_in_grid.y) * 64;
-        const int sn0 = int(threadgroup_position_in_grid.x) * 64;
+        const int sm0 = int(threadgroup_position_in_grid.x) * 64;
+        const int sn0 = int(threadgroup_position_in_grid.y) * 64;
         if (sm0 >= Q || sn0 >= MAX_VIS) return;
 
         const int q_end = min(sm0 + 64, Q);
@@ -3466,29 +3474,58 @@ inline std::tuple<Array, Array, Array> vf_nemochonk_dsa_indexer_score_and_hist_n
                 const int pq = pos_q[s];
                 const int vis_score = min(pq + 1, CAP);
                 const int vis_topk = min(max(vis_lens[s], 0), MAX_VIS);
-                device float* row_scores = scores + size_t(s) * MAX_VIS;
+                device ushort* row_scores = scores + size_t(s) * MAX_VIS;
                 device atomic_uint* row_hist =
                     (device atomic_uint*)(global_hist + size_t(s) * 2048u);
                 uint last_bin = 0xFFFFFFFFu;
                 uint run_cnt = 0u;
                 for (short tn = 0; tn < 2; ++tn) {
-                    for (short j = 0; j < 4; ++j) {
-                        const int p = sn + tn * 16 + fn + j;
-                        if (p >= vis_topk) continue;
-                        const float val = (p < vis_score && p <= pq)
-                            ? (acc[tm][tn * 8 + i * 4 + j] * score_scale)
-                            : -INFINITY;
-                        row_scores[p] = val;
-                        const uint bin = nc_dsa_hi_bin(nc_dsa_f32_to_desc_key(val));
-                        if (bin == last_bin) {
-                            ++run_cnt;
-                        } else {
-                            if (run_cnt > 0u) {
-                                atomic_fetch_add_explicit(
-                                    &row_hist[last_bin], run_cnt, memory_order_relaxed);
+                    const int p0 = sn + tn * 16 + fn;
+                    if (p0 >= vis_topk) continue;
+                    if (p0 + 3 < vis_topk) {
+                        ushort k16s[4];
+                        #pragma unroll
+                        for (short j = 0; j < 4; ++j) {
+                            const int p = p0 + j;
+                            const float val = (p < vis_score && p <= pq)
+                                ? (acc[tm][tn * 8 + i * 4 + j] * score_scale)
+                                : -INFINITY;
+                            const uint dk = nc_dsa_f32_to_desc_key(val);
+                            k16s[j] = ushort(dk >> 16);
+                            const uint bin = nc_dsa_hi_bin(dk);
+                            if (bin == last_bin) {
+                                ++run_cnt;
+                            } else {
+                                if (run_cnt > 0u) {
+                                    atomic_fetch_add_explicit(
+                                        &row_hist[last_bin], run_cnt, memory_order_relaxed);
+                                }
+                                last_bin = bin;
+                                run_cnt = 1u;
                             }
-                            last_bin = bin;
-                            run_cnt = 1u;
+                        }
+                        *(device packed_ushort4*)(row_scores + p0) =
+                            packed_ushort4(k16s[0], k16s[1], k16s[2], k16s[3]);
+                    } else {
+                        for (short j = 0; j < 4; ++j) {
+                            const int p = p0 + j;
+                            if (p >= vis_topk) continue;
+                            const float val = (p < vis_score && p <= pq)
+                                ? (acc[tm][tn * 8 + i * 4 + j] * score_scale)
+                                : -INFINITY;
+                            const uint dk = nc_dsa_f32_to_desc_key(val);
+                            row_scores[p] = ushort(dk >> 16);
+                            const uint bin = nc_dsa_hi_bin(dk);
+                            if (bin == last_bin) {
+                                ++run_cnt;
+                            } else {
+                                if (run_cnt > 0u) {
+                                    atomic_fetch_add_explicit(
+                                        &row_hist[last_bin], run_cnt, memory_order_relaxed);
+                                }
+                                last_bin = bin;
+                                run_cnt = 1u;
+                            }
                         }
                     }
                 }
@@ -3516,8 +3553,8 @@ inline std::tuple<Array, Array, Array> vf_nemochonk_dsa_indexer_score_and_hist_n
 
     auto outs = nax_kernel(
         {q_in, w_in, k_in, p_in, v_in, dims, scale_buf},
-        {{q_len, max_vis}, {q_len, 2048}, {2}}, {mx::float32, mx::uint32, mx::uint32},
-        {((max_vis + 63) / 64) * 128, (q_len + 63) / 64, 1}, {128, 1, 1},
+        {{q_len, max_vis}, {q_len, 2048}, {2}}, {mx::uint16, mx::uint32, mx::uint32},
+        {((q_len + 63) / 64) * 128, (max_vis + 63) / 64, 1}, {128, 1, 1},
         {{"H_IDX", h_idx}}, 0.0f, false, {});
     return {std::move(outs[0]), std::move(outs[1]), std::move(outs[2])};
 }
@@ -4161,7 +4198,7 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_metal(
 
     const std::array<int32_t, 3> dims_host = {q_len, max_vis, top_k};
     Array dims(dims_host.data(), {3}, mx::int32);
-    Array sc = mx::contiguous(scores.dtype() == mx::float32 ? scores : mx::astype(scores, mx::float32));
+    Array sc = mx::contiguous(scores);
     Array vl = mx::contiguous(vis_lens.dtype() == mx::int32 ? vis_lens : mx::astype(vis_lens, mx::int32));
     Array gh = mx::contiguous(global_hist);
     return capture_kernel(
@@ -4174,7 +4211,7 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_metal(
 // Uses a norm-driven Weyl order-statistic cutoff band with exact FP32 rescoring
 // and an in-kernel streaming exact fallback on lossy inputs or band overflow.
 inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
-    const Array& scores,      // [Q, max_vis] FP32
+    const Array& scores,      // [Q, max_vis] uint16 (desc_key >> 16)
     const Array& vis_lens,    // [Q] int32
     const Array& global_hist, // [Q, 2048] uint32
     const Array& q_idx_fp8,   // [Q, H_idx, 132] uint8
@@ -4193,6 +4230,7 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
     const int h_idx = q_idx_fp8.shape(1);
     const int cap = idx_k_cache.shape(0);
     if (q_len <= 0 || max_vis <= 0 || cap <= 0 || top_k <= 0 ||
+        scores.dtype() != mx::uint16 ||
         (h_idx != 4 && h_idx != 8) ||
         q_idx_fp8.shape(0) != q_len || q_idx_fp8.shape(2) != kIndexerKeyBytes ||
         w_idx.shape(0) != q_len || w_idx.shape(1) != h_idx ||
@@ -4204,7 +4242,9 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
         throw std::invalid_argument("vf_nemochonk_dsa_topk_from_global_hist_exact_metal invalid args");
     }
     if (top_k > kDefaultTopK) {
-        return vf_nemochonk_dsa_indexer_topk_metal(scores, vis_lens, top_k);
+        Array exact_scores = vf_nemochonk_dsa_indexer_score_metal(
+            q_idx_fp8, w_idx, idx_k_cache, pos_q, max_vis, false);
+        return vf_nemochonk_dsa_indexer_topk_metal(exact_scores, vis_lens, top_k);
     }
 
     static const auto exact_capture_kernel = vf::metal_kernel(
@@ -4307,7 +4347,7 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
         if (vis <= TOPK) {
             if (!force_fallback) {
                 for (uint i = tid; i < TOPK; i += 256u) {
-                    dst[i] = (i < vis && isfinite(row_s[i])) ? int(i) : -1;
+                    dst[i] = (i < vis && nc_dsa_key16_is_finite(row_s[i])) ? int(i) : -1;
                 }
             } else {
                 for (uint p = sg; p < vis; p += 8u) {
@@ -4326,7 +4366,9 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
 
         uint K_lo = 0u;
         uint K_hi = 0xFFFFFFFFu;
-        uint band_mid_hi = 0xFFFFFFFFu;
+        uint u16_lo = 0u;
+        uint u16_hi = 0xFFFFu;
+        uint u16_mid_hi = 0xFFFFu;
         if (!force_fallback) {
             if (tid == 0u) {
                 tg_cutoff_bin = 2029u;
@@ -4370,26 +4412,21 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
             const uint coarse_span = bin_hi - bin_lo;
             const uint vec_end_r = vis & ~3u;
             if (coarse_span > 0u && tg_bucket_cnt > 512u) {
+                const uint b16_lo = bin_lo >> 16;
+                const uint b16_hi = bin_hi >> 16;
                 uint delta_prefix = 0u;
                 uint rem = TOPK - tg_strict_tot;
-                uint sub_cnt = tg_bucket_cnt;
-                uint sub_span = coarse_span;
                 if (coarse_span <= 0x1FFFFu) {
                     uint c0 = 0u;
                     for (uint pos = tid * 4u; pos < vec_end_r; pos += 1024u) {
-                        const float4 v = nc_dsa_load_f4(row_s + pos);
-                        const uint k0 = nc_dsa_f32_to_desc_key(v.x);
-                        const uint k1 = nc_dsa_f32_to_desc_key(v.y);
-                        const uint k2 = nc_dsa_f32_to_desc_key(v.z);
-                        const uint k3 = nc_dsa_f32_to_desc_key(v.w);
-                        c0 += uint(k0 >= bin_lo && k0 <= bin_hi && ((k0 - bin_lo) < 0x10000u));
-                        c0 += uint(k1 >= bin_lo && k1 <= bin_hi && ((k1 - bin_lo) < 0x10000u));
-                        c0 += uint(k2 >= bin_lo && k2 <= bin_hi && ((k2 - bin_lo) < 0x10000u));
-                        c0 += uint(k3 >= bin_lo && k3 <= bin_hi && ((k3 - bin_lo) < 0x10000u));
+                        const ushort4 v = nc_dsa_load_u16x4(row_s + pos);
+                        c0 += uint(uint(v.x) == b16_lo);
+                        c0 += uint(uint(v.y) == b16_lo);
+                        c0 += uint(uint(v.z) == b16_lo);
+                        c0 += uint(uint(v.w) == b16_lo);
                     }
                     if (tid < (vis - vec_end_r)) {
-                        const uint k = nc_dsa_f32_to_desc_key(row_s[vec_end_r + tid]);
-                        c0 += uint(k >= bin_lo && k <= bin_hi && ((k - bin_lo) < 0x10000u));
+                        c0 += uint(uint(row_s[vec_end_r + tid]) == b16_lo);
                     }
                     const uint sg_s = simd_sum(c0);
                     if (lane == 0u) sg_totals[sg] = sg_s;
@@ -4402,34 +4439,25 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (rem > tg_scalar) {
                         delta_prefix = 0x10000u;
-                        rem -= tg_scalar;
-                        sub_cnt -= tg_scalar;
-                    } else {
-                        sub_cnt = tg_scalar;
                     }
                 } else {
                     atomic_store_explicit(&smem[tid], 0u, memory_order_relaxed);
                     atomic_store_explicit(&smem[tid + 256u], 0u, memory_order_relaxed);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     for (uint pos = tid * 4u; pos < vec_end_r; pos += 1024u) {
-                        const float4 v = nc_dsa_load_f4(row_s + pos);
-                        const uint ks[4] = {
-                            nc_dsa_f32_to_desc_key(v.x), nc_dsa_f32_to_desc_key(v.y),
-                            nc_dsa_f32_to_desc_key(v.z), nc_dsa_f32_to_desc_key(v.w)
-                        };
+                        const ushort4 v = nc_dsa_load_u16x4(row_s + pos);
+                        const uint ks[4] = {uint(v.x), uint(v.y), uint(v.z), uint(v.w)};
                         #pragma unroll
                         for (uint i = 0u; i < 4u; ++i) {
-                            if (ks[i] >= bin_lo && ks[i] <= bin_hi) {
-                                const uint d = ks[i] - bin_lo;
-                                atomic_fetch_add_explicit(&smem[(d >> 16) & 511u], 1u, memory_order_relaxed);
+                            if (ks[i] >= b16_lo && ks[i] <= b16_hi) {
+                                atomic_fetch_add_explicit(&smem[(ks[i] - b16_lo) & 511u], 1u, memory_order_relaxed);
                             }
                         }
                     }
                     if (tid < (vis - vec_end_r)) {
-                        const uint k = nc_dsa_f32_to_desc_key(row_s[vec_end_r + tid]);
-                        if (k >= bin_lo && k <= bin_hi) {
-                            const uint d = k - bin_lo;
-                            atomic_fetch_add_explicit(&smem[(d >> 16) & 511u], 1u, memory_order_relaxed);
+                        const uint k16 = uint(row_s[vec_end_r + tid]);
+                        if (k16 >= b16_lo && k16 <= b16_hi) {
+                            atomic_fetch_add_explicit(&smem[(k16 - b16_lo) & 511u], 1u, memory_order_relaxed);
                         }
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4444,71 +4472,14 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                     for (uint s = 0u; s < sg; ++s) before += sg_totals[s];
                     if (before < rem && rem <= before + c0) {
                         tg_cut_bin = tid * 2u;
-                        tg_cut_rem = rem - before;
-                        tg_cut_cnt = c0;
                     } else if (before + c0 < rem && rem <= before + ps) {
                         tg_cut_bin = tid * 2u + 1u;
-                        tg_cut_rem = rem - (before + c0);
-                        tg_cut_cnt = c1;
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     delta_prefix = tg_cut_bin << 16;
-                    rem = tg_cut_rem;
-                    sub_cnt = tg_cut_cnt;
-                }
-                sub_span = 0xFFFFu;
-
-                for (int pass = 0; pass < 2 && sub_cnt > 256u; ++pass) {
-                    const uint sh = (pass == 0) ? 8u : 0u;
-                    const uint mask = (pass == 0) ? 0xFFFF0000u : 0xFFFFFF00u;
-                    atomic_store_explicit(&smem[tid], 0u, memory_order_relaxed);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    for (uint pos = tid * 4u; pos < vec_end_r; pos += 1024u) {
-                        const float4 v = nc_dsa_load_f4(row_s + pos);
-                        const uint ks[4] = {
-                            nc_dsa_f32_to_desc_key(v.x), nc_dsa_f32_to_desc_key(v.y),
-                            nc_dsa_f32_to_desc_key(v.z), nc_dsa_f32_to_desc_key(v.w)
-                        };
-                        #pragma unroll
-                        for (uint i = 0u; i < 4u; ++i) {
-                            if (ks[i] >= bin_lo && ks[i] <= bin_hi) {
-                                const uint d = ks[i] - bin_lo;
-                                if ((d & mask) == delta_prefix) {
-                                    atomic_fetch_add_explicit(&smem[(d >> sh) & 255u], 1u, memory_order_relaxed);
-                                }
-                            }
-                        }
-                    }
-                    if (tid < (vis - vec_end_r)) {
-                        const uint k = nc_dsa_f32_to_desc_key(row_s[vec_end_r + tid]);
-                        if (k >= bin_lo && k <= bin_hi) {
-                            const uint d = k - bin_lo;
-                            if ((d & mask) == delta_prefix) {
-                                atomic_fetch_add_explicit(&smem[(d >> sh) & 255u], 1u, memory_order_relaxed);
-                            }
-                        }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    const uint c_bin = atomic_load_explicit(&smem[tid], memory_order_relaxed);
-                    const uint sg_s = simd_sum(c_bin);
-                    const uint le = simd_prefix_exclusive_sum(c_bin);
-                    if (lane == 0u) sg_totals[sg] = sg_s;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    uint before = le;
-                    for (uint s = 0u; s < sg; ++s) before += sg_totals[s];
-                    if (before < rem && rem <= before + c_bin) {
-                        tg_cut_bin = tid;
-                        tg_cut_rem = rem - before;
-                        tg_cut_cnt = c_bin;
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    delta_prefix |= (tg_cut_bin << sh);
-                    rem = tg_cut_rem;
-                    sub_cnt = tg_cut_cnt;
-                    sub_span = (pass == 0) ? 0xFFu : 0u;
                 }
                 bin_lo = bin_lo + delta_prefix;
-                bin_hi = min(bin_hi, bin_lo + sub_span);
+                bin_hi = min(bin_hi, bin_lo + 0xFFFFu);
             }
 
             const float s_hi = nc_dsa_desc_key_to_f32(bin_lo);
@@ -4524,12 +4495,14 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                 } else {
                     K_lo = nc_dsa_f32_to_desc_key(B_hi);
                     K_hi = nc_dsa_f32_to_desc_key(B_lo);
-                    band_mid_hi = bin_hi;
+                    u16_lo = K_lo >> 16;
+                    u16_hi = K_hi >> 16;
+                    u16_mid_hi = bin_hi >> 16;
                 }
             }
         }
 
-        // Phase 1: single-pass float4 scan partitioning into def_in and cutoff band.
+        // Phase 1: single-pass uint16x4 scan partitioning into def_in and cutoff band.
         uint n_def = 0u;
         uint n_band = 0u;
         if (!force_fallback) {
@@ -4547,14 +4520,14 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                 uint b_pos[4];
                 uint b_cnt = 0u;
                 if (pos < vec_end) {
-                    const float4 v = nc_dsa_load_f4(row_s + pos);
-                    const float vals[4] = {v.x, v.y, v.z, v.w};
+                    const ushort4 v = nc_dsa_load_u16x4(row_s + pos);
+                    const ushort vals[4] = {v.x, v.y, v.z, v.w};
                     #pragma unroll
                     for (uint i = 0u; i < 4u; ++i) {
-                        const uint k = nc_dsa_f32_to_desc_key(vals[i]);
-                        if (k < K_lo) {
-                            d_ppos[d_cnt++] = isfinite(vals[i]) ? (pos + i) : ((pos + i) | 0x80000000u);
-                        } else if (k <= K_hi) {
+                        const uint k16 = uint(vals[i]);
+                        if (k16 < u16_lo) {
+                            d_ppos[d_cnt++] = nc_dsa_key16_is_finite(vals[i]) ? (pos + i) : ((pos + i) | 0x80000000u);
+                        } else if (k16 <= u16_hi) {
                             b_pos[b_cnt++] = pos + i;
                         }
                     }
@@ -4592,15 +4565,15 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
             }
             if (tid < (vis - vec_end)) {
                 const uint p = vec_end + tid;
-                const float s_val = row_s[p];
-                const uint k = nc_dsa_f32_to_desc_key(s_val);
-                if (k < K_lo) {
+                const ushort k16_u = row_s[p];
+                const uint k16 = uint(k16_u);
+                if (k16 < u16_lo) {
                     const uint slot = atomic_fetch_add_explicit(&def_cursor, 1u, memory_order_relaxed);
                     if (slot < 2048u) {
                         atomic_store_explicit(
-                            &smem[slot], isfinite(s_val) ? p : (p | 0x80000000u), memory_order_relaxed);
+                            &smem[slot], nc_dsa_key16_is_finite(k16_u) ? p : (p | 0x80000000u), memory_order_relaxed);
                     }
-                } else if (k <= K_hi) {
+                } else if (k16 <= u16_hi) {
                     const uint slot = atomic_fetch_add_explicit(&band_cursor, 1u, memory_order_relaxed);
                     if (slot < 2048u) {
                         atomic_store_explicit(&smem[2048u + slot], p, memory_order_relaxed);
@@ -4747,6 +4720,7 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                 const uint K_zero_hi = isfinite(-zero_margin)
                     ? nc_dsa_f32_to_desc_key(-zero_margin)
                     : 0xFFFFFFFFu;
+                const uint u16_zero_hi = K_zero_hi >> 16;
                 if (tid == 0u) {
                     atomic_store_explicit(&def_cursor, 0u, memory_order_relaxed);
                 }
@@ -4760,10 +4734,11 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     bool cand = false;
                     if (tid < chunk_n) {
-                        const float sv = row_s[p_base + tid];
-                        if (nc_dsa_f32_to_desc_key(sv) <= K_zero_hi) {
+                        const uint k16 = uint(row_s[p_base + tid]);
+                        if (k16 <= u16_zero_hi) {
+                            const float sv_hi = nc_dsa_desc_key_to_f32(k16 << 16);
                             const float dp = nc_dsa_key_delta_bound(k_cache, p_base + tid, CAP, delta_coeff, delta_q);
-                            cand = (sv >= -(1.001f * dp + 1e-37f));
+                            cand = !isfinite(sv_hi) || (sv_hi >= -(1.001f * dp + 1e-37f));
                         }
                     }
                     const uint c_cnt = simd_sum(uint(cand));
@@ -4832,7 +4807,7 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
             // In-kernel safe fallback: streaming exact FP32 2048-bin radix Top-K with zero host sync.
             // Uses 8 threads per key (32 keys per iteration) for H_IDX=4 and 16 threads per key
             // (16 keys per iteration) for H_IDX=8, matching qtile_kernel_h4/h8 bit-for-bit.
-            const bool band_filter = inputs_exact_bf16 && (n_def < TOPK) && ((n_def + n_band) >= TOPK) && (K_lo <= K_hi);
+            const bool band_filter = inputs_exact_bf16 && (n_def < TOPK) && ((n_def + n_band) >= TOPK) && (u16_lo <= u16_hi);
             constexpr uint kSubMask = (H_IDX == 4) ? 7u : 15u;
             constexpr uint kSubShift = (H_IDX == 4) ? 3u : 4u;
             constexpr uint kKeysPerSg = (H_IDX == 4) ? 4u : 2u;
@@ -4881,12 +4856,12 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
             bool use_t_floor = false;
             float t_floor = -INFINITY;
 
-            if (band_filter && band_mid_hi >= K_lo && band_mid_hi < K_hi) {
-                // Pass 1a: score upper sub-band [K_lo, band_mid_hi] to establish a rigorous lower
-                // bound t_floor <= t_exact, then prune lower sub-band keys with row_s[p] + m_p < t_floor.
+            if (band_filter && u16_mid_hi >= u16_lo && u16_mid_hi < u16_hi) {
+                // Pass 1a: score upper sub-band [u16_lo, u16_mid_hi] to establish a rigorous lower
+                // bound t_floor <= t_exact, then prune lower sub-band keys with sv_hi + m_p < t_floor.
                 for (uint p = fb_key_off; p < vis; p += kKeysPerIter) {
-                    const uint kn = nc_dsa_f32_to_desc_key(row_s[p]);
-                    if (kn < K_lo || kn > band_mid_hi) continue;
+                    const uint k16 = uint(row_s[p]);
+                    if (k16 < u16_lo || k16 > u16_mid_hi) continue;
                     const float sc = FB_SCORE_KEY(p);
                     if (fb_sub == 0u) {
                         atomic_fetch_add_explicit(
@@ -4930,14 +4905,14 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                // Pass 1b: score only lower sub-band keys (band_mid_hi, K_hi] that can reach t_floor.
+                // Pass 1b: score only lower sub-band keys (u16_mid_hi, u16_hi] that can reach t_floor.
                 for (uint p = fb_key_off; p < vis; p += kKeysPerIter) {
-                    const float sv = row_s[p];
-                    const uint kn = nc_dsa_f32_to_desc_key(sv);
-                    if (kn <= band_mid_hi || kn > K_hi) continue;
+                    const uint k16 = uint(row_s[p]);
+                    if (k16 <= u16_mid_hi || k16 > u16_hi) continue;
                     if (use_t_floor) {
+                        const float sv_hi = nc_dsa_desc_key_to_f32(k16 << 16);
                         const float dp = nc_dsa_key_delta_bound(k_cache, p, CAP, fb_delta_coeff, delta_q);
-                        if (sv + (1.001f * dp + 1e-37f) < t_floor) continue;
+                        if (isfinite(sv_hi) && sv_hi + (1.001f * dp + 1e-37f) < t_floor) continue;
                     }
                     const float sc = FB_SCORE_KEY(p);
                     if (fb_sub == 0u) {
@@ -4949,8 +4924,8 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
             } else {
                 for (uint p = fb_key_off; p < vis; p += kKeysPerIter) {
                     if (band_filter) {
-                        const uint kn = nc_dsa_f32_to_desc_key(row_s[p]);
-                        if (kn < K_lo || kn > K_hi) continue;
+                        const uint k16 = uint(row_s[p]);
+                        if (k16 < u16_lo || k16 > u16_hi) continue;
                     }
                     const float sc = FB_SCORE_KEY(p);
                     if (fb_sub == 0u) {
@@ -5012,8 +4987,8 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                     for (uint c = sg; c < chunk_n; c += 8u) {
                         const uint p = p_base + c;
                         if (band_filter) {
-                            const uint kn = nc_dsa_f32_to_desc_key(row_s[p]);
-                            if (kn < K_lo || kn > K_hi) {
+                            const uint k16 = uint(row_s[p]);
+                            if (k16 < u16_lo || k16 > u16_hi) {
                                 if (lane == 0u) {
                                     atomic_store_explicit(&smem[2048u + c], 0xFFFFFFFFu, memory_order_relaxed);
                                     atomic_store_explicit(&smem[2304u + c], 0xFFFFFFFFu, memory_order_relaxed);
@@ -5074,12 +5049,12 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint p = fb_key_off; p < vis; p += kKeysPerIter) {
                     if (band_filter) {
-                        const float sv = row_s[p];
-                        const uint kn = nc_dsa_f32_to_desc_key(sv);
-                        if (kn < K_lo || kn > K_hi) continue;
-                        if (use_t_floor && kn > band_mid_hi) {
+                        const uint k16 = uint(row_s[p]);
+                        if (k16 < u16_lo || k16 > u16_hi) continue;
+                        if (use_t_floor && k16 > u16_mid_hi) {
+                            const float sv_hi = nc_dsa_desc_key_to_f32(k16 << 16);
                             const float dp = nc_dsa_key_delta_bound(k_cache, p, CAP, fb_delta_coeff, delta_q);
-                            if (sv + (1.001f * dp + 1e-37f) < t_floor) continue;
+                            if (isfinite(sv_hi) && sv_hi + (1.001f * dp + 1e-37f) < t_floor) continue;
                         }
                     }
                     const float sc = FB_SCORE_KEY(p);
@@ -5252,15 +5227,15 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             } else {
-                uint fb_K_lo = K_lo;
-                uint fb_K_hi = K_hi;
+                uint fb_u16_lo = u16_lo;
+                uint fb_u16_hi = u16_hi;
                 if (band_filter) {
                     const float fs_hi = nc_dsa_desc_key_to_f32(bin_lo);
                     const float fs_lo = nc_dsa_desc_key_to_f32(bin_hi);
                     const float fm = 1.001f * delta_q + 1e-37f;
                     if (isfinite(fs_hi) && isfinite(fs_lo) && isfinite(fs_hi + fm) && isfinite(fs_lo - fm)) {
-                        fb_K_lo = max(K_lo, nc_dsa_f32_to_desc_key(fs_hi + fm));
-                        fb_K_hi = min(K_hi, nc_dsa_f32_to_desc_key(fs_lo - fm));
+                        fb_u16_lo = max(u16_lo, nc_dsa_f32_to_desc_key(fs_hi + fm) >> 16);
+                        fb_u16_hi = min(u16_hi, nc_dsa_f32_to_desc_key(fs_lo - fm) >> 16);
                     }
                 }
                 uint delta_prefix = 0u;
@@ -5269,8 +5244,8 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                     uint c0 = 0u;
                     for (uint p = fb_key_off; p < vis; p += kKeysPerIter) {
                         if (band_filter) {
-                            const uint kn = nc_dsa_f32_to_desc_key(row_s[p]);
-                            if (kn < fb_K_lo || kn > fb_K_hi) continue;
+                            const uint k16 = uint(row_s[p]);
+                            if (k16 < fb_u16_lo || k16 > fb_u16_hi) continue;
                         }
                         const float sc = FB_SCORE_KEY(p);
                         if (fb_sub == 0u) {
@@ -5297,8 +5272,8 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     for (uint p = fb_key_off; p < vis; p += kKeysPerIter) {
                         if (band_filter) {
-                            const uint kn = nc_dsa_f32_to_desc_key(row_s[p]);
-                            if (kn < fb_K_lo || kn > fb_K_hi) continue;
+                            const uint k16 = uint(row_s[p]);
+                            if (k16 < fb_u16_lo || k16 > fb_u16_hi) continue;
                         }
                         const float sc = FB_SCORE_KEY(p);
                         if (fb_sub == 0u) {
@@ -5340,8 +5315,8 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     for (uint p = fb_key_off; p < vis; p += kKeysPerIter) {
                         if (band_filter) {
-                            const uint kn = nc_dsa_f32_to_desc_key(row_s[p]);
-                            if (kn < fb_K_lo || kn > fb_K_hi) continue;
+                            const uint k16 = uint(row_s[p]);
+                            if (k16 < fb_u16_lo || k16 > fb_u16_hi) continue;
                         }
                         const float sc = FB_SCORE_KEY(p);
                         if (fb_sub == 0u) {
@@ -5388,8 +5363,8 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                         for (uint p = fb_key_off; p < vis; p += kKeysPerIter) {
                             if ((p & pmask) != pos_prefix) continue;
                             if (band_filter) {
-                                const uint kn = nc_dsa_f32_to_desc_key(row_s[p]);
-                                if (kn < fb_K_lo || kn > fb_K_hi) continue;
+                                const uint k16 = uint(row_s[p]);
+                                if (k16 < fb_u16_lo || k16 > fb_u16_hi) continue;
                             }
                             const float sc = FB_SCORE_KEY(p);
                             if (fb_sub == 0u && nc_dsa_f32_to_desc_key(sc) == cutoff_key) {
@@ -5426,18 +5401,18 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint p = fb_key_off; p < vis; p += kKeysPerIter) {
                     if (band_filter) {
-                        const float sv_p = row_s[p];
-                        const uint kn = nc_dsa_f32_to_desc_key(sv_p);
-                        if (kn < K_lo || kn > K_hi) continue;
-                        if (kn < fb_K_lo) {
+                        const ushort k16_u = row_s[p];
+                        const uint k16 = uint(k16_u);
+                        if (k16 < u16_lo || k16 > u16_hi) continue;
+                        if (k16 < fb_u16_lo) {
                             if (fb_sub == 0u) {
                                 const uint slot = atomic_fetch_add_explicit(&def_cursor, 1u, memory_order_relaxed);
                                 atomic_store_explicit(
-                                    &smem[slot], isfinite(sv_p) ? p : (p | 0x80000000u), memory_order_relaxed);
+                                    &smem[slot], nc_dsa_key16_is_finite(k16_u) ? p : (p | 0x80000000u), memory_order_relaxed);
                             }
                             continue;
                         }
-                        if (kn > fb_K_hi) continue;
+                        if (k16 > fb_u16_hi) continue;
                     }
                     const float sc = FB_SCORE_KEY(p);
                     if (fb_sub == 0u) {
@@ -5465,12 +5440,12 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                     uint d_ppos[4];
                     uint d_cnt = 0u;
                     if (pos < vec_end_d) {
-                        const float4 v = nc_dsa_load_f4(row_s + pos);
-                        const float vals[4] = {v.x, v.y, v.z, v.w};
+                        const ushort4 v = nc_dsa_load_u16x4(row_s + pos);
+                        const ushort vals[4] = {v.x, v.y, v.z, v.w};
                         #pragma unroll
                         for (uint i = 0u; i < 4u; ++i) {
-                            if (nc_dsa_f32_to_desc_key(vals[i]) < K_lo) {
-                                d_ppos[d_cnt++] = isfinite(vals[i]) ? (pos + i) : ((pos + i) | 0x80000000u);
+                            if (uint(vals[i]) < u16_lo) {
+                                d_ppos[d_cnt++] = nc_dsa_key16_is_finite(vals[i]) ? (pos + i) : ((pos + i) | 0x80000000u);
                             }
                         }
                     }
@@ -5489,11 +5464,11 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
                 }
                 if (tid < (vis - vec_end_d)) {
                     const uint p = vec_end_d + tid;
-                    const float s_val = row_s[p];
-                    if (nc_dsa_f32_to_desc_key(s_val) < K_lo) {
+                    const ushort k16_u = row_s[p];
+                    if (uint(k16_u) < u16_lo) {
                         const uint slot = atomic_fetch_add_explicit(&def_cursor, 1u, memory_order_relaxed);
                         atomic_store_explicit(
-                            &smem[slot], isfinite(s_val) ? p : (p | 0x80000000u), memory_order_relaxed);
+                            &smem[slot], nc_dsa_key16_is_finite(k16_u) ? p : (p | 0x80000000u), memory_order_relaxed);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5524,7 +5499,7 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
     const float score_scale = 1.0f / std::sqrt(static_cast<float>(kIndexerHeadDim * h_idx));
     Array dims(dims_host.data(), {4}, mx::int32);
     Array scale_buf(&score_scale, {1}, mx::float32);
-    Array sc = mx::contiguous(scores.dtype() == mx::float32 ? scores : mx::astype(scores, mx::float32));
+    Array sc = mx::contiguous(scores);
     Array vl = mx::contiguous(vis_lens.dtype() == mx::int32 ? vis_lens : mx::astype(vis_lens, mx::int32));
     Array gh = mx::contiguous(global_hist);
     Array q_in = mx::contiguous(q_idx_fp8);
@@ -5538,7 +5513,7 @@ inline Array vf_nemochonk_dsa_topk_from_global_hist_exact_metal(
         {q_len * 256, 1, 1}, {256, 1, 1}, {{"H_IDX", h_idx}}, std::nullopt, false, {})[0];
 }
 
-// Tile prefill indexer scoring and exact radix Top-K by query_tile rows so transient FP32
+// Tile prefill indexer scoring and exact radix Top-K by query_tile rows so transient
 // scores stay bounded. Small query batches with large visibility fuse scoring with the
 // Stage 1 segmented histogram.
 inline Array vf_nemochonk_dsa_indexer_score_and_topk_tiled(
@@ -5549,7 +5524,7 @@ inline Array vf_nemochonk_dsa_indexer_score_and_topk_tiled(
     const Array& vis_lens,    // [Q] int32
     int pos0,
     int top_k = kDefaultTopK,
-    int query_tile = 64,
+    int query_tile = 128,
     bool force_single_row = false,
     bool allow_nax = false) {
     if (q_idx_fp8.ndim() != 3 || w_idx.ndim() != 2 || pos_q.ndim() != 1 || vis_lens.ndim() != 1) {
@@ -5611,8 +5586,9 @@ inline Array vf_nemochonk_dsa_indexer_score_and_topk_tiled(
         (mx::default_device() == mx::Device::gpu) &&
         mx::metal::is_nax_available() &&
         dsa_prefill_nax_enabled();
+    const int eff_query_tile = (use_nax || force_single_row) ? query_tile : std::min(query_tile, 64);
 
-    if (q_len <= query_tile) {
+    if (q_len <= eff_query_tile) {
         if (use_nax) {
             Array q_bf16 = vf_nemochonk_dsa_unpack_q_bf16(q_idx_fp8);
             auto [scores, global_hist, k_stats] = vf_nemochonk_dsa_indexer_score_and_hist_nax_metal(
@@ -5627,17 +5603,18 @@ inline Array vf_nemochonk_dsa_indexer_score_and_topk_tiled(
 
     std::vector<Array> sel_tiles;
     std::vector<Array> pending_sel;
-    sel_tiles.reserve(static_cast<size_t>((q_len + query_tile - 1) / query_tile));
+    sel_tiles.reserve(static_cast<size_t>((q_len + eff_query_tile - 1) / eff_query_tile));
     size_t pending_bytes = 0;
     constexpr size_t kMaxPendingScoreBytes = 256ull << 20;
-    for (int q0 = 0; q0 < q_len; q0 += query_tile) {
-        const int q1 = std::min(q0 + query_tile, q_len);
+    for (int q0 = 0; q0 < q_len; q0 += eff_query_tile) {
+        const int q1 = std::min(q0 + eff_query_tile, q_len);
         const int tile_q = q1 - q0;
         const int tile_max_vis = pos0 + q1;
-        const int tile_scores_cols = (tile_q == query_tile) ? max_vis : tile_max_vis;
+        const int tile_scores_cols = (tile_q == eff_query_tile) ? max_vis : tile_max_vis;
         const bool tile_use_nax = use_nax && (tile_q >= 16);
         const size_t tile_bytes =
-            static_cast<size_t>(tile_q) * static_cast<size_t>(tile_scores_cols) * sizeof(float) +
+            static_cast<size_t>(tile_q) * static_cast<size_t>(tile_scores_cols) *
+                (tile_use_nax ? sizeof(uint16_t) : sizeof(float)) +
             (tile_use_nax ? static_cast<size_t>(tile_q) * 2048u * sizeof(uint32_t) : 0u);
         if (!tile_use_nax && !pending_sel.empty()) {
             mx::eval(pending_sel);
