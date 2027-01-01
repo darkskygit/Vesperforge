@@ -1005,9 +1005,13 @@ test("images, stopped cells and legacy provenance reject token evidence", async 
   assert.throws(() => validateShape({ ...stored, provenance }, "cell", "image"), /inputTokens is not allowed/);
   assert.throws(() => validateShape({ status: "timeout", timeoutSeconds: 900, memory: null, provenance }, "cell", "stop"),
     /inputTokens is not allowed/);
-  const legacy = Object.values(readJson(resultFile(root, "m5-pro", "q27")).series.vf.streams[1])
-    .find((cell) => cell.provenance.source !== "measured");
-  assert.ok(legacy, "expected at least one legacy cell in m5-pro/q27");
+  const legacy = {
+    status: "ok",
+    engineVersion: "0.0.19",
+    metrics: receipt("8K", { machine: "m5-pro", model: "q27" }).cells[0].metrics,
+    provenance: { source: "legacy_imported_0065b411" },
+  };
+  assert.doesNotThrow(() => validateShape(legacy, "cell", "legacy"));
   assert.throws(() => validateShape({
     ...legacy, provenance: { ...legacy.provenance, inputTokens: [8000], outputTokens: [128] },
   }, "cell", "legacy"), /inputTokens is not allowed/);
