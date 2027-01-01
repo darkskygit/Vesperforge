@@ -4389,3 +4389,248 @@ async fn grant_released_during_text_tick_syncs_external_usage_without_overadmiss
     app.begin_shutdown();
     server.abort();
 }
+
+#[tokio::test]
+async fn image_shard_load_interleaves_with_text_decode_ticks() {
+    struct ReadyImageStub;
+    impl vf_serve::backend::ImageDevice for ReadyImageStub {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    struct InterleaveLoader {
+        warm_probe: Mutex<Option<support::Probe>>,
+        probe_tx: std::sync::mpsc::Sender<support::Probe>,
+        io_ready: Arc<std::sync::atomic::AtomicBool>,
+        waiting_io_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        io_done_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        progress_done_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        progress_ticks: Arc<Mutex<Vec<usize>>>,
+    }
+
+    struct InterleaveFlight {
+        model_id: String,
+        step: usize,
+        probe: Option<support::Probe>,
+        probe_tx: std::sync::mpsc::Sender<support::Probe>,
+        io_ready: Arc<std::sync::atomic::AtomicBool>,
+        waiting_io_tx: Option<std::sync::mpsc::Sender<()>>,
+        done_tx: Option<std::sync::mpsc::Sender<()>>,
+        progress_ticks: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl ModelLoader for InterleaveLoader {
+        fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            let waiting_io_tx = if spec.id == "img-io" {
+                self.waiting_io_tx.lock().unwrap().take()
+            } else {
+                None
+            };
+            let done_tx = match spec.id.as_str() {
+                "img-io" => self.io_done_tx.lock().unwrap().take(),
+                "img-progress" => self.progress_done_tx.lock().unwrap().take(),
+                _ => None,
+            };
+            Ok(Box::new(InterleaveFlight {
+                model_id: spec.id.clone(),
+                step: 0,
+                probe: self.warm_probe.lock().unwrap().clone(),
+                probe_tx: self.probe_tx.clone(),
+                io_ready: self.io_ready.clone(),
+                waiting_io_tx,
+                done_tx,
+                progress_ticks: self.progress_ticks.clone(),
+            }))
+        }
+    }
+
+    impl ShardLoader for InterleaveFlight {
+        fn advance(&mut self) -> Result<LoadStep> {
+            if self.model_id == "model-a" {
+                return Ok(LoadStep::Ready {
+                    device: Box::new(Mock::new().0),
+                    resident_wired: GIB,
+                    resident_peak: GIB,
+                });
+            }
+            if self.model_id == "model-b" {
+                let (mock, probe) = Mock::with(Some(Hold::Tokens { tag: 2, tokens: 1 }), None);
+                self.probe_tx.send(probe).unwrap();
+                return Ok(LoadStep::Ready {
+                    device: Box::new(mock),
+                    resident_wired: GIB,
+                    resident_peak: GIB,
+                });
+            }
+            if self.model_id == "img-io" {
+                if !self.io_ready.load(Ordering::Acquire) {
+                    if let Some(tx) = self.waiting_io_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    return Ok(LoadStep::WaitingIo(0));
+                }
+                if let Some(tx) = self.done_tx.take() {
+                    let _ = tx.send(());
+                }
+                return Ok(LoadStep::ReadyImage {
+                    device: Box::new(ReadyImageStub),
+                    resident_wired: GIB,
+                    resident_peak: GIB,
+                });
+            }
+            let ticks = self
+                .probe
+                .as_ref()
+                .unwrap()
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, support::Call::Decode(_)))
+                .count();
+            self.progress_ticks.lock().unwrap().push(ticks);
+            self.step += 1;
+            if self.step < 3 {
+                return Ok(LoadStep::Progress((self.step * 30) as u8));
+            }
+            if let Some(tx) = self.done_tx.take() {
+                let _ = tx.send(());
+            }
+            Ok(LoadStep::ReadyImage {
+                device: Box::new(ReadyImageStub),
+                resident_wired: GIB,
+                resident_peak: GIB,
+            })
+        }
+    }
+
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let (waiting_io_tx, waiting_io_rx) = std::sync::mpsc::channel();
+    let (io_done_tx, io_done_rx) = std::sync::mpsc::channel();
+    let (progress_done_tx, progress_done_rx) = std::sync::mpsc::channel();
+    let io_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress_ticks = Arc::new(Mutex::new(Vec::new()));
+    let loader = Arc::new(InterleaveLoader {
+        warm_probe: Mutex::new(None),
+        probe_tx,
+        io_ready: io_ready.clone(),
+        waiting_io_tx: Mutex::new(Some(waiting_io_tx)),
+        io_done_tx: Mutex::new(Some(io_done_tx)),
+        progress_done_tx: Mutex::new(Some(progress_done_tx)),
+        progress_ticks: progress_ticks.clone(),
+    });
+    let mut img_io_spec = spec("img-io", 1);
+    img_io_spec.kind = ModelKind::Image;
+    img_io_spec.residency_mode = ResidencyMode::ResidentDit;
+    let mut img_progress_spec = spec("img-progress", 1);
+    img_progress_spec.kind = ModelKind::Image;
+    img_progress_spec.residency_mode = ResidencyMode::ResidentDit;
+    let registry = ModelRegistry::new(vec![
+        spec("model-a", 1),
+        spec("model-b", 1),
+        img_io_spec,
+        img_progress_spec,
+    ])
+    .unwrap();
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(4)),
+        Duration::ZERO,
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        registry,
+        loader.clone(),
+    )
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
+
+    device.control_load("model-a".into()).await.unwrap();
+    device.control_load("model-b".into()).await.unwrap();
+    let probe = probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    *loader.warm_probe.lock().unwrap() = Some(probe.clone());
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config {
+        database: temp.path().join("serve.sqlite"),
+        ..Default::default()
+    };
+    let text = Arc::new(MultiTextBackend {
+        models: vec![
+            Model {
+                id: "model-a".into(),
+                max_position_embeddings: 1_048_576,
+            },
+            Model {
+                id: "model-b".into(),
+                max_position_embeddings: 1_048_576,
+            },
+        ],
+    });
+    let app = App::new(config, None, text, Arc::new(NoImages), device)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    // Phase 1: WaitingIo image load never blocks concurrent text decode ticks.
+    app.device.control_load("img-io".into()).await.unwrap();
+    waiting_io_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let fast_resp = Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .json(&json!({"model": "model-a", "input": "fast"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(fast_resp["status"], "completed");
+    io_ready.store(true, Ordering::Release);
+    io_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Phase 2: multi-step Progress image load interleaves with TextDecodeTick without starvation.
+    let request = tokio::spawn(async move {
+        Client::new()
+            .post(format!("http://{address}/v1/responses"))
+            .json(&json!({"model": "model-b", "input": "hold"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !probe.gate.reached() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut img_load = std::pin::pin!(app.device.control_load("img-progress".into()));
+    std::future::poll_fn(|context| {
+        assert!(std::future::Future::poll(img_load.as_mut(), context).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    probe.gate.open();
+    img_load.await.unwrap();
+    progress_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(request.await.unwrap()["status"], "completed");
+
+    let ticks = progress_ticks.lock().unwrap().clone();
+    assert_eq!(ticks.len(), 3, "expected 3 image progress steps: {ticks:?}");
+    assert!(
+        ticks.windows(2).all(|window| window[0] < window[1]),
+        "text decode ticks must interleave between image load steps: {ticks:?}"
+    );
+    app.begin_shutdown();
+    server.abort();
+}

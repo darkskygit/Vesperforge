@@ -300,6 +300,12 @@ public:
         DenoiseOptions options,
         bool precast_f32);
 
+    ~MossModel();
+    MossModel(MossModel&&) noexcept;
+    MossModel& operator=(MossModel&&) noexcept;
+    MossModel(const MossModel&) = delete;
+    MossModel& operator=(const MossModel&) = delete;
+
     const Weights& dit_weights() const { return *dit_weights_; }
     std::shared_ptr<const Weights> dit_weights_snapshot() const { return dit_weights_; }
     std::shared_ptr<const MossDitLayerStream> dit_stream_snapshot() const { return dit_stream_; }
@@ -334,6 +340,7 @@ public:
     void insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes);
     void compute_config();
     void finalize_dit_weights(bool timing);
+    bool finalize_dit_weights_step(size_t max_layers, bool timing);
 
     // True when every block weight is resident in its exact form, which a stock replay reads.
     bool has_exact_dit_weights() const;
@@ -361,6 +368,8 @@ public:
         bool is_block);
 
 private:
+    struct FinalizeState;
+    std::unique_ptr<FinalizeState> finalize_state_;
     std::shared_ptr<Weights> dit_weights_ = std::make_shared<Weights>();
     std::shared_ptr<const MossDitLayerStream> dit_stream_;
     size_t stream_activation_bytes_ = 0;

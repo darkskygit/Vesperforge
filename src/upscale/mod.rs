@@ -390,6 +390,35 @@ pub fn prepare(checkpoint: &pth::Checkpoint, kind: Option<UpscaleModelKind>) -> 
     Ok(prepared)
 }
 
+/// Load and prepare an upscaler checkpoint off the device thread when cooperative.
+pub async fn prepare_path_io(
+    path: std::path::PathBuf,
+    kind: Option<UpscaleModelKind>,
+    cooperative: bool,
+) -> Result<PreparedWeights, UpscaleError> {
+    let prepared = crate::text::load_io(cooperative, move |cancel| {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "upscale load cancelled",
+            ));
+        }
+        let result = (|| -> Result<PreparedWeights, UpscaleError> {
+            let checkpoint = pth::load(&path)?;
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(UpscaleError::Checkpoint(pth::PthError(
+                    "upscale load cancelled".into(),
+                )));
+            }
+            prepare(&checkpoint, kind)
+        })();
+        Ok(result)
+    })
+    .await
+    .map_err(|err| UpscaleError::Checkpoint(pth::PthError(err.to_string())))?;
+    prepared
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Precision {
     /// Default: FP16 weights and activations (FP32 SE statistics/gates).

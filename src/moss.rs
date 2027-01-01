@@ -10,6 +10,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use crate::moss_lora::{
@@ -480,6 +482,16 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_moss_model_finalize_step(
+        model: *mut c_void,
+        max_layers: usize,
+        out_done: *mut bool,
+        out_precast_f32: *mut bool,
+        out_supports_bf16: *mut bool,
+        out_paired: *mut bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn vf_moss_model_destroy(model: *mut c_void);
     fn vf_moss_model_gpu_fence(model: *mut c_void);
     fn vf_moss_model_begin_lora_tx(
@@ -798,17 +810,118 @@ impl Drop for MossModel {
     }
 }
 
+const MOSS_STREAMING_TENSORS_PER_STEP: usize = 8;
+const MOSS_FINALIZE_LAYERS_PER_STEP: usize = 2;
+
+struct RawMossHandle(NonNull<c_void>);
+
+impl RawMossHandle {
+    fn into_raw(self) -> NonNull<c_void> {
+        let ptr = self.0;
+        std::mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for RawMossHandle {
+    fn drop(&mut self) {
+        unsafe { vf_moss_model_destroy(self.0.as_ptr()) };
+    }
+}
+
+fn count_dit_layers(tensor_names: &[String]) -> usize {
+    let mut max_layer: Option<usize> = None;
+    for name in tensor_names {
+        if let Some(rest) = name.strip_prefix("layers.")
+            && let Some((idx_str, _)) = rest.split_once('.')
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            max_layer = Some(max_layer.map_or(idx, |cur| cur.max(idx)));
+        }
+    }
+    max_layer.map_or(0, |m| m + 1)
+}
+
+fn set_progress(progress: &Option<Arc<AtomicU8>>, pct: u8) {
+    if let Some(slot) = progress {
+        slot.store(pct.min(99), Ordering::Relaxed);
+    }
+}
+
 impl MossModel {
     pub fn open(transformer: &Path, vae: Option<&Path>, options: DenoiseOptions) -> Result<Self> {
-        let pristine = PristineSource::open(transformer)?;
-        let target = TargetModel::from_header(pristine.header())?;
-        let c_vae = vae.map(path_arg).transpose()?;
+        crate::text::finish_steps(Self::open_impl(
+            transformer.to_path_buf(),
+            vae.map(Path::to_path_buf),
+            options,
+            None,
+            false,
+            crate::governor::WiredLimitArbiter::global(),
+        ))
+    }
+
+    /// Open a MOSS DiT checkpoint cooperatively from the device thread, offloading pure CPU
+    /// safetensors parsing and streaming tensor reads to `load_io` and yielding between bounded
+    /// MLX steps without holding the finalize cache ceiling across yield points.
+    pub async fn open_steps(
+        transformer: PathBuf,
+        vae: Option<PathBuf>,
+        options: DenoiseOptions,
+        progress_pct: Option<Arc<AtomicU8>>,
+    ) -> Result<Self> {
+        Self::open_impl(
+            transformer,
+            vae,
+            options,
+            progress_pct,
+            true,
+            crate::governor::WiredLimitArbiter::global(),
+        )
+        .await
+    }
+
+    async fn open_impl<B: crate::governor::LimitBackend>(
+        transformer: PathBuf,
+        vae: Option<PathBuf>,
+        options: DenoiseOptions,
+        progress_pct: Option<Arc<AtomicU8>>,
+        cooperative: bool,
+        arbiter: &crate::governor::WiredLimitArbiter<B>,
+    ) -> Result<Self> {
+        let transformer_io = transformer.clone();
+        let opened = crate::text::load_io(cooperative, move |cancel| {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "MOSS load cancelled",
+                ));
+            }
+            let init = (|| -> Result<(PristineSource, TargetModel, Vec<String>, bool)> {
+                let pristine = PristineSource::open(&transformer_io)?;
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "MOSS load cancelled",
+                    )
+                    .into());
+                }
+                let target = TargetModel::from_header(pristine.header())?;
+                let tensor_names = collect_dit_loadable_tensors(pristine.header())?;
+                let header_online_convrot = header_supports_online_convrot(pristine.header());
+                Ok((pristine, target, tensor_names, header_online_convrot))
+            })();
+            Ok(init)
+        })
+        .await??;
+        let (pristine, target, tensor_names, header_online_convrot) = opened;
+        set_progress(&progress_pct, 5);
+
+        let c_vae = vae.as_deref().map(path_arg).transpose()?;
         let mut raw = ptr::null_mut();
         let mut precast_f32 = false;
         let mut supports_bf16 = false;
         let mut paired = false;
         let mut error = [0u8; 2048];
-        let header_online_convrot = header_supports_online_convrot(pristine.header());
         let rc = unsafe {
             vf_moss_model_create_empty(
                 optional_ptr(c_vae.as_ref()),
@@ -823,80 +936,192 @@ impl MossModel {
         if rc != 0 {
             return Err(c_error_string(&error).into());
         }
-        let ptr = NonNull::new(raw).ok_or("null MOSS model handle")?;
-        let mut model = Self {
-            ptr,
-            pristine,
-            target,
-            leases: VariantLeaseManager::default(),
-            active_plan: LoraPlan::empty(),
-            active_lora_sources: None,
-            precast_f32: false,
-            supports_bf16: false,
-            paired: false,
-            dit_released: false,
-        };
-        let tensor_names = collect_dit_loadable_tensors(model.pristine.header())?;
-        let _finalize_cache = crate::governor::WiredLimitArbiter::global()
-            .cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)?;
-        if unsafe { vf_moss_model_streaming_online_convrot(model.ptr.as_ptr()) } {
-            for name in tensor_names {
-                let t = model.pristine.read_tensor(&name)?;
-                let shape = shape_to_i32(&t.shape, &name)?;
-                let desc = NativeTensorBytes {
-                    ptr: t.data.as_ptr(),
-                    byte_len: t.data.len(),
-                    dtype: NativeDType::from_safetensors(t.dtype)?,
-                    shape: shape.as_ptr(),
-                    ndim: shape.len(),
-                };
-                let c_name = str_arg(&name)?;
-                let ins_rc = unsafe {
-                    vf_moss_model_insert_pristine_tensor(
-                        model.ptr.as_ptr(),
-                        c_name.as_ptr(),
-                        &desc,
-                        error.as_mut_ptr().cast(),
-                        error.len(),
-                    )
-                };
-                if ins_rc != 0 {
-                    return Err(c_error_string(&error).into());
+        let handle = RawMossHandle(NonNull::new(raw).ok_or("null MOSS model handle")?);
+        let streaming = unsafe { vf_moss_model_streaming_online_convrot(handle.0.as_ptr()) };
+
+        let pristine = if streaming {
+            let total = tensor_names.len().max(1);
+            let mut inserted = 0usize;
+            let mut pristine_opt = Some(pristine);
+            for chunk in tensor_names.chunks(MOSS_STREAMING_TENSORS_PER_STEP) {
+                let batch_names: Vec<String> = chunk.to_vec();
+                let source = pristine_opt.take().expect("pristine source available");
+                let read_result = crate::text::load_io(cooperative, move |cancel| {
+                    let mut batch = Vec::with_capacity(batch_names.len());
+                    for name in batch_names {
+                        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "MOSS load cancelled",
+                            ));
+                        }
+                        match source.read_tensor(&name) {
+                            Ok(t) => batch.push((name, t)),
+                            Err(err) => return Ok(Err(err)),
+                        }
+                    }
+                    Ok(Ok((source, batch)))
+                })
+                .await?;
+                let (source, batch) = read_result?;
+                pristine_opt = Some(source);
+
+                let mut cache_lease = arbiter.cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)?;
+                for (name, t) in batch {
+                    let shape = match shape_to_i32(&t.shape, &name) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = cache_lease.finish();
+                            return Err(err);
+                        }
+                    };
+                    let dtype = match NativeDType::from_safetensors(t.dtype) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            let _ = cache_lease.finish();
+                            return Err(err);
+                        }
+                    };
+                    let desc = NativeTensorBytes {
+                        ptr: t.data.as_ptr(),
+                        byte_len: t.data.len(),
+                        dtype,
+                        shape: shape.as_ptr(),
+                        ndim: shape.len(),
+                    };
+                    let c_name = match str_arg(&name) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = cache_lease.finish();
+                            return Err(err);
+                        }
+                    };
+                    let ins_rc = unsafe {
+                        vf_moss_model_insert_pristine_tensor(
+                            handle.0.as_ptr(),
+                            c_name.as_ptr(),
+                            &desc,
+                            error.as_mut_ptr().cast(),
+                            error.len(),
+                        )
+                    };
+                    if ins_rc != 0 {
+                        let _ = cache_lease.finish();
+                        return Err(c_error_string(&error).into());
+                    }
+                    inserted += 1;
+                }
+                cache_lease.finish()?;
+                let pct = 5 + ((inserted * 85) / total).min(90) as u8;
+                set_progress(&progress_pct, pct);
+                if cooperative {
+                    crate::text::yield_load_step().await;
                 }
             }
+            let mut cache_lease = arbiter.cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)?;
+            let fin_rc = unsafe {
+                vf_moss_model_finalize(
+                    handle.0.as_ptr(),
+                    &mut precast_f32,
+                    &mut supports_bf16,
+                    &mut paired,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if fin_rc != 0 {
+                let _ = cache_lease.finish();
+                return Err(c_error_string(&error).into());
+            }
+            cache_lease.finish()?;
+            pristine_opt.take().expect("pristine source available")
         } else {
-            let c_label = path_arg(transformer)?;
+            let c_label = path_arg(&transformer)?;
+            let mut cache_lease = arbiter.cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)?;
             let load_rc = unsafe {
                 vf_moss_model_load_lazy_fd(
-                    model.ptr.as_ptr(),
-                    model.pristine.file().as_raw_fd(),
+                    handle.0.as_ptr(),
+                    pristine.file().as_raw_fd(),
                     c_label.as_ptr(),
                     error.as_mut_ptr().cast(),
                     error.len(),
                 )
             };
             if load_rc != 0 {
+                let _ = cache_lease.finish();
                 return Err(c_error_string(&error).into());
             }
-        }
-        let fin_rc = unsafe {
-            vf_moss_model_finalize(
-                model.ptr.as_ptr(),
-                &mut precast_f32,
-                &mut supports_bf16,
-                &mut paired,
-                error.as_mut_ptr().cast(),
-                error.len(),
-            )
+            cache_lease.finish()?;
+
+            if cooperative {
+                set_progress(&progress_pct, 10);
+                crate::text::yield_load_step().await;
+                let total_layers = count_dit_layers(&tensor_names).max(1);
+                let total_steps = total_layers.div_ceil(MOSS_FINALIZE_LAYERS_PER_STEP) + 1;
+                let mut step_idx = 0usize;
+                loop {
+                    let mut cache_lease =
+                        arbiter.cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)?;
+                    let mut done = false;
+                    let step_rc = unsafe {
+                        vf_moss_model_finalize_step(
+                            handle.0.as_ptr(),
+                            MOSS_FINALIZE_LAYERS_PER_STEP,
+                            &mut done,
+                            &mut precast_f32,
+                            &mut supports_bf16,
+                            &mut paired,
+                            error.as_mut_ptr().cast(),
+                            error.len(),
+                        )
+                    };
+                    if step_rc != 0 {
+                        let _ = cache_lease.finish();
+                        return Err(c_error_string(&error).into());
+                    }
+                    cache_lease.finish()?;
+                    if done {
+                        break;
+                    }
+                    step_idx += 1;
+                    let pct = 10 + ((step_idx * 85) / total_steps).min(88) as u8;
+                    set_progress(&progress_pct, pct);
+                    crate::text::yield_load_step().await;
+                }
+            } else {
+                let mut cache_lease =
+                    arbiter.cache_ceiling_lease(MOSS_FINALIZE_CACHE_CEILING_BYTES)?;
+                let fin_rc = unsafe {
+                    vf_moss_model_finalize(
+                        handle.0.as_ptr(),
+                        &mut precast_f32,
+                        &mut supports_bf16,
+                        &mut paired,
+                        error.as_mut_ptr().cast(),
+                        error.len(),
+                    )
+                };
+                if fin_rc != 0 {
+                    let _ = cache_lease.finish();
+                    return Err(c_error_string(&error).into());
+                }
+                cache_lease.finish()?;
+            }
+            pristine
         };
-        drop(_finalize_cache);
-        if fin_rc != 0 {
-            return Err(c_error_string(&error).into());
-        }
-        model.precast_f32 = precast_f32;
-        model.supports_bf16 = supports_bf16;
-        model.paired = paired;
-        Ok(model)
+
+        Ok(Self {
+            ptr: handle.into_raw(),
+            pristine,
+            target,
+            leases: VariantLeaseManager::default(),
+            active_plan: LoraPlan::empty(),
+            active_lora_sources: None,
+            precast_f32,
+            supports_bf16,
+            paired,
+            dit_released: false,
+        })
     }
 
     pub fn encode_text(
@@ -2355,5 +2580,245 @@ mod tests {
             .unwrap();
         drop(inner);
         drop(outer);
+    }
+
+    fn write_synthetic_moss_dit(path: &Path, num_layers: usize, hidden: usize, ffn: usize) {
+        let mut seed = 1000u64;
+        let mut next_bf16 = |len: usize, scale: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len * 2);
+            for _ in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+                let v = (u * 2.0 - 1.0) * scale;
+                let bits = v.to_bits();
+                let lsb = (bits >> 16) & 1;
+                let bf16 = (bits.wrapping_add(0x7fff + lsb) >> 16) as u16;
+                out.extend_from_slice(&bf16.to_le_bytes());
+            }
+            out
+        };
+        let head_dim = 64usize;
+        let text_in = 64usize;
+        let latent_ch = 16usize;
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push = |name: String, shape: Vec<usize>, scale: f32| {
+            let len: usize = shape.iter().product();
+            tensors.push((name, shape, next_bf16(len, scale)));
+        };
+        for l in 0..num_layers {
+            push(format!("layers.{l}.proj.qkv.weight"), vec![3 * hidden, hidden], 0.03);
+            push(format!("layers.{l}.proj.o.weight"), vec![hidden, hidden], 0.03);
+            push(format!("layers.{l}.proj.ffn_up_gate.weight"), vec![2 * ffn, hidden], 0.03);
+            push(format!("layers.{l}.proj.ffn_down.weight"), vec![hidden, ffn], 0.03);
+            push(format!("layers.{l}.norm1.weight"), vec![hidden], 1.0);
+            push(format!("layers.{l}.norm2.weight"), vec![hidden], 1.0);
+            push(format!("layers.{l}.q_norm.weight"), vec![head_dim], 1.0);
+            push(format!("layers.{l}.k_norm.weight"), vec![head_dim], 1.0);
+        }
+        push("text_embedder.proj.weight".into(), vec![hidden, text_in], 0.03);
+        push("text_embedder.proj.bias".into(), vec![hidden], 0.01);
+        push("time_embedding.0.weight".into(), vec![hidden, 256], 0.03);
+        push("time_embedding.0.bias".into(), vec![hidden], 0.01);
+        push("time_embedding.2.weight".into(), vec![hidden, hidden], 0.03);
+        push("time_embedding.2.bias".into(), vec![hidden], 0.01);
+        push("shared_block_modulation.weight".into(), vec![6 * hidden, hidden], 0.02);
+        push("shared_block_modulation.bias".into(), vec![6 * hidden], 0.01);
+        push("video_embedder.weight".into(), vec![hidden, latent_ch], 0.03);
+        push("video_embedder.bias".into(), vec![hidden], 0.01);
+        push("video_head_modulation.weight".into(), vec![2 * hidden, hidden], 0.02);
+        push("video_head_modulation.bias".into(), vec![2 * hidden], 0.01);
+        push("final_norm_video.weight".into(), vec![hidden], 1.0);
+        push("final_linear_video.weight".into(), vec![latent_ch, hidden], 0.03);
+
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut body = Vec::new();
+        for (name, shape, bytes) in tensors {
+            let end = offset + bytes.len();
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            body.extend_from_slice(&bytes);
+            offset = end;
+        }
+        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        while header_bytes.len() % 8 != 0 {
+            header_bytes.push(b' ');
+        }
+        let mut file = std::fs::File::create(path).unwrap();
+        use std::io::Write;
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header_bytes).unwrap();
+        file.write_all(&body).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn moss_cooperative_open_releases_cache_ceiling_lease_across_yield_points() {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        struct IsolatedLimitBackend {
+            wired: AtomicU64,
+            cache: AtomicU64,
+            ceiling_hits: AtomicU64,
+        }
+
+        impl crate::governor::LimitBackend for IsolatedLimitBackend {
+            fn exchange_wired_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                Ok(self.wired.swap(requested, AtomicOrdering::AcqRel))
+            }
+
+            fn exchange_cache_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                if requested == MOSS_FINALIZE_CACHE_CEILING_BYTES {
+                    self.ceiling_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                Ok(self.cache.swap(requested, AtomicOrdering::AcqRel))
+            }
+
+            fn purge_tls_caches(&self) {}
+
+            fn sync_all_streams(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+
+            fn clear_cache(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+
+            fn memory_counters(&self) -> Option<crate::governor::UnloadBarrierSnapshot> {
+                Some(crate::governor::UnloadBarrierSnapshot::default())
+            }
+        }
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir_path = std::env::temp_dir().join(format!(
+            "vf-moss-coop-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let _dir = TempDirGuard(dir_path.clone());
+        let dit_path = dir_path.join("dit.safetensors");
+        write_synthetic_moss_dit(&dit_path, 4, 256, 512);
+
+        let baseline_cache = 2u64 << 30;
+        let backend = IsolatedLimitBackend {
+            wired: AtomicU64::new(32u64 << 30),
+            cache: AtomicU64::new(baseline_cache),
+            ceiling_hits: AtomicU64::new(0),
+        };
+        let arbiter = crate::governor::WiredLimitArbiter::with_backend(backend, None, None);
+        let _baseline = arbiter
+            .lease(crate::governor::WiredDemand {
+                cache_limit_bytes: Some(baseline_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        let expected_cache = arbiter.current_limits().1;
+        assert_eq!(expected_cache, Some(baseline_cache));
+
+        for precision in [DenoisePrecision::Exact, DenoisePrecision::Auto] {
+            let options = DenoiseOptions {
+                route: DenoiseRoute::Environment,
+                precision,
+            };
+            let progress = Arc::new(AtomicU8::new(0));
+            let mut fut = Box::pin(MossModel::open_impl(
+                dit_path.clone(),
+                None,
+                options,
+                Some(progress.clone()),
+                true,
+                &arbiter,
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut waiting_io_yields = 0usize;
+            let mut progress_yields = 0usize;
+
+            let coop_model = loop {
+                let (poll, waiting_io) = crate::text::poll_load_io(|| fut.as_mut().poll(&mut cx));
+                match poll {
+                    std::task::Poll::Pending => {
+                        let cache_at_yield = arbiter.current_limits().1;
+                        assert_eq!(
+                            cache_at_yield, expected_cache,
+                            "cache ceiling lease must not remain active across yield ({precision:?})"
+                        );
+                        if waiting_io {
+                            waiting_io_yields += 1;
+                            std::thread::yield_now();
+                        } else {
+                            progress_yields += 1;
+                        }
+                    }
+                    std::task::Poll::Ready(result) => break result.unwrap(),
+                }
+            };
+
+            assert!(
+                waiting_io_yields >= 1,
+                "cooperative open must offload header/tensor IO ({precision:?})"
+            );
+            assert!(
+                progress_yields >= 2,
+                "cooperative open must yield between bounded MLX steps ({precision:?}): got {progress_yields}"
+            );
+            assert_eq!(arbiter.current_limits().1, expected_cache);
+            assert_eq!(arbiter.active_slot_count(), 1);
+
+            let sync_model = MossModel::open(&dit_path, None, options).unwrap();
+            assert_eq!(coop_model.precast_f32(), sync_model.precast_f32());
+            assert_eq!(coop_model.supports_bf16(), sync_model.supports_bf16());
+            assert_eq!(coop_model.resident_dit_layers(), sync_model.resident_dit_layers());
+
+            for name in [
+                "layers.0.proj.qkv.weight",
+                "layers.0.proj.o.weight",
+                "layers.3.proj.ffn_up_gate.weight",
+                "layers.3.proj.ffn_down.weight",
+                "final_linear_video.weight",
+            ] {
+                assert_eq!(
+                    coop_model.weight_dtype(name).unwrap(),
+                    sync_model.weight_dtype(name).unwrap(),
+                    "dtype mismatch on {name} ({precision:?})"
+                );
+                let (coop_shape, coop_w) = coop_model.read_weight_f32(name).unwrap();
+                let (sync_shape, sync_w) = sync_model.read_weight_f32(name).unwrap();
+                assert_eq!(
+                    coop_shape, sync_shape,
+                    "shape mismatch on {name} ({precision:?})"
+                );
+                assert_eq!(
+                    coop_w.len(),
+                    sync_w.len(),
+                    "length mismatch on {name} ({precision:?})"
+                );
+                for (i, (&a, &b)) in coop_w.iter().zip(sync_w.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "bitwise mismatch on {name}[{i}] ({precision:?}): {a} vs {b}"
+                    );
+                }
+            }
+            drop(coop_model);
+            drop(sync_model);
+        }
     }
 }

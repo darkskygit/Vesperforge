@@ -2635,119 +2635,371 @@ void MossModel::compute_config() {
     supports_bf16_ = supports_bf16_projections_for_config(*dit_weights_, cfg_);
 }
 
-void MossModel::finalize_dit_weights(bool timing) {
-    // Validate read-only invariants before taking ownership of dit_weights_ so env or
-    // metadata errors leave dit_weights_ untouched. When block weights will be rewritten
-    // in place (online convrot or exact FP32) and dit_weights_ has a single owner, move it
-    // directly so replaced BF16 handles drop to refcount zero immediately.
-    for (const auto& [name, tensor] : dit_weights_->tensors) {
-        if (tensor.dtype() == mx::uint8 && !is_moss_u8_metadata_key(name)) {
-            throw std::runtime_error(
-                "Unsupported uint8 MOSS DiT tensor " + name
-                + " (only .comfy_quant or .comfy_attention.config metadata may be uint8)");
-        }
-    }
-    const auto pre_cfg = DitConfig::from_weights(*dit_weights_);
-    const bool pre_bf16 = supports_bf16_projections_for_config(*dit_weights_, pre_cfg);
-    const bool will_streaming_convrot = streaming_online_convrot_ && streaming_convrot_blocks_ > 0;
-    const bool will_online_convrot = !will_streaming_convrot
-        && online_convrot_enabled_for_config(*dit_weights_, pre_cfg, options_);
-    const bool will_bf16_fused = !will_streaming_convrot && !will_online_convrot
-        && options_.bf16_fused && supports_bf16_fused_for_config(*dit_weights_, pre_cfg);
-    const bool will_exact_fp32 = !will_streaming_convrot && !will_online_convrot
-        && precast_f32_ && !will_bf16_fused && pre_bf16;
-    if (will_online_convrot) {
-        validate_online_convrot_block_shapes(*dit_weights_, pre_cfg);
-    }
-    if (will_exact_fp32 && has_streamable_moss_blocks(*dit_weights_, pre_cfg)) {
-        const size_t act_bytes = stream_activation_bytes_ > 0
-            ? stream_activation_bytes_
-            : moss_dit_activation_bytes(4096 + 512, pre_cfg);
-        (void)resolve_moss_resident_layers(*dit_weights_, pre_cfg, true, act_bytes);
-    }
+struct MossModel::FinalizeState {
+    enum class Phase {
+        OnlineConvrot,
+        ExactFp32,
+        EvalRemaining,
+    };
 
     std::shared_ptr<Weights> next;
-    if ((will_online_convrot || will_exact_fp32) && dit_weights_.use_count() == 1) {
-        next = std::move(dit_weights_);
-        dit_weights_ = std::make_shared<Weights>();
-    } else {
-        next = clone_dit_weights(*dit_weights_);
-    }
     std::shared_ptr<const MossDitLayerStream> next_stream;
-    validate_and_prepare_dit_weights(*next);
-    const auto cfg = DitConfig::from_weights(*next);
-    bool supports_bf16 = supports_bf16_projections_for_config(*next, cfg);
+    DitConfig cfg{};
+    bool supports_bf16 = false;
     bool online_convrot = false;
-    if (streaming_online_convrot_ && streaming_convrot_blocks_ > 0) {
-        validate_online_convrot_block_shapes(*next, cfg);
-        const size_t expected_blocks = static_cast<size_t>(cfg.num_layers) * 4;
-        if (streaming_convrot_blocks_ != expected_blocks) {
-            throw std::runtime_error(
-                "Streaming online int8_convrot quantization mismatch with finalized DiT config");
-        }
-        for (int layer = 0; layer < cfg.num_layers; ++layer) {
-            const std::string layer_prefix = "layers." + std::to_string(layer);
-            for (const char* suffix : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
-                if (!vf::image_proj::is_int8_convrot_layer(*next, layer_prefix + suffix)) {
+    bool bf16_fused = false;
+    bool exact_fp32 = false;
+    int resident_limit = 0;
+    int next_layer = 0;
+    size_t resident_count = 0;
+    size_t original_bytes = 0;
+    size_t resident_bytes = 0;
+    double convrot_seconds = 0.0;
+    std::optional<Array> comfy_quant;
+    Phase phase = Phase::EvalRemaining;
+};
+
+MossModel::~MossModel() = default;
+MossModel::MossModel(MossModel&&) noexcept = default;
+MossModel& MossModel::operator=(MossModel&&) noexcept = default;
+
+bool MossModel::finalize_dit_weights_step(size_t max_layers, bool timing) {
+    try {
+        if (!finalize_state_) {
+            // Validate read-only invariants before taking ownership of dit_weights_ so env or
+            // metadata errors leave dit_weights_ untouched. When block weights will be rewritten
+            // in place (online convrot or exact FP32) and dit_weights_ has a single owner, move it
+            // directly so replaced BF16 handles drop to refcount zero immediately.
+            for (const auto& [name, tensor] : dit_weights_->tensors) {
+                if (tensor.dtype() == mx::uint8 && !is_moss_u8_metadata_key(name)) {
                     throw std::runtime_error(
-                        "Streaming online int8_convrot missing quantized block " + layer_prefix + suffix);
+                        "Unsupported uint8 MOSS DiT tensor " + name
+                        + " (only .comfy_quant or .comfy_attention.config metadata may be uint8)");
+                }
+            }
+            const auto pre_cfg = DitConfig::from_weights(*dit_weights_);
+            const bool pre_bf16 = supports_bf16_projections_for_config(*dit_weights_, pre_cfg);
+            const bool will_streaming_convrot = streaming_online_convrot_ && streaming_convrot_blocks_ > 0;
+            const bool will_online_convrot = !will_streaming_convrot
+                && online_convrot_enabled_for_config(*dit_weights_, pre_cfg, options_);
+            const bool will_bf16_fused = !will_streaming_convrot && !will_online_convrot
+                && options_.bf16_fused && supports_bf16_fused_for_config(*dit_weights_, pre_cfg);
+            const bool will_exact_fp32 = !will_streaming_convrot && !will_online_convrot
+                && precast_f32_ && !will_bf16_fused && pre_bf16;
+            if (will_online_convrot) {
+                validate_online_convrot_block_shapes(*dit_weights_, pre_cfg);
+            }
+            if (will_exact_fp32 && has_streamable_moss_blocks(*dit_weights_, pre_cfg)) {
+                const size_t act_bytes = stream_activation_bytes_ > 0
+                    ? stream_activation_bytes_
+                    : moss_dit_activation_bytes(4096 + 512, pre_cfg);
+                (void)resolve_moss_resident_layers(*dit_weights_, pre_cfg, true, act_bytes);
+            }
+
+            auto state = std::make_unique<FinalizeState>();
+            if ((will_online_convrot || will_exact_fp32) && dit_weights_.use_count() == 1) {
+                state->next = std::move(dit_weights_);
+                dit_weights_ = std::make_shared<Weights>();
+            } else {
+                state->next = clone_dit_weights(*dit_weights_);
+            }
+            validate_and_prepare_dit_weights(*state->next);
+            state->cfg = DitConfig::from_weights(*state->next);
+            state->supports_bf16 = supports_bf16_projections_for_config(*state->next, state->cfg);
+
+            if (streaming_online_convrot_ && streaming_convrot_blocks_ > 0) {
+                validate_online_convrot_block_shapes(*state->next, state->cfg);
+                const size_t expected_blocks = static_cast<size_t>(state->cfg.num_layers) * 4;
+                if (streaming_convrot_blocks_ != expected_blocks) {
+                    throw std::runtime_error(
+                        "Streaming online int8_convrot quantization mismatch with finalized DiT config");
+                }
+                for (int layer = 0; layer < state->cfg.num_layers; ++layer) {
+                    const std::string layer_prefix = "layers." + std::to_string(layer);
+                    for (const char* suffix : {".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down"}) {
+                        if (!vf::image_proj::is_int8_convrot_layer(*state->next, layer_prefix + suffix)) {
+                            throw std::runtime_error(
+                                "Streaming online int8_convrot missing quantized block " + layer_prefix + suffix);
+                        }
+                    }
+                }
+                if (timing) {
+                    std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", streaming_convrot_seconds_);
+                }
+                mx::synchronize();
+                mx::clear_cache();
+                state->online_convrot = true;
+                state->supports_bf16 = false;
+                state->bf16_fused = options_.bf16_fused
+                    && supports_bf16_fused_for_config(*state->next, state->cfg);
+                state->phase = FinalizeState::Phase::EvalRemaining;
+            } else if (online_convrot_enabled_for_config(*state->next, state->cfg, options_)) {
+                validate_online_convrot_block_shapes(*state->next, state->cfg);
+                state->comfy_quant = make_online_convrot_comfy_quant();
+                state->online_convrot = true;
+                state->supports_bf16 = false;
+                state->phase = FinalizeState::Phase::OnlineConvrot;
+                state->next_layer = 0;
+            } else {
+                state->bf16_fused = options_.bf16_fused
+                    && supports_bf16_fused_for_config(*state->next, state->cfg);
+                state->exact_fp32 = precast_f32_ && !state->bf16_fused && state->supports_bf16;
+                if (has_streamable_moss_blocks(*state->next, state->cfg)) {
+                    const size_t act_bytes = stream_activation_bytes_ > 0
+                        ? stream_activation_bytes_
+                        : moss_dit_activation_bytes(4096 + 512, state->cfg);
+                    const int resident = resolve_moss_resident_layers(
+                        *state->next, state->cfg, state->exact_fp32, act_bytes);
+                    if (resident < state->cfg.num_layers) {
+                        auto split = split_moss_streamed_layers(
+                            *state->next, state->cfg, resident, state->exact_fp32);
+                        if (split.active()) {
+                            state->next_stream = std::make_shared<MossDitLayerStream>(std::move(split));
+                        }
+                    }
+                }
+                if (state->exact_fp32) {
+                    state->resident_limit = state->next_stream
+                        ? state->next_stream->resident_layers
+                        : state->cfg.num_layers;
+                    if (state->resident_limit < 0 || state->resident_limit > state->cfg.num_layers) {
+                        throw std::runtime_error("FP32 residency layer limit out of range");
+                    }
+                    for (const auto& [name, _] : state->next->tensors) {
+                        if (is_block_weight_name(name)
+                            && parse_moss_layer_index(name, state->cfg.num_layers) < 0) {
+                            throw std::runtime_error(
+                                "Unexpected MOSS block weight outside model layers: " + name);
+                        }
+                    }
+                    state->phase = FinalizeState::Phase::ExactFp32;
+                    state->next_layer = 0;
+                } else {
+                    state->phase = FinalizeState::Phase::EvalRemaining;
+                }
+            }
+            finalize_state_ = std::move(state);
+        }
+
+        auto& st = *finalize_state_;
+        const size_t clamped_layers = std::max<size_t>(1, max_layers);
+        const int step_layers = clamped_layers > static_cast<size_t>(st.cfg.num_layers)
+            ? st.cfg.num_layers
+            : static_cast<int>(clamped_layers);
+        static constexpr const char* kBlockSuffixes[] = {
+            ".proj.qkv", ".proj.o", ".proj.ffn_up_gate", ".proj.ffn_down",
+        };
+
+        if (st.phase == FinalizeState::Phase::OnlineConvrot) {
+            const auto quant_start = std::chrono::steady_clock::now();
+            const int end_layer = std::min(st.cfg.num_layers, st.next_layer + step_layers);
+            std::vector<Array> batch;
+            std::vector<Array> scale_checks;
+            batch.reserve(4 * 4 * 2);
+            scale_checks.reserve(4 * 4);
+            for (int layer = st.next_layer; layer < end_layer; ++layer) {
+                const std::string layer_prefix = "layers." + std::to_string(layer);
+                for (const char* suffix : kBlockSuffixes) {
+                    const std::string prefix = layer_prefix + suffix;
+                    const std::string weight_key = prefix + ".weight";
+                    if (st.next->has(prefix + ".scales")
+                        || st.next->has(prefix + ".comfy_quant")
+                        || st.next->has(prefix + ".weight_scale")) {
+                        throw std::runtime_error(
+                            "Online int8_convrot quantization rejects existing quantization metadata on " + prefix);
+                    }
+                    auto it = st.next->tensors.find(weight_key);
+                    if (it == st.next->tensors.end()) {
+                        throw std::runtime_error("Missing MOSS block weight " + weight_key);
+                    }
+                    const Array w_bf16 = it->second;
+                    if (w_bf16.dtype() != mx::bfloat16 || w_bf16.ndim() != 2
+                        || w_bf16.shape(1) <= 0 || (w_bf16.shape(1) % 256) != 0) {
+                        throw std::runtime_error(
+                            "Online int8_convrot quantization expects 2D BF16 block weight with K % 256 == 0: "
+                            + weight_key);
+                    }
+                    auto q = vf::image_proj::rotate_quantize_h256(w_bf16);
+                    Array scale_1d = mx::contiguous(mx::reshape(q.x_scale, {w_bf16.shape(0)}));
+                    batch.push_back(q.x_q);
+                    batch.push_back(scale_1d);
+                    scale_checks.push_back(mx::all(mx::isfinite(scale_1d)));
+                    it->second = std::move(q.x_q);
+                    st.next->tensors.insert_or_assign(prefix + ".weight_scale", std::move(scale_1d));
+                    st.next->tensors.insert_or_assign(prefix + ".comfy_quant", *st.comfy_quant);
+                }
+                if (((layer + 1) % 4) == 0 || layer + 1 == end_layer) {
+                    for (const auto& ok : scale_checks) {
+                        batch.push_back(ok);
+                    }
+                    mx::eval(batch);
+                    for (const auto& ok : scale_checks) {
+                        if (!ok.item<bool>()) {
+                            throw std::runtime_error(
+                                "Non-finite scale during online int8_convrot quantization");
+                        }
+                    }
+                    batch.clear();
+                    scale_checks.clear();
+                    mx::synchronize();
+                    mx::clear_cache();
+                }
+            }
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - quant_start;
+            st.convrot_seconds += elapsed.count();
+            st.next_layer = end_layer;
+            if (st.next_layer >= st.cfg.num_layers) {
+                vf::image_proj::prepare_convrot_weights(*st.next);
+                if (timing) {
+                    std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", st.convrot_seconds);
+                }
+                st.bf16_fused = options_.bf16_fused
+                    && supports_bf16_fused_for_config(*st.next, st.cfg);
+                st.phase = FinalizeState::Phase::EvalRemaining;
+            }
+            return false;
+        }
+
+        if (st.phase == FinalizeState::Phase::ExactFp32) {
+            const int end_layer = std::min(st.cfg.num_layers, st.next_layer + step_layers);
+            size_t converted_in_step = 0;
+            for (int layer = st.next_layer; layer < end_layer; ++layer) {
+                const std::string layer_prefix = "layers." + std::to_string(layer);
+                for (const char* suffix : kBlockSuffixes) {
+                    const std::string weight_key = layer_prefix + suffix + ".weight";
+                    auto it = st.next->tensors.find(weight_key);
+                    if (it == st.next->tensors.end()) {
+                        continue;
+                    }
+                    Array& weight = it->second;
+                    if (layer >= st.resident_limit) {
+                        if (is_unevaluated_load(weight)) {
+                            throw std::runtime_error(
+                                "Unexpected unevaluated MOSS block weight outside resident FP32 range: "
+                                + weight_key);
+                        }
+                        if (weight.dtype() == mx::bfloat16 && weight.ndim() == 2) {
+                            auto converted = mx::astype(weight, mx::float32);
+                            mx::eval(converted);
+                            weight = std::move(converted);
+                            ++converted_in_step;
+                            if ((converted_in_step % 16) == 0) {
+                                mx::synchronize();
+                                mx::clear_cache();
+                            }
+                        }
+                        continue;
+                    }
+                    if (weight.ndim() != 2) {
+                        throw std::runtime_error("FP32 residency expects dense BF16 MOSS block weights");
+                    }
+                    if (weight.dtype() == mx::float32) {
+                        if (!weight.is_available() || !weight.inputs().empty()) {
+                            mx::eval(weight);
+                        }
+                        st.original_bytes += weight.size() * weight.itemsize();
+                        st.resident_bytes += weight.size() * weight.itemsize();
+                        ++st.resident_count;
+                        continue;
+                    }
+                    if (weight.dtype() != mx::bfloat16) {
+                        throw std::runtime_error("FP32 residency expects dense BF16 MOSS block weights");
+                    }
+                    st.original_bytes += weight.size() * weight.itemsize();
+                    auto converted = mx::astype(weight, mx::float32);
+                    mx::eval(converted);
+                    if (converted.buffer().raw_ptr() == weight.buffer().raw_ptr() || !converted.inputs().empty()) {
+                        throw std::runtime_error("FP32 MOSS weight did not acquire independent storage");
+                    }
+                    st.resident_bytes += converted.size() * converted.itemsize();
+                    weight = std::move(converted);
+                    ++st.resident_count;
+                    ++converted_in_step;
+                    if ((converted_in_step % 16) == 0) {
+                        mx::synchronize();
+                        mx::clear_cache();
+                    }
+                }
+            }
+            if (converted_in_step > 0 && (converted_in_step % 16) != 0) {
+                mx::synchronize();
+                mx::clear_cache();
+            }
+            st.next_layer = end_layer;
+            if (st.next_layer >= st.cfg.num_layers) {
+                const size_t expected = static_cast<size_t>(st.resident_limit) * 4;
+                if (st.resident_count != expected) {
+                    throw std::runtime_error("FP32 residency expects 4 * resident_layers MOSS block weights");
+                }
+                if (timing && st.resident_limit > 0) {
+                    std::fprintf(stderr, "moss_fp32_weights count=%zu source_bytes=%zu resident_bytes=%zu\n",
+                                 st.resident_count, st.original_bytes, st.resident_bytes);
+                }
+                st.phase = FinalizeState::Phase::EvalRemaining;
+            }
+            return false;
+        }
+
+        // Phase::EvalRemaining: evaluate remaining lazy tensors in bounded batches.
+        const size_t eval_budget = max_layers == std::numeric_limits<size_t>::max()
+            ? std::numeric_limits<size_t>::max()
+            : std::max<size_t>(16, clamped_layers * 16);
+        size_t evaluated = 0;
+        bool has_more = false;
+        std::vector<Array> batch;
+        batch.reserve(32);
+        for (const auto& [name, tensor] : st.next->tensors) {
+            (void)name;
+            if (!tensor.is_available()) {
+                if (evaluated >= eval_budget) {
+                    has_more = true;
+                    break;
+                }
+                batch.push_back(tensor);
+                ++evaluated;
+                if (batch.size() == 32) {
+                    mx::eval(batch);
+                    batch.clear();
                 }
             }
         }
-        if (timing) {
-            std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", streaming_convrot_seconds_);
+        if (!batch.empty()) {
+            mx::eval(batch);
         }
-        mx::synchronize();
-        mx::clear_cache();
-        online_convrot = true;
-        supports_bf16 = false;
-    } else if (online_convrot_enabled_for_config(*next, cfg, options_)) {
-        const auto quant_start = std::chrono::steady_clock::now();
-        quantize_dit_blocks_to_convrot_in_place(*next, cfg);
-        if (timing) {
-            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - quant_start;
-            std::fprintf(stderr, "moss_timing dit_convrot_quantize %.9f\n", elapsed.count());
+        if (has_more) {
+            mx::synchronize();
+            mx::clear_cache();
+            return false;
         }
-        online_convrot = true;
-        supports_bf16 = false;
-    }
-    const bool bf16_fused = options_.bf16_fused && supports_bf16_fused_for_config(*next, cfg);
-    const bool exact_fp32 = precast_f32_ && !bf16_fused && supports_bf16;
-    if (!online_convrot && has_streamable_moss_blocks(*next, cfg)) {
-        const size_t act_bytes = stream_activation_bytes_ > 0
-            ? stream_activation_bytes_
-            : moss_dit_activation_bytes(4096 + 512, cfg);
-        const int resident = resolve_moss_resident_layers(*next, cfg, exact_fp32, act_bytes);
-        if (resident < cfg.num_layers) {
-            auto split = split_moss_streamed_layers(*next, cfg, resident, exact_fp32);
-            if (split.active()) {
-                next_stream = std::make_shared<MossDitLayerStream>(std::move(split));
-            }
+        if (st.online_convrot || st.exact_fp32 || evaluated > 0) {
+            mx::synchronize();
+            mx::clear_cache();
         }
+        // Commit finalized state after all fallible steps succeed.
+        streaming_online_convrot_ = false;
+        streaming_convrot_blocks_ = 0;
+        streaming_convrot_seconds_ = 0.0;
+        dit_weights_ = std::move(st.next);
+        dit_stream_ = std::move(st.next_stream);
+        staged_weights_.reset();
+        cfg_ = st.cfg;
+        supports_bf16_ = st.supports_bf16;
+        online_convrot_capable_ = st.online_convrot;
+        online_convrot_active_ = st.online_convrot;
+        options_.bf16_fused = st.bf16_fused;
+        exact_block_fp32_ = st.exact_fp32;
+        resident_block_fp32_ = st.exact_fp32;
+        finalize_state_.reset();
+        return true;
+    } catch (...) {
+        finalize_state_.reset();
+        throw;
     }
-    if (exact_fp32) {
-        const int limit = next_stream ? next_stream->resident_layers : cfg.num_layers;
-        materialize_dit_weights_for_config(*next, cfg, timing, limit);
+}
+
+void MossModel::finalize_dit_weights(bool timing) {
+    while (!finalize_dit_weights_step(std::numeric_limits<size_t>::max(), timing)) {
     }
-    eval_unevaluated_weights(*next);
-    if (online_convrot || exact_fp32) {
-        mx::synchronize();
-        mx::clear_cache();
-    }
-    // Commit finalized state after all fallible steps succeed.
-    streaming_online_convrot_ = false;
-    streaming_convrot_blocks_ = 0;
-    streaming_convrot_seconds_ = 0.0;
-    dit_weights_ = std::move(next);
-    dit_stream_ = std::move(next_stream);
-    staged_weights_.reset();
-    cfg_ = cfg;
-    supports_bf16_ = supports_bf16;
-    online_convrot_capable_ = online_convrot;
-    online_convrot_active_ = online_convrot;
-    options_.bf16_fused = bf16_fused;
-    exact_block_fp32_ = exact_fp32;
-    resident_block_fp32_ = exact_fp32;
 }
 
 void MossModel::clear_online_convrot_metadata(Weights& target) const {

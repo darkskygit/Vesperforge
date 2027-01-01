@@ -4820,23 +4820,23 @@ impl NativeImages {
                     return Ok(Box::new(StagedImageDevice));
                 }
                 let (_, moss) = self.resolve_moss(&spec.id)?;
-                Ok(Box::new(MossLoader {
+                Ok(Box::new(MossLoader::new(
                     moss,
-                    spec: spec.clone(),
-                    budget: *budget,
-                    wired_limit: self.wired_limit,
-                    cache_limit: self.cache_limit,
-                }))
+                    spec.clone(),
+                    *budget,
+                    self.wired_limit,
+                    self.cache_limit,
+                )))
             }
             ModelKind::Upscale => {
                 let (_, kind, weights, _) = self.resolve_upscale_entry(&spec.id)?;
-                Ok(Box::new(UpscaleLoader {
+                Ok(Box::new(UpscaleLoader::new(
                     weights,
                     kind,
-                    spec: spec.clone(),
-                    wired_limit: self.wired_limit,
-                    cache_limit: self.cache_limit,
-                }))
+                    spec.clone(),
+                    self.wired_limit,
+                    self.cache_limit,
+                )))
             }
             ModelKind::Text => Err(Fault::new(
                 "model_kind_mismatch",
@@ -4899,19 +4899,86 @@ fn sample_mlx_active_bytes() -> u64 {
         .map_or(0, |snap| snap.active_bytes)
 }
 
+fn clamp_measured_wired(accum_wired: u64, spec: &ModelSpec) -> u64 {
+    let cap = spec.full_peak_bytes.max(spec.full_wired_bytes);
+    accum_wired.max(spec.full_wired_bytes).min(cap)
+}
+
+// Drop after any partially loaded image model so GPU memory returns before retiring the slot.
+struct ImageLoadSlot(Option<vesperforge::governor::WiredSlotId>);
+
+impl ImageLoadSlot {
+    fn empty() -> Self {
+        Self(None)
+    }
+
+    fn new(slot: vesperforge::governor::WiredSlotId) -> Self {
+        Self(Some(slot))
+    }
+
+    fn id(&self) -> Option<vesperforge::governor::WiredSlotId> {
+        self.0
+    }
+
+    fn take(&mut self) -> Option<vesperforge::governor::WiredSlotId> {
+        self.0.take()
+    }
+
+    fn retire(&mut self) {
+        if let Some(slot) = self.0.take() {
+            let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
+            vesperforge::moss::clear_cache();
+        }
+    }
+}
+
+impl Drop for ImageLoadSlot {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 struct MossLoader {
+    // Dropped before slot so any partial MossModel and load_io cancel guard release first.
+    future: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<MossModel>>>>>,
+    slot: ImageLoadSlot,
     moss: Arc<ConfiguredMoss>,
     spec: ModelSpec,
     budget: DualGateBudget,
     wired_limit: Option<u64>,
     cache_limit: Option<u64>,
+    progress_pct: Arc<std::sync::atomic::AtomicU8>,
+    accum_wired: u64,
+}
+
+impl MossLoader {
+    fn new(
+        moss: Arc<ConfiguredMoss>,
+        spec: ModelSpec,
+        budget: DualGateBudget,
+        wired_limit: Option<u64>,
+        cache_limit: Option<u64>,
+    ) -> Self {
+        Self {
+            future: None,
+            slot: ImageLoadSlot::empty(),
+            moss,
+            spec,
+            budget,
+            wired_limit,
+            cache_limit,
+            progress_pct: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            accum_wired: 0,
+        }
+    }
 }
 
 impl crate::coordinator::ShardLoader for MossLoader {
     fn advance(&mut self) -> Result<crate::coordinator::LoadStep> {
+        use crate::coordinator::LoadStep;
         let effective = self.spec.effective_residency_mode(&self.budget);
         if effective == ResidencyMode::StagedStreaming {
-            return Ok(crate::coordinator::LoadStep::ReadyImage {
+            return Ok(LoadStep::ReadyImage {
                 device: Box::new(MossStagedDevice {
                     wired_limit: self.wired_limit,
                     cache_limit: self.cache_limit,
@@ -4920,42 +4987,229 @@ impl crate::coordinator::ShardLoader for MossLoader {
                 resident_peak: 0,
             });
         }
-        let dev = open_moss_resident_device(
-            &self.moss,
-            &self.spec,
-            self.wired_limit,
-            self.cache_limit,
-        )?;
-        Ok(crate::coordinator::LoadStep::ReadyImage {
-            resident_wired: dev.measured_wired,
-            resident_peak: dev.measured_peak,
-            device: Box::new(dev),
-        })
+
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let demand_cache = self.cache_limit.or(Some(4 << 30));
+        if self.future.is_none() {
+            let slot = arbiter
+                .acquire_slot(vesperforge::governor::WiredDemand {
+                    resident_wired_bytes: self.spec.full_wired_bytes,
+                    target_wired_bytes: self.wired_limit,
+                    cache_limit_bytes: demand_cache,
+                })
+                .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
+            self.slot = ImageLoadSlot::new(slot);
+            let transformer = self.moss.config.transformer.clone();
+            let vae = Some(self.moss.config.vae.clone());
+            let options = moss_load_options(self.moss.precision);
+            let progress = self.progress_pct.clone();
+            self.future = Some(Box::pin(async move {
+                MossModel::open_steps(transformer, vae, options, Some(progress))
+                    .await
+                    .map_err(|e| {
+                        eprintln!("MOSS model initialization failed: {e}");
+                        unavailable()
+                    })
+            }));
+        }
+
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let step_before = sample_mlx_active_bytes();
+        let (step, waiting_io) = vesperforge::text::poll_load_io(|| {
+            self.future.as_mut().expect("active MOSS load future").as_mut().poll(&mut context)
+        });
+        let step_after = sample_mlx_active_bytes();
+        self.accum_wired = self
+            .accum_wired
+            .saturating_add(step_after.saturating_sub(step_before));
+
+        match step {
+            std::task::Poll::Pending => {
+                let pct = self.progress_pct.load(Ordering::Relaxed).min(99);
+                Ok(if waiting_io { LoadStep::WaitingIo(pct) } else { LoadStep::Progress(pct) })
+            }
+            std::task::Poll::Ready(Err(err)) => {
+                self.future = None;
+                self.slot.retire();
+                Err(err)
+            }
+            std::task::Poll::Ready(Ok(loaded)) => {
+                self.future = None;
+                let measured_wired = clamp_measured_wired(self.accum_wired, &self.spec);
+                let measured_peak = measured_wired;
+                let slot_id = self.slot.id().expect("active MOSS wired slot");
+                if arbiter
+                    .update_slot(
+                        slot_id,
+                        vesperforge::governor::WiredDemand {
+                            resident_wired_bytes: measured_wired,
+                            target_wired_bytes: self.wired_limit,
+                            cache_limit_bytes: demand_cache,
+                        },
+                    )
+                    .is_err()
+                {
+                    drop(loaded);
+                    self.slot.retire();
+                    return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
+                }
+                let dev = MossResidentDevice {
+                    model: Some(Rc::new(RefCell::new(loaded))),
+                    cond_cache: MossCondCache::default(),
+                    cond_disabled: false,
+                    precision_tag: precision_tag(self.moss.precision),
+                    slot: self.slot.take(),
+                    wired_limit: self.wired_limit,
+                    demand_cache,
+                    base_cache_max_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
+                    l1_budget_cap_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
+                    measured_wired,
+                    measured_peak,
+                };
+                Ok(LoadStep::ReadyImage {
+                    resident_wired: dev.measured_wired,
+                    resident_peak: dev.measured_peak,
+                    device: Box::new(dev),
+                })
+            }
+        }
+    }
+
+    fn abort(&mut self) {
+        self.future = None;
+        self.slot.retire();
     }
 }
 
 struct UpscaleLoader {
+    // Dropped before slot so any load_io cancel guard releases before retiring the slot.
+    future: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<upscale::PreparedWeights>>>>,
+    >,
+    slot: ImageLoadSlot,
     weights: PathBuf,
     kind: Option<crate::protocol::UpscaleModelKind>,
     spec: ModelSpec,
     wired_limit: Option<u64>,
     cache_limit: Option<u64>,
+    accum_wired: u64,
+}
+
+impl UpscaleLoader {
+    fn new(
+        weights: PathBuf,
+        kind: Option<crate::protocol::UpscaleModelKind>,
+        spec: ModelSpec,
+        wired_limit: Option<u64>,
+        cache_limit: Option<u64>,
+    ) -> Self {
+        Self {
+            future: None,
+            slot: ImageLoadSlot::empty(),
+            weights,
+            kind,
+            spec,
+            wired_limit,
+            cache_limit,
+            accum_wired: 0,
+        }
+    }
 }
 
 impl crate::coordinator::ShardLoader for UpscaleLoader {
     fn advance(&mut self) -> Result<crate::coordinator::LoadStep> {
-        let dev = open_upscale_resident_device(
-            &self.weights,
-            self.kind,
-            &self.spec,
-            self.wired_limit,
-            self.cache_limit,
-        )?;
-        Ok(crate::coordinator::LoadStep::ReadyImage {
-            resident_wired: dev.measured_wired,
-            resident_peak: dev.measured_peak,
-            device: Box::new(dev),
-        })
+        use crate::coordinator::LoadStep;
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        if self.future.is_none() {
+            let slot = arbiter
+                .acquire_slot(vesperforge::governor::WiredDemand {
+                    resident_wired_bytes: self.spec.full_wired_bytes,
+                    target_wired_bytes: self.wired_limit,
+                    cache_limit_bytes: self.cache_limit,
+                })
+                .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
+            self.slot = ImageLoadSlot::new(slot);
+            let weights = self.weights.clone();
+            let kind = self.kind;
+            self.future = Some(Box::pin(async move {
+                upscale::prepare_path_io(weights, kind, true)
+                    .await
+                    .map_err(|e| Fault::new("device_unavailable", format!("Upscaler load failed: {e}")))
+            }));
+        }
+
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let (step, waiting_io) = vesperforge::text::poll_load_io(|| {
+            self.future.as_mut().expect("active upscale load future").as_mut().poll(&mut context)
+        });
+
+        match step {
+            std::task::Poll::Pending => {
+                Ok(if waiting_io { LoadStep::WaitingIo(0) } else { LoadStep::Progress(0) })
+            }
+            std::task::Poll::Ready(Err(err)) => {
+                self.future = None;
+                self.slot.retire();
+                Err(err)
+            }
+            std::task::Poll::Ready(Ok(prepared)) => {
+                self.future = None;
+                let precision = if self.spec.precision == PrecisionMode::Exact {
+                    upscale::Precision::Fp32
+                } else {
+                    upscale::Precision::Fp16
+                };
+                let step_before = sample_mlx_active_bytes();
+                let upscaler = match upscale::Upscaler::from_prepared(&prepared, precision) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        self.slot.retire();
+                        return Err(Fault::new(
+                            "device_unavailable",
+                            format!("Upscaler load failed: {e}"),
+                        ));
+                    }
+                };
+                let step_after = sample_mlx_active_bytes();
+                self.accum_wired = self
+                    .accum_wired
+                    .saturating_add(step_after.saturating_sub(step_before));
+                let measured_wired = clamp_measured_wired(self.accum_wired, &self.spec);
+                let measured_peak = measured_wired;
+                let slot_id = self.slot.id().expect("active upscale wired slot");
+                if arbiter
+                    .update_slot(
+                        slot_id,
+                        vesperforge::governor::WiredDemand {
+                            resident_wired_bytes: measured_wired,
+                            target_wired_bytes: self.wired_limit,
+                            cache_limit_bytes: self.cache_limit,
+                        },
+                    )
+                    .is_err()
+                {
+                    drop(upscaler);
+                    self.slot.retire();
+                    return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
+                }
+                let dev = UpscaleResidentDevice {
+                    upscaler: Some(Arc::new(upscaler)),
+                    slot: self.slot.take(),
+                    measured_wired,
+                    measured_peak,
+                };
+                Ok(LoadStep::ReadyImage {
+                    resident_wired: dev.measured_wired,
+                    resident_peak: dev.measured_peak,
+                    device: Box::new(dev),
+                })
+            }
+        }
+    }
+
+    fn abort(&mut self) {
+        self.future = None;
+        self.slot.retire();
     }
 }
 
@@ -12201,5 +12455,291 @@ mod multimodal_tests {
         assert_eq!(with_lora.wired, base_memory.wired + 100 * MIB);
         assert_eq!(after_plain.wired, base_memory.wired);
         assert_eq!(after_plain.peak, base_memory.peak);
+    }
+
+    fn write_synthetic_moss_dit_for_loader(path: &Path, num_layers: usize) {
+        let hidden = 256usize;
+        let ffn = 512usize;
+        let head_dim = 64usize;
+        let text_in = 64usize;
+        let latent_ch = 16usize;
+        let mut seed = 4242u64;
+        let mut next_bf16 = |len: usize, scale: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len * 2);
+            for _ in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+                let v = (u * 2.0 - 1.0) * scale;
+                let bits = v.to_bits();
+                let lsb = (bits >> 16) & 1;
+                let bf16 = (bits.wrapping_add(0x7fff + lsb) >> 16) as u16;
+                out.extend_from_slice(&bf16.to_le_bytes());
+            }
+            out
+        };
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push = |name: String, shape: Vec<usize>, scale: f32| {
+            let len: usize = shape.iter().product();
+            tensors.push((name, shape, next_bf16(len, scale)));
+        };
+        for l in 0..num_layers {
+            push(format!("layers.{l}.proj.qkv.weight"), vec![3 * hidden, hidden], 0.03);
+            push(format!("layers.{l}.proj.o.weight"), vec![hidden, hidden], 0.03);
+            push(format!("layers.{l}.proj.ffn_up_gate.weight"), vec![2 * ffn, hidden], 0.03);
+            push(format!("layers.{l}.proj.ffn_down.weight"), vec![hidden, ffn], 0.03);
+            push(format!("layers.{l}.norm1.weight"), vec![hidden], 1.0);
+            push(format!("layers.{l}.norm2.weight"), vec![hidden], 1.0);
+            push(format!("layers.{l}.q_norm.weight"), vec![head_dim], 1.0);
+            push(format!("layers.{l}.k_norm.weight"), vec![head_dim], 1.0);
+        }
+        push("text_embedder.proj.weight".into(), vec![hidden, text_in], 0.03);
+        push("text_embedder.proj.bias".into(), vec![hidden], 0.01);
+        push("time_embedding.0.weight".into(), vec![hidden, 256], 0.03);
+        push("time_embedding.0.bias".into(), vec![hidden], 0.01);
+        push("time_embedding.2.weight".into(), vec![hidden, hidden], 0.03);
+        push("time_embedding.2.bias".into(), vec![hidden], 0.01);
+        push("shared_block_modulation.weight".into(), vec![6 * hidden, hidden], 0.02);
+        push("shared_block_modulation.bias".into(), vec![6 * hidden], 0.01);
+        push("video_embedder.weight".into(), vec![hidden, latent_ch], 0.03);
+        push("video_embedder.bias".into(), vec![hidden], 0.01);
+        push("video_head_modulation.weight".into(), vec![2 * hidden, hidden], 0.02);
+        push("video_head_modulation.bias".into(), vec![2 * hidden], 0.01);
+        push("final_norm_video.weight".into(), vec![hidden], 1.0);
+        push("final_linear_video.weight".into(), vec![latent_ch, hidden], 0.03);
+
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut body = Vec::new();
+        for (name, shape, bytes) in tensors {
+            let end = offset + bytes.len();
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            body.extend_from_slice(&bytes);
+            offset = end;
+        }
+        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        while header_bytes.len() % 8 != 0 {
+            header_bytes.push(b' ');
+        }
+        let mut file = std::fs::File::create(path).unwrap();
+        use std::io::Write;
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header_bytes).unwrap();
+        file.write_all(&body).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn write_synthetic_upscale_weights(path: &Path) {
+        let arch = upscale::Arch::Compact { convs: 2, features: 8, scale: 4 };
+        let ckpt = upscale::synthetic_checkpoint(arch, 7, upscale::pth::DType::F16);
+        let bytes = upscale::pth::write_safetensors(&ckpt, &std::collections::BTreeMap::new());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn test_image_spec(
+        id: &str,
+        kind: ModelKind,
+        path: PathBuf,
+        wired: u64,
+        peak: u64,
+        residency_mode: ResidencyMode,
+    ) -> ModelSpec {
+        ModelSpec {
+            id: id.into(),
+            kind,
+            family: "test".into(),
+            path,
+            max_position_embeddings: 0,
+            weights_digest: format!("digest-{id}"),
+            disk_fingerprint: None,
+            precision: PrecisionMode::Auto,
+            convert_target: "auto".into(),
+            quant_cache_dir: None,
+            residency_mode,
+            preload: false,
+            pinned: false,
+            idle_ttl_ms: 0,
+            switch_aging_ms: 15_000,
+            queue_wait_timeout_ms: 60_000,
+            load_timeout_ms: 300_000,
+            min_residency_override_ms: None,
+            estimate_available: true,
+            full_wired_bytes: wired,
+            full_peak_bytes: peak,
+            min_wired_bytes: wired,
+            min_peak_bytes: peak,
+            load_peak_wired_bytes: peak,
+            load_peak_bytes: peak,
+            l1_reclaimable_bytes: 0,
+            lane_base_bytes: 0,
+            lane_bytes_per_token: 0,
+            lane_reserve_tokens: 0,
+            default_for: Vec::new(),
+            image_profile: None,
+        }
+    }
+
+    #[test]
+    fn upscale_loader_runs_pth_parse_off_device_thread() {
+        use crate::coordinator::{LoadStep, ShardLoader};
+        const MIB: u64 = 1 << 20;
+
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("upscale.safetensors");
+        write_synthetic_upscale_weights(&weights);
+
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let baseline_slots = arbiter.active_slot_count();
+
+        let spec = test_image_spec(
+            "upscale-test",
+            ModelKind::Upscale,
+            weights.clone(),
+            16 * MIB,
+            64 * MIB,
+            ResidencyMode::Auto,
+        );
+        let mut loader = UpscaleLoader::new(weights, None, spec.clone(), None, None);
+
+        let first = loader.advance().unwrap();
+        assert!(
+            matches!(first, LoadStep::WaitingIo(_)),
+            "first UpscaleLoader::advance must return WaitingIo"
+        );
+        assert_eq!(arbiter.active_slot_count(), baseline_slots + 1);
+
+        let (mut device, wired, peak) = loop {
+            match loader.advance().unwrap() {
+                LoadStep::WaitingIo(_) => std::thread::yield_now(),
+                LoadStep::Progress(_) => {}
+                LoadStep::ReadyImage { device, resident_wired, resident_peak } => {
+                    break (device, resident_wired, resident_peak);
+                }
+                LoadStep::Ready { .. } => panic!("upscale loader must yield ReadyImage"),
+            }
+        };
+        assert!(wired >= spec.full_wired_bytes);
+        assert!(wired <= spec.full_peak_bytes);
+        assert_eq!(peak, wired);
+        device.unload().unwrap();
+        drop(device);
+        drop(loader);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+    }
+
+    #[test]
+    fn moss_and_upscale_loader_abort_mid_flight_retires_wired_slot_and_clears_cache() {
+        use crate::coordinator::{LoadStep, ShardLoader};
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dit_path = dir.path().join("dit.safetensors");
+        let vae_path = dir.path().join("vae.safetensors");
+        let te_path = dir.path().join("te.safetensors");
+        let tok_path = dir.path().join("tokenizer.json");
+        let upscale_path = dir.path().join("upscale.safetensors");
+        write_synthetic_moss_dit_for_loader(&dit_path, 4);
+        std::fs::write(&vae_path, b"").unwrap();
+        std::fs::write(&te_path, b"").unwrap();
+        std::fs::write(&tok_path, b"").unwrap();
+        write_synthetic_upscale_weights(&upscale_path);
+
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let baseline_cache = 2u64 << 30;
+        let _baseline = arbiter
+            .lease(vesperforge::governor::WiredDemand {
+                cache_limit_bytes: Some(baseline_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        let baseline_slots = arbiter.active_slot_count();
+        let expected_cache = arbiter.current_limits().1;
+
+        let budget = DualGateBudget::for_host_memory(64 * GIB);
+        let moss_spec = test_image_spec(
+            "moss-abort",
+            ModelKind::Image,
+            dit_path.clone(),
+            64 * MIB,
+            256 * MIB,
+            ResidencyMode::ResidentDit,
+        );
+        let tokenizer = Arc::new(Tokenizer::new(
+            tokenizers::models::wordlevel::WordLevel::default(),
+        ));
+        let moss = Arc::new(ConfiguredMoss {
+            config: ImageModelConfig {
+                id: "moss-abort".into(),
+                transformer: dit_path.clone(),
+                text_encoder: te_path.clone(),
+                vae: vae_path.clone(),
+                tokenizer: tok_path,
+                lora_dir: None,
+                lane_wired_bytes: 64 * MIB,
+                lane_peak_bytes: 256 * MIB,
+            },
+            disk_fingerprint: None,
+            tokenizer,
+            precision: PrecisionMode::Exact,
+            residency: ResidencyMode::ResidentDit,
+            lane_memory: Memory { wired: 64 * MIB, peak: 256 * MIB },
+            exact_lane_memory: Memory { wired: 64 * MIB, peak: 256 * MIB },
+        });
+
+        // Abort MossLoader during WaitingIo.
+        let mut moss_wait_loader =
+            MossLoader::new(moss.clone(), moss_spec.clone(), budget, None, None);
+        let first = moss_wait_loader.advance().unwrap();
+        assert!(matches!(first, LoadStep::WaitingIo(_)));
+        assert_eq!(arbiter.active_slot_count(), baseline_slots + 1);
+        moss_wait_loader.abort();
+        drop(moss_wait_loader);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert_eq!(arbiter.current_limits().1, expected_cache);
+
+        // Abort MossLoader during Progress after MLX steps have started.
+        let mut moss_prog_loader =
+            MossLoader::new(moss, moss_spec, budget, None, None);
+        loop {
+            match moss_prog_loader.advance().unwrap() {
+                LoadStep::WaitingIo(_) => std::thread::yield_now(),
+                LoadStep::Progress(_) => break,
+                LoadStep::ReadyImage { .. } | LoadStep::Ready { .. } => {
+                    panic!("expected Progress step before ReadyImage");
+                }
+            }
+        }
+        assert_eq!(arbiter.active_slot_count(), baseline_slots + 1);
+        moss_prog_loader.abort();
+        drop(moss_prog_loader);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert_eq!(arbiter.current_limits().1, expected_cache);
+
+        // Abort UpscaleLoader during WaitingIo.
+        let upscale_spec = test_image_spec(
+            "upscale-abort",
+            ModelKind::Upscale,
+            upscale_path.clone(),
+            16 * MIB,
+            64 * MIB,
+            ResidencyMode::Auto,
+        );
+        let mut up_loader = UpscaleLoader::new(upscale_path, None, upscale_spec, None, None);
+        let first_up = up_loader.advance().unwrap();
+        assert!(matches!(first_up, LoadStep::WaitingIo(_)));
+        assert_eq!(arbiter.active_slot_count(), baseline_slots + 1);
+        up_loader.abort();
+        drop(up_loader);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert_eq!(arbiter.current_limits().1, expected_cache);
     }
 }

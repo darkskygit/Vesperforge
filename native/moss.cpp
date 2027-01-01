@@ -701,6 +701,39 @@ extern "C" int vf_moss_model_finalize(
     return 1;
 }
 
+extern "C" int vf_moss_model_finalize_step(
+    void* model,
+    size_t max_layers,
+    bool* out_done,
+    bool* out_precast_f32,
+    bool* out_supports_bf16,
+    bool* out_paired,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        if (!model) {
+            throw std::invalid_argument("null MOSS model handle");
+        }
+        auto* h = static_cast<NativeMossModelHandle*>(model);
+        const bool done = h->model.finalize_dit_weights_step(max_layers, h->timing);
+        if (done) {
+            mx::clear_cache();
+            if (out_precast_f32) *out_precast_f32 = h->model.resident_block_fp32();
+            if (out_supports_bf16) *out_supports_bf16 = h->model.supports_bf16();
+            if (out_paired) *out_paired = h->paired;
+        }
+        if (out_done) *out_done = done;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error stepping MOSS model finalize");
+    }
+    return 1;
+}
+
 extern "C" void vf_moss_model_destroy(void* model) noexcept {
     delete static_cast<vf::moss::NativeMossModelHandle*>(model);
 }
