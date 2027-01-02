@@ -961,6 +961,10 @@ impl TextMeasurer for FixedWidthMeasurer {
     }
 }
 
+fn thought_viewport_height(total_h: f32, max_h: f32, line_h: f32) -> f32 {
+    if total_h > max_h + line_h { max_h } else { total_h }
+}
+
 /// Inner scroll state of an expanded reasoning viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ThoughtScroll {
@@ -2325,7 +2329,7 @@ fn render_session_message_row(
             let cache = fold.thought_wraps.entry(node_id).or_default();
             cache.update(&body_text, text_w, crate::prose::Surface::Thought, measurer);
             let total_h = cache.height;
-            let view_h = total_h.min(max_h);
+            let view_h = thought_viewport_height(total_h, max_h, ui_tm.line_height);
             let max_scroll = (total_h - view_h).max(0.0);
             let scroll = fold.thought_scrolls.entry(node_id).or_insert_with(|| ThoughtScroll::at_top(max_scroll));
             scroll.max_scroll = max_scroll;
@@ -2806,7 +2810,7 @@ impl StreamFold {
         let before = scroll.offset_px;
         scroll.offset_px = (scroll.offset_px + dy).clamp(0.0, scroll.max_scroll);
         let dist = (scroll.max_scroll - scroll.offset_px).max(0.0);
-        if dy < 0.0 && dist >= line_h {
+        if dy < 0.0 && (dist >= line_h || (scroll.offset_px <= 0.5 && scroll.offset_px < before - 0.5)) {
             scroll.stick_bottom = false;
         } else if dy > 0.0 && dist < line_h {
             scroll.stick_bottom = true;
@@ -3339,7 +3343,7 @@ fn render_step(
                     let cache = fold.thought_wraps.entry(*node_id).or_default();
                     cache.update(text, text_w, crate::prose::Surface::Thought, measurer);
                     let total_h = cache.height;
-                    let view_h = total_h.min(max_h);
+                    let view_h = thought_viewport_height(total_h, max_h, tm.line_height);
                     let max_scroll = (total_h - view_h).max(0.0);
                     let scroll = fold.thought_scrolls.entry(*node_id).or_insert_with(|| ThoughtScroll::at_bottom(max_scroll));
                     scroll.max_scroll = max_scroll;
