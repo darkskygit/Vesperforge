@@ -3710,6 +3710,12 @@ impl Device for OwnedDevice {
             device.mtp_verify_sampled(slot, token, draft, max_rows, readout, constraint)
         })
     }
+    fn mtp_verify_sampled_batch(
+        &mut self,
+        lanes: &[(usize, u32, u32, usize, Readout)],
+    ) -> Vec<std::result::Result<MtpStep, TextError>> {
+        self.with_dependent_mut(|_, device| device.mtp_verify_sampled_batch(lanes))
+    }
     fn dflash2_propose(
         &mut self,
         slot: usize,
@@ -4039,6 +4045,12 @@ impl<D: Device> Device for ArbiterDevice<D> {
     ) -> std::result::Result<MtpStep, TextError> {
         self.inner_mut()
             .mtp_verify_sampled(slot, token, draft, max_rows, readout, constraint)
+    }
+    fn mtp_verify_sampled_batch(
+        &mut self,
+        lanes: &[(usize, u32, u32, usize, Readout)],
+    ) -> Vec<std::result::Result<MtpStep, TextError>> {
+        self.inner_mut().mtp_verify_sampled_batch(lanes)
     }
     fn dflash2_propose(
         &mut self,
@@ -12829,6 +12841,8 @@ mod multimodal_tests {
         struct SampledMtpSpy {
             draft_calls: usize,
             verify_calls: usize,
+            batch_verify_calls: usize,
+            batch_verify_widths: Vec<usize>,
         }
 
         impl Device for SampledMtpSpy {
@@ -12922,6 +12936,29 @@ mod multimodal_tests {
                 tokens[1] = 99;
                 Ok(MtpStep { tokens, count: 2, draft: 100 })
             }
+            fn mtp_verify_sampled_batch(
+                &mut self,
+                lanes: &[(usize, u32, u32, usize, Readout)],
+            ) -> Vec<std::result::Result<MtpStep, TextError>> {
+                self.batch_verify_calls += 1;
+                self.batch_verify_widths.push(lanes.len());
+                lanes
+                    .iter()
+                    .map(|&(_, _, draft, max_rows, ref readout)| {
+                        assert_eq!(max_rows, 4);
+                        assert!((readout.spec.temperature - 0.7).abs() < 1e-6);
+                        assert!(readout.mask.is_none());
+                        let mut tokens = [0u32; MTP_VERIFY_ROWS];
+                        tokens[0] = draft;
+                        tokens[1] = draft + 1;
+                        Ok(MtpStep {
+                            tokens,
+                            count: 2,
+                            draft: draft + 2,
+                        })
+                    })
+                    .collect()
+            }
             fn dflash2_verify_constrained(
                 &mut self,
                 _: usize,
@@ -12950,6 +12987,8 @@ mod multimodal_tests {
             inner: Some(SampledMtpSpy {
                 draft_calls: 0,
                 verify_calls: 0,
+                batch_verify_calls: 0,
+                batch_verify_widths: Vec::new(),
             }),
             slot: None,
             loaded: Arc::new(RwLock::new((1, None))),
@@ -12978,6 +13017,24 @@ mod multimodal_tests {
         assert_eq!(step.proposal(), Some(100));
         assert_eq!(arbiter.inner().draft_calls, 1);
         assert_eq!(arbiter.inner().verify_calls, 1);
+        assert_eq!(arbiter.inner().batch_verify_calls, 0);
+
+        let batch_lanes = vec![
+            (1, 10, 20, 4, readout.clone()),
+            (2, 11, 21, 4, readout.clone()),
+            (3, 12, 22, 4, readout.clone()),
+        ];
+        let batch_steps = arbiter.mtp_verify_sampled_batch(&batch_lanes);
+        assert_eq!(batch_steps.len(), 3);
+        for (idx, outcome) in batch_steps.into_iter().enumerate() {
+            let step = outcome.unwrap();
+            let draft = 20 + idx as u32;
+            assert_eq!(step.committed(), &[draft, draft + 1]);
+            assert_eq!(step.proposal(), Some(draft + 2));
+        }
+        assert_eq!(arbiter.inner().verify_calls, 1);
+        assert_eq!(arbiter.inner().batch_verify_calls, 1);
+        assert_eq!(arbiter.inner().batch_verify_widths, vec![3]);
 
         let budget = budget_of(4096);
         let sampled_spec = SamplingSpec {

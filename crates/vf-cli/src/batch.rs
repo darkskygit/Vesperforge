@@ -2213,6 +2213,7 @@ fn sampled_mtp_eligible(
     model_supports_sampled_mtp
         && !external_draft
         && text_engine::lane_mtp(kind, mtp_loaded, plan, !observe_margins)
+        && plan.for_sampled_decode().for_decode().is_exact()
         && mode.allows_certified_defaults()
         && spec.temperature.is_finite()
         && spec.temperature > 0.0
@@ -2222,15 +2223,89 @@ fn sampled_mtp_eligible(
         && mtp_ready
 }
 
-fn select_solo_sampled_mtp_slot(
-    sampled: &[usize],
-    ready: &[usize],
-    is_eligible: impl FnOnce(usize) -> bool,
-) -> Option<usize> {
-    if sampled.len() == 1 && ready.is_empty() && is_eligible(sampled[0]) {
-        Some(sampled[0])
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SampledMtpPlan {
+    solo: Option<usize>,
+    batched: Vec<usize>,
+    fallback: Vec<usize>,
+}
+
+fn partition_sampled_mtp_slots(
+    sampled: Vec<usize>,
+    mut is_eligible: impl FnMut(usize) -> bool,
+    mut is_constrained: impl FnMut(usize) -> bool,
+) -> SampledMtpPlan {
+    let mut eligible = Vec::new();
+    let mut fallback = Vec::new();
+    for slot in sampled {
+        if is_eligible(slot) {
+            eligible.push(slot);
+        } else {
+            fallback.push(slot);
+        }
+    }
+    if eligible.len() == 1 && fallback.is_empty() {
+        return SampledMtpPlan {
+            solo: eligible.pop(),
+            batched: Vec::new(),
+            fallback,
+        };
+    }
+    if eligible.len() >= 2 {
+        let mut unconstrained = Vec::with_capacity(eligible.len());
+        for slot in eligible {
+            if is_constrained(slot) {
+                fallback.push(slot);
+            } else {
+                unconstrained.push(slot);
+            }
+        }
+        if unconstrained.len() >= 2 {
+            fallback.sort_unstable();
+            return SampledMtpPlan {
+                solo: None,
+                batched: unconstrained,
+                fallback,
+            };
+        }
+        if unconstrained.len() == 1 && fallback.is_empty() {
+            return SampledMtpPlan {
+                solo: unconstrained.pop(),
+                batched: Vec::new(),
+                fallback,
+            };
+        }
+        fallback.extend(unconstrained);
     } else {
-        None
+        fallback.extend(eligible);
+    }
+    fallback.sort_unstable();
+    SampledMtpPlan {
+        solo: None,
+        batched: Vec::new(),
+        fallback,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SampledMtpOutcome {
+    Commit(MtpStep),
+    Fallback,
+    Fail,
+}
+
+fn classify_sampled_mtp_outcome(
+    outcome: Result<MtpStep, bool>,
+    decode_ready: bool,
+    interrupted: bool,
+) -> SampledMtpOutcome {
+    match outcome {
+        Ok(step) if step.count > 0 => SampledMtpOutcome::Commit(step),
+        Ok(_) => SampledMtpOutcome::Fallback,
+        Err(err_interrupted) if !err_interrupted && decode_ready && !interrupted => {
+            SampledMtpOutcome::Fallback
+        }
+        Err(_) => SampledMtpOutcome::Fail,
     }
 }
 
@@ -2289,26 +2364,37 @@ fn decode_tick<'model>(
     let Some((plan, sampled, mut ready)) = selected else {
         return Ok(false);
     };
-    let solo_sampled_mtp = select_solo_sampled_mtp_slot(&sampled, &ready, |slot| {
-        let lane = slots[slot].as_ref().expect("ready slot");
-        sampled_mtp_eligible(
-            model.kind(),
-            model.mtp_loaded(),
-            model.supports_sampled_mtp(),
-            plan,
-            run.observe_margins,
-            lane.mode,
-            &lane.core.spec,
-            lane.external_draft_enabled || lane.session.dflash2_active(),
-            lane.generation.limit.saturating_sub(lane.generation.ids.len()),
-            lane.session.can_verify_mtp_pair(),
-            lane.session.mtp_ready(),
-        )
-    });
-    if let Some(slot) = solo_sampled_mtp {
+    let sampled_mtp = partition_sampled_mtp_slots(
+        sampled,
+        |slot| {
+            let lane = slots[slot].as_ref().expect("ready slot");
+            sampled_mtp_eligible(
+                model.kind(),
+                model.mtp_loaded(),
+                model.supports_sampled_mtp(),
+                plan,
+                run.observe_margins,
+                lane.mode,
+                &lane.core.spec,
+                lane.external_draft_enabled || lane.session.dflash2_active(),
+                lane.generation.limit.saturating_sub(lane.generation.ids.len()),
+                lane.session.can_verify_mtp_pair(),
+                lane.session.mtp_ready(),
+            )
+        },
+        |slot| slots[slot].as_ref().expect("ready slot").core.constraint.is_some(),
+    );
+    if let Some(slot) = sampled_mtp.solo {
         decode_mtp_sampled(slots, slot, run)?;
-        return Ok(true);
     }
+    for chunk in sampled_mtp.batched.chunks(scheduler::MAX_PREFILL_LANES) {
+        if chunk.len() >= 2 {
+            decode_mtp_sampled_batch(model, slots, chunk, run)?;
+        } else {
+            decode_mtp_sampled(slots, chunk[0], run)?;
+        }
+    }
+    let sampled = sampled_mtp.fallback;
     for &slot in &sampled {
         if let Some(lane) = slots[slot].as_mut() {
             lane.mtp_draft = None;
@@ -2967,6 +3053,139 @@ fn decode_mtp_sampled<'model>(
                 run.fail_sampled_decode(slots, slot, err, lossy_step, finished - run.started)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn decode_mtp_sampled_batch<'model>(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'model>>],
+    verify: &[usize],
+    run: &mut Run<'_, 'model, impl Observer>,
+) -> CliResult<()> {
+    let start = Instant::now();
+    let mut ready = Vec::with_capacity(verify.len());
+    let mut fallback = Vec::new();
+    for &slot in verify {
+        let lane = slots[slot].as_mut().expect("ready slot");
+        let token = *lane.generation.ids.last().expect("decode input token");
+        let draft = match lane.mtp_draft.take() {
+            Some(draft) => Ok(draft),
+            None => lane.session.mtp_draft_sampled(token, &lane.core.spec, None),
+        };
+        match draft {
+            Ok(draft) => ready.push((slot, token, draft)),
+            Err(err) => {
+                lane.mtp_draft = None;
+                let lossy_step = !lane
+                    .session
+                    .decode_plan_for_width(1)
+                    .for_sampled_decode()
+                    .for_decode()
+                    .is_exact();
+                if !err.is_interrupted()
+                    && lane.session.is_decode_ready()
+                    && !vesperforge::signal::interrupted()
+                {
+                    fallback.push(slot);
+                } else {
+                    let ready_at = Instant::now() - run.started;
+                    run.fail_sampled_decode(slots, slot, err, lossy_step, ready_at)?;
+                }
+            }
+        }
+    }
+    if ready.len() == 1 {
+        let (slot, _, draft) = ready[0];
+        if let Some(lane) = slots[slot].as_mut() {
+            lane.mtp_draft = Some(draft);
+        }
+        decode_mtp_sampled(slots, slot, run)?;
+        for slot in fallback {
+            decode_sampled(slots, slot, run)?;
+        }
+        return Ok(());
+    }
+    if ready.is_empty() {
+        for slot in fallback {
+            decode_sampled(slots, slot, run)?;
+        }
+        return Ok(());
+    }
+    ready.sort_unstable_by_key(|&(slot, _, _)| slot);
+    let mut inputs = Vec::with_capacity(ready.len());
+    for (slot, lane) in slots.iter_mut().enumerate() {
+        let Some(&(_, token, draft)) = ready.iter().find(|(s, _, _)| *s == slot) else {
+            continue;
+        };
+        let lane = lane.as_mut().expect("ready slot");
+        let remaining = lane.generation.limit - lane.generation.ids.len();
+        inputs.push((&mut lane.session, token, draft, remaining, &lane.core.spec));
+    }
+    let width = inputs.len();
+    let lossy_step = !inputs[0]
+        .0
+        .decode_plan_for_width(width)
+        .for_sampled_decode()
+        .for_decode()
+        .is_exact();
+    let result = model.mtp_verify_sampled_batch(&mut inputs);
+    drop(inputs);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    let ready_at = finished - run.started;
+    // Inputs follow slot order, matching the sorted ready list.
+    match result {
+        Ok(steps) => {
+            let timed = ready
+                .iter()
+                .any(|&(slot, _, _)| !slots[slot].as_ref().expect("ready slot").warmup);
+            let mut recorded_batch = false;
+            for ((slot, _, _), step) in ready.into_iter().zip(steps) {
+                match classify_sampled_mtp_outcome(Ok(step), true, false) {
+                    SampledMtpOutcome::Commit(step) => {
+                        if !recorded_batch {
+                            run.stats.record_decode(width, elapsed, timed);
+                            recorded_batch = true;
+                        }
+                        slots[slot]
+                            .as_mut()
+                            .expect("ready slot")
+                            .record_decode(width, elapsed);
+                        run.accept_mtp(slots, slot, step, lossy_step, ready_at, None)?;
+                    }
+                    SampledMtpOutcome::Fallback | SampledMtpOutcome::Fail => {
+                        if let Some(lane) = slots[slot].as_mut() {
+                            lane.mtp_draft = None;
+                        }
+                        fallback.push(slot);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            let interrupted = vesperforge::signal::interrupted();
+            for (slot, _, _) in ready {
+                let decode_ready = {
+                    let lane = slots[slot].as_mut().expect("ready slot");
+                    lane.mtp_draft = None;
+                    lane.session.is_decode_ready()
+                };
+                match classify_sampled_mtp_outcome(
+                    Err(err.is_interrupted()),
+                    decode_ready,
+                    interrupted,
+                ) {
+                    SampledMtpOutcome::Fallback => fallback.push(slot),
+                    SampledMtpOutcome::Commit(_) | SampledMtpOutcome::Fail => {
+                        run.fail_sampled_decode(slots, slot, err.clone(), lossy_step, ready_at)?;
+                    }
+                }
+            }
+        }
+    }
+    for slot in fallback {
+        decode_sampled(slots, slot, run)?;
     }
     Ok(())
 }
@@ -6691,10 +6910,178 @@ fn sampled_mtp_eligibility_and_width_gating() {
         ));
     }
 
-    assert_eq!(select_solo_sampled_mtp_slot(&[0], &[], |_| true), Some(0));
-    assert_eq!(select_solo_sampled_mtp_slot(&[0], &[], |_| false), None);
-    assert_eq!(select_solo_sampled_mtp_slot(&[0, 1], &[], |_| true), None);
-    assert_eq!(select_solo_sampled_mtp_slot(&[0], &[1], |_| true), None);
+    assert_eq!(
+        partition_sampled_mtp_slots(vec![0], |_| true, |_| false),
+        SampledMtpPlan {
+            solo: Some(0),
+            batched: Vec::new(),
+            fallback: Vec::new(),
+        }
+    );
+    assert_eq!(
+        partition_sampled_mtp_slots(vec![0], |_| true, |_| true),
+        SampledMtpPlan {
+            solo: Some(0),
+            batched: Vec::new(),
+            fallback: Vec::new(),
+        }
+    );
+    assert_eq!(
+        partition_sampled_mtp_slots(vec![0], |_| false, |_| false),
+        SampledMtpPlan {
+            solo: None,
+            batched: Vec::new(),
+            fallback: vec![0],
+        }
+    );
+    for width in 2..=4 {
+        let slots: Vec<usize> = (0..width).collect();
+        assert_eq!(
+            partition_sampled_mtp_slots(slots.clone(), |_| true, |_| false),
+            SampledMtpPlan {
+                solo: None,
+                batched: slots,
+                fallback: Vec::new(),
+            }
+        );
+    }
+
+    let five_slots = partition_sampled_mtp_slots(vec![0, 1, 2, 3, 4], |_| true, |_| false);
+    assert_eq!(five_slots.solo, None);
+    assert!(five_slots.fallback.is_empty());
+    let chunk_widths: Vec<usize> = five_slots
+        .batched
+        .chunks(scheduler::MAX_PREFILL_LANES)
+        .map(<[usize]>::len)
+        .collect();
+    assert_eq!(chunk_widths, vec![4, 1]);
+
+    // Isolate constrained, lossy, exact, and greedy lanes from unconstrained sampled MTP batching.
+    let mixed = partition_sampled_mtp_slots(
+        vec![0, 1, 2, 3, 4, 5],
+        |slot| match slot {
+            0 | 1 | 2 => sampled_mtp_eligible(
+                precision::ModelKind::Qwen27,
+                true,
+                true,
+                Plan::EXACT,
+                false,
+                PrecisionMode::Auto,
+                &sampled,
+                false,
+                8,
+                true,
+                true,
+            ),
+            3 => sampled_mtp_eligible(
+                precision::ModelKind::Qwen27,
+                true,
+                true,
+                Plan::EXACT,
+                false,
+                PrecisionMode::Exact,
+                &sampled,
+                false,
+                8,
+                true,
+                true,
+            ),
+            4 => sampled_mtp_eligible(
+                precision::ModelKind::Qwen27,
+                true,
+                true,
+                Plan::EXACT,
+                false,
+                PrecisionMode::Auto,
+                &greedy,
+                false,
+                8,
+                true,
+                true,
+            ),
+            _ => sampled_mtp_eligible(
+                precision::ModelKind::Qwen27,
+                true,
+                true,
+                Plan::C_QWEN_DFLASH_QMM,
+                false,
+                PrecisionMode::Auto,
+                &sampled,
+                false,
+                8,
+                true,
+                true,
+            ),
+        },
+        |slot| slot == 2,
+    );
+    assert_eq!(
+        mixed,
+        SampledMtpPlan {
+            solo: None,
+            batched: vec![0, 1],
+            fallback: vec![2, 3, 4, 5],
+        }
+    );
+
+    // A lossy decode plan that remains non-exact after sampled stripping is ineligible.
+    assert!(!sampled_mtp_eligible(
+        precision::ModelKind::Qwen27,
+        true,
+        true,
+        Plan::C_DS41_PREFILL.union(Plan::C_QWEN_DFLASH_QMM),
+        false,
+        PrecisionMode::Auto,
+        &sampled,
+        false,
+        8,
+        true,
+        true,
+    ));
+
+    // A single lane with count 0 or a recoverable error degrades alone without disturbing neighbors.
+    let mut ok_tokens = [0u32; MTP_VERIFY_ROWS];
+    ok_tokens[0] = 21;
+    ok_tokens[1] = 22;
+    let ok_step = MtpStep {
+        tokens: ok_tokens,
+        count: 2,
+        draft: 23,
+    };
+    let zero_step = MtpStep {
+        tokens: [0u32; MTP_VERIFY_ROWS],
+        count: 0,
+        draft: u32::MAX,
+    };
+    let batch_outcomes = [
+        classify_sampled_mtp_outcome(Ok(ok_step), true, false),
+        classify_sampled_mtp_outcome(Ok(zero_step), true, false),
+        classify_sampled_mtp_outcome(Ok(ok_step), true, false),
+    ];
+    assert_eq!(
+        batch_outcomes,
+        [
+            SampledMtpOutcome::Commit(ok_step),
+            SampledMtpOutcome::Fallback,
+            SampledMtpOutcome::Commit(ok_step),
+        ]
+    );
+    assert_eq!(
+        classify_sampled_mtp_outcome(Err(false), true, false),
+        SampledMtpOutcome::Fallback
+    );
+    assert_eq!(
+        classify_sampled_mtp_outcome(Err(true), true, false),
+        SampledMtpOutcome::Fail
+    );
+    assert_eq!(
+        classify_sampled_mtp_outcome(Err(false), false, false),
+        SampledMtpOutcome::Fail
+    );
+    assert_eq!(
+        classify_sampled_mtp_outcome(Err(false), true, true),
+        SampledMtpOutcome::Fail
+    );
 }
 
 #[test]
