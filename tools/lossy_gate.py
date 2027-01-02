@@ -59,6 +59,19 @@ TIER_THRESHOLDS = {
         "min_high_margin_steps": 100,
         "needles_exact_match": False,
     },
+    "veryfast": {
+        "delta_ppl": 0.05,
+        "speed_gain_pct_min": 20.0,
+        "suite_recovery_min": 0.95,
+        "composite_recovery_min": 0.97,
+        "lift_kl_veto": True,
+    },
+}
+VERYFAST_SUITE_COUNTS = {
+    "ruler": 64,
+    "math500": 100,
+    "humaneval_plus": 100,
+    "session_bench": 64,
 }
 HIGH_MARGIN = 2.0
 FR_RATIO_MAX = 2.0
@@ -105,6 +118,15 @@ RECEIPT_REQUIRED_FIELDS = frozenset({
     "sbench_mcnemar_p",
     "pass",
     "recorded_utc",
+})
+RECEIPT_V2_REQUIRED_FIELDS = RECEIPT_REQUIRED_FIELDS | frozenset({
+    "delta_ppl",
+    "objective_suites",
+    "composite_recovery",
+    "raw_composite_recovery",
+    "new_8gram_loops",
+    "new_structured_errors",
+    "new_tool_call_errors",
 })
 _PRIVATE_PATH_RE = re.compile(
     r"(?:/(?:Users|home|Volumes|private/var|var/folders)/|(?:^|[\"/\\])\.[A-Za-z0-9_-]+(?:[/\\]|\\\\)|[A-Za-z]:\\\\+Users\\\\+)"
@@ -358,6 +380,14 @@ def summarize_teacher(records):
     delta_nll = None
     if nll_targets == steps and finite(nll_exact) and finite(nll_cand) and nll_exact > 0:
         delta_nll = (nll_cand - nll_exact) / nll_exact
+    delta_ppl = None
+    if steps > 0 and nll_targets == steps and finite(nll_exact) and finite(nll_cand):
+        diff = (nll_cand - nll_exact) / steps
+        if finite(diff):
+            try:
+                delta_ppl = math.exp(diff) - 1.0
+            except OverflowError:
+                delta_ppl = math.inf
     p99 = {bucket: percentile(values, 99) for bucket, values in sorted(buckets.items())}
     summary = {
         "steps": steps,
@@ -371,6 +401,7 @@ def summarize_teacher(records):
         "flip_rate": flips / high if high else 0.0,
         "nll_targets": nll_targets,
         "delta_nll": delta_nll,
+        "delta_ppl": delta_ppl,
         "dflash_complete": dflash_complete,
         "transitions_complete": transitions_complete,
     }
@@ -685,14 +716,102 @@ def check(name, value, limit, passed):
     return {"name": name, "value": value, "limit": limit, "pass": bool(passed)}
 
 
-def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
+def _evaluate_veryfast_objective(objective_report, limits, swapouts_delta):
+    checks = []
+    report_swap = objective_report.get("swapouts_delta", 0) if isinstance(objective_report, dict) else None
+    swap_ok = (
+        type(swapouts_delta) is int
+        and swapouts_delta == 0
+        and type(report_swap) is int
+        and report_swap == 0
+    )
+    reported_swap = swapouts_delta if swapouts_delta != 0 else report_swap
+    checks.append(check("swapouts_delta", reported_swap, 0, swap_ok))
+
+    present = isinstance(objective_report, dict)
+    checks.append(check("objective_report_present", present, True, present))
+    if not present:
+        return checks
+
+    speed_gain = objective_report.get("speed_gain_pct")
+    speed_min = limits["speed_gain_pct_min"]
+    checks.append(check("speed_gain_pct", speed_gain, speed_min, finite(speed_gain) and float(speed_gain) >= speed_min))
+
+    suites = objective_report.get("suites")
+    suites_dict = suites if isinstance(suites, dict) else {}
+    counts_ok = True
+    baselines_ok = True
+    floor_ok = True
+    recoveries = {}
+    suite_min = limits["suite_recovery_min"]
+    for name, expected_n in VERYFAST_SUITE_COUNTS.items():
+        row = suites_dict.get(name)
+        if not isinstance(row, dict):
+            counts_ok = False
+            baselines_ok = False
+            floor_ok = False
+            recoveries[name] = None
+            continue
+        cnt = row.get("count")
+        score_exact = row.get("score_exact")
+        score_cand = row.get("score_cand")
+        if type(cnt) is not int or cnt != expected_n:
+            counts_ok = False
+        if not (finite(score_exact) and float(score_exact) > 0.0):
+            baselines_ok = False
+            floor_ok = False
+            recoveries[name] = None
+            continue
+        if not (finite(score_cand) and float(score_cand) >= 0.0):
+            floor_ok = False
+            recoveries[name] = None
+            continue
+        rec = float(score_cand) / float(score_exact)
+        recoveries[name] = rec
+        if rec < suite_min:
+            floor_ok = False
+
+    checks.append(check(
+        "objective_suite_counts",
+        {name: (suites_dict.get(name) or {}).get("count") for name in VERYFAST_SUITE_COUNTS},
+        dict(VERYFAST_SUITE_COUNTS),
+        counts_ok,
+    ))
+    checks.append(check("objective_exact_baselines", baselines_ok, True, baselines_ok))
+    checks.append(check(
+        "objective_suite_recovery_floor",
+        {name: (round(val, 6) if val is not None else None) for name, val in recoveries.items()},
+        suite_min,
+        floor_ok,
+    ))
+
+    comp_min = limits["composite_recovery_min"]
+    if all(recoveries[name] is not None for name in VERYFAST_SUITE_COUNTS):
+        clipped = sum(min(recoveries[name], 1.0) for name in VERYFAST_SUITE_COUNTS) / len(VERYFAST_SUITE_COUNTS)
+        comp_ok = clipped >= comp_min
+        comp_val = round(clipped, 6)
+    else:
+        comp_ok = False
+        comp_val = None
+    checks.append(check("objective_composite_recovery", comp_val, comp_min, comp_ok))
+
+    for field in ("new_8gram_loops", "new_structured_errors", "new_tool_call_errors"):
+        val = objective_report.get(field)
+        checks.append(check(field, val, 0, type(val) is int and val == 0))
+    return checks
+
+
+def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog, objective_report=None, swapouts_delta=0):
     """Every required stage must be present and pass. Missing stages fail."""
     required = tuple(required)
     if not required or set(required) - set(GATE_STAGES):
         return [check("required_stages", list(required), list(GATE_STAGES), False)], False
     is_fast = lossy_class == "fast"
+    is_veryfast = lossy_class == "veryfast"
     limits = TIER_THRESHOLDS[lossy_class] if lossy_class in TIER_THRESHOLDS else THRESHOLDS[lossy_class]
     checks = [check("probe_errors", len(summary["errors"]), 0, not summary["errors"])]
+    if is_veryfast and not {"rollback", "teacher", "fr256", "width"}.issubset(required):
+        checks.append(check("veryfast_required_stages", list(required), ["rollback", "teacher", "fr256", "width"], False))
     if plan & catalog["plans"]["C_QWEN_DFLASH_QMM"] or "dflash_verify_exercised" in summary:
         exercise = summary.get("dflash_verify_exercised", {"probes": 0, "missing": []})
         checks.append(check("dflash_verify_exercised", exercise, {"min_rows": 2, "min_steps": 1},
@@ -709,37 +828,47 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
         present = teacher is not None and teacher["steps"] > 0 and teacher.get("dflash_complete", True)
         get = (lambda key: teacher[key]) if present else (lambda key: None)
         complete = teacher and teacher.get("transitions_complete", True)
-        min_hm = limits.get("min_high_margin_steps", 0)
-        relaxed_ok = (
-            present
-            and "mean_kl_relaxed" in limits
-            and finite(teacher["delta_nll"])
-            and teacher["delta_nll"] <= limits["relaxed_delta_nll"]
-            and teacher["high_margin_flips"] == 0
-            and teacher["high_margin_steps"] >= min_hm
-            and teacher["nll_targets"] == teacher["steps"]
-        )
-        mean_kl_limit = limits["mean_kl_relaxed"] if relaxed_ok else limits["mean_kl"]
-        checks += [
-            check("teacher_transitions_complete", complete, True, present and complete),
-            check("nonfinite_steps", get("nonfinite"), 0, present and teacher["nonfinite"] == 0),
-            check("mean_kl", get("mean_kl"), mean_kl_limit,
-                  present and teacher["mean_kl"] <= mean_kl_limit),
-            check("depth_p99_kl", get("max_p99_kl"), limits["p99_kl"],
-                  present and teacher["max_p99_kl"] <= limits["p99_kl"]),
-        ]
-        if min_hm > 0:
-            checks.append(check("high_margin_steps", get("high_margin_steps"), min_hm,
-                                present and teacher["high_margin_steps"] >= min_hm))
-        checks += [
-            check("high_margin_flip_rate", get("flip_rate"), limits["flip_rate"],
-                  present and teacher["high_margin_steps"] >= min_hm
-                  and teacher["flip_rate"] <= limits["flip_rate"]),
-            check("teacher_nll_targets", get("nll_targets"), get("steps"),
-                  present and teacher["nll_targets"] == teacher["steps"]),
-            check("delta_nll", get("delta_nll"), limits["delta_nll"],
-                  present and finite(teacher["delta_nll"]) and teacher["delta_nll"] <= limits["delta_nll"]),
-        ]
+        if is_veryfast:
+            checks += [
+                check("teacher_transitions_complete", complete, True, present and complete),
+                check("nonfinite_steps", get("nonfinite"), 0, present and teacher["nonfinite"] == 0),
+                check("teacher_nll_targets", get("nll_targets"), get("steps"),
+                      present and teacher["nll_targets"] == teacher["steps"]),
+                check("delta_ppl", get("delta_ppl"), limits["delta_ppl"],
+                      present and finite(teacher["delta_ppl"]) and teacher["delta_ppl"] <= limits["delta_ppl"]),
+            ]
+        else:
+            min_hm = limits.get("min_high_margin_steps", 0)
+            relaxed_ok = (
+                present
+                and "mean_kl_relaxed" in limits
+                and finite(teacher["delta_nll"])
+                and teacher["delta_nll"] <= limits["relaxed_delta_nll"]
+                and teacher["high_margin_flips"] == 0
+                and teacher["high_margin_steps"] >= min_hm
+                and teacher["nll_targets"] == teacher["steps"]
+            )
+            mean_kl_limit = limits["mean_kl_relaxed"] if relaxed_ok else limits["mean_kl"]
+            checks += [
+                check("teacher_transitions_complete", complete, True, present and complete),
+                check("nonfinite_steps", get("nonfinite"), 0, present and teacher["nonfinite"] == 0),
+                check("mean_kl", get("mean_kl"), mean_kl_limit,
+                      present and teacher["mean_kl"] <= mean_kl_limit),
+                check("depth_p99_kl", get("max_p99_kl"), limits["p99_kl"],
+                      present and teacher["max_p99_kl"] <= limits["p99_kl"]),
+            ]
+            if min_hm > 0:
+                checks.append(check("high_margin_steps", get("high_margin_steps"), min_hm,
+                                    present and teacher["high_margin_steps"] >= min_hm))
+            checks += [
+                check("high_margin_flip_rate", get("flip_rate"), limits["flip_rate"],
+                      present and teacher["high_margin_steps"] >= min_hm
+                      and teacher["flip_rate"] <= limits["flip_rate"]),
+                check("teacher_nll_targets", get("nll_targets"), get("steps"),
+                      present and teacher["nll_targets"] == teacher["steps"]),
+                check("delta_nll", get("delta_nll"), limits["delta_nll"],
+                      present and finite(teacher["delta_nll"]) and teacher["delta_nll"] <= limits["delta_nll"]),
+            ]
     if "fr256" in required:
         runs = summary.get("fr256") or []
         incomplete_dflash = [r.get("id") for r in runs if not r.get("dflash_complete", True)]
@@ -751,36 +880,37 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
         nonfinite = sum(r["kl_nonfinite"] for r in runs)
         checks.append(check("fr256_nonfinite_steps", nonfinite, 0,
                             bool(runs) and nonfinite == 0 and not incomplete_dflash))
-        worst = max((r["kl_ratio"] for r in runs), default=None)
-        ratio_ok = (
-            bool(runs)
-            and not incomplete_dflash
-            and all(
-                r["kl_nonfinite"] == 0
-                and finite(r["kl_tail"])
-                and (r["kl_ratio"] <= FR_RATIO_MAX or r["kl_tail"] <= FR_KL_NOISE_FLOOR)
-                for r in runs
+        if not is_veryfast:
+            worst = max((r["kl_ratio"] for r in runs), default=None)
+            ratio_ok = (
+                bool(runs)
+                and not incomplete_dflash
+                and all(
+                    r["kl_nonfinite"] == 0
+                    and finite(r["kl_tail"])
+                    and (r["kl_ratio"] <= FR_RATIO_MAX or r["kl_tail"] <= FR_KL_NOISE_FLOOR)
+                    for r in runs
+                )
             )
-        )
-        checks.append(check("fr256_kl_ratio", worst, FR_RATIO_MAX, ratio_ok))
-        growing = [
-            r["id"] for r in runs
-            if r["state_growth_significant"] and not (
-                is_fast
-                and not r.get("state_missing")
-                and r["kl_nonfinite"] == 0
-                and finite(r["kl_tail"])
-                and r["kl_tail"] <= limits["mean_kl"]
-            )
-        ]
-        missing = [r["id"] for r in runs if r.get("state_missing")]
-        if runs and all(not r.get("has_recurrent_state", True) for r in runs):
-            checks.append(check("fr256_state_growth", "N/A", "N/A", not incomplete_dflash))
-        else:
-            bad = growing + [f"{rid}(missing_state)" for rid in missing]
-            if incomplete_dflash:
-                bad = bad + [f"{rid}(incomplete_dflash)" for rid in incomplete_dflash]
-            checks.append(check("fr256_state_growth", bad, [], bool(runs) and not bad))
+            checks.append(check("fr256_kl_ratio", worst, FR_RATIO_MAX, ratio_ok))
+            growing = [
+                r["id"] for r in runs
+                if r["state_growth_significant"] and not (
+                    is_fast
+                    and not r.get("state_missing")
+                    and r["kl_nonfinite"] == 0
+                    and finite(r["kl_tail"])
+                    and r["kl_tail"] <= limits["mean_kl"]
+                )
+            ]
+            missing = [r["id"] for r in runs if r.get("state_missing")]
+            if runs and all(not r.get("has_recurrent_state", True) for r in runs):
+                checks.append(check("fr256_state_growth", "N/A", "N/A", not incomplete_dflash))
+            else:
+                bad = growing + [f"{rid}(missing_state)" for rid in missing]
+                if incomplete_dflash:
+                    bad = bad + [f"{rid}(incomplete_dflash)" for rid in incomplete_dflash]
+                checks.append(check("fr256_state_growth", bad, [], bool(runs) and not bad))
     if "width" in required:
         width = summary.get("width")
         checks.append(check("width_evidence", width and width["invalid"], [],
@@ -822,7 +952,7 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
                     checks.append(check(f"{stage}_bit_exact_inconsistent",
                                         evidence and evidence["bit_inconsistent"], [],
                                         present and not evidence["bit_inconsistent"]))
-    if "needles" in required:
+    if "needles" in required and not is_veryfast:
         needles = summary.get("needles")
         if limits.get("needles_exact_match", True):
             checks.append(check("needle_hits", needles and f'{needles["hits"]}/{needles["questions"]}',
@@ -840,6 +970,8 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
                                 needles is not None and not needles["invalid"]
                                 and questions >= NEEDLES_REQUIRED
                                 and needles["hits"] >= min_hits))
+    if is_veryfast:
+        checks.extend(_evaluate_veryfast_objective(objective_report, limits, swapouts_delta))
     return checks, all(c["pass"] for c in checks)
 
 
@@ -873,13 +1005,22 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES, external_draft=False, *, catalog):
+def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES, external_draft=False, *,
+            catalog, objective_report=None, swapouts_delta=0):
     check_known_plan(plan, catalog=catalog)
     required = tuple(required)
     summary = summarize(records, plan, external_draft, catalog=catalog)
-    checks, passed = verdict(lossy_class, summary, required, plan, catalog=catalog)
+    checks, passed = verdict(
+        lossy_class,
+        summary,
+        required,
+        plan,
+        catalog=catalog,
+        objective_report=objective_report,
+        swapouts_delta=swapouts_delta,
+    )
     records_bytes = "\n".join(json.dumps(r, sort_keys=True) for r in records).encode()
-    return {
+    out = {
         "plan": plan,
         "class": lossy_class,
         "stages": list(required),
@@ -889,6 +1030,9 @@ def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES, exter
         "checks": checks,
         "pass": passed,
     }
+    if objective_report is not None:
+        out["objective"] = objective_report
+    return out
 
 
 def run_probes(binary, model, plan, probes, extra=()):
@@ -935,17 +1079,56 @@ def run_probes(binary, model, plan, probes, extra=()):
 def canonical_receipt_line(entry):
     if not isinstance(entry, dict):
         raise ValueError("receipt entry must be a JSON object")
-    missing = RECEIPT_REQUIRED_FIELDS - entry.keys()
+    schema_version = entry.get("schema_version")
+    if type(schema_version) is not int or schema_version not in (1, 2):
+        raise ValueError("receipt schema_version must be 1 or 2")
+    required_fields = RECEIPT_REQUIRED_FIELDS if schema_version == 1 else RECEIPT_V2_REQUIRED_FIELDS
+    missing = required_fields - entry.keys()
     if missing:
         raise ValueError(f"receipt entry missing required fields: {sorted(missing)}")
-    if entry.get("schema_version") != 1:
-        raise ValueError("receipt schema_version must be 1")
-    if entry.get("tier") not in TIER_THRESHOLDS:
+    tier = entry.get("tier")
+    if tier not in TIER_THRESHOLDS:
         raise ValueError(f"receipt tier must be one of {sorted(TIER_THRESHOLDS)}")
+    if schema_version == 1 and tier == "veryfast":
+        raise ValueError("veryfast receipts require schema_version 2")
+    if schema_version == 2 and tier != "veryfast":
+        raise ValueError("schema_version 2 is reserved for veryfast receipts")
     if type(entry.get("swapouts_delta")) is not int or entry["swapouts_delta"] != 0:
         raise ValueError("receipt requires swapouts_delta == 0")
     if type(entry.get("pass")) is not bool:
         raise ValueError("receipt pass must be a boolean")
+    if schema_version == 2 and tier == "veryfast":
+        limits = TIER_THRESHOLDS["veryfast"]
+        if not (finite(entry.get("speed_gain_pct")) and float(entry["speed_gain_pct"]) >= limits["speed_gain_pct_min"]):
+            raise ValueError("veryfast receipt requires finite speed_gain_pct >= 20.0")
+        if not (finite(entry.get("delta_ppl")) and float(entry["delta_ppl"]) <= limits["delta_ppl"]):
+            raise ValueError("veryfast receipt requires finite delta_ppl <= 0.05")
+        if not (finite(entry.get("composite_recovery")) and float(entry["composite_recovery"]) >= limits["composite_recovery_min"]):
+            raise ValueError("veryfast receipt requires composite_recovery >= 0.97")
+        if not finite(entry.get("raw_composite_recovery")):
+            raise ValueError("veryfast receipt requires finite raw_composite_recovery")
+        for field in ("new_8gram_loops", "new_structured_errors", "new_tool_call_errors"):
+            if type(entry.get(field)) is not int or entry[field] != 0:
+                raise ValueError(f"veryfast receipt requires {field} == 0")
+        suites = entry.get("objective_suites")
+        if not isinstance(suites, dict) or set(suites.keys()) != set(VERYFAST_SUITE_COUNTS.keys()):
+            raise ValueError("veryfast receipt requires all four objective_suites entries")
+        recs = []
+        for name, expected_n in VERYFAST_SUITE_COUNTS.items():
+            row = suites[name]
+            if not isinstance(row, dict) or type(row.get("count")) is not int or row["count"] != expected_n:
+                raise ValueError(f"veryfast receipt suite {name} requires count == {expected_n}")
+            if not (finite(row.get("score_exact")) and float(row["score_exact"]) > 0.0):
+                raise ValueError(f"veryfast receipt suite {name} requires score_exact > 0")
+            if not (finite(row.get("score_cand")) and float(row["score_cand"]) >= 0.0):
+                raise ValueError(f"veryfast receipt suite {name} requires finite score_cand >= 0")
+            rec = float(row["score_cand"]) / float(row["score_exact"])
+            if rec < limits["suite_recovery_min"]:
+                raise ValueError(f"veryfast receipt suite {name} recovery below floor")
+            recs.append(rec)
+        expected_clipped = sum(min(r, 1.0) for r in recs) / len(recs)
+        if abs(float(entry["composite_recovery"]) - expected_clipped) > 1e-5:
+            raise ValueError("veryfast receipt composite_recovery does not match objective_suites")
     text = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     if _PRIVATE_PATH_RE.search(text):
         raise ValueError("receipt entry must not contain local private paths")
@@ -1013,8 +1196,8 @@ def _ledger_entry_from_receipt(result, *, tier, model_name, external_draft, draf
     rollback = summary.get("rollback") or {}
     needles = summary.get("needles") or {}
     width = summary.get("width") or {}
-    return {
-        "schema_version": 1,
+    entry = {
+        "schema_version": 2 if tier == "veryfast" else 1,
         "tier": tier,
         "model": Path(model_name).name if model_name else "unknown",
         "checkpoint": Path(model_name).name if model_name else "unknown",
@@ -1038,12 +1221,40 @@ def _ledger_entry_from_receipt(result, *, tier, model_name, external_draft, draf
         "high_margin_flip_rate": teacher.get("flip_rate") if finite(teacher.get("flip_rate")) else None,
         "needles_hits": needles.get("hits", 0),
         "needles_total": needles.get("questions", 0),
-        "sbench_profile": "none",
+        "sbench_profile": "fast64" if tier == "veryfast" else "none",
         "sbench_delta_acc": None,
         "sbench_mcnemar_p": None,
         "pass": bool(result["pass"]),
         "recorded_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if tier == "veryfast":
+        objective = result.get("objective") or {}
+        raw_suites = objective.get("suites") or {}
+        suites_clean = {}
+        recoveries = []
+        for name in VERYFAST_SUITE_COUNTS:
+            row = raw_suites.get(name) or {}
+            sc_ex = float(row["score_exact"])
+            sc_ca = float(row["score_cand"])
+            rec = sc_ca / sc_ex
+            recoveries.append(rec)
+            suites_clean[name] = {
+                "count": int(row["count"]),
+                "score_exact": round(sc_ex, 6),
+                "score_cand": round(sc_ca, 6),
+                "recovery_rate": round(rec, 6),
+            }
+        entry.update({
+            "speed_gain_pct": float(objective["speed_gain_pct"]),
+            "delta_ppl": teacher.get("delta_ppl") if finite(teacher.get("delta_ppl")) else None,
+            "objective_suites": suites_clean,
+            "composite_recovery": round(sum(min(r, 1.0) for r in recoveries) / len(recoveries), 6),
+            "raw_composite_recovery": round(sum(recoveries) / len(recoveries), 6),
+            "new_8gram_loops": int(objective["new_8gram_loops"]),
+            "new_structured_errors": int(objective["new_structured_errors"]),
+            "new_tool_call_errors": int(objective["new_tool_call_errors"]),
+        })
+    return entry
 
 
 def write_json(path, value):
@@ -1074,6 +1285,10 @@ def main(argv=None):
         command.add_argument("--class", dest="lossy_class", choices=sorted(THRESHOLDS))
         command.add_argument("--stages", default=",".join(STAGES),
                              help="comma-separated required stages (mtp is opt-in)")
+        command.add_argument("--objective-report", type=Path,
+                             help="path to veryfast_eval.py JSON report (required for --tier veryfast)")
+        command.add_argument("--swapouts-delta", type=int, default=0,
+                             help="measured swapouts delta against baseline (must be 0)")
         command.add_argument("--append-receipt", type=Path,
                              help="append a canonical ledger line to this JSONL file when passing")
         command.add_argument("--out")
@@ -1086,7 +1301,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.lossy_class and args.tier != "auto":
-        parser.error("--class cannot be combined with --tier fast")
+        parser.error(f"--class cannot be combined with --tier {args.tier}")
     if args.lossy_class and args.append_receipt is not None:
         parser.error("--class cannot be combined with --append-receipt")
     required = tuple(s for s in args.stages.split(",") if s)
@@ -1170,8 +1385,24 @@ def main(argv=None):
             Path(args.records).write_text("".join(json.dumps(r) + "\n" for r in records))
     else:
         records = [json.loads(line) for line in Path(args.records).read_text().splitlines() if line.strip()]
+    objective_report = None
+    if args.objective_report is not None:
+        try:
+            objective_report = json.loads(args.objective_report.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            parser.error(f"invalid --objective-report: {error}")
     external_draft = args.draft_model is not None if args.command == "run" else args.external_draft
-    result = receipt(plan, lossy_class, records, suite_bytes, required, external_draft, catalog=catalog)
+    result = receipt(
+        plan,
+        lossy_class,
+        records,
+        suite_bytes,
+        required,
+        external_draft,
+        catalog=catalog,
+        objective_report=objective_report,
+        swapouts_delta=args.swapouts_delta,
+    )
     if args.command == "run" and args.draft_model is not None:
         result.update(draft_model=args.draft_model, draft_quant=args.draft_quant,
                       dflash_block_rows=args.dflash_block_rows or next(

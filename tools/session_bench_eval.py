@@ -828,6 +828,11 @@ def evaluate_pair(
         )
 
     overall = paired_cluster_bootstrap(paired_records, bootstrap_n=bootstrap_n, seed=seed)
+    exact_baseline_valid = bool(overall["acc_exact"] > 0.0)
+    overall["exact_baseline_valid"] = exact_baseline_valid
+    overall["recovery_rate"] = (
+        round(overall["acc_lossy"] / overall["acc_exact"], 6) if exact_baseline_valid else None
+    )
 
     by_category: Dict[str, Any] = {}
     for cat in CATEGORIES:

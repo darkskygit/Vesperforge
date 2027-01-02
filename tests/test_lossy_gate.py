@@ -1323,6 +1323,191 @@ class TierAndLedgerTest(unittest.TestCase):
         self.assertTrue(receipt_for(C_VERIFY_NAX_QMV, "fast", [low_calls | {"dflash_nax_verify_calls": 10}],
                                     required=("width",), external_draft=True)["pass"])
 
+    def _sample_veryfast_objective(self, **overrides):
+        report = {
+            "schema_version": 1,
+            "suites": {
+                "ruler": {"count": 64, "score_exact": 0.875, "score_cand": 0.859375, "recovery_rate": 0.982143},
+                "math500": {"count": 100, "score_exact": 0.80, "score_cand": 0.78, "recovery_rate": 0.975},
+                "humaneval_plus": {"count": 100, "score_exact": 0.84, "score_cand": 0.82, "recovery_rate": 0.97619},
+                "session_bench": {"count": 64, "score_exact": 0.875, "score_cand": 0.859375, "recovery_rate": 0.982143},
+            },
+            "composite_recovery": 0.978869,
+            "raw_composite_recovery": 0.978869,
+            "speed_gain_pct": 23.5,
+            "swapouts_delta": 0,
+            "new_8gram_loops": 0,
+            "new_structured_errors": 0,
+            "new_tool_call_errors": 0,
+            "pass": True,
+        }
+        report.update(overrides)
+        return report
+
+    def _sample_v2_ledger_entry(self, **overrides):
+        entry = self._sample_ledger_entry(
+            schema_version=2,
+            tier="veryfast",
+            speed_gain_pct=23.5,
+            mean_kl=0.19,
+            delta_ppl=0.03,
+            objective_suites={
+                "ruler": {"count": 64, "score_exact": 0.875, "score_cand": 0.859375, "recovery_rate": 0.982143},
+                "math500": {"count": 100, "score_exact": 0.80, "score_cand": 0.78, "recovery_rate": 0.975},
+                "humaneval_plus": {"count": 100, "score_exact": 0.84, "score_cand": 0.82, "recovery_rate": 0.97619},
+                "session_bench": {"count": 64, "score_exact": 0.875, "score_cand": 0.859375, "recovery_rate": 0.982143},
+            },
+            composite_recovery=0.978869,
+            raw_composite_recovery=0.978869,
+            new_8gram_loops=0,
+            new_structured_errors=0,
+            new_tool_call_errors=0,
+            git_sha="a" * 40,
+        )
+        entry.update(overrides)
+        return entry
+
+    def test_delta_ppl_formula_and_boundary(self):
+        # Verify delta_ppl = exp(mean_nll_cand - mean_nll_exact) - 1, distinct from relative delta_nll.
+        exact_nll = 2.0
+        cand_pass = exact_nll + math.log(1.0499)
+        cand_fail = exact_nll + math.log(1.0501)
+
+        rec_pass = suite_records(kl=0.25)
+        rec_pass[1] = teacher([0.25] * 64, nll_exact=exact_nll, nll_cand=cand_pass)
+        summary_pass = summarize(rec_pass, plan=0x20)
+        self.assertAlmostEqual(summary_pass["teacher"]["delta_ppl"], 0.0499, places=6)
+        self.assertNotAlmostEqual(summary_pass["teacher"]["delta_ppl"], summary_pass["teacher"]["delta_nll"], places=3)
+        self.assertTrue(
+            receipt_for(0x20, "veryfast", rec_pass, objective_report=self._sample_veryfast_objective())["pass"]
+        )
+
+        rec_fail = suite_records(kl=0.25)
+        rec_fail[1] = teacher([0.25] * 64, nll_exact=exact_nll, nll_cand=cand_fail)
+        res_fail = receipt_for(0x20, "veryfast", rec_fail, objective_report=self._sample_veryfast_objective())
+        self.assertFalse(res_fail["pass"])
+        self.assertIn("delta_ppl", {c["name"] for c in res_fail["checks"] if not c["pass"]})
+
+        # Missing, negative, or non-finite NLL fails closed.
+        for bad_nll in (None, -0.1, math.nan):
+            with self.subTest(bad_nll=bad_nll):
+                rec_bad = suite_records(kl=0.25)
+                rec_bad[1] = teacher([0.25] * 16, nll_exact=exact_nll, nll_cand=cand_pass)
+                rec_bad[1]["steps"][0]["stats"]["nll_cand"] = bad_nll
+                res_bad = receipt_for(0x20, "veryfast", rec_bad, objective_report=self._sample_veryfast_objective())
+                self.assertFalse(res_bad["pass"])
+                self.assertIsNone(res_bad["summary"]["teacher"]["delta_ppl"])
+
+    def test_veryfast_tier_lifts_kl_veto_but_keeps_hard_breakers(self):
+        recs = suite_records(kl=0.25)
+        recs[1] = teacher([0.25] * 128, nll_exact=2.0, nll_cand=2.0 + math.log(1.03))
+        obj = self._sample_veryfast_objective()
+
+        # High mean_kl passes veryfast but fails fast.
+        self.assertTrue(receipt_for(0x20, "veryfast", recs, objective_report=obj)["pass"])
+        self.assertFalse(receipt_for(0x20, "fast", recs)["pass"])
+
+        # Missing objective report fails closed.
+        self.assertFalse(receipt_for(0x20, "veryfast", recs)["pass"])
+
+        # Breaking nonfinite, rollback, swapouts_delta, or speed_gain_pct fails closed.
+        rec_nonfin = suite_records(kl=0.25)
+        rec_nonfin[1] = teacher([0.25] * 128, nll_exact=2.0, nll_cand=2.0 + math.log(1.03))
+        rec_nonfin[1]["steps"][0]["stats"]["finite"] = 0
+        self.assertFalse(receipt_for(0x20, "veryfast", rec_nonfin, objective_report=obj)["pass"])
+
+        rec_rb = suite_records(kl=0.25, mismatches=1)
+        rec_rb[1] = teacher([0.25] * 128, nll_exact=2.0, nll_cand=2.0 + math.log(1.03))
+        self.assertFalse(receipt_for(0x20, "veryfast", rec_rb, objective_report=obj)["pass"])
+
+        self.assertFalse(receipt_for(0x20, "veryfast", recs, objective_report=obj, swapouts_delta=1)["pass"])
+        self.assertFalse(
+            receipt_for(0x20, "veryfast", recs, objective_report=self._sample_veryfast_objective(speed_gain_pct=19.9))["pass"]
+        )
+        self.assertFalse(
+            receipt_for(0x20, "veryfast", recs, objective_report=self._sample_veryfast_objective(speed_gain_pct=None))["pass"]
+        )
+        # Omitting fr256 or width from required stages fails closed for veryfast.
+        for omitted in (("rollback", "teacher"), ("rollback", "teacher", "fr256"), ("rollback", "teacher", "width")):
+            with self.subTest(required=omitted):
+                res_omitted = receipt_for(0x20, "veryfast", recs, required=omitted, objective_report=obj)
+                self.assertFalse(res_omitted["pass"])
+                self.assertIn("veryfast_required_stages", {c["name"] for c in res_omitted["checks"] if not c["pass"]})
+
+    def test_receipts_ledger_v1_v2_compat_and_sanitization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "receipts.jsonl"
+            d1 = gate.append_receipt(ledger, self._sample_ledger_entry())
+            d2 = gate.append_receipt(ledger, self._sample_v2_ledger_entry())
+            self.assertEqual(gate.verify_receipts_ledger(ledger), [d1, d2])
+
+            with self.assertRaisesRegex(ValueError, "duplicate receipt_sha256"):
+                gate.append_receipt(ledger, self._sample_v2_ledger_entry())
+
+            with self.assertRaisesRegex(ValueError, "schema_version 2"):
+                gate.canonical_receipt_line(self._sample_ledger_entry(tier="veryfast"))
+
+            with self.assertRaisesRegex(ValueError, "reserved for veryfast"):
+                gate.canonical_receipt_line(self._sample_v2_ledger_entry(tier="fast"))
+
+            with self.assertRaisesRegex(ValueError, "does not match objective_suites"):
+                gate.canonical_receipt_line(self._sample_v2_ledger_entry(composite_recovery=0.9999))
+
+            with self.assertRaisesRegex(ValueError, "swapouts_delta == 0"):
+                gate.append_receipt(ledger, self._sample_v2_ledger_entry(swapouts_delta=1, git_sha="b" * 40))
+
+            with self.assertRaisesRegex(ValueError, "failing receipt"):
+                gate.append_receipt(ledger, self._sample_v2_ledger_entry(**{"pass": False, "git_sha": "c" * 40}))
+
+            with self.assertRaisesRegex(ValueError, "private paths"):
+                gate.append_receipt(ledger, self._sample_v2_ledger_entry(model="/Users/lin/model", git_sha="d" * 40))
+
+            with self.assertRaises(ValueError):
+                gate.append_receipt(ledger, self._sample_v2_ledger_entry(delta_ppl=math.nan, git_sha="e" * 40))
+
+        repo_ledger = Path(__file__).resolve().parent.parent / "benchmarks" / "precision" / "receipts.jsonl"
+        self.assertIsInstance(gate.verify_receipts_ledger(repo_ledger), list)
+
+    def test_lossy_gate_cli_veryfast_end_to_end(self):
+        recs = suite_records(kl=0.25)
+        recs[1] = teacher([0.25] * 64, nll_exact=2.0, nll_cand=2.0 + math.log(1.03))
+        obj = self._sample_veryfast_objective()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recs_path = root / "records.jsonl"
+            obj_path = root / "objective.json"
+            out_path = root / "receipt.json"
+            ledger_path = root / "receipts.jsonl"
+            recs_path.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+            obj_path.write_text(json.dumps(obj), encoding="utf-8")
+
+            rc = run_gate([
+                "evaluate",
+                "--plan", "0x20",
+                "--tier", "veryfast",
+                "--records", str(recs_path),
+                "--objective-report", str(obj_path),
+                "--append-receipt", str(ledger_path),
+                "--out", str(out_path),
+            ])
+            self.assertEqual(rc, 0)
+            result = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(result["pass"])
+            self.assertEqual(len(result["receipt_sha256"]), 64)
+            self.assertEqual(gate.verify_receipts_ledger(ledger_path), [result["receipt_sha256"]])
+
+            # Reject combining class and veryfast tier options during argument parsing.
+            with patch("sys.stderr"), self.assertRaises(SystemExit) as err:
+                run_gate([
+                    "evaluate",
+                    "--plan", "0x20",
+                    "--tier", "veryfast",
+                    "--class", "C",
+                    "--records", str(recs_path),
+                ])
+            self.assertEqual(err.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

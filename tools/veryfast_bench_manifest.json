@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "total_questions": 328,
+  "thresholds": {
+    "suite_recovery_min": 0.95,
+    "composite_recovery_min": 0.97,
+    "speed_gain_pct_min": 20.0,
+    "delta_ppl_max": 0.05
+  },
+  "suites": {
+    "ruler": {
+      "filename": "ruler_64.jsonl",
+      "expected_count": 64,
+      "source": "RULER (Hsieh et al., 2024)",
+      "license": "Apache-2.0",
+      "sampling": "4 depths (16K, 64K, 128K, 200K) x 4 subtask families (niah, vt, cwe_fwe, qa) x 4 items",
+      "stratification": {
+        "depths": ["16K", "64K", "128K", "200K"],
+        "subtasks": ["niah", "vt", "cwe_fwe", "qa"],
+        "per_cell": 4
+      },
+      "dataset_sha256": null,
+      "items": []
+    },
+    "math500": {
+      "filename": "math500_100.jsonl",
+      "expected_count": 100,
+      "source": "MATH-500",
+      "license": "MIT",
+      "sampling": "deterministic stratified equal-step sampling across 7 subjects x 5 levels",
+      "stratification": {
+        "subjects": 7,
+        "levels": [1, 2, 3, 4, 5]
+      },
+      "dataset_sha256": null,
+      "items": []
+    },
+    "humaneval_plus": {
+      "filename": "humaneval_plus_100.jsonl",
+      "expected_count": 100,
+      "source": "EvalPlus HumanEval+",
+      "license": "Apache-2.0",
+      "sampling": "deterministic stratified sampling by task_id across base and plus test vectors",
+      "stratification": {
+        "vector_sets": ["base", "plus"]
+      },
+      "dataset_sha256": null,
+      "items": []
+    },
+    "session_bench": {
+      "filename": "session_bench_64.jsonl",
+      "expected_count": 64,
+      "source": "session_bench_manifest.json (fast64 confirm blind_holdout)",
+      "license": "AGPL-3.0-only",
+      "sampling": "4 depths (8K, 16K, 64K, 200K) x 4 prefixes x 4 items",
+      "stratification": {
+        "depths": ["8K", "16K", "64K", "200K"],
+        "prefixes_per_depth": 4,
+        "items_per_prefix": 4
+      },
+      "dataset_sha256": null,
+      "items": []
+    }
+  }
+}

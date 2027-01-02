@@ -643,6 +643,29 @@ class SessionBenchFast64Test(unittest.TestCase):
             emitted = [json.loads(line) for line in sub_path.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual(len(emitted), 64)
 
+    def test_recovery_rate_and_zero_exact_baseline_fail_closed(self):
+        dataset = _make_fast64_numeric_dataset(20)
+        exact_ok = [{"question_id": it["question_id"], "response": _fast64_good_response(it)} for it in dataset]
+        cand_19 = [
+            {
+                "question_id": it["question_id"],
+                "response": _fast64_wrong_response(it) if idx == 0 else _fast64_good_response(it),
+            }
+            for idx, it in enumerate(dataset)
+        ]
+        rep_ok = session_bench_eval.evaluate_pair(
+            dataset, exact_ok, cand_19, bootstrap_n=100, seed=42, profile="fast64", stage="confirm"
+        )
+        self.assertTrue(rep_ok["overall"]["exact_baseline_valid"])
+        self.assertAlmostEqual(rep_ok["overall"]["recovery_rate"], 0.95, places=6)
+
+        exact_zero = [{"question_id": it["question_id"], "response": _fast64_wrong_response(it)} for it in dataset]
+        rep_zero = session_bench_eval.evaluate_pair(
+            dataset, exact_zero, exact_ok, bootstrap_n=100, seed=42, profile="fast64", stage="confirm"
+        )
+        self.assertFalse(rep_zero["overall"]["exact_baseline_valid"])
+        self.assertIsNone(rep_zero["overall"]["recovery_rate"])
+
 
 if __name__ == "__main__":
     unittest.main()
