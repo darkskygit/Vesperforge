@@ -148,12 +148,12 @@ class BenchGuardTest(unittest.TestCase):
             "0x2",
             "0x4",
             "0x10",
-            "0x400",
+            "0x800",
             "0x1000",
             "0x2000",
             "0x4000",
             "0x10_0004",
-            "0x40_0400",
+            "0x40_0800",
         ):
             with self.subTest(retired=retired):
                 ok, bits, reason = bench_guard._parse_verify_plan(retired)
@@ -165,6 +165,8 @@ class BenchGuardTest(unittest.TestCase):
             ("C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA", 0x30_0000),
             ("Plan(0x30_0000: C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA)", 0x30_0000),
             ("C_DS41_PREFILL", 0x40_0000),
+            ("K_DS41_PREFILL_INT8", 0x400),
+            ("C_DS41_PREFILL|K_DS41_PREFILL_INT8", 0x40_0400),
         ):
             with self.subTest(plan=plan):
                 self.assertEqual(bench_guard._parse_verify_plan(plan)[:2], (True, bits))

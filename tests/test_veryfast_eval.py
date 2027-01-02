@@ -480,6 +480,219 @@ class VeryfastEvalTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "incomplete probe outputs"):
                     vfe.collect_paired_outputs(Path("probe-bin"), Path("model"), "0x20", datasets, out_dir)
 
+    def test_default_collect_max_tokens_is_1024(self):
+        datasets = _make_synthetic_suites()
+        probes = vfe.build_probe_requests(datasets)
+        self.assertTrue(probes)
+        self.assertTrue(all(p["max_tokens"] == 1024 for p in probes))
+
+    def test_budget_truncation_not_counted_as_structured_error(self):
+        self.assertTrue(session_bench_eval.is_budget_truncated("partial", {"finish_reason": "length"}))
+        self.assertTrue(session_bench_eval.is_budget_truncated("```python\ndef f(x):\n    return x + 1"))
+        self.assertTrue(session_bench_eval.is_budget_truncated(r"Step 4: \boxed{\frac{1}{2"))
+        self.assertTrue(session_bench_eval.is_budget_truncated(r"Step 4: \[ x + y = "))
+        self.assertTrue(session_bench_eval.is_budget_truncated(r"Step 4: $$ a + b = "))
+        self.assertFalse(session_bench_eval.is_budget_truncated("```python\ndef f(x):\n    return\n```"))
+        self.assertFalse(session_bench_eval.is_budget_truncated("not valid json"))
+
+        datasets = _make_synthetic_suites()
+        exact = _perfect_outputs(datasets)
+        cand = _perfect_outputs(datasets)
+        # Candidate hits max_tokens mid-code-block (unclosed fence), mid-formula, and finish_reason=length.
+        cand["humaneval_plus"][0]["response"] = "```python\ndef add_k(x: int) -> int:\n    return x +"
+        cand["math500"][0]["response"] = r"Therefore $\boxed{\frac{1}{2"
+        cand["session_bench"][1]["response"] = '{"value": 2, "uni'
+        cand["session_bench"][1]["finish_reason"] = "length"
+
+        report = vfe.evaluate_veryfast_pair(datasets, exact, cand, speed_gain_pct=24.59, bootstrap_n=100)
+        self.assertEqual(report["new_structured_errors"], 0, report)
+        self.assertTrue(report["checks"]["zero_new_structured_errors"])
+        # Accuracy is still graded strictly: truncated items are not marked correct.
+        self.assertLess(report["suites"]["humaneval_plus"]["score_cand"], 1.0)
+        self.assertLess(report["suites"]["math500"]["score_cand"], 1.0)
+
+        # Genuine syntax error inside a closed code block still trips new_structured_errors.
+        cand_bad = _perfect_outputs(datasets)
+        cand_bad["humaneval_plus"][0]["response"] = "```python\ndef add_k(x: int) ->\n    return x\n```"
+        bad_report = vfe.evaluate_veryfast_pair(datasets, exact, cand_bad, speed_gain_pct=24.59, bootstrap_n=100)
+        self.assertEqual(bad_report["new_structured_errors"], 1)
+        self.assertFalse(bad_report["checks"]["zero_new_structured_errors"])
+
+    def test_dsml_tool_call_supported_in_session_bench(self):
+        tool_item = {
+            "question_id": "sb-dsml",
+            "prefix_id": "8K-p0",
+            "depth_bucket": "8K",
+            "category": "structured_synth",
+            "evidence_pos": "late",
+            "ground_truth": {
+                "synth_kind": "tool_call",
+                "tool": "read_file",
+                "required_args": {"Path": "batch.rs", "StartLine": 10},
+                "path_keys": ["Path"],
+            },
+        }
+        dsml_ok = (
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"read_file\">\n"
+            "<｜DSML｜ parameter name=\"Path\" string=\"true\">src/batch.rs</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"StartLine\" string=\"false\">10</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>"
+        )
+        res = session_bench_eval.grade_item(tool_item, dsml_ok)
+        self.assertTrue(res["format_valid"], res)
+        self.assertTrue(res["correct"], res)
+
+        dsml_wrong_arg = dsml_ok.replace(">10<", ">99<")
+        res_bad = session_bench_eval.grade_item(tool_item, dsml_wrong_arg)
+        self.assertTrue(res_bad["format_valid"], res_bad)
+        self.assertFalse(res_bad["correct"], res_bad)
+
+    def test_8gram_loop_distinguishes_latex_derivation_from_degenerate_loop(self):
+        # Normal multi-step LaTeX math derivation repeating \frac{1}{2} notation 7 times.
+        derivation = "\n".join([
+            r"Step 1: $a_1 = \frac{1}{2} + \frac{1}{3} = \frac{5}{6}$.",
+            r"Step 2: $a_2 = \frac{1}{2} + \frac{1}{4} = \frac{3}{4}$.",
+            r"Step 3: $a_3 = \frac{1}{2} + \frac{1}{5} = \frac{7}{10}$.",
+            r"Step 4: $a_4 = \frac{1}{2} + \frac{1}{6} = \frac{2}{3}$.",
+            r"Step 5: $a_5 = \frac{1}{2} + \frac{1}{7} = \frac{9}{14}$.",
+            r"Step 6: $a_6 = \frac{1}{2} + \frac{1}{8} = \frac{5}{8}$.",
+            r"Step 7: $a_7 = \frac{1}{2} + \frac{1}{9} = \frac{11}{18}$.",
+            r"Therefore the answer is $\boxed{1}$.",
+        ])
+        self.assertFalse(session_bench_eval.inspect_thinking_and_loops(derivation)["has_8gram_loop"])
+
+        # Genuine prose 8-gram loop must still be caught 100%.
+        prose_loop = "we must check the exact residual norm before continuing " * 6
+        self.assertTrue(session_bench_eval.inspect_thinking_and_loops(prose_loop)["has_8gram_loop"])
+
+        # Genuine consecutive math dead loop must still be caught 100%.
+        math_loop = r"\frac{1}{2} + \frac{1}{3} = \frac{5}{6} " * 6
+        self.assertTrue(session_bench_eval.inspect_thinking_and_loops(math_loop)["has_8gram_loop"])
+
+    def test_calibrated_veryfast_boundaries_pass_end_to_end(self):
+        datasets = _make_synthetic_suites()
+        exact = _perfect_outputs(datasets)
+        cand = _perfect_outputs(datasets)
+
+        # 1. Six truncated code blocks in humaneval_plus (still wrong, but not structured_error).
+        for idx in range(2):
+            cand["humaneval_plus"][idx]["response"] = "```python\ndef add_k(x: int) -> int:\n    return x +"
+        # 2. Four step-by-step LaTeX derivations in math500 + 1 truncated formula.
+        derivation = (
+            r"We compute $s_1 = \frac{1}{2} + 1$, $s_2 = \frac{1}{2} + 2$, "
+            r"$s_3 = \frac{1}{2} + 3$, $s_4 = \frac{1}{2} + 4$, "
+            r"$s_5 = \frac{1}{2} + 5$, $s_6 = \frac{1}{2} + 6$. "
+        )
+        for idx in range(4):
+            cand["math500"][idx]["response"] = derivation + f"Result is \\boxed{{{idx + 1}}}."
+        cand["math500"][4]["response"] = r"Working: \boxed{\frac{1}{2"
+        # 3. DSML tool call + 2 budget-truncated outputs in session_bench.
+        cand["session_bench"][0]["response"] = (
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"read_file\">\n"
+            "<｜DSML｜ parameter name=\"Path\" string=\"true\">src/batch.rs</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>"
+        )
+        for idx in (1, 2):
+            cand["session_bench"][idx]["response"] = '{"value": 2, "unit": "tok'
+            cand["session_bench"][idx]["finish_reason"] = "length"
+
+        report = vfe.evaluate_veryfast_pair(datasets, exact, cand, speed_gain_pct=24.59, bootstrap_n=100)
+        self.assertEqual(report["new_8gram_loops"], 0, report)
+        self.assertEqual(report["new_structured_errors"], 0, report)
+        self.assertEqual(report["new_tool_call_errors"], 0, report)
+        self.assertTrue(report["pass"], report)
+
+    def test_negative_calibration_guards_reject_bypasses(self):
+        # 1. Authoritative finish_reason="stop" or truncated=False overrides unclosed fence heuristic.
+        unclosed_code = "```python\ndef add_k(x: int) -> int:\n    return x +"
+        self.assertFalse(session_bench_eval.is_budget_truncated(unclosed_code, {"finish_reason": "stop"}))
+        self.assertFalse(session_bench_eval.is_budget_truncated(unclosed_code, {"truncated": False}))
+        self.assertFalse(
+            session_bench_eval.is_budget_truncated(
+                unclosed_code, {"completion_tokens": 120, "max_tokens": 1024}
+            )
+        )
+        long_unclosed_think = "<think>" + ("deriving step by step " * 60)
+        self.assertTrue(session_bench_eval.is_budget_truncated(long_unclosed_think))
+        self.assertFalse(session_bench_eval.is_budget_truncated(long_unclosed_think, {"finish_reason": "stop"}))
+        self.assertFalse(session_bench_eval.is_budget_truncated("<think>short unclosed"))
+
+        datasets = _make_synthetic_suites()
+        exact = _perfect_outputs(datasets)
+        cand_stop = _perfect_outputs(datasets)
+        cand_stop["humaneval_plus"][0]["response"] = unclosed_code
+        cand_stop["humaneval_plus"][0]["finish_reason"] = "stop"
+        stop_report = vfe.evaluate_veryfast_pair(datasets, exact, cand_stop, speed_gain_pct=24.59, bootstrap_n=100)
+        self.assertEqual(stop_report["new_structured_errors"], 1, stop_report)
+        self.assertFalse(stop_report["checks"]["zero_new_structured_errors"])
+
+        # 2. Closed code block containing r"\[" or "$$$" plus a SyntaxError must not be exempted.
+        regex_syntax_err = (
+            "```python\n"
+            "def add_k(x: int) ->\n"
+            "    pat = r'\\['\n"
+            "    cost = '$$$'\n"
+            "    return x\n"
+            "```"
+        )
+        self.assertFalse(session_bench_eval.is_budget_truncated(regex_syntax_err))
+        cand_regex = _perfect_outputs(datasets)
+        cand_regex["humaneval_plus"][0]["response"] = regex_syntax_err
+        regex_report = vfe.evaluate_veryfast_pair(datasets, exact, cand_regex, speed_gain_pct=24.59, bootstrap_n=100)
+        self.assertEqual(regex_report["new_structured_errors"], 1, regex_report)
+        self.assertFalse(regex_report["checks"]["zero_new_structured_errors"])
+
+        # 3. Malformed DSML parameter, unclosed calls wrapper, invalid string attr, or multiple invokes must fail.
+        bad_dsml_cases = [
+            (
+                "truncated_param",
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"read_file\">\n"
+                "<｜DSML｜ parameter name=\"Path\" string=\"true\">src/batch.rs</｜DSML｜ parameter>\n"
+                "<｜DSML｜ parameter name=\"StartLine\" string=\"false\">10\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls>",
+            ),
+            (
+                "unclosed_calls",
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"read_file\">\n"
+                "<｜DSML｜ parameter name=\"Path\" string=\"true\">src/batch.rs</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>",
+            ),
+            (
+                "invalid_string_attr",
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"read_file\">\n"
+                "<｜DSML｜ parameter name=\"Path\" string=\"maybe\">src/batch.rs</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls>",
+            ),
+            (
+                "multiple_invokes",
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"read_file\"></｜DSML｜ invoke>\n"
+                "<｜DSML｜ invoke name=\"read_file\"></｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls>",
+            ),
+        ]
+        for label, payload in bad_dsml_cases:
+            with self.subTest(dsml_case=label):
+                parsed, strict = session_bench_eval.extract_dsml_tool_call(payload)
+                self.assertIsNone(parsed)
+                self.assertFalse(strict)
+
+        # 4. JSON 8-gram repeated 6x (non-consecutive) must still trigger has_8gram_loop.
+        json_loop = " ".join(
+            f'item_{idx}: {{"key": "value", "code": 1}} note_{idx}'
+            for idx in range(6)
+        )
+        self.assertTrue(session_bench_eval.inspect_thinking_and_loops(json_loop)["has_8gram_loop"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -169,7 +169,7 @@ Measure lane costs through prefill and decode at the deployment's context sizes.
 A lane reserves its prompt and up to `lane_reserve_tokens` (default 4096) more.
 The native KV capacity follows that reservation on every growth step. This
 applies whether the request supplies `max_output_tokens` or uses the checkpoint
-window. Restoring a snapshot also keeps spare capacity within the current lease. `precision` (`auto`, `exact` or `fast`)
+window. Restoring a snapshot also keeps spare capacity within the current lease. `precision` (`auto`, `exact`, `fast` or `veryfast`)
 applies to every lane. `max_stall_seconds` cancels a lane whose client stops
 reading events.
 

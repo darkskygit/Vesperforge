@@ -108,8 +108,10 @@ Fused kernels must match the stock MLX graph at `0 ULP` in the
 native parity suite unless a named tolerance exception applies. A lossy
 plan uses an explicit bit. Promotion to `AUTO_CERTIFIED` requires the
 offline lossy gate and the paired untruncated session benchmark blind
-holdout, or the exception evidence below. The lossy-gate thresholds
-stay fixed.
+holdout, or the exception evidence below. Promotion to
+`VERYFAST_CERTIFIED` requires the four-suite objective benchmark gate
+with verified speed gain and zero new regressions. The lossy-gate
+thresholds stay fixed.
 
 Tolerance exceptions require structural rollback and width parity,
 native MTP parity or external draft verification where applicable, and a
@@ -124,6 +126,7 @@ approved scope.
 | Ling-3.2 fused Metal kernels (`C_BAILING_PREFILL` for prefill) | Paged Flash-MLA and block-FP8 matrix MoE in `auto` and `fast` prefill. Two-pass paged MLA decode. | Long `exact` prefills use the reference. Decode matches FP32 within tolerance and keeps bit-exact single-row, batched and NextN verification parity. |
 | ERNIE-5.5 prefill (`C_ERNIE55_PREFILL`) | Metal 4 NAX 4-SG Split-D prefill attention and absorbed BF16 MLA matmul in `auto` and `fast`. | Prefill matches FP32 within tolerance. The `exact` plan, decode and DSpark verification use FP32/reference paths. |
 | DeepSeek-V4.1 sparse prefill (`C_DS41_PREFILL`) | Compatible sparse attention with at least 16 prefill rows on NAX. | Matches FP32 within tolerance. Shorter chunks, decode and `exact` keep exact kernels. |
+| DeepSeek-V4.1 INT8 prefill (`K_DS41_PREFILL_INT8`, `0x400400`) | Certified under `VERYFAST_CERTIFIED` (`--precision veryfast`) for Trellis G128 NAX prefill projections on DeepSeek-V4.1. | Other models inherit `fast` and `auto`. `exact`, `auto`, `fast` and decode keep exact or FP16 paths. |
 | Affine NAX decode projections (`C_VERIFY_NAX_QMV`) | Split-K BF16 projections on Qwen3.8-27B and Qwen4-35B-A3B for two to four greedy lanes at any context on NAX. Also applies to eight-row verification in one greedy Qwen3.8-27B lane with a Q4 DFlash2 draft and supported affine projections. | Matches FP32 within tolerance. The certified path covers eligible group-64 and group-128 weights. Qwen4 at width one and shorter external verify blocks omit the projection bit. |
 | NAX BF16 decode SDPA (`C_VERIFY_NAX_SDPA`) | Metal 4 4-SG Split-D attention on Qwen3.8-27B and Inkling-2 at any context for one to four greedy lanes on NAX. It covers plain decode and native speculative verification on both models. Qwen3.8-27B also uses it for external DFlash2 verification. | Matches FP32 within tolerance. Where both bits qualify, the scheduler can combine NAX attention and projections. |
 | Fused hyperconnection decode projections (`native/flash_hc_v2.hpp`) | Two-pass Metal decode projections for affine and dense BF16 hyperconnection weights across widths 1 to 8, fusing residual write, RMSNorm, down/up projections and stream mixing in FP32. | Keeps bit-exact `0 ULP` parity across widths 1 to 8 and for residual updates against `hc_write`, while matching stock BF16 `hc_block` within BF16 tolerance due to FP32 epilogue fusion. |

@@ -25,6 +25,7 @@ CATALOG = {
         "C_VERIFY_NAX_QMV": C_VERIFY_NAX_QMV,
         "C_VERIFY_NAX_SDPA": C_VERIFY_NAX_SDPA,
         "C_DS41_PREFILL": C_DS41_PREFILL,
+        "K_DS41_PREFILL_INT8": 0x400,
     },
     "masks": {
         "C": 0x0070_00ff,
@@ -147,7 +148,7 @@ class PlanClassTest(unittest.TestCase):
             plan_class(0)
         with self.assertRaises(ValueError):
             plan_class(1 << 24)
-        for retired in ("W_HOT_HI6", "0x1", "0x10", "0x400", "0x1000", "4096"):
+        for retired in ("W_HOT_HI6", "0x1", "0x10", "0x1000", "4096"):
             with self.subTest(retired=retired), self.assertRaises(ValueError):
                 parse_plan(retired)
         synthetic_w = {
@@ -990,7 +991,7 @@ class SuiteAndCliTest(unittest.TestCase):
             self.assertEqual(receipt["class"], "auto")
             for retired in (
                 "C_QWEN_WIDE_M4", "C_FLASH_WIDE_QMV", "W_HOT_HI6", "W_HOT_HI5", "W_HOT_HI4",
-                "0x1", "0x2", "0x4", "0x10", "0x400", "0x1000", "0x2000", "0x4000",
+                "0x1", "0x2", "0x4", "0x10", "0x1000", "0x2000", "0x4000",
             ):
                 with self.subTest(retired=retired):
                     bad = subprocess.run(

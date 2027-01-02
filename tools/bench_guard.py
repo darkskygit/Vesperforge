@@ -343,6 +343,7 @@ KNOWN_PLAN_BITS: dict[str, int] = {
     "C_BAILING_PREFILL": 1 << 5,
     "C_ERNIE55_PREFILL": 1 << 6,
     "C_QWEN_DFLASH_QMM": 1 << 7,
+    "K_DS41_PREFILL_INT8": 1 << 10,
     "C_VERIFY_NAX_QMV": 1 << 20,
     "C_VERIFY_NAX_SDPA": 1 << 21,
     "C_DS41_PREFILL": 1 << 22,

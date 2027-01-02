@@ -66,7 +66,7 @@ Options:
       --hide-thinking    Hide reasoning tokens on stdout in --prompt runs
   -q, --quiet            Suppress non-error status and note lines on stderr
       --wired-gib N      Process-local Metal wired limit in GiB
-      --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
+      --precision MODE   auto, exact, fast or veryfast (default: auto, certified plans only)
       --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
       --thinking         Enable the checkpoint's reasoning mode
       --mtp              Enable MTP, NextN or DSpark (overrides VESPERFORGE_MTP=0; default on
@@ -2257,6 +2257,10 @@ mod batch_cli_tests {
             panic!("expected batch mode");
         };
         assert_eq!(fast.precision, PrecisionMode::Fast);
+        let Command::Batch(veryfast) = parse(&["--requests", "-", "--precision", "veryfast"]).unwrap() else {
+            panic!("expected batch mode");
+        };
+        assert_eq!(veryfast.precision, PrecisionMode::VeryFast);
         assert!(parse(&["--requests", "-", "--precision", "lossy"]).is_err());
         assert_eq!(options.sentinel, SentinelMode::Shadow);
         let Command::Batch(active) = parse(&["--requests", "-", "--sentinel", "active"]).unwrap() else {

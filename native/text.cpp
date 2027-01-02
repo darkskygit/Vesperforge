@@ -1761,7 +1761,7 @@ std::vector<uint8_t> deepseek_image_mask(const Model& model, std::span<const int
 }
 
 inline bool deepseek_plan_supported(precision::Plan plan, bool prefill = false) {
-    const auto allowed = prefill ? precision::c_ds41_prefill : precision::exact;
+    const auto allowed = prefill ? precision::ds41_prefill_nax : precision::exact;
     return (plan & ~allowed) == precision::exact;
 }
 

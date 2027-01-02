@@ -44,10 +44,10 @@ pub fn next_admission(waiting: &[PrecisionMode]) -> Option<usize> {
         .or_else(|| (!waiting.is_empty()).then_some(0))
 }
 
-/// True when the scheduler should look past a `fast` request at the head of the queue for an
-/// exact request before admitting it.
+/// True when the scheduler should look past a `fast` or `veryfast` request at the head of
+/// the queue for an exact request before admitting it.
 pub fn should_look_ahead(head: Option<PrecisionMode>) -> bool {
-    head == Some(PrecisionMode::Fast)
+    matches!(head, Some(PrecisionMode::Fast | PrecisionMode::VeryFast))
 }
 
 /// Strict 1:1 rotation over the plan groups present in a tick.

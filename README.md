@@ -146,6 +146,7 @@ sessions. Peak memory is the physical footprint of the whole process.
 | `auto` (default) | Daily use | Exact kernels, plus a short list of faster paths checked against a reference |
 | `exact` | Reproducible runs | The same input gives the same tokens at every batch width |
 | `fast` | Reserved for more certified paths | Same as `auto` for text today |
+| `veryfast` | Faster long-context prefill | Certified higher-throughput paths such as DeepSeek-V4.1 INT8 prefill, inheriting `fast` and `auto` elsewhere |
 
 Compare models, Macs and other runtimes at
 [vesperforge.dev](https://vesperforge.dev). The data is in

@@ -6071,6 +6071,9 @@ impl TextLayout {
         if self.bos_sink_guard && mode != PrecisionMode::Exact {
             bytes.extend_from_slice(b"bos_sink_guard=1");
         }
+        if mode == PrecisionMode::VeryFast {
+            bytes.extend_from_slice(b"precision=veryfast");
+        }
         if let Some(raw) = qsa_override {
             bytes.extend_from_slice(b"qsa_native=");
             bytes.extend_from_slice(raw.as_encoded_bytes());
@@ -19863,11 +19866,23 @@ mod tests {
         let exact_id = guarded.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Exact, false, false);
         let auto_id = guarded.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Auto, false, false);
         let fast_id = guarded.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Fast, false, false);
+        let veryfast_id = guarded.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::VeryFast, false, false);
         assert_ne!(exact_id, auto_id);
         assert_eq!(auto_id, fast_id);
+        assert_ne!(veryfast_id, exact_id);
+        assert_ne!(veryfast_id, auto_id);
+        assert_ne!(veryfast_id, fast_id);
         assert_ne!(
             guarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Exact, false, false),
             guarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Auto, false, false),
+        );
+        assert_ne!(
+            guarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Auto, false, false),
+            guarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::VeryFast, false, false),
+        );
+        assert_ne!(
+            unguarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Auto, false, false),
+            unguarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::VeryFast, false, false),
         );
 
         // Non-guarded checkpoints keep identical domains across exact and auto on Plan::EXACT.

@@ -4917,6 +4917,7 @@ fn precision_tag(mode: PrecisionMode) -> u8 {
         PrecisionMode::Exact => 0,
         PrecisionMode::Auto => 1,
         PrecisionMode::Fast => 2,
+        PrecisionMode::VeryFast => 3,
     }
 }
 

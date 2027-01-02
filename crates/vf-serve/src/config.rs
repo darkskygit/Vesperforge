@@ -244,7 +244,7 @@ pub struct TextModelConfig {
     /// reserves next whenever it grows past that.
     #[serde(default = "default_lane_reserve_tokens")]
     pub lane_reserve_tokens: u64,
-    /// Precision of every lane: auto, exact or fast.
+    /// Precision of every lane: auto, exact, fast or veryfast.
     #[serde(default)]
     pub precision: PrecisionMode,
     /// Layout for Hugging Face FP8 and activation-order GPTQ weights: auto, bf16, q8 or oq4.

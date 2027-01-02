@@ -91,6 +91,7 @@ Results are JSON lines in completion order. A failed line has `"status": "error"
 | `auto` (default) | Exact kernels plus the certified faster paths |
 | `exact` | Reference results. The same input gives the same tokens at every batch width |
 | `fast` | Uses the same text precision plan as `auto` |
+| `veryfast` | Adds certified higher-throughput paths such as DeepSeek-V4.1 INT8 prefill, falling back to `fast` and `auto` on other models |
 
 While an `exact` request is active, new `auto` requests also run exact. Section 4 of the
 [architecture guide](architecture.md) describes the certified paths. Set `VESPERFORGE_CANDIDATE_PLAN` to a plan name or

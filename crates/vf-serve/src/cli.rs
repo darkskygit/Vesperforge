@@ -37,7 +37,7 @@ Without --config or --model, reads $VESPERFORGE_HOME/vesperforge.toml
       --host IP                        Override the listening IP
       --port PORT                      Override the listening port
       --bearer-token-env ENV           Read the token from ENV
-      --precision MODE                 auto, exact or fast
+      --precision MODE                 auto, exact, fast or veryfast
       --draft-model PATH               Load an external DFlash2 draft model directory
       --draft-quant T                  DFlash2 weight layout: q4, q8 or bf16 (default: q4)
       --no-preload                     Defer model loading until the first request in model mode
@@ -630,11 +630,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_accepts_auto_exact_and_fast_precision() {
+    fn parse_args_accepts_auto_exact_fast_and_veryfast_precision() {
         for (raw, expected) in [
             ("auto", vesperforge::precision::PrecisionMode::Auto),
             ("exact", vesperforge::precision::PrecisionMode::Exact),
             ("fast", vesperforge::precision::PrecisionMode::Fast),
+            ("veryfast", vesperforge::precision::PrecisionMode::VeryFast),
         ] {
             let Command::Serve(opts) =
                 parse_args(["--model", "/tmp/inkling2", "--precision", raw].map(OsString::from)).unwrap()

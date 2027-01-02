@@ -1188,7 +1188,7 @@ def _pair_rows_by_id(
     dataset: List[Dict[str, Any]],
     exact_rows: List[Dict[str, Any]],
     cand_rows: List[Dict[str, Any]],
-) -> List[Tuple[Dict[str, Any], str, str]]:
+) -> List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]]:
     exact_map = {row["question_id"]: row for row in exact_rows if "question_id" in row}
     cand_map = {row["question_id"]: row for row in cand_rows if "question_id" in row}
     paired = []
@@ -1198,7 +1198,7 @@ def _pair_rows_by_id(
             raise ValueError(f"Missing exact output for {suite_name}:{qid}")
         if qid not in cand_map:
             raise ValueError(f"Missing candidate output for {suite_name}:{qid}")
-        paired.append((item, _extract_response_text(exact_map[qid]), _extract_response_text(cand_map[qid])))
+        paired.append((item, exact_map[qid], cand_map[qid]))
     return paired
 
 
@@ -1233,7 +1233,10 @@ def evaluate_veryfast_pair(
         cand_hits = 0
         new_loops = 0
         new_struct = 0
-        for item, ex_txt, ca_txt in paired:
+        for item, ex_row, ca_row in paired:
+            ex_txt = _extract_response_text(ex_row)
+            ca_txt = _extract_response_text(ca_row)
+            ca_truncated = session_bench_eval.is_budget_truncated(ca_txt, ca_row)
             if suite_name == "ruler":
                 ex_res = grade_ruler_item(item, ex_txt)
                 ca_res = grade_ruler_item(item, ca_txt)
@@ -1260,7 +1263,7 @@ def evaluate_veryfast_pair(
             cand_hits += int(ca_res["correct"])
             if not ex_res["has_8gram_loop"] and ca_res["has_8gram_loop"]:
                 new_loops += 1
-            if struct_reg:
+            if struct_reg and not ca_truncated:
                 new_struct += 1
 
         n = len(paired)
@@ -1324,7 +1327,7 @@ def evaluate_veryfast_pair(
 def build_probe_requests(
     datasets: Dict[str, List[Dict[str, Any]]],
     *,
-    max_tokens: int = 512,
+    max_tokens: int = 1024,
     thinking: bool = False,
     batch_size: int = 4,
 ) -> List[Dict[str, Any]]:
@@ -1378,7 +1381,7 @@ def collect_paired_outputs(
     datasets: Dict[str, List[Dict[str, Any]]],
     out_dir: Path,
     *,
-    max_tokens: int = 512,
+    max_tokens: int = 1024,
     thinking: bool = False,
     extra_args: Sequence[str] = (),
 ) -> Dict[str, Tuple[Path, Path]]:
@@ -1392,6 +1395,8 @@ def collect_paired_outputs(
 
     exact_by_suite: Dict[str, Dict[str, str]] = {name: {} for name in SUITE_ORDER}
     cand_by_suite: Dict[str, Dict[str, str]] = {name: {} for name in SUITE_ORDER}
+    exact_trunc_by_suite: Dict[str, Dict[str, bool]] = {name: {} for name in SUITE_ORDER}
+    cand_trunc_by_suite: Dict[str, Dict[str, bool]] = {name: {} for name in SUITE_ORDER}
     for line in proc.stdout.splitlines():
         if not line.strip():
             continue
@@ -1415,6 +1420,8 @@ def collect_paired_outputs(
                 raise RuntimeError(f"probe response {suite_name}:{qid} missing paired responses")
             exact_by_suite[suite_name][qid] = str(item["exact_response"])
             cand_by_suite[suite_name][qid] = str(item["candidate_response"])
+            exact_trunc_by_suite[suite_name][qid] = bool(item.get("exact_truncated", False))
+            cand_trunc_by_suite[suite_name][qid] = bool(item.get("candidate_truncated", False))
 
     for suite_name in SUITE_ORDER:
         expected_ids = [str(row["question_id"]) for row in datasets[suite_name]]
@@ -1435,11 +1442,19 @@ def collect_paired_outputs(
         ex_path = out_root / f"{suite_name}_exact.jsonl"
         ca_path = out_root / f"{suite_name}_candidate.jsonl"
         ex_rows = [
-            {"question_id": str(row["question_id"]), "response": exact_by_suite[suite_name][str(row["question_id"])]}
+            {
+                "question_id": str(row["question_id"]),
+                "response": exact_by_suite[suite_name][str(row["question_id"])],
+                "truncated": exact_trunc_by_suite[suite_name][str(row["question_id"])],
+            }
             for row in datasets[suite_name]
         ]
         ca_rows = [
-            {"question_id": str(row["question_id"]), "response": cand_by_suite[suite_name][str(row["question_id"])]}
+            {
+                "question_id": str(row["question_id"]),
+                "response": cand_by_suite[suite_name][str(row["question_id"])],
+                "truncated": cand_trunc_by_suite[suite_name][str(row["question_id"])],
+            }
             for row in datasets[suite_name]
         ]
         ex_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in ex_rows), encoding="utf-8")
@@ -1468,7 +1483,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     collect_cmd.add_argument("--data-dir", type=Path)
     collect_cmd.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     collect_cmd.add_argument("--out-dir", type=Path, required=True)
-    collect_cmd.add_argument("--max-tokens", type=int, default=512)
+    collect_cmd.add_argument("--max-tokens", type=int, default=1024)
     collect_cmd.add_argument("--thinking", action="store_true")
 
     eval_cmd = sub.add_parser("evaluate", help="Grade paired offline outputs and emit an objective report.")

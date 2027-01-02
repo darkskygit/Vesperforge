@@ -2426,6 +2426,7 @@ async fn text_precision_wire_contract_and_reporting() {
         (Some(json!("exact")), "exact", "exact", &exact_plan),
         (Some(json!("auto")), "auto", "auto", &auto_plan),
         (Some(json!("fast")), "fast", "fast", &auto_plan),
+        (Some(json!("veryfast")), "veryfast", "veryfast", &auto_plan),
     ] {
         let mut body = json!({"model": "fixture", "input": "hello", "store": true});
         if let Some(p) = precision_field {
@@ -2508,7 +2509,7 @@ async fn text_precision_wire_contract_and_reporting() {
     // 4. Invalid precision values on /v1/responses return 400 invalid_request with error.param == "/precision"
     //    and never echo user input (including "--precision").
     for bad in [
-        json!("veryfast"),
+        json!("turbo"),
         json!("--precision"),
         json!("AUTO"),
         json!("exact "),
@@ -2526,7 +2527,7 @@ async fn text_precision_wire_contract_and_reporting() {
         assert_eq!(body["error"]["code"], "invalid_request", "{bad}");
         assert_eq!(body["error"]["param"], "/precision", "{bad}");
         let msg = body["error"]["message"].as_str().unwrap();
-        assert!(msg.contains("auto, exact or fast"), "{body}");
+        assert!(msg.contains("auto, exact, fast or veryfast"), "{body}");
         assert!(!msg.contains("--precision"), "{body}");
     }
 
@@ -2564,7 +2565,7 @@ async fn text_precision_wire_contract_and_reporting() {
                     "model": "fixture",
                     "input": "blocked",
                     "previous_response_id": "resp_missing_parent",
-                    "precision": "veryfast"
+                    "precision": "turbo"
                 }))
                 .send(),
         )
@@ -2609,7 +2610,7 @@ async fn text_precision_wire_contract_and_reporting() {
                     "model": "fixture",
                     "input": "blocked",
                     "previous_response_id": "resp_missing_parent",
-                    "precision": "veryfast"
+                    "precision": "turbo"
                 }
             }))
             .send()
@@ -2677,11 +2678,26 @@ async fn text_precision_wire_contract_and_reporting() {
         }
     }
 
+    let chat_vf = h
+        .value(
+            "/v1/chat/completions",
+            json!({
+                "model": "fixture",
+                "precision": "veryfast",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await;
+    assert_eq!(
+        chat_vf["vf_precision"],
+        json!({"requested": "veryfast", "used": "veryfast", "plan": auto_plan})
+    );
+
     let chat_bad = h
         .post("/v1/chat/completions")
         .json(&json!({
             "model": "fixture",
-            "precision": "veryfast",
+            "precision": "turbo",
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .send()
@@ -2755,7 +2771,7 @@ async fn text_precision_wire_contract_and_reporting() {
             "type": "response.create",
             "model": "fixture",
             "input": "ws-bad-active",
-            "precision": "veryfast"
+            "precision": "turbo"
         })
         .to_string()
         .into(),
@@ -2775,7 +2791,7 @@ async fn text_precision_wire_contract_and_reporting() {
         err_frame["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("auto, exact or fast"),
+            .contains("auto, exact, fast or veryfast"),
         "{err_frame}"
     );
 
@@ -2850,6 +2866,7 @@ async fn text_precision_wire_contract_and_reporting() {
         (Some(json!("exact")), Some(PrecisionMode::Exact)),
         (Some(json!("auto")), Some(PrecisionMode::Auto)),
         (Some(json!("fast")), Some(PrecisionMode::Fast)),
+        (Some(json!("veryfast")), Some(PrecisionMode::VeryFast)),
     ] {
         let mut req = json!({"model": "fixture", "input": "probe"});
         if let Some(p) = precision {
@@ -2896,7 +2913,7 @@ async fn text_precision_wire_contract_and_reporting() {
     for bad_probe in [
         json!({
             "api": "responses",
-            "request": {"model": "fixture", "input": "probe", "precision": "veryfast"}
+            "request": {"model": "fixture", "input": "probe", "precision": "turbo"}
         }),
         json!({
             "api": "responses",
@@ -2906,7 +2923,7 @@ async fn text_precision_wire_contract_and_reporting() {
             "api": "chat_completions",
             "request": {
                 "model": "fixture",
-                "precision": "veryfast",
+                "precision": "turbo",
                 "messages": [{"role": "user", "content": "probe"}]
             }
         }),

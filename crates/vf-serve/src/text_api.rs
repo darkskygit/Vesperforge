@@ -271,9 +271,10 @@ pub(crate) fn parse_text_precision(value: &Value) -> Result<Option<PrecisionMode
             "auto" => Ok(Some(PrecisionMode::Auto)),
             "exact" => Ok(Some(PrecisionMode::Exact)),
             "fast" => Ok(Some(PrecisionMode::Fast)),
-            _ => Err(invalid("Text precision must be auto, exact or fast").at("/precision")),
+            "veryfast" => Ok(Some(PrecisionMode::VeryFast)),
+            _ => Err(invalid("Text precision must be auto, exact, fast or veryfast").at("/precision")),
         },
-        _ => Err(invalid("Text precision must be auto, exact or fast").at("/precision")),
+        _ => Err(invalid("Text precision must be auto, exact, fast or veryfast").at("/precision")),
     }
 }
 
@@ -6157,9 +6158,10 @@ mod tests {
         assert_eq!(parse_text_precision(&json!("exact")).unwrap(), Some(PrecisionMode::Exact));
         assert_eq!(parse_text_precision(&json!("auto")).unwrap(), Some(PrecisionMode::Auto));
         assert_eq!(parse_text_precision(&json!("fast")).unwrap(), Some(PrecisionMode::Fast));
+        assert_eq!(parse_text_precision(&json!("veryfast")).unwrap(), Some(PrecisionMode::VeryFast));
 
         for invalid_value in [
-            json!("veryfast"),
+            json!("turbo"),
             json!("--precision"),
             json!("AUTO"),
             json!("exact "),
@@ -6175,7 +6177,7 @@ mod tests {
             assert_eq!(fault.code, "invalid_request", "{invalid_value}");
             assert_eq!(fault.pointer, "/precision", "{invalid_value}");
             assert!(
-                fault.message.contains("auto, exact or fast"),
+                fault.message.contains("auto, exact, fast or veryfast"),
                 "unexpected message for {invalid_value}: {}",
                 fault.message
             );

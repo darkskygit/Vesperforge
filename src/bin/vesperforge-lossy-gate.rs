@@ -1076,30 +1076,35 @@ impl Gate {
             lcp = 1;
         }
         let shared = &full_prompts[0][..lcp];
-        let decode_until_eos = |sess: &mut TextSession<'_>, seed: u32, candidate: bool| -> Result<String> {
+        let decode_until_eos = |sess: &mut TextSession<'_>, seed: u32, candidate: bool| -> Result<(String, bool)> {
             if candidate && self.draft.is_some() {
                 let ids = self.draft_generate(&mut [(sess, seed, self.rows)], max_tokens, &chat.eos_token_ids)?;
-                return chat.tokenizer.decode(&ids[0], true).map_err(|e| e.to_string().into());
+                let truncated = !chat.eos_token_ids.contains(&seed) && (max_tokens == 0 || ids[0].len() >= max_tokens);
+                let text = chat.tokenizer.decode(&ids[0], true).map_err(|e| e.to_string())?;
+                return Ok((text, truncated));
             }
             let mut ids = Vec::with_capacity(max_tokens);
-            ids.push(seed);
-            if !chat.eos_token_ids.contains(&seed) {
+            let mut hit_eos = false;
+            if chat.eos_token_ids.contains(&seed) {
+                hit_eos = true;
+            } else if max_tokens > 0 {
+                ids.push(seed);
                 let mut cur = seed;
                 while ids.len() < max_tokens {
                     cur = sess.decode_greedy(cur)?;
                     if chat.eos_token_ids.contains(&cur) {
+                        hit_eos = true;
                         break;
                     }
                     ids.push(cur);
                 }
-            } else {
-                ids.clear();
             }
-            chat.tokenizer.decode(&ids, true).map_err(|e| e.to_string().into())
+            let text = chat.tokenizer.decode(&ids, true).map_err(|e| e.to_string())?;
+            Ok((text, !hit_eos))
         };
 
         if self.prefill_differs() {
-            let run_pass = |plan: Plan, candidate: bool| -> Result<Vec<String>> {
+            let run_pass = |plan: Plan, candidate: bool| -> Result<Vec<(String, bool)>> {
                 let mut session = self.session(max_len + max_tokens + 4, plan)?;
                 session.prefill(shared)?;
                 let prefix_frontier = session.savepoint()?;
@@ -1119,11 +1124,13 @@ impl Gate {
                 .iter()
                 .zip(exact_outs)
                 .zip(cand_outs)
-                .map(|((q, ex), ca)| {
+                .map(|((q, (ex, ex_trunc)), (ca, ca_trunc))| {
                     json!({
                         "question_id": q.question_id,
                         "exact_response": ex,
+                        "exact_truncated": ex_trunc,
                         "candidate_response": ca,
+                        "candidate_truncated": ca_trunc,
                     })
                 })
                 .collect();
@@ -1140,16 +1147,18 @@ impl Gate {
             session.set_plan(Plan::EXACT)?;
             let seed = session.extend_greedy(suffix)?;
             let q_frontier = session.savepoint()?;
-            let exact_text = decode_until_eos(&mut session, seed, false)?;
+            let (exact_text, exact_trunc) = decode_until_eos(&mut session, seed, false)?;
             session.rollback(q_frontier)?;
             session.set_plan(self.plan)?;
-            let cand_text = decode_until_eos(&mut session, seed, true)?;
+            let (cand_text, cand_trunc) = decode_until_eos(&mut session, seed, true)?;
             session.rollback(prefix_frontier)?;
             session.set_plan(Plan::EXACT)?;
             results.push(json!({
                 "question_id": q.question_id,
                 "exact_response": exact_text,
+                "exact_truncated": exact_trunc,
                 "candidate_response": cand_text,
+                "candidate_truncated": cand_trunc,
             }));
         }
         session.commit(prefix_frontier)?;
@@ -1174,22 +1183,31 @@ impl Gate {
             prompt_ids.push(ids);
         }
 
-        let run_lanes = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<String>> {
+        let run_lanes = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<(String, bool)>> {
             for s in sessions.iter_mut() {
                 s.set_plan(plan)?;
             }
             if candidate && self.draft.is_some() {
                 let mut lanes: Vec<_> = sessions.iter_mut().zip(seeds).map(|(s, &seed)| (s, seed, self.rows)).collect();
                 return self.draft_generate(&mut lanes, max_tokens, &chat.eos_token_ids)?.iter()
-                    .map(|ids| chat.tokenizer.decode(ids, true).map_err(|e| e.to_string().into()))
+                    .zip(seeds)
+                    .map(|(ids, seed)| {
+                        let truncated = !chat.eos_token_ids.contains(seed) && (max_tokens == 0 || ids.len() >= max_tokens);
+                        let text = chat.tokenizer.decode(ids, true).map_err(|e| e.to_string())?;
+                        Ok((text, truncated))
+                    })
                     .collect();
             }
             let n = sessions.len();
             let mut cur = seeds.to_vec();
             let mut done = vec![false; n];
+            let mut hit_eos = vec![false; n];
             let mut out_ids: Vec<Vec<u32>> = vec![Vec::with_capacity(max_tokens); n];
             for i in 0..n {
                 if chat.eos_token_ids.contains(&cur[i]) {
+                    done[i] = true;
+                    hit_eos[i] = true;
+                } else if max_tokens == 0 {
                     done[i] = true;
                 } else {
                     out_ids[i].push(cur[i]);
@@ -1206,6 +1224,7 @@ impl Gate {
                     cur[idx] = next;
                     if chat.eos_token_ids.contains(&next) {
                         done[idx] = true;
+                        hit_eos[idx] = true;
                     } else {
                         out_ids[idx].push(next);
                         if out_ids[idx].len() >= max_tokens {
@@ -1229,6 +1248,7 @@ impl Gate {
                         cur[idx] = next;
                         if chat.eos_token_ids.contains(&next) {
                             done[idx] = true;
+                            hit_eos[idx] = true;
                         } else {
                             out_ids[idx].push(next);
                             if out_ids[idx].len() >= max_tokens {
@@ -1240,12 +1260,16 @@ impl Gate {
             }
             out_ids
                 .iter()
-                .map(|ids| chat.tokenizer.decode(ids, true).map_err(|e| e.to_string().into()))
+                .zip(hit_eos)
+                .map(|(ids, eos)| {
+                    let text = chat.tokenizer.decode(ids, true).map_err(|e| e.to_string())?;
+                    Ok((text, !eos))
+                })
                 .collect()
         };
 
         let (exact_texts, cand_texts) = if self.prefill_differs() {
-            let run_pass = |plan: Plan, candidate: bool| -> Result<Vec<String>> {
+            let run_pass = |plan: Plan, candidate: bool| -> Result<Vec<(String, bool)>> {
                 let mut sessions = Vec::with_capacity(prompt_ids.len());
                 let mut seeds = Vec::with_capacity(prompt_ids.len());
                 for ids in &prompt_ids {
@@ -1283,11 +1307,13 @@ impl Gate {
             .iter()
             .zip(exact_texts)
             .zip(cand_texts)
-            .map(|((item, ex), ca)| {
+            .map(|((item, (ex, ex_trunc)), (ca, ca_trunc))| {
                 json!({
                     "question_id": item.question_id,
                     "exact_response": ex,
+                    "exact_truncated": ex_trunc,
                     "candidate_response": ca,
+                    "candidate_truncated": ca_trunc,
                 })
             })
             .collect();
@@ -1340,14 +1366,19 @@ impl Gate {
         }
 
 
-        let decode_wide = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<String>> {
+        let decode_wide = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<(String, bool)>> {
             for s in sessions.iter_mut() {
                 s.set_plan(plan)?;
             }
             if candidate && self.draft.is_some() {
                 let mut lanes: Vec<_> = sessions.iter_mut().zip(seeds).map(|(s, &seed)| (s, seed, self.rows)).collect();
                 return self.draft_generate(&mut lanes, max_tokens, &chat.eos_token_ids)?.iter()
-                    .map(|ids| chat.tokenizer.decode(ids, true).map_err(|e| e.to_string().into()))
+                    .zip(seeds)
+                    .map(|(ids, seed)| {
+                        let truncated = !chat.eos_token_ids.contains(seed) && (max_tokens == 0 || ids.len() >= max_tokens);
+                        let text = chat.tokenizer.decode(ids, true).map_err(|e| e.to_string())?;
+                        Ok((text, truncated))
+                    })
                     .collect();
             }
             let mut cur = seeds.to_vec();
@@ -1356,7 +1387,7 @@ impl Gate {
             for i in 0..n {
                 if chat.eos_token_ids.contains(&cur[i]) {
                     eos_seen[i] = true;
-                } else {
+                } else if max_tokens > 0 {
                     out_ids[i].push(cur[i]);
                 }
             }
@@ -1391,12 +1422,16 @@ impl Gate {
             }
             out_ids
                 .iter()
-                .map(|ids| chat.tokenizer.decode(ids, true).map_err(|e| e.to_string().into()))
+                .zip(eos_seen)
+                .map(|(ids, eos)| {
+                    let text = chat.tokenizer.decode(ids, true).map_err(|e| e.to_string())?;
+                    Ok((text, !eos))
+                })
                 .collect()
         };
 
         if self.prefill_differs() {
-            let run_pass = |plan: Plan, candidate: bool| -> Result<Vec<Vec<String>>> {
+            let run_pass = |plan: Plan, candidate: bool| -> Result<Vec<Vec<(String, bool)>>> {
                 let mut sessions = Vec::with_capacity(n);
                 let mut prefix_frontiers = Vec::with_capacity(n);
                 for i in 0..n {
@@ -1430,8 +1465,10 @@ impl Gate {
                     if round < lanes[i].questions.len() {
                         results.push(json!({
                             "question_id": lanes[i].questions[round].question_id,
-                            "exact_response": exact_rounds[round][i],
-                            "candidate_response": cand_rounds[round][i],
+                            "exact_response": exact_rounds[round][i].0,
+                            "exact_truncated": exact_rounds[round][i].1,
+                            "candidate_response": cand_rounds[round][i].0,
+                            "candidate_truncated": cand_rounds[round][i].1,
                         }));
                     }
                 }
@@ -1471,8 +1508,10 @@ impl Gate {
                 if round < lanes[i].questions.len() {
                     results.push(json!({
                         "question_id": lanes[i].questions[round].question_id,
-                        "exact_response": exact_texts[i],
-                        "candidate_response": cand_texts[i],
+                        "exact_response": exact_texts[i].0,
+                        "exact_truncated": exact_texts[i].1,
+                        "candidate_response": cand_texts[i].0,
+                        "candidate_truncated": cand_texts[i].1,
                     }));
                 }
             }

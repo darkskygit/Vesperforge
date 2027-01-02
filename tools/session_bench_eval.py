@@ -40,6 +40,32 @@ _THINK_TAG_RE = re.compile(r"<(/?)think>", re.IGNORECASE)
 _LOOP_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]|[^\sA-Za-z0-9_]")
 _FENCE_RE = re.compile(r"```(?:[A-Za-z0-9_+-]+)?\s*\n(.*?)```", re.DOTALL)
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_DSML_CALLS_OPEN_RE = re.compile(r"<[｜|]DSML[｜|]\s*calls\s*>")
+_DSML_CALLS_CLOSE_RE = re.compile(r"</[｜|]DSML[｜|]\s*calls\s*>")
+_DSML_INVOKE_OPEN_RE = re.compile(r"<[｜|]DSML[｜|]\s*invoke\b")
+_DSML_INVOKE_RE = re.compile(
+    r"<[｜|]DSML[｜|]\s*invoke\s+name=\"([^\"]+)\"\s*>(.*?)</[｜|]DSML[｜|]\s*invoke\s*>",
+    re.DOTALL,
+)
+_DSML_PARAM_RE = re.compile(
+    r"<[｜|]DSML[｜|]\s*parameter\s+([^>]*)>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>",
+    re.DOTALL,
+)
+_DSML_ATTR_RE = re.compile(r'(\w+)\s*=\s*"([^"]*)"')
+_LATEX_MATH_CMDS = frozenset({
+    "frac", "dfrac", "tfrac", "sqrt", "cdot", "times", "left", "right",
+    "text", "mathrm", "mathbf", "mathit", "mathbb", "mathcal", "operatorname", "mbox",
+    "begin", "end", "aligned", "align", "cases", "pmatrix", "bmatrix", "vmatrix", "matrix",
+    "quad", "qquad", "le", "ge", "leq", "geq", "neq", "approx", "equiv", "implies", "iff",
+    "sum", "prod", "int", "lim", "log", "ln", "sin", "cos", "tan", "cot", "sec", "csc",
+    "pi", "alpha", "beta", "gamma", "delta", "epsilon", "theta", "lambda", "mu", "sigma", "phi", "omega",
+    "infty", "pm", "mp", "div", "bmod", "pmod", "mod", "over", "binom", "choose", "boxed", "fbox",
+    "displaystyle", "ldots", "cdots", "dots", "rightarrow", "leftarrow", "to", "mapsto",
+    "in", "notin", "subset", "subseteq", "cup", "cap", "forall", "exists",
+    "vec", "hat", "bar", "tilde", "overline", "underline", "circ", "deg",
+})
+_LATEX_MATH_INDICATORS = frozenset({"\\", "$", "^"})
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
 _UNIT_ALIASES = {
     "b": "bytes",
@@ -136,6 +162,26 @@ def inspect_thinking_and_loops(text: str) -> Dict[str, Any]:
     }
 
 
+def _is_latex_math_gram(gram: Tuple[str, ...]) -> bool:
+    """Return True when an 8-gram is dominated by LaTeX/math notation rather than prose."""
+    if '"' in gram:
+        return False
+    has_indicator = any(tok in _LATEX_MATH_INDICATORS or tok in _LATEX_MATH_CMDS for tok in gram)
+    if not has_indicator:
+        return False
+    prose_words = 0
+    for idx, tok in enumerate(gram):
+        if idx > 0 and gram[idx - 1] == "\\":
+            continue
+        if tok in _LATEX_MATH_CMDS:
+            continue
+        if _CJK_CHAR_RE.match(tok):
+            prose_words += 1
+        elif len(tok) >= 2 and tok.isalpha():
+            prose_words += 1
+    return prose_words < 3
+
+
 def _detect_8gram_loop(tokens: List[str]) -> bool:
     """Detect consecutive periodic repeats (>=4x) or repeated 8-grams (>=6x in 256 tokens)."""
     n = len(tokens)
@@ -155,7 +201,7 @@ def _detect_8gram_loop(tokens: List[str]) -> bool:
             else:
                 run = 0
 
-    # 2. Sliding 256-token window: any 8-gram occurring >= 6 times
+    # 2. Sliding 256-token window: any prose 8-gram occurring >= 6 times (or LaTeX math 8-gram >= 12 times)
     if n >= 8:
         counts: Counter = Counter()
         window_grams: List[Tuple[str, ...]] = []
@@ -168,9 +214,130 @@ def _detect_8gram_loop(tokens: List[str]) -> bool:
                 counts[old] -= 1
                 if counts[old] == 0:
                     del counts[old]
-            if counts[gram] >= 6:
+            limit = 12 if _is_latex_math_gram(gram) else 6
+            if counts[gram] >= limit:
                 return True
     return False
+
+
+def _has_unclosed_boxed(text: str) -> bool:
+    pos = max(text.rfind("\\boxed"), text.rfind("\\fbox"))
+    if pos == -1:
+        return False
+    cursor = pos + (6 if text.startswith("\\boxed", pos) else 5)
+    while cursor < len(text) and text[cursor].isspace():
+        cursor += 1
+    if cursor >= len(text) or text[cursor] != "{":
+        return False
+    depth = 0
+    for idx in range(cursor, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return False
+    return depth > 0
+
+
+def is_budget_truncated(text: str, row: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True when an output was cut off by a max_tokens budget."""
+    if isinstance(row, dict):
+        finish_reason = row.get("finish_reason")
+        if isinstance(finish_reason, str) and finish_reason.strip():
+            return finish_reason.strip().lower() == "length"
+        if isinstance(row.get("truncated"), bool):
+            return row["truncated"]
+        comp_toks = row.get("completion_tokens")
+        max_toks = row.get("max_tokens")
+        if (
+            isinstance(comp_toks, int)
+            and not isinstance(comp_toks, bool)
+            and isinstance(max_toks, int)
+            and not isinstance(max_toks, bool)
+            and max_toks > 0
+        ):
+            return comp_toks >= max_toks
+    if not isinstance(text, str) or not text:
+        return False
+    fence_count = text.count("```")
+    if fence_count % 2 == 1:
+        return True
+    check_text = text[text.rfind("```") + 3:] if fence_count >= 2 else text
+    if check_text.count("$$") % 2 == 1:
+        return True
+    if check_text.rfind("\\[") > check_text.rfind("\\]"):
+        return True
+    if check_text.rfind("\\(") > check_text.rfind("\\)"):
+        return True
+    if _has_unclosed_boxed(check_text):
+        return True
+    outside_fences = _FENCE_RE.sub("", text) if fence_count >= 2 else text
+    open_depth = 0
+    for m in _THINK_TAG_RE.finditer(outside_fences):
+        if m.group(1) == "/":
+            if open_depth > 0:
+                open_depth -= 1
+        else:
+            open_depth += 1
+    if open_depth > 0 and len(text) >= 1024:
+        return True
+    return False
+
+
+def extract_dsml_tool_call(text: str) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Extract a DeepSeek native DSML tool call into {'tool': name, 'args': {...}}."""
+    stripped = text.strip()
+    if not stripped or "DSML" not in stripped:
+        return None, False
+    calls_open = _DSML_CALLS_OPEN_RE.search(stripped)
+    if calls_open is not None:
+        calls_close = _DSML_CALLS_CLOSE_RE.search(stripped, calls_open.end())
+        if calls_close is None:
+            return None, False
+    if len(_DSML_INVOKE_OPEN_RE.findall(stripped)) != 1:
+        return None, False
+    invokes = list(_DSML_INVOKE_RE.finditer(stripped))
+    if len(invokes) != 1:
+        return None, False
+    match = invokes[0]
+    tool_name = match.group(1).strip()
+    if not tool_name:
+        return None, False
+    body = match.group(2)
+    if _DSML_PARAM_RE.sub("", body).strip() != "":
+        return None, False
+    args: Dict[str, Any] = {}
+    for pm in _DSML_PARAM_RE.finditer(body):
+        attrs = dict(_DSML_ATTR_RE.findall(pm.group(1)))
+        param_name = attrs.get("name", "").strip()
+        if not param_name:
+            return None, False
+        raw_val = pm.group(2)
+        str_flag = attrs.get("string")
+        if str_flag is not None:
+            flag_norm = str_flag.strip().lower()
+            if flag_norm == "false":
+                try:
+                    args[param_name] = json.loads(raw_val.strip())
+                except ValueError:
+                    return None, False
+            elif flag_norm == "true":
+                args[param_name] = raw_val
+            else:
+                return None, False
+        else:
+            val_s = raw_val.strip()
+            if val_s and (val_s[0] in "{[\"-0123456789" or val_s in ("true", "false", "null")):
+                try:
+                    args[param_name] = json.loads(val_s)
+                except ValueError:
+                    args[param_name] = raw_val
+            else:
+                args[param_name] = raw_val
+    strict = stripped.startswith("<") and stripped.endswith(">")
+    return {"tool": tool_name, "args": args}, strict
 
 
 def extract_json_object(text: str) -> Tuple[Optional[Dict[str, Any]], bool]:
@@ -503,6 +670,8 @@ def grade_item(item: Dict[str, Any], response_text: str) -> Dict[str, Any]:
         synth_kind = gt["synth_kind"]
         if synth_kind == "tool_call":
             obj, strict = extract_json_object(final_text)
+            if obj is None:
+                obj, strict = extract_dsml_tool_call(final_text)
             if obj is None or not isinstance(obj.get("tool"), str) or not obj["tool"].strip() or not isinstance(obj.get("args"), dict):
                 return result
             result["format_valid"] = True
@@ -795,8 +964,11 @@ def evaluate_pair(
             missing_cand.append(qid)
             continue
 
-        ex_grade = grade_item(item, _extract_response_text(exact_map[qid]))
-        lo_grade = grade_item(item, _extract_response_text(cand_map[qid]))
+        ex_text = _extract_response_text(exact_map[qid])
+        lo_text = _extract_response_text(cand_map[qid])
+        ex_grade = grade_item(item, ex_text)
+        lo_grade = grade_item(item, lo_text)
+        lo_truncated = is_budget_truncated(lo_text, cand_map[qid])
         is_tool_call = (
             item["category"] == "structured_synth"
             and item.get("ground_truth", {}).get("synth_kind") == "tool_call"
@@ -812,6 +984,7 @@ def evaluate_pair(
             "lossy_correct": lo_grade["correct"],
             "exact_format_valid": ex_grade["format_valid"],
             "lossy_format_valid": lo_grade["format_valid"],
+            "lossy_budget_truncated": lo_truncated,
             "exact_think_present": ex_grade["think_present"],
             "exact_think_closed": ex_grade["think_closed"],
             "lossy_think_present": lo_grade["think_present"],
@@ -874,7 +1047,8 @@ def evaluate_pair(
     ex_think_n = sum(1 for r in paired_records if r["exact_think_present"])
     lo_think_n = sum(1 for r in paired_records if r["lossy_think_present"])
     new_format_errors = sum(
-        1 for r in paired_records if r["exact_format_valid"] and not r["lossy_format_valid"]
+        1 for r in paired_records
+        if r["exact_format_valid"] and not r["lossy_format_valid"] and not r["lossy_budget_truncated"]
     )
     new_tool_call_errors = sum(
         1 for r in paired_records if r["is_tool_call"] and r["exact_correct"] and not r["lossy_correct"]

@@ -23,6 +23,8 @@ pub enum PrecisionMode {
     Exact,
     /// Allow explicit acceleration knobs that change the sampling schedule or skip fallback.
     Fast,
+    /// Allow certified veryfast acceleration knobs with objective quality recovery.
+    VeryFast,
 }
 
 impl PrecisionMode {
@@ -31,13 +33,14 @@ impl PrecisionMode {
             Self::Auto => "auto",
             Self::Exact => "exact",
             Self::Fast => "fast",
+            Self::VeryFast => "veryfast",
         }
     }
 
     /// True when the mode inherits certified `auto` defaults (MTP, ragged cohort
     /// prefill and certified plans). `Exact` keeps bit-exact paths only.
     pub const fn allows_certified_defaults(self) -> bool {
-        matches!(self, Self::Auto | Self::Fast)
+        matches!(self, Self::Auto | Self::Fast | Self::VeryFast)
     }
 }
 
@@ -49,7 +52,8 @@ impl FromStr for PrecisionMode {
             "auto" => Ok(Self::Auto),
             "exact" => Ok(Self::Exact),
             "fast" => Ok(Self::Fast),
-            _ => Err(format!("--precision must be auto, exact or fast, not {value:?}")),
+            "veryfast" => Ok(Self::VeryFast),
+            _ => Err(format!("--precision must be auto, exact, fast or veryfast, not {value:?}")),
         }
     }
 }
@@ -60,7 +64,7 @@ impl fmt::Display for PrecisionMode {
     }
 }
 
-/// Requested precision of one image. Text requests use [`PrecisionMode`], which has no `veryfast`.
+/// Requested precision of one image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImagePrecision {
@@ -90,6 +94,7 @@ impl From<PrecisionMode> for ImagePrecision {
             PrecisionMode::Exact => Self::Exact,
             PrecisionMode::Auto => Self::Auto,
             PrecisionMode::Fast => Self::Fast,
+            PrecisionMode::VeryFast => Self::VeryFast,
         }
     }
 }
@@ -133,6 +138,13 @@ impl Plan {
     /// Metal 4 NAX sparse attention for compatible DeepSeek prefill chunks of at least 16 rows.
     pub const C_DS41_PREFILL: Self = Self(1 << 22);
 
+    // K class.
+    /// Full DeepSeek-V4.1 Trellis INT8 G128 NAX prefill (routed gate, up, down, and dense FFN).
+    pub const K_DS41_PREFILL_INT8: Self = Self(1 << 10);
+    pub const DS41_PREFILL_NAX: Self = Self(
+        Self::C_DS41_PREFILL.0 | Self::K_DS41_PREFILL_INT8.0,
+    );
+
     pub const C_MASK: Self = Self(0x0070_00ff);
     pub const K_MASK: Self = Self(0x0000_0f00);
     pub const W_MASK: Self = Self(0x000f_f000);
@@ -148,7 +160,8 @@ impl Plan {
     pub const PREFILL_ONLY: Self = Self(
         Self::C_BAILING_PREFILL.0
             | Self::C_ERNIE55_PREFILL.0
-            | Self::C_DS41_PREFILL.0,
+            | Self::C_DS41_PREFILL.0
+            | Self::K_DS41_PREFILL_INT8.0,
     );
 
     /// Decode knobs restricted to greedy lanes.
@@ -158,13 +171,14 @@ impl Plan {
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 6] = [
+    pub const KNOWN: [(Self, &'static str); 7] = [
         (Self::C_BAILING_PREFILL, "C_BAILING_PREFILL"),
         (Self::C_ERNIE55_PREFILL, "C_ERNIE55_PREFILL"),
         (Self::C_QWEN_DFLASH_QMM, "C_QWEN_DFLASH_QMM"),
         (Self::C_VERIFY_NAX_QMV, "C_VERIFY_NAX_QMV"),
         (Self::C_VERIFY_NAX_SDPA, "C_VERIFY_NAX_SDPA"),
         (Self::C_DS41_PREFILL, "C_DS41_PREFILL"),
+        (Self::K_DS41_PREFILL_INT8, "K_DS41_PREFILL_INT8"),
     ];
 
     pub const fn bits(self) -> u32 {
@@ -257,7 +271,7 @@ impl Plan {
         if matches!(model, ModelKind::DeepSeek41) && has_nax {
             self
         } else {
-            self.without(Self::C_DS41_PREFILL)
+            self.without(Self::DS41_PREFILL_NAX)
         }
     }
 
@@ -357,7 +371,7 @@ pub struct Certification {
 }
 
 /// Version of the certification table. Bump it when certification changes.
-pub const CERTIFICATION_VERSION: u32 = 10;
+pub const CERTIFICATION_VERSION: u32 = 11;
 
 const QWEN27_DFLASH2_QMV_RECEIPT_SHA256: &str =
     "f2c931701804f8e97a00ecd501f47383e8c008f397143582d9c7a9c11fcf8281";
@@ -440,6 +454,22 @@ pub const AUTO_CERTIFIED: &[Certification] = &[
 
 /// Certified `fast` promotions layered on top of `AUTO_CERTIFIED`.
 pub const FAST_CERTIFIED: &[Certification] = &[];
+
+/// Certified `veryfast` promotions layered on top of `AUTO_CERTIFIED` and `FAST_CERTIFIED`.
+///
+/// DeepSeek-V4.1 uses `K_DS41_PREFILL_INT8` (combined with `C_DS41_PREFILL` as `0x400400`)
+/// for full INT8 trellis prefill on NAX GPUs. Its decode plan stays exact. Models without an
+/// entry here safely inherit their certified `fast` and `auto` plans.
+pub const VERYFAST_CERTIFIED: &[Certification] = &[
+    Certification {
+        model: ModelKind::DeepSeek41,
+        buckets: (0, 5),
+        widths: (1, usize::MAX),
+        external_draft: false,
+        plan: Plan::K_DS41_PREFILL_INT8,
+        receipt_sha256: "251d5ed39c764ac780fce483486c16d3b986ad7fbfc7c34a5b98606db96c04f4",
+    },
+];
 
 fn lookup(table: &[Certification], model: ModelKind, context_len: usize, max_width: usize, external_draft: bool) -> Plan {
     let bucket = context_bucket(context_len);
@@ -551,7 +581,7 @@ pub fn effective_decode_plans(plans: &[Plan]) -> Vec<Plan> {
 pub fn effective_decode_plans_with_nax_guard(
     plans: &[Plan], guard_nax: impl Fn(usize) -> bool,
 ) -> Vec<Plan> {
-    let prefill_only_decode_exact = Plan::C_DS41_PREFILL;
+    let prefill_only_decode_exact = Plan::DS41_PREFILL_NAX;
     plans.iter().enumerate().map(|(lane, &plan)| {
         let plan = plan.without(prefill_only_decode_exact);
         if plan.intersects(Plan::C_VERIFY_NAX_QMV) {
@@ -601,10 +631,16 @@ pub fn resolve_with_candidate(
         return Plan::EXACT;
     }
     let auto = auto_plan_for_draft(model, context_len, max_width, external_draft);
-    let base = if mode == PrecisionMode::Fast {
-        auto | lookup(FAST_CERTIFIED, model, context_len, max_width, external_draft)
-    } else {
-        auto
+    let base = match mode {
+        PrecisionMode::Exact => Plan::EXACT,
+        PrecisionMode::Auto => auto,
+        PrecisionMode::Fast => {
+            auto | lookup(FAST_CERTIFIED, model, context_len, max_width, external_draft)
+        }
+        PrecisionMode::VeryFast => {
+            auto | lookup(FAST_CERTIFIED, model, context_len, max_width, external_draft)
+                | lookup(VERYFAST_CERTIFIED, model, context_len, max_width, external_draft)
+        }
     };
     match candidate {
         Some(extra) if external_draft && extra.contains(Plan::C_QWEN_DFLASH_QMM) => {
@@ -619,9 +655,8 @@ pub fn resolve_with_candidate(
 ///
 /// Non-test callers that read `VESPERFORGE_CANDIDATE_PLAN` should prefer [`try_resolve`].
 pub fn resolve(mode: PrecisionMode, model: ModelKind, context_len: usize, max_width: usize) -> Plan {
-    try_resolve(mode, model, context_len, max_width).unwrap_or_else(|_| match mode {
-        PrecisionMode::Exact => Plan::EXACT,
-        PrecisionMode::Auto | PrecisionMode::Fast => auto_plan_for(model, context_len, max_width),
+    try_resolve(mode, model, context_len, max_width).unwrap_or_else(|_| {
+        resolve_with_candidate(mode, model, context_len, max_width, false, None)
     })
 }
 
@@ -884,7 +919,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 6);
+        assert_eq!(Plan::KNOWN.len(), 7);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -902,7 +937,7 @@ mod tests {
     fn validation_rejects_unknown_and_retired_bits() {
         assert!(Plan::EXACT.validate().is_ok());
         assert!((Plan::C_BAILING_PREFILL | Plan::C_VERIFY_NAX_QMV).validate().is_ok());
-        for retired in [1u32 << 0, 1 << 1, 1 << 2, 1 << 4, 1 << 10, 1 << 12, 1 << 13, 1 << 14] {
+        for retired in [1u32 << 0, 1 << 1, 1 << 2, 1 << 4, 1 << 11, 1 << 12, 1 << 13, 1 << 14] {
             assert!(Plan(retired).validate().is_err(), "{retired:#x}");
             assert!((Plan::C_VERIFY_NAX_QMV | Plan(retired)).validate().is_err(), "{retired:#x}");
         }
@@ -1138,6 +1173,60 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_prefill_int8_is_certified_only_in_veryfast_and_prefill_only() {
+        let full = Plan::K_DS41_PREFILL_INT8;
+        let combined = Plan::C_DS41_PREFILL | full;
+        assert_eq!(full.bits(), 0x400);
+        assert_eq!(combined.bits(), 0x400400);
+        assert!(Plan::K_MASK.contains(full));
+        assert!(Plan::PREFILL_ONLY.contains(full));
+        assert_eq!(full.validate(), Ok(full));
+        assert_eq!(full.for_prefill(), full);
+        assert_eq!(full.for_decode(), Plan::EXACT);
+        assert!(full.allows_mtp(ModelKind::DeepSeek41));
+        assert_eq!(full.admit_dsv41_prefill(ModelKind::DeepSeek41, true), full);
+        assert_eq!(full.admit_dsv41_prefill(ModelKind::DeepSeek41, false), Plan::EXACT);
+        assert_eq!(full.admit_dsv41_prefill(ModelKind::Qwen27, true), Plan::EXACT);
+        assert_eq!(effective_decode_plans(&[full, Plan::EXACT]), [Plan::EXACT; 2]);
+        assert_eq!(combined.validate(), Ok(combined));
+        assert_eq!(combined.admit_dsv41_prefill(ModelKind::DeepSeek41, true), combined);
+        assert_eq!(combined.admit_dsv41_prefill(ModelKind::DeepSeek41, false), Plan::EXACT);
+        assert_eq!(combined.admit_dsv41_prefill(ModelKind::Glm53, true), Plan::EXACT);
+        assert_eq!(
+            parse_candidate_plan_override(Some("0x400400")),
+            Ok(Some(combined))
+        );
+        assert!(parse_candidate_plan_override(Some("0x400800")).is_err());
+        assert!(parse_candidate_plan_override(Some("0x800")).is_err());
+        assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.plan.intersects(full)));
+        assert!(!FAST_CERTIFIED.iter().any(|entry| entry.plan.intersects(full)));
+        for width in [1, 2, 4, 16, 32, usize::MAX] {
+            for context in CONTEXT_BUCKETS {
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::VeryFast, ModelKind::DeepSeek41, context, width, false, None),
+                    combined
+                );
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::Auto, ModelKind::DeepSeek41, context, width, false, None),
+                    Plan::C_DS41_PREFILL
+                );
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::Fast, ModelKind::DeepSeek41, context, width, false, None),
+                    Plan::C_DS41_PREFILL
+                );
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::Exact, ModelKind::DeepSeek41, context, width, false, None),
+                    Plan::EXACT
+                );
+                assert_eq!(
+                    resolve_with_candidate(PrecisionMode::VeryFast, ModelKind::DeepSeek41, context, width, true, None),
+                    Plan::EXACT
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ernie_prefill_plan_is_explicit_and_stripped_from_decode() {
         let plan = Plan::C_ERNIE55_PREFILL;
         assert_eq!(auto_plan_for(ModelKind::Ernie55, 4096, 4), plan);
@@ -1207,7 +1296,7 @@ mod tests {
     #[test]
     fn certified_tables_match_gate_receipts() {
         use ModelKind::*;
-        assert_eq!(CERTIFICATION_VERSION, 10);
+        assert_eq!(CERTIFICATION_VERSION, 11);
         let receipts = [
             (Qwen27, false, Plan::C_VERIFY_NAX_QMV, "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e"),
             (Qwen4Moe35B, false, Plan::C_VERIFY_NAX_QMV, "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c"),
@@ -1240,6 +1329,22 @@ mod tests {
             assert!(entry.receipt_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
             assert!(entry.receipt_sha256.bytes().any(|byte| byte != b'0'));
         }
+        assert_eq!(VERYFAST_CERTIFIED.len(), 1);
+        for entry in VERYFAST_CERTIFIED {
+            assert_eq!(entry.model, DeepSeek41);
+            assert_eq!(entry.plan, Plan::K_DS41_PREFILL_INT8);
+            assert_eq!(
+                entry.receipt_sha256,
+                "251d5ed39c764ac780fce483486c16d3b986ad7fbfc7c34a5b98606db96c04f4"
+            );
+            assert!(entry.plan.validate().is_ok());
+            assert!(!entry.plan.is_exact());
+            assert!(entry.buckets.0 <= entry.buckets.1 && entry.buckets.1 < CONTEXT_BUCKETS.len());
+            assert!(entry.widths.0 >= 1 && entry.widths.0 <= entry.widths.1);
+            assert_eq!(entry.receipt_sha256.len(), 64);
+            assert!(entry.receipt_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert!(entry.receipt_sha256.bytes().any(|byte| byte != b'0'));
+        }
         for model in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, Moss] {
             for context in [1, 8192, 8193, 32_768, 32_769, 65_536, 65_537, 204_800, 1_000_000] {
                 for width in 1..=4 {
@@ -1253,6 +1358,7 @@ mod tests {
                     assert_eq!(auto_plan_for(model, context, width), expected);
                     assert_eq!(resolve_with_candidate(PrecisionMode::Auto, model, context, width, false, None), expected);
                     assert_eq!(resolve_with_candidate(PrecisionMode::Fast, model, context, width, false, None), expected);
+                    assert_eq!(resolve_with_candidate(PrecisionMode::VeryFast, model, context, width, false, None), expected);
                 }
             }
         }
@@ -1304,30 +1410,34 @@ mod tests {
         assert_eq!("auto".parse::<PrecisionMode>(), Ok(PrecisionMode::Auto));
         assert_eq!("exact".parse::<PrecisionMode>(), Ok(PrecisionMode::Exact));
         assert_eq!("fast".parse::<PrecisionMode>(), Ok(PrecisionMode::Fast));
+        assert_eq!("veryfast".parse::<PrecisionMode>(), Ok(PrecisionMode::VeryFast));
         assert!(PrecisionMode::Auto.allows_certified_defaults());
         assert!(PrecisionMode::Fast.allows_certified_defaults());
+        assert!(PrecisionMode::VeryFast.allows_certified_defaults());
         assert!(!PrecisionMode::Exact.allows_certified_defaults());
         assert!("Exact".parse::<PrecisionMode>().is_err());
         let mode: PrecisionMode = serde_json::from_str("\"fast\"").unwrap();
         assert_eq!(mode, PrecisionMode::Fast);
+        let veryfast: PrecisionMode = serde_json::from_str("\"veryfast\"").unwrap();
+        assert_eq!(veryfast, PrecisionMode::VeryFast);
         assert!(serde_json::from_str::<PrecisionMode>("\"lossy\"").is_err());
         assert_eq!(PrecisionMode::default(), PrecisionMode::Auto);
     }
 
     #[test]
-    fn only_images_accept_veryfast() {
+    fn text_and_images_share_four_precision_tiers() {
         for precision in ImagePrecision::ALL {
             assert_eq!(precision.as_str().parse(), Ok(precision));
             assert_eq!(serde_json::to_value(precision).unwrap(), precision.as_str());
         }
         assert!("VeryFast".parse::<ImagePrecision>().is_err());
         assert_eq!(ImagePrecision::default(), ImagePrecision::Auto);
-        for mode in [PrecisionMode::Exact, PrecisionMode::Auto, PrecisionMode::Fast] {
+        for mode in [PrecisionMode::Exact, PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::VeryFast] {
             assert_eq!(ImagePrecision::from(mode).as_str(), mode.as_str());
         }
-        let error = "veryfast".parse::<PrecisionMode>().unwrap_err();
-        assert_eq!(error, "--precision must be auto, exact or fast, not \"veryfast\"");
-        assert!(serde_json::from_str::<PrecisionMode>("\"veryfast\"").is_err());
+        let error = "turbo".parse::<PrecisionMode>().unwrap_err();
+        assert_eq!(error, "--precision must be auto, exact, fast or veryfast, not \"turbo\"");
+        assert!(serde_json::from_str::<PrecisionMode>("\"turbo\"").is_err());
     }
 
     #[test]
@@ -1397,7 +1507,7 @@ mod tests {
             Ok(Some(Plan::C_BAILING_PREFILL))
         );
         for retired in ["C_NEMOCHONK_PREFILL", "C_QWEN_WIDE_M4", "C_FLASH_WIDE_QMV", "W_HOT_HI6", "W_HOT_HI5", "W_HOT_HI4",
-                        "0x1", "0x2", "0x4", "0x8", "0x10", "0x400", "0x1000", "0x2000", "0x4000"] {
+                        "0x1", "0x2", "0x4", "0x8", "0x10", "0x800", "0xC00", "0x1000", "0x2000", "0x4000"] {
             assert!(parse_candidate_plan_override(Some(retired)).is_err(), "{retired}");
         }
         assert!(parse_candidate_plan_override(Some("0x100")).is_err());

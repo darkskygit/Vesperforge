@@ -87,11 +87,11 @@ quantiles of that distribution, which places more steps near both ends. Both app
 cannot change it. The CLI accepts `--shift`. Set `VESPERFORGE_MOSS_W8A8=0` to keep native BF16 block weights on NAX GPUs.
 
 A request without `precision` uses the model's configured `precision`, which defaults to `auto`. That setting
-accepts `exact`, `auto` or `fast`. A model configured as `exact` keeps its TF32/FP32 projections for every request,
+accepts `exact`, `auto`, `fast` or `veryfast`. A model configured as `exact` keeps its TF32/FP32 projections for every request,
 and `precision` then only selects the schedule. An offline `int8_convrot` checkpoint uses BF16 activations and paired
 attention in `auto`, `fast` and `veryfast`, and keeps FP32 activations in `exact`.
 
-Without LoRA adapters, an `exact` request to a model configured as `auto` or `fast` matches a model configured as
+Without LoRA adapters, an `exact` request to a model configured as `auto`, `fast` or `veryfast` matches a model configured as
 `exact` bit for bit. Adapters fuse at the precision the model is configured with. Configure the model as `exact` to
 fuse them in FP32, which hosts with 64 GiB or more use.
 
