@@ -1089,7 +1089,7 @@ async fn phase_c_finalize_loaded_qsa_downgrade_tops_up_or_rejects_without_grant_
         fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
             Ok(Some(7))
         }
-        fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+        fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
             Vec::new()
         }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {

@@ -3605,13 +3605,13 @@ impl Device for OwnedDevice {
     fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
         self.with_dependent_mut(|_, device| device.prefill(slot, readout))
     }
-    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
-        self.with_dependent_mut(|_, device| device.prefill_cohort(slots))
+    fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+        self.with_dependent_mut(|_, device| device.prefill_cohort(slots, readouts))
     }
     fn prefill_until(
-        &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+        &mut self, slots: &[usize], readouts: &[Readout], stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Option<Vec<std::result::Result<CohortPrefill, TextError>>> {
-        self.with_dependent_mut(|_, device| device.prefill_until(slots, readout, stop))
+        self.with_dependent_mut(|_, device| device.prefill_until(slots, readouts, stop))
     }
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
         self.with_dependent_mut(|_, device| device.decode(lanes))
@@ -3914,13 +3914,13 @@ impl<D: Device> Device for ArbiterDevice<D> {
     fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
         self.inner_mut().prefill(slot, readout)
     }
-    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
-        self.inner_mut().prefill_cohort(slots)
+    fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+        self.inner_mut().prefill_cohort(slots, readouts)
     }
     fn prefill_until(
-        &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+        &mut self, slots: &[usize], readouts: &[Readout], stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Option<Vec<std::result::Result<CohortPrefill, TextError>>> {
-        self.inner_mut().prefill_until(slots, readout, stop)
+        self.inner_mut().prefill_until(slots, readouts, stop)
     }
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
         self.inner_mut().decode(lanes)
@@ -8427,6 +8427,7 @@ mod gguf_tests {
         fn prefill_cohort(
             &mut self,
             _: &[usize],
+            _: &[Readout],
         ) -> Vec<std::result::Result<vesperforge::text::CohortPrefill, vesperforge::text::TextError>> {
             unreachable!()
         }
@@ -12542,7 +12543,7 @@ mod multimodal_tests {
             fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
                 Ok(None)
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
                 Vec::new()
             }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {

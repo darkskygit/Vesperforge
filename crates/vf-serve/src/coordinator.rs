@@ -4563,6 +4563,7 @@ mod tests {
             fn prefill_cohort(
                 &mut self,
                 _: &[usize],
+                _: &[Readout],
             ) -> Vec<std::result::Result<CohortPrefill, TextError>> {
                 unreachable!()
             }

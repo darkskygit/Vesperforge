@@ -659,8 +659,8 @@ fn engine_streams4_nextn_matches_w1_and_batches_draft_and_verify() {
         fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
             self.inner.prefill(slot, readout)
         }
-        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
-            self.inner.prefill_cohort(slots)
+        fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
+            self.inner.prefill_cohort(slots, readouts)
         }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
             self.inner.decode(lanes)
@@ -957,7 +957,7 @@ fn context_store_snapshot_persists_and_restores_w1_and_w4_nextn_bit_exact() {
         fn facts(&self, slot: usize) -> vesperforge::text_engine::Facts { self.inner.facts(slot) }
         fn batch_mtp(&self) -> bool { self.inner.batch_mtp() }
         fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, vesperforge::text::TextError> { self.inner.prefill(slot, readout) }
-        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<vesperforge::text::CohortPrefill, vesperforge::text::TextError>> { self.inner.prefill_cohort(slots) }
+        fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<Result<vesperforge::text::CohortPrefill, vesperforge::text::TextError>> { self.inner.prefill_cohort(slots, readouts) }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, vesperforge::text::TextError>> { self.inner.decode(lanes) }
         fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, vesperforge::text::TextError> { self.inner.decode_one(slot, token, readout) }
         fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<Result<u32, vesperforge::text::TextError>> { self.inner.decode_sampled(lanes) }

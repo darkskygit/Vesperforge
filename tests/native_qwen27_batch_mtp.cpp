@@ -240,7 +240,8 @@ void check_prefill_tail(const vf::Model& model) {
         {&tail_lane, &tail_token, tail_positions.data(), 1, 0},
     };
     const auto projections = vf::dense_stock_m4_projection_calls;
-    check(vf_text_cohort_prefill_p(segments, 2, nullptr, vf::precision::exact, error, sizeof error));
+    check(vf_text_cohort_prefill_p(segments, 2, nullptr, nullptr, nullptr, nullptr,
+                                   vf::precision::exact, error, sizeof error));
     // Four packed rows take all eight GDN and all seven GQA/MLP projections together.
     require(vf::dense_stock_m4_projection_calls - projections == 15, "ragged prefill projection count");
     require(long_lane.layers[1].dense.length == 3 && tail_lane.layers[1].dense.length == 1,
@@ -248,6 +249,91 @@ void check_prefill_tail(const vf::Model& model) {
     require(long_lane.layers[0].dense.delta.recurrent && tail_lane.layers[0].dense.delta.recurrent,
             "ragged prefill recurrent state");
     std::puts("ragged prefill (3+1 rows): 15 shared stock projections");
+}
+
+void check_prefill_sampled_cohort_parity(const vf::Model& model) {
+    const size_t mask_word_count = (static_cast<size_t>(vocab) + 31) / 32;
+    std::vector<uint32_t> mask_b(mask_word_count, 0);
+    std::vector<uint32_t> mask_d(mask_word_count, 0);
+    for (int id : {5, 11, 23, 37, 53}) {
+        mask_b[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
+    }
+    for (int id : {7, 19, 41, 61}) {
+        mask_d[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
+    }
+
+    const std::vector<uint32_t> prompts[4]{
+        {3, 9, 17, 25, 31},
+        {4, 12, 20, 28},
+        {6, 14, 22},
+        {8, 16, 24, 32, 40, 48},
+    };
+    vf::sampling::Params params[4]{};
+    // Lane 0: temperature + top_p + top_k sampling.
+    params[0].temperature = 0.8f;
+    params[0].top_p_q20 = static_cast<uint32_t>(0.9 * vf::sampling::top_p_one);
+    params[0].top_k = 16;
+    params[0].seed = 101;
+    params[0].abs_pos = static_cast<uint64_t>(prompts[0].size());
+    // Lane 1: temperature + grammar mask.
+    params[1].temperature = 0.6f;
+    params[1].top_p_q20 = static_cast<uint32_t>(0.95 * vf::sampling::top_p_one);
+    params[1].seed = 202;
+    params[1].abs_pos = static_cast<uint64_t>(prompts[1].size());
+    params[1].flags = vf::sampling::flag_mask;
+    // Lane 2: greedy lane mixed into the same sampled cohort.
+    params[2].temperature = 0.0f;
+    params[2].top_p_q20 = vf::sampling::top_p_one;
+    params[2].abs_pos = static_cast<uint64_t>(prompts[2].size());
+    // Lane 3: greedy constrained lane.
+    params[3].temperature = 0.0f;
+    params[3].top_p_q20 = vf::sampling::top_p_one;
+    params[3].abs_pos = static_cast<uint64_t>(prompts[3].size());
+    params[3].flags = vf::sampling::flag_mask;
+
+    const uint32_t* masks[4]{nullptr, mask_b.data(), nullptr, mask_d.data()};
+    const size_t mask_words[4]{0, mask_word_count, 0, mask_word_count};
+
+    // Single-lane reference seeds.
+    uint32_t solo_seeds[4]{};
+    for (int i = 0; i < 4; ++i) {
+        vf::Session s(model, 256);
+        const auto pos = positions(0, static_cast<int>(prompts[i].size()));
+        const VfCohortSegment seg{
+            &s, prompts[i].data(), pos.data(), static_cast<uint32_t>(prompts[i].size()), vf_cohort_emit_seed,
+        };
+        check(vf_text_cohort_prefill_p(&seg, 1, &solo_seeds[i], &params[i], &masks[i], &mask_words[i],
+                                       vf::precision::exact, error, sizeof error));
+    }
+
+    // Two-step cohort prefill: non-terminal prefix chunk (null sampling) then terminal sampled chunk.
+    vf::Session cohort[4]{{model, 256}, {model, 256}, {model, 256}, {model, 256}};
+    std::vector<int32_t> pos_prefix[4], pos_tail[4];
+    VfCohortSegment prefix_segs[4]{}, tail_segs[4]{};
+    for (int i = 0; i < 4; ++i) {
+        const int prefix = 2;
+        const int tail = static_cast<int>(prompts[i].size()) - prefix;
+        pos_prefix[i] = positions(0, prefix);
+        pos_tail[i] = positions(prefix, tail);
+        prefix_segs[i] = {&cohort[i], prompts[i].data(), pos_prefix[i].data(), static_cast<uint32_t>(prefix), 0};
+        tail_segs[i] = {
+            &cohort[i], prompts[i].data() + prefix, pos_tail[i].data(),
+            static_cast<uint32_t>(tail), vf_cohort_emit_seed,
+        };
+    }
+    check(vf_text_cohort_prefill_p(prefix_segs, 4, nullptr, nullptr, nullptr, nullptr,
+                                   vf::precision::exact, error, sizeof error));
+    uint32_t cohort_seeds[4]{};
+    check(vf_text_cohort_prefill_p(tail_segs, 4, cohort_seeds, params, masks, mask_words,
+                                   vf::precision::exact, error, sizeof error));
+    for (int i = 0; i < 4; ++i) {
+        require(cohort_seeds[i] == solo_seeds[i], "sampled cohort prefill seed diverged from single-lane");
+    }
+    require(((mask_b[cohort_seeds[1] >> 5] >> (cohort_seeds[1] & 31)) & 1u) != 0,
+            "sampled constrained cohort seed violated grammar mask");
+    require(((mask_d[cohort_seeds[3] >> 5] >> (cohort_seeds[3] & 31)) & 1u) != 0,
+            "greedy constrained cohort seed violated grammar mask");
+    std::puts("sampled cohort prefill parity (4 mixed lanes): exact match");
 }
 
 struct Run {
@@ -2816,6 +2902,7 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
             Fixture fixture(4);
             check_nonfinite_batch(fixture.model);
+            check_prefill_sampled_cohort_parity(fixture.model);
             check_constrained_mtp_parity_and_lossy_rollback(fixture.model);
             check_batch_decode_resumes_mtp(fixture.model);
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nax") {
@@ -2859,6 +2946,7 @@ int main(int argc, char** argv) {
             }
             Fixture fixture(4);
             check_nonfinite_batch(fixture.model);
+            check_prefill_sampled_cohort_parity(fixture.model);
             check_constrained_mtp_parity_and_lossy_rollback(fixture.model);
             check_batch_decode_resumes_mtp(fixture.model);
             for (int bits : {4, 8}) {

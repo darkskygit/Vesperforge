@@ -3758,6 +3758,7 @@ mod tests {
         fn prefill_cohort(
             &mut self,
             _: &[usize],
+            _: &[Readout],
         ) -> Vec<std::result::Result<CohortPrefill, TextError>> {
             unreachable!()
         }
@@ -4489,6 +4490,7 @@ mod tests {
             fn prefill_cohort(
                 &mut self,
                 _: &[usize],
+                _: &[Readout],
             ) -> Vec<std::result::Result<CohortPrefill, TextError>> {
                 unreachable!()
             }
@@ -4884,7 +4886,7 @@ mod tests {
                 *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
                 Ok((*cursor >= prompt.len()).then_some(7))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
                 lanes.iter().map(|_| Ok(8)).collect()
             }
@@ -5196,7 +5198,7 @@ mod tests {
                 *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
                 Ok((*cursor >= prompt.len()).then_some(7))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
                 lanes.iter().map(|_| Ok(8)).collect()
             }
@@ -5657,7 +5659,7 @@ mod tests {
                 *cursor = prompt.len();
                 Ok(Some(7))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
                 lanes.iter().map(|_| Ok(8)).collect()
             }
@@ -5892,7 +5894,7 @@ mod tests {
             }
             fn defers_prefill(&self) -> bool { false }
             fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> { Ok(None) }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
             fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
             fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
@@ -6358,7 +6360,7 @@ mod tests {
                 *emitted += 1;
                 Ok(Some(*tag))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
                 Vec::new()
             }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
@@ -6750,7 +6752,7 @@ mod tests {
             }
             fn defers_prefill(&self) -> bool { false }
             fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> { Ok(None) }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
             fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
             fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
@@ -7132,7 +7134,7 @@ mod tests {
                 self.slots.insert(slot, true);
                 Ok(Some(42))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
             fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
             fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
@@ -7484,7 +7486,7 @@ mod tests {
             }
             fn defers_prefill(&self) -> bool { false }
             fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> { Ok(None) }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
             fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
             fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
@@ -7676,7 +7678,7 @@ mod tests {
             }
             fn defers_prefill(&self) -> bool { false }
             fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> { Ok(Some(7)) }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
             fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(7) }
             fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(7) }
@@ -7928,7 +7930,7 @@ mod tests {
                     Ok(Some(1))
                 }
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
                 Vec::new()
             }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
@@ -8290,7 +8292,7 @@ mod tests {
                     Ok(Some(1))
                 }
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
                 lanes.iter().map(|_| Ok(2)).collect()
             }
@@ -8605,7 +8607,7 @@ mod tests {
                     Ok(Some(1))
                 }
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
             fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
             fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
@@ -8996,7 +8998,7 @@ mod tests {
                     Ok(Some(1))
                 }
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
             fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
             fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
@@ -9787,7 +9789,7 @@ mod tests {
                     Ok(Some(1))
                 }
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
             fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
             fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }

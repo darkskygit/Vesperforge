@@ -740,13 +740,14 @@ async fn greedy_sampled_and_constrained_lanes_take_their_own_device_paths() {
     for special in [2, 3] {
         assert!(calls.contains(&Call::Sampled(special)));
         assert!(calls.iter().all(|call| match call {
-            Call::Cohort(tags) | Call::Verify(tags) | Call::Decode(tags) => !tags.contains(&special),
+            Call::Verify(tags) | Call::Decode(tags) => !tags.contains(&special),
             _ => true,
         }));
     }
+    let all = BTreeSet::from([1, 2, 3, 4]);
     let pair = BTreeSet::from([1, 4]);
     let set = |tags: &Vec<u32>| tags.iter().copied().collect::<BTreeSet<u32>>();
-    assert!(calls.iter().any(|call| matches!(call, Call::Cohort(tags) if set(tags) == pair)));
+    assert!(calls.iter().any(|call| matches!(call, Call::Cohort(tags) if set(tags) == all)));
     assert!(calls.iter().any(|call| matches!(call, Call::Verify(tags) if set(tags) == pair)));
     h.idle().await;
 }

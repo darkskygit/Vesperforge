@@ -1437,7 +1437,8 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
                 order.push_back(lane);
             }
             std::vector<uint32_t> seeds(segments.size());
-            ok(vf_text_cohort_prefill_p(segments.data(), segments.size(), seeds.data(), vf::precision::exact,
+            ok(vf_text_cohort_prefill_p(segments.data(), segments.size(), seeds.data(), nullptr,
+                                        nullptr, nullptr, vf::precision::exact,
                                         error_buffer, sizeof(error_buffer)), "cohort prefill");
             for (size_t i = 0; i < segments.size(); ++i) {
                 if (segments[i].flags & vf_cohort_emit_seed) {

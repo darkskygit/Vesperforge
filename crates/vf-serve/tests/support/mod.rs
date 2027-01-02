@@ -421,7 +421,7 @@ impl Device for Mock {
         Ok(token)
     }
 
-    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+    fn prefill_cohort(&mut self, slots: &[usize], _readouts: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
         if matches!(self.holds.front(), Some(Hold::BeforeCohort { width }) if *width == slots.len()) {
             self.holds.pop_front();
             self.probe.gate.wait();

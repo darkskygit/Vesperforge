@@ -604,15 +604,12 @@ impl Device for DsDevice {
         Ok(Some(tok))
     }
 
-    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
-        let default_readout = Readout {
-            spec: SamplingSpec::default(),
-            mask: None,
-        };
+    fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
         slots
             .iter()
-            .map(|&slot| {
-                let tok = self.prefill(slot, &default_readout)?;
+            .zip(readouts)
+            .map(|(&slot, readout)| {
+                let tok = self.prefill(slot, readout)?;
                 Ok(CohortPrefill {
                     chunks: vec![1],
                     seed: tok,
@@ -1750,16 +1747,16 @@ impl Device for CohortSpy {
         self.refresh();
         outcome
     }
-    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+    fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
         self.hold(Hold::BeforeCohort(slots.len()));
         self.steps.lock().unwrap().push(slots.to_vec());
-        let outcomes = self.inner.prefill_cohort(slots);
+        let outcomes = self.inner.prefill_cohort(slots, readouts);
         self.refresh();
         self.hold(Hold::AfterCohort(slots.len()));
         outcomes
     }
     fn prefill_until(
-        &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+        &mut self, slots: &[usize], readouts: &[Readout], stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Option<Vec<std::result::Result<CohortPrefill, TextError>>> {
         self.hold(Hold::BeforeCohort(slots.len()));
         self.steps.lock().unwrap().push(slots.to_vec());
@@ -1780,7 +1777,7 @@ impl Device for CohortSpy {
                 std::thread::yield_now();
             }
         };
-        let outcomes = self.inner.prefill_until(slots, readout, &mut stop);
+        let outcomes = self.inner.prefill_until(slots, readouts, &mut stop);
         self.refresh();
         if outcomes.is_some() {
             self.hold(Hold::AfterCohort(slots.len()));
@@ -2345,8 +2342,8 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
         fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
             self.inner.prefill(slot, readout)
         }
-        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
-            self.inner.prefill_cohort(slots)
+        fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+            self.inner.prefill_cohort(slots, readouts)
         }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
             self.inner.decode(lanes)

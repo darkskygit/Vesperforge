@@ -155,8 +155,8 @@ fn inkling2_engine_streams4_dspark_matches_w1_when_provided() {
         fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
             self.inner.prefill(slot, readout)
         }
-        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
-            self.inner.prefill_cohort(slots)
+        fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
+            self.inner.prefill_cohort(slots, readouts)
         }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
             self.inner.decode(lanes)
@@ -370,7 +370,7 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
         fn batch_mtp(&self) -> bool { self.inner.batch_mtp() }
         fn batch_copy(&self) -> bool { self.inner.batch_copy() }
         fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> { self.inner.prefill(slot, readout) }
-        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { self.inner.prefill_cohort(slots) }
+        fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> { self.inner.prefill_cohort(slots, readouts) }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> { self.inner.decode(lanes) }
         fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, TextError> { self.inner.decode_one(slot, token, readout) }
         fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<Result<u32, TextError>> { self.inner.decode_sampled(lanes) }

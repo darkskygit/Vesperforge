@@ -22,10 +22,12 @@
 //!   rotating cursor. Greedy lanes on their MTP timeline verify `2W` rows in one exact trunk pass,
 //!   the other greedy lanes decode in one batched step, and sampled or constrained lanes read
 //!   one row each through the sampling readout.
-//! - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged cohort.
-//!   An `exact` lane, a sampled or constrained lane and a lone lane run their own chunks on
-//!   the model's grid, so their state matches a prefill from zero. On a device that defers
-//!   cohort work, short and long lanes of a mixed queue take separate steps.
+//! - Prefill runs up to four `auto` lanes of one prefill plan as one ragged cohort, drawing each
+//!   finishing lane's seed token through its own greedy or sampled readout. An `exact` lane, a
+//!   media lane and a lone lane run their own chunks on the model's grid, so their state matches a
+//!   prefill from zero. On a device that defers cohort work, short and long lanes of a mixed queue
+//!   take separate steps. Otherwise a mixed cohort keeps one slot for the next compatible long
+//!   lane so short bursts advance alongside long prompts without starvation.
 //!
 //! The device state of a lane that ends while others decode waits on this thread, so its
 //! release stalls no stream. It is freed before any admission, prefill or capture, before a
@@ -164,6 +166,7 @@ pub struct Readout {
 }
 
 impl Readout {
+    #[cfg(test)]
     fn greedy(&self) -> bool {
         !self.spec.uses_sampled_readout(self.mask.is_some())
     }
@@ -403,8 +406,8 @@ pub trait Device {
     }
     /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
-    /// Run one cohort step of two to four greedy lanes.
-    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>>;
+    /// Run one cohort step of two to four lanes with per-lane readouts.
+    fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<Result<CohortPrefill, TextError>>;
     /// Run the next prefill step of `slots`: [`Self::prefill`] for one lane, whose outcome lists no
     /// chunks, and [`Self::prefill_cohort`] for more. A device that can stop between two layers
     /// calls `stop` there with the current time. When `stop` returns true, the device holds the
@@ -412,11 +415,11 @@ pub trait Device {
     /// Until then the device runs other slots, whose steps it can hold too. Closing a held slot
     /// drops its step.
     fn prefill_until(
-        &mut self, slots: &[usize], readout: &Readout, _stop: &mut dyn FnMut(Duration) -> bool,
+        &mut self, slots: &[usize], readouts: &[Readout], _stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Option<Vec<Result<CohortPrefill, TextError>>> {
         Some(match slots {
-            &[slot] => vec![self.prefill(slot, readout).map(|seed| CohortPrefill { chunks: Vec::new(), seed })],
-            _ => self.prefill_cohort(slots),
+            &[slot] => vec![self.prefill(slot, &readouts[0]).map(|seed| CohortPrefill { chunks: Vec::new(), seed })],
+            _ => self.prefill_cohort(slots, readouts),
         })
     }
     /// Decode one greedy token for each lane. A lossy lane with non-finite logits replays the step
@@ -825,8 +828,8 @@ impl TextEngine {
             if paused.slots.len() > 1 {
                 let both = self.decoding();
                 let start = self.device.now();
-                let readout = self.slot(paused.slots[0]).readout.clone();
-                let outcomes = self.device.prefill_until(&paused.slots, &readout, &mut |_| false)
+                let readouts: Vec<Readout> = paused.slots.iter().map(|&slot| self.slot(slot).readout.clone()).collect();
+                let outcomes = self.device.prefill_until(&paused.slots, &readouts, &mut |_| false)
                     .expect("a step that nothing stops");
                 let mut events = std::mem::take(&mut self.settled);
                 let forced = paused.forced && !queue.short.is_empty();
@@ -1634,30 +1637,53 @@ impl TextEngine {
             candidates[0]
         };
         let facts = self.device.facts(lead);
-        let cohort = !facts.has_media
-            && self.slot(lead).readout.greedy()
-            && facts.mode.allows_certified_defaults();
+        let cohort = !facts.has_media && facts.mode.allows_certified_defaults();
         let group: Vec<usize> = if let Some(resumed) = &resumed {
             resumed.slots.clone()
         } else if cohort {
-            std::iter::once(lead).chain(candidates.into_iter().filter(|&slot| slot != lead))
-                .filter(|&slot| {
-                    let other = self.device.facts(slot);
-                    (!wide_prefill || other.prefill_cohort == facts.prefill_cohort)
-                        && !other.has_media
-                        && self.lanes[slot].as_ref().expect("open lane").readout.greedy()
-                        && other.mode.allows_certified_defaults()
-                        && other.plan.for_prefill() == facts.plan.for_prefill()
-                })
-                .take(MAX_BATCH)
-                .collect()
+            let compatible = |slot: usize| {
+                let other = self.device.facts(slot);
+                (!wide_prefill || other.prefill_cohort == facts.prefill_cohort)
+                    && !other.has_media
+                    && other.mode.allows_certified_defaults()
+                    && other.plan.for_prefill() == facts.plan.for_prefill()
+            };
+            if mixed && !split && !long_turn {
+                // Keep one cohort slot for the next compatible long lane so short bursts
+                // advance alongside long prompts without starving them across three steps.
+                let long_head = rotated(long, self.long_prefill_cursor).find(|&slot| compatible(slot));
+                let short_limit = MAX_BATCH - usize::from(long_head.is_some());
+                let mut group: Vec<usize> = std::iter::once(lead)
+                    .chain(candidates.iter().copied().filter(|&slot| {
+                        slot != lead && short_slots.binary_search(&slot).is_ok() && compatible(slot)
+                    }))
+                    .take(short_limit)
+                    .collect();
+                if let Some(long_slot) = long_head {
+                    group.push(long_slot);
+                    for slot in rotated(long, self.long_prefill_cursor) {
+                        if group.len() == MAX_BATCH {
+                            break;
+                        }
+                        if slot != long_slot && compatible(slot) {
+                            group.push(slot);
+                        }
+                    }
+                }
+                group
+            } else {
+                std::iter::once(lead).chain(candidates.into_iter().filter(|&slot| slot != lead))
+                    .filter(|&slot| compatible(slot))
+                    .take(MAX_BATCH)
+                    .collect()
+            }
         } else {
             vec![lead]
         };
         if !forced_long && resumed.is_none() {
             self.prefill_cursor = lead + 1;
         }
-        let readout = self.slot(group[0]).readout.clone();
+        let readouts: Vec<Readout> = group.iter().map(|&slot| self.slot(slot).readout.clone()).collect();
         let forced = long_turn && (forced || forced_long);
         let start = self.device.now();
         let mut stop = |now: Duration| {
@@ -1665,7 +1691,7 @@ impl TextEngine {
                 || (long_turn && !forced && (interrupts.arrived)())
                 || slice.is_some_and(|slice| now.saturating_sub(start) >= slice)
         };
-        let Some(outcomes) = self.device.prefill_until(&group, &readout, &mut stop) else {
+        let Some(outcomes) = self.device.prefill_until(&group, &readouts, &mut stop) else {
             self.paused.push(PausedPrefill { slots: group, long: long_turn, forced });
             return;
         };
@@ -2902,7 +2928,7 @@ impl Device for ModelDevice<'_> {
         self.lane_mut(slot).session.prefill_step_sampled(&readout.spec, readout.mask_words())
     }
 
-    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+    fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
         let planned_rows = {
             let refs: Vec<&TextSession<'_>> = slots.iter().map(|&slot| &self.lane(slot).session).collect();
             self.model
@@ -2924,16 +2950,21 @@ impl Device for ModelDevice<'_> {
                 .collect();
         }
         let model = self.model;
+        let sampling: Vec<(&SamplingSpec, Option<&[u32]>)> = readouts
+            .iter()
+            .map(|readout| (&readout.spec, readout.mask_words()))
+            .collect();
         let mut lanes = self.group(slots);
         let mut sessions: Vec<&mut TextSession<'_>> = lanes.iter_mut().map(|lane| &mut lane.session).collect();
-        match model.prefill_cohort_with_order(&mut sessions, CohortOrder::Fair) {
-            Ok(outcomes) => outcomes.into_iter().map(Ok).collect(),
+        match model.prefill_cohort_until_sampled(&mut sessions, CohortOrder::Fair, None, Some(&sampling)) {
+            Ok(Some(outcomes)) => outcomes.into_iter().map(Ok).collect(),
+            Ok(None) => unreachable!("a step without a pause"),
             Err(error) => slots.iter().map(|_| Err(error.clone())).collect(),
         }
     }
 
     fn prefill_until(
-        &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+        &mut self, slots: &[usize], readouts: &[Readout], stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Option<Vec<Result<CohortPrefill, TextError>>> {
         let (origin, model) = (self.origin, self.model);
         let mut poll = || stop(origin.elapsed());
@@ -2967,12 +2998,17 @@ impl Device for ModelDevice<'_> {
         let mut pause = held.map(|at| self.paused.swap_remove(at).1).unwrap_or_default();
         let until = PrefillUntil { pause: &mut pause, poll: &mut poll };
         let outcomes = if let &[slot] = slots {
+            let readout = &readouts[0];
             self.lane_mut(slot).session.prefill_step_until(&readout.spec, readout.mask_words(), until)
                 .map(|seed| seed.map(|seed| vec![CohortPrefill { chunks: Vec::new(), seed }]))
         } else {
+            let sampling: Vec<(&SamplingSpec, Option<&[u32]>)> = readouts
+                .iter()
+                .map(|readout| (&readout.spec, readout.mask_words()))
+                .collect();
             let mut lanes = self.group(slots);
             let mut sessions: Vec<&mut TextSession<'_>> = lanes.iter_mut().map(|lane| &mut lane.session).collect();
-            model.prefill_cohort_until(&mut sessions, CohortOrder::Fair, Some(until))
+            model.prefill_cohort_until_sampled(&mut sessions, CohortOrder::Fair, Some(until), Some(&sampling))
         };
         match outcomes {
             Ok(Some(outcomes)) => Some(outcomes.into_iter().map(Ok).collect()),
@@ -3572,6 +3608,8 @@ mod tests {
         held: Vec<(Vec<usize>, usize)>,
         /// How often a prefill step asked whether to stop.
         polls: Rc<RefCell<usize>>,
+        /// When true, fold per-lane sampling parameters into synthetic prefill seeds.
+        apply_sampled_seed: bool,
     }
 
     impl Fake {
@@ -3587,6 +3625,25 @@ mod tests {
                 return Err(TextError::snapshot_fault("cold cell read failed".into()));
             }
             Ok(())
+        }
+
+        fn apply_prefill_readout(&self, seed: Option<u32>, readout: &Readout) -> Option<u32> {
+            let mut token = seed?;
+            if let Some(mask) = &readout.mask
+                && let Some(allowed) = pick_masked_token(mask)
+            {
+                return Some(allowed);
+            }
+            if self.apply_sampled_seed && readout.spec.temperature > 0.0 {
+                let top_k = readout.spec.top_k.unwrap_or(0);
+                let mix = (readout.spec.seed as u32)
+                    .wrapping_mul(31)
+                    .wrapping_add(readout.spec.temperature.to_bits() & 0xff)
+                    .wrapping_add(readout.spec.top_p.to_bits() & 0xff)
+                    .wrapping_add(top_k.wrapping_mul(7));
+                token = token.wrapping_add((mix % 97) + 1);
+            }
+            Some(token)
         }
 
         fn chunk(&mut self, slot: usize) -> Option<u32> {
@@ -3801,7 +3858,7 @@ mod tests {
             }
         }
         fn prefill_until(
-            &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+            &mut self, slots: &[usize], readouts: &[Readout], stop: &mut dyn FnMut(Duration) -> bool,
         ) -> Option<Vec<Result<CohortPrefill, TextError>>> {
             let held = self.held.iter().position(|(held, _)| held == slots);
             let mut layer = held.map_or(0, |at| self.held.swap_remove(at).1);
@@ -3820,23 +3877,18 @@ mod tests {
                 }
             }
             Some(match slots {
-                &[slot] => vec![self.prefill(slot, readout).map(|seed| CohortPrefill { chunks: Vec::new(), seed })],
-                _ => self.prefill_cohort(slots),
+                &[slot] => vec![self.prefill(slot, &readouts[0]).map(|seed| CohortPrefill { chunks: Vec::new(), seed })],
+                _ => self.prefill_cohort(slots, readouts),
             })
         }
         fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
             self.calls.borrow_mut().push(Call::Prefill(slot));
             self.clock += Duration::from_millis(50);
             self.check_snapshot(slot, SnapshotFaultAt::Prefill)?;
-            let mut seed = self.cohort_chunk(&[slot])[0];
-            if let (Some(_), Some(mask)) = (seed, &readout.mask)
-                && let Some(allowed) = pick_masked_token(mask)
-            {
-                seed = Some(allowed);
-            }
-            Ok(seed)
+            let seed = self.cohort_chunk(&[slot])[0];
+            Ok(self.apply_prefill_readout(seed, readout))
         }
-        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+        fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
             self.calls.borrow_mut().push(Call::Cohort(slots.to_vec()));
             self.clock += Duration::from_millis(50);
             let width = self.cohort_width.unwrap_or(slots.len()).min(slots.len());
@@ -3847,7 +3899,12 @@ mod tests {
             }).collect();
             let rows_per_chunk = self.chunk_rows.unwrap_or(100);
             let seeds = self.cohort_chunk(active);
-            active.iter().zip(seeds).zip(rows)
+            let applied: Vec<Option<u32>> = seeds
+                .into_iter()
+                .zip(&readouts[..width])
+                .map(|(seed, readout)| self.apply_prefill_readout(seed, readout))
+                .collect();
+            active.iter().zip(applied).zip(rows)
                 .map(|((&slot, seed), remaining)| {
                     self.check_snapshot(slot, SnapshotFaultAt::Cohort)?;
                     if self.fail_cohort == Some((slot, self.lanes[slot].as_ref().unwrap().cursor)) {
@@ -4563,7 +4620,7 @@ mod tests {
                     }).collect();
                     assert_eq!(started, [lanes[short_slot]]);
                     let calls = calls.borrow();
-                    if mode.allows_certified_defaults() && greedy {
+                    if mode.allows_certified_defaults() {
                         let mut group = vec![short_slot];
                         group.extend((0..lane_count).filter(|&slot| slot != short_slot).take(MAX_BATCH - 1));
                         assert_eq!(calls[0], Call::Cohort(group));
@@ -4898,9 +4955,11 @@ mod tests {
 
     #[test]
     fn compatible_long_lane_cannot_skip_the_incompatible_long_head() {
-        for (mode, greedy) in [(PrecisionMode::Exact, true), (PrecisionMode::Auto, false)] {
+        for (mode, plan) in [(PrecisionMode::Exact, Plan::EXACT), (PrecisionMode::Auto, Plan::C_DS41_PREFILL)] {
             let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
-            engine.admit(spec(64 * 1024, 1, mode, greedy, false)).unwrap();
+            let mut head = spec(64 * 1024, 1, mode, true, false);
+            head.open.plan = plan;
+            engine.admit(head).unwrap();
             engine.admit(spec(64 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap();
             let admit_short = |engine: &mut TextEngine| {
                 engine.admit(spec(1024, 1, PrecisionMode::Auto, true, false)).unwrap().0
@@ -5520,12 +5579,164 @@ mod tests {
         let sampled = engine.admit(spec(100, 1, PrecisionMode::Auto, false, false)).unwrap().0;
         let events = run(&mut engine);
         let calls = calls.borrow();
-        assert_eq!(calls[0], Call::Cohort(vec![0, 1, 2]));
+        assert_eq!(calls[0], Call::Cohort(vec![0, 1, 2, 4]));
         assert!(calls.contains(&Call::Prefill(3)));
-        assert!(calls.contains(&Call::Prefill(4)));
-        assert!(!calls.iter().any(|call| matches!(call, Call::Cohort(slots) if slots.contains(&3) || slots.contains(&4))));
+        assert!(!calls.iter().any(|call| matches!(call, Call::Cohort(slots) if slots.contains(&3))));
         for lane in auto.into_iter().chain([exact, sampled]) {
             assert_eq!(tokens_of(&events, lane).len(), 1);
+        }
+    }
+
+    #[test]
+    fn sampled_and_constrained_five_way_prefill_uses_cohort_and_matches_serial_seeds() {
+        let mask_for = |allowed: usize| {
+            let mut words = vec![0u32; 4];
+            words[allowed / 32] |= 1u32 << (allowed % 32);
+            Arc::new(TokenMask { words })
+        };
+        let specs = [
+            (0.7f32, 0.9f32, Some(40u32), 11u64, None),
+            (0.9f32, 0.95f32, None, 23u64, None),
+            (0.6f32, 0.9f32, Some(16u32), 37u64, Some(mask_for(42))),
+            (0.0f32, 1.0f32, None, 41u64, Some(mask_for(77))),
+            (0.8f32, 0.85f32, Some(20u32), 51u64, None),
+        ];
+        let build_lane = |slot_prompt: usize, (temperature, top_p, top_k, seed, mask): (f32, f32, Option<u32>, u64, Option<Arc<TokenMask>>)| {
+            let mut lane = spec(slot_prompt, 1, PrecisionMode::Auto, temperature <= 0.0 && mask.is_none(), false);
+            lane.readout.spec.temperature = temperature;
+            lane.readout.spec.top_p = top_p;
+            lane.readout.spec.top_k = top_k;
+            lane.readout.spec.seed = seed;
+            lane.readout.mask = mask;
+            lane
+        };
+
+        // Run all five lanes concurrently through cohort prefill.
+        let (mut engine, calls) = engine_with(Fake {
+            chunk_rows: Some(1024),
+            apply_sampled_seed: true,
+            ..Fake::default()
+        });
+        let lanes: Vec<_> = specs.iter().cloned().map(|cfg| {
+            engine.admit(build_lane(3072, cfg)).unwrap().0
+        }).collect();
+        let events = run(&mut engine);
+        let calls = calls.borrow();
+        let max_cohort_width = calls.iter().filter_map(|call| match call {
+            Call::Cohort(slots) => Some(slots.len()),
+            _ => None,
+        }).max().unwrap_or(0);
+        assert_eq!(max_cohort_width, MAX_BATCH, "five sampled lanes must fill MAX_PREFILL_LANES: {calls:?}");
+        assert!(
+            calls.iter().filter(|call| matches!(call, Call::Cohort(slots) if slots.len() > 1)).count() >= 3,
+            "intermediate chunks must batch across sampled lanes: {calls:?}"
+        );
+
+        // Compare each lane's first token against an isolated single-lane prefill at the same slot.
+        for (idx, (&lane, cfg)) in lanes.iter().zip(specs.iter().cloned()).enumerate() {
+            let (mut solo_engine, solo_calls) = engine_with(Fake {
+                chunk_rows: Some(1024),
+                apply_sampled_seed: true,
+                ..Fake::default()
+            });
+            // Occupy earlier slots so the synthetic base token matches the concurrent slot index.
+            let mut fillers = Vec::new();
+            for _ in 0..idx {
+                fillers.push(solo_engine.admit(spec(1024, 1, PrecisionMode::Exact, true, false)).unwrap().0);
+            }
+            let solo_lane = solo_engine.admit(build_lane(3072, cfg)).unwrap().0;
+            for filler in fillers {
+                solo_engine.release(filler);
+            }
+            solo_calls.borrow_mut().clear();
+            let solo_events = run(&mut solo_engine);
+            assert!(solo_calls.borrow().iter().all(|call| matches!(call, Call::Prefill(_))));
+            assert_eq!(
+                tokens_of(&events, lane),
+                tokens_of(&solo_events, solo_lane),
+                "cohort first token differed from single-lane prefill on lane {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn four_short_arrivals_co_batch_with_long_lane_without_starvation() {
+        let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+        let long = engine.admit(spec(8 * 1024, 1, PrecisionMode::Auto, false, false)).unwrap().0;
+        let mut shorts: Vec<_> = (0..4)
+            .map(|_| engine.admit(spec(1024, 1, PrecisionMode::Auto, false, false)).unwrap().0)
+            .collect();
+        let mut long_started = false;
+        let mut short_completions = 0usize;
+        let mut prefill_ticks = 0usize;
+        for _ in 0..8 {
+            calls.borrow_mut().clear();
+            let events = engine.tick();
+            prefill_ticks += 1;
+            let call = calls.borrow()[0].clone();
+            match call {
+                Call::Cohort(slots) => {
+                    assert_eq!(slots.len(), MAX_BATCH, "mixed cohort must stay full: {slots:?}");
+                    assert!(
+                        slots.contains(&(long.slot as usize)),
+                        "long lane must co-batch on every tick instead of waiting 3:1: {slots:?}"
+                    );
+                }
+                other => panic!("expected mixed cohort call, got {other:?}"),
+            }
+            if !tokens_of(&events, long).is_empty() {
+                long_started = true;
+            }
+            for lane in &mut shorts {
+                if !tokens_of(&events, *lane).is_empty() {
+                    short_completions += 1;
+                    engine.release(*lane);
+                    *lane = engine.admit(spec(1024, 1, PrecisionMode::Auto, false, false)).unwrap().0;
+                }
+            }
+        }
+        assert!(long_started, "8k long lane must finish in exactly 8 ticks with 1k chunks");
+        assert_eq!(prefill_ticks, 8);
+        assert!(short_completions >= 20, "short lanes must keep completing alongside long lane: {short_completions}");
+    }
+
+    #[test]
+    fn exact_mode_stays_isolated_from_sampled_and_greedy_auto_cohorts() {
+        for exact_first in [false, true] {
+            let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+            let mut exact_slots = Vec::new();
+            let mut auto_slots = Vec::new();
+            if exact_first {
+                exact_slots.push(engine.admit(spec(2048, 1, PrecisionMode::Exact, true, false)).unwrap().0);
+                exact_slots.push(engine.admit(spec(2048, 1, PrecisionMode::Exact, false, false)).unwrap().0);
+            }
+            auto_slots.push(engine.admit(spec(2048, 1, PrecisionMode::Auto, true, false)).unwrap().0);
+            auto_slots.push(engine.admit(spec(2048, 1, PrecisionMode::Auto, false, false)).unwrap().0);
+            let mut constrained = spec(2048, 1, PrecisionMode::Auto, false, false);
+            constrained.readout.mask = Some(Arc::new(TokenMask { words: vec![1u32 << 5; 4] }));
+            auto_slots.push(engine.admit(constrained).unwrap().0);
+            if !exact_first {
+                exact_slots.push(engine.admit(spec(2048, 1, PrecisionMode::Exact, true, false)).unwrap().0);
+                exact_slots.push(engine.admit(spec(2048, 1, PrecisionMode::Exact, false, false)).unwrap().0);
+            }
+            let events = run(&mut engine);
+            let calls = calls.borrow();
+            for exact in &exact_slots {
+                let slot = exact.slot as usize;
+                assert!(calls.contains(&Call::Prefill(slot)), "exact slot {slot} must run alone: {calls:?}");
+                assert!(
+                    !calls.iter().any(|call| matches!(call, Call::Cohort(slots) if slots.contains(&slot))),
+                    "exact slot {slot} must never enter a cohort: {calls:?}"
+                );
+                assert_eq!(tokens_of(&events, *exact).len(), 1);
+            }
+            assert!(
+                calls.iter().any(|call| matches!(call, Call::Cohort(slots) if auto_slots.iter().all(|lane| slots.contains(&(lane.slot as usize))))),
+                "auto greedy, sampled and constrained lanes must batch together: {calls:?}"
+            );
+            for lane in &auto_slots {
+                assert_eq!(tokens_of(&events, *lane).len(), 1);
+            }
         }
     }
 
@@ -7225,7 +7436,7 @@ mod tests {
                 *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
                 Ok((*cursor == prompt.len()).then_some(b'{' as u32))
             }
-            fn prefill_cohort(&mut self, _slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+            fn prefill_cohort(&mut self, _slots: &[usize], _readouts: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
                 Vec::new()
             }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
@@ -7502,7 +7713,7 @@ mod tests {
                 *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
                 Ok((*cursor >= prompt.len()).then_some(77))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
                 Vec::new()
             }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
@@ -7696,7 +7907,7 @@ mod tests {
             }
             fn defers_prefill(&self) -> bool { false }
             fn prefill(&mut self, _: usize, _: &Readout) -> Result<Option<u32>, TextError> { Ok(None) }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<Result<u32, TextError>> { Vec::new() }
             fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> Result<u32, TextError> { Ok(0) }
             fn mtp_draft(&mut self, _: usize, _: u32) -> Result<u32, TextError> { Ok(0) }
@@ -7788,7 +7999,7 @@ mod tests {
                 *cursor = (*cursor + SNAPSHOT_BLOCK).min(prompt.len());
                 Ok((*cursor >= prompt.len()).then_some(99))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
                 Vec::new()
             }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
@@ -7994,7 +8205,7 @@ mod tests {
                 *cursor = prompt.len();
                 Ok(Some(55))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
                 lanes.iter().map(|_| Ok(56)).collect()
             }
@@ -8103,7 +8314,7 @@ mod tests {
                 *cursor = prompt.len();
                 Ok(Some(61))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
                 lanes.iter().map(|_| Ok(62)).collect()
             }
@@ -8252,7 +8463,7 @@ mod tests {
                 }
                 Ok((*cursor >= prompt.len()).then_some(88))
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> { Vec::new() }
             fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
                 lanes.iter().map(|_| Ok(89)).collect()
             }

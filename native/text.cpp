@@ -3184,9 +3184,31 @@ struct DeepSeekLookahead {
     size_t rows;
 };
 
+bool segment_is_sampled(const BatchSampling* sample, size_t i) {
+    return sample && sample->params &&
+           (sample->params[i].temperature > 0.0f ||
+            (sample->params[i].flags & sampling::flag_mask) != 0);
+}
+
+uint32_t read_cohort_seed(const Array& scores, size_t i, const BatchSampling* sample) {
+    if (segment_is_sampled(sample, i)) {
+        std::span<const uint32_t> mask;
+        if ((sample->params[i].flags & sampling::flag_mask) != 0) {
+            if (!sample->masks || !sample->mask_words || !sample->masks[i]) {
+                throw std::invalid_argument("invalid cohort sampling mask");
+            }
+            mask = {sample->masks[i], sample->mask_words[i]};
+        }
+        return sampling::read_sampled(scores, sample->params[i], mask, {}, {},
+                                      [](const auto&... outputs) { mx::eval(outputs...); });
+    }
+    return read_scores(scores, {});
+}
+
 void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segments,
                     std::span<uint32_t> seeds, std::span<const DeepSeekLookahead> lookahead = {},
-                    dsv41::PrefillPause* pause = nullptr) {
+                    dsv41::PrefillPause* pause = nullptr,
+                    const BatchSampling* sample = nullptr) {
     if (segments.empty() || segments.size() > 16) {
         throw std::invalid_argument("invalid prefill cohort size");
     }
@@ -3231,8 +3253,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
         for (size_t i = 0; i < seeds.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
-                seeds[i] = read_scores(mx::slice(logits, {static_cast<int>(i), 0},
-                    {static_cast<int>(i + 1), model.inkling2->config.unpadded_vocab_size}), {});
+                seeds[i] = read_cohort_seed(mx::slice(logits, {static_cast<int>(i), 0},
+                    {static_cast<int>(i + 1), model.inkling2->config.unpadded_vocab_size}), i, sample);
             }
         }
         return;
@@ -3259,7 +3281,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         const auto results = nemochonk::forward_prefill_cohort(*model.nemochonk, lanes);
         for (size_t i = 0; i < seeds.size() && i < results.size(); ++i) {
             if ((segments[i].flags & vf_cohort_emit_seed) && results[i].has_value()) {
-                seeds[i] = read_scores(*results[i], {});
+                seeds[i] = read_cohort_seed(*results[i], i, sample);
             }
         }
         return;
@@ -3292,8 +3314,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
         for (size_t i = 0; i < seeds.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
-                seeds[i] = read_scores(mx::slice(logits, {static_cast<int>(i), 0},
-                    {static_cast<int>(i + 1), model.ernie55->config.vocab_size}), {});
+                seeds[i] = read_cohort_seed(mx::slice(logits, {static_cast<int>(i), 0},
+                    {static_cast<int>(i + 1), model.ernie55->config.vocab_size}), i, sample);
             }
         }
         return;
@@ -3324,8 +3346,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
         for (size_t i = 0; i < seeds.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
-                seeds[i] = read_scores(mx::slice(logits, {static_cast<int>(i), 0},
-                    {static_cast<int>(i + 1), model.bailing->config.vocab_size}), {});
+                seeds[i] = read_cohort_seed(mx::slice(logits, {static_cast<int>(i), 0},
+                    {static_cast<int>(i + 1), model.bailing->config.vocab_size}), i, sample);
             }
         }
         return;
@@ -3379,7 +3401,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
         for (size_t i = 0; i < segments.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
-                seeds[i] = read_scores(scores[i], {});
+                seeds[i] = read_cohort_seed(scores[i], i, sample);
             }
         }
         for (size_t i = 0; i < segments.size(); ++i) {
@@ -3401,7 +3423,15 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             throw std::invalid_argument("invalid GLM tail cohort seed buffer");
         }
         for (size_t i = 0; i < segments.size(); ++i) {
-            prefill_cohort(model, segments.subspan(i, 1), seeds.subspan(i, 1));
+            BatchSampling one{};
+            const BatchSampling* one_ptr = nullptr;
+            if (sample && sample->params) {
+                one.params = sample->params + i;
+                one.masks = sample->masks ? sample->masks + i : nullptr;
+                one.mask_words = sample->mask_words ? sample->mask_words + i : nullptr;
+                one_ptr = &one;
+            }
+            prefill_cohort(model, segments.subspan(i, 1), seeds.subspan(i, 1), {}, nullptr, one_ptr);
         }
         return;
     }
@@ -3476,9 +3506,40 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     }
     if (output) {
         auto scores = model.weights.linear(*output, model.glm ? "lm_head" : head_name, true);
+        const int vocab = scores.ndim() == 2 ? scores.shape(1) : (model.glm ? glm53::vocabulary : vocabulary);
         std::vector<uint32_t> next(seed_slots.size());
-        read_batch_scores(scores, next, {}, [](const auto&... xs) { mx::eval(xs...); },
-                          model.glm ? glm53::vocabulary : vocabulary);
+        const bool any_sampled = sample && std::any_of(seed_slots.begin(), seed_slots.end(), [&](size_t slot) {
+            return segment_is_sampled(sample, slot);
+        });
+        if (any_sampled) {
+            std::vector<sampling::Params> seed_params;
+            std::vector<const uint32_t*> seed_masks;
+            std::vector<size_t> seed_mask_words;
+            std::vector<uint8_t> seed_ok(seed_slots.size(), 0);
+            seed_params.reserve(seed_slots.size());
+            seed_masks.reserve(seed_slots.size());
+            seed_mask_words.reserve(seed_slots.size());
+            for (size_t slot : seed_slots) {
+                seed_params.push_back(sample->params[slot]);
+                seed_masks.push_back(sample->masks ? sample->masks[slot] : nullptr);
+                seed_mask_words.push_back(sample->mask_words ? sample->mask_words[slot] : 0);
+            }
+            const BatchSampling seed_sample{
+                seed_params.data(), seed_masks.data(), seed_mask_words.data(),
+                nullptr, nullptr, seed_ok.data(),
+            };
+            read_batch_scores(scores, next, {}, [](const auto&... xs) { mx::eval(xs...); },
+                              vocab, "prefill", &seed_sample);
+            for (size_t i = 0; i < seed_slots.size(); ++i) {
+                if (!seed_ok[i]) {
+                    throw std::runtime_error((seed_params[i].flags & sampling::flag_mask)
+                                                 ? "sampling found no finite allowed token"
+                                                 : "non-finite text logits");
+                }
+            }
+        } else {
+            read_batch_scores(scores, next, {}, [](const auto&... xs) { mx::eval(xs...); }, vocab);
+        }
         for (size_t i = 0; i < next.size(); ++i) {
             seeds[seed_slots[i]] = next[i];
         }
@@ -11123,8 +11184,9 @@ extern "C" int vf_text_decode_sampled_batch(const vf::DecodeLane* lanes, size_t 
 }
 
 extern "C" int vf_text_cohort_prefill_p(const VfCohortSegment* segments, size_t count,
-                                         uint32_t* seeds, uint32_t plan, char* error,
-                                         size_t capacity) noexcept {
+                                         uint32_t* seeds, const vf::sampling::Params* params,
+                                         const uint32_t* const* masks, const size_t* mask_words,
+                                         uint32_t plan, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!segments || count == 0 || !segments[0].session) {
             throw std::invalid_argument("missing prefill cohort");
@@ -11132,7 +11194,9 @@ extern "C" int vf_text_cohort_prefill_p(const VfCohortSegment* segments, size_t 
         const auto& model = static_cast<vf::Session*>(segments[0].session)->model;
         vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::prefill,
                                                     nullptr, 0));
-        vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0});
+        const vf::BatchSampling sample{params, masks, mask_words, nullptr, nullptr, nullptr};
+        vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {}, nullptr,
+                           params ? &sample : nullptr);
     });
 }
 
@@ -11152,7 +11216,8 @@ extern "C" void vf_dsv41_session_set_bos_sink_guard(void* handle, bool enabled) 
 
 extern "C" int vf_dsv41_cohort_prefill_p(
     const VfCohortSegment* segments, const vf::DeepSeekLookahead* lookahead, size_t count,
-    uint32_t* seeds, uint32_t plan, bool (*yield)(void*), void* context, void** paused,
+    uint32_t* seeds, const vf::sampling::Params* params, const uint32_t* const* masks,
+    const size_t* mask_words, uint32_t plan, bool (*yield)(void*), void* context, void** paused,
     char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!segments || !lookahead || !count || !segments[0].session || (yield && !paused)) {
@@ -11163,8 +11228,11 @@ extern "C" int vf_dsv41_cohort_prefill_p(
             throw std::invalid_argument("DeepSeek cohort needs a DeepSeek model");
         }
         vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::prefill, nullptr, 0));
+        const vf::BatchSampling sample{params, masks, mask_words, nullptr, nullptr, nullptr};
+        const vf::BatchSampling* sample_ptr = params ? &sample : nullptr;
         if (!paused) {
-            vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {lookahead, count});
+            vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {lookahead, count},
+                               nullptr, sample_ptr);
             return;
         }
         // A failed call drops the trunk, so its sessions need a reset.
@@ -11172,7 +11240,8 @@ extern "C" int vf_dsv41_cohort_prefill_p(
             static_cast<vf::dsv41::PrefillPause*>(std::exchange(*paused, nullptr)));
         if (!pause) pause = std::make_unique<vf::dsv41::PrefillPause>();
         pause->yield = [&](int) { return yield && yield(context); };
-        vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {lookahead, count}, pause.get());
+        vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {lookahead, count},
+                           pause.get(), sample_ptr);
         pause->yield = nullptr;
         if (pause->active()) *paused = pause.release();
     });

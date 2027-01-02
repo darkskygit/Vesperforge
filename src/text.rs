@@ -1862,23 +1862,51 @@ impl TextModel {
         order: CohortOrder,
         until: Option<PrefillUntil<'_>>,
     ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
+        self.prefill_cohort_until_sampled(sessions, order, until, None)
+    }
+
+    /// Like [`Self::prefill_cohort_until`], drawing each finishing lane's seed token through its
+    /// own sampling spec and optional grammar mask.
+    pub fn prefill_cohort_until_sampled(
+        &self,
+        sessions: &mut [&mut TextSession<'_>],
+        order: CohortOrder,
+        until: Option<PrefillUntil<'_>>,
+        sampling: Option<&[(&SamplingSpec, Option<&[u32]>)]>,
+    ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
         self.validate_prefill_cohort(sessions)?;
+        if let Some(sampling) = sampling {
+            if sampling.len() != sessions.len() {
+                return Err(TextError::other("cohort sampling count must match sessions".into()));
+            }
+            for (session, &(spec, mask)) in sessions.iter().zip(sampling) {
+                if spec.temperature > 0.0 || mask.is_some() {
+                    let abs_pos = session.pending_prefill.as_ref().expect("validated prefill").tokens.len() as u64;
+                    session.validate_sampling_inputs(spec, abs_pos, mask, None)?;
+                }
+            }
+        }
         let exact = |s: &TextSession<'_>| s.precision_mode == PrecisionMode::Exact;
         if sessions.len() == 1 || !sessions.iter().any(|s| exact(s)) {
-            return self.prefill_cohort_lanes(sessions, order, until);
+            return self.prefill_cohort_lanes(sessions, order, until, sampling);
         }
         let run: Vec<usize> = if exact(sessions[0]) {
             vec![0]
         } else {
             (0..sessions.len()).filter(|&lane| !exact(&*sessions[lane])).collect()
         };
+        let filtered_sampling: Option<Vec<(&SamplingSpec, Option<&[u32]>)>> = sampling.map(|sampling| {
+            run.iter().map(|&lane| sampling[lane]).collect()
+        });
         let mut group: Vec<&mut TextSession<'_>> = sessions
             .iter_mut()
             .enumerate()
             .filter(|(lane, _)| run.contains(lane))
             .map(|(_, session)| &mut **session)
             .collect();
-        let Some(ran) = self.prefill_cohort_lanes(&mut group, order, until)? else { return Ok(None) };
+        let Some(ran) = self.prefill_cohort_lanes(&mut group, order, until, filtered_sampling.as_deref())? else {
+            return Ok(None);
+        };
         let mut outcomes = vec![CohortPrefill::default(); sessions.len()];
         for (lane, outcome) in run.into_iter().zip(ran) {
             outcomes[lane] = outcome;
@@ -2000,6 +2028,7 @@ impl TextModel {
         sessions: &mut [&mut TextSession<'_>],
         order: CohortOrder,
         mut until: Option<PrefillUntil<'_>>,
+        sampling: Option<&[(&SamplingSpec, Option<&[u32]>)]>,
     ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
         let resumed = until.as_ref().is_some_and(|until| until.pause.is_active());
         if let Some(until) = until.as_ref().filter(|_| resumed)
@@ -2060,6 +2089,39 @@ impl TextModel {
             }
         }).collect();
         let mut seeds = vec![0; segments.len()];
+        let mut seg_params = Vec::new();
+        let mut seg_masks = Vec::new();
+        let mut seg_mask_words = Vec::new();
+        let any_sampled_seed = sampling.is_some_and(|sampling| {
+            layout.iter().any(|&(lane, ref range)| {
+                let p = pending[lane];
+                let (spec, mask) = sampling[lane];
+                range.end == p.tokens.len() && (spec.temperature > 0.0 || mask.is_some())
+            })
+        });
+        if let Some(sampling) = sampling.filter(|_| any_sampled_seed) {
+            seg_params.reserve(layout.len());
+            seg_masks.reserve(layout.len());
+            seg_mask_words.reserve(layout.len());
+            for &(lane, ref range) in &layout {
+                let p = pending[lane];
+                let (spec, mask) = sampling[lane];
+                let abs_pos = p.tokens.len() as u64;
+                if range.end == p.tokens.len() && (spec.temperature > 0.0 || mask.is_some()) {
+                    let params = sessions[lane].sampling_params(spec, abs_pos, mask, None)?;
+                    seg_params.push(params);
+                    seg_masks.push(mask.map_or(std::ptr::null(), <[u32]>::as_ptr));
+                    seg_mask_words.push(mask.map_or(0, <[u32]>::len));
+                } else {
+                    seg_params.push(SampleParams::new(&SamplingSpec::default(), abs_pos));
+                    seg_masks.push(std::ptr::null());
+                    seg_mask_words.push(0);
+                }
+            }
+        }
+        let params_ptr = if any_sampled_seed { seg_params.as_ptr() } else { std::ptr::null() };
+        let masks_ptr = if any_sampled_seed { seg_masks.as_ptr() } else { std::ptr::null() };
+        let mask_words_ptr = if any_sampled_seed { seg_mask_words.as_ptr() } else { std::ptr::null() };
         let _inkling2_remaining = (self.kind == ModelKind::Inkling2).then(|| {
             let remaining: Vec<i32> = layout
                 .iter()
@@ -2094,10 +2156,12 @@ impl TextModel {
                         None => (None, std::ptr::null_mut(), std::ptr::null_mut()),
                     };
                     vf_dsv41_cohort_prefill_p(segments.as_ptr(), lookahead.as_ptr(), segments.len(),
-                                             seeds.as_mut_ptr(), plan.for_prefill().bits(),
+                                             seeds.as_mut_ptr(), params_ptr, masks_ptr, mask_words_ptr,
+                                             plan.for_prefill().bits(),
                                              poll, context, paused, error, capacity)
                 } else {
                     vf_text_cohort_prefill_p(segments.as_ptr(), segments.len(), seeds.as_mut_ptr(),
+                                            params_ptr, masks_ptr, mask_words_ptr,
                                             plan.for_prefill().bits(), error, capacity)
                 }
             })
@@ -10836,12 +10900,14 @@ unsafe extern "C" {
         error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_cohort_prefill_p(
-        segments: *const NativeCohortSegment, count: usize, seeds: *mut u32, plan: u32,
-        error: *mut c_char, capacity: usize,
+        segments: *const NativeCohortSegment, count: usize, seeds: *mut u32,
+        params: *const SampleParams, masks: *const *const u32, mask_words: *const usize,
+        plan: u32, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_dsv41_cohort_prefill_p(
         segments: *const NativeCohortSegment, lookahead: *const DeepSeekLookahead, count: usize,
-        seeds: *mut u32, plan: u32, poll: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+        seeds: *mut u32, params: *const SampleParams, masks: *const *const u32,
+        mask_words: *const usize, plan: u32, poll: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
         context: *mut c_void, paused: *mut *mut c_void, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_dsv41_prefill_pause_next_table(paused: *const c_void, session: *const c_void) -> usize;
@@ -18578,7 +18644,7 @@ mod tests {
             "has_media must stay sticky on trailing text-only chunks"
         );
         // Trailing text-only chunk must still be rejected from prefill_cohort.
-        let cohort_res = device.prefill_cohort(&[0]);
+        let cohort_res = device.prefill_cohort(&[0], std::slice::from_ref(&greedy));
         assert!(cohort_res[0].is_err(), "sticky multimodal lane must never enter prefill_cohort");
 
         // Chunk 2 (2048..2080): pure trailing text finishes prefill and emits first token.
@@ -18732,7 +18798,7 @@ mod tests {
         assert_eq!(device.prefill(1, &greedy).unwrap(), None);
         assert!(device.lane_session(1).pending_prefill.as_ref().unwrap().vision_spans.is_empty());
         assert!(device.facts(1).has_media);
-        assert!(device.prefill_cohort(&[1])[0].is_err());
+        assert!(device.prefill_cohort(&[1], std::slice::from_ref(&greedy))[0].is_err());
         // Chunk 2 (2048..2080): pure trailing text emits first token.
         let vdev_first = device.prefill(1, &greedy).unwrap().expect("final video chunk emits token");
         assert_eq!(vdev_first, vref_first, "chunked video prefill first token must match one-shot");
@@ -19129,7 +19195,7 @@ mod tests {
             device.lane_session(0).pending_prefill.as_ref().unwrap().vision_spans.is_empty()
         );
         assert!(device.facts(0).has_media);
-        assert!(device.prefill_cohort(&[0])[0].is_err());
+        assert!(device.prefill_cohort(&[0], std::slice::from_ref(&greedy))[0].is_err());
         let dev_first = device
             .prefill(0, &greedy)
             .unwrap()
@@ -19895,7 +19961,7 @@ mod tests {
         assert!(device.facts(0).has_media);
         assert_eq!(device.prefill(0, &greedy).unwrap(), None); // Chunk 2: 8..16 cross-image seam
         assert_eq!(device.prefill(0, &greedy).unwrap(), None); // Chunk 3: 16..24 image tail + text
-        assert!(device.prefill_cohort(&[0])[0].is_err());
+        assert!(device.prefill_cohort(&[0], std::slice::from_ref(&greedy))[0].is_err());
         let dev_first = device.prefill(0, &greedy).unwrap().expect("Chunk 4 finishes prefill");
         assert_eq!(dev_first, ref_first);
         let facts = device.facts(0);
@@ -20626,8 +20692,9 @@ mod tests {
                 }
                 let mut seeds = vec![None; width];
                 let (mut stops, mut cohorts) = (0, Vec::new());
+                let readouts = vec![readout.clone(); width];
                 while seeds.iter().any(Option::is_none) {
-                    let Some(outcomes) = device.prefill_until(&slots, readout, &mut |_| true) else {
+                    let Some(outcomes) = device.prefill_until(&slots, &readouts, &mut |_| true) else {
                         stops += 1;
                         let held: Vec<_> = slots.iter().map(|&slot| device.facts(slot).prefill_remaining).collect();
                         let (next, bits) = step(&mut device, 7, token);
@@ -20656,7 +20723,7 @@ mod tests {
 
                 // Closing a held lane drops its step, and the slot serves the next prompt.
                 open(&mut device, 0, &long[0], plan, false);
-                assert!(device.prefill_until(&[0], readout, &mut |_| true).is_none());
+                assert!(device.prefill_until(&[0], std::slice::from_ref(readout), &mut |_| true).is_none());
                 device.close(0);
                 assert!(alone(&mut device, 0, &long[0], plan, false, readout) == expected[0]);
                 device.close(7);
@@ -20896,7 +20963,7 @@ mod tests {
         assert!(device.facts(0).has_media);
         assert_eq!(device.prefill(0, &greedy).unwrap(), None); // 8..16 cross-image seam
         assert_eq!(device.prefill(0, &greedy).unwrap(), None); // 16..24 image tail + text
-        assert!(device.prefill_cohort(&[0])[0].is_err());
+        assert!(device.prefill_cohort(&[0], std::slice::from_ref(&greedy))[0].is_err());
         let dev_first = device.prefill(0, &greedy).unwrap().expect("Chunk 4 finishes prefill");
         assert_eq!(dev_first, ref_first);
         let facts = device.facts(0);

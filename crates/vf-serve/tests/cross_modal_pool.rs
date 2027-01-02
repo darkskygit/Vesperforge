@@ -428,8 +428,8 @@ impl vesperforge::text_engine::Device for MockArbiterTextDevice {
     fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, vesperforge::text::TextError> {
         self.inner.prefill(slot, readout)
     }
-    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<vesperforge::text::CohortPrefill, vesperforge::text::TextError>> {
-        self.inner.prefill_cohort(slots)
+    fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<std::result::Result<vesperforge::text::CohortPrefill, vesperforge::text::TextError>> {
+        self.inner.prefill_cohort(slots, readouts)
     }
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, vesperforge::text::TextError>> {
         self.inner.decode(lanes)

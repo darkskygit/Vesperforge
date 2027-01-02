@@ -287,11 +287,12 @@ impl Device for MockSuspendDevice {
         }
     }
 
-    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+    fn prefill_cohort(&mut self, slots: &[usize], readouts: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
         slots
             .iter()
-            .map(|&slot| {
-                self.prefill(slot, &Readout { spec: Default::default(), mask: None })
+            .zip(readouts)
+            .map(|(&slot, readout)| {
+                self.prefill(slot, readout)
                     .map(|seed| CohortPrefill { chunks: Vec::new(), seed })
             })
             .collect()
