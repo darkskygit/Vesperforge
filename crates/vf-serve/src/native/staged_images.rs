@@ -863,6 +863,7 @@ mod tests {
 
     #[test]
     fn image_checkpoint_refresh_rebuilds_tokenizers_for_each_family() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let budget = vesperforge::governor::DualGateBudget::for_host_memory(16 << 30);
         for family in ["moss-image", "anima", "krea2", "h3-image"] {
             let dir = tempfile::tempdir().unwrap();
@@ -1372,6 +1373,7 @@ mod tests {
 
     #[test]
     fn staged_image_warm_resident_dit_yields_per_layer_slice() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let paths = write_synthetic_krea2_checkpoint(dir.path(), 4);
         let tokens = synth_krea2_tokens();
@@ -1515,6 +1517,7 @@ mod tests {
 
     #[test]
     fn staged_image_abort_mid_flight_cancels_io_and_retires_wired_slot() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let paths = write_synthetic_krea2_checkpoint(dir.path(), 3);
         let tokens = synth_krea2_tokens();
@@ -1628,6 +1631,7 @@ mod tests {
 
     #[test]
     fn krea2_cooperative_warm_dit_is_bit_exact_with_sync_path() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let paths = write_synthetic_krea2_checkpoint(dir.path(), 4);
         let tokens = synth_krea2_tokens();
@@ -1811,6 +1815,7 @@ mod tests {
 
     #[test]
     fn h3_yield_releases_cache_ceiling_lease_and_abort_retires_slot() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
         use vesperforge::governor::{LimitBackend, UnloadBarrierSnapshot, WiredDemand, WiredLimitArbiter};
         use vesperforge::h3_image::H3_LOAD_CACHE_CEILING_BYTES;
@@ -2359,6 +2364,7 @@ mod tests {
 
     #[test]
     fn anima_staged_cooperative_interleaving_and_abort_retires_wired_slot() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let paths = write_synthetic_anima_checkpoint(dir.path(), 6, 4);
         let pos = synth_anima_tokens();

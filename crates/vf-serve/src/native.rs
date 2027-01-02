@@ -7129,6 +7129,19 @@ pub fn host_total_bytes() -> std::io::Result<u64> {
 }
 
 #[cfg(test)]
+static GLOBAL_ARBITER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) fn global_arbiter_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    GLOBAL_ARBITER_TEST_LOCK.blocking_lock()
+}
+
+#[cfg(test)]
+pub(crate) async fn global_arbiter_test_lock_async() -> tokio::sync::MutexGuard<'static, ()> {
+    GLOBAL_ARBITER_TEST_LOCK.lock().await
+}
+
+#[cfg(test)]
 #[path = "../../../tests/support/inkling2.rs"]
 mod inkling2_fixture;
 
@@ -7425,6 +7438,7 @@ fn ling_and_inkling_startup_reserve_fails_before_loading_weights() {
 #[cfg(test)]
 #[test]
 fn native_text_load_progress_keeps_an_orphan_through_grace() {
+    let _arbiter_guard = crate::native::global_arbiter_test_lock();
     use crate::admission::{Action, AdmissionConfig, AdmissionEngine, ORPHAN_GRACE_MS, QueueRequest};
     use crate::coordinator::{LoadStep, ModelLoader};
     use crate::registry::ModelRegistry;
@@ -7515,6 +7529,7 @@ fn native_text_load_progress_keeps_an_orphan_through_grace() {
 #[cfg(test)]
 #[test]
 fn native_bailing_stream_stops_at_the_literal_marker() {
+    let _arbiter_guard = crate::native::global_arbiter_test_lock();
     let fixture = bailing_fixture::session_fixture("serve-stop", false, true);
     let limits = [5 << 30, 5 << 30, 1, 0];
     let mut native = NativeText::load_with_host(TextModelConfig {
@@ -10250,6 +10265,7 @@ mod cache_probe_tests {
 
     #[test]
     fn finalize_loaded_preserves_per_request_precision_from_cold_to_loaded() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let store: Arc<dyn ContextStoreBackend> = Arc::new(NoContextStore);
 
@@ -10288,6 +10304,7 @@ mod cache_probe_tests {
 
     #[test]
     fn per_request_precision_isolates_snapshot_domains_and_probe_chain_cache() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let native = load(&fixture.0, PrecisionMode::Auto);
         let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -10385,6 +10402,7 @@ mod cache_probe_tests {
 
     #[test]
     fn cache_probe_matches_ready_plan() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         // Boundary indexes of a stored canonical and ragged snapshot.
         let cases = [(None, None), (Some(1), None), (Some(0), Some(2)), (None, Some(1)), (Some(2), Some(0))];
@@ -10421,6 +10439,7 @@ mod cache_probe_tests {
 
     #[test]
     fn prepare_retained_protects_prefix_across_memory_reclaim_and_reuses_chains_in_finalize_loaded() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let native = load(&fixture.0, PrecisionMode::Auto);
         let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -10495,6 +10514,7 @@ mod cache_probe_tests {
 
     #[test]
     fn finalize_loaded_recomputes_when_prompt_mutated_in_place() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let native = load(&fixture.0, PrecisionMode::Auto);
         let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -10553,6 +10573,7 @@ mod cache_probe_tests {
 
     #[test]
     fn finalize_loaded_downgrades_required_qsa_paging_when_scope_cannot_persist() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let native = load(&fixture.0, PrecisionMode::Auto);
         let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -10662,6 +10683,7 @@ mod cache_probe_tests {
 
     #[tokio::test]
     async fn cache_probe_scope_isolation() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock_async().await;
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let native = Arc::new(load(&fixture.0, PrecisionMode::Exact));
         let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -10718,6 +10740,7 @@ mod cache_probe_tests {
     /// opens a temporary cache scope.
     #[test]
     fn cache_probe_keeps_real_request_check_order() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, offset) = deepseek41_fixture::Fixture::new();
         let native = load(&fixture.0, PrecisionMode::Exact);
         let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -10745,6 +10768,7 @@ mod cache_probe_tests {
     /// A probe never compiles an output grammar, so it leaves the shared vocabulary unbuilt.
     #[test]
     fn cache_probe_compiles_no_output_grammar() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let native = load(&fixture.0, PrecisionMode::Exact);
         let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -10780,6 +10804,7 @@ mod cache_probe_tests {
     /// one. The real request that follows still finds the change and fails.
     #[test]
     fn cache_probe_leaves_streamed_weight_checks_to_real_requests() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, offset) = deepseek41_fixture::Fixture::new();
         let native = load(&fixture.0, PrecisionMode::Exact);
         let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -10798,6 +10823,7 @@ mod cache_probe_tests {
     /// and never the wired bytes. The coordinator keeps it when it refreshes the host cache.
     #[test]
     fn deepseek_step_surplus_is_charged_once_to_every_resident_peak() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         const SURPLUS: u64 = 3 << 20;
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let plain = load(&fixture.0, PrecisionMode::Exact);
@@ -10828,6 +10854,7 @@ mod cache_probe_tests {
     /// a full probe limit rejects at once.
     #[tokio::test]
     async fn cache_probe_runs_beside_real_preparations() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock_async().await;
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let native = Arc::new(load(&fixture.0, PrecisionMode::Exact));
         let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -10860,6 +10887,7 @@ mod cache_probe_tests {
     /// unreadable snapshot that is still indexed makes that request fall back to zero.
     #[tokio::test]
     async fn cache_probe_matches_captured_reuse_and_falls_back() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock_async().await;
         use crate::coordinator::TextOptions;
 
         let (fixture, _) = deepseek41_fixture::Fixture::new();
@@ -11506,6 +11534,7 @@ mod multimodal_tests {
 
     #[test]
     fn native_deepseek41_multimodal_start_device_defers_vision_cold_bytes() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         use std::io::Write;
 
         let (fixture, _) = deepseek41_fixture::Fixture::new();
@@ -11946,6 +11975,7 @@ mod multimodal_tests {
 
     #[test]
     fn arbiter_device_rejects_vision_with_a_retired_slot_and_forwards_suspend_resume() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         use vesperforge::context_store::memory::MemoryStore;
         use vesperforge::session_cache::{CacheScope, Domain};
         use vesperforge::text::{SnapshotRecord, SNAPSHOT_BLOCK};
@@ -12627,6 +12657,7 @@ mod multimodal_tests {
 
     #[test]
     fn upscale_loader_runs_pth_parse_off_device_thread() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         use crate::coordinator::{LoadStep, ShardLoader};
         const MIB: u64 = 1 << 20;
 
@@ -12675,6 +12706,7 @@ mod multimodal_tests {
 
     #[test]
     fn moss_and_upscale_loader_abort_mid_flight_retires_wired_slot_and_clears_cache() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         use crate::coordinator::{LoadStep, ShardLoader};
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
