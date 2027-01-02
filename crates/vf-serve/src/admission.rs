@@ -23,6 +23,10 @@ pub const DEVICE_CACHE_RECLAIM_COOLDOWN_MS: u64 = 1_000;
 pub const OS_UNSOLVABLE_SETTLE_MS: u64 = 5_000;
 /// Bounded wall-clock yield lease after a cross-model spill starts loading a target model.
 pub const CROSS_MODEL_YIELD_LEASE_MS: u64 = 3_000;
+/// Minimum interval between consecutive same-model pressure spills while active lanes run.
+pub const SAME_MODEL_SPILL_COOLDOWN_MS: u64 = 2_000;
+/// Wait time after which a blocked same-model waiter bypasses cooldown to avoid timeout.
+pub const SAME_MODEL_SPILL_FORCE_WAIT_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedTier {
@@ -139,6 +143,8 @@ pub struct ModelSlot {
     /// Head ticket that remained unsatisfiable after exhausting cross-model spill victims.
     /// Cleared whenever net budget is freed or the queue head changes.
     pub last_unsatisfied_cross_spill_ticket: Option<u64>,
+    /// Monotonic timestamp (`now_ms`) of the latest successful same-model pressure spill.
+    pub last_same_model_spill_ms: Option<u64>,
 }
 
 impl ModelSlot {
@@ -166,6 +172,7 @@ impl ModelSlot {
             blocked_shortfall: None,
             last_unsatisfied_spill_ticket: None,
             last_unsatisfied_cross_spill_ticket: None,
+            last_same_model_spill_ms: None,
         }
     }
 
@@ -1552,6 +1559,9 @@ impl AdmissionEngine {
         self.os_available_bytes = os.available;
         let admitted = self.try_admit_same_model_head(model_id, now_ms, &mut os, &mut actions);
         if admitted {
+            if let Some(slot) = self.slots.get_mut(model_id) {
+                slot.last_same_model_spill_ms = Some(now_ms);
+            }
             self.schedule_ready_with_os(now_ms, &mut os, &mut actions);
         }
         (admitted, actions)
@@ -2069,8 +2079,21 @@ impl AdmissionEngine {
         }
         self.queues.get(model_id).is_some_and(|queue| {
             queue.front().is_some_and(|entry| {
-                slot.last_unsatisfied_spill_ticket != Some(entry.ticket_id)
-                    && now_ms.saturating_sub(entry.enqueued_at_ms) >= min_wait_ms
+                if slot.last_unsatisfied_spill_ticket == Some(entry.ticket_id) {
+                    return false;
+                }
+                let waited = now_ms.saturating_sub(entry.enqueued_at_ms);
+                // Never wait longer than a quarter of the entry's own queue timeout before spilling.
+                let effective_min_wait = min_wait_ms.min(entry.queue_wait_timeout_ms / 4);
+                if waited < effective_min_wait {
+                    return false;
+                }
+                // Keep `min_wait_ms == 0` exact for in-flight `still_needed` and resume checks.
+                if min_wait_ms == 0 || slot.active_lanes == 0 || waited >= SAME_MODEL_SPILL_FORCE_WAIT_MS {
+                    return true;
+                }
+                slot.last_same_model_spill_ms
+                    .is_none_or(|ts| now_ms.saturating_sub(ts) >= SAME_MODEL_SPILL_COOLDOWN_MS)
             })
         })
     }
@@ -2479,6 +2502,7 @@ impl AdmissionEngine {
         slot.live_l1_bytes = 0;
         slot.live_vision_bytes = 0;
         slot.manual_unload_drain = false;
+        slot.last_same_model_spill_ms = None;
         slot.state = SlotState::Cold;
         self.last_device_cache_reclaim_ms = None;
         if releasing_wired > 0 || releasing_peak > 0 {
@@ -8251,5 +8275,132 @@ mod tests {
             engine_16g.on_evict_complete("text", evict_gen, evict_op, 120, 16 * GIB);
         assert!(evict_ok);
         assert!(after_evict.iter().any(|a| matches!(a, Action::Admit(g) if g.model_id == "anima")));
+    }
+
+    #[test]
+    fn same_model_pressure_suspend_enforces_500ms_wait_2s_cooldown_and_5s_escape() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.alpha]
+            path = "/example/alpha"
+            kind = "text"
+            lane_wired_bytes = 1073741824
+            idle_ttl_seconds = 0
+            min_residency_ms = 0
+            "#,
+        )
+        .unwrap();
+        let registry = ModelRegistry::from_config(&config).unwrap();
+        let avail = 3 * gib;
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 2 * gib,
+                    policy_cap_bytes: 2 * gib,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                max_queued: 8,
+                max_queue_bytes: 4096,
+                max_stall_ms: 60_000,
+                native_working_set_bytes: None,
+            },
+            registry,
+        )
+        .unwrap();
+        engine.mark_preloaded("alpha", gib, gib, 1, 0, 0).unwrap();
+
+        let lane_1g = Memory {
+            wired: gib,
+            peak: gib,
+        };
+        let (_, acts1) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 0,
+                },
+                0,
+                avail,
+            )
+            .unwrap();
+        let grant1 = acts1
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Admit(g) => Some(g),
+                _ => None,
+            })
+            .expect("first lane admitted");
+        engine.activate_grant(grant1.grant_id, 0, 0);
+
+        // Second request queues at t=0 blocked by memory shortfall.
+        let _ = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 0,
+                },
+                0,
+                avail,
+            )
+            .unwrap();
+
+        // Wait times under 500ms do not trigger same-model spill.
+        assert!(!engine.has_same_model_pressured_waiter("alpha", 50, 500));
+        assert!(!engine.has_same_model_pressured_waiter("alpha", 499, 500));
+        assert!(engine.has_same_model_pressured_waiter("alpha", 500, 500));
+
+        // First same-model spill succeeds at t=500 and records last_same_model_spill_ms.
+        engine
+            .release_grant_for_suspend_deferred(grant1.grant_id, 10, 500, 500)
+            .unwrap();
+        let (admitted, acts2) = engine.schedule_after_same_model_suspend("alpha", 500, avail);
+        assert!(admitted);
+        assert_eq!(engine.slots["alpha"].last_same_model_spill_ms, Some(500));
+        let grant2 = acts2
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Admit(g) => Some(g),
+                _ => None,
+            })
+            .expect("second lane admitted");
+        engine.activate_grant(grant2.grant_id, 500, 500);
+        // Clear the suspended lane so the third waiter is blocked strictly by memory shortfall.
+        let _ = engine.drop_suspended_lanes("alpha", &[10], 500, 500, avail);
+
+        // Third request queues at t=1000. At t=1500 it has waited 500ms, but only 1000ms elapsed
+        // since the previous spill, so the 2000ms cooldown blocks it.
+        let _ = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".to_owned(),
+                    lane_memory: lane_1g,
+                    payload_bytes: 1,
+                    enqueued_at_ms: 1_000,
+                },
+                1_000,
+                avail,
+            )
+            .unwrap();
+        assert!(!engine.has_same_model_pressured_waiter("alpha", 1_500, 500));
+        // min_wait_ms == 0 remains exact for in-flight checks.
+        assert!(engine.has_same_model_pressured_waiter("alpha", 1_500, 0));
+        assert!(!engine.has_same_model_pressured_waiter("alpha", 2_499, 500));
+        // Cooldown expires at t=2500 (2000ms after t=500).
+        assert!(engine.has_same_model_pressured_waiter("alpha", 2_500, 500));
+
+        // Escape hatch: a waiter waiting >= 5000ms bypasses cooldown even right after a spill.
+        engine.slots.get_mut("alpha").unwrap().last_same_model_spill_ms = Some(5_500);
+        assert!(!engine.has_same_model_pressured_waiter("alpha", 5_999, 500));
+        assert!(engine.has_same_model_pressured_waiter("alpha", 6_000, 500));
+
+        // Escape hatch: when active_lanes == 0, cooldown does not block admission recovery.
+        engine.slots.get_mut("alpha").unwrap().active_lanes = 0;
+        assert!(engine.has_same_model_pressured_waiter("alpha", 5_600, 500));
     }
 }

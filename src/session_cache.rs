@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use crate::context_store::key::PreparedKeyDomain;
 use crate::context_store::ring::{CaptureStatus, CaptureTicket, Enqueue, WriteBehindRing};
 use crate::context_store::segment::{MAX_PAYLOAD_BYTES, Payload};
-use crate::context_store::memory::SHARED_SCOPE;
+use crate::context_store::memory::{EvictTier, SHARED_SCOPE};
 use crate::context_store::{
     BlockKey, BlockLease, CELL_BYTES, CellReadRequest, ContextStore, EphemeralStore, KeyDomain, MemoryStore,
     PayloadKind, RecordId,
@@ -1231,8 +1231,8 @@ impl CacheScope {
             push_anchor(&mut keys, Some(index));
             keys.push(chain.blocks[index]);
         }
-        older_anchors.extend(keys);
-        store.touch_many(&scopes, &older_anchors);
+        store.set_tier_many(&scopes, &older_anchors, EvictTier::Normal);
+        store.set_tier_many(&scopes, &keys, EvictTier::Protected);
     }
 
     /// Locate the deepest canonical snapshot of `tokens` that ends at one of `boundaries`
@@ -5047,5 +5047,56 @@ mod tests {
         drop(scope);
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn five_agent_session_cache_refresh_protects_idle_lead_prefix_and_tip() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let page = PAGE_BYTES as u64;
+        // Budget leaves room for shared prefix, idle lead tip and active worker tips in the
+        // protected half while worker older anchors churn in the normal tier.
+        let store = MemoryStore::new(96 * page);
+        let scope = CacheScope::memory(store.clone());
+        let domain = Domain::new([31; 32], vec![1]);
+
+        let shared_prefix: Vec<u32> = (0..2048).collect();
+        let mut lead_tokens = shared_prefix.clone();
+        lead_tokens.extend(10_000..10_512);
+
+        // Capture the shared early prefix (2048) and the lead tip (2560), then leave lead idle.
+        assert!(store_snapshot(&scope, &domain, &lead_tokens[..2048], b"shared-2048").is_some());
+        assert!(store_snapshot(&scope, &domain, &lead_tokens[..2560], b"lead-tip").is_some());
+
+        // Four concurrent workers share the 2048 prefix and run multiple turns producing many
+        // historical intermediate anchors that overflow the store capacity.
+        let worker_ends = [2304, 2560, 2816, 3072, 3328, 3584];
+        for worker in 0..4u32 {
+            let mut tokens = shared_prefix.clone();
+            let base = 20_000 + worker * 10_000;
+            tokens.extend(base..(base + 1536));
+            for &end in &worker_ends {
+                assert!(
+                    store_snapshot(&scope, &domain, &tokens[..end], b"worker-anchor").is_some(),
+                    "worker {worker} end {end}"
+                );
+            }
+        }
+
+        // Apply moderate reclaim pressure that should evict normal older anchors first.
+        assert!(store.reclaim(8 * page) >= 8 * page);
+
+        // Both the shared 2048 prefix and the idle lead's 2560 tip remain restorable.
+        let shared_plan = scope
+            .probe(&domain, &lead_tokens, &[2048])
+            .expect("shared 2048 prefix must remain cached");
+        assert_eq!(shared_plan.end, 2048);
+        assert_eq!(scope.load(&shared_plan).unwrap().anchor(), b"shared-2048");
+
+        let lead_plan = scope
+            .probe(&domain, &lead_tokens, &[2048, 2560])
+            .expect("idle lead tip must remain cached");
+        assert_eq!(lead_plan.end, 2560);
+        assert_eq!(scope.load(&lead_plan).unwrap().anchor(), b"lead-tip");
     }
 }

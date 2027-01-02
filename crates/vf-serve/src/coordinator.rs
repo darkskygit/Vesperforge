@@ -57,6 +57,11 @@ pub enum LoadStep {
     },
 }
 
+/// Minimum queue wait before triggering cross-model pressure suspend.
+pub(crate) const CROSS_MODEL_PRESSURE_SUSPEND_WAIT_MS: u64 = 50;
+/// Minimum queue wait before triggering same-model pressure suspend.
+pub(crate) const SAME_MODEL_PRESSURE_SUSPEND_WAIT_MS: u64 = 500;
+
 /// Single-threaded loader executed in `WorkClass::ModelLoadShard` slices on `vf-device`.
 pub trait ShardLoader {
     fn advance(&mut self) -> Result<LoadStep>;
@@ -3070,8 +3075,6 @@ fn run_multi(
         }
     };
 
-    const PRESSURE_SUSPEND_WAIT_MS: u64 = 50;
-
     let rollback_spilled_ids = |model_id: &str,
                                 spilled_ids: &[u64],
                                 engine: &mut AdmissionEngine,
@@ -3292,7 +3295,7 @@ fn run_multi(
                                 && engine.has_same_model_pressured_waiter(
                                     id,
                                     now_ms,
-                                    PRESSURE_SUSPEND_WAIT_MS,
+                                    SAME_MODEL_PRESSURE_SUSPEND_WAIT_MS,
                                 ))
                             .then_some(id.clone())
                         })
@@ -3304,7 +3307,7 @@ fn run_multi(
                             && engine.has_same_model_pressured_waiter(
                                 id,
                                 now_ms,
-                                PRESSURE_SUSPEND_WAIT_MS,
+                                SAME_MODEL_PRESSURE_SUSPEND_WAIT_MS,
                             )
                     })
                 });
@@ -3324,7 +3327,7 @@ fn run_multi(
                     }
                 } else if !any_same_model_suspending
                     && let Some((target_id, head_ticket_id)) =
-                        engine.cross_model_pressured_target(now_ms, PRESSURE_SUSPEND_WAIT_MS)
+                        engine.cross_model_pressured_target(now_ms, CROSS_MODEL_PRESSURE_SUSPEND_WAIT_MS)
                 {
                     let (has_spillable_victim, any_suspending) =
                         MULTI_DEVICE_BATCHES.with(|cell| {
@@ -5052,5 +5055,12 @@ mod tests {
         let snap = device.model_snapshots().into_iter().find(|s| s.id == "first").unwrap();
         assert_eq!(snap.state, "cold");
         assert_eq!(snap.resident_wired_bytes, 0);
+    }
+
+    #[test]
+    fn pressure_suspend_wait_thresholds_separate_cross_and_same_model() {
+        assert_eq!(CROSS_MODEL_PRESSURE_SUSPEND_WAIT_MS, 50);
+        assert_eq!(SAME_MODEL_PRESSURE_SUSPEND_WAIT_MS, 500);
+        assert!(SAME_MODEL_PRESSURE_SUSPEND_WAIT_MS > CROSS_MODEL_PRESSURE_SUSPEND_WAIT_MS);
     }
 }

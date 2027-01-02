@@ -46,18 +46,31 @@ impl MemoryRecord {
     }
 }
 
+/// Eviction priority tier for records in [`MemoryStore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EvictTier {
+    /// Historical intermediate anchors and cold blocks (evicted first).
+    #[default]
+    Normal = 0,
+    /// Shared early prefixes and active session tip chains (evicted last).
+    Protected = 1,
+}
+
 struct Entry {
     record: Arc<MemoryRecord>,
     tick: u64,
+    tier: EvictTier,
     weights: [u8; 32],
 }
 
 #[derive(Default)]
 struct Index {
     entries: HashMap<(u64, BlockKey), Entry>,
-    order: BTreeMap<u64, (u64, BlockKey)>,
+    normal_order: BTreeMap<u64, (u64, BlockKey)>,
+    protected_order: BTreeMap<u64, (u64, BlockKey)>,
     tick: u64,
     bytes: u64,
+    protected_bytes: u64,
     next_scope: u64,
 }
 
@@ -66,21 +79,90 @@ impl Index {
         self.tick += 1;
         let tick = self.tick;
         if let Some(entry) = self.entries.get_mut(&slot) {
-            self.order.remove(&entry.tick);
+            let old_tick = entry.tick;
+            let tier = entry.tier;
             entry.tick = tick;
-            self.order.insert(tick, slot);
+            match tier {
+                EvictTier::Normal => {
+                    self.normal_order.remove(&old_tick);
+                    self.normal_order.insert(tick, slot);
+                }
+                EvictTier::Protected => {
+                    self.protected_order.remove(&old_tick);
+                    self.protected_order.insert(tick, slot);
+                }
+            }
+        }
+    }
+
+    fn set_tier(&mut self, slot: (u64, BlockKey), tier: EvictTier, protected_limit: u64) {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(entry) = self.entries.get_mut(&slot) {
+            let old_tick = entry.tick;
+            let old_tier = entry.tier;
+            let record_bytes = entry.record.bytes();
+            entry.tick = tick;
+            entry.tier = tier;
+            match old_tier {
+                EvictTier::Normal => {
+                    self.normal_order.remove(&old_tick);
+                }
+                EvictTier::Protected => {
+                    self.protected_order.remove(&old_tick);
+                    self.protected_bytes -= record_bytes;
+                }
+            }
+            match tier {
+                EvictTier::Normal => {
+                    self.normal_order.insert(tick, slot);
+                }
+                EvictTier::Protected => {
+                    self.protected_order.insert(tick, slot);
+                    self.protected_bytes += record_bytes;
+                }
+            }
+            if tier == EvictTier::Protected {
+                self.enforce_protected_cap(protected_limit);
+            }
+        }
+    }
+
+    fn enforce_protected_cap(&mut self, protected_limit: u64) {
+        while self.protected_bytes > protected_limit {
+            let Some((&old_tick, &slot)) = self.protected_order.first_key_value() else {
+                break;
+            };
+            self.protected_order.remove(&old_tick);
+            if let Some(entry) = self.entries.get_mut(&slot) {
+                entry.tier = EvictTier::Normal;
+                self.protected_bytes -= entry.record.bytes();
+                self.normal_order.insert(old_tick, slot);
+            }
         }
     }
 
     fn remove(&mut self, slot: (u64, BlockKey)) -> Option<Entry> {
         let entry = self.entries.remove(&slot)?;
-        self.order.remove(&entry.tick);
+        match entry.tier {
+            EvictTier::Normal => {
+                self.normal_order.remove(&entry.tick);
+            }
+            EvictTier::Protected => {
+                self.protected_order.remove(&entry.tick);
+                self.protected_bytes -= entry.record.bytes();
+            }
+        }
         self.bytes -= entry.record.bytes();
         Some(entry)
     }
 
     fn evict_oldest(&mut self) -> Option<Entry> {
-        let slot = *self.order.first_key_value()?.1;
+        let slot = self
+            .normal_order
+            .first_key_value()
+            .or_else(|| self.protected_order.first_key_value())
+            .map(|(_, &slot)| slot)?;
         self.remove(slot)
     }
 
@@ -186,6 +268,20 @@ impl MemoryStore {
         }
     }
 
+    /// Update the eviction tier and recency of `keys` in order under one lock.
+    /// Each key is updated in the first of `scopes` that holds it.
+    /// Promoting records beyond half of the store limit demotes the oldest protected records
+    /// to [`EvictTier::Normal`] without dropping them.
+    pub fn set_tier_many(&self, scopes: &[u64], keys: &[BlockKey], tier: EvictTier) {
+        let protected_limit = self.limit.load(Relaxed) / 2;
+        let mut index = self.index.lock().unwrap();
+        for &key in keys {
+            if let Some(&scope) = scopes.iter().find(|&&scope| index.entries.contains_key(&(scope, key))) {
+                index.set_tier((scope, key), tier, protected_limit);
+            }
+        }
+    }
+
     /// Read a record without touching it.
     pub fn peek(&self, scope: u64, key: BlockKey) -> Option<Arc<Payload>> {
         let index = self.index.lock().unwrap();
@@ -281,7 +377,7 @@ impl MemoryStore {
                 let replaced = doomed.len();
                 let mut room = limit.saturating_sub(index.bytes)
                     + doomed.iter().map(|slot| index.entries[slot].record.bytes()).sum::<u64>();
-                for slot in index.order.values() {
+                for slot in index.normal_order.values().chain(index.protected_order.values()) {
                     if room >= size {
                         break;
                     }
@@ -303,8 +399,11 @@ impl MemoryStore {
                         let tick = index.tick;
                         let slot = (scope, record.id.key);
                         index.bytes += record.bytes();
-                        index.order.insert(tick, slot);
-                        index.entries.insert(slot, Entry { record: Arc::new(record), tick, weights });
+                        index.normal_order.insert(tick, slot);
+                        index.entries.insert(
+                            slot,
+                            Entry { record: Arc::new(record), tick, tier: EvictTier::Normal, weights },
+                        );
                     }
                     true
                 }
@@ -580,5 +679,55 @@ mod tests {
         assert_eq!(default_limit_bytes(24 * GIB), 3 * GIB);
         assert_eq!(default_limit_bytes(128 * GIB), 16 * GIB);
         assert_eq!(default_limit_bytes(256 * GIB), 16 * GIB);
+    }
+
+    #[test]
+    fn memory_store_evicts_normal_before_protected_and_caps_protected_half() {
+        let page = PAGE_BYTES as u64;
+        let store = MemoryStore::new(6 * page);
+
+        // Insert two protected records and four normal records to fill the store.
+        for byte in 1..=6 {
+            assert!(store.insert(SHARED_SCOPE, id(byte), &[byte; 100], 0, [0; 32]));
+        }
+        store.set_tier_many(&[SHARED_SCOPE], &[id(1).key, id(2).key], EvictTier::Protected);
+
+        // Writing new normal records evicts only older normal records and keeps protected ones.
+        for byte in 7..=10 {
+            assert!(store.insert(SHARED_SCOPE, id(byte), &[byte; 100], 0, [0; 32]));
+        }
+        assert!(store.contains(SHARED_SCOPE, id(1).key));
+        assert!(store.contains(SHARED_SCOPE, id(2).key));
+        for byte in 3..=6 {
+            assert!(!store.contains(SHARED_SCOPE, id(byte).key));
+        }
+
+        // Promoting beyond half the limit (3 pages) demotes the oldest protected record to Normal
+        // without dropping it.
+        store.set_tier_many(&[SHARED_SCOPE], &[id(7).key, id(8).key], EvictTier::Protected);
+        assert!(store.contains(SHARED_SCOPE, id(1).key));
+        assert!(store.contains(SHARED_SCOPE, id(2).key));
+        assert!(store.contains(SHARED_SCOPE, id(7).key));
+        assert!(store.contains(SHARED_SCOPE, id(8).key));
+
+        // Reclaiming one page evicts the oldest remaining normal record (id(1) after demotion).
+        assert_eq!(store.reclaim(page), page);
+        assert!(!store.contains(SHARED_SCOPE, id(1).key));
+        assert!(store.contains(SHARED_SCOPE, id(2).key));
+        assert!(store.contains(SHARED_SCOPE, id(7).key));
+        assert!(store.contains(SHARED_SCOPE, id(8).key));
+
+        // Reclaiming two more pages clears the remaining normal records while protected survive.
+        assert_eq!(store.reclaim(2 * page), 2 * page);
+        assert!(!store.contains(SHARED_SCOPE, id(9).key));
+        assert!(!store.contains(SHARED_SCOPE, id(10).key));
+        assert!(store.contains(SHARED_SCOPE, id(2).key));
+        assert!(store.contains(SHARED_SCOPE, id(7).key));
+        assert!(store.contains(SHARED_SCOPE, id(8).key));
+
+        // Full emergency reclaim still empties protected records completely.
+        assert_eq!(store.reclaim(u64::MAX), 3 * page);
+        assert_eq!(store.stats().bytes, 0);
+        assert_eq!(store.stats().records, 0);
     }
 }
