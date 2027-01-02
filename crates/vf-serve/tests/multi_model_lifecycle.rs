@@ -4634,3 +4634,335 @@ async fn image_shard_load_interleaves_with_text_decode_ticks() {
     app.begin_shutdown();
     server.abort();
 }
+
+#[tokio::test]
+async fn staged_image_waiting_io_does_not_block_active_text_decode() {
+    use std::sync::atomic::AtomicBool;
+    use vesperforge::krea2::Krea2DitPrefetcher;
+    use vf_serve::backend::{Asset, ImageDevice, ImageEngineBackend, ImageJob, ImageRun, PreparedImage, PreparedStage};
+
+    struct StubDevice;
+    impl ImageDevice for StubDevice {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    struct StubLoader {
+        probe_tx: Mutex<Option<std::sync::mpsc::Sender<support::Probe>>>,
+    }
+    impl ModelLoader for StubLoader {
+        fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            struct ReadyText(Option<support::Probe>, Option<std::sync::mpsc::Sender<support::Probe>>, Option<Mock>);
+            impl ShardLoader for ReadyText {
+                fn advance(&mut self) -> Result<LoadStep> {
+                    if let (Some(tx), Some(probe)) = (self.1.take(), self.0.take()) {
+                        let _ = tx.send(probe);
+                    }
+                    Ok(LoadStep::Ready {
+                        device: Box::new(self.2.take().unwrap()),
+                        resident_wired: GIB,
+                        resident_peak: GIB,
+                    })
+                }
+            }
+            struct ReadyImg;
+            impl ShardLoader for ReadyImg {
+                fn advance(&mut self) -> Result<LoadStep> {
+                    Ok(LoadStep::ReadyImage {
+                        device: Box::new(StubDevice),
+                        resident_wired: 0,
+                        resident_peak: 0,
+                    })
+                }
+            }
+            if spec.id == "text-m" {
+                let (mock, probe) = Mock::with(None, None);
+                Ok(Box::new(ReadyText(
+                    Some(probe),
+                    self.probe_tx.lock().unwrap().take(),
+                    Some(mock),
+                )))
+            } else {
+                Ok(Box::new(ReadyImg))
+            }
+        }
+    }
+
+    struct GatedPrefetchImageRun {
+        transformer_path: PathBuf,
+        cancel: Arc<AtomicBool>,
+        wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+        prefetch: Option<Krea2DitPrefetcher>,
+        hook: Option<Box<dyn Fn(u32) + Send + 'static>>,
+        warmed: u32,
+        waiting_io_notified: Option<tokio::sync::oneshot::Sender<()>>,
+        advance_calls: Arc<AtomicUsize>,
+    }
+
+    impl ImageRun for GatedPrefetchImageRun {
+        fn waiting_io(&self) -> bool {
+            if self.cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            self.prefetch.as_ref().is_some_and(|p| p.is_waiting_io())
+        }
+
+        fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+            *self.wake.lock().unwrap() = Some(wake);
+        }
+
+        fn advance(&mut self) -> Result<Option<Asset>> {
+            self.advance_calls.fetch_add(1, Ordering::Relaxed);
+            if self.prefetch.is_none() && self.warmed == 0 {
+                self.prefetch = Some(Krea2DitPrefetcher::spawn_with_hook(
+                    self.transformer_path.clone(),
+                    1,
+                    self.cancel.clone(),
+                    self.wake.clone(),
+                    self.hook.take(),
+                ));
+            }
+            if let Some(prefetcher) = self.prefetch.as_ref() {
+                if let Some(block) = prefetcher.try_take_next() {
+                    let block = block.map_err(|e| Fault::new("device_unavailable", e))?;
+                    assert_eq!(block.layer_index, 0);
+                    assert!(!block.tensors.is_empty());
+                    self.warmed += 1;
+                    self.prefetch.take();
+                    return Ok(Some(Asset {
+                        media_type: "image/png",
+                        bytes: vec![0x89, 0x50, 0x4e, 0x47],
+                    }));
+                }
+                if !prefetcher.is_finished() {
+                    if let Some(tx) = self.waiting_io_notified.take() {
+                        let _ = tx.send(());
+                    }
+                    return Ok(None);
+                }
+            }
+            Err(Fault::new("device_unavailable", "prefetch finished unexpectedly"))
+        }
+
+        fn cancel(&mut self) {
+            self.cancel.store(true, Ordering::Release);
+            if let Some(p) = self.prefetch.take() {
+                p.cancel();
+            }
+        }
+    }
+
+    struct GatedStagedBackend {
+        transformer_path: PathBuf,
+        io_entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        io_release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        waiting_io_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        advance_calls: Arc<AtomicUsize>,
+    }
+
+    impl ImageEngineBackend for GatedStagedBackend {
+        fn prepare(&self, _job: ImageJob) -> Result<vf_serve::backend::Prepared<dyn ImageRun>> {
+            Err(Fault::new("device_unavailable", "staged backend uses prepare_on_device"))
+        }
+
+        fn prepare_on_device(&self, _job: ImageJob) -> Result<PreparedImage> {
+            let path = self.transformer_path.clone();
+            let entered_tx = Mutex::new(self.io_entered_tx.lock().unwrap().take());
+            let release_rx = self.io_release_rx.lock().unwrap().take();
+            let waiting_io_tx = self.waiting_io_tx.lock().unwrap().take();
+            let advance_calls = self.advance_calls.clone();
+            let hook: Box<dyn Fn(u32) + Send + 'static> = Box::new(move |_| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.as_ref() {
+                    let _ = rx.recv();
+                }
+            });
+            Ok(PreparedImage::Device(PreparedStage {
+                model_id: "krea2-m".into(),
+                memory: Memory {
+                    wired: 1 << 20,
+                    peak: 1 << 20,
+                },
+                load_if_single: None,
+                start: Box::new(move |_dev| {
+                    Ok(Box::new(GatedPrefetchImageRun {
+                        transformer_path: path,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        wake: Arc::new(Mutex::new(None)),
+                        prefetch: None,
+                        hook: Some(hook),
+                        warmed: 0,
+                        waiting_io_notified: waiting_io_tx,
+                        advance_calls,
+                    }))
+                }),
+            }))
+        }
+    }
+
+    // Write a minimal safetensors file containing one block 0 tensor for the background prefetcher.
+    let dir = tempfile::tempdir().unwrap();
+    let dit_path = dir.path().join("dit.safetensors");
+    {
+        let payload = vec![0u8; 64];
+        let header = serde_json::json!({
+            "model.diffusion_model.blocks.0.attn.wq.weight": {
+                "dtype": "F32",
+                "shape": [4, 4],
+                "data_offsets": [0, 64]
+            }
+        })
+        .to_string();
+        let header_bytes = header.as_bytes();
+        let mut bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header_bytes);
+        bytes.extend_from_slice(&payload);
+        fs::write(&dit_path, bytes).unwrap();
+    }
+
+    let mut img_spec = spec("krea2-m", 0);
+    img_spec.kind = ModelKind::Image;
+    img_spec.family = "krea2".into();
+    img_spec.residency_mode = ResidencyMode::StagedStreaming;
+
+    let reg = ModelRegistry::new(vec![spec("text-m", 1), img_spec]).unwrap();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let loader = Arc::new(StubLoader {
+        probe_tx: Mutex::new(Some(probe_tx)),
+    });
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(4)),
+        Duration::from_secs(60),
+        || 64 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        loader,
+    )
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
+
+    let (io_entered_tx, io_entered_rx) = tokio::sync::oneshot::channel();
+    let (io_release_tx, io_release_rx) = std::sync::mpsc::channel();
+    let (waiting_io_tx, waiting_io_rx) = tokio::sync::oneshot::channel();
+    let advance_calls = Arc::new(AtomicUsize::new(0));
+    let config = Config {
+        database: dir.path().join("waiting-io-text.sqlite"),
+        ..Config::default()
+    };
+    let text = Arc::new(MultiTextBackend {
+        models: vec![Model {
+            id: "text-m".into(),
+            max_position_embeddings: 1_048_576,
+        }],
+    });
+    let app = App::new(
+        config,
+        None,
+        text,
+        Arc::new(GatedStagedBackend {
+            transformer_path: dit_path,
+            io_entered_tx: Mutex::new(Some(io_entered_tx)),
+            io_release_rx: Mutex::new(Some(io_release_rx)),
+            waiting_io_tx: Mutex::new(Some(waiting_io_tx)),
+            advance_calls: advance_calls.clone(),
+        }),
+        device,
+    )
+    .await
+    .unwrap();
+
+    app.device.control_load("text-m".into()).await.unwrap();
+    app.device.control_load("krea2-m".into()).await.unwrap();
+    let probe = probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    // Start the image job whose background pread blocks on the mpsc gate.
+    let img_task = tokio::spawn(async move {
+        let resp = Client::new()
+            .post(format!("http://{address}/v1/images/generations"))
+            .json(&json!({
+                "model": "krea2-m",
+                "prompt": "test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "image request failed: {text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    });
+
+    // Wait deterministically until background pread is gated and DeviceImageWork is in WaitingIo.
+    tokio::time::timeout(Duration::from_secs(5), io_entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting_io_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // While the image job is gated in WaitingIo across > 2ms of active text work,
+    // verify zero fake ImageBlockGroup ticks, no Duration::ZERO busy-spin, and >= 3 TextDecode ticks.
+    let img_ticks_before = app.device.ticks()[vesperforge::governor::WorkClass::ImageBlockGroup as usize];
+    for _ in 0..3 {
+        let text_resp = Client::new()
+            .post(format!("http://{address}/v1/responses"))
+            .json(&json!({"model": "text-m", "input": "hold"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(text_resp["status"], "completed");
+    }
+
+    let img_ticks_while_waiting =
+        app.device.ticks()[vesperforge::governor::WorkClass::ImageBlockGroup as usize];
+    assert_eq!(
+        img_ticks_while_waiting, img_ticks_before,
+        "WaitingIo fallback polls must not count fake ImageBlockGroup ticks"
+    );
+    let polls_while_waiting = advance_calls.load(Ordering::Relaxed);
+    assert!(
+        polls_while_waiting < 100,
+        "WaitingIo must not busy-spin at Duration::ZERO, got {polls_while_waiting} polls"
+    );
+
+    let decode_ticks = probe
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, support::Call::Decode(_)))
+        .count();
+    assert!(
+        decode_ticks >= 3,
+        "expected >= 3 active TextDecode ticks while image job waits on background IO, got {decode_ticks}"
+    );
+
+    // Release the mpsc gate and verify the background worker wakes vf-device and finishes the image job.
+    io_release_tx.send(()).unwrap();
+    let img_resp = img_task.await.unwrap();
+    assert!(img_resp["data"][0]["b64_json"].is_string());
+    assert!(
+        app.device.ticks()[vesperforge::governor::WorkClass::ImageBlockGroup as usize]
+            > img_ticks_before,
+        "completing the image job must record real ImageBlockGroup ticks"
+    );
+
+    app.begin_shutdown();
+    server.abort();
+}

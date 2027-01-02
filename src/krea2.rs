@@ -2,11 +2,16 @@
 //! and native FFI driver for Krea 2 (`Raw` and `Turbo`).
 //! Prompt template reference: huggingface/diffusers Krea2Pipeline (Apache-2.0).
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde::Serialize;
 use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
@@ -16,6 +21,7 @@ use crate::image_flow::{
     krea2_dynamic_mu, krea2_sigmas,
 };
 use crate::image_manifest::{ImageModelKind, Krea2Paths, Krea2Variant};
+use crate::moss_lora::{PristineSource, SafetensorsDType};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -144,9 +150,10 @@ impl<'a> From<&'a Krea2Request<'a>> for Krea2RunRequest<'a> {
 pub enum Krea2RunStage {
     EncodeText = 0,
     PrepareDit = 1,
-    DenoiseStep = 2,
-    DecodeVae = 3,
-    Done = 4,
+    WarmResidentDit = 2,
+    DenoiseStep = 3,
+    DecodeVae = 4,
+    Done = 5,
 }
 
 impl Krea2RunStage {
@@ -154,12 +161,29 @@ impl Krea2RunStage {
         match raw {
             0 => Ok(Self::EncodeText),
             1 => Ok(Self::PrepareDit),
-            2 => Ok(Self::DenoiseStep),
-            3 => Ok(Self::DecodeVae),
-            4 => Ok(Self::Done),
+            2 => Ok(Self::WarmResidentDit),
+            3 => Ok(Self::DenoiseStep),
+            4 => Ok(Self::DecodeVae),
+            5 => Ok(Self::Done),
             other => Err(format!("Unknown Krea 2 run stage {other}").into()),
         }
     }
+}
+
+/// Pre-read host tensor slice passed from a background CPU worker to `vf-device`.
+#[derive(Clone, Debug)]
+pub struct Krea2HostTensor {
+    pub name: String,
+    pub data: Vec<u8>,
+    pub shape: Vec<i32>,
+    pub dtype: u32,
+}
+
+/// One resident DiT block pre-read on a background CPU thread without MLX calls.
+#[derive(Clone, Debug)]
+pub struct Krea2PrefetchedBlock {
+    pub layer_index: u32,
+    pub tensors: Vec<Krea2HostTensor>,
 }
 
 /// Progress snapshot returned after each `Krea2Run::advance` call.
@@ -294,6 +318,16 @@ struct NativeKrea2RunStep {
     done: bool,
 }
 
+#[repr(C)]
+struct NativeKrea2HostTensor {
+    name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+    shape: *const i32,
+    ndim: usize,
+    dtype: u32,
+}
+
 unsafe extern "C" {
     fn vf_krea2_run_new(
         req: *const NativeKrea2Request,
@@ -307,6 +341,21 @@ unsafe extern "C" {
         out_receipt: *mut NativeKrea2Receipt,
         error: *mut c_char,
         error_cap: usize,
+    ) -> c_int;
+    fn vf_krea2_run_warm_dit_layer(
+        run: *mut c_void,
+        layer_index: u32,
+        tensors: *const NativeKrea2HostTensor,
+        tensors_len: usize,
+        out_step: *mut NativeKrea2RunStep,
+        out_receipt: *mut NativeKrea2Receipt,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> c_int;
+    fn vf_krea2_run_resident_layers_materialized(
+        run: *const c_void,
+        out_materialized: *mut i32,
+        out_resident: *mut i32,
     ) -> c_int;
     fn vf_krea2_run_take_rgb8(
         run: *mut c_void,
@@ -524,27 +573,312 @@ fn build_er_sde3_step_coeffs(sigmas: &[f32]) -> Vec<NativeKrea2ErSde3StepCoeffs>
     out
 }
 
+pub const KREA2_LOAD_CACHE_CEILING_BYTES: u64 = 512 << 20;
 const KREA2_STREAM_CACHE_CEILING_BYTES: u64 = 128 << 20;
 
-fn update_stream_cache_lease<'a, B: crate::governor::LimitBackend>(
-    arbiter: &'a crate::governor::WiredLimitArbiter<B>,
-    lease: &mut Option<crate::governor::WiredLease<'a, B>>,
-    step: Krea2RunStep,
-    dit_layers: i32,
-    resident_dit_layers: i32,
-) -> Result<()> {
-    let streaming = dit_layers > 0 && resident_dit_layers < dit_layers;
-    if step.stage == Krea2RunStage::PrepareDit && streaming && lease.is_none() {
-        *lease = Some(arbiter.cache_ceiling_lease(KREA2_STREAM_CACHE_CEILING_BYTES)?);
-    } else if (step.stage == Krea2RunStage::DenoiseStep
-        && step.step_index + 1 == step.total_steps)
-        || step.done
-    {
-        if let Some(mut active) = lease.take() {
-            active.finish()?;
+const VF_KREA2_DTYPE_F32: u32 = 0;
+const VF_KREA2_DTYPE_BF16: u32 = 1;
+const VF_KREA2_DTYPE_F16: u32 = 2;
+const VF_KREA2_DTYPE_I8: u32 = 3;
+const VF_KREA2_DTYPE_U8: u32 = 4;
+
+fn parse_dit_block_layer_index(raw_key: &str) -> Option<u32> {
+    let mut k = raw_key;
+    loop {
+        let mut stripped = false;
+        for prefix in [
+            "base_model.model.",
+            "model.diffusion_model.",
+            "diffusion_model.",
+            "transformer.",
+        ] {
+            if let Some(rest) = k.strip_prefix(prefix) {
+                k = rest;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
         }
     }
-    Ok(())
+    let rest = k
+        .strip_prefix("blocks.")
+        .or_else(|| k.strip_prefix("transformer_blocks."))?;
+    let (idx_str, tail) = rest.split_once('.')?;
+    if tail.ends_with(".weight_scale")
+        || tail.ends_with(".weight_scale_inv")
+        || tail.ends_with(".weight_scale_2")
+        || tail.ends_with(".comfy_quant")
+    {
+        return None;
+    }
+    idx_str.parse::<u32>().ok()
+}
+
+fn collect_safetensors_shards(path: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !path.is_dir() {
+        return Err(format!("Krea 2 transformer path does not exist: {}", path.display()));
+    }
+    let mut files = Vec::new();
+    let entries = std::fs::read_dir(path)
+        .map_err(|err| format!("Read Krea 2 transformer directory {}: {err}", path.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| format!("Read Krea 2 transformer directory {}: {err}", path.display()))?;
+        let p = entry.path();
+        if p.is_file() && p.extension().is_some_and(|ext| ext == "safetensors") {
+            files.push(p);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("No .safetensors files found in {}", path.display()));
+    }
+    Ok(files)
+}
+
+fn host_dtype_code(dtype: SafetensorsDType, raw_dtype: &str) -> Option<u32> {
+    match (dtype, raw_dtype) {
+        (SafetensorsDType::F32, _) => Some(VF_KREA2_DTYPE_F32),
+        (SafetensorsDType::BF16, _) => Some(VF_KREA2_DTYPE_BF16),
+        (SafetensorsDType::F16, _) => Some(VF_KREA2_DTYPE_F16),
+        (SafetensorsDType::I8, _) => Some(VF_KREA2_DTYPE_I8),
+        (SafetensorsDType::U8, _) | (SafetensorsDType::Other, "F8_E4M3") => {
+            Some(VF_KREA2_DTYPE_U8)
+        }
+        _ => None,
+    }
+}
+
+struct PrefetchQueue {
+    ready: VecDeque<std::result::Result<Krea2PrefetchedBlock, String>>,
+    finished: bool,
+}
+
+/// Bounded 1-deep background CPU prefetcher for Krea 2 resident DiT blocks.
+/// Never calls any MLX C++ API and never blocks on `cancel` or `Drop`.
+pub struct Krea2DitPrefetcher {
+    cancel: Arc<AtomicBool>,
+    queue: Arc<(Mutex<PrefetchQueue>, Condvar)>,
+}
+
+impl Krea2DitPrefetcher {
+    pub fn spawn(
+        transformer_path: PathBuf,
+        resident_layers: u32,
+        cancel: Arc<AtomicBool>,
+        wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    ) -> Self {
+        Self::spawn_with_hook(transformer_path, resident_layers, cancel, wake, None)
+    }
+
+    pub fn spawn_with_hook(
+        transformer_path: PathBuf,
+        resident_layers: u32,
+        cancel: Arc<AtomicBool>,
+        wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+        before_layer_read: Option<Box<dyn Fn(u32) + Send + 'static>>,
+    ) -> Self {
+        let queue = Arc::new((
+            Mutex::new(PrefetchQueue {
+                ready: VecDeque::with_capacity(1),
+                finished: resident_layers == 0,
+            }),
+            Condvar::new(),
+        ));
+        if resident_layers == 0 {
+            return Self { cancel, queue };
+        }
+        let worker_cancel = cancel.clone();
+        let worker_queue = queue.clone();
+        let notify = move || {
+            let cb = wake.lock().unwrap().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        };
+        let _ = std::thread::Builder::new()
+            .name("vf-krea2-io".into())
+            .spawn(move || {
+                let run_worker = || -> std::result::Result<(), String> {
+                    let shard_paths = collect_safetensors_shards(&transformer_path)?;
+                    let mut sources = Vec::with_capacity(shard_paths.len());
+                    for shard in shard_paths {
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        sources.push(
+                            PristineSource::open(&shard)
+                                .map_err(|err| format!("Open {}: {err}", shard.display()))?,
+                        );
+                    }
+                    let mut per_layer: Vec<Vec<(usize, String, u32)>> =
+                        vec![Vec::new(); resident_layers as usize];
+                    for (src_idx, source) in sources.iter().enumerate() {
+                        for (name, meta) in &source.header().tensors {
+                            let Some(dtype_code) =
+                                host_dtype_code(meta.dtype, meta.raw_dtype.as_str())
+                            else {
+                                continue;
+                            };
+                            if let Some(layer_idx) = parse_dit_block_layer_index(name)
+                                && layer_idx < resident_layers
+                            {
+                                per_layer[layer_idx as usize].push((
+                                    src_idx,
+                                    name.clone(),
+                                    dtype_code,
+                                ));
+                            }
+                        }
+                    }
+
+                    for (layer_idx, entries) in per_layer.into_iter().enumerate() {
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        if let Some(hook) = before_layer_read.as_ref() {
+                            hook(layer_idx as u32);
+                        }
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let mut tensors = Vec::with_capacity(entries.len());
+                        for (src_idx, name, dtype) in entries {
+                            if worker_cancel.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let raw = sources[src_idx]
+                                .read_tensor(&name)
+                                .map_err(|err| format!("Read tensor {name}: {err}"))?;
+                            let mut shape = Vec::with_capacity(raw.shape.len());
+                            for dim in raw.shape {
+                                let d = i32::try_from(dim)
+                                    .map_err(|_| format!("Tensor {name} dim overflow: {dim}"))?;
+                                shape.push(d);
+                            }
+                            tensors.push(Krea2HostTensor {
+                                name: raw.name,
+                                data: raw.data,
+                                shape,
+                                dtype,
+                            });
+                        }
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let (lock, cvar) = &*worker_queue;
+                        let mut guard = lock.lock().unwrap();
+                        while guard.ready.len() >= 1 && !worker_cancel.load(Ordering::Acquire) {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        if worker_cancel.load(Ordering::Acquire) {
+                            guard.finished = true;
+                            return Ok(());
+                        }
+                        guard.ready.push_back(Ok(Krea2PrefetchedBlock {
+                            layer_index: layer_idx as u32,
+                            tensors,
+                        }));
+                        drop(guard);
+                        notify();
+                    }
+                    Ok(())
+                };
+
+                let outcome = run_worker();
+                let (lock, _) = &*worker_queue;
+                let mut guard = lock.lock().unwrap();
+                if let Err(err) = outcome
+                    && !worker_cancel.load(Ordering::Acquire)
+                {
+                    guard.ready.push_back(Err(err));
+                }
+                guard.finished = true;
+                drop(guard);
+                notify();
+            });
+        Self { cancel, queue }
+    }
+
+    pub fn is_waiting_io(&self) -> bool {
+        if self.cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self.queue.0.lock().unwrap();
+        guard.ready.is_empty() && !guard.finished
+    }
+
+    pub fn try_take_next(&self) -> Option<std::result::Result<Krea2PrefetchedBlock, String>> {
+        let (lock, cvar) = &*self.queue;
+        let mut guard = lock.lock().unwrap();
+        let next = guard.ready.pop_front();
+        if next.is_some() {
+            cvar.notify_one();
+        }
+        next
+    }
+
+    pub fn is_finished(&self) -> bool {
+        let guard = self.queue.0.lock().unwrap();
+        guard.finished && guard.ready.is_empty()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.queue;
+        let mut guard = lock.lock().unwrap();
+        guard.ready.clear();
+        guard.finished = true;
+        cvar.notify_all();
+    }
+}
+
+impl Drop for Krea2DitPrefetcher {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn next_stage_after(step: Krea2RunStep) -> Krea2RunStage {
+    if step.done {
+        return Krea2RunStage::Done;
+    }
+    match step.stage {
+        Krea2RunStage::EncodeText => {
+            if step.step_index >= step.total_steps {
+                Krea2RunStage::PrepareDit
+            } else {
+                Krea2RunStage::EncodeText
+            }
+        }
+        Krea2RunStage::PrepareDit => {
+            if step.total_steps > 0 {
+                Krea2RunStage::WarmResidentDit
+            } else {
+                Krea2RunStage::DenoiseStep
+            }
+        }
+        Krea2RunStage::WarmResidentDit => {
+            if step.step_index >= step.total_steps {
+                Krea2RunStage::DenoiseStep
+            } else {
+                Krea2RunStage::WarmResidentDit
+            }
+        }
+        Krea2RunStage::DenoiseStep => {
+            if step.step_index + 1 >= step.total_steps {
+                Krea2RunStage::DecodeVae
+            } else {
+                Krea2RunStage::DenoiseStep
+            }
+        }
+        Krea2RunStage::DecodeVae | Krea2RunStage::Done => Krea2RunStage::Done,
+    }
 }
 
 /// Stateful staged-streaming Krea 2 run handle that yields at stage and denoise step boundaries.
@@ -553,7 +887,7 @@ pub struct Krea2Run {
     meta: Krea2Receipt,
     last_raw_receipt: NativeKrea2Receipt,
     last_step: Option<Krea2RunStep>,
-    stream_cache_lease: Option<crate::governor::WiredLease<'static>>,
+    next_stage: Krea2RunStage,
 }
 
 impl Krea2Run {
@@ -692,7 +1026,7 @@ impl Krea2Run {
             meta,
             last_raw_receipt: NativeKrea2Receipt::default(),
             last_step: None,
-            stream_cache_lease: None,
+            next_stage: Krea2RunStage::EncodeText,
         })
     }
 
@@ -717,6 +1051,28 @@ impl Krea2Run {
 
     /// Advances the Krea 2 pipeline by one stage or one denoising step.
     pub fn advance(&mut self) -> Result<Krea2RunStep> {
+        self.advance_with_arbiter(crate::governor::WiredLimitArbiter::global())
+    }
+
+    /// Advances one step while scoping any cache ceiling lease strictly to this tick.
+    pub fn advance_with_arbiter<B: crate::governor::LimitBackend>(
+        &mut self,
+        arbiter: &crate::governor::WiredLimitArbiter<B>,
+    ) -> Result<Krea2RunStep> {
+        let streaming = self.last_raw_receipt.dit_layers > 0
+            && self.last_raw_receipt.resident_dit_layers < self.last_raw_receipt.dit_layers;
+        let cache_ceiling = match self.next_stage {
+            Krea2RunStage::EncodeText
+            | Krea2RunStage::PrepareDit
+            | Krea2RunStage::WarmResidentDit
+            | Krea2RunStage::DecodeVae => Some(KREA2_LOAD_CACHE_CEILING_BYTES),
+            Krea2RunStage::DenoiseStep if streaming => Some(KREA2_STREAM_CACHE_CEILING_BYTES),
+            _ => None,
+        };
+        let mut cache_lease = cache_ceiling
+            .map(|limit| arbiter.cache_ceiling_lease(limit))
+            .transpose()?;
+
         let mut raw_step = NativeKrea2RunStep::default();
         let mut raw_receipt = self.last_raw_receipt;
         let mut error_buf = vec![0u8; 1024];
@@ -730,6 +1086,9 @@ impl Krea2Run {
                 error_buf.len(),
             )
         };
+        if let Some(mut lease) = cache_lease.take() {
+            let _ = lease.finish();
+        }
         if rc != 0 {
             return Err(c_error_string(&error_buf).into());
         }
@@ -741,14 +1100,115 @@ impl Krea2Run {
             done: raw_step.done,
         };
         self.last_step = Some(step);
-        update_stream_cache_lease(
-            crate::governor::WiredLimitArbiter::global(),
-            &mut self.stream_cache_lease,
-            step,
-            raw_receipt.dit_layers,
-            raw_receipt.resident_dit_layers,
-        )?;
+        self.next_stage = next_stage_after(step);
         Ok(step)
+    }
+
+    /// Warms one resident DiT layer on `vf-device` using pre-read host buffers.
+    pub fn warm_dit_layer(
+        &mut self,
+        layer_index: u32,
+        tensors: &[Krea2HostTensor],
+    ) -> Result<Krea2RunStep> {
+        self.warm_dit_layer_with_arbiter(
+            crate::governor::WiredLimitArbiter::global(),
+            layer_index,
+            tensors,
+        )
+    }
+
+    /// Warms one resident DiT layer while scoping the 512 MiB cache ceiling to this tick.
+    pub fn warm_dit_layer_with_arbiter<B: crate::governor::LimitBackend>(
+        &mut self,
+        arbiter: &crate::governor::WiredLimitArbiter<B>,
+        layer_index: u32,
+        tensors: &[Krea2HostTensor],
+    ) -> Result<Krea2RunStep> {
+        let mut cache_lease = Some(arbiter.cache_ceiling_lease(KREA2_LOAD_CACHE_CEILING_BYTES)?);
+        let c_names: Vec<CString> = tensors
+            .iter()
+            .map(|t| CString::new(t.name.as_str()))
+            .collect::<std::result::Result<_, _>>()?;
+        let native_tensors: Vec<NativeKrea2HostTensor> = c_names
+            .iter()
+            .zip(tensors.iter())
+            .map(|(name, t)| NativeKrea2HostTensor {
+                name: name.as_ptr(),
+                data: if t.data.is_empty() {
+                    ptr::null()
+                } else {
+                    t.data.as_ptr()
+                },
+                data_len: t.data.len(),
+                shape: if t.shape.is_empty() {
+                    ptr::null()
+                } else {
+                    t.shape.as_ptr()
+                },
+                ndim: t.shape.len(),
+                dtype: t.dtype,
+            })
+            .collect();
+
+        let mut raw_step = NativeKrea2RunStep::default();
+        let mut raw_receipt = self.last_raw_receipt;
+        let mut error_buf = vec![0u8; 1024];
+        // SAFETY: `self.raw` is a live `VfKrea2Run` handle and `native_tensors` borrows live buffers.
+        let rc = unsafe {
+            vf_krea2_run_warm_dit_layer(
+                self.raw.as_ptr(),
+                layer_index,
+                if native_tensors.is_empty() {
+                    ptr::null()
+                } else {
+                    native_tensors.as_ptr()
+                },
+                native_tensors.len(),
+                &mut raw_step,
+                &mut raw_receipt,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if let Some(mut lease) = cache_lease.take() {
+            let _ = lease.finish();
+        }
+        if rc != 0 {
+            return Err(c_error_string(&error_buf).into());
+        }
+        self.last_raw_receipt = raw_receipt;
+        let step = Krea2RunStep {
+            stage: Krea2RunStage::from_raw(raw_step.stage)?,
+            step_index: raw_step.step_index,
+            total_steps: raw_step.total_steps,
+            done: raw_step.done,
+        };
+        self.last_step = Some(step);
+        self.next_stage = next_stage_after(step);
+        Ok(step)
+    }
+
+    /// Returns `(materialized_resident_layers, total_resident_layers)` for the active DiT.
+    pub fn resident_layers_materialized(&self) -> Result<(i32, i32)> {
+        let mut materialized = 0i32;
+        let mut resident = 0i32;
+        // SAFETY: `self.raw` is a live `VfKrea2Run` handle.
+        let rc = unsafe {
+            vf_krea2_run_resident_layers_materialized(
+                self.raw.as_ptr(),
+                &mut materialized,
+                &mut resident,
+            )
+        };
+        if rc != 0 {
+            return Err("Failed to query Krea 2 resident layer materialization".into());
+        }
+        Ok((materialized, resident))
+    }
+
+    /// Returns the next stage that will execute on the following tick.
+    pub fn next_stage(&self) -> Krea2RunStage {
+        self.next_stage
     }
 
     /// Extracts the decoded host-side RGB8 image once the run reaches `Done`.
@@ -1061,9 +1521,16 @@ mod tests {
     fn run_stage_mapping_and_step_done_flag() {
         assert_eq!(Krea2RunStage::from_raw(0).unwrap(), Krea2RunStage::EncodeText);
         assert_eq!(Krea2RunStage::from_raw(1).unwrap(), Krea2RunStage::PrepareDit);
-        assert_eq!(Krea2RunStage::from_raw(2).unwrap(), Krea2RunStage::DenoiseStep);
-        assert_eq!(Krea2RunStage::from_raw(3).unwrap(), Krea2RunStage::DecodeVae);
-        assert_eq!(Krea2RunStage::from_raw(4).unwrap(), Krea2RunStage::Done);
+        assert_eq!(
+            Krea2RunStage::from_raw(2).unwrap(),
+            Krea2RunStage::WarmResidentDit
+        );
+        assert_eq!(
+            Krea2RunStage::from_raw(3).unwrap(),
+            Krea2RunStage::DenoiseStep
+        );
+        assert_eq!(Krea2RunStage::from_raw(4).unwrap(), Krea2RunStage::DecodeVae);
+        assert_eq!(Krea2RunStage::from_raw(5).unwrap(), Krea2RunStage::Done);
         assert!(Krea2RunStage::from_raw(99).is_err());
 
         let mid = Krea2RunStep {
@@ -1101,5 +1568,76 @@ mod tests {
             .expect("cfg > 1.0 without negative tokens must fail")
             .to_string();
         assert!(err.contains("pre-tokenized negative prompt tokens"), "{err}");
+    }
+
+    #[test]
+    fn krea2_dit_prefetcher_covers_fp8_nested_prefixes_and_mod_lin() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf_krea2_prefetch_fp8_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dit_path = dir.join("dit_fp8.safetensors");
+        let pfx = "base_model.model.diffusion_model.blocks.0.";
+        let fp8_bytes = vec![0x38u8; 16];
+        let scale_bytes = 1.0f32.to_le_bytes().to_vec();
+        let cq_bytes = br#"{"format":"float8_e4m3fn"}"#.to_vec();
+        let mod_bytes = vec![0u8; 32];
+
+        let specs: [(&str, &str, &[usize], &[u8]); 4] = [
+            ("attn.wq.weight", "F8_E4M3", &[4, 4], &fp8_bytes),
+            ("attn.wq.weight_scale", "F32", &[1], &scale_bytes),
+            ("attn.wq.comfy_quant", "U8", &[cq_bytes.len()], &cq_bytes),
+            ("mod.lin", "F32", &[8], &mod_bytes),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (tail, dtype, shape, data) in &specs {
+            let end = offset + data.len();
+            header.insert(
+                format!("{pfx}{tail}"),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+        }
+        let header_str = serde_json::Value::Object(header).to_string();
+        let header_bytes = header_str.as_bytes();
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + offset);
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(header_bytes);
+        for (_, _, _, data) in &specs {
+            file_bytes.extend_from_slice(data);
+        }
+        std::fs::write(&dit_path, file_bytes).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Mutex::new(None));
+        let prefetcher = Krea2DitPrefetcher::spawn(dit_path, 1, cancel, wake);
+        let block = loop {
+            if let Some(next) = prefetcher.try_take_next() {
+                break next.unwrap();
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(block.layer_index, 0);
+        let mut names: Vec<(&str, u32)> = block
+            .tensors
+            .iter()
+            .map(|t| (t.name.as_str(), t.dtype))
+            .collect();
+        names.sort_by_key(|(n, _)| *n);
+        assert_eq!(
+            names,
+            vec![
+                ("base_model.model.diffusion_model.blocks.0.attn.wq.weight", VF_KREA2_DTYPE_U8),
+                ("base_model.model.diffusion_model.blocks.0.mod.lin", VF_KREA2_DTYPE_F32),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

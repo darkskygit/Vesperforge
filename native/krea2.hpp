@@ -305,9 +305,26 @@ struct VfKrea2Run;
 enum VfKrea2RunStage : uint32_t {
     VF_KREA2_STAGE_ENCODE_TEXT = 0,
     VF_KREA2_STAGE_PREPARE_DIT = 1,
-    VF_KREA2_STAGE_DENOISE_STEP = 2,
-    VF_KREA2_STAGE_DECODE_VAE = 3,
-    VF_KREA2_STAGE_DONE = 4,
+    VF_KREA2_STAGE_WARM_RESIDENT_DIT = 2,
+    VF_KREA2_STAGE_DENOISE_STEP = 3,
+    VF_KREA2_STAGE_DECODE_VAE = 4,
+    VF_KREA2_STAGE_DONE = 5,
+};
+enum VfKrea2HostDType : uint32_t {
+    VF_KREA2_DTYPE_F32 = 0,
+    VF_KREA2_DTYPE_BF16 = 1,
+    VF_KREA2_DTYPE_F16 = 2,
+    VF_KREA2_DTYPE_I8 = 3,
+    VF_KREA2_DTYPE_U8 = 4,
+    VF_KREA2_DTYPE_I32 = 5,
+};
+struct VfKrea2HostTensor {
+    const char* name;
+    const uint8_t* data;
+    size_t data_len;
+    const int32_t* shape;
+    size_t ndim;
+    uint32_t dtype;
 };
 struct VfKrea2RunStep {
     uint32_t stage;
@@ -321,6 +338,17 @@ int vf_krea2_run_step(VfKrea2Run* run,
                       VfKrea2Receipt* out_receipt,
                       char* error,
                       size_t error_cap) noexcept;
+int vf_krea2_run_warm_dit_layer(VfKrea2Run* run,
+                                uint32_t layer_index,
+                                const VfKrea2HostTensor* tensors,
+                                size_t tensors_len,
+                                VfKrea2RunStep* out_step,
+                                VfKrea2Receipt* out_receipt,
+                                char* error,
+                                size_t error_cap) noexcept;
+int vf_krea2_run_resident_layers_materialized(const VfKrea2Run* run,
+                                              int32_t* out_materialized,
+                                              int32_t* out_resident) noexcept;
 int vf_krea2_run_take_rgb8(VfKrea2Run* run,
                            uint8_t* dst,
                            size_t dst_cap,
@@ -333,3 +361,15 @@ int vf_krea2_run_take_rgb8(VfKrea2Run* run,
 void vf_krea2_run_free(VfKrea2Run* run) noexcept;
 int vf_krea2_generate(const VfKrea2Request* req, VfKrea2Receipt* receipt, char* error, size_t error_cap) noexcept;
 }
+
+namespace vf::krea2 {
+
+// Test helper: injects host tensors into a fresh lazy DiT load and returns the
+// remaining unevaluated Load tensor count in `layer_index`.
+size_t count_unevaluated_dit_layer_tensors_after_inject(
+    const std::filesystem::path& dit_path,
+    int layer_index,
+    const VfKrea2HostTensor* tensors,
+    size_t tensors_len);
+
+} // namespace vf::krea2

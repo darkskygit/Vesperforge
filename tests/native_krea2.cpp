@@ -10,6 +10,7 @@
 //   target/native_krea2
 
 #include "krea2.hpp"
+#include "image_text_encoder.hpp"
 #include "image_vae_qwen16.hpp"
 #include "metal41_nax.hpp"
 #include "stream_sync.hpp"
@@ -1576,12 +1577,20 @@ void test_vf_krea2_run_stepped_parity_and_cancel() {
         }
         const std::vector<uint32_t> expected_stages = {
             VF_KREA2_STAGE_ENCODE_TEXT,
+            VF_KREA2_STAGE_ENCODE_TEXT,
+            VF_KREA2_STAGE_ENCODE_TEXT,
+            VF_KREA2_STAGE_ENCODE_TEXT,
+            VF_KREA2_STAGE_ENCODE_TEXT,
+            VF_KREA2_STAGE_ENCODE_TEXT,
+            VF_KREA2_STAGE_ENCODE_TEXT,
             VF_KREA2_STAGE_PREPARE_DIT,
+            VF_KREA2_STAGE_WARM_RESIDENT_DIT,
+            VF_KREA2_STAGE_WARM_RESIDENT_DIT,
             VF_KREA2_STAGE_DENOISE_STEP,
             VF_KREA2_STAGE_DENOISE_STEP,
             VF_KREA2_STAGE_DECODE_VAE,
         };
-        const std::vector<uint32_t> expected_steps = {0, 0, 0, 1, 2};
+        const std::vector<uint32_t> expected_steps = {5, 10, 15, 20, 25, 30, 35, 0, 1, 2, 0, 1, 2};
         check(observed_stages == expected_stages && observed_steps == expected_steps &&
                   step.total_steps == 2 && step.done,
               (std::string(label) + "_stage_sequence").c_str());
@@ -1634,8 +1643,8 @@ void test_vf_krea2_run_stepped_parity_and_cancel() {
     cancel_req.steps = 2;
     cancel_req.seed = 42;
 
-    // Mid-run cancellation after EncodeText (1 step), PrepareDit (2 steps), and DenoiseStep(0) (3 steps)
-    for (int cancel_after : {1, 2, 3}) {
+    // Mid-run cancellation after EncodeText slice (1), PrepareDit (8), WarmResidentDit (9), DenoiseStep(0) (11)
+    for (int cancel_after : {1, 8, 9, 11}) {
         VfKrea2Run* run = nullptr;
         char err[512] = {};
         check(vf_krea2_run_new(&cancel_req, &run, err, sizeof(err)) == 0 && run != nullptr,
@@ -1657,11 +1666,11 @@ void test_vf_krea2_run_stepped_parity_and_cancel() {
     }
 
     for (const auto& [steps, path] : {
-             std::pair{1, dit_path},
-             std::pair{1, lora_path},
-             std::pair{2, dit_path},
-             std::pair{2, lora_path},
-             std::pair{4, vae_path},
+             std::pair{7, dit_path},
+             std::pair{7, lora_path},
+             std::pair{9, dit_path},
+             std::pair{9, lora_path},
+             std::pair{12, vae_path},
          }) {
         VfKrea2Run* run = nullptr;
         char err[512] = {};
@@ -1680,6 +1689,334 @@ void test_vf_krea2_run_stepped_parity_and_cancel() {
               "krea2_rejects_atomic_checkpoint_replacement");
         vf_krea2_run_free(run);
     }
+
+    std::filesystem::remove_all(dir);
+}
+
+void krea2_cooperative_warm_dit_is_bit_exact_with_sync_path() {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_coop_warm_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "te");
+    std::filesystem::create_directories(dir / "dump_sync");
+    std::filesystem::create_directories(dir / "dump_coop");
+
+    const int te_h = 256;
+    const int te_layers = 35;
+    uint32_t seed = 7100;
+    {
+        std::ofstream cfg(dir / "te" / "config.json");
+        cfg << R"({"text_config": {"num_hidden_layers": 36, "hidden_size": 256, "intermediate_size": 256, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "rope_theta": 5000000, "rms_norm_eps": 1e-6, "rope_scaling": {"mrope_section": [24, 20, 20]}}})";
+    }
+    {
+        std::unordered_map<std::string, Array> qmap;
+        const std::string r = "model.language_model.";
+        add_int8_convrot(qmap, r + "embed_tokens", 16, te_h, seed);
+        for (int i = 0; i < te_layers; ++i) {
+            const std::string l = r + "layers." + std::to_string(i);
+            qmap.emplace(l + ".input_layernorm.weight", 1.0f + synth_typed({te_h}, seed, mx::bfloat16, 0.02f));
+            add_int8_convrot(qmap, l + ".self_attn.q_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.k_proj", 128, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.v_proj", 128, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.o_proj", te_h, 256, seed);
+            qmap.emplace(l + ".self_attn.q_norm.weight", 1.0f + synth_typed({128}, seed, mx::bfloat16, 0.02f));
+            qmap.emplace(l + ".self_attn.k_norm.weight", 1.0f + synth_typed({128}, seed, mx::bfloat16, 0.02f));
+            qmap.emplace(l + ".post_attention_layernorm.weight", 1.0f + synth_typed({te_h}, seed, mx::bfloat16, 0.02f));
+            add_int8_convrot(qmap, l + ".mlp.gate_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".mlp.up_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".mlp.down_proj", te_h, 256, seed);
+        }
+        mx::save_safetensors((dir / "te" / "model.safetensors").string(), qmap);
+    }
+
+    DitConfig dcfg = make_synth_dit_cfg();
+    dcfg.num_layers = 4;
+    const auto dit_path = dir / "dit.safetensors";
+    const auto dmap = build_krea2_single_file(dcfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, true, 7900);
+    mx::save_safetensors(dit_path.string(), dmap);
+
+    const auto vae_path = dir / "vae.safetensors";
+    build_minimal_qwen16_vae(vae_path, 8500);
+
+    const auto lora_path = dir / "lora.safetensors";
+    {
+        std::unordered_map<std::string, Array> lmap;
+        lmap.emplace("diffusion_model.blocks.0.attn.wq.lora_down.weight", synth_typed({4, dcfg.hidden_size}, seed, mx::bfloat16));
+        lmap.emplace("diffusion_model.blocks.0.attn.wq.lora_up.weight", synth_typed({dcfg.hidden_size, 4}, seed, mx::bfloat16));
+        lmap.emplace("diffusion_model.blocks.2.mlp.up.lora_down.weight", synth_typed({4, dcfg.hidden_size}, seed, mx::bfloat16));
+        lmap.emplace("diffusion_model.blocks.2.mlp.up.lora_up.weight", synth_typed({dcfg.ffn_size, 4}, seed, mx::bfloat16));
+        mx::save_safetensors(lora_path.string(), lmap);
+    }
+
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    const std::string te_str = (dir / "te").string();
+    const std::string dit_str = dit_path.string();
+    const std::string vae_str = vae_path.string();
+    const std::string lora_str = lora_path.string();
+    const std::string sync_png = (dir / "sync.png").string();
+    const std::string dump_sync = (dir / "dump_sync").string();
+    const std::string dump_coop = (dir / "dump_coop").string();
+    const std::vector<uint32_t> pos_ids = {1, 2, 3, 4, 5, 6};
+    const float sigmas[2] = {1.0f, 0.0f};
+    const VfKrea2Lora loras[1] = {{lora_str.c_str(), 1.0f}};
+
+    VfKrea2Request sync_req{};
+    sync_req.text_encoder = te_str.c_str();
+    sync_req.transformer = dit_str.c_str();
+    sync_req.vae = vae_str.c_str();
+    sync_req.output = sync_png.c_str();
+    sync_req.dump_stages_dir = dump_sync.c_str();
+    sync_req.pos_ids = pos_ids.data();
+    sync_req.pos_ids_len = pos_ids.size();
+    sync_req.pos_prefix_drop = 2;
+    sync_req.sigmas = sigmas;
+    sync_req.sigmas_len = 2;
+    sync_req.loras = loras;
+    sync_req.loras_len = 1;
+    sync_req.width = 32;
+    sync_req.height = 32;
+    sync_req.steps = 1;
+    sync_req.seed = 42;
+
+    VfKrea2Receipt sync_receipt{};
+    char err[512] = {};
+    check(vf_krea2_generate(&sync_req, &sync_receipt, err, sizeof(err)) == 0,
+          "krea2_coop_sync_baseline_ok");
+
+    // Pre-materialize host copies of the raw block tensors to feed through vf_krea2_run_warm_dit_layer
+    struct OwnedHostTensor {
+        std::string name;
+        std::vector<uint8_t> bytes;
+        std::vector<int32_t> shape;
+        uint32_t dtype;
+    };
+    std::vector<std::vector<OwnedHostTensor>> per_layer_host(static_cast<size_t>(dcfg.num_layers));
+    for (const auto& [name, arr] : dmap) {
+        const std::string pfx = "model.diffusion_model.blocks.";
+        if (!name.starts_with(pfx)) continue;
+        const auto rest = name.substr(pfx.size());
+        const auto dot = rest.find('.');
+        if (dot == std::string::npos) continue;
+        const int layer = std::stoi(rest.substr(0, dot));
+        if (layer < 0 || layer >= dcfg.num_layers) continue;
+        const auto tail = rest.substr(dot + 1);
+        if (tail == "mod.lin" || tail.ends_with(".weight_scale") || tail.ends_with(".comfy_quant")) {
+            continue;
+        }
+        Array c = mx::contiguous(arr);
+        mx::eval(c);
+        OwnedHostTensor ht;
+        ht.name = name;
+        ht.bytes.resize(c.nbytes());
+        std::memcpy(ht.bytes.data(), c.data<uint8_t>(), c.nbytes());
+        for (int s : c.shape()) ht.shape.push_back(s);
+        if (c.dtype() == mx::float32) ht.dtype = VF_KREA2_DTYPE_F32;
+        else if (c.dtype() == mx::bfloat16) ht.dtype = VF_KREA2_DTYPE_BF16;
+        else if (c.dtype() == mx::float16) ht.dtype = VF_KREA2_DTYPE_F16;
+        else if (c.dtype() == mx::int8) ht.dtype = VF_KREA2_DTYPE_I8;
+        else ht.dtype = VF_KREA2_DTYPE_U8;
+        per_layer_host[static_cast<size_t>(layer)].push_back(std::move(ht));
+    }
+
+    vf::image_text::reset_image_text_embed_disk_hit_count();
+    VfKrea2Request coop_req = sync_req;
+    coop_req.output = nullptr;
+    coop_req.dump_stages_dir = dump_coop.c_str();
+    VfKrea2Run* run = nullptr;
+    check(vf_krea2_run_new(&coop_req, &run, err, sizeof(err)) == 0 && run != nullptr,
+          "krea2_coop_run_new_ok");
+
+    VfKrea2RunStep step{};
+    VfKrea2Receipt coop_receipt{};
+    int encode_ticks = 0;
+    int warm_ticks = 0;
+    while (!step.done) {
+        if (step.stage == VF_KREA2_STAGE_PREPARE_DIT ||
+            (step.stage == VF_KREA2_STAGE_WARM_RESIDENT_DIT && step.step_index < step.total_steps)) {
+            const uint32_t next_layer =
+                step.stage == VF_KREA2_STAGE_PREPARE_DIT ? 0u : step.step_index;
+            std::vector<VfKrea2HostTensor> ffi_tensors;
+            for (const auto& ht : per_layer_host[next_layer]) {
+                ffi_tensors.push_back(VfKrea2HostTensor{
+                    .name = ht.name.c_str(),
+                    .data = ht.bytes.data(),
+                    .data_len = ht.bytes.size(),
+                    .shape = ht.shape.data(),
+                    .ndim = ht.shape.size(),
+                    .dtype = ht.dtype,
+                });
+            }
+            const int rc = vf_krea2_run_warm_dit_layer(
+                run, next_layer, ffi_tensors.data(), ffi_tensors.size(),
+                &step, &coop_receipt, err, sizeof(err));
+            check(rc == 0 && step.stage == VF_KREA2_STAGE_WARM_RESIDENT_DIT,
+                  "krea2_coop_warm_layer_ok");
+            ++warm_ticks;
+            int32_t mat = -1, res = -1;
+            check(vf_krea2_run_resident_layers_materialized(run, &mat, &res) == 0 &&
+                      res == dcfg.num_layers && mat == static_cast<int32_t>(warm_ticks),
+                  "krea2_coop_warm_materialized_count");
+        } else {
+            const int rc = vf_krea2_run_step(run, &step, &coop_receipt, err, sizeof(err));
+            check(rc == 0, "krea2_coop_step_ok");
+            if (step.stage == VF_KREA2_STAGE_ENCODE_TEXT) ++encode_ticks;
+        }
+    }
+    check(encode_ticks == 7 && warm_ticks == dcfg.num_layers,
+          "krea2_coop_encode_and_warm_tick_counts");
+    check(vf::image_text::image_text_embed_disk_hit_count() >= 1,
+          "krea2_coop_encode_uses_disk_embed");
+
+    size_t rgb_len = 0;
+    uint32_t out_w = 0, out_h = 0;
+    check(vf_krea2_run_take_rgb8(run, nullptr, 0, &rgb_len, &out_w, &out_h, nullptr, err, sizeof(err)) == 0,
+          "krea2_coop_take_query");
+    std::vector<uint8_t> coop_rgb(rgb_len, 0);
+    check(vf_krea2_run_take_rgb8(run, coop_rgb.data(), coop_rgb.size(), &rgb_len, &out_w, &out_h, nullptr, err, sizeof(err)) == 0,
+          "krea2_coop_take_copy");
+    vf_krea2_run_free(run);
+
+    auto [sync_dump, m1] = mx::load_safetensors((dir / "dump_sync" / "krea2_stages.safetensors").string());
+    auto [coop_dump, m2] = mx::load_safetensors((dir / "dump_coop" / "krea2_stages.safetensors").string());
+    (void)m1;
+    (void)m2;
+    Array v_sync = mx::contiguous(sync_dump.at("step_0_velocity"));
+    Array v_coop = mx::contiguous(coop_dump.at("step_0_velocity"));
+    mx::eval(v_sync, v_coop);
+    check(v_sync.shape() == v_coop.shape() && v_sync.dtype() == v_coop.dtype() &&
+              std::memcmp(v_sync.data<uint8_t>(), v_coop.data<uint8_t>(), v_sync.nbytes()) == 0,
+          "krea2_cooperative_warm_dit_0_ulp_step_0_velocity");
+
+    const auto sync_rgb = read_png_rgb8(sync_png, 32, 32);
+    check(sync_rgb == coop_rgb, "krea2_cooperative_warm_dit_0_pixel_diff");
+
+    std::filesystem::remove_all(dir);
+}
+
+void test_krea2_inject_host_tensors_fp8_nested_prefix_zero_unevaluated() {
+    const auto dir = std::filesystem::temp_directory_path() / "vf_krea2_fp8_inject_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto dit_path = dir / "dit_fp8.safetensors";
+
+    // Build a full synthetic DiT with nested base_model.model.diffusion_model.* prefix,
+    // replacing blocks.0.attn.wq.weight with an F8_E4M3 weight + scale + comfy_quant.
+    DitConfig dcfg = make_synth_dit_cfg();
+    dcfg.num_layers = 2;
+    const std::string nested_pfx = "base_model.model.diffusion_model.";
+    auto raw_map = build_krea2_single_file(dcfg, nested_pfx, mx::bfloat16, mx::bfloat16, true, 7900);
+
+    const std::string wq_key = nested_pfx + "blocks.0.attn.wq.weight";
+    const auto wq_shape = raw_map.at(wq_key).shape();
+    const size_t wq_numel = static_cast<size_t>(wq_shape[0]) * static_cast<size_t>(wq_shape[1]);
+    raw_map.erase(wq_key);
+
+    struct RawEntry {
+        std::string name;
+        std::string dtype;
+        std::vector<int32_t> shape;
+        std::vector<uint8_t> bytes;
+        uint32_t host_dtype;
+        bool prefetch;
+    };
+    std::vector<RawEntry> entries;
+    entries.reserve(raw_map.size() + 3);
+    const std::string blk0_pfx = nested_pfx + "blocks.0.";
+    for (const auto& [name, arr] : raw_map) {
+        Array c = mx::contiguous(arr);
+        mx::eval(c);
+        std::string dt_str;
+        uint32_t host_dt = VF_KREA2_DTYPE_F32;
+        if (c.dtype() == mx::float32) {
+            dt_str = "F32";
+            host_dt = VF_KREA2_DTYPE_F32;
+        } else if (c.dtype() == mx::bfloat16) {
+            dt_str = "BF16";
+            host_dt = VF_KREA2_DTYPE_BF16;
+        } else if (c.dtype() == mx::float16) {
+            dt_str = "F16";
+            host_dt = VF_KREA2_DTYPE_F16;
+        } else if (c.dtype() == mx::int8) {
+            dt_str = "I8";
+            host_dt = VF_KREA2_DTYPE_I8;
+        } else {
+            dt_str = "U8";
+            host_dt = VF_KREA2_DTYPE_U8;
+        }
+        std::vector<int32_t> shape(c.shape().begin(), c.shape().end());
+        std::vector<uint8_t> bytes(c.nbytes());
+        if (c.nbytes() > 0) {
+            std::memcpy(bytes.data(), c.data<uint8_t>(), c.nbytes());
+        }
+        const bool in_blk0 = name.starts_with(blk0_pfx);
+        entries.push_back(RawEntry{name, dt_str, std::move(shape), std::move(bytes), host_dt, in_blk0});
+    }
+
+    const std::string cq_str = R"({"format":"float8_e4m3fn"})";
+    std::vector<uint8_t> fp8_bytes(wq_numel, 0x38u);
+    std::vector<uint8_t> scale_bytes(4, 0u);
+    const float one = 1.0f;
+    std::memcpy(scale_bytes.data(), &one, 4);
+    std::vector<uint8_t> cq_bytes(cq_str.begin(), cq_str.end());
+    entries.push_back(RawEntry{
+        wq_key, "F8_E4M3", {wq_shape[0], wq_shape[1]}, std::move(fp8_bytes), VF_KREA2_DTYPE_U8, true,
+    });
+    entries.push_back(RawEntry{
+        nested_pfx + "blocks.0.attn.wq.weight_scale", "F32", {1}, std::move(scale_bytes), VF_KREA2_DTYPE_F32, false,
+    });
+    entries.push_back(RawEntry{
+        nested_pfx + "blocks.0.attn.wq.comfy_quant", "U8", {static_cast<int32_t>(cq_bytes.size())},
+        std::move(cq_bytes), VF_KREA2_DTYPE_U8, false,
+    });
+
+    std::string header = "{";
+    size_t offset = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) header += ",";
+        const auto& e = entries[i];
+        const size_t end = offset + e.bytes.size();
+        header += "\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
+        for (size_t d = 0; d < e.shape.size(); ++d) {
+            if (d > 0) header += ",";
+            header += std::to_string(e.shape[d]);
+        }
+        header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(end) + "]}";
+        offset = end;
+    }
+    header += "}";
+    {
+        std::ofstream out(dit_path, std::ios::binary);
+        const uint64_t hlen = static_cast<uint64_t>(header.size());
+        out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+        out.write(header.data(), static_cast<std::streamsize>(header.size()));
+        for (const auto& e : entries) {
+            out.write(reinterpret_cast<const char*>(e.bytes.data()),
+                      static_cast<std::streamsize>(e.bytes.size()));
+        }
+    }
+
+    std::vector<VfKrea2HostTensor> prefetched;
+    bool saw_fp8 = false;
+    bool saw_mod_lin = false;
+    for (const auto& e : entries) {
+        if (!e.prefetch) continue;
+        if (e.name == wq_key) saw_fp8 = true;
+        if (e.name == blk0_pfx + "mod.lin") saw_mod_lin = true;
+        prefetched.push_back(VfKrea2HostTensor{
+            .name = e.name.c_str(),
+            .data = e.bytes.data(),
+            .data_len = e.bytes.size(),
+            .shape = e.shape.data(),
+            .ndim = e.shape.size(),
+            .dtype = e.host_dtype,
+        });
+    }
+    check(saw_fp8 && saw_mod_lin, "krea2_inject_fp8_nested_prefix_prepared_inputs");
+    const size_t remaining = count_unevaluated_dit_layer_tensors_after_inject(
+        dit_path, 0, prefetched.data(), prefetched.size());
+    check(remaining == 0, "krea2_inject_fp8_nested_prefix_leaves_zero_unevaluated");
 
     std::filesystem::remove_all(dir);
 }
@@ -5800,6 +6137,8 @@ int main() {
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();
     test_vf_krea2_run_stepped_parity_and_cancel();
+    krea2_cooperative_warm_dit_is_bit_exact_with_sync_path();
+    test_krea2_inject_host_tensors_fp8_nested_prefix_zero_unevaluated();
     test_krea2_real_f8_e4m3_safetensors_e2e_and_lora_bypass();
     test_krea2_resident_budget_and_headroom();
     test_krea2_real_mxfp4_safetensors_e2e_and_lora_bypass();

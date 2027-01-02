@@ -11,6 +11,10 @@ use crate::{
     registry::{AnimaDitMeta, DiskFingerprint, LoraFileFingerprint, StagedImagePaths, StagedImageStages},
     text_api::invalid,
 };
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use vesperforge::{
     anima::{
         ANIMA_DEFAULT_SHIFT, ANIMA_MAX_TEXT_TOKENS, AnimaLoraSpec, AnimaPromptTokens, AnimaRun,
@@ -22,8 +26,9 @@ use vesperforge::{
     image_flow::{FlowSampler, FlowSchedule},
     image_job::{EncodeFormat, ImageJobSpec, ProcessorSpec},
     krea2::{
-        KREA2_MAX_USER_TOKENS, Krea2LoraSpec, Krea2Options, Krea2PromptTokens, Krea2Run, Krea2RunStage,
-        encode_krea2_prompt_with_stats, load_krea2_tokenizer, validate_krea2_options,
+        KREA2_MAX_USER_TOKENS, Krea2DitPrefetcher, Krea2LoraSpec, Krea2Options, Krea2PromptTokens,
+        Krea2Run, Krea2RunStage, encode_krea2_prompt_with_stats, load_krea2_tokenizer,
+        validate_krea2_options,
     },
 };
 
@@ -371,8 +376,13 @@ impl StagedImage {
                     negative,
                     options,
                 },
-            ) => Krea2Run::from_tokens(paths, &positive, negative.as_ref(), None, &options)
-                .map(NativeRun::Krea2),
+            ) => Krea2Run::from_tokens(paths, &positive, negative.as_ref(), None, &options).map(
+                |run| NativeRun::Krea2 {
+                    run,
+                    transformer_path: paths.transformer.clone(),
+                    prefetch: None,
+                },
+            ),
             (StagedImagePaths::H3(paths), PreparedStaged::H3(tokens)) => {
                 H3Run::new(&H3RunRequest {
                     text_encoder: &paths.text_encoder,
@@ -395,6 +405,8 @@ impl StagedImage {
         super::require_unchanged_image(self.disk_fingerprint.as_ref())?;
         Ok(Box::new(StagedRun {
             active: Some((run, slot)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(Mutex::new(None)),
             progress: (ImageStage::EncodingPrompt, 0, 0),
             pipeline,
             handoff_only,
@@ -448,47 +460,145 @@ impl Drop for StagedWiredSlot {
 
 enum NativeRun {
     Anima(AnimaRun),
-    Krea2(Krea2Run),
+    Krea2 {
+        run: Krea2Run,
+        transformer_path: PathBuf,
+        prefetch: Option<Krea2DitPrefetcher>,
+    },
     H3(H3Run),
 }
 
 impl NativeRun {
-    fn advance(&mut self) -> Result<(ImageStage, u32, u32, bool)> {
+    fn waiting_io(&self) -> bool {
+        match self {
+            Self::Krea2 { prefetch: Some(prefetch), .. } => prefetch.is_waiting_io(),
+            _ => false,
+        }
+    }
+
+    fn cancel_io(&mut self) {
+        if let Self::Krea2 { prefetch, .. } = self
+            && let Some(active) = prefetch.take()
+        {
+            active.cancel();
+        }
+    }
+
+    fn advance(
+        &mut self,
+        cancel: &Arc<AtomicBool>,
+        wake: &Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    ) -> Result<Option<(ImageStage, u32, u32, bool)>> {
         let stage = |encoding, denoising| {
             if encoding { ImageStage::EncodingPrompt }
             else if denoising { ImageStage::Denoising }
             else { ImageStage::DecodingVae }
         };
         match self {
-            Self::Anima(run) => run.advance().map(|step| {
-                (
-                stage(matches!(step.stage, AnimaRunStage::EncodeText | AnimaRunStage::EncodeConditioner | AnimaRunStage::PrepareDit),
-                    step.stage == AnimaRunStage::DenoiseStep,
+            Self::Anima(run) => run
+                .advance()
+                .map(|step| {
+                    Some((
+                        stage(
+                            matches!(
+                                step.stage,
+                                AnimaRunStage::EncodeText
+                                    | AnimaRunStage::EncodeConditioner
+                                    | AnimaRunStage::PrepareDit
+                            ),
+                            step.stage == AnimaRunStage::DenoiseStep,
+                        ),
+                        step.step_index as u32,
+                        step.total_steps as u32,
+                        step.done,
+                    ))
+                })
+                .map_err(device_error),
+            Self::Krea2 {
+                run,
+                transformer_path,
+                prefetch,
+            } => {
+                if run.next_stage() == Krea2RunStage::WarmResidentDit {
+                    let prefetcher = prefetch.get_or_insert_with(|| {
+                        let resident = run.receipt().resident_dit_layers.max(0) as u32;
+                        Krea2DitPrefetcher::spawn(
+                            transformer_path.clone(),
+                            resident,
+                            cancel.clone(),
+                            wake.clone(),
+                        )
+                    });
+                    if let Some(next_block) = prefetcher.try_take_next() {
+                        let block = next_block.map_err(device_error)?;
+                        let step = run
+                            .warm_dit_layer(block.layer_index, &block.tensors)
+                            .map_err(device_error)?;
+                        drop(block);
+                        if run.next_stage() != Krea2RunStage::WarmResidentDit {
+                            prefetch.take();
+                        }
+                        return Ok(Some((
+                            ImageStage::EncodingPrompt,
+                            step.step_index,
+                            step.total_steps,
+                            step.done,
+                        )));
+                    }
+                    if !prefetcher.is_finished() {
+                        return Ok(None);
+                    }
+                    prefetch.take();
+                }
+                let step = run.advance().map_err(device_error)?;
+                if step.stage == Krea2RunStage::PrepareDit
+                    && run.next_stage() == Krea2RunStage::WarmResidentDit
+                    && prefetch.is_none()
+                {
+                    let resident = run.receipt().resident_dit_layers.max(0) as u32;
+                    *prefetch = Some(Krea2DitPrefetcher::spawn(
+                        transformer_path.clone(),
+                        resident,
+                        cancel.clone(),
+                        wake.clone(),
+                    ));
+                }
+                Ok(Some((
+                    stage(
+                        matches!(
+                            step.stage,
+                            Krea2RunStage::EncodeText
+                                | Krea2RunStage::PrepareDit
+                                | Krea2RunStage::WarmResidentDit
+                        ),
+                        step.stage == Krea2RunStage::DenoiseStep,
                     ),
-                step.step_index as u32, step.total_steps as u32, step.done,
-            )
-            }),
-            Self::Krea2(run) => run.advance().map(|step| {
-                (
-                stage(matches!(step.stage, Krea2RunStage::EncodeText | Krea2RunStage::PrepareDit), step.stage == Krea2RunStage::DenoiseStep,
-                    ),
-                step.step_index, step.total_steps, step.done,
-            )
-            }),
-            Self::H3(run) => run.advance().map(|step| {
-                (
-                stage(matches!(step.stage, H3RunStage::EncodeText | H3RunStage::PrepareDit), step.stage == H3RunStage::DenoiseStep,
-                    ),
-                step.step_index, step.total_steps, step.done,
-            )
-            }),
-        }.map_err(device_error)
+                    step.step_index,
+                    step.total_steps,
+                    step.done,
+                )))
+            }
+            Self::H3(run) => run
+                .advance()
+                .map(|step| {
+                    Some((
+                        stage(
+                            matches!(step.stage, H3RunStage::EncodeText | H3RunStage::PrepareDit),
+                            step.stage == H3RunStage::DenoiseStep,
+                        ),
+                        step.step_index,
+                        step.total_steps,
+                        step.done,
+                    ))
+                })
+                .map_err(device_error),
+        }
     }
 
     fn take_frame(&mut self) -> Result<HandoffFrame> {
         let (width, height, data) = match self {
             Self::Anima(run) => run.take_rgb8(),
-            Self::Krea2(run) => run.take_rgb8().map(|f| (f.width, f.height, f.rgb_u8)),
+            Self::Krea2 { run, .. } => run.take_rgb8().map(|f| (f.width, f.height, f.rgb_u8)),
             Self::H3(run) => run.take_rgb8().map(|f| (f.width, f.height, f.rgb8)),
         }
         .map_err(device_error)?;
@@ -504,6 +614,8 @@ impl NativeRun {
 struct StagedRun {
     // Drop the native run before releasing the allocator demand.
     active: Option<(NativeRun, StagedWiredSlot)>,
+    cancel: Arc<AtomicBool>,
+    wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     progress: (ImageStage, u32, u32),
     pipeline: ImagePipeline,
     handoff_only: bool,
@@ -518,6 +630,19 @@ impl ImageRun for StagedRun {
         self.progress.0
     }
 
+    fn waiting_io(&self) -> bool {
+        if self.cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        self.active
+            .as_ref()
+            .is_some_and(|(run, _)| run.waiting_io())
+    }
+
+    fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake.lock().unwrap() = Some(wake);
+    }
+
     fn advance(&mut self) -> Result<Option<Asset>> {
         match self.advance_stage()? {
             Some(ImageStageOutput::Asset(asset)) => Ok(Some(asset)),
@@ -527,15 +652,25 @@ impl ImageRun for StagedRun {
     }
 
     fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Fault::new(
+                "request_cancelled",
+                "The image job was cancelled",
+            ));
+        }
         let (run, _) = self.active.as_mut().ok_or_else(Fault::internal)?;
-        let (stage, step, total, done) = run.advance()?;
+        let Some((stage, step, total, done)) = run.advance(&self.cancel, &self.wake)? else {
+            return Ok(None);
+        };
         self.progress = (stage, step, total);
         if !done {
             return Ok(None);
         }
         let frame = run.take_frame()?;
-        let (finished, _slot) = self.active.take().ok_or_else(Fault::internal)?;
+        let (mut finished, slot) = self.active.take().ok_or_else(Fault::internal)?;
+        finished.cancel_io();
         drop(finished);
+        drop(slot);
         if self.handoff_only && self.pipeline.is_empty() {
             return Ok(Some(ImageStageOutput::Handoff(frame)));
         }
@@ -558,7 +693,18 @@ impl ImageRun for StagedRun {
     }
 
     fn cancel(&mut self) {
-        self.active.take();
+        self.cancel.store(true, Ordering::Release);
+        if let Some((mut run, slot)) = self.active.take() {
+            run.cancel_io();
+            drop(run);
+            drop(slot);
+        }
+    }
+}
+
+impl Drop for StagedRun {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -887,5 +1033,596 @@ mod tests {
         assert_eq!(model.config.lane_wired_bytes, refreshed.full_wired_bytes);
         assert_eq!(model.config.lane_peak_bytes, refreshed.full_peak_bytes);
         assert!(model.config.lane_peak_bytes < spec.full_peak_bytes);
+    }
+
+    struct SynthTensor {
+        name: String,
+        dtype: &'static str,
+        shape: Vec<usize>,
+        bytes: Vec<u8>,
+    }
+
+    fn lcg_next(state: &mut u32) -> f32 {
+        *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let u = (*state >> 8) as f32 / ((1u32 << 24) as f32);
+        u * 2.0 - 1.0
+    }
+
+    fn f32_to_bf16_bytes(val: f32) -> [u8; 2] {
+        let bits = val.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7fff + lsb);
+        ((rounded >> 16) as u16).to_le_bytes()
+    }
+
+    fn make_f32_tensor(
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        seed: &mut u32,
+        scale: f32,
+        bias: f32,
+    ) -> SynthTensor {
+        let numel: usize = shape.iter().product();
+        let mut bytes = Vec::with_capacity(numel * 4);
+        for _ in 0..numel {
+            let v = bias + lcg_next(seed) * scale;
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        SynthTensor {
+            name: name.into(),
+            dtype: "F32",
+            shape,
+            bytes,
+        }
+    }
+
+    fn make_bf16_tensor(
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        seed: &mut u32,
+        scale: f32,
+        bias: f32,
+    ) -> SynthTensor {
+        let numel: usize = shape.iter().product();
+        let mut bytes = Vec::with_capacity(numel * 2);
+        for _ in 0..numel {
+            let v = bias + lcg_next(seed) * scale;
+            bytes.extend_from_slice(&f32_to_bf16_bytes(v));
+        }
+        SynthTensor {
+            name: name.into(),
+            dtype: "BF16",
+            shape,
+            bytes,
+        }
+    }
+
+    fn write_safetensors_file(path: &Path, tensors: &[SynthTensor]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for t in tensors {
+            let end = offset + t.bytes.len();
+            header.insert(
+                t.name.clone(),
+                serde_json::json!({
+                    "dtype": t.dtype,
+                    "shape": t.shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+        }
+        let header_str = serde_json::Value::Object(header).to_string();
+        let header_bytes = header_str.as_bytes();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + offset);
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(header_bytes);
+        for t in tensors {
+            out.extend_from_slice(&t.bytes);
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    fn write_synthetic_krea2_checkpoint(root: &Path, dit_layers: usize) -> vesperforge::image_manifest::Krea2Paths {
+        use vesperforge::image_manifest::{Krea2Layout, Krea2Paths, Krea2Variant};
+
+        let te_dir = root.join("te");
+        fs::create_dir_all(&te_dir).unwrap();
+        fs::write(
+            te_dir.join("config.json"),
+            r#"{"text_config":{"num_hidden_layers":36,"hidden_size":256,"intermediate_size":256,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":128,"rope_theta":5000000,"rms_norm_eps":1e-6,"rope_scaling":{"mrope_section":[24,20,20]}}}"#,
+        )
+        .unwrap();
+
+        let mut seed = 9100u32;
+        let te_h = 256usize;
+        let mut te_tensors = Vec::new();
+        let r = "model.language_model.";
+        te_tensors.push(make_bf16_tensor(format!("{r}embed_tokens.weight"), vec![16, te_h], &mut seed, 0.05, 0.0));
+        for i in 0..35usize {
+            let l = format!("{r}layers.{i}");
+            te_tensors.push(make_bf16_tensor(format!("{l}.input_layernorm.weight"), vec![te_h], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.q_proj.weight"), vec![256, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.k_proj.weight"), vec![128, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.v_proj.weight"), vec![128, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.o_proj.weight"), vec![te_h, 256], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.q_norm.weight"), vec![128], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.k_norm.weight"), vec![128], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.post_attention_layernorm.weight"), vec![te_h], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.mlp.gate_proj.weight"), vec![256, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.mlp.up_proj.weight"), vec![256, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.mlp.down_proj.weight"), vec![te_h, 256], &mut seed, 0.02, 0.0));
+        }
+        write_safetensors_file(&te_dir.join("model.safetensors"), &te_tensors);
+
+        let dit_path = root.join("dit.safetensors");
+        let d = 512usize;
+        let qd = 512usize;
+        let kvd = 128usize;
+        let ff = 512usize;
+        let td = 256usize;
+        let pdim = 64usize;
+        let pfx = "model.diffusion_model.";
+        let mut dit_tensors = Vec::new();
+        fn add_lin(
+            out: &mut Vec<SynthTensor>,
+            pfx: &str,
+            name: &str,
+            n: usize,
+            k: usize,
+            bias: bool,
+            seed: &mut u32,
+        ) {
+            out.push(make_bf16_tensor(format!("{pfx}{name}.weight"), vec![n, k], seed, 0.02, 0.0));
+            if bias {
+                out.push(make_bf16_tensor(format!("{pfx}{name}.bias"), vec![n], seed, 0.01, 0.0));
+            }
+        }
+        add_lin(&mut dit_tensors, pfx, "first", d, pdim, true, &mut seed);
+        add_lin(&mut dit_tensors, pfx, "tmlp.0", d, 256, true, &mut seed);
+        add_lin(&mut dit_tensors, pfx, "tmlp.2", d, d, true, &mut seed);
+        add_lin(&mut dit_tensors, pfx, "tproj.1", 6 * d, d, true, &mut seed);
+        dit_tensors.push(make_f32_tensor(format!("{pfx}txtmlp.0.scale"), vec![td], &mut seed, 0.02, 0.0));
+        add_lin(&mut dit_tensors, pfx, "txtmlp.1", d, td, true, &mut seed);
+        add_lin(&mut dit_tensors, pfx, "txtmlp.3", d, d, true, &mut seed);
+        dit_tensors.push(make_f32_tensor(format!("{pfx}last.norm.scale"), vec![d], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_f32_tensor(format!("{pfx}last.modulation.lin"), vec![2, d], &mut seed, 0.04, 0.0));
+        add_lin(&mut dit_tensors, pfx, "last.linear", pdim, d, true, &mut seed);
+        for group in ["txtfusion.layerwise_blocks", "txtfusion.refiner_blocks"] {
+            for i in 0..2usize {
+                let p = format!("{group}.{i}");
+                dit_tensors.push(make_f32_tensor(format!("{pfx}{p}.prenorm.scale"), vec![td], &mut seed, 0.02, 0.0));
+                dit_tensors.push(make_f32_tensor(format!("{pfx}{p}.postnorm.scale"), vec![td], &mut seed, 0.02, 0.0));
+                dit_tensors.push(make_f32_tensor(format!("{pfx}{p}.attn.qknorm.qnorm.scale"), vec![128], &mut seed, 0.02, 0.0));
+                dit_tensors.push(make_f32_tensor(format!("{pfx}{p}.attn.qknorm.knorm.scale"), vec![128], &mut seed, 0.02, 0.0));
+                add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.wq"), td, td, false, &mut seed);
+                add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.wk"), td, td, false, &mut seed);
+                add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.wv"), td, td, false, &mut seed);
+                add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.gate"), td, td, false, &mut seed);
+                add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.wo"), td, td, false, &mut seed);
+                add_lin(&mut dit_tensors, pfx, &format!("{p}.mlp.gate"), td, td, false, &mut seed);
+                add_lin(&mut dit_tensors, pfx, &format!("{p}.mlp.up"), td, td, false, &mut seed);
+                add_lin(&mut dit_tensors, pfx, &format!("{p}.mlp.down"), td, td, false, &mut seed);
+            }
+        }
+        dit_tensors.push(make_bf16_tensor(format!("{pfx}txtfusion.projector.weight"), vec![1, 12], &mut seed, 0.1, 0.0));
+        for i in 0..dit_layers {
+            let p = format!("blocks.{i}");
+            dit_tensors.push(make_f32_tensor(format!("{pfx}{p}.prenorm.scale"), vec![d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{pfx}{p}.postnorm.scale"), vec![d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{pfx}{p}.attn.qknorm.qnorm.scale"), vec![128], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{pfx}{p}.attn.qknorm.knorm.scale"), vec![128], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{pfx}{p}.mod.lin"), vec![6 * d], &mut seed, 0.04, 0.0));
+            add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.wq"), qd, d, false, &mut seed);
+            add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.wk"), kvd, d, false, &mut seed);
+            add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.wv"), kvd, d, false, &mut seed);
+            add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.gate"), qd, d, false, &mut seed);
+            add_lin(&mut dit_tensors, pfx, &format!("{p}.attn.wo"), d, qd, false, &mut seed);
+            add_lin(&mut dit_tensors, pfx, &format!("{p}.mlp.gate"), ff, d, false, &mut seed);
+            add_lin(&mut dit_tensors, pfx, &format!("{p}.mlp.up"), ff, d, false, &mut seed);
+            add_lin(&mut dit_tensors, pfx, &format!("{p}.mlp.down"), d, ff, false, &mut seed);
+        }
+        write_safetensors_file(&dit_path, &dit_tensors);
+
+        let vae_path = root.join("vae.safetensors");
+        let chs = [32usize, 32, 16, 8];
+        let mut vae_tensors = Vec::new();
+        fn add_conv3d(
+            out: &mut Vec<SynthTensor>,
+            p: &str,
+            oc: usize,
+            ic: usize,
+            kh: usize,
+            kw: usize,
+            seed: &mut u32,
+        ) {
+            out.push(make_f32_tensor(format!("{p}.weight"), vec![oc, ic, 1, kh, kw], seed, 0.02, 0.0));
+            out.push(make_f32_tensor(format!("{p}.bias"), vec![oc], seed, 0.01, 0.0));
+        }
+        fn add_res(
+            out: &mut Vec<SynthTensor>,
+            p: &str,
+            ic: usize,
+            oc: usize,
+            seed: &mut u32,
+        ) {
+            out.push(make_f32_tensor(format!("{p}.norm1.gamma"), vec![ic, 1, 1, 1], seed, 0.05, 1.0));
+            add_conv3d(out, &format!("{p}.conv1"), oc, ic, 3, 3, seed);
+            out.push(make_f32_tensor(format!("{p}.norm2.gamma"), vec![oc, 1, 1, 1], seed, 0.05, 1.0));
+            add_conv3d(out, &format!("{p}.conv2"), oc, oc, 3, 3, seed);
+            if ic != oc {
+                add_conv3d(out, &format!("{p}.conv_shortcut"), oc, ic, 1, 1, seed);
+            }
+        }
+        add_conv3d(&mut vae_tensors, "post_quant_conv", 16, 16, 1, 1, &mut seed);
+        add_conv3d(&mut vae_tensors, "decoder.conv_in", chs[0], 16, 3, 3, &mut seed);
+        add_res(&mut vae_tensors, "decoder.mid_block.resnets.0", chs[0], chs[0], &mut seed);
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.norm.gamma", vec![chs[0], 1, 1], &mut seed, 0.05, 1.0));
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.to_qkv.weight", vec![3 * chs[0], chs[0], 1, 1], &mut seed, 0.02, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.to_qkv.bias", vec![3 * chs[0]], &mut seed, 0.01, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.proj.weight", vec![chs[0], chs[0], 1, 1], &mut seed, 0.02, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.proj.bias", vec![chs[0]], &mut seed, 0.01, 0.0));
+        add_res(&mut vae_tensors, "decoder.mid_block.resnets.1", chs[0], chs[0], &mut seed);
+        let mut cur = chs[0];
+        for (st, &target) in chs.iter().enumerate() {
+            for r in 0..3usize {
+                add_res(&mut vae_tensors, &format!("decoder.up_blocks.{st}.resnets.{r}"), cur, target, &mut seed);
+                cur = target;
+            }
+            if st < 3 {
+                let up = format!("decoder.up_blocks.{st}.upsamplers.0.resample.1");
+                vae_tensors.push(make_f32_tensor(format!("{up}.weight"), vec![cur / 2, cur, 3, 3], &mut seed, 0.02, 0.0));
+                vae_tensors.push(make_f32_tensor(format!("{up}.bias"), vec![cur / 2], &mut seed, 0.01, 0.0));
+                cur /= 2;
+            }
+        }
+        vae_tensors.push(make_f32_tensor("decoder.norm_out.gamma", vec![8, 1, 1, 1], &mut seed, 0.05, 1.0));
+        add_conv3d(&mut vae_tensors, "decoder.conv_out", 3, 8, 3, 3, &mut seed);
+        write_safetensors_file(&vae_path, &vae_tensors);
+
+        let tok_path = root.join("tokenizer.json");
+        write_tokenizer(&tok_path, 1);
+
+        Krea2Paths {
+            transformer: dit_path,
+            text_encoder: te_dir,
+            tokenizer: tok_path,
+            vae: vae_path,
+            layout: Krea2Layout::SingleFile,
+            variant: Krea2Variant::Turbo,
+        }
+    }
+
+    fn synth_krea2_tokens() -> Krea2PromptTokens {
+        Krea2PromptTokens {
+            ids: vec![1, 2, 3, 4, 5, 6],
+            prefix_drop: 2,
+            user_token_count: 4,
+        }
+    }
+
+    fn synth_krea2_options(dump: Option<PathBuf>) -> Krea2Options {
+        let mut opts = Krea2Options::for_variant(vesperforge::image_manifest::Krea2Variant::Turbo);
+        opts.width = 32;
+        opts.height = 32;
+        opts.steps = 1;
+        opts.cfg = 1.0;
+        opts.seed = 42;
+        opts.dump_stages = dump;
+        opts
+    }
+
+    #[test]
+    fn staged_image_warm_resident_dit_yields_per_layer_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_krea2_checkpoint(dir.path(), 4);
+        let tokens = synth_krea2_tokens();
+        let opts = synth_krea2_options(None);
+
+        let mut run = Krea2Run::from_tokens(&paths, &tokens, None, None, &opts).unwrap();
+        let mut encode_ticks = 0usize;
+        while run.next_stage() == Krea2RunStage::EncodeText {
+            let step = run.advance().unwrap();
+            assert_eq!(step.stage, Krea2RunStage::EncodeText);
+            encode_ticks += 1;
+        }
+        assert!(encode_ticks > 1, "EncodeText must yield across multiple slices");
+
+        let prep = run.advance().unwrap();
+        assert_eq!(prep.stage, Krea2RunStage::PrepareDit);
+        assert_eq!(run.next_stage(), Krea2RunStage::WarmResidentDit);
+        assert_eq!(run.resident_layers_materialized().unwrap(), (0, 4));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Mutex::new(None));
+        let prefetcher = Krea2DitPrefetcher::spawn(paths.transformer.clone(), 4, cancel, wake);
+        let mut warm_ticks = 0u32;
+        while run.next_stage() == Krea2RunStage::WarmResidentDit {
+            let block = loop {
+                if let Some(next) = prefetcher.try_take_next() {
+                    break next.unwrap();
+                }
+                std::thread::yield_now();
+            };
+            let step = run.warm_dit_layer(block.layer_index, &block.tensors).unwrap();
+            assert_eq!(step.stage, Krea2RunStage::WarmResidentDit);
+            warm_ticks += 1;
+            assert_eq!(
+                run.resident_layers_materialized().unwrap(),
+                (warm_ticks as i32, 4)
+            );
+        }
+        assert_eq!(warm_ticks, 4);
+        assert_eq!(run.next_stage(), Krea2RunStage::DenoiseStep);
+        assert_eq!(run.resident_layers_materialized().unwrap(), (4, 4));
+    }
+
+    #[test]
+    fn staged_image_yield_releases_cache_ceiling_lease() {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        use vesperforge::governor::{LimitBackend, UnloadBarrierSnapshot, WiredDemand, WiredLimitArbiter};
+        use vesperforge::krea2::KREA2_LOAD_CACHE_CEILING_BYTES;
+
+        struct IsolatedBackend {
+            wired: AtomicU64,
+            cache: Arc<AtomicU64>,
+            ceiling_hits: Arc<AtomicU64>,
+        }
+        impl LimitBackend for IsolatedBackend {
+            fn exchange_wired_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                Ok(self.wired.swap(requested, AtomicOrdering::AcqRel))
+            }
+            fn exchange_cache_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                if requested == KREA2_LOAD_CACHE_CEILING_BYTES {
+                    self.ceiling_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                Ok(self.cache.swap(requested, AtomicOrdering::AcqRel))
+            }
+            fn purge_tls_caches(&self) {}
+            fn sync_all_streams(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn clear_cache(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn memory_counters(&self) -> Option<UnloadBarrierSnapshot> {
+                Some(UnloadBarrierSnapshot::default())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_krea2_checkpoint(dir.path(), 2);
+        let tokens = synth_krea2_tokens();
+        let opts = synth_krea2_options(None);
+
+        let outer_cache = 2u64 << 30;
+        let cache = Arc::new(AtomicU64::new(outer_cache));
+        let ceiling_hits = Arc::new(AtomicU64::new(0));
+        let arbiter = WiredLimitArbiter::with_backend(
+            IsolatedBackend {
+                wired: AtomicU64::new(32u64 << 30),
+                cache: cache.clone(),
+                ceiling_hits: ceiling_hits.clone(),
+            },
+            None,
+            None,
+        );
+        let _outer = arbiter
+            .lease(WiredDemand {
+                cache_limit_bytes: Some(outer_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+
+        let mut run = Krea2Run::from_tokens(&paths, &tokens, None, None, &opts).unwrap();
+        let mut encode_ticks = 0u64;
+        while run.next_stage() == Krea2RunStage::EncodeText {
+            let hits_before = ceiling_hits.load(AtomicOrdering::Relaxed);
+            run.advance_with_arbiter(&arbiter).unwrap();
+            assert!(
+                ceiling_hits.load(AtomicOrdering::Relaxed) >= hits_before + 1,
+                "EncodeText tick must acquire 512 MiB cache ceiling lease"
+            );
+            assert_eq!(
+                cache.load(AtomicOrdering::Acquire),
+                outer_cache,
+                "EncodeText yield must restore outer cache ceiling"
+            );
+            encode_ticks += 1;
+        }
+        assert!(encode_ticks > 1);
+
+        let prep = run.advance_with_arbiter(&arbiter).unwrap();
+        assert_eq!(prep.stage, Krea2RunStage::PrepareDit);
+        assert_eq!(
+            cache.load(AtomicOrdering::Acquire),
+            outer_cache,
+            "PrepareDit yield must restore outer cache ceiling"
+        );
+        assert!(ceiling_hits.load(AtomicOrdering::Relaxed) >= 1);
+
+        let hits_before_warm = ceiling_hits.load(AtomicOrdering::Relaxed);
+        while run.next_stage() == Krea2RunStage::WarmResidentDit {
+            let step = run.advance_with_arbiter(&arbiter).unwrap();
+            assert_eq!(step.stage, Krea2RunStage::WarmResidentDit);
+            assert_eq!(
+                cache.load(AtomicOrdering::Acquire),
+                outer_cache,
+                "WarmResidentDit yield must restore outer cache ceiling"
+            );
+        }
+        assert!(ceiling_hits.load(AtomicOrdering::Relaxed) >= hits_before_warm + 2);
+    }
+
+    #[test]
+    fn staged_image_abort_mid_flight_cancels_io_and_retires_wired_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_krea2_checkpoint(dir.path(), 3);
+        let tokens = synth_krea2_tokens();
+        let opts = synth_krea2_options(None);
+
+        // Case A: abort while gated in WaitingIo on background pread without blocking.
+        {
+            let before_slots = WiredLimitArbiter::global().active_slot_count();
+            let slot = StagedWiredSlot(
+                WiredLimitArbiter::global()
+                    .acquire_slot(WiredDemand {
+                        resident_wired_bytes: 64 << 20,
+                        target_wired_bytes: None,
+                        cache_limit_bytes: None,
+                    })
+                    .unwrap(),
+            );
+            assert_eq!(
+                WiredLimitArbiter::global().active_slot_count(),
+                before_slots + 1
+            );
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let wake = Arc::new(Mutex::new(None));
+            let prefetcher = Krea2DitPrefetcher::spawn_with_hook(
+                paths.transformer.clone(),
+                3,
+                cancel.clone(),
+                wake.clone(),
+                Some(Box::new(move |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })),
+            );
+            entered_rx.recv().unwrap();
+
+            let native = NativeRun::Krea2 {
+                run: Krea2Run::from_tokens(&paths, &tokens, None, None, &opts).unwrap(),
+                transformer_path: paths.transformer.clone(),
+                prefetch: Some(prefetcher),
+            };
+            let mut staged = StagedRun {
+                active: Some((native, slot)),
+                cancel: cancel.clone(),
+                wake,
+                progress: (ImageStage::EncodingPrompt, 0, 0),
+                pipeline: ImagePipeline::default(),
+                handoff_only: false,
+            };
+            assert!(staged.waiting_io());
+
+            // Must return immediately even while release_tx has not been sent.
+            staged.abort();
+            assert!(cancel.load(Ordering::Acquire));
+            assert!(!staged.waiting_io());
+            assert_eq!(
+                WiredLimitArbiter::global().active_slot_count(),
+                before_slots
+            );
+            assert!(staged.advance_stage().is_err());
+            staged.abort();
+            let _ = release_tx.send(());
+        }
+
+        // Case B: abort mid-WarmResidentDit after warming layer 0 of 3.
+        {
+            let before_slots = WiredLimitArbiter::global().active_slot_count();
+            let slot = StagedWiredSlot(
+                WiredLimitArbiter::global()
+                    .acquire_slot(WiredDemand {
+                        resident_wired_bytes: 64 << 20,
+                        target_wired_bytes: None,
+                        cache_limit_bytes: None,
+                    })
+                    .unwrap(),
+            );
+            let mut krea = Krea2Run::from_tokens(&paths, &tokens, None, None, &opts).unwrap();
+            while krea.next_stage() != Krea2RunStage::WarmResidentDit {
+                krea.advance().unwrap();
+            }
+            let step0 = krea.advance().unwrap();
+            assert_eq!(step0.stage, Krea2RunStage::WarmResidentDit);
+            assert_eq!(step0.step_index, 1);
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let wake = Arc::new(Mutex::new(None));
+            let native = NativeRun::Krea2 {
+                run: krea,
+                transformer_path: paths.transformer.clone(),
+                prefetch: None,
+            };
+            let mut staged = StagedRun {
+                active: Some((native, slot)),
+                cancel: cancel.clone(),
+                wake,
+                progress: (ImageStage::EncodingPrompt, 1, 3),
+                pipeline: ImagePipeline::default(),
+                handoff_only: false,
+            };
+            staged.abort();
+            assert!(cancel.load(Ordering::Acquire));
+            assert_eq!(
+                WiredLimitArbiter::global().active_slot_count(),
+                before_slots
+            );
+            assert!(staged.advance_stage().is_err());
+        }
+    }
+
+    #[test]
+    fn krea2_cooperative_warm_dit_is_bit_exact_with_sync_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_krea2_checkpoint(dir.path(), 4);
+        let tokens = synth_krea2_tokens();
+
+        // Sync path using Krea2Run::advance() directly.
+        let sync_dump = dir.path().join("dump_sync");
+        let sync_opts = synth_krea2_options(Some(sync_dump.clone()));
+        let mut sync_run = Krea2Run::from_tokens(&paths, &tokens, None, None, &sync_opts).unwrap();
+        while !sync_run.advance().unwrap().is_done() {}
+        let sync_rgb = sync_run.take_rgb8().unwrap();
+
+        // Cooperative path using Krea2DitPrefetcher + Krea2Run::warm_dit_layer().
+        let coop_dump = dir.path().join("dump_coop");
+        let coop_opts = synth_krea2_options(Some(coop_dump.clone()));
+        let mut coop_run = Krea2Run::from_tokens(&paths, &tokens, None, None, &coop_opts).unwrap();
+        while coop_run.next_stage() != Krea2RunStage::WarmResidentDit {
+            coop_run.advance().unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Mutex::new(None));
+        let prefetcher = Krea2DitPrefetcher::spawn(paths.transformer.clone(), 4, cancel, wake);
+        while coop_run.next_stage() == Krea2RunStage::WarmResidentDit {
+            let block = loop {
+                if let Some(next) = prefetcher.try_take_next() {
+                    break next.unwrap();
+                }
+                std::thread::yield_now();
+            };
+            coop_run
+                .warm_dit_layer(block.layer_index, &block.tensors)
+                .unwrap();
+        }
+        assert_eq!(coop_run.resident_layers_materialized().unwrap(), (4, 4));
+        while !coop_run.advance().unwrap().is_done() {}
+        let coop_rgb = coop_run.take_rgb8().unwrap();
+
+        assert_eq!(sync_rgb.rgb_u8, coop_rgb.rgb_u8);
+
+        let sync_src = vesperforge::moss_lora::PristineSource::open(
+            sync_dump.join("krea2_stages.safetensors"),
+        )
+        .unwrap();
+        let coop_src = vesperforge::moss_lora::PristineSource::open(
+            coop_dump.join("krea2_stages.safetensors"),
+        )
+        .unwrap();
+        let v_sync = sync_src.read_tensor("step_0_velocity").unwrap();
+        let v_coop = coop_src.read_tensor("step_0_velocity").unwrap();
+        assert_eq!(v_sync.shape, v_coop.shape);
+        assert_eq!(v_sync.dtype, v_coop.dtype);
+        assert_eq!(
+            v_sync.data, v_coop.data,
+            "DenoiseStep 0 velocity must be 0-ULP bit-exact between cooperative and sync paths"
+        );
     }
 }

@@ -1156,31 +1156,27 @@ ResolvedLastModNorm resolve_resident_last_mod_norm(
     return {std::move(mod_lin_f32), std::move(norm_weight)};
 }
 
-void hoist_resident_mod_norm_for_run(const Weights& w, const DitConfig& cfg, int resident_layers) {
+void hoist_resident_mod_norm_for_layer(const Weights& w, const DitConfig& cfg, int layer_idx) {
     if (mx::default_device() != mx::Device::gpu || !krea2_step_mod_6d_enabled()) {
         return;
     }
-    std::vector<Array> to_eval;
-    to_eval.reserve(static_cast<size_t>(std::max(0, resident_layers)) * 3 + 2);
-    for (int i = 0; i < resident_layers; ++i) {
-        const std::string blk = "blocks." + std::to_string(i);
-        auto resolved = resolve_resident_layer_mod_norm(
-            w, i, cfg.num_layers, cfg.hidden_size,
-            w.get(blk + ".mod.lin"),
-            w.get(blk + ".prenorm.scale"),
-            w.get(blk + ".postnorm.scale"));
-        to_eval.push_back(std::move(resolved.mod_lin_f32));
-        to_eval.push_back(std::move(resolved.norm_weight1));
-        to_eval.push_back(std::move(resolved.norm_weight2));
+    const std::string blk = "blocks." + std::to_string(layer_idx);
+    auto resolved = resolve_resident_layer_mod_norm(
+        w, layer_idx, cfg.num_layers, cfg.hidden_size,
+        w.get(blk + ".mod.lin"),
+        w.get(blk + ".prenorm.scale"),
+        w.get(blk + ".postnorm.scale"));
+    mx::eval(resolved.mod_lin_f32, resolved.norm_weight1, resolved.norm_weight2);
+}
+
+void hoist_resident_last_mod_norm(const Weights& w, const DitConfig& cfg) {
+    if (mx::default_device() != mx::Device::gpu || !krea2_step_mod_6d_enabled()) {
+        return;
     }
     if (w.has("last.modulation.lin") && w.has("last.norm.scale")) {
         auto last_resolved = resolve_resident_last_mod_norm(
             w, cfg.hidden_size, w.get("last.modulation.lin"), w.get("last.norm.scale"));
-        to_eval.push_back(std::move(last_resolved.mod_lin_f32));
-        to_eval.push_back(std::move(last_resolved.norm_weight));
-    }
-    if (!to_eval.empty()) {
-        mx::eval(to_eval);
+        mx::eval(last_resolved.mod_lin_f32, last_resolved.norm_weight);
     }
 }
 
@@ -4214,6 +4210,105 @@ int dit_resident_layers(const Weights& w,
     return 0;
 }
 
+DitLayerStream split_streamed_layers_defer_resident(Weights& w,
+                                                    const DitConfig& cfg,
+                                                    int resident_layers,
+                                                    DeferredDenseLoraMap* deferred_dense) {
+    if (resident_layers < 0 || resident_layers > cfg.num_layers) {
+        throw std::runtime_error("Krea 2 resident DiT layer count out of range");
+    }
+    std::vector<std::vector<std::string>> per_layer;
+    if (deferred_dense && !deferred_dense->empty()) {
+        per_layer.resize(static_cast<size_t>(cfg.num_layers));
+        for (const auto& [prefix, entries] : *deferred_dense) {
+            const auto layer = parse_block_layer_index(prefix);
+            if (!layer.has_value() || *layer < 0 || *layer >= cfg.num_layers) {
+                throw std::runtime_error("Krea 2 deferred dense LoRA prefix out of block range: " + prefix);
+            }
+            const std::string wkey = prefix + ".weight";
+            if (!w.has(wkey)) {
+                throw std::runtime_error("Krea 2 deferred dense LoRA target missing from weights: " + wkey);
+            }
+            if (!entries.empty()) per_layer[static_cast<size_t>(*layer)].push_back(prefix);
+        }
+        for (auto& prefixes : per_layer) std::sort(prefixes.begin(), prefixes.end());
+    }
+    DitLayerStream stream;
+    stream.resident_layers = resident_layers;
+    stream.sources.resize(static_cast<size_t>(cfg.num_layers));
+    for (int i = resident_layers; i < cfg.num_layers; ++i) {
+        const std::string prefix = block_prefix(i);
+        auto& sources = stream.sources[static_cast<size_t>(i)];
+        for (auto it = w.tensors.begin(); it != w.tensors.end();) {
+            if (is_block_weight(it->first, prefix) && is_unevaluated_load(it->second)) {
+                sources.emplace_back(it->first, std::move(it->second));
+                it = w.tensors.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (per_layer.empty() || per_layer[static_cast<size_t>(i)].empty()) continue;
+        bool merged_any = false;
+        for (const auto& stem : per_layer[static_cast<size_t>(i)]) {
+            const std::string wkey = stem + ".weight";
+            auto it = deferred_dense->find(stem);
+            if (w.has(wkey)) {
+                w.tensors.insert_or_assign(wkey, apply_dense_lora_chain(w.get(wkey), it->second));
+                merged_any = true;
+            } else {
+                if (stream.block_dense_loras.empty()) {
+                    stream.block_dense_loras.resize(static_cast<size_t>(cfg.num_layers));
+                }
+                stream.block_dense_loras[static_cast<size_t>(i)].emplace(stem, std::move(it->second));
+            }
+            deferred_dense->erase(it);
+        }
+        if (merged_any) {
+            vf::sync_current_thread_streams();
+            mx::clear_cache();
+        }
+    }
+    return stream;
+}
+
+int finalize_nvfp4_weights_matching(Weights& w, std::string_view prefix_filter, bool invert_filter) {
+    std::vector<std::string> prefixes;
+    for (const auto& [key, tensor] : w.tensors) {
+        if (key.size() <= 7 || key.compare(key.size() - 7, 7, ".weight") != 0 ||
+            tensor.dtype() != mx::uint8) {
+            continue;
+        }
+        const bool matches = starts_with(key, prefix_filter);
+        if (matches == invert_filter) {
+            continue;
+        }
+        const std::string prefix = key.substr(0, key.size() - 7);
+        if (vf::image_proj::classify_layer(w, prefix) == vf::image_proj::StorageKind::Nvfp4) {
+            prefixes.push_back(prefix);
+        }
+    }
+    std::sort(prefixes.begin(), prefixes.end());
+    int finalized = 0;
+    for (const auto& prefix : prefixes) {
+        const std::string wkey = prefix + ".weight";
+        auto it = w.tensors.find(wkey);
+        if (it == w.tensors.end()) {
+            continue;
+        }
+        const auto swit = w.swapped_nvfp4_weights.find(prefix);
+        if (swit != w.swapped_nvfp4_weights.end() && swit->second == it->second.id()) {
+            continue;
+        }
+        Array swapped = vf::image_proj::swap_nvfp4_nibbles(it->second);
+        mx::eval(swapped);
+        const uintptr_t new_id = swapped.id();
+        it->second = std::move(swapped);
+        w.swapped_nvfp4_weights.insert_or_assign(prefix, new_id);
+        ++finalized;
+    }
+    return finalized;
+}
+
 DitLayerStream split_streamed_layers(Weights& w,
                                      const DitConfig& cfg,
                                      int resident_layers,
@@ -4455,6 +4550,171 @@ Array er_sde3_step(const Array& x,
     return out;
 }
 
+constexpr int kEncodeTextLayersPerTick = 5;
+
+mx::Dtype host_dtype_to_mlx(uint32_t raw_dtype) {
+    switch (raw_dtype) {
+        case VF_KREA2_DTYPE_F32: return mx::float32;
+        case VF_KREA2_DTYPE_BF16: return mx::bfloat16;
+        case VF_KREA2_DTYPE_F16: return mx::float16;
+        case VF_KREA2_DTYPE_I8: return mx::int8;
+        case VF_KREA2_DTYPE_U8: return mx::uint8;
+        case VF_KREA2_DTYPE_I32: return mx::int32;
+        default:
+            throw std::runtime_error("Unsupported Krea 2 host tensor dtype");
+    }
+}
+
+Array make_array_from_host_bytes(const uint8_t* data, size_t data_len, const mx::Shape& shape, mx::Dtype dt) {
+    auto build = [&]<typename T>() -> Array {
+        const size_t count = data_len / sizeof(T);
+        std::vector<T> buf(count);
+        if (data_len > 0) {
+            std::memcpy(buf.data(), data, data_len);
+        }
+        return Array(buf.data(), shape, dt);
+    };
+    if (dt == mx::float32) return build.template operator()<float>();
+    if (dt == mx::bfloat16) return build.template operator()<mx::bfloat16_t>();
+    if (dt == mx::float16) return build.template operator()<mx::float16_t>();
+    if (dt == mx::int8) return build.template operator()<int8_t>();
+    if (dt == mx::uint8) return build.template operator()<uint8_t>();
+    if (dt == mx::int32) return build.template operator()<int32_t>();
+    throw std::runtime_error("Unsupported Krea 2 host tensor dtype");
+}
+
+void inject_host_tensors_for_resident_layer(Weights& w,
+                                            int layer_idx,
+                                            const VfKrea2HostTensor* tensors,
+                                            size_t tensors_len) {
+    const std::string expected_prefix = block_prefix(layer_idx);
+    for (size_t i = 0; i < tensors_len; ++i) {
+        const auto& t = tensors[i];
+        if (!t.name || !t.name[0]) {
+            throw std::runtime_error("Null Krea 2 host tensor name");
+        }
+        const std::string mapped = canonicalize_dit_key(t.name);
+        if (mapped.empty() || !starts_with(mapped, expected_prefix)) {
+            continue;
+        }
+        auto it = w.tensors.find(mapped);
+        if (it == w.tensors.end() || !is_unevaluated_load(it->second)) {
+            continue;
+        }
+        if (t.ndim > 0 && !t.shape) {
+            throw std::runtime_error("Null Krea 2 host tensor shape for " + mapped);
+        }
+        const mx::Dtype dt = host_dtype_to_mlx(t.dtype);
+        mx::Shape shape;
+        shape.reserve(t.ndim);
+        size_t numel = 1;
+        for (size_t d = 0; d < t.ndim; ++d) {
+            if (t.shape[d] < 0) {
+                throw std::runtime_error("Negative Krea 2 host tensor dim for " + mapped);
+            }
+            const size_t dim = static_cast<size_t>(t.shape[d]);
+            if (dim > 0 && numel > std::numeric_limits<size_t>::max() / dim) {
+                throw std::runtime_error("Overflowing Krea 2 host tensor shape for " + mapped);
+            }
+            numel *= dim;
+            shape.push_back(t.shape[d]);
+        }
+        const size_t elem_size = mx::size_of(dt);
+        if (numel > std::numeric_limits<size_t>::max() / elem_size ||
+            numel * elem_size != t.data_len) {
+            throw std::runtime_error("Krea 2 host tensor byte length mismatch for " + mapped);
+        }
+        if (t.data_len > 0 && !t.data) {
+            throw std::runtime_error("Null Krea 2 host tensor data for " + mapped);
+        }
+        Array val = make_array_from_host_bytes(t.data, t.data_len, shape, dt);
+        if (!ends_with(mapped, ".comfy_quant") && !ends_with(mapped, ".weight_scale") &&
+            !ends_with(mapped, ".weight_scale_inv") && !ends_with(mapped, ".weight_scale_2")) {
+            val = ingest_tensor(std::move(val));
+        }
+        it->second = std::move(val);
+    }
+}
+
+size_t count_unevaluated_dit_layer_tensors_after_inject(
+    const std::filesystem::path& dit_path,
+    int layer_index,
+    const VfKrea2HostTensor* tensors,
+    size_t tensors_len) {
+    DitConfig cfg;
+    Weights w = load_krea2_dit_weights(dit_path, cfg);
+    vf::image_proj::prepare_convrot_weights(w);
+    vf::image_proj::prepare_fp4_weights(w);
+    inject_host_tensors_for_resident_layer(w, layer_index, tensors, tensors_len);
+    const std::string pfx = block_prefix(layer_index);
+    size_t remaining = 0;
+    for (const auto& [k, v] : w.tensors) {
+        if (starts_with(k, pfx) && is_unevaluated_load(v)) {
+            ++remaining;
+        }
+    }
+    return remaining;
+}
+
+void warm_resident_dit_layer_weights(Weights& w,
+                                     const DitConfig& cfg,
+                                     int layer_idx,
+                                     DeferredDenseLoraMap& deferred_dense) {
+    const std::string prefix = block_prefix(layer_idx);
+    std::vector<std::string> layer_prefixes;
+    for (const auto& [stem, entries] : deferred_dense) {
+        const auto parsed = parse_block_layer_index(stem);
+        if (parsed.has_value() && *parsed == layer_idx && !entries.empty()) {
+            layer_prefixes.push_back(stem);
+        }
+    }
+    std::sort(layer_prefixes.begin(), layer_prefixes.end());
+    for (const auto& stem : layer_prefixes) {
+        const std::string wkey = stem + ".weight";
+        auto it = deferred_dense.find(stem);
+        if (it != deferred_dense.end()) {
+            w.tensors.insert_or_assign(wkey, apply_dense_lora_chain(w.get(wkey), it->second));
+            deferred_dense.erase(it);
+        }
+    }
+    hoist_resident_mod_norm_for_layer(w, cfg, layer_idx);
+    (void)finalize_nvfp4_weights_matching(w, prefix, /*invert_filter=*/false);
+
+    std::vector<Array> to_eval;
+    for (const auto& [key, tensor] : w.tensors) {
+        if (starts_with(key, prefix)) {
+            to_eval.push_back(tensor);
+        }
+    }
+    if (!to_eval.empty()) {
+        mx::eval(to_eval);
+    }
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+}
+
+int count_materialized_resident_layers(const Weights& w, int resident_layers) {
+    int materialized = 0;
+    for (int i = 0; i < resident_layers; ++i) {
+        const std::string prefix = block_prefix(i);
+        bool saw_tensor = false;
+        bool has_lazy = false;
+        for (const auto& [key, tensor] : w.tensors) {
+            if (starts_with(key, prefix)) {
+                saw_tensor = true;
+                if (is_unevaluated_load(tensor)) {
+                    has_lazy = true;
+                    break;
+                }
+            }
+        }
+        if (saw_tensor && !has_lazy) {
+            ++materialized;
+        }
+    }
+    return materialized;
+}
+
 } // namespace vf::krea2
 
 struct VfKrea2Run {
@@ -4491,12 +4751,17 @@ struct VfKrea2Run {
     uint32_t next_denoise_step = 0;
     bool failed = false;
 
+    std::unique_ptr<vf::image_text::Qwen3BatchEncoder> te_encoder;
+    std::chrono::steady_clock::time_point te_start{};
     std::optional<vf::Array> pos_vlm_taps;
     std::optional<vf::Array> neg_vlm_taps;
 
     vf::krea2::DitConfig dcfg{};
     std::optional<vf::Weights> dit_weights;
     std::optional<vf::krea2::DitLayerStream> dit_stream;
+    vf::krea2::DeferredDenseLoraMap deferred_dense_loras;
+    int resident_dit_layers = 0;
+    int next_warm_dit_layer = 0;
     std::vector<vf::krea2::TimestepMod> timestep_mods;
     vf::krea2::LoraBypassMap bypasses;
     std::optional<vf::Array> pos_txt;
@@ -4514,10 +4779,12 @@ struct VfKrea2Run {
 
     void release_gpu_state() noexcept {
         vf::krea2::clear_krea2_resident_mod_norm_cache();
+        te_encoder.reset();
         pos_vlm_taps.reset();
         neg_vlm_taps.reset();
         dit_weights.reset();
         dit_stream.reset();
+        deferred_dense_loras.clear();
         timestep_mods.clear();
         bypasses.clear();
         pos_txt.reset();
@@ -4689,65 +4956,78 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
         VfKrea2RunStep step_out{};
         switch (run->next_stage) {
             case VF_KREA2_STAGE_ENCODE_TEXT: {
-                if (run->dump) {
-                    std::vector<int32_t> pos_i32(run->pos_ids.size());
-                    for (size_t i = 0; i < run->pos_ids.size(); ++i) {
-                        pos_i32[i] = static_cast<int32_t>(run->pos_ids[i]);
+                if (!run->te_encoder) {
+                    if (run->dump) {
+                        std::vector<int32_t> pos_i32(run->pos_ids.size());
+                        for (size_t i = 0; i < run->pos_ids.size(); ++i) {
+                            pos_i32[i] = static_cast<int32_t>(run->pos_ids[i]);
+                        }
+                        run->stage_dump.emplace(
+                            "token_ids",
+                            Array(pos_i32.data(), {static_cast<int>(run->pos_ids.size())}, mx::int32));
                     }
-                    run->stage_dump.emplace(
-                        "token_ids",
-                        Array(pos_i32.data(), {static_cast<int>(run->pos_ids.size())}, mx::int32));
-                }
-
-                // Stage 1: Qwen3-VL-4B 12-tap extraction -> unload + stream sync + clear_cache
-                const auto t_enc_start = std::chrono::steady_clock::now();
-                {
+                    run->te_start = std::chrono::steady_clock::now();
                     const auto& path = run->text_encoder.check();
                     const auto qcfg = krea2_qwen3vl_config(path);
-                    run->receipt.text_layers = qcfg.num_layers;
-
                     std::vector<vf::image_text::Qwen3EncodeRequest> reqs;
-                    reqs.reserve(run->use_cfg ? 2u : 1u);
                     reqs.push_back(vf::image_text::Qwen3EncodeRequest{
-                        .token_ids = std::span<const uint32_t>(run->pos_ids.data(), run->pos_ids.size()),
+                        .token_ids = run->pos_ids,
                         .positions = std::nullopt,
                     });
                     if (run->use_cfg) {
                         reqs.push_back(vf::image_text::Qwen3EncodeRequest{
-                            .token_ids = std::span<const uint32_t>(run->neg_ids.data(), run->neg_ids.size()),
+                            .token_ids = run->neg_ids,
                             .positions = std::nullopt,
                         });
                     }
-
-                    vf::image_text::Qwen3EncodeStats te_stats{};
-                    auto batch_taps = vf::image_text::encode_qwen3_taps_batch_from_path(
-                        path, reqs, kKrea2TapIndices, qcfg, /*resident_bytes=*/0, &te_stats);
-                    run->receipt.quantized_text_layers = te_stats.quantized_layers;
-
-                    auto compact_taps = [](std::vector<Array>& taps, size_t total_rows, size_t drop) {
-                        const int rows = static_cast<int>(total_rows);
-                        const int d_drop = static_cast<int>(drop);
-                        for (auto& t : taps) {
-                            t = mx::slice(t, {d_drop, 0}, {rows, t.shape(1)});
-                        }
-                        return mx::stack(taps, 1);
-                    };
-
-                    run->pos_vlm_taps.emplace(
-                        compact_taps(batch_taps[0], run->pos_ids.size(), run->pos_prefix_drop));
-                    if (run->use_cfg) {
-                        run->neg_vlm_taps.emplace(
-                            compact_taps(batch_taps[1], run->neg_ids.size(), run->neg_prefix_drop));
-                        mx::eval(*run->pos_vlm_taps, *run->neg_vlm_taps);
-                    } else {
-                        mx::eval(*run->pos_vlm_taps);
-                    }
-                    run->text_encoder.check();
+                    run->te_encoder = std::make_unique<vf::image_text::Qwen3BatchEncoder>(
+                        path, reqs, kKrea2TapIndices, qcfg);
+                    run->receipt.text_layers = run->te_encoder->num_layers();
                 }
+
+                const bool te_done = run->te_encoder->step(kEncodeTextLayersPerTick);
+                const uint32_t total_text_layers =
+                    static_cast<uint32_t>(run->te_encoder->num_layers());
+
+                if (!te_done) {
+                    step_out = VfKrea2RunStep{
+                        .stage = VF_KREA2_STAGE_ENCODE_TEXT,
+                        .step_index = static_cast<uint32_t>(run->te_encoder->next_layer()),
+                        .total_steps = total_text_layers,
+                        .done = false,
+                    };
+                    break;
+                }
+
+                run->receipt.quantized_text_layers = run->te_encoder->stats().quantized_layers;
+                auto batch_taps = run->te_encoder->take_results();
+                auto compact_taps = [&](size_t req_idx, size_t total_rows, size_t drop) {
+                    std::vector<Array> taps;
+                    taps.reserve(kKrea2TapIndices.size());
+                    const int rows = static_cast<int>(total_rows);
+                    const int d_drop = static_cast<int>(drop);
+                    for (size_t ti = 0; ti < kKrea2TapIndices.size(); ++ti) {
+                        const auto& t = batch_taps[req_idx][ti];
+                        taps.push_back(mx::slice(t, {d_drop, 0}, {rows, t.shape(1)}));
+                    }
+                    return mx::stack(taps, 1);
+                };
+
+                run->pos_vlm_taps.emplace(
+                    compact_taps(0, run->pos_ids.size(), run->pos_prefix_drop));
+                if (run->use_cfg) {
+                    run->neg_vlm_taps.emplace(
+                        compact_taps(1, run->neg_ids.size(), run->neg_prefix_drop));
+                    mx::eval(*run->pos_vlm_taps, *run->neg_vlm_taps);
+                } else {
+                    mx::eval(*run->pos_vlm_taps);
+                }
+                run->text_encoder.check();
+                run->te_encoder.reset();
                 vf::sync_current_thread_streams();
                 mx::clear_cache();
                 run->receipt.encode_seconds = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - t_enc_start).count();
+                    std::chrono::steady_clock::now() - run->te_start).count();
                 if (run->dump) {
                     run->stage_dump.emplace("vlm_taps", mx::astype(*run->pos_vlm_taps, mx::float32));
                 }
@@ -4755,15 +5035,15 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 run->next_stage = VF_KREA2_STAGE_PREPARE_DIT;
                 step_out = VfKrea2RunStep{
                     .stage = VF_KREA2_STAGE_ENCODE_TEXT,
-                    .step_index = 0,
-                    .total_steps = run->steps,
+                    .step_index = total_text_layers,
+                    .total_steps = total_text_layers,
                     .done = false,
                 };
                 break;
             }
 
             case VF_KREA2_STAGE_PREPARE_DIT: {
-                // Stage 2a: Load DiT + LoRA -> Hoist TextFusion + txt_in -> Unload TextFusion
+                // Stage 2a: Load DiT headers + LoRA, hoist TextFusion, timestep mods, and RoPE
                 const auto t_prep_start = std::chrono::steady_clock::now();
                 const int lat_h = static_cast<int>(run->height / 8);
                 const int lat_w = static_cast<int>(run->width / 8);
@@ -4781,10 +5061,10 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     count_quantized_dit_layers(*run->dit_weights, run->dcfg.num_layers);
 
                 run->bypasses.clear();
-                DeferredDenseLoraMap deferred_dense_loras;
+                run->deferred_dense_loras.clear();
                 for (const auto& [lora, lora_scale] : run->loras) {
                     apply_lora_file(*run->dit_weights, lora.check(), lora_scale,
-                                    &run->bypasses, &deferred_dense_loras);
+                                    &run->bypasses, &run->deferred_dense_loras);
                     lora.check();
                 }
 
@@ -4837,18 +5117,20 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 const int seq_rows = txt_rows + run->rope->cos.shape(0);
                 const int resident = resolve_resident_layers(
                     *run->dit_weights, run->dcfg, dit_activation_bytes(seq_rows, run->dcfg),
-                    &deferred_dense_loras, &run->bypasses);
+                    &run->deferred_dense_loras, &run->bypasses);
+                run->resident_dit_layers = resident;
+                run->next_warm_dit_layer = 0;
                 run->receipt.resident_dit_layers = resident;
                 run->dit_stream.reset();
                 if (resident < run->dcfg.num_layers) {
-                    run->dit_stream.emplace(split_streamed_layers(
-                        *run->dit_weights, run->dcfg, resident, &deferred_dense_loras));
-                } else if (!deferred_dense_loras.empty()) {
-                    (void)split_streamed_layers(
-                        *run->dit_weights, run->dcfg, resident, &deferred_dense_loras);
+                    run->dit_stream.emplace(split_streamed_layers_defer_resident(
+                        *run->dit_weights, run->dcfg, resident, &run->deferred_dense_loras));
+                } else if (!run->deferred_dense_loras.empty()) {
+                    (void)split_streamed_layers_defer_resident(
+                        *run->dit_weights, run->dcfg, resident, &run->deferred_dense_loras);
                 }
-                hoist_resident_mod_norm_for_run(*run->dit_weights, run->dcfg, resident);
-                if (vf::image_proj::finalize_nvfp4_weights(*run->dit_weights) > 0) {
+                hoist_resident_last_mod_norm(*run->dit_weights, run->dcfg);
+                if (finalize_nvfp4_weights_matching(*run->dit_weights, "blocks.", /*invert_filter=*/true) > 0) {
                     mx::synchronize();
                     mx::clear_cache();
                 }
@@ -4859,13 +5141,41 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 run->prev_d1.reset();
                 run->prev_d2.reset();
                 run->next_denoise_step = 0;
-                run->next_stage = VF_KREA2_STAGE_DENOISE_STEP;
+                run->next_stage = resident > 0 ? VF_KREA2_STAGE_WARM_RESIDENT_DIT
+                                               : VF_KREA2_STAGE_DENOISE_STEP;
                 run->receipt.denoise_seconds += std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_prep_start).count();
                 step_out = VfKrea2RunStep{
                     .stage = VF_KREA2_STAGE_PREPARE_DIT,
                     .step_index = 0,
-                    .total_steps = run->steps,
+                    .total_steps = static_cast<uint32_t>(resident),
+                    .done = false,
+                };
+                break;
+            }
+
+            case VF_KREA2_STAGE_WARM_RESIDENT_DIT: {
+                const auto t_warm_start = std::chrono::steady_clock::now();
+                const int layer_idx = run->next_warm_dit_layer;
+                if (layer_idx < run->resident_dit_layers) {
+                    warm_resident_dit_layer_weights(
+                        *run->dit_weights, run->dcfg, layer_idx, run->deferred_dense_loras);
+                    run->next_warm_dit_layer = layer_idx + 1;
+                }
+                if (run->next_warm_dit_layer >= run->resident_dit_layers) {
+                    run->deferred_dense_loras.clear();
+                    run->transformer.check();
+                    for (const auto& [lora, scale] : run->loras) {
+                        lora.check();
+                    }
+                    run->next_stage = VF_KREA2_STAGE_DENOISE_STEP;
+                }
+                run->receipt.denoise_seconds += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_warm_start).count();
+                step_out = VfKrea2RunStep{
+                    .stage = VF_KREA2_STAGE_WARM_RESIDENT_DIT,
+                    .step_index = static_cast<uint32_t>(run->next_warm_dit_layer),
+                    .total_steps = static_cast<uint32_t>(run->resident_dit_layers),
                     .done = false,
                 };
                 break;
@@ -5063,6 +5373,104 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
         write_error(error, error_cap, "Unknown Krea 2 C++ exception");
         return -1;
     }
+}
+
+extern "C" int vf_krea2_run_warm_dit_layer(VfKrea2Run* run,
+                                           uint32_t layer_index,
+                                           const VfKrea2HostTensor* tensors,
+                                           size_t tensors_len,
+                                           VfKrea2RunStep* out_step,
+                                           VfKrea2Receipt* out_receipt,
+                                           char* error,
+                                           size_t error_cap) noexcept {
+    using namespace vf;
+    using namespace vf::krea2;
+    try {
+        if (!run) {
+            write_error(error, error_cap, "Null Krea 2 run handle");
+            return -1;
+        }
+        if (run->failed) {
+            write_error(error, error_cap, "Krea 2 run already failed");
+            return -1;
+        }
+        if (run->next_stage != VF_KREA2_STAGE_WARM_RESIDENT_DIT || !run->dit_weights.has_value()) {
+            write_error(error, error_cap, "Krea 2 run is not in WarmResidentDit stage");
+            return -1;
+        }
+        if (static_cast<int>(layer_index) != run->next_warm_dit_layer ||
+            run->next_warm_dit_layer >= run->resident_dit_layers) {
+            write_error(error, error_cap, "Krea 2 WarmResidentDit layer index out of order");
+            return -1;
+        }
+        if (tensors_len > 0 && !tensors) {
+            write_error(error, error_cap, "Null Krea 2 host tensor array");
+            return -1;
+        }
+
+        vf::set_default_device(mx::Device::gpu);
+        const auto t_warm_start = std::chrono::steady_clock::now();
+        if (tensors_len > 0) {
+            inject_host_tensors_for_resident_layer(
+                *run->dit_weights, static_cast<int>(layer_index), tensors, tensors_len);
+        }
+        warm_resident_dit_layer_weights(
+            *run->dit_weights, run->dcfg, static_cast<int>(layer_index), run->deferred_dense_loras);
+        run->next_warm_dit_layer = static_cast<int>(layer_index) + 1;
+        if (run->next_warm_dit_layer >= run->resident_dit_layers) {
+            run->deferred_dense_loras.clear();
+            run->transformer.check();
+            for (const auto& [lora, scale] : run->loras) {
+                lora.check();
+            }
+            run->next_stage = VF_KREA2_STAGE_DENOISE_STEP;
+        }
+        run->receipt.denoise_seconds += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_warm_start).count();
+
+        if (out_step) {
+            *out_step = VfKrea2RunStep{
+                .stage = VF_KREA2_STAGE_WARM_RESIDENT_DIT,
+                .step_index = static_cast<uint32_t>(run->next_warm_dit_layer),
+                .total_steps = static_cast<uint32_t>(run->resident_dit_layers),
+                .done = false,
+            };
+        }
+        if (out_receipt) {
+            *out_receipt = run->receipt;
+        }
+        return 0;
+    } catch (const std::exception& ex) {
+        if (run) {
+            run->failed = true;
+            run->release_gpu_state();
+        }
+        write_error(error, error_cap, ex.what());
+        return -1;
+    } catch (...) {
+        if (run) {
+            run->failed = true;
+            run->release_gpu_state();
+        }
+        write_error(error, error_cap, "Unknown Krea 2 C++ exception");
+        return -1;
+    }
+}
+
+extern "C" int vf_krea2_run_resident_layers_materialized(const VfKrea2Run* run,
+                                                         int32_t* out_materialized,
+                                                         int32_t* out_resident) noexcept {
+    if (!run || !out_materialized || !out_resident) {
+        return -1;
+    }
+    *out_resident = static_cast<int32_t>(run->resident_dit_layers);
+    if (!run->dit_weights.has_value()) {
+        *out_materialized = 0;
+        return 0;
+    }
+    *out_materialized = static_cast<int32_t>(
+        vf::krea2::count_materialized_resident_layers(*run->dit_weights, run->resident_dit_layers));
+    return 0;
 }
 
 extern "C" int vf_krea2_run_take_rgb8(VfKrea2Run* run,

@@ -44,6 +44,7 @@ enum Route {
 struct ImageWork {
     start: Option<Box<dyn FnOnce() -> Result<Box<dyn ImageRun>> + Send>>,
     run: Option<Box<dyn ImageRun>>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     token: CancellationToken,
     active: Arc<ActiveImageJob>,
     started: Option<oneshot::Sender<Instant>>,
@@ -57,6 +58,15 @@ impl Work for ImageWork {
     }
     fn runnable(&self) -> bool {
         true
+    }
+    fn waiting_io(&self) -> bool {
+        !self.token.is_cancelled() && self.run.as_ref().is_some_and(|run| run.waiting_io())
+    }
+    fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(run) = self.run.as_mut() {
+            run.set_wake(wake.clone());
+        }
+        self.wake = Some(wake);
     }
 
     fn cancelled(&self) -> bool {
@@ -79,7 +89,11 @@ impl Work for ImageWork {
             let result = (|| {
                 if let Some(start) = self.start.take() {
                     self.active.set_stage(ImageStage::LoadingModel);
-                    self.run = Some(start()?);
+                    let mut run = start()?;
+                    if let Some(wake) = self.wake.clone() {
+                        run.set_wake(wake);
+                    }
+                    self.run = Some(run);
                 }
                 let run = self.run.as_mut().unwrap();
                 let result = run.advance();
@@ -123,6 +137,7 @@ struct DeviceImageWork {
     load_if_single: Option<Box<dyn FnOnce() -> Result<Box<dyn ImageDevice>> + Send>>,
     start: Option<Box<dyn FnOnce(&mut dyn ImageDevice) -> Result<Box<dyn ImageRun>> + Send>>,
     run: Option<Box<dyn ImageRun>>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     token: CancellationToken,
     active: Arc<ActiveImageJob>,
     started: Option<oneshot::Sender<Instant>>,
@@ -142,6 +157,17 @@ impl Work for DeviceImageWork {
         true
     }
 
+    fn waiting_io(&self) -> bool {
+        !self.token.is_cancelled() && self.run.as_ref().is_some_and(|run| run.waiting_io())
+    }
+
+    fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(run) = self.run.as_mut() {
+            run.set_wake(wake.clone());
+        }
+        self.wake = Some(wake);
+    }
+
     fn cancelled(&self) -> bool {
         self.token.is_cancelled()
     }
@@ -151,6 +177,9 @@ impl Work for DeviceImageWork {
     }
 
     fn abort_with(&mut self, fault: Fault) {
+        if let Some(run) = self.run.as_mut() {
+            run.abort();
+        }
         self.run.take();
         if let Some(sender) = self.output.take() {
             self.pending = Some((sender, Err(fault)));
@@ -206,7 +235,11 @@ impl Work for DeviceImageWork {
                     if self.active.stage() != ImageStage::Upscaling {
                         self.active.set_stage(ImageStage::EncodingPrompt);
                     }
-                    self.run = Some(start(dev.as_mut())?);
+                    let mut run = start(dev.as_mut())?;
+                    if let Some(wake) = self.wake.clone() {
+                        run.set_wake(wake);
+                    }
+                    self.run = Some(run);
                 }
                 let run = self.run.as_mut().unwrap();
                 let result = run.advance_stage();
@@ -328,6 +361,7 @@ async fn run_device_stage(
             load_if_single,
             start: Some(start),
             run: None,
+            wake: None,
             token,
             active,
             started,
@@ -669,6 +703,7 @@ async fn submit(
                     Box::new(ImageWork {
                         start: Some(prepared.start),
                         run: None,
+                        wake: None,
                         token,
                         active,
                         started: Some(start_tx),

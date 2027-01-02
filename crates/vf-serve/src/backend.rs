@@ -619,6 +619,10 @@ pub trait ImageRun {
     fn stage(&self) -> ImageStage {
         ImageStage::Denoising
     }
+    fn waiting_io(&self) -> bool {
+        false
+    }
+    fn set_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
 
     fn advance(&mut self) -> Result<Option<Asset>>;
     fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {

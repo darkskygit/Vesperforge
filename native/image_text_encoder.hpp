@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -96,6 +97,30 @@ struct Qwen3EncodeRequest {
 struct Qwen3EncodeStats {
     int quantized_layers = 0;  // count of layers containing >=1 int8_convrot projection
     bool streamed = false;
+};
+
+// Cooperative stepped Qwen3 batch tap encoder that reuses shard selection,
+// row-only F_NOCACHE DiskEmbed lookup, and per-layer streaming across ticks.
+class Qwen3BatchEncoder {
+public:
+    Qwen3BatchEncoder(const std::filesystem::path& path,
+                      std::span<const Qwen3EncodeRequest> requests,
+                      std::span<const int> tap_indices,
+                      const Qwen3TextConfig& cfg = {},
+                      size_t resident_bytes = 0);
+    ~Qwen3BatchEncoder();
+    Qwen3BatchEncoder(Qwen3BatchEncoder&&) noexcept;
+    Qwen3BatchEncoder& operator=(Qwen3BatchEncoder&&) noexcept;
+
+    bool step(int max_layers);
+    int next_layer() const noexcept;
+    int num_layers() const noexcept;
+    Qwen3EncodeStats stats() const noexcept;
+    std::vector<std::vector<Array>> take_results();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 // Path-based entry points using uncached PinnedFdReader lazy loads and adaptive

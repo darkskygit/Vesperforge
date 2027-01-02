@@ -21,6 +21,10 @@ const DEFAULT_MODEL_KEY: &str = "__default__";
 pub(crate) trait Work {
     fn class(&self) -> WorkClass;
     fn runnable(&self) -> bool;
+    fn waiting_io(&self) -> bool {
+        false
+    }
+    fn set_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
     fn cancelled(&self) -> bool;
     /// Returns true when the lease can be released.
     fn advance(&mut self) -> bool;
@@ -216,6 +220,7 @@ struct Entry {
     lease: Lease,
     work: Box<dyn Work>,
     admitted: Instant,
+    ready_at: Instant,
 }
 
 #[derive(Default)]
@@ -1138,7 +1143,7 @@ impl Coordinator {
                                     }));
                                     batches.insert(DEFAULT_MODEL_KEY.to_owned(), batch);
                                 }
-                                run_single(rx, &health, max_wait, batches);
+                                run_single(rx, wake_tx, &health, max_wait, batches);
                             }
                         }
                         Err(fault) => {
@@ -1813,6 +1818,7 @@ fn pick_round_robin_batch(
 
 fn run_single(
     rx: Inbox,
+    wake_tx: Weak<Outbox>,
     shared: &Arc<Shared>,
     max_wait: Duration,
     mut batches: BTreeMap<String, TextBatch>,
@@ -1826,11 +1832,22 @@ fn run_single(
     let mut last_vision_poll = Instant::now();
     let accept = |submission, entries: &mut Vec<Entry>, batches: &mut BTreeMap<String, TextBatch>| {
         match submission {
-            Submission::Work(factory, lease) => entries.push(Entry {
-                lease,
-                work: factory(),
-                admitted: Instant::now(),
-            }),
+            Submission::Work(factory, lease) => {
+                let mut work = factory();
+                let wake_outbox = wake_tx.clone();
+                work.set_wake(Arc::new(move || {
+                    if let Some(tx) = wake_outbox.upgrade() {
+                        let _ = tx.send(Submission::Wake);
+                    }
+                }));
+                let now = Instant::now();
+                entries.push(Entry {
+                    lease,
+                    work,
+                    admitted: now,
+                    ready_at: now,
+                });
+            }
             Submission::Text {
                 model_id,
                 lane,
@@ -2002,7 +2019,10 @@ fn run_single(
         let next_work = entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.work.runnable())
+            .filter(|(_, entry)| {
+                entry.work.runnable()
+                    && (entry.work.cancelled() || !entry.work.waiting_io() || now >= entry.ready_at)
+            })
             .map(|(i, entry)| (rank(entry.work.cancelled(), entry.work.class(), entry.admitted), i))
             .min_by_key(|(rank, _)| *rank);
 
@@ -2042,7 +2062,7 @@ fn run_single(
             text_since = Instant::now();
         } else if let Some((_, i)) = next_work {
             let mut entry = entries.remove(i);
-            shared.ticks[entry.work.class() as usize].fetch_add(1, Ordering::Relaxed);
+            let work_class = entry.work.class();
             for batch in batches.values_mut() {
                 batch.release_retired("work");
             }
@@ -2081,8 +2101,18 @@ fn run_single(
                     }
                 }
             }
+            let still_waiting_io = !done && entry.work.waiting_io();
+            if !still_waiting_io {
+                shared.ticks[work_class as usize].fetch_add(1, Ordering::Relaxed);
+            }
             if !done {
-                entry.admitted = Instant::now();
+                let now = Instant::now();
+                entry.admitted = now;
+                entry.ready_at = if still_waiting_io {
+                    now + LOAD_IO_POLL_INTERVAL
+                } else {
+                    now
+                };
                 entries.push(entry);
             }
         } else if closed {
@@ -2783,11 +2813,22 @@ fn run_multi(
         engine.set_external_usage(el, ew, ep);
         let now_ms = (clock)();
         match submission {
-            Submission::Work(factory, lease) => entries.push(Entry {
-                lease,
-                work: factory(),
-                admitted: Instant::now(),
-            }),
+            Submission::Work(factory, lease) => {
+                let mut work = factory();
+                let wake_outbox = resume_tx.clone();
+                work.set_wake(Arc::new(move || {
+                    if let Some(tx) = wake_outbox.upgrade() {
+                        let _ = tx.send(Submission::Wake);
+                    }
+                }));
+                let now = Instant::now();
+                entries.push(Entry {
+                    lease,
+                    work,
+                    admitted: now,
+                    ready_at: now,
+                });
+            }
             Submission::Text { model_id, lane, mut lease } => {
                 let finish_grant = |id, engine: &mut AdmissionEngine, state: &mut DeviceState| {
                     let actions = engine.release_grant(id, now_ms, unix_ms_now(), (shared.available)());
@@ -3370,7 +3411,10 @@ fn run_multi(
         let next_work = entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.work.runnable())
+            .filter(|(_, entry)| {
+                entry.work.runnable()
+                    && (entry.work.cancelled() || !entry.work.waiting_io() || now >= entry.ready_at)
+            })
             .map(|(i, entry)| (rank(entry.work.cancelled(), entry.work.class(), entry.admitted), i))
             .min_by_key(|(rank, _)| *rank);
         let next_load = state
@@ -3624,7 +3668,7 @@ fn run_multi(
             }
             Pick::Work(i) => {
                 let mut entry = entries.remove(i);
-                shared.ticks[entry.work.class() as usize].fetch_add(1, Ordering::Relaxed);
+                let work_class = entry.work.class();
                 MULTI_DEVICE_BATCHES.with(|cell| {
                     for batch in cell.borrow_mut().values_mut() {
                         batch.release_retired("work");
@@ -3655,8 +3699,18 @@ fn run_multi(
                     engine.sync_l1_cache_bytes(model_id, dev.l1_resident_bytes());
                     refresh_shared(&engine);
                 }
+                let still_waiting_io = !done && entry.work.waiting_io();
+                if !still_waiting_io {
+                    shared.ticks[work_class as usize].fetch_add(1, Ordering::Relaxed);
+                }
                 if !done {
-                    entry.admitted = Instant::now();
+                    let now = Instant::now();
+                    entry.admitted = now;
+                    entry.ready_at = if still_waiting_io {
+                        now + LOAD_IO_POLL_INTERVAL
+                    } else {
+                        now
+                    };
                     entries.push(entry);
                 } else {
                     if let Some((grant_id, _)) = entry.lease.multi_grant.take() {
@@ -3820,6 +3874,12 @@ fn run_multi(
                 let now = Instant::now();
                 let timeout = state.loads.values()
                     .map(|flight| flight.ready_at.saturating_duration_since(now))
+                    .chain(
+                        entries
+                            .iter()
+                            .filter(|entry| entry.work.waiting_io())
+                            .map(|entry| entry.ready_at.saturating_duration_since(now)),
+                    )
                     .fold(timeout, Duration::min);
                 match rx.recv_timeout(timeout) {
                     Ok(submission) => handle_submission(
