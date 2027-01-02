@@ -4080,6 +4080,140 @@ void test_anima_dit_streaming_0ulp_and_guards() {
     }
 }
 
+void test_anima_streamed_shared_block_cfg_0_ulp_and_halving() {
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+        ("vf_anima_shared_block_" + std::to_string(getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    auto max_abs_diff_f32 = [](const Array& a, const Array& b) -> float {
+        const auto diff = mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32));
+        const auto m = mx::max(diff);
+        mx::eval(m);
+        return m.item<float>();
+    };
+
+    DitConfig cfg{};
+    cfg.num_layers = 4;
+    cfg.hidden_size = 256;
+    cfg.num_heads = 4;
+    cfg.head_dim = 64;
+    cfg.text_dim = 256;
+    cfg.ffn_size = 512;
+    cfg.adaln_rank = 256;
+    cfg.context_pad_len = 32;
+
+    const Array latent = synth_f32({1, 16, 4, 4}, 9100, 0.3f);
+    const Array pos_ctx = synth_f32({7, 256}, 9101, 0.25f);
+    const Array neg_ctx = synth_f32({3, 256}, 9102, 0.25f);
+    const auto rope = build_3d_ntk_rope(2, 2, cfg);
+    mx::eval(latent, pos_ctx, neg_ctx, rope.cos, rope.sin);
+
+    // Build a deferred dense LoRA file covering resident and streamed blocks.
+    const auto lora_path = tmp_dir / "lora_shared.safetensors";
+    {
+        uint32_t s = 9110;
+        std::unordered_map<std::string, Array> m;
+        auto add = [&](const std::string& target, int out_n, int in_k) {
+            m.emplace(target + ".lora_A.weight", synth_bf16({4, in_k}, s++, 0.08f));
+            m.emplace(target + ".lora_B.weight", synth_bf16({out_n, 4}, s++, 0.08f));
+            m.emplace(target + ".alpha", Array(2.0f, mx::float32));
+        };
+        add("diffusion_model.blocks.0.self_attn.q_proj", 256, 256);
+        add("diffusion_model.blocks.2.mlp.layer1", 512, 256);
+        add("diffusion_model.blocks.3.cross_attn.output_proj", 256, 256);
+        mx::save_safetensors(lora_path.string(), m);
+    }
+
+    struct Variant {
+        const char* name;
+        bool quantize_blocks;
+        bool with_deferred_lora;
+        uint32_t seed;
+    };
+    const Variant variants[] = {
+        {"bf16", false, false, 9200},
+        {"i8_convrot", true, false, 9300},
+        {"bf16_deferred_lora", false, true, 9400},
+    };
+
+    for (const auto& v : variants) {
+        auto raw = build_raw_dit_single(cfg, "net.", true, false, v.seed);
+        if (v.quantize_blocks) {
+            for (int i = 0; i < cfg.num_layers; ++i) {
+                const std::string p = "net.blocks." + std::to_string(i) + ".";
+                for (const char* leaf : {
+                         "self_attn.q_proj.weight",
+                         "self_attn.k_proj.weight",
+                         "self_attn.v_proj.weight",
+                         "self_attn.output_proj.weight",
+                         "cross_attn.q_proj.weight",
+                         "cross_attn.output_proj.weight",
+                         "mlp.layer1.weight",
+                         "mlp.layer2.weight",
+                     }) {
+                    quantize_convrot_entry(raw, p + leaf, false);
+                }
+            }
+        }
+        const auto st_path = tmp_dir / (std::string("dit_") + v.name + ".safetensors");
+        mx::save_safetensors(st_path.string(), raw);
+
+        for (const int resident : {0, cfg.num_layers / 2}) {
+            DitConfig c{};
+            c.context_pad_len = cfg.context_pad_len;
+            Weights w = load_dit_weights(st_path, c);
+            AnimaLoraBypasses bp;
+            AnimaDeferredDenseLoraMap deferred;
+            if (v.with_deferred_lora) {
+                apply_lora_file(w, lora_path, 0.7f, LoraDomain::Dit, &bp, &deferred);
+            }
+            auto [p_kv, n_kv] = precompute_cross_kv_and_release(w, bp, pos_ctx, &neg_ctx, c, true);
+            const std::vector<float> sigmas = {0.65f};
+            const auto mods = precompute_step_modulations(w, sigmas, c, bp);
+            const auto stream = split_anima_streamed_layers(
+                w, c, resident, v.with_deferred_lora ? &deferred : nullptr);
+
+            const uint64_t expected_streamed = static_cast<uint64_t>(c.num_layers - resident);
+            Array pc_off(0.0f), pu_off(0.0f);
+            uint64_t mat_off = 0;
+            {
+                ScopedEnvVar off("VESPERFORGE_ANIMA_STREAM_SHARED_BLOCK", "0");
+                const uint64_t before = anima_stream_block_materialization_count();
+                std::tie(pc_off, pu_off) = dit_forward_pair_modulated(
+                    w, latent, p_kv, *n_kv, rope, mods[0], c, &bp, &stream);
+                mx::eval(pc_off, pu_off);
+                mat_off = anima_stream_block_materialization_count() - before;
+            }
+
+            Array pc_on(0.0f), pu_on(0.0f);
+            uint64_t mat_on = 0;
+            {
+                ScopedEnvVar on("VESPERFORGE_ANIMA_STREAM_SHARED_BLOCK", "1");
+                const uint64_t before = anima_stream_block_materialization_count();
+                std::tie(pc_on, pu_on) = dit_forward_pair_modulated(
+                    w, latent, p_kv, *n_kv, rope, mods[0], c, &bp, &stream);
+                mx::eval(pc_on, pu_on);
+                mat_on = anima_stream_block_materialization_count() - before;
+            }
+
+            const bool exact =
+                max_abs_diff_f32(pc_on, pc_off) == 0.0f &&
+                max_abs_diff_f32(pu_on, pu_off) == 0.0f &&
+                bit_equal_raw(pc_on, pc_off) &&
+                bit_equal_raw(pu_on, pu_off);
+            const bool halved =
+                mat_off == 2ULL * expected_streamed &&
+                mat_on == expected_streamed;
+            const std::string label = std::string("anima_stream_shared_block_") + v.name +
+                "_r" + std::to_string(resident) + "_0_ulp_and_halved";
+            check(exact && halved, label.c_str());
+        }
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
 } // namespace
 
 int main() {
@@ -4104,6 +4238,7 @@ int main() {
     test_anima_fused_exact_gelu_0ulp_and_guards();
     test_anima_fused_quant_h256_0ulp_and_guards();
     test_anima_dit_streaming_0ulp_and_guards();
+    test_anima_streamed_shared_block_cfg_0_ulp_and_halving();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

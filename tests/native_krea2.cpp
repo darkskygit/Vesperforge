@@ -70,6 +70,7 @@ Array step_mod_6d_fused(const Array& temb_mod_6d, const Array& mod_lin_f32);
 uint64_t krea2_step_mod_6d_dispatch_count() noexcept;
 uint64_t krea2_resident_mod_norm_cache_hit_count() noexcept;
 void clear_krea2_resident_mod_norm_cache() noexcept;
+uint64_t krea2_stream_block_materialization_count() noexcept;
 Array zero_center_rms_norm(const Array& x, const Array& weight, float eps);
 vf::image_proj::RotatedQuantActivation krea2_swiglu_rotate_quantize_h256(
     const Array& gate, const Array& up, mx::Dtype out_dtype);
@@ -5669,6 +5670,110 @@ void test_krea2_bf16_lora_deferred_negative_guards() {
     std::filesystem::remove_all(dir);
 }
 
+void test_krea2_streamed_shared_block_cfg_0_ulp_and_halving() {
+    DitConfig cfg = make_synth_dit_cfg();
+    cfg.num_layers = 4;
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_shared_block_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    struct Variant {
+        const char* name;
+        bool quantize_blocks;
+        bool with_deferred_lora;
+        uint32_t seed;
+    };
+    const Variant variants[] = {
+        {"bf16", false, false, 7100},
+        {"i8_convrot", true, false, 7200},
+        {"bf16_deferred_lora", false, true, 7300},
+    };
+
+    uint32_t seed = 7400;
+    const Array cond_txt = synth_typed({7, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array uncond_txt = synth_typed({3, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+    const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+
+    std::unordered_map<std::string, Array> lora;
+    for (const char* target : {"blocks.0.attn.wq", "blocks.2.mlp.up", "blocks.3.mlp.down"}) {
+        const std::string t(target);
+        const bool down = t.ends_with("mlp.down");
+        const int in = down ? cfg.ffn_size : cfg.hidden_size;
+        const int out = t.ends_with("attn.wq") ? cfg.num_heads * cfg.head_dim : cfg.hidden_size;
+        lora.emplace("diffusion_model." + t + ".lora_down.weight", synth_typed({4, in}, seed, mx::bfloat16));
+        lora.emplace("diffusion_model." + t + ".lora_up.weight", synth_typed({out, 4}, seed, mx::bfloat16));
+    }
+
+    for (const auto& v : variants) {
+        const auto raw = build_krea2_single_file(
+            cfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, v.quantize_blocks, v.seed);
+        const auto dit_path = dir / (std::string("dit_") + v.name + ".safetensors");
+        mx::save_safetensors(dit_path.string(), raw);
+
+        for (const int resident : {0, cfg.num_layers / 2}) {
+            DitConfig c = cfg;
+            Weights w = load_krea2_dit_weights(dit_path, c);
+            LoraBypassMap bypass;
+            DeferredDenseLoraMap deferred;
+            if (v.with_deferred_lora) {
+                apply_lora_tensors(w, lora, 0.65f, &bypass, &deferred);
+            }
+            const auto tm = compute_timestep_mod(w, 0.7f, c, &bypass);
+            mx::eval(tm.temb, tm.temb_mod);
+            unload_timestep_mlp(w, &bypass);
+            auto stream = split_streamed_layers(
+                w, c, resident, v.with_deferred_lora ? &deferred : nullptr);
+
+            const uint64_t expected_streamed = static_cast<uint64_t>(c.num_layers - resident);
+            Array pc_off(0.0f), pu_off(0.0f);
+            uint64_t mat_off = 0;
+            {
+                ScopedEnvVar off("VESPERFORGE_KREA2_STREAM_SHARED_BLOCK", "0");
+                const uint64_t before = krea2_stream_block_materialization_count();
+                std::tie(pc_off, pu_off) = dit_forward_pair(
+                    w, lat, cond_txt, uncond_txt, rope, tm, c, &bypass, &stream);
+                mx::eval(pc_off, pu_off);
+                mat_off = krea2_stream_block_materialization_count() - before;
+            }
+
+            Array pc_on(0.0f), pu_on(0.0f);
+            uint64_t mat_on = 0;
+            {
+                ScopedEnvVar on("VESPERFORGE_KREA2_STREAM_SHARED_BLOCK", "1");
+                const uint64_t before = krea2_stream_block_materialization_count();
+                std::tie(pc_on, pu_on) = dit_forward_pair(
+                    w, lat, cond_txt, uncond_txt, rope, tm, c, &bypass, &stream);
+                mx::eval(pc_on, pu_on);
+                mat_on = krea2_stream_block_materialization_count() - before;
+            }
+
+            bool sources_unevaluated = true;
+            for (const auto& layer : stream.sources) {
+                for (const auto& [key, source] : layer) {
+                    (void)key;
+                    sources_unevaluated = sources_unevaluated && !source.is_available();
+                }
+            }
+
+            const bool exact =
+                max_abs_diff_f32(pc_on, pc_off) == 0.0f &&
+                max_abs_diff_f32(pu_on, pu_off) == 0.0f &&
+                bit_equal_f32(pc_on, pc_off) &&
+                bit_equal_f32(pu_on, pu_off);
+            const bool halved =
+                mat_off == 2ULL * expected_streamed &&
+                mat_on == expected_streamed;
+            const std::string label = std::string("krea2_stream_shared_block_") + v.name +
+                "_r" + std::to_string(resident) + "_0_ulp_and_halved";
+            check(exact && halved && sources_unevaluated, label.c_str());
+        }
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -5702,6 +5807,7 @@ int main() {
     test_krea2_bf16_lora_deferred_streaming_0_ulp();
     test_krea2_bf16_lora_deferred_stepped_run_e2e_0_ulp();
     test_krea2_bf16_lora_deferred_negative_guards();
+    test_krea2_streamed_shared_block_cfg_0_ulp_and_halving();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

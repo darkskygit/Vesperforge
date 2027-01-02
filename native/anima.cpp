@@ -76,6 +76,7 @@ uint64_t exact_gelu_rotate_quantize_h256_hit_count() noexcept;
 uint64_t layernorm_adaln_rotate_quantize_h256_hit_count() noexcept;
 uint64_t gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() noexcept;
 uint64_t cross_attn_cast_rotate_quantize_h256_hit_count() noexcept;
+uint64_t anima_stream_block_materialization_count() noexcept;
 
 namespace {
 
@@ -100,6 +101,13 @@ bool anima_fused_quant_enabled() noexcept {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// VESPERFORGE_ANIMA_STREAM_SHARED_BLOCK=0 disables sharing each streamed DiT
+// block across cond and uncond CFG passes for A/B runs.
+bool anima_stream_shared_block_enabled() noexcept {
+    const char* v = std::getenv("VESPERFORGE_ANIMA_STREAM_SHARED_BLOCK");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 std::atomic<uint64_t> g_anima_ln_adaln_hits{0};
 std::atomic<uint64_t> g_anima_res_ln_adaln_hits{0};
 std::atomic<uint64_t> g_anima_exact_gelu_hits{0};
@@ -107,6 +115,7 @@ std::atomic<uint64_t> g_anima_exact_gelu_rot_quant_hits{0};
 std::atomic<uint64_t> g_anima_ln_adaln_rot_quant_hits{0};
 std::atomic<uint64_t> g_anima_res_ln_adaln_rot_quant_hits{0};
 std::atomic<uint64_t> g_anima_cross_cast_rot_quant_hits{0};
+std::atomic<uint64_t> g_anima_stream_block_materializations{0};
 
 bool anima_norm_width_supported(int d) noexcept {
     return d >= 256 && d <= 4096 && (d % 256 == 0);
@@ -1102,6 +1111,7 @@ mx::Dtype resolve_trunk_dtype(const Weights& w, const DitConfig& cfg,
 Weights materialize_anima_streamed_block(const Weights& base_w,
                                          const AnimaDitLayerStream& stream,
                                          int layer) {
+    g_anima_stream_block_materializations.fetch_add(1, std::memory_order_relaxed);
     const std::string prefix = "blocks." + std::to_string(layer) + ".";
     Weights lw;
     for (const auto& [key, value] : base_w.tensors) {
@@ -1293,6 +1303,236 @@ Array add_gated(const Array& x, const Array& gate, const Array& update) {
     return compiled({x, gate, update})[0];
 }
 
+struct AnimaBlockState {
+    Array x{0.0f};
+    Array h1{0.0f};
+    std::optional<vf::image_proj::RotatedQuantActivation> h1_qx;
+};
+
+bool anima_can_skip_h1(int layer_idx,
+                       const Weights& layer_w,
+                       const AnimaLoraBypasses* bypasses) {
+    if (!anima_fused_quant_enabled()) {
+        return false;
+    }
+    const std::string p = "blocks." + std::to_string(layer_idx) + ".self_attn.";
+    return vf::image_proj::is_int8_convrot_layer(layer_w, p + "q_proj") &&
+           vf::image_proj::is_int8_convrot_layer(layer_w, p + "k_proj") &&
+           vf::image_proj::is_int8_convrot_layer(layer_w, p + "v_proj") &&
+           bypasses_for(bypasses, p + "q_proj").empty() &&
+           bypasses_for(bypasses, p + "k_proj").empty() &&
+           bypasses_for(bypasses, p + "v_proj").empty();
+}
+
+std::vector<Array> dit_forward_block_modulated(const Weights& bw,
+                                               int i,
+                                               AnimaBlockState& state,
+                                               const CrossKvCache& cross_kv,
+                                               const std::optional<Array>& sinks,
+                                               const Rope3DTable& rope,
+                                               const StepModulation& modulation,
+                                               const DitConfig& cfg,
+                                               mx::Dtype trunk_dtype,
+                                               int l_img,
+                                               float scale,
+                                               const AnimaLoraBypasses* bypasses,
+                                               bool next_can_skip_h1,
+                                               Array* h_final_out = nullptr) {
+    const int h = cfg.num_heads;
+    const int dh = cfg.head_dim;
+    const std::string blk = "blocks." + std::to_string(i);
+    const auto& mod = modulation.blocks[static_cast<size_t>(i)];
+
+    // 1. Self-Attention
+    Array sa_out(0.0f);
+    {
+        const std::string q_key = blk + ".self_attn.q_proj";
+        const std::string k_key = blk + ".self_attn.k_proj";
+        const std::string v_key = blk + ".self_attn.v_proj";
+        Array q(0.0f);
+        Array k(0.0f);
+        Array v(0.0f);
+        if (state.h1_qx.has_value()) {
+            q = mx::reshape(vf::image_proj::linear_w8a8(*state.h1_qx, bw, q_key, trunk_dtype, {}),
+                            {l_img, h, dh});
+            k = mx::reshape(vf::image_proj::linear_w8a8(*state.h1_qx, bw, k_key, trunk_dtype, {}),
+                            {l_img, h, dh});
+            v = mx::reshape(vf::image_proj::linear_w8a8(*state.h1_qx, bw, v_key, trunk_dtype, {}),
+                            {l_img, h, dh});
+            state.h1_qx.reset();
+        } else {
+            std::optional<vf::image_proj::RotatedQuantActivation> local_h1_qx;
+            if (vf::image_proj::is_int8_convrot_layer(bw, q_key) ||
+                vf::image_proj::is_int8_convrot_layer(bw, k_key) ||
+                vf::image_proj::is_int8_convrot_layer(bw, v_key)) {
+                local_h1_qx = vf::image_proj::rotate_quantize_h256(state.h1);
+            }
+            const auto* h1_qx_ptr = local_h1_qx ? &*local_h1_qx : nullptr;
+            q = mx::reshape(
+                vf::image_proj::linear_auto_shared(state.h1, h1_qx_ptr, bw, q_key, bypasses_for(bypasses, q_key)),
+                {l_img, h, dh});
+            k = mx::reshape(
+                vf::image_proj::linear_auto_shared(state.h1, h1_qx_ptr, bw, k_key, bypasses_for(bypasses, k_key)),
+                {l_img, h, dh});
+            v = mx::reshape(
+                vf::image_proj::linear_auto_shared(state.h1, h1_qx_ptr, bw, v_key, bypasses_for(bypasses, v_key)),
+                {l_img, h, dh});
+        }
+
+        const auto& q_norm_w = bw.get(blk + ".self_attn.q_norm.weight");
+        const auto& k_norm_w = bw.get(blk + ".self_attn.k_norm.weight");
+        const auto pack = [](const Array& a) {
+            return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+        };
+        Array q_packed(0.0f);
+        Array k_packed(0.0f);
+        if (anima_fused_rope_enabled() &&
+            mx::default_device() == mx::Device::gpu &&
+            qk_norm_3d_ntk_rope_supported(q, k, q_norm_w, k_norm_w, rope)) {
+            auto [qf, kf] = qk_norm_3d_ntk_rope_fused(
+                q, k, q_norm_w, k_norm_w, rope, cfg.norm_eps, true);
+            q_packed = std::move(qf);
+            k_packed = std::move(kf);
+        } else {
+            q = mx::fast::rms_norm(q, q_norm_w, cfg.norm_eps);
+            k = mx::fast::rms_norm(k, k_norm_w, cfg.norm_eps);
+            q = apply_3d_ntk_rope_fp32(q, rope);
+            k = apply_3d_ntk_rope_fp32(k, rope);
+            q_packed = pack(q);
+            k_packed = pack(k);
+        }
+
+        const auto attn = mx::fast::scaled_dot_product_attention(
+            q_packed, k_packed, pack(v), scale, -1, "", std::nullopt, std::nullopt);
+        const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+        const std::string o_key = blk + ".self_attn.output_proj";
+        sa_out = vf::image_proj::linear_auto(attn_flat, bw, o_key, bypasses_for(bypasses, o_key));
+    }
+
+    // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
+    Array ca_out(0.0f);
+    {
+        const std::string cq_key = blk + ".cross_attn.q_proj";
+        const bool skip_h2 =
+            anima_fused_quant_enabled() &&
+            vf::image_proj::is_int8_convrot_layer(bw, cq_key) &&
+            bypasses_for(bypasses, cq_key).empty();
+        Array q(0.0f);
+        if (skip_h2) {
+            auto [x_after_sa, h2_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                state.x, mod.self_attn.gate, sa_out, mod.cross_attn.scale, mod.cross_attn.shift,
+                cfg.norm_eps, trunk_dtype);
+            state.x = std::move(x_after_sa);
+            sa_out = Array(0.0f);
+            q = mx::reshape(vf::image_proj::linear_w8a8(h2_qx, bw, cq_key, trunk_dtype, {}),
+                            {l_img, h, dh});
+        } else {
+            auto [x_after_sa, h2] = gated_residual_layernorm_adaln_fused(
+                state.x, mod.self_attn.gate, sa_out, mod.cross_attn.scale, mod.cross_attn.shift,
+                cfg.norm_eps, trunk_dtype);
+            state.x = std::move(x_after_sa);
+            sa_out = Array(0.0f);
+            q = mx::reshape(
+                vf::image_proj::linear_auto(h2, bw, cq_key, bypasses_for(bypasses, cq_key)),
+                {l_img, h, dh});
+        }
+        const auto& cq_norm_w = bw.get(blk + ".cross_attn.q_norm.weight");
+        const auto& kv = cross_kv.layers[static_cast<size_t>(i)];
+        Array q32(0.0f);
+        if (anima_fused_rope_enabled() &&
+            mx::default_device() == mx::Device::gpu &&
+            q_norm_pack_fp32_supported(q, cq_norm_w)) {
+            q32 = q_norm_pack_fp32_fused(q, cq_norm_w, cfg.norm_eps);
+        } else {
+            q = mx::fast::rms_norm(q, cq_norm_w, cfg.norm_eps);
+            const auto q_packed = mx::transpose(mx::expand_dims(q, 0), {0, 2, 1, 3});
+            q32 = q_packed.dtype() == mx::float32 ? q_packed : mx::astype(q_packed, mx::float32);
+        }
+        auto attn = mx::fast::scaled_dot_product_attention(
+            q32, kv.k, kv.v, scale, -1, "", std::nullopt, sinks);
+        const std::string co_key = blk + ".cross_attn.output_proj";
+        if (anima_fused_quant_enabled() &&
+            attn.dtype() != trunk_dtype &&
+            vf::image_proj::is_int8_convrot_layer(bw, co_key) &&
+            bypasses_for(bypasses, co_key).empty()) {
+            const auto attn_flat_f32 =
+                mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+            const auto co_qx = cross_attn_cast_rotate_quantize_h256(attn_flat_f32, trunk_dtype);
+            ca_out = vf::image_proj::linear_w8a8(co_qx, bw, co_key, trunk_dtype, {});
+        } else {
+            if (attn.dtype() != trunk_dtype) {
+                attn = mx::astype(attn, trunk_dtype);
+            }
+            const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+            ca_out = vf::image_proj::linear_auto(attn_flat, bw, co_key, bypasses_for(bypasses, co_key));
+        }
+    }
+
+    // 3. Exact erf GELU FFN (zero bias) fused into next block or final norm
+    {
+        const std::string m1_key = blk + ".mlp.layer1";
+        const std::string m2_key = blk + ".mlp.layer2";
+        const bool skip_h3 =
+            anima_fused_quant_enabled() &&
+            vf::image_proj::is_int8_convrot_layer(bw, m1_key) &&
+            bypasses_for(bypasses, m1_key).empty();
+        Array m1_out(0.0f);
+        if (skip_h3) {
+            auto [x_after_ca, h3_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                state.x, mod.cross_attn.gate, ca_out, mod.mlp.scale, mod.mlp.shift,
+                cfg.norm_eps, trunk_dtype);
+            state.x = std::move(x_after_ca);
+            ca_out = Array(0.0f);
+            m1_out = vf::image_proj::linear_w8a8(h3_qx, bw, m1_key, trunk_dtype, {});
+        } else {
+            auto [x_after_ca, h3] = gated_residual_layernorm_adaln_fused(
+                state.x, mod.cross_attn.gate, ca_out, mod.mlp.scale, mod.mlp.shift,
+                cfg.norm_eps, trunk_dtype);
+            state.x = std::move(x_after_ca);
+            ca_out = Array(0.0f);
+            m1_out = vf::image_proj::linear_auto(h3, bw, m1_key, bypasses_for(bypasses, m1_key));
+        }
+        Array ff(0.0f);
+        if (anima_fused_quant_enabled() &&
+            vf::image_proj::is_int8_convrot_layer(bw, m2_key) &&
+            bypasses_for(bypasses, m2_key).empty()) {
+            const auto ff_qx = exact_gelu_rotate_quantize_h256(m1_out);
+            m1_out = Array(0.0f);
+            ff = vf::image_proj::linear_w8a8(ff_qx, bw, m2_key, trunk_dtype, {});
+        } else {
+            const auto ff_mid = exact_gelu(m1_out);
+            m1_out = Array(0.0f);
+            ff = vf::image_proj::linear_auto(ff_mid, bw, m2_key, bypasses_for(bypasses, m2_key));
+        }
+        if (i + 1 < cfg.num_layers) {
+            const auto& next = modulation.blocks[static_cast<size_t>(i) + 1].self_attn;
+            if (next_can_skip_h1) {
+                auto [x_next, h1_next_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                    state.x, mod.mlp.gate, ff, next.scale, next.shift, cfg.norm_eps, trunk_dtype);
+                state.x = std::move(x_next);
+                state.h1 = Array(0.0f);
+                state.h1_qx = std::move(h1_next_qx);
+                return {state.x, state.h1_qx->x_q, state.h1_qx->x_scale};
+            }
+            auto [x_next, h1_next] = gated_residual_layernorm_adaln_fused(
+                state.x, mod.mlp.gate, ff, next.scale, next.shift, cfg.norm_eps, trunk_dtype);
+            state.x = std::move(x_next);
+            state.h1 = std::move(h1_next);
+            state.h1_qx.reset();
+            return {state.x, state.h1};
+        }
+        auto [x_final, h_out] = gated_residual_layernorm_adaln_fused(
+            state.x, mod.mlp.gate, ff, modulation.final_scale, modulation.final_shift,
+            cfg.norm_eps, trunk_dtype);
+        state.x = std::move(x_final);
+        if (h_final_out) {
+            *h_final_out = std::move(h_out);
+            return {*h_final_out};
+        }
+        return {std::move(h_out)};
+    }
+}
+
 Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                             const CrossKvCache& cross_kv, const Rope3DTable& rope,
                             const StepModulation& modulation, const DitConfig& cfg,
@@ -1333,28 +1573,15 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
             async_eval_weights(*streamed_block);
         }
 
-        auto can_skip_h1 = [&](int layer_idx, const Weights& layer_w) {
-            if (!anima_fused_quant_enabled()) {
-                return false;
-            }
-            const std::string p = "blocks." + std::to_string(layer_idx) + ".self_attn.";
-            return vf::image_proj::is_int8_convrot_layer(layer_w, p + "q_proj") &&
-                   vf::image_proj::is_int8_convrot_layer(layer_w, p + "k_proj") &&
-                   vf::image_proj::is_int8_convrot_layer(layer_w, p + "v_proj") &&
-                   bypasses_for(bypasses, p + "q_proj").empty() &&
-                   bypasses_for(bypasses, p + "k_proj").empty() &&
-                   bypasses_for(bypasses, p + "v_proj").empty();
-        };
-
         const Weights& block0_w = streamed_block ? *streamed_block : w;
         const auto& first = modulation.blocks.front().self_attn;
-        Array h1(0.0f);
-        std::optional<vf::image_proj::RotatedQuantActivation> h1_qx;
-        if (can_skip_h1(0, block0_w)) {
-            h1_qx = layernorm_adaln_rotate_quantize_h256(
-                x, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
+        AnimaBlockState state;
+        state.x = std::move(x);
+        if (anima_can_skip_h1(0, block0_w, bypasses)) {
+            state.h1_qx = layernorm_adaln_rotate_quantize_h256(
+                state.x, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
         } else {
-            h1 = layernorm_adaln_fused(x, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
+            state.h1 = layernorm_adaln_fused(state.x, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
         }
 
         std::vector<Array> prev_eval;
@@ -1380,205 +1607,20 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                 }
             }
             const Weights& bw = streamed_block ? *streamed_block : w;
-            const std::string blk = "blocks." + std::to_string(i);
-            const auto& mod = modulation.blocks[static_cast<size_t>(i)];
-
-            // 1. Self-Attention
-            Array sa_out(0.0f);
-            {
-                const std::string q_key = blk + ".self_attn.q_proj";
-                const std::string k_key = blk + ".self_attn.k_proj";
-                const std::string v_key = blk + ".self_attn.v_proj";
-                Array q(0.0f);
-                Array k(0.0f);
-                Array v(0.0f);
-                if (h1_qx.has_value()) {
-                    q = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, bw, q_key, trunk_dtype, {}),
-                                    {l_img, h, dh});
-                    k = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, bw, k_key, trunk_dtype, {}),
-                                    {l_img, h, dh});
-                    v = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, bw, v_key, trunk_dtype, {}),
-                                    {l_img, h, dh});
-                    h1_qx.reset();
-                } else {
-                    std::optional<vf::image_proj::RotatedQuantActivation> local_h1_qx;
-                    if (vf::image_proj::is_int8_convrot_layer(bw, q_key) ||
-                        vf::image_proj::is_int8_convrot_layer(bw, k_key) ||
-                        vf::image_proj::is_int8_convrot_layer(bw, v_key)) {
-                        local_h1_qx = vf::image_proj::rotate_quantize_h256(h1);
-                    }
-                    const auto* h1_qx_ptr = local_h1_qx ? &*local_h1_qx : nullptr;
-                    q = mx::reshape(
-                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, bw, q_key, bypasses_for(bypasses, q_key)),
-                        {l_img, h, dh});
-                    k = mx::reshape(
-                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, bw, k_key, bypasses_for(bypasses, k_key)),
-                        {l_img, h, dh});
-                    v = mx::reshape(
-                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, bw, v_key, bypasses_for(bypasses, v_key)),
-                        {l_img, h, dh});
+            const bool next_skip = (i + 1 < cfg.num_layers) &&
+                anima_can_skip_h1(i + 1, next_block ? *next_block : w, bypasses);
+            std::vector<Array> cur_eval = dit_forward_block_modulated(
+                bw, i, state, cross_kv, sinks, rope, modulation, cfg, trunk_dtype,
+                l_img, scale, bypasses, next_skip, &h_final);
+            if (i + 1 < cfg.num_layers) {
+                vf::async_eval(cur_eval);
+                if (!prev_eval.empty()) {
+                    mx::eval(prev_eval);
                 }
-
-                const auto& q_norm_w = bw.get(blk + ".self_attn.q_norm.weight");
-                const auto& k_norm_w = bw.get(blk + ".self_attn.k_norm.weight");
-                const auto pack = [](const Array& a) {
-                    return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
-                };
-                Array q_packed(0.0f);
-                Array k_packed(0.0f);
-                if (anima_fused_rope_enabled() &&
-                    mx::default_device() == mx::Device::gpu &&
-                    qk_norm_3d_ntk_rope_supported(q, k, q_norm_w, k_norm_w, rope)) {
-                    auto [qf, kf] = qk_norm_3d_ntk_rope_fused(
-                        q, k, q_norm_w, k_norm_w, rope, cfg.norm_eps, true);
-                    q_packed = std::move(qf);
-                    k_packed = std::move(kf);
-                } else {
-                    q = mx::fast::rms_norm(q, q_norm_w, cfg.norm_eps);
-                    k = mx::fast::rms_norm(k, k_norm_w, cfg.norm_eps);
-                    q = apply_3d_ntk_rope_fp32(q, rope);
-                    k = apply_3d_ntk_rope_fp32(k, rope);
-                    q_packed = pack(q);
-                    k_packed = pack(k);
-                }
-
-                const auto attn = mx::fast::scaled_dot_product_attention(
-                    q_packed, k_packed, pack(v), scale, -1, "", std::nullopt, std::nullopt);
-                const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
-                const std::string o_key = blk + ".self_attn.output_proj";
-                sa_out = vf::image_proj::linear_auto(attn_flat, bw, o_key, bypasses_for(bypasses, o_key));
-            }
-
-            // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
-            Array ca_out(0.0f);
-            {
-                const std::string cq_key = blk + ".cross_attn.q_proj";
-                const bool skip_h2 =
-                    anima_fused_quant_enabled() &&
-                    vf::image_proj::is_int8_convrot_layer(bw, cq_key) &&
-                    bypasses_for(bypasses, cq_key).empty();
-                Array q(0.0f);
-                if (skip_h2) {
-                    auto [x_after_sa, h2_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
-                        x, mod.self_attn.gate, sa_out, mod.cross_attn.scale, mod.cross_attn.shift,
-                        cfg.norm_eps, trunk_dtype);
-                    x = std::move(x_after_sa);
-                    sa_out = Array(0.0f);
-                    q = mx::reshape(vf::image_proj::linear_w8a8(h2_qx, bw, cq_key, trunk_dtype, {}),
-                                    {l_img, h, dh});
-                } else {
-                    auto [x_after_sa, h2] = gated_residual_layernorm_adaln_fused(
-                        x, mod.self_attn.gate, sa_out, mod.cross_attn.scale, mod.cross_attn.shift,
-                        cfg.norm_eps, trunk_dtype);
-                    x = std::move(x_after_sa);
-                    sa_out = Array(0.0f);
-                    q = mx::reshape(
-                        vf::image_proj::linear_auto(h2, bw, cq_key, bypasses_for(bypasses, cq_key)),
-                        {l_img, h, dh});
-                }
-                const auto& cq_norm_w = bw.get(blk + ".cross_attn.q_norm.weight");
-                const auto& kv = cross_kv.layers[static_cast<size_t>(i)];
-                Array q32(0.0f);
-                if (anima_fused_rope_enabled() &&
-                    mx::default_device() == mx::Device::gpu &&
-                    q_norm_pack_fp32_supported(q, cq_norm_w)) {
-                    q32 = q_norm_pack_fp32_fused(q, cq_norm_w, cfg.norm_eps);
-                } else {
-                    q = mx::fast::rms_norm(q, cq_norm_w, cfg.norm_eps);
-                    const auto q_packed = mx::transpose(mx::expand_dims(q, 0), {0, 2, 1, 3});
-                    q32 = q_packed.dtype() == mx::float32 ? q_packed : mx::astype(q_packed, mx::float32);
-                }
-                auto attn = mx::fast::scaled_dot_product_attention(
-                    q32, kv.k, kv.v, scale, -1, "", std::nullopt, sinks);
-                const std::string co_key = blk + ".cross_attn.output_proj";
-                if (anima_fused_quant_enabled() &&
-                    attn.dtype() != trunk_dtype &&
-                    vf::image_proj::is_int8_convrot_layer(bw, co_key) &&
-                    bypasses_for(bypasses, co_key).empty()) {
-                    const auto attn_flat_f32 =
-                        mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
-                    const auto co_qx = cross_attn_cast_rotate_quantize_h256(attn_flat_f32, trunk_dtype);
-                    ca_out = vf::image_proj::linear_w8a8(co_qx, bw, co_key, trunk_dtype, {});
-                } else {
-                    if (attn.dtype() != trunk_dtype) {
-                        attn = mx::astype(attn, trunk_dtype);
-                    }
-                    const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
-                    ca_out = vf::image_proj::linear_auto(attn_flat, bw, co_key, bypasses_for(bypasses, co_key));
-                }
-            }
-
-            // 3. Exact erf GELU FFN (zero bias) fused into next block or final norm
-            {
-                const std::string m1_key = blk + ".mlp.layer1";
-                const std::string m2_key = blk + ".mlp.layer2";
-                const bool skip_h3 =
-                    anima_fused_quant_enabled() &&
-                    vf::image_proj::is_int8_convrot_layer(bw, m1_key) &&
-                    bypasses_for(bypasses, m1_key).empty();
-                Array m1_out(0.0f);
-                if (skip_h3) {
-                    auto [x_after_ca, h3_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
-                        x, mod.cross_attn.gate, ca_out, mod.mlp.scale, mod.mlp.shift,
-                        cfg.norm_eps, trunk_dtype);
-                    x = std::move(x_after_ca);
-                    ca_out = Array(0.0f);
-                    m1_out = vf::image_proj::linear_w8a8(h3_qx, bw, m1_key, trunk_dtype, {});
-                } else {
-                    auto [x_after_ca, h3] = gated_residual_layernorm_adaln_fused(
-                        x, mod.cross_attn.gate, ca_out, mod.mlp.scale, mod.mlp.shift,
-                        cfg.norm_eps, trunk_dtype);
-                    x = std::move(x_after_ca);
-                    ca_out = Array(0.0f);
-                    m1_out = vf::image_proj::linear_auto(h3, bw, m1_key, bypasses_for(bypasses, m1_key));
-                }
-                Array ff(0.0f);
-                if (anima_fused_quant_enabled() &&
-                    vf::image_proj::is_int8_convrot_layer(bw, m2_key) &&
-                    bypasses_for(bypasses, m2_key).empty()) {
-                    const auto ff_qx = exact_gelu_rotate_quantize_h256(m1_out);
-                    m1_out = Array(0.0f);
-                    ff = vf::image_proj::linear_w8a8(ff_qx, bw, m2_key, trunk_dtype, {});
-                } else {
-                    const auto ff_mid = exact_gelu(m1_out);
-                    m1_out = Array(0.0f);
-                    ff = vf::image_proj::linear_auto(ff_mid, bw, m2_key, bypasses_for(bypasses, m2_key));
-                }
-                if (i + 1 < cfg.num_layers) {
-                    const auto& next = modulation.blocks[static_cast<size_t>(i) + 1].self_attn;
-                    const Weights& next_w = next_block ? *next_block : w;
-                    std::vector<Array> cur_eval;
-                    if (can_skip_h1(i + 1, next_w)) {
-                        auto [x_next, h1_next_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
-                            x, mod.mlp.gate, ff, next.scale, next.shift, cfg.norm_eps, trunk_dtype);
-                        x = std::move(x_next);
-                        h1 = Array(0.0f);
-                        h1_qx = std::move(h1_next_qx);
-                        cur_eval = {x, h1_qx->x_q, h1_qx->x_scale};
-                    } else {
-                        auto [x_next, h1_next] = gated_residual_layernorm_adaln_fused(
-                            x, mod.mlp.gate, ff, next.scale, next.shift, cfg.norm_eps, trunk_dtype);
-                        x = std::move(x_next);
-                        h1 = std::move(h1_next);
-                        h1_qx.reset();
-                        cur_eval = {x, h1};
-                    }
-                    vf::async_eval(cur_eval);
-                    if (!prev_eval.empty()) {
-                        mx::eval(prev_eval);
-                    }
-                    prev_eval = std::move(cur_eval);
-                } else {
-                    auto [x_final, h_out] = gated_residual_layernorm_adaln_fused(
-                        x, mod.mlp.gate, ff, modulation.final_scale, modulation.final_shift,
-                        cfg.norm_eps, trunk_dtype);
-                    x = std::move(x_final);
-                    h_final = std::move(h_out);
-                    if (has_streamed) {
-                        mx::eval(h_final);
-                        streamed_block.reset();
-                    }
-                }
+                prev_eval = std::move(cur_eval);
+            } else if (has_streamed) {
+                mx::eval(h_final);
+                streamed_block.reset();
             }
         }
         prev_eval.clear();
@@ -1597,6 +1639,133 @@ std::pair<Array, Array> dit_forward_pair_modulated(const Weights& w, const Array
                                                    const DitConfig& cfg,
                                                    const AnimaLoraBypasses* bypasses = nullptr,
                                                    const AnimaDitLayerStream* stream = nullptr) {
+    if (stream != nullptr && stream->resident_layers < cfg.num_layers && cfg.num_layers > 0 &&
+        anima_stream_shared_block_enabled()) {
+        validate_dit_layer_stream(stream, cfg);
+        const int lat_h = latent_nchw.shape(2);
+        const int lat_w = latent_nchw.shape(3);
+        const int h = cfg.num_heads;
+        const int dh = cfg.head_dim;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+
+        const auto trunk_dtype = resolve_trunk_dtype(w, cfg, stream);
+        const auto patches = patchify_latent_64(latent_nchw, cfg.patch_h, cfg.patch_w);
+        const auto patches_typed = patches.dtype() == trunk_dtype ? patches : mx::astype(patches, trunk_dtype);
+        const Array x0 = vf::image_proj::linear_auto(
+            patches_typed, w, "x_embedder.proj.1", bypasses_for(bypasses, "x_embedder.proj.1"));
+        const int l_img = x0.shape(0);
+
+        std::optional<Array> sinks_cond;
+        if (cond_kv.use_sink && cond_kv.pad_tokens > 0) {
+            sinks_cond = mx::full({h}, std::log(static_cast<float>(cond_kv.pad_tokens)), mx::float32);
+        }
+        std::optional<Array> sinks_uncond;
+        if (uncond_kv.use_sink && uncond_kv.pad_tokens > 0) {
+            sinks_uncond = mx::full({h}, std::log(static_cast<float>(uncond_kv.pad_tokens)), mx::float32);
+        }
+
+        const auto is_streamed = [&](int layer) {
+            return layer >= stream->resident_layers && layer < cfg.num_layers;
+        };
+        std::optional<Weights> streamed_block;
+        std::optional<Weights> next_block;
+        if (is_streamed(0)) {
+            streamed_block.emplace(materialize_anima_streamed_block(w, *stream, 0));
+            async_eval_weights(*streamed_block);
+        }
+
+        const Weights& block0_w = streamed_block ? *streamed_block : w;
+        const auto& first = modulation.blocks.front().self_attn;
+        AnimaBlockState cond_state;
+        AnimaBlockState uncond_state;
+        cond_state.x = x0;
+        uncond_state.x = x0;
+        if (anima_can_skip_h1(0, block0_w, bypasses)) {
+            const auto h1_qx0 = layernorm_adaln_rotate_quantize_h256(
+                x0, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
+            cond_state.h1_qx = h1_qx0;
+            uncond_state.h1_qx = h1_qx0;
+        } else {
+            const Array h1_0 = layernorm_adaln_fused(x0, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
+            cond_state.h1 = h1_0;
+            uncond_state.h1 = h1_0;
+        }
+
+        Array h_final_cond(0.0f);
+        Array h_final_uncond(0.0f);
+        std::vector<Array> prev_eval;
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            if (is_streamed(i)) {
+                if (next_block) {
+                    streamed_block = std::move(next_block);
+                    next_block.reset();
+                } else if (!streamed_block) {
+                    streamed_block.emplace(materialize_anima_streamed_block(w, *stream, i));
+                }
+            } else {
+                streamed_block.reset();
+            }
+            if (is_streamed(i + 1)) {
+                if (!prev_eval.empty()) {
+                    mx::eval(prev_eval);
+                    prev_eval.clear();
+                }
+                next_block.emplace(materialize_anima_streamed_block(w, *stream, i + 1));
+                async_eval_weights(*next_block);
+            }
+            const Weights& bw = streamed_block ? *streamed_block : w;
+            const bool next_skip = (i + 1 < cfg.num_layers) &&
+                anima_can_skip_h1(i + 1, next_block ? *next_block : w, bypasses);
+
+            std::vector<Array> cond_eval = dit_forward_block_modulated(
+                bw, i, cond_state, cond_kv, sinks_cond, rope, modulation, cfg, trunk_dtype,
+                l_img, scale, bypasses, next_skip, &h_final_cond);
+            if (is_streamed(i)) {
+                mx::eval(cond_eval);
+            } else if (i + 1 < cfg.num_layers) {
+                vf::async_eval(cond_eval);
+            }
+            std::vector<Array> uncond_eval = dit_forward_block_modulated(
+                bw, i, uncond_state, uncond_kv, sinks_uncond, rope, modulation, cfg, trunk_dtype,
+                l_img, scale, bypasses, next_skip, &h_final_uncond);
+
+            if (is_streamed(i)) {
+                mx::eval(uncond_eval);
+                if (i + 1 == cfg.num_layers) {
+                    streamed_block.reset();
+                }
+            } else if (i + 1 < cfg.num_layers) {
+                vf::async_eval(uncond_eval);
+                if (!prev_eval.empty()) {
+                    mx::eval(prev_eval);
+                }
+                cond_eval.insert(cond_eval.end(),
+                                 std::make_move_iterator(uncond_eval.begin()),
+                                 std::make_move_iterator(uncond_eval.end()));
+                prev_eval = std::move(cond_eval);
+            } else {
+                mx::eval(h_final_cond, h_final_uncond);
+                streamed_block.reset();
+            }
+        }
+        prev_eval.clear();
+
+        const auto final_bypasses = bypasses_for(bypasses, "final_layer.linear");
+        const auto out_cond = vf::image_proj::linear_auto(
+            h_final_cond, w, "final_layer.linear", final_bypasses);
+        const auto out_cond_f32 = out_cond.dtype() == mx::float32 ? out_cond : mx::astype(out_cond, mx::float32);
+        auto v_cond = unpatchify_latent_asymmetric(
+            out_cond_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
+
+        const auto out_uncond = vf::image_proj::linear_auto(
+            h_final_uncond, w, "final_layer.linear", final_bypasses);
+        const auto out_uncond_f32 =
+            out_uncond.dtype() == mx::float32 ? out_uncond : mx::astype(out_uncond, mx::float32);
+        auto v_uncond = unpatchify_latent_asymmetric(
+            out_uncond_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
+        return {std::move(v_cond), std::move(v_uncond)};
+    }
+
     auto v_cond = dit_forward_modulated(
         w, latent_nchw, cond_kv, rope, modulation, cfg, bypasses, stream);
     if (stream != nullptr && stream->resident_layers < cfg.num_layers) {
@@ -3247,6 +3416,10 @@ uint64_t gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() noexcep
 
 uint64_t cross_attn_cast_rotate_quantize_h256_hit_count() noexcept {
     return g_anima_cross_cast_rot_quant_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t anima_stream_block_materialization_count() noexcept {
+    return g_anima_stream_block_materializations.load(std::memory_order_relaxed);
 }
 
 namespace {

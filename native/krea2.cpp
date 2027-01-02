@@ -79,6 +79,7 @@ Array step_mod_6d_fused(const Array& temb_mod_6d, const Array& mod_lin_f32);
 uint64_t krea2_step_mod_6d_dispatch_count() noexcept;
 uint64_t krea2_resident_mod_norm_cache_hit_count() noexcept;
 void clear_krea2_resident_mod_norm_cache() noexcept;
+uint64_t krea2_stream_block_materialization_count() noexcept;
 
 namespace {
 
@@ -1006,11 +1007,19 @@ bool krea2_h256_nr8_enabled() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// Set VESPERFORGE_KREA2_STREAM_SHARED_BLOCK=0 to disable sharing each streamed
+// DiT block across cond and uncond CFG passes for A/B runs.
+bool krea2_stream_shared_block_enabled() noexcept {
+    const char* v = std::getenv("VESPERFORGE_KREA2_STREAM_SHARED_BLOCK");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 thread_local uint64_t g_dit_pipe_stage_steps = 0;
 thread_local uint64_t g_rms_adaln_cast_fused_hits = 0;
 std::atomic<uint64_t> g_gated_res_rms_adaln_cast_fused_hits{0};
 std::atomic<uint64_t> g_krea2_step_mod_6d_dispatches{0};
 std::atomic<uint64_t> g_krea2_resident_mod_norm_cache_hits{0};
+std::atomic<uint64_t> g_krea2_stream_block_materializations{0};
 std::atomic<uint64_t> g_krea2_swiglu_h256_nr8_dispatches{0};
 std::atomic<uint64_t> g_krea2_rms_adaln_h256_nr8_dispatches{0};
 std::atomic<uint64_t> g_krea2_zero_center_rms_h256_nr8_dispatches{0};
@@ -2425,6 +2434,7 @@ size_t block_merge_scratch_bytes(const Weights& w, int layer, const DeferredDens
 // Builds the weight view of one streamed block: its resident tensors from w and
 // fresh loads of its streamed weights.
 Weights materialize_streamed_block(const Weights& w, const DitLayerStream& stream, int layer) {
+    g_krea2_stream_block_materializations.fetch_add(1, std::memory_order_relaxed);
     const std::string prefix = block_prefix(layer);
     Weights lw;
     for (const auto& [key, value] : w.tensors) {
@@ -2529,6 +2539,10 @@ uint64_t krea2_resident_mod_norm_cache_hit_count() noexcept {
     return g_krea2_resident_mod_norm_cache_hits.load(std::memory_order_relaxed);
 }
 
+uint64_t krea2_stream_block_materialization_count() noexcept {
+    return g_krea2_stream_block_materializations.load(std::memory_order_relaxed);
+}
+
 void clear_krea2_resident_mod_norm_cache() noexcept {
     std::lock_guard<std::mutex> lock(g_resident_mod_norm_mutex);
     g_resident_mod_norm_cache.owner = nullptr;
@@ -2606,6 +2620,447 @@ TimestepMod compute_timestep_mod(const Weights& w,
     return out;
 }
 
+namespace {
+
+Array dit_forward_block(const Weights& w,
+                        const Weights& bw,
+                        int i,
+                        Array x,
+                        int l_txt,
+                        const Rope3DTable& rope,
+                        const Array& temb_mod_6d,
+                        const DitConfig& cfg,
+                        mx::Dtype trunk_dtype,
+                        const LoraBypassMap* loras,
+                        bool streamed_layer,
+                        bool pipe_stage_enabled,
+                        bool use_step_mod_6d,
+                        std::vector<Array>& prev_pipe_roots,
+                        bool* block_pipe_out = nullptr) {
+    const int d = cfg.hidden_size;
+    const int hq = cfg.num_heads;
+    const int hkv = cfg.num_kv_heads;
+    const int dh = cfg.head_dim;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    const int seq = x.shape(0);
+    const auto pack = [](const Array& a) {
+        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+    };
+
+    const std::string blk = "blocks." + std::to_string(i);
+    const std::string wqk = blk + ".attn.wq";
+    const std::string wkk = blk + ".attn.wk";
+    const std::string wvk = blk + ".attn.wv";
+    const std::string wgk = blk + ".attn.gate";
+    const std::string wok = blk + ".attn.wo";
+    const std::string fgk = blk + ".mlp.gate";
+    const std::string fuk = blk + ".mlp.up";
+    const std::string fdk = blk + ".mlp.down";
+    const bool all_i8_block =
+        vf::image_proj::is_int8_convrot_layer(bw, wqk) &&
+        vf::image_proj::is_int8_convrot_layer(bw, wkk) &&
+        vf::image_proj::is_int8_convrot_layer(bw, wvk) &&
+        vf::image_proj::is_int8_convrot_layer(bw, wgk) &&
+        vf::image_proj::is_int8_convrot_layer(bw, wok) &&
+        vf::image_proj::is_int8_convrot_layer(bw, fgk) &&
+        vf::image_proj::is_int8_convrot_layer(bw, fuk) &&
+        vf::image_proj::is_int8_convrot_layer(bw, fdk);
+    const auto is_quant_layer = [&](const std::string& key) {
+        return vf::image_proj::is_int8_convrot_layer(bw, key) ||
+               vf::image_proj::is_fp8_layer(bw, key) ||
+               vf::image_proj::is_fp4_layer(bw, key);
+    };
+    const bool dense_bf16_block =
+        pipe_stage_enabled && !streamed_layer &&
+        trunk_dtype == mx::bfloat16 &&
+        krea2_fused_activations_enabled() &&
+        rms_adaln_cast_width_supported(d) &&
+        !is_quant_layer(wqk) && !is_quant_layer(wkk) &&
+        !is_quant_layer(wvk) && !is_quant_layer(wgk) &&
+        !is_quant_layer(wok) && !is_quant_layer(fgk) &&
+        !is_quant_layer(fuk) && !is_quant_layer(fdk) &&
+        rms_adaln_cast_wide_qualified(d);
+    const bool block_pipe = pipe_stage_enabled && !streamed_layer &&
+        (all_i8_block || dense_bf16_block);
+    if (block_pipe_out) {
+        *block_pipe_out = block_pipe;
+    }
+    if (!block_pipe && !prev_pipe_roots.empty()) {
+        prev_pipe_roots.clear();
+    }
+    const auto& mod_lin_raw = bw.get(blk + ".mod.lin");
+    const auto& norm_scale1 = bw.get(blk + ".prenorm.scale");
+    const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
+    Array norm_weight1(0.0f);
+    Array norm_weight2(0.0f);
+    Array gain1(0.0f);
+    Array shift1(0.0f);
+    Array gate1(0.0f);
+    Array gain2(0.0f);
+    Array shift2(0.0f);
+    Array gate2(0.0f);
+    if (use_step_mod_6d) {
+        Array mod_lin_f32(0.0f);
+        if (!streamed_layer) {
+            auto resolved = resolve_resident_layer_mod_norm(
+                w, i, cfg.num_layers, d, mod_lin_raw, norm_scale1, norm_scale2);
+            mod_lin_f32 = std::move(resolved.mod_lin_f32);
+            norm_weight1 = std::move(resolved.norm_weight1);
+            norm_weight2 = std::move(resolved.norm_weight2);
+        } else {
+            mod_lin_f32 = mx::reshape(
+                mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
+                {6, d});
+            norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
+            norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
+        }
+        const auto mod_out = step_mod_6d_fused(temb_mod_6d, mod_lin_f32);
+        gain1 = mx::slice(mod_out, {0, 0}, {1, d});
+        shift1 = mx::slice(mod_out, {1, 0}, {2, d});
+        gate1 = mx::slice(mod_out, {2, 0}, {3, d});
+        gain2 = mx::slice(mod_out, {3, 0}, {4, d});
+        shift2 = mx::slice(mod_out, {4, 0}, {5, d});
+        gate2 = mx::slice(mod_out, {5, 0}, {6, d});
+    } else {
+        const auto mod_lin_f32 = mx::reshape(
+            mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
+            {6, d});
+        const auto mod = temb_mod_6d + mod_lin_f32;
+        const auto scale1 = mx::slice(mod, {0, 0}, {1, d});
+        shift1 = mx::slice(mod, {1, 0}, {2, d});
+        gate1 = mx::slice(mod, {2, 0}, {3, d});
+        const auto scale2 = mx::slice(mod, {3, 0}, {4, d});
+        shift2 = mx::slice(mod, {4, 0}, {5, d});
+        gate2 = mx::slice(mod, {5, 0}, {6, d});
+        norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
+        gain1 = Array(1.0f, mx::float32) + scale1;
+        norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
+        gain2 = Array(1.0f, mx::float32) + scale2;
+    }
+
+    // 1. Attention with zero-center FP32 RMSNorm, 4:1 GQA, 3D RoPE on image tokens, and sigmoid gate
+    std::optional<Array> prefetched_h2;
+    if (block_pipe) {
+        Array attn_gated(0.0f);
+        std::optional<vf::image_proj::RotatedQuantActivation> qwo_stage;
+        {
+
+            Array h1 = x;
+            std::optional<vf::image_proj::RotatedQuantActivation> qh;
+            if (all_i8_block) {
+                const bool any_lora = !find_loras(loras, wqk).empty() ||
+                    !find_loras(loras, wkk).empty() ||
+                    !find_loras(loras, wvk).empty() ||
+                    !find_loras(loras, wgk).empty();
+                const bool skip_h1 = !any_lora &&
+                    x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+                    x.dtype() == trunk_dtype &&
+                    norm_weight1.shape() == mx::Shape{d};
+                if (!skip_h1) {
+                    const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+                    const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
+                    h1 = adaln_mod_cast_fused(norm1, gain1, shift1, trunk_dtype);
+                }
+                qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
+                    x, norm_weight1, gain1, shift1, cfg.norm_eps, h1));
+            } else {
+                h1 = rms_adaln_cast_fused(x, norm_weight1, gain1, shift1, cfg.norm_eps, trunk_dtype);
+            }
+            const auto* shared = qh ? &*qh : nullptr;
+            auto q = mx::reshape(linear_typed_shared(h1, shared, bw, wqk, loras), {seq, hq, dh});
+            auto k = mx::reshape(linear_typed_shared(h1, shared, bw, wkk, loras), {seq, hkv, dh});
+            const auto v = mx::reshape(linear_typed_shared(h1, shared, bw, wvk, loras), {seq, hkv, dh});
+            const auto gate_raw = linear_typed_shared(h1, shared, bw, wgk, loras);
+
+            const auto& qnorm_scale = bw.get(blk + ".attn.qnorm.scale");
+            const auto& knorm_scale = bw.get(blk + ".attn.knorm.scale");
+            Array q_packed(0.0f);
+            Array k_packed(0.0f);
+            if (krea2_fused_rope_enabled() &&
+                qk_zero_center_norm_3d_interleaved_rope_supported(
+                    q, k, qnorm_scale, knorm_scale, rope, l_txt)) {
+                std::tie(q_packed, k_packed) = qk_zero_center_norm_3d_interleaved_rope_fused(
+                    q, k, qnorm_scale, knorm_scale, rope, l_txt, cfg.norm_eps, true);
+            } else {
+                q = zero_center_rms_norm(q, qnorm_scale, cfg.norm_eps);
+                k = zero_center_rms_norm(k, knorm_scale, cfg.norm_eps);
+
+                const auto q_txt = mx::slice(q, {0, 0, 0}, {l_txt, hq, dh});
+                const auto q_img = apply_3d_interleaved_rope_fp32(
+                    mx::slice(q, {l_txt, 0, 0}, {seq, hq, dh}), rope);
+                q = mx::concatenate({q_txt, q_img}, 0);
+
+                const auto k_txt = mx::slice(k, {0, 0, 0}, {l_txt, hkv, dh});
+                const auto k_img = apply_3d_interleaved_rope_fp32(
+                    mx::slice(k, {l_txt, 0, 0}, {seq, hkv, dh}), rope);
+                k = mx::concatenate({k_txt, k_img}, 0);
+
+                q_packed = pack(q);
+                k_packed = pack(k);
+            }
+
+            const auto attn = mx::fast::scaled_dot_product_attention(
+                q_packed, k_packed, pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
+            const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
+            if (all_i8_block && krea2_fused_quant_enabled() && find_loras(loras, wok).empty()) {
+                qwo_stage.emplace(vf::image_proj::sig_gate_rotate_quantize_h256(
+                    attn_flat, gate_raw, trunk_dtype));
+            } else {
+                attn_gated = attn_sig_gate_fused(attn_flat, gate_raw);
+            }
+        }
+        if (qwo_stage) {
+            pipe_stage_step(prev_pipe_roots, {qwo_stage->x_q, qwo_stage->x_scale});
+        } else {
+            pipe_stage_step(prev_pipe_roots, {attn_gated});
+        }
+        {
+            Array wo_out(0.0f);
+            if (qwo_stage) {
+                wo_out = vf::image_proj::linear_w8a8(*qwo_stage, bw, wok, trunk_dtype);
+                qwo_stage.reset();
+            } else {
+                wo_out = linear_typed(attn_gated, bw, wok, loras);
+                attn_gated = Array(0.0f);
+            }
+            if (!all_i8_block) {
+                auto [x_next, h2_next] = gated_residual_rms_adaln_cast_fused(
+                    x, wo_out, gate1, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
+                x = std::move(x_next);
+                prefetched_h2 = std::move(h2_next);
+            } else {
+                x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
+            }
+        }
+        if (prefetched_h2) {
+            pipe_stage_step(prev_pipe_roots, {x, *prefetched_h2});
+        } else {
+            pipe_stage_step(prev_pipe_roots, {x});
+        }
+    } else {
+
+        const bool q_i8 = vf::image_proj::is_int8_convrot_layer(bw, wqk);
+        const bool k_i8 = vf::image_proj::is_int8_convrot_layer(bw, wkk);
+        const bool v_i8 = vf::image_proj::is_int8_convrot_layer(bw, wvk);
+        const bool g_i8 = vf::image_proj::is_int8_convrot_layer(bw, wgk);
+        const bool any_i8 = q_i8 || k_i8 || v_i8 || g_i8;
+        const bool all_i8 = q_i8 && k_i8 && v_i8 && g_i8;
+        const bool any_lora = !find_loras(loras, wqk).empty() ||
+            !find_loras(loras, wkk).empty() ||
+            !find_loras(loras, wvk).empty() ||
+            !find_loras(loras, wgk).empty();
+        const bool skip_h1 = all_i8 && !any_lora &&
+            mx::default_device() == mx::Device::gpu &&
+            x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+            x.dtype() == trunk_dtype &&
+            norm_weight1.shape() == mx::Shape{d};
+
+        Array h1 = x;
+        if (!skip_h1) {
+            h1 = rms_adaln_cast_fused(x, norm_weight1, gain1, shift1, cfg.norm_eps, trunk_dtype);
+        }
+        std::optional<vf::image_proj::RotatedQuantActivation> qh;
+        if (any_i8) {
+            qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
+                x, norm_weight1, gain1, shift1, cfg.norm_eps, h1));
+        }
+        const auto* shared = qh ? &*qh : nullptr;
+        auto q = mx::reshape(linear_typed_shared(h1, shared, bw, wqk, loras), {seq, hq, dh});
+        auto k = mx::reshape(linear_typed_shared(h1, shared, bw, wkk, loras), {seq, hkv, dh});
+        const auto v = mx::reshape(linear_typed_shared(h1, shared, bw, wvk, loras), {seq, hkv, dh});
+        const auto gate_raw = linear_typed_shared(h1, shared, bw, wgk, loras);
+
+        const auto& qnorm_scale = bw.get(blk + ".attn.qnorm.scale");
+        const auto& knorm_scale = bw.get(blk + ".attn.knorm.scale");
+        Array q_packed(0.0f);
+        Array k_packed(0.0f);
+        if (krea2_fused_rope_enabled() &&
+            mx::default_device() == mx::Device::gpu &&
+            qk_zero_center_norm_3d_interleaved_rope_supported(
+                q, k, qnorm_scale, knorm_scale, rope, l_txt)) {
+            std::tie(q_packed, k_packed) = qk_zero_center_norm_3d_interleaved_rope_fused(
+                q, k, qnorm_scale, knorm_scale, rope, l_txt, cfg.norm_eps, true);
+        } else {
+            q = zero_center_rms_norm(q, qnorm_scale, cfg.norm_eps);
+            k = zero_center_rms_norm(k, knorm_scale, cfg.norm_eps);
+
+            // Text positions are (0, 0, 0) so RoPE is identity on [0, l_txt).
+            const auto q_txt = mx::slice(q, {0, 0, 0}, {l_txt, hq, dh});
+            const auto q_img = apply_3d_interleaved_rope_fp32(
+                mx::slice(q, {l_txt, 0, 0}, {seq, hq, dh}), rope);
+            q = mx::concatenate({q_txt, q_img}, 0);
+
+            const auto k_txt = mx::slice(k, {0, 0, 0}, {l_txt, hkv, dh});
+            const auto k_img = apply_3d_interleaved_rope_fp32(
+                mx::slice(k, {l_txt, 0, 0}, {seq, hkv, dh}), rope);
+            k = mx::concatenate({k_txt, k_img}, 0);
+
+            q_packed = pack(q);
+            k_packed = pack(k);
+        }
+
+        const auto attn = mx::fast::scaled_dot_product_attention(
+            q_packed, k_packed, pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
+        const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
+        Array wo_out(0.0f);
+        if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty() &&
+            vf::image_proj::is_int8_convrot_layer(bw, wok)) {
+            const auto qwo = vf::image_proj::sig_gate_rotate_quantize_h256(
+                attn_flat, gate_raw, trunk_dtype);
+            wo_out = vf::image_proj::linear_w8a8(qwo, bw, wok, trunk_dtype);
+        } else {
+            wo_out = linear_typed(attn_sig_gate_fused(attn_flat, gate_raw), bw, wok, loras);
+        }
+        if (!vf::image_proj::is_int8_convrot_layer(bw, fgk) &&
+            !vf::image_proj::is_int8_convrot_layer(bw, fuk)) {
+            auto [x_next, h2_next] = gated_residual_rms_adaln_cast_fused(
+                x, wo_out, gate1, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
+            x = std::move(x_next);
+            prefetched_h2 = std::move(h2_next);
+        } else {
+            x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
+        }
+    }
+
+    // 2. SwiGLU FFN
+    if (block_pipe) {
+        Array ff_act(0.0f);
+        std::optional<vf::image_proj::RotatedQuantActivation> qff_stage;
+        {
+
+            Array h2 = x;
+            std::optional<vf::image_proj::RotatedQuantActivation> qh;
+            if (all_i8_block) {
+                const bool any_lora = !find_loras(loras, fgk).empty() ||
+                    !find_loras(loras, fuk).empty();
+                const bool skip_h2 = !any_lora &&
+                    x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+                    x.dtype() == trunk_dtype &&
+                    norm_weight2.shape() == mx::Shape{d};
+                if (!skip_h2) {
+                    const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+                    const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
+                    h2 = adaln_mod_cast_fused(norm2, gain2, shift2, trunk_dtype);
+                }
+                qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
+                    x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
+            } else if (prefetched_h2) {
+                h2 = std::move(*prefetched_h2);
+                prefetched_h2.reset();
+            } else {
+                h2 = rms_adaln_cast_fused(x, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
+            }
+            const auto* shared = qh ? &*qh : nullptr;
+            const auto gate_raw = linear_typed_shared(h2, shared, bw, fgk, loras);
+            const auto up = linear_typed_shared(h2, shared, bw, fuk, loras);
+            if (all_i8_block && krea2_fused_quant_enabled() && find_loras(loras, fdk).empty()) {
+                qff_stage.emplace(krea2_swiglu_rotate_quantize_h256(
+                    gate_raw, up, trunk_dtype));
+            } else {
+                ff_act = swiglu_fused(gate_raw, up);
+            }
+        }
+        if (qff_stage) {
+            pipe_stage_step(prev_pipe_roots, {qff_stage->x_q, qff_stage->x_scale});
+        } else {
+            pipe_stage_step(prev_pipe_roots, {ff_act});
+        }
+        {
+            Array ff_out(0.0f);
+            if (qff_stage) {
+                ff_out = vf::image_proj::linear_w8a8(*qff_stage, bw, fdk, trunk_dtype);
+                qff_stage.reset();
+            } else {
+                ff_out = linear_typed(ff_act, bw, fdk, loras);
+                ff_act = Array(0.0f);
+            }
+            x = gated_residual_fused(x, ff_out, gate2, trunk_dtype);
+        }
+        pipe_stage_step(prev_pipe_roots, {x});
+    } else {
+        const bool fg_i8 = vf::image_proj::is_int8_convrot_layer(bw, fgk);
+        const bool fu_i8 = vf::image_proj::is_int8_convrot_layer(bw, fuk);
+        const bool any_i8 = fg_i8 || fu_i8;
+        const bool all_i8 = fg_i8 && fu_i8;
+        const bool any_lora = !find_loras(loras, fgk).empty() ||
+            !find_loras(loras, fuk).empty();
+        const bool skip_h2 = all_i8 && !any_lora &&
+            mx::default_device() == mx::Device::gpu &&
+            x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+            x.dtype() == trunk_dtype &&
+            norm_weight2.shape() == mx::Shape{d};
+
+        Array h2 = x;
+        if (prefetched_h2) {
+            h2 = std::move(*prefetched_h2);
+            prefetched_h2.reset();
+        } else if (!skip_h2) {
+            h2 = rms_adaln_cast_fused(x, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
+        }
+        std::optional<vf::image_proj::RotatedQuantActivation> qh;
+        if (any_i8) {
+            qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
+                x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
+        }
+        const auto* shared = qh ? &*qh : nullptr;
+        const auto gate_raw = linear_typed_shared(h2, shared, bw, fgk, loras);
+        const auto up = linear_typed_shared(h2, shared, bw, fuk, loras);
+        Array ff_out(0.0f);
+        if (krea2_fused_quant_enabled() && find_loras(loras, fdk).empty() &&
+            vf::image_proj::is_int8_convrot_layer(bw, fdk)) {
+            const auto qff = krea2_swiglu_rotate_quantize_h256(
+                gate_raw, up, trunk_dtype);
+            ff_out = vf::image_proj::linear_w8a8(qff, bw, fdk, trunk_dtype);
+        } else {
+            ff_out = linear_typed(swiglu_fused(gate_raw, up), bw, fdk, loras);
+        }
+        x = gated_residual_fused(x, ff_out, gate2, trunk_dtype);
+    }
+
+    return x;
+}
+
+Array dit_finalize_tokens(const Weights& w,
+                          const Array& x,
+                          int l_txt,
+                          int lat_h,
+                          int lat_w,
+                          const TimestepMod& tm,
+                          const DitConfig& cfg,
+                          mx::Dtype trunk_dtype,
+                          bool use_step_mod_6d,
+                          const LoraBypassMap* loras) {
+    const int d = cfg.hidden_size;
+    const int seq = x.shape(0);
+    // Final layer uses raw temb (not temb_mod) + last.modulation.lin -> (scale, shift).
+    const auto x_img = mx::slice(x, {l_txt, 0}, {seq, d});
+    const auto& last_mod_raw = w.get("last.modulation.lin");
+    const auto& last_norm_scale = w.get("last.norm.scale");
+    Array last_mod_f32(0.0f);
+    Array last_norm_weight(0.0f);
+    if (use_step_mod_6d) {
+        auto last_resolved = resolve_resident_last_mod_norm(w, d, last_mod_raw, last_norm_scale);
+        last_mod_f32 = std::move(last_resolved.mod_lin_f32);
+        last_norm_weight = std::move(last_resolved.norm_weight);
+    } else {
+        last_mod_f32 = mx::reshape(
+            last_mod_raw.dtype() == mx::float32 ? last_mod_raw : mx::astype(last_mod_raw, mx::float32),
+            {2, d});
+        last_norm_weight = Array(1.0f, mx::float32) + mx::astype(last_norm_scale, mx::float32);
+    }
+    const auto final_mod = tm.temb + last_mod_f32;
+    const auto scale_f = mx::slice(final_mod, {0, 0}, {1, d});
+    const auto shift_f = mx::slice(final_mod, {1, 0}, {2, d});
+
+    const auto h_final = rms_adaln_cast_fused(
+        x_img, last_norm_weight, Array(1.0f, mx::float32) + scale_f, shift_f, cfg.norm_eps, trunk_dtype);
+    const auto out_tokens = linear_typed(h_final, w, "last.linear", loras);
+    const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
+    return unpatchify_symmetric(out_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
+}
+
+} // namespace
+
 Array dit_forward_with_mod(const Weights& w,
                            const Array& latent_nchw,
                            const Array& txt_cond,
@@ -2625,10 +3080,6 @@ Array dit_forward_with_mod(const Weights& w,
     const int lat_h = latent_nchw.shape(2);
     const int lat_w = latent_nchw.shape(3);
     const int d = cfg.hidden_size;
-    const int hq = cfg.num_heads;
-    const int hkv = cfg.num_kv_heads;
-    const int dh = cfg.head_dim;
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(dh));
 
     const int resident_layers = stream ? stream->resident_layers : cfg.num_layers;
     if (stream && (resident_layers < 0 || resident_layers > cfg.num_layers ||
@@ -2653,7 +3104,6 @@ Array dit_forward_with_mod(const Weights& w,
 
     const int l_txt = txt_typed.shape(0);
     const int l_img = img_tokens.shape(0);
-    const int seq = l_txt + l_img;
     if (rope.cos.shape(0) != l_img) {
         throw std::runtime_error("Krea 2 RoPE table length does not match image token count");
     }
@@ -2661,9 +3111,6 @@ Array dit_forward_with_mod(const Weights& w,
     // Joint single-stream sequence: [txt_tokens, img_tokens]
     Array x = mx::concatenate({txt_typed, img_tokens}, 0);
     const Array temb_mod_6d = mx::reshape(tm.temb_mod, {6, d});
-    const auto pack = [](const Array& a) {
-        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
-    };
 
     // Streamed blocks run one at a time: the previous block finishes and drops its
     // weights before the next block starts to read, so at most two streamed blocks are live.
@@ -2691,372 +3138,11 @@ Array dit_forward_with_mod(const Weights& w,
             async_eval_weights(*next_block);
         }
         const Weights& bw = streamed_block ? *streamed_block : w;
-        const std::string blk = "blocks." + std::to_string(i);
-        const std::string wqk = blk + ".attn.wq";
-        const std::string wkk = blk + ".attn.wk";
-        const std::string wvk = blk + ".attn.wv";
-        const std::string wgk = blk + ".attn.gate";
-        const std::string wok = blk + ".attn.wo";
-        const std::string fgk = blk + ".mlp.gate";
-        const std::string fuk = blk + ".mlp.up";
-        const std::string fdk = blk + ".mlp.down";
-        const bool all_i8_block =
-            vf::image_proj::is_int8_convrot_layer(bw, wqk) &&
-            vf::image_proj::is_int8_convrot_layer(bw, wkk) &&
-            vf::image_proj::is_int8_convrot_layer(bw, wvk) &&
-            vf::image_proj::is_int8_convrot_layer(bw, wgk) &&
-            vf::image_proj::is_int8_convrot_layer(bw, wok) &&
-            vf::image_proj::is_int8_convrot_layer(bw, fgk) &&
-            vf::image_proj::is_int8_convrot_layer(bw, fuk) &&
-            vf::image_proj::is_int8_convrot_layer(bw, fdk);
-        const auto is_quant_layer = [&](const std::string& key) {
-            return vf::image_proj::is_int8_convrot_layer(bw, key) ||
-                   vf::image_proj::is_fp8_layer(bw, key) ||
-                   vf::image_proj::is_fp4_layer(bw, key);
-        };
-        const bool dense_bf16_block =
-            pipe_stage_enabled && !is_streamed(i) &&
-            trunk_dtype == mx::bfloat16 &&
-            krea2_fused_activations_enabled() &&
-            rms_adaln_cast_width_supported(d) &&
-            !is_quant_layer(wqk) && !is_quant_layer(wkk) &&
-            !is_quant_layer(wvk) && !is_quant_layer(wgk) &&
-            !is_quant_layer(wok) && !is_quant_layer(fgk) &&
-            !is_quant_layer(fuk) && !is_quant_layer(fdk) &&
-            rms_adaln_cast_wide_qualified(d);
-        const bool block_pipe = pipe_stage_enabled && !is_streamed(i) &&
-            (all_i8_block || dense_bf16_block);
-        if (!block_pipe && !prev_pipe_roots.empty()) {
-            prev_pipe_roots.clear();
-        }
-        const auto& mod_lin_raw = bw.get(blk + ".mod.lin");
-        const auto& norm_scale1 = bw.get(blk + ".prenorm.scale");
-        const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
-        Array norm_weight1(0.0f);
-        Array norm_weight2(0.0f);
-        Array gain1(0.0f);
-        Array shift1(0.0f);
-        Array gate1(0.0f);
-        Array gain2(0.0f);
-        Array shift2(0.0f);
-        Array gate2(0.0f);
-        if (use_step_mod_6d) {
-            Array mod_lin_f32(0.0f);
-            if (!is_streamed(i)) {
-                auto resolved = resolve_resident_layer_mod_norm(
-                    w, i, cfg.num_layers, d, mod_lin_raw, norm_scale1, norm_scale2);
-                mod_lin_f32 = std::move(resolved.mod_lin_f32);
-                norm_weight1 = std::move(resolved.norm_weight1);
-                norm_weight2 = std::move(resolved.norm_weight2);
-            } else {
-                mod_lin_f32 = mx::reshape(
-                    mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
-                    {6, d});
-                norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
-                norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
-            }
-            const auto mod_out = step_mod_6d_fused(temb_mod_6d, mod_lin_f32);
-            gain1 = mx::slice(mod_out, {0, 0}, {1, d});
-            shift1 = mx::slice(mod_out, {1, 0}, {2, d});
-            gate1 = mx::slice(mod_out, {2, 0}, {3, d});
-            gain2 = mx::slice(mod_out, {3, 0}, {4, d});
-            shift2 = mx::slice(mod_out, {4, 0}, {5, d});
-            gate2 = mx::slice(mod_out, {5, 0}, {6, d});
-        } else {
-            const auto mod_lin_f32 = mx::reshape(
-                mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
-                {6, d});
-            const auto mod = temb_mod_6d + mod_lin_f32;
-            const auto scale1 = mx::slice(mod, {0, 0}, {1, d});
-            shift1 = mx::slice(mod, {1, 0}, {2, d});
-            gate1 = mx::slice(mod, {2, 0}, {3, d});
-            const auto scale2 = mx::slice(mod, {3, 0}, {4, d});
-            shift2 = mx::slice(mod, {4, 0}, {5, d});
-            gate2 = mx::slice(mod, {5, 0}, {6, d});
-            norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
-            gain1 = Array(1.0f, mx::float32) + scale1;
-            norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
-            gain2 = Array(1.0f, mx::float32) + scale2;
-        }
-
-        // 1. Attention with zero-center FP32 RMSNorm, 4:1 GQA, 3D RoPE on image tokens, and sigmoid gate
-        std::optional<Array> prefetched_h2;
-        if (block_pipe) {
-            Array attn_gated(0.0f);
-            std::optional<vf::image_proj::RotatedQuantActivation> qwo_stage;
-            {
-
-                Array h1 = x;
-                std::optional<vf::image_proj::RotatedQuantActivation> qh;
-                if (all_i8_block) {
-                    const bool any_lora = !find_loras(loras, wqk).empty() ||
-                        !find_loras(loras, wkk).empty() ||
-                        !find_loras(loras, wvk).empty() ||
-                        !find_loras(loras, wgk).empty();
-                    const bool skip_h1 = !any_lora &&
-                        x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
-                        x.dtype() == trunk_dtype &&
-                        norm_weight1.shape() == mx::Shape{d};
-                    if (!skip_h1) {
-                        const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-                        const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
-                        h1 = adaln_mod_cast_fused(norm1, gain1, shift1, trunk_dtype);
-                    }
-                    qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
-                        x, norm_weight1, gain1, shift1, cfg.norm_eps, h1));
-                } else {
-                    h1 = rms_adaln_cast_fused(x, norm_weight1, gain1, shift1, cfg.norm_eps, trunk_dtype);
-                }
-                const auto* shared = qh ? &*qh : nullptr;
-                auto q = mx::reshape(linear_typed_shared(h1, shared, bw, wqk, loras), {seq, hq, dh});
-                auto k = mx::reshape(linear_typed_shared(h1, shared, bw, wkk, loras), {seq, hkv, dh});
-                const auto v = mx::reshape(linear_typed_shared(h1, shared, bw, wvk, loras), {seq, hkv, dh});
-                const auto gate_raw = linear_typed_shared(h1, shared, bw, wgk, loras);
-
-                const auto& qnorm_scale = bw.get(blk + ".attn.qnorm.scale");
-                const auto& knorm_scale = bw.get(blk + ".attn.knorm.scale");
-                Array q_packed(0.0f);
-                Array k_packed(0.0f);
-                if (krea2_fused_rope_enabled() &&
-                    qk_zero_center_norm_3d_interleaved_rope_supported(
-                        q, k, qnorm_scale, knorm_scale, rope, l_txt)) {
-                    std::tie(q_packed, k_packed) = qk_zero_center_norm_3d_interleaved_rope_fused(
-                        q, k, qnorm_scale, knorm_scale, rope, l_txt, cfg.norm_eps, true);
-                } else {
-                    q = zero_center_rms_norm(q, qnorm_scale, cfg.norm_eps);
-                    k = zero_center_rms_norm(k, knorm_scale, cfg.norm_eps);
-
-                    const auto q_txt = mx::slice(q, {0, 0, 0}, {l_txt, hq, dh});
-                    const auto q_img = apply_3d_interleaved_rope_fp32(
-                        mx::slice(q, {l_txt, 0, 0}, {seq, hq, dh}), rope);
-                    q = mx::concatenate({q_txt, q_img}, 0);
-
-                    const auto k_txt = mx::slice(k, {0, 0, 0}, {l_txt, hkv, dh});
-                    const auto k_img = apply_3d_interleaved_rope_fp32(
-                        mx::slice(k, {l_txt, 0, 0}, {seq, hkv, dh}), rope);
-                    k = mx::concatenate({k_txt, k_img}, 0);
-
-                    q_packed = pack(q);
-                    k_packed = pack(k);
-                }
-
-                const auto attn = mx::fast::scaled_dot_product_attention(
-                    q_packed, k_packed, pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
-                const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
-                if (all_i8_block && krea2_fused_quant_enabled() && find_loras(loras, wok).empty()) {
-                    qwo_stage.emplace(vf::image_proj::sig_gate_rotate_quantize_h256(
-                        attn_flat, gate_raw, trunk_dtype));
-                } else {
-                    attn_gated = attn_sig_gate_fused(attn_flat, gate_raw);
-                }
-            }
-            if (qwo_stage) {
-                pipe_stage_step(prev_pipe_roots, {qwo_stage->x_q, qwo_stage->x_scale});
-            } else {
-                pipe_stage_step(prev_pipe_roots, {attn_gated});
-            }
-            {
-                Array wo_out(0.0f);
-                if (qwo_stage) {
-                    wo_out = vf::image_proj::linear_w8a8(*qwo_stage, bw, wok, trunk_dtype);
-                    qwo_stage.reset();
-                } else {
-                    wo_out = linear_typed(attn_gated, bw, wok, loras);
-                    attn_gated = Array(0.0f);
-                }
-                if (!all_i8_block) {
-                    auto [x_next, h2_next] = gated_residual_rms_adaln_cast_fused(
-                        x, wo_out, gate1, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
-                    x = std::move(x_next);
-                    prefetched_h2 = std::move(h2_next);
-                } else {
-                    x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
-                }
-            }
-            if (prefetched_h2) {
-                pipe_stage_step(prev_pipe_roots, {x, *prefetched_h2});
-            } else {
-                pipe_stage_step(prev_pipe_roots, {x});
-            }
-        } else {
-
-            const bool q_i8 = vf::image_proj::is_int8_convrot_layer(bw, wqk);
-            const bool k_i8 = vf::image_proj::is_int8_convrot_layer(bw, wkk);
-            const bool v_i8 = vf::image_proj::is_int8_convrot_layer(bw, wvk);
-            const bool g_i8 = vf::image_proj::is_int8_convrot_layer(bw, wgk);
-            const bool any_i8 = q_i8 || k_i8 || v_i8 || g_i8;
-            const bool all_i8 = q_i8 && k_i8 && v_i8 && g_i8;
-            const bool any_lora = !find_loras(loras, wqk).empty() ||
-                !find_loras(loras, wkk).empty() ||
-                !find_loras(loras, wvk).empty() ||
-                !find_loras(loras, wgk).empty();
-            const bool skip_h1 = all_i8 && !any_lora &&
-                mx::default_device() == mx::Device::gpu &&
-                x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
-                x.dtype() == trunk_dtype &&
-                norm_weight1.shape() == mx::Shape{d};
-
-            Array h1 = x;
-            if (!skip_h1) {
-                h1 = rms_adaln_cast_fused(x, norm_weight1, gain1, shift1, cfg.norm_eps, trunk_dtype);
-            }
-            std::optional<vf::image_proj::RotatedQuantActivation> qh;
-            if (any_i8) {
-                qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
-                    x, norm_weight1, gain1, shift1, cfg.norm_eps, h1));
-            }
-            const auto* shared = qh ? &*qh : nullptr;
-            auto q = mx::reshape(linear_typed_shared(h1, shared, bw, wqk, loras), {seq, hq, dh});
-            auto k = mx::reshape(linear_typed_shared(h1, shared, bw, wkk, loras), {seq, hkv, dh});
-            const auto v = mx::reshape(linear_typed_shared(h1, shared, bw, wvk, loras), {seq, hkv, dh});
-            const auto gate_raw = linear_typed_shared(h1, shared, bw, wgk, loras);
-
-            const auto& qnorm_scale = bw.get(blk + ".attn.qnorm.scale");
-            const auto& knorm_scale = bw.get(blk + ".attn.knorm.scale");
-            Array q_packed(0.0f);
-            Array k_packed(0.0f);
-            if (krea2_fused_rope_enabled() &&
-                mx::default_device() == mx::Device::gpu &&
-                qk_zero_center_norm_3d_interleaved_rope_supported(
-                    q, k, qnorm_scale, knorm_scale, rope, l_txt)) {
-                std::tie(q_packed, k_packed) = qk_zero_center_norm_3d_interleaved_rope_fused(
-                    q, k, qnorm_scale, knorm_scale, rope, l_txt, cfg.norm_eps, true);
-            } else {
-                q = zero_center_rms_norm(q, qnorm_scale, cfg.norm_eps);
-                k = zero_center_rms_norm(k, knorm_scale, cfg.norm_eps);
-
-                // Text positions are (0, 0, 0) so RoPE is identity on [0, l_txt).
-                const auto q_txt = mx::slice(q, {0, 0, 0}, {l_txt, hq, dh});
-                const auto q_img = apply_3d_interleaved_rope_fp32(
-                    mx::slice(q, {l_txt, 0, 0}, {seq, hq, dh}), rope);
-                q = mx::concatenate({q_txt, q_img}, 0);
-
-                const auto k_txt = mx::slice(k, {0, 0, 0}, {l_txt, hkv, dh});
-                const auto k_img = apply_3d_interleaved_rope_fp32(
-                    mx::slice(k, {l_txt, 0, 0}, {seq, hkv, dh}), rope);
-                k = mx::concatenate({k_txt, k_img}, 0);
-
-                q_packed = pack(q);
-                k_packed = pack(k);
-            }
-
-            const auto attn = mx::fast::scaled_dot_product_attention(
-                q_packed, k_packed, pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
-            const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
-            Array wo_out(0.0f);
-            if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty() &&
-                vf::image_proj::is_int8_convrot_layer(bw, wok)) {
-                const auto qwo = vf::image_proj::sig_gate_rotate_quantize_h256(
-                    attn_flat, gate_raw, trunk_dtype);
-                wo_out = vf::image_proj::linear_w8a8(qwo, bw, wok, trunk_dtype);
-            } else {
-                wo_out = linear_typed(attn_sig_gate_fused(attn_flat, gate_raw), bw, wok, loras);
-            }
-            if (!vf::image_proj::is_int8_convrot_layer(bw, fgk) &&
-                !vf::image_proj::is_int8_convrot_layer(bw, fuk)) {
-                auto [x_next, h2_next] = gated_residual_rms_adaln_cast_fused(
-                    x, wo_out, gate1, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
-                x = std::move(x_next);
-                prefetched_h2 = std::move(h2_next);
-            } else {
-                x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
-            }
-        }
-
-        // 2. SwiGLU FFN
-        if (block_pipe) {
-            Array ff_act(0.0f);
-            std::optional<vf::image_proj::RotatedQuantActivation> qff_stage;
-            {
-
-                Array h2 = x;
-                std::optional<vf::image_proj::RotatedQuantActivation> qh;
-                if (all_i8_block) {
-                    const bool any_lora = !find_loras(loras, fgk).empty() ||
-                        !find_loras(loras, fuk).empty();
-                    const bool skip_h2 = !any_lora &&
-                        x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
-                        x.dtype() == trunk_dtype &&
-                        norm_weight2.shape() == mx::Shape{d};
-                    if (!skip_h2) {
-                        const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-                        const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
-                        h2 = adaln_mod_cast_fused(norm2, gain2, shift2, trunk_dtype);
-                    }
-                    qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
-                        x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
-                } else if (prefetched_h2) {
-                    h2 = std::move(*prefetched_h2);
-                    prefetched_h2.reset();
-                } else {
-                    h2 = rms_adaln_cast_fused(x, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
-                }
-                const auto* shared = qh ? &*qh : nullptr;
-                const auto gate_raw = linear_typed_shared(h2, shared, bw, fgk, loras);
-                const auto up = linear_typed_shared(h2, shared, bw, fuk, loras);
-                if (all_i8_block && krea2_fused_quant_enabled() && find_loras(loras, fdk).empty()) {
-                    qff_stage.emplace(krea2_swiglu_rotate_quantize_h256(
-                        gate_raw, up, trunk_dtype));
-                } else {
-                    ff_act = swiglu_fused(gate_raw, up);
-                }
-            }
-            if (qff_stage) {
-                pipe_stage_step(prev_pipe_roots, {qff_stage->x_q, qff_stage->x_scale});
-            } else {
-                pipe_stage_step(prev_pipe_roots, {ff_act});
-            }
-            {
-                Array ff_out(0.0f);
-                if (qff_stage) {
-                    ff_out = vf::image_proj::linear_w8a8(*qff_stage, bw, fdk, trunk_dtype);
-                    qff_stage.reset();
-                } else {
-                    ff_out = linear_typed(ff_act, bw, fdk, loras);
-                    ff_act = Array(0.0f);
-                }
-                x = gated_residual_fused(x, ff_out, gate2, trunk_dtype);
-            }
-            pipe_stage_step(prev_pipe_roots, {x});
-        } else {
-            const bool fg_i8 = vf::image_proj::is_int8_convrot_layer(bw, fgk);
-            const bool fu_i8 = vf::image_proj::is_int8_convrot_layer(bw, fuk);
-            const bool any_i8 = fg_i8 || fu_i8;
-            const bool all_i8 = fg_i8 && fu_i8;
-            const bool any_lora = !find_loras(loras, fgk).empty() ||
-                !find_loras(loras, fuk).empty();
-            const bool skip_h2 = all_i8 && !any_lora &&
-                mx::default_device() == mx::Device::gpu &&
-                x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
-                x.dtype() == trunk_dtype &&
-                norm_weight2.shape() == mx::Shape{d};
-
-            Array h2 = x;
-            if (prefetched_h2) {
-                h2 = std::move(*prefetched_h2);
-                prefetched_h2.reset();
-            } else if (!skip_h2) {
-                h2 = rms_adaln_cast_fused(x, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
-            }
-            std::optional<vf::image_proj::RotatedQuantActivation> qh;
-            if (any_i8) {
-                qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
-                    x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
-            }
-            const auto* shared = qh ? &*qh : nullptr;
-            const auto gate_raw = linear_typed_shared(h2, shared, bw, fgk, loras);
-            const auto up = linear_typed_shared(h2, shared, bw, fuk, loras);
-            Array ff_out(0.0f);
-            if (krea2_fused_quant_enabled() && find_loras(loras, fdk).empty() &&
-                vf::image_proj::is_int8_convrot_layer(bw, fdk)) {
-                const auto qff = krea2_swiglu_rotate_quantize_h256(
-                    gate_raw, up, trunk_dtype);
-                ff_out = vf::image_proj::linear_w8a8(qff, bw, fdk, trunk_dtype);
-            } else {
-                ff_out = linear_typed(swiglu_fused(gate_raw, up), bw, fdk, loras);
-            }
-            x = gated_residual_fused(x, ff_out, gate2, trunk_dtype);
-        }
+        bool block_pipe = false;
+        x = dit_forward_block(
+            w, bw, i, std::move(x), l_txt, rope, temb_mod_6d, cfg, trunk_dtype,
+            loras, is_streamed(i), pipe_stage_enabled, use_step_mod_6d,
+            prev_pipe_roots, &block_pipe);
 
         if (!block_pipe && (is_streamed(i) || (i + 1) % 4 == 0) && (i + 1) < cfg.num_layers) {
             vf::async_eval(x);
@@ -3064,31 +3150,8 @@ Array dit_forward_with_mod(const Weights& w,
     }
     streamed_block.reset();
 
-    // Final layer uses raw temb (not temb_mod) + last.modulation.lin -> (scale, shift).
-    const auto x_img = mx::slice(x, {l_txt, 0}, {seq, d});
-    const auto& last_mod_raw = w.get("last.modulation.lin");
-    const auto& last_norm_scale = w.get("last.norm.scale");
-    Array last_mod_f32(0.0f);
-    Array last_norm_weight(0.0f);
-    if (use_step_mod_6d) {
-        auto last_resolved = resolve_resident_last_mod_norm(w, d, last_mod_raw, last_norm_scale);
-        last_mod_f32 = std::move(last_resolved.mod_lin_f32);
-        last_norm_weight = std::move(last_resolved.norm_weight);
-    } else {
-        last_mod_f32 = mx::reshape(
-            last_mod_raw.dtype() == mx::float32 ? last_mod_raw : mx::astype(last_mod_raw, mx::float32),
-            {2, d});
-        last_norm_weight = Array(1.0f, mx::float32) + mx::astype(last_norm_scale, mx::float32);
-    }
-    const auto final_mod = tm.temb + last_mod_f32;
-    const auto scale_f = mx::slice(final_mod, {0, 0}, {1, d});
-    const auto shift_f = mx::slice(final_mod, {1, 0}, {2, d});
-
-    const auto h_final = rms_adaln_cast_fused(
-        x_img, last_norm_weight, Array(1.0f, mx::float32) + scale_f, shift_f, cfg.norm_eps, trunk_dtype);
-    const auto out_tokens = linear_typed(h_final, w, "last.linear", loras);
-    const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
-    return unpatchify_symmetric(out_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
+    return dit_finalize_tokens(
+        w, x, l_txt, lat_h, lat_w, tm, cfg, trunk_dtype, use_step_mod_6d, loras);
 }
 
 namespace {
@@ -4245,6 +4308,112 @@ std::pair<Array, Array> dit_forward_pair(const Weights& w,
                                          const DitConfig& cfg,
                                          const LoraBypassMap* loras,
                                          const DitLayerStream* stream) {
+    if (stream && stream->resident_layers < cfg.num_layers && cfg.num_layers > 0 &&
+        krea2_stream_shared_block_enabled()) {
+        if (latent_nchw.ndim() != 4 || latent_nchw.shape(0) != 1 ||
+            latent_nchw.shape(1) != cfg.latent_channels) {
+            throw std::runtime_error("Krea 2 DiT expected latent [1, C, H_lat, W_lat]");
+        }
+        if (cond_txt.ndim() != 2 || cond_txt.shape(1) != cfg.hidden_size ||
+            uncond_txt.ndim() != 2 || uncond_txt.shape(1) != cfg.hidden_size) {
+            throw std::runtime_error("Krea 2 DiT expected txt_cond [L_txt, hidden_size]");
+        }
+
+        const int lat_h = latent_nchw.shape(2);
+        const int lat_w = latent_nchw.shape(3);
+        const int d = cfg.hidden_size;
+        const int resident_layers = stream->resident_layers;
+        if (resident_layers < 0 || resident_layers > cfg.num_layers ||
+            stream->sources.size() != static_cast<size_t>(cfg.num_layers) ||
+            (!stream->block_dense_loras.empty() &&
+             stream->block_dense_loras.size() != static_cast<size_t>(cfg.num_layers))) {
+            throw std::runtime_error("Krea 2 DiT layer stream does not match the block count");
+        }
+        const auto is_streamed = [&](int layer) {
+            return layer >= resident_layers && layer < cfg.num_layers;
+        };
+
+        std::optional<Weights> streamed_block;
+        if (is_streamed(0)) {
+            streamed_block.emplace(materialize_streamed_block(w, *stream, 0));
+        }
+        const Weights& first_block = streamed_block ? *streamed_block : w;
+        const auto trunk_dtype = vf::image_proj::infer_activation_dtype(first_block.get("blocks.0.attn.wq.weight"));
+        const auto patches = patchify_symmetric(latent_nchw, cfg.patch_h, cfg.patch_w);
+        const auto patches_typed = patches.dtype() == trunk_dtype ? patches : mx::astype(patches, trunk_dtype);
+        const auto img_tokens = linear_typed(patches_typed, w, "first", loras);
+        const auto cond_txt_typed = cond_txt.dtype() == trunk_dtype ? cond_txt : mx::astype(cond_txt, trunk_dtype);
+        const auto uncond_txt_typed = uncond_txt.dtype() == trunk_dtype ? uncond_txt : mx::astype(uncond_txt, trunk_dtype);
+
+        const int l_txt_c = cond_txt_typed.shape(0);
+        const int l_txt_u = uncond_txt_typed.shape(0);
+        const int l_img = img_tokens.shape(0);
+        if (rope.cos.shape(0) != l_img) {
+            throw std::runtime_error("Krea 2 RoPE table length does not match image token count");
+        }
+
+        // Keep cond and uncond as independent sequences on each loaded block to stay bit-exact.
+        Array x_cond = mx::concatenate({cond_txt_typed, img_tokens}, 0);
+        Array x_uncond = mx::concatenate({uncond_txt_typed, img_tokens}, 0);
+        const Array temb_mod_6d = mx::reshape(tm.temb_mod, {6, d});
+
+        const bool pipe_stage_enabled = krea2_pipe_stage_enabled();
+        const bool use_step_mod_6d =
+            mx::default_device() == mx::Device::gpu && krea2_step_mod_6d_enabled();
+        std::vector<Array> prev_pipe_roots_c;
+        std::vector<Array> prev_pipe_roots_u;
+        std::optional<Weights> next_block;
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            if (is_streamed(i)) {
+                if (i > 0 && is_streamed(i - 1)) {
+                    mx::eval(x_cond, x_uncond);
+                }
+                if (next_block) {
+                    streamed_block = std::move(next_block);
+                    next_block.reset();
+                } else if (i > 0) {
+                    streamed_block.emplace(materialize_streamed_block(w, *stream, i));
+                }
+            } else {
+                streamed_block.reset();
+            }
+            if (is_streamed(i + 1)) {
+                next_block.emplace(materialize_streamed_block(w, *stream, i + 1));
+                async_eval_weights(*next_block);
+            }
+            const Weights& bw = streamed_block ? *streamed_block : w;
+            bool block_pipe_c = false;
+            bool block_pipe_u = false;
+            x_cond = dit_forward_block(
+                w, bw, i, std::move(x_cond), l_txt_c, rope, temb_mod_6d, cfg, trunk_dtype,
+                loras, is_streamed(i), pipe_stage_enabled, use_step_mod_6d,
+                prev_pipe_roots_c, &block_pipe_c);
+            if (is_streamed(i)) {
+                vf::async_eval(x_cond);
+            }
+            x_uncond = dit_forward_block(
+                w, bw, i, std::move(x_uncond), l_txt_u, rope, temb_mod_6d, cfg, trunk_dtype,
+                loras, is_streamed(i), pipe_stage_enabled, use_step_mod_6d,
+                prev_pipe_roots_u, &block_pipe_u);
+            if (is_streamed(i)) {
+                if (i + 1 < cfg.num_layers) {
+                    vf::async_eval(x_uncond);
+                } else {
+                    mx::eval(x_cond, x_uncond);
+                }
+            } else if (!block_pipe_c && !block_pipe_u && (i + 1) % 4 == 0 && (i + 1) < cfg.num_layers) {
+                vf::async_eval(x_cond, x_uncond);
+            }
+        }
+        streamed_block.reset();
+
+        auto v_cond = dit_finalize_tokens(
+            w, x_cond, l_txt_c, lat_h, lat_w, tm, cfg, trunk_dtype, use_step_mod_6d, loras);
+        auto v_uncond = dit_finalize_tokens(
+            w, x_uncond, l_txt_u, lat_h, lat_w, tm, cfg, trunk_dtype, use_step_mod_6d, loras);
+        return {std::move(v_cond), std::move(v_uncond)};
+    }
+
     auto v_cond = dit_forward_with_mod(w, latent_nchw, cond_txt, rope, tm, cfg, loras, stream);
     if (stream && stream->resident_layers < cfg.num_layers) {
         mx::eval(v_cond);
