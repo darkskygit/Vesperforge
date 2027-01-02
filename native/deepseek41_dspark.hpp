@@ -8,6 +8,7 @@
 //   - Optional confidence head truncation over [hidden_before_norm, markov_latent]
 
 #include "deepseek41_block.hpp"
+#include "sampling_readout.hpp"
 #include "text_readout.hpp"
 
 #include <algorithm>
@@ -43,6 +44,7 @@ inline int resolve_dspark_batch_k(const char* override_k, size_t width, bool tre
 
 struct DsparkProposal {
     std::vector<uint32_t> draft_tokens;
+    std::vector<Array> draft_q_probs;
     std::vector<float> confidence_logits;
     std::vector<float> confidence_probs;
     int raw_block_size = 0;
@@ -2005,7 +2007,8 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
                                            bool exact_lanes = false,
                                            bool causal_block_for_test = false,
                                            bool always_eval_confidence = false,
-                                           std::span<const std::optional<Woa8Policy>> dspark_woa8_policies = {}) {
+                                           std::span<const std::optional<Woa8Policy>> dspark_woa8_policies = {},
+                                           const sampling::Params* sample = nullptr) {
     DsparkProposal proposal;
     if (!cfg.has_dspark() || max_drafts <= 0) {
         return proposal;
@@ -2100,11 +2103,15 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
         Array prev_tok_gpu(&anchor_i32, {1}, mx::int32);
         std::vector<Array> step_readouts;
         step_readouts.reserve(static_cast<size_t>(block_len));
+        std::vector<Array> step_q_probs;
+        if (sample) {
+            step_q_probs.reserve(static_cast<size_t>(block_len));
+        }
         std::vector<Array> step_latents;
         if (eval_confidence) {
             step_latents.reserve(static_cast<size_t>(block_len));
         }
-        const bool use_fused_markov = supports_dspark_markov_fused(
+        const bool use_fused_markov = !sample && supports_dspark_markov_fused(
             weights, markov_embed_key, markov_head_key, cfg.vocab_size, 1);
         const auto shortlist = use_fused_markov && block_len >= 2
             ? dspark_markov_shortlist(base_logits, weights.get(markov_head_key + ".weight"))
@@ -2138,13 +2145,24 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
             if (eval_confidence) {
                 step_latents.push_back(latent);
             }
-            auto bias = decode_linear(weights, latent, markov_head_key, false);
+            auto bias = decode_linear(weights, latent, markov_head_key, sample ? exact_lanes : false);
             if (bias.dtype() != mx::float32) {
                 bias = mx::astype(bias, mx::float32);
             }
             auto row_base = mx::slice(base_logits, {step, 0}, {step + 1, cfg.vocab_size});
             auto step_logits = mx::add(row_base, bias);
-            auto readout = vf::verify_readout(step_logits);
+            Array readout(0u);
+            if (sample) {
+                sampling::Params step_params = *sample;
+                step_params.abs_pos += static_cast<uint64_t>(step);
+                auto draft = sampling::sample_draft_probs(
+                    step_logits, step_params, {}, {}, sampling::no_extra_seen,
+                    static_cast<uint32_t>(step));
+                readout = std::move(draft.readout);
+                step_q_probs.push_back(std::move(draft.q_probs));
+            } else {
+                readout = vf::verify_readout(step_logits);
+            }
             step_readouts.push_back(readout);
             if (step + 1 < block_len) {
                 auto ok = mx::greater(mx::slice(readout, {0, 0}, {1, 1}), Array(0u, mx::uint32));
@@ -2157,6 +2175,12 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
             : mx::concatenate(std::move(step_readouts), 0);
 
         Array conf_logits(0.0f);
+        std::vector<Array> eval_roots{all_readouts};
+        if (sample) {
+            for (const auto& q : step_q_probs) {
+                eval_roots.push_back(q);
+            }
+        }
         if (eval_confidence) {
             Array markov_latents = use_fused_markov
                 ? weights.embedding(
@@ -2186,18 +2210,21 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
                 auto conf_w_f32 = conf_w.dtype() == mx::float32 ? conf_w : mx::astype(conf_w, mx::float32);
                 conf_logits = mx::squeeze(mx::matmul(features, mx::transpose(conf_w_f32)), -1);
             }
-            mx::eval({all_readouts, conf_logits});
-        } else {
-            mx::eval(all_readouts);
+            eval_roots.push_back(conf_logits);
         }
+        mx::eval(std::move(eval_roots));
 
         const uint32_t* selected = all_readouts.data<uint32_t>();
         for (int step = 0; step < block_len; ++step) {
             if (!selected[2 * step]) {
                 proposal.draft_tokens.clear();
+                proposal.draft_q_probs.clear();
                 return proposal;
             }
             proposal.draft_tokens.push_back(selected[2 * step + 1]);
+        }
+        if (sample) {
+            proposal.draft_q_probs = std::move(step_q_probs);
         }
 
         if (eval_confidence && !proposal.draft_tokens.empty()) {
@@ -2209,9 +2236,48 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
                 proposal.confidence_logits[static_cast<size_t>(step)] = logit;
                 proposal.confidence_probs[static_cast<size_t>(step)] = 1.0f / (1.0f + std::exp(-logit));
             }
-            proposal.draft_tokens.resize(
-                static_cast<size_t>(dspark_confident_drafts(proposal.confidence_probs, confidence_threshold)));
+            const size_t kept = static_cast<size_t>(
+                dspark_confident_drafts(proposal.confidence_probs, confidence_threshold));
+            proposal.draft_tokens.resize(kept);
+            if (proposal.draft_q_probs.size() > kept) {
+                proposal.draft_q_probs.erase(
+                    proposal.draft_q_probs.begin() + static_cast<std::ptrdiff_t>(kept),
+                    proposal.draft_q_probs.end());
+            }
         }
+    } else if (sample) {
+        std::vector<Array> step_readouts;
+        std::vector<Array> step_q_probs;
+        step_readouts.reserve(static_cast<size_t>(block_len));
+        step_q_probs.reserve(static_cast<size_t>(block_len));
+        for (int step = 0; step < block_len; ++step) {
+            sampling::Params step_params = *sample;
+            step_params.abs_pos += static_cast<uint64_t>(step);
+            auto row_base = mx::slice(base_logits, {step, 0}, {step + 1, cfg.vocab_size});
+            auto draft = sampling::sample_draft_probs(
+                row_base, step_params, {}, {}, sampling::no_extra_seen,
+                static_cast<uint32_t>(step));
+            step_readouts.push_back(std::move(draft.readout));
+            step_q_probs.push_back(std::move(draft.q_probs));
+        }
+        Array all_readouts = (step_readouts.size() == 1)
+            ? step_readouts[0]
+            : mx::concatenate(std::move(step_readouts), 0);
+        std::vector<Array> eval_roots{all_readouts};
+        for (const auto& q : step_q_probs) {
+            eval_roots.push_back(q);
+        }
+        mx::eval(std::move(eval_roots));
+        const uint32_t* selected = all_readouts.data<uint32_t>();
+        for (int step = 0; step < block_len; ++step) {
+            if (!selected[2 * step]) {
+                proposal.draft_tokens.clear();
+                proposal.draft_q_probs.clear();
+                return proposal;
+            }
+            proposal.draft_tokens.push_back(selected[2 * step + 1]);
+        }
+        proposal.draft_q_probs = std::move(step_q_probs);
     } else {
         auto readout = vf::verify_readout(base_logits);
         mx::eval(readout);
@@ -2232,6 +2298,7 @@ struct DsparkProposeLane {
     const Session* session = nullptr;
     uint32_t anchor_token = 0;
     int max_drafts = 0;
+    const sampling::Params* sample = nullptr;
 };
 
 // Run the 3-stage DSpark drafter across a cohort of lanes in one weight pass
@@ -2288,7 +2355,7 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
                                               lane.anchor_token, lane.max_drafts,
                                               confidence_threshold, exact_lanes,
                                               causal_block_for_test, always_eval_confidence,
-                                              dspark_woa8_policies);
+                                              dspark_woa8_policies, lane.sample);
         return proposals;
     }
 
@@ -2491,6 +2558,9 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
     const bool eval_confidence = (confidence_threshold > 0.0f || always_eval_confidence)
                                  && has_markov && weights.has(conf_key);
 
+    const bool any_sampled = std::any_of(active_indices.begin(), active_indices.end(),
+                                         [&](size_t idx) { return lanes[idx].sample != nullptr; });
+
     if (has_markov) {
         std::vector<int32_t> prev_init(static_cast<size_t>(p_count));
         for (int p = 0; p < p_count; ++p) {
@@ -2500,12 +2570,21 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
         Array prev_tok_gpu(prev_init.data(), {p_count}, mx::int32);
         std::vector<Array> step_readouts;
         step_readouts.reserve(static_cast<size_t>(max_block));
+        std::vector<std::vector<Array>> lane_q_probs(static_cast<size_t>(p_count));
+        if (any_sampled) {
+            for (int p = 0; p < p_count; ++p) {
+                if (lanes[active_indices[static_cast<size_t>(p)]].sample != nullptr) {
+                    lane_q_probs[static_cast<size_t>(p)].reserve(
+                        static_cast<size_t>(lane_lengths[static_cast<size_t>(p)]));
+                }
+            }
+        }
         std::vector<Array> step_latents;
         if (eval_confidence) {
             step_latents.reserve(static_cast<size_t>(max_block));
         }
 
-        const bool use_fused_markov = exact_lanes && supports_dspark_markov_fused(
+        const bool use_fused_markov = !any_sampled && exact_lanes && supports_dspark_markov_fused(
             weights, markov_embed_key, markov_head_key, cfg.vocab_size, p_count);
         const auto shortlist = use_fused_markov && max_block >= 2 && p_count <= 4
             ? dspark_markov_shortlist(base_logits, weights.get(markov_head_key + ".weight"))
@@ -2551,7 +2630,31 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
             }
             auto row_base = mx::take(base_logits, Array(row_idxs.data(), {p_count}, mx::int32), 0);
             auto step_logits = mx::add(row_base, bias);
-            auto readout = vf::verify_readout(step_logits);
+            Array readout(0u);
+            if (any_sampled) {
+                std::vector<Array> lane_readouts;
+                lane_readouts.reserve(static_cast<size_t>(p_count));
+                for (int p = 0; p < p_count; ++p) {
+                    auto row_p = mx::slice(step_logits, {p, 0}, {p + 1, cfg.vocab_size});
+                    const auto* lane_sample = lanes[active_indices[static_cast<size_t>(p)]].sample;
+                    if (lane_sample != nullptr && step < lane_lengths[static_cast<size_t>(p)]) {
+                        sampling::Params step_params = *lane_sample;
+                        step_params.abs_pos += static_cast<uint64_t>(step);
+                        auto draft = sampling::sample_draft_probs(
+                            row_p, step_params, {}, {}, sampling::no_extra_seen,
+                            static_cast<uint32_t>(step));
+                        lane_readouts.push_back(std::move(draft.readout));
+                        lane_q_probs[static_cast<size_t>(p)].push_back(std::move(draft.q_probs));
+                    } else {
+                        lane_readouts.push_back(vf::verify_readout(row_p));
+                    }
+                }
+                readout = (lane_readouts.size() == 1)
+                    ? std::move(lane_readouts[0])
+                    : mx::concatenate(std::move(lane_readouts), 0);
+            } else {
+                readout = vf::verify_readout(step_logits);
+            }
             step_readouts.push_back(readout);
             if (step + 1 < max_block) {
                 auto ok = mx::greater(mx::slice(readout, {0, 0}, {p_count, 1}), Array(0u, mx::uint32));
@@ -2564,6 +2667,14 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
             : mx::concatenate(std::move(step_readouts), 0);
 
         Array conf_logits(0.0f);
+        std::vector<Array> eval_roots{all_readouts};
+        if (any_sampled) {
+            for (const auto& qs : lane_q_probs) {
+                for (const auto& q : qs) {
+                    eval_roots.push_back(q);
+                }
+            }
+        }
         if (eval_confidence) {
             Array stacked_latents = use_fused_markov
                 ? weights.embedding(
@@ -2603,15 +2714,15 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
                 auto conf_w_f32 = conf_w.dtype() == mx::float32 ? conf_w : mx::astype(conf_w, mx::float32);
                 conf_logits = mx::squeeze(mx::matmul(features, mx::transpose(conf_w_f32)), -1);
             }
-            mx::eval({all_readouts, conf_logits});
-        } else {
-            mx::eval(all_readouts);
+            eval_roots.push_back(conf_logits);
         }
+        mx::eval(std::move(eval_roots));
 
         const uint32_t* selected = all_readouts.data<uint32_t>();
         const float* logits_ptr = eval_confidence ? conf_logits.data<float>() : nullptr;
         for (int p = 0; p < p_count; ++p) {
-            auto& proposal = proposals[active_indices[static_cast<size_t>(p)]];
+            const size_t lane_idx = active_indices[static_cast<size_t>(p)];
+            auto& proposal = proposals[lane_idx];
             const int len = lane_lengths[static_cast<size_t>(p)];
             const int off = offsets[static_cast<size_t>(p)];
             proposal.draft_tokens.reserve(static_cast<size_t>(len));
@@ -2620,10 +2731,14 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
                 const int idx = step * p_count + p;
                 if (!selected[2 * idx]) {
                     proposal.draft_tokens.clear();
+                    proposal.draft_q_probs.clear();
                     ok_lane = false;
                     break;
                 }
                 proposal.draft_tokens.push_back(selected[2 * idx + 1]);
+            }
+            if (ok_lane && lanes[lane_idx].sample != nullptr) {
+                proposal.draft_q_probs = std::move(lane_q_probs[static_cast<size_t>(p)]);
             }
             if (ok_lane && eval_confidence && !proposal.draft_tokens.empty()) {
                 proposal.confidence_logits.resize(static_cast<size_t>(len));
@@ -2633,8 +2748,73 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
                     proposal.confidence_logits[static_cast<size_t>(step)] = logit;
                     proposal.confidence_probs[static_cast<size_t>(step)] = 1.0f / (1.0f + std::exp(-logit));
                 }
-                proposal.draft_tokens.resize(
-                    static_cast<size_t>(dspark_confident_drafts(proposal.confidence_probs, confidence_threshold)));
+                const size_t kept = static_cast<size_t>(
+                    dspark_confident_drafts(proposal.confidence_probs, confidence_threshold));
+                proposal.draft_tokens.resize(kept);
+                if (proposal.draft_q_probs.size() > kept) {
+                    proposal.draft_q_probs.erase(
+                        proposal.draft_q_probs.begin() + static_cast<std::ptrdiff_t>(kept),
+                        proposal.draft_q_probs.end());
+                }
+            }
+        }
+    } else if (any_sampled) {
+        std::vector<Array> row_readouts;
+        row_readouts.reserve(static_cast<size_t>(total_rows));
+        std::vector<std::vector<Array>> lane_q_probs(static_cast<size_t>(p_count));
+        for (int p = 0; p < p_count; ++p) {
+            const size_t lane_idx = active_indices[static_cast<size_t>(p)];
+            const int len = lane_lengths[static_cast<size_t>(p)];
+            const int off = offsets[static_cast<size_t>(p)];
+            const auto* lane_sample = lanes[lane_idx].sample;
+            if (lane_sample != nullptr) {
+                lane_q_probs[static_cast<size_t>(p)].reserve(static_cast<size_t>(len));
+            }
+            for (int step = 0; step < len; ++step) {
+                auto row_base = mx::slice(base_logits, {off + step, 0}, {off + step + 1, cfg.vocab_size});
+                if (lane_sample != nullptr) {
+                    sampling::Params step_params = *lane_sample;
+                    step_params.abs_pos += static_cast<uint64_t>(step);
+                    auto draft = sampling::sample_draft_probs(
+                        row_base, step_params, {}, {}, sampling::no_extra_seen,
+                        static_cast<uint32_t>(step));
+                    row_readouts.push_back(std::move(draft.readout));
+                    lane_q_probs[static_cast<size_t>(p)].push_back(std::move(draft.q_probs));
+                } else {
+                    row_readouts.push_back(vf::verify_readout(row_base));
+                }
+            }
+        }
+        Array all_readouts = (row_readouts.size() == 1)
+            ? row_readouts[0]
+            : mx::concatenate(std::move(row_readouts), 0);
+        std::vector<Array> eval_roots{all_readouts};
+        for (const auto& qs : lane_q_probs) {
+            for (const auto& q : qs) {
+                eval_roots.push_back(q);
+            }
+        }
+        mx::eval(std::move(eval_roots));
+        const uint32_t* selected = all_readouts.data<uint32_t>();
+        for (int p = 0; p < p_count; ++p) {
+            const size_t lane_idx = active_indices[static_cast<size_t>(p)];
+            auto& proposal = proposals[lane_idx];
+            const int len = lane_lengths[static_cast<size_t>(p)];
+            const int off = offsets[static_cast<size_t>(p)];
+            proposal.draft_tokens.reserve(static_cast<size_t>(len));
+            bool ok_lane = true;
+            for (int step = 0; step < len; ++step) {
+                const int idx = off + step;
+                if (!selected[2 * idx]) {
+                    proposal.draft_tokens.clear();
+                    proposal.draft_q_probs.clear();
+                    ok_lane = false;
+                    break;
+                }
+                proposal.draft_tokens.push_back(selected[2 * idx + 1]);
+            }
+            if (ok_lane && lanes[lane_idx].sample != nullptr) {
+                proposal.draft_q_probs = std::move(lane_q_probs[static_cast<size_t>(p)]);
             }
         }
     } else {

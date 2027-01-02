@@ -409,9 +409,14 @@ impl Decoder {
             return Ok(step.tokens[0]);
         }
         if self.sampling.uses_sampled_readout(false) {
-            if let Some(step) = session.copy_step_sampled(last, remaining, &self.sampling)? {
-                self.queue.extend(&step.committed()[1..]);
-                return Ok(step.tokens[0]);
+            match session.copy_step_sampled(last, remaining, &self.sampling) {
+                Ok(Some(step)) if step.count > 0 => {
+                    self.queue.extend(&step.committed()[1..]);
+                    return Ok(step.tokens[0]);
+                }
+                Ok(_) => {}
+                Err(err) if err.copy_nonfinite_rows().is_some() => {}
+                Err(err) => return Err(err),
             }
             return session.decode_sampled(last, &self.sampling, None, None);
         }

@@ -343,15 +343,16 @@ struct ReferenceRejectionResult {
 inline std::optional<uint32_t> reference_sample_draft_probs(
     std::span<const float> logits, const Params& p, std::span<const uint32_t> mask_words,
     std::span<const uint32_t> seen_words, std::vector<float>& q_probs,
-    uint32_t extra_seen = no_extra_seen) {
+    uint32_t extra_seen = no_extra_seen, uint32_t step_index = 0) {
     if (!reference_distribution(logits, p, mask_words, seen_words, q_probs, extra_seen)) {
         return std::nullopt;
     }
+    const uint32_t draft_domain = (step_index << 2) | domain_draft;
     std::optional<size_t> pick;
     float pick_score = 0.0f;
     for (size_t i = 0; i < q_probs.size(); ++i) {
         if (!(q_probs[i] > 0.0f)) continue;
-        const float u = uniform(p.seed, p.abs_pos, static_cast<uint32_t>(i), domain_draft);
+        const float u = uniform(p.seed, p.abs_pos, static_cast<uint32_t>(i), draft_domain);
         const float score = std::log(q_probs[i]) - std::log(-std::log(u));
         if (!pick || score > pick_score) {
             pick = i;
@@ -368,7 +369,8 @@ inline std::optional<uint32_t> reference_sample_draft_probs(
 inline ReferenceRejectionResult reference_rejection_verify_row0(
     std::span<const float> logits, std::span<const float> q_probs, uint32_t draft_token,
     const Params& p, std::span<const uint32_t> mask_words,
-    std::span<const uint32_t> seen_words, uint32_t extra_seen = no_extra_seen) {
+    std::span<const uint32_t> seen_words, uint32_t extra_seen = no_extra_seen,
+    uint32_t step_index = 0) {
     if (q_probs.size() != logits.size()) {
         return {};
     }
@@ -381,7 +383,9 @@ inline ReferenceRejectionResult reference_rejection_verify_row0(
     if (!std::isfinite(q_d) || q_d < 0.0f) {
         return {};
     }
-    const float u_acc = uniform(p.seed, p.abs_pos, 0u, domain_accept);
+    const uint32_t accept_domain = (step_index << 2) | domain_accept;
+    const uint32_t residual_domain = (step_index << 2) | domain_residual;
+    const float u_acc = uniform(p.seed, p.abs_pos, 0u, accept_domain);
     if (q_d > 0.0f && p_d > 0.0f && (p_d >= q_d || u_acc * q_d < p_d)) {
         return {true, true, draft_token};
     }
@@ -395,7 +399,7 @@ inline ReferenceRejectionResult reference_rejection_verify_row0(
         if (!std::isfinite(q_i) || q_i < 0.0f) {
             return {};
         }
-        const float u = uniform(p.seed, p.abs_pos, static_cast<uint32_t>(i), domain_residual);
+        const float u = uniform(p.seed, p.abs_pos, static_cast<uint32_t>(i), residual_domain);
         const float gumbel = -std::log(-std::log(u));
         const float res = p_probs[i] - q_i;
         if (res > 0.0f) {
@@ -886,7 +890,8 @@ inline const char* draft_probs_kernel_source() {
     const uint top_k = params[6];
     const uint flags = params[7];
     const float presence_penalty = as_type<float>(params[8]);
-    const uint extra = extra_seen[0];
+    const uint extra = meta[0];
+    const uint draft_domain = (meta[1] << 2) | 1u;
     const bool has_mask = (flags & 1u) != 0;
     const bool penalty_nonzero = (as_type<uint>(presence_penalty) & 0x7fffffffu) != 0u;
     const bool has_seen = (flags & 2u) != 0 && penalty_nonzero;
@@ -1124,7 +1129,7 @@ inline const char* draft_probs_kernel_source() {
         const float scaled = metal::precise::divide(z - zmax, temp);
         const float w = metal::precise::exp(scaled);
         vf_s2_neumaier_add(sum, comp, w);
-        const uint word = vf_s2_philox0(pos_lo, pos_hi, col, 1u, seed_lo, seed_hi);
+        const uint word = vf_s2_philox0(pos_lo, pos_hi, col, draft_domain, seed_lo, seed_hi);
         const float u = (float(word >> 8) + 0.5f) * (1.0f / 16777216.0f);
         const float score = scaled - metal::precise::log(-metal::precise::log(u));
         if (bi == 0xffffffffu || score > bs || (score == bs && col < bi)) {
@@ -1177,6 +1182,8 @@ inline const char* rejection_verify_kernel_source() {
     const float presence_penalty = as_type<float>(params[8]);
     const uint draft_tok = meta[0];
     const uint extra = meta[1];
+    const uint accept_domain = (meta[2] << 2) | 2u;
+    const uint residual_domain = (meta[2] << 2) | 3u;
     const bool has_mask = (flags & 1u) != 0;
     const bool penalty_nonzero = (as_type<uint>(presence_penalty) & 0x7fffffffu) != 0u;
     const bool has_seen = (flags & 2u) != 0 && penalty_nonzero;
@@ -1439,7 +1446,7 @@ inline const char* rejection_verify_kernel_source() {
         }
         return;
     }
-    const uint acc_word = vf_s2_philox0(pos_lo, pos_hi, 0u, 2u, seed_lo, seed_hi);
+    const uint acc_word = vf_s2_philox0(pos_lo, pos_hi, 0u, accept_domain, seed_lo, seed_hi);
     const float u_acc = (float(acc_word >> 8) + 0.5f) * (1.0f / 16777216.0f);
     const bool accepted = (q_d > 0.0f) && (p_d > 0.0f) &&
                           ((p_d >= q_d) || (u_acc * q_d < p_d));
@@ -1472,7 +1479,7 @@ inline const char* rejection_verify_kernel_source() {
             q_bad = 1u;
             continue;
         }
-        const uint word = vf_s2_philox0(pos_lo, pos_hi, col, 3u, seed_lo, seed_hi);
+        const uint word = vf_s2_philox0(pos_lo, pos_hi, col, residual_domain, seed_lo, seed_hi);
         const float u = (float(word >> 8) + 0.5f) * (1.0f / 16777216.0f);
         const float gumbel = -metal::precise::log(-metal::precise::log(u));
         const float res = p_i - q_i;
@@ -1925,12 +1932,13 @@ struct SampleDraftResult {
     mlx::core::array q_probs;  // [V] float32 normalized draft distribution
 };
 
-// Draw a sampled draft token from `scores` ([1, V] or [V]) using domain_draft and return
+// Draw a sampled draft token from `scores` ([1, V] or [V]) using the step draft domain and return
 // both the [1, 2] uint32 readout and the normalized FP32 draft probability vector q_probs.
 inline SampleDraftResult sample_draft_probs(const mlx::core::array& scores, const Params& params,
                                             std::span<const uint32_t> mask_words = {},
                                             std::span<const uint32_t> seen_words = {},
-                                            uint32_t extra_seen = no_extra_seen) {
+                                            uint32_t extra_seen = no_extra_seen,
+                                            uint32_t step_index = 0) {
     namespace mx = mlx::core;
     const int vocab = scores.shape(-1);
     const int lanes = vocab > 0 ? static_cast<int>(scores.size()) / vocab : 0;
@@ -1955,13 +1963,13 @@ inline SampleDraftResult sample_draft_probs(const mlx::core::array& scores, cons
         const auto token = reference_sample_draft_probs(
             {host.data<float>(), static_cast<size_t>(vocab)}, params,
             has_mask ? mask_words : std::span<const uint32_t>{},
-            has_seen ? seen_words : std::span<const uint32_t>{}, q_probs, extra_seen);
+            has_seen ? seen_words : std::span<const uint32_t>{}, q_probs, extra_seen, step_index);
         const uint32_t out_words[2] = {token ? 1u : 0u, token.value_or(0u)};
         return {mx::array(out_words, {1, 2}, mx::uint32),
                 mx::array(q_probs.data(), {vocab}, mx::float32)};
     }
     static const auto kernel = vf::metal_kernel(
-        "vf_sampling_draft_probs", {"inp", "mask", "seen", "params", "extra_seen"},
+        "vf_sampling_draft_probs", {"inp", "mask", "seen", "params", "meta"},
         {"out", "q_probs", "cand"}, detail::draft_probs_kernel_source(), detail::kernel_v2_header());
     auto flat = mx::reshape(scores, {1, vocab});
     if (!flat.flags().row_contiguous) {
@@ -1969,6 +1977,7 @@ inline SampleDraftResult sample_draft_probs(const mlx::core::array& scores, cons
     }
     uint32_t param_words[10];
     std::memcpy(param_words, &params, sizeof(Params));
+    const uint32_t meta_words[2] = {extra_seen, step_index};
     const int mask_width = has_mask ? words : 1;
     const int seen_width = has_seen ? words : 1;
     auto mask = has_mask ? mx::array(mask_words.data(), {1, words}, mx::uint32)
@@ -1976,8 +1985,8 @@ inline SampleDraftResult sample_draft_probs(const mlx::core::array& scores, cons
     auto seen = has_seen ? mx::array(seen_words.data(), {1, words}, mx::uint32)
                          : mx::zeros({1, 1}, mx::uint32);
     auto param_arr = mx::array(param_words, {1, 10}, mx::uint32);
-    auto extra_arr = mx::array(&extra_seen, {1}, mx::uint32);
-    auto outputs = kernel({flat, mask, seen, param_arr, extra_arr},
+    auto meta_arr = mx::array(meta_words, {2}, mx::uint32);
+    auto outputs = kernel({flat, mask, seen, param_arr, meta_arr},
                           {{1, 2}, {vocab}, {vocab, 3}},
                           {mx::uint32, mx::float32, mx::uint32},
                           {detail::threads_v2, 1, 1}, {detail::threads_v2, 1, 1},
@@ -1993,7 +2002,8 @@ inline mlx::core::array rejection_verify_row0(const mlx::core::array& scores,
                                               uint32_t draft_token, const Params& params,
                                               std::span<const uint32_t> mask_words = {},
                                               std::span<const uint32_t> seen_words = {},
-                                              uint32_t extra_seen = no_extra_seen) {
+                                              uint32_t extra_seen = no_extra_seen,
+                                              uint32_t step_index = 0) {
     namespace mx = mlx::core;
     const int vocab = scores.shape(-1);
     const int lanes = vocab > 0 ? static_cast<int>(scores.size()) / vocab : 0;
@@ -2023,7 +2033,7 @@ inline mlx::core::array rejection_verify_row0(const mlx::core::array& scores,
             {host_q.data<float>(), static_cast<size_t>(vocab)},
             draft_token, params,
             has_mask ? mask_words : std::span<const uint32_t>{},
-            has_seen ? seen_words : std::span<const uint32_t>{}, extra_seen);
+            has_seen ? seen_words : std::span<const uint32_t>{}, extra_seen, step_index);
         const uint32_t out_words[3] = {res.ok ? 1u : 0u, res.accepted ? 1u : 0u, res.token};
         return mx::array(out_words, {1, 3}, mx::uint32);
     }
@@ -2038,7 +2048,7 @@ inline mlx::core::array rejection_verify_row0(const mlx::core::array& scores,
     auto q_flat = q_probs.flags().row_contiguous ? q_probs : mx::contiguous(q_probs);
     uint32_t param_words[10];
     std::memcpy(param_words, &params, sizeof(Params));
-    const uint32_t meta_words[2] = {draft_token, extra_seen};
+    const uint32_t meta_words[3] = {draft_token, extra_seen, step_index};
     const int mask_width = has_mask ? words : 1;
     const int seen_width = has_seen ? words : 1;
     auto mask = has_mask ? mx::array(mask_words.data(), {1, words}, mx::uint32)
@@ -2046,7 +2056,7 @@ inline mlx::core::array rejection_verify_row0(const mlx::core::array& scores,
     auto seen = has_seen ? mx::array(seen_words.data(), {1, words}, mx::uint32)
                          : mx::zeros({1, 1}, mx::uint32);
     auto param_arr = mx::array(param_words, {1, 10}, mx::uint32);
-    auto meta_arr = mx::array(meta_words, {2}, mx::uint32);
+    auto meta_arr = mx::array(meta_words, {3}, mx::uint32);
     return kernel({flat, q_flat, mask, seen, param_arr, meta_arr},
                   {{1, 3}, {vocab, 3}}, {mx::uint32, mx::uint32},
                   {detail::threads_v2, 1, 1}, {detail::threads_v2, 1, 1},

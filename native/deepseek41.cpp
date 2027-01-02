@@ -2705,11 +2705,16 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      std::span<const uint32_t> stop_tokens,
                                      Array* out_logits,
                                      bool maintain_dspark,
-                                     const sampling::Params* sample) {
+                                     const sampling::Params* sample,
+                                     std::span<const Array> draft_q_probs) {
     vf::precision::check(plan);
     if (tokens.empty() || tokens.size() > MAX_SINGLE_VERIFY_ROWS ||
         tokens.size() > static_cast<size_t>(session.config.swa_ring_size - session.config.window_size)) {
         throw std::invalid_argument("invalid DeepSeek single-lane verify rows");
+    }
+    if (!draft_q_probs.empty() &&
+        (sample == nullptr || draft_q_probs.size() != tokens.size() - 1)) {
+        throw std::invalid_argument("DeepSeek rejection verification needs matching draft distributions");
     }
     const int rows = static_cast<int>(tokens.size());
     if (is_image != nullptr && !is_image->empty() && static_cast<int>(is_image->size()) != rows) {
@@ -2809,19 +2814,44 @@ VerifyStepResult forward_verify_step(const Model& model,
         session.cursor += rows;
 
         Array logits = final_readout(model, h, pre_mix, exact_lanes, !out_logits);
-        // Copy proposes a point mass at the draft token. Take the ordinary target
-        // draw at each position. Equality accepts with p(draft), and conditional
-        // on inequality the draw already has the normalized residual law.
-        const auto readout = [&] {
-            if (!sample) return vf::verify_readout(logits);
-            std::array<sampling::Params, MAX_SINGLE_VERIFY_ROWS> params;
-            for (int r = 0; r < rows; ++r) {
-                params[r] = *sample;
-                params[r].abs_pos += r;
+        const bool rejection_sampled = sample != nullptr && !draft_q_probs.empty();
+        std::vector<Array> eval_roots;
+        Array readout(0u);
+        std::vector<Array> rej_readouts;
+        Array bonus_readout(0u);
+        if (rejection_sampled) {
+            const int k = rows - 1;
+            rej_readouts.reserve(static_cast<size_t>(k));
+            for (int r = 0; r < k; ++r) {
+                sampling::Params rp = *sample;
+                rp.abs_pos += static_cast<uint64_t>(r);
+                auto row_logits = mx::slice(logits, {r, 0}, {r + 1, cfg.vocab_size});
+                rej_readouts.push_back(sampling::rejection_verify_row0(
+                    row_logits, draft_q_probs[static_cast<size_t>(r)],
+                    static_cast<uint32_t>(tokens[static_cast<size_t>(r + 1)]), rp, {}, {},
+                    sampling::no_extra_seen, static_cast<uint32_t>(r)));
+                eval_roots.push_back(rej_readouts.back());
             }
-            return sampling::sample_readout(logits, {params.data(), tokens.size()}, {});
-        }();
-        std::vector<Array> eval_roots{readout};
+            sampling::Params bp = *sample;
+            bp.abs_pos += static_cast<uint64_t>(k);
+            auto bonus_logits = mx::slice(logits, {k, 0}, {k + 1, cfg.vocab_size});
+            bonus_readout = sampling::sample_readout(bonus_logits, {&bp, 1}, {});
+            eval_roots.push_back(bonus_readout);
+        } else {
+            // Copy proposes a point mass at the draft token. Take the ordinary target
+            // draw at each position. Equality accepts with p(draft), and conditional
+            // on inequality the draw already has the normalized residual law.
+            readout = [&] {
+                if (!sample) return vf::verify_readout(logits);
+                std::array<sampling::Params, MAX_SINGLE_VERIFY_ROWS> params;
+                for (int r = 0; r < rows; ++r) {
+                    params[r] = *sample;
+                    params[r].abs_pos += r;
+                }
+                return sampling::sample_readout(logits, {params.data(), tokens.size()}, {});
+            }();
+            eval_roots.push_back(readout);
+        }
         if (out_logits != nullptr) {
             eval_roots.push_back(logits);
         }
@@ -2837,29 +2867,61 @@ VerifyStepResult forward_verify_step(const Model& model,
         }
 
         VerifyStepResult result;
-        const uint32_t* selected = readout.data<uint32_t>();
-        const auto prediction = [&](int r) { return selected[2 * r + 1]; };
-        if (!sample) {
-            result.argmax.reserve(tokens.size());
-            for (int r = 0; r < rows; ++r) result.argmax.push_back(prediction(r));
-        }
         const auto is_stop = [&](uint32_t tok) {
             return std::find(stop_tokens.begin(), stop_tokens.end(), tok) != stop_tokens.end();
         };
         const int emit_limit = max_emit > 0 ? std::min(rows, max_emit) : rows;
         result.emitted.reserve(static_cast<size_t>(emit_limit));
-        for (int r = 0; r < emit_limit; ++r) {
-            if (!selected[2 * r]) {
-                throw vf::NonFiniteTextLogits();
+        if (rejection_sampled) {
+            const int k = rows - 1;
+            const int draft_check = std::min(k, emit_limit);
+            bool rejected = false;
+            bool stopped = false;
+            for (int r = 0; r < draft_check; ++r) {
+                const uint32_t* w = rej_readouts[static_cast<size_t>(r)].data<uint32_t>();
+                if (!w[0]) {
+                    throw vf::NonFiniteTextLogits();
+                }
+                const uint32_t tok = w[2];
+                result.emitted.push_back(tok);
+                if (!w[1]) {
+                    rejected = true;
+                    break;
+                }
+                ++result.accepted_drafts;
+                if (is_stop(tok)) {
+                    stopped = true;
+                    break;
+                }
             }
-            const uint32_t tok = prediction(r);
-            result.emitted.push_back(tok);
-            if (r + 1 == rows || tok != static_cast<uint32_t>(tokens[r + 1])) {
-                break;
+            if (!rejected && !stopped && result.accepted_drafts == k &&
+                static_cast<int>(result.emitted.size()) < emit_limit) {
+                const uint32_t* bw = bonus_readout.data<uint32_t>();
+                if (!bw[0]) {
+                    throw vf::NonFiniteTextLogits();
+                }
+                result.emitted.push_back(bw[1]);
             }
-            ++result.accepted_drafts;
-            if (is_stop(tok)) {
-                break;
+        } else {
+            const uint32_t* selected = readout.data<uint32_t>();
+            const auto prediction = [&](int r) { return selected[2 * r + 1]; };
+            if (!sample) {
+                result.argmax.reserve(tokens.size());
+                for (int r = 0; r < rows; ++r) result.argmax.push_back(prediction(r));
+            }
+            for (int r = 0; r < emit_limit; ++r) {
+                if (!selected[2 * r]) {
+                    throw vf::NonFiniteTextLogits();
+                }
+                const uint32_t tok = prediction(r);
+                result.emitted.push_back(tok);
+                if (r + 1 == rows || tok != static_cast<uint32_t>(tokens[r + 1])) {
+                    break;
+                }
+                ++result.accepted_drafts;
+                if (is_stop(tok)) {
+                    break;
+                }
             }
         }
         result.kept_inputs = static_cast<int>(result.emitted.size());
@@ -2946,6 +3008,10 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
             (!lane.is_image.empty() && lane.is_image.size() != lane.tokens.size()) ||
             lane.tokens.size() > static_cast<size_t>(MAX_COHORT_VERIFY_ROWS - total_rows)) {
             throw std::invalid_argument("invalid DeepSeek cohort verify rows");
+        }
+        if (!lane.draft_q_probs.empty() &&
+            (lane.sample == nullptr || lane.draft_q_probs.size() != lane.tokens.size() - 1)) {
+            throw std::invalid_argument("DeepSeek cohort rejection verification needs matching draft distributions");
         }
         const int rows = static_cast<int>(lane.tokens.size());
         lane.session->check_capacity(rows);
@@ -3059,8 +3125,60 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
         }
 
         Array logits = final_readout(model, h, pre_mix, true, !out_logits);
-        Array readout = vf::verify_readout(logits);
-        std::vector<Array> roots{readout};
+        const bool any_sampled = std::any_of(lanes.begin(), lanes.end(),
+                                             [](const auto& l) { return l.sample != nullptr; });
+        std::vector<Array> roots;
+        Array greedy_readout(0u);
+        std::vector<std::vector<Array>> lane_rej;
+        std::vector<std::optional<Array>> lane_bonus;
+        std::vector<std::optional<Array>> lane_direct_readout;
+        if (!any_sampled) {
+            greedy_readout = vf::verify_readout(logits);
+            roots.push_back(greedy_readout);
+        } else {
+            lane_rej.resize(lanes.size());
+            lane_bonus.resize(lanes.size());
+            lane_direct_readout.resize(lanes.size());
+            int off = 0;
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                const auto& lane = lanes[i];
+                const int rows_i = lengths[i];
+                const int k_i = rows_i - 1;
+                if (lane.sample != nullptr && !lane.draft_q_probs.empty()) {
+                    lane_rej[i].reserve(static_cast<size_t>(k_i));
+                    for (int r = 0; r < k_i; ++r) {
+                        sampling::Params rp = *lane.sample;
+                        rp.abs_pos += static_cast<uint64_t>(r);
+                        auto row_logits = mx::slice(logits, {off + r, 0}, {off + r + 1, cfg.vocab_size});
+                        lane_rej[i].push_back(sampling::rejection_verify_row0(
+                            row_logits, lane.draft_q_probs[static_cast<size_t>(r)],
+                            static_cast<uint32_t>(lane.tokens[static_cast<size_t>(r + 1)]), rp, {}, {},
+                            sampling::no_extra_seen, static_cast<uint32_t>(r)));
+                        roots.push_back(lane_rej[i].back());
+                    }
+                    sampling::Params bp = *lane.sample;
+                    bp.abs_pos += static_cast<uint64_t>(k_i);
+                    auto bonus_logits = mx::slice(logits, {off + k_i, 0}, {off + k_i + 1, cfg.vocab_size});
+                    lane_bonus[i] = sampling::sample_readout(bonus_logits, {&bp, 1}, {});
+                    roots.push_back(*lane_bonus[i]);
+                } else {
+                    auto lane_logits = mx::slice(logits, {off, 0}, {off + rows_i, cfg.vocab_size});
+                    if (lane.sample != nullptr) {
+                        std::array<sampling::Params, MAX_VERIFY_ROWS_PER_LANE> params;
+                        for (int r = 0; r < rows_i; ++r) {
+                            params[static_cast<size_t>(r)] = *lane.sample;
+                            params[static_cast<size_t>(r)].abs_pos += static_cast<uint64_t>(r);
+                        }
+                        lane_direct_readout[i] = sampling::sample_readout(
+                            lane_logits, {params.data(), static_cast<size_t>(rows_i)}, {});
+                    } else {
+                        lane_direct_readout[i] = vf::verify_readout(lane_logits);
+                    }
+                    roots.push_back(*lane_direct_readout[i]);
+                }
+                off += rows_i;
+            }
+        }
         if (out_logits != nullptr) roots.push_back(logits);
         if (track_dspark) {
             for (const auto& t : verify_taps) roots.push_back(t);
@@ -3073,31 +3191,101 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
         if (out_logits != nullptr) *out_logits = std::move(logits);
 
         std::array<CopyBatchStep, MAX_DECODE_LANES> results{};
-        const uint32_t* row = readout.data<uint32_t>();
         bool any_nonfinite = false;
-        for (size_t i = 0; i < lanes.size(); ++i) {
-            const auto& lane = lanes[i];
-            auto& result = results[i];
-            result.drafted = static_cast<uint32_t>(lengths[i] - 1);
-            while (result.accepted < result.drafted && row[2 * result.accepted] &&
-                   row[2 * result.accepted + 1] == static_cast<uint32_t>(lane.tokens[result.accepted + 1])) {
-                ++result.accepted;
-            }
+        if (!any_sampled) {
+            const uint32_t* row = greedy_readout.data<uint32_t>();
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                const auto& lane = lanes[i];
+                auto& result = results[i];
+                result.drafted = static_cast<uint32_t>(lengths[i] - 1);
+                while (result.accepted < result.drafted && row[2 * result.accepted] &&
+                       row[2 * result.accepted + 1] == static_cast<uint32_t>(lane.tokens[result.accepted + 1])) {
+                    ++result.accepted;
+                }
 
-            const uint32_t limit = std::min(1 + result.accepted, static_cast<uint32_t>(lane.max_emit));
-            for (uint32_t j = 0; j < limit; ++j) {
-                if (!row[2 * j]) {
-                    result.nonfinite = true;
-                    any_nonfinite = true;
-                    break;
+                const uint32_t limit = std::min(1 + result.accepted, static_cast<uint32_t>(lane.max_emit));
+                for (uint32_t j = 0; j < limit; ++j) {
+                    if (!row[2 * j]) {
+                        result.nonfinite = true;
+                        any_nonfinite = true;
+                        break;
+                    }
+                    const uint32_t token = row[2 * j + 1];
+                    result.emitted[result.count++] = token;
+                    if (std::find(lane.stop_tokens.begin(), lane.stop_tokens.end(), token) != lane.stop_tokens.end()) {
+                        break;
+                    }
                 }
-                const uint32_t token = row[2 * j + 1];
-                result.emitted[result.count++] = token;
-                if (std::find(lane.stop_tokens.begin(), lane.stop_tokens.end(), token) != lane.stop_tokens.end()) {
-                    break;
+                row += 2 * lengths[i];
+            }
+        } else {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                const auto& lane = lanes[i];
+                auto& result = results[i];
+                const int rows_i = lengths[i];
+                const int k_i = rows_i - 1;
+                result.drafted = static_cast<uint32_t>(k_i);
+                const uint32_t emit_limit = std::min(static_cast<uint32_t>(rows_i),
+                                                     static_cast<uint32_t>(lane.max_emit));
+                const auto is_stop = [&](uint32_t tok) {
+                    return std::find(lane.stop_tokens.begin(), lane.stop_tokens.end(), tok) !=
+                           lane.stop_tokens.end();
+                };
+                if (lane.sample != nullptr && !lane.draft_q_probs.empty()) {
+                    const uint32_t draft_check = std::min(static_cast<uint32_t>(k_i), emit_limit);
+                    bool rejected = false;
+                    bool stopped = false;
+                    for (uint32_t r = 0; r < draft_check; ++r) {
+                        const uint32_t* w = lane_rej[i][r].data<uint32_t>();
+                        if (!w[0]) {
+                            result.nonfinite = true;
+                            any_nonfinite = true;
+                            rejected = true;
+                            break;
+                        }
+                        const uint32_t token = w[2];
+                        result.emitted[result.count++] = token;
+                        if (!w[1]) {
+                            rejected = true;
+                            break;
+                        }
+                        ++result.accepted;
+                        if (is_stop(token)) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if (!result.nonfinite && !rejected && !stopped &&
+                        result.accepted == static_cast<uint32_t>(k_i) && result.count < emit_limit) {
+                        const uint32_t* bw = lane_bonus[i]->data<uint32_t>();
+                        if (!bw[0]) {
+                            result.nonfinite = true;
+                            any_nonfinite = true;
+                        } else {
+                            result.emitted[result.count++] = bw[1];
+                        }
+                    }
+                } else {
+                    const uint32_t* row = lane_direct_readout[i]->data<uint32_t>();
+                    for (uint32_t r = 0; r < emit_limit; ++r) {
+                        if (!row[2 * r]) {
+                            result.nonfinite = true;
+                            any_nonfinite = true;
+                            break;
+                        }
+                        const uint32_t token = row[2 * r + 1];
+                        result.emitted[result.count++] = token;
+                        if (r + 1 == static_cast<uint32_t>(rows_i) ||
+                            token != static_cast<uint32_t>(lane.tokens[r + 1])) {
+                            break;
+                        }
+                        ++result.accepted;
+                        if (is_stop(token)) {
+                            break;
+                        }
+                    }
                 }
             }
-            row += 2 * lengths[i];
         }
         if (any_nonfinite) {
             discard();
@@ -3183,7 +3371,8 @@ DsparkProposal forward_dspark_propose(const Model& model,
                                       float confidence_threshold,
                                       bool exact_lanes,
                                       bool causal_block_for_test,
-                                      bool always_eval_confidence) {
+                                      bool always_eval_confidence,
+                                      const sampling::Params* sample) {
     session.check_not_paused();
     std::optional<ProfileScope> profile;
     const std::array profile_lanes{&session};
@@ -3192,7 +3381,7 @@ DsparkProposal forward_dspark_propose(const Model& model,
     return propose_dspark_block(model.weights, model.prefix, model.config, session,
                                 anchor_token, max_drafts, confidence_threshold,
                                 exact_lanes, causal_block_for_test, always_eval_confidence,
-                                model.dspark_woa8_policies);
+                                model.dspark_woa8_policies, sample);
 }
 
 std::vector<DsparkProposal> forward_dspark_propose_batch(

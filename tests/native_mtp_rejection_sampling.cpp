@@ -1144,6 +1144,215 @@ void run_batch_parity_suite() {
     Qwen27BatchFixture qwen27;
     run_sampled_batch_parity_for_model("qwen27", &qwen27.model, Qwen27BatchFixture::vocab);
 }
+
+void run_step_index_multistep_suite() {
+    constexpr int V = 16;
+    constexpr int K = 4;
+    constexpr uint64_t N = 20000;
+    constexpr uint64_t BATCH = 250;
+
+    // 1. GPU vs CPU reference 0-ULP parity across step_index 0..4, and default == step_index 0.
+    std::mt19937_64 rng(0x7a115e0d41c3b2a1ull);
+    std::normal_distribution<float> dist(0.0f, 1.8f);
+    std::vector<float> draft_logits(V), target_logits(V);
+    for (int i = 0; i < V; ++i) {
+        draft_logits[static_cast<size_t>(i)] = dist(rng);
+        target_logits[static_cast<size_t>(i)] = dist(rng);
+    }
+    const auto draft_arr = mx::array(draft_logits.data(), {1, V}, mx::float32);
+    const auto target_arr = mx::array(target_logits.data(), {1, V}, mx::float32);
+
+    sampling::Params base{};
+    base.seed = 0xfeedface12345678ull;
+    base.abs_pos = 100;
+    base.temperature = 0.85f;
+    base.top_p_q20 = q20(0.9f);
+    base.top_k = 8;
+
+    {
+        auto def_d = sampling::sample_draft_probs(draft_arr, base);
+        auto zero_d = sampling::sample_draft_probs(draft_arr, base, {}, {}, sampling::no_extra_seen, 0u);
+        mx::eval({def_d.readout, def_d.q_probs, zero_d.readout, zero_d.q_probs});
+        if (std::memcmp(def_d.readout.data<uint32_t>(), zero_d.readout.data<uint32_t>(), 8) != 0 ||
+            std::memcmp(def_d.q_probs.data<float>(), zero_d.q_probs.data<float>(), V * sizeof(float)) != 0) {
+            throw std::runtime_error("step_index == 0 draft readout diverged from default");
+        }
+        const uint32_t tok = def_d.readout.data<uint32_t>()[1];
+        auto def_v = sampling::rejection_verify_row0(target_arr, def_d.q_probs, tok, base);
+        auto zero_v = sampling::rejection_verify_row0(
+            target_arr, zero_d.q_probs, tok, base, {}, {}, sampling::no_extra_seen, 0u);
+        mx::eval({def_v, zero_v});
+        if (std::memcmp(def_v.data<uint32_t>(), zero_v.data<uint32_t>(), 12) != 0) {
+            throw std::runtime_error("step_index == 0 verify readout diverged from default");
+        }
+    }
+
+    for (uint32_t step = 0; step <= 4; ++step) {
+        for (uint64_t pos = 1; pos <= 32; ++pos) {
+            sampling::Params p = base;
+            p.abs_pos = pos;
+            std::vector<float> ref_q;
+            const auto ref_d = sampling::reference_sample_draft_probs(
+                draft_logits, p, {}, {}, ref_q, sampling::no_extra_seen, step);
+            if (!ref_d) throw std::runtime_error("host reference_sample_draft_probs failed");
+            auto gpu_d = sampling::sample_draft_probs(draft_arr, p, {}, {}, sampling::no_extra_seen, step);
+            mx::eval({gpu_d.readout, gpu_d.q_probs});
+            const uint32_t* dw = gpu_d.readout.data<uint32_t>();
+            if (dw[0] != 1u || dw[1] != *ref_d) {
+                throw std::runtime_error("GPU vs CPU draft mismatch at step_index " + std::to_string(step));
+            }
+            const auto ref_v = sampling::reference_rejection_verify_row0(
+                target_logits, ref_q, *ref_d, p, {}, {}, sampling::no_extra_seen, step);
+            auto gpu_v = sampling::rejection_verify_row0(
+                target_arr, gpu_d.q_probs, *ref_d, p, {}, {}, sampling::no_extra_seen, step);
+            mx::eval(gpu_v);
+            const uint32_t* vw = gpu_v.data<uint32_t>();
+            if (!ref_v.ok || vw[0] != 1u || (vw[1] != 0u) != ref_v.accepted || vw[2] != ref_v.token) {
+                throw std::runtime_error("GPU vs CPU verify mismatch at step_index " + std::to_string(step));
+            }
+        }
+    }
+
+    // 2. Multi-step K=4 GPU chi-squared and TVD equivalence across 3 distinct distributions.
+    struct MultiScenario {
+        const char* name;
+        float temp;
+        float top_p;
+        uint32_t top_k;
+        float draft_noise;
+    };
+    const std::array<MultiScenario, 3> scenarios{{
+        {"high_accept_t07", 0.7f, 0.85f, 6u, 0.35f},
+        {"low_accept_t11", 1.1f, 0.85f, 6u, 1.80f},
+        {"balanced_t09", 0.9f, 0.92f, 8u, 0.90f},
+    }};
+    for (size_t si = 0; si < scenarios.size(); ++si) {
+        const auto& sc = scenarios[si];
+        std::mt19937_64 srng(0x2027010200001000ull + si * 97ull);
+        std::normal_distribution<float> base_d(0.0f, 1.6f);
+        std::normal_distribution<float> noise_d(0.0f, sc.draft_noise);
+
+        // Conditional logits depend on the previous emitted token to verify 2-gram joint law.
+        std::array<std::vector<float>, K> target_step;
+        std::array<std::vector<float>, K> draft_step;
+        std::array<mx::array, K> target_arrs{
+            mx::zeros({1, V}, mx::float32), mx::zeros({1, V}, mx::float32),
+            mx::zeros({1, V}, mx::float32), mx::zeros({1, V}, mx::float32)};
+        std::array<mx::array, K> draft_arrs{
+            mx::zeros({1, V}, mx::float32), mx::zeros({1, V}, mx::float32),
+            mx::zeros({1, V}, mx::float32), mx::zeros({1, V}, mx::float32)};
+        std::array<std::vector<float>, K> expected_p;
+
+        sampling::Params sp{};
+        sp.seed = 0xabcdef0100000000ull + si * 1009ull;
+        sp.temperature = sc.temp;
+        sp.top_p_q20 = q20(sc.top_p);
+        sp.top_k = sc.top_k;
+
+        for (int r = 0; r < K; ++r) {
+            target_step[static_cast<size_t>(r)].resize(V);
+            draft_step[static_cast<size_t>(r)].resize(V);
+            for (int v = 0; v < V; ++v) {
+                const float tl = base_d(srng);
+                target_step[static_cast<size_t>(r)][static_cast<size_t>(v)] = tl;
+                draft_step[static_cast<size_t>(r)][static_cast<size_t>(v)] = tl + noise_d(srng);
+            }
+            target_arrs[static_cast<size_t>(r)] =
+                mx::array(target_step[static_cast<size_t>(r)].data(), {1, V}, mx::float32);
+            draft_arrs[static_cast<size_t>(r)] =
+                mx::array(draft_step[static_cast<size_t>(r)].data(), {1, V}, mx::float32);
+            if (!sampling::reference_distribution(
+                    target_step[static_cast<size_t>(r)], sp, {}, {}, expected_p[static_cast<size_t>(r)])) {
+                throw std::runtime_error("reference_distribution failed in multistep scenario");
+            }
+        }
+
+        std::array<std::vector<uint64_t>, K> step_counts;
+        for (int r = 0; r < K; ++r) {
+            step_counts[static_cast<size_t>(r)].assign(V, 0);
+        }
+        std::vector<uint64_t> joint01_counts(static_cast<size_t>(V * V), 0);
+        std::vector<float> joint01_expected(static_cast<size_t>(V * V), 0.0f);
+        for (int a = 0; a < V; ++a) {
+            for (int b = 0; b < V; ++b) {
+                joint01_expected[static_cast<size_t>(a * V + b)] =
+                    expected_p[0][static_cast<size_t>(a)] * expected_p[1][static_cast<size_t>(b)];
+            }
+        }
+
+        for (uint64_t start = 0; start < N; start += BATCH) {
+            const uint64_t cur = std::min(BATCH, N - start);
+            std::vector<sampling::SampleDraftResult> drafts;
+            drafts.reserve(cur * K);
+            std::vector<mx::array> eval_drafts;
+            eval_drafts.reserve(cur * K * 2);
+            for (uint64_t b = 0; b < cur; ++b) {
+                for (int r = 0; r < K; ++r) {
+                    sampling::Params dp = sp;
+                    dp.seed = sp.seed + start + b;
+                    dp.abs_pos = 10 + static_cast<uint64_t>(r);
+                    drafts.push_back(sampling::sample_draft_probs(
+                        draft_arrs[static_cast<size_t>(r)], dp, {}, {}, sampling::no_extra_seen,
+                        static_cast<uint32_t>(r)));
+                    eval_drafts.push_back(drafts.back().readout);
+                    eval_drafts.push_back(drafts.back().q_probs);
+                }
+            }
+            mx::eval(eval_drafts);
+
+            std::vector<mx::array> verify_all;
+            verify_all.reserve(cur * K);
+            for (uint64_t b = 0; b < cur; ++b) {
+                for (int r = 0; r < K; ++r) {
+                    const auto& dr = drafts[b * K + static_cast<size_t>(r)];
+                    const uint32_t* dw = dr.readout.data<uint32_t>();
+                    if (!dw[0]) throw std::runtime_error("multistep draft failed");
+                    sampling::Params vp = sp;
+                    vp.seed = sp.seed + start + b;
+                    vp.abs_pos = 10 + static_cast<uint64_t>(r);
+                    verify_all.push_back(sampling::rejection_verify_row0(
+                        target_arrs[static_cast<size_t>(r)],
+                        dr.q_probs,
+                        dw[1], vp, {}, {}, sampling::no_extra_seen, static_cast<uint32_t>(r)));
+                }
+            }
+            mx::eval(verify_all);
+
+            for (uint64_t b = 0; b < cur; ++b) {
+                uint32_t y0 = 0;
+                uint32_t y1 = 0;
+                for (int r = 0; r < K; ++r) {
+                    const uint32_t* vw = verify_all[b * K + static_cast<size_t>(r)].data<uint32_t>();
+                    if (!vw[0]) throw std::runtime_error("multistep verify failed");
+                    const uint32_t tok = vw[2];
+                    step_counts[static_cast<size_t>(r)][tok]++;
+                    if (r == 0) y0 = tok;
+                    if (r == 1) y1 = tok;
+                }
+                joint01_counts[static_cast<size_t>(y0 * V + y1)]++;
+            }
+        }
+
+        for (int r = 0; r < K; ++r) {
+            const auto st = evaluate_distribution(
+                step_counts[static_cast<size_t>(r)], expected_p[static_cast<size_t>(r)]);
+            const double limit = chi2_threshold_1e4(st.df);
+            if (st.illegal != 0 || !(st.tvd < 0.015) || !(st.chi2 < limit)) {
+                throw std::runtime_error(std::string("multistep ") + sc.name + " step " +
+                                         std::to_string(r) + " failed: tvd=" + std::to_string(st.tvd) +
+                                         " chi2=" + std::to_string(st.chi2) + "/" + std::to_string(limit));
+            }
+        }
+        const auto jst = evaluate_distribution(joint01_counts, joint01_expected);
+        const double jlimit = chi2_threshold_1e4(jst.df);
+        if (jst.illegal != 0 || !(jst.tvd < 0.015) || !(jst.chi2 < jlimit)) {
+            throw std::runtime_error(std::string("multistep ") + sc.name + " joint(Y0,Y1) failed: tvd=" +
+                                     std::to_string(jst.tvd) + " chi2=" + std::to_string(jst.chi2) +
+                                     "/" + std::to_string(jlimit));
+        }
+    }
+    std::cout << "  [step_index_multistep] step_index=0..4 GPU==CPU 0-ULP and K=4 chi2/TVD OK\n";
+}
 } // namespace
 
 int main() {
@@ -1153,6 +1362,7 @@ int main() {
     run_rng_independence_suite();
     run_session_determinism_and_rollback_suite();
     run_batch_parity_suite();
+    run_step_index_multistep_suite();
     std::cout << "PASS native_mtp_rejection_sampling\n";
     return 0;
 }

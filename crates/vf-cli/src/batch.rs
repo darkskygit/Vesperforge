@@ -2400,6 +2400,32 @@ fn decode_tick<'model>(
             lane.mtp_draft = None;
         }
     }
+    let (sampled_copy, sampled): (Vec<_>, Vec<_>) = if model.supports_sampled_copy() {
+        sampled.into_iter().partition(|&slot| {
+            let lane = slots[slot].as_ref().expect("ready slot");
+            let remaining = lane.generation.limit.saturating_sub(lane.generation.ids.len());
+            can_use_sampled_copy(
+                model.kind(),
+                run.observe_margins,
+                lane.mode,
+                lane.session.decode_plan_for_width(1).for_sampled_decode().for_decode(),
+                lane.core.constraint.is_some(),
+                lane.core.mask().is_some(),
+                &lane.core.spec,
+                remaining,
+                lane.session.copy_sampled_ready(),
+            )
+        })
+    } else {
+        (Vec::new(), sampled)
+    };
+    for chunk in sampled_copy.chunks(scheduler::MAX_PREFILL_LANES) {
+        if chunk.len() >= 2 {
+            decode_copy_sampled_batch(model, slots, chunk, run)?;
+        } else {
+            decode_sampled(slots, chunk[0], run)?;
+        }
+    }
     let (batched, serial): (Vec<_>, Vec<_>) = sampled.into_iter().partition(|&slot| {
         let lane = slots[slot].as_ref().expect("ready slot");
         can_batch_sampled(
@@ -3266,28 +3292,97 @@ fn decode_copy_batch<'model>(
     Ok(())
 }
 
-fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: &mut Run<'_, 'model, impl Observer>) -> CliResult<()> {
+#[allow(clippy::too_many_arguments)]
+fn can_use_sampled_copy(
+    kind: precision::ModelKind,
+    observe_margins: bool,
+    mode: PrecisionMode,
+    decode_plan: precision::Plan,
+    has_constraint: bool,
+    has_mask: bool,
+    spec: &SamplingSpec,
+    remaining: usize,
+    copy_sampled_ready: bool,
+) -> bool {
+    kind == precision::ModelKind::DeepSeek41
+        && !observe_margins
+        && mode.allows_certified_defaults()
+        && decode_plan.is_exact()
+        && !has_constraint
+        && !has_mask
+        && spec.supports_dflash2()
+        && spec.temperature.is_finite()
+        && spec.temperature > 0.0
+        && remaining >= 2
+        && copy_sampled_ready
+}
+
+fn decode_copy_sampled_batch<'model>(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'model>>],
+    group: &[usize],
+    run: &mut Run<'_, 'model, impl Observer>,
+) -> CliResult<()> {
+    let mut batch_slots = Vec::with_capacity(group.len());
+    let mut inputs = Vec::with_capacity(group.len());
+    for (slot, lane) in slots.iter_mut().enumerate() {
+        if !group.contains(&slot) {
+            continue;
+        }
+        let lane = lane.as_mut().expect("ready slot");
+        let token = *lane.generation.ids.last().expect("decode input token");
+        let remaining = lane.generation.limit - lane.generation.ids.len();
+        batch_slots.push(slot);
+        inputs.push((&mut lane.session, token, remaining, &lane.core.spec));
+    }
+    let width = inputs.len();
+    let start = Instant::now();
+    let result = model.decode_copy_sampled_batch(&mut inputs);
+    drop(inputs);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    let ready_at = finished - run.started;
+    match result {
+        Ok(steps) => {
+            let timed = batch_slots
+                .iter()
+                .any(|&slot| !slots[slot].as_ref().expect("ready slot").warmup);
+            run.stats.record_decode(width, elapsed, timed);
+            for (slot, step) in batch_slots.into_iter().zip(steps) {
+                if step.count == 0 {
+                    decode_sampled_plain(slots, slot, run)?;
+                    continue;
+                }
+                let lane = slots[slot].as_mut().expect("ready slot");
+                lane.record_decode(width, elapsed);
+                let warmup = lane.warmup;
+                run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
+            }
+        }
+        Err(err) if err.copy_nonfinite_rows().is_some() => {
+            for slot in batch_slots {
+                decode_sampled_plain(slots, slot, run)?;
+            }
+        }
+        Err(err) => {
+            for slot in batch_slots {
+                run.fail_sampled_decode(slots, slot, err.clone(), false, ready_at)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_sampled_plain<'model>(
+    slots: &mut [Option<Lane<'model>>],
+    slot: usize,
+    run: &mut Run<'_, 'model, impl Observer>,
+) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
     let lossy_step = !lane.session.decode_plan_for_width(1).for_sampled_decode().for_decode().is_exact();
     let mask = lane.core.mask();
     let start = Instant::now();
-    if !run.observe_margins && mask.is_none() {
-        let remaining = lane.generation.limit - lane.generation.ids.len();
-        if let Some(result) = lane.session.copy_step_sampled(token, remaining, &lane.core.spec).transpose() {
-            let finished = Instant::now();
-            let elapsed = (finished - start).as_secs_f64();
-            return match result {
-                Ok(step) => {
-                    lane.record_decode(1, elapsed);
-                    let warmup = lane.warmup;
-                    run.stats.record_decode(1, elapsed, !warmup);
-                    run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started, None)
-                }
-                Err(err) => run.fail_sampled_decode(slots, slot, err, lossy_step, finished - run.started),
-            };
-        }
-    }
     let result = lane.session.decode_sampled(token, &lane.core.spec, mask.as_ref().map(|m| m.words.as_slice()), None);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
@@ -3301,6 +3396,33 @@ fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: 
         }
         Err(err) => run.fail_sampled_decode(slots, slot, err, lossy_step, finished - run.started),
     }
+}
+
+fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: &mut Run<'_, 'model, impl Observer>) -> CliResult<()> {
+    let lane = slots[slot].as_mut().expect("ready slot");
+    let token = *lane.generation.ids.last().expect("decode input token");
+    let lossy_step = !lane.session.decode_plan_for_width(1).for_sampled_decode().for_decode().is_exact();
+    let mask = lane.core.mask();
+    if !run.observe_margins && mask.is_none() {
+        let remaining = lane.generation.limit - lane.generation.ids.len();
+        let start = Instant::now();
+        match lane.session.copy_step_sampled(token, remaining, &lane.core.spec) {
+            Ok(Some(step)) if step.count > 0 => {
+                let finished = Instant::now();
+                let elapsed = (finished - start).as_secs_f64();
+                lane.record_decode(1, elapsed);
+                let warmup = lane.warmup;
+                run.stats.record_decode(1, elapsed, !warmup);
+                return run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started, None);
+            }
+            Ok(_) => {}
+            Err(err) if err.copy_nonfinite_rows().is_some() => {}
+            Err(err) => {
+                return run.fail_sampled_decode(slots, slot, err, lossy_step, Instant::now() - run.started);
+            }
+        }
+    }
+    decode_sampled_plain(slots, slot, run)
 }
 
 fn decode_sampled_group<'model>(
@@ -7155,4 +7277,143 @@ fn sampled_mtp_step_truncates_at_stop_and_limit_and_records_stats() {
     assert_eq!(mtp["accepted"], json!(3));
     assert_eq!(mtp["committed"], json!(7));
     assert_eq!(mtp["draft_rows"], json!(4));
+}
+
+#[test]
+fn sampled_copy_eligibility_and_chunking() {
+    let sampled = SamplingSpec {
+        temperature: 0.7,
+        top_p: 0.95,
+        seed: 11,
+        ..Default::default()
+    };
+    let greedy = SamplingSpec::default();
+    let penalized = SamplingSpec {
+        presence_penalty: 0.25,
+        ..sampled.clone()
+    };
+    let exact_decode = precision::Plan::C_DS41_PREFILL
+        .union(precision::Plan::K_DS41_PREFILL_INT8)
+        .for_decode();
+    assert!(exact_decode.is_exact());
+
+    assert!(can_use_sampled_copy(
+        precision::ModelKind::DeepSeek41,
+        false,
+        PrecisionMode::Auto,
+        exact_decode,
+        false,
+        false,
+        &sampled,
+        8,
+        true,
+    ));
+    assert!(can_use_sampled_copy(
+        precision::ModelKind::DeepSeek41,
+        false,
+        PrecisionMode::VeryFast,
+        exact_decode,
+        false,
+        false,
+        &sampled,
+        2,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::DeepSeek41,
+        false,
+        PrecisionMode::Exact,
+        exact_decode,
+        false,
+        false,
+        &sampled,
+        8,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::DeepSeek41,
+        false,
+        PrecisionMode::Auto,
+        exact_decode,
+        false,
+        false,
+        &greedy,
+        8,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::DeepSeek41,
+        false,
+        PrecisionMode::Auto,
+        exact_decode,
+        false,
+        false,
+        &penalized,
+        8,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::DeepSeek41,
+        false,
+        PrecisionMode::Auto,
+        exact_decode,
+        true,
+        false,
+        &sampled,
+        8,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::DeepSeek41,
+        false,
+        PrecisionMode::Auto,
+        exact_decode,
+        false,
+        true,
+        &sampled,
+        8,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::DeepSeek41,
+        true,
+        PrecisionMode::Auto,
+        exact_decode,
+        false,
+        false,
+        &sampled,
+        8,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::DeepSeek41,
+        false,
+        PrecisionMode::Auto,
+        precision::Plan::C_VERIFY_NAX_QMV,
+        false,
+        false,
+        &sampled,
+        8,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::Qwen27,
+        false,
+        PrecisionMode::Auto,
+        exact_decode,
+        false,
+        false,
+        &sampled,
+        8,
+        true,
+    ));
+
+    for (count, expected) in [(1usize, vec![1usize]), (4, vec![4]), (5, vec![4, 1])] {
+        let slots: Vec<usize> = (0..count).collect();
+        let chunks: Vec<usize> = slots
+            .chunks(scheduler::MAX_PREFILL_LANES)
+            .map(<[usize]>::len)
+            .collect();
+        assert_eq!(chunks, expected);
+    }
 }

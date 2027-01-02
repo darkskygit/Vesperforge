@@ -267,7 +267,8 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      std::span<const uint32_t> stop_tokens = {},
                                      Array* out_logits = nullptr,
                                      bool maintain_dspark = true,
-                                     const sampling::Params* sample = nullptr);
+                                     const sampling::Params* sample = nullptr,
+                                     std::span<const Array> draft_q_probs = {});
 
 // Exact cohorts of two to four lanes share sixteen rows, including anchors.
 // Exact Trellis cohorts can lend unused rows to longer copy and DSpark drafts.
@@ -382,6 +383,8 @@ public:
             if (rate > best) {
                 best = rate;
                 keep = k;
+            } else {
+                break;
             }
         }
         return keep;
@@ -520,10 +523,12 @@ inline constexpr int MAX_COPY_BATCH_EMIT = 8;
 
 struct VerifyCohortLane {
     Session* session = nullptr;
-    std::span<const int32_t> tokens;
-    std::span<const uint8_t> is_image;
+    std::span<const int32_t> tokens{};
+    std::span<const uint8_t> is_image{};
     int max_emit = 1;
-    std::span<const uint32_t> stop_tokens;
+    std::span<const uint32_t> stop_tokens{};
+    const sampling::Params* sample = nullptr;
+    std::span<const Array> draft_q_probs{};
 };
 
 struct CopyBatchStep {
@@ -553,7 +558,8 @@ DsparkProposal forward_dspark_propose(const Model& model,
                                       float confidence_threshold = 0.0f,
                                       bool exact_lanes = false,
                                       bool causal_block_for_test = false,
-                                      bool always_eval_confidence = false);
+                                      bool always_eval_confidence = false,
+                                      const sampling::Params* sample = nullptr);
 
 // Propose speculative tokens across a cohort of sessions in one DSpark weight pass
 // without mutating any session state.

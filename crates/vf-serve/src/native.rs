@@ -3755,6 +3755,27 @@ impl Device for OwnedDevice {
     fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> {
         self.with_dependent_mut(|_, device| device.copy_batch(lanes))
     }
+    fn supports_sampled_copy(&self) -> bool {
+        self.with_dependent(|_, device| device.supports_sampled_copy())
+    }
+    fn copy_sampled_ready(&self, slot: usize) -> bool {
+        self.with_dependent(|_, device| device.copy_sampled_ready(slot))
+    }
+    fn copy_step_sampled(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_rows: usize,
+        readout: &Readout,
+    ) -> std::result::Result<Option<vesperforge::text::DeepSeekCopyStep>, TextError> {
+        self.with_dependent_mut(|_, device| device.copy_step_sampled(slot, token, max_rows, readout))
+    }
+    fn copy_batch_sampled(
+        &mut self,
+        lanes: &[(usize, u32, usize, Readout)],
+    ) -> std::result::Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> {
+        self.with_dependent_mut(|_, device| device.copy_batch_sampled(lanes))
+    }
     fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
         self.with_dependent_mut(|_, device| device.restart_snapshot_prefill(slot))
     }
@@ -4088,6 +4109,27 @@ impl<D: Device> Device for ArbiterDevice<D> {
     }
     fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> {
         self.inner_mut().copy_batch(lanes)
+    }
+    fn supports_sampled_copy(&self) -> bool {
+        self.inner().supports_sampled_copy()
+    }
+    fn copy_sampled_ready(&self, slot: usize) -> bool {
+        self.inner().copy_sampled_ready(slot)
+    }
+    fn copy_step_sampled(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_rows: usize,
+        readout: &Readout,
+    ) -> std::result::Result<Option<vesperforge::text::DeepSeekCopyStep>, TextError> {
+        self.inner_mut().copy_step_sampled(slot, token, max_rows, readout)
+    }
+    fn copy_batch_sampled(
+        &mut self,
+        lanes: &[(usize, u32, usize, Readout)],
+    ) -> std::result::Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> {
+        self.inner_mut().copy_batch_sampled(lanes)
     }
     fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
         self.inner_mut().restart_snapshot_prefill(slot)
@@ -13084,6 +13126,172 @@ mod multimodal_tests {
         assert!(!supports_greedy_constrained_spec(ModelKind::Glm53, &greedy_spec));
         assert!(!supports_sampled_mtp_spec(ModelKind::Bailing, PrecisionMode::Auto, &sampled_spec));
         assert!(!supports_sampled_mtp_spec(ModelKind::DeepSeek41, PrecisionMode::Auto, &sampled_spec));
+    }
+
+    #[test]
+    fn arbiter_forwards_sampled_copy_and_selects_exact_decode_plan() {
+        use vesperforge::precision::ModelKind;
+        use vesperforge::protocol::SamplingSpec;
+        use vesperforge::text::DeepSeekCopyStep;
+
+        struct SampledCopySpy {
+            ready_calls: usize,
+            solo_calls: usize,
+            batch_calls: usize,
+            batch_widths: Vec<usize>,
+        }
+
+        impl Device for SampledCopySpy {
+            fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+                Ok(Opened::default())
+            }
+            fn close(&mut self, _: usize) {}
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+                Ok(())
+            }
+            fn facts(&self, _: usize) -> Facts {
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Auto,
+                    context_left: 16,
+                    prefill_remaining: 0,
+                    mtp_ready: false,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool { false }
+            fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> { Ok(None) }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> { Vec::new() }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> { Vec::new() }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> { Ok(0) }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> { Vec::new() }
+            fn mtp_verify_constrained(
+                &mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<MtpStep, TextError> {
+                unreachable!()
+            }
+            fn dflash2_verify_constrained(
+                &mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+                unreachable!()
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                unreachable!()
+            }
+            fn supports_sampled_copy(&self) -> bool { true }
+            fn copy_sampled_ready(&self, slot: usize) -> bool {
+                slot == 2
+            }
+            fn copy_step_sampled(
+                &mut self,
+                slot: usize,
+                token: u32,
+                max_rows: usize,
+                readout: &Readout,
+            ) -> std::result::Result<Option<DeepSeekCopyStep>, TextError> {
+                self.ready_calls += 1;
+                self.solo_calls += 1;
+                assert_eq!(slot, 2);
+                assert_eq!(token, 19);
+                assert_eq!(max_rows, 6);
+                assert!((readout.spec.temperature - 0.7).abs() < 1e-6);
+                let mut tokens = [0u32; 16];
+                tokens[0] = 31;
+                tokens[1] = 32;
+                Ok(Some(DeepSeekCopyStep { tokens, count: 2 }))
+            }
+            fn copy_batch_sampled(
+                &mut self,
+                lanes: &[(usize, u32, usize, Readout)],
+            ) -> std::result::Result<Vec<DeepSeekCopyStep>, TextError> {
+                self.batch_calls += 1;
+                self.batch_widths.push(lanes.len());
+                Ok(lanes.iter().map(|&(_, tok, max_rows, ref readout)| {
+                    assert_eq!(max_rows, 6);
+                    assert!((readout.spec.temperature - 0.7).abs() < 1e-6);
+                    let mut tokens = [0u32; 16];
+                    tokens[0] = tok + 1;
+                    tokens[1] = tok + 2;
+                    DeepSeekCopyStep { tokens, count: 2 }
+                }).collect())
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        let mut arbiter = ArbiterDevice {
+            inner: Some(SampledCopySpy {
+                ready_calls: 0,
+                solo_calls: 0,
+                batch_calls: 0,
+                batch_widths: Vec::new(),
+            }),
+            slot: None,
+            loaded: Arc::new(RwLock::new((1, None))),
+            generation: 1,
+            extra_resident_bytes: 0,
+            extra_peak_bytes: 0,
+            vision_cold_bytes: 0,
+            vision_resident_bytes: Arc::default(),
+            wired_target: None,
+            auto_wired_ceiling: None,
+            cache_limit: None,
+        };
+        let readout = Readout {
+            spec: SamplingSpec {
+                temperature: 0.7,
+                ..Default::default()
+            },
+            mask: None,
+        };
+        assert!(arbiter.supports_sampled_copy());
+        assert!(arbiter.copy_sampled_ready(2));
+        assert!(!arbiter.copy_sampled_ready(1));
+        let step = arbiter.copy_step_sampled(2, 19, 6, &readout).unwrap().unwrap();
+        assert_eq!(step.committed(), &[31, 32]);
+        let batch = arbiter.copy_batch_sampled(&[
+            (1, 10, 6, readout.clone()),
+            (2, 20, 6, readout.clone()),
+            (3, 30, 6, readout.clone()),
+        ]).unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].committed(), &[11, 12]);
+        assert_eq!(batch[1].committed(), &[21, 22]);
+        assert_eq!(batch[2].committed(), &[31, 32]);
+        assert_eq!(arbiter.inner().ready_calls, 1);
+        assert_eq!(arbiter.inner().solo_calls, 1);
+        assert_eq!(arbiter.inner().batch_calls, 1);
+        assert_eq!(arbiter.inner().batch_widths, vec![3]);
+
+        let budget = budget_of(4096);
+        for mode in [PrecisionMode::Auto, PrecisionMode::VeryFast, PrecisionMode::Exact] {
+            let (plan, mtp, dflash2) = select_lane_plan(
+                ModelKind::DeepSeek41,
+                false,
+                mode,
+                4,
+                &budget,
+                false,
+                false,
+                false,
+                (false, false, false),
+            )
+            .unwrap();
+            assert!(plan.for_decode().is_exact(), "mode {mode:?} must keep exact decode plan");
+            assert!(!mtp);
+            assert!(!dflash2);
+            if mode == PrecisionMode::VeryFast {
+                assert!(plan.contains(Plan::K_DS41_PREFILL_INT8));
+            }
+        }
     }
 
     #[test]

@@ -3720,6 +3720,673 @@ void test_dspark_fold_tap_and_cohort_preslice_checks() {
     }
 }
 
+void test_dspark_sampled_rejection_gpu_suite() {
+    Config cfg = make_dspark_mini_config();
+    cfg.vocab_size = 32;
+    cfg.dspark_noise_token_id = 30;
+    cfg.validate();
+    Model model = build_mini_dspark_model(cfg, 4123u);
+
+    auto make_prefilled = [&](const std::vector<int32_t>& prompt) {
+        Session s(cfg, 256);
+        std::vector<Session*> sv{&s};
+        std::vector<Array> lgs;
+        forward_prefill_cohort(
+            model, sv, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+            nullptr, vf::precision::exact, false, lgs);
+        mx::eval(lgs);
+        return s;
+    };
+
+    const auto make_params = [](uint64_t seed, uint64_t abs_pos, float temp, float top_p, uint32_t top_k) {
+        vf::sampling::Params p{};
+        p.seed = seed;
+        p.abs_pos = abs_pos;
+        p.temperature = temp;
+        p.top_p_q20 = (top_p < 1.0f)
+            ? std::clamp(static_cast<uint32_t>(std::lround(top_p * 1048576.0f)), 1u, vf::sampling::top_p_one)
+            : vf::sampling::top_p_one;
+        p.top_k = top_k;
+        return p;
+    };
+
+    // 1. Cross-width W=1 vs W=2..4 bit-exact parity for sampled DSpark propose + verify + post-decode.
+    for (int width : {2, 3, 4}) {
+        std::vector<Session> batch_s;
+        std::vector<Session> single_s;
+        std::vector<uint32_t> anchors(static_cast<size_t>(width));
+        std::vector<vf::sampling::Params> params(static_cast<size_t>(width));
+        batch_s.reserve(static_cast<size_t>(width));
+        single_s.reserve(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            std::vector<int32_t> prompt;
+            const int plen = 7 + i * 3;
+            for (int t = 0; t < plen; ++t) {
+                prompt.push_back((t * 5 + i * 3 + 1) % (cfg.vocab_size - 2));
+            }
+            batch_s.push_back(make_prefilled(prompt));
+            single_s.push_back(make_prefilled(prompt));
+            anchors[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 7 + 3) % (cfg.vocab_size - 2));
+            params[static_cast<size_t>(i)] = make_params(
+                0x1000u + static_cast<uint64_t>(i * 997),
+                static_cast<uint64_t>(plen + 1),
+                0.7f + 0.15f * static_cast<float>(i),
+                0.85f + 0.03f * static_cast<float>(i),
+                static_cast<uint32_t>(8 + i * 2));
+        }
+
+        std::vector<DsparkProposeLane> planes(static_cast<size_t>(width));
+        std::vector<DsparkProposal> single_props(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            planes[static_cast<size_t>(i)] = {
+                &batch_s[static_cast<size_t>(i)], anchors[static_cast<size_t>(i)], 3,
+                &params[static_cast<size_t>(i)]};
+            single_props[static_cast<size_t>(i)] = forward_dspark_propose(
+                model, single_s[static_cast<size_t>(i)], anchors[static_cast<size_t>(i)], 3,
+                0.0f, true, false, false, &params[static_cast<size_t>(i)]);
+        }
+        auto batch_props = forward_dspark_propose_batch(model, planes, 0.0f, true, false, false);
+        for (int i = 0; i < width; ++i) {
+            const auto& bp = batch_props[static_cast<size_t>(i)];
+            const auto& sp = single_props[static_cast<size_t>(i)];
+            require(bp.draft_tokens == sp.draft_tokens && bp.draft_tokens.size() == 3,
+                    "sampled DSpark batch vs single draft_tokens mismatch");
+            require(bp.draft_q_probs.size() == 3 && sp.draft_q_probs.size() == 3,
+                    "sampled DSpark batch vs single draft_q_probs count mismatch");
+            for (size_t r = 0; r < 3; ++r) {
+                assert_exact_f32(bp.draft_q_probs[r], sp.draft_q_probs[r],
+                                 "sampled_q_probs_w" + std::to_string(width) + "_l" + std::to_string(i));
+            }
+        }
+
+        std::vector<std::vector<int32_t>> lane_tokens(static_cast<size_t>(width));
+        std::vector<VerifyCohortLane> vlanes(static_cast<size_t>(width));
+        std::vector<VerifyStepResult> single_res(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            lane_tokens[static_cast<size_t>(i)].push_back(static_cast<int32_t>(anchors[static_cast<size_t>(i)]));
+            for (uint32_t dt : batch_props[static_cast<size_t>(i)].draft_tokens) {
+                lane_tokens[static_cast<size_t>(i)].push_back(static_cast<int32_t>(dt));
+            }
+            vlanes[static_cast<size_t>(i)] = {
+                &batch_s[static_cast<size_t>(i)], lane_tokens[static_cast<size_t>(i)], {}, 4, {},
+                &params[static_cast<size_t>(i)], batch_props[static_cast<size_t>(i)].draft_q_probs};
+            single_res[static_cast<size_t>(i)] = forward_verify_step(
+                model, single_s[static_cast<size_t>(i)], lane_tokens[static_cast<size_t>(i)],
+                nullptr, nullptr, vf::precision::exact, 4, {}, nullptr, true,
+                &params[static_cast<size_t>(i)], single_props[static_cast<size_t>(i)].draft_q_probs);
+        }
+        auto cohort_res = forward_verify_cohort(model, vlanes, nullptr, vf::precision::exact, nullptr, true);
+        for (int i = 0; i < width; ++i) {
+            const auto& br = cohort_res[static_cast<size_t>(i)];
+            const auto& sr = single_res[static_cast<size_t>(i)];
+            require(!br.nonfinite && br.count == sr.emitted.size() &&
+                    br.accepted == static_cast<uint32_t>(sr.accepted_drafts),
+                    "sampled DSpark cohort vs single count/accepted mismatch");
+            for (uint32_t j = 0; j < br.count; ++j) {
+                require(br.emitted[j] == sr.emitted[j], "sampled DSpark cohort vs single emitted mismatch");
+            }
+            const int32_t next_tok = static_cast<int32_t>(sr.emitted.back());
+            Array blg(0.0f), slg(0.0f);
+            std::vector<Session*> bv{&batch_s[static_cast<size_t>(i)]};
+            std::vector<Session*> sv{&single_s[static_cast<size_t>(i)]};
+            forward_decode_batch(model, bv, {next_tok}, nullptr, nullptr, vf::precision::exact, blg, true);
+            forward_decode_batch(model, sv, {next_tok}, nullptr, nullptr, vf::precision::exact, slg, true);
+            assert_exact_f32(blg, slg, "sampled_post_decode_w" + std::to_string(width) + "_l" + std::to_string(i));
+        }
+    }
+
+    // 2. Rollback parity across accepted=0, partial accept, full accept+bonus, stop truncation, max_emit truncation.
+    {
+        const std::vector<int32_t> prompt_even{1, 2, 3, 4, 5, 6, 7, 8};
+        const std::vector<int32_t> prompt_odd{1, 2, 3, 4, 5, 6, 7, 8, 9};
+        for (const auto& prompt : {prompt_even, prompt_odd}) {
+            const uint32_t anchor = 4u;
+            Session base = make_prefilled(prompt);
+            const auto p0 = make_params(0x5555u, static_cast<uint64_t>(prompt.size() + 1), 0.9f, 0.95f, 16);
+            auto prop = forward_dspark_propose(model, base, anchor, 3, 0.0f, true, false, false, &p0);
+            require(prop.draft_tokens.size() == 3 && prop.draft_q_probs.size() == 3,
+                    "rollback test requires 3 drafts");
+
+            std::vector<int32_t> verify_ids{static_cast<int32_t>(anchor)};
+            for (uint32_t dt : prop.draft_tokens) verify_ids.push_back(static_cast<int32_t>(dt));
+
+            auto check_rollback_case = [&](const char* label,
+                                           const vf::sampling::Params& sp,
+                                           int max_emit,
+                                           std::span<const uint32_t> stops,
+                                           const std::vector<Array>& qs) {
+                Session sv = make_prefilled(prompt);
+                auto res = forward_verify_step(
+                    model, sv, verify_ids, nullptr, nullptr, vf::precision::exact,
+                    max_emit, stops, nullptr, true, &sp, qs);
+                require(res.kept_inputs == static_cast<int>(res.emitted.size()) && res.kept_inputs >= 1,
+                        std::string(label) + ": invalid kept_inputs");
+                Session sref = make_prefilled(prompt);
+                std::vector<Session*> rv{&sref};
+                for (int r = 0; r < res.kept_inputs; ++r) {
+                    Array lg(0.0f);
+                    forward_decode_batch(model, rv, {verify_ids[static_cast<size_t>(r)]}, nullptr, nullptr,
+                                         vf::precision::exact, lg, true);
+                }
+                const int32_t next_tok = static_cast<int32_t>(res.emitted.back());
+                Array lg_v(0.0f), lg_r(0.0f);
+                std::vector<Session*> vv{&sv};
+                forward_decode_batch(model, vv, {next_tok}, nullptr, nullptr, vf::precision::exact, lg_v, true);
+                forward_decode_batch(model, rv, {next_tok}, nullptr, nullptr, vf::precision::exact, lg_r, true);
+                assert_exact_f32(lg_v, lg_r, std::string(label) + "_post_rollback");
+                return res;
+            };
+
+            // Force accepted=0 via a degenerate q_probs putting mass 1 on an alternate token.
+            std::vector<float> zero_match(static_cast<size_t>(cfg.vocab_size), 0.0f);
+            zero_match[(prop.draft_tokens[0] + 1u) % static_cast<uint32_t>(cfg.vocab_size)] = 1.0f;
+            std::vector<Array> reject0_q{
+                mx::array(zero_match.data(), {cfg.vocab_size}, mx::float32),
+                prop.draft_q_probs[1], prop.draft_q_probs[2]};
+            auto r0 = check_rollback_case("reject0", p0, 4, {}, reject0_q);
+            require(r0.accepted_drafts == 0 && r0.kept_inputs == 1, "expected accepted=0");
+
+            // Prefix short-circuit: NaN in unreached q_probs[2] after r=0 rejects must not fail.
+            std::vector<float> nan_q(static_cast<size_t>(cfg.vocab_size),
+                                     std::numeric_limits<float>::quiet_NaN());
+            std::vector<Array> unreached_nan_q{
+                mx::array(zero_match.data(), {cfg.vocab_size}, mx::float32),
+                prop.draft_q_probs[1],
+                mx::array(nan_q.data(), {cfg.vocab_size}, mx::float32)};
+            auto r_short = check_rollback_case("prefix_short_circuit_nan", p0, 4, {}, unreached_nan_q);
+            require(r_short.accepted_drafts == 0 && r_short.emitted == r0.emitted,
+                    "unreached NaN row must be ignored after earlier rejection");
+
+            // Force full accept + bonus using tiny positive q_d without top_k/top_p truncation
+            // so every token in the synthetic vocabulary has positive target probability p_d >= q_d.
+            const auto p_full = make_params(0x5555u, static_cast<uint64_t>(prompt.size() + 1), 0.9f, 1.0f, 0);
+            std::vector<float> tiny_q(static_cast<size_t>(cfg.vocab_size), 1e-12f);
+            std::vector<Array> all_acc_q{
+                mx::array(tiny_q.data(), {cfg.vocab_size}, mx::float32),
+                mx::array(tiny_q.data(), {cfg.vocab_size}, mx::float32),
+                mx::array(tiny_q.data(), {cfg.vocab_size}, mx::float32)};
+            auto r_all = check_rollback_case("full_accept_bonus", p_full, 4, {}, all_acc_q);
+            require(r_all.accepted_drafts == 3 && r_all.kept_inputs == 4, "expected full accept + bonus");
+
+            // Partial accept: accept r=0, reject r=1.
+            std::vector<Array> partial_q{
+                mx::array(tiny_q.data(), {cfg.vocab_size}, mx::float32),
+                mx::array(zero_match.data(), {cfg.vocab_size}, mx::float32),
+                prop.draft_q_probs[2]};
+            auto r_part = check_rollback_case("partial_accept", p_full, 4, {}, partial_q);
+            require(r_part.accepted_drafts == 1 && r_part.kept_inputs == 2, "expected accepted=1");
+
+            // Stop token truncation at r=1.
+            const std::array<uint32_t, 1> stop_r1{prop.draft_tokens[1]};
+            auto r_stop = check_rollback_case("stop_trunc_r1", p_full, 4, stop_r1, all_acc_q);
+            require(r_stop.kept_inputs == 2 && r_stop.emitted.size() == 2, "expected stop truncation at 2");
+
+            // max_emit truncation at 2.
+            auto r_max = check_rollback_case("max_emit_2", p_full, 2, {}, all_acc_q);
+            require(r_max.kept_inputs == 2 && r_max.emitted.size() == 2, "expected max_emit truncation at 2");
+
+            // Active NaN row atomic rollback (single-lane and W=3 cohort).
+            std::vector<Array> active_nan_q{
+                mx::array(nan_q.data(), {cfg.vocab_size}, mx::float32),
+                prop.draft_q_probs[1], prop.draft_q_probs[2]};
+            {
+                Session sn = make_prefilled(prompt);
+                Session sclean = make_prefilled(prompt);
+                bool threw = false;
+                try {
+                    (void)forward_verify_step(model, sn, verify_ids, nullptr, nullptr,
+                                              vf::precision::exact, 4, {}, nullptr, true, &p0, active_nan_q);
+                } catch (const vf::NonFiniteTextLogits&) {
+                    threw = true;
+                }
+                require(threw, "active NaN draft distribution must throw NonFiniteTextLogits");
+                require(sn.cursor == sclean.cursor, "single-lane nonfinite must restore cursor");
+                Array ln(0.0f), lc(0.0f);
+                std::vector<Session*> vn{&sn}, vc{&sclean};
+                forward_decode_batch(model, vn, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                                     vf::precision::exact, ln, true);
+                forward_decode_batch(model, vc, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                                     vf::precision::exact, lc, true);
+                assert_exact_f32(ln, lc, "single_nonfinite_atomic_rollback");
+            }
+            {
+                std::vector<Session> cs;
+                std::vector<Session> clean;
+                cs.reserve(3);
+                clean.reserve(3);
+                for (int i = 0; i < 3; ++i) {
+                    cs.push_back(make_prefilled(prompt));
+                    clean.push_back(make_prefilled(prompt));
+                }
+                std::array<VerifyCohortLane, 3> clanes{{
+                    {&cs[0], verify_ids, {}, 4, {}, &p0, prop.draft_q_probs},
+                    {&cs[1], verify_ids, {}, 4, {}, &p0, active_nan_q},
+                    {&cs[2], verify_ids, {}, 4, {}, &p0, prop.draft_q_probs},
+                }};
+                auto cres = forward_verify_cohort(model, clanes, nullptr, vf::precision::exact, nullptr, true);
+                require(cres[1].nonfinite && cres[0].count == 0 && cres[1].count == 0 && cres[2].count == 0,
+                        "cohort nonfinite must zero all lane counts");
+                for (int i = 0; i < 3; ++i) {
+                    require(cs[static_cast<size_t>(i)].cursor == clean[static_cast<size_t>(i)].cursor,
+                            "cohort nonfinite must restore every lane cursor");
+                    Array la(0.0f), lb(0.0f);
+                    std::vector<Session*> va{&cs[static_cast<size_t>(i)]}, vb{&clean[static_cast<size_t>(i)]};
+                    forward_decode_batch(model, va, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                                         vf::precision::exact, la, true);
+                    forward_decode_batch(model, vb, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                                         vf::precision::exact, lb, true);
+                    assert_exact_f32(la, lb, "cohort_nonfinite_rollback_lane" + std::to_string(i));
+                }
+            }
+        }
+    }
+
+    // 3. Mixed batch compatibility: W=4 mixing DsparkSampled, CopyPointMass, and K=0 hitchhiker.
+    {
+        const std::vector<int32_t> prompt{2, 4, 6, 8, 10, 12};
+        std::vector<Session> bs, ss;
+        for (int i = 0; i < 4; ++i) {
+            bs.push_back(make_prefilled(prompt));
+            ss.push_back(make_prefilled(prompt));
+        }
+        const auto p0 = make_params(0x9001u, 7, 0.8f, 0.9f, 12);
+        const auto p1 = make_params(0x9002u, 7, 0.9f, 0.95f, 16);
+        const auto p2 = make_params(0x9003u, 7, 1.0f, 1.0f, 0);
+        const auto p3 = make_params(0x9004u, 7, 0.7f, 0.85f, 8);
+        auto prop0 = forward_dspark_propose(model, bs[0], 5u, 3, 0.0f, true, false, false, &p0);
+        auto prop3 = forward_dspark_propose(model, bs[3], 9u, 2, 0.0f, true, false, false, &p3);
+        std::vector<int32_t> t0{5, static_cast<int32_t>(prop0.draft_tokens[0]),
+                                static_cast<int32_t>(prop0.draft_tokens[1]),
+                                static_cast<int32_t>(prop0.draft_tokens[2])};
+        std::vector<int32_t> t1{7, 8, 9};
+        std::vector<int32_t> t2{11};
+        std::vector<int32_t> t3{9, static_cast<int32_t>(prop3.draft_tokens[0]),
+                                static_cast<int32_t>(prop3.draft_tokens[1])};
+        std::array<VerifyCohortLane, 4> mix_lanes{{
+            {&bs[0], t0, {}, 4, {}, &p0, prop0.draft_q_probs},
+            {&bs[1], t1, {}, 3, {}, &p1, {}},
+            {&bs[2], t2, {}, 1, {}, &p2, {}},
+            {&bs[3], t3, {}, 3, {}, &p3, prop3.draft_q_probs},
+        }};
+        auto mres = forward_verify_cohort(model, mix_lanes, nullptr, vf::precision::exact, nullptr, true);
+        auto s0 = forward_verify_step(model, ss[0], t0, nullptr, nullptr, vf::precision::exact, 4, {}, nullptr, true, &p0, prop0.draft_q_probs);
+        auto s1 = forward_verify_step(model, ss[1], t1, nullptr, nullptr, vf::precision::exact, 3, {}, nullptr, true, &p1, {});
+        auto s2 = forward_verify_step(model, ss[2], t2, nullptr, nullptr, vf::precision::exact, 1, {}, nullptr, true, &p2, {});
+        auto s3 = forward_verify_step(model, ss[3], t3, nullptr, nullptr, vf::precision::exact, 3, {}, nullptr, true, &p3, prop3.draft_q_probs);
+        const std::array<const VerifyStepResult*, 4> sref{&s0, &s1, &s2, &s3};
+        for (int i = 0; i < 4; ++i) {
+            require(!mres[static_cast<size_t>(i)].nonfinite &&
+                    mres[static_cast<size_t>(i)].count == sref[static_cast<size_t>(i)]->emitted.size(),
+                    "mixed cohort count mismatch");
+            for (uint32_t j = 0; j < mres[static_cast<size_t>(i)].count; ++j) {
+                require(mres[static_cast<size_t>(i)].emitted[j] == sref[static_cast<size_t>(i)]->emitted[j],
+                        "mixed cohort token mismatch");
+            }
+        }
+        // Non-exact decode plan must be rejected by forward_verify_cohort.
+        bool plan_rejected = false;
+        try {
+            (void)forward_verify_cohort(model, mix_lanes, nullptr, vf::precision::c_verify_nax_qmv, nullptr, true);
+        } catch (const std::invalid_argument&) {
+            plan_rejected = true;
+        }
+        require(plan_rejected, "forward_verify_cohort must reject non-exact decode plan");
+    }
+
+    // 4. Synthetic 4L+3L model chi-squared / TVD statistical equivalence on GPU (N = 4,000 seeds).
+    {
+        const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11};
+        const uint32_t anchor = 6u;
+        const int V = cfg.vocab_size;
+        const auto base_p = make_params(1u, static_cast<uint64_t>(prompt.size() + 1), 0.85f, 0.9f, 4);
+
+        // Compute exact target distributions p0 and p1(y0) from single-step trunk logits.
+        Session s_base = make_prefilled(prompt);
+        Array lg0(0.0f);
+        {
+            Session st = make_prefilled(prompt);
+            std::vector<Session*> sv{&st};
+            forward_decode_batch(model, sv, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                                 vf::precision::exact, lg0, true);
+            mx::eval(lg0);
+        }
+        auto lg0_f32 = mx::astype(mx::reshape(lg0, {V}), mx::float32);
+        mx::eval(lg0_f32);
+        std::vector<float> p0_exact;
+        require(vf::sampling::reference_distribution(
+                    {lg0_f32.data<float>(), static_cast<size_t>(V)}, base_p, {}, {}, p0_exact),
+                "reference_distribution p0 failed");
+
+        std::vector<std::vector<float>> p1_given_y0(static_cast<size_t>(V));
+        for (int y0 = 0; y0 < V; ++y0) {
+            if (!(p0_exact[static_cast<size_t>(y0)] > 0.0f)) continue;
+            Session st = make_prefilled(prompt);
+            std::vector<Session*> sv{&st};
+            Array tmp(0.0f), lg1(0.0f);
+            forward_decode_batch(model, sv, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                                 vf::precision::exact, tmp, true);
+            forward_decode_batch(model, sv, {y0}, nullptr, nullptr, vf::precision::exact, lg1, true);
+            auto lg1_f32 = mx::astype(mx::reshape(lg1, {V}), mx::float32);
+            mx::eval(lg1_f32);
+            auto p1_params = base_p;
+            p1_params.abs_pos += 1;
+            require(vf::sampling::reference_distribution(
+                        {lg1_f32.data<float>(), static_cast<size_t>(V)}, p1_params, {}, {},
+                        p1_given_y0[static_cast<size_t>(y0)]),
+                    "reference_distribution p1 failed");
+        }
+
+        // Compute base DSpark logits and trunk logits once, then sample N = 4,000 seeds on GPU.
+        // We also run 32 full end-to-end propose+verify steps to confirm accepted_drafts > 0.
+        uint64_t e2e_accepted = 0;
+        for (uint64_t seed = 1; seed <= 64; ++seed) {
+            Session sv = make_prefilled(prompt);
+            auto sp = base_p;
+            sp.seed = 0x777000u + seed;
+            auto prop = forward_dspark_propose(model, sv, anchor, 2, 0.0f, true, false, false, &sp);
+            std::vector<int32_t> vids{static_cast<int32_t>(anchor)};
+            for (uint32_t dt : prop.draft_tokens) vids.push_back(static_cast<int32_t>(dt));
+            auto vr = forward_verify_step(model, sv, vids, nullptr, nullptr, vf::precision::exact,
+                                          3, {}, nullptr, true, &sp, prop.draft_q_probs);
+            e2e_accepted += static_cast<uint64_t>(vr.accepted_drafts);
+        }
+        require(e2e_accepted > 0, "expected positive accepted_drafts on synthetic DSpark model");
+
+        // Run N = 4,000 seeds using the real model's exact trunk logits + DSpark draft logits
+        // through the GPU sample_draft_probs + rejection_verify_row0 + bonus sample_readout path.
+        // Capture exact DSpark draft logits at r=0 and r=1(d0) from the model's draft head.
+        constexpr uint64_t N = 12000;
+        constexpr uint64_t B = 400;
+        // Precompute exact model trunk logits for step 1 given each token y0.
+        std::vector<Array> trunk_lg1;
+        trunk_lg1.reserve(static_cast<size_t>(V));
+        for (int y0 = 0; y0 < V; ++y0) {
+            Session st = make_prefilled(prompt);
+            std::vector<Session*> sv{&st};
+            Array tmp(0.0f), lg1(0.0f);
+            forward_decode_batch(model, sv, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                                 vf::precision::exact, tmp, true);
+            forward_decode_batch(model, sv, {y0}, nullptr, nullptr, vf::precision::exact, lg1, true);
+            auto r1 = mx::astype(mx::reshape(lg1, {1, V}), mx::float32);
+            mx::eval(r1);
+            trunk_lg1.push_back(std::move(r1));
+        }
+        // Extract q0 directly from propose_dspark_block on the real synthetic model.
+        auto probe_prop = forward_dspark_propose(model, s_base, anchor, 2, 0.0f, true, false, false, &base_p);
+        require(probe_prop.draft_q_probs.size() == 2, "probe proposal needs 2 draft distributions");
+        const Array q0_arr = probe_prop.draft_q_probs[0];
+        const Array trunk_lg0 = mx::reshape(lg0_f32, {1, V});
+        // Use q0_arr's log probabilities as the draft row 0 logits so sample_draft_probs reproduces q0.
+        auto q0_host = mx::contiguous(q0_arr);
+        mx::eval(q0_host);
+        std::vector<float> draft_lg0_vec(static_cast<size_t>(V), -1e9f);
+        for (int i = 0; i < V; ++i) {
+            const float qi = q0_host.data<float>()[i];
+            if (qi > 0.0f) draft_lg0_vec[static_cast<size_t>(i)] = std::log(qi) * base_p.temperature;
+        }
+        const Array draft_lg0 = mx::array(draft_lg0_vec.data(), {1, V}, mx::float32);
+
+        std::vector<uint64_t> y0_counts(static_cast<size_t>(V), 0);
+        std::vector<uint64_t> y01_counts(static_cast<size_t>(V * V), 0);
+        uint64_t stat_accepted = 0;
+        for (uint64_t start = 0; start < N; start += B) {
+            const uint64_t cur = std::min(B, N - start);
+            std::vector<vf::sampling::SampleDraftResult> d0s;
+            d0s.reserve(cur);
+            std::vector<Array> roots;
+            roots.reserve(cur * 2);
+            for (uint64_t b = 0; b < cur; ++b) {
+                auto dp = base_p;
+                dp.seed = 0x12340000ull + start + b;
+                d0s.push_back(vf::sampling::sample_draft_probs(
+                    draft_lg0, dp, {}, {}, vf::sampling::no_extra_seen, 0u));
+                roots.push_back(d0s.back().readout);
+                roots.push_back(d0s.back().q_probs);
+            }
+            mx::eval(roots);
+
+            std::vector<Array> v0s;
+            v0s.reserve(cur);
+            for (uint64_t b = 0; b < cur; ++b) {
+                const uint32_t* dw = d0s[b].readout.data<uint32_t>();
+                require(dw[0] == 1u, "stat draft 0 failed");
+                auto vp = base_p;
+                vp.seed = 0x12340000ull + start + b;
+                v0s.push_back(vf::sampling::rejection_verify_row0(
+                    trunk_lg0, d0s[b].q_probs, dw[1], vp, {}, {}, vf::sampling::no_extra_seen, 0u));
+            }
+            mx::eval(v0s);
+
+            std::vector<Array> y1s;
+            y1s.reserve(cur);
+            std::vector<uint32_t> y0_batch(cur);
+            for (uint64_t b = 0; b < cur; ++b) {
+                const uint32_t* vw = v0s[b].data<uint32_t>();
+                require(vw[0] == 1u, "stat verify 0 failed");
+                const uint32_t y0 = vw[2];
+                y0_batch[b] = y0;
+                y0_counts[y0]++;
+                if (vw[1]) ++stat_accepted;
+                auto p1 = base_p;
+                p1.seed = 0x12340000ull + start + b;
+                p1.abs_pos += 1;
+                y1s.push_back(vf::sampling::sample_readout(trunk_lg1[y0], {&p1, 1}, {}));
+            }
+            mx::eval(y1s);
+            for (uint64_t b = 0; b < cur; ++b) {
+                const uint32_t* w1 = y1s[b].data<uint32_t>();
+                require(w1[0] == 1u, "stat step 1 readout failed");
+                y01_counts[static_cast<size_t>(y0_batch[b] * static_cast<uint32_t>(V) + w1[1])]++;
+            }
+        }
+        require(stat_accepted > 0, "stat suite must have positive accepted drafts");
+
+        auto check_chi2_tvd = [&](const char* label, const std::vector<uint64_t>& counts,
+                                  const std::vector<float>& expected) {
+            const uint64_t total = std::accumulate(counts.begin(), counts.end(), uint64_t{0});
+            double l1 = 0.0;
+            double chi2 = 0.0;
+            double tail_obs = 0.0;
+            double tail_exp = 0.0;
+            int bins = 0;
+            for (size_t i = 0; i < counts.size(); ++i) {
+                const double p = static_cast<double>(expected[i]);
+                if (p <= 0.0) {
+                    require(counts[i] == 0, std::string(label) + ": illegal token emitted");
+                    continue;
+                }
+                l1 += std::fabs(static_cast<double>(counts[i]) / static_cast<double>(total) - p);
+                const double exp_c = p * static_cast<double>(total);
+                if (exp_c >= 5.0) {
+                    const double diff = static_cast<double>(counts[i]) - exp_c;
+                    chi2 += (diff * diff) / exp_c;
+                    ++bins;
+                } else {
+                    tail_obs += static_cast<double>(counts[i]);
+                    tail_exp += exp_c;
+                }
+            }
+            if (tail_exp >= 5.0) {
+                const double diff = tail_obs - tail_exp;
+                chi2 += (diff * diff) / tail_exp;
+                ++bins;
+            }
+            const double tvd = 0.5 * l1;
+            const int df = std::max(1, bins - 1);
+            // Wilson-Hilferty upper tail at p = 0.001 (z = 3.0902323).
+            const double d = static_cast<double>(df);
+            const double term = 1.0 - 2.0 / (9.0 * d) + 3.0902323 * std::sqrt(2.0 / (9.0 * d));
+            const double limit = df == 1 ? 10.8276 : (df == 2 ? 13.8155 : d * term * term * term);
+            require(tvd < 0.025, std::string(label) + ": TVD too large " + std::to_string(tvd));
+            require(chi2 < limit, std::string(label) + ": chi2 " + std::to_string(chi2) +
+                                      " exceeded p=0.001 limit " + std::to_string(limit));
+        };
+
+        check_chi2_tvd("dspark_y0_marginal", y0_counts, p0_exact);
+        std::vector<float> p01_exact(static_cast<size_t>(V * V), 0.0f);
+        for (int a = 0; a < V; ++a) {
+            if (!(p0_exact[static_cast<size_t>(a)] > 0.0f)) continue;
+            for (int b = 0; b < V; ++b) {
+                p01_exact[static_cast<size_t>(a * V + b)] =
+                    p0_exact[static_cast<size_t>(a)] * p1_given_y0[static_cast<size_t>(a)][static_cast<size_t>(b)];
+            }
+        }
+        check_chi2_tvd("dspark_y01_joint", y01_counts, p01_exact);
+
+        // 5. High-probability stop_ids / EOS 0-KL marginal regression for W=1 and W=4.
+        // Verifies sampled DSpark retains a stop draft as the final verification row so
+        // EOS emission probability stays at p(stop) rather than collapsing toward p(stop)^2.
+        {
+            const auto eos_base = make_params(1u, static_cast<uint64_t>(prompt.size() + 1), 1.0f, 1.0f, 0);
+            std::vector<float> p0_eos;
+            require(vf::sampling::reference_distribution(
+                        {lg0_f32.data<float>(), static_cast<size_t>(V)}, eos_base, {}, {}, p0_eos),
+                    "reference_distribution eos_base failed");
+            Session s_eos_probe = make_prefilled(prompt);
+            auto eos_probe = forward_dspark_propose(
+                model, s_eos_probe, anchor, 2, 0.0f, true, false, false, &eos_base);
+            auto q0_eos_arr = mx::contiguous(eos_probe.draft_q_probs[0]);
+            mx::eval(q0_eos_arr);
+            const float* q0_eos = q0_eos_arr.data<float>();
+
+            std::vector<uint32_t> order(static_cast<size_t>(V));
+            std::iota(order.begin(), order.end(), 0u);
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                return std::min(p0_eos[a], q0_eos[a]) > std::min(p0_eos[b], q0_eos[b]);
+            });
+            std::vector<uint32_t> stop_ids;
+            double p_stop = 0.0;
+            double q_stop = 0.0;
+            for (uint32_t tok : order) {
+                stop_ids.push_back(tok);
+                p_stop += static_cast<double>(p0_eos[tok]);
+                q_stop += static_cast<double>(q0_eos[tok]);
+                if (p_stop >= 0.25) break;
+            }
+            require(p_stop >= 0.25 && p_stop <= 0.45 && q_stop >= 0.15,
+                    "EOS regression requires high-probability stop set in both target and draft");
+            auto is_stop = [&](uint32_t tok) {
+                return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+            };
+            auto filter_sampled_drafts = [&](const DsparkProposal& prop, int limit,
+                                             std::vector<int32_t>& verify_ids,
+                                             std::vector<Array>& kept_q) {
+                verify_ids.clear();
+                kept_q.clear();
+                verify_ids.push_back(static_cast<int32_t>(anchor));
+                int kept = 0;
+                for (size_t idx = 0; idx < prop.draft_tokens.size(); ++idx) {
+                    const uint32_t dt = prop.draft_tokens[idx];
+                    if (kept >= limit) break;
+                    verify_ids.push_back(static_cast<int32_t>(dt));
+                    kept_q.push_back(prop.draft_q_probs[idx]);
+                    ++kept;
+                    if (is_stop(dt)) break;
+                }
+                return kept;
+            };
+
+            auto check_eos_rate = [&](const char* label, uint64_t stop_emitted, uint64_t total) {
+                const double rate = static_cast<double>(stop_emitted) / static_cast<double>(total);
+                const double se = std::sqrt(p_stop * (1.0 - p_stop) / static_cast<double>(total));
+                const double z = std::fabs(rate - p_stop) / se;
+                require(z < 3.5, std::string(label) + ": EOS rate " + std::to_string(rate) +
+                                     " diverged from p_stop " + std::to_string(p_stop) +
+                                     " (z=" + std::to_string(z) + ")");
+                require(rate > p_stop * p_stop + 0.08,
+                        std::string(label) + ": EOS rate collapsed toward p_stop^2");
+            };
+
+            // W=1 single-lane EOS 0-KL regression.
+            constexpr uint64_t N_W1 = 400;
+            uint64_t w1_stop_drafted = 0;
+            uint64_t w1_stop_emitted = 0;
+            for (uint64_t s = 0; s < N_W1; ++s) {
+                Session sv = make_prefilled(prompt);
+                auto sp = eos_base;
+                sp.seed = 0xE0510000ull + s;
+                auto prop = forward_dspark_propose(model, sv, anchor, 3, 0.0f, true, false, false, &sp);
+                std::vector<int32_t> vids;
+                std::vector<Array> qs;
+                const int kept = filter_sampled_drafts(prop, 3, vids, qs);
+                if (!prop.draft_tokens.empty() && is_stop(prop.draft_tokens[0])) {
+                    require(kept == 1, "W=1 sampled stop draft at step 0 must be retained as final draft");
+                    ++w1_stop_drafted;
+                }
+                auto vr = forward_verify_step(model, sv, vids, nullptr, nullptr, vf::precision::exact,
+                                              4, stop_ids, nullptr, true, &sp, qs);
+                require(!vr.emitted.empty(), "W=1 EOS verify emitted empty");
+                if (is_stop(vr.emitted[0])) {
+                    require(vr.emitted.size() == 1, "W=1 EOS emission must truncate subsequent tokens");
+                    ++w1_stop_emitted;
+                }
+            }
+            require(w1_stop_drafted >= 30, "W=1 EOS regression did not draft enough stop tokens");
+            check_eos_rate("dspark_eos_w1", w1_stop_emitted, N_W1);
+
+            // W=4 batch EOS 0-KL regression + W=1 parity on stop-draft batch.
+            constexpr uint64_t N_BATCHES = 100;
+            uint64_t w4_stop_drafted = 0;
+            uint64_t w4_stop_emitted = 0;
+            bool checked_stop_parity = false;
+            for (uint64_t b = 0; b < N_BATCHES; ++b) {
+                std::vector<Session> bs;
+                bs.reserve(4);
+                std::array<vf::sampling::Params, 4> sps{};
+                std::vector<DsparkProposeLane> planes(4);
+                for (size_t i = 0; i < 4; ++i) {
+                    bs.push_back(make_prefilled(prompt));
+                    sps[i] = eos_base;
+                    sps[i].seed = 0xE0540000ull + b * 4 + i;
+                    planes[i] = {&bs[i], anchor, 3, &sps[i]};
+                }
+                auto props = forward_dspark_propose_batch(model, planes, 0.0f, true, false, false);
+                std::array<std::vector<int32_t>, 4> vids{};
+                std::array<std::vector<Array>, 4> qs{};
+                std::array<VerifyCohortLane, 4> vlanes{};
+                bool batch_has_stop_draft = false;
+                for (size_t i = 0; i < 4; ++i) {
+                    const int kept = filter_sampled_drafts(props[i], 3, vids[i], qs[i]);
+                    if (!props[i].draft_tokens.empty() && is_stop(props[i].draft_tokens[0])) {
+                        require(kept == 1, "W=4 sampled stop draft at step 0 must be retained as final draft");
+                        ++w4_stop_drafted;
+                        batch_has_stop_draft = true;
+                    }
+                    vlanes[i] = {&bs[i], vids[i], {}, 4, stop_ids, &sps[i], qs[i]};
+                }
+                auto cres = forward_verify_cohort(model, vlanes, nullptr, vf::precision::exact, nullptr, true);
+                for (size_t i = 0; i < 4; ++i) {
+                    require(!cres[i].nonfinite && cres[i].count >= 1, "W=4 EOS verify failed");
+                    if (is_stop(cres[i].emitted[0])) {
+                        require(cres[i].count == 1, "W=4 EOS emission must truncate subsequent tokens");
+                        ++w4_stop_emitted;
+                    }
+                }
+                if (batch_has_stop_draft && !checked_stop_parity) {
+                    for (size_t i = 0; i < 4; ++i) {
+                        Session ss = make_prefilled(prompt);
+                        auto sp_prop = forward_dspark_propose(
+                            model, ss, anchor, 3, 0.0f, true, false, false, &sps[i]);
+                        std::vector<int32_t> svids;
+                        std::vector<Array> sqs;
+                        (void)filter_sampled_drafts(sp_prop, 3, svids, sqs);
+                        auto sr = forward_verify_step(model, ss, svids, nullptr, nullptr, vf::precision::exact,
+                                                      4, stop_ids, nullptr, true, &sps[i], sqs);
+                        require(cres[i].count == sr.emitted.size(), "W=4 vs W=1 EOS count mismatch");
+                        for (uint32_t j = 0; j < cres[i].count; ++j) {
+                            require(cres[i].emitted[j] == sr.emitted[j], "W=4 vs W=1 EOS token mismatch");
+                        }
+                    }
+                    checked_stop_parity = true;
+                }
+            }
+            require(w4_stop_drafted >= 30 && checked_stop_parity,
+                    "W=4 EOS regression did not draft enough stop tokens");
+            check_eos_rate("dspark_eos_w4", w4_stop_emitted, N_BATCHES * 4);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3748,6 +4415,7 @@ int main() {
         test_dspark_multilane_shortlist_and_tap_vec4_checks();
         test_dspark_batched_spans_and_attn_checks();
         test_dspark_fold_tap_and_cohort_preslice_checks();
+        test_dspark_sampled_rejection_gpu_suite();
         std::printf("ALL native_dsv41_dspark TESTS PASSED (0 ULP)\n");
         return 0;
     } catch (const std::exception& e) {
