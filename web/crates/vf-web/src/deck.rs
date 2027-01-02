@@ -67,8 +67,8 @@ pub struct DeckViewModel {
     pub queue_editing: bool,
     /// The run cannot be steered, so `↵` queues the draft.
     pub queue_only: bool,
-    /// Label of the primary key while a solo run works and can take the draft: `Steer`, `Queue` or
-    /// `Save`. `None` keeps `Stop` as the primary key.
+    /// Label of the primary key while a run works and can take the draft: `Steer`, `Queue` or
+    /// `Save`. `None` keeps `Stop` in solo mode or `Send` in team mode.
     pub run_send: Option<&'static str>,
     /// A pending approval on a solo deck, and what `↵` does with it.
     pub approval: DeckApproval,
@@ -379,7 +379,7 @@ pub(crate) fn render_command_deck_with_pointer(
     };
     let draft = !vm.input_text.trim().is_empty();
     let stopping = if vm.is_team {
-        vm.running && !draft
+        vm.running && !(draft || armed)
     } else {
         vm.approval != DeckApproval::None || vm.running && !(draft && vm.run_send.is_some() && steer_room())
     };

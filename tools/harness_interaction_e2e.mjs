@@ -414,6 +414,36 @@ function modelServer(state) {
         res.end(JSON.stringify({ error: { message: "The release check failed" } }));
         return;
       }
+      if (lastUser.includes("TEAM_LEAD_STREAM_HOLD")) {
+        const closed = once(res, "close");
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const delta = (value, finish_reason = null) => res.write(`data: ${JSON.stringify({
+          id: "lead-steer", object: "chat.completion.chunk",
+          choices: [{ index: 0, delta: value, finish_reason }],
+        })}\n\n`);
+        delta({ role: "assistant", content: "Lead is working on the release checklist." });
+        if (await Promise.race([state.teamLeadSteerGate.then(() => true), closed.then(() => false)])) {
+          delta({ content: " Steer adopted." });
+          delta({}, "stop");
+          res.end("data: [DONE]\n\n");
+        }
+        return;
+      }
+      if (lastUser.includes("TEAM_MEMBER_STREAM_HOLD")) {
+        const closed = once(res, "close");
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const delta = (value, finish_reason = null) => res.write(`data: ${JSON.stringify({
+          id: "member-steer", object: "chat.completion.chunk",
+          choices: [{ index: 0, delta: value, finish_reason }],
+        })}\n\n`);
+        delta({ role: "assistant", content: "Publisher is streaming the changelog." });
+        if (await Promise.race([state.teamMemberSteerGate.then(() => true), closed.then(() => false)])) {
+          delta({ content: " Member steer adopted." });
+          delta({}, "stop");
+          res.end("data: [DONE]\n\n");
+        }
+        return;
+      }
       if (lastUser.includes("TEAM_WORKER_STOP")) {
         const closed = once(res, "close");
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -626,9 +656,11 @@ async function main() {
     handoffGate: Promise.withResolvers(),
     streamToolsGate: Promise.withResolvers(),
   };
-  let failTeamWorker, writeTeamWorker;
+  let failTeamWorker, writeTeamWorker, releaseTeamLeadSteer, releaseTeamMemberSteer;
   state.teamFailGate = new Promise(resolve => { failTeamWorker = resolve; });
   state.teamWriteGate = new Promise(resolve => { writeTeamWorker = resolve; });
+  state.teamLeadSteerGate = new Promise(resolve => { releaseTeamLeadSteer = resolve; });
+  state.teamMemberSteerGate = new Promise(resolve => { releaseTeamMemberSteer = resolve; });
   const report = [];
   const failures = [];
   const log = line => { report.push(line); console.log(line); };
@@ -3198,6 +3230,58 @@ async function main() {
     await until("team drawer opens by default on wide viewports", () => hit("inspector:tab", "team"));
     const teamTabs = (await hits()).filter(h => h.action === "inspector:tab").map(h => h.payload).sort();
     check(JSON.stringify(teamTabs) === JSON.stringify(["changes", "team"]), "the team drawer has Team and Changes tabs");
+
+    await click("team:peek", createdTeam.lead);
+    await click("deck:bg");
+    await until("composer focused for Lead streaming steer", () => evaluate(
+      'document.activeElement?.id === "vf-composer"'));
+    await cdp.send("Input.insertText", { text: "TEAM_LEAD_STREAM_HOLD" });
+    await until("Lead hold prompt synced", () => evaluate(
+      'vfObserved.frame?.composer_text === "TEAM_LEAD_STREAM_HOLD"'));
+    await key("Enter", "Enter", 13);
+    await until("streaming Lead switches composer placeholder to Steer @Lead", async () =>
+      await evaluate('vfObserved.frame?.composer_placeholder === "Steer @Lead"') &&
+      Boolean(await hit("team:stop_all")));
+    await click("deck:bg");
+    await until("clicking deck:bg focuses composer while Lead streams", () => evaluate(
+      'document.activeElement?.id === "vf-composer"'));
+    await cdp.send("Input.insertText", { text: "STEER_LEAD_NOTE" });
+    await until("Lead steer draft synced", () => evaluate(
+      'vfObserved.frame?.composer_text === "STEER_LEAD_NOTE"'));
+    check((await texts()).includes("Steer") && Boolean(await hit("composer:send")) && Boolean(await hit("team:stop_all")),
+      "typing while Lead streams shows Steer and side Stop");
+    await key("Enter", "Enter", 13);
+    await until("Lead steer post committed", async () =>
+      (await api(teamPath)).main.some(entry => entry.body === "STEER_LEAD_NOTE"));
+    releaseTeamLeadSteer();
+    await until("Lead finishes after steer gate opens", async () => !(await hit("team:stop_all")), 15_000);
+
+    await click("team:peek", publisher.session);
+    await click("deck:bg");
+    await until("composer focused for publisher streaming steer", () => evaluate(
+      'document.activeElement?.id === "vf-composer"'));
+    await cdp.send("Input.insertText", { text: "TEAM_MEMBER_STREAM_HOLD" });
+    await until("publisher hold prompt synced", () => evaluate(
+      'vfObserved.frame?.composer_text === "TEAM_MEMBER_STREAM_HOLD"'));
+    await key("Enter", "Enter", 13);
+    await until("streaming publisher switches composer placeholder to Steer @publisher", async () =>
+      await evaluate('vfObserved.frame?.composer_placeholder === "Steer @publisher"') &&
+      Boolean(await hit("team:stop_all")));
+    await click("deck:bg");
+    await until("clicking deck:bg focuses composer while publisher streams", () => evaluate(
+      'document.activeElement?.id === "vf-composer"'));
+    await cdp.send("Input.insertText", { text: "STEER_PUBLISHER_NOTE" });
+    await until("publisher steer draft synced", () => evaluate(
+      'vfObserved.frame?.composer_text === "STEER_PUBLISHER_NOTE"'));
+    check((await texts()).includes("Steer") && Boolean(await hit("composer:send")) && Boolean(await hit("team:stop_all")),
+      "typing while peeking a running member shows Steer and side Stop");
+    await key("Enter", "Enter", 13);
+    await until("publisher steer post committed to publisher target", async () =>
+      (await api(teamPath)).main.some(entry => entry.body === "STEER_PUBLISHER_NOTE" && entry.to === publisher.session));
+    releaseTeamMemberSteer();
+    await until("publisher finishes after steer gate opens", async () => !(await hit("team:stop_all")), 15_000);
+    await click("team:peek", createdTeam.lead);
+
     await click("inspector:close");
     // A post to the Lead and a member carries its image, shows it at once and opens the viewer.
     await click("team:recipient_menu");

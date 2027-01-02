@@ -726,12 +726,56 @@ impl TeamState {
             })
     }
 
+    /// Whether any currently targeted recipient has an active running turn that a post will steer.
+    pub(crate) fn selected_target_running(&self) -> bool {
+        if self.snapshot.archived {
+            return false;
+        }
+        let target_running = |target: &str| match target {
+            "everyone" => self.snapshot.members.iter().any(|m| self.member_is_running(m)),
+            "lead" => self
+                .snapshot
+                .members
+                .iter()
+                .any(|m| (m.lead || m.session == self.snapshot.lead) && self.member_is_running(m)),
+            uid => self
+                .snapshot
+                .members
+                .iter()
+                .find(|m| m.session == uid)
+                .is_some_and(|m| self.member_is_running(m)),
+        };
+        if let Some((id, _)) = &self.reply_to {
+            return self
+                .question(*id)
+                .and_then(|post| post.from.as_deref())
+                .is_some_and(target_running);
+        }
+        if self.selected_targets.is_empty() {
+            return target_running("lead");
+        }
+        self.selected_targets.iter().any(|t| target_running(t))
+    }
+
     pub(crate) fn composer_placeholder(&self) -> String {
+        self.composer_placeholder_for(self.selected_target_running())
+    }
+
+    pub(crate) fn composer_placeholder_for(&self, target_running: bool) -> String {
         if self.snapshot.archived {
             return String::new();
         }
         if self.reply_to.is_some() {
-            return "Reply".to_owned();
+            return if target_running { "Steer reply" } else { "Reply" }.to_owned();
+        }
+        if target_running {
+            return match self.selected_targets.as_slice() {
+                [] => "Steer @Lead".to_owned(),
+                [target] if target != "everyone" => {
+                    format!("Steer @{}", self.recipient_label(target))
+                }
+                _ => "Steer the team".to_owned(),
+            };
         }
         match self.selected_targets.as_slice() {
             [target] if target != "everyone" && (target != "lead" || self.recipient_flash_at.is_some()) => {
@@ -1316,3 +1360,7 @@ mod tests {
 #[cfg(test)]
 #[path = "team_context_tests.rs"]
 mod context_tests;
+
+#[cfg(test)]
+#[path = "team_steer_tests.rs"]
+mod steer_tests;

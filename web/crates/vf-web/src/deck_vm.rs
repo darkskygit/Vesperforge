@@ -69,9 +69,10 @@ pub(crate) fn build_deck_vm(
         .state
         .active_question()
         .is_some_and(|q| q.question.allow_custom);
+    let team_target_running = app.team.as_ref().is_some_and(|team| team.selected_target_running());
     let reply = app.team.as_ref().and_then(|team| team.reply_to.as_ref());
     let placeholder = if let Some(team) = &app.team {
-        team.composer_placeholder()
+        team.composer_placeholder_for(team_target_running)
     } else if team_launchpad {
         "Brief the team".to_owned()
     } else if app.ask_other_active || ask_allows_custom {
@@ -171,7 +172,11 @@ pub(crate) fn build_deck_vm(
             .editing_queue_id
             .is_some(),
         queue_only: app.state.active_branch_id().is_some_and(|b| app.state.run_is_summary(b)),
-        run_send: run_send(app, running && !is_team && !team_launchpad && approval == crate::deck::DeckApproval::None),
+        run_send: if is_team {
+            team_target_running.then_some("Steer")
+        } else {
+            run_send(app, running && !team_launchpad && approval == crate::deck::DeckApproval::None)
+        },
         approval,
         input_extra_h: 0.0,
         attachable: !disabled && app.active_composer_draft_key().is_some(),
