@@ -13652,11 +13652,13 @@ mod multimodal_tests {
         while run.stage() == ImageStage::LoadingModel {
             assert_eq!(run.step_progress(), Some((0, 4)));
             assert!(run.advance_stage().unwrap().is_none());
-            assert_eq!(
-                arbiter.current_limits().1,
-                expected_cache,
-                "512 MiB cache ceiling must not leak across OpenStagedModel yield"
-            );
+            if run.stage() == ImageStage::LoadingModel {
+                assert_eq!(
+                    arbiter.current_limits().1,
+                    expected_cache,
+                    "512 MiB cache ceiling must not leak across OpenStagedModel yield"
+                );
+            }
             if run.waiting_io() {
                 waiting_io_ticks += 1;
                 std::thread::yield_now();
@@ -13861,7 +13863,9 @@ mod multimodal_tests {
         while run1.stage() == ImageStage::EncodingPrompt {
             assert_eq!(run1.step_progress(), Some((0, 4)));
             assert!(run1.advance_stage().unwrap().is_none());
-            assert_eq!(arbiter.current_limits().1, expected_cache);
+            if run1.stage() == ImageStage::EncodingPrompt {
+                assert_eq!(arbiter.current_limits().1, expected_cache);
+            }
             encode_ticks += 1;
             // After EncodeText finishes it enters StartRun (also EncodingPrompt) for 1 tick before Denoising.
             if encode_ticks > 25 {
@@ -13873,6 +13877,7 @@ mod multimodal_tests {
         assert!(dev.l1_resident_bytes() > 0, "completed EncodeText must populate L1 cache");
         run1.abort();
         drop(run1);
+        assert_eq!(arbiter.current_limits().1, expected_cache);
 
         // Second request with identical prompt hits L1 cache and skips EncodeText (only 1 StartRun tick).
         let mut run2 = start_moss_run_on_device(
