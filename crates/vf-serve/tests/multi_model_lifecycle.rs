@@ -4966,3 +4966,500 @@ async fn staged_image_waiting_io_does_not_block_active_text_decode() {
     app.begin_shutdown();
     server.abort();
 }
+
+#[tokio::test]
+async fn moss_staged_cooperative_load_and_encode_interleaves_with_text_decode() {
+    let _arbiter = WIRED_ARBITER.lock().await;
+    use std::path::Path;
+    use vesperforge::governor::WiredLimitArbiter;
+    use vesperforge::moss::{DenoiseOptions, DenoisePrecision, DenoiseRoute, MossModel, MossTextStepper};
+    use vf_serve::backend::{
+        Asset, ImageDevice, ImageEngineBackend, ImageJob, ImageRun, ImageStage, PreparedImage,
+        PreparedStage,
+    };
+
+    struct StubDevice;
+    impl ImageDevice for StubDevice {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    struct StubLoader {
+        probe_tx: Mutex<Option<std::sync::mpsc::Sender<support::Probe>>>,
+    }
+    impl ModelLoader for StubLoader {
+        fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            struct ReadyText(
+                Option<support::Probe>,
+                Option<std::sync::mpsc::Sender<support::Probe>>,
+                Option<Mock>,
+            );
+            impl ShardLoader for ReadyText {
+                fn advance(&mut self) -> Result<LoadStep> {
+                    if let (Some(probe), Some(tx)) = (self.0.take(), self.1.take()) {
+                        let _ = tx.send(probe);
+                    }
+                    Ok(LoadStep::Ready {
+                        device: Box::new(self.2.take().unwrap()),
+                        resident_wired: GIB,
+                        resident_peak: GIB,
+                    })
+                }
+            }
+            struct ReadyImg;
+            impl ShardLoader for ReadyImg {
+                fn advance(&mut self) -> Result<LoadStep> {
+                    Ok(LoadStep::ReadyImage {
+                        device: Box::new(StubDevice),
+                        resident_wired: 0,
+                        resident_peak: 0,
+                    })
+                }
+            }
+            if spec.id == "text-m" {
+                let (mock, probe) = Mock::with(None, None);
+                Ok(Box::new(ReadyText(
+                    Some(probe),
+                    self.probe_tx.lock().unwrap().take(),
+                    Some(mock),
+                )))
+            } else {
+                Ok(Box::new(ReadyImg))
+            }
+        }
+    }
+
+    fn write_bf16_safetensors(path: &Path, tensors: Vec<(String, Vec<usize>, Vec<u8>)>) {
+        use std::io::Write;
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut body = Vec::new();
+        for (name, shape, bytes) in tensors {
+            let end = offset + bytes.len();
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            body.extend_from_slice(&bytes);
+            offset = end;
+        }
+        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        while header_bytes.len() % 8 != 0 {
+            header_bytes.push(b' ');
+        }
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header_bytes).unwrap();
+        file.write_all(&body).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn bf16_buf(len: usize, seed: &mut u64, scale: f32, offset: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len * 2);
+        for _ in 0..len {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let unit = ((*seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            let v = offset + unit * scale;
+            out.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        out
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let te_path = dir.path().join("te.safetensors");
+    let dit_path = dir.path().join("dit.safetensors");
+    {
+        let mut seed = 303u64;
+        let mut tensors = Vec::new();
+        let mut push = |name: String, shape: Vec<usize>, scale: f32, offset: f32| {
+            let count: usize = shape.iter().product();
+            tensors.push((name, shape, bf16_buf(count, &mut seed, scale, offset)));
+        };
+        let root = "model.language_model.";
+        push(format!("{root}embed_tokens.weight"), vec![32, 64], 0.1, 0.0);
+        push(format!("{root}norm.weight"), vec![64], 0.05, 0.0);
+        for i in 0..32usize {
+            let p = format!("{root}layers.{i}.");
+            push(format!("{p}input_layernorm.weight"), vec![64], 0.05, 0.0);
+            push(format!("{p}post_attention_layernorm.weight"), vec![64], 0.05, 0.0);
+            if i % 4 == 3 {
+                let a = format!("{p}self_attn.");
+                push(format!("{a}q_proj.weight"), vec![8192, 64], 0.02, 0.0);
+                push(format!("{a}k_proj.weight"), vec![1024, 64], 0.02, 0.0);
+                push(format!("{a}v_proj.weight"), vec![1024, 64], 0.02, 0.0);
+                push(format!("{a}o_proj.weight"), vec![64, 4096], 0.02, 0.0);
+                push(format!("{a}q_norm.weight"), vec![256], 0.05, 0.0);
+                push(format!("{a}k_norm.weight"), vec![256], 0.05, 0.0);
+            } else {
+                let l = format!("{p}linear_attn.");
+                push(format!("{l}in_proj_qkv.weight"), vec![8192, 64], 0.02, 0.0);
+                push(format!("{l}in_proj_z.weight"), vec![4096, 64], 0.02, 0.0);
+                push(format!("{l}in_proj_a.weight"), vec![32, 64], 0.02, 0.0);
+                push(format!("{l}in_proj_b.weight"), vec![32, 64], 0.02, 0.0);
+                push(format!("{l}out_proj.weight"), vec![64, 4096], 0.02, 0.0);
+                push(format!("{l}conv1d.weight"), vec![8192, 1, 4], 0.02, 0.0);
+                push(format!("{l}A_log"), vec![32], 0.1, -2.0);
+                push(format!("{l}dt_bias"), vec![32], 0.1, 0.0);
+                push(format!("{l}norm.weight"), vec![128], 0.05, 1.0);
+            }
+            push(format!("{p}mlp.gate_proj.weight"), vec![64, 64], 0.02, 0.0);
+            push(format!("{p}mlp.up_proj.weight"), vec![64, 64], 0.02, 0.0);
+            push(format!("{p}mlp.down_proj.weight"), vec![64, 64], 0.02, 0.0);
+        }
+        write_bf16_safetensors(&te_path, tensors);
+    }
+    {
+        let mut seed = 404u64;
+        let mut tensors = Vec::new();
+        let mut push = |name: String, shape: Vec<usize>, scale: f32| {
+            let count: usize = shape.iter().product();
+            tensors.push((name, shape, bf16_buf(count, &mut seed, scale, 0.0)));
+        };
+        let hidden = 256usize;
+        let ffn = 512usize;
+        for l in 0..4usize {
+            push(format!("layers.{l}.proj.qkv.weight"), vec![3 * hidden, hidden], 0.03);
+            push(format!("layers.{l}.proj.o.weight"), vec![hidden, hidden], 0.03);
+            push(format!("layers.{l}.proj.ffn_up_gate.weight"), vec![2 * ffn, hidden], 0.03);
+            push(format!("layers.{l}.proj.ffn_down.weight"), vec![hidden, ffn], 0.03);
+            push(format!("layers.{l}.norm1.weight"), vec![hidden], 1.0);
+            push(format!("layers.{l}.norm2.weight"), vec![hidden], 1.0);
+            push(format!("layers.{l}.q_norm.weight"), vec![64], 1.0);
+            push(format!("layers.{l}.k_norm.weight"), vec![64], 1.0);
+        }
+        push("text_embedder.proj.weight".into(), vec![hidden, 64], 0.03);
+        push("text_embedder.proj.bias".into(), vec![hidden], 0.01);
+        push("time_embedding.0.weight".into(), vec![hidden, 256], 0.03);
+        push("time_embedding.0.bias".into(), vec![hidden], 0.01);
+        push("time_embedding.2.weight".into(), vec![hidden, hidden], 0.03);
+        push("time_embedding.2.bias".into(), vec![hidden], 0.01);
+        push("shared_block_modulation.weight".into(), vec![6 * hidden, hidden], 0.02);
+        push("shared_block_modulation.bias".into(), vec![6 * hidden], 0.01);
+        push("video_embedder.weight".into(), vec![hidden, 16], 0.03);
+        push("video_embedder.bias".into(), vec![hidden], 0.01);
+        push("video_head_modulation.weight".into(), vec![2 * hidden, hidden], 0.02);
+        push("video_head_modulation.bias".into(), vec![2 * hidden], 0.01);
+        push("final_norm_video.weight".into(), vec![hidden], 1.0);
+        push("final_linear_video.weight".into(), vec![16, hidden], 0.03);
+        write_bf16_safetensors(&dit_path, tensors);
+    }
+
+    enum CoopPhase {
+        Encode {
+            stepper: Option<MossTextStepper>,
+            ticks: usize,
+        },
+        Open {
+            future: std::pin::Pin<
+                Box<dyn std::future::Future<Output = std::result::Result<MossModel, Box<dyn std::error::Error + Send + Sync>>>>,
+            >,
+        },
+        Done,
+    }
+
+    struct CoopMossRun {
+        phase: CoopPhase,
+        te_path: PathBuf,
+        dit_path: PathBuf,
+        waiting_io: bool,
+        cancelled: bool,
+        wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+        mid_encode_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        open_started_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        slot: Option<vesperforge::governor::WiredSlotId>,
+    }
+
+    impl Drop for CoopMossRun {
+        fn drop(&mut self) {
+            self.cancel();
+        }
+    }
+
+    impl ImageRun for CoopMossRun {
+        fn stage(&self) -> ImageStage {
+            match self.phase {
+                CoopPhase::Encode { .. } => ImageStage::EncodingPrompt,
+                CoopPhase::Open { .. } => ImageStage::LoadingModel,
+                CoopPhase::Done => ImageStage::Denoising,
+            }
+        }
+
+        fn step_progress(&self) -> Option<(u32, u32)> {
+            Some((0, 4))
+        }
+
+        fn waiting_io(&self) -> bool {
+            !self.cancelled && self.waiting_io
+        }
+
+        fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+            *self.wake.lock().unwrap() = Some(wake);
+        }
+
+        fn advance(&mut self) -> Result<Option<Asset>> {
+            if self.cancelled {
+                return Err(Fault::new("request_cancelled", "The image job was cancelled"));
+            }
+            self.waiting_io = false;
+            let phase = std::mem::replace(&mut self.phase, CoopPhase::Done);
+            match phase {
+                CoopPhase::Encode { mut stepper, mut ticks } => {
+                    if stepper.is_none() {
+                        stepper = Some(
+                            MossTextStepper::create(&self.te_path, &[1, 2], &[3], 4.0)
+                                .map_err(|e| Fault::new("device_unavailable", e.to_string()))?,
+                        );
+                        self.phase = CoopPhase::Encode { stepper, ticks: 1 };
+                        return Ok(None);
+                    }
+                    let done = stepper
+                        .as_mut()
+                        .unwrap()
+                        .step(2)
+                        .map_err(|e| Fault::new("device_unavailable", e.to_string()))?;
+                    ticks += 1;
+                    if ticks == 3 {
+                        if let Some(tx) = self.mid_encode_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    if !done {
+                        self.phase = CoopPhase::Encode { stepper, ticks };
+                        return Ok(None);
+                    }
+                    let _cond = stepper
+                        .take()
+                        .unwrap()
+                        .take_conditioning()
+                        .map_err(|e| Fault::new("device_unavailable", e.to_string()))?;
+                    let _ = WiredLimitArbiter::global().purge_and_sync();
+                    let dit = self.dit_path.clone();
+                    let future = Box::pin(async move {
+                        MossModel::open_steps(
+                            dit,
+                            None,
+                            DenoiseOptions {
+                                route: DenoiseRoute::StagedEnvironment,
+                                precision: DenoisePrecision::Exact,
+                            },
+                            None,
+                        )
+                        .await
+                    });
+                    self.phase = CoopPhase::Open { future };
+                    Ok(None)
+                }
+                CoopPhase::Open { mut future } => {
+                    if let Some(tx) = self.open_started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    let wake = self.wake.lock().unwrap().clone();
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    let (poll, waiting_io) = vesperforge::text::poll_load_io_with_wake(wake, || {
+                        future.as_mut().poll(&mut cx)
+                    });
+                    match poll {
+                        std::task::Poll::Pending => {
+                            self.waiting_io = waiting_io;
+                            self.phase = CoopPhase::Open { future };
+                            Ok(None)
+                        }
+                        std::task::Poll::Ready(Ok(_model)) => {
+                            if let Some(slot) = self.slot.take() {
+                                let _ = WiredLimitArbiter::global().retire_slot(slot);
+                            }
+                            Ok(Some(Asset {
+                                media_type: "image/png",
+                                bytes: vec![137, 80, 78, 71],
+                            }))
+                        }
+                        std::task::Poll::Ready(Err(e)) => {
+                            self.cancel();
+                            Err(Fault::new("device_unavailable", e.to_string()))
+                        }
+                    }
+                }
+                CoopPhase::Done => Err(Fault::new("internal_error", "run already completed")),
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.cancelled = true;
+            self.waiting_io = false;
+            self.phase = CoopPhase::Done;
+            if let Some(slot) = self.slot.take() {
+                let _ = WiredLimitArbiter::global().retire_slot(slot);
+            }
+        }
+    }
+
+    struct CoopMossBackend {
+        te_path: PathBuf,
+        dit_path: PathBuf,
+        mid_encode_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        open_started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl ImageEngineBackend for CoopMossBackend {
+        fn prepare(&self, _job: ImageJob) -> Result<vf_serve::backend::Prepared<dyn ImageRun>> {
+            Err(Fault::new("device_unavailable", "staged backend uses prepare_on_device"))
+        }
+
+        fn prepare_on_device(&self, _job: ImageJob) -> Result<PreparedImage> {
+            let te_path = self.te_path.clone();
+            let dit_path = self.dit_path.clone();
+            let mid_encode_tx = self.mid_encode_tx.lock().unwrap().take();
+            let open_started_tx = self.open_started_tx.lock().unwrap().take();
+            Ok(PreparedImage::Device(PreparedStage {
+                model_id: "moss-m".into(),
+                memory: Memory { wired: 1 << 20, peak: 1 << 20 },
+                load_if_single: None,
+                start: Box::new(move |_dev| {
+                    let slot = WiredLimitArbiter::global()
+                        .acquire_slot(vesperforge::governor::WiredDemand {
+                            resident_wired_bytes: 1 << 20,
+                            ..Default::default()
+                        })
+                        .map_err(|_| Fault::new("invalid_config", "MLX rejected limit"))?;
+                    Ok(Box::new(CoopMossRun {
+                        phase: CoopPhase::Encode { stepper: None, ticks: 0 },
+                        te_path,
+                        dit_path,
+                        waiting_io: false,
+                        cancelled: false,
+                        wake: Arc::new(Mutex::new(None)),
+                        mid_encode_tx,
+                        open_started_tx,
+                        slot: Some(slot),
+                    }))
+                }),
+            }))
+        }
+    }
+
+    let baseline_slots = WiredLimitArbiter::global().active_slot_count();
+
+    let mut img_spec = spec("moss-m", 0);
+    img_spec.kind = ModelKind::Image;
+    img_spec.family = "moss".into();
+    img_spec.residency_mode = ResidencyMode::StagedStreaming;
+
+    let reg = ModelRegistry::new(vec![spec("text-m", 1), img_spec]).unwrap();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let loader = Arc::new(StubLoader {
+        probe_tx: Mutex::new(Some(probe_tx)),
+    });
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(4)),
+        Duration::from_secs(60),
+        || 64 * GIB,
+        TextOptions { stall_limit: Duration::from_secs(5) },
+        reg,
+        loader,
+    )
+    .unwrap()
+    .with_memory_pressure_sampler(|| 0);
+
+    let (mid_encode_tx, mid_encode_rx) = tokio::sync::oneshot::channel();
+    let (open_started_tx, open_started_rx) = tokio::sync::oneshot::channel();
+    let config = Config {
+        database: dir.path().join("moss-interleave.sqlite"),
+        ..Config::default()
+    };
+    let text = Arc::new(MultiTextBackend {
+        models: vec![Model {
+            id: "text-m".into(),
+            max_position_embeddings: 1_048_576,
+        }],
+    });
+    let app = App::new(
+        config,
+        None,
+        text,
+        Arc::new(CoopMossBackend {
+            te_path,
+            dit_path,
+            mid_encode_tx: Mutex::new(Some(mid_encode_tx)),
+            open_started_tx: Mutex::new(Some(open_started_tx)),
+        }),
+        device,
+    )
+    .await
+    .unwrap();
+
+    app.device.control_load("text-m".into()).await.unwrap();
+    app.device.control_load("moss-m".into()).await.unwrap();
+    let probe = probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let img_task = tokio::spawn(async move {
+        let resp = Client::new()
+            .post(format!("http://{address}/v1/images/generations"))
+            .json(&json!({ "model": "moss-m", "prompt": "test" }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "moss image request failed: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    });
+
+    // Wait until MOSS is mid-EncodeText and verify concurrent text decode completes without starvation.
+    tokio::time::timeout(Duration::from_secs(10), mid_encode_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let text_during_encode: Value = Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .json(&json!({"model": "text-m", "input": "hold"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(text_during_encode["status"], "completed");
+
+    // Wait until MOSS enters OpenStagedModel and verify concurrent text decode continues smoothly.
+    tokio::time::timeout(Duration::from_secs(10), open_started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let text_during_open: Value = Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .json(&json!({"model": "text-m", "input": "hold"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(text_during_open["status"], "completed");
+
+    let img_resp = img_task.await.unwrap();
+    assert!(img_resp["data"][0]["b64_json"].is_string());
+    assert_eq!(WiredLimitArbiter::global().active_slot_count(), baseline_slots);
+    let decode_ticks = probe
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, support::Call::Decode(_)))
+        .count();
+    assert!(decode_ticks >= 2, "expected interleaved text decode ticks, got {decode_ticks}");
+
+    app.begin_shutdown();
+    server.abort();
+}

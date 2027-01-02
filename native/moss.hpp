@@ -1,6 +1,7 @@
 #pragma once
 
 #include "text_weights.hpp"
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -80,6 +81,28 @@ EncodedTextPair encode_text_file(const char* path,
                                  std::span<const uint32_t> positive_ids,
                                  std::optional<std::span<const uint32_t>> negative_ids = std::nullopt,
                                  size_t resident_bytes = 0);
+
+// Cooperative stepped MOSS text encoder with per-layer streaming and bounded ticks.
+class MossTextEncoder {
+public:
+    MossTextEncoder(const char* path,
+                    std::span<const uint32_t> positive_ids,
+                    std::optional<std::span<const uint32_t>> negative_ids = std::nullopt);
+    ~MossTextEncoder();
+    MossTextEncoder(MossTextEncoder&&) noexcept;
+    MossTextEncoder& operator=(MossTextEncoder&&) noexcept;
+    MossTextEncoder(const MossTextEncoder&) = delete;
+    MossTextEncoder& operator=(const MossTextEncoder&) = delete;
+
+    bool step(int max_layers = 2);
+    int next_layer() const noexcept;
+    int num_layers() const noexcept;
+    EncodedTextPair take_result();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 // `finite` is reduced from the unclipped image, so an overflow to +inf or -inf cannot pass as a saturated pixel.
 struct DecodedImage {
     Array image;

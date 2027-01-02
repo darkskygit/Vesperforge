@@ -1006,6 +1006,89 @@ extern "C" int vf_moss_encode_text(
     return 1;
 }
 
+extern "C" int vf_moss_text_encoder_create(
+    const char* text_encoder_path,
+    const uint32_t* positive_ids,
+    size_t positive_length,
+    const uint32_t* negative_ids,
+    size_t negative_length,
+    float guidance,
+    void** out_encoder,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        vf::set_default_device(mx::Device::gpu);
+        std::optional<std::span<const uint32_t>> neg_ids;
+        if (guidance != 1.0f) {
+            neg_ids.emplace(negative_ids, negative_length);
+        }
+        auto* encoder = new MossTextEncoder(
+            text_encoder_path, {positive_ids, positive_length}, neg_ids);
+        *out_encoder = encoder;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error creating MOSS text encoder");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_text_encoder_step(
+    void* encoder_ptr,
+    int32_t max_layers,
+    bool* out_done,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        if (!encoder_ptr || !out_done) {
+            vf::moss::write_error(error, capacity, "Null MOSS text encoder handle");
+            return 1;
+        }
+        vf::set_default_device(mlx::core::Device::gpu);
+        auto* encoder = static_cast<vf::moss::MossTextEncoder*>(encoder_ptr);
+        *out_done = encoder->step(static_cast<int>(max_layers));
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error stepping MOSS text encoder");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_text_encoder_take_conditioning(
+    void* encoder_ptr,
+    void** out_cond,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        if (!encoder_ptr || !out_cond) {
+            vf::moss::write_error(error, capacity, "Null MOSS text encoder handle");
+            return 1;
+        }
+        vf::set_default_device(mlx::core::Device::gpu);
+        auto* encoder = static_cast<vf::moss::MossTextEncoder*>(encoder_ptr);
+        auto encoded = encoder->take_result();
+        auto* cond = new vf::moss::EncodedConditioning();
+        cond->positive = std::move(encoded.positive);
+        cond->negative = std::move(encoded.negative);
+        *out_cond = cond;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error taking MOSS conditioning");
+    }
+    return 1;
+}
+
+extern "C" void vf_moss_text_encoder_destroy(void* encoder_ptr) noexcept {
+    delete static_cast<vf::moss::MossTextEncoder*>(encoder_ptr);
+}
+
 extern "C" void vf_moss_clear_cache() noexcept {
     try {
         mlx::core::synchronize();

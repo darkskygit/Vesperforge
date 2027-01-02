@@ -631,6 +631,31 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_moss_text_encoder_create(
+        text_encoder_path: *const c_char,
+        positive_ids: *const u32,
+        positive_length: usize,
+        negative_ids: *const u32,
+        negative_length: usize,
+        guidance: f32,
+        out_encoder: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_text_encoder_step(
+        encoder: *mut c_void,
+        max_layers: i32,
+        out_done: *mut bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_text_encoder_take_conditioning(
+        encoder: *mut c_void,
+        out_cond: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_text_encoder_destroy(encoder: *mut c_void);
 }
 
 /// Encoded prompt conditioning held on GPU for one or more `MossRun` executions.
@@ -763,6 +788,121 @@ impl MossConditioning {
 impl Drop for MossConditioning {
     fn drop(&mut self) {
         unsafe { vf_moss_cond_destroy(self.ptr.as_ptr()) };
+    }
+}
+
+/// Bounded cooperative stepper for MOSS prompt text encoding on the device thread.
+pub struct MossTextStepper {
+    ptr: NonNull<c_void>,
+}
+
+impl MossTextStepper {
+    pub fn create(
+        text_encoder: &Path,
+        positive: &[u32],
+        negative: &[u32],
+        guidance: f32,
+    ) -> Result<Self> {
+        Self::create_with_arbiter(
+            text_encoder,
+            positive,
+            negative,
+            guidance,
+            crate::governor::WiredLimitArbiter::global(),
+        )
+    }
+
+    pub(crate) fn create_with_arbiter<B: crate::governor::LimitBackend>(
+        text_encoder: &Path,
+        positive: &[u32],
+        negative: &[u32],
+        guidance: f32,
+        arbiter: &crate::governor::WiredLimitArbiter<B>,
+    ) -> Result<Self> {
+        if positive.is_empty()
+            || !guidance.is_finite()
+            || guidance < 0.0
+            || (guidance != 1.0 && negative.is_empty())
+        {
+            return Err("Invalid MOSS text conditioning inputs".into());
+        }
+        let c_te = path_arg(text_encoder)?;
+        let mut raw = ptr::null_mut();
+        let mut error = [0u8; 2048];
+        let mut cache_lease = arbiter.cache_ceiling_lease(MOSS_LOAD_CACHE_CEILING_BYTES)?;
+        let rc = unsafe {
+            vf_moss_text_encoder_create(
+                c_te.as_ptr(),
+                positive.as_ptr(),
+                positive.len(),
+                negative.as_ptr(),
+                negative.len(),
+                guidance,
+                &mut raw,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            let _ = cache_lease.finish();
+            return Err(c_error_string(&error).into());
+        }
+        cache_lease.finish()?;
+        let ptr = NonNull::new(raw).ok_or("null MOSS text encoder handle")?;
+        Ok(Self { ptr })
+    }
+
+    pub fn step(&mut self, max_layers: i32) -> Result<bool> {
+        self.step_with_arbiter(max_layers, crate::governor::WiredLimitArbiter::global())
+    }
+
+    pub(crate) fn step_with_arbiter<B: crate::governor::LimitBackend>(
+        &mut self,
+        max_layers: i32,
+        arbiter: &crate::governor::WiredLimitArbiter<B>,
+    ) -> Result<bool> {
+        let mut done = false;
+        let mut error = [0u8; 2048];
+        let mut cache_lease = arbiter.cache_ceiling_lease(MOSS_LOAD_CACHE_CEILING_BYTES)?;
+        let rc = unsafe {
+            vf_moss_text_encoder_step(
+                self.ptr.as_ptr(),
+                max_layers.max(1),
+                &mut done,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            let _ = cache_lease.finish();
+            return Err(c_error_string(&error).into());
+        }
+        cache_lease.finish()?;
+        Ok(done)
+    }
+
+    pub fn take_conditioning(self) -> Result<MossConditioning> {
+        let mut raw = ptr::null_mut();
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            vf_moss_text_encoder_take_conditioning(
+                self.ptr.as_ptr(),
+                &mut raw,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        let ptr = NonNull::new(raw).ok_or("null text conditioning handle")?;
+        Ok(MossConditioning { ptr })
+    }
+}
+
+impl Drop for MossTextStepper {
+    fn drop(&mut self) {
+        unsafe { vf_moss_text_encoder_destroy(self.ptr.as_ptr()) };
     }
 }
 
@@ -1712,6 +1852,7 @@ impl MossModel {
 }
 
 const MOSS_FINALIZE_CACHE_CEILING_BYTES: u64 = 512 << 20;
+pub const MOSS_LOAD_CACHE_CEILING_BYTES: u64 = MOSS_FINALIZE_CACHE_CEILING_BYTES;
 
 fn image_cache_lease(width: i32, height: i32) -> Result<crate::governor::WiredLease<'static>> {
     const GIB: u64 = 1 << 30;
@@ -2820,5 +2961,202 @@ mod tests {
             drop(coop_model);
             drop(sync_model);
         }
+    }
+
+    fn write_synthetic_moss_text_encoder(path: &Path) {
+        fn bf16_bytes(len: usize, seed: &mut u64, scale: f32, offset: f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len * 2);
+            for _ in 0..len {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let unit = ((*seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                let v = offset + unit * scale;
+                let bits = (v.to_bits() >> 16) as u16;
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        }
+
+        let vocab = 32usize;
+        let hidden = 64usize;
+        let mlp_dim = 64usize;
+        let key_width = 16 * 128usize;
+        let value_width = 32 * 128usize;
+        let conv_width = 2 * key_width + value_width;
+        let attn_q_out = 16 * 2 * 256usize;
+        let attn_kv_out = 4 * 256usize;
+        let attn_o_in = 16 * 256usize;
+
+        let mut seed = 101u64;
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push = |name: String, shape: Vec<usize>, scale: f32, offset: f32| {
+            let count: usize = shape.iter().product();
+            let bytes = bf16_bytes(count, &mut seed, scale, offset);
+            tensors.push((name, shape, bytes));
+        };
+
+        let root = "model.language_model.";
+        push(format!("{root}embed_tokens.weight"), vec![vocab, hidden], 0.1, 0.0);
+        push(format!("{root}norm.weight"), vec![hidden], 0.05, 0.0);
+        for i in 0..32usize {
+            let p = format!("{root}layers.{i}.");
+            push(format!("{p}input_layernorm.weight"), vec![hidden], 0.05, 0.0);
+            push(format!("{p}post_attention_layernorm.weight"), vec![hidden], 0.05, 0.0);
+            if i % 4 == 3 {
+                let a = format!("{p}self_attn.");
+                push(format!("{a}q_proj.weight"), vec![attn_q_out, hidden], 0.02, 0.0);
+                push(format!("{a}k_proj.weight"), vec![attn_kv_out, hidden], 0.02, 0.0);
+                push(format!("{a}v_proj.weight"), vec![attn_kv_out, hidden], 0.02, 0.0);
+                push(format!("{a}o_proj.weight"), vec![hidden, attn_o_in], 0.02, 0.0);
+                push(format!("{a}q_norm.weight"), vec![256], 0.05, 0.0);
+                push(format!("{a}k_norm.weight"), vec![256], 0.05, 0.0);
+            } else {
+                let l = format!("{p}linear_attn.");
+                push(format!("{l}in_proj_qkv.weight"), vec![conv_width, hidden], 0.02, 0.0);
+                push(format!("{l}in_proj_z.weight"), vec![value_width, hidden], 0.02, 0.0);
+                push(format!("{l}in_proj_a.weight"), vec![32, hidden], 0.02, 0.0);
+                push(format!("{l}in_proj_b.weight"), vec![32, hidden], 0.02, 0.0);
+                push(format!("{l}out_proj.weight"), vec![hidden, value_width], 0.02, 0.0);
+                push(format!("{l}conv1d.weight"), vec![conv_width, 1, 4], 0.02, 0.0);
+                push(format!("{l}A_log"), vec![32], 0.1, -2.0);
+                push(format!("{l}dt_bias"), vec![32], 0.1, 0.0);
+                push(format!("{l}norm.weight"), vec![128], 0.05, 1.0);
+            }
+            push(format!("{p}mlp.gate_proj.weight"), vec![mlp_dim, hidden], 0.02, 0.0);
+            push(format!("{p}mlp.up_proj.weight"), vec![mlp_dim, hidden], 0.02, 0.0);
+            push(format!("{p}mlp.down_proj.weight"), vec![hidden, mlp_dim], 0.02, 0.0);
+        }
+
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut body = Vec::new();
+        for (name, shape, bytes) in tensors {
+            let end = offset + bytes.len();
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            body.extend_from_slice(&bytes);
+            offset = end;
+        }
+        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        while header_bytes.len() % 8 != 0 {
+            header_bytes.push(b' ');
+        }
+        let mut file = std::fs::File::create(path).unwrap();
+        use std::io::Write;
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header_bytes).unwrap();
+        file.write_all(&body).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn moss_text_stepper_releases_512mib_cache_ceiling_across_every_yield() {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        struct IsolatedLimitBackend {
+            wired: AtomicU64,
+            cache: AtomicU64,
+            ceiling_hits: Arc<AtomicU64>,
+        }
+
+        impl crate::governor::LimitBackend for IsolatedLimitBackend {
+            fn exchange_wired_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                Ok(self.wired.swap(requested, AtomicOrdering::AcqRel))
+            }
+
+            fn exchange_cache_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                if requested == MOSS_LOAD_CACHE_CEILING_BYTES {
+                    self.ceiling_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                Ok(self.cache.swap(requested, AtomicOrdering::AcqRel))
+            }
+
+            fn purge_tls_caches(&self) {}
+
+            fn sync_all_streams(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+
+            fn clear_cache(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+
+            fn memory_counters(&self) -> Option<crate::governor::UnloadBarrierSnapshot> {
+                Some(crate::governor::UnloadBarrierSnapshot::default())
+            }
+        }
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir_path = std::env::temp_dir().join(format!(
+            "vf-moss-text-stepper-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let _dir = TempDirGuard(dir_path.clone());
+        let te_path = dir_path.join("text_encoder.safetensors");
+        write_synthetic_moss_text_encoder(&te_path);
+
+        let baseline_cache = 2u64 << 30;
+        let ceiling_hits = Arc::new(AtomicU64::new(0));
+        let backend = IsolatedLimitBackend {
+            wired: AtomicU64::new(32u64 << 30),
+            cache: AtomicU64::new(baseline_cache),
+            ceiling_hits: ceiling_hits.clone(),
+        };
+        let arbiter = crate::governor::WiredLimitArbiter::with_backend(backend, None, None);
+        let _baseline = arbiter
+            .lease(crate::governor::WiredDemand {
+                cache_limit_bytes: Some(baseline_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        let expected_cache = arbiter.current_limits().1;
+        assert_eq!(expected_cache, Some(baseline_cache));
+
+        let pos = [5u32, 3, 4, 12];
+        let neg = [2u32, 8, 19];
+        let mut stepper = MossTextStepper::create_with_arbiter(&te_path, &pos, &neg, 4.0, &arbiter)
+            .unwrap();
+        assert_eq!(
+            arbiter.current_limits().1,
+            expected_cache,
+            "create must release cache ceiling before returning"
+        );
+        assert_eq!(ceiling_hits.load(AtomicOrdering::Relaxed), 1);
+
+        let mut ticks = 0usize;
+        loop {
+            let done = stepper.step_with_arbiter(2, &arbiter).unwrap();
+            ticks += 1;
+            assert_eq!(
+                arbiter.current_limits().1,
+                expected_cache,
+                "step {ticks} must release cache ceiling before yielding"
+            );
+            if done {
+                break;
+            }
+        }
+        assert_eq!(ticks, 16);
+        assert_eq!(ceiling_hits.load(AtomicOrdering::Relaxed), 17);
+        let stepped_cond = stepper.take_conditioning().unwrap();
+        assert_eq!(arbiter.current_limits().1, expected_cache);
+        let sync_cond = MossConditioning::encode_text(&te_path, &pos, &neg, 4.0).unwrap();
+        drop(stepped_cond);
+        drop(sync_cond);
     }
 }

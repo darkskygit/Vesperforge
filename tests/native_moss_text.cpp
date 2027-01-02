@@ -943,6 +943,65 @@ void test_deltanet_conv1d_qkv_prep_and_decay_beta_mechanical() {
     }
 }
 
+void test_stepped_text_encoder() {
+    auto dir = (std::filesystem::temp_directory_path() / "vf-moss-stepped-te-XXXXXX").string();
+    if (!::mkdtemp(dir.data())) {
+        throw std::runtime_error("Cannot create stepped text encoder fixture directory");
+    }
+    const auto path = std::filesystem::path(dir) / "text.safetensors";
+    {
+        auto tensors = vf::test::make_moss_text_tensors();
+        mx::save_safetensors(path.string(), tensors);
+    }
+
+    const std::array<uint32_t, 6> pos_ids{5, 3, 4, 5, 12, 27};
+    const std::array<uint32_t, 4> neg_ids{12, 5, 6, 2};
+    const Prompt empty;
+
+    auto verify_case = [&](Prompt pos, std::optional<Prompt> neg, const char* name) {
+        const auto ref = vf::moss::encode_streaming(path.c_str(), pos, neg);
+        vf::moss::MossTextEncoder encoder(path.c_str(), pos, neg);
+        check(encoder.num_layers() == 32, (std::string(name) + "_num_layers").c_str());
+        int ticks = 0;
+        bool done = false;
+        while (!done) {
+            done = encoder.step(2);
+            ++ticks;
+            if (ticks > 64) {
+                break;
+            }
+        }
+        const auto out = encoder.take_result();
+        const bool ok = done &&
+            ticks == 16 &&
+            encoder.next_layer() == encoder.num_layers() &&
+            memcmp_eq(out.positive, ref.positive) &&
+            out.negative.has_value() == ref.negative.has_value() &&
+            (!ref.negative || memcmp_eq(*out.negative, *ref.negative));
+        check(ok, name);
+    };
+
+    verify_case(pos_ids, Prompt(neg_ids), "moss_text_encoder_stepped_matches_streaming_bit_exact_cfg");
+    verify_case(pos_ids, Prompt(pos_ids), "moss_text_encoder_stepped_matches_streaming_bit_exact_identical");
+    verify_case(pos_ids, std::nullopt, "moss_text_encoder_stepped_matches_streaming_bit_exact_single");
+    verify_case(pos_ids, empty, "moss_text_encoder_stepped_matches_streaming_bit_exact_empty_neg");
+
+    // Mid-flight destroy after 2 ticks (4 layers) must leave the device clean for later runs.
+    {
+        vf::moss::MossTextEncoder mid(path.c_str(), pos_ids, Prompt(neg_ids));
+        check(!mid.step(2) && mid.next_layer() == 2, "moss_text_encoder_mid_flight_tick1");
+        check(!mid.step(2) && mid.next_layer() == 4, "moss_text_encoder_mid_flight_tick2");
+    }
+    const auto after_destroy = vf::moss::encode_streaming(path.c_str(), pos_ids, Prompt(neg_ids));
+    const auto ref_after = vf::moss::encode_streaming(path.c_str(), pos_ids, Prompt(neg_ids));
+    check(memcmp_eq(after_destroy.positive, ref_after.positive) &&
+              after_destroy.negative.has_value() &&
+              memcmp_eq(*after_destroy.negative, *ref_after.negative),
+          "moss_text_encoder_mid_flight_destroy_is_clean");
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -954,6 +1013,7 @@ int main() {
     test_embed_disk_streaming();
     test_embed_disk_peak_and_budget();
     test_embed_header_fields_and_escaped_layer_budget();
+    test_stepped_text_encoder();
     check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() > 0,
           "moss_deltanet_rms_norm_silu_production_path_hits");
     mx::synchronize();

@@ -1074,117 +1074,235 @@ bool parse_layer_index(std::string_view name, int& out_layer) {
     return true;
 }
 
-EncodedTextPair run_streaming_with_reader(vf::PinnedFdReader& reader,
+struct SteppedTextState {
+    static constexpr int kLayers = num_layers;
+    std::shared_ptr<vf::PinnedFdReader> reader;
+    std::array<Weights, kLayers> layers;
+    Weights final_norm;
+    Weights embed_fallback;
+    Array x_pos{0.0f};
+    std::optional<Array> x_neg;
+    std::optional<Array> positions_pos;
+    std::optional<Array> positions_neg;
+    attention_detail::RotaryEmbedding rotary{false};
+    bool has_neg = false;
+    bool identical = false;
+    bool run_neg = false;
+    bool pos_non_empty = false;
+    bool neg_non_empty = false;
+    int next_layer = 0;
+    bool done = false;
+    bool taken = false;
+
+    SteppedTextState(std::shared_ptr<vf::PinnedFdReader> in_reader,
+                     std::unordered_map<std::string, Array>& raw_tensors,
+                     const std::optional<DiskEmbedPlan>& embed_plan,
+                     std::span<const uint32_t> positive_ids,
+                     std::optional<std::span<const uint32_t>> negative_ids)
+        : reader(std::move(in_reader)) {
+        has_neg = negative_ids.has_value();
+        identical = has_neg && negative_ids->size() == positive_ids.size() &&
+            std::equal(positive_ids.begin(), positive_ids.end(), negative_ids->begin());
+        run_neg = has_neg && !identical;
+        pos_non_empty = !positive_ids.empty();
+        neg_non_empty = run_neg && !negative_ids->empty();
+
+        for (auto& [name, tensor] : raw_tensors) {
+            if (!name.starts_with(kTextRoot) || is_streamed_embed_key(name, embed_plan)) {
+                continue;
+            }
+            int layer = -1;
+            if (parse_layer_index(name, layer)) {
+                layers[static_cast<size_t>(layer)].tensors.emplace(name, std::move(tensor));
+            } else if (name.starts_with("model.language_model.norm.")) {
+                final_norm.tensors.emplace(name, std::move(tensor));
+            } else if (name.starts_with(kEmbedPrefix)) {
+                embed_fallback.tensors.emplace(name, std::move(tensor));
+            }
+        }
+        raw_tensors.clear();
+
+        if (embed_plan) {
+            auto embeddings = read_embed_pair_nocache(
+                *reader, *embed_plan, positive_ids, run_neg ? negative_ids : std::nullopt);
+            x_pos = std::move(embeddings.positive);
+            x_neg = std::move(embeddings.negative);
+        } else {
+            const std::string key = std::string(kTextRoot) + "embed_tokens";
+            x_pos = embed_fallback.embedding(positive_ids, key);
+            if (run_neg) {
+                x_neg.emplace(embed_fallback.embedding(*negative_ids, key));
+                mx::eval(x_pos, *x_neg);
+            } else {
+                mx::eval(x_pos);
+            }
+            embed_fallback.tensors.clear();
+            vf::sync_current_thread_streams();
+            mx::clear_cache();
+        }
+
+        if (!pos_non_empty && !neg_non_empty) {
+            clear_layer_weights();
+            next_layer = kLayers;
+            done = true;
+            return;
+        }
+
+        positions_pos.emplace(build_positions(static_cast<int>(positive_ids.size())));
+        if (run_neg) {
+            positions_neg.emplace(build_positions(static_cast<int>(negative_ids->size())));
+        }
+    }
+
+    ~SteppedTextState() {
+        try {
+            clear_layer_weights();
+            x_pos = Array(0.0f);
+            x_neg.reset();
+            positions_pos.reset();
+            positions_neg.reset();
+            reader.reset();
+            vf::sync_current_thread_streams();
+            mx::clear_cache();
+        } catch (...) {
+        }
+    }
+
+    void clear_layer_weights() noexcept {
+        for (auto& lw : layers) {
+            lw.tensors.clear();
+        }
+        final_norm.tensors.clear();
+        embed_fallback.tensors.clear();
+    }
+
+    bool step(int max_layers) {
+        if (done) {
+            return true;
+        }
+        const int stride = std::max(1, max_layers);
+        const int end = std::min(next_layer + stride, kLayers);
+        // Prefetch only within the current tick so no layer weight crosses a yield boundary.
+        async_eval_layer(layers[static_cast<size_t>(next_layer)]);
+        for (int i = next_layer; i < end; ++i) {
+            Weights lw = std::move(layers[static_cast<size_t>(i)]);
+            if (i + 1 < end) {
+                async_eval_layer(layers[static_cast<size_t>(i + 1)]);
+            }
+            if (pos_non_empty) {
+                x_pos = run_layer(lw, x_pos, i, *positions_pos, rotary);
+            }
+            if (x_neg && neg_non_empty) {
+                x_neg = run_layer(lw, *x_neg, i, *positions_neg, rotary);
+                mx::eval(x_pos, *x_neg);
+            } else {
+                mx::eval(x_pos);
+            }
+            lw.tensors.clear();
+            vf::sync_current_thread_streams();
+            mx::clear_cache();
+        }
+
+        next_layer = end;
+        if (end < kLayers) {
+            return false;
+        }
+
+        if (pos_non_empty) {
+            x_pos = centered_norm(final_norm, x_pos, std::string(kTextRoot) + "norm");
+        }
+        if (x_neg) {
+            if (neg_non_empty) {
+                x_neg = centered_norm(final_norm, *x_neg, std::string(kTextRoot) + "norm");
+            }
+            mx::eval(x_pos, *x_neg);
+        } else {
+            mx::eval(x_pos);
+        }
+        final_norm.tensors.clear();
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+        next_layer = kLayers;
+        done = true;
+        return true;
+    }
+
+    EncodedTextPair take_result() {
+        if (!done) {
+            throw std::logic_error("MOSS text encoder has not finished");
+        }
+        if (taken) {
+            throw std::logic_error("MOSS text encoder result already taken");
+        }
+        taken = true;
+        EncodedTextPair out;
+        out.positive = std::move(x_pos);
+        if (identical) {
+            out.negative.emplace(out.positive);
+        } else if (x_neg) {
+            out.negative.emplace(std::move(*x_neg));
+        }
+        positions_pos.reset();
+        positions_neg.reset();
+        reader.reset();
+        return out;
+    }
+};
+
+EncodedTextPair run_streaming_with_reader(std::shared_ptr<vf::PinnedFdReader> reader,
                                           std::unordered_map<std::string, Array>& raw_tensors,
                                           const std::optional<DiskEmbedPlan>& embed_plan,
                                           std::span<const uint32_t> positive_ids,
                                           std::optional<std::span<const uint32_t>> negative_ids) {
-    const bool has_neg = negative_ids.has_value();
-    const bool identical = has_neg && negative_ids->size() == positive_ids.size() &&
-        std::equal(positive_ids.begin(), positive_ids.end(), negative_ids->begin());
-    const bool run_neg = has_neg && !identical;
-
-    std::array<Weights, num_layers> layers;
-    Weights final_norm;
-    Weights embed_fallback;
-
-    for (auto& [name, tensor] : raw_tensors) {
-        if (!name.starts_with(kTextRoot) || is_streamed_embed_key(name, embed_plan)) {
-            continue;
-        }
-        int layer = -1;
-        if (parse_layer_index(name, layer)) {
-            layers[static_cast<size_t>(layer)].tensors.emplace(name, std::move(tensor));
-        } else if (name.starts_with("model.language_model.norm.")) {
-            final_norm.tensors.emplace(name, std::move(tensor));
-        } else if (name.starts_with(kEmbedPrefix)) {
-            embed_fallback.tensors.emplace(name, std::move(tensor));
-        }
-    }
-    raw_tensors.clear();
-
-    Array x_pos(0.0f);
-    std::optional<Array> x_neg;
-    if (embed_plan) {
-        auto embeddings = read_embed_pair_nocache(
-            reader, *embed_plan, positive_ids, run_neg ? negative_ids : std::nullopt);
-        x_pos = std::move(embeddings.positive);
-        x_neg = std::move(embeddings.negative);
-    } else {
-        const std::string key = std::string(kTextRoot) + "embed_tokens";
-        x_pos = embed_fallback.embedding(positive_ids, key);
-        if (run_neg) {
-            x_neg.emplace(embed_fallback.embedding(*negative_ids, key));
-            mx::eval(x_pos, *x_neg);
-        } else {
-            mx::eval(x_pos);
-        }
-        embed_fallback.tensors.clear();
-        mx::synchronize();
-        mx::clear_cache();
-    }
-
-    if (positive_ids.empty() && (!run_neg || negative_ids->empty())) {
-        EncodedTextPair out;
-        out.positive = std::move(x_pos);
-        out.negative = identical ? std::optional<Array>(out.positive) : std::move(x_neg);
-        return out;
-    }
-
-    const auto positions_pos = build_positions(static_cast<int>(positive_ids.size()));
-    std::optional<Array> positions_neg;
-    if (run_neg) {
-        positions_neg.emplace(build_positions(static_cast<int>(negative_ids->size())));
-    }
-    const attention_detail::RotaryEmbedding rotary(false);
-
-    // Kick off layer 0 before entering the loop so layer 1 prefetch never blocks layer 0.
-    async_eval_layer(layers[0]);
-    for (int i = 0; i < num_layers; ++i) {
-        Weights lw = std::move(layers[static_cast<size_t>(i)]);
-        if (i + 1 < num_layers) {
-            async_eval_layer(layers[static_cast<size_t>(i + 1)]);
-        }
-        if (!positive_ids.empty()) {
-            x_pos = run_layer(lw, x_pos, i, positions_pos, rotary);
-        }
-        if (x_neg && !negative_ids->empty()) {
-            x_neg = run_layer(lw, *x_neg, i, *positions_neg, rotary);
-            mx::eval(x_pos, *x_neg);
-        } else {
-            mx::eval(x_pos);
-        }
-        lw.tensors.clear();
-        mx::synchronize();
-        mx::clear_cache();
-    }
-
-    if (!positive_ids.empty()) {
-        x_pos = centered_norm(final_norm, x_pos, std::string(kTextRoot) + "norm");
-    }
-    if (x_neg) {
-        if (!negative_ids->empty()) {
-            x_neg = centered_norm(final_norm, *x_neg, std::string(kTextRoot) + "norm");
-        }
-        mx::eval(x_pos, *x_neg);
-    } else {
-        mx::eval(x_pos);
-    }
-    final_norm.tensors.clear();
-    vf::sync_current_thread_streams();
-    mx::clear_cache();
-
-    EncodedTextPair out;
-    out.positive = std::move(x_pos);
-    if (identical) {
-        out.negative.emplace(out.positive);
-    } else if (x_neg) {
-        out.negative.emplace(std::move(*x_neg));
-    }
-    return out;
+    SteppedTextState encoder(
+        std::move(reader), raw_tensors, embed_plan, positive_ids, negative_ids);
+    encoder.step(num_layers);
+    return encoder.take_result();
 }
 
 } // namespace
+
+struct MossTextEncoder::Impl : SteppedTextState {
+    using SteppedTextState::SteppedTextState;
+};
+
+MossTextEncoder::MossTextEncoder(const char* path,
+                                 std::span<const uint32_t> positive_ids,
+                                 std::optional<std::span<const uint32_t>> negative_ids) {
+    auto reader = open_text_encoder_reader(path);
+    auto header = inspect_safetensors_header(*reader);
+    select_embed_plan(header);
+    auto [raw_tensors, metadata] = mx::load_safetensors(reader, mx::Device::cpu);
+    validate_embed_plan(header.embed_plan, raw_tensors);
+    impl_ = std::make_unique<Impl>(
+        std::move(reader), raw_tensors, header.embed_plan, positive_ids, negative_ids);
+}
+
+MossTextEncoder::~MossTextEncoder() = default;
+MossTextEncoder::MossTextEncoder(MossTextEncoder&&) noexcept = default;
+MossTextEncoder& MossTextEncoder::operator=(MossTextEncoder&&) noexcept = default;
+
+bool MossTextEncoder::step(int max_layers) {
+    if (!impl_) {
+        throw std::logic_error("MOSS text encoder is empty");
+    }
+    return impl_->step(max_layers);
+}
+
+int MossTextEncoder::next_layer() const noexcept {
+    return impl_ ? impl_->next_layer : 0;
+}
+
+int MossTextEncoder::num_layers() const noexcept {
+    return ::vf::moss::num_layers;
+}
+
+EncodedTextPair MossTextEncoder::take_result() {
+    if (!impl_) {
+        throw std::logic_error("MOSS text encoder is empty");
+    }
+    return impl_->take_result();
+}
 
 uint64_t deltanet_conv1d_qkv_prep_hit_count() noexcept {
     return g_moss_deltanet_conv1d_qkv_prep_hits.load(std::memory_order_relaxed);
@@ -1375,12 +1493,9 @@ bool should_stream_text_encoder(size_t weight_bytes,
 EncodedTextPair encode_streaming(const char* path,
                                  std::span<const uint32_t> positive_ids,
                                  std::optional<std::span<const uint32_t>> negative_ids) {
-    auto reader = open_text_encoder_reader(path);
-    auto header = inspect_safetensors_header(*reader);
-    select_embed_plan(header);
-    auto [raw_tensors, metadata] = mx::load_safetensors(reader, mx::Device::cpu);
-    validate_embed_plan(header.embed_plan, raw_tensors);
-    return run_streaming_with_reader(*reader, raw_tensors, header.embed_plan, positive_ids, negative_ids);
+    MossTextEncoder encoder(path, positive_ids, negative_ids);
+    encoder.step(num_layers);
+    return encoder.take_result();
 }
 
 EncodedTextPair encode_text_file(const char* path,
@@ -1400,7 +1515,7 @@ EncodedTextPair encode_text_file(const char* path,
     }
     if (should_stream_text_encoder(
             resident_weight_bytes, query_working_set_bytes(), host_memory_bytes(), resident_bytes)) {
-        return run_streaming_with_reader(*reader, raw_tensors, header.embed_plan, positive_ids, negative_ids);
+        return run_streaming_with_reader(std::move(reader), raw_tensors, header.embed_plan, positive_ids, negative_ids);
     }
 
     Weights w;

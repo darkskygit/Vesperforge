@@ -44,7 +44,7 @@ use vesperforge::{
     precision::{self, ImagePrecision, Plan, PrecisionMode},
     moss::{
         DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, ImagePlan, MossConditioning,
-        MOSS_SHIFT, MossModel, MossRunRequest, MossSampler, OwnedMossRun, encode_prompt,
+        MOSS_SHIFT, MossModel, MossRunRequest, MossSampler, MossTextStepper, OwnedMossRun, encode_prompt,
     },
     moss_lora::{
         PreparedLoras, PRISTINE_MAX_SLAB_BYTES, PRISTINE_PAGE_SIZE, PristineSource,
@@ -5080,22 +5080,18 @@ impl crate::coordinator::ShardLoader for MossLoader {
                     self.slot.retire();
                     return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
                 }
-                let dev = MossResidentDevice {
-                    model: Some(Rc::new(RefCell::new(loaded))),
-                    cond_cache: MossCondCache::default(),
-                    cond_disabled: false,
-                    precision_tag: precision_tag(self.moss.precision),
-                    slot: self.slot.take(),
-                    wired_limit: self.wired_limit,
+                let dev = MossResidentDevice::from_loaded(
+                    loaded,
+                    precision_tag(self.moss.precision),
+                    self.slot.take(),
+                    self.wired_limit,
                     demand_cache,
-                    base_cache_max_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
-                    l1_budget_cap_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
                     measured_wired,
                     measured_peak,
-                };
+                );
                 Ok(LoadStep::ReadyImage {
-                    resident_wired: dev.measured_wired,
-                    resident_peak: dev.measured_peak,
+                    resident_wired: measured_wired,
+                    resident_peak: measured_peak,
                     device: Box::new(dev),
                 })
             }
@@ -5240,67 +5236,6 @@ impl crate::coordinator::ShardLoader for UpscaleLoader {
     }
 }
 
-fn open_moss_resident_device(
-    moss: &ConfiguredMoss,
-    spec: &ModelSpec,
-    wired_limit: Option<u64>,
-    cache_limit: Option<u64>,
-) -> Result<MossResidentDevice> {
-    let arbiter = vesperforge::governor::WiredLimitArbiter::global();
-    let demand_cache = cache_limit.or(Some(4 << 30));
-    let slot = arbiter
-        .acquire_slot(vesperforge::governor::WiredDemand {
-            resident_wired_bytes: spec.full_wired_bytes,
-            target_wired_bytes: wired_limit,
-            cache_limit_bytes: demand_cache,
-        })
-        .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
-    let before_active = sample_mlx_active_bytes();
-    let loaded = MossModel::open(
-        &moss.config.transformer,
-        Some(&moss.config.vae),
-        moss_load_options(moss.precision),
-    )
-    .map_err(|e| {
-        let _ = arbiter.retire_slot(slot);
-        eprintln!("MOSS model initialization failed: {e}");
-        unavailable()
-    })?;
-    let after_active = sample_mlx_active_bytes();
-    let measured_wired = after_active
-        .saturating_sub(before_active)
-        .max(spec.full_wired_bytes);
-    let measured_peak = measured_wired;
-    if arbiter
-        .update_slot(
-            slot,
-            vesperforge::governor::WiredDemand {
-                resident_wired_bytes: measured_wired,
-                target_wired_bytes: wired_limit,
-                cache_limit_bytes: demand_cache,
-            },
-        )
-        .is_err()
-    {
-        drop(loaded);
-        let _ = arbiter.retire_slot(slot);
-        return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
-    }
-    Ok(MossResidentDevice {
-        model: Some(Rc::new(RefCell::new(loaded))),
-        cond_cache: MossCondCache::default(),
-        cond_disabled: false,
-        precision_tag: precision_tag(moss.precision),
-        slot: Some(slot),
-        wired_limit,
-        demand_cache,
-        base_cache_max_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
-        l1_budget_cap_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
-        measured_wired,
-        measured_peak,
-    })
-}
-
 fn open_upscale_resident_device(
     weights: &Path,
     kind: Option<crate::protocol::UpscaleModelKind>,
@@ -5354,7 +5289,19 @@ fn open_upscale_resident_device(
     })
 }
 
-struct MossResidentDevice {
+struct MossResidentOpenFlight {
+    // Dropped before slot so any load_io cancel guard releases before retiring the slot.
+    future: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<MossModel>>>>>,
+    slot: ImageLoadSlot,
+    accum_wired: u64,
+    progress_pct: Arc<std::sync::atomic::AtomicU8>,
+    waiters: usize,
+    flight_id: u64,
+    spec: ModelSpec,
+    moss: Arc<ConfiguredMoss>,
+}
+
+struct MossResidentState {
     model: Option<Rc<RefCell<MossModel>>>,
     cond_cache: MossCondCache<Rc<MossConditioning>>,
     cond_disabled: bool,
@@ -5366,9 +5313,12 @@ struct MossResidentDevice {
     l1_budget_cap_bytes: usize,
     measured_wired: u64,
     measured_peak: u64,
+    open_flight: Option<MossResidentOpenFlight>,
+    pending_single: Option<(Arc<ConfiguredMoss>, ModelSpec)>,
+    next_flight_id: u64,
 }
 
-impl MossResidentDevice {
+impl MossResidentState {
     fn sync_arbiter_slot(&self) -> Result<()> {
         let Some(slot) = self.slot else {
             return Ok(());
@@ -5387,47 +5337,288 @@ impl MossResidentDevice {
             )
             .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))
     }
+
+    fn ensure_open_flight(&mut self) -> Result<u64> {
+        if let Some(flight) = self.open_flight.as_mut() {
+            flight.waiters += 1;
+            return Ok(flight.flight_id);
+        }
+        let Some((moss, spec)) = self.pending_single.clone() else {
+            return Err(Fault::new("device_unavailable", "MOSS model is unloaded"));
+        };
+        self.next_flight_id = self.next_flight_id.wrapping_add(1).max(1);
+        let flight_id = self.next_flight_id;
+        self.open_flight = Some(MossResidentOpenFlight {
+            future: None,
+            slot: ImageLoadSlot::empty(),
+            accum_wired: 0,
+            progress_pct: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            waiters: 1,
+            flight_id,
+            spec,
+            moss,
+        });
+        Ok(flight_id)
+    }
+
+    fn release_open_waiter(&mut self, flight_id: Option<u64>) {
+        let Some(id) = flight_id else {
+            return;
+        };
+        let should_abort = match self.open_flight.as_mut() {
+            Some(flight) if flight.flight_id == id => {
+                flight.waiters = flight.waiters.saturating_sub(1);
+                flight.waiters == 0
+            }
+            _ => false,
+        };
+        if should_abort {
+            if let Some(mut flight) = self.open_flight.take() {
+                flight.future = None;
+                flight.slot.retire();
+            }
+        }
+    }
+
+    fn poll_open_flight(
+        &mut self,
+        flight_id: u64,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<(bool, bool)> {
+        let Some(flight) = self.open_flight.as_mut() else {
+            return Err(unavailable());
+        };
+        if flight.flight_id != flight_id {
+            return Err(unavailable());
+        }
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        if flight.future.is_none() {
+            let slot = arbiter
+                .acquire_slot(vesperforge::governor::WiredDemand {
+                    resident_wired_bytes: flight.spec.full_wired_bytes,
+                    target_wired_bytes: self.wired_limit,
+                    cache_limit_bytes: self.demand_cache,
+                })
+                .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
+            flight.slot = ImageLoadSlot::new(slot);
+            let transformer = flight.moss.config.transformer.clone();
+            let vae = Some(flight.moss.config.vae.clone());
+            let options = moss_load_options(flight.moss.precision);
+            let progress = flight.progress_pct.clone();
+            flight.future = Some(Box::pin(async move {
+                MossModel::open_steps(transformer, vae, options, Some(progress))
+                    .await
+                    .map_err(|e| {
+                        eprintln!("MOSS model initialization failed: {e}");
+                        unavailable()
+                    })
+            }));
+        }
+
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let step_before = sample_mlx_active_bytes();
+        let (step, waiting_io) = vesperforge::text::poll_load_io_with_wake(wake, || {
+            flight
+                .future
+                .as_mut()
+                .expect("active MOSS single-model load future")
+                .as_mut()
+                .poll(&mut context)
+        });
+        let step_after = sample_mlx_active_bytes();
+        flight.accum_wired = flight
+            .accum_wired
+            .saturating_add(step_after.saturating_sub(step_before));
+
+        match step {
+            std::task::Poll::Pending => Ok((false, waiting_io)),
+            std::task::Poll::Ready(Err(err)) => {
+                if let Some(mut failed) = self.open_flight.take() {
+                    failed.future = None;
+                    failed.slot.retire();
+                }
+                Err(err)
+            }
+            std::task::Poll::Ready(Ok(loaded)) => {
+                let mut finished = self.open_flight.take().expect("active MOSS open flight");
+                finished.future = None;
+                let measured_wired = clamp_measured_wired(finished.accum_wired, &finished.spec);
+                let measured_peak = measured_wired;
+                let slot_id = finished.slot.id().expect("active MOSS wired slot");
+                if arbiter
+                    .update_slot(
+                        slot_id,
+                        vesperforge::governor::WiredDemand {
+                            resident_wired_bytes: measured_wired,
+                            target_wired_bytes: self.wired_limit,
+                            cache_limit_bytes: self.demand_cache,
+                        },
+                    )
+                    .is_err()
+                {
+                    drop(loaded);
+                    finished.slot.retire();
+                    return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
+                }
+                self.model = Some(Rc::new(RefCell::new(loaded)));
+                self.slot = finished.slot.take();
+                self.measured_wired = measured_wired;
+                self.measured_peak = measured_peak;
+                self.pending_single = None;
+                Ok((true, false))
+            }
+        }
+    }
+
+    fn lookup_cached_cond(&mut self, key: Option<&MossCondKey>) -> Option<Rc<MossConditioning>> {
+        if self.cond_disabled {
+            return None;
+        }
+        let eff_cap = self.base_cache_max_bytes.min(self.l1_budget_cap_bytes);
+        self.cond_cache.set_max_bytes_and_trim(eff_cap);
+        key.and_then(|k| self.cond_cache.get(k))
+    }
+
+    fn store_cached_cond(
+        &mut self,
+        key: Option<MossCondKey>,
+        cond: Rc<MossConditioning>,
+        approx_bytes: usize,
+    ) {
+        if self.cond_disabled || self.slot.is_none() {
+            return;
+        }
+        let Some(key) = key else {
+            return;
+        };
+        let eff_cap = self.base_cache_max_bytes.min(self.l1_budget_cap_bytes);
+        self.cond_cache.set_max_bytes_and_trim(eff_cap);
+        let prev_l1 = self.cond_cache.bytes_resident();
+        self.cond_cache.insert(key, cond, approx_bytes);
+        if self.cond_cache.bytes_resident() != prev_l1 && self.sync_arbiter_slot().is_err() {
+            self.cond_cache.clear();
+            let _ = self.sync_arbiter_slot();
+        }
+    }
+}
+
+struct MossResidentDevice {
+    state: Rc<RefCell<MossResidentState>>,
+}
+
+impl MossResidentDevice {
+    fn from_loaded(
+        model: MossModel,
+        precision_tag: u8,
+        slot: Option<vesperforge::governor::WiredSlotId>,
+        wired_limit: Option<u64>,
+        demand_cache: Option<u64>,
+        measured_wired: u64,
+        measured_peak: u64,
+    ) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(MossResidentState {
+                model: Some(Rc::new(RefCell::new(model))),
+                cond_cache: MossCondCache::default(),
+                cond_disabled: false,
+                precision_tag,
+                slot,
+                wired_limit,
+                demand_cache,
+                base_cache_max_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
+                l1_budget_cap_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
+                measured_wired,
+                measured_peak,
+                open_flight: None,
+                pending_single: None,
+                next_flight_id: 0,
+            })),
+        }
+    }
+
+    fn pending_single(
+        moss: Arc<ConfiguredMoss>,
+        spec: ModelSpec,
+        wired_limit: Option<u64>,
+        cache_limit: Option<u64>,
+    ) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(MossResidentState {
+                model: None,
+                cond_cache: MossCondCache::default(),
+                cond_disabled: false,
+                precision_tag: precision_tag(moss.precision),
+                slot: None,
+                wired_limit,
+                demand_cache: cache_limit.or(Some(4 << 30)),
+                base_cache_max_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
+                l1_budget_cap_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
+                measured_wired: 0,
+                measured_peak: 0,
+                open_flight: None,
+                pending_single: Some((moss, spec)),
+                next_flight_id: 0,
+            })),
+        }
+    }
 }
 
 impl ImageDevice for MossResidentDevice {
     fn unload(&mut self) -> std::result::Result<(), String> {
         let arbiter = vesperforge::governor::WiredLimitArbiter::global();
-        if let Some(slot) = self.slot {
+        let mut state = self.state.borrow_mut();
+        state.pending_single = None;
+        if let Some(mut flight) = state.open_flight.take() {
+            flight.future = None;
+            flight.slot.retire();
+        }
+        if let Some(slot) = state.slot {
             arbiter.sync_before_unload()?;
-            self.cond_cache.clear();
-            self.model.take();
+            state.cond_cache.clear();
+            state.model.take();
             arbiter.complete_unload_barrier(slot)?;
-            self.slot = None;
+            state.slot = None;
         }
         Ok(())
     }
 
     fn evict_l1(&mut self) -> u64 {
-        let reclaimed = self.cond_cache.bytes_resident() as u64;
-        self.cond_cache.clear();
-        self.cond_disabled = true;
-        let _ = self.sync_arbiter_slot();
+        let mut state = self.state.borrow_mut();
+        let reclaimed = state.cond_cache.bytes_resident() as u64;
+        state.cond_cache.clear();
+        state.cond_disabled = true;
+        let _ = state.sync_arbiter_slot();
         let _ = vesperforge::governor::WiredLimitArbiter::global().purge_and_sync();
         reclaimed
     }
 
     fn l1_resident_bytes(&self) -> u64 {
-        self.cond_cache.bytes_resident() as u64
+        self.state.borrow().cond_cache.bytes_resident() as u64
     }
 
     fn set_l1_budget_bytes(&mut self, max_bytes: u64) {
-        self.l1_budget_cap_bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-        let eff = self.base_cache_max_bytes.min(self.l1_budget_cap_bytes);
-        if self.cond_cache.set_max_bytes_and_trim(eff) > 0 {
-            let _ = self.sync_arbiter_slot();
+        let mut state = self.state.borrow_mut();
+        state.l1_budget_cap_bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        let eff = state.base_cache_max_bytes.min(state.l1_budget_cap_bytes);
+        if state.cond_cache.set_max_bytes_and_trim(eff) > 0 {
+            let _ = state.sync_arbiter_slot();
         }
     }
 
     fn resident_memory(&self) -> Memory {
-        let l1 = self.cond_cache.bytes_resident() as u64;
+        let state = self.state.borrow();
+        let l1 = state.cond_cache.bytes_resident() as u64;
+        if state.model.is_none() {
+            if let Some(flight) = state.open_flight.as_ref() {
+                return Memory {
+                    wired: flight.spec.full_wired_bytes.saturating_add(l1),
+                    peak: flight.spec.full_peak_bytes.saturating_add(l1),
+                };
+            }
+        }
         Memory {
-            wired: self.measured_wired.saturating_add(l1),
-            peak: self.measured_peak.saturating_add(l1),
+            wired: state.measured_wired.saturating_add(l1),
+            peak: state.measured_peak.saturating_add(l1),
         }
     }
 
@@ -5439,7 +5630,8 @@ impl ImageDevice for MossResidentDevice {
 impl Drop for MossResidentDevice {
     fn drop(&mut self) {
         if let Err(error) = self.unload() {
-            if let Some(slot) = self.slot.take() {
+            let mut state = self.state.borrow_mut();
+            if let Some(slot) = state.slot.take() {
                 let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
             }
             eprintln!("vesperforge: image unload failed: {error}");
@@ -5936,7 +6128,7 @@ fn start_upscale_run_on_device(
 #[allow(clippy::too_many_arguments)]
 fn start_moss_run_on_device(
     device: &mut dyn ImageDevice,
-    moss: &ConfiguredMoss,
+    moss: Arc<ConfiguredMoss>,
     positive: &[u32],
     negative: &[u32],
     width: u32,
@@ -5954,61 +6146,78 @@ fn start_moss_run_on_device(
     }
     let pipeline = build_non_upscale_pipeline(pre_upscale_processors)?;
     let sigmas = plan.sigmas(MOSS_SHIFT);
+    let load_precision = if plan.route == DenoisePrecision::Exact {
+        PrecisionMode::Exact
+    } else {
+        moss.precision
+    };
     if let Some(resident) = device.as_any_mut().downcast_mut::<MossResidentDevice>() {
         if prepared_loras.is_some() {
             return Err(image_checkpoint_changed());
         }
-        let model = resident
-            .model
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| Fault::new("device_unavailable", "MOSS model is unloaded"))?;
-        let eff_cap = resident
-            .base_cache_max_bytes
-            .min(resident.l1_budget_cap_bytes);
-        resident.cond_cache.set_max_bytes_and_trim(eff_cap);
-        let prev_l1 = resident.cond_cache.bytes_resident();
-        let dit_resident_bytes =
-            usize::try_from(resident.resident_memory().wired).unwrap_or(usize::MAX);
-        let cond = encode_moss_conditioning_with_cache(
-            &model,
-            (!resident.cond_disabled).then_some(&mut resident.cond_cache),
-            resident.precision_tag,
+        let state_rc = resident.state.clone();
+        let mut state = state_rc.borrow_mut();
+        let cond_key = MossCondKey::from_paths(
             &moss.config.text_encoder,
             &moss.config.tokenizer,
-            positive,
-            negative,
+            positive.to_vec(),
+            negative.to_vec(),
             MOSS_CFG,
-            dit_resident_bytes,
-        )?;
-        if resident.cond_cache.bytes_resident() != prev_l1 && resident.sync_arbiter_slot().is_err() {
-            resident.cond_cache.clear();
-            let _ = resident.sync_arbiter_slot();
-        }
-        let run_req = MossRunRequest {
-            sigmas: Some(&sigmas),
-            sampler: plan.sampler,
-            precision: plan.route,
+            state.precision_tag,
+        )
+        .ok();
+        let approx_cond_bytes = estimate_moss_cond_bytes(positive, negative, MOSS_CFG);
+        let params = MossStartParams {
+            sigmas,
             seed,
             width: width as i32,
             height: height as i32,
-            guidance: MOSS_CFG,
-            noise: None,
-            dump: None,
-            loras,
+            loras: loras.to_vec(),
+            prepared_loras: None,
+            moss,
+            positive: positive.to_vec(),
+            negative: negative.to_vec(),
+            load_precision,
         };
-        let run = MossModel::start_owned_run(model, &run_req, &cond).map_err(|e| {
-            Fault::new("device_unavailable", format!("MOSS run start failed: {e}"))
-        })?;
-        return Ok(Box::new(MossImageRun {
-            run: Some(run),
-            step: 0,
+        let phase = if let Some(model) = state.model.as_ref().cloned() {
+            if let Some(cond) = state.lookup_cached_cond(cond_key.as_ref()) {
+                MossRunPhase::StartRun {
+                    model,
+                    cond,
+                    params,
+                    staged: false,
+                }
+            } else {
+                MossRunPhase::EncodeText {
+                    stepper: None,
+                    target: MossRunTarget::Resident {
+                        state: state_rc.clone(),
+                        cond_key,
+                        approx_cond_bytes,
+                        open_waiter: None,
+                    },
+                    params,
+                }
+            }
+        } else {
+            let flight_id = state.ensure_open_flight()?;
+            MossRunPhase::OpenResidentModel {
+                target: MossRunTarget::Resident {
+                    state: state_rc.clone(),
+                    cond_key,
+                    approx_cond_bytes,
+                    open_waiter: Some(MossOpenWaiterGuard::new(state_rc.clone(), flight_id)),
+                },
+                params,
+            }
+        };
+        return Ok(Box::new(MossImageRun::new(
+            phase,
             plan,
             pipeline,
             handoff_only,
-            _staged_model: None,
-            staged_slot: None,
-        }));
+            None,
+        )));
     }
     if let Some(staged) = device.as_any_mut().downcast_mut::<MossStagedDevice>() {
         if prepared_loras.is_none() && !loras.is_empty() {
@@ -6026,76 +6235,29 @@ fn start_moss_run_on_device(
                 cache_limit_bytes: demand_cache,
             })
             .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
-        let cond = MossConditioning::encode_text(
-            &moss.config.text_encoder,
-            positive,
-            negative,
-            MOSS_CFG)
-        .map_err(|e| {
-            let _ = arbiter.retire_slot(slot);
-            Fault::new("device_unavailable", format!("MOSS conditioning failed: {e}"),
-                    )
-        })?;
-        let _ = arbiter.purge_and_sync();
-        let load_precision = if plan.route == DenoisePrecision::Exact {
-            PrecisionMode::Exact
-        } else {
-            moss.precision
-        };
-        let loaded = match MossModel::open(
-            &moss.config.transformer,
-            Some(&moss.config.vae),
-            DenoiseOptions {
-                route: DenoiseRoute::StagedEnvironment,
-                ..moss_load_options(load_precision)
-            },
-        ) {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                drop(cond);
-                let _ = arbiter.retire_slot(slot);
-                eprintln!("MOSS staged initialization failed: {e}");
-                return Err(unavailable());
-            }
-        };
-        let model = Rc::new(RefCell::new(loaded));
-        let run_req = MossRunRequest {
-            sigmas: Some(&sigmas),
-            sampler: plan.sampler,
-            precision: plan.route,
+        let params = MossStartParams {
+            sigmas,
             seed,
             width: width as i32,
             height: height as i32,
-            guidance: MOSS_CFG,
-            noise: None,
-            dump: None,
-            loras: &[],
+            loras: Vec::new(),
+            prepared_loras,
+            moss,
+            positive: positive.to_vec(),
+            negative: negative.to_vec(),
+            load_precision,
         };
-        let started = match prepared_loras {
-            Some(loras) => MossModel::start_owned_single_run_with_loras(model.clone(), &run_req, &cond, loras),
-            None => MossModel::start_owned_single_run(model.clone(), &run_req, &cond),
-        };
-        let run = match started {
-            Ok(run) => run,
-            Err(e) => {
-                drop(cond);
-                drop(model);
-                let _ = arbiter.retire_slot(slot);
-                return Err(Fault::new(
-                    "device_unavailable",
-                    format!("MOSS run start failed: {e}"),
-                ));
-            }
-        };
-        return Ok(Box::new(MossImageRun {
-            run: Some(run),
-            step: 0,
+        return Ok(Box::new(MossImageRun::new(
+            MossRunPhase::EncodeText {
+                stepper: None,
+                target: MossRunTarget::Staged,
+                params,
+            },
             plan,
             pipeline,
             handoff_only,
-            _staged_model: Some(model),
-            staged_slot: Some(slot),
-        }));
+            Some(slot),
+        )));
     }
     Err(Fault::new(
         "device_unavailable",
@@ -6691,13 +6853,12 @@ impl NativeImages {
                             single_moss.config.lane_peak_bytes,
                             memory.wired,
                         );
-                        let dev = open_moss_resident_device(
-                            &single_moss,
-                            &dummy_spec,
+                        Ok(Box::new(MossResidentDevice::pending_single(
+                            single_moss,
+                            dummy_spec,
                             wired_limit,
                             cache_limit,
-                        )?;
-                        Ok(Box::new(dev))
+                        )))
                     });
 
                 let models = self.moss_models.clone();
@@ -6707,7 +6868,7 @@ impl NativeImages {
                     Box::new(move |device, processors, handoff_only| {
                         require_current_image(&models, &run_id, &moss)?;
                         start_moss_run_on_device(
-                            device, &moss, &positive, &negative, width, height,
+                            device, moss.clone(), &positive, &negative, width, height,
                             &loras, prepared_loras, memory.wired, plan, seed, processors, handoff_only,
                         )
                     }),
@@ -6861,57 +7022,6 @@ fn estimate_moss_cond_bytes(positive: &[u32], negative: &[u32], guidance: f32) -
         .max(MOSS_COND_MIN_APPROX_BYTES)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_moss_conditioning_with_cache(
-    model: &Rc<RefCell<MossModel>>,
-    cond_cache: Option<&mut MossCondCache<Rc<MossConditioning>>>,
-    precision_tag: u8,
-    text_encoder: &Path,
-    tokenizer: &Path,
-    positive: &[u32],
-    negative: &[u32],
-    guidance: f32,
-    dit_resident_bytes: usize,
-) -> Result<Rc<MossConditioning>> {
-    let encode_uncached = || -> Result<MossConditioning> {
-        let encoded = model
-            .borrow()
-            .encode_text_with_resident_bytes(
-                text_encoder,
-                positive,
-                negative,
-                guidance,
-                dit_resident_bytes,
-            )
-            .map_err(|e| {
-                Fault::new(
-                    "device_unavailable",
-                    format!("MOSS conditioning failed: {e}"),
-                )
-            })?;
-        vesperforge::moss::clear_cache();
-        Ok(encoded)
-    };
-    let Some(cache) = cond_cache else {
-        return encode_uncached().map(Rc::new);
-    };
-    let Ok(key) = MossCondKey::from_paths(
-        text_encoder,
-        tokenizer,
-        positive.to_vec(),
-        negative.to_vec(),
-        guidance,
-        precision_tag,
-    ) else {
-        return encode_uncached().map(Rc::new);
-    };
-    let approx_bytes = estimate_moss_cond_bytes(positive, negative, guidance);
-    cache.get_or_try_insert_with(key, || {
-        let cond = encode_uncached()?;
-        Ok((Rc::new(cond), approx_bytes))
-    })
-}
-
 fn upscale_fault(error: upscale::UpscaleError) -> Fault {
     Fault::new("device_unavailable", format!("Upscale failed: {error}"))
 }
@@ -7010,23 +7120,415 @@ mod upscale_tests {
     }
 }
 
+const MOSS_TEXT_LAYERS_PER_TICK: i32 = 2;
+
+struct MossStartParams {
+    sigmas: Vec<f32>,
+    seed: u64,
+    width: i32,
+    height: i32,
+    loras: Vec<MossLoraLayer>,
+    prepared_loras: Option<PreparedLoras>,
+    moss: Arc<ConfiguredMoss>,
+    positive: Vec<u32>,
+    negative: Vec<u32>,
+    load_precision: PrecisionMode,
+}
+
+struct MossOpenWaiterGuard {
+    state: Rc<RefCell<MossResidentState>>,
+    flight_id: Option<u64>,
+}
+
+impl MossOpenWaiterGuard {
+    fn new(state: Rc<RefCell<MossResidentState>>, flight_id: u64) -> Self {
+        Self {
+            state,
+            flight_id: Some(flight_id),
+        }
+    }
+
+    fn flight_id(&self) -> Option<u64> {
+        self.flight_id
+    }
+
+    fn disarm(&mut self) {
+        self.flight_id = None;
+    }
+}
+
+impl Drop for MossOpenWaiterGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.flight_id.take() {
+            self.state.borrow_mut().release_open_waiter(Some(id));
+        }
+    }
+}
+
+enum MossRunTarget {
+    Resident {
+        state: Rc<RefCell<MossResidentState>>,
+        cond_key: Option<MossCondKey>,
+        approx_cond_bytes: usize,
+        open_waiter: Option<MossOpenWaiterGuard>,
+    },
+    Staged,
+}
+
+enum MossRunPhase {
+    OpenResidentModel {
+        target: MossRunTarget,
+        params: MossStartParams,
+    },
+    EncodeText {
+        stepper: Option<MossTextStepper>,
+        target: MossRunTarget,
+        params: MossStartParams,
+    },
+    OpenStagedModel {
+        // Dropped before staged_slot so any load_io cancel guard releases first.
+        future: std::pin::Pin<Box<dyn std::future::Future<Output = Result<MossModel>>>>,
+        cond: Rc<MossConditioning>,
+        params: MossStartParams,
+    },
+    StartRun {
+        model: Rc<RefCell<MossModel>>,
+        cond: Rc<MossConditioning>,
+        params: MossStartParams,
+        staged: bool,
+    },
+    Denoising {
+        run: OwnedMossRun,
+        _staged_model: Option<Rc<RefCell<MossModel>>>,
+    },
+    Done,
+    Cancelled,
+}
+
 struct MossImageRun {
-    run: Option<OwnedMossRun>,
+    // Phase owns GPU runs, open_steps futures, text steppers, and staged models.
+    // Keep it before staged_slot so GPU resources and cancel guards drop before retiring the slot.
+    phase: MossRunPhase,
     step: u32,
+    waiting_io: bool,
+    cancelled: bool,
+    wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     plan: ImagePlan,
     pipeline: ImagePipeline,
     handoff_only: bool,
-    _staged_model: Option<Rc<RefCell<MossModel>>>,
     staged_slot: Option<vesperforge::governor::WiredSlotId>,
+}
+
+impl MossImageRun {
+    fn new(
+        phase: MossRunPhase,
+        plan: ImagePlan,
+        pipeline: ImagePipeline,
+        handoff_only: bool,
+        staged_slot: Option<vesperforge::governor::WiredSlotId>,
+    ) -> Self {
+        Self {
+            phase,
+            step: 0,
+            waiting_io: false,
+            cancelled: false,
+            wake: Arc::new(Mutex::new(None)),
+            plan,
+            pipeline,
+            handoff_only,
+            staged_slot,
+        }
+    }
+
+    fn advance_stage_inner(&mut self) -> Result<Option<ImageStageOutput>> {
+        self.waiting_io = false;
+        let current = std::mem::replace(&mut self.phase, MossRunPhase::Cancelled);
+        match current {
+            MossRunPhase::OpenResidentModel { mut target, params } => {
+                let wake = self.wake.lock().unwrap().clone();
+                let MossRunTarget::Resident {
+                    state: state_rc,
+                    cond_key,
+                    open_waiter,
+                    ..
+                } = &mut target
+                else {
+                    return Err(Fault::internal());
+                };
+                let (ready, waiting_io, cached) = {
+                    let mut state = state_rc.borrow_mut();
+                    if let Some(model) = state.model.as_ref().cloned() {
+                        if let Some(guard) = open_waiter.as_mut() {
+                            guard.disarm();
+                        }
+                        *open_waiter = None;
+                        let cond = state.lookup_cached_cond(cond_key.as_ref());
+                        (true, false, Some((model, cond)))
+                    } else {
+                        let fid = open_waiter
+                            .as_ref()
+                            .and_then(MossOpenWaiterGuard::flight_id)
+                            .ok_or_else(unavailable)?;
+                        let (done, wio) = state.poll_open_flight(fid, wake)?;
+                        if done {
+                            if let Some(guard) = open_waiter.as_mut() {
+                                guard.disarm();
+                            }
+                            *open_waiter = None;
+                            let model = state.model.as_ref().cloned().ok_or_else(unavailable)?;
+                            let cond = state.lookup_cached_cond(cond_key.as_ref());
+                            (true, false, Some((model, cond)))
+                        } else {
+                            (false, wio, None)
+                        }
+                    }
+                };
+                if !ready {
+                    self.waiting_io = waiting_io;
+                    self.phase = MossRunPhase::OpenResidentModel { target, params };
+                    return Ok(None);
+                }
+                let (model, cached_cond) = cached.expect("ready resident model");
+                self.phase = if let Some(cond) = cached_cond {
+                    MossRunPhase::StartRun {
+                        model,
+                        cond,
+                        params,
+                        staged: false,
+                    }
+                } else {
+                    MossRunPhase::EncodeText {
+                        stepper: None,
+                        target,
+                        params,
+                    }
+                };
+                Ok(None)
+            }
+            MossRunPhase::EncodeText {
+                mut stepper,
+                target,
+                params,
+            } => {
+                if stepper.is_none() {
+                    let created = MossTextStepper::create(
+                        &params.moss.config.text_encoder,
+                        &params.positive,
+                        &params.negative,
+                        MOSS_CFG,
+                    )
+                    .map_err(|e| {
+                        Fault::new("device_unavailable", format!("MOSS conditioning failed: {e}"))
+                    })?;
+                    self.phase = MossRunPhase::EncodeText {
+                        stepper: Some(created),
+                        target,
+                        params,
+                    };
+                    return Ok(None);
+                }
+                let done = stepper
+                    .as_mut()
+                    .unwrap()
+                    .step(MOSS_TEXT_LAYERS_PER_TICK)
+                    .map_err(|e| {
+                        Fault::new("device_unavailable", format!("MOSS conditioning failed: {e}"))
+                    })?;
+                if !done {
+                    self.phase = MossRunPhase::EncodeText {
+                        stepper,
+                        target,
+                        params,
+                    };
+                    return Ok(None);
+                }
+                let cond = stepper
+                    .take()
+                    .unwrap()
+                    .take_conditioning()
+                    .map_err(|e| {
+                        Fault::new("device_unavailable", format!("MOSS conditioning failed: {e}"))
+                    })?;
+                let cond = Rc::new(cond);
+                match target {
+                    MossRunTarget::Resident {
+                        state,
+                        cond_key,
+                        approx_cond_bytes,
+                        ..
+                    } => {
+                        vesperforge::moss::clear_cache();
+                        let mut st = state.borrow_mut();
+                        let model = st
+                            .model
+                            .as_ref()
+                            .cloned()
+                            .ok_or_else(|| Fault::new("device_unavailable", "MOSS model is unloaded"))?;
+                        st.store_cached_cond(cond_key, cond.clone(), approx_cond_bytes);
+                        self.phase = MossRunPhase::StartRun {
+                            model,
+                            cond,
+                            params,
+                            staged: false,
+                        };
+                        Ok(None)
+                    }
+                    MossRunTarget::Staged => {
+                        let _ = vesperforge::governor::WiredLimitArbiter::global().purge_and_sync();
+                        let transformer = params.moss.config.transformer.clone();
+                        let vae = Some(params.moss.config.vae.clone());
+                        let options = DenoiseOptions {
+                            route: DenoiseRoute::StagedEnvironment,
+                            ..moss_load_options(params.load_precision)
+                        };
+                        let future = Box::pin(async move {
+                            MossModel::open_steps(transformer, vae, options, None)
+                                .await
+                                .map_err(|e| {
+                                    eprintln!("MOSS staged initialization failed: {e}");
+                                    unavailable()
+                                })
+                        });
+                        self.phase = MossRunPhase::OpenStagedModel {
+                            future,
+                            cond,
+                            params,
+                        };
+                        Ok(None)
+                    }
+                }
+            }
+            MossRunPhase::OpenStagedModel {
+                mut future,
+                cond,
+                params,
+            } => {
+                let wake = self.wake.lock().unwrap().clone();
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let (poll, waiting_io) =
+                    vesperforge::text::poll_load_io_with_wake(wake, || future.as_mut().poll(&mut cx));
+                match poll {
+                    std::task::Poll::Pending => {
+                        self.waiting_io = waiting_io;
+                        self.phase = MossRunPhase::OpenStagedModel {
+                            future,
+                            cond,
+                            params,
+                        };
+                        Ok(None)
+                    }
+                    std::task::Poll::Ready(Err(err)) => Err(err),
+                    std::task::Poll::Ready(Ok(loaded)) => {
+                        let model = Rc::new(RefCell::new(loaded));
+                        self.phase = MossRunPhase::StartRun {
+                            model,
+                            cond,
+                            params,
+                            staged: true,
+                        };
+                        Ok(None)
+                    }
+                }
+            }
+            MossRunPhase::StartRun {
+                model,
+                cond,
+                params,
+                staged,
+            } => {
+                let run_req = MossRunRequest {
+                    sigmas: Some(&params.sigmas),
+                    sampler: self.plan.sampler,
+                    precision: self.plan.route,
+                    seed: params.seed,
+                    width: params.width,
+                    height: params.height,
+                    guidance: MOSS_CFG,
+                    noise: None,
+                    dump: None,
+                    loras: if staged { &[] } else { &params.loras },
+                };
+                let started = if staged {
+                    match params.prepared_loras {
+                        Some(loras) => MossModel::start_owned_single_run_with_loras(
+                            model.clone(),
+                            &run_req,
+                            &cond,
+                            loras,
+                        ),
+                        None => MossModel::start_owned_single_run(model.clone(), &run_req, &cond),
+                    }
+                } else {
+                    MossModel::start_owned_run(model.clone(), &run_req, &cond)
+                };
+                let run = started.map_err(|e| {
+                    Fault::new("device_unavailable", format!("MOSS run start failed: {e}"))
+                })?;
+                self.phase = MossRunPhase::Denoising {
+                    run,
+                    _staged_model: staged.then_some(model),
+                };
+                Ok(None)
+            }
+            MossRunPhase::Denoising {
+                mut run,
+                _staged_model,
+            } => {
+                let allow_exact_replay =
+                    moss_allows_exact_replay(self.staged_slot.is_some(), self.plan.route);
+                let progress = run
+                    .advance_with_exact_replay(DEFAULT_MOSS_MAX_BLOCKS, allow_exact_replay)
+                    .map_err(|e| Fault::new("device_unavailable", format!("MOSS step failed: {e}")))?;
+                self.step = progress.current_step as u32;
+                if !progress.done {
+                    self.phase = MossRunPhase::Denoising { run, _staged_model };
+                    return Ok(None);
+                }
+                let (w, h, rgb_f32) = run.take_rgb_f32().map_err(|e| {
+                    Fault::new("device_unavailable", format!("MOSS frame readout failed: {e}"))
+                })?;
+                drop(run);
+                drop(_staged_model);
+                let stage_out = if self.handoff_only && self.pipeline.is_empty() {
+                    ImageStageOutput::Handoff(HandoffFrame {
+                        width: w,
+                        height: h,
+                        channels: 3,
+                        data: HandoffPixels::RgbF32(rgb_f32),
+                    })
+                } else {
+                    let frame = ImageFrame::from_f32_rgb(w, h, &rgb_f32).map_err(|e| {
+                        Fault::new("invalid_asset", format!("Frame upload failed: {e}"))
+                    })?;
+                    let frame = self.pipeline.run(frame, &mut || {}).map_err(|e| {
+                        Fault::new("device_unavailable", format!("Post-processor failed: {e}"))
+                    })?;
+                    if self.handoff_only {
+                        ImageStageOutput::Handoff(image_frame_to_handoff(frame)?)
+                    } else {
+                        let bytes = frame.encode(EncodeFormat::Png, 1.0).map_err(|e| {
+                            Fault::new("invalid_asset", format!("PNG encode failed: {e}"))
+                        })?;
+                        ImageStageOutput::Asset(Asset {
+                            media_type: "image/png",
+                            bytes,
+                        })
+                    }
+                };
+                self.phase = MossRunPhase::Done;
+                if let Some(slot) = self.staged_slot.take() {
+                    let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
+                }
+                Ok(Some(stage_out))
+            }
+            MossRunPhase::Done | MossRunPhase::Cancelled => Err(Fault::internal()),
+        }
+    }
 }
 
 impl Drop for MossImageRun {
     fn drop(&mut self) {
-        self.run.take();
-        self._staged_model.take();
-        if let Some(slot) = self.staged_slot.take() {
-            let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
-        }
+        self.cancel();
     }
 }
 
@@ -7036,11 +7538,46 @@ fn moss_allows_exact_replay(staged: bool, precision: DenoisePrecision) -> bool {
 
 impl ImageRun for MossImageRun {
     fn step_progress(&self) -> Option<(u32, u32)> {
-        Some((self.step, self.plan.steps as u32))
+        match &self.phase {
+            MossRunPhase::OpenResidentModel { .. }
+            | MossRunPhase::EncodeText { .. }
+            | MossRunPhase::OpenStagedModel { .. }
+            | MossRunPhase::StartRun { .. } => Some((0, self.plan.steps as u32)),
+            MossRunPhase::Denoising { .. } | MossRunPhase::Done | MossRunPhase::Cancelled => {
+                Some((self.step, self.plan.steps as u32))
+            }
+        }
     }
 
     fn stage(&self) -> ImageStage {
-        if self.step == self.plan.steps as u32 { ImageStage::DecodingVae } else { ImageStage::Denoising }
+        match &self.phase {
+            MossRunPhase::OpenResidentModel { .. } | MossRunPhase::OpenStagedModel { .. } => {
+                ImageStage::LoadingModel
+            }
+            MossRunPhase::EncodeText { .. } => ImageStage::EncodingPrompt,
+            MossRunPhase::StartRun { staged, .. } => {
+                if *staged {
+                    ImageStage::LoadingModel
+                } else {
+                    ImageStage::EncodingPrompt
+                }
+            }
+            MossRunPhase::Denoising { .. } | MossRunPhase::Done | MossRunPhase::Cancelled => {
+                if self.step == self.plan.steps as u32 {
+                    ImageStage::DecodingVae
+                } else {
+                    ImageStage::Denoising
+                }
+            }
+        }
+    }
+
+    fn waiting_io(&self) -> bool {
+        !self.cancelled && self.waiting_io
+    }
+
+    fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake.lock().unwrap() = Some(wake);
     }
 
     fn advance(&mut self) -> Result<Option<Asset>> {
@@ -7052,56 +7589,23 @@ impl ImageRun for MossImageRun {
     }
 
     fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
-        let run = self.run.as_mut().ok_or_else(Fault::internal)?;
-        let allow_exact_replay = moss_allows_exact_replay(self.staged_slot.is_some(), self.plan.route);
-        let progress = run
-            .advance_with_exact_replay(DEFAULT_MOSS_MAX_BLOCKS, allow_exact_replay)
-            .map_err(|e| Fault::new("device_unavailable", format!("MOSS step failed: {e}")))?;
-        self.step = progress.current_step as u32;
-        if !progress.done {
-            return Ok(None);
+        if self.cancelled {
+            return Err(Fault::new("request_cancelled", "The image job was cancelled"));
         }
-        let finished = self.run.take().unwrap();
-        let (w, h, rgb_f32) = finished
-            .take_rgb_f32()
-            .map_err(|e| Fault::new("device_unavailable", format!("MOSS frame readout failed: {e}")))?;
-        drop(finished);
-        let stage_out = if self.handoff_only && self.pipeline.is_empty() {
-            ImageStageOutput::Handoff(HandoffFrame {
-                width: w,
-                height: h,
-                channels: 3,
-                data: HandoffPixels::RgbF32(rgb_f32),
-            })
-        } else {
-            let frame = ImageFrame::from_f32_rgb(w, h, &rgb_f32)
-                .map_err(|e| Fault::new("invalid_asset", format!("Frame upload failed: {e}")))?;
-            let frame = self
-                .pipeline
-                .run(frame, &mut || {})
-                .map_err(|e| Fault::new("device_unavailable", format!("Post-processor failed: {e}")))?;
-            if self.handoff_only {
-                ImageStageOutput::Handoff(image_frame_to_handoff(frame)?)
-            } else {
-                let bytes = frame
-                    .encode(EncodeFormat::Png, 1.0)
-                    .map_err(|e| Fault::new("invalid_asset", format!("PNG encode failed: {e}")))?;
-                ImageStageOutput::Asset(Asset {
-                    media_type: "image/png",
-                    bytes,
-                })
+        match self.advance_stage_inner() {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                self.cancel();
+                Err(err)
             }
-        };
-        if let Some(slot) = self.staged_slot.take() {
-            self._staged_model.take();
-            let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
         }
-        Ok(Some(stage_out))
     }
 
     fn cancel(&mut self) {
-        self.run.take();
-        self._staged_model.take();
+        self.cancelled = true;
+        self.waiting_io = false;
+        let old_phase = std::mem::replace(&mut self.phase, MossRunPhase::Cancelled);
+        drop(old_phase);
         if let Some(slot) = self.staged_slot.take() {
             let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
         }
@@ -12909,5 +13413,813 @@ mod multimodal_tests {
         for (planned, explicit, hw_limits, expected) in cases {
             assert_eq!(clamp_auto_wired_target(planned, explicit, hw_limits), expected);
         }
+    }
+
+    fn write_synthetic_moss_text_encoder_for_test(path: &Path) {
+        use std::io::Write;
+        fn bf16_bytes(len: usize, seed: &mut u64, scale: f32, offset: f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len * 2);
+            for _ in 0..len {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let unit = ((*seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                let v = offset + unit * scale;
+                let bits = (v.to_bits() >> 16) as u16;
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        }
+
+        let vocab = 32usize;
+        let hidden = 64usize;
+        let mlp_dim = 64usize;
+        let key_width = 16 * 128usize;
+        let value_width = 32 * 128usize;
+        let conv_width = 2 * key_width + value_width;
+        let attn_q_out = 16 * 2 * 256usize;
+        let attn_kv_out = 4 * 256usize;
+        let attn_o_in = 16 * 256usize;
+
+        let mut seed = 202u64;
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push = |name: String, shape: Vec<usize>, scale: f32, offset: f32| {
+            let count: usize = shape.iter().product();
+            tensors.push((name, shape, bf16_bytes(count, &mut seed, scale, offset)));
+        };
+
+        let root = "model.language_model.";
+        push(format!("{root}embed_tokens.weight"), vec![vocab, hidden], 0.1, 0.0);
+        push(format!("{root}norm.weight"), vec![hidden], 0.05, 0.0);
+        for i in 0..32usize {
+            let p = format!("{root}layers.{i}.");
+            push(format!("{p}input_layernorm.weight"), vec![hidden], 0.05, 0.0);
+            push(format!("{p}post_attention_layernorm.weight"), vec![hidden], 0.05, 0.0);
+            if i % 4 == 3 {
+                let a = format!("{p}self_attn.");
+                push(format!("{a}q_proj.weight"), vec![attn_q_out, hidden], 0.02, 0.0);
+                push(format!("{a}k_proj.weight"), vec![attn_kv_out, hidden], 0.02, 0.0);
+                push(format!("{a}v_proj.weight"), vec![attn_kv_out, hidden], 0.02, 0.0);
+                push(format!("{a}o_proj.weight"), vec![hidden, attn_o_in], 0.02, 0.0);
+                push(format!("{a}q_norm.weight"), vec![256], 0.05, 0.0);
+                push(format!("{a}k_norm.weight"), vec![256], 0.05, 0.0);
+            } else {
+                let l = format!("{p}linear_attn.");
+                push(format!("{l}in_proj_qkv.weight"), vec![conv_width, hidden], 0.02, 0.0);
+                push(format!("{l}in_proj_z.weight"), vec![value_width, hidden], 0.02, 0.0);
+                push(format!("{l}in_proj_a.weight"), vec![32, hidden], 0.02, 0.0);
+                push(format!("{l}in_proj_b.weight"), vec![32, hidden], 0.02, 0.0);
+                push(format!("{l}out_proj.weight"), vec![hidden, value_width], 0.02, 0.0);
+                push(format!("{l}conv1d.weight"), vec![conv_width, 1, 4], 0.02, 0.0);
+                push(format!("{l}A_log"), vec![32], 0.1, -2.0);
+                push(format!("{l}dt_bias"), vec![32], 0.1, 0.0);
+                push(format!("{l}norm.weight"), vec![128], 0.05, 1.0);
+            }
+            push(format!("{p}mlp.gate_proj.weight"), vec![mlp_dim, hidden], 0.02, 0.0);
+            push(format!("{p}mlp.up_proj.weight"), vec![mlp_dim, hidden], 0.02, 0.0);
+            push(format!("{p}mlp.down_proj.weight"), vec![hidden, mlp_dim], 0.02, 0.0);
+        }
+
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut body = Vec::new();
+        for (name, shape, bytes) in tensors {
+            let end = offset + bytes.len();
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            body.extend_from_slice(&bytes);
+            offset = end;
+        }
+        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        while header_bytes.len() % 8 != 0 {
+            header_bytes.push(b' ');
+        }
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header_bytes).unwrap();
+        file.write_all(&body).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn make_synthetic_configured_moss(
+        dir: &Path,
+        residency: ResidencyMode,
+        precision: PrecisionMode,
+    ) -> Arc<ConfiguredMoss> {
+        const MIB: u64 = 1 << 20;
+        let dit_path = dir.join("dit.safetensors");
+        let te_path = dir.join("te.safetensors");
+        let vae_path = dir.join("vae.safetensors");
+        let tok_path = dir.join("tokenizer.json");
+        write_synthetic_moss_dit_for_loader(&dit_path, 4);
+        write_synthetic_moss_text_encoder_for_test(&te_path);
+        std::fs::write(&vae_path, b"").unwrap();
+        std::fs::write(
+            &tok_path,
+            r#"{
+                "version":"1.0", "truncation":null, "padding":null, "added_tokens":[],
+                "normalizer":null, "pre_tokenizer":null, "post_processor":null, "decoder":null,
+                "model":{"type":"WordLevel","vocab":{"hello":1,"world":2,"neg":3},"unk_token":"hello"}
+            }"#,
+        )
+        .unwrap();
+        let tokenizer = Arc::new(Tokenizer::from_file(&tok_path).unwrap());
+        Arc::new(ConfiguredMoss {
+            config: ImageModelConfig {
+                id: "moss-test".into(),
+                transformer: dit_path,
+                text_encoder: te_path,
+                vae: vae_path,
+                tokenizer: tok_path,
+                lora_dir: None,
+                lane_wired_bytes: 64 * MIB,
+                lane_peak_bytes: 256 * MIB,
+            },
+            disk_fingerprint: None,
+            tokenizer,
+            precision,
+            residency,
+            lane_memory: Memory { wired: 64 * MIB, peak: 256 * MIB },
+            exact_lane_memory: Memory { wired: 64 * MIB, peak: 256 * MIB },
+        })
+    }
+
+    #[test]
+    fn moss_staged_run_yields_bounded_ticks_normalizes_progress_and_releases_lease() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
+        const MIB: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let moss = make_synthetic_configured_moss(
+            dir.path(),
+            ResidencyMode::StagedStreaming,
+            PrecisionMode::Exact,
+        );
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let baseline_cache = 2u64 << 30;
+        let _baseline = arbiter
+            .lease(vesperforge::governor::WiredDemand {
+                cache_limit_bytes: Some(baseline_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        let baseline_slots = arbiter.active_slot_count();
+        let expected_cache = arbiter.current_limits().1;
+        assert_ne!(expected_cache, Some(vesperforge::moss::MOSS_LOAD_CACHE_CEILING_BYTES));
+
+        let mut dev = MossStagedDevice {
+            wired_limit: None,
+            cache_limit: Some(baseline_cache),
+        };
+        let plan = ImagePlan {
+            precision: ImagePrecision::Exact,
+            steps: 4,
+            sampler: MossSampler::Euler,
+            route: DenoisePrecision::Exact,
+        };
+        let mut run = start_moss_run_on_device(
+            &mut dev,
+            moss,
+            &[1, 2],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            42,
+            &[],
+            true,
+        )
+        .unwrap();
+
+        assert!(run.stage() == ImageStage::EncodingPrompt);
+        assert_eq!(run.step_progress(), Some((0, 4)));
+        assert!(!run.waiting_io());
+        assert_eq!(arbiter.active_slot_count(), baseline_slots + 1);
+        assert_eq!(arbiter.current_limits().1, expected_cache);
+
+        let wake_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_hits_cb = wake_hits.clone();
+        run.set_wake(Arc::new(move || {
+            wake_hits_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let mut encode_ticks = 0usize;
+        while run.stage() == ImageStage::EncodingPrompt {
+            assert!(!run.waiting_io());
+            assert_eq!(run.step_progress(), Some((0, 4)));
+            assert!(run.advance_stage().unwrap().is_none());
+            assert_eq!(
+                arbiter.current_limits().1,
+                expected_cache,
+                "512 MiB cache ceiling must not leak across EncodeText yield"
+            );
+            encode_ticks += 1;
+            assert!(encode_ticks <= 20);
+        }
+        // Tick 0 creates the encoder and 16 ticks step 32 layers at 2 layers per tick.
+        assert_eq!(encode_ticks, 17);
+        assert!(run.stage() == ImageStage::LoadingModel);
+        assert_eq!(run.step_progress(), Some((0, 4)));
+
+        let mut waiting_io_ticks = 0usize;
+        let mut loading_progress_ticks = 0usize;
+        while run.stage() == ImageStage::LoadingModel {
+            assert_eq!(run.step_progress(), Some((0, 4)));
+            assert!(run.advance_stage().unwrap().is_none());
+            assert_eq!(
+                arbiter.current_limits().1,
+                expected_cache,
+                "512 MiB cache ceiling must not leak across OpenStagedModel yield"
+            );
+            if run.waiting_io() {
+                waiting_io_ticks += 1;
+                std::thread::yield_now();
+            } else {
+                loading_progress_ticks += 1;
+            }
+        }
+        assert!(waiting_io_ticks >= 1, "expected WaitingIo during OpenStagedModel");
+        assert!(loading_progress_ticks >= 1, "expected Progress ticks during OpenStagedModel");
+        assert!(wake_hits.load(Ordering::Relaxed) >= 1, "expected load_io wake callback");
+        assert!(!run.waiting_io());
+        assert!(run.stage() == ImageStage::Denoising);
+        assert_eq!(run.step_progress(), Some((0, 4)));
+
+        run.abort();
+        drop(run);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert_eq!(arbiter.current_limits().1, expected_cache);
+    }
+
+    #[test]
+    fn moss_staged_run_abort_mid_encode_and_mid_waiting_io_retires_slot_immediately() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
+        const MIB: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let moss = make_synthetic_configured_moss(
+            dir.path(),
+            ResidencyMode::StagedStreaming,
+            PrecisionMode::Exact,
+        );
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let baseline_cache = 2u64 << 30;
+        let _baseline = arbiter
+            .lease(vesperforge::governor::WiredDemand {
+                cache_limit_bytes: Some(baseline_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        let baseline_slots = arbiter.active_slot_count();
+        let expected_cache = arbiter.current_limits().1;
+        let plan = ImagePlan {
+            precision: ImagePrecision::Exact,
+            steps: 4,
+            sampler: MossSampler::Euler,
+            route: DenoisePrecision::Exact,
+        };
+        let mut dev = MossStagedDevice {
+            wired_limit: None,
+            cache_limit: Some(baseline_cache),
+        };
+
+        let make_run = |dev: &mut MossStagedDevice| {
+            start_moss_run_on_device(
+                dev,
+                moss.clone(),
+                &[1, 2],
+                &[3],
+                64,
+                64,
+                &[],
+                None,
+                64 * MIB,
+                plan,
+                7,
+                &[],
+                true,
+            )
+            .unwrap()
+        };
+
+        // Case A: abort during EncodeText after tick 2.
+        let mut run_a = make_run(&mut dev);
+        assert!(run_a.advance_stage().unwrap().is_none());
+        assert!(run_a.advance_stage().unwrap().is_none());
+        assert!(run_a.stage() == ImageStage::EncodingPrompt);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots + 1);
+        run_a.abort();
+        assert!(!run_a.waiting_io());
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert_eq!(arbiter.current_limits().1, expected_cache);
+        let Err(err) = run_a.advance_stage() else {
+            panic!("cancelled run must reject advance_stage");
+        };
+        assert_eq!(err.code, "request_cancelled");
+        run_a.abort();
+        drop(run_a);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+
+        // Case B: abort during OpenStagedModel WaitingIo.
+        let mut run_b = make_run(&mut dev);
+        while run_b.stage() == ImageStage::EncodingPrompt {
+            assert!(run_b.advance_stage().unwrap().is_none());
+        }
+        assert!(run_b.stage() == ImageStage::LoadingModel);
+        assert!(run_b.advance_stage().unwrap().is_none());
+        assert!(run_b.waiting_io());
+        run_b.abort();
+        assert!(!run_b.waiting_io());
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert_eq!(arbiter.current_limits().1, expected_cache);
+        let Err(err_b) = run_b.advance_stage() else {
+            panic!("cancelled run must reject advance_stage");
+        };
+        assert_eq!(err_b.code, "request_cancelled");
+        run_b.abort();
+        drop(run_b);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+
+        // Case C: abort during OpenStagedModel MLX Progress.
+        let mut run_c = make_run(&mut dev);
+        while run_c.stage() == ImageStage::EncodingPrompt {
+            assert!(run_c.advance_stage().unwrap().is_none());
+        }
+        loop {
+            assert!(run_c.advance_stage().unwrap().is_none());
+            if !run_c.waiting_io() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(run_c.stage() == ImageStage::LoadingModel);
+        run_c.abort();
+        assert!(!run_c.waiting_io());
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert_eq!(arbiter.current_limits().1, expected_cache);
+        let Err(err_c) = run_c.advance_stage() else {
+            panic!("cancelled run must reject advance_stage");
+        };
+        assert_eq!(err_c.code, "request_cancelled");
+        drop(run_c);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+    }
+
+    #[test]
+    fn moss_resident_cond_miss_encodes_cooperatively_and_populates_l1_cache() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
+        use crate::coordinator::{LoadStep, ShardLoader};
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let dir = tempfile::tempdir().unwrap();
+        let moss = make_synthetic_configured_moss(
+            dir.path(),
+            ResidencyMode::ResidentDit,
+            PrecisionMode::Exact,
+        );
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let baseline_cache = 2u64 << 30;
+        let _baseline = arbiter
+            .lease(vesperforge::governor::WiredDemand {
+                cache_limit_bytes: Some(baseline_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        let baseline_slots = arbiter.active_slot_count();
+        let expected_cache = arbiter.current_limits().1;
+
+        let budget = DualGateBudget::for_host_memory(64 * GIB);
+        let spec = test_image_spec(
+            "moss-res-l1",
+            ModelKind::Image,
+            moss.config.transformer.clone(),
+            64 * MIB,
+            256 * MIB,
+            ResidencyMode::ResidentDit,
+        );
+        let mut loader = MossLoader::new(moss.clone(), spec, budget, None, Some(baseline_cache));
+        let mut dev = loop {
+            match loader.advance().unwrap() {
+                LoadStep::WaitingIo(_) => std::thread::yield_now(),
+                LoadStep::Progress(_) => {}
+                LoadStep::ReadyImage { device, .. } => break device,
+                LoadStep::Ready { .. } => panic!("expected ReadyImage"),
+            }
+        };
+        assert_eq!(dev.l1_resident_bytes(), 0);
+
+        let plan = ImagePlan {
+            precision: ImagePrecision::Exact,
+            steps: 4,
+            sampler: MossSampler::Euler,
+            route: DenoisePrecision::Exact,
+        };
+        let mut run1 = start_moss_run_on_device(
+            dev.as_mut(),
+            moss.clone(),
+            &[1, 2],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            11,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(run1.stage() == ImageStage::EncodingPrompt);
+        let mut encode_ticks = 0usize;
+        while run1.stage() == ImageStage::EncodingPrompt {
+            assert_eq!(run1.step_progress(), Some((0, 4)));
+            assert!(run1.advance_stage().unwrap().is_none());
+            assert_eq!(arbiter.current_limits().1, expected_cache);
+            encode_ticks += 1;
+            // After EncodeText finishes it enters StartRun (also EncodingPrompt) for 1 tick before Denoising.
+            if encode_ticks > 25 {
+                panic!("resident run did not leave EncodingPrompt");
+            }
+        }
+        assert_eq!(encode_ticks, 18);
+        assert!(run1.stage() == ImageStage::Denoising);
+        assert!(dev.l1_resident_bytes() > 0, "completed EncodeText must populate L1 cache");
+        run1.abort();
+        drop(run1);
+
+        // Second request with identical prompt hits L1 cache and skips EncodeText (only 1 StartRun tick).
+        let mut run2 = start_moss_run_on_device(
+            dev.as_mut(),
+            moss.clone(),
+            &[1, 2],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            12,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(run2.advance_stage().unwrap().is_none());
+        assert!(run2.stage() == ImageStage::Denoising);
+        run2.abort();
+        drop(run2);
+
+        // Evicting L1 mid-encoding sets cond_disabled so finishing EncodeText must not repopulate L1.
+        let mut run3 = start_moss_run_on_device(
+            dev.as_mut(),
+            moss,
+            &[2, 1],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            13,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(run3.advance_stage().unwrap().is_none());
+        let _ = dev.evict_l1();
+        assert_eq!(dev.l1_resident_bytes(), 0);
+        while run3.stage() == ImageStage::EncodingPrompt {
+            assert!(run3.advance_stage().unwrap().is_none());
+        }
+        assert!(run3.stage() == ImageStage::Denoising);
+        assert_eq!(
+            dev.l1_resident_bytes(),
+            0,
+            "evict_l1 during EncodeText must prevent L1 repopulation"
+        );
+        run3.abort();
+        drop(run3);
+
+        dev.unload().unwrap();
+        drop(dev);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+    }
+
+    #[test]
+    fn moss_resident_single_model_open_is_cooperative_single_flight_and_cancellable() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
+        const MIB: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let moss = make_synthetic_configured_moss(
+            dir.path(),
+            ResidencyMode::ResidentDit,
+            PrecisionMode::Exact,
+        );
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let baseline_cache = 2u64 << 30;
+        let _baseline = arbiter
+            .lease(vesperforge::governor::WiredDemand {
+                cache_limit_bytes: Some(baseline_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        let baseline_slots = arbiter.active_slot_count();
+
+        let spec = test_image_spec(
+            "moss-single",
+            ModelKind::Image,
+            moss.config.transformer.clone(),
+            64 * MIB,
+            256 * MIB,
+            ResidencyMode::ResidentDit,
+        );
+        let mut dev = MossResidentDevice::pending_single(
+            moss.clone(),
+            spec,
+            None,
+            Some(baseline_cache),
+        );
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert_eq!(dev.resident_memory().wired, 0);
+
+        let plan = ImagePlan {
+            precision: ImagePrecision::Exact,
+            steps: 4,
+            sampler: MossSampler::Euler,
+            route: DenoisePrecision::Exact,
+        };
+        let mut run1 = start_moss_run_on_device(
+            &mut dev,
+            moss.clone(),
+            &[1, 2],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            21,
+            &[],
+            true,
+        )
+        .unwrap();
+        let mut run2 = start_moss_run_on_device(
+            &mut dev,
+            moss.clone(),
+            &[2, 1],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            22,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(run1.stage() == ImageStage::LoadingModel);
+        assert!(run2.stage() == ImageStage::LoadingModel);
+        assert_eq!(dev.state.borrow().open_flight.as_ref().unwrap().waiters, 2);
+        assert_eq!(dev.resident_memory().wired, 64 * MIB);
+        assert_eq!(dev.resident_memory().peak, 256 * MIB);
+
+        // First tick acquires exactly one slot and starts the shared open_steps flight.
+        assert!(run1.advance_stage().unwrap().is_none());
+        assert!(run1.waiting_io());
+        assert_eq!(arbiter.active_slot_count(), baseline_slots + 1);
+        assert_eq!(dev.resident_memory().wired, 64 * MIB);
+
+        // Cancelling run1 keeps the shared flight alive for run2.
+        run1.abort();
+        drop(run1);
+        assert_eq!(dev.state.borrow().open_flight.as_ref().unwrap().waiters, 1);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots + 1);
+        assert_eq!(dev.resident_memory().wired, 64 * MIB);
+
+        // Cancelling run2 drops waiters to zero and retires the slot immediately.
+        run2.abort();
+        drop(run2);
+        assert!(dev.state.borrow().open_flight.is_none());
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert_eq!(dev.resident_memory().wired, 0);
+        assert_eq!(dev.resident_memory().peak, 0);
+
+        // Starting two fresh runs and cancelling one lets the other finish loading the single model.
+        let mut run3 = start_moss_run_on_device(
+            &mut dev,
+            moss.clone(),
+            &[1, 2],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            23,
+            &[],
+            true,
+        )
+        .unwrap();
+        let mut run4 = start_moss_run_on_device(
+            &mut dev,
+            moss,
+            &[2, 1],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            24,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(run3.advance_stage().unwrap().is_none());
+        run3.abort();
+        drop(run3);
+        while run4.stage() == ImageStage::LoadingModel {
+            assert!(run4.advance_stage().unwrap().is_none());
+            if run4.waiting_io() {
+                std::thread::yield_now();
+            }
+        }
+        assert!(run4.stage() == ImageStage::EncodingPrompt);
+        assert!(dev.state.borrow().model.is_some());
+        assert!(dev.resident_memory().wired >= 64 * MIB);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots + 1);
+        run4.abort();
+        drop(run4);
+
+        dev.unload().unwrap();
+        drop(dev);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+
+        // Error path during OpenResidentModel must release open_flight waiters and wired slot.
+        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_moss = make_synthetic_configured_moss(
+            bad_dir.path(),
+            ResidencyMode::ResidentDit,
+            PrecisionMode::Exact,
+        );
+        std::fs::remove_file(&bad_moss.config.transformer).unwrap();
+        let bad_spec = test_image_spec(
+            "moss-single-err",
+            ModelKind::Image,
+            bad_moss.config.transformer.clone(),
+            64 * MIB,
+            256 * MIB,
+            ResidencyMode::ResidentDit,
+        );
+        let mut bad_dev = MossResidentDevice::pending_single(
+            bad_moss.clone(),
+            bad_spec,
+            None,
+            Some(baseline_cache),
+        );
+        let mut err_run1 = start_moss_run_on_device(
+            &mut bad_dev,
+            bad_moss.clone(),
+            &[1, 2],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            25,
+            &[],
+            true,
+        )
+        .unwrap();
+        let mut err_run2 = start_moss_run_on_device(
+            &mut bad_dev,
+            bad_moss,
+            &[2, 1],
+            &[3],
+            64,
+            64,
+            &[],
+            None,
+            64 * MIB,
+            plan,
+            26,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(bad_dev.state.borrow().open_flight.as_ref().unwrap().waiters, 2);
+        assert_eq!(bad_dev.resident_memory().wired, 64 * MIB);
+        loop {
+            match err_run1.advance_stage() {
+                Ok(None) => {
+                    if err_run1.waiting_io() {
+                        std::thread::yield_now();
+                    }
+                }
+                Ok(Some(_)) => panic!("missing transformer must fail OpenResidentModel"),
+                Err(_) => break,
+            }
+        }
+        assert!(bad_dev.state.borrow().open_flight.is_none());
+        assert_eq!(bad_dev.resident_memory().wired, 0);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+        assert!(err_run2.advance_stage().is_err());
+        drop(err_run1);
+        drop(err_run2);
+        assert!(bad_dev.state.borrow().open_flight.is_none());
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+
+        // Verify RAII waiter guard decrements waiters and clears open_flight on drop even if
+        // open_flight was not taken (for example when acquire_slot fails before spawning).
+        {
+            let fid1 = bad_dev.state.borrow_mut().ensure_open_flight().unwrap();
+            let guard1 = MossOpenWaiterGuard::new(bad_dev.state.clone(), fid1);
+            let fid2 = bad_dev.state.borrow_mut().ensure_open_flight().unwrap();
+            let guard2 = MossOpenWaiterGuard::new(bad_dev.state.clone(), fid2);
+            assert_eq!(fid1, fid2);
+            assert_eq!(bad_dev.state.borrow().open_flight.as_ref().unwrap().waiters, 2);
+            assert_eq!(bad_dev.resident_memory().wired, 64 * MIB);
+            drop(guard1);
+            assert_eq!(bad_dev.state.borrow().open_flight.as_ref().unwrap().waiters, 1);
+            drop(guard2);
+        }
+        assert!(bad_dev.state.borrow().open_flight.is_none());
+        assert_eq!(bad_dev.resident_memory().wired, 0);
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
+    }
+
+    #[test]
+    fn moss_plan_remains_read_only_without_disk_scan_or_gpu_alloc() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
+        const MIB: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let moss = make_synthetic_configured_moss(
+            dir.path(),
+            ResidencyMode::StagedStreaming,
+            PrecisionMode::Auto,
+        );
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let baseline_slots = arbiter.active_slot_count();
+
+        let images = NativeImages::from_catalog(
+            BTreeMap::from([(
+                "moss-plan".into(),
+                CatalogImageEntry {
+                    config: moss.config.clone(),
+                    precision: PrecisionMode::Auto,
+                    residency: ResidencyMode::StagedStreaming,
+                    lane_memory: Memory { wired: 64 * MIB, peak: 256 * MIB },
+                },
+            )]),
+            BTreeMap::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Remove weight bodies after catalog construction so any full weight scan in plan() would fail.
+        std::fs::remove_file(&moss.config.text_encoder).unwrap();
+        std::fs::remove_file(&moss.config.transformer).unwrap();
+
+        let (PreparedImage::Device(stage), _details) = images
+            .plan(
+                ImageJob::Generate {
+                    model: "moss-plan".into(),
+                    prompt: "hello world".into(),
+                    negative_prompt: Some("neg".into()),
+                    size: vesperforge::protocol::ImageSizeSpec::Exact { width: 512, height: 512 },
+                    base: None,
+                    mask: None,
+                    controls: Vec::new(),
+                    references: Vec::new(),
+                    strength: None,
+                    loras: Vec::new(),
+                    post_processors: Vec::new(),
+                    seed: Some(1),
+                    options: crate::backend::GenerationOptions::default(),
+                },
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected device stage from moss plan");
+        };
+        assert_eq!(stage.model_id, "moss-plan");
+        assert_eq!(arbiter.active_slot_count(), baseline_slots);
     }
 }

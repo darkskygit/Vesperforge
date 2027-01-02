@@ -55,6 +55,8 @@ thread_local! {
     // Collect bytes only while this thread polls a cooperative text load.
     static LOAD_STEP_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static LOAD_WAITING_IO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LOAD_IO_WAKE: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn record_loaded_bytes(bytes: u64) {
@@ -78,6 +80,26 @@ pub fn poll_load_io<T>(poll: impl FnOnce() -> std::task::Poll<T>) -> (std::task:
     let _restore = Restore(LOAD_WAITING_IO.replace(Some(false)));
     let result = poll();
     (result, LOAD_WAITING_IO.get() == Some(true))
+}
+
+/// Poll a cooperative load with an optional wakeup callback fired when a
+/// background digest worker exits, and report whether it is waiting on IO.
+pub fn poll_load_io_with_wake<T>(
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    poll: impl FnOnce() -> std::task::Poll<T>,
+) -> (std::task::Poll<T>, bool) {
+    struct RestoreWake(Option<Arc<dyn Fn() + Send + Sync>>);
+
+    impl Drop for RestoreWake {
+        fn drop(&mut self) {
+            LOAD_IO_WAKE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+
+    let _restore_wake = RestoreWake(LOAD_IO_WAKE.with(|slot| {
+        std::mem::replace(&mut *slot.borrow_mut(), wake)
+    }));
+    poll_load_io(poll)
 }
 
 impl<'a> TextModelLoader<'a> {
@@ -204,14 +226,35 @@ pub(crate) async fn load_io<T: Send + 'static>(
         }
     }
 
+    let wake = LOAD_IO_WAKE.with(|slot| slot.borrow().clone());
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_done = done.clone();
     let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
     let flag = cancel.0.clone();
     let worker = std::thread::Builder::new()
         .name("vf-weight-digest".into())
-        .spawn(move || work(Some(&flag)))?;
+        .spawn(move || {
+            struct NotifyOnExit {
+                done: Arc<AtomicBool>,
+                wake: Option<Arc<dyn Fn() + Send + Sync>>,
+            }
+            impl Drop for NotifyOnExit {
+                fn drop(&mut self) {
+                    self.done.store(true, Ordering::Release);
+                    if let Some(wake) = self.wake.take() {
+                        wake();
+                    }
+                }
+            }
+            let _notify = NotifyOnExit {
+                done: worker_done,
+                wake,
+            };
+            work(Some(&flag))
+        })?;
     let mut first_poll = true;
     std::future::poll_fn(|_| {
-        if std::mem::take(&mut first_poll) || !worker.is_finished() {
+        if std::mem::take(&mut first_poll) || !done.load(Ordering::Acquire) {
             if LOAD_WAITING_IO.get().is_some() {
                 LOAD_WAITING_IO.set(Some(true));
             }
