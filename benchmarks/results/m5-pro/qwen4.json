@@ -8,19 +8,34 @@
       "streams": {
         "1": {
           "8K": {
-            "status": "ok",
-            "engineVersion": "0.0.24",
             "metrics": {
-              "prefill": 2191.1,
-              "decode": 93,
-              "memory": 35.6,
-              "tg_active": 94.1,
-              "e2e": 5.9,
-              "ttft_min": 4.5,
-              "ttft_max": 4.5
+              "prefill": 1664.8890134174642,
+              "decode": 87.11491520529114,
+              "memory": 22.21293669939041,
+              "tg_active": 87.53869234326412,
+              "e2e": 6.073167165999999,
+              "ttft_min": 4.615322666,
+              "ttft_max": 4.615322666
             },
+            "status": "ok",
+            "engineVersion": "0.0.86",
+            "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.86",
+              "tarballSha256": "bb15270b8623ec362634c48d264d973040ba67f67398f52afe703abb59255840",
+              "binarySha256": "c82a67d85c6b0935dc999497dd507436d8ba41bbbe82bc1e76b57e5405da9e45",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 24.0768848748412,
+              "measuredAt": "2027-01-02T16:37:28.872622Z",
+              "cellDigest": "1eb5078f6a7b7c1096dca579ae0158e99c86f5cc1657117be3f11f04fd6cd17b",
+              "inputTokens": [
+                7684
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "32K": {
