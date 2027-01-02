@@ -16,6 +16,7 @@
 //    PrepareDit, and DenoiseStep(0) leaves zero MLX active and cache memory.
 
 #include "h3_image.hpp"
+#include "metal41_nax.hpp"
 #include "stream_sync.hpp"
 
 #include <mlx/memory.h>
@@ -389,17 +390,32 @@ void test_stepped_run_matches_sync_zero_pixel_diff() {
     check(vf_h3_run_take_rgb8(run, &early_buf, nullptr, nullptr, nullptr, nullptr, err, sizeof(err)) != 0,
           "take_rgb8_before_done_fails_closed");
 
-    // 1. EncodeText
+    // 1. EncodeText (2 layers in 1 tick)
     check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_1_encode_text_ok");
     check(step.stage == H3RunStage::PrepareDit && step.step_index == 0 && step.total_steps == 6 && !step.done,
           "after_encode_text_stage_is_prepare_dit");
 
-    // 2. PrepareDit
-    check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_2_prepare_dit_ok");
-    check(step.stage == H3RunStage::DenoiseStep && step.step_index == 0 && step.total_steps == 6 && !step.done,
-          "after_prepare_dit_stage_is_denoise_step_0");
+    // 2. PrepareDit (InitAndOpenDit -> PrecomputeAdaln -> TokenRefinerAndSplit)
+    int prep_ticks = 0;
+    while (step.stage == H3RunStage::PrepareDit && prep_ticks < 16) {
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_prepare_dit_ok");
+        ++prep_ticks;
+    }
+    check(prep_ticks == 3 && step.stage == H3RunStage::WarmResidentDit && step.step_index == 0 &&
+              step.total_steps == 6 && !step.done,
+          "after_prepare_dit_stage_is_warm_resident_dit");
 
-    // 3..8. DenoiseStep(0..5)
+    // 3. WarmResidentDit (2 resident layers, 1 per tick)
+    int warm_ticks = 0;
+    while (step.stage == H3RunStage::WarmResidentDit && warm_ticks < 16) {
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_warm_resident_dit_ok");
+        ++warm_ticks;
+    }
+    check(warm_ticks == fx.dit_cfg.num_layers && step.stage == H3RunStage::DenoiseStep &&
+              step.step_index == 0 && step.total_steps == 6 && !step.done,
+          "after_warm_resident_dit_stage_is_denoise_step_0");
+
+    // 4..9. DenoiseStep(0..5)
     for (uint32_t k = 0; k < 6; ++k) {
         check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_denoise_ok");
         if (k < 5) {
@@ -411,8 +427,8 @@ void test_stepped_run_matches_sync_zero_pixel_diff() {
         }
     }
 
-    // 9. DecodeVae -> Done
-    check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_9_decode_vae_ok");
+    // 10. DecodeVae -> Done
+    check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_decode_vae_ok");
     check(step.stage == H3RunStage::Done && step.step_index == 6 && step.total_steps == 6 &&
               step.width == static_cast<uint32_t>(width) && step.height == static_cast<uint32_t>(height) &&
               step.done,
@@ -458,9 +474,11 @@ void test_stepped_run_matches_sync_zero_pixel_diff() {
 
     // Also verify CLI write_png path produces a valid PNG and receipt.
     void* png_run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
-    for (int i = 0; i < 9; ++i) {
+    step = H3RunStep{};
+    for (int i = 0; i < 64 && !step.done; ++i) {
         check(vf_h3_run_step(png_run, &step, err, sizeof(err)) == 0, "png_run_step_ok");
     }
+    check(step.done, "png_run_reached_done");
     H3ImageReceipt receipt{};
     check(vf_h3_run_write_png(png_run, fx.png_file.c_str(), &receipt, err, sizeof(err)) == 0,
           "write_png_ok");
@@ -520,9 +538,10 @@ void test_diffusers_truncation_boundary() {
     void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
     char err[256] = {};
     H3RunStep step{};
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 64 && !step.done; ++i) {
         check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "trunc_step_ok");
     }
+    check(step.done, "trunc_reached_done");
     uint8_t* buf = nullptr;
     size_t len = 0;
     check(vf_h3_run_take_rgb8(run, &buf, &len, nullptr, nullptr, nullptr, err, sizeof(err)) == 0,
@@ -545,7 +564,14 @@ void test_diffusers_truncation_boundary() {
 }
 
 void test_mid_run_cancel_zero_memory() {
-    const auto fx = make_fixture("cancel");
+    auto fx = make_fixture("cancel");
+    fx.enc_cfg.num_layers = 4;
+    fx.dit_cfg.num_layers = 6;
+    mx::save_safetensors(fx.enc_file.string(), build_qwen_tensors(fx.enc_cfg, 32));
+    mx::save_safetensors(fx.dit_file.string(), build_dit_tensors(fx.dit_cfg));
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
     const std::vector<uint32_t> tokens = {1, 5, 12, 23, 7};
     const std::vector<int32_t> tags(tokens.size(), 1);
     const H3RunRequest req{
@@ -571,9 +597,14 @@ void test_mid_run_cancel_zero_memory() {
         H3RunStage expected_stage;
         const char* label;
     } cases[] = {
-        {1, H3RunStage::PrepareDit, "cancel_after_encode_text"},
-        {2, H3RunStage::DenoiseStep, "cancel_after_prepare_dit"},
-        {3, H3RunStage::DenoiseStep, "cancel_after_denoise_step_0"},
+        {1, H3RunStage::EncodeText, "cancel_mid_encode_text"},
+        {2, H3RunStage::PrepareDit, "cancel_after_encode_text"},
+        {3, H3RunStage::PrepareDit, "cancel_after_init_and_open_dit"},
+        {4, H3RunStage::PrepareDit, "cancel_mid_precompute_adaln"},
+        {6, H3RunStage::WarmResidentDit, "cancel_after_prepare_dit"},
+        {7, H3RunStage::WarmResidentDit, "cancel_mid_warm_resident_dit"},
+        {12, H3RunStage::DenoiseStep, "cancel_after_warm_resident_dit"},
+        {13, H3RunStage::DenoiseStep, "cancel_after_denoise_step_0"},
     };
 
     char err[256] = {};
@@ -594,16 +625,17 @@ void test_mid_run_cancel_zero_memory() {
         check(active == 0 && cache == 0, tc.label);
     }
 
-    for (const auto& [steps, path] : {
-             std::pair{1, fx.dit_file},
-             std::pair{2, fx.dit_file},
-             std::pair{2 + static_cast<int>(kPddSigmas.size()) - 1, fx.vae_file},
+    for (const auto& [target_stage, path] : {
+             std::pair{H3RunStage::PrepareDit, fx.dit_file},
+             std::pair{H3RunStage::WarmResidentDit, fx.dit_file},
+             std::pair{H3RunStage::DecodeVae, fx.vae_file},
          }) {
         void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
         H3RunStep step{};
-        for (int i = 0; i < steps; ++i) {
+        for (int i = 0; i < 64 && step.stage != target_stage; ++i) {
             check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "h3_step_before_checkpoint_swap");
         }
+        check(step.stage == target_stage, "h3_reached_swap_target_stage");
         const auto replacement = fx.dir / "replacement.safetensors";
         std::filesystem::copy_file(path, replacement);
         std::filesystem::rename(replacement, path);
@@ -762,8 +794,16 @@ void test_stepped_run_adaln_cache_hit_skips_weights_zero_pixel_diff() {
         void* run = create_h3_run_with_configs(cancel_req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
         char err[256] = {};
         H3RunStep step{};
-        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0 &&
-              vf_h3_run_step(run, &step, err, sizeof(err)) == 0,
+        bool stepped = true;
+        for (int i = 0; i < 16 && step.stage != H3RunStage::WarmResidentDit &&
+                        step.stage != H3RunStage::DenoiseStep; ++i) {
+            if (vf_h3_run_step(run, &step, err, sizeof(err)) != 0) {
+                stepped = false;
+                break;
+            }
+        }
+        check(stepped && (step.stage == H3RunStage::WarmResidentDit ||
+                          step.stage == H3RunStage::DenoiseStep),
               "h3_run_adaln_cancel_steps_through_prepare_dit");
         vf_h3_run_free(run);
         check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
@@ -953,7 +993,7 @@ void test_stepped_run_comfy_pruned_end_to_end() {
     char err[256] = {};
     H3RunStep step{};
     bool all_ok = true;
-    for (int i = 0; i < 10 && !step.done; ++i) {
+    for (int i = 0; i < 64 && !step.done; ++i) {
         if (vf_h3_run_step(run, &step, err, sizeof(err)) != 0) {
             std::printf("comfy_pruned step failed: %s\n", err);
             all_ok = false;
@@ -1030,7 +1070,7 @@ void test_stepped_run_streaming_0_ulp() {
         void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
         char err[256] = {};
         H3RunStep step{};
-        for (int i = 0; i < 12 && !step.done; ++i) {
+        for (int i = 0; i < 64 && !step.done; ++i) {
             if (vf_h3_run_step(run, &step, err, sizeof(err)) != 0) {
                 std::printf("streaming h3_run step failed: %s\n", err);
                 vf_h3_run_free(run);
@@ -1064,7 +1104,7 @@ void test_stepped_run_streaming_0_ulp() {
         const uint64_t count_stream = vf::image_text::image_text_stream_run_count();
         const bool eq = !rgb_default.empty() && rgb_default.size() == rgb_stream.size() &&
                         std::memcmp(rgb_default.data(), rgb_stream.data(), rgb_default.size()) == 0;
-        check(eq && count_default == 0 && count_stream == 1 &&
+        check(eq && count_default == 1 && count_stream == 2 &&
               mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
               comfy ? "h3_run_comfy_streaming_0_ulp_rgb8" : "h3_run_diffusers_streaming_0_ulp_rgb8");
     }
@@ -1101,13 +1141,17 @@ void test_stepped_run_streaming_0_ulp() {
         void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
         char err[256] = {};
         H3RunStep step{};
-        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0 && step.stage == H3RunStage::PrepareDit,
-              "h3_run_stream_mutate_encode_ok");
-        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0 && step.stage == H3RunStage::DenoiseStep,
-              "h3_run_stream_mutate_prepare_ok");
-        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0 && step.stage == H3RunStage::DenoiseStep &&
-                  step.step_index == 1,
-              "h3_run_stream_mutate_step0_ok");
+        bool reached_step1 = false;
+        for (int i = 0; i < 64; ++i) {
+            if (vf_h3_run_step(run, &step, err, sizeof(err)) != 0) {
+                break;
+            }
+            if (step.stage == H3RunStage::DenoiseStep && step.step_index == 1) {
+                reached_step1 = true;
+                break;
+            }
+        }
+        check(reached_step1, "h3_run_stream_mutate_step0_ok");
 
         // Locate transformer_blocks.1.attn.to_q.weight data offset and flip one byte in place.
         struct stat st_before{};
@@ -1156,6 +1200,261 @@ void test_stepped_run_streaming_0_ulp() {
     }
 }
 
+Array make_u8_json_tensor(const char* text) {
+    const size_t n = std::strlen(text);
+    return Array(reinterpret_cast<const uint8_t*>(text), {static_cast<int>(n)}, mx::uint8);
+}
+
+void encode_nvfp4_weight(std::unordered_map<std::string, Array>& dst,
+                         const std::string& prefix,
+                         const Array& bf16_w) {
+    const int n = bf16_w.shape(0);
+    const int k = bf16_w.shape(1);
+    const int k_blocks = k / 16;
+    const int n_pad = ((n + 127) / 128) * 128;
+    const int k_pad = ((k_blocks + 3) / 4) * 4;
+    const int n_cb = k_pad / 4;
+    const Array w_f32 = mx::contiguous(mx::astype(bf16_w, mx::float32));
+    mx::eval(w_f32);
+    const float* wf = w_f32.data<float>();
+    const float s2 = 0.0025f;
+
+    std::vector<uint8_t> packed(static_cast<size_t>(n) * static_cast<size_t>(k / 2), 0u);
+    std::vector<uint8_t> logical_s(static_cast<size_t>(n) * static_cast<size_t>(k_blocks), 0u);
+    for (int r = 0; r < n; ++r) {
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            float amax = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                amax = std::fmax(amax, std::fabs(wf[static_cast<size_t>(r) * k + kb * 16 + j]));
+            }
+            uint8_t sb = 0u;
+            float s_f32 = 0.0f;
+            if (amax > 0.0f) {
+                const float target = std::fmin(amax / (6.0f * s2), 448.0f);
+                sb = vf::metal41::encode_fp8_e4m3fn(target);
+                if (sb == 0u) sb = 1u;
+                if (sb > 0x7Eu) sb = 0x7Eu;
+                s_f32 = vf::metal41::decode_fp8_e4m3fn(sb);
+            }
+            logical_s[static_cast<size_t>(r) * k_blocks + kb] = sb;
+            const float inv = (s_f32 > 0.0f) ? (1.0f / (s_f32 * s2)) : 0.0f;
+            for (int j = 0; j < 16; j += 2) {
+                const size_t i0 = static_cast<size_t>(r) * k + kb * 16 + j;
+                const uint8_t n0 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0] * inv) : 0u;
+                const uint8_t n1 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0 + 1] * inv) : 0u;
+                packed[static_cast<size_t>(r) * (k / 2) + kb * 8 + j / 2] =
+                    static_cast<uint8_t>(((n0 & 0x0Fu) << 4) | (n1 & 0x0Fu));
+            }
+        }
+    }
+    std::vector<uint8_t> blocked(static_cast<size_t>(n_pad) * static_cast<size_t>(k_pad), 0u);
+    for (int r = 0; r < n; ++r) {
+        const int rb = r / 128;
+        const int g4 = (r % 128) / 32;
+        const int lane32 = r % 32;
+        for (int c = 0; c < k_blocks; ++c) {
+            const int cb = c / 4;
+            const int k4 = c % 4;
+            const size_t idx = (((static_cast<size_t>(rb) * n_cb + cb) * 32u + lane32) * 4u + g4) * 4u + k4;
+            blocked[idx] = logical_s[static_cast<size_t>(r) * k_blocks + c];
+        }
+    }
+    dst.emplace(prefix + ".weight", Array(packed.data(), {n, k / 2}, mx::uint8));
+    dst.emplace(prefix + ".weight_scale", Array(blocked.data(), {n_pad, k_pad}, mx::uint8));
+    dst.emplace(prefix + ".weight_scale_2", Array(s2, mx::float32));
+    dst.emplace(prefix + ".comfy_quant",
+                make_u8_json_tensor(R"({"format":"nvfp4","full_precision_matrix_mult":true})"));
+}
+
+std::unordered_map<std::string, Array> build_comfy_nvfp4_dit_tensors(const H3DitConfig& cfg) {
+    std::unordered_map<std::string, Array> m;
+    uint32_t seed = 7700;
+    const int d = cfg.hidden_size;
+    const int inner = cfg.num_heads * cfg.head_dim;
+    const int patch_dim = cfg.latent_channels * cfg.patch_size * cfg.patch_size;
+
+    m.emplace("video_patch_proj.weight", synth_f32({d, patch_dim}, seed++));
+    m.emplace("video_patch_proj.bias", synth_f32({d}, seed++, 0.01f));
+    m.emplace("condition_proj.weight", synth_bf16({d, cfg.text_dim}, seed++));
+    m.emplace("condition_proj.bias", synth_bf16({d}, seed++, 0.01f));
+    m.emplace("adaln_t_table", synth_f32({16, 8}, seed++, 0.25f));
+
+    for (int i = 0; i < cfg.num_refiner_layers; ++i) {
+        const std::string p = "token_refiner.blocks." + std::to_string(i);
+        m.emplace(p + ".norm1.weight", synth_norm_bf16(d, seed++));
+        m.emplace(p + ".attn.qkv_proj.weight", synth_bf16({3 * inner, d}, seed++));
+        m.emplace(p + ".attn.q_norm.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        m.emplace(p + ".attn.k_norm.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        m.emplace(p + ".attn.out_proj.weight", synth_bf16({d, inner}, seed++));
+        m.emplace(p + ".norm2.weight", synth_norm_bf16(d, seed++));
+        m.emplace(p + ".mlp.fc1.weight", synth_bf16({2 * cfg.ffn_size, d}, seed++));
+        m.emplace(p + ".mlp.fc2.weight", synth_bf16({d, cfg.ffn_size}, seed++));
+    }
+    m.emplace("token_refiner.final_norm.weight", synth_norm_bf16(d, seed++));
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        m.emplace(blk + ".norm1.weight", synth_norm_bf16(d, seed++));
+        encode_nvfp4_weight(m, blk + ".attn.qkv_proj", synth_bf16({3 * inner, d}, seed++));
+        m.emplace(blk + ".attn.q_norm.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        m.emplace(blk + ".attn.k_norm.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        encode_nvfp4_weight(m, blk + ".attn.out_proj", synth_bf16({d, inner}, seed++));
+        m.emplace(blk + ".norm2.weight", synth_norm_bf16(d, seed++));
+        encode_nvfp4_weight(m, blk + ".mlp.fc1", synth_bf16({2 * cfg.ffn_size, d}, seed++));
+        encode_nvfp4_weight(m, blk + ".mlp.fc2", synth_bf16({d, cfg.ffn_size}, seed++));
+        m.emplace(blk + ".adaln_proj.linear.weight",
+                  mx::astype(synth_f32({3 * 6 * d, 8}, seed++), mx::float16));
+        m.emplace(blk + ".adaln_proj.linear.bias", synth_bf16({3 * 6 * d}, seed++, 0.01f));
+    }
+
+    m.emplace("final_layer.norm.weight", synth_norm_bf16(d, seed++));
+    m.emplace("final_layer.adaln_proj.linear.weight",
+              mx::astype(synth_f32({2 * d, 8}, seed++), mx::float16));
+    m.emplace("final_layer.adaln_proj.linear.bias", synth_bf16({2 * d}, seed++, 0.01f));
+    m.emplace("final_layer.video_out.weight", synth_f32({cfg.num_pdd_heads * patch_dim, d}, seed++));
+    m.emplace("final_layer.video_out.bias", synth_f32({cfg.num_pdd_heads * patch_dim}, seed++, 0.02f));
+    return m;
+}
+
+void test_warm_resident_dit_boundary_and_nvfp4_parity() {
+    struct ScopedEnv {
+        const char* name;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* cur = std::getenv(k)) {
+                prev = cur;
+            }
+            if (v) {
+                setenv(k, v, 1);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                setenv(name, prev->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    };
+
+    auto fx = make_fixture("nvfp4_warm");
+    fx.enc_cfg.num_layers = 4;
+    fx.dit_cfg.num_layers = 4;
+    fx.dit_cfg.hidden_size = 256;
+    fx.dit_cfg.num_heads = 2;
+    fx.dit_cfg.head_dim = 128;
+    fx.dit_cfg.ffn_size = 512;
+    mx::save_safetensors(fx.enc_file.string(), build_qwen_tensors(fx.enc_cfg, 32));
+    mx::save_safetensors(fx.dit_file.string(), build_comfy_nvfp4_dit_tensors(fx.dit_cfg));
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    const std::vector<uint32_t> tokens = {1, 5, 9, 13};
+    const std::vector<int32_t> tags(tokens.size(), 1);
+    const std::vector<uint8_t> sync_rgb = run_sync_reference(fx, tokens, 64, 64, 123);
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    const auto cache_dir = fx.dir / "nvfp4_adaln_cache";
+    std::array<uint8_t, 32> digest{};
+    digest.fill(0x5au);
+    const auto files = vf::StagedCheckpointFiles(fx.dit_file).safetensors_files();
+    const std::string shard_name = files[0].name.string();
+    const H3ShardIdentity shard_id{
+        .name = shard_name.c_str(),
+        .device = static_cast<uint64_t>(files[0].device),
+        .inode = static_cast<uint64_t>(files[0].inode),
+        .size = static_cast<uint64_t>(files[0].size),
+        .mtime_sec = static_cast<int64_t>(files[0].modified.tv_sec),
+        .mtime_nsec = static_cast<int64_t>(files[0].modified.tv_nsec),
+        .ctime_sec = static_cast<int64_t>(files[0].changed.tv_sec),
+        .ctime_nsec = static_cast<int64_t>(files[0].changed.tv_nsec),
+    };
+
+    auto run_stepped = [&](const char* resident_env, bool check_boundary, bool check_cache_bound) {
+        ScopedEnv env("VESPERFORGE_H3_RESIDENT_LAYERS", resident_env);
+        const H3RunRequest req{
+            .text_encoder = fx.enc_file.c_str(),
+            .transformer = fx.dit_file.c_str(),
+            .vae = fx.vae_file.c_str(),
+            .noise_file = nullptr,
+            .dump_stages_dir = nullptr,
+            .token_ids = tokens.data(),
+            .token_count = tokens.size(),
+            .token_tags = tags.data(),
+            .sigmas = kPddSigmas.data(),
+            .sigma_count = kPddSigmas.size(),
+            .latents_mean = fx.vae_cfg.latents_mean.data(),
+            .latents_std = fx.vae_cfg.latents_std.data(),
+            .width = 64,
+            .height = 64,
+            .seed = 123,
+            .adaln_cache_dir = cache_dir.c_str(),
+            .adaln_weight_digest = digest.data(),
+            .adaln_shards = &shard_id,
+            .adaln_shard_count = 1,
+        };
+        void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+        char err[256] = {};
+        H3RunStep step{};
+        int warm_ticks = 0;
+        size_t max_cache_during_warm = 0;
+        bool boundary_checked = false;
+        for (int i = 0; i < 64 && !step.done; ++i) {
+            const bool was_warm = (step.stage == H3RunStage::WarmResidentDit);
+            if (vf_h3_run_step(run, &step, err, sizeof(err)) != 0) {
+                std::printf("nvfp4 stepped failed: %s\n", err);
+                vf_h3_run_free(run);
+                return std::vector<uint8_t>{};
+            }
+            if (was_warm) {
+                ++warm_ticks;
+                max_cache_during_warm = std::max(max_cache_during_warm, mx::get_cache_memory());
+                if (step.stage == H3RunStage::DenoiseStep && check_boundary) {
+                    const auto ws = inspect_h3_run_warm_state_for_test(run);
+                    check(ws.resident_layers == 2 && ws.num_layers == 4 &&
+                              ws.resident_available_layers == 2 && ws.streamed_available_layers == 0,
+                          "warm_resident_dit_boundary_0_to_R_available_and_R_to_N_unavailable");
+                    boundary_checked = true;
+                }
+            }
+        }
+        if (check_boundary) {
+            check(boundary_checked && warm_ticks == 2, "warm_resident_dit_ran_exact_R_ticks");
+        }
+        if (check_cache_bound) {
+            std::printf("nvfp4_warm_max_cache_bytes=%zu warm_ticks=%d\n",
+                        max_cache_during_warm, warm_ticks);
+            check(warm_ticks == 4 && max_cache_during_warm == 0,
+                  "nvfp4_per_layer_finalize_does_not_accumulate_cache_memory");
+        }
+        uint8_t* raw = nullptr;
+        size_t len = 0;
+        std::vector<uint8_t> out;
+        if (vf_h3_run_take_rgb8(run, &raw, &len, nullptr, nullptr, nullptr, err, sizeof(err)) == 0 && raw) {
+            out.assign(raw, raw + len);
+            vf_h3_free_u8_buf(raw);
+        }
+        vf_h3_run_free(run);
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+        return out;
+    };
+
+    clear_h3_adaln_memory_cache();
+    reset_h3_adaln_cache_stats();
+    // Cold adaln cache, all 4 layers resident: checks 0-ULP parity and bounded NVFP4 finalize cache.
+    const auto rgb_nvfp4_cold_res = run_stepped("4", false, true);
+    check(rgb_nvfp4_cold_res == sync_rgb, "nvfp4_cold_resident_matches_sync_0_ulp");
+
+    // Warm adaln cache hit, 2 resident + 2 streamed: checks 0-ULP parity and WarmResidentDit boundary.
+    const auto rgb_nvfp4_warm_stream = run_stepped("2", true, false);
+    check(rgb_nvfp4_warm_stream == sync_rgb, "nvfp4_warm_streamed_matches_sync_0_ulp");
+    clear_h3_adaln_memory_cache();
+}
+
 } // namespace
 
 int main() {
@@ -1165,5 +1464,6 @@ int main() {
     test_stepped_run_adaln_cache_hit_skips_weights_zero_pixel_diff();
     test_stepped_run_comfy_pruned_end_to_end();
     test_stepped_run_streaming_0_ulp();
+    test_warm_resident_dit_boundary_and_nvfp4_parity();
     return failures == 0 ? 0 : 1;
 }

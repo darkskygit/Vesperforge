@@ -164,12 +164,36 @@ H3DitLayerStream split_h3_streamed_layers(Weights& w, const H3DitConfig& cfg,
 Weights materialize_h3_streamed_block(const Weights& w, const H3DitLayerStream& stream,
                                       int layer);
 
+bool is_comfy_h3_dit_weights(const Weights& w) noexcept;
+std::string h3_block_prefix(int index, bool comfy);
+
 // Computes sinusoidal timestep embeddings [U, time_freq_dim] in FP32 with
 // cos first and sin second, without multiplying t by 1000.
 Array h3_timestep_sinusoidal(const std::vector<float>& timesteps, int freq_dim = 256);
 
 // Runs the FP32 time_embedder MLP (time_freq_dim -> time_hidden_dim -> time_embed_dim).
 Array h3_time_embed(const Weights& w, const std::vector<float>& timesteps, const H3DitConfig& cfg = {});
+
+// Incremental state for computing H3 AdaLN modulation tables in bounded slices.
+struct H3AdalnBuilder {
+    H3AdalnTable table;
+    Array adaln_in;
+    H3DitConfig cfg;
+    bool has_rank8 = false;
+    bool comfy = false;
+    bool unload_projections = true;
+    int next_layer = 0;
+    bool finished = false;
+
+    H3AdalnBuilder() : adaln_in(0.0f) {}
+};
+
+H3AdalnBuilder begin_h3_adaln(Weights& w, const std::vector<float>& unique_timesteps,
+                              const H3DitConfig& cfg = {}, bool unload_projections = true);
+
+// Advances AdaLN precomputation by at most max_layers blocks and computes
+// norm_out on the final step. Returns true once the table is complete.
+bool precompute_h3_adaln_step(H3AdalnBuilder& builder, Weights& w, int max_layers);
 
 // Precomputes all 50-layer AdaLN tables and norm_out tables for the unique
 // timesteps, evaluates them, and optionally unloads adaln_proj.linear and

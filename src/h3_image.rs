@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
 
@@ -382,7 +383,11 @@ pub struct H3RunRequest<'a> {
     pub width: i32,
     pub height: i32,
     pub seed: u64,
+    pub adaln_precomputed: Option<&'a H3AdalnPrecomputed>,
 }
+
+/// Cache ceiling applied per tick during H3 loading, preparation, warming, and VAE decode.
+pub const H3_LOAD_CACHE_CEILING_BYTES: u64 = 512 << 20;
 
 /// Active lifecycle stage of a stepped `H3Run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,9 +395,10 @@ pub struct H3RunRequest<'a> {
 pub enum H3RunStage {
     EncodeText = 0,
     PrepareDit = 1,
-    DenoiseStep = 2,
-    DecodeVae = 3,
-    Done = 4,
+    WarmResidentDit = 2,
+    DenoiseStep = 3,
+    DecodeVae = 4,
+    Done = 5,
 }
 
 /// Progress snapshot returned before and after each `H3Run::advance` yield.
@@ -464,7 +470,7 @@ struct NativeH3RunRequest {
 const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct H3ShardSnapshot {
+pub struct H3ShardSnapshot {
     pub(crate) name: CString,
     pub(crate) device: u64,
     pub(crate) inode: u64,
@@ -473,6 +479,14 @@ pub(crate) struct H3ShardSnapshot {
     pub(crate) mtime_nsec: i64,
     pub(crate) ctime_sec: i64,
     pub(crate) ctime_nsec: i64,
+}
+
+/// Precomputed H3 DiT weight digest and shard identity snapshot for AdaLN caching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H3AdalnPrecomputed {
+    pub cache_dir: Option<PathBuf>,
+    pub weight_digest: [u8; 32],
+    pub shards: Vec<H3ShardSnapshot>,
 }
 
 impl H3ShardSnapshot {
@@ -530,11 +544,18 @@ fn collect_safetensors_shards(path: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// Computes a content digest over the H3 DiT `.safetensors` shard headers and
 /// tensor payloads, returning both the 32-byte digest and the exact POSIX
-/// identity snapshot of each hashed shard.
-pub(crate) fn h3_transformer_weight_digest_with_shards(
+/// identity snapshot of each hashed shard. Checks `cancel` between shards and chunks.
+pub fn h3_transformer_weight_digest_with_shards_cancellable(
     transformer: &Path,
     cache_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<([u8; 32], Vec<H3ShardSnapshot>)> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "H3 weight digest cancelled",
+        ));
+    }
     let shards = collect_safetensors_shards(transformer)?;
     let mut opened = Vec::with_capacity(shards.len());
     let mut snapshots = Vec::with_capacity(shards.len());
@@ -543,6 +564,12 @@ pub(crate) fn h3_transformer_weight_digest_with_shards(
     let mut data_starts = Vec::with_capacity(shards.len());
 
     for shard_path in &shards {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "H3 weight digest cancelled",
+            ));
+        }
         let file = File::open(shard_path)?;
         let meta = file.metadata()?;
         let size = meta.len();
@@ -592,6 +619,12 @@ pub(crate) fn h3_transformer_weight_digest_with_shards(
         json.resize(header_len_usize, 0);
         let mut offset = 8u64;
         for chunk in json.chunks_mut(CHUNK_BYTES) {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "H3 weight digest cancelled",
+                ));
+            }
             file.read_exact_at(chunk, offset)?;
             offset += chunk.len() as u64;
         }
@@ -616,7 +649,15 @@ pub(crate) fn h3_transformer_weight_digest_with_shards(
         .zip(data_starts.iter().zip(sizes.iter()))
         .map(|(file, (&start, &end))| (file, start, end))
         .collect();
-    let payload_digests = crate::weight_digest::digest_files_cancellable(&spans, cache_dir, None)?;
+    let payload_digests =
+        crate::weight_digest::digest_files_cancellable(&spans, cache_dir, cancel)?;
+
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "H3 weight digest cancelled",
+        ));
+    }
 
     // Confirm no shard changed while hashing.
     for (file, snap) in opened.iter().zip(snapshots.iter()) {
@@ -647,6 +688,42 @@ pub(crate) fn h3_transformer_weight_digest_with_shards(
     Ok((hasher.finalize(), snapshots))
 }
 
+/// Computes a precomputed AdaLN cache key payload off the device thread.
+pub fn prepare_h3_adaln_precomputed(
+    transformer: &Path,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<Option<H3AdalnPrecomputed>> {
+    if !h3_adaln_cache_enabled() {
+        return Ok(None);
+    }
+    let root_cache = crate::paths::default_cache_dir()
+        .ok()
+        .filter(|dir| crate::paths::prepare_cache_dir(dir).is_ok());
+    let (weight_digest, shards) = h3_transformer_weight_digest_with_shards_cancellable(
+        transformer,
+        root_cache.as_deref(),
+        cancel,
+    )?;
+    let cache_dir = root_cache.and_then(|dir| {
+        let sub = dir.join("h3-adaln");
+        crate::paths::prepare_cache_dir(&sub).ok()?;
+        Some(sub)
+    });
+    Ok(Some(H3AdalnPrecomputed {
+        cache_dir,
+        weight_digest,
+        shards,
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn h3_transformer_weight_digest_with_shards(
+    transformer: &Path,
+    cache_dir: Option<&Path>,
+) -> io::Result<([u8; 32], Vec<H3ShardSnapshot>)> {
+    h3_transformer_weight_digest_with_shards_cancellable(transformer, cache_dir, None)
+}
+
 #[cfg(test)]
 pub(crate) fn h3_transformer_weight_digest(
     transformer: &Path,
@@ -658,6 +735,14 @@ pub(crate) fn h3_transformer_weight_digest(
 unsafe extern "C" {
     fn vf_h3_run_new(
         req: *const NativeH3RunRequest,
+        out_run: *mut *mut c_void,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> i32;
+    fn vf_h3_run_new_synthetic_for_test(
+        req: *const NativeH3RunRequest,
+        enc_layers: i32,
+        dit_layers: i32,
         out_run: *mut *mut c_void,
         error: *mut c_char,
         error_cap: usize,
@@ -713,6 +798,19 @@ impl Drop for H3Run {
 
 impl H3Run {
     pub fn new(request: &H3RunRequest<'_>) -> Result<Self> {
+        Self::new_inner(request, None)
+    }
+
+    #[doc(hidden)]
+    pub fn new_synthetic_for_test(
+        request: &H3RunRequest<'_>,
+        enc_layers: i32,
+        dit_layers: i32,
+    ) -> Result<Self> {
+        Self::new_inner(request, Some((enc_layers, dit_layers)))
+    }
+
+    fn new_inner(request: &H3RunRequest<'_>, synth: Option<(i32, i32)>) -> Result<Self> {
         let steps = h3_pdd_schedule(request.sigmas)?;
         if steps.len() != H3_PDD_SIGMAS.len() - 1 {
             return Err("MiniMax-H3-Image requires the 6-step PDD schedule (7 sigma values)".into());
@@ -744,25 +842,16 @@ impl H3Run {
         let noise_file = request.noise_file.map(c_path).transpose()?;
         let dump_dir = request.dump_stages_dir.map(c_path).transpose()?;
 
-        let (adaln_cache_dir, adaln_weight_digest, adaln_shard_snapshots) = if h3_adaln_cache_enabled() {
-            let root_cache = crate::paths::default_cache_dir()
-                .ok()
-                .filter(|dir| crate::paths::prepare_cache_dir(dir).is_ok());
-            let digest_and_shards =
-                h3_transformer_weight_digest_with_shards(request.transformer, root_cache.as_deref())
-                    .ok();
-            let (digest, shards) = match digest_and_shards {
-                Some((d, s)) => (Some(d), s),
-                None => (None, Vec::new()),
-            };
-            let adaln_dir = root_cache.and_then(|dir| {
-                let sub = dir.join("h3-adaln");
-                crate::paths::prepare_cache_dir(&sub).ok()?;
-                c_path(&sub).ok()
-            });
-            (adaln_dir, digest, shards)
-        } else {
-            (None, None, Vec::new())
+        let (adaln_cache_dir, adaln_weight_digest, adaln_shard_snapshots): (
+            Option<CString>,
+            Option<[u8; 32]>,
+            &[H3ShardSnapshot],
+        ) = match request.adaln_precomputed {
+            Some(pre) if h3_adaln_cache_enabled() => {
+                let dir = pre.cache_dir.as_deref().and_then(|p| c_path(p).ok());
+                (dir, Some(pre.weight_digest), pre.shards.as_slice())
+            }
+            _ => (None, None, &[]),
         };
 
         let native_shards: Vec<NativeH3ShardIdentity> = adaln_shard_snapshots
@@ -807,15 +896,25 @@ impl H3Run {
 
         let mut raw_run = ptr::null_mut();
         let mut error_buf = vec![0u8; 1024];
-        // SAFETY: `native_req` borrows local CStrings and slices only during `vf_h3_run_new`,
+        // SAFETY: `native_req` borrows local CStrings and slices only during run creation,
         // which copies all inputs into the native `H3Run`.
         let rc = unsafe {
-            vf_h3_run_new(
-                &native_req,
-                &mut raw_run,
-                error_buf.as_mut_ptr().cast(),
-                error_buf.len(),
-            )
+            match synth {
+                Some((enc_layers, dit_layers)) => vf_h3_run_new_synthetic_for_test(
+                    &native_req,
+                    enc_layers,
+                    dit_layers,
+                    &mut raw_run,
+                    error_buf.as_mut_ptr().cast(),
+                    error_buf.len(),
+                ),
+                None => vf_h3_run_new(
+                    &native_req,
+                    &mut raw_run,
+                    error_buf.as_mut_ptr().cast(),
+                    error_buf.len(),
+                ),
+            }
         };
         if rc != 0 {
             return Err(c_error_string(&error_buf).into());
@@ -835,6 +934,25 @@ impl H3Run {
     }
 
     pub fn advance(&mut self) -> Result<H3RunStep> {
+        self.advance_with_arbiter(crate::governor::WiredLimitArbiter::global())
+    }
+
+    /// Advances one tick while scoping the 512 MiB cache ceiling lease strictly to this tick.
+    pub fn advance_with_arbiter<B: crate::governor::LimitBackend>(
+        &mut self,
+        arbiter: &crate::governor::WiredLimitArbiter<B>,
+    ) -> Result<H3RunStep> {
+        let cache_ceiling = match self.last_step.stage {
+            H3RunStage::EncodeText
+            | H3RunStage::PrepareDit
+            | H3RunStage::WarmResidentDit
+            | H3RunStage::DecodeVae => Some(H3_LOAD_CACHE_CEILING_BYTES),
+            H3RunStage::DenoiseStep | H3RunStage::Done => None,
+        };
+        let mut cache_lease = cache_ceiling
+            .map(|limit| arbiter.cache_ceiling_lease(limit))
+            .transpose()?;
+
         let mut step = self.last_step;
         let mut error_buf = vec![0u8; 1024];
         // SAFETY: `self.ptr` is a live `H3Run` handle and `step` is valid writable memory.
@@ -846,6 +964,9 @@ impl H3Run {
                 error_buf.len(),
             )
         };
+        if let Some(mut lease) = cache_lease.take() {
+            let _ = lease.finish();
+        }
         if rc != 0 {
             return Err(c_error_string(&error_buf).into());
         }
@@ -920,6 +1041,9 @@ impl H3Run {
 
 /// Runs the Staged sequential MiniMax-H3-Image pipeline natively on Apple MLX.
 pub fn generate_h3_image(request: &H3ImageRequest<'_>) -> Result<H3ImageReceipt> {
+    let adaln_precomputed = prepare_h3_adaln_precomputed(request.transformer, None)
+        .ok()
+        .flatten();
     let run_req = H3RunRequest {
         text_encoder: request.text_encoder,
         transformer: request.transformer,
@@ -932,6 +1056,7 @@ pub fn generate_h3_image(request: &H3ImageRequest<'_>) -> Result<H3ImageReceipt>
         width: request.width,
         height: request.height,
         seed: request.seed,
+        adaln_precomputed: adaln_precomputed.as_ref(),
     };
     let mut run = H3Run::new(&run_req)?;
     loop {
@@ -1083,9 +1208,10 @@ mod tests {
         assert_eq!(std::mem::align_of::<H3RunStep>(), 4);
         assert_eq!(H3RunStage::EncodeText as i32, 0);
         assert_eq!(H3RunStage::PrepareDit as i32, 1);
-        assert_eq!(H3RunStage::DenoiseStep as i32, 2);
-        assert_eq!(H3RunStage::DecodeVae as i32, 3);
-        assert_eq!(H3RunStage::Done as i32, 4);
+        assert_eq!(H3RunStage::WarmResidentDit as i32, 2);
+        assert_eq!(H3RunStage::DenoiseStep as i32, 3);
+        assert_eq!(H3RunStage::DecodeVae as i32, 4);
+        assert_eq!(H3RunStage::Done as i32, 5);
 
         let p = Path::new("/nonexistent");
         let base = H3RunRequest {
@@ -1100,6 +1226,7 @@ mod tests {
             width: 1024,
             height: 1024,
             seed: 42,
+            adaln_precomputed: None,
         };
         assert!(H3Run::new(&base).is_err());
 
@@ -1182,6 +1309,26 @@ mod tests {
         fs::write(&bad_header, bogus).unwrap();
         let err = h3_transformer_weight_digest(&bad_header, Some(&cache_dir)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Pre-set cancel flag interrupts hashing deterministically.
+        let cancelled = AtomicBool::new(true);
+        let cancel_err = h3_transformer_weight_digest_with_shards_cancellable(
+            &shards_dir,
+            Some(&cache_dir),
+            Some(&cancelled),
+        )
+        .unwrap_err();
+        assert_eq!(cancel_err.kind(), io::ErrorKind::Interrupted);
+
+        // Shard identity snapshot detects mutation on disk.
+        let (_, snaps_before) =
+            h3_transformer_weight_digest_with_shards(&shards_dir, Some(&cache_dir)).unwrap();
+        let mut modified2 = [0x22u8; 64];
+        modified2[0] ^= 0x80;
+        write_shard(&shard1, &modified2);
+        let (_, snaps_after) =
+            h3_transformer_weight_digest_with_shards(&shards_dir, Some(&cache_dir)).unwrap();
+        assert_ne!(snaps_before, snaps_after);
 
         let _ = fs::remove_dir_all(&root);
     }

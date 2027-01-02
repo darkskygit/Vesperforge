@@ -29,6 +29,55 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr int kH3EncodeTextLayersPerTick = 2;
+constexpr int kH3AdalnLayersPerTick = 4;
+
+enum class H3PrepareState : int32_t {
+    InitAndOpenDit = 0,
+    PrecomputeAdaln = 1,
+    TokenRefinerAndSplit = 2,
+};
+
+vf::image_text::Qwen3TextConfig to_text_config(const Qwen3VlConfig& cfg) {
+    return vf::image_text::Qwen3TextConfig{
+        .num_layers = cfg.num_layers,
+        .hidden_size = cfg.hidden_size,
+        .num_heads = cfg.num_heads,
+        .num_kv_heads = cfg.num_kv_heads,
+        .head_dim = cfg.head_dim,
+        .ffn_size = cfg.ffn_size,
+        .rms_eps = cfg.rms_eps,
+        .rope_theta = cfg.rope_theta,
+        .mrope_section = cfg.mrope_section,
+        .apply_final_norm = false,
+    };
+}
+
+bool is_h3_block_tensor(std::string_view key, bool comfy) {
+    return key.starts_with(comfy ? "blocks." : "transformer_blocks.");
+}
+
+int finalize_non_block_nvfp4(Weights& w, bool comfy) {
+    std::vector<std::string> stems;
+    for (const auto& [key, tensor] : w.tensors) {
+        if (is_h3_block_tensor(key, comfy)) {
+            continue;
+        }
+        if (key.size() > 7 && key.compare(key.size() - 7, 7, ".weight") == 0 &&
+            tensor.dtype() == mx::uint8) {
+            const std::string stem = key.substr(0, key.size() - 7);
+            if (vf::image_proj::classify_layer(w, stem) == vf::image_proj::StorageKind::Nvfp4) {
+                stems.push_back(stem);
+            }
+        }
+    }
+    int finalized = 0;
+    for (const auto& stem : stems) {
+        finalized += vf::image_proj::finalize_nvfp4_weights_for_prefix(w, stem + ".");
+    }
+    return finalized;
+}
+
 void write_error(char* error, size_t capacity, const char* msg) {
     if (error && capacity > 0) {
         std::snprintf(error, capacity, "%s", msg ? msg : "Unknown MiniMax-H3-Image error");
@@ -221,6 +270,9 @@ public:
             case H3RunStage::PrepareDit:
                 step_prepare_dit();
                 break;
+            case H3RunStage::WarmResidentDit:
+                step_warm_resident_dit();
+                break;
             case H3RunStage::DenoiseStep:
                 step_denoise();
                 break;
@@ -299,9 +351,56 @@ public:
         };
     }
 
+    H3ResidentWarmState inspect_warm_state() const {
+        H3ResidentWarmState state{};
+        state.resident_layers = resident_dit_layers_;
+        state.num_layers = dit_cfg_.num_layers;
+        if (!dit_weights_.has_value()) {
+            return state;
+        }
+        for (int i = 0; i < resident_dit_layers_; ++i) {
+            const std::string prefix = h3_block_prefix(i, dit_comfy_) + ".";
+            bool has_tensor = false;
+            bool all_available = true;
+            for (const auto& [key, tensor] : dit_weights_->tensors) {
+                if (key.starts_with(prefix)) {
+                    has_tensor = true;
+                    if (!tensor.is_available()) {
+                        all_available = false;
+                        break;
+                    }
+                }
+            }
+            if (has_tensor && all_available) {
+                ++state.resident_available_layers;
+            }
+        }
+        if (dit_stream_.has_value()) {
+            for (int i = resident_dit_layers_; i < dit_cfg_.num_layers; ++i) {
+                const auto& sources = dit_stream_->sources[static_cast<size_t>(i)];
+                bool any_available = false;
+                for (const auto& [key, tensor] : sources) {
+                    (void)key;
+                    if (tensor.is_available()) {
+                        any_available = true;
+                        break;
+                    }
+                }
+                if (any_available) {
+                    ++state.streamed_available_layers;
+                }
+            }
+        }
+        return state;
+    }
+
 private:
     void release_gpu_state() noexcept {
         try {
+            te_encoder_.reset();
+            adaln_builder_.reset();
+            cache_key_.reset();
+            unique_ts_.clear();
             hidden_50_.reset();
             latents_.reset();
             dit_stream_.reset();
@@ -319,18 +418,37 @@ private:
     void step_encode_text() {
         vf::set_default_device(mx::Device::gpu);
         const auto t0 = Clock::now();
-        {
-            hidden_50_.emplace(encode_qwen3vl_text_from_path(
-                text_encoder_path_.check(), std::span<const uint32_t>(token_ids_), enc_cfg_));
-            mx::eval(*hidden_50_);
-            text_encoder_path_.check();
+        if (!te_encoder_) {
+            const auto& path = text_encoder_path_.check();
+            const auto qcfg = to_text_config(enc_cfg_);
+            const std::array<vf::image_text::Qwen3EncodeRequest, 1> reqs{{
+                vf::image_text::Qwen3EncodeRequest{
+                    .token_ids = std::span<const uint32_t>(token_ids_),
+                    .positions = std::nullopt,
+                },
+            }};
+            const std::array<int, 1> last_tap{qcfg.num_layers};
+            te_encoder_ = std::make_unique<vf::image_text::Qwen3BatchEncoder>(
+                path, reqs, last_tap, qcfg);
         }
+        const bool te_done = te_encoder_->step(kH3EncodeTextLayersPerTick);
+        if (!te_done) {
+            text_encoder_path_.check();
+            encode_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
+            return;
+        }
+        auto results = te_encoder_->take_results();
+        hidden_50_.emplace(std::move(results[0][0]));
+        mx::eval(*hidden_50_);
+        text_encoder_path_.check();
+        te_encoder_.reset();
         vf::sync_current_thread_streams();
         mx::clear_cache();
         encode_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
         if (dump_) {
             stage_dump_.emplace("hidden_states_50", mx::astype(*hidden_50_, mx::float32));
         }
+        prepare_state_ = H3PrepareState::InitAndOpenDit;
         stage_ = H3RunStage::PrepareDit;
     }
 
@@ -340,82 +458,171 @@ private:
         const int lat_h = static_cast<int>(height_ / 16);
         const int lat_w = static_cast<int>(width_ / 16);
 
-        latents_.emplace(load_initial_noise(
-            noise_file_path_, seed_, dit_cfg_.latent_channels, lat_h, lat_w));
-        mx::eval(*latents_);
-        if (dump_) {
-            stage_dump_.emplace("initial_noise", *latents_);
-        }
+        switch (prepare_state_) {
+        case H3PrepareState::InitAndOpenDit: {
+            latents_.emplace(load_initial_noise(
+                noise_file_path_, seed_, dit_cfg_.latent_channels, lat_h, lat_w));
+            mx::eval(*latents_);
+            if (dump_) {
+                stage_dump_.emplace("initial_noise", *latents_);
+            }
 
-        // FP32 round-trip timesteps: t_k = f32(1 - f32(sigma_k)), sigma_eff_k = 1 - t_k.
-        t_steps_.resize(sigmas_.size());
-        sigma_eff_.resize(sigmas_.size());
-        for (size_t i = 0; i < sigmas_.size(); ++i) {
-            const float s = sigmas_[i];
-            const float t = 1.0f - s;
-            t_steps_[i] = t;
-            sigma_eff_[i] = 1.0f - t;
-        }
+            // FP32 round-trip timesteps: t_k = f32(1 - f32(sigma_k)), sigma_eff_k = 1 - t_k.
+            t_steps_.resize(sigmas_.size());
+            sigma_eff_.resize(sigmas_.size());
+            for (size_t i = 0; i < sigmas_.size(); ++i) {
+                const float s = sigmas_[i];
+                const float t = 1.0f - s;
+                t_steps_[i] = t;
+                sigma_eff_[i] = 1.0f - t;
+            }
 
-        std::vector<float> unique_ts;
-        for (size_t k = 0; k < total_steps_; ++k) {
-            push_unique_timestep(unique_ts, t_steps_[k]);
-        }
+            unique_ts_.clear();
+            for (size_t k = 0; k < total_steps_; ++k) {
+                push_unique_timestep(unique_ts_, t_steps_[k]);
+            }
 
-        std::optional<H3AdalnCacheKey> cache_key;
-        std::optional<H3AdalnTable> cached_adaln;
-        if (adaln_weight_digest_.has_value() && h3_adaln_cache_enabled()) {
-            cache_key.emplace(make_h3_adaln_cache_key(*adaln_weight_digest_, unique_ts, dit_cfg_));
-            cached_adaln = try_load_h3_adaln_cached(*cache_key, adaln_cache_dir_);
-        }
+            cache_key_.reset();
+            std::optional<H3AdalnTable> cached_adaln;
+            if (adaln_weight_digest_.has_value() && h3_adaln_cache_enabled()) {
+                cache_key_.emplace(make_h3_adaln_cache_key(*adaln_weight_digest_, unique_ts_, dit_cfg_));
+                cached_adaln = try_load_h3_adaln_cached(*cache_key_, adaln_cache_dir_);
+            }
 
-        bool should_store_adaln = false;
-        if (cached_adaln.has_value()) {
-            dit_weights_.emplace(load_h3_dit_weights(
-                transformer_path_.check(), false, dit_cfg_.num_layers, /*finalize_nvfp4=*/false));
-            adaln_.emplace(std::move(*cached_adaln));
-        } else {
-            dit_weights_.emplace(load_h3_dit_weights(
-                transformer_path_.check(), true, dit_cfg_.num_layers, /*finalize_nvfp4=*/false));
-            adaln_.emplace(precompute_h3_adaln(*dit_weights_, unique_ts, dit_cfg_, true));
-            should_store_adaln = cache_key.has_value();
+            if (cached_adaln.has_value()) {
+                dit_weights_.emplace(load_h3_dit_weights(
+                    transformer_path_.check(), false, dit_cfg_.num_layers, /*finalize_nvfp4=*/false));
+                adaln_.emplace(std::move(*cached_adaln));
+                should_store_adaln_ = false;
+                prepare_state_ = H3PrepareState::TokenRefinerAndSplit;
+            } else {
+                dit_weights_.emplace(load_h3_dit_weights(
+                    transformer_path_.check(), true, dit_cfg_.num_layers, /*finalize_nvfp4=*/false));
+                adaln_builder_.emplace(
+                    begin_h3_adaln(*dit_weights_, unique_ts_, dit_cfg_, /*unload_projections=*/true));
+                should_store_adaln_ = cache_key_.has_value();
+                prepare_state_ = H3PrepareState::PrecomputeAdaln;
+            }
+            transformer_path_.check();
+            denoise_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
+            return;
         }
-
-        refined_text_.emplace(run_h3_token_refiner(*dit_weights_, *hidden_50_, dit_cfg_));
-        hidden_50_.reset();
-        erase_h3_token_refiner_weights(*dit_weights_);
-        rope_.emplace(build_h3_mm_rope(static_cast<int>(token_ids_.size()), lat_h, lat_w, dit_cfg_));
-        mx::eval(*refined_text_, rope_->cos, rope_->sin);
-
-        const int seq_rows = static_cast<int>(token_ids_.size()) +
-            (lat_h / dit_cfg_.patch_size) * (lat_w / dit_cfg_.patch_size);
-        const int resident = resolve_h3_resident_layers(
-            *dit_weights_, dit_cfg_, h3_dit_activation_bytes(seq_rows, dit_cfg_));
-        dit_stream_.reset();
-        if (resident < dit_cfg_.num_layers) {
-            dit_stream_.emplace(split_h3_streamed_layers(*dit_weights_, dit_cfg_, resident));
+        case H3PrepareState::PrecomputeAdaln: {
+            transformer_path_.check();
+            const bool done = precompute_h3_adaln_step(
+                *adaln_builder_, *dit_weights_, kH3AdalnLayersPerTick);
+            if (done) {
+                adaln_.emplace(std::move(adaln_builder_->table));
+                adaln_builder_.reset();
+                prepare_state_ = H3PrepareState::TokenRefinerAndSplit;
+            }
+            transformer_path_.check();
+            denoise_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
+            return;
         }
-        if (vf::image_proj::finalize_nvfp4_weights(*dit_weights_) > 0) {
-            mx::synchronize();
+        case H3PrepareState::TokenRefinerAndSplit: {
+            transformer_path_.check();
+            refined_text_.emplace(run_h3_token_refiner(*dit_weights_, *hidden_50_, dit_cfg_));
+            hidden_50_.reset();
+            erase_h3_token_refiner_weights(*dit_weights_);
+            rope_.emplace(build_h3_mm_rope(static_cast<int>(token_ids_.size()), lat_h, lat_w, dit_cfg_));
+            mx::eval(*refined_text_, rope_->cos, rope_->sin);
+
+            const int seq_rows = static_cast<int>(token_ids_.size()) +
+                (lat_h / dit_cfg_.patch_size) * (lat_w / dit_cfg_.patch_size);
+            resident_dit_layers_ = resolve_h3_resident_layers(
+                *dit_weights_, dit_cfg_, h3_dit_activation_bytes(seq_rows, dit_cfg_));
+            dit_comfy_ = is_comfy_h3_dit_weights(*dit_weights_);
+            dit_stream_.reset();
+            if (resident_dit_layers_ < dit_cfg_.num_layers) {
+                dit_stream_.emplace(
+                    split_h3_streamed_layers(*dit_weights_, dit_cfg_, resident_dit_layers_));
+            }
+            if (resident_dit_layers_ == 0) {
+                finalize_non_block_nvfp4(*dit_weights_, dit_comfy_);
+            }
+
+            transformer_path_.check();
+            if (should_store_adaln_ && cache_key_.has_value()) {
+                store_h3_adaln_cached(*cache_key_, *adaln_, adaln_cache_dir_);
+                should_store_adaln_ = false;
+            }
+            vf::sync_current_thread_streams();
             mx::clear_cache();
+
+            if (dump_) {
+                stage_dump_.emplace("token_refiner_out", mx::astype(*refined_text_, mx::float32));
+                stage_dump_.emplace("rope_cos", mx::squeeze(rope_->cos, 1));
+                stage_dump_.emplace("rope_sin", mx::squeeze(rope_->sin, 1));
+            }
+
+            denoise_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
+            warm_layer_index_ = 0;
+            step_index_ = 0;
+            stage_ = resident_dit_layers_ > 0 ? H3RunStage::WarmResidentDit
+                                              : H3RunStage::DenoiseStep;
+            return;
+        }
+        }
+    }
+
+    void step_warm_resident_dit() {
+        vf::set_default_device(mx::Device::gpu);
+        const auto t0 = Clock::now();
+        transformer_path_.check();
+        const int layer = warm_layer_index_;
+        const std::string blk_prefix = h3_block_prefix(layer, dit_comfy_) + ".";
+
+        std::vector<Array> pending;
+        if (layer == 0) {
+            finalize_non_block_nvfp4(*dit_weights_, dit_comfy_);
+            for (const auto& [key, tensor] : dit_weights_->tensors) {
+                if (!is_h3_block_tensor(key, dit_comfy_) && !tensor.is_available()) {
+                    pending.push_back(tensor);
+                }
+            }
+        }
+        vf::image_proj::finalize_nvfp4_weights_for_prefix(*dit_weights_, blk_prefix);
+        for (const auto& [key, tensor] : dit_weights_->tensors) {
+            if (key.starts_with(blk_prefix) && !tensor.is_available()) {
+                pending.push_back(tensor);
+            }
+        }
+        if (!pending.empty()) {
+            mx::eval(pending);
+        }
+        mx::synchronize();
+        mx::clear_cache();
+
+        if (layer + 1 < resident_dit_layers_) {
+            const std::string next_prefix = h3_block_prefix(layer + 1, dit_comfy_) + ".";
+            std::vector<Array> next_pending;
+            for (const auto& [key, tensor] : dit_weights_->tensors) {
+                if (!key.starts_with(next_prefix) || tensor.is_available()) {
+                    continue;
+                }
+                if (key.size() > 7 && key.compare(key.size() - 7, 7, ".weight") == 0 &&
+                    tensor.dtype() == mx::uint8) {
+                    const std::string stem = key.substr(0, key.size() - 7);
+                    if (vf::image_proj::classify_layer(*dit_weights_, stem) ==
+                        vf::image_proj::StorageKind::Nvfp4) {
+                        continue;
+                    }
+                }
+                next_pending.push_back(tensor);
+            }
+            if (!next_pending.empty()) {
+                vf::async_eval(std::move(next_pending));
+            }
         }
 
         transformer_path_.check();
-        if (should_store_adaln) {
-            store_h3_adaln_cached(*cache_key, *adaln_, adaln_cache_dir_);
+        ++warm_layer_index_;
+        if (warm_layer_index_ >= resident_dit_layers_) {
+            step_index_ = 0;
+            stage_ = H3RunStage::DenoiseStep;
         }
-        vf::sync_current_thread_streams();
-        mx::clear_cache();
-
-        if (dump_) {
-            stage_dump_.emplace("token_refiner_out", mx::astype(*refined_text_, mx::float32));
-            stage_dump_.emplace("rope_cos", mx::squeeze(rope_->cos, 1));
-            stage_dump_.emplace("rope_sin", mx::squeeze(rope_->sin, 1));
-        }
-
         denoise_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
-        step_index_ = 0;
-        stage_ = H3RunStage::DenoiseStep;
     }
 
     void step_denoise() {
@@ -512,6 +719,11 @@ private:
     uint32_t total_steps_ = 0;
     uint32_t step_index_ = 0;
     H3RunStage stage_ = H3RunStage::EncodeText;
+    H3PrepareState prepare_state_ = H3PrepareState::InitAndOpenDit;
+    int resident_dit_layers_ = 0;
+    int warm_layer_index_ = 0;
+    bool dit_comfy_ = false;
+    bool should_store_adaln_ = false;
     bool failed_ = false;
     bool rgb8_taken_ = false;
 
@@ -519,6 +731,10 @@ private:
     H3DitConfig dit_cfg_;
     H3VaeConfig vae_cfg_;
 
+    std::unique_ptr<vf::image_text::Qwen3BatchEncoder> te_encoder_;
+    std::optional<H3AdalnBuilder> adaln_builder_;
+    std::optional<H3AdalnCacheKey> cache_key_;
+    std::vector<float> unique_ts_;
     std::optional<Array> hidden_50_;
     std::optional<Array> latents_;
     std::optional<Weights> dit_weights_;
@@ -548,6 +764,13 @@ void* create_h3_run_with_configs(
     return new H3Run(req, enc_cfg, dit_cfg, vae_cfg);
 }
 
+H3ResidentWarmState inspect_h3_run_warm_state_for_test(const void* run) {
+    if (!run) {
+        return H3ResidentWarmState{};
+    }
+    return static_cast<const H3Run*>(run)->inspect_warm_state();
+}
+
 } // namespace vf::h3
 
 extern "C" int vf_h3_run_new(
@@ -570,6 +793,76 @@ extern "C" int vf_h3_run_new(
         return -1;
     } catch (...) {
         write_error(error, error_cap, "Unknown non-standard exception creating MiniMax-H3-Image run");
+        return -1;
+    }
+}
+
+extern "C" int vf_h3_run_new_synthetic_for_test(
+    const vf::h3::H3RunRequest* req,
+    int32_t enc_layers,
+    int32_t dit_layers,
+    void** out_run,
+    char* error,
+    size_t error_cap) noexcept {
+    using namespace vf::h3;
+    try {
+        if (!req || !out_run) {
+            write_error(error, error_cap, "Null request or out_run pointer");
+            return -1;
+        }
+        *out_run = nullptr;
+        validate_run_request(*req);
+        const Qwen3VlConfig enc_cfg{
+            .num_layers = enc_layers,
+            .hidden_size = 64,
+            .num_heads = 4,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+            .ffn_size = 128,
+            .rms_eps = 1e-6f,
+            .rope_theta = 5000000.0f,
+            .mrope_section = {4, 2, 2},
+        };
+        const H3DitConfig dit_cfg{
+            .num_layers = dit_layers,
+            .num_refiner_layers = 2,
+            .hidden_size = 128,
+            .num_heads = 2,
+            .head_dim = 128,
+            .ffn_size = 256,
+            .text_dim = 64,
+            .latent_channels = 24,
+            .patch_size = 2,
+            .time_freq_dim = 32,
+            .time_hidden_dim = 64,
+            .time_embed_dim = 64,
+            .num_pdd_heads = 6,
+            .rms_eps = 1e-5f,
+            .rope_theta = 10000.0,
+            .rope_axes_freqs = 16,
+        };
+        const H3VaeConfig vae_cfg{
+            .num_layers = 2,
+            .hidden_size = 64,
+            .num_heads = 4,
+            .head_dim = 16,
+            .ffn_mult = 4,
+            .latent_channels = 24,
+            .patch_pixels = 16,
+            .num_registers = 4,
+            .tile_px = 256,
+            .overlap_px = 64,
+            .norm_eps = 1e-5f,
+            .rope_theta = 100.0,
+            .rope_dim_ratio = 0.5,
+        };
+        *out_run = new H3Run(*req, enc_cfg, dit_cfg, vae_cfg);
+        return 0;
+    } catch (const std::exception& ex) {
+        write_error(error, error_cap, ex.what());
+        return -1;
+    } catch (...) {
+        write_error(error, error_cap, "Unknown non-standard exception creating synthetic H3 run");
         return -1;
     }
 }

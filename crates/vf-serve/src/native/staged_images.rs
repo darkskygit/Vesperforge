@@ -22,7 +22,10 @@ use vesperforge::{
     },
     governor::{WiredDemand, WiredLimitArbiter, WiredSlotId},
     h3_cond::{H3ConditioningTokens, encode_bare_text_prompt},
-    h3_image::{H3_PDD_SIGMAS, H3Run, H3RunRequest, H3RunStage},
+    h3_image::{
+        H3_PDD_SIGMAS, H3AdalnPrecomputed, H3Run, H3RunRequest, H3RunStage,
+        prepare_h3_adaln_precomputed,
+    },
     image_flow::{FlowSampler, FlowSchedule},
     image_job::{EncodeFormat, ImageJobSpec, ProcessorSpec},
     krea2::{
@@ -135,6 +138,8 @@ impl StagedImage {
         &self,
         job: &ImageJobSpec,
         options: &GenerationOptions,
+        precompute_adaln: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Preparation> {
         let family = match self.paths {
             StagedImagePaths::Anima(_) => "anima",
@@ -144,7 +149,6 @@ impl StagedImage {
         if let Some(precision) = options.precision {
             return Err(invalid(format!("Image family {family} does not support precision {precision}")).at("/precision"));
         }
-        let h3 = family == "h3-image";
         let caps = image_limits(family);
         if let vesperforge::protocol::ImageSizeSpec::AspectPreset { max_side, .. } = job.size
             && max_side > caps.max_side
@@ -162,7 +166,7 @@ impl StagedImage {
             "model": job.model, "width": width, "height": height, "seed": seed,
             "weights_digest": self.disk_fingerprint.as_ref().map(|disk| &disk.weights_digest),
         }), ..Default::default() };
-        if h3 {
+        if let StagedImagePaths::H3(paths) = &self.paths {
             if options
                 .steps
                 .is_some_and(|steps| steps != H3_PDD_SIGMAS.len() - 1)
@@ -182,14 +186,45 @@ impl StagedImage {
                     "MiniMax-H3-Image accepts at most 4096 prompt tokens").at("/prompt"),
                 );
             }
+            let adaln_precomputed = if precompute_adaln {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(Fault::new(
+                        "request_cancelled",
+                        "The image job was cancelled",
+                    ));
+                }
+                match prepare_h3_adaln_precomputed(&paths.transformer, cancel) {
+                    Ok(pre) => pre,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                        return Err(Fault::new(
+                            "request_cancelled",
+                            "The image job was cancelled",
+                        ));
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(Fault::new(
+                    "request_cancelled",
+                    "The image job was cancelled",
+                ));
+            }
             details.effective["steps"] = json!(H3_PDD_SIGMAS.len() - 1);
             details.effective["cfg"] = serde_json::Value::Null;
             details.effective["sampler"] = json!("pdd");
             details.effective["prompt_tokens"] = json!(tokens.token_ids.len());
             details.effective["max_prompt_tokens"] = json!(H3_PROMPT_TOKENS);
             return Ok(Preparation {
-                width, height,
-                prepared: PreparedStaged::H3(tokens), details,
+                width,
+                height,
+                prepared: PreparedStaged::H3 {
+                    tokens,
+                    adaln_precomputed,
+                },
+                details,
                 loras: Vec::new(),
             });
         }
@@ -383,22 +418,27 @@ impl StagedImage {
                     prefetch: None,
                 },
             ),
-            (StagedImagePaths::H3(paths), PreparedStaged::H3(tokens)) => {
-                H3Run::new(&H3RunRequest {
-                    text_encoder: &paths.text_encoder,
-                    transformer: &paths.transformer,
-                    vae: &paths.vae,
-                    noise_file: None,
-                    dump_stages_dir: None,
-                    token_ids: &tokens.token_ids,
-                    token_tags: &tokens.token_tags,
-                    sigmas: &H3_PDD_SIGMAS,
-                    width: width as i32,
-                    height: height as i32,
-                    seed,
-                })
-                .map(NativeRun::H3)
-            }
+            (
+                StagedImagePaths::H3(paths),
+                PreparedStaged::H3 {
+                    tokens,
+                    adaln_precomputed,
+                },
+            ) => H3Run::new(&H3RunRequest {
+                text_encoder: &paths.text_encoder,
+                transformer: &paths.transformer,
+                vae: &paths.vae,
+                noise_file: None,
+                dump_stages_dir: None,
+                token_ids: &tokens.token_ids,
+                token_tags: &tokens.token_tags,
+                sigmas: &H3_PDD_SIGMAS,
+                width: width as i32,
+                height: height as i32,
+                seed,
+                adaln_precomputed: adaln_precomputed.as_ref(),
+            })
+            .map(NativeRun::H3),
             _ => return Err(Fault::internal()),
         }
         .map_err(device_error)?;
@@ -429,7 +469,10 @@ pub(super) enum PreparedStaged {
         negative: Option<Krea2PromptTokens>,
         options: Krea2Options,
     },
-    H3(H3ConditioningTokens),
+    H3 {
+        tokens: H3ConditioningTokens,
+        adaln_precomputed: Option<H3AdalnPrecomputed>,
+    },
 }
 
 pub(super) struct StagedImageDevice;
@@ -583,7 +626,12 @@ impl NativeRun {
                 .map(|step| {
                     Some((
                         stage(
-                            matches!(step.stage, H3RunStage::EncodeText | H3RunStage::PrepareDit),
+                            matches!(
+                                step.stage,
+                                H3RunStage::EncodeText
+                                    | H3RunStage::PrepareDit
+                                    | H3RunStage::WarmResidentDit
+                            ),
                             step.stage == H3RunStage::DenoiseStep,
                         ),
                         step.step_index,
@@ -787,7 +835,7 @@ mod tests {
         });
         let seed = |job: &ImageJobSpec| {
             let PreparedStaged::Krea2 { options, .. } =
-                model.prepare(job, &GenerationOptions::default()).unwrap()
+                model.prepare(job, &GenerationOptions::default(), true, None).unwrap()
                 .prepared
             else {
                 panic!("expected Krea 2 preparation");
@@ -1624,5 +1672,374 @@ mod tests {
             v_sync.data, v_coop.data,
             "DenoiseStep 0 velocity must be 0-ULP bit-exact between cooperative and sync paths"
         );
+    }
+
+    fn write_synthetic_h3_checkpoint(
+        root: &Path,
+        enc_layers: usize,
+        dit_layers: usize,
+    ) -> vesperforge::h3_image::H3CheckpointPaths {
+        let te_path = root.join("h3_te.safetensors");
+        let dit_path = root.join("h3_dit.safetensors");
+        let vae_path = root.join("h3_vae.safetensors");
+        let tok_path = root.join("tokenizer.json");
+        write_tokenizer(&tok_path, 1);
+
+        let mut seed = 13100u32;
+        let te_h = 64usize;
+        let te_ff = 128usize;
+        let mut te_tensors = Vec::new();
+        let r = "model.language_model.";
+        te_tensors.push(make_bf16_tensor(
+            format!("{r}embed_tokens.weight"),
+            vec![32, te_h],
+            &mut seed,
+            0.05,
+            0.0,
+        ));
+        for i in 0..enc_layers {
+            let l = format!("{r}layers.{i}");
+            te_tensors.push(make_bf16_tensor(format!("{l}.input_layernorm.weight"), vec![te_h], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.q_proj.weight"), vec![64, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.k_proj.weight"), vec![32, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.v_proj.weight"), vec![32, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.o_proj.weight"), vec![te_h, 64], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.q_norm.weight"), vec![16], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.k_norm.weight"), vec![16], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.post_attention_layernorm.weight"), vec![te_h], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.mlp.gate_proj.weight"), vec![te_ff, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.mlp.up_proj.weight"), vec![te_ff, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.mlp.down_proj.weight"), vec![te_h, te_ff], &mut seed, 0.02, 0.0));
+        }
+        write_safetensors_file(&te_path, &te_tensors);
+
+        let d = 128usize;
+        let inner = 256usize;
+        let ffn = 256usize;
+        let patch_dim = 24 * 2 * 2;
+        let mut dit_tensors = Vec::new();
+        dit_tensors.push(make_f32_tensor("proj_in.weight", vec![d, patch_dim], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_f32_tensor("proj_in.bias", vec![d], &mut seed, 0.01, 0.0));
+        dit_tensors.push(make_bf16_tensor("context_embedder.weight", vec![d, te_h], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_bf16_tensor("context_embedder.bias", vec![d], &mut seed, 0.01, 0.0));
+        dit_tensors.push(make_f32_tensor("time_embedder.linear_1.weight", vec![64, 32], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_f32_tensor("time_embedder.linear_1.bias", vec![64], &mut seed, 0.01, 0.0));
+        dit_tensors.push(make_f32_tensor("time_embedder.linear_2.weight", vec![64, 64], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_f32_tensor("time_embedder.linear_2.bias", vec![64], &mut seed, 0.01, 0.0));
+        let add_dit_block = |out: &mut Vec<SynthTensor>, seed: &mut u32, p: &str| {
+            out.push(make_bf16_tensor(format!("{p}.norm1.weight"), vec![d], seed, 0.02, 1.0));
+            out.push(make_bf16_tensor(format!("{p}.attn.to_q.weight"), vec![inner, d], seed, 0.02, 0.0));
+            out.push(make_bf16_tensor(format!("{p}.attn.to_k.weight"), vec![inner, d], seed, 0.02, 0.0));
+            out.push(make_bf16_tensor(format!("{p}.attn.to_v.weight"), vec![inner, d], seed, 0.02, 0.0));
+            out.push(make_bf16_tensor(format!("{p}.attn.norm_q.weight"), vec![128], seed, 0.02, 1.0));
+            out.push(make_bf16_tensor(format!("{p}.attn.norm_k.weight"), vec![128], seed, 0.02, 1.0));
+            out.push(make_bf16_tensor(format!("{p}.attn.to_out.0.weight"), vec![d, inner], seed, 0.02, 0.0));
+            out.push(make_bf16_tensor(format!("{p}.norm2.weight"), vec![d], seed, 0.02, 1.0));
+            out.push(make_bf16_tensor(format!("{p}.ff.net.0.proj.weight"), vec![2 * ffn, d], seed, 0.02, 0.0));
+            out.push(make_bf16_tensor(format!("{p}.ff.net.2.weight"), vec![d, ffn], seed, 0.02, 0.0));
+        };
+        for i in 0..2usize {
+            add_dit_block(&mut dit_tensors, &mut seed, &format!("token_refiner.refiner_blocks.{i}"));
+        }
+        dit_tensors.push(make_bf16_tensor("token_refiner.final_norm.weight", vec![d], &mut seed, 0.02, 1.0));
+        for i in 0..dit_layers {
+            let blk = format!("transformer_blocks.{i}");
+            add_dit_block(&mut dit_tensors, &mut seed, &blk);
+            dit_tensors.push(make_bf16_tensor(format!("{blk}.adaln_proj.linear.weight"), vec![3 * 6 * d, 64], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_bf16_tensor(format!("{blk}.adaln_proj.linear.bias"), vec![3 * 6 * d], &mut seed, 0.01, 0.0));
+        }
+        dit_tensors.push(make_bf16_tensor("norm_out.norm.weight", vec![d], &mut seed, 0.02, 1.0));
+        dit_tensors.push(make_bf16_tensor("norm_out.linear.weight", vec![2 * d, 64], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_bf16_tensor("norm_out.linear.bias", vec![2 * d], &mut seed, 0.01, 0.0));
+        for k in 0..6usize {
+            dit_tensors.push(make_f32_tensor(format!("pdd_proj_out.{k}.weight"), vec![patch_dim, d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("pdd_proj_out.{k}.bias"), vec![patch_dim], &mut seed, 0.01, 0.0));
+        }
+        write_safetensors_file(&dit_path, &dit_tensors);
+
+        let vd = 64usize;
+        let vff = vd * 4;
+        let out_dim = 3 * 16 * 16;
+        let mut vae_tensors = Vec::new();
+        vae_tensors.push(make_f32_tensor("post_quant_conv.weight", vec![24, 24, 1, 1], &mut seed, 0.05, 0.0));
+        vae_tensors.push(make_f32_tensor("post_quant_conv.bias", vec![24], &mut seed, 0.01, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.proj_in.weight", vec![vd, 24], &mut seed, 0.02, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.proj_in.bias", vec![vd], &mut seed, 0.01, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.register_tokens", vec![1, 4, vd], &mut seed, 0.05, 0.0));
+        for i in 0..2usize {
+            let b = format!("decoder.transformer_blocks.{i}");
+            vae_tensors.push(make_f32_tensor(format!("{b}.norm1.weight"), vec![vd], &mut seed, 0.02, 1.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.attn.to_q.weight"), vec![vd, vd], &mut seed, 0.02, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.attn.to_q.bias"), vec![vd], &mut seed, 0.01, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.attn.to_k.weight"), vec![vd, vd], &mut seed, 0.02, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.attn.to_k.bias"), vec![vd], &mut seed, 0.01, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.attn.to_v.weight"), vec![vd, vd], &mut seed, 0.02, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.attn.to_v.bias"), vec![vd], &mut seed, 0.01, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.attn.to_out.0.weight"), vec![vd, vd], &mut seed, 0.02, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.attn.to_out.0.bias"), vec![vd], &mut seed, 0.01, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.scale1"), vec![vd], &mut seed, 0.05, 0.5));
+            vae_tensors.push(make_f32_tensor(format!("{b}.norm2.weight"), vec![vd], &mut seed, 0.02, 1.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.ff.net.0.proj.weight"), vec![2 * vff, vd], &mut seed, 0.02, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.ff.net.0.proj.bias"), vec![2 * vff], &mut seed, 0.01, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.ff.net.2.weight"), vec![vd, vff], &mut seed, 0.02, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.ff.net.2.bias"), vec![vd], &mut seed, 0.01, 0.0));
+            vae_tensors.push(make_f32_tensor(format!("{b}.scale2"), vec![vd], &mut seed, 0.05, 0.5));
+        }
+        vae_tensors.push(make_f32_tensor("decoder.norm_out.weight", vec![vd], &mut seed, 0.02, 1.0));
+        vae_tensors.push(make_f32_tensor("decoder.norm_out.bias", vec![vd], &mut seed, 0.01, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.proj_out.weight", vec![out_dim, vd], &mut seed, 0.02, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.proj_out.bias", vec![out_dim], &mut seed, 0.01, 0.0));
+        write_safetensors_file(&vae_path, &vae_tensors);
+
+        vesperforge::h3_image::H3CheckpointPaths {
+            text_encoder: te_path,
+            transformer: dit_path,
+            vae: vae_path,
+            tokenizer: tok_path,
+        }
+    }
+
+    #[test]
+    fn h3_yield_releases_cache_ceiling_lease_and_abort_retires_slot() {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        use vesperforge::governor::{LimitBackend, UnloadBarrierSnapshot, WiredDemand, WiredLimitArbiter};
+        use vesperforge::h3_image::H3_LOAD_CACHE_CEILING_BYTES;
+
+        struct IsolatedBackend {
+            wired: AtomicU64,
+            cache: Arc<AtomicU64>,
+            ceiling_hits: Arc<AtomicU64>,
+        }
+        impl LimitBackend for IsolatedBackend {
+            fn exchange_wired_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                Ok(self.wired.swap(requested, AtomicOrdering::AcqRel))
+            }
+            fn exchange_cache_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                if requested == H3_LOAD_CACHE_CEILING_BYTES {
+                    self.ceiling_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                Ok(self.cache.swap(requested, AtomicOrdering::AcqRel))
+            }
+            fn purge_tls_caches(&self) {}
+            fn sync_all_streams(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn clear_cache(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn memory_counters(&self) -> Option<UnloadBarrierSnapshot> {
+                Some(UnloadBarrierSnapshot::default())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_h3_checkpoint(dir.path(), 4, 3);
+        let precomputed = prepare_h3_adaln_precomputed(&paths.transformer, None)
+            .unwrap()
+            .expect("adaln precomputed digest");
+        assert_eq!(precomputed.shards.len(), 1);
+
+        let outer_cache = 2u64 << 30;
+        let cache = Arc::new(AtomicU64::new(outer_cache));
+        let ceiling_hits = Arc::new(AtomicU64::new(0));
+        let arbiter = WiredLimitArbiter::with_backend(
+            IsolatedBackend {
+                wired: AtomicU64::new(32u64 << 30),
+                cache: cache.clone(),
+                ceiling_hits: ceiling_hits.clone(),
+            },
+            None,
+            None,
+        );
+        let _outer = arbiter
+            .lease(WiredDemand {
+                cache_limit_bytes: Some(outer_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+
+        let token_ids = [1u32, 2, 3, 4];
+        let token_tags = [1i32; 4];
+        let req = H3RunRequest {
+            text_encoder: &paths.text_encoder,
+            transformer: &paths.transformer,
+            vae: &paths.vae,
+            noise_file: None,
+            dump_stages_dir: None,
+            token_ids: &token_ids,
+            token_tags: &token_tags,
+            sigmas: &H3_PDD_SIGMAS,
+            width: 64,
+            height: 64,
+            seed: 42,
+            adaln_precomputed: Some(&precomputed),
+        };
+        let mut run = H3Run::new_synthetic_for_test(&req, 4, 3).unwrap();
+
+        let mut encode_ticks = 0u64;
+        while run.step().stage == H3RunStage::EncodeText {
+            let before = ceiling_hits.load(AtomicOrdering::Relaxed);
+            run.advance_with_arbiter(&arbiter).unwrap();
+            assert!(ceiling_hits.load(AtomicOrdering::Relaxed) >= before + 1);
+            assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+            encode_ticks += 1;
+        }
+        assert_eq!(encode_ticks, 2);
+
+        let mut prep_ticks = 0u64;
+        while run.step().stage == H3RunStage::PrepareDit {
+            let before = ceiling_hits.load(AtomicOrdering::Relaxed);
+            run.advance_with_arbiter(&arbiter).unwrap();
+            assert!(ceiling_hits.load(AtomicOrdering::Relaxed) >= before + 1);
+            assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+            prep_ticks += 1;
+        }
+        assert!(prep_ticks >= 2);
+
+        let mut warm_ticks = 0u64;
+        while run.step().stage == H3RunStage::WarmResidentDit {
+            let before = ceiling_hits.load(AtomicOrdering::Relaxed);
+            run.advance_with_arbiter(&arbiter).unwrap();
+            assert!(ceiling_hits.load(AtomicOrdering::Relaxed) >= before + 1);
+            assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+            warm_ticks += 1;
+        }
+        assert_eq!(warm_ticks, 3);
+
+        let hits_before_denoise = ceiling_hits.load(AtomicOrdering::Relaxed);
+        while run.step().stage == H3RunStage::DenoiseStep {
+            run.advance_with_arbiter(&arbiter).unwrap();
+            assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+        }
+        assert_eq!(
+            ceiling_hits.load(AtomicOrdering::Relaxed),
+            hits_before_denoise,
+            "DenoiseStep must not acquire the 512 MiB load cache ceiling"
+        );
+
+        assert_eq!(run.step().stage, H3RunStage::DecodeVae);
+        let hits_before_vae = ceiling_hits.load(AtomicOrdering::Relaxed);
+        let done_step = run.advance_with_arbiter(&arbiter).unwrap();
+        assert!(done_step.done && done_step.stage == H3RunStage::Done);
+        assert!(ceiling_hits.load(AtomicOrdering::Relaxed) >= hits_before_vae + 1);
+        assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+
+        // Abort mid-WarmResidentDit drops NativeRun::H3 before retiring StagedWiredSlot.
+        let before_slots = WiredLimitArbiter::global().active_slot_count();
+        let slot = StagedWiredSlot(
+            WiredLimitArbiter::global()
+                .acquire_slot(WiredDemand {
+                    resident_wired_bytes: 64 << 20,
+                    target_wired_bytes: None,
+                    cache_limit_bytes: None,
+                })
+                .unwrap(),
+        );
+        assert_eq!(
+            WiredLimitArbiter::global().active_slot_count(),
+            before_slots + 1
+        );
+        let mut h3 = H3Run::new_synthetic_for_test(&req, 4, 3).unwrap();
+        while h3.step().stage != H3RunStage::WarmResidentDit {
+            h3.advance().unwrap();
+        }
+        h3.advance().unwrap();
+        assert_eq!(h3.step().stage, H3RunStage::WarmResidentDit);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut staged = StagedRun {
+            active: Some((NativeRun::H3(h3), slot)),
+            cancel: cancel.clone(),
+            wake: Arc::new(Mutex::new(None)),
+            progress: (ImageStage::EncodingPrompt, 0, 6),
+            pipeline: ImagePipeline::default(),
+            handoff_only: false,
+        };
+        staged.abort();
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(
+            WiredLimitArbiter::global().active_slot_count(),
+            before_slots
+        );
+        assert!(staged.advance_stage().is_err());
+    }
+
+    #[test]
+    fn h3_plan_skips_dit_payload_hash_and_prepare_observes_cancel() {
+        use vesperforge::protocol::ImageSizeSpec;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_h3_checkpoint(dir.path(), 2, 2);
+        let model = StagedImage::new(
+            StagedImagePaths::H3(paths.clone()),
+            None,
+            Memory::default(),
+            StagedImageStages::default(),
+            None,
+            None,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        let job = ImageJobSpec::text_to_image(
+            "h3",
+            "test",
+            ImageSizeSpec::Exact {
+                width: 64,
+                height: 64,
+            },
+        );
+        let opts = GenerationOptions::default();
+
+        // Read-only plan skips H3 DiT payload hashing and leaves adaln_precomputed empty.
+        let planned = model.prepare(&job, &opts, false, None).unwrap();
+        let PreparedStaged::H3 {
+            adaln_precomputed: planned_adaln,
+            ..
+        } = &planned.prepared
+        else {
+            panic!("expected H3 preparation");
+        };
+        assert!(planned_adaln.is_none());
+
+        // Execution prepare precomputes the AdaLN digest and matches plan details.
+        let prepared = model.prepare(&job, &opts, true, None).unwrap();
+        let PreparedStaged::H3 {
+            adaln_precomputed: exec_adaln,
+            ..
+        } = &prepared.prepared
+        else {
+            panic!("expected H3 preparation");
+        };
+        assert!(exec_adaln.is_some());
+        assert_eq!(planned.width, prepared.width);
+        assert_eq!(planned.height, prepared.height);
+        assert_eq!(planned.details.effective["model"], prepared.details.effective["model"]);
+        assert_eq!(planned.details.effective["steps"], prepared.details.effective["steps"]);
+        assert_eq!(
+            planned.details.effective["prompt_tokens"],
+            prepared.details.effective["prompt_tokens"]
+        );
+
+        // A cancelled execution prepare exits immediately with request_cancelled.
+        let cancelled = AtomicBool::new(true);
+        let fault = match model.prepare(&job, &opts, true, Some(&cancelled)) {
+            Ok(_) => panic!("expected request_cancelled"),
+            Err(fault) => fault,
+        };
+        assert_eq!(fault.code, "request_cancelled");
+
+        // Removing the transformer file proves plan does not touch DiT shards on disk.
+        fs::remove_file(&paths.transformer).unwrap();
+        let planned_without_dit = model.prepare(&job, &opts, false, None).unwrap();
+        let PreparedStaged::H3 {
+            adaln_precomputed: missing_adaln,
+            ..
+        } = &planned_without_dit.prepared
+        else {
+            panic!("expected H3 preparation");
+        };
+        assert!(missing_adaln.is_none());
     }
 }

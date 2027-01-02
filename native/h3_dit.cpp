@@ -1845,51 +1845,94 @@ Array h3_time_embed(const Weights& w, const std::vector<float>& timesteps, const
     return linear_bias_fp32(w, h, "time_embedder.linear_2");
 }
 
-H3AdalnTable precompute_h3_adaln(Weights& w, const std::vector<float>& unique_timesteps,
-                                 const H3DitConfig& cfg, bool unload_projections) {
-    H3AdalnTable table;
-    table.timesteps = unique_timesteps;
-    const int u = static_cast<int>(unique_timesteps.size());
-    const bool has_rank8 = w.has("adaln_t_table");
-    const bool comfy = is_comfy_h3_dit(w);
+bool is_comfy_h3_dit_weights(const Weights& w) noexcept {
+    return is_comfy_h3_dit(w);
+}
+
+std::string h3_block_prefix(int index, bool comfy) {
+    return block_prefix(index, comfy);
+}
+
+H3AdalnBuilder begin_h3_adaln(Weights& w, const std::vector<float>& unique_timesteps,
+                              const H3DitConfig& cfg, bool unload_projections) {
+    H3AdalnBuilder builder;
+    builder.table.timesteps = unique_timesteps;
+    builder.cfg = cfg;
+    builder.has_rank8 = w.has("adaln_t_table");
+    builder.comfy = is_comfy_h3_dit(w);
+    builder.unload_projections = unload_projections;
     // Comfy pruned adaln_t_table already stores post-SiLU Rank-8 basis coordinates.
-    const auto adaln_in = has_rank8
+    builder.adaln_in = builder.has_rank8
         ? mx::astype(h3_rank8_time_embed(w, unique_timesteps), mx::bfloat16)
         : mx::astype(silu(h3_time_embed(w, unique_timesteps, cfg)), mx::bfloat16);
+    mx::eval(builder.adaln_in);
+    builder.table.blocks.reserve(static_cast<size_t>(cfg.num_layers));
+    return builder;
+}
 
-    table.blocks.reserve(static_cast<size_t>(cfg.num_layers));
-    for (int i = 0; i < cfg.num_layers; ++i) {
-        const std::string prefix = block_prefix(i, comfy) + ".adaln_proj.linear";
-        auto mod = linear_with_optional_bias(w, adaln_in, prefix);
+bool precompute_h3_adaln_step(H3AdalnBuilder& builder, Weights& w, int max_layers) {
+    if (builder.finished) {
+        return true;
+    }
+    const int u = static_cast<int>(builder.table.timesteps.size());
+    const int budget = std::max(1, max_layers);
+    const int end = std::min(builder.next_layer + budget, builder.cfg.num_layers);
+    for (int i = builder.next_layer; i < end; ++i) {
+        const std::string prefix = block_prefix(i, builder.comfy) + ".adaln_proj.linear";
+        auto mod = linear_with_optional_bias(w, builder.adaln_in, prefix);
         if (mod.dtype() != mx::bfloat16) {
             mod = mx::astype(mod, mx::bfloat16);
         }
-        mod = mx::reshape(mod, {u, 3, 6, cfg.hidden_size});
+        mod = mx::reshape(mod, {u, 3, 6, builder.cfg.hidden_size});
         mx::eval(mod);
-        table.blocks.push_back(std::move(mod));
-        if (unload_projections) {
+        builder.table.blocks.push_back(std::move(mod));
+        if (builder.unload_projections) {
             w.tensors.erase(prefix + ".weight");
             w.tensors.erase(prefix + ".bias");
         }
     }
+    builder.next_layer = end;
+    if (builder.next_layer < builder.cfg.num_layers) {
+        if (builder.unload_projections) {
+            mx::synchronize();
+            mx::clear_cache();
+        }
+        return false;
+    }
 
-    const std::string norm_out_prefix = comfy ? "final_layer.adaln_proj.linear" : "norm_out.linear";
-    auto norm_mod = linear_with_optional_bias(w, adaln_in, norm_out_prefix);
+    const std::string norm_out_prefix =
+        builder.comfy ? "final_layer.adaln_proj.linear" : "norm_out.linear";
+    auto norm_mod = linear_with_optional_bias(w, builder.adaln_in, norm_out_prefix);
     if (norm_mod.dtype() != mx::bfloat16) {
         norm_mod = mx::astype(norm_mod, mx::bfloat16);
     }
-    norm_mod = mx::reshape(norm_mod, {u, 2, cfg.hidden_size});
+    norm_mod = mx::reshape(norm_mod, {u, 2, builder.cfg.hidden_size});
     mx::eval(norm_mod);
-    table.norm_out = std::move(norm_mod);
-    if (unload_projections) {
+    builder.table.norm_out = std::move(norm_mod);
+    if (builder.unload_projections) {
         w.tensors.erase(norm_out_prefix + ".weight");
         w.tensors.erase(norm_out_prefix + ".bias");
-        if (has_rank8) {
+        if (builder.has_rank8) {
             w.tensors.erase("adaln_t_table");
+        } else {
+            w.tensors.erase("time_embedder.linear_1.weight");
+            w.tensors.erase("time_embedder.linear_1.bias");
+            w.tensors.erase("time_embedder.linear_2.weight");
+            w.tensors.erase("time_embedder.linear_2.bias");
         }
+        mx::synchronize();
         mx::clear_cache();
     }
-    return table;
+    builder.finished = true;
+    return true;
+}
+
+H3AdalnTable precompute_h3_adaln(Weights& w, const std::vector<float>& unique_timesteps,
+                                 const H3DitConfig& cfg, bool unload_projections) {
+    auto builder = begin_h3_adaln(w, unique_timesteps, cfg, unload_projections);
+    while (!precompute_h3_adaln_step(builder, w, std::max(1, cfg.num_layers))) {
+    }
+    return std::move(builder.table);
 }
 
 H3RopeTable build_h3_mm_rope(int text_len, int lat_h, int lat_w, const H3DitConfig& cfg) {

@@ -127,6 +127,10 @@ Array from_blocked_nvfp4_scale(const Array& blocked_u8, int out_features, int k_
 // time so steady-state projections avoid per-step nibble swaps and extra weight copies.
 int finalize_nvfp4_weights(Weights& w);
 
+// Materializes nibble-swapped NVFP4 `.weight` tensors matching `prefix` in place,
+// evaluating and overwriting each entry immediately to release the unswapped buffer.
+int finalize_nvfp4_weights_for_prefix(Weights& w, const std::string& prefix);
+
 // Infers the float activation dtype from a weight tensor, defaulting to
 // bfloat16 when the tensor is stored as int8 or uint8 (FP8 or FP4).
 mx::Dtype infer_activation_dtype(const Array& weight);

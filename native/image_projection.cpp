@@ -2711,25 +2711,28 @@ Array from_blocked_nvfp4_scale(const Array& blocked_u8, int out_features, int k_
     return mx::contiguous(unblocked);
 }
 
-int finalize_nvfp4_weights(Weights& w) {
+int finalize_nvfp4_weights_for_prefix(Weights& w, const std::string& prefix) {
     std::vector<std::string> prefixes;
     for (const auto& [key, tensor] : w.tensors) {
+        if (!prefix.empty() && !key.starts_with(prefix)) {
+            continue;
+        }
         if (key.size() > 7 && key.compare(key.size() - 7, 7, ".weight") == 0 &&
             tensor.dtype() == mx::uint8) {
-            const std::string prefix = key.substr(0, key.size() - 7);
-            if (classify_layer(w, prefix) == StorageKind::Nvfp4) {
-                prefixes.push_back(prefix);
+            const std::string stem = key.substr(0, key.size() - 7);
+            if (classify_layer(w, stem) == StorageKind::Nvfp4) {
+                prefixes.push_back(stem);
             }
         }
     }
     int finalized = 0;
-    for (const auto& prefix : prefixes) {
-        const std::string wkey = prefix + ".weight";
+    for (const auto& stem : prefixes) {
+        const std::string wkey = stem + ".weight";
         auto it = w.tensors.find(wkey);
         if (it == w.tensors.end()) {
             continue;
         }
-        const auto swit = w.swapped_nvfp4_weights.find(prefix);
+        const auto swit = w.swapped_nvfp4_weights.find(stem);
         if (swit != w.swapped_nvfp4_weights.end() && swit->second == it->second.id()) {
             continue;
         }
@@ -2737,10 +2740,14 @@ int finalize_nvfp4_weights(Weights& w) {
         mx::eval(swapped);
         const uintptr_t new_id = swapped.id();
         it->second = std::move(swapped);
-        w.swapped_nvfp4_weights.insert_or_assign(prefix, new_id);
+        w.swapped_nvfp4_weights.insert_or_assign(stem, new_id);
         ++finalized;
     }
     return finalized;
+}
+
+int finalize_nvfp4_weights(Weights& w) {
+    return finalize_nvfp4_weights_for_prefix(w, "");
 }
 
 mx::Dtype infer_activation_dtype(const Array& weight) {

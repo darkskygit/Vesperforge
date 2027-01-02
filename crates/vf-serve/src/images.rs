@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}},
     },
     time::Instant,
 };
@@ -497,13 +497,45 @@ async fn prepare(
     let admission = app.acquire_preparation(cancel).await?;
     let backend = app.images.clone();
     let tracked = app.tasks.token();
-    let (prepared, mut details) = tokio::task::spawn_blocking(move || {
+    let cancel_flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
+    let watcher_flag = cancel_flag.clone();
+    let watcher_cancel = cancel.clone();
+    let watcher = tokio::spawn(async move {
+        watcher_cancel.cancelled().await;
+        watcher_flag.store(true, Release);
+    });
+    struct CancelFlagGuard {
+        cancel_flag: Arc<AtomicBool>,
+        watcher: tokio::task::JoinHandle<()>,
+        completed: bool,
+    }
+    impl Drop for CancelFlagGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.cancel_flag.store(true, Release);
+            }
+            self.watcher.abort();
+        }
+    }
+    let mut guard = CancelFlagGuard {
+        cancel_flag: cancel_flag.clone(),
+        watcher,
+        completed: false,
+    };
+    let worker_cancel = cancel_flag.clone();
+    let prepared_result = tokio::task::spawn_blocking(move || {
         let _tracked = tracked;
         let _admission = admission;
-        backend.prepare_with_details(job)
+        backend.prepare_with_details_cancellable(job, Some(worker_cancel))
     })
     .await
-    .map_err(|_| Fault::internal())??;
+    .map_err(|_| Fault::internal())?;
+    guard.completed = true;
+    drop(guard);
+    let (prepared, mut details) = prepared_result?;
+    if cancel_flag.load(Acquire) {
+        return Err(Fault::new("request_cancelled", "The image job was cancelled"));
+    }
     for (id, memory) in stages(app, &prepared)? {
         match id.filter(|id| registered(id)) {
             Some(id) => app.device.validate_model_request(id.to_owned(), memory, cancel).await
@@ -1132,8 +1164,18 @@ pub(crate) async fn create(State(app): State<Arc<App>>, req: Request) -> Result<
         let status = app.store.job(id.clone()).await?.status;
         (id, status)
     } else {
-        let (id, output) = submit(app.clone(), job, app.abort_inflight.child_token(), None, key,
-        ).await?;
+        struct DisarmCancelOnDrop(Option<CancellationToken>);
+        impl Drop for DisarmCancelOnDrop {
+            fn drop(&mut self) {
+                if let Some(token) = self.0.take() {
+                    token.cancel();
+                }
+            }
+        }
+        let cancel = app.abort_inflight.child_token();
+        let mut guard = DisarmCancelOnDrop(Some(cancel.clone()));
+        let (id, output) = submit(app.clone(), job, cancel, None, key).await?;
+        guard.0 = None;
         let status = if output.is_some() { "queued".into() } else { app.store.job(id.clone()).await?.status };
         (id, status)
     };
@@ -1563,5 +1605,103 @@ mod tests {
         assert_ne!(server.digest("cold"), served[0]);
         assert_eq!(server.digest("text"), served[1]);
         assert_eq!(app.device.device_queue(), (0, 2));
+    }
+
+    #[tokio::test]
+    async fn cancelled_blocking_prepare_propagates_cancel_and_returns_permit() {
+        struct CancellablePrepareImages {
+            entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            saw_cancel: Arc<AtomicBool>,
+        }
+        impl crate::backend::ImageEngineBackend for CancellablePrepareImages {
+            fn prepare(&self, _: ImageJob) -> Result<crate::backend::Prepared<dyn ImageRun>> {
+                Err(Fault::internal())
+            }
+            fn prepare_with_details_cancellable(
+                &self,
+                _: ImageJob,
+                cancel: Option<Arc<AtomicBool>>,
+            ) -> Result<(PreparedImage, ImageDetails)> {
+                let flag = cancel.expect("prepare must forward a cancel flag");
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                while !flag.load(Acquire) {
+                    std::thread::yield_now();
+                }
+                self.saw_cancel.store(true, Release);
+                Err(Fault::new("request_cancelled", "The image job was cancelled"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.database = dir.path().join("jobs.sqlite");
+        config.max_preparations = 2;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let images = Arc::new(CancellablePrepareImages {
+            entered: Mutex::new(Some(entered_tx)),
+            saw_cancel: saw_cancel.clone(),
+        });
+        let device = Coordinator::new(
+            DualGateBudget {
+                metal_cap_bytes: 1 << 30,
+                policy_cap_bytes: 1 << 30,
+                os_reserve_bytes: 0,
+                max_active_lanes: 1,
+            },
+            Duration::from_secs(1),
+            || 2 << 30,
+        )
+        .unwrap()
+        .with_memory_pressure_sampler(|| 0);
+        let app = App::with_context_and_registry(
+            config,
+            None,
+            Arc::new(IdleText),
+            images,
+            device,
+            Arc::new(NoContextStore),
+            None,
+        )
+        .await
+        .unwrap();
+        let initial_permits = app.preparations.available_permits();
+        let job = ImageJob::Generate {
+            model: "h3".into(),
+            prompt: "test".into(),
+            negative_prompt: None,
+            size: ImageSizeSpec::Exact {
+                width: 64,
+                height: 64,
+            },
+            base: None,
+            mask: None,
+            strength: None,
+            controls: Vec::new(),
+            references: Vec::new(),
+            loras: Vec::new(),
+            post_processors: Vec::new(),
+            seed: Some(7),
+            options: crate::backend::GenerationOptions::default(),
+        };
+        let cancel = CancellationToken::new();
+        let app_task = app.clone();
+        let cancel_task = cancel.clone();
+        let handle = tokio::spawn(async move { prepare(&app_task, job, &cancel_task).await });
+
+        entered_rx.await.unwrap();
+        assert_eq!(app.preparations.available_permits(), initial_permits - 1);
+
+        cancel.cancel();
+        let result = handle.await.unwrap();
+        let fault = match result {
+            Ok(_) => panic!("expected request_cancelled"),
+            Err(fault) => fault,
+        };
+        assert_eq!(fault.code, "request_cancelled");
+        assert!(saw_cancel.load(Acquire));
+        assert_eq!(app.preparations.available_permits(), initial_permits);
     }
 }

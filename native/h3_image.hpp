@@ -104,9 +104,10 @@ namespace vf::h3 {
 enum class H3RunStage : int32_t {
     EncodeText = 0,
     PrepareDit = 1,
-    DenoiseStep = 2,
-    DecodeVae = 3,
-    Done = 4,
+    WarmResidentDit = 2,
+    DenoiseStep = 3,
+    DecodeVae = 4,
+    Done = 5,
 };
 
 struct H3ShardIdentity {
@@ -159,6 +160,13 @@ struct H3ImageReceipt {
     size_t steps;
 };
 
+struct H3ResidentWarmState {
+    int resident_layers = 0;
+    int num_layers = 0;
+    int resident_available_layers = 0;
+    int streamed_available_layers = 0;
+};
+
 // Creates an H3Run instance with custom model configs for synthetic C++ tests.
 void* create_h3_run_with_configs(
     const H3RunRequest& req,
@@ -166,12 +174,23 @@ void* create_h3_run_with_configs(
     const H3DitConfig& dit_cfg,
     const H3VaeConfig& vae_cfg);
 
+// Inspects resident and streamed layer availability for synthetic C++ tests.
+H3ResidentWarmState inspect_h3_run_warm_state_for_test(const void* run);
+
 } // namespace vf::h3
 
 extern "C" {
 
 int vf_h3_run_new(
     const vf::h3::H3RunRequest* req,
+    void** out_run,
+    char* error,
+    size_t error_cap) noexcept;
+
+int vf_h3_run_new_synthetic_for_test(
+    const vf::h3::H3RunRequest* req,
+    int32_t enc_layers,
+    int32_t dit_layers,
     void** out_run,
     char* error,
     size_t error_cap) noexcept;

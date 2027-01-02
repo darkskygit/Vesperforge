@@ -6356,7 +6356,15 @@ impl ImageEngineBackend for NativeImages {
     }
 
     fn prepare_with_details(&self, request: ImageJob) -> Result<(PreparedImage, ImageDetails)> {
-        self.prepare_opened(request, None)
+        self.prepare_opened(request, None, true, None)
+    }
+
+    fn prepare_with_details_cancellable(
+        &self,
+        request: ImageJob,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(PreparedImage, ImageDetails)> {
+        self.prepare_opened(request, None, true, cancel.as_deref())
     }
 
     fn plan(
@@ -6367,7 +6375,7 @@ impl ImageEngineBackend for NativeImages {
         // An upscale job opens its weights by path.
         let opened = changed.filter(|(spec, _)| spec.kind == ModelKind::Image)
             .map(|(spec, budget)| self.open_image_model(spec, budget)).transpose()?;
-        self.prepare_opened(request, opened)
+        self.prepare_opened(request, opened, false, None)
     }
 }
 
@@ -6377,6 +6385,8 @@ impl NativeImages {
         &self,
         request: ImageJob,
         opened: Option<OpenedImage>,
+        precompute_adaln: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(PreparedImage, ImageDetails)> {
         match request {
             ImageJob::Upscale {
@@ -6539,7 +6549,7 @@ impl NativeImages {
                     let staged_images::Preparation {
                         width, height, mut prepared, mut details,
                         loras,
-                    } = staged.prepare(&spec, &options)?;
+                    } = staged.prepare(&spec, &options, precompute_adaln, cancel)?;
                     let mut memory = staged.memory;
                     if let Some(anima_paths) = staged.anima_paths() {
                         let image_rows = (u64::from(width) / 16).saturating_mul(u64::from(height) / 16);

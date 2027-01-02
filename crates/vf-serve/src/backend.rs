@@ -536,6 +536,14 @@ pub trait ImageEngineBackend: Send + Sync + 'static {
         ))
     }
 
+    fn prepare_with_details_cancellable(
+        &self,
+        request: ImageJob,
+        _cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(PreparedImage, ImageDetails)> {
+        self.prepare_with_details(request)
+    }
+
     /// Validate and prepare `request` for a plan that never runs. `changed` describes the
     /// requested model when its checkpoint changed on disk and the device has not taken it over.
     /// Prepare against that checkpoint without publishing it.
