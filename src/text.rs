@@ -1766,7 +1766,7 @@ impl TextModel {
 
     /// Check whether the model supports lossless sampled copy or DSpark drafting.
     pub fn supports_sampled_copy(&self) -> bool {
-        matches!(self.kind, ModelKind::DeepSeek41)
+        matches!(self.kind, ModelKind::DeepSeek41 | ModelKind::Inkling2)
     }
 
     /// Whether an external DFlash2 draft model is attached.
@@ -5186,14 +5186,16 @@ impl TextModel {
         Ok(steps.to_vec())
     }
 
-    /// Verify lossless sampled copy or DSpark drafts across two to four ready DeepSeek sessions.
+    /// Verify lossless sampled copy or DSpark drafts across two to four ready sessions.
     pub fn decode_copy_sampled_batch(
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, usize, &SamplingSpec)],
     ) -> Result<Vec<DeepSeekCopyStep>, TextError> {
         use crate::scheduler::MAX_PREFILL_LANES;
         let width = lanes.len();
-        if self.kind != ModelKind::DeepSeek41 || !(2..=MAX_PREFILL_LANES).contains(&width) {
+        if !matches!(self.kind, ModelKind::DeepSeek41 | ModelKind::Inkling2)
+            || !(2..=MAX_PREFILL_LANES).contains(&width)
+        {
             return Err(TextError::other(
                 "invalid sampled copy batch model or width".into(),
             ));
@@ -5209,9 +5211,14 @@ impl TextModel {
                 "sampled copy batch requires an exact decode plan".into(),
             ));
         }
-        // SAFETY: The model is live and this call only reads its routing policy.
-        let max_rows =
-            unsafe { vf_dsv41_copy_batch_max_rows(self.native.as_ptr(), width, decode_plan.bits()) as usize };
+        let max_rows = match self.kind {
+            // SAFETY: The model is live and this call only reads its routing policy.
+            ModelKind::DeepSeek41 => unsafe {
+                vf_dsv41_copy_batch_max_rows(self.native.as_ptr(), width, decode_plan.bits()) as usize
+            },
+            ModelKind::Inkling2 => (16 / width).min(8),
+            _ => unreachable!(),
+        };
         let mut inputs = [NativeSampledDeepSeekCopyBatchLane {
             session: std::ptr::null_mut(),
             token: 0,
@@ -5235,7 +5242,7 @@ impl TextModel {
                 || spec.temperature <= 0.0
             {
                 return Err(TextError::other(
-                    "sampled copy batch lanes must be ready unconstrained sampled DeepSeek sessions"
+                    "sampled copy batch lanes must be ready unconstrained sampled sessions"
                         .into(),
                 ));
             }
@@ -5246,7 +5253,11 @@ impl TextModel {
                 .next_position
                 .checked_add(cap as i32)
                 .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
-            let growth_rows = if max_rows == DEEPSEEK_COPY_ROWS { cap.min(1) } else { cap };
+            let growth_rows = if self.kind == ModelKind::DeepSeek41 && max_rows == DEEPSEEK_COPY_ROWS {
+                cap.min(1)
+            } else {
+                cap
+            };
             let projected = session.consumed + growth_rows;
             max_projected = max_projected.max(projected);
             growth += session.projected_kv_growth(session.consumed, projected);
@@ -5263,21 +5274,32 @@ impl TextModel {
         let steps = &mut steps[..width];
         let _engram = self.deepseek_engram.as_deref().map(DeepSeekEngram::begin_decode);
         native_call(|err, cap| unsafe {
-            vf_dsv41_copy_batch_sampled_step(
-                inputs.as_ptr(),
-                width,
-                decode_plan.bits(),
-                true,
-                steps.as_mut_ptr(),
-                err,
-                cap,
-            )
+            match self.kind {
+                ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_batch_sampled_step(
+                    inputs.as_ptr(),
+                    width,
+                    decode_plan.bits(),
+                    true,
+                    steps.as_mut_ptr(),
+                    err,
+                    cap,
+                ),
+                _ => vf_dsv41_copy_batch_sampled_step(
+                    inputs.as_ptr(),
+                    width,
+                    decode_plan.bits(),
+                    true,
+                    steps.as_mut_ptr(),
+                    err,
+                    cap,
+                ),
+            }
         })?;
         let nonfinite = steps.iter().any(|step| step.nonfinite);
         if nonfinite {
             return Err(TextError::copy_nonfinite(
                 steps.iter().map(DeepSeekCopyBatchStep::verify_rows).sum(),
-                "non-finite DeepSeek sampled copy batch logits",
+                "non-finite sampled copy batch logits",
             ));
         }
         for (((session, _, _, _), &cap), step) in
@@ -9050,12 +9072,17 @@ impl TextSession<'_> {
 
     /// Whether this lane can run lossless sampled copy or DSpark drafting.
     pub fn copy_sampled_ready(&self) -> bool {
-        self.model.kind == ModelKind::DeepSeek41
-            && self.ready
+        self.ready
             && self.context_left() >= 2
             && self.plan.for_decode().is_exact()
             && self.precision_mode.allows_certified_defaults()
-            && unsafe { vf_dsv41_copy_ready(self.native.as_ptr(), true) }
+            && unsafe {
+                match self.model.kind {
+                    ModelKind::DeepSeek41 => vf_dsv41_copy_ready(self.native.as_ptr(), true),
+                    ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_ready(self.native.as_ptr()),
+                    _ => false,
+                }
+            }
     }
 
     /// Run one lossless single-lane DeepSeek greedy step with unanchored n-gram copy drafting.
@@ -9074,19 +9101,29 @@ impl TextSession<'_> {
         &mut self, token: u32, max_emit: usize, spec: &SamplingSpec,
     ) -> Result<Option<DeepSeekCopyStep>, TextError> {
         let allow_dspark = self.precision_mode.allows_certified_defaults();
-        if self.model.kind != ModelKind::DeepSeek41
+        if !matches!(self.model.kind, ModelKind::DeepSeek41 | ModelKind::Inkling2)
             || !spec.supports_dflash2()
             || !spec.temperature.is_finite()
             || spec.temperature <= 0.0
             || !self.ready
             || max_emit.min(self.context_left()) < 2
             || !self.plan.for_decode().is_exact()
-            || !unsafe { vf_dsv41_copy_ready(self.native.as_ptr(), allow_dspark) }
         {
             return Ok(None);
         }
+        let native_ready = unsafe {
+            match self.model.kind {
+                ModelKind::DeepSeek41 => vf_dsv41_copy_ready(self.native.as_ptr(), allow_dspark),
+                ModelKind::Inkling2 => allow_dspark && inkling2_runtime::vf_inkling2_dspark_ready(self.native.as_ptr()),
+                _ => false,
+            }
+        };
+        if !native_ready {
+            return Ok(None);
+        }
         self.check_ids(&[token], self.consumed)?;
-        let cap = max_emit.min(self.context_left()).min(DEEPSEEK_COPY_ROWS);
+        let native_cap = if self.model.kind == ModelKind::DeepSeek41 { DEEPSEEK_COPY_ROWS } else { 8 };
+        let cap = max_emit.min(self.context_left()).min(native_cap);
         let plan = self.plan.for_decode();
         self.probe_kv_growth(self.consumed, self.consumed + cap)?;
         let sample = SampleParams::new(spec, self.consumed as u64 + 1);
@@ -9096,19 +9133,34 @@ impl TextSession<'_> {
         self.ready = false;
         let _engram = self.model.deepseek_engram.as_deref().map(DeepSeekEngram::begin_decode);
         native_call(|err, capacity| unsafe {
-            vf_dsv41_copy_step_sampled(
-                self.native.as_ptr(),
-                token,
-                cap as i32,
-                plan.bits(),
-                &sample,
-                allow_dspark,
-                tokens.as_mut_ptr(),
-                &mut count,
-                &mut rows,
-                err,
-                capacity,
-            )
+            match self.model.kind {
+                ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_sampled_step(
+                    self.native.as_ptr(),
+                    token,
+                    cap as i32,
+                    plan.bits(),
+                    &sample,
+                    allow_dspark,
+                    tokens.as_mut_ptr(),
+                    &mut count,
+                    &mut rows,
+                    err,
+                    capacity,
+                ),
+                _ => vf_dsv41_copy_step_sampled(
+                    self.native.as_ptr(),
+                    token,
+                    cap as i32,
+                    plan.bits(),
+                    &sample,
+                    allow_dspark,
+                    tokens.as_mut_ptr(),
+                    &mut count,
+                    &mut rows,
+                    err,
+                    capacity,
+                ),
+            }
         })?;
         self.ready = true;
         if rows > 0 && count == 0 {
@@ -11232,7 +11284,7 @@ pub(crate) struct NativeDeepSeekCopyBatchLane {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct NativeSampledDeepSeekCopyBatchLane {
+pub(crate) struct NativeSampledDeepSeekCopyBatchLane {
     session: *mut c_void,
     token: u32,
     max_emit: i32,

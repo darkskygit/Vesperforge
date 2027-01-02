@@ -2852,6 +2852,277 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
     return results;
 }
 
+MtpVerifyResult forward_mtp_verify_sampled(const Inkling2Model& model,
+                                           Inkling2Session& session,
+                                           std::span<const int32_t> tokens,
+                                           std::span<const Array> draft_q_probs,
+                                           const vf::sampling::Params& sample,
+                                           int max_emit,
+                                           vf::precision::Plan plan,
+                                           std::span<const uint32_t> stop_ids) {
+    MtpSampledVerifyLane lane{&session, tokens, draft_q_probs, sample, max_emit, stop_ids};
+    return forward_mtp_verify_sampled_batch(model, std::span<const MtpSampledVerifyLane>(&lane, 1), plan)[0];
+}
+
+std::vector<MtpVerifyResult> forward_mtp_verify_sampled_batch(
+    const Inkling2Model& model,
+    std::span<const MtpSampledVerifyLane> lanes,
+    vf::precision::Plan plan) {
+    vf::precision::check(plan);
+    if (plan != vf::precision::exact) {
+        throw std::invalid_argument("Inkling2 sampled MTP verify requires exact plan");
+    }
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    const auto& cfg = model.config;
+    if (lanes.empty() || lanes.size() > 4) {
+        throw std::invalid_argument("Inkling2 mtp_verify_sampled_batch supports 1..4 lanes");
+    }
+
+    std::vector<PrefillLane> prefill_lanes;
+    std::vector<StepMark> saved;
+    std::vector<int> ends;
+    prefill_lanes.reserve(lanes.size());
+    saved.reserve(lanes.size());
+    ends.reserve(lanes.size() + 1);
+    ends.push_back(0);
+
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        if (!lane.session) {
+            throw std::invalid_argument("Inkling2 mtp_verify_sampled_batch lane has null session");
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (lanes[j].session == lane.session) {
+                throw std::invalid_argument("Inkling2 mtp_verify_sampled_batch requires distinct sessions");
+            }
+        }
+        const int seq_len = static_cast<int>(lane.tokens.size());
+        if (seq_len < 1 || seq_len > cfg.swa_ring_slack) {
+            throw std::invalid_argument("Inkling2 mtp_verify_sampled_batch supports 1..swa_ring_slack tokens per lane");
+        }
+        if (lane.max_emit < 1) {
+            throw std::invalid_argument("Inkling2 mtp_verify_sampled_batch requires max_emit >= 1");
+        }
+        if (lane.draft_q_probs.size() != static_cast<size_t>(seq_len - 1)) {
+            throw std::invalid_argument("Inkling2 sampled MTP verify needs matching draft distributions");
+        }
+        if (!std::isfinite(lane.sample.temperature) || !(lane.sample.temperature > 0.0f)) {
+            throw std::invalid_argument("Inkling2 sampled MTP verify requires finite positive temperature");
+        }
+        if ((lane.sample.flags & vf::sampling::flag_mask) != 0) {
+            throw std::invalid_argument("Inkling2 sampled MTP verify does not support grammar masks");
+        }
+        if ((lane.sample.flags & vf::sampling::flag_seen) != 0 ||
+            !std::isfinite(lane.sample.presence_penalty) || lane.sample.presence_penalty != 0.0f) {
+            throw std::invalid_argument("Inkling2 sampled MTP verify does not support presence penalty");
+        }
+        ends.push_back(ends.back() + seq_len);
+        prefill_lanes.push_back({lane.session, lane.tokens});
+    }
+    if (ends.back() > 16) {
+        throw std::invalid_argument("Inkling2 mtp_verify_sampled_batch supports at most 16 total rows");
+    }
+
+    for (const auto& lane : lanes) {
+        saved.push_back(lane.session->capture_step_mark());
+    }
+    struct RollbackGuard {
+        std::span<const MtpSampledVerifyLane> lanes;
+        const std::vector<StepMark>& saved;
+        bool committed = false;
+        ~RollbackGuard() {
+            if (!committed) {
+                for (size_t i = 0; i < saved.size(); ++i) {
+                    lanes[i].session->restore_step_mark(saved[i]);
+                }
+            }
+        }
+    } guard{lanes, saved, false};
+
+    const ScopedRot4Nax rot4_nax_guard(false);
+    TrunkResult tr = run_trunk_cohort(
+        model, prefill_lanes, /*exact_lanes=*/true, /*full_logits=*/true,
+        /*update_positions_and_mtp=*/false, /*capture_sconv_inputs=*/true,
+        /*single_stream_decode=*/false, std::nullopt, /*nax_sdpa=*/false,
+        /*verify_pipe=*/false);
+
+    std::vector<std::vector<Array>> lane_rej(lanes.size());
+    std::vector<std::optional<Array>> lane_bonus(lanes.size());
+    std::vector<Array> eval_roots;
+    eval_roots.reserve(static_cast<size_t>(ends.back()));
+
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        const int s0 = ends[i];
+        const int seq_len = ends[i + 1] - s0;
+        const int k = seq_len - 1;
+        lane_rej[i].reserve(static_cast<size_t>(k));
+        for (int r = 0; r < k; ++r) {
+            vf::sampling::Params rp = lane.sample;
+            rp.abs_pos += static_cast<uint64_t>(r);
+            Array row_logits = mx::slice(tr.logits, {s0 + r, 0}, {s0 + r + 1, cfg.unpadded_vocab_size});
+            lane_rej[i].push_back(vf::sampling::rejection_verify_row0(
+                row_logits, lane.draft_q_probs[static_cast<size_t>(r)],
+                static_cast<uint32_t>(lane.tokens[static_cast<size_t>(r + 1)]), rp, {}, {},
+                vf::sampling::no_extra_seen, static_cast<uint32_t>(r)));
+            eval_roots.push_back(lane_rej[i].back());
+        }
+        vf::sampling::Params bp = lane.sample;
+        bp.abs_pos += static_cast<uint64_t>(k);
+        Array bonus_logits = mx::slice(tr.logits, {s0 + k, 0}, {s0 + k + 1, cfg.unpadded_vocab_size});
+        lane_bonus[i] = vf::sampling::sample_readout(bonus_logits, {&bp, 1}, {});
+        eval_roots.push_back(*lane_bonus[i]);
+    }
+    mx::eval(std::move(eval_roots));
+
+    std::vector<MtpVerifyResult> results(lanes.size());
+    bool any_nonfinite = false;
+
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        auto& res = results[i];
+        const int seq_len = ends[i + 1] - ends[i];
+        const int k = seq_len - 1;
+        const int emit_limit = std::min(seq_len, lane.max_emit);
+        const int draft_check = std::min(k, emit_limit);
+        const auto is_stop = [&](uint32_t tok) {
+            return std::find(lane.stop_ids.begin(), lane.stop_ids.end(), tok) != lane.stop_ids.end();
+        };
+
+        res.emitted.reserve(static_cast<size_t>(emit_limit));
+        bool rejected = false;
+        bool stopped = false;
+        for (int r = 0; r < draft_check; ++r) {
+            const uint32_t* w = lane_rej[i][static_cast<size_t>(r)].data<uint32_t>();
+            if (!w[0]) {
+                res.nonfinite = true;
+                any_nonfinite = true;
+                rejected = true;
+                break;
+            }
+            const uint32_t tok = w[2];
+            res.emitted.push_back(static_cast<int32_t>(tok));
+            if (!w[1]) {
+                rejected = true;
+                break;
+            }
+            ++res.accepted_drafts;
+            if (is_stop(tok)) {
+                stopped = true;
+                break;
+            }
+        }
+        if (!res.nonfinite && !rejected && !stopped &&
+            res.accepted_drafts == k && static_cast<int>(res.emitted.size()) < emit_limit) {
+            const uint32_t* bw = lane_bonus[i]->data<uint32_t>();
+            if (!bw[0]) {
+                res.nonfinite = true;
+                any_nonfinite = true;
+            } else {
+                res.emitted.push_back(static_cast<int32_t>(bw[1]));
+            }
+        }
+    }
+
+    if (any_nonfinite) {
+        for (auto& res : results) {
+            res.emitted.clear();
+            res.accepted_drafts = 0;
+            res.kept_inputs = 0;
+        }
+        return results;
+    }
+
+    std::vector<int> kept_counts(lanes.size(), 0);
+    std::vector<Array> pending;
+    std::vector<Inkling2Session*> mtp_sessions;
+    std::vector<int> mtp_offsets;
+    std::vector<std::vector<Array>> mtp_parts(4);
+    mtp_sessions.reserve(lanes.size());
+    mtp_offsets.reserve(lanes.size() + 1);
+    mtp_offsets.push_back(0);
+    std::vector<size_t> mtp_lane_indices;
+    mtp_lane_indices.reserve(lanes.size());
+
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto& sess = *lanes[i].session;
+        const int saved_pos = saved[i].position;
+        const int s0 = ends[i];
+        const int seq_len = ends[i + 1] - s0;
+        const int kept = static_cast<int>(results[i].emitted.size());
+        kept_counts[i] = kept;
+        results[i].kept_inputs = kept;
+
+        const auto lane_prefix = [s0, kept](const Array& input) {
+            return mx::slice(input, {s0, 0}, {s0 + kept, input.shape(1)});
+        };
+        if (kept < seq_len) {
+            for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+                sess.kv_slot(cid).truncate(saved_pos + kept);
+                const auto& inputs = tr.verify_sconv_inputs[cid].value();
+                const auto& before = saved[i].sconv_states[cid];
+                auto& conv = sess.sconv_state(cid);
+                conv.k_conv = next_sconv_state(before.k_conv, lane_prefix(inputs.k_in));
+                conv.v_conv = next_sconv_state(before.v_conv, lane_prefix(inputs.v_in));
+                conv.attn_conv = next_sconv_state(before.attn_conv, lane_prefix(inputs.attn_in));
+                conv.mlp_conv = next_sconv_state(before.mlp_conv, lane_prefix(inputs.mlp_in));
+            }
+        }
+
+        if (!sess.dspark_disabled() && !tr.target_hiddens.empty()) {
+            std::vector<Array> last_h;
+            last_h.reserve(4);
+            for (int t = 0; t < 4; ++t) {
+                Array seg = lane_prefix(tr.target_hiddens[static_cast<size_t>(t)]);
+                last_h.push_back(mx::slice(seg, {kept - 1, 0}, {kept, cfg.hidden_size}));
+                mtp_parts[static_cast<size_t>(t)].push_back(std::move(seg));
+            }
+            mtp_sessions.push_back(&sess);
+            mtp_offsets.push_back(mtp_offsets.back() + kept);
+            mtp_lane_indices.push_back(i);
+            sess.set_last_target_hiddens(std::move(last_h));
+        }
+
+        if (!tr.external_taps.empty() && sess.has_external_taps()) {
+            std::vector<Array> lane_ext;
+            lane_ext.reserve(tr.external_taps.size());
+            for (const auto& target : tr.external_taps) {
+                if (target.ndim() != 2) {
+                    throw std::logic_error("missing captured external tap hidden state");
+                }
+                lane_ext.push_back(lane_prefix(target));
+            }
+            sess.set_last_external_taps(std::move(lane_ext));
+        }
+    }
+
+    if (!mtp_sessions.empty()) {
+        std::vector<Array> batch_targets;
+        batch_targets.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            auto& parts = mtp_parts[static_cast<size_t>(t)];
+            batch_targets.push_back(parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(parts, 0));
+        }
+        inject_mtp_context_kv_batch(model, mtp_sessions, batch_targets, mtp_offsets, true);
+        for (size_t idx : mtp_lane_indices) {
+            auto& sess = *lanes[idx].session;
+            const int saved_pos = saved[idx].position;
+            for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+                sess.mtp_kv(ml).retain_roots(saved_pos, pending);
+            }
+        }
+    }
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        lanes[i].session->collect_state_roots(pending);
+    }
+    mx::eval(pending);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        lanes[i].session->set_position(saved[i].position + kept_counts[i]);
+    }
+    guard.committed = true;
+    return results;
+}
+
 }  // namespace vf::inkling2
 
 // ---------------------------------------------------------------------------

@@ -588,6 +588,28 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    pub(super) fn vf_inkling2_dspark_sampled_step(
+        session: *mut c_void,
+        token: u32,
+        max_emit: i32,
+        plan: u32,
+        sample: *const crate::sampling::SampleParams,
+        allow_dspark: bool,
+        out: *mut u32,
+        count: *mut usize,
+        out_verify_rows: *mut usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    pub(super) fn vf_inkling2_dspark_batch_sampled_step(
+        lanes: *const crate::text::NativeSampledDeepSeekCopyBatchLane,
+        count: usize,
+        plan: u32,
+        allow_dspark: bool,
+        out: *mut crate::text::DeepSeekCopyBatchStep,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     pub(super) fn vf_inkling2_dspark_stats(session: *const c_void, out: *mut u64);
 }
 
@@ -1024,6 +1046,110 @@ mod tests {
                 b.decode_greedy_capture(token, 0).unwrap()
             );
             compare(&mut a, &mut b);
+        }
+    }
+
+    #[test]
+    fn inkling2_dspark_sampled_solo_batch_and_gates() {
+        let model = TextModel::synthetic_inkling2_for_test(true);
+        assert!(model.supports_sampled_copy());
+
+        let sampled = SamplingSpec {
+            temperature: 0.85,
+            top_p: 0.92,
+            top_k: Some(16),
+            seed: 4242,
+            ..Default::default()
+        };
+        let greedy = SamplingSpec::default();
+        let penalized = SamplingSpec {
+            presence_penalty: 0.25,
+            ..sampled.clone()
+        };
+
+        // PrecisionMode::Exact disables sampled DSpark to preserve exact baseline behavior.
+        let prompt = [2u32, 19, 31, 67, 107, 53, 131, 151];
+        let mut exact_sess = model.session(128).unwrap();
+        exact_sess.set_precision_mode(PrecisionMode::Exact);
+        exact_sess.set_plan(Plan::EXACT).unwrap();
+        let anchor = exact_sess.prefill(&prompt).unwrap().token_id;
+        assert!(!exact_sess.copy_sampled_ready());
+        assert!(exact_sess.copy_step_sampled(anchor, 8, &sampled).unwrap().is_none());
+
+        // Non-exact decode plans and unsupported sampling parameters must return None.
+        let mut gated = model.session(128).unwrap();
+        gated.set_precision_mode(PrecisionMode::Auto);
+        gated.set_plan(Plan::C_VERIFY_NAX_SDPA).unwrap();
+        let _ = gated.prefill(&prompt).unwrap();
+        assert!(!gated.copy_sampled_ready());
+        assert!(gated.copy_step_sampled(anchor, 8, &sampled).unwrap().is_none());
+        gated.set_plan(Plan::EXACT).unwrap();
+        assert!(gated.copy_sampled_ready());
+        assert!(gated.copy_step_sampled(anchor, 8, &greedy).unwrap().is_none());
+        assert!(gated.copy_step_sampled(anchor, 8, &penalized).unwrap().is_none());
+
+        // W=2..4 batched sampled DSpark must match W=1 solo sampled DSpark bit for bit.
+        for width in 2..=4usize {
+            let mut single_sessions = Vec::with_capacity(width);
+            let mut batch_sessions = Vec::with_capacity(width);
+            let mut anchors = Vec::with_capacity(width);
+            let mut specs = Vec::with_capacity(width);
+            for lane in 0..width {
+                let lane_prompt: Vec<u32> = (0..(6 + lane * 2))
+                    .map(|idx| ((idx * 13 + lane * 7 + 5) % 230) as u32)
+                    .collect();
+                let mut s1 = model.session(128).unwrap();
+                let mut sb = model.session(128).unwrap();
+                s1.set_precision_mode(PrecisionMode::Auto);
+                sb.set_precision_mode(PrecisionMode::Auto);
+                s1.set_plan(Plan::EXACT).unwrap();
+                sb.set_plan(Plan::EXACT).unwrap();
+                let a1 = s1.prefill(&lane_prompt).unwrap().token_id;
+                let ab = sb.prefill(&lane_prompt).unwrap().token_id;
+                assert_eq!(a1, ab);
+                single_sessions.push(s1);
+                batch_sessions.push(sb);
+                anchors.push(a1);
+                specs.push(SamplingSpec {
+                    temperature: 0.75 + 0.1 * lane as f32,
+                    top_p: 0.9,
+                    top_k: Some(12 + lane as u32 * 2),
+                    seed: 9001 + lane as u64 * 131,
+                    ..Default::default()
+                });
+            }
+
+            let mut single_steps = Vec::with_capacity(width);
+            let max_rows = (16 / width).min(8);
+            for lane in 0..width {
+                let step = single_sessions[lane]
+                    .copy_step_sampled(anchors[lane], max_rows, &specs[lane])
+                    .unwrap()
+                    .expect("solo sampled DSpark step");
+                assert!(step.count >= 1);
+                assert!(single_sessions[lane].dspark_stats().draft_tokens > 0);
+                single_steps.push(step);
+            }
+
+            let mut batch_inputs: Vec<(&mut TextSession<'_>, u32, usize, &SamplingSpec)> = batch_sessions
+                .iter_mut()
+                .enumerate()
+                .map(|(lane, sess)| (sess, anchors[lane], max_rows, &specs[lane]))
+                .collect();
+            let batch_steps = model.decode_copy_sampled_batch(&mut batch_inputs).unwrap();
+            drop(batch_inputs);
+
+            for lane in 0..width {
+                assert_eq!(batch_steps[lane].committed(), single_steps[lane].committed());
+                let next_tok = *single_steps[lane].committed().last().unwrap();
+                let next_single = single_sessions[lane]
+                    .decode_sampled(next_tok, &specs[lane], None, None)
+                    .unwrap();
+                let next_batch = batch_sessions[lane]
+                    .decode_sampled(next_tok, &specs[lane], None, None)
+                    .unwrap();
+                assert_eq!(next_single, next_batch);
+            }
         }
     }
 }

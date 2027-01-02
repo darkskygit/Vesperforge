@@ -30,6 +30,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -8674,6 +8675,585 @@ void test_mtp_fold_chunked_zero_ulp() {
     std::cout << "PASS: mtp_fold_chunked_zero_ulp\n";
 }
 
+// Lossless rejection-sampling DSpark GPU suite for Inkling-2 (W = 1..4).
+void test_dspark_sampled_rejection_gpu_suite() {
+    const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    const Inkling2Model model = build_synthetic_model(cfg, 8720);
+    const int V = cfg.unpadded_vocab_size;
+
+    auto make_prefilled = [&](const std::vector<int32_t>& prompt) {
+        Inkling2Session sess(cfg);
+        (void)forward_prefill(model, sess, prompt, vf::precision::exact);
+        return sess;
+    };
+    auto make_params = [](uint64_t seed, uint64_t abs_pos, float temp, float top_p, uint32_t top_k) {
+        vf::sampling::Params p{};
+        p.seed = seed;
+        p.abs_pos = abs_pos;
+        p.temperature = temp;
+        p.top_p_q20 = static_cast<uint32_t>(std::lround(top_p * static_cast<float>(vf::sampling::top_p_one)));
+        p.top_k = top_k;
+        p.flags = 0;
+        p.presence_penalty = 0.0f;
+        return p;
+    };
+
+    // 1. W=1 vs W=2..4 bit-exact parity for sampled propose + verify + post-verify decode.
+    for (int width : {2, 3, 4}) {
+        std::vector<Inkling2Session> batch_s;
+        std::vector<Inkling2Session> single_s;
+        std::vector<int32_t> anchors(static_cast<size_t>(width));
+        std::vector<vf::sampling::Params> params(static_cast<size_t>(width));
+        batch_s.reserve(static_cast<size_t>(width));
+        single_s.reserve(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            std::vector<int32_t> prompt;
+            const int plen = 7 + i * 3;
+            for (int t = 0; t < plen; ++t) {
+                prompt.push_back((t * 5 + i * 3 + 1) % (V - 2));
+            }
+            batch_s.push_back(make_prefilled(prompt));
+            single_s.push_back(make_prefilled(prompt));
+            anchors[static_cast<size_t>(i)] = (i * 7 + 3) % (V - 2);
+            params[static_cast<size_t>(i)] = make_params(
+                0x1000u + static_cast<uint64_t>(i * 997),
+                static_cast<uint64_t>(plen + 1),
+                0.7f + 0.15f * static_cast<float>(i),
+                0.85f + 0.03f * static_cast<float>(i),
+                static_cast<uint32_t>(8 + i * 2));
+        }
+
+        std::vector<MtpProposeLane> planes(static_cast<size_t>(width));
+        std::vector<MtpDraftResult> single_props(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            planes[static_cast<size_t>(i)] = {
+                &batch_s[static_cast<size_t>(i)], anchors[static_cast<size_t>(i)], 3,
+                &params[static_cast<size_t>(i)]};
+            single_props[static_cast<size_t>(i)] = forward_mtp_propose(
+                model, single_s[static_cast<size_t>(i)], anchors[static_cast<size_t>(i)],
+                vf::precision::exact, 3, &params[static_cast<size_t>(i)]);
+        }
+        auto batch_props = forward_mtp_propose_batch(model, planes, vf::precision::exact);
+        for (int i = 0; i < width; ++i) {
+            const auto& bp = batch_props[static_cast<size_t>(i)];
+            const auto& sp = single_props[static_cast<size_t>(i)];
+            check(bp.draft_tokens == sp.draft_tokens && bp.draft_tokens.size() == 3,
+                  "sampled Inkling2 batch vs single draft_tokens mismatch");
+            check(bp.draft_q_probs.size() == 3 && sp.draft_q_probs.size() == 3,
+                  "sampled Inkling2 batch vs single draft_q_probs count mismatch");
+            for (size_t r = 0; r < 3; ++r) {
+                check(bits_equal(bp.draft_q_probs[r], sp.draft_q_probs[r]),
+                      "sampled Inkling2 q_probs W=" + std::to_string(width) + " lane=" + std::to_string(i));
+            }
+        }
+
+        std::vector<std::vector<int32_t>> lane_tokens(static_cast<size_t>(width));
+        std::vector<MtpSampledVerifyLane> vlanes(static_cast<size_t>(width));
+        std::vector<MtpVerifyResult> single_res(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            lane_tokens[static_cast<size_t>(i)].push_back(anchors[static_cast<size_t>(i)]);
+            for (int32_t dt : batch_props[static_cast<size_t>(i)].draft_tokens) {
+                lane_tokens[static_cast<size_t>(i)].push_back(dt);
+            }
+            vlanes[static_cast<size_t>(i)] = {
+                &batch_s[static_cast<size_t>(i)], lane_tokens[static_cast<size_t>(i)],
+                batch_props[static_cast<size_t>(i)].draft_q_probs,
+                params[static_cast<size_t>(i)], 4, {}};
+            single_res[static_cast<size_t>(i)] = forward_mtp_verify_sampled(
+                model, single_s[static_cast<size_t>(i)], lane_tokens[static_cast<size_t>(i)],
+                single_props[static_cast<size_t>(i)].draft_q_probs,
+                params[static_cast<size_t>(i)], 4, vf::precision::exact, {});
+        }
+        auto batch_res = forward_mtp_verify_sampled_batch(model, vlanes, vf::precision::exact);
+        for (int i = 0; i < width; ++i) {
+            const auto& br = batch_res[static_cast<size_t>(i)];
+            const auto& sr = single_res[static_cast<size_t>(i)];
+            check(!br.nonfinite && !sr.nonfinite && br.emitted == sr.emitted &&
+                      br.accepted_drafts == sr.accepted_drafts && br.kept_inputs == sr.kept_inputs,
+                  "sampled Inkling2 verify batch vs single mismatch");
+            const int32_t next_tok = sr.emitted.back();
+            std::vector<Inkling2Session*> bv{&batch_s[static_cast<size_t>(i)]};
+            std::vector<Inkling2Session*> sv{&single_s[static_cast<size_t>(i)]};
+            Array blg = forward_decode_batch(model, bv, {&next_tok, 1}, vf::precision::exact);
+            Array slg = forward_decode_batch(model, sv, {&next_tok, 1}, vf::precision::exact);
+            check(bits_equal(blg, slg),
+                  "sampled Inkling2 post-verify decode mismatch W=" + std::to_string(width));
+        }
+    }
+
+    // 2. Rollback parity across reject0, partial accept, full accept+bonus, stop truncation,
+    //    max_emit truncation, unreached NaN short-circuit, active NaN atomic rollback, and non-exact plan rejection.
+    {
+        const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9};
+        const int32_t anchor = 4;
+        Inkling2Session base = make_prefilled(prompt);
+        const auto p0 = make_params(0x5555u, static_cast<uint64_t>(prompt.size() + 1), 0.9f, 0.95f, 16);
+        auto prop = forward_mtp_propose(model, base, anchor, vf::precision::exact, 3, &p0);
+        check(prop.draft_tokens.size() == 3 && prop.draft_q_probs.size() == 3,
+              "sampled Inkling2 rollback test requires 3 drafts");
+
+        std::vector<int32_t> verify_ids{anchor};
+        for (int32_t dt : prop.draft_tokens) verify_ids.push_back(dt);
+
+        auto check_rollback_case = [&](const char* label,
+                                       const vf::sampling::Params& sp,
+                                       int max_emit,
+                                       std::span<const uint32_t> stops,
+                                       const std::vector<Array>& qs) {
+            Inkling2Session sv = make_prefilled(prompt);
+            auto res = forward_mtp_verify_sampled(
+                model, sv, verify_ids, qs, sp, max_emit, vf::precision::exact, stops);
+            check(!res.nonfinite && res.kept_inputs == static_cast<int>(res.emitted.size()) &&
+                      res.kept_inputs >= 1,
+                  std::string(label) + ": invalid kept_inputs");
+            Inkling2Session sref = make_prefilled(prompt);
+            std::vector<Inkling2Session*> rv{&sref};
+            for (int r = 0; r < res.kept_inputs; ++r) {
+                (void)forward_decode_batch(model, rv, {&verify_ids[static_cast<size_t>(r)], 1},
+                                           vf::precision::exact);
+            }
+            const int32_t next_tok = res.emitted.back();
+            std::vector<Inkling2Session*> vv{&sv};
+            Array lg_v = forward_decode_batch(model, vv, {&next_tok, 1}, vf::precision::exact);
+            Array lg_r = forward_decode_batch(model, rv, {&next_tok, 1}, vf::precision::exact);
+            check(bits_equal(lg_v, lg_r), std::string(label) + ": post-rollback decode mismatch");
+            return res;
+        };
+
+        std::vector<float> zero_match(static_cast<size_t>(V), 0.0f);
+        zero_match[(prop.draft_tokens[0] + 1) % V] = 1.0f;
+        std::vector<Array> reject0_q{
+            Array(zero_match.data(), {V}, mx::float32),
+            prop.draft_q_probs[1], prop.draft_q_probs[2]};
+        auto r0 = check_rollback_case("inkling2_reject0", p0, 4, {}, reject0_q);
+        check(r0.accepted_drafts == 0 && r0.kept_inputs == 1, "expected accepted=0");
+
+        std::vector<float> nan_q(static_cast<size_t>(V), std::numeric_limits<float>::quiet_NaN());
+        std::vector<Array> unreached_nan_q{
+            Array(zero_match.data(), {V}, mx::float32),
+            prop.draft_q_probs[1],
+            Array(nan_q.data(), {V}, mx::float32)};
+        auto r_short = check_rollback_case("inkling2_prefix_short_circuit_nan", p0, 4, {}, unreached_nan_q);
+        check(r_short.accepted_drafts == 0 && r_short.emitted == r0.emitted,
+              "unreached NaN row must be ignored after earlier rejection");
+
+        const auto p_full = make_params(0x5555u, static_cast<uint64_t>(prompt.size() + 1), 0.9f, 1.0f, 0);
+        std::vector<float> tiny_q(static_cast<size_t>(V), 1e-12f);
+        std::vector<Array> all_acc_q{
+            Array(tiny_q.data(), {V}, mx::float32),
+            Array(tiny_q.data(), {V}, mx::float32),
+            Array(tiny_q.data(), {V}, mx::float32)};
+        auto r_all = check_rollback_case("inkling2_full_accept_bonus", p_full, 4, {}, all_acc_q);
+        check(r_all.accepted_drafts == 3 && r_all.kept_inputs == 4, "expected full accept + bonus");
+
+        std::vector<Array> partial_q{
+            Array(tiny_q.data(), {V}, mx::float32),
+            Array(zero_match.data(), {V}, mx::float32),
+            prop.draft_q_probs[2]};
+        auto r_part = check_rollback_case("inkling2_partial_accept", p_full, 4, {}, partial_q);
+        check(r_part.accepted_drafts == 1 && r_part.kept_inputs == 2, "expected accepted=1");
+
+        const std::array<uint32_t, 1> stop_r1{static_cast<uint32_t>(prop.draft_tokens[1])};
+        auto r_stop = check_rollback_case("inkling2_stop_trunc_r1", p_full, 4, stop_r1, all_acc_q);
+        check(r_stop.kept_inputs == 2 && r_stop.emitted.size() == 2, "expected stop truncation at 2");
+
+        auto r_max = check_rollback_case("inkling2_max_emit_2", p_full, 2, {}, all_acc_q);
+        check(r_max.kept_inputs == 2 && r_max.emitted.size() == 2, "expected max_emit truncation at 2");
+
+        // Active NaN row atomic rollback for single-lane and W=3 batch.
+        std::vector<Array> active_nan_q{
+            Array(nan_q.data(), {V}, mx::float32),
+            prop.draft_q_probs[1], prop.draft_q_probs[2]};
+        {
+            Inkling2Session sn = make_prefilled(prompt);
+            Inkling2Session sclean = make_prefilled(prompt);
+            auto rn = forward_mtp_verify_sampled(
+                model, sn, verify_ids, active_nan_q, p0, 4, vf::precision::exact, {});
+            check(rn.nonfinite && rn.emitted.empty() && rn.kept_inputs == 0,
+                  "active NaN row must report nonfinite and empty emission");
+            check(sn.position() == sclean.position(), "single-lane nonfinite must restore position");
+            std::vector<Inkling2Session*> vn{&sn}, vc{&sclean};
+            Array ln = forward_decode_batch(model, vn, {&anchor, 1}, vf::precision::exact);
+            Array lc = forward_decode_batch(model, vc, {&anchor, 1}, vf::precision::exact);
+            check(bits_equal(ln, lc), "single-lane nonfinite atomic rollback mismatch");
+        }
+        {
+            std::vector<Inkling2Session> cs, clean;
+            cs.reserve(3);
+            clean.reserve(3);
+            for (int i = 0; i < 3; ++i) {
+                cs.push_back(make_prefilled(prompt));
+                clean.push_back(make_prefilled(prompt));
+            }
+            std::array<MtpSampledVerifyLane, 3> clanes{{
+                {&cs[0], verify_ids, prop.draft_q_probs, p0, 4, {}},
+                {&cs[1], verify_ids, active_nan_q, p0, 4, {}},
+                {&cs[2], verify_ids, prop.draft_q_probs, p0, 4, {}},
+            }};
+            auto cres = forward_mtp_verify_sampled_batch(model, clanes, vf::precision::exact);
+            check(cres[1].nonfinite && cres[0].emitted.empty() && cres[1].emitted.empty() &&
+                      cres[2].emitted.empty(),
+                  "batch nonfinite must clear all lane emissions");
+            for (int i = 0; i < 3; ++i) {
+                check(cs[static_cast<size_t>(i)].position() == clean[static_cast<size_t>(i)].position(),
+                      "batch nonfinite must restore every lane position");
+                std::vector<Inkling2Session*> va{&cs[static_cast<size_t>(i)]};
+                std::vector<Inkling2Session*> vb{&clean[static_cast<size_t>(i)]};
+                Array la = forward_decode_batch(model, va, {&anchor, 1}, vf::precision::exact);
+                Array lb = forward_decode_batch(model, vb, {&anchor, 1}, vf::precision::exact);
+                check(bits_equal(la, lb), "batch nonfinite rollback mismatch lane " + std::to_string(i));
+            }
+        }
+
+        // Non-exact plan rejection.
+        {
+            Inkling2Session sp = make_prefilled(prompt);
+            bool rejected_single = false;
+            try {
+                (void)forward_mtp_verify_sampled(
+                    model, sp, verify_ids, prop.draft_q_probs, p0, 4, vf::precision::c_verify_nax_sdpa, {});
+            } catch (const std::invalid_argument&) {
+                rejected_single = true;
+            }
+            check(rejected_single, "forward_mtp_verify_sampled must reject non-exact plan");
+
+            MtpSampledVerifyLane lane{&sp, verify_ids, prop.draft_q_probs, p0, 4, {}};
+            bool rejected_batch = false;
+            try {
+                (void)forward_mtp_verify_sampled_batch(
+                    model, std::span<const MtpSampledVerifyLane>(&lane, 1), vf::precision::c_verify_nax_qmv);
+            } catch (const std::invalid_argument&) {
+                rejected_batch = true;
+            }
+            check(rejected_batch, "forward_mtp_verify_sampled_batch must reject non-exact plan");
+        }
+    }
+
+    // 3. GPU chi-squared / TVD statistical equivalence and high-probability EOS 0-KL regression.
+    {
+        const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11};
+        const int32_t anchor = 6;
+        const auto base_p = make_params(1u, static_cast<uint64_t>(prompt.size() + 1), 0.85f, 0.9f, 4);
+
+        Array lg0(0.0f);
+        {
+            Inkling2Session st = make_prefilled(prompt);
+            std::vector<Inkling2Session*> sv{&st};
+            lg0 = forward_decode_batch(model, sv, {&anchor, 1}, vf::precision::exact);
+            mx::eval(lg0);
+        }
+        Array lg0_f32 = mx::astype(mx::reshape(lg0, {V}), mx::float32);
+        mx::eval(lg0_f32);
+        std::vector<float> p0_exact;
+        check(vf::sampling::reference_distribution(
+                  {lg0_f32.data<float>(), static_cast<size_t>(V)}, base_p, {}, {}, p0_exact),
+              "reference_distribution p0 failed");
+
+        std::vector<std::vector<float>> p1_given_y0(static_cast<size_t>(V));
+        std::vector<Array> trunk_lg1(static_cast<size_t>(V), Array(0.0f));
+        for (int y0 = 0; y0 < V; ++y0) {
+            if (!(p0_exact[static_cast<size_t>(y0)] > 0.0f)) continue;
+            Inkling2Session st = make_prefilled(prompt);
+            std::vector<Inkling2Session*> sv{&st};
+            (void)forward_decode_batch(model, sv, {&anchor, 1}, vf::precision::exact);
+            const int32_t y0_i32 = y0;
+            Array lg1 = forward_decode_batch(model, sv, {&y0_i32, 1}, vf::precision::exact);
+            Array lg1_f32 = mx::astype(mx::reshape(lg1, {V}), mx::float32);
+            mx::eval(lg1_f32);
+            auto p1_params = base_p;
+            p1_params.abs_pos += 1;
+            check(vf::sampling::reference_distribution(
+                      {lg1_f32.data<float>(), static_cast<size_t>(V)}, p1_params, {}, {},
+                      p1_given_y0[static_cast<size_t>(y0)]),
+                  "reference_distribution p1 failed");
+            trunk_lg1[static_cast<size_t>(y0)] = mx::reshape(lg1_f32, {1, V});
+        }
+
+        const auto full_p = make_params(1u, static_cast<uint64_t>(prompt.size() + 1), 1.0f, 1.0f, 0);
+        uint64_t e2e_accepted = 0;
+        for (uint64_t seed = 1; seed <= 64; ++seed) {
+            Inkling2Session sv = make_prefilled(prompt);
+            auto sp = full_p;
+            sp.seed = 0x777000u + seed;
+            auto prop = forward_mtp_propose(model, sv, anchor, vf::precision::exact, 2, &sp);
+            std::vector<int32_t> vids{anchor};
+            for (int32_t dt : prop.draft_tokens) vids.push_back(dt);
+            auto vr = forward_mtp_verify_sampled(
+                model, sv, vids, prop.draft_q_probs, sp, 3, vf::precision::exact, {});
+            e2e_accepted += static_cast<uint64_t>(vr.accepted_drafts);
+        }
+        check(e2e_accepted > 0, "expected positive accepted_drafts on synthetic Inkling2 DSpark");
+
+        Inkling2Session s_base = make_prefilled(prompt);
+        auto probe_prop = forward_mtp_propose(model, s_base, anchor, vf::precision::exact, 2, &full_p);
+        check(probe_prop.draft_q_probs.size() == 2, "probe proposal needs 2 draft distributions");
+        Array q0_host = mx::contiguous(probe_prop.draft_q_probs[0]);
+        mx::eval(q0_host);
+        std::vector<float> draft_lg0_vec(static_cast<size_t>(V), -1e9f);
+        for (int i = 0; i < V; ++i) {
+            const float qi = q0_host.data<float>()[i];
+            const float q_logit = qi > 0.0f ? std::log(qi) : -20.0f;
+            draft_lg0_vec[static_cast<size_t>(i)] = 0.5f * lg0_f32.data<float>()[i] + 0.5f * q_logit;
+        }
+        const Array draft_lg0(draft_lg0_vec.data(), {1, V}, mx::float32);
+        const Array trunk_lg0 = mx::reshape(lg0_f32, {1, V});
+
+        constexpr uint64_t N = 12000;
+        constexpr uint64_t B = 400;
+        std::vector<uint64_t> y0_counts(static_cast<size_t>(V), 0);
+        std::vector<uint64_t> y01_counts(static_cast<size_t>(V * V), 0);
+        uint64_t stat_accepted = 0;
+        for (uint64_t start = 0; start < N; start += B) {
+            const uint64_t cur = std::min(B, N - start);
+            std::vector<vf::sampling::SampleDraftResult> d0s;
+            d0s.reserve(cur);
+            std::vector<Array> roots;
+            roots.reserve(cur * 2);
+            for (uint64_t b = 0; b < cur; ++b) {
+                auto dp = base_p;
+                dp.seed = 0x12340000ull + start + b;
+                d0s.push_back(vf::sampling::sample_draft_probs(
+                    draft_lg0, dp, {}, {}, vf::sampling::no_extra_seen, 0u));
+                roots.push_back(d0s.back().readout);
+                roots.push_back(d0s.back().q_probs);
+            }
+            mx::eval(roots);
+
+            std::vector<Array> v0s;
+            v0s.reserve(cur);
+            for (uint64_t b = 0; b < cur; ++b) {
+                const uint32_t* dw = d0s[b].readout.data<uint32_t>();
+                check(dw[0] == 1u, "stat draft 0 failed");
+                auto vp = base_p;
+                vp.seed = 0x12340000ull + start + b;
+                v0s.push_back(vf::sampling::rejection_verify_row0(
+                    trunk_lg0, d0s[b].q_probs, dw[1], vp, {}, {}, vf::sampling::no_extra_seen, 0u));
+            }
+            mx::eval(v0s);
+
+            std::vector<Array> y1s;
+            y1s.reserve(cur);
+            std::vector<uint32_t> y0_batch(cur);
+            for (uint64_t b = 0; b < cur; ++b) {
+                const uint32_t* vw = v0s[b].data<uint32_t>();
+                check(vw[0] == 1u, "stat verify 0 failed");
+                const uint32_t y0 = vw[2];
+                y0_batch[b] = y0;
+                y0_counts[y0]++;
+                if (vw[1]) ++stat_accepted;
+                auto p1 = base_p;
+                p1.seed = 0x12340000ull + start + b;
+                p1.abs_pos += 1;
+                y1s.push_back(vf::sampling::sample_readout(trunk_lg1[y0], {&p1, 1}, {}));
+            }
+            mx::eval(y1s);
+            for (uint64_t b = 0; b < cur; ++b) {
+                const uint32_t* w1 = y1s[b].data<uint32_t>();
+                check(w1[0] == 1u, "stat step 1 readout failed");
+                y01_counts[static_cast<size_t>(y0_batch[b] * static_cast<uint32_t>(V) + w1[1])]++;
+            }
+        }
+        check(stat_accepted > 0, "stat suite must have positive accepted drafts");
+
+        auto check_chi2_tvd = [&](const char* label, const std::vector<uint64_t>& counts,
+                                  const std::vector<float>& expected) {
+            const uint64_t total = std::accumulate(counts.begin(), counts.end(), uint64_t{0});
+            double l1 = 0.0;
+            double chi2 = 0.0;
+            double tail_obs = 0.0;
+            double tail_exp = 0.0;
+            int bins = 0;
+            for (size_t i = 0; i < counts.size(); ++i) {
+                const double p = static_cast<double>(expected[i]);
+                if (p <= 0.0) {
+                    check(counts[i] == 0, std::string(label) + ": illegal token emitted");
+                    continue;
+                }
+                l1 += std::fabs(static_cast<double>(counts[i]) / static_cast<double>(total) - p);
+                const double exp_c = p * static_cast<double>(total);
+                if (exp_c >= 5.0) {
+                    const double diff = static_cast<double>(counts[i]) - exp_c;
+                    chi2 += (diff * diff) / exp_c;
+                    ++bins;
+                } else {
+                    tail_obs += static_cast<double>(counts[i]);
+                    tail_exp += exp_c;
+                }
+            }
+            if (tail_exp >= 5.0) {
+                const double diff = tail_obs - tail_exp;
+                chi2 += (diff * diff) / tail_exp;
+                ++bins;
+            }
+            const double tvd = 0.5 * l1;
+            const int df = std::max(1, bins - 1);
+            const double d = static_cast<double>(df);
+            const double term = 1.0 - 2.0 / (9.0 * d) + 3.0902323 * std::sqrt(2.0 / (9.0 * d));
+            const double limit = df == 1 ? 10.8276 : (df == 2 ? 13.8155 : d * term * term * term);
+            check(tvd < 0.025, std::string(label) + ": TVD too large " + std::to_string(tvd));
+            check(chi2 < limit, std::string(label) + ": chi2 " + std::to_string(chi2) +
+                                    " exceeded p=0.001 limit " + std::to_string(limit));
+        };
+
+        check_chi2_tvd("inkling2_dspark_y0_marginal", y0_counts, p0_exact);
+        std::vector<float> p01_exact(static_cast<size_t>(V * V), 0.0f);
+        for (int a = 0; a < V; ++a) {
+            if (!(p0_exact[static_cast<size_t>(a)] > 0.0f)) continue;
+            for (int b = 0; b < V; ++b) {
+                p01_exact[static_cast<size_t>(a * V + b)] =
+                    p0_exact[static_cast<size_t>(a)] * p1_given_y0[static_cast<size_t>(a)][static_cast<size_t>(b)];
+            }
+        }
+        check_chi2_tvd("inkling2_dspark_y01_joint", y01_counts, p01_exact);
+
+        // High-probability stop_ids / EOS 0-KL marginal regression for W=1 and W=4.
+        {
+            const auto eos_base = make_params(1u, static_cast<uint64_t>(prompt.size() + 1), 1.0f, 1.0f, 0);
+            std::vector<float> p0_eos;
+            check(vf::sampling::reference_distribution(
+                      {lg0_f32.data<float>(), static_cast<size_t>(V)}, eos_base, {}, {}, p0_eos),
+                  "reference_distribution eos_base failed");
+            Inkling2Session s_eos_probe = make_prefilled(prompt);
+            auto eos_probe = forward_mtp_propose(
+                model, s_eos_probe, anchor, vf::precision::exact, 2, &eos_base);
+            Array q0_eos_arr = mx::contiguous(eos_probe.draft_q_probs[0]);
+            mx::eval(q0_eos_arr);
+            const float* q0_eos = q0_eos_arr.data<float>();
+
+            std::vector<uint32_t> order(static_cast<size_t>(V));
+            std::iota(order.begin(), order.end(), 0u);
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                return std::min(p0_eos[a], q0_eos[a]) > std::min(p0_eos[b], q0_eos[b]);
+            });
+            std::vector<uint32_t> stop_ids;
+            double p_stop = 0.0;
+            double q_stop = 0.0;
+            for (uint32_t tok : order) {
+                stop_ids.push_back(tok);
+                p_stop += static_cast<double>(p0_eos[tok]);
+                q_stop += static_cast<double>(q0_eos[tok]);
+                if (p_stop >= 0.25) break;
+            }
+            check(p_stop >= 0.25 && p_stop <= 0.45 && q_stop >= 0.15,
+                  "EOS regression requires high-probability stop set in both target and draft");
+            auto is_stop = [&](uint32_t tok) {
+                return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+            };
+            auto filter_sampled_drafts = [&](const MtpDraftResult& prop, int limit,
+                                             std::vector<int32_t>& verify_ids,
+                                             std::vector<Array>& kept_q) {
+                verify_ids.clear();
+                kept_q.clear();
+                verify_ids.push_back(anchor);
+                int kept = 0;
+                for (size_t idx = 0; idx < prop.draft_tokens.size() && idx < prop.draft_q_probs.size(); ++idx) {
+                    if (kept >= limit) break;
+                    const int32_t dt = prop.draft_tokens[idx];
+                    verify_ids.push_back(dt);
+                    kept_q.push_back(prop.draft_q_probs[idx]);
+                    ++kept;
+                    if (is_stop(static_cast<uint32_t>(dt))) break;
+                }
+                return kept;
+            };
+            auto check_eos_rate = [&](const char* label, uint64_t stop_emitted, uint64_t total) {
+                const double rate = static_cast<double>(stop_emitted) / static_cast<double>(total);
+                const double se = std::sqrt(p_stop * (1.0 - p_stop) / static_cast<double>(total));
+                const double z = std::fabs(rate - p_stop) / se;
+                check(z < 3.5, std::string(label) + ": EOS rate " + std::to_string(rate) +
+                                   " diverged from p_stop " + std::to_string(p_stop) +
+                                   " (z=" + std::to_string(z) + ")");
+                check(rate > p_stop * p_stop + 0.08,
+                      std::string(label) + ": EOS rate collapsed toward p_stop^2");
+            };
+
+            constexpr uint64_t N_W1 = 400;
+            uint64_t w1_stop_drafted = 0;
+            uint64_t w1_stop_emitted = 0;
+            for (uint64_t s = 0; s < N_W1; ++s) {
+                Inkling2Session sv = make_prefilled(prompt);
+                auto sp = eos_base;
+                sp.seed = 0xE0510000ull + s;
+                auto prop = forward_mtp_propose(model, sv, anchor, vf::precision::exact, 3, &sp);
+                std::vector<int32_t> vids;
+                std::vector<Array> qs;
+                const int kept = filter_sampled_drafts(prop, 3, vids, qs);
+                if (!prop.draft_tokens.empty() && is_stop(static_cast<uint32_t>(prop.draft_tokens[0]))) {
+                    check(kept == 1, "W=1 sampled stop draft at step 0 must be retained as final draft");
+                    ++w1_stop_drafted;
+                }
+                auto vr = forward_mtp_verify_sampled(
+                    model, sv, vids, qs, sp, 4, vf::precision::exact, stop_ids);
+                check(!vr.nonfinite && !vr.emitted.empty(), "W=1 EOS verify emitted empty");
+                if (is_stop(static_cast<uint32_t>(vr.emitted[0]))) {
+                    check(vr.emitted.size() == 1, "W=1 EOS emission must truncate subsequent tokens");
+                    ++w1_stop_emitted;
+                }
+            }
+            check(w1_stop_drafted >= 30, "W=1 EOS regression did not draft enough stop tokens");
+            check_eos_rate("inkling2_dspark_eos_w1", w1_stop_emitted, N_W1);
+
+            constexpr uint64_t N_BATCHES = 100;
+            uint64_t w4_stop_drafted = 0;
+            uint64_t w4_stop_emitted = 0;
+            bool checked_stop_parity = false;
+            for (uint64_t b = 0; b < N_BATCHES; ++b) {
+                std::vector<Inkling2Session> bs;
+                bs.reserve(4);
+                std::array<vf::sampling::Params, 4> sps{};
+                std::vector<MtpProposeLane> planes(4);
+                for (size_t i = 0; i < 4; ++i) {
+                    bs.push_back(make_prefilled(prompt));
+                    sps[i] = eos_base;
+                    sps[i].seed = 0xE0540000ull + b * 4 + i;
+                    planes[i] = {&bs[i], anchor, 3, &sps[i]};
+                }
+                auto props = forward_mtp_propose_batch(model, planes, vf::precision::exact);
+                std::array<std::vector<int32_t>, 4> vids{};
+                std::array<std::vector<Array>, 4> qs{};
+                std::array<MtpSampledVerifyLane, 4> vlanes{};
+                bool batch_has_stop_draft = false;
+                for (size_t i = 0; i < 4; ++i) {
+                    const int kept = filter_sampled_drafts(props[i], 3, vids[i], qs[i]);
+                    if (!props[i].draft_tokens.empty() &&
+                        is_stop(static_cast<uint32_t>(props[i].draft_tokens[0]))) {
+                        check(kept == 1, "W=4 sampled stop draft at step 0 must be retained as final draft");
+                        ++w4_stop_drafted;
+                        batch_has_stop_draft = true;
+                    }
+                    vlanes[i] = {&bs[i], vids[i], qs[i], sps[i], 4, stop_ids};
+                }
+                auto cres = forward_mtp_verify_sampled_batch(model, vlanes, vf::precision::exact);
+                for (size_t i = 0; i < 4; ++i) {
+                    check(!cres[i].nonfinite && !cres[i].emitted.empty(), "W=4 EOS verify failed");
+                    if (is_stop(static_cast<uint32_t>(cres[i].emitted[0]))) {
+                        check(cres[i].emitted.size() == 1, "W=4 EOS emission must truncate subsequent tokens");
+                        ++w4_stop_emitted;
+                    }
+                }
+                if (batch_has_stop_draft && !checked_stop_parity) {
+                    for (size_t i = 0; i < 4; ++i) {
+                        Inkling2Session ss = make_prefilled(prompt);
+                        auto sp_prop = forward_mtp_propose(
+                            model, ss, anchor, vf::precision::exact, 3, &sps[i]);
+                        std::vector<int32_t> svids;
+                        std::vector<Array> sqs;
+                        (void)filter_sampled_drafts(sp_prop, 3, svids, sqs);
+                        auto sr = forward_mtp_verify_sampled(
+                            model, ss, svids, sqs, sps[i], 4, vf::precision::exact, stop_ids);
+                        check(cres[i].emitted == sr.emitted, "W=4 vs W=1 EOS emitted mismatch");
+                    }
+                    checked_stop_parity = true;
+                }
+            }
+            check(w4_stop_drafted >= 30 && checked_stop_parity,
+                  "W=4 EOS regression did not draft enough stop tokens");
+            check_eos_rate("inkling2_dspark_eos_w4", w4_stop_emitted, N_BATCHES * 4);
+        }
+    }
+    std::cout << "PASS: dspark_sampled_rejection_gpu_suite\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -8737,6 +9317,7 @@ int main(int argc, char** argv) {
     test_cohort_mtp_spans_and_batch_mechanical_gates();
     test_mtp_fold_chunked_zero_ulp();
     test_rot4_kv_lifecycle_dspark_rollback_and_multiturn();
+    test_dspark_sampled_rejection_gpu_suite();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

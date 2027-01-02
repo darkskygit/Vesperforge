@@ -132,6 +132,33 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
     std::span<const uint32_t> stop_ids = {},
     std::span<const std::span<const uint32_t>> per_lane_stop_ids = {});
 
+struct MtpSampledVerifyLane {
+    Inkling2Session* session = nullptr;
+    std::span<const int32_t> tokens;
+    std::span<const Array> draft_q_probs;
+    vf::sampling::Params sample{};
+    int max_emit = 0;
+    std::span<const uint32_t> stop_ids;
+};
+
+// Lossless rejection-sampling verification for one lane over tokens = [t0, d1, ..., dK].
+// Requires Plan::exact and rolls back atomically when any checked row is non-finite.
+MtpVerifyResult forward_mtp_verify_sampled(const Inkling2Model& model,
+                                           Inkling2Session& session,
+                                           std::span<const int32_t> tokens,
+                                           std::span<const Array> draft_q_probs,
+                                           const vf::sampling::Params& sample,
+                                           int max_emit,
+                                           vf::precision::Plan plan = vf::precision::exact,
+                                           std::span<const uint32_t> stop_ids = {});
+
+// Batched lossless rejection-sampling verification across 1..4 distinct sessions.
+// Requires Plan::exact and rolls back the entire batch atomically on any non-finite checked row.
+std::vector<MtpVerifyResult> forward_mtp_verify_sampled_batch(
+    const Inkling2Model& model,
+    std::span<const MtpSampledVerifyLane> lanes,
+    vf::precision::Plan plan = vf::precision::exact);
+
 }  // namespace vf::inkling2
 
 extern "C" {

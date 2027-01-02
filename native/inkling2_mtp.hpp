@@ -10,7 +10,9 @@
 #include "inkling2_load.hpp"
 #include "precision.hpp"
 #include "row_contiguous.hpp"
+#include "sampling_readout.hpp"
 #include "stream_sync.hpp"
+#include "text_readout.hpp"
 
 #include <mlx/config.h>
 #include <mlx/mlx.h>
@@ -62,7 +64,8 @@ inline thread_local uint64_t markov_shortlist_calls = 0;
 inline thread_local uint64_t markov_rnn_fused_calls = 0;
 
 struct MtpDraftResult {
-    std::vector<int32_t> draft_tokens;  // length block_size - 1
+    std::vector<int32_t> draft_tokens;  // length up to block_size - 1
+    std::vector<Array> draft_q_probs;   // sampled mode: normalized FP32 [unpadded_vocab_size] per draft
     Array base_logits;                  // [block_size - 1, unpadded_vocab_size] F32
 
     MtpDraftResult() : base_logits(Array(0.0f)) {}
@@ -73,6 +76,7 @@ struct MtpVerifyResult {
     std::vector<int32_t> emitted;
     int accepted_drafts = 0;
     int kept_inputs = 0;
+    bool nonfinite = false;
 };
 
 // Apply standard half-split RoPE to [T, H, D] BF16 at positions start_pos..start_pos+T-1.
@@ -2078,7 +2082,8 @@ inline MtpDraftResult forward_mtp_propose(const Inkling2Model& model,
                                           const Inkling2Session& session,
                                           int32_t anchor_id,
                                           vf::precision::Plan plan = vf::precision::exact,
-                                          int max_drafts = -1) {
+                                          int max_drafts = -1,
+                                          const vf::sampling::Params* sample = nullptr) {
     vf::precision::check(plan);
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     if (anchor_id < 0 || anchor_id >= model.config.unpadded_vocab_size) {
@@ -2089,6 +2094,18 @@ inline MtpDraftResult forward_mtp_propose(const Inkling2Model& model,
     }
     if (!session.has_last_target_hiddens() || session.last_target_hiddens().size() != 4) {
         throw std::logic_error("Inkling2 MTP propose requires captured target hidden states");
+    }
+    if (sample != nullptr) {
+        if (!std::isfinite(sample->temperature) || !(sample->temperature > 0.0f)) {
+            throw std::invalid_argument("Inkling2 sampled MTP propose requires finite positive temperature");
+        }
+        if ((sample->flags & vf::sampling::flag_mask) != 0) {
+            throw std::invalid_argument("Inkling2 sampled MTP propose does not support grammar masks");
+        }
+        if ((sample->flags & vf::sampling::flag_seen) != 0 ||
+            !std::isfinite(sample->presence_penalty) || sample->presence_penalty != 0.0f) {
+            throw std::invalid_argument("Inkling2 sampled MTP propose does not support presence penalty");
+        }
     }
 
     const auto& cfg = model.config;
@@ -2148,6 +2165,71 @@ inline MtpDraftResult forward_mtp_propose(const Inkling2Model& model,
     const int rank = cfg.mtp_markov_rank;
     Array s_rnn = mx::zeros({1, rank}, mx::float32);
     Array rnn_bias = mx::reshape(mx::astype(mtp.markov_rnn_proj_bias, mx::float32), {3 * rank});
+
+    if (sample != nullptr) {
+        Array fold_b_row = mx::reshape(mtp.fold_b, {1, cfg.unpadded_vocab_size});
+        Array prev_tok_arr = anchor_idx;
+        std::vector<Array> step_readouts;
+        std::vector<Array> step_q_probs;
+        step_readouts.reserve(static_cast<size_t>(req_k));
+        step_q_probs.reserve(static_cast<size_t>(req_k));
+
+        for (int k = 1; k <= req_k; ++k) {
+            Array proj_raw = inkling2_markov_rnn_pack_proj_metal(
+                s_rnn, mtp.markov_w1, prev_tok_arr, h_draft_tail, k - 1, f_rnn,
+                mtp.markov_rnn_proj_weight);
+            Array latent(0.0f);
+            std::tie(s_rnn, latent) = inkling2_markov_rnn_step_metal(proj_raw, rnn_bias, s_rnn);
+            Array delta = dense_linear_exact_metal(latent, mtp.fold_w, mx::float32);
+            Array base_k = mx::slice(base_logits, {k - 1, 0}, {k, cfg.unpadded_vocab_size});
+            Array step_logits = mx::add(mx::add(base_k, fold_b_row), delta);
+
+            vf::sampling::Params step_params = *sample;
+            step_params.abs_pos += static_cast<uint64_t>(k - 1);
+            auto draft = vf::sampling::sample_draft_probs(
+                step_logits, step_params, {}, {}, vf::sampling::no_extra_seen,
+                static_cast<uint32_t>(k - 1));
+            step_readouts.push_back(draft.readout);
+            step_q_probs.push_back(std::move(draft.q_probs));
+
+            if (k < req_k) {
+                Array ok = mx::greater(mx::slice(draft.readout, {0, 0}, {1, 1}), Array(0u, mx::uint32));
+                Array tok = mx::astype(mx::slice(draft.readout, {0, 1}, {1, 2}), mx::int32);
+                prev_tok_arr = mx::reshape(mx::where(ok, tok, Array(0, mx::int32)), {1});
+            }
+        }
+
+        Array all_readouts = step_readouts.size() == 1
+            ? step_readouts[0]
+            : mx::concatenate(std::move(step_readouts), 0);
+        std::vector<Array> eval_roots;
+        eval_roots.reserve(1 + step_q_probs.size());
+        eval_roots.push_back(all_readouts);
+        for (const auto& q : step_q_probs) {
+            eval_roots.push_back(q);
+        }
+        mx::eval(std::move(eval_roots));
+
+        const uint32_t* selected = all_readouts.data<uint32_t>();
+        MtpDraftResult res;
+        res.base_logits = base_logits;
+        res.draft_tokens.reserve(static_cast<size_t>(req_k));
+        bool ok_all = true;
+        for (int k = 0; k < req_k; ++k) {
+            if (!selected[2 * k]) {
+                ok_all = false;
+                break;
+            }
+            res.draft_tokens.push_back(static_cast<int32_t>(selected[2 * k + 1]));
+        }
+        if (ok_all) {
+            res.draft_q_probs = std::move(step_q_probs);
+        } else {
+            res.draft_tokens.clear();
+        }
+        return res;
+    }
+
     const auto shortlist = inkling2_markov_shortlist(
         base_logits, mtp.fold_b, mtp.fold_w, cfg.unpadded_vocab_size);
 
@@ -2195,6 +2277,7 @@ struct MtpProposeLane {
     const Inkling2Session* session = nullptr;
     int32_t anchor_id = 0;
     int max_drafts = 0;
+    const vf::sampling::Params* sample = nullptr;
 };
 
 // Batched DSpark 3-layer draft forward + Markov RNN across W = 1..4 lanes.
@@ -2220,8 +2303,11 @@ inline std::vector<MtpDraftResult> forward_mtp_propose_batch(
     const int w_lanes = static_cast<int>(lanes.size());
 
     int max_k = 0;
+    bool any_sampled = false;
     std::vector<int32_t> anchor_ids;
+    std::vector<int> lane_req_k;
     anchor_ids.reserve(lanes.size());
+    lane_req_k.reserve(lanes.size());
     for (const auto& lane : lanes) {
         if (!lane.session) {
             throw std::invalid_argument("Inkling2 batched MTP propose lane has null session");
@@ -2236,14 +2322,28 @@ inline std::vector<MtpDraftResult> forward_mtp_propose_batch(
         if (lane.max_drafts < 1) {
             throw std::invalid_argument("Inkling2 batched MTP propose requires max_drafts >= 1");
         }
+        if (lane.sample != nullptr) {
+            any_sampled = true;
+            if (!std::isfinite(lane.sample->temperature) || !(lane.sample->temperature > 0.0f)) {
+                throw std::invalid_argument("Inkling2 sampled MTP propose requires finite positive temperature");
+            }
+            if ((lane.sample->flags & vf::sampling::flag_mask) != 0) {
+                throw std::invalid_argument("Inkling2 sampled MTP propose does not support grammar masks");
+            }
+            if ((lane.sample->flags & vf::sampling::flag_seen) != 0 ||
+                !std::isfinite(lane.sample->presence_penalty) || lane.sample->presence_penalty != 0.0f) {
+                throw std::invalid_argument("Inkling2 sampled MTP propose does not support presence penalty");
+            }
+        }
         const int req_k = std::min(b_len - 1, lane.max_drafts);
         max_k = std::max(max_k, req_k);
         anchor_ids.push_back(lane.anchor_id);
+        lane_req_k.push_back(req_k);
     }
 
     if (w_lanes == 1) {
         return {forward_mtp_propose(
-            model, *lanes[0].session, lanes[0].anchor_id, plan, lanes[0].max_drafts)};
+            model, *lanes[0].session, lanes[0].anchor_id, plan, lanes[0].max_drafts, lanes[0].sample)};
     }
 
     // Build [W * b_len, d] draft block input: slot 0 = anchor_emb[i], slots 1..b_len-1 = mask_embed.
@@ -2327,6 +2427,107 @@ inline std::vector<MtpDraftResult> forward_mtp_propose_batch(
     const int rank = cfg.mtp_markov_rank;
     Array s_rnn = mx::zeros({w_lanes, rank}, mx::float32);
     Array rnn_bias = mx::reshape(mx::astype(mtp.markov_rnn_proj_bias, mx::float32), {3 * rank});
+
+    if (any_sampled) {
+        Array fold_b_row = mx::reshape(mtp.fold_b, {1, cfg.unpadded_vocab_size});
+        Array prev_tok_arr = anchor_idx;  // [W]
+        std::vector<Array> step_readouts;
+        step_readouts.reserve(static_cast<size_t>(max_k));
+        std::vector<std::vector<Array>> lane_q_probs(static_cast<size_t>(w_lanes));
+        for (int i = 0; i < w_lanes; ++i) {
+            if (lanes[static_cast<size_t>(i)].sample != nullptr) {
+                lane_q_probs[static_cast<size_t>(i)].reserve(static_cast<size_t>(lane_req_k[static_cast<size_t>(i)]));
+            }
+        }
+
+        const uint32_t pad_words[2] = {1u, 0u};
+        const Array pad_readout(pad_words, {1, 2}, mx::uint32);
+
+        for (int k = 1; k <= max_k; ++k) {
+            const int row_off = (k - 1) * w_lanes;
+            Array proj_raw = inkling2_markov_rnn_pack_proj_metal(
+                s_rnn, mtp.markov_w1, prev_tok_arr, h_draft_step_major, row_off, f_rnn,
+                mtp.markov_rnn_proj_weight);
+            Array latent(0.0f);
+            std::tie(s_rnn, latent) = inkling2_markov_rnn_step_metal(proj_raw, rnn_bias, s_rnn);
+            Array delta_all = dense_linear_exact_metal(latent, mtp.fold_w, mx::float32);
+            Array base_k = mx::slice(
+                base_logits_step_major, {row_off, 0}, {k * w_lanes, cfg.unpadded_vocab_size});
+            Array step_logits_all = mx::add(mx::add(base_k, fold_b_row), delta_all);
+
+            std::vector<Array> lane_step_readouts;
+            lane_step_readouts.reserve(static_cast<size_t>(w_lanes));
+            for (int i = 0; i < w_lanes; ++i) {
+                if (k > lane_req_k[static_cast<size_t>(i)]) {
+                    lane_step_readouts.push_back(pad_readout);
+                    continue;
+                }
+                Array row_logits = mx::slice(
+                    step_logits_all, {i, 0}, {i + 1, cfg.unpadded_vocab_size});
+                if (lanes[static_cast<size_t>(i)].sample != nullptr) {
+                    vf::sampling::Params step_params = *lanes[static_cast<size_t>(i)].sample;
+                    step_params.abs_pos += static_cast<uint64_t>(k - 1);
+                    auto draft = vf::sampling::sample_draft_probs(
+                        row_logits, step_params, {}, {}, vf::sampling::no_extra_seen,
+                        static_cast<uint32_t>(k - 1));
+                    lane_step_readouts.push_back(std::move(draft.readout));
+                    lane_q_probs[static_cast<size_t>(i)].push_back(std::move(draft.q_probs));
+                } else {
+                    lane_step_readouts.push_back(vf::verify_readout(row_logits));
+                }
+            }
+            Array step_ro = mx::concatenate(std::move(lane_step_readouts), 0);  // [W, 2]
+            step_readouts.push_back(step_ro);
+            if (k < max_k) {
+                Array ok = mx::greater(mx::slice(step_ro, {0, 0}, {w_lanes, 1}), Array(0u, mx::uint32));
+                Array tok = mx::astype(mx::slice(step_ro, {0, 1}, {w_lanes, 2}), mx::int32);
+                prev_tok_arr = mx::reshape(mx::where(ok, tok, Array(0, mx::int32)), {w_lanes});
+            }
+        }
+
+        Array all_readouts = step_readouts.size() == 1
+            ? step_readouts[0]
+            : mx::concatenate(std::move(step_readouts), 0);  // [max_k * W, 2]
+        std::vector<Array> eval_roots;
+        eval_roots.push_back(all_readouts);
+        for (const auto& qs : lane_q_probs) {
+            for (const auto& q : qs) {
+                eval_roots.push_back(q);
+            }
+        }
+        mx::eval(std::move(eval_roots));
+
+        const uint32_t* selected = all_readouts.data<uint32_t>();
+        Array base_logits_lane_major = mx::transpose(
+            mx::reshape(base_logits_step_major, {max_k, w_lanes, cfg.unpadded_vocab_size}), {1, 0, 2});
+
+        std::vector<MtpDraftResult> results(lanes.size());
+        for (int i = 0; i < w_lanes; ++i) {
+            const int req_k = lane_req_k[static_cast<size_t>(i)];
+            auto& res = results[static_cast<size_t>(i)];
+            res.base_logits = mx::squeeze(
+                mx::slice(base_logits_lane_major, {i, 0, 0}, {i + 1, req_k, cfg.unpadded_vocab_size}), 0);
+            res.draft_tokens.reserve(static_cast<size_t>(req_k));
+            bool ok_lane = true;
+            for (int k = 0; k < req_k; ++k) {
+                const int idx = k * w_lanes + i;
+                if (!selected[2 * idx]) {
+                    ok_lane = false;
+                    break;
+                }
+                res.draft_tokens.push_back(static_cast<int32_t>(selected[2 * idx + 1]));
+            }
+            if (ok_lane) {
+                if (lanes[static_cast<size_t>(i)].sample != nullptr) {
+                    res.draft_q_probs = std::move(lane_q_probs[static_cast<size_t>(i)]);
+                }
+            } else {
+                res.draft_tokens.clear();
+            }
+        }
+        return results;
+    }
+
     const auto shortlist = inkling2_markov_shortlist(
         base_logits_step_major, mtp.fold_b, mtp.fold_w, cfg.unpadded_vocab_size);
 

@@ -12777,6 +12777,258 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
     });
 }
 
+static void validate_inkling2_sampled_params(const vf::sampling::Params& sample) {
+    if (!std::isfinite(sample.temperature) || !(sample.temperature > 0.0f)) {
+        throw std::invalid_argument("Inkling 2 sampled DSpark step requires finite positive temperature");
+    }
+    if ((sample.flags & vf::sampling::flag_mask) != 0) {
+        throw std::invalid_argument("Inkling 2 sampled DSpark step does not support grammar masks");
+    }
+    if ((sample.flags & vf::sampling::flag_seen) != 0 ||
+        !std::isfinite(sample.presence_penalty) || sample.presence_penalty != 0.0f) {
+        throw std::invalid_argument("Inkling 2 sampled DSpark step does not support presence penalty");
+    }
+}
+
+extern "C" int vf_inkling2_dspark_sampled_step(void* handle,
+                                               uint32_t token,
+                                               int32_t max_emit,
+                                               uint32_t plan,
+                                               const vf::sampling::Params* sample,
+                                               bool allow_dspark,
+                                               uint32_t* out,
+                                               size_t* count,
+                                               size_t* out_verify_rows,
+                                               char* error,
+                                               size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !vf_inkling2_dspark_ready(handle) || max_emit < 1 || !sample ||
+            !out || !count || !out_verify_rows) {
+            throw std::invalid_argument("invalid Inkling 2 sampled DSpark step arguments");
+        }
+        auto& state = *static_cast<vf::Session*>(handle);
+        auto& session = *state.inkling2;
+        const auto& model = *state.model.inkling2;
+        vf::precision::Scope scope(vf::call_context(&state.model, plan, vf::precision::Phase::decode,
+                                                    nullptr, 1));
+        const auto effective_plan = vf::precision::current().effective();
+        if (effective_plan != vf::precision::exact) {
+            throw std::invalid_argument("Inkling 2 sampled DSpark step requires an exact decode plan");
+        }
+        validate_inkling2_sampled_params(*sample);
+        vf::inkling2_validate(state, {&token, 1}, nullptr, 1);
+
+        const int capacity_rows = state.context_len > 0 ? state.context_len : model.config.max_position_embeddings;
+        const int pos_cap = vf::inkling2::inkling2_dspark_pos_cap(session.position(), 1, false);
+        const int row_limit = std::min({max_emit - 1, capacity_rows - session.position() - 1,
+                                        model.config.swa_ring_slack - 1});
+        const int draft_limit = allow_dspark
+            ? std::min({model.config.mtp_block_size - 1, row_limit, pos_cap})
+            : 0;
+        std::array<int32_t, 8> tokens{static_cast<int32_t>(token)};
+        size_t rows = 1;
+        std::vector<vf::Array> draft_q_probs;
+        if (draft_limit > 0) {
+            auto draft = vf::inkling2::forward_mtp_propose(
+                model, session, tokens[0], vf::precision::exact, draft_limit, sample);
+            draft_q_probs.reserve(draft.draft_q_probs.size());
+            for (size_t idx = 0; idx < draft.draft_tokens.size() && idx < draft.draft_q_probs.size(); ++idx) {
+                if (rows > static_cast<size_t>(draft_limit)) {
+                    break;
+                }
+                const int32_t next = draft.draft_tokens[idx];
+                tokens[rows++] = next;
+                draft_q_probs.push_back(std::move(draft.draft_q_probs[idx]));
+                if (state.stops(static_cast<uint32_t>(next))) {
+                    break;
+                }
+            }
+        }
+        *out_verify_rows = rows;
+        const auto result = vf::inkling2::forward_mtp_verify_sampled(
+            model, session, {tokens.data(), rows}, draft_q_probs, *sample, max_emit,
+            vf::precision::exact, state.stop_ids);
+        if (result.nonfinite) {
+            *count = 0;
+            return;
+        }
+        for (size_t i = 0; i < result.emitted.size(); ++i) {
+            out[i] = static_cast<uint32_t>(result.emitted[i]);
+        }
+        *count = result.emitted.size();
+        state.settle_draft_step(0, {tokens.data(), rows}, result.accepted_drafts, *count, allow_dspark);
+    });
+}
+
+extern "C" int vf_inkling2_dspark_batch_sampled_step(const vf::SampledCopyBatchLane* lanes,
+                                                     size_t count,
+                                                     uint32_t plan,
+                                                     bool allow_dspark,
+                                                     vf::dsv41::CopyBatchStep* out,
+                                                     char* error,
+                                                     size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        constexpr size_t max_lanes = 4;
+        using vf::dsv41::MAX_COPY_BATCH_EMIT;
+        if (!lanes || !out || count < 2 || count > max_lanes || !lanes[0].session) {
+            throw std::invalid_argument("invalid Inkling 2 sampled DSpark batch arguments");
+        }
+        const auto& model = lanes[0].session->model;
+        if (!model.inkling2) {
+            throw std::invalid_argument("Inkling 2 sampled DSpark batch requires an Inkling 2 model");
+        }
+        vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::decode,
+                                                    nullptr, count));
+        const auto effective_plan = vf::precision::current().effective();
+        if (effective_plan != vf::precision::exact) {
+            throw std::invalid_argument("Inkling 2 sampled DSpark batch requires an exact decode plan");
+        }
+        const auto& inkling = *model.inkling2;
+
+        std::array<std::array<int32_t, MAX_COPY_BATCH_EMIT>, max_lanes> tokens{};
+        std::array<size_t, max_lanes> rows{};
+        std::array<bool, max_lanes> lane_dspark_ready{};
+        std::array<int, max_lanes> lane_draft_limit{};
+        std::array<std::vector<vf::Array>, max_lanes> lane_q_probs;
+        std::array<vf::inkling2::MtpSampledVerifyLane, max_lanes> verify_lanes{};
+        std::vector<size_t> propose_indices;
+        std::vector<vf::inkling2::MtpProposeLane> propose_lanes;
+        propose_indices.reserve(count);
+        propose_lanes.reserve(count);
+        const int per_lane_row_cap = static_cast<int>(16 / count);
+        int batch_max_pos = 0;
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& lane = lanes[i];
+            if (!lane.session || &lane.session->model != &model || !lane.session->inkling2 ||
+                lane.max_emit < 1 ||
+                std::any_of(lanes, lanes + i, [&](const auto& earlier) {
+                    return earlier.session == lane.session;
+                })) {
+                throw std::invalid_argument("invalid Inkling 2 sampled DSpark batch lane");
+            }
+            validate_inkling2_sampled_params(lane.sample);
+            auto& state = *lane.session;
+            vf::inkling2_validate(state, {&lane.token, 1}, nullptr, 1);
+            batch_max_pos = std::max(batch_max_pos, state.inkling2->position());
+        }
+        const int batch_pos_cap =
+            vf::inkling2::inkling2_dspark_pos_cap(batch_max_pos, static_cast<int>(count), false);
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& lane = lanes[i];
+            auto& state = *lane.session;
+            auto& session = *state.inkling2;
+
+            tokens[i][0] = static_cast<int32_t>(lane.token);
+            rows[i] = 1;
+            const bool ready = vf_inkling2_dspark_ready(lane.session);
+            lane_dspark_ready[i] = ready;
+            if (allow_dspark && ready && lane.max_emit >= 2) {
+                const int capacity_rows =
+                    state.context_len > 0 ? state.context_len : inkling.config.max_position_embeddings;
+                const int row_limit = std::min({
+                    lane.max_emit - 1,
+                    per_lane_row_cap - 1,
+                    capacity_rows - session.position() - 1,
+                    inkling.config.swa_ring_slack - 1,
+                    MAX_COPY_BATCH_EMIT - 1,
+                });
+                const int draft_limit = std::min({inkling.config.mtp_block_size - 1, row_limit, batch_pos_cap});
+                if (draft_limit > 0) {
+                    lane_draft_limit[i] = draft_limit;
+                    propose_indices.push_back(i);
+                    propose_lanes.push_back({&session, tokens[i][0], draft_limit, &lane.sample});
+                }
+            }
+        }
+
+        const char* batch_propose_env = std::getenv("VESPERFORGE_INKLING2_BATCH_PROPOSE");
+        const bool batch_propose = !batch_propose_env || std::string_view(batch_propose_env) != "0";
+        if (batch_propose && propose_lanes.size() >= 2) {
+            auto drafts = vf::inkling2::forward_mtp_propose_batch(inkling, propose_lanes, vf::precision::exact);
+            for (size_t p = 0; p < propose_indices.size(); ++p) {
+                const size_t i = propose_indices[p];
+                const auto& state = *lanes[i].session;
+                auto& draft = drafts[p];
+                lane_q_probs[i].reserve(draft.draft_q_probs.size());
+                for (size_t idx = 0; idx < draft.draft_tokens.size() && idx < draft.draft_q_probs.size(); ++idx) {
+                    if (rows[i] > static_cast<size_t>(lane_draft_limit[i])) {
+                        break;
+                    }
+                    const int32_t next = draft.draft_tokens[idx];
+                    tokens[i][rows[i]++] = next;
+                    lane_q_probs[i].push_back(std::move(draft.draft_q_probs[idx]));
+                    if (state.stops(static_cast<uint32_t>(next))) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (size_t p = 0; p < propose_indices.size(); ++p) {
+                const size_t i = propose_indices[p];
+                const auto& state = *lanes[i].session;
+                auto draft = vf::inkling2::forward_mtp_propose(
+                    inkling, *state.inkling2, tokens[i][0], vf::precision::exact,
+                    lane_draft_limit[i], &lanes[i].sample);
+                lane_q_probs[i].reserve(draft.draft_q_probs.size());
+                for (size_t idx = 0; idx < draft.draft_tokens.size() && idx < draft.draft_q_probs.size(); ++idx) {
+                    if (rows[i] > static_cast<size_t>(lane_draft_limit[i])) {
+                        break;
+                    }
+                    const int32_t next = draft.draft_tokens[idx];
+                    tokens[i][rows[i]++] = next;
+                    lane_q_probs[i].push_back(std::move(draft.draft_q_probs[idx]));
+                    if (state.stops(static_cast<uint32_t>(next))) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            auto& state = *lanes[i].session;
+            verify_lanes[i] = {
+                &*state.inkling2,
+                {tokens[i].data(), rows[i]},
+                lane_q_probs[i],
+                lanes[i].sample,
+                lanes[i].max_emit,
+                state.stop_ids,
+            };
+        }
+
+        const auto results = vf::inkling2::forward_mtp_verify_sampled_batch(
+            inkling, {verify_lanes.data(), count}, vf::precision::exact);
+        const bool any_nonfinite = std::any_of(
+            results.begin(), results.end(), [](const auto& res) { return res.nonfinite; });
+        if (any_nonfinite) {
+            for (size_t i = 0; i < count; ++i) {
+                out[i] = {};
+                out[i].drafted = static_cast<uint32_t>(rows[i] - 1);
+                out[i].nonfinite = true;
+            }
+            return;
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& res = results[i];
+            auto& step = out[i];
+            step = {};
+            for (size_t k = 0; k < res.emitted.size(); ++k) {
+                step.emitted[k] = static_cast<uint32_t>(res.emitted[k]);
+            }
+            step.count = static_cast<uint32_t>(res.emitted.size());
+            step.drafted = static_cast<uint32_t>(rows[i] - 1);
+            step.accepted = static_cast<uint32_t>(res.accepted_drafts);
+            step.nonfinite = false;
+
+            lanes[i].session->settle_draft_step(0, {tokens[i].data(), rows[i]}, res.accepted_drafts,
+                                                step.count, allow_dspark && lane_dspark_ready[i]);
+        }
+    });
+}
+
 extern "C" void vf_inkling2_dspark_stats(const void* handle, uint64_t* out) noexcept {
     if (!out) return;
     std::fill_n(out, 6, uint64_t{0});

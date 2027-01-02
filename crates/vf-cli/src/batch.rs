@@ -3325,7 +3325,10 @@ fn can_use_sampled_copy(
     remaining: usize,
     copy_sampled_ready: bool,
 ) -> bool {
-    kind == precision::ModelKind::DeepSeek41
+    matches!(
+        kind,
+        precision::ModelKind::DeepSeek41 | precision::ModelKind::Inkling2
+    )
         && !observe_margins
         && mode.allows_certified_defaults()
         && decode_plan.is_exact()
@@ -7323,6 +7326,50 @@ fn sampled_copy_eligibility_and_chunking() {
         false,
         PrecisionMode::Auto,
         exact_decode,
+        false,
+        false,
+        &sampled,
+        8,
+        true,
+    ));
+    assert!(can_use_sampled_copy(
+        precision::ModelKind::Inkling2,
+        false,
+        PrecisionMode::Auto,
+        exact_decode,
+        false,
+        false,
+        &sampled,
+        8,
+        true,
+    ));
+    assert!(can_use_sampled_copy(
+        precision::ModelKind::Inkling2,
+        false,
+        PrecisionMode::VeryFast,
+        exact_decode,
+        false,
+        false,
+        &sampled,
+        2,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::Inkling2,
+        false,
+        PrecisionMode::Exact,
+        exact_decode,
+        false,
+        false,
+        &sampled,
+        8,
+        true,
+    ));
+    assert!(!can_use_sampled_copy(
+        precision::ModelKind::Inkling2,
+        false,
+        PrecisionMode::Auto,
+        precision::Plan::C_VERIFY_NAX_SDPA,
         false,
         false,
         &sampled,
