@@ -68,7 +68,7 @@ impl Model for Streams {
                 match &frame {
                     Delta::Reasoning(text) => output.reasoning.push_str(text),
                     Delta::Text(text) => output.text.push_str(text),
-                    Delta::Progress(_) => unreachable!(),
+                    Delta::Progress(_) | Delta::ToolCall(_) => unreachable!(),
                 }
                 sink(frame);
             }

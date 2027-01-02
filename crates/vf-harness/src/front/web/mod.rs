@@ -1042,7 +1042,7 @@ async fn btw(
                 let frame = match delta {
                     Delta::Text(delta) => BtwFrame::TokenDelta { delta },
                     Delta::Reasoning(delta) => BtwFrame::ReasoningDelta { delta },
-                    Delta::Progress(_) => return,
+                    Delta::Progress(_) | Delta::ToolCall(_) => return,
                 };
                 let _ = frames.send(frame);
             };

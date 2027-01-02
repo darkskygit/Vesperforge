@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::events::{RunPhase, ServerEvent};
+use crate::events::{RunPhase, ServerEvent, ToolCallDraftView};
 use crate::tree::NodeKind;
 
 #[derive(Default)]
@@ -32,6 +32,7 @@ impl Draft {
 pub enum RunUpdate<'a> {
     Text(&'a str, bool),
     Reasoning(&'a str, bool),
+    ToolDraft(&'a [ToolCallDraftView]),
     Usage { used: u64, size: Option<u64> },
     None,
 }
@@ -87,6 +88,9 @@ impl RunFold {
             ServerEvent::ReasoningDelta { epoch, delta, .. } if *epoch >= self.epoch => {
                 let (text, retry) = self.reasoning.delta(delta);
                 return RunUpdate::Reasoning(text, retry);
+            }
+            ServerEvent::ToolCallDraft { epoch, calls, .. } if *epoch >= self.epoch => {
+                return RunUpdate::ToolDraft(calls);
             }
             ServerEvent::NodeCommitted { node, .. } => match node.kind {
                 NodeKind::Assistant => {
@@ -238,6 +242,56 @@ impl RunFold {
                         }),
                 ),
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_call_draft_obeys_epoch_fencing() {
+        let mut fold = RunFold::default();
+        let running = ServerEvent::RunState {
+            session_uid: "s".into(),
+            branch_id: "b".into(),
+            run_id: 7,
+            phase: RunPhase::Running,
+            epoch: 2,
+            turn_key: None,
+            resume_turn_key: None,
+        };
+        assert!(matches!(fold.observe(7, None, &running), RunUpdate::None));
+
+        let call = ToolCallDraftView {
+            call_id: "call_1".into(),
+            tool: "read_file".into(),
+            summary: "src/lib.rs".into(),
+            arg_bytes: 128,
+            done: false,
+        };
+        let draft = |epoch| ServerEvent::ToolCallDraft {
+            session_uid: "s".into(),
+            branch_id: "b".into(),
+            run_id: 7,
+            epoch,
+            calls: vec![call.clone()],
+        };
+
+        let stale = draft(1);
+        assert!(matches!(fold.observe(7, None, &stale), RunUpdate::None));
+
+        let current = draft(2);
+        match fold.observe(7, None, &current) {
+            RunUpdate::ToolDraft(calls) => assert_eq!(calls, std::slice::from_ref(&call)),
+            _ => panic!("expected RunUpdate::ToolDraft for current epoch"),
+        }
+
+        let newer = draft(3);
+        match fold.observe(7, None, &newer) {
+            RunUpdate::ToolDraft(calls) => assert_eq!(calls, std::slice::from_ref(&call)),
+            _ => panic!("expected RunUpdate::ToolDraft for newer epoch"),
         }
     }
 }

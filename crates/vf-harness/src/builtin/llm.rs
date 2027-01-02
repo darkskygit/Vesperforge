@@ -28,8 +28,8 @@ use crate::kernel::model::usage::uncached_prompt_tokens;
 use crate::kernel::model::{
     CacheProbe, CacheProbeStatus, Delta, Effort, Message, Model, ModelCatalog, ModelError,
     FinishReason, ModelIdentity, ModelMetadata, ModelOption, ModelRequest, ModelSelection, ModelTurn,
-    ModelWindows, Progress, ResidencyOutcome, TitleGenerator, TitleInput, ToolCallReq, Usage,
-    is_public_model_id, title_messages,
+    ModelWindows, Progress, ResidencyOutcome, TitleGenerator, TitleInput, ToolCallDelta,
+    ToolCallReq, Usage, is_public_model_id, title_messages,
 };
 
 /// Stream event in which `vesperforge serve` reports the stage of a response.
@@ -1122,6 +1122,12 @@ impl Collector {
     /// The slot of `call_id`, taken now at the end of the content if this is its first event.
     fn place_call(&mut self, call_id: &str, name: &str) -> usize {
         if let Some((slot, _)) = self.calls.get(call_id) {
+            if !name.is_empty()
+                && let Some(CoreContent::ToolCall { name: existing, .. }) = self.content.get_mut(*slot)
+                && existing.is_empty()
+            {
+                *existing = name.to_owned();
+            }
             return *slot;
         }
         self.flush_reasoning();
@@ -1235,6 +1241,12 @@ impl Collector {
                     };
                     self.calls.insert(call_id.clone(), (slot, true));
                     self.after_call = Some(slot);
+                    sink(Delta::ToolCall(ToolCallDelta {
+                        call_id: call_id.clone(),
+                        name: (!name.is_empty()).then(|| name.clone()),
+                        arguments_delta: String::new(),
+                        completed_args: Some(arguments.clone()),
+                    }));
                     self.turn.tool_calls.push(ToolCallReq {
                         call_id,
                         name,
@@ -1281,9 +1293,20 @@ impl Collector {
                         message: sanitize_error_text(&message),
                     });
                 }
-                StreamEvent::ToolCallDelta { call_id, name, .. } => {
+                StreamEvent::ToolCallDelta {
+                    call_id,
+                    name,
+                    arguments_delta,
+                } => {
                     self.first_output_at.get_or_insert_with(Instant::now);
+                    let name = name.filter(|name| !name.is_empty());
                     self.place_call(&call_id, name.as_deref().unwrap_or_default());
+                    sink(Delta::ToolCall(ToolCallDelta {
+                        call_id,
+                        name,
+                        arguments_delta,
+                        completed_args: None,
+                    }));
                 }
                 StreamEvent::ToolResult { .. } | StreamEvent::Citation { .. } => {}
             }
@@ -3163,5 +3186,55 @@ mod tests {
             _ = model.run(req(), &on_delta) => panic!("retry wait should have been cancelled before completing"),
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn four_parallel_tool_calls_stream_deltas_and_late_name_backfill() {
+        let mut decoder = SseFrameDecoder::default();
+        let mut parser = IncrementalStreamParser::new(&ChatProtocol::OpenaiChatCompletions);
+        let mut collector = Collector::new(ModelTurn::default(), false);
+        let deltas = std::sync::Mutex::new(Vec::new());
+        let sink = |delta: Delta| {
+            if let Delta::ToolCall(tc) = delta {
+                deltas.lock().unwrap().push(tc);
+            }
+        };
+        let chunks = [
+            json!({"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[
+                {"index":0,"id":"call-0","type":"function","function":{"name":"","arguments":"{\"path\":\"src/a"}},
+                {"index":1,"id":"call-1","type":"function","function":{"name":"search","arguments":"{\"pattern\":\"foo\""}}
+            ]},"finish_reason":null}]}),
+            json!({"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[
+                {"index":0,"function":{"name":"read","arguments":".rs\"}"}},
+                {"index":1,"function":{"arguments":",\"path\":\"crates\"}"}},
+                {"index":2,"id":"call-2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"cargo test\"}"}},
+                {"index":3,"id":"call-3","type":"function","function":{"name":"start_member","arguments":"{\"name\":\"worker\"}"}}
+            ]},"finish_reason":null}]}),
+            json!({"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ];
+        let mut sse = String::new();
+        for c in chunks {
+            sse.push_str(&format!("data: {c}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        for frame in decoder.push_chunk(&sse).into_iter().chain(decoder.finish()) {
+            collector.apply(parser.push_frame(frame).unwrap(), &sink).unwrap();
+        }
+        collector.apply(parser.finish(), &sink).unwrap();
+        let turn = collector.finish();
+        assert_eq!(turn.tool_calls.len(), 4);
+        assert_eq!(turn.tool_calls[0].name, "read");
+        assert_eq!(turn.tool_calls[0].args, json!({"path": "src/a.rs"}));
+        assert_eq!(turn.tool_calls[1].name, "search");
+        assert_eq!(turn.tool_calls[2].name, "bash");
+        assert_eq!(turn.tool_calls[3].name, "start_member");
+
+        let seen = deltas.lock().unwrap();
+        let mut ids: Vec<_> = seen.iter().map(|d| d.call_id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids, vec!["call-0", "call-1", "call-2", "call-3"]);
+        assert!(seen.iter().any(|d| d.call_id == "call-0" && d.name.as_deref() == Some("read")));
+        assert!(seen.iter().filter(|d| d.completed_args.is_some()).count() >= 4);
     }
 }

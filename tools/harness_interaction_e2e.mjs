@@ -501,6 +501,36 @@ function modelServer(state) {
         res.end("data: [DONE]\n\n");
         return;
       }
+      if (lastUser.includes("STREAM_TOOLS")) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const chunk = (delta, finish_reason, usage) => res.write(`data: ${JSON.stringify({
+          id: `fixture-stream-${state.requests.length}`, object: "chat.completion.chunk",
+          choices: [{ index: 0, delta, finish_reason }], usage,
+        })}\n\n`);
+        if (toolReplies.length === 0) {
+          res.flushHeaders();
+          chunk({ role: "assistant", content: "Inspecting workspace files in parallel." }, null);
+          const pad = " ".repeat(140);
+          chunk({ tool_calls: [
+            { index: 0, id: "st-1", type: "function", function: { name: "read", arguments: "{\"path\":\"fixture.txt\"}" } },
+            { index: 1, id: "st-2", type: "function", function: { name: "search", arguments: "{\"pattern\":\"before\",\"path\":\".\"}" } },
+            { index: 2, id: "st-3", type: "function", function: { name: "read", arguments: `{"path":"fixture.txt"${pad}` } },
+            { index: 3, id: "st-4", type: "function", function: { name: "search", arguments: `{"pattern":"stream_probe","path":"."${pad}` } },
+          ] }, null);
+          await Promise.race([state.streamToolsGate.promise, once(res, "close")]);
+          if (res.destroyed) return;
+          chunk({ tool_calls: [
+            { index: 2, function: { arguments: "}" } },
+            { index: 3, function: { arguments: "}" } },
+          ] }, null);
+          chunk({}, "tool_calls", { prompt_tokens: 1200, completion_tokens: 40, total_tokens: 1240 });
+        } else {
+          chunk({ role: "assistant", content: "STREAM_TOOLS_DONE" }, null);
+          chunk({}, "stop", { prompt_tokens: 1300, completion_tokens: 10, total_tokens: 1310 });
+        }
+        res.end("data: [DONE]\n\n");
+        return;
+      }
       if (lastUser.includes("TOOLS")) {
         // Three steps: reasoning, text and `bash`. Then reasoning and `read`. Then the final text.
         const userAt = input.messages.findLastIndex(m => m.role === "user");
@@ -594,6 +624,7 @@ async function main() {
   const state = {
     requests: [], imageJobs: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate, reviewScript: [],
     handoffGate: Promise.withResolvers(),
+    streamToolsGate: Promise.withResolvers(),
   };
   let failTeamWorker, writeTeamWorker;
   state.teamFailGate = new Promise(resolve => { failTeamWorker = resolve; });
@@ -4080,6 +4111,31 @@ children = [
       const leading = (await hits()).filter(h => h.action === "view:media_cell").slice(0, columns);
       return leading.length === columns && leading.every(h => freshRefs.some(ref => h.payload.endsWith(`/row/${ref}`)));
     });
+
+    // Parallel streaming tool calls auto-expand with live summaries and byte counters, then settle cleanly.
+    const streamToolsSession = await api("/v1/sessions", { cwd: workspace });
+    await open(streamToolsSession);
+    await sendPrompt("STREAM_TOOLS");
+    const streamedTexts = await until("four streaming tool rows render live", async () => {
+      const seen = await texts();
+      const hasAll = seen.includes("fixture.txt")
+        && seen.includes("before")
+        && seen.includes("stream_probe")
+        && seen.some(t => /^\d+(?:\.\d+)?\s*(?:B|KB)$/.test(t));
+      return hasAll ? seen : null;
+    }, 15_000);
+    check(streamedTexts.includes("stream_probe"), "parallel streaming tool rows auto-expand with partial summaries and byte count");
+    await shot("streaming-parallel-tools");
+    state.streamToolsGate.resolve();
+    await until("streaming tool turn settles", async () => {
+      const snap = await api(`/v1/sessions/${streamToolsSession.session}/branches/${streamToolsSession.branch}`);
+      return !snap.run && snap.nodes.some(n => n.kind === "assistant" && n.body.includes("STREAM_TOOLS_DONE"));
+    }, 20_000);
+    await until("settled streaming batch folds back", async () => {
+      const seen = await texts();
+      return seen.some(t => t.includes("STREAM_TOOLS_DONE")) && !seen.includes("stream_probe");
+    }, 10_000);
+    log("PASS parallel streaming tool calls render live, transition without flicker, and fold on settle");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);

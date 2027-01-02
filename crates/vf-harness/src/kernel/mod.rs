@@ -354,6 +354,7 @@ struct DraftCursor {
     key: Option<(i64, i64, u64)>,
     reasoning: usize,
     text: usize,
+    tools_rev: u64,
 }
 
 impl DraftCursor {
@@ -396,6 +397,22 @@ impl DraftCursor {
                 return true;
             }
             *sent = text.len();
+        }
+        if draft.tools_rev != self.tools_rev && !draft.tools.is_empty() {
+            if tx.capacity() == 0 {
+                return true;
+            }
+            let ev = ServerEvent::ToolCallDraft {
+                session_uid: draft.addr.session.clone(),
+                branch_id: draft.addr.branch.clone(),
+                run_id,
+                epoch: draft.epoch.max(0) as u64,
+                calls: driver::tool_draft::views(&draft.tools),
+            };
+            if tx.try_send(Envelope { addr: draft.addr.clone(), run: Some(run_id), seq: None, ev }).is_err() {
+                return true;
+            }
+            self.tools_rev = draft.tools_rev;
         }
         false
     }
@@ -1147,6 +1164,7 @@ impl SessionKernel {
             return Some(Value::Null);
         }
         draft.sealed = true;
+        draft.tools.clear();
         Some(json!({ "text": draft.text, "reasoning": draft.reasoning }))
     }
 
@@ -3714,7 +3732,7 @@ impl SessionKernel {
                 }
                 send(progress);
             }
-            model::Delta::Text(_) | model::Delta::Reasoning(_) => {
+            model::Delta::Text(_) | model::Delta::Reasoning(_) | model::Delta::ToolCall(_) => {
                 if !decoding.swap(true, Ordering::Relaxed) {
                     send(model::Progress::stage(RunProgressStage::Decoding));
                 }

@@ -158,6 +158,7 @@ pub struct ActiveRunState {
     pub elapsed_s: u32,
     pub streaming_text: String,
     pub streaming_reasoning: String,
+    pub streaming_tools: Vec<vf_harness_proto::events::ToolCallDraftView>,
     pub reasoning_collapsed: bool,
     pub active_tool_count: usize,
     pub progress: Option<RunProgressState>,
@@ -2210,6 +2211,7 @@ impl ClientState {
                         elapsed_s: 0,
                         streaming_text: String::new(),
                         streaming_reasoning: String::new(),
+                        streaming_tools: Vec::new(),
                         reasoning_collapsed: false,
                         active_tool_count: 0,
                         progress: None,
@@ -2317,6 +2319,22 @@ impl ClientState {
                     active.reasoning_collapsed = false;
                 }
             }
+            ServerEvent::ToolCallDraft {
+                session_uid,
+                branch_id,
+                run_id,
+                epoch,
+                calls,
+            } => {
+                if !self.matches_session(&session_uid) || self.terminal_runs.contains(&run_id) {
+                    return;
+                }
+                let run = self.ensure_run_epoch(&branch_id, run_id, epoch);
+                if let Some(active) = run {
+                    active.streaming_tools = calls;
+                    active.reasoning_collapsed = true;
+                }
+            }
             ServerEvent::NodeCommitted {
                 session_uid,
                 branch_id,
@@ -2330,6 +2348,7 @@ impl ClientState {
                 let parent_id = node.parent_id;
                 let kind = node.kind;
                 let call_node_id = node.call_node_id;
+                let call_id = node.call_id.clone();
                 self.nodes.insert(node_id, node);
                 if matches!(kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
                     && let Some(cid) = call_node_id
@@ -2356,6 +2375,11 @@ impl ClientState {
                     }
                     if kind == NodeKind::Assistant {
                         run.streaming_text.clear();
+                    }
+                    if kind == NodeKind::ToolCall
+                        && let Some(cid) = call_id.as_deref()
+                    {
+                        run.streaming_tools.retain(|d| d.call_id != cid);
                     }
                 }
                 self.settle_handoff();
@@ -2490,8 +2514,10 @@ impl ClientState {
                     if matches!(phase, RunPhase::Done | RunPhase::Failed | RunPhase::Fenced) {
                         active.streaming_text.clear();
                         active.streaming_reasoning.clear();
+                        active.streaming_tools.clear();
                     } else if matches!(phase, RunPhase::Aborted | RunPhase::Interrupted) {
                         active.streaming_reasoning.clear();
+                        active.streaming_tools.clear();
                     }
                     if pending_summary {
                         if active.turn_key.is_none() {
@@ -3397,6 +3423,7 @@ impl ClientState {
                 elapsed_s: 0,
                 streaming_text: String::new(),
                 streaming_reasoning: String::new(),
+                streaming_tools: Vec::new(),
                 reasoning_collapsed: false,
                 active_tool_count: 0,
                 progress: None,
@@ -3411,6 +3438,7 @@ impl ClientState {
             entry.resume_turn_key = None;
             entry.streaming_text.clear();
             entry.streaming_reasoning.clear();
+            entry.streaming_tools.clear();
             entry.reasoning_collapsed = false;
         }
         Some(entry)
@@ -5485,5 +5513,197 @@ mod tests {
         });
         assert!(st.trusted_hashes.is_empty());
         assert!(st.prompted_trust_keys.is_empty());
+    }
+
+    #[test]
+    fn parallel_streaming_tools_zero_flicker_lifecycle_and_cleanup() {
+        use vf_harness_proto::events::{RunPhase, ServerEvent, ServerEventEnvelope, ToolCallDraftView};
+        use vf_harness_proto::tree::{Node, NodeKind};
+
+        let mut st = ClientState::new(false);
+        st.load_snapshot(SessionSnapshot {
+            session: SessionMeta {
+                uid: "s-stream".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Stream".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            },
+            branches: vec![Branch {
+                session_uid: "s-stream".to_owned(),
+                id: "main".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: Some(1),
+                rev: 1,
+                updated_ms: 1,
+            }],
+            nodes: vec![Node {
+                id: 1,
+                session_uid: "s-stream".to_owned(),
+                parent_id: None,
+                gen_id: None,
+                kind: NodeKind::User,
+                call_node_id: None,
+                call_id: None,
+                body: "Inspect four files".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
+                meta: None,
+                blobs: Vec::new(),
+                created_ms: 100,
+            }],
+            execs: Vec::new(),
+            last_seq: 1,
+            view_revision: 1,
+            plugins: Vec::new(),
+            models: Vec::new(),
+        });
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: ServerEvent::RunState {
+                session_uid: "s-stream".into(),
+                branch_id: "main".into(),
+                run_id: 9,
+                epoch: 1,
+                phase: RunPhase::Running,
+                turn_key: None,
+                resume_turn_key: None,
+            },
+        });
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 0,
+            event: ServerEvent::TokenDelta {
+                session_uid: "s-stream".into(),
+                branch_id: "main".into(),
+                run_id: 9,
+                epoch: 1,
+                delta: "Checking now.".into(),
+            },
+        });
+        let turns = crate::bridge::build_stream_turns(&st, 200);
+        assert!(turns[0].show_caret);
+
+        let drafts = vec![
+            ToolCallDraftView { call_id: "c1".into(), tool: "read".into(), summary: "a.rs".into(), arg_bytes: 32, done: true },
+            ToolCallDraftView { call_id: "c2".into(), tool: "search".into(), summary: "foo in src".into(), arg_bytes: 96, done: true },
+            ToolCallDraftView { call_id: "c3".into(), tool: "bash".into(), summary: "cargo check".into(), arg_bytes: 420, done: false },
+            ToolCallDraftView { call_id: "c4".into(), tool: "start_member".into(), summary: "north, south".into(), arg_bytes: 1_840, done: false },
+        ];
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 0,
+            event: ServerEvent::ToolCallDraft {
+                session_uid: "s-stream".into(),
+                branch_id: "main".into(),
+                run_id: 9,
+                epoch: 1,
+                calls: drafts.clone(),
+            },
+        });
+        let turns = crate::bridge::build_stream_turns(&st, 200);
+        assert!(!turns[0].show_caret, "prose caret hides once tool drafts stream");
+        let tools_of = |t: &crate::stream::StreamTurn| -> Vec<(String, crate::stream::ToolStatus)> {
+            t.blocks.iter().filter_map(|b| match b {
+                crate::stream::TurnBlock::Tool(step) => Some((step.tool.clone(), step.status)),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(tools_of(&turns[0]), vec![
+            ("read".into(), crate::stream::ToolStatus::Queued),
+            ("search".into(), crate::stream::ToolStatus::Queued),
+            ("bash".into(), crate::stream::ToolStatus::Streaming { arg_bytes: 420 }),
+            ("start_member".into(), crate::stream::ToolStatus::Streaming { arg_bytes: 1_840 }),
+        ]);
+
+        // Commit each ToolCall one by one: count stays 4 and order stays fixed on every frame.
+        let mut parent = 1;
+        for (i, d) in drafts.iter().enumerate() {
+            let nid = (i as i64) + 2;
+            st.apply_server_event(ServerEventEnvelope {
+                seq: (i as u64) + 3,
+                event: ServerEvent::NodeCommitted {
+                    session_uid: "s-stream".into(),
+                    branch_id: "main".into(),
+                    node: Node {
+                        id: nid,
+                        session_uid: "s-stream".into(),
+                        parent_id: Some(parent),
+                        gen_id: Some(1),
+                        kind: NodeKind::ToolCall,
+                        call_node_id: None,
+                        call_id: Some(d.call_id.clone()),
+                        body: "{}".into(),
+                        body_bytes: None,
+                        body_truncated: false,
+                        meta: Some(serde_json::json!({"tool": d.tool, "args": {}})),
+                        blobs: Vec::new(),
+                        created_ms: 250 + i as i64,
+                    },
+                },
+            });
+            parent = nid;
+            let mid = crate::bridge::build_stream_turns(&st, 300);
+            let list = tools_of(&mid[0]);
+            assert_eq!(list.len(), 4, "intermediate frame {i} must keep 4 rows with zero flicker");
+            let names: Vec<_> = list.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, vec!["read", "search", "bash", "start_member"]);
+            for (k, (_, status)) in list.iter().enumerate() {
+                if k <= i {
+                    assert_eq!(*status, crate::stream::ToolStatus::Running);
+                }
+            }
+        }
+        assert!(st.active_runs["main"].streaming_tools.is_empty());
+
+        // Epoch bump and terminal RunState clear streaming_tools immediately.
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 0,
+            event: ServerEvent::ToolCallDraft {
+                session_uid: "s-stream".into(),
+                branch_id: "main".into(),
+                run_id: 9,
+                epoch: 1,
+                calls: vec![drafts[0].clone()],
+            },
+        });
+        assert_eq!(st.active_runs["main"].streaming_tools.len(), 1);
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 10,
+            event: ServerEvent::RunState {
+                session_uid: "s-stream".into(),
+                branch_id: "main".into(),
+                run_id: 9,
+                epoch: 2,
+                phase: RunPhase::Running,
+                turn_key: None,
+                resume_turn_key: None,
+            },
+        });
+        assert!(st.active_runs["main"].streaming_tools.is_empty());
+
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 0,
+            event: ServerEvent::ToolCallDraft {
+                session_uid: "s-stream".into(),
+                branch_id: "main".into(),
+                run_id: 9,
+                epoch: 2,
+                calls: vec![drafts[0].clone()],
+            },
+        });
+        st.apply_server_event(ServerEventEnvelope {
+            seq: 11,
+            event: ServerEvent::RunState {
+                session_uid: "s-stream".into(),
+                branch_id: "main".into(),
+                run_id: 9,
+                epoch: 2,
+                phase: RunPhase::Aborted,
+                turn_key: None,
+                resume_turn_key: None,
+            },
+        });
+        assert!(st.active_runs["main"].streaming_tools.is_empty());
     }
 }

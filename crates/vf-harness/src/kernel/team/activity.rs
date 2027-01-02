@@ -25,7 +25,7 @@ pub(in crate::kernel) struct Pulses {
 }
 
 impl Pulses {
-    pub(super) fn team(&self, team: i64) -> Vec<TeamMemberActivityUpdate> {
+    pub(in crate::kernel) fn team(&self, team: i64) -> Vec<TeamMemberActivityUpdate> {
         lock(&self.states)
             .get(&team)
             .into_iter()

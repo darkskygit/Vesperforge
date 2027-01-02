@@ -2554,6 +2554,7 @@ mod selection_tests {
                     elapsed_s: 0,
                     streaming_text: String::new(),
                     streaming_reasoning: String::new(),
+                    streaming_tools: Vec::new(),
                     reasoning_collapsed: false,
                     active_tool_count: 0,
                     progress: None,

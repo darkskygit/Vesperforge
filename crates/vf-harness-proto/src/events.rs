@@ -111,6 +111,23 @@ pub enum ServiceHealthView {
     Stopped,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// One in-flight tool call whose arguments are still streaming from the model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallDraftView {
+    pub call_id: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub arg_bytes: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+}
+
 /// Incremental server-sent event payload for browser and headless clients.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -129,6 +146,13 @@ pub enum ServerEvent {
         run_id: i64,
         epoch: u64,
         delta: String,
+    },
+    ToolCallDraft {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+        epoch: u64,
+        calls: Vec<ToolCallDraftView>,
     },
     NodeCommitted {
         session_uid: String,

@@ -1792,7 +1792,7 @@ impl VfWebApp {
                 (
                     run.run_id,
                     run.epoch,
-                    run.phase == RunPhase::Running,
+                    run.phase == RunPhase::Running && run.streaming_tools.is_empty(),
                     run.streaming_text.clone(),
                 )
             });
@@ -2778,6 +2778,14 @@ impl VfWebApp {
             } if self.is_active_branch(session_uid, branch_id) => {
                 self.telemetry.ensure_run((session_uid, branch_id, *run_id), self.now_ms);
                 self.telemetry.record_delta(self.now_ms);
+            }
+            vf_harness_proto::events::ServerEvent::ToolCallDraft {
+                session_uid,
+                branch_id,
+                run_id,
+                ..
+            } if self.is_active_branch(session_uid, branch_id) => {
+                self.telemetry.ensure_run((session_uid, branch_id, *run_id), self.now_ms);
             }
             vf_harness_proto::events::ServerEvent::RunProgress {
                 session_uid,
@@ -5287,6 +5295,7 @@ impl VfWebApp {
                 if let Some(run) = self.state.active_runs.get_mut(&branch_id) {
                     run.streaming_text.clear();
                     run.streaming_reasoning.clear();
+                    run.streaming_tools.clear();
                 }
                 self.streaming_reveal = crate::ui::StreamingReveal::default();
                 self.streaming_reveal.set_reduced_motion(self.reduced_motion);

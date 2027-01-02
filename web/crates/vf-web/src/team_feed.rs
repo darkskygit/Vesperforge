@@ -103,7 +103,9 @@ fn team_live_stage(
                 Some(RunProgressStage::Prefilling) => "Prefilling".to_owned(),
                 Some(RunProgressStage::Decoding) => "Decoding".to_owned(),
                 _ if run.is_some_and(|r| {
-                    !r.streaming_text.is_empty() || !r.streaming_reasoning.is_empty()
+                    !r.streaming_text.is_empty()
+                        || !r.streaming_reasoning.is_empty()
+                        || !r.streaming_tools.is_empty()
                 }) => "Decoding".to_owned(),
                 _ => "Thinking".to_owned(),
             }

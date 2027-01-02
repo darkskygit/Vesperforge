@@ -191,7 +191,10 @@ pub fn build_pulse_state(
         };
     }
 
-    if !run.streaming_text.is_empty() || !run.streaming_reasoning.is_empty() {
+    if !run.streaming_text.is_empty()
+        || !run.streaming_reasoning.is_empty()
+        || !run.streaming_tools.is_empty()
+    {
         return PulseState::Decoding {
             tok_s: telemetry.tok_per_sec(),
             sparkline: telemetry.sparkline.clone(),
@@ -431,6 +434,7 @@ mod tests {
                 elapsed_s: 0,
                 streaming_text: String::new(),
                 streaming_reasoning: String::new(),
+                streaming_tools: Vec::new(),
                 reasoning_collapsed: false,
                 active_tool_count: 0,
                 progress: Some(RunProgressState {

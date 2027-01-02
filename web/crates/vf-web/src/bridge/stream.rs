@@ -580,7 +580,14 @@ pub fn build_stream_turns_with_options(
                 }
             }
             if !run.streaming_reasoning.is_empty() && run.streaming_text.is_empty() {
-                push_thought(&mut last.blocks, 0, None, &run.streaming_reasoning, true, open_thought_nodes);
+                push_thought(
+                    &mut last.blocks,
+                    0,
+                    None,
+                    &run.streaming_reasoning,
+                    run.streaming_tools.is_empty(),
+                    open_thought_nodes,
+                );
             }
             if !run.streaming_text.is_empty() {
                 let cap = state
@@ -592,8 +599,32 @@ pub fn build_stream_turns_with_options(
                     .get(..cap)
                     .unwrap_or(&run.streaming_text);
                 push_prose(&mut last.blocks, slice);
-                last.show_caret = true;
+                last.show_caret = run.streaming_tools.is_empty();
                 last.caret_alpha = state.streaming_caret_alpha.unwrap_or(0.9);
+            }
+            for (idx, draft) in run.streaming_tools.iter().enumerate() {
+                let status = if draft.done {
+                    ToolStatus::Queued
+                } else {
+                    ToolStatus::Streaming { arg_bytes: draft.arg_bytes }
+                };
+                last.blocks.push(TurnBlock::Tool(ToolStep {
+                    node_id: -(idx as i64 + 100),
+                    tool: draft.tool.clone(),
+                    summary: draft.summary.clone(),
+                    status,
+                    duration_ms: None,
+                    output: String::new(),
+                    changed: None,
+                    approved_by_rule: None,
+                    policy_blocked: false,
+                    sandbox: None,
+                    sandbox_allowed_once: false,
+                    request_preview: None,
+                    plugin_page: None,
+                    live_tail: None,
+                    started_ms: 0,
+                }));
             }
         }
         note_end(&mut last, 0);

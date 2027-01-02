@@ -519,7 +519,7 @@ mod tests {
             app.settle_plugin_run_reply("review", "analyze-1", Some(2), None, &mut intents);
             app.state.active_runs.insert("main".into(), ActiveRunState {
                 run_id: 2, epoch: 1, phase, turn_key: None, resume_turn_key: None, started_ms: 0, elapsed_s: 0,
-                streaming_text: String::new(), streaming_reasoning: String::new(), reasoning_collapsed: false,
+                streaming_text: String::new(), streaming_reasoning: String::new(), streaming_tools: Vec::new(), reasoning_collapsed: false,
                 active_tool_count: 0, progress: None,
             });
             app.reconcile_page_runs();

@@ -299,11 +299,21 @@ pub struct ModelRequest {
     pub ephemeral_store: bool,
 }
 
+/// Volatile streaming tool call chunk or completed call payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCallDelta {
+    pub call_id: String,
+    pub name: Option<String>,
+    pub arguments_delta: String,
+    pub completed_args: Option<Value>,
+}
+
 /// Volatile streaming output. It never touches the tree.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Delta {
     Text(String),
     Reasoning(String),
+    ToolCall(ToolCallDelta),
     /// A stage the backend reported, with only the counts it reported.
     Progress(Progress),
 }

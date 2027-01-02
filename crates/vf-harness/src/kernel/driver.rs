@@ -2,6 +2,7 @@
 
 pub mod loop_driver;
 pub(super) mod subtask;
+pub(super) mod tool_draft;
 mod writers;
 use super::hooks::{Effects, Hooks};
 use crate::ext::hooks::HookPoint;
@@ -226,6 +227,8 @@ pub(super) struct LiveDraft {
     pub step_base_seq: u64,
     pub reasoning: String,
     pub text: String,
+    pub tools: Vec<tool_draft::ToolCallDraft>,
+    pub tools_rev: u64,
     pub sealed: bool,
     tail: Option<i64>,
     dirty: bool,
@@ -3129,6 +3132,8 @@ impl SessionKernel {
             step_base_seq,
             reasoning: String::new(),
             text: String::new(),
+            tools: Vec::new(),
+            tools_rev: 0,
             sealed: false,
             dirty: false,
             tail,
@@ -3226,6 +3231,64 @@ impl SessionKernel {
                 self.send_progress(addr, start, Some(step_base_seq), progress);
                 if let Some((team, name)) = team_ctx {
                     self.member_telemetry(*team, &addr.session, name, start.run_id, telemetry);
+                }
+                return;
+            }
+            Delta::ToolCall(tool_delta) => {
+                let now = Instant::now();
+                if !d.timing.decoding {
+                    d.timing.decoding = true;
+                    self.send_progress(
+                        addr,
+                        start,
+                        Some(step_base_seq),
+                        Progress::stage(RunProgressStage::Decoding),
+                    );
+                }
+                let tg_tok_s = d.timing.live_rate.record_decode(tokio::time::Instant::now());
+                let pp_tok_s = d.timing.live_rate.last_pp_tok_s;
+                d.timing.first_output.get_or_insert(now);
+                if let Some((_, end)) = &mut d.timing.thinking {
+                    end.get_or_insert(now);
+                }
+                let changed = tool_draft::apply(&mut d.tools, tool_delta);
+                if changed {
+                    d.tools_rev = d.tools_rev.wrapping_add(1);
+                }
+                let label = changed.then(|| tool_draft::team_activity_label(&d.tools)).flatten();
+                drop(d);
+                if let Some((team, name)) = team_ctx {
+                    self.member_telemetry(
+                        *team,
+                        &addr.session,
+                        name,
+                        start.run_id,
+                        Some(TeamLiveTelemetry {
+                            stage: Some(TeamLiveStage::Decoding),
+                            pp_completed: None,
+                            pp_total: None,
+                            pp_tok_s,
+                            tg_tok_s,
+                        }),
+                    );
+                    if let Some(label) = label {
+                        self.member_activity_cached(
+                            *team,
+                            &addr.session,
+                            name,
+                            start.run_id,
+                            Some((TeamActivityKind::Tool, &label)),
+                            None,
+                            false,
+                        );
+                    }
+                }
+                if changed {
+                    self.inner.bus.sessions.send(addr.session.as_str(), || super::BusEvent::Draft {
+                        addr: addr.clone(),
+                        run_id: start.run_id,
+                        step_base_seq,
+                    });
                 }
                 return;
             }

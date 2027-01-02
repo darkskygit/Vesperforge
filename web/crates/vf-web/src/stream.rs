@@ -523,6 +523,8 @@ pub struct ToolImageBlock {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
+    Streaming { arg_bytes: u64 },
+    Queued,
     Running,
     Done,
     Failed,
@@ -539,7 +541,7 @@ impl ToolStatus {
         match self {
             Self::Unknown => Some((StatusDot::Attention, "Result unknown")),
             Self::Skipped => Some((StatusDot::Skipped, "Skipped")),
-            Self::Running | Self::Done | Self::Failed => None,
+            Self::Streaming { .. } | Self::Queued | Self::Running | Self::Done | Self::Failed => None,
         }
     }
 
@@ -548,7 +550,7 @@ impl ToolStatus {
         match self {
             Self::Unknown => Some("This call stopped before it reported a result. It may have run."),
             Self::Skipped => Some("This call did not run on this branch."),
-            Self::Running | Self::Done | Self::Failed => None,
+            Self::Streaming { .. } | Self::Queued | Self::Running | Self::Done | Self::Failed => None,
         }
     }
 }
@@ -755,6 +757,8 @@ pub struct StreamFold {
     pub work: BTreeSet<(i64, usize)>,
     /// Default open state for work rows when the reader has not toggled them.
     pub default_work_open: bool,
+    /// Active concurrent tail work row opened automatically while multiple tools run or stream.
+    auto_open_work: Option<(i64, usize)>,
     /// Automatically keep the newest step open until the reader overrides it.
     pub follow_last_step: bool,
     /// Explicit per-work-row open overrides set by the reader.
@@ -868,6 +872,7 @@ impl Default for StreamFold {
             steps: BTreeSet::new(),
             work: BTreeSet::new(),
             default_work_open: false,
+            auto_open_work: None,
             follow_last_step: false,
             work_overrides: BTreeMap::new(),
             step_overrides: BTreeMap::new(),
@@ -1184,6 +1189,7 @@ pub struct WorkSegment {
     pub added: usize,
     pub removed: usize,
     pub failed: usize,
+    pub active_tools: usize,
     pub first_changed_path: Option<String>,
     /// The step a live run works on: a tool and its argument, or `Thinking`.
     pub current: Option<(String, String)>,
@@ -1274,12 +1280,15 @@ pub fn layout_turn(turn: &StreamTurn) -> Vec<TurnPiece> {
 
 fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize]) -> WorkSegment {
     let blocks = &turn.blocks;
-    let (mut added, mut removed, mut failed) = (0, 0, 0);
+    let (mut added, mut removed, mut failed, mut active_tools) = (0, 0, 0, 0);
     let mut first_changed_path = None;
     for &i in items {
         if let TurnBlock::Tool(step) = &blocks[i] {
             if step.status == ToolStatus::Failed {
                 failed += 1;
+            }
+            if matches!(step.status, ToolStatus::Streaming { .. } | ToolStatus::Queued | ToolStatus::Running) {
+                active_tools += 1;
             }
             if let Some(change) = &step.changed {
                 added += change.added;
@@ -1291,7 +1300,9 @@ fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize]) -> WorkSegm
     let current = if turn.is_live && tail_is_last(turn, items) {
         match items.last().map(|&i| &blocks[i]) {
             Some(TurnBlock::Thought { live: true, .. }) => Some(("Thinking".to_owned(), String::new())),
-            Some(TurnBlock::Tool(step)) if step.status == ToolStatus::Running => {
+            Some(TurnBlock::Tool(step))
+                if matches!(step.status, ToolStatus::Running | ToolStatus::Streaming { .. } | ToolStatus::Queued) =>
+            {
                 Some((step.tool.clone(), step.summary.clone()))
             }
             _ => None,
@@ -1306,6 +1317,7 @@ fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize]) -> WorkSegm
         added,
         removed,
         failed,
+        active_tools,
         first_changed_path,
         current,
     }
@@ -1356,6 +1368,12 @@ pub fn render_work_stream(
     turn_tops.clear();
     fold.newest_turn = turns.last().map(|t| t.node_id);
     fold.latest_step_id = StreamFold::latest_step_id(turns);
+    fold.auto_open_work = turns.last().filter(|t| t.is_live).and_then(|turn| {
+        match layout_turn(turn).last() {
+            Some(TurnPiece::Work(seg)) if seg.active_tools >= 2 => Some((turn.node_id, seg.ordinal)),
+            _ => None,
+        }
+    });
     fold.deferred_split_menu = None;
     let row_h = crate::tokens::pointer_size(28.0, fold.coarse_pointer);
     fold.approval_collapse.begin_frame();
@@ -1552,7 +1570,7 @@ pub fn render_work_stream(
 
         if turn.is_live {
             for b in &turn.blocks {
-                if let Some(id) = step_id(b) {
+                if let Some(id) = step_id(b) && id > 0 {
                     fold.live_seen_steps.insert(id);
                 }
             }
@@ -2880,10 +2898,16 @@ impl PieceKind {
 impl StreamFold {
     /// Returns the last step node id (`Thought`, `Tool` or `Summary`) across all turns.
     pub fn latest_step_id(turns: &[StreamTurn]) -> Option<i64> {
-        turns
-            .iter()
-            .rev()
-            .find_map(|turn| turn.blocks.iter().rev().find_map(step_id))
+        turns.iter().rev().find_map(|turn| {
+            turn.blocks.iter().rev().find_map(|b| match b {
+                TurnBlock::Tool(step)
+                    if matches!(step.status, ToolStatus::Streaming { .. } | ToolStatus::Queued) =>
+                {
+                    None
+                }
+                _ => step_id(b),
+            })
+        })
     }
 
     /// Whether a work segment row is open, honoring any reader override before the default policy.
@@ -2893,7 +2917,7 @@ impl StreamFold {
         } else if self.work.contains(&key) {
             true
         } else {
-            self.default_work_open
+            self.default_work_open || self.auto_open_work == Some(key)
         }
     }
 
@@ -3078,6 +3102,7 @@ impl StreamFold {
         self.thought_scrolls.clear();
         self.live_seen_steps.clear();
         self.exposed_started.clear();
+        self.auto_open_work = None;
         self.frame_gen = 0;
         self.anims.retain(|k, _| !matches!(k, FoldKey::LiveTail(_) | FoldKey::Exposed(_)));
         if session_changed {
@@ -3474,7 +3499,9 @@ fn step_open(block: &TurnBlock, fold: &StreamFold) -> bool {
             fold.is_step_open(*node_id, fold.latest_step_id)
         }
         TurnBlock::Tool(step) => {
-            step.changed.is_none() && fold.is_step_open(step.node_id, fold.latest_step_id)
+            step.changed.is_none()
+                && !matches!(step.status, ToolStatus::Streaming { .. } | ToolStatus::Queued)
+                && fold.is_step_open(step.node_id, fold.latest_step_id)
         }
         _ => false,
     }
@@ -3670,6 +3697,7 @@ fn render_step(
                 0.0
             };
             let expandable = step.changed.is_none()
+                && !matches!(step.status, ToolStatus::Streaming { .. } | ToolStatus::Queued)
                 && (step.request_preview.is_some()
                     || step.sandbox.is_some()
                     || step.status.stopped_sentence().is_some()
@@ -4105,7 +4133,8 @@ fn render_tool_row(
     line.icon(scene, tool_icon(&step.tool), STEP_ICON, icon_col);
     if step.tool != "job_wait" {
         let room = line.room();
-        line.text(scene, measurer, &step.tool, pal.fg1, ui_tm, FontWeight::Medium, room, STEP_GAP);
+        let tool_label = if step.tool.is_empty() { "tool" } else { &step.tool };
+        line.text(scene, measurer, tool_label, pal.fg1, ui_tm, FontWeight::Medium, room, STEP_GAP);
     }
 
     // Right status: spinner while running, the failure mark, the changed lines, then the time.
@@ -4141,6 +4170,20 @@ fn render_tool_row(
         draw_change_counts(scene, pal, measurer, change.added, change.removed, slot);
     }
     match step.status {
+        ToolStatus::Streaming { arg_bytes } => {
+            use crate::ui::status::{STATUS_DOT_W, StatusDot, status_dot};
+            let r = line.take_right(STATUS_MARK).centered(STATUS_MARK, STATUS_MARK);
+            status_dot(scene, pal, r.x + (STATUS_MARK - STATUS_DOT_W) * 0.5, line.cy, StatusDot::Active);
+            if arg_bytes >= 64 {
+                let size = crate::ui::format_bytes(arg_bytes);
+                line.right_text(scene, measurer, &size, pal.fg3, meta_tm);
+            }
+        }
+        ToolStatus::Queued => {
+            use crate::ui::status::{STATUS_DOT_W, StatusDot, status_dot};
+            let r = line.take_right(STATUS_MARK).centered(STATUS_MARK, STATUS_MARK);
+            status_dot(scene, pal, r.x + (STATUS_MARK - STATUS_DOT_W) * 0.5, line.cy, StatusDot::Inactive);
+        }
         ToolStatus::Running if step.tool == "job_wait" => {}
         ToolStatus::Running => {
             let slot = line.take_right(STATUS_MARK);
@@ -4171,7 +4214,8 @@ fn render_tool_row(
         let avail = line.room();
         if avail > STEP_MIN_TEXT {
             let shown = truncate_end(measurer, &step.summary, mono_tm.size, mono_tm.mono, FontWeight::Regular, avail);
-            line.text(scene, measurer, &shown, pal.fg2, mono_tm, FontWeight::Regular, avail, 0.0);
+            let summary_col = if matches!(step.status, ToolStatus::Streaming { .. }) { pal.fg3 } else { pal.fg2 };
+            line.text(scene, measurer, &shown, summary_col, mono_tm, FontWeight::Regular, avail, 0.0);
         }
     }
     if let Some(change) = &step.changed {
@@ -6433,7 +6477,7 @@ mod tests {
         let cases: Vec<(&str, Draw, Vec<(&str, &str, f32)>)> = vec![
             ("work row", Box::new(|scene, pal, x, w, h, _| {
                 let seg = WorkSegment { ordinal: 0, items: Vec::new(), steps: 5, added: 3, removed: 1, failed: 2,
-                    first_changed_path: Some("src/a.rs".to_owned()), current: None };
+                    active_tools: 0, first_changed_path: Some("src/a.rs".to_owned()), current: None };
                 let current = ("read".to_owned(), "src/main.rs".to_owned());
                 render_work_row(scene, pal, &Grid, &seg, Some(&current), 1, x, 0.0, w, false, h)
             }), vec![("Steps", "5", STEP_ICON_GAP), ("5", "steps", STEP_PAIR_GAP), ("steps", "read", STEP_GAP),

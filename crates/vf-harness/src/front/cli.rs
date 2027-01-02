@@ -351,8 +351,12 @@ async fn drive(
         };
         if env.run != Some(run) { continue; }
         let update = fold.observe(run, env.seq, &env.ev);
-        let stale_delta = matches!(env.ev, ServerEvent::TokenDelta { .. } | ServerEvent::ReasoningDelta { .. })
-            && matches!(update, RunUpdate::None);
+        let stale_delta = matches!(
+            env.ev,
+            ServerEvent::TokenDelta { .. }
+                | ServerEvent::ReasoningDelta { .. }
+                | ServerEvent::ToolCallDraft { .. }
+        ) && matches!(update, RunUpdate::None);
         if io.json && !stale_delta {
             io.write(false, &format!("{}\n", serde_json::to_string(&env.ev).unwrap_or_default())).await;
         }

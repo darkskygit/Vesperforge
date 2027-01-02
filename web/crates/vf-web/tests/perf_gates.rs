@@ -1177,3 +1177,97 @@ fn pg8c_member_peek_open_thought_renders_and_scrolls_without_polluting_lead() {
         "wheel inside team:peek_thought_scroll must scroll the peek thought viewport upward"
     );
 }
+
+#[test]
+fn pg7b_streaming_tool_drafts_auto_expand_member_peek_and_zero_history_reflows() {
+    use vf_harness_proto::team::TeamSnapshot;
+    use vf_web::inspector::RightStageMode;
+
+    // 1. 200-turn stream stays at 0 history reflows while 4 parallel streaming tools update.
+    let snapshot = streaming_snapshot(rich_stream_snapshot("stream", 200), 200);
+    let mut running = rich_stream_app(snapshot, 200);
+    start_stream(&mut running, "Inspecting in parallel.");
+    let measure = CountingMeasurer::default();
+    let turns = vf_web::bridge::build_stream_turns(&running.state, 0);
+    let mut fold = running.fold.clone();
+    let (full, _) = measure_stream(&mut fold, &turns, &measure, 0.0, 2_000);
+    let tail = (full.total_h - LONG_STAGE.h).max(0.0);
+    measure_stream(&mut fold, &turns, &measure, tail, 2_016);
+    frame(&mut running, 2_000);
+    frame(&mut running, 2_016);
+    for i in 0..20 {
+        let bytes = 64 + i * 128;
+        stream_event(&mut running, json!({
+            "type": "tool_call_draft", "session_uid": "stream", "branch_id": "main",
+            "run_id": 7, "epoch": 1,
+            "calls": [
+                {"call_id": "c1", "tool": "read", "summary": "src/a.rs", "arg_bytes": 48, "done": true},
+                {"call_id": "c2", "tool": "search", "summary": "needle in src", "arg_bytes": 96, "done": true},
+                {"call_id": "c3", "tool": "bash", "summary": "cargo test", "arg_bytes": bytes, "done": false},
+                {"call_id": "c4", "tool": "start_member", "summary": format!("worker-{i}"), "arg_bytes": bytes + 512, "done": false}
+            ]
+        }));
+        let rendered = frame(&mut running, 3_000 + i * 16);
+        assert!(rendered.scene.commands.len() <= 400, "tool draft frame {i} exceeded draw budget");
+        assert!(
+            rendered.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "src/a.rs")),
+            "concurrent tail batch auto-expands on frame {i}"
+        );
+        let built = vf_web::bridge::build_stream_turns(&running.state, 3_000 + i * 16);
+        assert!(!built.last().unwrap().show_caret, "prose caret hides while streaming tools");
+        measure.history_reflows.set(0);
+        measure_stream(&mut fold, &built, &measure, tail, 3_000 + i * 16);
+        assert_eq!(measure.history_reflows.get(), 0, "tool draft {i} reflowed history");
+    }
+    // Manual collapse overrides auto-expand, and hides individual step rows on the rail.
+    let built = vf_web::bridge::build_stream_turns(&running.state, 3_500);
+    let last_turn = built.last().unwrap();
+    let tail_ord = match vf_web::stream::layout_turn(last_turn).last() {
+        Some(vf_web::stream::TurnPiece::Work(seg)) => seg.ordinal,
+        other => panic!("expected tail Work segment, got {other:?}"),
+    };
+    let work_key = (last_turn.node_id, tail_ord);
+    assert!(running.fold.is_work_open(work_key));
+    running.fold.toggle_work(work_key, 3_500);
+    assert!(!running.fold.is_work_open(work_key));
+    let folded = frame(&mut running, 3_600);
+    assert!(!folded.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "src/a.rs")));
+
+    // 2. MemberPeek ingests ToolCallDraft automatically without expanding non-expandable streaming rows.
+    let mut team_app = VfWebApp::new(ThemeMode::Light, false);
+    team_app.set_reduced_motion(true);
+    let team_snap: TeamSnapshot = serde_json::from_value(json!({
+        "team": 7, "name": "Audit", "lead": "lead-1", "preset": "workspace_write",
+        "allow_full_preset": true, "archived": false, "last_seq": 1,
+        "members": [
+            {"session": "lead-1", "name": "Lead", "lead": true, "status": "active", "role": "lead"},
+            {"session": "worker-1", "name": "Worker", "lead": false, "status": "active", "role": "worker"}
+        ]
+    })).unwrap();
+    team_app.load_team_snapshot(team_snap);
+    team_app.right_stage = RightStageMode::MemberPeek { session_uid: "worker-1".to_owned() };
+    team_app.load_peek_stream("worker-1", serde_json::from_value(json!({
+        "addr": {"session": "worker-1", "branch": "main"},
+        "head": 1, "rev": 1, "last_seq": 1, "title": "Worker",
+        "nodes": [{"id": 1, "session_uid": "worker-1", "parent_id": null, "kind": "user", "body": "Inspect.", "created_ms": 1000}]
+    })).unwrap());
+    team_app.ingest_peek_event("worker-1", serde_json::from_value(json!({
+        "addr": {"session": "worker-1", "branch": "main"}, "run": 1, "seq": 2,
+        "ev": {"type": "run_state", "session_uid": "worker-1", "branch_id": "main", "run_id": 1, "epoch": 1, "phase": "running"}
+    })).unwrap());
+    team_app.ingest_peek_event("worker-1", serde_json::from_value(json!({
+        "addr": {"session": "worker-1", "branch": "main"}, "run": 1, "seq": null,
+        "ev": {"type": "tool_call_draft", "session_uid": "worker-1", "branch_id": "main", "run_id": 1, "epoch": 1, "calls": [
+            {"call_id": "w1", "tool": "start_member", "summary": "sub-worker", "arg_bytes": 512, "done": false}
+        ]}
+    })).unwrap());
+    let peek = frame(&mut team_app, 2_000);
+    assert!(
+        peek.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "sub-worker")),
+        "MemberPeek renders streaming tool draft summary"
+    );
+    assert!(
+        peek.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "512 B")),
+        "MemberPeek renders streaming tool byte count"
+    );
+}

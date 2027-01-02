@@ -312,7 +312,10 @@ and flashes a check for 1.2 s.
   `decode`, `cached > 0%` dropped below 640 px) that opens `Details`. Hand off and summary rewinds insert a 28 px `Summary` row with
   `Handoff` icon and `before -> after` counts (`19k -> 2.1k`).
 - **Tool rows and media**: Tool rows show tool, main arg and `duration_ms`. Foreground `bash` shows elapsed time after 1 s and reveals a
-  5-line recessed live tail after 400 ms of output (held >= 600 ms). Tool images sit 8 px below their row (single fits 320 px height,
+  5-line recessed live tail after 400 ms of output (held >= 600 ms). While the model streams tool arguments, each pending row reuses the
+  28 px tool row without a chevron: an active blue dot and mono byte count (from 64 B) mark streaming arguments, a hollow gray ring marks
+  queued calls, and committed calls switch in place to the running spinner. Active tail batches with two or more concurrent calls open on
+  their 1 px rail until they settle or the reader folds them. Tool images sit 8 px below their row (single fits 320 px height,
   multiple use square cells, 6 px gaps, 1 row desktop / 2 columns < 900 px, `+N` scrim on cell 4). Network images fade in over 120 ms.
 - **Stopped calls**: After a stop, a call without a result shows the waiting dot if it may have run, or the skipped circle if it did not.
   Its open row and its step in `Details` say so in one sentence. Neither counts as a failure.
