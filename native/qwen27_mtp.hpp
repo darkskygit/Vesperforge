@@ -1145,9 +1145,9 @@ inline bool fold_batch_enabled() {
     return !value || std::string_view(value) != "0";
 }
 
-inline Array draft_lanes(const Weights& weights, const Layout& layout,
-                         const attention_detail::RotaryEmbedding& rotary,
-                         std::span<const DraftLane> lanes) {
+inline Array draft_hidden_lanes(const Weights& weights, const Layout& layout,
+                                const attention_detail::RotaryEmbedding& rotary,
+                                std::span<const DraftLane> lanes) {
     using namespace qwen35;
     const auto exact = [&](const Array& input, const std::string& projection) {
         return weights.linear(input, projection, true);
@@ -1315,6 +1315,24 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
         weights.get(name(layout.root, "norm.weight")),
         attention_detail::eps);
     (void)h_mlp;
+    return out;
+}
+
+// Fold batched pairs and return full-vocabulary draft logits [W, V] for sampled drafting.
+inline Array draft_full_scores_lanes(const Weights& weights, const Layout& layout,
+                                     const attention_detail::RotaryEmbedding& rotary,
+                                     std::span<const DraftLane> lanes) {
+    auto out = draft_hidden_lanes(weights, layout, rotary, lanes);
+    return weights.linear(out, std::string(layout.head), true);
+}
+
+inline Array draft_lanes(const Weights& weights, const Layout& layout,
+                         const attention_detail::RotaryEmbedding& rotary,
+                         std::span<const DraftLane> lanes) {
+    const auto exact = [&](const Array& input, const std::string& projection) {
+        return weights.linear(input, projection, true);
+    };
+    auto out = draft_hidden_lanes(weights, layout, rotary, lanes);
 
     const auto head = std::string(layout.head);
     const int vocab = weights.projection_rows(head);

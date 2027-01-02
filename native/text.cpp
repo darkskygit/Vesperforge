@@ -4720,9 +4720,8 @@ struct FlashHeadBuffers {
 // fold match `flash_mtp_draft_token` bit for bit, the last row of every lane shares batched
 // attention projections, router and fused MoE, and one W-row output head (using DraftShortlist
 // when active). Returns [W] uint32.
-Array flash_mtp_draft_tokens(const Model& model, std::span<flash_mtp::State* const> heads,
-                             std::span<const Array> hidden, std::span<const Array> tokens,
-                             std::span<const flash_mtp::DraftTier> tiers = {}) {
+Array flash_mtp_draft_mixed(const Model& model, std::span<flash_mtp::State* const> heads,
+                            std::span<const Array> hidden, std::span<const Array> tokens) {
     const auto& w = model.weights;
     const auto& layout = *model.flash_mtp;
     const int width = static_cast<int>(heads.size());
@@ -4784,6 +4783,30 @@ Array flash_mtp_draft_tokens(const Model& model, std::span<flash_mtp::State* con
         ++flash_mtp::totals.draft_rows;
         ++flash_mtp::totals.drafts;
     }
+    return mixed;
+}
+
+Array flash_mtp_draft_scores_batch(const Model& model, std::span<flash_mtp::State* const> heads,
+                                   std::span<const Array> hidden, std::span<const Array> tokens) {
+    const auto& w = model.weights;
+    const auto& layout = *model.flash_mtp;
+    auto mixed = flash_mtp_draft_mixed(model, heads, hidden, tokens);
+    auto scores = layout.draft_head
+        ? flash_mtp::project_draft_head(*layout.draft_head, mixed, true, w.pair_exact_four)
+        : w.linear(mixed, head_name, true);
+    if (layout.draft_head) {
+        flash_mtp::draft_head_calls += static_cast<uint64_t>(heads.size());
+    }
+    return scores;
+}
+
+Array flash_mtp_draft_tokens(const Model& model, std::span<flash_mtp::State* const> heads,
+                             std::span<const Array> hidden, std::span<const Array> tokens,
+                             std::span<const flash_mtp::DraftTier> tiers = {}) {
+    const auto& w = model.weights;
+    const auto& layout = *model.flash_mtp;
+    const int width = static_cast<int>(heads.size());
+    auto mixed = flash_mtp_draft_mixed(model, heads, hidden, tokens);
 
     const bool use_shortlist = layout.shortlist && !flash_mtp::full_vocab_draft() &&
                                !w.has_fast(head_name);
@@ -7880,6 +7903,17 @@ struct MtpLane {
     uint32_t max_rows = 2;
 };
 
+struct SampledMtpLane {
+    Session* session;
+    uint32_t tok0;
+    uint32_t draft1;
+    int32_t position;
+    uint32_t max_rows;
+    sampling::Params sample;
+    const uint32_t* seen0;
+    size_t seen0_words;
+};
+
 thread_local std::array<uint64_t, 5> mtp_batch_steps_by_width{};
 
 // Width-W Flash MTP verification: 2W trunk rows [lane0 tok0, lane0 draft1, lane1 tok0, ...]
@@ -8307,6 +8341,572 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         heads[n]->shortlist = next_shortlists[n];
     }
     ++mtp_batch_steps_by_width[width];
+}
+
+// Width-W Flash sampled MTP verification with exact rejection sampling under Plan::EXACT.
+void verify_flash_mtp_sampled_lanes(std::span<const SampledMtpLane> lanes,
+                                    std::span<MtpStep> results) {
+    constexpr size_t max_lanes = 4;
+    const size_t width = lanes.size();
+    if (width < 1 || width > max_lanes || results.size() != width || !lanes.front().session) {
+        throw std::invalid_argument("Flash sampled MTP batch needs 1 to 4 drafted sessions");
+    }
+    const auto& model = lanes.front().session->model;
+    if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("sampled Flash MTP verification requires Flash-Next or Qwen4 on GPU");
+    }
+    const size_t word_count = (static_cast<size_t>(vocabulary) + 31u) / 32u;
+
+    std::vector<size_t> active;
+    active.reserve(width);
+    for (size_t n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        if (lane.max_rows < 2) {
+            throw std::invalid_argument("Flash MTP verification needs room for two rows");
+        }
+        if (!std::isfinite(lane.sample.temperature) || !(lane.sample.temperature > 0.0f) ||
+            !std::isfinite(lane.sample.presence_penalty)) {
+            throw std::invalid_argument("sampled MTP verification requires finite sampling parameters");
+        }
+        if ((lane.sample.flags & sampling::flag_mask) != 0) {
+            throw std::invalid_argument("batched sampled MTP verification does not support external masks");
+        }
+        if (!lane.session || &lane.session->model != &model ||
+            std::any_of(lanes.begin(), lanes.begin() + n,
+                        [&](const SampledMtpLane& earlier) { return earlier.session == lane.session; })) {
+            throw std::invalid_argument("invalid or repeated Flash MTP batch session");
+        }
+        auto& head_opt = lane.session->flash_mtp;
+        if (!head_opt || !head_opt->valid || !head_opt->pending || !head_opt->consumed) {
+            throw std::logic_error("Flash MTP verification needs a drafted session");
+        }
+        if (head_opt->pending_position + 1 != lane.position) {
+            throw std::invalid_argument("MTP verification position does not follow the head");
+        }
+        if (lane.tok0 >= static_cast<uint32_t>(vocabulary) ||
+            lane.draft1 >= static_cast<uint32_t>(vocabulary)) {
+            throw std::invalid_argument("MTP verification token exceeds the vocabulary");
+        }
+        const bool has_seen =
+            (lane.sample.flags & sampling::flag_seen) != 0 && lane.sample.presence_penalty != 0.0f;
+        if (has_seen && (!lane.seen0 || lane.seen0_words != word_count)) {
+            throw std::invalid_argument("sampling seen bitmap has the wrong number of words");
+        }
+        if (!head_opt->sampled_draft || head_opt->sampled_draft->token != lane.draft1 ||
+            head_opt->sampled_draft->abs_pos != lane.sample.abs_pos) {
+            head_opt->invalidate();
+            results[n] = {{}, 0, UINT32_MAX};
+            continue;
+        }
+        if (lane.session->flash_dflash2) {
+            lane.session->flash_dflash2->invalidate();
+        }
+        active.push_back(n);
+    }
+    if (active.empty()) {
+        return;
+    }
+    if (active.size() == 1) {
+        const auto& lane = lanes[active[0]];
+        const bool has_seen =
+            (lane.sample.flags & sampling::flag_seen) != 0 && lane.sample.presence_penalty != 0.0f;
+        const std::span<const uint32_t> seen_span{lane.seen0, has_seen ? lane.seen0_words : 0};
+        const auto fused_before = flash_decode_moe::counts.layers;
+        verify_flash_mtp2_sampled(*lane.session, lane.tok0, lane.draft1, lane.position, lane.max_rows,
+                                  lane.sample, seen_span, results[active[0]], nullptr);
+        flash_batch_counts.fused_moe_layers_by_width[1] +=
+            flash_decode_moe::counts.layers - fused_before;
+        ++mtp_batch_steps_by_width[1];
+        return;
+    }
+
+    const size_t active_width = active.size();
+    const int rows = static_cast<int>(2 * active_width);
+    std::array<uint32_t, 2 * max_lanes> ids{};
+    std::vector<int32_t> position_rows;
+    position_rows.reserve(6 * active_width);
+    std::vector<Array> q_probs;
+    q_probs.reserve(active_width);
+    using TrunkMark = decltype(lanes.front().session->capture_trunk());
+    std::vector<TrunkMark> before_trunk;
+    before_trunk.reserve(active_width);
+    for (size_t a = 0; a < active_width; ++a) {
+        const auto& lane = lanes[active[a]];
+        ids[2 * a] = lane.tok0;
+        ids[2 * a + 1] = lane.draft1;
+        position_rows.insert(position_rows.end(), 3, lane.position);
+        position_rows.insert(position_rows.end(), 3, lane.position + 1);
+        q_probs.push_back(lane.session->flash_mtp->sampled_draft->q_probs);
+        before_trunk.push_back(lane.session->capture_trunk());
+    }
+
+    const auto& w = model.weights;
+    const bool use_fast_weights = !precision::detail::active ||
+        (precision::current().effective() & precision::w_mask) != 0;
+    std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, use_fast_weights);
+    auto x = embedding(w, {ids.data(), static_cast<size_t>(rows)}, {}, embedding_name, streams);
+    if (x.dtype() != mx::bfloat16) {
+        throw std::runtime_error("Flash MTP verification requires BF16 activations");
+    }
+    const int layers = static_cast<int>(model.layers.size());
+    for (int i = 0; i < layers; ++i) {
+        if (model.layers[i].has_ple) {
+            if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
+                for (size_t a = 0; a < active_width; ++a) {
+                    ple_detail::prefetch(w, model.layers[i].prefix, {ids.data() + 2 * a, 2},
+                                         model.eos, lanes[active[a]].session->layers[i].ple, src);
+                }
+            }
+        }
+    }
+    const auto* moe_setting = std::getenv("VESPERFORGE_FLASH_DECODE_MOE");
+    const bool fuse_moe = !moe_setting || std::string_view(moe_setting) == "1";
+    const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
+    const bool hc_cross = hc_v2 && flash_hc_v2::cross_write_enabled(model.scoped_batch_defaults);
+    const auto* eager_setting = std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC");
+    const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
+    const int eager_stride = eager ? flash_decode_eval::eager_stride_from_env(rows) : 0;
+    HcResidual hc_residual;
+    flash_decode_eval::Pending pending(layers, false);
+    std::vector<std::optional<transaction::AttentionMark>> after_first(layers * active_width);
+    std::vector<std::optional<transaction::PleMark>> ple_after_first(layers * active_width);
+    using attention_detail::projection_row;
+    const auto pair_rows = [](const Array& a, int n) {
+        return mx::slice(a, {2 * n, 0}, {2 * n + 2, a.shape(1)});
+    };
+
+    for (int i = 0; i < layers; ++i) {
+        const auto& layer = model.layers[i];
+        const auto& prefix = layer.prefix;
+        if (layer.has_ple) {
+            flush_hc_residual(x, hc_residual);
+            const auto ple_prefix = prefix + ".ple.";
+            const auto embedding_prefix = ple_prefix + "ple_embedding";
+            const auto& ple_src = model.ple_source(static_cast<size_t>(i));
+            bool batched_applied = false;
+            if (ple_detail::verify_batch_single_pass_enabled()) {
+                std::array<PleCache*, max_lanes> ple_caches{};
+                for (size_t a = 0; a < active_width; ++a) {
+                    ple_caches[a] = &lanes[active[a]].session->layers[i].ple;
+                }
+                if (auto batch = ple_detail::prepare_verify_batch(
+                        w, ple_prefix, {ids.data(), static_cast<size_t>(rows)}, 2, model.eos,
+                        std::span<PleCache* const>(ple_caches.data(), active_width), ple_src)) {
+                    const auto keys = w.linear(batch->embedded, ple_prefix + "key_proj", true);
+                    const auto values = w.linear(batch->embedded, ple_prefix + "value_proj", true);
+                    if (auto fused = ple_detail::apply_verify_batch_single_pass(
+                            w, ple_prefix, x, keys, values,
+                            std::span<PleCache* const>(ple_caches.data(), active_width), 2,
+                            batch->token_histories, true,
+                            [&](int lane, int, const PleCache& cache) {
+                                ple_after_first[i * active_width + static_cast<size_t>(lane)] =
+                                    transaction::capture(cache);
+                            })) {
+                        x = std::move(*fused);
+                        batched_applied = true;
+                    } else {
+                        std::vector<Array> outs;
+                        outs.reserve(static_cast<size_t>(rows));
+                        for (size_t a = 0; a < active_width; ++a) {
+                            auto& state = lanes[active[a]].session->layers[i];
+                            const int r = static_cast<int>(2 * a);
+                            outs.push_back(ple_detail::apply(
+                                w, ple_prefix, projection_row(x, r), projection_row(keys, r),
+                                projection_row(values, r), state.ple, batch->token_histories[a][0]));
+                            ple_after_first[i * active_width + a] = transaction::capture(state.ple);
+                            outs.push_back(ple_detail::apply(
+                                w, ple_prefix, projection_row(x, r + 1), projection_row(keys, r + 1),
+                                projection_row(values, r + 1), state.ple, batch->token_histories[a][1]));
+                        }
+                        x = x + mx::concatenate(std::move(outs), 0);
+                        batched_applied = true;
+                    }
+                }
+            }
+            if (!batched_applied) {
+                std::vector<ple_detail::Step> firsts, seconds;
+                std::vector<Array> embedded;
+                for (size_t a = 0; a < active_width; ++a) {
+                    auto& state = lanes[active[a]].session->layers[i];
+                    const uint32_t* pair = ids.data() + 2 * a;
+                    ple_detail::ensure_hash_tables(w, embedding_prefix, model.eos, state.ple, ple_src);
+                    const auto history = state.ple.token_history;
+                    ple_detail::Step first{Array(0.0f), history};
+                    ple_detail::Step second{Array(0.0f), history};
+                    if (ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple)) {
+                        auto both = ple_detail::prepare(w, ple_prefix, {pair, 2}, model.eos, state.ple,
+                                                        ple_src, true);
+                        first.token_history = {history[1], pair[0]};
+                        second.token_history = both.token_history;
+                        embedded.push_back(std::move(both.embedded));
+                        ++ple_pair_gathers;
+                    } else {
+                        first = ple_detail::prepare(w, ple_prefix, {pair, 1}, model.eos, state.ple, ple_src, true);
+                        state.ple.token_history = first.token_history;
+                        second = ple_detail::prepare(w, ple_prefix, {pair + 1, 1}, model.eos, state.ple,
+                                                     ple_src, true);
+                        embedded.push_back(mx::concatenate({first.embedded, second.embedded}, 0));
+                    }
+                    state.ple.token_history = history;
+                    firsts.push_back(std::move(first));
+                    seconds.push_back(std::move(second));
+                }
+                auto all = mx::concatenate(std::move(embedded), 0);
+                const auto keys = w.linear(all, ple_prefix + "key_proj", true);
+                const auto values = w.linear(all, ple_prefix + "value_proj", true);
+                std::vector<Array> outs;
+                for (size_t a = 0; a < active_width; ++a) {
+                    auto& state = lanes[active[a]].session->layers[i];
+                    const int r = static_cast<int>(2 * a);
+                    outs.push_back(ple_detail::apply(w, ple_prefix, projection_row(x, r), projection_row(keys, r),
+                                                     projection_row(values, r), state.ple, firsts[a].token_history));
+                    ple_after_first[i * active_width + a] = transaction::capture(state.ple);
+                    outs.push_back(ple_detail::apply(w, ple_prefix, projection_row(x, r + 1),
+                                                     projection_row(keys, r + 1), projection_row(values, r + 1),
+                                                     state.ple, seconds[a].token_history));
+                }
+                x = x + mx::concatenate(std::move(outs), 0);
+            }
+        }
+        const auto attn = [&](const Array& mixed) {
+            std::vector<Array> outs;
+            if (layer.linear) {
+                const auto name = prefix + ".linear_attn";
+                const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
+                const bool fused = gdn::decode_enabled();
+                std::array<AttentionCache*, max_lanes> caches{};
+                for (size_t a = 0; a < active_width; ++a) {
+                    caches[a] = &lanes[active[a]].session->layers[i].attention;
+                }
+                if (auto out_rows = attention_detail::delta_state_rows(
+                        w, name, projected, {caches.data(), active_width}, 2,
+                        attention_detail::DeltaVariant::FlashNext, fused,
+                        [&](int a, int, const AttentionCache& row0) {
+                            after_first[i * active_width + static_cast<size_t>(a)] =
+                                transaction::capture(row0);
+                        })) {
+                    return w.linear(*out_rows, name + ".out_proj", true);
+                }
+                for (size_t a = 0; a < active_width; ++a) {
+                    auto& state = lanes[active[a]].session->layers[i];
+                    const int r = static_cast<int>(2 * a);
+                    outs.push_back(attention_detail::delta_state(
+                        w, name, projected.lane(r), state.attention,
+                        attention_detail::DeltaVariant::FlashNext, fused));
+                    after_first[i * active_width + a] = transaction::capture(state.attention);
+                    outs.push_back(attention_detail::delta_state(
+                        w, name, projected.lane(r + 1), state.attention,
+                        attention_detail::DeltaVariant::FlashNext, fused));
+                }
+                return w.linear(mx::concatenate(std::move(outs), 0), name + ".out_proj", true);
+            }
+            const auto name = prefix + ".self_attn";
+            const auto inputs = attention_detail::full_inputs(w, name, mixed, true);
+            const Array positions(position_rows.data(), {rows, 3}, mx::int32);
+            std::array<AttentionCache*, max_lanes> caches{};
+            for (size_t a = 0; a < active_width; ++a) {
+                caches[a] = &lanes[active[a]].session->layers[i].attention;
+            }
+            if (auto out = flash_mtp::full_attention_pair_lanes(
+                    w, name, inputs, positions, std::span<AttentionCache* const>(caches.data(), active_width),
+                    model.rotary, attention_detail::flash_kv_reuse_enabled(),
+                    [&](int a, const AttentionCache& cache) {
+                        after_first[i * active_width + static_cast<size_t>(a)] =
+                            transaction::capture(cache);
+                    })) {
+                return w.linear(*out, name + ".o_proj", true);
+            }
+            for (size_t a = 0; a < active_width; ++a) {
+                auto& state = lanes[active[a]].session->layers[i];
+                const int r = static_cast<int>(2 * a);
+                outs.push_back(flash_mtp::full_attention_rows(
+                    w, name, inputs.segment(r, 2), pair_rows(positions, static_cast<int>(a)),
+                    state.attention, model.rotary, attention_detail::flash_kv_reuse_enabled(),
+                    [&](int, const AttentionCache& cache) {
+                        after_first[i * active_width + a] = transaction::capture(cache);
+                    }));
+            }
+            return w.linear(mx::concatenate(std::move(outs), 0), name + ".o_proj", true);
+        };
+        auto& expert_plan = lanes[active[0]].session->layers[i].decode_moe;
+        const auto fused_before = flash_decode_moe::counts.layers;
+        const auto mlp = [&](const Array& mixed) {
+            return moe(model, prefix + ".mlp", mixed, fuse_moe ? &expert_plan : nullptr, true);
+        };
+        x = hc_layer(w, prefix, x, attn, mlp, hc_v2, true, true, hc_cross ? &hc_residual : nullptr);
+        flash_batch_counts.fused_moe_layers_by_width[active_width] +=
+            flash_decode_moe::counts.layers - fused_before;
+        for (size_t a = 0; a < active_width; ++a) {
+            keep_cache_roots(pending, lanes[active[a]].session->layers[i]);
+        }
+        if (eager && flash_decode_eval::eager_boundary(i, layers, eager_stride)) {
+            if (hc_residual) {
+                vf::async_eval(x, hc_residual->first, hc_residual->second);
+            } else {
+                vf::async_eval(x);
+            }
+        }
+    }
+
+    const auto head_rows = hc_residual ? hc_write(x, hc_residual->first, hc_residual->second) : x;
+    auto fused_readout = [&]() -> std::optional<flash_hc_v2::Result> {
+        if (!hc_v2) {
+            return std::nullopt;
+        }
+        if (!hc_residual) {
+            return flash_hc_v2::project(w, mixer_name, x, false);
+        }
+        const flash_hc_v2::ResidualWrite write{hc_residual->first, hc_residual->second};
+        auto output = flash_hc_v2::project(w, mixer_name, x, false, &write);
+        if (output) {
+            ++hc_cross_writes;
+        } else {
+            flush_hc_residual(x, hc_residual);
+        }
+        return output;
+    }();
+    auto mixed = fused_readout ? fused_readout->mixed
+        : hc_mix(w, mixer_name, hc_norm(x, w.get(std::string(mixer_name) + ".hc_norm.weight")), true);
+    auto scores = w.linear(mixed, head_name, true);
+    if (scores.shape() != mx::Shape{rows, vocabulary}) {
+        for (size_t a = 0; a < active_width; ++a) {
+            lanes[active[a]].session->restore_trunk(before_trunk[a]);
+        }
+        throw std::runtime_error("invalid Flash MTP verification logits shape");
+    }
+
+    std::vector<sampling::Params> params0_list(active_width);
+    std::vector<Array> r0_list;
+    r0_list.reserve(active_width);
+    for (size_t a = 0; a < active_width; ++a) {
+        const auto& lane = lanes[active[a]];
+        const bool has_seen =
+            (lane.sample.flags & sampling::flag_seen) != 0 && lane.sample.presence_penalty != 0.0f;
+        sampling::Params p0 = lane.sample;
+        p0.flags &= ~sampling::flag_mask;
+        if (!has_seen) {
+            p0.flags &= ~sampling::flag_seen;
+        }
+        params0_list[a] = p0;
+        const std::span<const uint32_t> seen0_span{lane.seen0, has_seen ? lane.seen0_words : 0};
+        auto row0_scores = mx::slice(scores, {static_cast<int>(2 * a), 0},
+                                     {static_cast<int>(2 * a + 1), vocabulary});
+        r0_list.push_back(sampling::rejection_verify_row0(
+            row0_scores, q_probs[a], lane.draft1, p0, {}, seen0_span));
+        pending.keep(r0_list.back());
+    }
+    pending.eval(scores, head_rows);
+    hot.reset();
+
+    const auto rollback_lane = [&](size_t a) {
+        auto& session = *lanes[active[a]].session;
+        session.restore_trunk(before_trunk[a]);
+        session.flash_mtp->invalidate();
+        results[active[a]] = {{}, 0, UINT32_MAX};
+    };
+
+    std::array<bool, max_lanes> alive{};
+    std::array<bool, max_lanes> accepted{};
+    std::array<uint32_t, max_lanes> emitted0{};
+    std::array<uint32_t, max_lanes> emitted1{};
+    std::vector<std::vector<uint32_t>> seen1_bufs(active_width);
+    std::vector<size_t> accepted_indices;
+    std::vector<Array> r1_list;
+    accepted_indices.reserve(active_width);
+    r1_list.reserve(active_width);
+
+    for (size_t a = 0; a < active_width; ++a) {
+        const auto* r0_words = r0_list[a].data<uint32_t>();
+        if (!r0_words[0]) {
+            rollback_lane(a);
+            continue;
+        }
+        alive[a] = true;
+        emitted0[a] = r0_words[2];
+        emitted1[a] = emitted0[a];
+        const auto& lane = lanes[active[a]];
+        accepted[a] = (r0_words[1] != 0u) && !lane.session->stops(emitted0[a]);
+        if (accepted[a]) {
+            sampling::Params p1 = params0_list[a];
+            p1.abs_pos = lane.sample.abs_pos + 1u;
+            const bool has_seen = (p1.flags & sampling::flag_seen) != 0;
+            std::span<const uint32_t> seen1_span;
+            if (has_seen) {
+                seen1_bufs[a].assign(lane.seen0, lane.seen0 + lane.seen0_words);
+                if ((lane.draft1 >> 5) < seen1_bufs[a].size()) {
+                    seen1_bufs[a][lane.draft1 >> 5] |= 1u << (lane.draft1 & 31u);
+                }
+                seen1_span = seen1_bufs[a];
+            }
+            auto row1_scores = mx::slice(scores, {static_cast<int>(2 * a + 1), 0},
+                                         {static_cast<int>(2 * a + 2), vocabulary});
+            r1_list.push_back(sampling::sample_readout(row1_scores, {&p1, 1}, {}, seen1_span));
+            accepted_indices.push_back(a);
+        }
+    }
+    if (!r1_list.empty()) {
+        mx::eval(r1_list);
+        for (size_t k = 0; k < accepted_indices.size(); ++k) {
+            const size_t a = accepted_indices[k];
+            const auto* r1_words = r1_list[k].data<uint32_t>();
+            if (!r1_words[0]) {
+                rollback_lane(a);
+                alive[a] = false;
+                accepted[a] = false;
+                continue;
+            }
+            emitted1[a] = r1_words[1];
+        }
+    }
+
+    struct NextDraft {
+        size_t active_idx = 0;
+        sampling::Params params{};
+        std::vector<uint32_t> seen_next;
+        transaction::AttentionMark head_before;
+        flash_mtp::Stats stats_before{};
+    };
+    std::vector<flash_mtp::State*> draft_heads;
+    std::vector<Array> draft_hidden;
+    std::vector<Array> draft_tokens;
+    std::vector<NextDraft> draft_meta;
+    draft_heads.reserve(active_width);
+    draft_hidden.reserve(active_width);
+    draft_tokens.reserve(active_width);
+    draft_meta.reserve(active_width);
+
+    for (size_t a = 0; a < active_width; ++a) {
+        if (!alive[a]) {
+            continue;
+        }
+        const auto& lane = lanes[active[a]];
+        auto& session = *lane.session;
+        auto& head = *session.flash_mtp;
+        auto& result = results[active[a]];
+        const bool acc = accepted[a];
+        if (!acc) {
+            for (int i = 0; i < layers; ++i) {
+                if (after_first[i * active_width + a]) {
+                    transaction::restore(session.layers[i].attention, *after_first[i * active_width + a]);
+                }
+                if (ple_after_first[i * active_width + a]) {
+                    transaction::restore(session.layers[i].ple, *ple_after_first[i * active_width + a]);
+                }
+            }
+        }
+        ++head.stats.verify_steps;
+        ++flash_mtp::totals.verify_steps;
+        head.sampled_draft.reset();
+        const int count = acc ? 2 : 1;
+        if (acc) {
+            ++head.stats.accepted;
+            ++flash_mtp::totals.accepted;
+            result.tokens[0] = lane.draft1;
+            result.tokens[1] = emitted1[a];
+        } else {
+            result.tokens[0] = emitted0[a];
+            result.tokens[1] = emitted0[a];
+        }
+        for (int k = 2; k < flash_mtp::max_verify_rows; ++k) {
+            result.tokens[k] = result.tokens[count - 1];
+        }
+        result.count = static_cast<uint32_t>(count);
+        head.stats.committed += result.count;
+        flash_mtp::totals.committed += result.count;
+        head.copy.append(std::span(ids).subspan(2 * a, result.count));
+        result.draft = UINT32_MAX;
+
+        const auto lane_rows = pair_rows(head_rows, static_cast<int>(a));
+        const int last = count - 1;
+        const uint32_t last_emitted = result.tokens[last];
+        if (session.stops(last_emitted) || result.count + 1u >= lane.max_rows) {
+            if (count == 1) {
+                head.pending = flash_mtp::own_row(lane_rows, 0);
+                head.pending_position = lane.position;
+                head.consumed = false;
+            } else {
+                head.invalidate();
+            }
+            continue;
+        }
+
+        sampling::Params p_next = params0_list[a];
+        p_next.abs_pos = lane.sample.abs_pos + static_cast<uint64_t>(count);
+        NextDraft meta{};
+        meta.active_idx = a;
+        meta.params = p_next;
+        meta.head_before = transaction::capture(head.attention);
+        meta.stats_before = head.stats;
+        if ((p_next.flags & sampling::flag_seen) != 0) {
+            meta.seen_next = (count == 2)
+                ? std::move(seen1_bufs[a])
+                : std::vector<uint32_t>(lane.seen0, lane.seen0 + lane.seen0_words);
+            if ((last_emitted >> 5) < meta.seen_next.size()) {
+                meta.seen_next[last_emitted >> 5] |= 1u << (last_emitted & 31u);
+            }
+        }
+        draft_heads.push_back(&head);
+        draft_hidden.push_back(count == 2 ? lane_rows : flash_mtp::rows(lane_rows, 0, 1));
+        draft_tokens.push_back(Array(result.tokens, {count}, mx::uint32));
+        draft_meta.push_back(std::move(meta));
+    }
+
+    before_trunk.clear();
+    after_first.clear();
+    ple_after_first.clear();
+    ++mtp_batch_steps_by_width[active_width];
+    if (draft_heads.empty()) {
+        return;
+    }
+
+    auto draft_scores = draft_heads.size() == 1
+        ? flash_mtp_draft_scores(model, *draft_heads[0], draft_hidden[0], draft_tokens[0])
+        : flash_mtp_draft_scores_batch(model, draft_heads, draft_hidden, draft_tokens);
+    std::vector<sampling::SampleDraftResult> sampled_drafts;
+    sampled_drafts.reserve(draft_heads.size());
+    std::vector<Array> roots;
+    roots.reserve(draft_heads.size() * 4);
+    for (size_t k = 0; k < draft_heads.size(); ++k) {
+        const auto& meta = draft_meta[k];
+        const std::span<const uint32_t> seen_span =
+            (meta.params.flags & sampling::flag_seen) != 0
+                ? std::span<const uint32_t>(meta.seen_next)
+                : std::span<const uint32_t>{};
+        auto row_scores = draft_heads.size() == 1
+            ? draft_scores
+            : mx::slice(draft_scores, {static_cast<int>(k), 0},
+                        {static_cast<int>(k + 1), vocabulary});
+        sampled_drafts.push_back(sampling::sample_draft_probs(row_scores, meta.params, {}, seen_span));
+        roots.push_back(sampled_drafts.back().readout);
+        roots.push_back(sampled_drafts.back().q_probs);
+        flash_mtp::retain(roots, *draft_heads[k]);
+    }
+    mx::eval(std::move(roots));
+
+    for (size_t k = 0; k < draft_heads.size(); ++k) {
+        const auto& meta = draft_meta[k];
+        const size_t a = meta.active_idx;
+        const size_t n = active[a];
+        auto& head = *draft_heads[k];
+        const auto* next_out = sampled_drafts[k].readout.data<uint32_t>();
+        if (!next_out[0]) {
+            transaction::restore(head.attention, meta.head_before);
+            head.stats = meta.stats_before;
+            if (flash_mtp::totals.draft_rows > 0) --flash_mtp::totals.draft_rows;
+            if (flash_mtp::totals.drafts > 0) --flash_mtp::totals.drafts;
+            head.invalidate();
+            continue;
+        }
+        const uint32_t next_draft = next_out[1];
+        const int last = static_cast<int>(results[n].count) - 1;
+        const auto lane_rows = pair_rows(head_rows, static_cast<int>(a));
+        head.pending = flash_mtp::own_row(lane_rows, last);
+        head.pending_position = lanes[n].position + last;
+        head.consumed = true;
+        head.sampled_draft = flash_mtp::SampledDraft{
+            std::move(sampled_drafts[k].q_probs), next_draft, meta.params.abs_pos};
+        results[n].draft = next_draft;
+    }
 }
 
 #include "qwen27_batch_mtp.inl"
@@ -13619,6 +14219,31 @@ extern "C" int vf_text_verify_mtp2_sampled(void* session, uint32_t tok0, uint32_
         if (state.mtp) {
             vf::verify_mtp2_sampled(state, tok0, draft1, position, max_rows, *sample, seen_span,
                                     *step, has_grammar ? grammar : nullptr);
+            return;
+        }
+        throw std::invalid_argument("sampled MTP verification is unsupported for this model");
+    });
+}
+
+extern "C" int vf_text_verify_mtp2_sampled_batch(const vf::SampledMtpLane* lanes, size_t count,
+                                                 uint32_t plan, vf::MtpStep* steps,
+                                                 char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!lanes || !steps || count < 1 || count > 4 || !lanes[0].session) {
+            throw std::invalid_argument("sampled MTP batch requires 1 to 4 drafted sessions");
+        }
+        if ((plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa)) != 0) {
+            throw std::invalid_argument("sampled MTP verification forbids greedy NAX decode flags");
+        }
+        const auto& model = lanes[0].session->model;
+        vf::precision::Scope scope(vf::call_context(&model, plan,
+                                                    vf::precision::Phase::decode, nullptr, count));
+        if (lanes[0].session->flash_mtp) {
+            vf::verify_flash_mtp_sampled_lanes({lanes, count}, {steps, count});
+            return;
+        }
+        if (lanes[0].session->mtp) {
+            vf::verify_qwen27_mtp_sampled_lanes({lanes, count}, {steps, count});
             return;
         }
         throw std::invalid_argument("sampled MTP verification is unsupported for this model");

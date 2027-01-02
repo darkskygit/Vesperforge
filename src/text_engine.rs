@@ -473,6 +473,18 @@ pub trait Device {
     ) -> Result<MtpStep, TextError> {
         Err(TextError::other("this device does not support sampled MTP verification".into()))
     }
+    /// Verify 1 to 4 unconstrained sampled MTP lanes in one trunk pass under `Plan::EXACT`.
+    fn mtp_verify_sampled_batch(
+        &mut self,
+        lanes: &[(usize, u32, u32, usize, Readout)],
+    ) -> Vec<Result<MtpStep, TextError>> {
+        lanes
+            .iter()
+            .map(|(slot, token, draft, max_rows, readout)| {
+                self.mtp_verify_sampled(*slot, *token, *draft, *max_rows, readout, None)
+            })
+            .collect()
+    }
     /// Propose an external DFlash2 draft block anchored at `token`. Returns whether a draft is armed.
     fn dflash2_propose(&mut self, _slot: usize, _token: u32, _readout: &Readout) -> Result<bool, TextError> {
         Ok(false)
@@ -1862,13 +1874,31 @@ impl TextEngine {
                 plain.push((slot, token));
             }
         }
-        let solo_sampled_mtp = if verify_sampled.len() == 1
-            && sampled.is_empty()
-            && verify.is_empty()
-            && dflash2.is_empty()
-            && plain.is_empty()
-        {
+        let mut batch_verify_sampled = Vec::new();
+        let solo_sampled_mtp = if verify_sampled.len() == 1 && sampled.is_empty() {
             verify_sampled.pop()
+        } else if verify_sampled.len() >= 2 && self.device.batch_mtp() {
+            let mut unconstrained = Vec::with_capacity(verify_sampled.len());
+            for (slot, token, max_rows) in verify_sampled.drain(..) {
+                if self.slot(slot).constraint.is_none() && self.slot(slot).readout.mask.is_none() {
+                    unconstrained.push((slot, token, max_rows));
+                } else {
+                    self.slot(slot).draft = None;
+                    sampled.push((slot, token));
+                }
+            }
+            if unconstrained.len() >= 2 {
+                batch_verify_sampled = unconstrained;
+                None
+            } else if unconstrained.len() == 1 && sampled.is_empty() {
+                unconstrained.pop()
+            } else {
+                for (slot, token, _) in unconstrained {
+                    self.slot(slot).draft = None;
+                    sampled.push((slot, token));
+                }
+                None
+            }
         } else {
             for (slot, token, _) in verify_sampled.drain(..) {
                 self.slot(slot).draft = None;
@@ -1878,7 +1908,9 @@ impl TextEngine {
         };
         if let Some((slot, token, max_rows)) = solo_sampled_mtp {
             self.verify_sampled(slot, token, max_rows, events);
-            return;
+        }
+        if !batch_verify_sampled.is_empty() {
+            self.verify_sampled_batch(batch_verify_sampled, events);
         }
         let solo_dflash2 = if dflash2.len() == 1 && verify.is_empty() && plain.is_empty() {
             dflash2.pop()
@@ -2164,6 +2196,45 @@ impl TextEngine {
                 self.slot(slot).draft = None;
                 let fallback_readout = self.slot(slot).readout.clone();
                 self.decode_sampled_fallback(slot, token, fallback_readout, events);
+            }
+        }
+    }
+
+    fn verify_sampled_batch(&mut self, lanes: Vec<(usize, u32, usize)>, events: &mut Vec<Event>) {
+        let mut ready_pairs = Vec::with_capacity(lanes.len());
+        for (slot, token, max_rows) in lanes {
+            let readout = self.slot(slot).readout.clone();
+            let draft = match self.slot(slot).draft.take() {
+                Some(draft) => draft,
+                None => match self.device.mtp_draft_sampled(slot, token, &readout) {
+                    Ok(draft) => draft,
+                    Err(_) => {
+                        self.decode_sampled_fallback(slot, token, readout, events);
+                        continue;
+                    }
+                },
+            };
+            ready_pairs.push((slot, token, draft, max_rows, readout));
+        }
+        if ready_pairs.is_empty() {
+            return;
+        }
+        for chunk in ready_pairs.chunks(MAX_BATCH) {
+            let outcomes = self.device.mtp_verify_sampled_batch(chunk);
+            let slots: Vec<usize> = chunk.iter().map(|&(slot, _, _, _, _)| slot).collect();
+            for ((slot, outcome), &(_, token, _, _, ref readout)) in
+                lanes_with(&slots, outcomes).into_iter().zip(chunk)
+            {
+                match outcome {
+                    Ok(step) if step.count > 0 => {
+                        self.slot(slot).draft = step.proposal();
+                        self.commit(slot, step.committed(), events);
+                    }
+                    Ok(_) | Err(_) => {
+                        self.slot(slot).draft = None;
+                        self.decode_sampled_fallback(slot, token, readout.clone(), events);
+                    }
+                }
             }
         }
     }
@@ -3376,6 +3447,26 @@ impl Device for ModelDevice<'_> {
         self.lane_mut(slot)
             .session
             .mtp_verify_sampled(token, draft, max_rows, &readout.spec, constraint)
+    }
+
+    fn mtp_verify_sampled_batch(
+        &mut self,
+        lanes: &[(usize, u32, u32, usize, Readout)],
+    ) -> Vec<Result<MtpStep, TextError>> {
+        let model = self.model;
+        let slots: Vec<usize> = lanes.iter().map(|&(slot, _, _, _, _)| slot).collect();
+        let mut group = self.group(&slots);
+        let mut inputs: Vec<(&mut TextSession<'_>, u32, u32, usize, &SamplingSpec)> = group
+            .iter_mut()
+            .zip(lanes)
+            .map(|(lane, &(_, token, draft, max_rows, ref readout))| {
+                (&mut lane.session, token, draft, max_rows, &readout.spec)
+            })
+            .collect();
+        match model.mtp_verify_sampled_batch(&mut inputs) {
+            Ok(steps) => steps.into_iter().map(Ok).collect(),
+            Err(error) => lanes.iter().map(|_| Err(error.clone())).collect(),
+        }
     }
 
     fn dflash2_propose(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<bool, TextError> {
@@ -9325,32 +9416,345 @@ mod tests {
             assert_eq!(decode_sampled_calls.load(Ordering::Acquire), 1);
         }
 
-        // 3. W=2 sampled lanes stay on batched decode_sampled instead of sampled MTP.
-        {
+        // 3. W=2..4 unconstrained Auto sampled lanes use batched sampled MTP, and a single
+        //    count==0 lane falls back cleanly while neighbor lanes commit 2 tokens.
+        for width in 2..=4 {
+            let batch_widths = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
             let draft_calls = Arc::new(AtomicUsize::new(0));
-            let verify_calls = Arc::new(AtomicUsize::new(0));
             let decode_sampled_calls = Arc::new(AtomicUsize::new(0));
-            let mut engine = TextEngine::new(Box::new(SampledMtpFake {
+            let fail_once = Arc::new(AtomicBool::new(width == 3));
+
+            struct BatchSampledFake {
+                decode_w: usize,
+                modes: std::collections::BTreeMap<usize, PrecisionMode>,
+                plain_plans: std::collections::BTreeMap<usize, Plan>,
+                batch_widths: Arc<std::sync::Mutex<Vec<usize>>>,
+                draft_calls: Arc<AtomicUsize>,
+                decode_sampled_calls: Arc<AtomicUsize>,
+                greedy_verify_widths: Arc<std::sync::Mutex<Vec<usize>>>,
+                fail_slot_once: Arc<AtomicBool>,
+            }
+
+            impl Device for BatchSampledFake {
+                fn decode_width(&self) -> usize { self.decode_w }
+                fn defers_prefill(&self) -> bool { false }
+                fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> { Ok(()) }
+                fn allows_mtp(&self, plan: Plan) -> bool { plan.is_exact() }
+                fn supports_sampled_mtp(&self) -> bool { true }
+                fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+                    self.modes.insert(slot, open.mode);
+                    self.plain_plans.insert(slot, open.plan);
+                    Ok(Opened::default())
+                }
+                fn close(&mut self, slot: usize) {
+                    self.modes.remove(&slot);
+                    self.plain_plans.remove(&slot);
+                }
+                fn facts(&self, slot: usize) -> Facts {
+                    let mode = self.modes.get(&slot).copied().unwrap_or(PrecisionMode::Exact);
+                    let plain_plan = self.plain_plans.get(&slot).copied().unwrap_or(Plan::EXACT);
+                    Facts {
+                        plan: plain_plan,
+                        plain_plan,
+                        guard_nax_width: false,
+                        mode,
+                        context_left: 64,
+                        prefill_remaining: 0,
+                        mtp_ready: true,
+                        dflash2_ready: false,
+                        copy_ready: false,
+                        capture_due: false,
+                        prefill_cohort: None,
+                        has_media: false,
+                    }
+                }
+                fn prefill(&mut self, _: usize, _: &Readout) -> Result<Option<u32>, TextError> { Ok(Some(10)) }
+                fn prefill_cohort(&mut self, slots: &[usize], _: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
+                    slots.iter().map(|_| Ok(CohortPrefill { chunks: Vec::new(), seed: Some(10) })).collect()
+                }
+                fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+                    lanes.iter().map(|&(_, tok)| Ok(tok + 1)).collect()
+                }
+                fn decode_one(&mut self, _: usize, tok: u32, _: &Readout) -> Result<u32, TextError> {
+                    self.decode_sampled_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(tok + 1)
+                }
+                fn mtp_draft(&mut self, _: usize, tok: u32) -> Result<u32, TextError> { Ok(tok + 1) }
+                fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
+                    self.greedy_verify_widths.lock().unwrap().push(lanes.len());
+                    lanes.iter().map(|&(_, _, draft, _)| {
+                        let mut tokens = [0; MTP_VERIFY_ROWS];
+                        tokens[0] = draft;
+                        tokens[1] = draft + 1;
+                        Ok(MtpStep { tokens, count: 2, draft: draft + 2 })
+                    }).collect()
+                }
+                fn mtp_verify_constrained(
+                    &mut self, _: usize, _: u32, _: u32, _: usize, _: &mut Constraint,
+                ) -> Result<MtpStep, TextError> {
+                    panic!("greedy mtp_verify_constrained must not run")
+                }
+                fn mtp_draft_sampled(&mut self, _: usize, tok: u32, _: &Readout) -> Result<u32, TextError> {
+                    self.draft_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(tok + 1)
+                }
+                fn mtp_verify_sampled(
+                    &mut self, _: usize, _: u32, draft: u32, _: usize, _: &Readout, _: Option<&mut Constraint>,
+                ) -> Result<MtpStep, TextError> {
+                    let mut tokens = [0; MTP_VERIFY_ROWS];
+                    tokens[0] = draft;
+                    tokens[1] = draft + 1;
+                    Ok(MtpStep { tokens, count: 2, draft: draft + 2 })
+                }
+                fn mtp_verify_sampled_batch(
+                    &mut self,
+                    lanes: &[(usize, u32, u32, usize, Readout)],
+                ) -> Vec<Result<MtpStep, TextError>> {
+                    assert!(lanes.len() <= MAX_BATCH, "sampled MTP batch exceeded MAX_BATCH");
+                    self.batch_widths.lock().unwrap().push(lanes.len());
+                    lanes.iter().enumerate().map(|(i, &(_, _, draft, _, _))| {
+                        if i == 1 && self.fail_slot_once.swap(false, Ordering::AcqRel) {
+                            return Ok(MtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: u32::MAX });
+                        }
+                        let mut tokens = [0; MTP_VERIFY_ROWS];
+                        tokens[0] = draft;
+                        tokens[1] = draft + 1;
+                        Ok(MtpStep { tokens, count: 2, draft: draft + 2 })
+                    }).collect()
+                }
+                fn dflash2_verify_constrained(
+                    &mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut Constraint,
+                ) -> Result<DFlash2Step, TextError> {
+                    Err(TextError::other("unused".into()))
+                }
+                fn copy_step(&mut self, _: usize, _: u32, _: usize) -> Result<CopyStep, TextError> {
+                    Err(TextError::other("unused".into()))
+                }
+                fn capture(&mut self, _: usize, _: bool) -> Result<Option<[u8; 32]>, TextError> { Ok(None) }
+                fn evict(&mut self) -> u64 { 0 }
+                fn now(&self) -> Duration { Duration::ZERO }
+            }
+
+            let greedy_verify_widths = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let mut engine = TextEngine::new(Box::new(BatchSampledFake {
+                decode_w: 8,
                 modes: Default::default(),
                 plain_plans: Default::default(),
+                batch_widths: Arc::clone(&batch_widths),
                 draft_calls: Arc::clone(&draft_calls),
-                verify_calls: Arc::clone(&verify_calls),
                 decode_sampled_calls: Arc::clone(&decode_sampled_calls),
-                fail_first_verify: Arc::new(AtomicBool::new(false)),
+                greedy_verify_widths: Arc::clone(&greedy_verify_widths),
+                fail_slot_once: Arc::clone(&fail_once),
             }));
-            for _ in 0..2 {
+            for _ in 0..width {
                 engine.admit(LaneSpec {
                     open: open_with(PrecisionMode::Auto, Plan::EXACT),
                     readout: Readout { spec: sampled_spec.clone(), mask: None },
-                    limit: 3,
+                    limit: 5,
                 }).unwrap();
             }
             while engine.has_work() {
                 engine.tick();
             }
-            assert_eq!(draft_calls.load(Ordering::Acquire), 0);
-            assert_eq!(verify_calls.load(Ordering::Acquire), 0);
-            assert_eq!(decode_sampled_calls.load(Ordering::Acquire), 4);
+            let widths = batch_widths.lock().unwrap().clone();
+            assert!(widths.contains(&width), "expected batch width {width}, got {widths:?}");
+            assert!(greedy_verify_widths.lock().unwrap().is_empty());
+            // For width==3 with limit=5: lane 1 takes 1 fallback on count==0 plus 1 final token
+            // when remaining==1, while neighbor lanes finish in two 2-token MTP steps.
+            assert_eq!(decode_sampled_calls.load(Ordering::Acquire), if width == 3 { 2 } else { 0 });
+        }
+
+        // 4. Five unconstrained sampled lanes chunk strictly as 4 + 1 (never > MAX_BATCH).
+        {
+            let batch_widths = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let greedy_verify_widths = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let decode_sampled_calls = Arc::new(AtomicUsize::new(0));
+            let draft_calls = Arc::new(AtomicUsize::new(0));
+
+            struct WideSampledFake {
+                modes: std::collections::BTreeMap<usize, PrecisionMode>,
+                plain_plans: std::collections::BTreeMap<usize, Plan>,
+                batch_widths: Arc<std::sync::Mutex<Vec<usize>>>,
+                greedy_verify_widths: Arc<std::sync::Mutex<Vec<usize>>>,
+                decode_sampled_calls: Arc<AtomicUsize>,
+                draft_calls: Arc<AtomicUsize>,
+            }
+            impl Device for WideSampledFake {
+                fn decode_width(&self) -> usize { 8 }
+                fn defers_prefill(&self) -> bool { false }
+                fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> { Ok(()) }
+                fn allows_mtp(&self, plan: Plan) -> bool { plan.is_exact() }
+                fn supports_sampled_mtp(&self) -> bool { true }
+                fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+                    self.modes.insert(slot, open.mode);
+                    self.plain_plans.insert(slot, open.plan);
+                    Ok(Opened::default())
+                }
+                fn close(&mut self, slot: usize) {
+                    self.modes.remove(&slot);
+                    self.plain_plans.remove(&slot);
+                }
+                fn facts(&self, slot: usize) -> Facts {
+                    let mode = self.modes.get(&slot).copied().unwrap_or(PrecisionMode::Exact);
+                    let plain_plan = self.plain_plans.get(&slot).copied().unwrap_or(Plan::EXACT);
+                    Facts {
+                        plan: plain_plan,
+                        plain_plan,
+                        guard_nax_width: false,
+                        mode,
+                        context_left: 64,
+                        prefill_remaining: 0,
+                        mtp_ready: true,
+                        dflash2_ready: false,
+                        copy_ready: false,
+                        capture_due: false,
+                        prefill_cohort: None,
+                        has_media: false,
+                    }
+                }
+                fn prefill(&mut self, _: usize, _: &Readout) -> Result<Option<u32>, TextError> { Ok(Some(10)) }
+                fn prefill_cohort(&mut self, slots: &[usize], _: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
+                    slots.iter().map(|_| Ok(CohortPrefill { chunks: Vec::new(), seed: Some(10) })).collect()
+                }
+                fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+                    lanes.iter().map(|&(_, tok)| Ok(tok + 1)).collect()
+                }
+                fn decode_one(&mut self, _: usize, tok: u32, _: &Readout) -> Result<u32, TextError> {
+                    self.decode_sampled_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(tok + 1)
+                }
+                fn mtp_draft(&mut self, _: usize, tok: u32) -> Result<u32, TextError> { Ok(tok + 1) }
+                fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
+                    self.greedy_verify_widths.lock().unwrap().push(lanes.len());
+                    lanes.iter().map(|&(_, _, draft, _)| {
+                        let mut tokens = [0; MTP_VERIFY_ROWS];
+                        tokens[0] = draft;
+                        tokens[1] = draft + 1;
+                        Ok(MtpStep { tokens, count: 2, draft: draft + 2 })
+                    }).collect()
+                }
+                fn mtp_verify_constrained(
+                    &mut self, _: usize, _: u32, _: u32, _: usize, _: &mut Constraint,
+                ) -> Result<MtpStep, TextError> {
+                    panic!("greedy mtp_verify_constrained must not run")
+                }
+                fn mtp_draft_sampled(&mut self, _: usize, tok: u32, _: &Readout) -> Result<u32, TextError> {
+                    self.draft_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(tok + 1)
+                }
+                fn mtp_verify_sampled(
+                    &mut self, _: usize, _: u32, draft: u32, _: usize, _: &Readout, _: Option<&mut Constraint>,
+                ) -> Result<MtpStep, TextError> {
+                    let mut tokens = [0; MTP_VERIFY_ROWS];
+                    tokens[0] = draft;
+                    tokens[1] = draft + 1;
+                    Ok(MtpStep { tokens, count: 2, draft: draft + 2 })
+                }
+                fn mtp_verify_sampled_batch(
+                    &mut self,
+                    lanes: &[(usize, u32, u32, usize, Readout)],
+                ) -> Vec<Result<MtpStep, TextError>> {
+                    assert!(lanes.len() <= MAX_BATCH, "sampled MTP batch exceeded MAX_BATCH");
+                    self.batch_widths.lock().unwrap().push(lanes.len());
+                    lanes.iter().map(|&(_, _, draft, _, _)| {
+                        let mut tokens = [0; MTP_VERIFY_ROWS];
+                        tokens[0] = draft;
+                        tokens[1] = draft + 1;
+                        Ok(MtpStep { tokens, count: 2, draft: draft + 2 })
+                    }).collect()
+                }
+                fn dflash2_verify_constrained(
+                    &mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut Constraint,
+                ) -> Result<DFlash2Step, TextError> {
+                    Err(TextError::other("unused".into()))
+                }
+                fn copy_step(&mut self, _: usize, _: u32, _: usize) -> Result<CopyStep, TextError> {
+                    Err(TextError::other("unused".into()))
+                }
+                fn capture(&mut self, _: usize, _: bool) -> Result<Option<[u8; 32]>, TextError> { Ok(None) }
+                fn evict(&mut self) -> u64 { 0 }
+                fn now(&self) -> Duration { Duration::ZERO }
+            }
+
+            let mut engine = TextEngine::new(Box::new(WideSampledFake {
+                modes: Default::default(),
+                plain_plans: Default::default(),
+                batch_widths: Arc::clone(&batch_widths),
+                greedy_verify_widths: Arc::clone(&greedy_verify_widths),
+                decode_sampled_calls: Arc::clone(&decode_sampled_calls),
+                draft_calls: Arc::clone(&draft_calls),
+            }));
+            for _ in 0..5 {
+                let (id, _) = engine.admit(LaneSpec {
+                    open: open_with(PrecisionMode::Auto, Plan::EXACT),
+                    readout: Readout { spec: sampled_spec.clone(), mask: None },
+                    limit: 5,
+                }).unwrap();
+                engine.lanes[id.slot as usize].as_mut().expect("lane").phase = Phase::Decode(10);
+            }
+            let mut events = Vec::new();
+            engine.decode_step(&[0, 1, 2, 3, 4], &mut events);
+            assert_eq!(*batch_widths.lock().unwrap(), vec![4, 1]);
+            assert_eq!(decode_sampled_calls.load(Ordering::Acquire), 0);
+
+            // 5. Isolation: 2 Auto unconstrained sampled + 1 Exact sampled + 1 masked sampled
+            //    + 2 greedy Exact lanes never cross-contaminate batches in one decode_step.
+            let mut engine = TextEngine::new(Box::new(WideSampledFake {
+                modes: Default::default(),
+                plain_plans: Default::default(),
+                batch_widths: Arc::clone(&batch_widths),
+                greedy_verify_widths: Arc::clone(&greedy_verify_widths),
+                decode_sampled_calls: Arc::clone(&decode_sampled_calls),
+                draft_calls: Arc::clone(&draft_calls),
+            }));
+            batch_widths.lock().unwrap().clear();
+            greedy_verify_widths.lock().unwrap().clear();
+            decode_sampled_calls.store(0, Ordering::Release);
+            let mut slots = Vec::new();
+            for _ in 0..2 {
+                let (id, _) = engine.admit(LaneSpec {
+                    open: open_with(PrecisionMode::Auto, Plan::EXACT),
+                    readout: Readout { spec: sampled_spec.clone(), mask: None },
+                    limit: 5,
+                }).unwrap();
+                let slot = id.slot as usize;
+                engine.lanes[slot].as_mut().expect("lane").phase = Phase::Decode(10);
+                slots.push(slot);
+            }
+            let (id, _) = engine.admit(LaneSpec {
+                open: open_with(PrecisionMode::Exact, Plan::EXACT),
+                readout: Readout { spec: sampled_spec.clone(), mask: None },
+                limit: 5,
+            }).unwrap();
+            let slot = id.slot as usize;
+            engine.lanes[slot].as_mut().expect("lane").phase = Phase::Decode(10);
+            slots.push(slot);
+            let (id, _) = engine.admit(LaneSpec {
+                open: open_with(PrecisionMode::Auto, Plan::EXACT),
+                readout: Readout {
+                    spec: sampled_spec.clone(),
+                    mask: Some(Arc::new(TokenMask { words: vec![0xffff_ffffu32] })),
+                },
+                limit: 5,
+            }).unwrap();
+            let slot = id.slot as usize;
+            engine.lanes[slot].as_mut().expect("lane").phase = Phase::Decode(10);
+            slots.push(slot);
+            for _ in 0..2 {
+                let (id, _) = engine.admit(LaneSpec {
+                    open: open_with(PrecisionMode::Exact, Plan::EXACT),
+                    readout: Readout { spec: SamplingSpec::default(), mask: None },
+                    limit: 5,
+                }).unwrap();
+                let slot = id.slot as usize;
+                engine.lanes[slot].as_mut().expect("lane").phase = Phase::Decode(10);
+                slots.push(slot);
+            }
+            events.clear();
+            engine.decode_step(&slots, &mut events);
+            assert_eq!(*batch_widths.lock().unwrap(), vec![2]);
+            assert_eq!(*greedy_verify_widths.lock().unwrap(), vec![2]);
+            assert_eq!(decode_sampled_calls.load(Ordering::Acquire), 2);
         }
     }
 }

@@ -5505,6 +5505,125 @@ impl TextModel {
         }).collect())
     }
 
+    /// Verify 1 to 4 sampled MTP lanes in one trunk pass under `Plan::EXACT`.
+    /// Updates `seen_output_words` and cursor state per lane only when `count > 0`.
+    pub fn mtp_verify_sampled_batch(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32, u32, usize, &SamplingSpec)],
+    ) -> Result<Vec<MtpStep>, TextError> {
+        if !self.supports_sampled_mtp() || !self.mtp {
+            return Err(TextError::other(
+                "batched sampled MTP verification is unsupported for this model".into(),
+            ));
+        }
+        if !(1..=4).contains(&lanes.len()) {
+            return Err(TextError::other(
+                "batched sampled MTP verification requires 1 to 4 sessions".into(),
+            ));
+        }
+        let mut rows = Vec::with_capacity(lanes.len());
+        let mut seen_bufs: Vec<Option<Vec<u32>>> = Vec::with_capacity(lanes.len());
+        let mut params_list = Vec::with_capacity(lanes.len());
+        for (session, token, draft, max_rows, spec) in lanes.iter() {
+            if !std::ptr::eq(session.model, self) || session.glm_decode_schedule.is_some() {
+                return Err(TextError::other(
+                    "sampled MTP batch lanes must belong to one supported model".into(),
+                ));
+            }
+            if !session.ready {
+                return Err(TextError::other(
+                    "prefill is required before sampled MTP verification".into(),
+                ));
+            }
+            if !spec.temperature.is_finite()
+                || spec.temperature <= 0.0
+                || !spec.presence_penalty.is_finite()
+            {
+                return Err(TextError::other(
+                    "sampled MTP verification requires finite positive temperature and finite presence penalty".into(),
+                ));
+            }
+            let plan = session.plain_decode_plan().for_sampled_decode().for_decode();
+            if !plan.is_exact() {
+                return Err(TextError::other(
+                    "sampled MTP verification requires an exact precision plan".into(),
+                ));
+            }
+            let lane_rows = session.verify_rows(*max_rows)?;
+            session.check_ids(&[*token, *draft], session.consumed)?;
+            let abs_pos = session.consumed as u64 + 1;
+            let seen0 = (spec.presence_penalty != 0.0).then(|| session.build_seen_with_token(*token));
+            let params = session.validate_sampling_inputs(
+                spec,
+                abs_pos,
+                None,
+                seen0.as_deref().map(<[u32]>::len),
+            )?;
+            rows.push(lane_rows);
+            seen_bufs.push(seen0);
+            params_list.push(params);
+        }
+        let (max_projected, growth) =
+            lanes.iter().zip(&rows).fold((0, 0), |(max, bytes), ((s, _, _, _, _), lane_rows)| {
+                let end = s.consumed + lane_rows;
+                (max.max(end), bytes + s.projected_kv_growth(s.consumed, end))
+            });
+        self.maybe_evict_resident_tables(false, max_projected, growth)?;
+        let inputs: Vec<NativeSampledMtpLane> = lanes
+            .iter()
+            .zip(&rows)
+            .zip(&params_list)
+            .zip(&seen_bufs)
+            .map(|((((session, token, draft, _, _), lane_rows), params), seen0)| {
+                let (seen_ptr, seen_words) =
+                    seen0.as_deref().map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+                NativeSampledMtpLane {
+                    session: session.native.as_ptr(),
+                    tok0: *token,
+                    draft1: *draft,
+                    position: session.next_position,
+                    max_rows: *lane_rows as u32,
+                    sample: *params,
+                    seen0: seen_ptr,
+                    seen0_words: seen_words,
+                }
+            })
+            .collect();
+        let mut steps = vec![NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 }; lanes.len()];
+        for (session, _, _, _, _) in lanes.iter_mut() {
+            session.ready = false;
+        }
+        native_call(|err, cap| unsafe {
+            vf_text_verify_mtp2_sampled_batch(
+                inputs.as_ptr(),
+                inputs.len(),
+                Plan::EXACT.bits(),
+                steps.as_mut_ptr(),
+                err,
+                cap,
+            )
+        })?;
+        Ok(lanes
+            .iter_mut()
+            .zip(steps)
+            .map(|((session, token, draft, _, spec), step)| {
+                let count = step.count as usize;
+                if count > 0 {
+                    if spec.presence_penalty != 0.0 {
+                        let _ = session.record_seen_output_token_undo(*token);
+                        if count == 2 {
+                            let _ = session.record_seen_output_token_undo(*draft);
+                        }
+                    }
+                    session.consumed += count;
+                    session.next_position += count as i32;
+                }
+                session.ready = true;
+                MtpStep { tokens: step.tokens, count, draft: step.draft }
+            })
+            .collect())
+    }
+
     fn dflash2_verify_batch(
         &self,
         route: DFlash2BatchRoute,
@@ -10803,6 +10922,18 @@ pub(crate) struct NativeMtpLane {
 }
 
 #[repr(C)]
+struct NativeSampledMtpLane {
+    session: *mut c_void,
+    tok0: u32,
+    draft1: u32,
+    position: i32,
+    max_rows: u32,
+    sample: SampleParams,
+    seen0: *const u32,
+    seen0_words: usize,
+}
+
+#[repr(C)]
 struct NativeDFlash2BatchLane {
     session: *mut c_void,
     tok0: u32,
@@ -11116,6 +11247,14 @@ unsafe extern "C" {
         grammar: *const NativeGreedyGrammarOracle,
         plan: u32,
         step: *mut NativeMtpStep,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_verify_mtp2_sampled_batch(
+        lanes: *const NativeSampledMtpLane,
+        count: usize,
+        plan: u32,
+        steps: *mut NativeMtpStep,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;

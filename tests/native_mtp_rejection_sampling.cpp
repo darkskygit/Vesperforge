@@ -33,6 +33,9 @@ extern "C" int vf_text_verify_mtp2_sampled(void* session, uint32_t tok0, uint32_
                                            const uint32_t* seen0, size_t seen0_words,
                                            const vf::GreedyGrammarOracle* grammar, uint32_t plan,
                                            vf::MtpStep* step, char* error, size_t capacity) noexcept;
+extern "C" int vf_text_verify_mtp2_sampled_batch(const vf::SampledMtpLane* lanes, size_t count,
+                                                 uint32_t plan, vf::MtpStep* steps,
+                                                 char* error, size_t capacity) noexcept;
 
 namespace {
 namespace sampling = vf::sampling;
@@ -667,6 +670,480 @@ void run_session_determinism_and_rollback_suite() {
 
     std::cout << "  [session] 3x determinism, mismatch rollback, S1 stop rollback, NaN guard OK\n";
 }
+
+struct Qwen27BatchFixture {
+    vf::Model model{false, true};
+    uint64_t seed = 31;
+    static constexpr int hidden = vf::qwen35::hidden_size;
+    static constexpr int vocab = 1024;
+    static constexpr int group = 64;
+
+    mx::array uniform(const mx::Shape& shape, float bound) {
+        return mx::astype(mx::random::uniform(mx::array(-bound), mx::array(bound), shape, mx::float32,
+                                              mx::random::key(seed++)), mx::bfloat16);
+    }
+
+    void tensor(const std::string& name, mx::array value) {
+        model.weights.tensors.emplace(name, std::move(value));
+    }
+
+    void gamma(const std::string& name, int size) {
+        tensor(name, uniform({size}, 0.2f) + mx::array(1.0f, mx::bfloat16));
+    }
+
+    void quant(const std::string& name, int out, int in, int bits, float gain = 1.0f) {
+        const float levels = static_cast<float>((1 << bits) - 1);
+        const float scale = gain * std::sqrt(12.0f / static_cast<float>(in)) / levels;
+        auto scales = uniform({out, in / group}, 0.4f * scale) + mx::array(scale, mx::bfloat16);
+        tensor(name + ".weight", mx::view(mx::random::bits({out, in * bits / 32}, 4,
+                                                           mx::random::key(seed++)), mx::uint32));
+        tensor(name + ".scales", scales);
+        tensor(name + ".biases", scales * mx::array(-0.5f * levels, mx::bfloat16));
+        model.weights.overrides.emplace(name, vf::Quant{group, bits});
+    }
+
+    void block(const std::string& prefix, bool linear, int bits, int intermediate) {
+        gamma(prefix + ".input_layernorm.weight", hidden);
+        gamma(prefix + ".post_attention_layernorm.weight", hidden);
+        quant(prefix + ".mlp.gate_proj", intermediate, hidden, bits);
+        quant(prefix + ".mlp.up_proj", intermediate, hidden, bits);
+        quant(prefix + ".mlp.down_proj", hidden, intermediate, bits, 0.5f);
+        if (linear) {
+            const auto name = prefix + ".linear_attn";
+            constexpr int channels = (2 * 16 + 48) * 128;
+            quant(name + ".in_proj_qkv", channels, hidden, bits);
+            quant(name + ".in_proj_z", 48 * 128, hidden, bits);
+            quant(name + ".in_proj_a", 48, hidden, bits);
+            quant(name + ".in_proj_b", 48, hidden, bits);
+            quant(name + ".out_proj", hidden, 48 * 128, bits, 0.5f);
+            tensor(name + ".conv1d.weight", uniform({channels, 4, 1}, 0.4f));
+            tensor(name + ".A_log", uniform({48}, 0.8f));
+            tensor(name + ".dt_bias", uniform({48}, 0.4f));
+            gamma(name + ".norm.weight", 128);
+        } else {
+            const auto name = prefix + ".self_attn";
+            quant(name + ".q_proj", 2 * vf::qwen35::query_width, hidden, bits);
+            quant(name + ".k_proj", 4 * 256, hidden, bits);
+            quant(name + ".v_proj", 4 * 256, hidden, bits);
+            quant(name + ".o_proj", hidden, vf::qwen35::query_width, bits, 0.5f);
+            gamma(name + ".q_norm.weight", 256);
+            gamma(name + ".k_norm.weight", 256);
+        }
+    }
+
+    Qwen27BatchFixture() {
+        model.eos = vocab - 1;
+        model.mtp_requested = true;
+        model.weights.pair_exact_four = true;
+        constexpr int bits = 4;
+        constexpr int intermediate = 1024;
+        quant("language_model.model.embed_tokens", vocab, hidden, bits, 8.0f);
+        quant("language_model.lm_head", vocab, hidden, bits, 4.0f);
+        gamma(vf::qwen35::norm_name, hidden);
+        for (int i = 0; i < 2; ++i) {
+            auto prefix = "language_model.model.layers." + std::to_string(i);
+            block(prefix, i == 0, bits, intermediate);
+            model.layers.push_back({std::move(prefix), i == 0, false});
+        }
+        const std::string mtp = "language_model.mtp";
+        gamma(mtp + ".norm.weight", hidden);
+        gamma(mtp + ".pre_fc_norm_embedding.weight", hidden);
+        gamma(mtp + ".pre_fc_norm_hidden.weight", hidden);
+        tensor(mtp + ".fc.weight", uniform({hidden, 2 * hidden}, std::sqrt(3.0f / (2.0f * hidden))));
+        block(mtp + ".layers.0", false, bits, intermediate);
+        std::vector<mx::array> roots;
+        for (const auto& [name, value] : model.weights.tensors) {
+            roots.push_back(value);
+        }
+        mx::eval(std::move(roots));
+    }
+};
+
+void run_sampled_batch_parity_for_model(const std::string& label, void* handle, int vocab_size) {
+    const size_t word_count = (static_cast<size_t>(vocab_size) + 31u) / 32u;
+    std::vector<float> logits(static_cast<size_t>(vocab_size));
+    char err[256] = {};
+
+    auto open_session = [&](int context, bool mtp) {
+        void* s = nullptr;
+        ok(vf_text_session_new_bounded(handle, context, &s, error_buffer, sizeof(error_buffer)), "session");
+        if (mtp) ok(vf_text_mtp_enable(s, error_buffer, sizeof(error_buffer)), "mtp enable");
+        return s;
+    };
+
+    auto prefill_bounded = [&](void* session, const std::vector<uint32_t>& ids) {
+        return prefill(session, ids, logits);
+    };
+
+    auto decode_bounded = [&](void* session, uint32_t tok, int32_t pos, std::vector<float>& out_logits) {
+        return decode(session, tok, pos, out_logits);
+    };
+
+    auto make_prompt = [&](int len, uint32_t seed_val) {
+        std::vector<uint32_t> ids(static_cast<size_t>(len));
+        for (int i = 0; i < len; ++i) {
+            ids[static_cast<size_t>(i)] =
+                (seed_val * 131u + static_cast<uint32_t>(i) * 37u + 5u) % static_cast<uint32_t>(vocab_size - 2);
+        }
+        return ids;
+    };
+
+    auto set_seen = [](std::vector<uint32_t>& seen, uint32_t tok) {
+        if ((tok >> 5) < seen.size()) {
+            seen[tok >> 5] |= 1u << (tok & 31u);
+        }
+    };
+
+    // 1. W = 2..4 multi-step bit-exact parity against single-lane vf_text_verify_mtp2_sampled
+    //    with heterogeneous sampling settings including presence_penalty.
+    for (int width = 2; width <= 4; ++width) {
+        std::vector<void*> batch_sessions(static_cast<size_t>(width), nullptr);
+        std::vector<void*> ref_sessions(static_cast<size_t>(width), nullptr);
+        std::vector<uint32_t> batch_tok(static_cast<size_t>(width), 0u);
+        std::vector<uint32_t> ref_tok(static_cast<size_t>(width), 0u);
+        std::vector<int32_t> batch_pos(static_cast<size_t>(width), 0);
+        std::vector<int32_t> ref_pos(static_cast<size_t>(width), 0);
+        std::vector<uint32_t> batch_draft(static_cast<size_t>(width), UINT32_MAX);
+        std::vector<uint32_t> ref_draft(static_cast<size_t>(width), UINT32_MAX);
+        std::vector<sampling::Params> lane_params(static_cast<size_t>(width));
+        std::vector<std::vector<uint32_t>> batch_seen(static_cast<size_t>(width),
+                                                      std::vector<uint32_t>(word_count, 0u));
+        std::vector<std::vector<uint32_t>> ref_seen(static_cast<size_t>(width),
+                                                    std::vector<uint32_t>(word_count, 0u));
+
+        for (int n = 0; n < width; ++n) {
+            const int prompt_len = 16 + n * 5;
+            const auto ids = make_prompt(prompt_len, static_cast<uint32_t>(101 + width * 17 + n * 13));
+            const int context = prompt_len + 96;
+            batch_sessions[static_cast<size_t>(n)] = open_session(context, true);
+            ref_sessions[static_cast<size_t>(n)] = open_session(context, true);
+            batch_tok[static_cast<size_t>(n)] = prefill_bounded(batch_sessions[static_cast<size_t>(n)], ids);
+            ref_tok[static_cast<size_t>(n)] = prefill_bounded(ref_sessions[static_cast<size_t>(n)], ids);
+            batch_pos[static_cast<size_t>(n)] = prompt_len;
+            ref_pos[static_cast<size_t>(n)] = prompt_len;
+
+            sampling::Params p{};
+            p.seed = 0x55550000ull + static_cast<uint64_t>(width) * 100ull + static_cast<uint64_t>(n) * 19ull;
+            p.temperature = 0.75f + 0.15f * static_cast<float>(n);
+            p.top_p_q20 = (n % 2 == 0) ? q20(0.92f) : sampling::top_p_one;
+            p.top_k = (n == 1) ? 24u : 0u;
+            p.presence_penalty = (n % 2 == 1) ? 1.25f : 0.0f;
+            p.flags = (p.presence_penalty != 0.0f) ? sampling::flag_seen : 0u;
+            lane_params[static_cast<size_t>(n)] = p;
+        }
+
+        for (int step_idx = 0; step_idx < 8; ++step_idx) {
+            std::vector<vf::SampledMtpLane> batch_inputs(static_cast<size_t>(width));
+            std::vector<std::vector<uint32_t>> batch_seen0(static_cast<size_t>(width));
+            std::vector<vf::MtpStep> batch_steps(static_cast<size_t>(width));
+            std::vector<vf::MtpStep> ref_steps(static_cast<size_t>(width));
+
+            for (int n = 0; n < width; ++n) {
+                const size_t u = static_cast<size_t>(n);
+                sampling::Params p = lane_params[u];
+                p.abs_pos = static_cast<uint64_t>(batch_pos[u]) + 1u;
+                const bool use_seen = p.presence_penalty != 0.0f;
+                batch_seen0[u] = batch_seen[u];
+                if (use_seen) {
+                    set_seen(batch_seen0[u], batch_tok[u]);
+                }
+                const uint32_t* seen_ptr = use_seen ? batch_seen0[u].data() : nullptr;
+                const size_t seen_len = use_seen ? word_count : 0u;
+                if (batch_draft[u] == UINT32_MAX) {
+                    if (vf_text_mtp_draft_sampled(batch_sessions[u], batch_tok[u], &p,
+                                                  nullptr, 0, seen_ptr, seen_len,
+                                                  &batch_draft[u], err, sizeof(err)) != 0) {
+                        throw std::runtime_error(label + " batch draft failed: " + err);
+                    }
+                }
+                batch_inputs[u] = vf::SampledMtpLane{
+                    static_cast<vf::Session*>(batch_sessions[u]),
+                    batch_tok[u],
+                    batch_draft[u],
+                    batch_pos[u],
+                    16u,
+                    p,
+                    seen_ptr,
+                    seen_len,
+                };
+
+                std::vector<uint32_t> ref_seen0 = ref_seen[u];
+                if (use_seen) {
+                    set_seen(ref_seen0, ref_tok[u]);
+                }
+                const uint32_t* ref_seen_ptr = use_seen ? ref_seen0.data() : nullptr;
+                if (ref_draft[u] == UINT32_MAX) {
+                    if (vf_text_mtp_draft_sampled(ref_sessions[u], ref_tok[u], &p,
+                                                  nullptr, 0, ref_seen_ptr, seen_len,
+                                                  &ref_draft[u], err, sizeof(err)) != 0) {
+                        throw std::runtime_error(label + " ref draft failed: " + err);
+                    }
+                }
+                if (vf_text_verify_mtp2_sampled(ref_sessions[u], ref_tok[u], ref_draft[u], ref_pos[u],
+                                                16u, &p, ref_seen_ptr, seen_len, nullptr,
+                                                vf::precision::exact, &ref_steps[u], err, sizeof(err)) != 0) {
+                    throw std::runtime_error(label + " ref verify failed: " + err);
+                }
+            }
+
+            if (vf_text_verify_mtp2_sampled_batch(batch_inputs.data(), static_cast<size_t>(width),
+                                                  vf::precision::exact, batch_steps.data(),
+                                                  err, sizeof(err)) != 0) {
+                throw std::runtime_error(label + " batch verify failed: " + err);
+            }
+
+            for (int n = 0; n < width; ++n) {
+                const size_t u = static_cast<size_t>(n);
+                const auto& bs = batch_steps[u];
+                const auto& rs = ref_steps[u];
+                if (bs.count == 0 || bs.count != rs.count || bs.draft != rs.draft ||
+                    bs.tokens[0] != rs.tokens[0] || bs.tokens[1] != rs.tokens[1]) {
+                    throw std::runtime_error(label + " W=" + std::to_string(width) +
+                                             " lane " + std::to_string(n) +
+                                             " step " + std::to_string(step_idx) + " mismatch");
+                }
+                if (lane_params[u].presence_penalty != 0.0f) {
+                    set_seen(batch_seen[u], batch_tok[u]);
+                    set_seen(ref_seen[u], ref_tok[u]);
+                    if (bs.count == 2u) {
+                        set_seen(batch_seen[u], batch_draft[u]);
+                        set_seen(ref_seen[u], ref_draft[u]);
+                    }
+                }
+                batch_tok[u] = bs.tokens[bs.count - 1u];
+                ref_tok[u] = rs.tokens[rs.count - 1u];
+                batch_pos[u] += static_cast<int32_t>(bs.count);
+                ref_pos[u] += static_cast<int32_t>(rs.count);
+                batch_draft[u] = bs.draft;
+                ref_draft[u] = rs.draft;
+            }
+        }
+
+        // Verify post-rollout trunk states produce bit-identical FP32 logits per lane.
+        for (int n = 0; n < width; ++n) {
+            const size_t u = static_cast<size_t>(n);
+            std::vector<float> lb(static_cast<size_t>(vocab_size));
+            std::vector<float> lr(static_cast<size_t>(vocab_size));
+            const uint32_t tb = decode_bounded(batch_sessions[u], batch_tok[u], batch_pos[u], lb);
+            const uint32_t tr = decode_bounded(ref_sessions[u], ref_tok[u], ref_pos[u], lr);
+            vf_text_session_free(batch_sessions[u]);
+            vf_text_session_free(ref_sessions[u]);
+            if (tb != tr || std::memcmp(lb.data(), lr.data(), 4 * lb.size()) != 0) {
+                throw std::runtime_error(label + " W=" + std::to_string(width) +
+                                         " lane " + std::to_string(n) + " post-rollout logits diverged");
+            }
+        }
+    }
+
+    // 2. W=3 independent S1 stop rollback: lane 1 hits stop on draft1, rolls back to S1,
+    //    while neighbor lanes 0 and 2 remain bit-exact with single-lane reference.
+    {
+        constexpr int W = 3;
+        std::array<void*, W> bs{}, rs{};
+        void* s1_plain = nullptr;
+        std::array<uint32_t, W> tok{}, draft{};
+        std::array<int32_t, W> pos{};
+        std::array<sampling::Params, W> params{};
+        for (int n = 0; n < W; ++n) {
+            const int len = 18 + n * 4;
+            const auto ids = make_prompt(len, static_cast<uint32_t>(300 + n * 29));
+            bs[static_cast<size_t>(n)] = open_session(len + 64, true);
+            rs[static_cast<size_t>(n)] = open_session(len + 64, true);
+            tok[static_cast<size_t>(n)] = prefill_bounded(bs[static_cast<size_t>(n)], ids);
+            const uint32_t rt = prefill_bounded(rs[static_cast<size_t>(n)], ids);
+            if (rt != tok[static_cast<size_t>(n)]) throw std::runtime_error(label + " stop prefill mismatch");
+            if (n == 1) {
+                s1_plain = open_session(len + 64, false);
+                (void)prefill_bounded(s1_plain, ids);
+            }
+            pos[static_cast<size_t>(n)] = len;
+            params[static_cast<size_t>(n)] = sampling::Params{};
+            params[static_cast<size_t>(n)].seed = 9001ull + static_cast<uint64_t>(n);
+            params[static_cast<size_t>(n)].abs_pos = static_cast<uint64_t>(len) + 1u;
+            params[static_cast<size_t>(n)].temperature = 0.85f;
+            params[static_cast<size_t>(n)].top_p_q20 = sampling::top_p_one;
+            if (vf_text_mtp_draft_sampled(bs[static_cast<size_t>(n)], tok[static_cast<size_t>(n)],
+                                          &params[static_cast<size_t>(n)], nullptr, 0, nullptr, 0,
+                                          &draft[static_cast<size_t>(n)], err, sizeof(err)) != 0) {
+                throw std::runtime_error(label + " stop batch draft failed: " + err);
+            }
+            uint32_t rdraft = 0;
+            if (vf_text_mtp_draft_sampled(rs[static_cast<size_t>(n)], tok[static_cast<size_t>(n)],
+                                          &params[static_cast<size_t>(n)], nullptr, 0, nullptr, 0,
+                                          &rdraft, err, sizeof(err)) != 0 || rdraft != draft[static_cast<size_t>(n)]) {
+                throw std::runtime_error(label + " stop ref draft mismatch");
+            }
+        }
+        vf_text_session_set_stops(bs[1], &draft[1], 1);
+        vf_text_session_set_stops(rs[1], &draft[1], 1);
+
+        std::array<vf::SampledMtpLane, W> inputs{};
+        std::array<vf::MtpStep, W> bsteps{}, rsteps{};
+        for (int n = 0; n < W; ++n) {
+            const size_t u = static_cast<size_t>(n);
+            inputs[u] = vf::SampledMtpLane{
+                static_cast<vf::Session*>(bs[u]), tok[u], draft[u], pos[u], 8u, params[u], nullptr, 0};
+            if (vf_text_verify_mtp2_sampled(rs[u], tok[u], draft[u], pos[u], 8u, &params[u],
+                                            nullptr, 0, nullptr, vf::precision::exact,
+                                            &rsteps[u], err, sizeof(err)) != 0) {
+                throw std::runtime_error(label + " stop ref verify failed: " + err);
+            }
+        }
+        if (vf_text_verify_mtp2_sampled_batch(inputs.data(), W, vf::precision::exact,
+                                              bsteps.data(), err, sizeof(err)) != 0) {
+            throw std::runtime_error(label + " stop batch verify failed: " + err);
+        }
+        if (bsteps[1].count != 1u) {
+            throw std::runtime_error(label + " stop lane did not force count == 1");
+        }
+        for (int n = 0; n < W; ++n) {
+            const size_t u = static_cast<size_t>(n);
+            if (bsteps[u].count != rsteps[u].count || bsteps[u].draft != rsteps[u].draft ||
+                bsteps[u].tokens[0] != rsteps[u].tokens[0] || bsteps[u].tokens[1] != rsteps[u].tokens[1]) {
+                throw std::runtime_error(label + " stop batch lane " + std::to_string(n) + " mismatch");
+            }
+        }
+        // Check lane 1 S1 trunk state against plain decode of tok[1].
+        std::vector<float> ltmp(static_cast<size_t>(vocab_size));
+        std::vector<float> lb1(static_cast<size_t>(vocab_size));
+        std::vector<float> lp1(static_cast<size_t>(vocab_size));
+        (void)decode_bounded(s1_plain, tok[1], pos[1], ltmp);
+        const uint32_t cont = 9u;
+        const uint32_t nb1 = decode_bounded(bs[1], cont, pos[1] + 1, lb1);
+        const uint32_t np1 = decode_bounded(s1_plain, cont, pos[1] + 1, lp1);
+        if (nb1 != np1 || std::memcmp(lb1.data(), lp1.data(), 4 * lb1.size()) != 0) {
+            throw std::runtime_error(label + " stop lane S1 trunk state diverged");
+        }
+        // Check neighbor lanes 0 and 2 trunk states match ref.
+        for (int n : {0, 2}) {
+            const size_t u = static_cast<size_t>(n);
+            std::vector<float> lb(static_cast<size_t>(vocab_size));
+            std::vector<float> lr(static_cast<size_t>(vocab_size));
+            const int32_t next_pos = pos[u] + static_cast<int32_t>(bsteps[u].count);
+            const uint32_t next_tok = bsteps[u].tokens[bsteps[u].count - 1u];
+            const uint32_t tb = decode_bounded(bs[u], next_tok, next_pos, lb);
+            const uint32_t tr = decode_bounded(rs[u], next_tok, next_pos, lr);
+            if (tb != tr || std::memcmp(lb.data(), lr.data(), 4 * lb.size()) != 0) {
+                throw std::runtime_error(label + " neighbor lane " + std::to_string(n) + " diverged on stop rollback");
+            }
+        }
+        for (int n = 0; n < W; ++n) {
+            vf_text_session_free(bs[static_cast<size_t>(n)]);
+            vf_text_session_free(rs[static_cast<size_t>(n)]);
+        }
+        vf_text_session_free(s1_plain);
+    }
+
+    // 3. W=3 single-lane draft mismatch atomic rollback (count == 0) leaves lane 1 untouched
+    //    and neighbor lanes 0 and 2 bit-exact.
+    {
+        constexpr int W = 3;
+        std::array<void*, W> bs{}, rs{};
+        std::array<uint32_t, W> tok{}, draft{};
+        std::array<int32_t, W> pos{};
+        std::array<sampling::Params, W> params{};
+        for (int n = 0; n < W; ++n) {
+            const int len = 20 + n * 3;
+            const auto ids = make_prompt(len, static_cast<uint32_t>(500 + n * 31));
+            bs[static_cast<size_t>(n)] = open_session(len + 64, true);
+            rs[static_cast<size_t>(n)] = open_session(len + 64, n != 1);
+            tok[static_cast<size_t>(n)] = prefill_bounded(bs[static_cast<size_t>(n)], ids);
+            (void)prefill_bounded(rs[static_cast<size_t>(n)], ids);
+            pos[static_cast<size_t>(n)] = len;
+            params[static_cast<size_t>(n)] = sampling::Params{};
+            params[static_cast<size_t>(n)].seed = 4242ull + static_cast<uint64_t>(n);
+            params[static_cast<size_t>(n)].abs_pos = static_cast<uint64_t>(len) + 1u;
+            params[static_cast<size_t>(n)].temperature = 0.8f;
+            params[static_cast<size_t>(n)].top_p_q20 = sampling::top_p_one;
+            if (vf_text_mtp_draft_sampled(bs[static_cast<size_t>(n)], tok[static_cast<size_t>(n)],
+                                          &params[static_cast<size_t>(n)], nullptr, 0, nullptr, 0,
+                                          &draft[static_cast<size_t>(n)], err, sizeof(err)) != 0) {
+                throw std::runtime_error(label + " mismatch batch draft failed: " + err);
+            }
+            if (n != 1) {
+                uint32_t rdraft = 0;
+                if (vf_text_mtp_draft_sampled(rs[static_cast<size_t>(n)], tok[static_cast<size_t>(n)],
+                                              &params[static_cast<size_t>(n)], nullptr, 0, nullptr, 0,
+                                              &rdraft, err, sizeof(err)) != 0) {
+                    throw std::runtime_error(label + " mismatch ref draft failed: " + err);
+                }
+            }
+        }
+        const uint32_t wrong_draft = (draft[1] + 1u) % static_cast<uint32_t>(vocab_size);
+        std::array<vf::SampledMtpLane, W> inputs{};
+        std::array<vf::MtpStep, W> bsteps{}, rsteps{};
+        for (int n = 0; n < W; ++n) {
+            const size_t u = static_cast<size_t>(n);
+            inputs[u] = vf::SampledMtpLane{
+                static_cast<vf::Session*>(bs[u]),
+                tok[u],
+                n == 1 ? wrong_draft : draft[u],
+                pos[u],
+                8u,
+                params[u],
+                nullptr,
+                0,
+            };
+            if (n != 1) {
+                if (vf_text_verify_mtp2_sampled(rs[u], tok[u], draft[u], pos[u], 8u, &params[u],
+                                                nullptr, 0, nullptr, vf::precision::exact,
+                                                &rsteps[u], err, sizeof(err)) != 0) {
+                    throw std::runtime_error(label + " mismatch ref verify failed: " + err);
+                }
+            }
+        }
+        // Reject greedy NAX flags before running the valid call.
+        if (vf_text_verify_mtp2_sampled_batch(inputs.data(), W, vf::precision::c_verify_nax_qmv,
+                                              bsteps.data(), err, sizeof(err)) == 0) {
+            throw std::runtime_error(label + " batch verify accepted c_verify_nax_qmv");
+        }
+        if (vf_text_verify_mtp2_sampled_batch(inputs.data(), W, vf::precision::c_verify_nax_sdpa,
+                                              bsteps.data(), err, sizeof(err)) == 0) {
+            throw std::runtime_error(label + " batch verify accepted c_verify_nax_sdpa");
+        }
+        if (vf_text_verify_mtp2_sampled_batch(inputs.data(), W, vf::precision::exact,
+                                              bsteps.data(), err, sizeof(err)) != 0) {
+            throw std::runtime_error(label + " mismatch batch verify failed: " + err);
+        }
+        if (bsteps[1].count != 0u || bsteps[1].draft != UINT32_MAX) {
+            throw std::runtime_error(label + " mismatched lane did not return count == 0");
+        }
+        // Lane 1 trunk state must match untouched prefilled session rs[1].
+        std::vector<float> lb1(static_cast<size_t>(vocab_size));
+        std::vector<float> lr1(static_cast<size_t>(vocab_size));
+        const uint32_t nb1 = decode_bounded(bs[1], tok[1], pos[1], lb1);
+        const uint32_t nr1 = decode_bounded(rs[1], tok[1], pos[1], lr1);
+        if (nb1 != nr1 || std::memcmp(lb1.data(), lr1.data(), 4 * lb1.size()) != 0) {
+            throw std::runtime_error(label + " mismatched lane trunk state diverged");
+        }
+        for (int n : {0, 2}) {
+            const size_t u = static_cast<size_t>(n);
+            if (bsteps[u].count != rsteps[u].count || bsteps[u].draft != rsteps[u].draft ||
+                bsteps[u].tokens[0] != rsteps[u].tokens[0] || bsteps[u].tokens[1] != rsteps[u].tokens[1]) {
+                throw std::runtime_error(label + " neighbor lane " + std::to_string(n) + " diverged on mismatch");
+            }
+        }
+        for (int n = 0; n < W; ++n) {
+            vf_text_session_free(bs[static_cast<size_t>(n)]);
+            vf_text_session_free(rs[static_cast<size_t>(n)]);
+        }
+    }
+
+    std::cout << "  [" << label << "_batch] W=2..4 bit-exact parity, presence_penalty, S1 stop rollback, mismatch rollback OK\n";
+}
+
+void run_batch_parity_suite() {
+    trunk_layers = 2;
+    layer_pattern = "GQ";
+    ple_index = 1;
+    mx::set_cache_limit(size_t{512} << 20);
+    void* flash_handle = make_model(geometry("a3b"), true);
+    run_sampled_batch_parity_for_model("flash", flash_handle, vf::vocabulary);
+    vf_text_model_free(flash_handle);
+
+    Qwen27BatchFixture qwen27;
+    run_sampled_batch_parity_for_model("qwen27", &qwen27.model, Qwen27BatchFixture::vocab);
+}
 } // namespace
 
 int main() {
@@ -675,6 +1152,7 @@ int main() {
     run_statistical_suite();
     run_rng_independence_suite();
     run_session_determinism_and_rollback_suite();
+    run_batch_parity_suite();
     std::cout << "PASS native_mtp_rejection_sampling\n";
     return 0;
 }
