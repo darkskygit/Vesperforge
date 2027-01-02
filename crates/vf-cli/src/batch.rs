@@ -983,6 +983,12 @@ fn lane_plan(
                 .map_err(|err| ("precision_plan", err))?
                 .unwrap_or(Plan::EXACT)
         };
+        if plan.contains(Plan::K_INKLING2_ROT4_KV) {
+            return Err((
+                "precision_plan",
+                format!("--draft-model does not support precision plan {plan:?} for {kind:?}"),
+            ));
+        }
         if plan.contains(Plan::C_VERIFY_NAX_QMV) {
             if !plan.allows_single_dflash2(kind) {
                 return Err(("precision_plan", format!("--draft-model does not support precision plan {plan:?} for {kind:?}")));
@@ -1174,11 +1180,26 @@ fn admit<'model>(
 
     let supports_dflash2 = lane_core.supports_dflash2()
         && !(model.kind() == precision::ModelKind::Inkling2 && special);
-    if model.dflash2_loaded() && !supports_dflash2 && mode != PrecisionMode::Exact
-        && precision::candidate_plan_override().map_err(|err| ("precision_plan", err))?
-            .is_some_and(|plan| plan.contains(Plan::C_VERIFY_NAX_QMV))
-    {
-        return Err(("precision_plan", "DFlash2 NAX projection requires greedy unconstrained decoding".into()));
+    if model.dflash2_loaded() && mode != PrecisionMode::Exact {
+        if let Some(candidate) =
+            precision::candidate_plan_override().map_err(|err| ("precision_plan", err))?
+        {
+            if candidate.contains(Plan::K_INKLING2_ROT4_KV) {
+                return Err((
+                    "precision_plan",
+                    format!(
+                        "--draft-model does not support precision plan {candidate:?} for {:?}",
+                        model.kind()
+                    ),
+                ));
+            }
+            if !supports_dflash2 && candidate.contains(Plan::C_VERIFY_NAX_QMV) {
+                return Err((
+                    "precision_plan",
+                    "DFlash2 NAX projection requires greedy unconstrained decoding".into(),
+                ));
+            }
+        }
     }
     let context = check_context_limit(input_tokens, limit, context_length)?;
     let (plan, use_external_draft) = lane_plan(
@@ -7416,4 +7437,38 @@ fn sampled_copy_eligibility_and_chunking() {
             .collect();
         assert_eq!(chunks, expected);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn select_decode_tick_slots_preserves_inkling2_rot4_kv() {
+    let rot4 = Plan::K_INKLING2_ROT4_KV;
+    let combined = Plan::C_VERIFY_NAX_SDPA | rot4;
+    let mut rotation = Rotation::default();
+    let active = vec![(0, combined, false), (1, combined, false), (2, combined, true)];
+    // Rotation visits distinct plans in ascending order: sampled lane strips
+    // C_VERIFY_NAX_SDPA while keeping K_INKLING2_ROT4_KV (0x100) before 0x200100.
+    let (plan, sampled, ready) = select_decode_tick_slots(
+        &active,
+        &mut rotation,
+        (3, false),
+        |_| false,
+        |_| (false, false),
+    )
+    .expect("sampled tick");
+    assert_eq!(plan, rot4);
+    assert_eq!(sampled, vec![2]);
+    assert!(ready.is_empty());
+
+    let (plan, sampled, ready) = select_decode_tick_slots(
+        &active,
+        &mut rotation,
+        (3, false),
+        |_| false,
+        |_| (false, false),
+    )
+    .expect("ready tick");
+    assert_eq!(plan, combined);
+    assert!(sampled.is_empty());
+    assert_eq!(ready, vec![0, 1]);
 }

@@ -1818,8 +1818,16 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     } else {
         precision::candidate_plan_override()?.unwrap_or(Plan::EXACT)
     };
-    let plan = normalize_prompt_plan(plan, model.kind(), loaded_dflash2.is_some(), non_greedy,
-        explicit_bits, || model.has_qwen27_dflash2_nax_qmv(), || model.has_nax_sdpa())?;
+    let plan = normalize_prompt_plan(
+        plan,
+        model.kind(),
+        loaded_dflash2.is_some(),
+        non_greedy,
+        explicit_bits,
+        || model.has_qwen27_dflash2_nax_qmv(),
+        || model.has_nax_sdpa(),
+    )?;
+    let plan = plan.admit_inkling2_rot4_kv(model.kind(), model.has_inkling2_rot4_kv());
     session.set_precision_mode(options.precision);
     session.set_scheduled_plan(plan)?;
     let plan = session.plan();
@@ -3163,6 +3171,16 @@ fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
     assert_eq!(normalize(Plan::C_QWEN_DFLASH_QMM, Qwen27, true, false), Ok(Plan::C_QWEN_DFLASH_QMM));
     assert_eq!(normalize(sdpa, Qwen27, true, false), Ok(sdpa));
     assert_eq!(normalize(sdpa, Qwen27, true, true), Ok(Plan::EXACT));
+    let rot4 = Plan::K_INKLING2_ROT4_KV;
+    let rot4_sdpa = sdpa | rot4;
+    assert_eq!(normalize(rot4, Inkling2, false, false), Ok(rot4));
+    assert_eq!(normalize(rot4, Inkling2, false, true), Ok(rot4));
+    assert_eq!(normalize(rot4_sdpa, Inkling2, false, false), Ok(rot4_sdpa));
+    assert_eq!(normalize(rot4_sdpa, Inkling2, false, true), Ok(rot4));
+    assert!(normalize(rot4, Inkling2, true, false).is_err());
+    assert!(normalize(rot4_sdpa, Inkling2, true, false).is_err());
+    assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, rot4, Inkling2), MtpMode::Draft);
+    assert_eq!(prompt_mtp_for_plan(MtpMode::Draft, rot4_sdpa, Inkling2), MtpMode::Draft);
     for plan in [Plan::C_VERIFY_NAX_QMV, combined] {
         assert_eq!(normalize(plan, Qwen27, true, false), Ok(plan));
         assert!(normalize(plan, Qwen27, true, true).is_err());

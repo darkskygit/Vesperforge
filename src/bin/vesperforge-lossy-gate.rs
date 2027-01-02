@@ -305,6 +305,11 @@ fn dflash_sdpa_covered_lanes(deltas: &[u64]) -> u64 {
 }
 
 impl Gate {
+    fn requires_bf16_nax_sdpa(&self) -> bool {
+        self.plan.contains(Plan::C_VERIFY_NAX_SDPA)
+            && !self.plan.contains(Plan::K_INKLING2_ROT4_KV)
+    }
+
     fn dflash_qmv(&self) -> bool {
         self.draft.is_some() && self.plan.contains(Plan::C_VERIFY_NAX_QMV)
     }
@@ -326,7 +331,7 @@ impl Gate {
     }
 
     fn with_stacked_dflash_block<T>(&self, verify: impl FnOnce() -> Result<T>) -> Result<T> {
-        let prior = (self.dflash_qmv() && self.plan.contains(Plan::C_VERIFY_NAX_SDPA))
+        let prior = (self.dflash_qmv() && self.requires_bf16_nax_sdpa())
             .then(|| nax_verify_sdpa_calls_by_width()[MTP_VERIFY_ROWS]);
         let result = verify()?;
         if prior.is_some_and(|before| nax_verify_sdpa_calls_by_width()[MTP_VERIFY_ROWS] <= before) {
@@ -345,8 +350,16 @@ impl Gate {
         } else {
             TextModel::load(&self.model_path)?
         };
+        if self.plan.contains(Plan::K_INKLING2_ROT4_KV)
+            && !(loaded.kind() == ModelKind::Inkling2 && loaded.has_inkling2_rot4_kv())
+        {
+            return Err(
+                "K_INKLING2_ROT4_KV requires an Inkling-2 checkpoint with rotated 4-bit KV enabled"
+                    .into(),
+            );
+        }
         if let Some((manifest, quant, target)) = &self.draft {
-            if self.plan.contains(Plan::C_VERIFY_NAX_SDPA) && !loaded.has_nax_sdpa() {
+            if self.requires_bf16_nax_sdpa() && !loaded.has_nax_sdpa() {
                 return Err("DFlash2 NAX SDPA probes require a NAX GPU".into());
             }
             loaded.load_dflash2(manifest.clone(), *quant, target)?;
@@ -675,7 +688,7 @@ impl Gate {
     fn width_trajectories(&self, specs: &[(&[u32], usize)]) -> Result<Vec<ProbeTrace>> {
         let mut lanes = Vec::with_capacity(specs.len());
         let observed = self.draft.is_none()
-            && self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
+            && (self.plan.contains(Plan::C_VERIFY_NAX_QMV) || self.requires_bf16_nax_sdpa());
         for (slot, &(prompt, steps)) in specs.iter().enumerate() {
             let mut session = self.session(probe_context(prompt, steps)?, self.plan)?;
             let seed = session.prefill(prompt)?.token_id;
@@ -723,7 +736,8 @@ impl Gate {
         let mut distinct_by_width = serde_json::Map::new();
         let mut calls_by_width = serde_json::Map::new();
         let mut sdpa_calls_by_width = serde_json::Map::new();
-        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
+        let observed =
+            self.plan.contains(Plan::C_VERIFY_NAX_QMV) || self.requires_bf16_nax_sdpa();
         let mut bit_exact = true;
         if self.draft.is_some() {
             let mut single = self.session(probe_context(prompt, steps)?, self.plan)?;
@@ -745,7 +759,7 @@ impl Gate {
                 let bucket = width * self.rows;
                 let qmv_before = self.plan.contains(Plan::C_VERIFY_NAX_QMV)
                     .then(|| Self::nax_qmv_hits_for_rows(bucket));
-                let sdpa_before = self.plan.contains(Plan::C_VERIFY_NAX_SDPA)
+                let sdpa_before = self.requires_bf16_nax_sdpa()
                     .then(|| nax_verify_sdpa_calls_by_width().get(bucket).copied().unwrap_or_default());
                 for expected in &plain {
                     let mut inputs: Vec<_> = lanes.iter_mut()
@@ -849,7 +863,8 @@ impl Gate {
 
     fn mtp_trajectories(&self, specs: &[(&[u32], usize)], require_shrink: bool) -> Result<(Vec<ProbeTrace>, usize, u64, u64)> {
         let width = specs.len();
-        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
+        let observed =
+            self.plan.contains(Plan::C_VERIFY_NAX_QMV) || self.requires_bf16_nax_sdpa();
         let model = self.model()?;
         let mut lanes = Vec::with_capacity(width);
         for (slot, &(prompt, steps)) in specs.iter().enumerate() {
@@ -971,7 +986,8 @@ impl Gate {
         }
 
         let (seed, plain) = self.greedy_trajectory(prompt, steps)?;
-        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
+        let observed =
+            self.plan.contains(Plan::C_VERIFY_NAX_QMV) || self.requires_bf16_nax_sdpa();
         let reference = observed.then(|| self.mtp_trajectories(&[(prompt, steps)], false)).transpose()?
             .map(|(mut traces, _, _, _)| traces.remove(0));
         let mut first_by_width = serde_json::Map::new();
@@ -1621,6 +1637,9 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
     if plan.contains(Plan::C_QWEN_DFLASH_QMM) && draft_path.is_none() {
         return Err("the DFlash2 QMM plan requires --draft-model".into());
     }
+    if plan.contains(Plan::K_INKLING2_ROT4_KV) && draft_path.is_some() {
+        return Err("K_INKLING2_ROT4_KV does not support --draft-model".into());
+    }
     let (draft_kind, draft) = if let Some(path) = draft_path {
         let (kind, target) = TextModel::probe_dflash2_target(&model)?;
         if !dflash_plan_supported(kind, plan) {
@@ -1677,7 +1696,7 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
                 let op = probe.op_name();
                 gate.verify_steps.set(0);
                 let started = Instant::now();
-                let dflash_sdpa_before = (gate.draft.is_some() && gate.plan.contains(Plan::C_VERIFY_NAX_SDPA))
+                let dflash_sdpa_before = (gate.draft.is_some() && gate.requires_bf16_nax_sdpa())
                     .then(nax_verify_sdpa_calls_by_width);
                 let dflash_qmv_before = gate.dflash_qmv().then(Gate::total_dflash_qmv_calls);
                 let log_progress = !matches!(probe, Probe::Encode { teacher_steps: 0, .. });
@@ -1834,6 +1853,23 @@ mod tests {
     fn dflash_qmm_requires_draft_before_model_load() {
         let error = run(["--model", "missing-checkpoint", "--plan", "0x80"].map(String::from)).unwrap_err();
         assert_eq!(error.to_string(), "the DFlash2 QMM plan requires --draft-model");
+    }
+
+    #[test]
+    fn inkling2_rot4_kv_rejects_draft_before_model_load() {
+        for plan in ["0x100", "0x200100"] {
+            let error = run([
+                "--model",
+                "missing-checkpoint",
+                "--draft-model",
+                "missing-draft",
+                "--plan",
+                plan,
+            ]
+            .map(String::from))
+            .unwrap_err();
+            assert_eq!(error.to_string(), "K_INKLING2_ROT4_KV does not support --draft-model");
+        }
     }
 
     #[test]

@@ -7366,7 +7366,13 @@ mod tests {
 
     #[test]
     fn dsv41_copy_nonfinite_replays_only_lossy_lanes() {
-        for (width, plan) in [(1, Plan::C_VERIFY_NAX_SDPA), (2, Plan::C_VERIFY_NAX_SDPA), (1, Plan::EXACT)] {
+        for (width, plan) in [
+            (1, Plan::C_VERIFY_NAX_SDPA),
+            (2, Plan::C_VERIFY_NAX_SDPA),
+            (1, Plan::K_INKLING2_ROT4_KV),
+            (2, Plan::C_VERIFY_NAX_SDPA | Plan::K_INKLING2_ROT4_KV),
+            (1, Plan::EXACT),
+        ] {
             let (mut engine, calls) = engine_with(Fake {
                 copy_ready: true,
                 batch_copy: true,
@@ -7388,6 +7394,40 @@ mod tests {
                     assert_eq!(tokens_of(&events, lane).len(), 1);
                     assert_eq!(engine.device.facts(slot).plan, Plan::EXACT);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn inkling2_rot4_kv_preserves_decode_grouping_and_dspark_admission() {
+        let rot4 = Plan::K_INKLING2_ROT4_KV;
+        let combined = Plan::C_VERIFY_NAX_SDPA | rot4;
+        assert!(session_mtp(ModelKind::Inkling2, true, rot4, true));
+        assert!(session_mtp(ModelKind::Inkling2, true, combined, true));
+        assert!(lane_mtp(ModelKind::Inkling2, true, rot4, true));
+        assert!(lane_mtp(ModelKind::Inkling2, true, combined, true));
+
+        for (width, plan) in [(1, rot4), (2, rot4), (4, combined)] {
+            let (mut engine, calls) = engine_with(Fake {
+                copy_ready: true,
+                batch_copy: true,
+                ..Fake::default()
+            });
+            let lanes: Vec<_> = (0..width).map(|_| {
+                let mut lane = spec(100, 4, PrecisionMode::Auto, true, false);
+                lane.open.plan = plan;
+                engine.admit(lane).unwrap().0
+            }).collect();
+            engine.tick();
+            let events = engine.tick();
+            for (slot, lane) in lanes.iter().copied().enumerate() {
+                assert_eq!(engine.device.facts(slot).plan, plan);
+                assert!(!tokens_of(&events, lane).is_empty());
+            }
+            if width == 1 {
+                assert!(calls.borrow().iter().any(|call| matches!(call, Call::Copy(0))));
+            } else {
+                assert!(calls.borrow().iter().any(|call| matches!(call, Call::CopyBatch(slots) if slots.len() == width)));
             }
         }
     }

@@ -280,6 +280,28 @@ struct LoadedMeta {
     dflash2_loaded: bool,
     has_qwen27_dflash2_nax_qmv: bool,
     has_nax_sdpa: bool,
+    has_inkling2_rot4_kv: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Inkling2Rot4LaneMemory {
+    rot4_base: u64,
+    rot4_per_token: u64,
+    bf16_delta_per_token: u64,
+}
+
+fn apply_inkling2_rot4_budget(
+    budget: &mut LaneBudget,
+    rot4: Inkling2Rot4LaneMemory,
+    prompt_len: usize,
+    restored_v2_tokens: usize,
+) {
+    let unrestored_prompt = prompt_len.saturating_sub(restored_v2_tokens) as u64;
+    budget.per_token = rot4.rot4_per_token;
+    budget.base = rot4
+        .rot4_base
+        .saturating_add(unrestored_prompt.saturating_mul(rot4.bf16_delta_per_token));
+    budget.growth_peak_per_token = 0;
 }
 
 struct ExternalDraftSpec {
@@ -475,6 +497,8 @@ pub struct NativeText {
     deepseek41_dspark: bool,
     inkling2_mtp: Option<bool>,
     inkling2_plain_lane_memory: Option<(u64, u64)>,
+    inkling2_rot4_lane_memory: Option<Inkling2Rot4LaneMemory>,
+    inkling2_rot4_plain_lane_memory: Option<Inkling2Rot4LaneMemory>,
     host_cache_bytes: u64,
     lane_reserve_tokens: u64,
     precision: PrecisionMode,
@@ -787,7 +811,12 @@ fn select_lane_plan(
     greedy: bool,
     sampled_mtp: bool,
     has_media: bool,
-    (dflash2_loaded, has_qwen27_dflash2_nax_qmv, has_nax_sdpa): (bool, bool, bool),
+    (dflash2_loaded, has_qwen27_dflash2_nax_qmv, has_nax_sdpa, has_inkling2_rot4_kv): (
+        bool,
+        bool,
+        bool,
+        bool,
+    ),
 ) -> Result<(Plan, bool, bool)> {
     if has_media {
         return Ok((Plan::EXACT, false, false));
@@ -827,12 +856,18 @@ fn select_lane_plan(
             return Err(crate::text_api::invalid(format!(
                 "external DFlash2 does not support precision plan {plan:?} for {kind:?}"
             )));
-        } else if plan == Plan::C_VERIFY_NAX_SDPA && !has_nax_sdpa {
-            plan = Plan::EXACT;
+        } else if plan.contains(Plan::C_VERIFY_NAX_SDPA) && !has_nax_sdpa {
+            plan = plan.without(Plan::C_VERIFY_NAX_SDPA);
         }
         return Ok((plan, false, true));
     }
-    let plan = request_lane_plan(kind, mode, budget, width, greedy)?;
+    let mut plan = request_lane_plan(kind, mode, budget, width, greedy)?;
+    if dflash2_loaded && plan.contains(Plan::K_INKLING2_ROT4_KV) {
+        return Err(crate::text_api::invalid(format!(
+            "external DFlash2 does not support precision plan {plan:?} for {kind:?}"
+        )));
+    }
+    plan = plan.admit_inkling2_rot4_kv(kind, has_inkling2_rot4_kv);
     let mtp = !dflash2_loaded
         && !matches!(
             kind,
@@ -1400,6 +1435,36 @@ impl NativeText {
                 .map(|(base, per_token)| (base.saturating_add(draft_lane_base_bytes), per_token))
                 .map_err(|err| Fault::new("invalid_config", &err.to_string()))
         }).transpose()?;
+        let build_inkling2_rot4 = |manifest: &vesperforge::inkling2_loader::Inkling2Manifest, mtp: bool| -> Result<Inkling2Rot4LaneMemory> {
+            let (_, bf16_per_token) = load_policy::inkling2_lane_memory_with_external_draft(
+                manifest,
+                mtp,
+                draft.is_some(),
+            )
+            .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            let (rot4_base, rot4_per_token) = load_policy::inkling2_lane_memory_for_plan(
+                manifest,
+                mtp,
+                draft.is_some(),
+                0,
+                Plan::K_INKLING2_ROT4_KV,
+            )
+            .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            Ok(Inkling2Rot4LaneMemory {
+                rot4_base: rot4_base.saturating_add(draft_lane_base_bytes),
+                rot4_per_token,
+                bf16_delta_per_token: bf16_per_token.saturating_sub(rot4_per_token),
+            })
+        };
+        let inkling2_rot4_lane_memory = inkling2
+            .as_ref()
+            .zip(inkling2_budget)
+            .map(|(manifest, budget)| build_inkling2_rot4(manifest, budget.with_mtp))
+            .transpose()?;
+        let inkling2_rot4_plain_lane_memory = inkling2
+            .as_ref()
+            .map(|manifest| build_inkling2_rot4(manifest, false))
+            .transpose()?;
         let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
         let limits = hardware_limits();
         let limits = if specialized_embed.is_some() { limits.map(static_limits) } else { limits };
@@ -1525,6 +1590,8 @@ impl NativeText {
             deepseek41_dspark: deepseek.as_ref().is_some_and(|manifest| manifest.has_dspark_weights()),
             inkling2_mtp: inkling2_budget.map(|budget| budget.with_mtp),
             inkling2_plain_lane_memory,
+            inkling2_rot4_lane_memory,
+            inkling2_rot4_plain_lane_memory,
             host_cache_bytes,
             lane_reserve_tokens: config.lane_reserve_tokens,
             precision: config.precision,
@@ -2020,6 +2087,7 @@ impl NativeText {
                 dflash2_loaded: model.dflash2_loaded(),
                 has_qwen27_dflash2_nax_qmv: model.has_qwen27_dflash2_nax_qmv(),
                 has_nax_sdpa: model.has_nax_sdpa(),
+                has_inkling2_rot4_kv: model.has_inkling2_rot4_kv(),
             });
             next_gen
         };
@@ -2817,6 +2885,26 @@ impl TextEngineBackend for NativeText {
                 reusable,
             )
         };
+        if layout.kind() == precision::ModelKind::Inkling2 && !has_media {
+            if plan.contains(Plan::K_INKLING2_ROT4_KV) {
+                let rot4 = if layout.mtp_loaded() {
+                    self.inkling2_rot4_lane_memory
+                } else {
+                    self.inkling2_rot4_plain_lane_memory
+                        .or(self.inkling2_rot4_lane_memory)
+                };
+                if let Some(rot4) = rot4 {
+                    apply_inkling2_rot4_budget(
+                        &mut prepared.budget,
+                        rot4,
+                        prepared.lane.open.prompt.len(),
+                        0,
+                    );
+                }
+            } else {
+                prepared.budget = self.lane_budget(Some(layout), prepared.budget.max_tokens);
+            }
+        }
         if matches!(prepared.lane.open.qsa_paging, QsaPagingPolicy::Required { .. })
             || prepared.budget.qsa_paged.is_some()
         {
@@ -3049,6 +3137,20 @@ impl NativeText {
                     layout.max_chunk_rows(),
                 );
                 budget = selected_budget;
+                if layout.kind() == precision::ModelKind::Inkling2
+                    && plan.contains(Plan::K_INKLING2_ROT4_KV)
+                    && !has_media
+                {
+                    let rot4 = if layout.mtp_loaded() {
+                        self.inkling2_rot4_lane_memory
+                    } else {
+                        self.inkling2_rot4_plain_lane_memory
+                            .or(self.inkling2_rot4_lane_memory)
+                    };
+                    if let Some(rot4) = rot4 {
+                        apply_inkling2_rot4_budget(&mut budget, rot4, ids.len(), 0);
+                    }
+                }
                 let snapshots = if has_media {
                     None
                 } else {
@@ -3114,6 +3216,17 @@ impl NativeText {
                     4096,
                 );
                 budget = selected_budget;
+                if !has_media
+                    && self.draft.is_none()
+                    && effective_mode != PrecisionMode::Exact
+                    && let Some(rot4) = self.inkling2_rot4_lane_memory
+                {
+                    let candidate = vesperforge::precision::candidate_plan_override()
+                        .map_err(crate::text_api::invalid)?;
+                    if candidate.is_some_and(|plan| plan.contains(Plan::K_INKLING2_ROT4_KV)) {
+                        apply_inkling2_rot4_budget(&mut budget, rot4, ids.len(), 0);
+                    }
+                }
                 (vesperforge::precision::Plan::EXACT, false, false, None, qsa_paging)
             };
         let constraint = grammar.map(Constraint::new);
@@ -3407,12 +3520,12 @@ impl NativeText {
         })
     }
 
-    fn loaded_lane(&self) -> Option<(TextLayout, usize, StreamingWeights, (bool, bool, bool))> {
+    fn loaded_lane(&self) -> Option<(TextLayout, usize, StreamingWeights, (bool, bool, bool, bool))> {
         self.loaded_lane_with_gen()
             .map(|(_, layout, width, streaming, caps)| (layout, width, streaming, caps))
     }
 
-    fn loaded_lane_with_gen(&self) -> Option<(u64, TextLayout, usize, StreamingWeights, (bool, bool, bool))> {
+    fn loaded_lane_with_gen(&self) -> Option<(u64, TextLayout, usize, StreamingWeights, (bool, bool, bool, bool))> {
         let guard = self.loaded.read().unwrap();
         guard.1.as_ref().map(|meta| {
             (
@@ -3424,6 +3537,7 @@ impl NativeText {
                     meta.dflash2_loaded,
                     meta.has_qwen27_dflash2_nax_qmv,
                     meta.has_nax_sdpa,
+                    meta.has_inkling2_rot4_kv,
                 ),
             )
         })
@@ -3461,7 +3575,7 @@ impl NativeText {
         greedy: bool,
         sampled_mtp: bool,
         has_media: bool,
-        dflash2_caps: (bool, bool, bool),
+        dflash2_caps: (bool, bool, bool, bool),
     ) -> Result<(Plan, bool, bool)> {
         select_lane_plan(
             layout.kind(),
@@ -12536,7 +12650,7 @@ mod multimodal_tests {
                 true,
                 false,
                 true,
-                (true, true, true),
+                (true, true, true, false),
             )
             .unwrap(),
             (Plan::EXACT, false, false)
@@ -12552,7 +12666,7 @@ mod multimodal_tests {
                 true,
                 false,
                 false,
-                (true, true, true),
+                (true, true, true, false),
             )
             .unwrap(),
             (Plan::EXACT, false, true)
@@ -12568,7 +12682,7 @@ mod multimodal_tests {
                 true,
                 false,
                 false,
-                (true, true, true),
+                (true, true, true, false),
             )
             .unwrap(),
             (Plan::DFLASH2_NAX_VERIFY, false, true)
@@ -12584,7 +12698,7 @@ mod multimodal_tests {
                 true,
                 false,
                 false,
-                (true, false, false),
+                (true, false, false, false),
             )
             .unwrap(),
             (Plan::EXACT, false, true)
@@ -12599,7 +12713,7 @@ mod multimodal_tests {
             false,
             true,
             false,
-            (true, true, true),
+            (true, true, true, false),
         )
         .unwrap();
         assert!(!mtp);
@@ -12626,7 +12740,7 @@ mod multimodal_tests {
                         greedy,
                         false,
                         false,
-                        (false, false, false),
+                        (false, false, false, false),
                     )
                     .unwrap(),
                     (Plan::EXACT, greedy, false)
@@ -12642,7 +12756,7 @@ mod multimodal_tests {
                     true,
                     false,
                     true,
-                    (false, false, false),
+                    (false, false, false, false),
                 )
                 .unwrap(),
                 (Plan::EXACT, false, false)
@@ -13103,7 +13217,7 @@ mod multimodal_tests {
                 false,
                 true,
                 false,
-                (false, false, false),
+                (false, false, false, false),
             )
             .unwrap();
             assert!(plan.for_decode().is_exact());
@@ -13118,7 +13232,7 @@ mod multimodal_tests {
                 false,
                 false,
                 false,
-                (false, false, false),
+                (false, false, false, false),
             )
             .unwrap();
             assert!(!exact_mtp);
@@ -13282,7 +13396,7 @@ mod multimodal_tests {
                 false,
                 false,
                 false,
-                (false, false, false),
+                (false, false, false, false),
             )
             .unwrap();
             assert!(plan.for_decode().is_exact(), "mode {mode:?} must keep exact decode plan");
@@ -14819,5 +14933,167 @@ mod multimodal_tests {
         };
         assert_eq!(stage.model_id, "moss-plan");
         assert_eq!(arbiter.active_slot_count(), baseline_slots);
+    }
+
+    #[test]
+    fn inkling2_rot4_budget_bills_prompt_bf16_and_decode_growth_rot4() {
+        let global_slots = 8u64;
+        let bf16_per_token = global_slots * load_policy::INKLING2_BF16_KV_BYTES_PER_SLOT_TOKEN;
+        let rot4_per_token = global_slots * load_policy::INKLING2_ROT4_KV_BYTES_PER_SLOT_TOKEN;
+        let bf16_delta_per_token = bf16_per_token - rot4_per_token;
+        let fixed_rings_and_sconv = 256u64 << 20;
+        let bf16_base = fixed_rings_and_sconv + 4095 * bf16_per_token;
+        let rot4_base = fixed_rings_and_sconv
+            + 4095 * rot4_per_token
+            + 3 * 4096 * bf16_delta_per_token
+            + load_policy::INKLING2_ROT4_SEAL_STAGING_BYTES;
+        let rot4 = Inkling2Rot4LaneMemory {
+            rot4_base,
+            rot4_per_token,
+            bf16_delta_per_token,
+        };
+        let prompt_1m = 1_048_576usize;
+        let gen_4k = 4_096u64;
+
+        let bf16_budget = LaneBudget {
+            base: bf16_base,
+            per_token: bf16_per_token,
+            step_tokens: 4096,
+            max_tokens: prompt_1m as u64 + gen_4k,
+            growth_peak_per_token: 0,
+            deepseek41: None,
+            qsa_paged: None,
+        };
+        let bf16_1m = bf16_budget.memory(prompt_1m as u64).unwrap();
+
+        // Conservative billing (restored_v2_tokens = 0): both wired and peak bill every
+        // prompt token at 100% BF16 while decode growth beyond the prompt pays 8,448 B/tok.
+        let mut rot4_budget = bf16_budget;
+        apply_inkling2_rot4_budget(&mut rot4_budget, rot4, prompt_1m, 0);
+        let rot4_1m = rot4_budget.memory(prompt_1m as u64).unwrap();
+        assert_eq!(rot4_1m.wired, rot4_1m.peak);
+        assert!(rot4_1m.wired >= bf16_1m.wired);
+        assert!(rot4_1m.peak >= bf16_1m.peak);
+        let rot4_1m_4k = rot4_budget.memory(prompt_1m as u64 + gen_4k).unwrap();
+        assert_eq!(rot4_1m_4k.wired - rot4_1m.wired, gen_4k * 8_448);
+        assert_eq!(rot4_1m_4k.peak - rot4_1m.peak, gen_4k * 8_448);
+    }
+
+    #[test]
+    fn inkling2_rot4_prepare_and_finalize_loaded_cover_phase_a_and_bf16_fallback() {
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(val) => unsafe { std::env::set_var(self.0, val) },
+                    None => unsafe { std::env::remove_var(self.0) },
+                }
+            }
+        }
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
+        let prev_plan = std::env::var_os("VESPERFORGE_CANDIDATE_PLAN");
+        let _plan_guard = EnvGuard("VESPERFORGE_CANDIDATE_PLAN", prev_plan);
+        unsafe { std::env::set_var("VESPERFORGE_CANDIDATE_PLAN", "0x100") };
+
+        let fixture = inkling2_fixture::session_fixture();
+        let gib = 1u64 << 30;
+        let limits = || Some([64 * gib, 56 * gib, 1, 0]);
+        let config = TextModelConfig {
+            id: "inkling2-rot4-test".into(),
+            checkpoint: fixture.0.clone(),
+            lane_base_bytes: None,
+            lane_bytes_per_token: None,
+            lane_reserve_tokens: 4096,
+            precision: PrecisionMode::Auto,
+            convert_target: None,
+            quant_cache_dir: None,
+            draft_model: None,
+            draft_quant: None,
+        };
+        let native = NativeText::load_with_host(config, None, None, 1, None, limits).unwrap();
+        let store: Arc<dyn ContextStoreBackend> = Arc::new(NoContextStore);
+        let make_req = |max_output_tokens: u64| TextRequest {
+            scope: ContextScope::Durable,
+            context_store: Arc::clone(&store),
+            id: "inkling2-rot4-test".into(),
+            model: native.models().remove(0),
+            input: json!("hello"),
+            instructions: None,
+            reasoning: Value::Null,
+            history: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            parallel_tool_calls: true,
+            sampling: vesperforge::protocol::SamplingSpec {
+                max_output_tokens: Some(max_output_tokens),
+                ..Default::default()
+            },
+            precision: Some(PrecisionMode::Auto),
+            generate: true,
+        };
+
+        // Phase A (Cold): short output already includes the +132 MiB seal staging overhead.
+        let mut cold_short = native.prepare(make_req(64)).unwrap();
+        let prompt_len = cold_short.lane.open.prompt.len() as u64;
+        assert_eq!(cold_short.budget.per_token, 8_448);
+        let bf16_short_budget = native.lane_budget(None, cold_short.budget.max_tokens);
+        let reserved_short = cold_short.budget.reserve(prompt_len);
+        let cold_short_mem = cold_short.budget.memory(reserved_short).unwrap();
+        let bf16_short_mem = bf16_short_budget.memory(reserved_short).unwrap();
+        assert!(
+            cold_short_mem.wired
+                >= bf16_short_mem.wired + load_policy::INKLING2_ROT4_SEAL_STAGING_BYTES
+        );
+
+        // Phase A (Cold): long generation bills decode growth at 8,448 B/tok.
+        let cold_long = native.prepare(make_req(65_536)).unwrap();
+        assert_eq!(cold_long.budget.per_token, 8_448);
+        let reserved_long = cold_long.budget.reserve(prompt_len);
+        let cold_long_mem = cold_long.budget.memory(reserved_long).unwrap();
+        let bf16_long_mem = native
+            .lane_budget(None, cold_long.budget.max_tokens)
+            .memory(reserved_long)
+            .unwrap();
+        assert!(cold_long_mem.wired > bf16_long_mem.wired || reserved_long > prompt_len + 16_384);
+        assert_eq!(
+            cold_long.budget.memory(prompt_len + 65_536).unwrap().wired
+                - cold_long.budget.memory(prompt_len).unwrap().wired,
+            65_536 * 8_448
+        );
+
+        // Populate loaded Inkling-2 metadata and verify Phase A Loaded and Phase C BF16 fallback.
+        {
+            let mut guard = native.loaded.write().unwrap();
+            guard.0 = 1;
+            guard.1 = Some(LoadedMeta {
+                resident: Memory::default(),
+                layout: TextLayout::synthetic_for_kind(vesperforge::precision::ModelKind::Inkling2),
+                width: 1,
+                streaming_weights: StreamingWeights::default(),
+                dflash2_loaded: false,
+                has_qwen27_dflash2_nax_qmv: false,
+                has_nax_sdpa: true,
+                has_inkling2_rot4_kv: true,
+            });
+        }
+        let mut loaded_rot4 = native.prepare(make_req(64)).unwrap();
+        assert_eq!(loaded_rot4.budget.per_token, 8_448);
+        assert!(loaded_rot4.lane.open.plan.contains(Plan::K_INKLING2_ROT4_KV));
+        native
+            .finalize_loaded("inkling2-rot4-test", &ContextScope::Durable, store.as_ref(), &mut loaded_rot4)
+            .unwrap();
+        assert_eq!(loaded_rot4.budget.per_token, 8_448);
+        assert!(loaded_rot4.lane.open.plan.contains(Plan::K_INKLING2_ROT4_KV));
+
+        // Simulate fallback when device lacks rotated 4-bit KV: Phase C restores full BF16 budget.
+        {
+            let mut guard = native.loaded.write().unwrap();
+            guard.1.as_mut().unwrap().has_inkling2_rot4_kv = false;
+        }
+        native
+            .finalize_loaded("inkling2-rot4-test", &ContextScope::Durable, store.as_ref(), &mut cold_short)
+            .unwrap();
+        assert!(!cold_short.lane.open.plan.contains(Plan::K_INKLING2_ROT4_KV));
+        assert_eq!(cold_short.budget.per_token, 8 * 4_096);
     }
 }

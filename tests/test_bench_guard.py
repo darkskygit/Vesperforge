@@ -1356,6 +1356,32 @@ class ReceiptGuardrailTest(unittest.TestCase):
             self.assertFalse(ok, (bad_key, bad_val))
             self.assertTrue(any(code in v for v in violations), violations)
 
+    def test_inkling2_rot4_kv_plan_bit_and_external_draft_rejection(self):
+        self.assertEqual(bench_guard.KNOWN_PLAN_BITS.get("K_INKLING2_ROT4_KV"), 1 << 8)
+        self.assertNotIn(0x100, bench_guard.DFLASH2_LOSSY_VERIFY_PLANS)
+        self.assertNotIn(0x200100, bench_guard.DFLASH2_LOSSY_VERIFY_PLANS)
+        base_ext = {
+            "enabled": True,
+            "kind": "dflash2",
+            "architecture": "dflash2",
+            "repo_or_path": "org/draft",
+            "license": "Apache-2.0",
+            "resident_quant": "Q4",
+            "disk_bytes": 1024,
+            "lossless_mode": "lossy_plan_verify",
+            "draft_tokens": 100,
+            "accepted_tokens": 60,
+            "committed_tokens": 100,
+            "verify_steps": 40,
+            "mean_acceptance_length": 2.5,
+        }
+        for plan in (0x100, 0x200100, "0x100", "0x200100"):
+            ok, violations = bench_guard.check_external_draft(
+                {"external_draft": dict(base_ext, verify_plan=plan)}
+            )
+            self.assertFalse(ok, plan)
+            self.assertTrue(violations, plan)
+
 
 if __name__ == "__main__":
     unittest.main()

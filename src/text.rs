@@ -1738,6 +1738,11 @@ impl TextModel {
         unsafe { vf_text_model_has_nax_sdpa(self.native.as_ptr()) }
     }
 
+    /// Check whether this Inkling-2 model can use decode-only rotated 4-bit KV pages.
+    pub fn has_inkling2_rot4_kv(&self) -> bool {
+        unsafe { vf_text_model_has_inkling2_rot4_kv(self.native.as_ptr()) }
+    }
+
     /// Whether this Qwen27 target and its loaded DFlash2 draft admit eight-row NAX projections.
     pub fn has_qwen27_dflash2_nax_qmv(&self) -> bool {
         unsafe { vf_text_model_has_qwen27_dflash2_nax_qmv(self.native.as_ptr()) }
@@ -2122,11 +2127,11 @@ impl TextModel {
         // only charge the new slabs needed by this dispatch.
         let growth = if pending.iter().any(|p| p.cursor == 0) {
             sessions.iter().zip(&pending)
-                .map(|(s, p)| s.projected_kv_growth(p.cursor, p.tokens.len()))
+                .map(|(s, p)| s.projected_kv_growth_prefill(p.cursor, p.tokens.len()))
                 .sum()
         } else {
             layout.iter()
-                .map(|(lane, r)| sessions[*lane].projected_kv_growth(r.start, r.end))
+                .map(|(lane, r)| sessions[*lane].projected_kv_growth_prefill(r.start, r.end))
                 .sum()
         };
         let projected_tokens = layout.iter().map(|(_, r)| r.end).max().unwrap_or(0);
@@ -5061,9 +5066,14 @@ impl TextModel {
         }
         let plan = resolve_decode_batch_plan(&plans[..width], |i| lanes[i].0.guard_nax_width)?;
         let plan = if self.kind == ModelKind::Inkling2 { plan.for_decode() } else { plan };
-        if self.kind == ModelKind::Inkling2 && !plan.without(Plan::C_VERIFY_NAX_SDPA).is_exact() {
+        if self.kind == ModelKind::Inkling2
+            && !plan
+                .without(Plan::C_VERIFY_NAX_SDPA.union(Plan::K_INKLING2_ROT4_KV))
+                .is_exact()
+        {
             return Err(TextError::other(
-                "Inkling 2 DSpark batch accepts only the exact plan or C_VERIFY_NAX_SDPA".into(),
+                "Inkling 2 DSpark batch accepts only exact, C_VERIFY_NAX_SDPA or K_INKLING2_ROT4_KV"
+                    .into(),
             ));
         }
         let max_rows = match self.kind {
@@ -6227,6 +6237,18 @@ pub struct TextLayout {
 }
 
 impl TextLayout {
+    #[doc(hidden)]
+    pub fn synthetic_for_kind(kind: ModelKind) -> Self {
+        Self {
+            kind,
+            mtp: false,
+            schedule: PrefillChunks::Full(PREFILL_CHUNK),
+            source_weights: None,
+            effective_weights: [0u8; 32],
+            bos_sink_guard: false,
+        }
+    }
+
     pub fn kind(&self) -> ModelKind {
         self.kind
     }
@@ -7092,6 +7114,7 @@ impl TextSession<'_> {
         }
         plan = plan.admit_nax_sdpa(|| self.model.has_nax_sdpa());
         plan = plan.admit_dsv41_prefill(self.model.kind, self.model.has_dsv41_prefill_nax());
+        plan = plan.admit_inkling2_rot4_kv(self.model.kind, self.model.has_inkling2_rot4_kv());
         self.plan = plan;
         self.guard_nax_width = guard;
         Ok(())
@@ -7361,7 +7384,7 @@ impl TextSession<'_> {
         let mut start = 0;
         while start < tokens.len() {
             let end = schedule.end(start, tokens.len());
-            self.probe_kv_growth(self.consumed + start, self.consumed + end)?;
+            self.probe_kv_growth_prefill(self.consumed + start, self.consumed + end)?;
             let readout = if end == tokens.len() { Readout::Token(&mut token) } else { Readout::None };
             let remaining = tokens.len().saturating_sub(end).min(i32::MAX as usize) as i32;
             let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
@@ -7873,12 +7896,38 @@ impl TextSession<'_> {
     }
 
     fn projected_kv_growth(&self, current: usize, projected: usize) -> u64 {
-        projected_kv_growth(self.model.kind, current, projected, self.kv_limits(current), self.mtp)
+        projected_kv_growth_for_plan(
+            self.model.kind,
+            current,
+            projected,
+            self.kv_limits(current),
+            self.mtp,
+            self.plan,
+            false,
+        )
+    }
+
+    fn projected_kv_growth_prefill(&self, current: usize, projected: usize) -> u64 {
+        projected_kv_growth_for_plan(
+            self.model.kind,
+            current,
+            projected,
+            self.kv_limits(current),
+            self.mtp,
+            self.plan,
+            true,
+        )
     }
 
     fn probe_kv_growth(&self, current: usize, projected: usize) -> Result<(), TextError> {
         self.model.maybe_evict_resident_tables(
             false, projected, self.projected_kv_growth(current, projected),
+        )
+    }
+
+    fn probe_kv_growth_prefill(&self, current: usize, projected: usize) -> Result<(), TextError> {
+        self.model.maybe_evict_resident_tables(
+            false, projected, self.projected_kv_growth_prefill(current, projected),
         )
     }
 
@@ -7931,7 +7980,7 @@ impl TextSession<'_> {
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?;
         let multimodal = p.multimodal;
         let (end, capped) = self.lone_chunk_end_with_cap(&p, max_chunk_rows);
-        if let Err(err) = self.probe_kv_growth(p.cursor, end) {
+        if let Err(err) = self.probe_kv_growth_prefill(p.cursor, end) {
             self.pending_prefill = Some(p);
             return Err(err);
         }
@@ -8057,7 +8106,7 @@ impl TextSession<'_> {
             }
             let start = self.pending_prefill.take().map_or(0, |p| p.cursor);
             let mut output = self.output();
-            self.probe_kv_growth(start, token_ids.len())?;
+            self.probe_kv_growth_prefill(start, token_ids.len())?;
             let mode = self.prefill_schedule().forward_mode(token_ids.len(), false);
             self.forward(
                 &token_ids[start..],
@@ -8089,7 +8138,7 @@ impl TextSession<'_> {
         while start < token_ids.len() {
             crate::signal::check().map_err(|_| TextError::interrupted())?;
             let end = schedule.end(start, token_ids.len());
-            self.probe_kv_growth(start, end)?;
+            self.probe_kv_growth_prefill(start, end)?;
             let chunk = &token_ids[start..end];
             let native_spans: Vec<_> = spans
                 .iter()
@@ -10958,6 +11007,17 @@ fn recommended_working_set() -> u64 {
     crate::bench_memory::wired_limits().map_or(0, |limits| limits[0])
 }
 
+fn inkling2_rot4_kv_bytes(tokens: usize) -> u64 {
+    if tokens == 0 {
+        return 0;
+    }
+    const PAGE: u64 = 4096;
+    const UNSEALED_CAP: u64 = 3 * PAGE;
+    let t = tokens as u64;
+    t.min(UNSEALED_CAP).div_ceil(PAGE) * 134_217_728
+        + t.saturating_sub(UNSEALED_CAP).div_ceil(PAGE) * 34_603_008
+}
+
 // Use the capacity guaranteed by the initialized rows. A prior resize may have reserved more.
 fn projected_kv_growth(
     kind: ModelKind,
@@ -10965,6 +11025,18 @@ fn projected_kv_growth(
     projected: usize,
     limits: Option<(usize, usize)>,
     mtp: bool,
+) -> u64 {
+    projected_kv_growth_for_plan(kind, current, projected, limits, mtp, Plan::EXACT, true)
+}
+
+fn projected_kv_growth_for_plan(
+    kind: ModelKind,
+    current: usize,
+    projected: usize,
+    limits: Option<(usize, usize)>,
+    mtp: bool,
+    plan: Plan,
+    is_prefill_growth: bool,
 ) -> u64 {
     let (old_limit, limit) = limits.unwrap_or((usize::MAX, usize::MAX));
     let rows = kv_capacity_growth_rows(current, projected, old_limit, limit);
@@ -10994,6 +11066,14 @@ fn projected_kv_growth(
                 limit.div_ceil(4),
             );
             (11 + mtp) * (rows * 512 * 2 + pools * 128 * 2)
+        }
+        ModelKind::Inkling2 => {
+            if is_prefill_growth || !plan.contains(Plan::K_INKLING2_ROT4_KV) {
+                let pages = |tokens: usize| (tokens as u64).div_ceil(4096);
+                pages(projected).saturating_sub(pages(current)) * 134_217_728
+            } else {
+                inkling2_rot4_kv_bytes(projected).saturating_sub(inkling2_rot4_kv_bytes(current))
+            }
         }
         ModelKind::NemoChonk => rows * 5280,
         _ => 0,
@@ -11327,6 +11407,7 @@ pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
 unsafe extern "C" {
     fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;
     fn vf_text_model_has_nax_sdpa(model: *const c_void) -> bool;
+    fn vf_text_model_has_inkling2_rot4_kv(model: *const c_void) -> bool;
     fn vf_text_model_has_qwen27_dflash2_nax_qmv(model: *const c_void) -> bool;
     fn vf_nax_verify_qmv_counts(out: *mut u64);
     fn vf_nax_verify_qmv_wide_calls() -> u64;
@@ -20541,6 +20622,57 @@ mod tests {
             unguarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Exact, false, false),
             unguarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Auto, false, false),
         );
+    }
+
+    #[test]
+    fn inkling2_snapshot_identity_isolates_rot4_kv_and_projected_growth_is_monotonic() {
+        let weights = [0x55_u8; 32];
+        let layout = TextLayout {
+            kind: ModelKind::Inkling2,
+            mtp: true,
+            schedule: PrefillChunks::Full(2048),
+            source_weights: Some(weights),
+            effective_weights: weights,
+            bos_sink_guard: false,
+        };
+        let rot4 = Plan::K_INKLING2_ROT4_KV;
+        let sdpa = Plan::C_VERIFY_NAX_SDPA;
+        let exact_id = layout.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Exact, true, false);
+        let auto_id = layout.snapshot_identity_for_mode(sdpa, PrecisionMode::Auto, true, false);
+        let rot4_id = layout.snapshot_identity_for_mode(rot4, PrecisionMode::Auto, true, false);
+        let rot4_sdpa_id = layout.snapshot_identity_for_mode(rot4 | sdpa, PrecisionMode::Auto, true, false);
+        let veryfast_rot4_id = layout.snapshot_identity_for_mode(rot4, PrecisionMode::VeryFast, true, false);
+        assert_eq!(exact_id, auto_id);
+        assert_ne!(rot4_id, exact_id);
+        assert_ne!(rot4_id, auto_id);
+        assert_eq!(rot4_id, rot4_sdpa_id);
+        assert_ne!(veryfast_rot4_id, rot4_id);
+        assert_ne!(veryfast_rot4_id, exact_id);
+
+        // Prefill growth always bills 100% BF16 (128 MiB per 4096-token page).
+        assert_eq!(
+            projected_kv_growth_for_plan(ModelKind::Inkling2, 0, 16_384, None, true, rot4, true),
+            4 * 134_217_728
+        );
+        // Post-seal decode growth bills 128 MiB for pages 0..2 and 33 MiB for page >= 3, strictly monotonic.
+        assert_eq!(
+            projected_kv_growth_for_plan(ModelKind::Inkling2, 0, 12_288, None, true, rot4, false),
+            3 * 134_217_728
+        );
+        assert_eq!(
+            projected_kv_growth_for_plan(ModelKind::Inkling2, 12_288, 12_289, None, true, rot4, false),
+            34_603_008
+        );
+        assert_eq!(
+            projected_kv_growth_for_plan(ModelKind::Inkling2, 12_288, 16_384, None, true, rot4, false),
+            34_603_008
+        );
+        let mut prev = 0u64;
+        for tokens in [1usize, 4096, 4097, 8192, 12_288, 12_289, 16_384, 16_385, 32_768] {
+            let total = inkling2_rot4_kv_bytes(tokens);
+            assert!(total >= prev);
+            prev = total;
+        }
     }
 
     #[test]

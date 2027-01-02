@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::{
     deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, EngramFormat},
     nemochonk_loader::NemoChonkParams,
-    precision::PrecisionMode,
+    precision::{Plan, PrecisionMode},
     text::{TextError, TextModel},
 };
 
@@ -1899,6 +1899,13 @@ pub fn inkling2_lane_memory(manifest: &Inkling2Manifest, mtp: bool) -> Result<(u
     inkling2_lane_memory_with_external_draft(manifest, mtp, false)
 }
 
+/// BF16 global KV bytes per Inkling 2 global slot token (`8 * 128 * 4 B`).
+pub const INKLING2_BF16_KV_BYTES_PER_SLOT_TOKEN: u64 = 4_096;
+/// Rotated 4-bit global KV bytes per Inkling 2 global slot token (`528 B` K plus `528 B` V).
+pub const INKLING2_ROT4_KV_BYTES_PER_SLOT_TOKEN: u64 = 1_056;
+/// One-chunk staging buffer retained while sealing Inkling 2 global KV pages to rotated 4-bit.
+pub const INKLING2_ROT4_SEAL_STAGING_BYTES: u64 = 132 << 20;
+
 /// Conservative per-lane estimate for Inkling 2 including optional host CopyHistory under an
 /// external draft model.
 pub fn inkling2_lane_memory_with_external_draft(
@@ -1917,6 +1924,49 @@ pub fn inkling2_lane_memory_with_external_draft(
     };
     let base = 3 * (empty.kv_bytes + empty.sconv_bytes) + 4095 * per_token + copy_history;
     Ok((base, per_token))
+}
+
+/// Plan-aware per-lane estimate for Inkling 2.
+///
+/// Under `K_INKLING2_ROT4_KV`, every unrestored Turn-1 prompt token pays the full BF16 KV delta
+/// into `base` so Turn-1 prefill peaks at 100% BF16. Restored v2 prefix tokens and post-seal
+/// decode tokens pay the rotated 4-bit rate (`8,448 B/tok` for 8 global slots), keeping growth
+/// strictly monotonic.
+pub fn inkling2_lane_memory_for_plan(
+    manifest: &Inkling2Manifest,
+    mtp: bool,
+    has_external_draft: bool,
+    unrestored_prompt_tokens: usize,
+    plan: Plan,
+) -> Result<(u64, u64), TextError> {
+    if !plan.contains(Plan::K_INKLING2_ROT4_KV) {
+        return inkling2_lane_memory_with_external_draft(manifest, mtp, has_external_draft);
+    }
+    let scratch = Inkling2Scratch::default();
+    let empty = manifest.memory_budget(0, 1, mtp, scratch).map_err(TextError::other)?;
+    let first_page = manifest.memory_budget(1, 1, mtp, scratch).map_err(TextError::other)?;
+    let bf16_per_token = (first_page.kv_bytes - empty.kv_bytes) / 4096;
+    let global_slots = bf16_per_token / INKLING2_BF16_KV_BYTES_PER_SLOT_TOKEN;
+    let rot4_per_token = global_slots.saturating_mul(INKLING2_ROT4_KV_BYTES_PER_SLOT_TOKEN);
+    let bf16_delta_per_token = global_slots
+        .saturating_mul(INKLING2_BF16_KV_BYTES_PER_SLOT_TOKEN - INKLING2_ROT4_KV_BYTES_PER_SLOT_TOKEN);
+    // Page 0 plus up to two tail or rel_extent pages stay in BF16 alongside one seal staging chunk.
+    let unsealed_bf16_offset = 3u64.saturating_mul(4096).saturating_mul(bf16_delta_per_token);
+    let copy_history = if (mtp || has_external_draft) && copy_draft_enabled() {
+        COPY_HISTORY_HOST_BYTES
+    } else {
+        0
+    };
+    let rot4_base = 3u64
+        .saturating_mul(empty.kv_bytes + empty.sconv_bytes)
+        .saturating_add(4095u64.saturating_mul(rot4_per_token))
+        .saturating_add(copy_history)
+        .saturating_add(unsealed_bf16_offset)
+        .saturating_add(INKLING2_ROT4_SEAL_STAGING_BYTES);
+    let base = rot4_base.saturating_add(
+        (unrestored_prompt_tokens as u64).saturating_mul(bf16_delta_per_token),
+    );
+    Ok((base, rot4_per_token))
 }
 
 /// Bound scratch for up to 4096 total prefill rows (`min(chunk * streams, 4096)` for up to four
@@ -4628,4 +4678,43 @@ mod tests {
         assert_eq!(mode(&cfg), Linear);
     }
 
+    #[test]
+    fn inkling2_lane_memory_for_plan_bills_turn1_bf16_and_restored_decode_rot4() {
+        let manifest = Inkling2Manifest::synthetic_for_budget_test(18_889_358_496, 635_795_744);
+        let (bf16_base, bf16_per_tok) =
+            inkling2_lane_memory_for_plan(&manifest, true, false, 1_048_576, Plan::EXACT).unwrap();
+        assert_eq!(bf16_per_tok, 8 * INKLING2_BF16_KV_BYTES_PER_SLOT_TOKEN);
+
+        let rot4 = Plan::K_INKLING2_ROT4_KV;
+        let prompt_1m = 1_048_576usize;
+        let gen_4k = 4_096u64;
+
+        // Cold Turn-1 bills every unrestored prompt token at 100% BF16.
+        let (cold_base, rot4_per_tok) =
+            inkling2_lane_memory_for_plan(&manifest, true, false, prompt_1m, rot4).unwrap();
+        assert_eq!(rot4_per_tok, 8 * INKLING2_ROT4_KV_BYTES_PER_SLOT_TOKEN);
+        let cold_at_1m = cold_base + (prompt_1m as u64) * rot4_per_tok;
+        let bf16_at_1m = bf16_base + (prompt_1m as u64) * bf16_per_tok;
+        assert!(cold_at_1m >= bf16_at_1m);
+        let cold_after_4k = cold_base + (prompt_1m as u64 + gen_4k) * rot4_per_tok;
+        assert_eq!(cold_after_4k - cold_at_1m, gen_4k * 8_448);
+
+        // Restored v2 snapshot (1M restored, +512 follow-up, 4K gen) bills restored + decode at rot4.
+        let (restored_base, restored_per_tok) =
+            inkling2_lane_memory_for_plan(&manifest, true, false, 512, rot4).unwrap();
+        assert_eq!(restored_per_tok, 8_448);
+        let restored_total = restored_base + (prompt_1m as u64 + 512 + gen_4k) * restored_per_tok;
+        assert!(restored_total + (22u64 << 30) < bf16_at_1m);
+
+        // Strictly monotonic in total tokens and unrestored prompt tokens.
+        let mut prev = restored_base;
+        for step in [1u64, 4096, 8192, 16384, 65536] {
+            let next = restored_base + step * restored_per_tok;
+            assert!(next > prev);
+            prev = next;
+        }
+        let (zero_unrestored, _) =
+            inkling2_lane_memory_for_plan(&manifest, true, false, 0, rot4).unwrap();
+        assert_eq!(restored_base - zero_unrestored, 512 * (bf16_per_tok - rot4_per_tok));
+    }
 }

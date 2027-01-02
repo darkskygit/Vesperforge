@@ -25,6 +25,7 @@ CATALOG = {
         "C_VERIFY_NAX_QMV": C_VERIFY_NAX_QMV,
         "C_VERIFY_NAX_SDPA": C_VERIFY_NAX_SDPA,
         "C_DS41_PREFILL": C_DS41_PREFILL,
+        "K_INKLING2_ROT4_KV": 0x100,
         "K_DS41_PREFILL_INT8": 0x400,
     },
     "masks": {
@@ -1508,6 +1509,29 @@ class TierAndLedgerTest(unittest.TestCase):
                     "--records", str(recs_path),
                 ])
             self.assertEqual(err.exception.code, 2)
+
+    def test_inkling2_rot4_kv_catalog_and_bf16_sdpa_skip(self):
+        offline = json.loads(
+            (Path(__file__).resolve().parent.parent / "tools" / "lossy_gate_plans.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(offline["plans"].get("K_INKLING2_ROT4_KV"), 256)
+        self.assertEqual(gate.parse_plan("K_INKLING2_ROT4_KV", catalog=offline), 0x100)
+        self.assertEqual(gate.parse_plan("0x200100", catalog=offline), 0x200100)
+        for plan in (0x100, 0x200100):
+            recs = suite_records()
+            summary = gate.summarize(recs, plan=plan, catalog=offline)
+            self.assertNotIn("nax_sdpa_unexercised", summary["width"])
+            checks, passed = gate.verdict(
+                gate.plan_class(plan, catalog=offline),
+                summary,
+                plan=plan,
+                catalog=offline,
+            )
+            self.assertTrue(passed, (hex(plan), checks))
+            check_names = {c["name"] for c in checks}
+            self.assertNotIn("width_nax_sdpa_exercised", check_names)
+            self.assertNotIn("mtp_nax_sdpa_exercised", check_names)
 
 
 if __name__ == "__main__":

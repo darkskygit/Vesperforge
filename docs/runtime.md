@@ -93,7 +93,10 @@ advance that request.
   tolerance for one to four greedy lanes at any context length on NAX GPUs.
   The `exact` plan, sampled or constrained lanes and GPUs without NAX keep
   bit-exact decode attention. Inkling-2 lanes with an external draft also keep
-  exact verification. Qualified external verification, explicit overrides
+  exact verification. An explicit `K_INKLING2_ROT4_KV` (`0x100`) candidate
+  seals Inkling-2 global KV pages to rotated 4-bit for decode while keeping
+  Turn-1 prefill billed at full BF16 (`VESPERFORGE_INKLING2_ROT4_KV=0`
+  disables the rotated 4-bit KV path for A/B comparison). Qualified external verification, explicit overrides
   and direct session plans keep their own eligibility rules.
   See [precision plans](architecture.md#4-transactional-state-precision-plans-and-memory-residency).
   Plain batched decode samples with each row's own parameters and mask.
