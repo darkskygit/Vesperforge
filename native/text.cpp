@@ -1849,7 +1849,8 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
                      bool decoding) {
     inkling2_validate(state, ids, positions, 3);
     const auto plan = precision::current().effective();
-    if ((plan & ~precision::c_verify_nax_sdpa) != precision::exact || (decoding && ids.size() != 1)) {
+    if ((plan & ~(precision::c_verify_nax_sdpa | precision::k_inkling2_rot4_kv)) != precision::exact ||
+        (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid Inkling 2 decode length or precision plan");
     }
     if (decoding && !vision.empty()) {
@@ -1874,7 +1875,9 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
     std::vector<inkling2::Inkling2Session*> sessions{&session};
     const auto scores = decoding
         ? inkling2::forward_decode_batch(model, sessions, tokens, plan)
-        : inkling2::forward_prefill(model, session, tokens, precision::exact, false, 0, want_readout);
+        : inkling2::forward_prefill(model, session, tokens,
+                                    precision::for_phase(plan, precision::Phase::prefill),
+                                    false, 0, want_readout);
     if (state.inkling2_dflash2 && state.inkling2_dflash2->valid) {
         int valid_tail = 0;
         auto ext_taps = session.take_external_taps(&valid_tail);
@@ -3235,7 +3238,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     }
     if (model.inkling2) {
         const auto plan = precision::current().effective();
-        if (plan != precision::exact || segments.size() > 4) {
+        if ((plan & ~precision::k_inkling2_rot4_kv) != precision::exact || segments.size() > 4) {
             throw std::invalid_argument("invalid Inkling 2 prefill plan or width");
         }
         std::vector<inkling2::PrefillLane> lanes;
@@ -3591,8 +3594,8 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
                           std::span<float> margins, const Model& model,
                           const BatchSampling* sample = nullptr) {
     const auto plan = precision::current().effective();
-    if ((plan & ~precision::c_verify_nax_sdpa) != precision::exact || lanes.empty() || lanes.size() > 4 ||
-        !next.data()) {
+    if ((plan & ~(precision::c_verify_nax_sdpa | precision::k_inkling2_rot4_kv)) != precision::exact ||
+        lanes.empty() || lanes.size() > 4 || !next.data()) {
         throw std::invalid_argument("invalid Inkling 2 decode plan or width");
     }
     std::vector<inkling2::Inkling2Session*> sessions;
@@ -6825,13 +6828,18 @@ void verify_inkling2_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
         throw std::invalid_argument("Inkling2 DFlash2 batch verification requires Inkling-2 on GPU");
     }
     const precision::Plan active_plan = precision::current().plan;
-    if ((active_plan & ~precision::c_verify_nax_sdpa) != precision::exact) {
+    if ((active_plan & ~(precision::c_verify_nax_sdpa | precision::k_inkling2_rot4_kv)) != precision::exact) {
         throw std::invalid_argument("unsupported precision plan for Inkling2 DFlash2 verification");
     }
     const bool nax_sdpa =
         (active_plan & precision::c_verify_nax_sdpa) != 0 && inkling2::nax_sdpa_available();
+    const bool rot4_plan_nax =
+        (active_plan & precision::k_inkling2_rot4_kv) != 0 &&
+        inkling2::rot4_kv_available() &&
+        mx::metal::is_nax_available();
     const precision::Plan effective_plan =
-        nax_sdpa ? precision::c_verify_nax_sdpa : precision::exact;
+        (nax_sdpa ? precision::c_verify_nax_sdpa : precision::exact) |
+        (active_plan & precision::k_inkling2_rot4_kv);
     const auto& ink_model = *model.inkling2;
     const auto& dmodel = *model.dflash2_model;
     const auto& dcfg = dmodel.config;
@@ -7018,10 +7026,12 @@ void verify_inkling2_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
             const bool sentinel_allowed = df.sentinel.should_use_draft();
             lane_sentinel_allowed[n] = sentinel_allowed;
             const int draft_pos_limit = std::max(0, dcfg.max_position_embeddings - lane.position - 1);
+            const bool lane_rot4_nax = rot4_plan_nax && lane.session->inkling2->has_rot4_pages();
             const int effective_row_limit = std::min({
                 row_limit,
                 draft_pos_limit,
-                inkling2::inkling2_dspark_pos_cap(lane.position, static_cast<int>(width), nax_sdpa),
+                inkling2::inkling2_dspark_pos_cap(
+                    lane.position, static_cast<int>(width), nax_sdpa, lane_rot4_nax),
                 cohort_draft_cap,
             });
             lane_eff_row_limit[n] = effective_row_limit;
@@ -12558,7 +12568,7 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
                                        char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!vf_inkling2_dspark_ready(handle) || max_emit < 1 || !out || !count ||
-            (plan & ~vf::precision::c_verify_nax_sdpa) != vf::precision::exact) {
+            (plan & ~(vf::precision::c_verify_nax_sdpa | vf::precision::k_inkling2_rot4_kv)) != vf::precision::exact) {
             throw std::invalid_argument("invalid Inkling 2 DSpark step");
         }
         const bool nax_sdpa =
@@ -12567,8 +12577,13 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
         auto& session = *state.inkling2;
         const auto& model = *state.model.inkling2;
         vf::inkling2_validate(state, {&token, 1}, nullptr, 1);
+        const bool rot4_nax =
+            (plan & vf::precision::k_inkling2_rot4_kv) != 0 &&
+            vf::inkling2::rot4_kv_available() &&
+            vf::mx::metal::is_nax_available() &&
+            session.has_rot4_pages();
         const int capacity_rows = state.context_len > 0 ? state.context_len : model.config.max_position_embeddings;
-        const int pos_cap = vf::inkling2::inkling2_dspark_pos_cap(session.position(), 1, nax_sdpa);
+        const int pos_cap = vf::inkling2::inkling2_dspark_pos_cap(session.position(), 1, nax_sdpa, rot4_nax);
         const int row_limit = std::min({max_emit - 1, capacity_rows - session.position() - 1,
                                         model.config.swa_ring_slack - 1});
         const int draft_limit = std::min({model.config.mtp_block_size - 1, row_limit, pos_cap});
@@ -12607,11 +12622,15 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
         constexpr size_t max_lanes = 4;
         using vf::dsv41::MAX_COPY_BATCH_EMIT;
         if (!lanes || !out || count < 2 || count > max_lanes || !lanes[0].session ||
-            (plan & ~vf::precision::c_verify_nax_sdpa) != vf::precision::exact) {
+            (plan & ~(vf::precision::c_verify_nax_sdpa | vf::precision::k_inkling2_rot4_kv)) != vf::precision::exact) {
             throw std::invalid_argument("invalid Inkling 2 DSpark batch arguments");
         }
         const bool nax_sdpa =
             (plan & vf::precision::c_verify_nax_sdpa) != 0 && vf::inkling2::nax_sdpa_available();
+        const bool rot4_plan_nax =
+            (plan & vf::precision::k_inkling2_rot4_kv) != 0 &&
+            vf::inkling2::rot4_kv_available() &&
+            vf::mx::metal::is_nax_available();
         const auto& model = lanes[0].session->model;
         if (!model.inkling2) {
             throw std::invalid_argument("Inkling 2 DSpark batch requires an Inkling 2 model");
@@ -12631,6 +12650,7 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
         propose_lanes.reserve(count);
         const int per_lane_row_cap = static_cast<int>(16 / count);
         int batch_max_pos = 0;
+        bool batch_rot4_nax = rot4_plan_nax;
 
         for (size_t i = 0; i < count; ++i) {
             const auto& lane = lanes[i];
@@ -12644,9 +12664,13 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
             auto& state = *lane.session;
             vf::inkling2_validate(state, {&lane.token, 1}, nullptr, 1);
             batch_max_pos = std::max(batch_max_pos, state.inkling2->position());
+            if (!state.inkling2->has_rot4_pages()) {
+                batch_rot4_nax = false;
+            }
         }
         const int batch_pos_cap =
-            vf::inkling2::inkling2_dspark_pos_cap(batch_max_pos, static_cast<int>(count), nax_sdpa);
+            vf::inkling2::inkling2_dspark_pos_cap(
+                batch_max_pos, static_cast<int>(count), nax_sdpa, batch_rot4_nax);
         const int batch_copy_cap = vf::inkling2::inkling2_copy_cap(batch_max_pos, static_cast<int>(count));
 
         for (size_t i = 0; i < count; ++i) {
@@ -14688,6 +14712,15 @@ extern "C" bool vf_text_model_has_nax_sdpa(const void* handle) noexcept {
     }
 }
 
+extern "C" bool vf_text_model_has_inkling2_rot4_kv(const void* handle) noexcept {
+    const auto* model = static_cast<const vf::Model*>(handle);
+    try {
+        return model && model->inkling2 && vf::inkling2::rot4_kv_available();
+    } catch (...) {
+        return false;
+    }
+}
+
 extern "C" bool vf_text_model_has_qwen27_dflash2_nax_qmv(const void* handle) noexcept {
     const auto* model = static_cast<const vf::Model*>(handle);
     try {
@@ -15415,7 +15448,7 @@ extern "C" int vf_text_session_dflash2_verify_step_constrained(
         const bool flash_greedy_qmv = flash_family && plan == vf::precision::c_verify_nax_qmv &&
             !(sample->temperature > 0.0f) && !has_grammar;
         const bool inkling2_greedy_sdpa = session.model.inkling2 &&
-            plan == vf::precision::c_verify_nax_sdpa &&
+            (plan & ~(vf::precision::c_verify_nax_sdpa | vf::precision::k_inkling2_rot4_kv)) == vf::precision::exact &&
             !(sample->temperature > 0.0f) && !has_grammar;
         if (has_grammar && (plan & vf::precision::c_verify_nax_qmv) != 0) {
             throw std::invalid_argument("unsupported precision plan for constrained DFlash2 verification");
@@ -15541,7 +15574,9 @@ extern "C" int vf_text_dflash2_verify_inkling2_batch(
             return !(lane.sample.temperature > 0.0f);
         });
         if (plan != vf::precision::exact &&
-            !(model->inkling2 && plan == vf::precision::c_verify_nax_sdpa && all_greedy)) {
+            !(model->inkling2 &&
+              (plan & ~(vf::precision::c_verify_nax_sdpa | vf::precision::k_inkling2_rot4_kv)) == vf::precision::exact &&
+              all_greedy)) {
             throw std::invalid_argument("unsupported precision plan for Inkling2 DFlash2 verification");
         }
         vf::precision::Scope scope(vf::call_context(model, plan,

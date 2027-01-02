@@ -1714,8 +1714,19 @@ void test_dspark_long_context_cap_and_explicit_disable() {
                   "SIMT long-context draft cap must be R=2");
             check(width * (inkling2_dspark_pos_cap(position, width, true) + 1) <= 16,
                   "NAX verify cohort must stay within 16 rows");
+            const int expected_rot4 = std::min(7, 16 / width - 1);
+            check(inkling2_dspark_pos_cap(position, width, false, true) == expected_rot4,
+                  "rot4 NAX long-context draft cap must unlock R=7 at W=1,2 and R=3 at W=4");
+            check(inkling2_dspark_pos_cap(position, width, true, true) == expected_rot4,
+                  "rot4 NAX long-context draft cap must take precedence over BF16 NAX cap");
         }
     }
+    check(inkling2_dspark_pos_cap(kInkling2DsparkLongContextPos, 1, false, true) == 7,
+          "rot4 NAX W=1 at 256K must allow R=7");
+    check(inkling2_dspark_pos_cap(kInkling2DsparkLongContextPos, 2, false, true) == 7,
+          "rot4 NAX W=2 at 256K must allow R=7");
+    check(inkling2_dspark_pos_cap(kInkling2DsparkLongContextPos, 4, false, true) == 3,
+          "rot4 NAX W=4 at 256K must cap at R=3");
 
     auto cfg = Inkling2Config::mini_synthetic();
     cfg.max_position_embeddings = kInkling2DsparkLongContextPos + 16;
@@ -8501,6 +8512,122 @@ void run_verify_pipe_stage1_bench(const std::string& csv_path) {
     }
 }
 
+void test_rot4_kv_lifecycle_dspark_rollback_and_multiturn() {
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.head_dim = 128;
+    cfg.num_key_value_heads = 2;
+    cfg.num_attention_heads = 6;
+    cfg.d_rel = 16;
+    cfg.rel_extent = 64;
+    cfg.sliding_window_size = 64;
+    cfg.kv_page_rows = 256;
+    cfg.max_position_embeddings = 4096;
+    cfg.has_mtp = true;
+    Inkling2Model model = build_synthetic_model(cfg, 87102);
+
+    std::mt19937 rng(87103);
+    std::uniform_int_distribution<int32_t> tok_dist(0, cfg.unpadded_vocab_size - 1);
+    std::vector<int32_t> prompt(1280);
+    for (auto& t : prompt) t = tok_dist(rng);
+
+    Inkling2Session exact_sess(cfg);
+    Inkling2Session rot4_sess(cfg);
+
+    // Turn-1 chunk 0 (intermediate): remaining_after > 0, want_readout = false must NOT seal.
+    (void)forward_prefill(model, exact_sess, {prompt.data(), 512}, vf::precision::exact, false, 512, false);
+    (void)forward_prefill(model, rot4_sess, {prompt.data(), 512}, vf::precision::k_inkling2_rot4_kv, false, 512, false);
+    check(!rot4_sess.has_rot4_pages(), "intermediate Turn-1 prefill chunk must not seal pages");
+
+    // Turn-1 chunk 1 (final): logits must match exact at 0 ULP, then remote pages seal immediately.
+    const Array exact_t1 = forward_prefill(model, exact_sess, {prompt.data() + 512, 512}, vf::precision::exact, false, 0, true);
+    const Array rot4_t1 = forward_prefill(model, rot4_sess, {prompt.data() + 512, 512}, vf::precision::k_inkling2_rot4_kv, false, 0, true);
+    check(bits_equal(exact_t1, rot4_t1), "Turn-1 prefill logits must match Plan::EXACT at 0 ULP");
+    check(rot4_sess.has_rot4_pages(), "final Turn-1 prefill chunk must seal eligible remote pages");
+
+    size_t exact_global_bytes = 0;
+    size_t rot4_global_bytes = 0;
+    for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+        if (cfg.is_global_cache_slot(cid)) {
+            exact_global_bytes += exact_sess.kv_slot(cid).global_pool.allocated_bytes();
+            rot4_global_bytes += rot4_sess.kv_slot(cid).global_pool.allocated_bytes();
+            check(!rot4_sess.kv_slot(cid).global_pool.raw_page(0).is_rot4(), "Page 0 must never seal");
+            check(rot4_sess.kv_slot(cid).global_pool.raw_page(1).is_rot4(), "Page 1 must be sealed");
+            check(rot4_sess.kv_slot(cid).global_pool.raw_page(2).is_rot4(), "Page 2 must be sealed");
+            check(!rot4_sess.kv_slot(cid).global_pool.raw_page(3).is_rot4(), "tail Page 3 must remain BF16");
+        }
+    }
+    check(rot4_global_bytes < exact_global_bytes, "sealing must drop allocated global KV bytes");
+
+    // Savepoint pinning prevents sealing beyond min_pinned_position() - rel_extent.
+    const uint64_t sp = rot4_sess.savepoint();
+    check(rot4_sess.min_pinned_position() == 1024, "min_pinned_position must track active savepoint");
+    const Array t2_follow = forward_prefill(
+        model, rot4_sess, {prompt.data() + 1024, 256}, vf::precision::k_inkling2_rot4_kv, false, 0, true);
+    mx::eval(t2_follow);
+    check(mx::all(mx::isfinite(t2_follow)).item<bool>(), "Turn-2 follow-up prefill logits must be finite");
+    for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+        if (cfg.is_global_cache_slot(cid)) {
+            check(!rot4_sess.kv_slot(cid).global_pool.raw_page(3).is_rot4(),
+                  "active savepoint must pin Page 3 from sealing");
+        }
+    }
+    rot4_sess.rollback(sp);
+    rot4_sess.commit(sp);
+    check(rot4_sess.position() == 1024, "savepoint rollback must restore position");
+
+    // DSpark W=1 verify, W=2 batch verify, W=2 batch decode, and precision::exact fallback safety.
+    int32_t tok0 = tok_dist(rng);
+    auto prop = forward_mtp_propose(model, rot4_sess, tok0, vf::precision::exact);
+    std::vector<int32_t> verify_ids{tok0};
+    verify_ids.insert(verify_ids.end(), prop.draft_tokens.begin(), prop.draft_tokens.end());
+    auto v1 = forward_mtp_verify(model, rot4_sess, verify_ids, vf::precision::k_inkling2_rot4_kv);
+    check(v1.kept_inputs >= 1, "DSpark W=1 verify over sealed rot4 must commit");
+
+    // Representation-driven read under precision::exact fallback on a sealed session.
+    {
+        std::vector<Inkling2Session*> lanes{&rot4_sess};
+        const int32_t next_tok = v1.emitted.back();
+        const Array exact_fb = forward_decode_batch(model, lanes, {&next_tok, 1}, vf::precision::exact);
+        mx::eval(exact_fb);
+        check(mx::all(mx::isfinite(exact_fb)).item<bool>(),
+              "precision::exact fallback on sealed rot4 session must remain finite");
+    }
+
+    // W=2 batch decode and W=2 DSpark verify over sealed rot4 sessions.
+    Inkling2Session rot4_sess2(cfg);
+    (void)forward_prefill(model, rot4_sess2, {prompt.data(), 1024}, vf::precision::k_inkling2_rot4_kv, false, 0, true);
+    check(rot4_sess2.has_rot4_pages(), "second session must seal remote pages");
+    {
+        std::vector<Inkling2Session*> lanes{&rot4_sess, &rot4_sess2};
+        const std::array<int32_t, 2> dtoks{tok_dist(rng), tok_dist(rng)};
+        const Array b_logits = forward_decode_batch(model, lanes, dtoks, vf::precision::k_inkling2_rot4_kv);
+        mx::eval(b_logits);
+        check(mx::all(mx::isfinite(b_logits)).item<bool>(), "W=2 batched rot4 decode must be finite");
+    }
+    {
+        const std::array<int32_t, 4> t_a{tok_dist(rng), tok_dist(rng), tok_dist(rng), tok_dist(rng)};
+        const std::array<int32_t, 4> t_b{tok_dist(rng), tok_dist(rng), tok_dist(rng), tok_dist(rng)};
+        const std::array<PrefillLane, 2> vlanes{{{&rot4_sess, t_a}, {&rot4_sess2, t_b}}};
+        auto vres = forward_mtp_verify_batch(model, vlanes, vf::precision::k_inkling2_rot4_kv);
+        check(vres.size() == 2 && vres[0].kept_inputs >= 1 && vres[1].kept_inputs >= 1,
+              "W=2 DSpark batch verify over sealed rot4 must succeed");
+    }
+
+    // Defensive unseal via truncate() when restoring inside a sealed page boundary.
+    const StepMark mark_mid = rot4_sess2.capture_step_mark(true);
+    (void)forward_prefill(model, rot4_sess2, {prompt.data() + 1024, 256}, vf::precision::k_inkling2_rot4_kv, false, 0, true);
+    for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+        if (cfg.is_global_cache_slot(cid)) {
+            rot4_sess2.kv_slot(cid).global_pool.truncate(400, cfg.rel_extent);
+            const auto& pool = rot4_sess2.kv_slot(cid).global_pool;
+            check(!pool.has_rot4_pages(), "truncating into Page 1 must unseal Page 1 back to BF16");
+            check(pool.rot4_chunks().empty(), "compaction must release all empty rot4 chunks");
+        }
+    }
+    (void)mark_mid;
+    std::cout << "PASS: rot4_kv_lifecycle_dspark_rollback_and_multiturn\n";
+}
+
 void test_mtp_fold_chunked_zero_ulp() {
     struct Case {
         int vocab;
@@ -8609,6 +8736,7 @@ int main(int argc, char** argv) {
     test_moe_fast_route_mechanical_gates();
     test_cohort_mtp_spans_and_batch_mechanical_gates();
     test_mtp_fold_chunked_zero_ulp();
+    test_rot4_kv_lifecycle_dspark_rollback_and_multiturn();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

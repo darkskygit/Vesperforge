@@ -2055,11 +2055,281 @@ inline bool nax_sdpa_available() {
            !(setting && std::string_view(setting) == "0") && nax_sdpa_self_test();
 }
 
+inline Array rot4_global_attention_decode(
+    const Array& q, const Array& r, const Array& sink, const Array& rel_proj_t,
+    const PagedKvPool& pool, int start_pos, int end_pos, int active_pages,
+    int rel_extent, int head_dim, int d_rel, int gqa_ratio, bool rot4_nax) {
+    const int t_len = q.shape(0);
+    const int num_q_heads = q.shape(1);
+    const int num_kv_heads = pool.num_kv_heads();
+    const int page_rows = pool.page_rows();
+
+    // Collect bound rot4 chunks active within [0, end_pos).
+    std::vector<Array> chunk_blobs;
+    std::vector<int> chunk_caps;
+    std::vector<int> chunk_valids;
+    int rot4_total_rows = 0;
+    const auto& chunks = pool.rot4_chunks();
+    chunk_blobs.reserve(chunks.size());
+    chunk_caps.reserve(chunks.size());
+    chunk_valids.reserve(chunks.size());
+    for (const auto& ch : chunks) {
+        const int ch_start_row = ch.start_page * page_rows;
+        if (ch_start_row >= end_pos) {
+            continue;
+        }
+        const int valid = std::min(ch.cap_rows, end_pos - ch_start_row);
+        if (valid <= 0) {
+            continue;
+        }
+        chunk_blobs.push_back(ch.blob);
+        chunk_caps.push_back(ch.cap_rows);
+        chunk_valids.push_back(valid);
+        rot4_total_rows += valid;
+    }
+
+    // Collect unsealed BF16 pages active within [0, end_pos) (Page 0 plus tail pages).
+    std::vector<Array> bf16_k;
+    std::vector<Array> bf16_v;
+    std::vector<int> bf16_starts;
+    std::vector<int> bf16_valids;
+    int bf16_total_splits = 0;
+    for (int p = 0; p < active_pages; ++p) {
+        const int vr = pool.page_valid_rows(static_cast<size_t>(p), end_pos);
+        if (vr <= 0) {
+            break;
+        }
+        const auto& raw = pool.raw_page(static_cast<size_t>(p));
+        if (raw.is_rot4()) {
+            continue;
+        }
+        bf16_k.push_back(raw.k);
+        bf16_v.push_back(raw.v);
+        bf16_starts.push_back(p * page_rows);
+        bf16_valids.push_back(vr);
+        bf16_total_splits += (vr + kRot4DecodeSplitRows - 1) / kRot4DecodeSplitRows;
+    }
+
+    const Array dummy_f32 = mx::zeros({1}, mx::float32);
+    const int m_rows = t_len * gqa_ratio;
+    const bool all_div32 = std::all_of(chunk_valids.begin(), chunk_valids.end(),
+                                       [](int v) { return v % 32 == 0; });
+    const bool use_nax = rot4_nax && rot4_nax_enabled && (m_rows > 6) && (m_rows <= 32) &&
+                         all_div32 && mx::metal::is_nax_available();
+
+    // Dispatch 1: rot4 remote pass 1 (SIMT for M <= 6 or fallback, NAX for M > 6).
+    int rot4_splits = 0;
+    Array m_rot4 = dummy_f32;
+    Array l_rot4 = dummy_f32;
+    Array acc_rot4 = dummy_f32;
+    if (!chunk_blobs.empty()) {
+        rot4_splits = (rot4_total_rows + kRot4DecodeSplitRows - 1) / kRot4DecodeSplitRows;
+        auto p1_rot4 = use_nax
+            ? rot4_decode_nax_pass1(q, chunk_blobs, chunk_caps, chunk_valids, num_kv_heads, gqa_ratio)
+            : rot4_decode_simt_pass1(q, chunk_blobs, chunk_caps, chunk_valids, num_kv_heads, gqa_ratio);
+        m_rot4 = std::move(p1_rot4[0]);
+        l_rot4 = std::move(p1_rot4[1]);
+        acc_rot4 = std::move(p1_rot4[2]);
+    }
+
+    // Dispatch 2: BF16 pass 1 over unsealed pages (Page 0 plus tail pages).
+    Array m_bf16 = dummy_f32;
+    Array l_bf16 = dummy_f32;
+    Array acc_bf16 = dummy_f32;
+    if (!bf16_k.empty()) {
+        if (static_cast<int>(bf16_k.size()) <= kRot4MaxUnsealedPages) {
+            auto p1_bf16 = rot4_bf16_unsealed_pass1(
+                q, r, rel_proj_t, bf16_k, bf16_v, bf16_starts, bf16_valids,
+                start_pos, rel_extent, num_kv_heads, d_rel, gqa_ratio);
+            m_bf16 = std::move(p1_bf16[0]);
+            l_bf16 = std::move(p1_bf16[1]);
+            acc_bf16 = std::move(p1_bf16[2]);
+        } else {
+            std::vector<Array> ms, ls, accs;
+            for (size_t off = 0; off < bf16_k.size(); off += kRot4MaxUnsealedPages) {
+                const size_t n = std::min<size_t>(kRot4MaxUnsealedPages, bf16_k.size() - off);
+                auto part = rot4_bf16_unsealed_pass1(
+                    q, r, rel_proj_t,
+                    std::span<const Array>(bf16_k).subspan(off, n),
+                    std::span<const Array>(bf16_v).subspan(off, n),
+                    std::span<const int>(bf16_starts).subspan(off, n),
+                    std::span<const int>(bf16_valids).subspan(off, n),
+                    start_pos, rel_extent, num_kv_heads, d_rel, gqa_ratio);
+                ms.push_back(std::move(part[0]));
+                ls.push_back(std::move(part[1]));
+                accs.push_back(std::move(part[2]));
+            }
+            m_bf16 = mx::concatenate(ms, 0);
+            l_bf16 = mx::concatenate(ls, 0);
+            acc_bf16 = mx::concatenate(accs, 0);
+        }
+    }
+
+    // Dispatch 3: Fused pass 2 merge with inline 1-SG inverse H_128.
+    (void)head_dim;
+    return rot4_decode_merge_pass2(
+        m_rot4, l_rot4, acc_rot4, rot4_splits,
+        m_bf16, l_bf16, acc_bf16, bf16_total_splits,
+        sink, t_len, num_q_heads);
+}
+
+inline std::optional<Array> rot4_global_attention_batch_fast(
+    const Array& q_all, const Array& r_all, const Array& sink_all, const Array& rel_proj_t,
+    std::span<const PagedKvPool* const> pools, std::span<const int> start_positions,
+    std::span<const int> end_positions, int rel_extent, int d_rel) {
+    const int b = static_cast<int>(pools.size());
+    const int num_q_heads = q_all.shape(1);
+    const int num_kv_heads = pools[0]->num_kv_heads();
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int page_rows = pools[0]->page_rows();
+
+    std::vector<Array> chunk_blobs;
+    std::vector<int> lane_chunk_begin(static_cast<size_t>(b), 0);
+    std::vector<int> lane_chunk_count(static_cast<size_t>(b), 0);
+    std::vector<int> chunk_row_start;
+    std::vector<int> chunk_caps;
+    std::vector<int> chunk_valids;
+    int max_rot4_splits = 0;
+
+    std::vector<Array> bf16_k;
+    std::vector<Array> bf16_v;
+    std::vector<int> lane_page_begin(static_cast<size_t>(b), 0);
+    std::vector<int> lane_page_count(static_cast<size_t>(b), 0);
+    std::vector<int> page_starts;
+    std::vector<int> page_valids;
+    std::vector<int> page_split_starts;
+    std::vector<int> page_splits;
+    int max_bf16_splits = 0;
+
+    for (int lane = 0; lane < b; ++lane) {
+        const auto& pool = *pools[static_cast<size_t>(lane)];
+        const int end_pos = end_positions[static_cast<size_t>(lane)];
+        const int active_pages = (end_pos + page_rows - 1) / page_rows;
+
+        lane_chunk_begin[static_cast<size_t>(lane)] = static_cast<int>(chunk_blobs.size());
+        int lane_rot4_rows = 0;
+        for (const auto& ch : pool.rot4_chunks()) {
+            const int ch_start = ch.start_page * page_rows;
+            if (ch_start >= end_pos) continue;
+            const int valid = std::min(ch.cap_rows, end_pos - ch_start);
+            if (valid <= 0) continue;
+            chunk_blobs.push_back(ch.blob);
+            chunk_row_start.push_back(lane_rot4_rows);
+            chunk_caps.push_back(ch.cap_rows);
+            chunk_valids.push_back(valid);
+            lane_rot4_rows += valid;
+        }
+        lane_chunk_count[static_cast<size_t>(lane)] =
+            static_cast<int>(chunk_blobs.size()) - lane_chunk_begin[static_cast<size_t>(lane)];
+        max_rot4_splits = std::max(
+            max_rot4_splits, (lane_rot4_rows + kRot4DecodeSplitRows - 1) / kRot4DecodeSplitRows);
+
+        lane_page_begin[static_cast<size_t>(lane)] = static_cast<int>(bf16_k.size());
+        int lane_bf16_splits = 0;
+        for (int p = 0; p < active_pages; ++p) {
+            const int vr = pool.page_valid_rows(static_cast<size_t>(p), end_pos);
+            if (vr <= 0) break;
+            const auto& raw = pool.raw_page(static_cast<size_t>(p));
+            if (raw.is_rot4()) continue;
+            const int sp = (vr + kRot4DecodeSplitRows - 1) / kRot4DecodeSplitRows;
+            bf16_k.push_back(raw.k);
+            bf16_v.push_back(raw.v);
+            page_starts.push_back(p * page_rows);
+            page_valids.push_back(vr);
+            page_split_starts.push_back(lane_bf16_splits);
+            page_splits.push_back(sp);
+            lane_bf16_splits += sp;
+        }
+        lane_page_count[static_cast<size_t>(lane)] =
+            static_cast<int>(bf16_k.size()) - lane_page_begin[static_cast<size_t>(lane)];
+        max_bf16_splits = std::max(max_bf16_splits, lane_bf16_splits);
+    }
+
+    if (chunk_blobs.empty() || static_cast<int>(chunk_blobs.size()) > kRot4MaxBindChunks ||
+        bf16_k.empty() || max_rot4_splits <= 0 || max_bf16_splits <= 0) {
+        return std::nullopt;
+    }
+    for (int lane = 0; lane < b; ++lane) {
+        if (lane_page_count[static_cast<size_t>(lane)] <= 0 ||
+            lane_page_count[static_cast<size_t>(lane)] > kRot4MaxBatchUnsealedPages) {
+            return std::nullopt;
+        }
+    }
+
+    auto p1_rot4 = rot4_decode_batch_simt_pass1(
+        q_all, chunk_blobs, lane_chunk_begin, lane_chunk_count,
+        chunk_row_start, chunk_caps, chunk_valids,
+        b, max_rot4_splits, num_kv_heads, gqa_ratio);
+
+    Array m_bf16 = mx::zeros({1}, mx::float32);
+    Array l_bf16 = mx::zeros({1}, mx::float32);
+    Array acc_bf16 = mx::zeros({1}, mx::float32);
+    if (static_cast<int>(bf16_k.size()) <= kRot4MaxBatchUnsealedPages) {
+        auto p1_bf16 = rot4_bf16_unsealed_batch_pass1(
+            q_all, r_all, rel_proj_t, bf16_k, bf16_v,
+            start_positions, lane_page_begin, lane_page_count,
+            page_starts, page_valids, page_split_starts, page_splits,
+            b, max_bf16_splits, rel_extent, num_kv_heads, d_rel, gqa_ratio);
+        m_bf16 = std::move(p1_bf16[0]);
+        l_bf16 = std::move(p1_bf16[1]);
+        acc_bf16 = std::move(p1_bf16[2]);
+    } else {
+        // Partition lanes into subsets whose unsealed BF16 pages fit within the Metal buffer limit.
+        std::vector<Array> ms, ls, accs;
+        int g_begin = 0;
+        while (g_begin < b) {
+            int g_end = g_begin;
+            int g_pages = 0;
+            while (g_end < b &&
+                   g_pages + lane_page_count[static_cast<size_t>(g_end)] <= kRot4MaxBatchUnsealedPages) {
+                g_pages += lane_page_count[static_cast<size_t>(g_end)];
+                ++g_end;
+            }
+            const int g_b = g_end - g_begin;
+            const int p_off = lane_page_begin[static_cast<size_t>(g_begin)];
+            std::vector<int> sub_lane_begin(static_cast<size_t>(g_b), 0);
+            std::vector<int> sub_lane_count(static_cast<size_t>(g_b), 0);
+            std::vector<int> sub_start_pos(static_cast<size_t>(g_b), 0);
+            for (int i = 0; i < g_b; ++i) {
+                const size_t src = static_cast<size_t>(g_begin + i);
+                sub_lane_begin[static_cast<size_t>(i)] = lane_page_begin[src] - p_off;
+                sub_lane_count[static_cast<size_t>(i)] = lane_page_count[src];
+                sub_start_pos[static_cast<size_t>(i)] = start_positions[src];
+            }
+            const Array q_sub = mx::slice(q_all, {g_begin, 0, 0}, {g_end, num_q_heads, q_all.shape(2)});
+            const Array r_sub = mx::slice(r_all, {g_begin, 0, 0}, {g_end, num_q_heads, r_all.shape(2)});
+            auto part = rot4_bf16_unsealed_batch_pass1(
+                q_sub, r_sub, rel_proj_t,
+                std::span<const Array>(bf16_k).subspan(static_cast<size_t>(p_off), static_cast<size_t>(g_pages)),
+                std::span<const Array>(bf16_v).subspan(static_cast<size_t>(p_off), static_cast<size_t>(g_pages)),
+                sub_start_pos, sub_lane_begin, sub_lane_count,
+                std::span<const int>(page_starts).subspan(static_cast<size_t>(p_off), static_cast<size_t>(g_pages)),
+                std::span<const int>(page_valids).subspan(static_cast<size_t>(p_off), static_cast<size_t>(g_pages)),
+                std::span<const int>(page_split_starts).subspan(static_cast<size_t>(p_off), static_cast<size_t>(g_pages)),
+                std::span<const int>(page_splits).subspan(static_cast<size_t>(p_off), static_cast<size_t>(g_pages)),
+                g_b, max_bf16_splits, rel_extent, num_kv_heads, d_rel, gqa_ratio);
+            ms.push_back(std::move(part[0]));
+            ls.push_back(std::move(part[1]));
+            accs.push_back(std::move(part[2]));
+            g_begin = g_end;
+        }
+        m_bf16 = mx::concatenate(ms, 1);
+        l_bf16 = mx::concatenate(ls, 1);
+        acc_bf16 = mx::concatenate(accs, 1);
+    }
+
+    return rot4_decode_merge_pass2(
+        p1_rot4[0], p1_rot4[1], p1_rot4[2], max_rot4_splits,
+        m_bf16, l_bf16, acc_bf16, max_bf16_splits,
+        sink_all, b, num_q_heads);
+}
+
 template <bool BindPages = true>
 inline Array inkling2_global_attention_decode(const Array& q, const Array& r, const Array& sink,
                                               const Array& rel_proj_t, const PagedKvPool& pool,
                                               int start_pos, int total_len, int rel_extent,
-                                              int head_dim, int d_rel, bool nax_sdpa = false) {
+                                              int head_dim, int d_rel, bool nax_sdpa = false,
+                                              bool rot4_nax = true) {
     const int t_len = q.shape(0);
     const int num_q_heads = q.shape(1);
     const int num_kv_heads = pool.num_kv_heads();
@@ -2077,13 +2347,19 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
                 mx::slice(q, {off, 0, 0}, {off + take, num_q_heads, head_dim}),
                 mx::slice(r, {off, 0, 0}, {off + take, num_q_heads, d_rel}),
                 mx::slice(sink, {off, 0}, {off + take, num_q_heads}),
-                rel_proj_t, pool, start_pos + off, total_len, rel_extent, head_dim, d_rel, nax_sdpa));
+                rel_proj_t, pool, start_pos + off, total_len, rel_extent, head_dim, d_rel,
+                nax_sdpa, rot4_nax));
         }
         return mx::concatenate(chunks, 0);
     }
 
     if (active_pages <= 0) {
         return mx::zeros({t_len, num_q_heads, head_dim}, mx::bfloat16);
+    }
+    if (pool.has_rot4_pages()) {
+        return rot4_global_attention_decode(
+            q, r, sink, rel_proj_t, pool, start_pos, end_pos, active_pages,
+            rel_extent, head_dim, d_rel, gqa_ratio, rot4_nax);
     }
     if (nax_sdpa) {
         if (auto out = attn_decode_detail::nax_remote_global_decode(
@@ -2354,7 +2630,7 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
                                              std::span<const int> start_positions,
                                              std::span<const int> total_lens,
                                              int rel_extent, int head_dim, int d_rel,
-                                             bool nax_sdpa = false) {
+                                             bool nax_sdpa = false, bool rot4_nax = true) {
     const int b = static_cast<int>(pools.size());
     if (b <= 0 || static_cast<int>(start_positions.size()) != b ||
         static_cast<int>(total_lens.size()) != b) {
@@ -2363,7 +2639,7 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
     if (b == 1) {
         return inkling2_global_attention_decode(
             q_all, r_all, sink_all, rel_proj_t, *pools[0],
-            start_positions[0], total_lens[0], rel_extent, head_dim, d_rel, nax_sdpa);
+            start_positions[0], total_lens[0], rel_extent, head_dim, d_rel, nax_sdpa, rot4_nax);
     }
     const int t_len = q_all.shape(0) / b;
     if (t_len < 1 || t_len * b != q_all.shape(0)) {
@@ -2374,6 +2650,38 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
     const bool matching_pages = std::all_of(pools.begin(), pools.end(), [&](const auto* pool) {
         return pool->page_rows() == page_rows && pool->num_kv_heads() == kv_heads;
     });
+    const bool any_rot4 = std::any_of(pools.begin(), pools.end(), [](const auto* pool) {
+        return pool->has_rot4_pages();
+    });
+    if (any_rot4) {
+        if (b <= 4 && t_len == 1 && matching_pages && head_dim == kRot4HeadDim &&
+            page_rows % kDecodeSplitBlockK == 0) {
+            std::vector<int> end;
+            end.reserve(static_cast<size_t>(b));
+            for (int lane = 0; lane < b; ++lane) {
+                end.push_back(std::min({total_lens[static_cast<size_t>(lane)],
+                                        start_positions[static_cast<size_t>(lane)] + t_len,
+                                        pools[static_cast<size_t>(lane)]->length()}));
+            }
+            if (auto out = rot4_global_attention_batch_fast(
+                    q_all, r_all, sink_all, rel_proj_t, pools, start_positions, end, rel_extent, d_rel)) {
+                return *std::move(out);
+            }
+        }
+        const int num_q = q_all.shape(1);
+        std::vector<Array> out_lanes;
+        out_lanes.reserve(static_cast<size_t>(b));
+        for (int i = 0; i < b; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            out_lanes.push_back(inkling2_global_attention_decode(
+                mx::slice(q_all, {i * t_len, 0, 0}, {(i + 1) * t_len, num_q, head_dim}),
+                mx::slice(r_all, {i * t_len, 0, 0}, {(i + 1) * t_len, num_q, d_rel}),
+                mx::slice(sink_all, {i * t_len, 0}, {(i + 1) * t_len, num_q}),
+                rel_proj_t, *pools[idx], start_positions[idx], total_lens[idx],
+                rel_extent, head_dim, d_rel, nax_sdpa, rot4_nax));
+        }
+        return mx::concatenate(out_lanes, 0);
+    }
     // Narrow `t_len == 1` lanes stay on the batched SIMT path (NAX requires `t_len >= 4`).
     if (b <= 4 && t_len == 1 && matching_pages && page_rows % kDecodeSplitBlockK == 0 &&
         (head_dim == 32 || head_dim == 128)) {
@@ -2398,7 +2706,7 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
             mx::slice(r_all, {i * t_len, 0, 0}, {(i + 1) * t_len, num_q, d_rel}),
             mx::slice(sink_all, {i * t_len, 0}, {(i + 1) * t_len, num_q}),
             rel_proj_t, *pools[idx], start_positions[idx], total_lens[idx],
-            rel_extent, head_dim, d_rel, nax_sdpa));
+            rel_extent, head_dim, d_rel, nax_sdpa, rot4_nax));
     }
     return mx::concatenate(out_lanes, 0);
 }

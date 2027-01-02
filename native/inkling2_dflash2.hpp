@@ -233,13 +233,19 @@ struct Inkling2DFlash2Session {
         if (tok0 >= valid_vocab) {
             throw std::invalid_argument("Inkling2 DFlash2 verification token exceeds valid vocabulary");
         }
-        if ((plan & ~precision::c_verify_nax_sdpa) != precision::exact) {
+        if ((plan & ~(precision::c_verify_nax_sdpa | precision::k_inkling2_rot4_kv)) != precision::exact) {
             throw std::invalid_argument("unsupported precision plan for Inkling2 DFlash2 verification");
         }
         const bool nax_sdpa =
             (plan & precision::c_verify_nax_sdpa) != 0 && inkling2::nax_sdpa_available();
+        const bool rot4_nax =
+            (plan & precision::k_inkling2_rot4_kv) != 0 &&
+            inkling2::rot4_kv_available() &&
+            dflash2::mx::metal::is_nax_available() &&
+            ink_session.has_rot4_pages();
         const precision::Plan effective_plan =
-            nax_sdpa ? precision::c_verify_nax_sdpa : precision::exact;
+            (nax_sdpa ? precision::c_verify_nax_sdpa : precision::exact) |
+            (plan & precision::k_inkling2_rot4_kv);
         if (remaining_budget <= 0) {
             return;
         }
@@ -263,7 +269,7 @@ struct Inkling2DFlash2Session {
             };
             try {
                 eval_plain(effective_plan);
-                if (!is_finite && nax_sdpa) {
+                if (!is_finite && (nax_sdpa || (effective_plan != precision::exact && ink_session.has_rot4_pages()))) {
                     ink_session.restore_step_mark(saved);
                     eval_plain(precision::exact);
                 }
@@ -368,7 +374,8 @@ struct Inkling2DFlash2Session {
         const int draft_pos_limit = std::max(0, cfg.max_position_embeddings - position - 1);
         // Apply the long-context draft cap matching the active remote attention route.
         const int effective_row_limit =
-            std::min({row_limit, draft_pos_limit, inkling2::inkling2_dspark_pos_cap(position, 1, nax_sdpa)});
+            std::min({row_limit, draft_pos_limit,
+                      inkling2::inkling2_dspark_pos_cap(position, 1, nax_sdpa, rot4_nax)});
         if (sentinel_allowed && !has_pending_draft(position) && effective_row_limit > 0 && !is_stop(tok0)) {
             propose(ink_model, tok0, position, stop_ids);
         }

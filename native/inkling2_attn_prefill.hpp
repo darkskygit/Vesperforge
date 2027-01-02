@@ -1287,10 +1287,14 @@ inline Array inkling2_global_attention_prefill(
     Array acc_cur = dummy_f32;
     std::vector<Array> prev_eval;
 
-    const int pipe_stride = attn_prefill_detail::global_prefill_pipe_stride(
+    const bool has_rot4 = pool.has_rot4_pages();
+    int pipe_stride = attn_prefill_detail::global_prefill_pipe_stride(
         t_len, num_q_heads, active_pages,
         attn_prefill_detail::global_prefill_pipe_mode(),
         attn_prefill_detail::global_prefill_pipe_working_set_bytes());
+    if (has_rot4) {
+        pipe_stride = pipe_stride > 0 ? std::min(pipe_stride, 2) : 2;
+    }
     int steps_since_eval = 0;
     auto maybe_fence = [&]() {
         if (pipe_stride <= 0) return;
@@ -1304,6 +1308,17 @@ inline Array inkling2_global_attention_prefill(
             ++attn_prefill_detail::global_prefill_pipe_fences;
         }
         prev_eval = std::move(cur_eval);
+    };
+
+    auto resolve_page_kv = [&](const KvPage& raw) -> std::pair<Array, Array> {
+        if (!raw.is_rot4()) {
+            return {raw.k, raw.v};
+        }
+        const auto& chunk = pool.rot4_chunks().at(static_cast<size_t>(raw.rot4_chunk_idx));
+        ++rot4_prefill_dequant_pages;
+        return dequant_page_rot4_to_bf16_metal(
+            chunk.blob, chunk.cap_rows, raw.rot4_page_offset,
+            raw.capacity_rows, pool.num_kv_heads(), pool.head_dim());
     };
 
     int p = 0;
@@ -1323,8 +1338,10 @@ inline Array inkling2_global_attention_prefill(
                 const bool last_page = (p + 2 == active_pages);
                 const auto& raw0 = pool.raw_page(static_cast<size_t>(p));
                 const auto& raw1 = pool.raw_page(static_cast<size_t>(np));
+                auto [k0, v0] = resolve_page_kv(raw0);
+                auto [k1, v1] = resolve_page_kv(raw1);
                 auto outs = attn_prefill_detail::prefill_flash_remote_pair_metal(
-                    q, sink, raw0.k, raw0.v, raw1.k, raw1.v, m_cur, l_cur, acc_cur,
+                    q, sink, k0, v0, k1, v1, m_cur, l_cur, acc_cur,
                     page_rows, valid_rows + np_valid, gqa_ratio, first_page, last_page, use_nax);
                 if (last_page) {
                     if (!prev_eval.empty()) {
@@ -1346,9 +1363,10 @@ inline Array inkling2_global_attention_prefill(
         const bool first_page = (p == 0);
         const bool last_page = (p + 1 == active_pages);
         const auto& raw = pool.raw_page(static_cast<size_t>(p));
+        auto [kp, vp] = resolve_page_kv(raw);
 
         auto outs = attn_prefill_detail::prefill_flash_step_metal(
-            q, r, sink, rel_proj_t, raw.k, raw.v,
+            q, r, sink, rel_proj_t, kp, vp,
             m_cur, l_cur, acc_cur,
             start_pos, page_start, valid_rows, 0, 0, rel_extent,
             d_rel, gqa_ratio, false, first_page, !is_remote, last_page, use_nax);

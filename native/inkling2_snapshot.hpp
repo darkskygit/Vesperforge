@@ -27,7 +27,11 @@ namespace vf::inkling2 {
 inline constexpr int kSnapshotBlockTokens = 256;
 inline constexpr uint32_t kBlockMagic = 0x35424656u;   // "VFB5"
 inline constexpr uint32_t kAnchorMagic = 0x35414656u;  // "VFA5"
-inline constexpr uint32_t kSnapshotVersion = 1;
+inline constexpr uint32_t kSnapshotVersionV1 = 1;
+inline constexpr uint32_t kSnapshotVersionV2 = 2;
+inline constexpr uint32_t kSnapshotVersion = kSnapshotVersionV1;
+inline constexpr uint8_t kSnapshotBlockEncodingBf16 = 0;
+inline constexpr uint8_t kSnapshotBlockEncodingRot4Gs128 = 1;
 
 struct SnapshotIdentity {
     uint64_t weight_digest = 0;
@@ -328,14 +332,18 @@ inline std::vector<uint8_t> export_block(const Inkling2Session& session,
     const auto global_ids = snap_detail::global_cache_ids(cfg);
     const int row_bytes = cfg.num_key_value_heads * cfg.head_dim * 2;
     const size_t slot_bytes = static_cast<size_t>(kSnapshotBlockTokens) * static_cast<size_t>(row_bytes);
+    const bool use_v2 = session.has_rot4_pages();
+    const uint32_t version = use_v2 ? kSnapshotVersionV2 : kSnapshotVersionV1;
+    SnapshotIdentity out_id = identity;
+    out_id.format_version = version;
 
     snap_detail::Writer w;
     constexpr size_t kBlockHeaderBytes = 4u + 4u + 21u + 4u + 4u + 4u;
-    const size_t exact_bytes = kBlockHeaderBytes + global_ids.size() * (12u + 2u * slot_bytes);
+    const size_t exact_bytes = kBlockHeaderBytes + global_ids.size() * (13u + 2u * slot_bytes);
     w.reserve(exact_bytes);
     w.u32(kBlockMagic);
-    w.u32(kSnapshotVersion);
-    w.write_identity(identity);
+    w.u32(version);
+    w.write_identity(out_id);
     w.i32(tok_start);
     w.i32(tok_end);
     w.u32(static_cast<uint32_t>(global_ids.size()));
@@ -345,7 +353,18 @@ inline std::vector<uint8_t> export_block(const Inkling2Session& session,
         w.i32(cid);
         w.i32(kSnapshotBlockTokens);
         w.i32(row_bytes);
-        pool.copy_raw_rows_into(tok_start, kSnapshotBlockTokens, w);
+        if (!use_v2) {
+            pool.copy_raw_rows_into(tok_start, kSnapshotBlockTokens, w);
+        } else {
+            const size_t page_idx = static_cast<size_t>(tok_start / pool.page_rows());
+            const bool is_rot4 = pool.raw_page(page_idx).is_rot4();
+            w.u8(is_rot4 ? kSnapshotBlockEncodingRot4Gs128 : kSnapshotBlockEncodingBf16);
+            if (is_rot4) {
+                pool.copy_rot4_rows_into(tok_start, kSnapshotBlockTokens, w);
+            } else {
+                pool.copy_raw_rows_into(tok_start, kSnapshotBlockTokens, w);
+            }
+        }
     }
     return w.finish();
 }
@@ -509,11 +528,16 @@ inline std::vector<uint8_t> export_anchor(const Inkling2Session& session,
         }
     }
 
+    const bool use_v2 = session.has_rot4_pages();
+    const uint32_t version = use_v2 ? kSnapshotVersionV2 : kSnapshotVersionV1;
+    SnapshotIdentity out_id = identity;
+    out_id.format_version = version;
+
     snap_detail::Writer w;
     w.reserve(exact_bytes);
     w.u32(kAnchorMagic);
-    w.u32(kSnapshotVersion);
-    w.write_identity(identity);
+    w.u32(version);
+    w.write_identity(out_id);
     w.i32(pos);
     w.u8(session.dspark_disabled() ? 1 : 0);
 
@@ -583,13 +607,18 @@ public:
         if (r.u32() != kAnchorMagic) {
             throw std::invalid_argument("inkling2 snapshot: bad anchor magic");
         }
-        if (r.u32() != kSnapshotVersion) {
+        anchor_version_ = r.u32();
+        if (anchor_version_ != kSnapshotVersionV1 && anchor_version_ != kSnapshotVersionV2) {
             throw std::invalid_argument("inkling2 snapshot: unsupported anchor version");
         }
         const auto id = r.read_identity();
-        if (id != expected_identity_) {
+        if (id.weight_digest != expected_identity_.weight_digest ||
+            id.config_digest != expected_identity_.config_digest ||
+            id.has_mtp != expected_identity_.has_mtp ||
+            id.format_version != anchor_version_) {
             throw std::invalid_argument("inkling2 snapshot: anchor identity mismatch");
         }
+        expected_identity_.format_version = anchor_version_;
         if (r.i32() != expected_length_) {
             throw std::invalid_argument("inkling2 snapshot: anchor position mismatch");
         }
@@ -705,7 +734,7 @@ public:
         if (r.u32() != kBlockMagic) {
             throw std::invalid_argument("inkling2 snapshot: bad block magic");
         }
-        if (r.u32() != kSnapshotVersion) {
+        if (r.u32() != anchor_version_) {
             throw std::invalid_argument("inkling2 snapshot: unsupported block version");
         }
         if (r.read_identity() != expected_identity_) {
@@ -720,6 +749,7 @@ public:
             throw std::invalid_argument("inkling2 snapshot: block global slot count mismatch");
         }
         const int row_bytes = stages_[0].row_bytes;
+        const int kv_heads = staged_.config().num_key_value_heads;
         for (size_t i = 0; i < global_ids_.size(); ++i) {
             const int cid = r.i32();
             const int rows = r.i32();
@@ -727,10 +757,27 @@ public:
             if (cid != global_ids_[i] || rows != kSnapshotBlockTokens || rb != row_bytes) {
                 throw std::invalid_argument("inkling2 snapshot: block global KV geometry mismatch");
             }
-            const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(rb);
-            auto k_span = r.bytes(total);
-            auto v_span = r.bytes(total);
-            write_stage_rows(stages_[i], expected_start, rows, k_span, v_span);
+            uint8_t encoding = kSnapshotBlockEncodingBf16;
+            if (anchor_version_ == kSnapshotVersionV2) {
+                encoding = r.u8();
+            }
+            if (encoding == kSnapshotBlockEncodingBf16) {
+                const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(rb);
+                auto k_span = r.bytes(total);
+                auto v_span = r.bytes(total);
+                write_stage_rows(stages_[i], expected_start, rows, k_span, v_span);
+            } else if (encoding == kSnapshotBlockEncodingRot4Gs128) {
+                const size_t q_bytes = static_cast<size_t>(rows) * static_cast<size_t>(kv_heads) * 64u;
+                const size_t s_bytes = static_cast<size_t>(rows) * static_cast<size_t>(kv_heads) * 2u;
+                auto kq_span = r.bytes(q_bytes);
+                auto vq_span = r.bytes(q_bytes);
+                auto ks_span = r.bytes(s_bytes);
+                auto vs_span = r.bytes(s_bytes);
+                write_stage_rot4_rows(stages_[i], expected_start, rows, kv_heads,
+                                      kq_span, vq_span, ks_span, vs_span);
+            } else {
+                throw std::invalid_argument("inkling2 snapshot: unknown block encoding");
+            }
         }
         r.require_eof();
         ++next_block_;
@@ -766,10 +813,28 @@ private:
         int row_bytes = 0;
         int page_idx = -1;
         int filled_rows = 0;
+        bool is_rot4 = false;
         std::shared_ptr<KvPage> page;
+        std::optional<Array> rot4_blob;
+        int rot4_page_rows = 0;
     };
 
     void flush_stage(PageStage& st) {
+        if (st.is_rot4) {
+            if (!st.rot4_blob.has_value()) return;
+            if (st.filled_rows != st.rot4_page_rows) {
+                throw std::invalid_argument("inkling2 snapshot: incomplete rot4 page in snapshot");
+            }
+            auto& pool = staged_.kv_slot(st.cid).global_pool;
+            pool.install_rot4_chunk(Rot4Chunk{
+                std::move(*st.rot4_blob), st.page_idx, 1, st.rot4_page_rows});
+            st.rot4_blob.reset();
+            st.is_rot4 = false;
+            st.page_idx = -1;
+            st.filled_rows = 0;
+            st.rot4_page_rows = 0;
+            return;
+        }
         if (!st.page) return;
         if (st.filled_rows < st.page->capacity_rows) {
             const size_t filled = static_cast<size_t>(st.filled_rows) * st.row_bytes;
@@ -781,6 +846,43 @@ private:
         pool.install_page(static_cast<size_t>(st.page_idx), std::move(st.page));
         st.page_idx = -1;
         st.filled_rows = 0;
+    }
+
+    void write_stage_rot4_rows(PageStage& st, int row_start, int count, int kv_heads,
+                               std::span<const uint8_t> kq, std::span<const uint8_t> vq,
+                               std::span<const uint8_t> ks, std::span<const uint8_t> vs) {
+        const auto& pool = staged_.kv_slot(st.cid).global_pool;
+        const int page_cap = pool.page_rows();
+        const int p_idx = row_start / page_cap;
+        const int p_off = row_start % page_cap;
+        if (p_idx < 1 || p_off + count > page_cap) {
+            throw std::invalid_argument("inkling2 snapshot: invalid rot4 block page position");
+        }
+        if (st.page_idx != p_idx) {
+            flush_stage(st);
+            const size_t total_words = rot4_detail::chunk_blob_words(page_cap, kv_heads);
+            Array blob(mx::allocator::malloc(total_words * sizeof(uint32_t)),
+                       mx::Shape{static_cast<int>(total_words)}, mx::uint32);
+            st.rot4_blob.emplace(std::move(blob));
+            st.is_rot4 = true;
+            st.page_idx = p_idx;
+            st.rot4_page_rows = page_cap;
+            st.filled_rows = 0;
+        }
+        if (!st.is_rot4 || p_off != st.filled_rows) {
+            throw std::invalid_argument("inkling2 snapshot: mixed or non-contiguous rot4 page blocks");
+        }
+        auto* dst = static_cast<uint8_t*>(st.rot4_blob->data<void>());
+        const size_t total_heads = static_cast<size_t>(page_cap) * static_cast<size_t>(kv_heads);
+        const size_t head_base = static_cast<size_t>(p_off) * static_cast<size_t>(kv_heads);
+        std::memcpy(dst + head_base * 64u, kq.data(), kq.size());
+        std::memcpy(dst + total_heads * 64u + head_base * 64u, vq.data(), vq.size());
+        std::memcpy(dst + total_heads * 128u + head_base * 2u, ks.data(), ks.size());
+        std::memcpy(dst + total_heads * 130u + head_base * 2u, vs.data(), vs.size());
+        st.filled_rows += count;
+        if (st.filled_rows == page_cap) {
+            flush_stage(st);
+        }
     }
 
     void write_stage_rows(PageStage& st, int row_start, int count,
@@ -804,9 +906,10 @@ private:
                 Array k(mx::allocator::malloc(p_bytes), shape, mx::bfloat16);
                 Array v(mx::allocator::malloc(p_bytes), shape, mx::bfloat16);
                 st.page = std::make_shared<KvPage>(p_rows, std::move(k), std::move(v));
+                st.is_rot4 = false;
                 st.page_idx = p_idx;
             }
-            if (p_off != st.filled_rows) {
+            if (st.is_rot4 || p_off != st.filled_rows) {
                 throw std::logic_error("inkling2 snapshot: non-contiguous page rows");
             }
             const int take = std::min(count - off, p_rows - p_off);
@@ -825,6 +928,7 @@ private:
 
     Inkling2Session& target_;
     SnapshotIdentity expected_identity_;
+    uint32_t anchor_version_ = kSnapshotVersionV1;
     int expected_length_ = 0;
     int expected_blocks_ = 0;
     int next_block_ = 0;

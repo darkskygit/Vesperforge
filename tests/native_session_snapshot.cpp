@@ -880,11 +880,21 @@ vf::inkling2::ExpertBank inkling2_mxfp8_bank(int e, int out_dim, int in_dim, std
     return vf::inkling2::ExpertBank::make_mxfp8(wu, su);
 }
 
-std::unique_ptr<vf::Model> make_inkling2_model(int page_rows, uint32_t seed, int swa_window = -1) {
+std::unique_ptr<vf::Model> make_inkling2_model(int page_rows, uint32_t seed, int swa_window = -1,
+                                               int head_dim = -1, int d_rel = -1, int rel_extent = -1) {
     auto cfg = vf::inkling2::Inkling2Config::mini_synthetic();
     cfg.kv_page_rows = page_rows;
     if (swa_window > 0) {
         cfg.sliding_window_size = swa_window;
+    }
+    if (head_dim > 0) {
+        cfg.head_dim = head_dim;
+    }
+    if (d_rel > 0) {
+        cfg.d_rel = d_rel;
+    }
+    if (rel_extent > 0) {
+        cfg.rel_extent = rel_extent;
     }
     std::mt19937 rng(seed);
     vf::inkling2::Inkling2Model m(cfg);
@@ -1139,6 +1149,99 @@ void test_inkling2() {
             "inkling2 wrapped SWA DSpark verify differs");
     vf_text_session_free(wfresh);
     vf_text_session_free(wref);
+
+    // Rotated 4-bit KV v2 snapshot roundtrip, v1 backward compatibility, and cross-version rejection.
+    {
+        auto rot4_model = make_inkling2_model(256, 20261299u, 64, 128, 16, 64);
+        const auto& rcfg = rot4_model->inkling2->config;
+        const auto rprompt = random_prompt(1088, static_cast<uint32_t>(rcfg.unpadded_vocab_size), 99u);
+        std::vector<int32_t> i32_rp(rprompt.begin(), rprompt.end());
+
+        void* rref = nullptr;
+        void* rfresh = nullptr;
+        void* v1ref = nullptr;
+        check(vf_text_session_new_bounded(rot4_model.get(), 2048, &rref, error, sizeof error), "rot4 ref");
+        check(vf_text_session_new_bounded(rot4_model.get(), 2048, &rfresh, error, sizeof error), "rot4 fresh");
+        check(vf_text_session_new_bounded(rot4_model.get(), 2048, &v1ref, error, sizeof error), "v1 ref");
+        auto& rref_s = *static_cast<vf::Session*>(rref);
+        auto& rfresh_s = *static_cast<vf::Session*>(rfresh);
+        auto& v1ref_s = *static_cast<vf::Session*>(v1ref);
+
+        // Prefill 1024 tokens (4 pages): Page 0 BF16, Pages 1..2 rot4, Page 3 BF16.
+        vf::inkling2::forward_prefill(*rot4_model->inkling2, *rref_s.inkling2,
+                                      {i32_rp.data(), 1024}, vf::precision::k_inkling2_rot4_kv);
+        require(rref_s.inkling2->has_rot4_pages(), "expected rot4 sealed pages before v2 snapshot");
+        const Snapshot v2_snap = capture(rref, 1024);
+        require(v2_snap.blocks.size() == 4, "expected 4 blocks for 1024-token v2 snapshot");
+        require(v2_snap.blocks[1].size() < v2_snap.blocks[0].size() / 2,
+                "v2 rot4 block must be much smaller than BF16 block");
+
+        // Restore v2 snapshot and verify bit-exact re-export, zero BF16 bloat, and 0-ULP decode parity.
+        check(restore(rfresh, v2_snap), "v2 rot4 snapshot restore");
+        require(rfresh_s.inkling2->has_rot4_pages(), "restored v2 session must keep rot4 pages");
+        require(capture(rfresh, 1024) == v2_snap, "v2 rot4 snapshot re-export bytes differ");
+
+        int32_t dtok = i32_rp[1024];
+        std::vector<vf::inkling2::Inkling2Session*> rv{&*rref_s.inkling2}, fv{&*rfresh_s.inkling2};
+        Array dl_ref = vf::inkling2::forward_decode_batch(*rot4_model->inkling2, rv, {&dtok, 1},
+                                                          vf::precision::k_inkling2_rot4_kv);
+        Array dl_got = vf::inkling2::forward_decode_batch(*rot4_model->inkling2, fv, {&dtok, 1},
+                                                          vf::precision::k_inkling2_rot4_kv);
+        mx::eval({dl_ref, dl_got});
+        require(mx::array_equal(mx::view(dl_ref, mx::uint32), mx::view(dl_got, mx::uint32)).item<bool>(),
+                "v2 rot4 post-restore decode logits differ");
+
+        // Cross-version rejection: v1 block mixed with v2 anchor must be rejected.
+        vf::inkling2::forward_prefill(*rot4_model->inkling2, *v1ref_s.inkling2,
+                                      {i32_rp.data(), 1024}, vf::precision::exact);
+        const Snapshot v1_snap = capture(v1ref, 1024);
+        Snapshot mixed = v2_snap;
+        mixed.blocks[0] = v1_snap.blocks[0];
+        require(restore(rfresh, mixed) != 0, "importer must reject v1 block under v2 anchor");
+
+        // C ABI smoke test for k_inkling2_rot4_kv across prefill, decode, and DSpark step.
+        void* cabi = nullptr;
+        check(vf_text_session_new_bounded(rot4_model.get(), 2048, &cabi, error, sizeof error), "rot4 cabi");
+        auto& cabi_s = *static_cast<vf::Session*>(cabi);
+        uint32_t seed_tok = 0;
+        uint32_t next_tok = 0;
+        check(vf_text_forward_p(cabi, rprompt.data(), nullptr, 1024, nullptr, 0, nullptr,
+                                static_cast<size_t>(rcfg.unpadded_vocab_size), &seed_tok,
+                                vf::precision::k_inkling2_rot4_kv, 0, nullptr, error, sizeof error),
+              "C ABI prefill with k_inkling2_rot4_kv");
+        require(cabi_s.inkling2->has_rot4_pages(), "C ABI prefill with k_inkling2_rot4_kv must seal rot4 pages");
+        const uint64_t simt_before = vf::inkling2::rot4_decode_simt_calls;
+        check(vf_text_decode_p(cabi, &seed_tok, nullptr, 1, nullptr, 0, nullptr,
+                               static_cast<size_t>(rcfg.unpadded_vocab_size), &next_tok,
+                               vf::precision::k_inkling2_rot4_kv, nullptr, error, sizeof error),
+              "C ABI decode with k_inkling2_rot4_kv");
+        require(vf::inkling2::rot4_decode_simt_calls > simt_before,
+                "C ABI decode with k_inkling2_rot4_kv must hit rot4 decode kernel");
+        std::array<uint32_t, 8> dspark_out{};
+        size_t dspark_count = 0;
+        const uint64_t hits_before = vf::inkling2::rot4_decode_simt_calls + vf::inkling2::rot4_decode_nax_calls;
+        check(vf_inkling2_dspark_step(cabi, next_tok, 8, vf::precision::k_inkling2_rot4_kv,
+                                      dspark_out.data(), &dspark_count, error, sizeof error),
+              "C ABI DSpark step with k_inkling2_rot4_kv");
+        require(dspark_count >= 1, "C ABI DSpark step with k_inkling2_rot4_kv must emit at least one token");
+        require(vf::inkling2::rot4_decode_simt_calls + vf::inkling2::rot4_decode_nax_calls > hits_before,
+                "C ABI DSpark step with k_inkling2_rot4_kv must hit rot4 decode kernel");
+        vf_text_session_free(cabi);
+
+        // Backward compatibility: restore v1 snapshot then lazily seal on rot4 decode entry.
+        check(restore(rfresh, v1_snap), "v1 snapshot restore must still succeed");
+        require(!rfresh_s.inkling2->has_rot4_pages(), "restored v1 session starts as BF16");
+        std::vector<vf::inkling2::Inkling2Session*> lazy_v{&*rfresh_s.inkling2};
+        Array lazy_logits = vf::inkling2::forward_decode_batch(*rot4_model->inkling2, lazy_v, {&dtok, 1},
+                                                               vf::precision::k_inkling2_rot4_kv);
+        mx::eval(lazy_logits);
+        require(mx::all(mx::isfinite(lazy_logits)).item<bool>(), "lazy-sealed v1 session decode must be finite");
+        require(rfresh_s.inkling2->has_rot4_pages(), "rot4 decode entry must lazily seal v1 restored pages");
+
+        vf_text_session_free(v1ref);
+        vf_text_session_free(rfresh);
+        vf_text_session_free(rref);
+    }
 
     std::printf("PASS inkling2 (dspark on/off, tail, wrapped-swa, rejections + abort + cross-format)\n");
 }

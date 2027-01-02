@@ -24,9 +24,15 @@ inline constexpr int kInkling2DsparkLongContextPos = 262144;
 // Keep full R = 7 below 256K.
 // The NAX remote attention reads each remote row once for up to 16 query rows, so it keeps
 // every lane's T = R + 1 within one 16-row tile and the cohort within 16 rows (R = 4, or 3 at W = 4).
-inline constexpr int inkling2_dspark_pos_cap(int position, int active_lanes, bool nax_sdpa = false) noexcept {
+// The rotated 4-bit NAX path uses a 32-row tile, so W = 1 runs full R = 7 and cohorts cap at 16 rows.
+inline constexpr int inkling2_dspark_pos_cap(int position, int active_lanes,
+                                             bool nax_sdpa = false,
+                                             bool rot4_nax = false) noexcept {
     if (position < kInkling2DsparkLongContextPos) {
         return 7;
+    }
+    if (rot4_nax) {
+        return std::min(7, 16 / std::max(1, active_lanes) - 1);
     }
     if (nax_sdpa) {
         return std::min(4, 16 / std::max(1, active_lanes) - 1);

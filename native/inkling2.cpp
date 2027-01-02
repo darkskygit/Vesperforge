@@ -1892,6 +1892,10 @@ bool nax_decode_plan(vf::precision::Plan plan) {
     return (plan & vf::precision::c_verify_nax_sdpa) != 0 && nax_sdpa_available();
 }
 
+bool rot4_seal_plan(vf::precision::Plan plan) {
+    return (plan & vf::precision::k_inkling2_rot4_kv) != 0 && rot4_kv_available();
+}
+
 // Count one NAX step by its total query rows when any global visit launched the NAX pass.
 void record_nax_step(uint64_t launches_before, int rows) {
     if (attn_decode_detail::nax_remote_launches != launches_before) {
@@ -1961,6 +1965,10 @@ void prewarm_decode(const Inkling2Model& model) {
         uint64_t multi_norm = block_attn_res_multi_rms_norm_calls;
         uint64_t message_mix = block_attn_res_mc_calls;
         uint64_t moe_wsum = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+        uint64_t rot4_simt = rot4_decode_simt_calls;
+        uint64_t rot4_nax = rot4_decode_nax_calls;
+        uint64_t rot4_seal = rot4_seal_pages;
+        uint64_t rot4_deq = rot4_prefill_dequant_pages;
         ~RestoreCalls() {
             dense_linear_wide_calls = wide;
             mtp_fuse4_rms_norm_calls = fuse4;
@@ -1982,6 +1990,10 @@ void prewarm_decode(const Inkling2Model& model) {
             block_attn_res_multi_rms_norm_calls = multi_norm;
             block_attn_res_mc_calls = message_mix;
             inkling2_moe_wsum_decode_calls.store(moe_wsum, std::memory_order_relaxed);
+            rot4_decode_simt_calls = rot4_simt;
+            rot4_decode_nax_calls = rot4_nax;
+            rot4_seal_pages = rot4_seal;
+            rot4_prefill_dequant_pages = rot4_deq;
         }
     } const restore;
     try {
@@ -2353,7 +2365,17 @@ Array forward_prefill_cohort(const Inkling2Model& model,
         }
         g_prefill_remaining_hint.clear();
     }
-    return run_trunk_lanes(model, active_lanes, plan == vf::precision::exact, full_logits);
+    const bool exact_lanes = (plan & ~vf::precision::k_inkling2_rot4_kv) == vf::precision::exact;
+    Array logits = run_trunk_lanes(model, active_lanes, exact_lanes, full_logits);
+    if (rot4_seal_plan(plan)) {
+        for (const auto& lane : active_lanes) {
+            if (lane.session && !lane.session->is_multimodal() &&
+                lane.want_readout && lane.remaining_after == 0) {
+                lane.session->seal_eligible_remote_pages();
+            }
+        }
+    }
+    return logits;
 }
 
 Array forward_decode_batch(const Inkling2Model& model,
@@ -2365,6 +2387,14 @@ Array forward_decode_batch(const Inkling2Model& model,
     if (sessions.empty() || sessions.size() != tokens.size()) {
         throw std::invalid_argument("Inkling2 decode_batch requires matching non-empty sessions and tokens");
     }
+    const bool seal = rot4_seal_plan(plan);
+    if (seal) {
+        for (auto* sess : sessions) {
+            if (sess && !sess->is_multimodal()) {
+                sess->seal_eligible_remote_pages();
+            }
+        }
+    }
     std::vector<PrefillLane> lanes;
     lanes.reserve(sessions.size());
     for (size_t i = 0; i < sessions.size(); ++i) {
@@ -2373,12 +2403,20 @@ Array forward_decode_batch(const Inkling2Model& model,
     // Decode uses row-exact kernels for 0-ULP W=1 vs W=4 parity. The NAX candidate swaps only
     // the remote global attention.
     const bool nax = nax_decode_plan(plan);
+    const ScopedRot4Nax rot4_nax_guard(plan != vf::precision::exact);
     const uint64_t launches = attn_decode_detail::nax_remote_launches;
     Array logits = lanes.size() == 1
         ? run_trunk_cohort(model, lanes, true, false, true,
                            /*capture_sconv_inputs=*/false, /*single_stream_decode=*/true, std::nullopt, nax).logits
         : run_trunk_lanes(model, lanes, true, false, nax);
     if (nax) record_nax_step(launches, static_cast<int>(lanes.size()));
+    if (seal) {
+        for (auto* sess : sessions) {
+            if (sess && !sess->is_multimodal()) {
+                sess->seal_eligible_remote_pages();
+            }
+        }
+    }
     return logits;
 }
 
@@ -2394,6 +2432,10 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
     if (seq_len < 2 || seq_len > cfg.swa_ring_slack) {
         throw std::invalid_argument("Inkling2 mtp_verify supports 2..swa_ring_slack tokens");
     }
+    const bool seal = rot4_seal_plan(plan);
+    if (seal && !session.is_multimodal()) {
+        session.seal_eligible_remote_pages();
+    }
 
     // Save pre-verify state (O(1) KV lengths + zero-copy SConv handles).
     const StepMark saved = session.capture_step_mark();
@@ -2401,7 +2443,8 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
 
     const bool verify_pipe = verify_pipe_enabled();
     PrefillLane lane{&session, tokens};
-    const auto run = [&](bool nax) {
+    const auto run = [&](bool nax, bool allow_rot4_nax) {
+        const ScopedRot4Nax rot4_nax_guard(allow_rot4_nax);
         const uint64_t launches = attn_decode_detail::nax_remote_launches;
         TrunkResult out = run_trunk_cohort(
             model, std::span<const PrefillLane>(&lane, 1), true, true, false, true, false, std::nullopt, nax,
@@ -2427,12 +2470,13 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
         return std::pair{argmax, finite.item<bool>()};
     };
     const bool nax = nax_decode_plan(plan);
-    TrunkResult tr = run(nax);
+    const bool allow_rot4_nax = plan != vf::precision::exact;
+    TrunkResult tr = run(nax, allow_rot4_nax);
     auto [argmax_arr, finite] = check(tr);
-    if (!finite && nax) {
-        // Replay this step in place on the exact path.
+    if (!finite && (nax || (allow_rot4_nax && session.has_rot4_pages()))) {
+        // Replay this step in place without NAX.
         session.restore_step_mark(saved);
-        tr = run(false);
+        tr = run(false, false);
         std::tie(argmax_arr, finite) = check(tr);
     }
     if (!finite) {
@@ -2538,6 +2582,9 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
         mx::eval(pending);
     }
     session.set_position(saved_pos + kept);
+    if (seal && !session.is_multimodal()) {
+        session.seal_eligible_remote_pages();
+    }
     return res;
 }
 
@@ -2581,6 +2628,14 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
     if (ends.back() > 16) {
         throw std::invalid_argument("Inkling2 mtp_verify_batch supports at most 16 total rows");
     }
+    const bool seal = rot4_seal_plan(plan);
+    if (seal) {
+        for (const auto& lane : lanes) {
+            if (!lane.session->is_multimodal()) {
+                lane.session->seal_eligible_remote_pages();
+            }
+        }
+    }
     for (const auto& lane : lanes) {
         saved.push_back(lane.session->capture_step_mark());
     }
@@ -2599,7 +2654,8 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
 
     const bool verify_pipe = verify_pipe_enabled();
     const int total_rows = ends.back();
-    const auto run = [&](bool nax) {
+    const auto run = [&](bool nax, bool allow_rot4_nax) {
+        const ScopedRot4Nax rot4_nax_guard(allow_rot4_nax);
         const uint64_t launches = attn_decode_detail::nax_remote_launches;
         TrunkResult out = run_trunk_cohort(
             model, lanes, /*exact_lanes=*/true, /*full_logits=*/true,
@@ -2626,14 +2682,18 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         return std::pair{argmax, finite.item<bool>()};
     };
     const bool nax = nax_decode_plan(plan);
-    TrunkResult tr = run(nax);
+    const bool allow_rot4_nax = plan != vf::precision::exact;
+    const bool any_rot4 = std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) {
+        return lane.session->has_rot4_pages();
+    });
+    TrunkResult tr = run(nax, allow_rot4_nax);
     auto [argmax_arr, finite] = check(tr);
-    if (!finite && nax) {
-        // Replay this step in place on the exact path.
+    if (!finite && (nax || (allow_rot4_nax && any_rot4))) {
+        // Replay this step in place without NAX.
         for (size_t i = 0; i < saved.size(); ++i) {
             lanes[i].session->restore_step_mark(saved[i]);
         }
-        tr = run(false);
+        tr = run(false, false);
         std::tie(argmax_arr, finite) = check(tr);
     }
     if (!finite) {
@@ -2782,6 +2842,13 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         lanes[i].session->set_position(saved[i].position + kept_counts[i]);
     }
     guard.committed = true;
+    if (seal) {
+        for (const auto& lane : lanes) {
+            if (!lane.session->is_multimodal()) {
+                lane.session->seal_eligible_remote_pages();
+            }
+        }
+    }
     return results;
 }
 

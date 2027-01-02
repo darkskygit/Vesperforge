@@ -3990,6 +3990,268 @@ void run_alpha_skip_bench() {
     }
 }
 
+static void test_rot4_kv_kernels_nan_and_prefill() {
+    check(rot4_kv_self_test(), "rot4_kv_self_test must pass on Apple Silicon GPU");
+    check(rot4_kv_available(), "rot4_kv_available must be true on Apple Silicon GPU");
+
+    std::mt19937 rng(87101);
+    constexpr int page_rows = 512;
+    constexpr int kv_heads = 8;
+    constexpr int gqa = 3;
+    constexpr int q_heads = kv_heads * gqa;
+    constexpr int hd = 128;
+    constexpr int d_rel = 16;
+    constexpr int rel_extent = 128;
+
+    // Build 4 pages (2048 rows): Page 0 BF16, Pages 1..2 sealed rot4, Page 3 BF16 tail.
+    // Poison unused tail rows [1800, 2048) with NaN to verify Metal 4 NAX and SIMT safety.
+    PagedKvPool pool(kv_heads, hd, page_rows, 8192);
+    const Array k_all = rand_bf16({1800, kv_heads, hd}, rng, 0.5f);
+    const Array v_all = rand_bf16({1800, kv_heads, hd}, rng, 0.5f);
+    pool.append(k_all, v_all);
+    mx::eval({k_all, v_all});
+
+    // Inject NaN into the unreferenced tail rows of Page 3.
+    {
+        auto& p3 = const_cast<KvPage&>(pool.raw_page(3));
+        const int tail_valid = 1800 - 3 * page_rows;
+        const Array nan_tail = mx::full({page_rows - tail_valid, kv_heads, hd},
+                                        std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        p3.k = mx::slice_update(p3.k, nan_tail, {tail_valid, 0, 0}, {page_rows, kv_heads, hd});
+        p3.v = mx::slice_update(p3.v, nan_tail, {tail_valid, 0, 0}, {page_rows, kv_heads, hd});
+        mx::eval({p3.k, p3.v});
+    }
+
+    const size_t bytes_before = pool.allocated_bytes();
+    pool.seal_eligible_remote_pages(1800, rel_extent);
+    const size_t bytes_after = pool.allocated_bytes();
+    check(pool.has_rot4_pages(), "expected sealed rot4 pages");
+    check(pool.rot4_page_count() == 2, "expected Pages 1 and 2 sealed");
+    check(!pool.raw_page(0).is_rot4(), "Page 0 must remain BF16");
+    check(pool.raw_page(1).is_rot4() && pool.raw_page(2).is_rot4(), "Pages 1 and 2 must be rot4");
+    check(!pool.raw_page(3).is_rot4(), "tail Page 3 must remain BF16");
+    check(bytes_after < bytes_before, "sealing must release BF16 pages immediately");
+
+    // Reference BF16 pool reconstructed from the dequantized sealed pages + original BF16 pages.
+    PagedKvPool ref_pool(kv_heads, hd, page_rows, 8192);
+    auto [k_rec, v_rec] = pool.read_all(1800);
+    ref_pool.append(k_rec, v_rec);
+    mx::eval({k_rec, v_rec});
+
+    const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.25f);
+    for (int t : {1, 2, 4, 8}) {
+        const Array q = rand_bf16({t, q_heads, hd}, rng, 0.5f);
+        const Array r = rand_bf16({t, q_heads, d_rel}, rng, 0.25f);
+        const Array sink = rand_bf16({t, q_heads}, rng, 0.5f);
+        const int start_pos = 1800 - t;
+
+        const uint64_t simt_before = rot4_decode_simt_calls;
+        const uint64_t nax_before = rot4_decode_nax_calls;
+        const Array got = inkling2_global_attention_decode<true>(
+            q, r, sink, rel_proj_t, pool, start_pos, 1800, rel_extent, hd, d_rel, false, true);
+        const uint64_t simt_delta = rot4_decode_simt_calls - simt_before;
+        const uint64_t nax_delta = rot4_decode_nax_calls - nax_before;
+
+        const int m_rows = t * gqa;
+        if (m_rows <= 6 || !mx::metal::is_nax_available()) {
+            check(simt_delta == 1 && nax_delta == 0, "expected single SIMT rot4 pass 1 dispatch");
+        } else {
+            check(nax_delta == 1 && simt_delta == 0, "expected single NAX rot4 pass 1 dispatch");
+        }
+
+        const Array ref = inkling2_global_attention_decode<true>(
+            q, r, sink, rel_proj_t, ref_pool, start_pos, 1800, rel_extent, hd, d_rel, false, true);
+        const Array got_f = mx::astype(got, mx::float32);
+        const Array ref_f = mx::astype(ref, mx::float32);
+        const Array fin = mx::all(mx::isfinite(got_f));
+        const Array rel = mx::sqrt(mx::sum(mx::square(got_f - ref_f))) /
+                          mx::maximum(mx::sqrt(mx::sum(mx::square(ref_f))), Array(1e-6f));
+        mx::eval({fin, rel});
+        check(fin.item<bool>(), "rot4 decode output must be finite on NaN-poisoned pool");
+        check(rel.item<float>() < 0.02f, "rot4 decode relative L2 error too large");
+    }
+
+    // Verify batched W=4 single-token decode matches per-lane decode.
+    {
+        const std::array<const PagedKvPool*, 4> pools{&pool, &pool, &pool, &pool};
+        const std::array<int, 4> starts{1799, 1790, 1750, 1700};
+        const std::array<int, 4> lens{1800, 1791, 1751, 1701};
+        const Array qb = rand_bf16({4, q_heads, hd}, rng, 0.5f);
+        const Array rb = rand_bf16({4, q_heads, d_rel}, rng, 0.25f);
+        const Array sb = rand_bf16({4, q_heads}, rng, 0.5f);
+        const Array got_b = inkling2_global_attention_batch(
+            qb, rb, sb, rel_proj_t, pools, starts, lens, rel_extent, hd, d_rel, false, true);
+        std::vector<Array> refs;
+        for (int i = 0; i < 4; ++i) {
+            refs.push_back(inkling2_global_attention_decode<true>(
+                mx::slice(qb, {i, 0, 0}, {i + 1, q_heads, hd}),
+                mx::slice(rb, {i, 0, 0}, {i + 1, q_heads, d_rel}),
+                mx::slice(sb, {i, 0}, {i + 1, q_heads}),
+                rel_proj_t, pool, starts[static_cast<size_t>(i)],
+                lens[static_cast<size_t>(i)], rel_extent, hd, d_rel, false, true));
+        }
+        const Array ref_b = mx::concatenate(refs, 0);
+        const Array fin = mx::all(mx::isfinite(got_b));
+        const Array max_diff = mx::max(mx::abs(mx::astype(got_b, mx::float32) - mx::astype(ref_b, mx::float32)));
+        mx::eval({fin, max_diff});
+        check(fin.item<bool>(), "batched rot4 decode must be finite");
+        check(max_diff.item<float>() < 1e-2f, "batched rot4 decode diverged from per-lane decode");
+    }
+
+    // Verify Turn-2+ streaming prefill over sealed rot4 pages.
+    {
+        const int q_len = 64;
+        const Array qp = rand_bf16({q_len, q_heads, hd}, rng, 0.5f);
+        const Array rp = rand_bf16({q_len, q_heads, d_rel}, rng, 0.25f);
+        const Array sp = rand_bf16({q_len, q_heads}, rng, 0.5f);
+        const uint64_t deq_before = rot4_prefill_dequant_pages;
+        const Array got_p = inkling2_global_attention_prefill(
+            qp, rp, sp, rel_proj_t, pool, 1800 - q_len, 1800, rel_extent, d_rel);
+        const Array ref_p = inkling2_global_attention_prefill(
+            qp, rp, sp, rel_proj_t, ref_pool, 1800 - q_len, 1800, rel_extent, d_rel);
+        const Array fin = mx::all(mx::isfinite(got_p));
+        const Array rel = mx::sqrt(mx::sum(mx::square(mx::astype(got_p, mx::float32) - mx::astype(ref_p, mx::float32)))) /
+                          mx::maximum(mx::sqrt(mx::sum(mx::square(mx::astype(ref_p, mx::float32)))), Array(1e-6f));
+        mx::eval({fin, rel});
+        check(rot4_prefill_dequant_pages - deq_before == 2, "expected streaming dequant of 2 sealed pages");
+        check(fin.item<bool>(), "streaming rot4 prefill output must be finite");
+        check(rel.item<float>() < 1e-2f, "streaming rot4 prefill must match dequantized BF16 reference");
+    }
+
+    // Verify NaN propagation through NAX pass 1 first tile and fused pass 2 merge.
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        // Direct pass 2 merge with NaN mass or max in a rot4 split must stay non-finite.
+        {
+            const Array m_bad = mx::full({1, 1, q_heads}, qnan, mx::float32);
+            const Array l_bad = mx::full({1, 1, q_heads}, qnan, mx::float32);
+            const Array acc_ok = mx::ones({1, 1, q_heads, hd}, mx::float32);
+            const Array m_bf = mx::zeros({1, 1, q_heads}, mx::float32);
+            const Array l_bf = mx::ones({1, 1, q_heads}, mx::float32);
+            const Array acc_bf = mx::ones({1, 1, q_heads, hd}, mx::float32);
+            const Array sink_ok = mx::zeros({1, q_heads}, mx::bfloat16);
+            const Array out_l_nan = rot4_decode_merge_pass2(
+                m_bf, l_bad, acc_ok, 1, m_bf, l_bf, acc_bf, 1, sink_ok, 1, q_heads);
+            const Array out_m_nan = rot4_decode_merge_pass2(
+                m_bad, l_bf, acc_ok, 1, m_bf, l_bf, acc_bf, 1, sink_ok, 1, q_heads);
+            const Array l_all_nan = mx::all(mx::isnan(out_l_nan));
+            const Array m_all_nan = mx::all(mx::isnan(out_m_nan));
+            mx::eval({l_all_nan, m_all_nan});
+            check(l_all_nan.item<bool>(), "pass 2 merge must propagate NaN l_rot4");
+            check(m_all_nan.item<bool>(), "pass 2 merge must propagate NaN m_rot4");
+        }
+        // NAX pass 1 first tile with NaN query row 0 must propagate NaN into m, l, and merged output.
+        if (mx::metal::is_nax_available()) {
+            const Array q_nan_row = mx::full({1, q_heads, hd}, qnan, mx::bfloat16);
+            const Array q_ok_rows = rand_bf16({3, q_heads, hd}, rng, 0.5f);
+            const Array q_mix = mx::concatenate({q_nan_row, q_ok_rows}, 0);
+            const Array r_mix = rand_bf16({4, q_heads, d_rel}, rng, 0.25f);
+            const Array s_mix = rand_bf16({4, q_heads}, rng, 0.5f);
+            std::vector<Array> blobs;
+            std::vector<int> caps, valids;
+            for (const auto& ch : pool.rot4_chunks()) {
+                blobs.push_back(ch.blob);
+                caps.push_back(ch.cap_rows);
+                valids.push_back(ch.cap_rows);
+            }
+            auto p1 = rot4_decode_nax_pass1(q_mix, blobs, caps, valids, kv_heads, gqa);
+            const Array m_row0_nan = mx::all(mx::isnan(mx::slice(p1[0], {0, 0, 0}, {1, 1, q_heads})));
+            const Array l_row0_nan = mx::all(mx::isnan(mx::slice(p1[1], {0, 0, 0}, {1, 1, q_heads})));
+            const Array out_mix = inkling2_global_attention_decode<true>(
+                q_mix, r_mix, s_mix, rel_proj_t, pool, 1796, 1800, rel_extent, hd, d_rel, false, true);
+            const Array out_row0_nonfin = mx::all(mx::logical_not(mx::isfinite(
+                mx::slice(out_mix, {0, 0, 0}, {1, q_heads, hd}))));
+            const Array out_rest_fin = mx::all(mx::isfinite(
+                mx::slice(out_mix, {1, 0, 0}, {4, q_heads, hd})));
+            mx::eval({m_row0_nan, l_row0_nan, out_row0_nonfin, out_rest_fin});
+            check(m_row0_nan.item<bool>(), "NAX pass 1 must propagate NaN into m_part on first tile");
+            check(l_row0_nan.item<bool>(), "NAX pass 1 must propagate NaN into l_part on first tile");
+            check(out_row0_nonfin.item<bool>(), "NAX merged output must stay non-finite for NaN query row");
+            check(out_rest_fin.item<bool>(), "healthy query rows must remain finite alongside NaN row");
+        }
+    }
+
+    // Verify W=4 batched decode with 3 unsealed BF16 pages per lane (12 total > 10) stays on batched fast path.
+    {
+        constexpr int total_12 = 2100;
+        std::vector<PagedKvPool> batch_pools;
+        batch_pools.reserve(4);
+        std::array<const PagedKvPool*, 4> pool_ptrs{};
+        for (int i = 0; i < 4; ++i) {
+            batch_pools.emplace_back(kv_heads, hd, page_rows, 4096);
+            batch_pools.back().append(
+                rand_bf16({total_12, kv_heads, hd}, rng, 0.4f),
+                rand_bf16({total_12, kv_heads, hd}, rng, 0.4f));
+            batch_pools.back().seal_eligible_remote_pages(total_12, rel_extent);
+            // Pages 0, 3, 4 are BF16 (3 unsealed per lane), Pages 1..2 are rot4.
+            int unsealed = 0;
+            for (size_t p = 0; p < batch_pools.back().page_count(); ++p) {
+                if (!batch_pools.back().raw_page(p).is_rot4()) {
+                    ++unsealed;
+                }
+            }
+            check(unsealed == 3, "expected 3 unsealed BF16 pages per lane for 12-page batch test");
+        }
+        for (int i = 0; i < 4; ++i) {
+            pool_ptrs[static_cast<size_t>(i)] = &batch_pools[static_cast<size_t>(i)];
+        }
+        const std::array<int, 4> starts{2099, 2098, 2097, 2096};
+        const std::array<int, 4> lens{2100, 2099, 2098, 2097};
+        const Array qb = rand_bf16({4, q_heads, hd}, rng, 0.5f);
+        const Array rb = rand_bf16({4, q_heads, d_rel}, rng, 0.25f);
+        const Array sb = rand_bf16({4, q_heads}, rng, 0.5f);
+        const uint64_t simt_before = rot4_decode_simt_calls;
+        const Array got_12 = inkling2_global_attention_batch(
+            qb, rb, sb, rel_proj_t, pool_ptrs, starts, lens, rel_extent, hd, d_rel, false, true);
+        const uint64_t simt_delta = rot4_decode_simt_calls - simt_before;
+        check(simt_delta == 1, "W=4 with 12 unsealed BF16 pages must stay on batched rot4 fast path");
+        std::vector<Array> refs;
+        for (int i = 0; i < 4; ++i) {
+            refs.push_back(inkling2_global_attention_decode<true>(
+                mx::slice(qb, {i, 0, 0}, {i + 1, q_heads, hd}),
+                mx::slice(rb, {i, 0, 0}, {i + 1, q_heads, d_rel}),
+                mx::slice(sb, {i, 0}, {i + 1, q_heads}),
+                rel_proj_t, batch_pools[static_cast<size_t>(i)], starts[static_cast<size_t>(i)],
+                lens[static_cast<size_t>(i)], rel_extent, hd, d_rel, false, true));
+        }
+        const Array ref_12 = mx::concatenate(refs, 0);
+        const Array fin_12 = mx::all(mx::isfinite(got_12));
+        const Array diff_12 = mx::max(mx::abs(mx::astype(got_12, mx::float32) - mx::astype(ref_12, mx::float32)));
+        mx::eval({fin_12, diff_12});
+        check(fin_12.item<bool>(), "W=4 12-unsealed-page batched rot4 decode must be finite");
+        check(diff_12.item<float>() < 1e-2f, "W=4 12-unsealed-page batched rot4 decode diverged from serial");
+    }
+
+    // Verify large finite unclipped V (> 500,000) saturates FP16 scale cleanly without NaN.
+    {
+        const Array k_hi = rand_bf16({page_rows, kv_heads, hd}, rng, 0.5f);
+        const Array v_hi = mx::full({page_rows, kv_heads, hd}, 600000.0f, mx::bfloat16);
+        const Array ks[] = {k_hi};
+        const Array vs[] = {v_hi};
+        const Array blob_hi = seal_pages_rot4_metal(ks, vs, page_rows, kv_heads, hd);
+        auto [kd_hi, vd_hi] = dequant_page_rot4_to_bf16_metal(blob_hi, page_rows, 0, page_rows, kv_heads, hd);
+        const Array blobs[] = {blob_hi};
+        const int caps[] = {page_rows};
+        const int valids[] = {page_rows};
+        const Array dummy_f32 = mx::zeros({1}, mx::float32);
+        const Array q1 = rand_bf16({1, q_heads, hd}, rng, 0.5f);
+        const Array s1 = rand_bf16({1, q_heads}, rng, 0.5f);
+        auto p1_s = rot4_decode_simt_pass1(q1, blobs, caps, valids, kv_heads, gqa);
+        const Array out_s = rot4_decode_merge_pass2(
+            p1_s[0], p1_s[1], p1_s[2], page_rows / kRot4DecodeSplitRows,
+            dummy_f32, dummy_f32, dummy_f32, 0, s1, 1, q_heads);
+        const Array fin_kd = mx::all(mx::isfinite(kd_hi));
+        const Array fin_vd = mx::all(mx::isfinite(vd_hi));
+        const Array fin_out = mx::all(mx::isfinite(out_s));
+        mx::eval({fin_kd, fin_vd, fin_out});
+        check(fin_kd.item<bool>() && fin_vd.item<bool>(),
+              "large finite V > 500000 must stay finite after rot4 quant and dequant");
+        check(fin_out.item<bool>(), "large finite V > 500000 must produce finite rot4 attention output");
+    }
+
+    std::cout << "PASS: rot4_kv_kernels_nan_and_prefill\n";
+}
+
 static void test_streamed_embedding_bounds() {
     Inkling2Model model;
     model.config.unpadded_vocab_size = 8;
@@ -4090,6 +4352,7 @@ int main(int argc, char** argv) {
     test_global_decode_pipe();
     test_global_pipe_special_rows();
     test_nax_remote_decode();
+    test_rot4_kv_kernels_nan_and_prefill();
     test_mtp_ring_wrap_and_rope();
     test_mtp_noncausal_and_fused_markov_argmax();
     test_markov_shortlist_and_fused_rnn();

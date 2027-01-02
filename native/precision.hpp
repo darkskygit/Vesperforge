@@ -31,7 +31,8 @@ inline constexpr Plan c_verify_nax_qmv = 1u << 20;
 inline constexpr Plan c_verify_nax_sdpa = 1u << 21;
 inline constexpr Plan c_ds41_prefill = 1u << 22;
 
-// K class: kernel quantization. Prefill only, stripped on decode.
+// K class: kernel quantization.
+inline constexpr Plan k_inkling2_rot4_kv = 1u << 8;
 inline constexpr Plan k_ds41_prefill_int8 = 1u << 10;
 inline constexpr Plan ds41_prefill_nax = c_ds41_prefill | k_ds41_prefill_int8;
 
@@ -45,7 +46,7 @@ inline constexpr Plan prefill_only = c_bailing_prefill |
 inline constexpr Plan known =
     c_bailing_prefill | c_ernie55_prefill |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
-    k_ds41_prefill_int8;
+    k_inkling2_rot4_kv | k_ds41_prefill_int8;
 
 inline constexpr bool valid(Plan plan) {
     return (plan & ~known) == 0;
@@ -73,6 +74,9 @@ static_assert(for_phase(c_ds41_prefill, Phase::prefill) == c_ds41_prefill);
 static_assert(for_phase(c_ds41_prefill, Phase::decode) == exact);
 static_assert(for_phase(k_ds41_prefill_int8, Phase::prefill) == k_ds41_prefill_int8);
 static_assert(for_phase(k_ds41_prefill_int8, Phase::decode) == exact);
+static_assert((k_inkling2_rot4_kv & k_mask) == k_inkling2_rot4_kv);
+static_assert(for_phase(k_inkling2_rot4_kv, Phase::prefill) == k_inkling2_rot4_kv);
+static_assert(for_phase(k_inkling2_rot4_kv, Phase::decode) == k_inkling2_rot4_kv);
 
 enum class Override : uint8_t { automatic = 0, disabled = 1, enabled = 2 };
 

@@ -4,6 +4,7 @@
 // 1040-slot sliding-window ring KV cache (1024 window + 16 rollback slack),
 // 48x4 short-convolution states, and zero-copy StepMark rollback support.
 
+#include "inkling2_rot4_kv.hpp"
 #include "metal_kernel.hpp"
 
 #include <mlx/mlx.h>
@@ -364,11 +365,29 @@ inline std::pair<Array, Array> init_kv_page_bf16(const Array& k_in, const Array&
     return {std::move(k_page), std::move(v_page)};
 }
 
-// One fixed-size page of BF16 [page_rows, num_kv_heads, head_dim] K and V.
+// Packed contiguous storage for one or more sealed rotated 4-bit KV pages.
+// Layout inside blob (uint32 [cap_rows * num_kv_heads * 33]):
+//   [0,                      cap_rows * num_kv_heads * 16) words : k_q
+//   [cap_rows * num_kv_heads * 16, cap_rows * num_kv_heads * 32) : v_q
+//   [cap_rows * num_kv_heads * 32, ...) as half[cap_rows * num_kv_heads] : k_scale, then v_scale
+struct Rot4Chunk {
+    Array blob{0u};
+    int start_page = 0;
+    int num_pages = 0;
+    int cap_rows = 0;
+};
+
+// One fixed-size page of global KV storage.
+// Mutually exclusive: holds either BF16 [capacity_rows, num_kv_heads, head_dim] K and V
+// or a reference into PagedKvPool::rot4_chunks_.
 struct KvPage {
-    Array k;
-    Array v;
+    Array k = mx::zeros({0}, mx::bfloat16);
+    Array v = mx::zeros({0}, mx::bfloat16);
     int capacity_rows = 0;
+    int rot4_chunk_idx = -1;
+    int rot4_page_offset = 0;
+
+    KvPage() = default;
 
     KvPage(int rows, int num_kv_heads, int head_dim)
         : k(mx::zeros({rows, num_kv_heads, head_dim}, mx::bfloat16)),
@@ -379,6 +398,16 @@ struct KvPage {
         : k(std::move(k_in)),
           v(std::move(v_in)),
           capacity_rows(rows) {}
+
+    bool is_rot4() const { return rot4_chunk_idx >= 0; }
+
+    static std::shared_ptr<KvPage> make_rot4(int rows, int chunk_idx, int page_offset) {
+        auto page = std::make_shared<KvPage>();
+        page->capacity_rows = rows;
+        page->rot4_chunk_idx = chunk_idx;
+        page->rot4_page_offset = page_offset;
+        return page;
+    }
 };
 
 // Demand-paged global KV pool using fixed page_rows (default 4096).
@@ -398,6 +427,9 @@ public:
     int max_rows() const { return max_rows_; }
     int length() const { return length_; }
     size_t page_count() const { return pages_.size(); }
+    bool has_rot4_pages() const { return rot4_page_count_ > 0; }
+    int rot4_page_count() const { return rot4_page_count_; }
+    const std::vector<Rot4Chunk>& rot4_chunks() const { return rot4_chunks_; }
 
     int capacity_rows() const {
         int cap = 0;
@@ -408,9 +440,18 @@ public:
     }
 
     size_t allocated_bytes() const {
-        return static_cast<size_t>(capacity_rows()) *
-               static_cast<size_t>(num_kv_heads_) *
-               static_cast<size_t>(head_dim_) * 4u;
+        size_t total = 0;
+        for (const auto& p : pages_) {
+            if (!p->is_rot4()) {
+                total += static_cast<size_t>(p->capacity_rows) *
+                         static_cast<size_t>(num_kv_heads_) *
+                         static_cast<size_t>(head_dim_) * 4u;
+            }
+        }
+        for (const auto& chunk : rot4_chunks_) {
+            total += chunk.blob.nbytes();
+        }
+        return total;
     }
 
     void ensure_capacity(int needed) {
@@ -469,7 +510,12 @@ public:
                 auto new_page = std::make_shared<KvPage>(
                     alloc_rows, std::move(k_page), std::move(v_page));
                 if (exists) {
+                    const bool was_rot4 = pages_[static_cast<size_t>(page_idx)]->is_rot4();
                     pages_[static_cast<size_t>(page_idx)] = std::move(new_page);
+                    if (was_rot4) {
+                        --rot4_page_count_;
+                        compact_rot4_chunks();
+                    }
                 } else {
                     pages_.push_back(std::move(new_page));
                 }
@@ -480,6 +526,10 @@ public:
 
             if (static_cast<size_t>(page_idx) >= pages_.size()) {
                 ensure_capacity(dst_pos + 1);
+            }
+            if (pages_[static_cast<size_t>(page_idx)]->is_rot4()) {
+                unseal_page_to_bf16(static_cast<size_t>(page_idx));
+                compact_rot4_chunks();
             }
             auto& owner = pages_[static_cast<size_t>(page_idx)];
             if (owner.use_count() > 1) {
@@ -506,8 +556,10 @@ public:
     void retain_append_roots(int start, std::vector<Array>& out) const {
         for (int row = start; row < length_; row = (row / page_rows_ + 1) * page_rows_) {
             const auto& page = *pages_[static_cast<size_t>(row / page_rows_)];
-            out.push_back(page.k);
-            out.push_back(page.v);
+            if (!page.is_rot4()) {
+                out.push_back(page.k);
+                out.push_back(page.v);
+            }
         }
     }
 
@@ -533,6 +585,17 @@ public:
         if (rows == 0) {
             return {mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16),
                     mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16)};
+        }
+        if (page.is_rot4()) {
+            const auto& chunk = rot4_chunks_.at(static_cast<size_t>(page.rot4_chunk_idx));
+            auto [kd, vd] = dequant_page_rot4_to_bf16_metal(
+                chunk.blob, chunk.cap_rows, page.rot4_page_offset,
+                page.capacity_rows, num_kv_heads_, head_dim_);
+            if (rows == page.capacity_rows) {
+                return {std::move(kd), std::move(vd)};
+            }
+            return {mx::slice(kd, {0, 0, 0}, {rows, num_kv_heads_, head_dim_}),
+                    mx::slice(vd, {0, 0, 0}, {rows, num_kv_heads_, head_dim_})};
         }
         return {mx::slice(page.k, {0, 0, 0}, {rows, num_kv_heads_, head_dim_}),
                 mx::slice(page.v, {0, 0, 0}, {rows, num_kv_heads_, head_dim_})};
@@ -567,16 +630,169 @@ public:
         return {mx::concatenate(ks, 0), mx::concatenate(vs, 0)};
     }
 
-    void truncate(int new_length) {
+    void truncate(int new_length, int rel_extent = kDefaultSwaWindow) {
         if (new_length < 0 || new_length > length_) {
             throw std::logic_error("global KV rollback past current length");
         }
         length_ = new_length;
+        if (rot4_page_count_ <= 0) {
+            return;
+        }
+        const int keep_pages = (new_length + page_rows_ - 1) / page_rows_;
+        for (size_t p = static_cast<size_t>(keep_pages); p < pages_.size(); ++p) {
+            if (pages_[p] && pages_[p]->is_rot4()) {
+                --rot4_page_count_;
+            }
+        }
+        if (static_cast<size_t>(keep_pages) < pages_.size()) {
+            pages_.resize(static_cast<size_t>(keep_pages));
+        }
+
+        int max_sealed_excl = std::max(1, (new_length - rel_extent) / page_rows_);
+        if (new_length % page_rows_ != 0) {
+            max_sealed_excl = std::min(max_sealed_excl, new_length / page_rows_);
+        }
+        for (size_t p = static_cast<size_t>(max_sealed_excl); p < pages_.size(); ++p) {
+            if (pages_[p] && pages_[p]->is_rot4()) {
+                unseal_page_to_bf16(p);
+            }
+        }
+        compact_rot4_chunks();
     }
 
     void reset() {
         pages_.clear();
+        rot4_chunks_.clear();
+        rot4_page_count_ = 0;
         length_ = 0;
+    }
+
+    // Seal full remote pages p >= 1 with (p + 1) * page_rows <= safe_pos - rel_extent.
+    // Evaluates each super-chunk and immediately releases the old BF16 shared_ptr pages.
+    void seal_eligible_remote_pages(int safe_pos, int rel_extent) {
+        if (head_dim_ != kRot4HeadDim || page_rows_ < kRot4DecodeSplitRows ||
+            (page_rows_ % kRot4DecodeSplitRows) != 0 || mx::default_device() != mx::Device::gpu) {
+            return;
+        }
+        const int max_sealed_excl = std::min(
+            static_cast<int>(pages_.size()),
+            std::max(1, (safe_pos - rel_extent) / page_rows_));
+        if (max_sealed_excl <= 1) {
+            return;
+        }
+
+        int p = 1;
+        while (p < max_sealed_excl) {
+            if (!pages_[static_cast<size_t>(p)] || pages_[static_cast<size_t>(p)]->is_rot4() ||
+                pages_[static_cast<size_t>(p)]->capacity_rows != page_rows_) {
+                ++p;
+                continue;
+            }
+            int run_end = p;
+            while (run_end < max_sealed_excl &&
+                   (run_end - p) < kRot4SuperChunkPages &&
+                   pages_[static_cast<size_t>(run_end)] &&
+                   !pages_[static_cast<size_t>(run_end)]->is_rot4() &&
+                   pages_[static_cast<size_t>(run_end)]->capacity_rows == page_rows_) {
+                ++run_end;
+            }
+            const int run_pages = run_end - p;
+            std::vector<Array> sub_blobs;
+            std::vector<int> sub_rows;
+            for (int off = 0; off < run_pages; off += kRot4SealBatchPages) {
+                const int take = std::min(kRot4SealBatchPages, run_pages - off);
+                std::vector<Array> ks;
+                std::vector<Array> vs;
+                ks.reserve(static_cast<size_t>(take));
+                vs.reserve(static_cast<size_t>(take));
+                for (int i = 0; i < take; ++i) {
+                    const auto& pg = *pages_[static_cast<size_t>(p + off + i)];
+                    ks.push_back(pg.k);
+                    vs.push_back(pg.v);
+                }
+                sub_blobs.push_back(seal_pages_rot4_metal(ks, vs, page_rows_, num_kv_heads_, head_dim_));
+                sub_rows.push_back(take * page_rows_);
+            }
+            Array chunk_blob = sub_blobs.size() == 1
+                ? std::move(sub_blobs[0])
+                : coalesce_rot4_chunks_metal(sub_blobs, sub_rows, num_kv_heads_);
+            mx::eval(chunk_blob);
+
+            const int chunk_idx = static_cast<int>(rot4_chunks_.size());
+            rot4_chunks_.push_back(Rot4Chunk{std::move(chunk_blob), p, run_pages, run_pages * page_rows_});
+            for (int i = 0; i < run_pages; ++i) {
+                pages_[static_cast<size_t>(p + i)] = KvPage::make_rot4(page_rows_, chunk_idx, i);
+            }
+            rot4_page_count_ += run_pages;
+            p = run_end;
+        }
+
+        // Keep total bound chunks strictly bounded for single-dispatch Metal binding.
+        coalesce_trailing_rot4_chunks_if_needed();
+    }
+
+    // Copy raw packed rot4 K_q, V_q, K_scale, V_scale for [row_start, row_start + count)
+    // located inside a single sealed rot4 page.
+    template <typename WriterT>
+    void copy_rot4_rows_into(int row_start, int count, WriterT& writer) const {
+        if (row_start < 0 || count <= 0 || row_start + count > length_) {
+            throw std::out_of_range("global KV rot4 raw read out of range");
+        }
+        const size_t page_idx = static_cast<size_t>(row_start / page_rows_);
+        const int page_off = row_start % page_rows_;
+        if (page_off + count > page_rows_) {
+            throw std::invalid_argument("global KV rot4 raw read crosses page boundary");
+        }
+        const KvPage& page = *pages_.at(page_idx);
+        if (!page.is_rot4()) {
+            throw std::logic_error("global KV rot4 raw read requested on BF16 page");
+        }
+        const Rot4Chunk& chunk = rot4_chunks_.at(static_cast<size_t>(page.rot4_chunk_idx));
+        Array blob = chunk.blob;
+        if (!blob.is_available()) {
+            mx::eval(blob);
+        }
+        const auto* base = static_cast<const uint8_t*>(blob.data<void>());
+        const size_t total_heads = static_cast<size_t>(chunk.cap_rows) * static_cast<size_t>(num_kv_heads_);
+        const size_t row_base = static_cast<size_t>(page.rot4_page_offset * page_rows_ + page_off);
+        const size_t head_base = row_base * static_cast<size_t>(num_kv_heads_);
+        const size_t q_bytes = static_cast<size_t>(count) * static_cast<size_t>(num_kv_heads_) * 64u;
+        const size_t s_bytes = static_cast<size_t>(count) * static_cast<size_t>(num_kv_heads_) * 2u;
+
+        const size_t kq_off = head_base * 64u;
+        const size_t vq_off = total_heads * 64u + head_base * 64u;
+        const size_t ks_off = total_heads * 128u + head_base * 2u;
+        const size_t vs_off = total_heads * 130u + head_base * 2u;
+
+        writer.bytes(base + kq_off, q_bytes);
+        writer.bytes(base + vq_off, q_bytes);
+        writer.bytes(base + ks_off, s_bytes);
+        writer.bytes(base + vs_off, s_bytes);
+    }
+
+    // Install a pre-assembled Rot4Chunk directly (zero BF16 allocation on snapshot restore).
+    void install_rot4_chunk(Rot4Chunk chunk) {
+        if (chunk.start_page < 1 || chunk.num_pages <= 0 ||
+            chunk.cap_rows != chunk.num_pages * page_rows_) {
+            throw std::invalid_argument("invalid Rot4Chunk geometry");
+        }
+        const size_t end_page = static_cast<size_t>(chunk.start_page + chunk.num_pages);
+        if (end_page > pages_.size()) {
+            pages_.resize(end_page);
+        }
+        const int chunk_idx = static_cast<int>(rot4_chunks_.size());
+        const int start_p = chunk.start_page;
+        const int num_p = chunk.num_pages;
+        rot4_chunks_.push_back(std::move(chunk));
+        for (int i = 0; i < num_p; ++i) {
+            const size_t pidx = static_cast<size_t>(start_p + i);
+            if (pages_[pidx] && pages_[pidx]->is_rot4()) {
+                --rot4_page_count_;
+            }
+            pages_[pidx] = KvPage::make_rot4(page_rows_, chunk_idx, i);
+            ++rot4_page_count_;
+        }
+        coalesce_trailing_rot4_chunks_if_needed();
     }
 
     // Copy raw BF16 K rows followed by V rows for [row_start, row_start + count)
@@ -662,6 +878,9 @@ public:
         if (page_idx >= pages_.size()) {
             pages_.resize(page_idx + 1);
         }
+        if (pages_[page_idx] && pages_[page_idx]->is_rot4()) {
+            --rot4_page_count_;
+        }
         pages_[page_idx] = std::move(page);
     }
 
@@ -673,12 +892,108 @@ public:
     }
 
 private:
+    void coalesce_trailing_rot4_chunks_if_needed() {
+        while (static_cast<int>(rot4_chunks_.size()) >= kRot4MaxBindChunks) {
+            constexpr int kCoalesceCount = 8;
+            const size_t base = rot4_chunks_.size() - kCoalesceCount;
+            std::vector<Array> blobs;
+            std::vector<int> caps;
+            blobs.reserve(kCoalesceCount);
+            caps.reserve(kCoalesceCount);
+            int merged_pages = 0;
+            int merged_rows = 0;
+            const int start_page = rot4_chunks_[base].start_page;
+            for (size_t i = base; i < rot4_chunks_.size(); ++i) {
+                blobs.push_back(rot4_chunks_[i].blob);
+                caps.push_back(rot4_chunks_[i].cap_rows);
+                merged_pages += rot4_chunks_[i].num_pages;
+                merged_rows += rot4_chunks_[i].cap_rows;
+            }
+            Array merged_blob = coalesce_rot4_chunks_metal(blobs, caps, num_kv_heads_);
+            mx::eval(merged_blob);
+            rot4_chunks_.resize(base);
+            const int new_idx = static_cast<int>(rot4_chunks_.size());
+            rot4_chunks_.push_back(Rot4Chunk{std::move(merged_blob), start_page, merged_pages, merged_rows});
+            for (int i = 0; i < merged_pages; ++i) {
+                const size_t pidx = static_cast<size_t>(start_page + i);
+                if (pidx < pages_.size() && pages_[pidx] && pages_[pidx]->is_rot4()) {
+                    pages_[pidx] = KvPage::make_rot4(page_rows_, new_idx, i);
+                }
+            }
+        }
+    }
+
+    void unseal_page_to_bf16(size_t page_idx) {
+        auto& owner = pages_.at(page_idx);
+        if (!owner || !owner->is_rot4()) {
+            return;
+        }
+        const auto& chunk = rot4_chunks_.at(static_cast<size_t>(owner->rot4_chunk_idx));
+        auto [kd, vd] = dequant_page_rot4_to_bf16_metal(
+            chunk.blob, chunk.cap_rows, owner->rot4_page_offset,
+            owner->capacity_rows, num_kv_heads_, head_dim_);
+        mx::eval({kd, vd});
+        owner = std::make_shared<KvPage>(owner->capacity_rows, std::move(kd), std::move(vd));
+        --rot4_page_count_;
+    }
+
+    void compact_rot4_chunks() {
+        if (rot4_page_count_ <= 0) {
+            rot4_chunks_.clear();
+            rot4_page_count_ = 0;
+            return;
+        }
+        std::vector<Rot4Chunk> compacted;
+        compacted.reserve(rot4_chunks_.size());
+        for (size_t ci = 0; ci < rot4_chunks_.size(); ++ci) {
+            const auto& chunk = rot4_chunks_[ci];
+            int min_off = chunk.num_pages;
+            int max_off = -1;
+            int live_count = 0;
+            int first_page = -1;
+            for (size_t p = 0; p < pages_.size(); ++p) {
+                if (pages_[p] && pages_[p]->rot4_chunk_idx == static_cast<int>(ci)) {
+                    const int off = pages_[p]->rot4_page_offset;
+                    if (off < min_off) {
+                        min_off = off;
+                        first_page = static_cast<int>(p);
+                    }
+                    max_off = std::max(max_off, off);
+                    ++live_count;
+                }
+            }
+            if (live_count == 0) {
+                continue;
+            }
+            const int new_idx = static_cast<int>(compacted.size());
+            if (live_count == chunk.num_pages && min_off == 0) {
+                compacted.push_back(chunk);
+            } else {
+                Array sliced = slice_rot4_chunk_metal(
+                    chunk.blob, chunk.cap_rows, min_off * page_rows_,
+                    live_count * page_rows_, num_kv_heads_);
+                mx::eval(sliced);
+                compacted.push_back(Rot4Chunk{
+                    std::move(sliced), first_page, live_count, live_count * page_rows_});
+            }
+            for (size_t p = 0; p < pages_.size(); ++p) {
+                if (pages_[p] && pages_[p]->rot4_chunk_idx == static_cast<int>(ci)) {
+                    const int new_off = pages_[p]->rot4_page_offset - min_off;
+                    pages_[p] = KvPage::make_rot4(pages_[p]->capacity_rows, new_idx, new_off);
+                }
+            }
+        }
+        rot4_chunks_ = std::move(compacted);
+    }
+
     int num_kv_heads_ = 8;
     int head_dim_ = 128;
     int page_rows_ = kDefaultKvPageRows;
     int max_rows_ = 1048576;
     int length_ = 0;
+    int rot4_page_count_ = 0;
     std::vector<std::shared_ptr<KvPage>> pages_;
+    std::vector<Rot4Chunk> rot4_chunks_;
 };
 
 // Sliding-window KV ring buffer with physical capacity = window_size + slack
@@ -907,9 +1222,9 @@ struct HybridKvSlot {
         swa_ring.advance_overwritten(count);
     }
 
-    void truncate(int new_length) {
+    void truncate(int new_length, int rel_extent = kDefaultSwaWindow) {
         if (is_global) {
-            global_pool.truncate(new_length);
+            global_pool.truncate(new_length, rel_extent);
         } else {
             swa_ring.truncate(new_length);
         }
@@ -1097,13 +1412,13 @@ public:
             throw std::logic_error("StepMark shape mismatch with Inkling2Session");
         }
         position_ = mark.position;
-        const auto restore = [](auto& slots, const auto& lengths, const auto& rings) {
+        const auto restore = [rel = config_.rel_extent](auto& slots, const auto& lengths, const auto& rings) {
             size_t ring = 0;
             for (size_t i = 0; i < slots.size(); ++i) {
                 if (!slots[i].is_global && !rings.empty()) {
                     slots[i].swa_ring = rings.at(ring++);
                 } else {
-                    slots[i].truncate(lengths[i]);
+                    slots[i].truncate(lengths[i], rel);
                 }
             }
         };
@@ -1140,6 +1455,35 @@ public:
     }
 
     size_t savepoint_depth() const { return savepoints_.size(); }
+
+    int min_pinned_position() const {
+        int safe = position_;
+        for (const auto& sp : savepoints_) {
+            safe = std::min(safe, sp.mark.position);
+        }
+        return safe;
+    }
+
+    bool has_rot4_pages() const {
+        for (const auto& kv : kv_slots_) {
+            if (kv.is_global && kv.global_pool.has_rot4_pages()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void seal_eligible_remote_pages() {
+        if (multimodal_) {
+            return;
+        }
+        const int safe_pos = min_pinned_position();
+        for (auto& kv : kv_slots_) {
+            if (kv.is_global) {
+                kv.global_pool.seal_eligible_remote_pages(safe_pos, config_.rel_extent);
+            }
+        }
+    }
 
     void reset() {
         position_ = 0;
