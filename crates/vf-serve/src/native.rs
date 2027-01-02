@@ -746,6 +746,23 @@ fn supports_greedy_constrained_spec(
         )
 }
 
+fn supports_sampled_mtp_spec(
+    kind: vesperforge::precision::ModelKind,
+    mode: PrecisionMode,
+    spec: &vesperforge::protocol::SamplingSpec,
+) -> bool {
+    mode.allows_certified_defaults()
+        && spec.temperature.is_finite()
+        && spec.temperature > 0.0
+        && spec.presence_penalty.is_finite()
+        && matches!(
+            kind,
+            vesperforge::precision::ModelKind::Qwen27
+                | vesperforge::precision::ModelKind::Qwen4Moe35B
+                | vesperforge::precision::ModelKind::FlashNext
+        )
+}
+
 fn request_lane_plan(
     kind: precision::ModelKind,
     mode: PrecisionMode,
@@ -767,6 +784,7 @@ fn select_lane_plan(
     width: usize,
     budget: &LaneBudget,
     greedy: bool,
+    sampled_mtp: bool,
     has_media: bool,
     (dflash2_loaded, has_qwen27_dflash2_nax_qmv, has_nax_sdpa): (bool, bool, bool),
 ) -> Result<(Plan, bool, bool)> {
@@ -821,7 +839,7 @@ fn select_lane_plan(
                 | vesperforge::precision::ModelKind::Ernie55
                 | vesperforge::precision::ModelKind::NemoChonk
         )
-        && text_engine::session_mtp(kind, mtp_loaded, plan, greedy);
+        && text_engine::session_mtp(kind, mtp_loaded, plan, greedy || sampled_mtp);
     Ok((plan, mtp, false))
 }
 
@@ -2756,8 +2774,18 @@ impl TextEngineBackend for NativeText {
             prepared.lane.open.mode
         };
         prepared.lane.open.mode = mode;
-        let (plan, mtp, dflash2) =
-            self.lane_plan(layout, mode, width, &prepared.budget, greedy, has_media, dflash2_caps)?;
+        let sampled_mtp = !greedy
+            && supports_sampled_mtp_spec(layout.kind(), mode, &prepared.lane.readout.spec);
+        let (plan, mtp, dflash2) = self.lane_plan(
+            layout,
+            mode,
+            width,
+            &prepared.budget,
+            greedy,
+            sampled_mtp,
+            has_media,
+            dflash2_caps,
+        )?;
         prepared.lane.open.plan = plan;
         prepared.lane.open.mtp = mtp;
         prepared.lane.open.dflash2 = dflash2;
@@ -2852,7 +2880,10 @@ impl TextEngineBackend for NativeText {
         }
         let mode = request.precision.unwrap_or(self.precision);
         let budget = self.lane_budget(Some(layout), rendered.size);
-        let (plan, mtp, _) = self.lane_plan(layout, mode, width, &budget, greedy, false, dflash2_caps)?;
+        let sampled_mtp = !greedy
+            && supports_sampled_mtp_spec(layout.kind(), mode, &request.sampling);
+        let (plan, mtp, _) =
+            self.lane_plan(layout, mode, width, &budget, greedy, sampled_mtp, false, dflash2_caps)?;
         let snapshots =
             self.pick_snapshot(layout, &streaming, mode, plan, mtp, &rendered.ids, Some(cache.read_only()));
         Ok(match snapshots {
@@ -2990,8 +3021,18 @@ impl NativeText {
                 let greedy = request.sampling.is_greedy_unconstrained()
                     || (grammar.is_some()
                         && supports_greedy_constrained_spec(layout.kind(), &request.sampling));
-                let (plan, mtp, dflash2) =
-                    self.lane_plan(layout, effective_mode, width, &budget, greedy, has_media, dflash2_caps)?;
+                let sampled_mtp = !greedy
+                    && supports_sampled_mtp_spec(layout.kind(), effective_mode, &request.sampling);
+                let (plan, mtp, dflash2) = self.lane_plan(
+                    layout,
+                    effective_mode,
+                    width,
+                    &budget,
+                    greedy,
+                    sampled_mtp,
+                    has_media,
+                    dflash2_caps,
+                )?;
                 // A changed checkpoint is an error here, never a snapshot miss. Verify weights
                 // before opening any temporary cache scope.
                 streaming.verify().map_err(|error| weights_changed(&error))?;
@@ -3417,6 +3458,7 @@ impl NativeText {
         width: usize,
         budget: &LaneBudget,
         greedy: bool,
+        sampled_mtp: bool,
         has_media: bool,
         dflash2_caps: (bool, bool, bool),
     ) -> Result<(Plan, bool, bool)> {
@@ -3427,6 +3469,7 @@ impl NativeText {
             width,
             budget,
             greedy,
+            sampled_mtp,
             has_media,
             dflash2_caps,
         )
@@ -3641,6 +3684,30 @@ impl Device for OwnedDevice {
     ) -> std::result::Result<MtpStep, TextError> {
         self.with_dependent_mut(|_, device| {
             device.mtp_verify_constrained(slot, token, draft, max_rows, constraint)
+        })
+    }
+    fn supports_sampled_mtp(&self) -> bool {
+        self.with_dependent(|_, device| device.supports_sampled_mtp())
+    }
+    fn mtp_draft_sampled(
+        &mut self,
+        slot: usize,
+        token: u32,
+        readout: &Readout,
+    ) -> std::result::Result<u32, TextError> {
+        self.with_dependent_mut(|_, device| device.mtp_draft_sampled(slot, token, readout))
+    }
+    fn mtp_verify_sampled(
+        &mut self,
+        slot: usize,
+        token: u32,
+        draft: u32,
+        max_rows: usize,
+        readout: &Readout,
+        constraint: Option<&mut Constraint>,
+    ) -> std::result::Result<MtpStep, TextError> {
+        self.with_dependent_mut(|_, device| {
+            device.mtp_verify_sampled(slot, token, draft, max_rows, readout, constraint)
         })
     }
     fn dflash2_propose(
@@ -3949,6 +4016,29 @@ impl<D: Device> Device for ArbiterDevice<D> {
         constraint: &mut Constraint,
     ) -> std::result::Result<MtpStep, TextError> {
         self.inner_mut().mtp_verify_constrained(slot, token, draft, max_rows, constraint)
+    }
+    fn supports_sampled_mtp(&self) -> bool {
+        self.inner().supports_sampled_mtp()
+    }
+    fn mtp_draft_sampled(
+        &mut self,
+        slot: usize,
+        token: u32,
+        readout: &Readout,
+    ) -> std::result::Result<u32, TextError> {
+        self.inner_mut().mtp_draft_sampled(slot, token, readout)
+    }
+    fn mtp_verify_sampled(
+        &mut self,
+        slot: usize,
+        token: u32,
+        draft: u32,
+        max_rows: usize,
+        readout: &Readout,
+        constraint: Option<&mut Constraint>,
+    ) -> std::result::Result<MtpStep, TextError> {
+        self.inner_mut()
+            .mtp_verify_sampled(slot, token, draft, max_rows, readout, constraint)
     }
     fn dflash2_propose(
         &mut self,
@@ -10719,9 +10809,9 @@ mod cache_probe_tests {
         let (layout, width, streaming, dflash2_caps) = native.loaded_lane().unwrap();
         let boundaries = layout.prefill_boundaries(ids.len());
         assert!(boundaries.len() >= 3, "{boundaries:?}");
-        let (plan, mtp, _) = native.lane_plan(layout, native.precision, width, &prepared.budget, greedy, false, dflash2_caps).unwrap();
+        let (plan, mtp, _) = native.lane_plan(layout, native.precision, width, &prepared.budget, greedy, false, false, dflash2_caps).unwrap();
         assert_eq!(
-            native.lane_plan(layout, native.precision, width, &prepared.budget, true, true, dflash2_caps).unwrap(),
+            native.lane_plan(layout, native.precision, width, &prepared.budget, true, false, true, dflash2_caps).unwrap(),
             (Plan::EXACT, false, false)
         );
         let snapshots = native.pick_snapshot(layout, &streaming, native.precision, plan, mtp, &ids, Some(scope))
@@ -10815,7 +10905,7 @@ mod cache_probe_tests {
                 .unwrap();
             let (layout, width, _, dflash2_caps) = exact_server.loaded_lane().unwrap();
             let (expected_plan, _, _) = exact_server
-                .lane_plan(layout, override_mode, width, &prepared.budget, true, false, dflash2_caps)
+                .lane_plan(layout, override_mode, width, &prepared.budget, true, false, false, dflash2_caps)
                 .unwrap();
             assert_eq!(prepared.lane.open.mode, override_mode);
             assert_eq!(prepared.lane.open.plan, expected_plan);
@@ -12389,6 +12479,7 @@ mod multimodal_tests {
                 4,
                 &budget,
                 true,
+                false,
                 true,
                 (true, true, true),
             )
@@ -12405,6 +12496,7 @@ mod multimodal_tests {
                 &budget,
                 true,
                 false,
+                false,
                 (true, true, true),
             )
             .unwrap(),
@@ -12419,6 +12511,7 @@ mod multimodal_tests {
                 4,
                 &budget,
                 true,
+                false,
                 false,
                 (true, true, true),
             )
@@ -12435,6 +12528,7 @@ mod multimodal_tests {
                 &budget,
                 true,
                 false,
+                false,
                 (true, false, false),
             )
             .unwrap(),
@@ -12448,6 +12542,7 @@ mod multimodal_tests {
             4,
             &budget,
             false,
+            true,
             false,
             (true, true, true),
         )
@@ -12475,6 +12570,7 @@ mod multimodal_tests {
                         &budget,
                         greedy,
                         false,
+                        false,
                         (false, false, false),
                     )
                     .unwrap(),
@@ -12489,6 +12585,7 @@ mod multimodal_tests {
                     4,
                     &budget,
                     true,
+                    false,
                     true,
                     (false, false, false),
                 )
@@ -12721,6 +12818,207 @@ mod multimodal_tests {
         assert_eq!(arbiter.evict_idle_vision(Duration::from_secs(60)), 0);
         assert_eq!(arbiter.evict(), 0);
         arbiter.slot = None;
+    }
+
+    #[test]
+    fn arbiter_device_forwards_sampled_mtp_and_lane_plan_enables_sampled_mtp() {
+        use vesperforge::precision::{ModelKind, Plan, PrecisionMode};
+        use vesperforge::protocol::SamplingSpec;
+        use vesperforge::text::MTP_VERIFY_ROWS;
+
+        struct SampledMtpSpy {
+            draft_calls: usize,
+            verify_calls: usize,
+        }
+
+        impl Device for SampledMtpSpy {
+            fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+                Ok(Opened::default())
+            }
+            fn close(&mut self, _: usize) {}
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+                Ok(())
+            }
+            fn facts(&self, _: usize) -> Facts {
+                Facts {
+                    plan: Plan::EXACT,
+                    plain_plan: Plan::EXACT,
+                    guard_nax_width: false,
+                    mode: PrecisionMode::Auto,
+                    context_left: 16,
+                    prefill_remaining: 0,
+                    mtp_ready: true,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn defers_prefill(&self) -> bool {
+                false
+            }
+            fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+                Ok(None)
+            }
+            fn prefill_cohort(&mut self, _: &[usize], _: &[Readout]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+                Vec::new()
+            }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+                Vec::new()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> {
+                Ok(0)
+            }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> {
+                Ok(0)
+            }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+                Vec::new()
+            }
+            fn mtp_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: u32,
+                _: usize,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<MtpStep, TextError> {
+                unreachable!()
+            }
+            fn supports_sampled_mtp(&self) -> bool {
+                true
+            }
+            fn mtp_draft_sampled(
+                &mut self,
+                slot: usize,
+                token: u32,
+                readout: &Readout,
+            ) -> std::result::Result<u32, TextError> {
+                self.draft_calls += 1;
+                assert_eq!(slot, 3);
+                assert_eq!(token, 17);
+                assert!((readout.spec.temperature - 0.7).abs() < 1e-6);
+                Ok(42)
+            }
+            fn mtp_verify_sampled(
+                &mut self,
+                slot: usize,
+                token: u32,
+                draft: u32,
+                max_rows: usize,
+                readout: &Readout,
+                constraint: Option<&mut vesperforge::grammar::Constraint>,
+            ) -> std::result::Result<MtpStep, TextError> {
+                self.verify_calls += 1;
+                assert_eq!(slot, 3);
+                assert_eq!(token, 17);
+                assert_eq!(draft, 42);
+                assert_eq!(max_rows, 4);
+                assert!((readout.spec.temperature - 0.7).abs() < 1e-6);
+                assert!(constraint.is_none());
+                let mut tokens = [0u32; MTP_VERIFY_ROWS];
+                tokens[0] = 42;
+                tokens[1] = 99;
+                Ok(MtpStep { tokens, count: 2, draft: 100 })
+            }
+            fn dflash2_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: usize,
+                _: &Readout,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+                unreachable!()
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                unreachable!()
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+                Ok(None)
+            }
+            fn evict(&mut self) -> u64 {
+                0
+            }
+            fn now(&self) -> Duration {
+                Duration::ZERO
+            }
+        }
+
+        let mut arbiter = ArbiterDevice {
+            inner: Some(SampledMtpSpy {
+                draft_calls: 0,
+                verify_calls: 0,
+            }),
+            slot: None,
+            loaded: Arc::new(RwLock::new((1, None))),
+            generation: 1,
+            extra_resident_bytes: 0,
+            extra_peak_bytes: 0,
+            vision_cold_bytes: 0,
+            vision_resident_bytes: Arc::default(),
+            wired_target: None,
+            auto_wired_ceiling: None,
+            cache_limit: None,
+        };
+        let readout = Readout {
+            spec: SamplingSpec {
+                temperature: 0.7,
+                ..Default::default()
+            },
+            mask: None,
+        };
+        assert!(arbiter.supports_sampled_mtp());
+        assert_eq!(arbiter.mtp_draft_sampled(3, 17, &readout).unwrap(), 42);
+        let step = arbiter
+            .mtp_verify_sampled(3, 17, 42, 4, &readout, None)
+            .unwrap();
+        assert_eq!(step.committed(), &[42, 99]);
+        assert_eq!(step.proposal(), Some(100));
+        assert_eq!(arbiter.inner().draft_calls, 1);
+        assert_eq!(arbiter.inner().verify_calls, 1);
+
+        let budget = budget_of(4096);
+        let sampled_spec = SamplingSpec {
+            temperature: 0.7,
+            ..Default::default()
+        };
+        let greedy_spec = SamplingSpec::default();
+        for kind in [ModelKind::Qwen27, ModelKind::Qwen4Moe35B, ModelKind::FlashNext] {
+            assert!(supports_sampled_mtp_spec(kind, PrecisionMode::Auto, &sampled_spec));
+            assert!(!supports_sampled_mtp_spec(kind, PrecisionMode::Exact, &sampled_spec));
+            assert!(!supports_sampled_mtp_spec(kind, PrecisionMode::Auto, &greedy_spec));
+            let (plan, mtp, dflash2) = select_lane_plan(
+                kind,
+                true,
+                PrecisionMode::Auto,
+                4,
+                &budget,
+                false,
+                true,
+                false,
+                (false, false, false),
+            )
+            .unwrap();
+            assert!(plan.for_decode().is_exact());
+            assert!(mtp);
+            assert!(!dflash2);
+            let (_, exact_mtp, _) = select_lane_plan(
+                kind,
+                true,
+                PrecisionMode::Exact,
+                4,
+                &budget,
+                false,
+                false,
+                false,
+                (false, false, false),
+            )
+            .unwrap();
+            assert!(!exact_mtp);
+        }
+        assert!(!supports_sampled_mtp_spec(ModelKind::Glm53, PrecisionMode::Auto, &sampled_spec));
     }
 
     #[test]

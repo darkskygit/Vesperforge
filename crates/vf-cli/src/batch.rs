@@ -562,6 +562,14 @@ impl LaneCore {
             )
     }
 
+    fn supports_sampled_mtp(&self, model_supports_sampled_mtp: bool, mode: PrecisionMode) -> bool {
+        model_supports_sampled_mtp
+            && mode.allows_certified_defaults()
+            && self.spec.temperature.is_finite()
+            && self.spec.temperature > 0.0
+            && self.spec.presence_penalty.is_finite()
+    }
+
     fn supports_dflash2(&self) -> bool {
         (self.grammar.is_none() && self.spec.supports_dflash2()) || self.is_greedy_constrained()
     }
@@ -1202,9 +1210,10 @@ fn admit<'model>(
             .map_err(|err| ("dflash2", err.to_string()))?;
     }
     let mtp_greedy = !special || lane_core.supports_constrained_mtp(model.kind());
+    let mtp_sampled = lane_core.supports_sampled_mtp(model.supports_sampled_mtp(), mode);
     let mtp = !use_external_draft
         && !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
-        && text_engine::session_mtp(model.kind(), model.mtp_loaded(), plan, mtp_greedy);
+        && text_engine::session_mtp(model.kind(), model.mtp_loaded(), plan, mtp_greedy || mtp_sampled);
     if require_mtp {
         check_batch_mtp_file(model.kind(), plan, max_width, mtp)?;
     }
@@ -2187,6 +2196,44 @@ fn constrained_mtp_eligible(
         && mtp_ready
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sampled_mtp_eligible(
+    kind: precision::ModelKind,
+    mtp_loaded: bool,
+    model_supports_sampled_mtp: bool,
+    plan: Plan,
+    observe_margins: bool,
+    mode: PrecisionMode,
+    spec: &SamplingSpec,
+    external_draft: bool,
+    remaining: usize,
+    can_verify_mtp_pair: bool,
+    mtp_ready: bool,
+) -> bool {
+    model_supports_sampled_mtp
+        && !external_draft
+        && text_engine::lane_mtp(kind, mtp_loaded, plan, !observe_margins)
+        && mode.allows_certified_defaults()
+        && spec.temperature.is_finite()
+        && spec.temperature > 0.0
+        && spec.presence_penalty.is_finite()
+        && remaining >= 2
+        && can_verify_mtp_pair
+        && mtp_ready
+}
+
+fn select_solo_sampled_mtp_slot(
+    sampled: &[usize],
+    ready: &[usize],
+    is_eligible: impl FnOnce(usize) -> bool,
+) -> Option<usize> {
+    if sampled.len() == 1 && ready.is_empty() && is_eligible(sampled[0]) {
+        Some(sampled[0])
+    } else {
+        None
+    }
+}
+
 fn split_constrained_ready_slots(
     ready: Vec<usize>,
     mut is_constrained: impl FnMut(usize) -> bool,
@@ -2242,6 +2289,31 @@ fn decode_tick<'model>(
     let Some((plan, sampled, mut ready)) = selected else {
         return Ok(false);
     };
+    let solo_sampled_mtp = select_solo_sampled_mtp_slot(&sampled, &ready, |slot| {
+        let lane = slots[slot].as_ref().expect("ready slot");
+        sampled_mtp_eligible(
+            model.kind(),
+            model.mtp_loaded(),
+            model.supports_sampled_mtp(),
+            plan,
+            run.observe_margins,
+            lane.mode,
+            &lane.core.spec,
+            lane.external_draft_enabled || lane.session.dflash2_active(),
+            lane.generation.limit.saturating_sub(lane.generation.ids.len()),
+            lane.session.can_verify_mtp_pair(),
+            lane.session.mtp_ready(),
+        )
+    });
+    if let Some(slot) = solo_sampled_mtp {
+        decode_mtp_sampled(slots, slot, run)?;
+        return Ok(true);
+    }
+    for &slot in &sampled {
+        if let Some(lane) = slots[slot].as_mut() {
+            lane.mtp_draft = None;
+        }
+    }
     let (batched, serial): (Vec<_>, Vec<_>) = sampled.into_iter().partition(|&slot| {
         let lane = slots[slot].as_ref().expect("ready slot");
         can_batch_sampled(
@@ -2848,6 +2920,52 @@ fn decode_mtp_greedy<'model>(
             let lane = slots[slot].take().expect("ready slot");
             let line_no = lane.line_no;
             run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_mtp_sampled<'model>(
+    slots: &mut [Option<Lane<'model>>],
+    slot: usize,
+    run: &mut Run<'_, 'model, impl Observer>,
+) -> CliResult<()> {
+    let lane = slots[slot].as_mut().expect("ready slot");
+    let token = *lane.generation.ids.last().expect("decode input token");
+    let remaining = lane.generation.limit - lane.generation.ids.len();
+    let lossy_step = !lane.session.decode_plan_for_width(1).for_sampled_decode().for_decode().is_exact();
+    let mask = lane.core.mask();
+    let start = Instant::now();
+    let draft = match lane.mtp_draft.take() {
+        Some(draft) => Ok(draft),
+        None => lane
+            .session
+            .mtp_draft_sampled(token, &lane.core.spec, mask.as_ref().map(|m| m.words.as_slice())),
+    };
+    let result = draft.and_then(|draft| {
+        let mut working = lane.core.constraint.clone();
+        lane.session
+            .mtp_verify_sampled(token, draft, remaining, &lane.core.spec, working.as_mut())
+    });
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    match result {
+        Ok(step) if step.count > 0 => {
+            lane.record_decode(1, elapsed);
+            run.stats.record_decode(1, elapsed, !lane.warmup);
+            run.accept_mtp(slots, slot, step, lossy_step, finished - run.started, None)?;
+        }
+        Ok(_) => {
+            lane.mtp_draft = None;
+            decode_sampled(slots, slot, run)?;
+        }
+        Err(err) => {
+            lane.mtp_draft = None;
+            if !err.is_interrupted() && lane.session.is_decode_ready() {
+                decode_sampled(slots, slot, run)?;
+            } else {
+                run.fail_sampled_decode(slots, slot, err, lossy_step, finished - run.started)?;
+            }
         }
     }
     Ok(())
@@ -6482,4 +6600,171 @@ fn mtp_summary_computes_ratios_and_counts() {
     assert_eq!(mtp["draft_rows"], json!(30));
     assert!((mtp["tokens_per_step"].as_f64().unwrap() - 2.0).abs() < 1e-9);
     assert!((mtp["per_draft_acceptance"].as_f64().unwrap() - (20.0 / 30.0)).abs() < 1e-9);
+}
+
+#[test]
+fn sampled_mtp_eligibility_and_width_gating() {
+    let sampled = SamplingSpec {
+        temperature: 0.7,
+        ..Default::default()
+    };
+    let greedy = SamplingSpec::default();
+    let bad_temp = SamplingSpec {
+        temperature: f32::NAN,
+        ..Default::default()
+    };
+    let bad_penalty = SamplingSpec {
+        temperature: 0.7,
+        presence_penalty: f32::INFINITY,
+        ..Default::default()
+    };
+
+    for kind in [
+        precision::ModelKind::Qwen27,
+        precision::ModelKind::Qwen4Moe35B,
+        precision::ModelKind::FlashNext,
+    ] {
+        assert!(sampled_mtp_eligible(
+            kind,
+            true,
+            true,
+            Plan::EXACT,
+            false,
+            PrecisionMode::Auto,
+            &sampled,
+            false,
+            8,
+            true,
+            true,
+        ));
+        assert!(!sampled_mtp_eligible(
+            kind,
+            true,
+            true,
+            Plan::EXACT,
+            false,
+            PrecisionMode::Exact,
+            &sampled,
+            false,
+            8,
+            true,
+            true,
+        ));
+        assert!(!sampled_mtp_eligible(
+            kind,
+            true,
+            true,
+            Plan::EXACT,
+            false,
+            PrecisionMode::Auto,
+            &greedy,
+            false,
+            8,
+            true,
+            true,
+        ));
+    }
+
+    let cases = [
+        (false, false, false, &sampled, 8, true, true),
+        (true, true, false, &sampled, 8, true, true),
+        (true, false, true, &sampled, 8, true, true),
+        (true, false, false, &bad_temp, 8, true, true),
+        (true, false, false, &bad_penalty, 8, true, true),
+        (true, false, false, &sampled, 1, true, true),
+        (true, false, false, &sampled, 8, false, true),
+        (true, false, false, &sampled, 8, true, false),
+    ];
+    for (model_supports, observe_margins, external_draft, spec, remaining, can_pair, mtp_ready) in cases {
+        assert!(!sampled_mtp_eligible(
+            precision::ModelKind::Qwen27,
+            true,
+            model_supports,
+            Plan::EXACT,
+            observe_margins,
+            PrecisionMode::Auto,
+            spec,
+            external_draft,
+            remaining,
+            can_pair,
+            mtp_ready,
+        ));
+    }
+
+    assert_eq!(select_solo_sampled_mtp_slot(&[0], &[], |_| true), Some(0));
+    assert_eq!(select_solo_sampled_mtp_slot(&[0], &[], |_| false), None);
+    assert_eq!(select_solo_sampled_mtp_slot(&[0, 1], &[], |_| true), None);
+    assert_eq!(select_solo_sampled_mtp_slot(&[0], &[1], |_| true), None);
+}
+
+#[test]
+fn sampled_mtp_step_truncates_at_stop_and_limit_and_records_stats() {
+    let mut tokens = [0u32; MTP_VERIFY_ROWS];
+    tokens[0] = 9;
+    tokens[1] = 10;
+    let stop_step = MtpStep {
+        tokens,
+        count: 2,
+        draft: 11,
+    };
+    let mut generation = Generation {
+        ids: vec![1],
+        first_eos: None,
+        margins: Vec::new(),
+        limit: 4,
+        ignore_eos: false,
+        stops: vec![9],
+    };
+    let mut stop_reason = None;
+    for &tok in stop_step.committed() {
+        stop_reason = generation.accept(tok, &[2], None);
+        if stop_reason.is_some() {
+            break;
+        }
+    }
+    assert_eq!(stop_reason, Some("stop"));
+    assert_eq!(generation.ids, vec![1]);
+
+    tokens[0] = 5;
+    tokens[1] = 6;
+    let limit_step = MtpStep {
+        tokens,
+        count: 2,
+        draft: 7,
+    };
+    let mut bounded = Generation {
+        ids: vec![1],
+        first_eos: None,
+        margins: Vec::new(),
+        limit: 3,
+        ignore_eos: false,
+        stops: Vec::new(),
+    };
+    let mut limit_reason = None;
+    for &tok in limit_step.committed() {
+        limit_reason = bounded.accept(tok, &[2], None);
+        if limit_reason.is_some() {
+            break;
+        }
+    }
+    assert_eq!(limit_reason, Some("length"));
+    assert_eq!(bounded.ids, vec![1, 5, 6]);
+
+    let mut stats = Stats::with_streams(1);
+    stats.record_mtp(vesperforge::text::MtpStats {
+        drafts: 4,
+        verify_steps: 4,
+        accepted: 3,
+        committed: 7,
+        folded_rows: 3,
+        draft_rows: 4,
+        valid: true,
+        norm_repairs: 0,
+    });
+    let mtp = stats.mtp_summary();
+    assert_eq!(mtp["drafts"], json!(4));
+    assert_eq!(mtp["verify_steps"], json!(4));
+    assert_eq!(mtp["accepted"], json!(3));
+    assert_eq!(mtp["committed"], json!(7));
+    assert_eq!(mtp["draft_rows"], json!(4));
 }
