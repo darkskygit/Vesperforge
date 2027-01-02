@@ -162,7 +162,7 @@ impl ContextStoreBackend for NativeContextStore {
             ContextScope::Durable => self.durable().lease(block).is_some(),
             ContextScope::Ephemeral(id) => {
                 let store = self.ephemeral.lock().unwrap().get(id).cloned();
-                store.is_some_and(|store| store.restore(block).ok().flatten().is_some())
+                store.is_some_and(|store| store.lease(block).is_some())
             }
         }
     }
@@ -12741,5 +12741,85 @@ mod multimodal_tests {
         drop(up_loader);
         assert_eq!(arbiter.active_slot_count(), baseline_slots);
         assert_eq!(arbiter.current_limits().1, expected_cache);
+    }
+
+    #[test]
+    fn ephemeral_contains_tip_uses_index_without_decrypt_restore() {
+        use std::io::{Seek, SeekFrom, Write};
+        use vesperforge::session_cache::{BlockChain, Domain};
+        use vesperforge::text::{SNAPSHOT_BLOCK, SnapshotRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = NativeContextStore::open(dir.path(), true).unwrap();
+        let scope_id = ContextScope::Ephemeral("ephem-index-only".to_owned());
+        let cache_scope = store.session_scope(&scope_id).expect("ephemeral session scope");
+        let domain = Domain::new([91; 32], b"ephemeral-contains-tip".to_vec());
+        let tokens: Vec<u32> = (0..SNAPSHOT_BLOCK as u32).collect();
+        let mut chain = BlockChain::default();
+        let plan = cache_scope
+            .store_durable_with_chains(
+                &domain,
+                Some(&mut chain),
+                None,
+                &tokens,
+                SNAPSHOT_BLOCK,
+                Duration::from_secs(5),
+                |ends, sink| {
+                    ends.iter().all(|&end| {
+                        sink(SnapshotRecord::Block {
+                            end: end as usize,
+                            bytes: &[0x42u8; 128],
+                            cells: 0,
+                        })
+                    }) && sink(SnapshotRecord::Anchor {
+                        end: SNAPSHOT_BLOCK,
+                        bytes: b"ephemeral-anchor-payload",
+                    })
+                },
+            )
+            .expect("durable ephemeral snapshot");
+
+        assert!(store.contains_tip(&scope_id, &plan.tip.0));
+        assert!(!store.contains_tip(&scope_id, &[0xEE; 32]));
+        assert!(!store.contains_tip(
+            &ContextScope::Ephemeral("unknown-scope".to_owned()),
+            &plan.tip.0,
+        ));
+
+        // Corrupt every encrypted ephemeral segment on disk so restore fails AEAD decryption.
+        let mut corrupted = 0usize;
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("ephemeral-") && name.ends_with(".seg") {
+                let mut bytes = std::fs::read(&path).unwrap();
+                assert!(bytes.len() > 64);
+                for byte in &mut bytes[64..] {
+                    *byte ^= 0xFF;
+                }
+                let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.seek(SeekFrom::Start(0)).unwrap();
+                file.write_all(&bytes).unwrap();
+                file.sync_all().unwrap();
+                corrupted += 1;
+            }
+        }
+        assert!(corrupted >= 1, "expected at least one encrypted ephemeral segment file");
+
+        // Index lookup via lease must still report hit without reading or decrypting disk data.
+        assert!(
+            store.contains_tip(&scope_id, &plan.tip.0),
+            "contains_tip must use the in-memory index instead of decrypting from disk"
+        );
+
+        // Confirm that a full restore actually fails against the corrupted ciphertext.
+        let ephem_handle = store.scope_ephemeral("ephem-index-only").unwrap();
+        assert!(
+            ephem_handle.restore(plan.tip).ok().flatten().is_none(),
+            "full restore must fail on corrupted encrypted segment"
+        );
+
+        store.release_scope(&scope_id);
+        assert!(!store.contains_tip(&scope_id, &plan.tip.0));
     }
 }

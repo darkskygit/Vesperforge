@@ -304,6 +304,59 @@ pub struct SnapshotPlan {
     prompt_tokens: usize,
 }
 
+/// Snapshot records queued to the disk write-behind ring and awaiting durability verification.
+pub struct PendingDurableCapture {
+    scope: CacheScope,
+    plan: SnapshotPlan,
+    tickets: Vec<CaptureTicket>,
+}
+
+impl PendingDurableCapture {
+    /// Plan describing the queued blocks and anchor.
+    pub fn plan(&self) -> &SnapshotPlan {
+        &self.plan
+    }
+
+    /// Consume this handle and return the snapshot plan.
+    pub fn into_plan(self) -> SnapshotPlan {
+        self.plan
+    }
+
+    /// Wait until every queued record reaches disk durability before `deadline`.
+    pub fn wait_durable_before(
+        &self,
+        deadline: Instant,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        let Records::Disk { cache, .. } = &self.scope.records else {
+            return false;
+        };
+        for ticket in &self.tickets {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !cache.ring.wait_durable(ticket, remaining) {
+                return false;
+            }
+        }
+        !cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Wait for disk durability and verify every block and anchor record on disk before
+    /// `deadline`. Returns `false` on timeout, verification failure, or cancellation.
+    pub fn wait_and_verify_before(
+        &self,
+        deadline: Instant,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        if !self.wait_durable_before(deadline, cancel) {
+            return false;
+        }
+        self.scope.verify_durable_plan_inner(&self.plan, Some(deadline), cancel)
+    }
+}
+
 impl SnapshotPlan {
     fn keys(&self) -> ChainKeys<'_> {
         ChainKeys {
@@ -835,15 +888,20 @@ impl CacheScope {
     /// Verify that every attention block, ragged metadata record, and anchor part of `plan`
     /// is present in the disk store and passes a real disk read and integrity check.
     pub fn verify_durable_plan(&self, plan: &SnapshotPlan) -> bool {
-        self.verify_durable_plan_inner(plan, None)
+        self.verify_durable_plan_inner(plan, None, None)
     }
 
     /// Like [`verify_durable_plan`](Self::verify_durable_plan), aborting if `deadline` elapses.
     pub fn verify_durable_plan_before(&self, plan: &SnapshotPlan, deadline: Instant) -> bool {
-        self.verify_durable_plan_inner(plan, Some(deadline))
+        self.verify_durable_plan_inner(plan, Some(deadline), None)
     }
 
-    fn verify_durable_plan_inner(&self, plan: &SnapshotPlan, deadline: Option<Instant>) -> bool {
+    fn verify_durable_plan_inner(
+        &self,
+        plan: &SnapshotPlan,
+        deadline: Option<Instant>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> bool {
         let Records::Disk { cache, ephemeral } = &self.records else {
             return false;
         };
@@ -851,6 +909,9 @@ impl CacheScope {
             return false;
         }
         let read_verified = |key: BlockKey| -> Option<Arc<Payload>> {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return None;
+            }
             if deadline.is_some_and(|limit| Instant::now() >= limit) {
                 return None;
             }
@@ -872,16 +933,19 @@ impl CacheScope {
                 return false;
             }
         }
-        let Some(first) = read_verified(plan.tip) else {
-            return false;
-        };
-        let bytes: &[u8] = (*first).as_ref();
-        let Some(parts) = bytes
-            .get(..ANCHOR_HEADER)
-            .and_then(|head| head.try_into().ok())
-            .map(u64::from_le_bytes)
-        else {
-            return false;
+        let parts = {
+            let Some(first) = read_verified(plan.tip) else {
+                return false;
+            };
+            let bytes: &[u8] = (*first).as_ref();
+            let Some(parts) = bytes
+                .get(..ANCHOR_HEADER)
+                .and_then(|head| head.try_into().ok())
+                .map(u64::from_le_bytes)
+            else {
+                return false;
+            };
+            parts
         };
         if parts == 0 {
             return false;
@@ -891,6 +955,9 @@ impl CacheScope {
             if read_verified(part_key).is_none() {
                 return false;
             }
+        }
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return false;
         }
         if deadline.is_some_and(|limit| Instant::now() > limit) {
             return false;
@@ -1589,9 +1656,10 @@ impl CacheScope {
         fault.map_or(Ok(tip), Err)
     }
 
-    /// Capture a complete snapshot (blocks and anchor) at the current boundary, wait for ring
-    /// space, and block up to `timeout` until every queued record reaches disk durability.
-    pub fn capture_durable_at_with_chains(
+    /// Queue a complete snapshot into the disk write-behind ring at the current boundary
+    /// without waiting for disk durability, returning a handle that can wait and verify
+    /// off the device thread.
+    pub fn queue_durable_at_with_chains(
         &self,
         domain: &Domain,
         domain_chain: Option<&mut BlockChain>,
@@ -1599,7 +1667,7 @@ impl CacheScope {
         session: &mut TextSession<'_>,
         tokens: &[u32],
         deadline: Instant,
-    ) -> Result<Option<SnapshotPlan>, TextError> {
+    ) -> Result<Option<PendingDurableCapture>, TextError> {
         if !self.can_persist_cold_blocks() || Instant::now() >= deadline {
             return Ok(None);
         }
@@ -1607,7 +1675,7 @@ impl CacheScope {
         let Some((end, _)) = session.snapshot_boundary() else { return Ok(None) };
         model.verify_streaming_weights()?;
         let mut fault = None;
-        let plan = self.store_durable_with_chains_before(
+        let pending = self.queue_durable_with_chains_before(
             domain,
             domain_chain,
             canonical,
@@ -1625,7 +1693,34 @@ impl CacheScope {
             },
         );
         model.verify_streaming_weights()?;
-        fault.map_or(Ok(plan), Err)
+        fault.map_or(Ok(pending), Err)
+    }
+
+    /// Capture a complete snapshot (blocks and anchor) at the current boundary, wait for ring
+    /// space, and block up to `timeout` until every queued record reaches disk durability.
+    pub fn capture_durable_at_with_chains(
+        &self,
+        domain: &Domain,
+        domain_chain: Option<&mut BlockChain>,
+        canonical: Option<(&Domain, Option<&mut BlockChain>, usize)>,
+        session: &mut TextSession<'_>,
+        tokens: &[u32],
+        deadline: Instant,
+    ) -> Result<Option<SnapshotPlan>, TextError> {
+        let Some(pending) = self.queue_durable_at_with_chains(
+            domain,
+            domain_chain,
+            canonical,
+            session,
+            tokens,
+            deadline,
+        )? else {
+            return Ok(None);
+        };
+        if !pending.wait_durable_before(deadline, None) {
+            return Ok(None);
+        }
+        Ok(Some(pending.into_plan()))
     }
 
     /// Store a complete snapshot through the disk write-behind ring and block up to `timeout`
@@ -1651,9 +1746,9 @@ impl CacheScope {
         )
     }
 
-    /// Store a complete snapshot through the disk write-behind ring and block until `deadline`
-    /// for every queued block and anchor record to become durable.
-    pub fn store_durable_with_chains_before(
+    /// Queue a complete snapshot through the disk write-behind ring without blocking on
+    /// durability, returning a handle that waits for the ring tickets off-thread.
+    pub fn queue_durable_with_chains_before(
         &self,
         domain: &Domain,
         domain_chain: Option<&mut BlockChain>,
@@ -1662,7 +1757,7 @@ impl CacheScope {
         end: usize,
         deadline: Instant,
         export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
-    ) -> Option<SnapshotPlan> {
+    ) -> Option<PendingDurableCapture> {
         if !self.can_persist_cold_blocks() || Instant::now() >= deadline {
             return None;
         }
@@ -1688,13 +1783,38 @@ impl CacheScope {
         );
         tip?;
         let (plan, tickets) = captured?;
-        for ticket in &tickets {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if !cache.ring.wait_durable(ticket, remaining) {
-                return None;
-            }
+        Some(PendingDurableCapture {
+            scope: self.clone(),
+            plan,
+            tickets,
+        })
+    }
+
+    /// Store a complete snapshot through the disk write-behind ring and block until `deadline`
+    /// for every queued block and anchor record to become durable.
+    pub fn store_durable_with_chains_before(
+        &self,
+        domain: &Domain,
+        domain_chain: Option<&mut BlockChain>,
+        canonical: Option<(&Domain, Option<&mut BlockChain>, usize)>,
+        tokens: &[u32],
+        end: usize,
+        deadline: Instant,
+        export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
+    ) -> Option<SnapshotPlan> {
+        let pending = self.queue_durable_with_chains_before(
+            domain,
+            domain_chain,
+            canonical,
+            tokens,
+            end,
+            deadline,
+            export,
+        )?;
+        if !pending.wait_durable_before(deadline, None) {
+            return None;
         }
-        Some(plan)
+        Some(pending.into_plan())
     }
 
     /// Queue any missing attention blocks of `tokens[..end]` without an anchor, allowing long

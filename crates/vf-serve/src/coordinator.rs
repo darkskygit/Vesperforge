@@ -1384,6 +1384,21 @@ impl Coordinator {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_multi_lease(&self, grant: &AdmittedGrant) -> Lease {
+        let tx = self.tx.as_ref().expect("coordinator outbox").as_ref().clone();
+        Lease {
+            shared: self.shared.clone(),
+            memory: grant.lane_memory,
+            active: false,
+            retired: false,
+            handed_off: false,
+            submitted_text: false,
+            is_multi: true,
+            multi_grant: Some((grant.grant_id, tx)),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_multi_resume_lease(&self, grant: &AdmittedGrant) -> Lease {
         let tx = self.tx.as_ref().expect("coordinator outbox").as_ref().clone();
         Lease::from_multi_resume(self.shared.clone(), grant, tx)
@@ -2006,7 +2021,7 @@ fn run_single(
                     Ok(())
                 }
                 BatchEvent::TryGrow { .. } => Err(memory_fault()),
-                BatchEvent::LaneSuspended { .. } => Ok(()),
+                BatchEvent::LaneSuspended { .. } | BatchEvent::LaneSuspendAborted { .. } => Ok(()),
                 BatchEvent::SuspendedDropped { .. } => {
                     shared.dec_suspended_lanes(1);
                     Ok(())
@@ -2148,6 +2163,223 @@ fn vision_idle_timeout() -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveSpillKind {
+    SameModel {
+        model_id: String,
+    },
+    CrossModel {
+        target_id: String,
+        head_ticket_id: u64,
+    },
+}
+
+pub(crate) struct ActivePressureSpill {
+    pub(crate) kind: ActiveSpillKind,
+    pub(crate) deadline: Instant,
+    pub(crate) spilled_records: Vec<(String, u64)>,
+    pub(crate) tried_failed: std::collections::BTreeSet<(String, vesperforge::text_engine::LaneId)>,
+    pub(crate) inflight_model: Option<String>,
+}
+
+impl ActivePressureSpill {
+    pub(crate) fn new(kind: ActiveSpillKind, deadline: Instant) -> Self {
+        Self {
+            kind,
+            deadline,
+            spilled_records: Vec::new(),
+            tried_failed: std::collections::BTreeSet::new(),
+            inflight_model: None,
+        }
+    }
+
+    pub(crate) fn is_inflight(&self) -> bool {
+        self.inflight_model.is_some()
+    }
+
+    pub(crate) fn blocks_resume(&self, model_id: &str, suspended_id: u64) -> bool {
+        self.spilled_records
+            .iter()
+            .any(|(m, sid)| m == model_id && *sid == suspended_id)
+    }
+
+    pub(crate) fn record_aborted(
+        &mut self,
+        model_id: &str,
+        lane_ids: &[vesperforge::text_engine::LaneId],
+    ) {
+        for &lane_id in lane_ids {
+            self.tried_failed.insert((model_id.to_owned(), lane_id));
+        }
+        if self.inflight_model.as_deref() == Some(model_id) {
+            self.inflight_model = None;
+        }
+    }
+
+    pub(crate) fn remove_dropped(&mut self, model_id: &str, dropped_ids: &[u64]) {
+        self.spilled_records
+            .retain(|(m, sid)| !(m == model_id && dropped_ids.contains(sid)));
+    }
+
+    pub(crate) fn skip_lanes_for(
+        &self,
+        model_id: &str,
+    ) -> std::collections::BTreeSet<vesperforge::text_engine::LaneId> {
+        self.tried_failed
+            .iter()
+            .filter_map(|(m, lid)| (m == model_id).then_some(*lid))
+            .collect()
+    }
+
+    pub(crate) fn on_suspended(
+        &mut self,
+        model_id: &str,
+        suspended_ids: &[u64],
+        engine: &mut AdmissionEngine,
+        now_ms: u64,
+        os_available: u64,
+    ) -> (bool, Vec<Action>) {
+        if self.inflight_model.as_deref() == Some(model_id) {
+            self.inflight_model = None;
+        }
+        for &sid in suspended_ids {
+            self.spilled_records.push((model_id.to_owned(), sid));
+        }
+        match &self.kind {
+            ActiveSpillKind::SameModel { model_id } => {
+                engine.schedule_after_same_model_suspend(model_id, now_ms, os_available)
+            }
+            ActiveSpillKind::CrossModel { target_id, .. } => {
+                engine.schedule_after_cross_model_suspend(target_id, now_ms, os_available)
+            }
+        }
+    }
+
+    pub(crate) fn still_needed(&self, engine: &AdmissionEngine, now_ms: u64) -> bool {
+        match &self.kind {
+            ActiveSpillKind::SameModel { model_id } => {
+                engine.has_same_model_pressured_waiter(model_id, now_ms, 0)
+            }
+            ActiveSpillKind::CrossModel {
+                target_id,
+                head_ticket_id,
+            } => engine
+                .cross_model_pressured_target(now_ms, 0)
+                .is_some_and(|(t, tid)| t == *target_id && tid == *head_ticket_id),
+        }
+    }
+
+    pub(crate) fn victim_models(&self, engine: &AdmissionEngine) -> Vec<String> {
+        match &self.kind {
+            ActiveSpillKind::SameModel { model_id } => vec![model_id.clone()],
+            ActiveSpillKind::CrossModel { target_id, .. } => {
+                engine.cross_model_spill_victims(target_id)
+            }
+        }
+    }
+
+    pub(crate) fn mark_unsatisfied(self, engine: &mut AdmissionEngine) {
+        match self.kind {
+            ActiveSpillKind::SameModel { model_id } => {
+                engine.mark_unsatisfied_same_model_spill(&model_id);
+            }
+            ActiveSpillKind::CrossModel {
+                target_id,
+                head_ticket_id,
+            } => {
+                engine.mark_unsatisfied_cross_model_spill(&target_id, head_ticket_id);
+            }
+        }
+    }
+}
+
+pub(crate) fn advance_active_pressure_spill<C>(
+    active_spill: &mut Option<ActivePressureSpill>,
+    engine: &mut AdmissionEngine,
+    ctx: &mut C,
+    now_ms: u64,
+    os_available: u64,
+    mut try_spill: impl FnMut(
+        &mut C,
+        &str,
+        &std::collections::BTreeSet<vesperforge::text_engine::LaneId>,
+        Instant,
+        &mut AdmissionEngine,
+    ) -> (crate::text_api::SuspendAttempt, Option<u64>),
+    mut on_actions: impl FnMut(&mut C, Vec<Action>, &mut AdmissionEngine),
+    mut on_rollback: impl FnMut(&mut C, &str, u64, &mut AdmissionEngine),
+) {
+    loop {
+        let Some(spill) = active_spill.as_mut() else {
+            break;
+        };
+        if spill.is_inflight() {
+            break;
+        }
+        if Instant::now() >= spill.deadline {
+            let finished = active_spill.take().unwrap();
+            for (victim_id, suspended_id) in finished.spilled_records.into_iter().rev() {
+                on_rollback(ctx, &victim_id, suspended_id, engine);
+            }
+            break;
+        }
+        if !spill.still_needed(engine, now_ms) {
+            let finished = active_spill.take().unwrap();
+            for (victim_id, suspended_id) in finished.spilled_records.into_iter().rev() {
+                on_rollback(ctx, &victim_id, suspended_id, engine);
+            }
+            break;
+        }
+        let victim_models = spill.victim_models(engine);
+        let mut launched_or_spilled = false;
+        let mut satisfied = false;
+        for victim_id in victim_models {
+            if Instant::now() >= spill.deadline {
+                break;
+            }
+            let skip_lanes = spill.skip_lanes_for(&victim_id);
+            let (attempt, spilled_sid) =
+                try_spill(ctx, &victim_id, &skip_lanes, spill.deadline, engine);
+            match attempt {
+                crate::text_api::SuspendAttempt::PendingAsync => {
+                    spill.inflight_model = Some(victim_id);
+                    launched_or_spilled = true;
+                    break;
+                }
+                crate::text_api::SuspendAttempt::Suspended => {
+                    launched_or_spilled = true;
+                    if let Some(sid) = spilled_sid {
+                        let (ok, actions) =
+                            spill.on_suspended(&victim_id, &[sid], engine, now_ms, os_available);
+                        on_actions(ctx, actions, engine);
+                        if ok {
+                            satisfied = true;
+                        }
+                    }
+                    break;
+                }
+                crate::text_api::SuspendAttempt::None => continue,
+            }
+        }
+        if satisfied {
+            *active_spill = None;
+            break;
+        }
+        if !launched_or_spilled {
+            let timed_out = Instant::now() >= spill.deadline;
+            let finished = active_spill.take().unwrap();
+            let had_spills = !finished.spilled_records.is_empty();
+            for (victim_id, suspended_id) in finished.spilled_records.iter().rev() {
+                on_rollback(ctx, victim_id, *suspended_id, engine);
+            }
+            if !timed_out && had_spills {
+                finished.mark_unsatisfied(engine);
+            }
+            break;
+        }
+    }
+}
+
 fn run_multi(
     rx: Inbox,
     resume_tx: Weak<Outbox>,
@@ -2195,6 +2427,7 @@ fn run_multi(
     let mut last_pressure_poll = Instant::now();
     let vision_idle = vision_idle_timeout();
     let mut last_pressure_suspend_ms: Option<u64> = None;
+    let mut active_spill: Option<ActivePressureSpill> = None;
     let mut closed = false;
 
     let refresh_shared = |engine: &AdmissionEngine| {
@@ -2908,6 +3141,65 @@ fn run_multi(
         }
     };
 
+    let advance_spill = |active_spill: &mut Option<ActivePressureSpill>,
+                         engine: &mut AdmissionEngine,
+                         state: &mut DeviceState| {
+        advance_active_pressure_spill(
+            active_spill,
+            engine,
+            state,
+            (clock)(),
+            (shared.available)(),
+            |_, victim_id, skip_lanes, deadline, engine| {
+                let Some(mut batch) =
+                    MULTI_DEVICE_BATCHES.with(|cell| cell.borrow_mut().remove(victim_id))
+                else {
+                    return (crate::text_api::SuspendAttempt::None, None);
+                };
+                let mut spilled_sid = None;
+                let attempt = batch.suspend_paused_for_pressure_skipping(
+                    skip_lanes,
+                    deadline,
+                    &mut |event| {
+                        if let BatchEvent::LaneSuspended {
+                            grant_id: Some(grant_id),
+                            suspended_id,
+                            ..
+                        } = event
+                            && engine
+                                .release_grant_for_suspend_deferred(
+                                    grant_id,
+                                    suspended_id,
+                                    (clock)(),
+                                    unix_ms_now(),
+                                )
+                                .is_some()
+                        {
+                            spilled_sid = Some(suspended_id);
+                            refresh_shared(engine);
+                        }
+                        Ok(())
+                    },
+                );
+                MULTI_DEVICE_BATCHES.with(|cell| {
+                    cell.borrow_mut().insert(victim_id.to_owned(), batch);
+                });
+                (attempt, spilled_sid)
+            },
+            |state, actions, engine| {
+                if !actions.is_empty() {
+                    process_actions(actions, engine, state);
+                } else {
+                    refresh_shared(engine);
+                }
+            },
+            |state, victim_id, suspended_id, engine| {
+                rollback_spilled_ids(victim_id, &[suspended_id], engine, state);
+                refresh_shared(engine);
+            },
+        );
+    };
+
     loop {
         loop {
             match rx.try_recv() {
@@ -2944,7 +3236,9 @@ fn run_multi(
                 process_actions(actions, &mut engine, &mut state);
             }
         }
-        if !closed && engine.stats().queued_requests > 0 {
+        if !closed && active_spill.is_some() {
+            advance_spill(&mut active_spill, &mut engine, &mut state);
+        } else if !closed && engine.stats().queued_requests > 0 {
             let now_ms = (clock)();
             if last_pressure_suspend_ms != Some(now_ms) {
                 let pressured_ids: Vec<String> = MULTI_DEVICE_BATCHES.with(|cell| {
@@ -2952,6 +3246,8 @@ fn run_multi(
                         .iter()
                         .filter_map(|(id, batch)| {
                             (batch.has_active_hosts()
+                                && batch.has_spillable_paused_lane()
+                                && !batch.has_suspending()
                                 && engine.has_same_model_pressured_waiter(
                                     id,
                                     now_ms,
@@ -2961,183 +3257,62 @@ fn run_multi(
                         })
                         .collect()
                 });
+                let any_same_model_suspending = MULTI_DEVICE_BATCHES.with(|cell| {
+                    cell.borrow().iter().any(|(id, batch)| {
+                        batch.has_suspending()
+                            && engine.has_same_model_pressured_waiter(
+                                id,
+                                now_ms,
+                                PRESSURE_SUSPEND_WAIT_MS,
+                            )
+                    })
+                });
                 if !pressured_ids.is_empty() {
                     last_pressure_suspend_ms = Some(now_ms);
                     let deadline =
                         Instant::now() + vesperforge::text_engine::SUSPEND_DURABLE_TIMEOUT;
                     for id in pressured_ids {
-                        if Instant::now() >= deadline {
+                        if Instant::now() >= deadline || active_spill.is_some() {
                             break;
                         }
-                        let mut spilled_ids: Vec<u64> = Vec::new();
-                        let mut admitted_head = false;
-                        let mut pending_actions = Vec::new();
-                        loop {
-                            if Instant::now() >= deadline {
-                                break;
-                            }
-                            let Some(mut batch) =
-                                MULTI_DEVICE_BATCHES.with(|cell| cell.borrow_mut().remove(&id))
-                            else {
-                                break;
-                            };
-                            let mut spilled_this_round = false;
-                            let _ = batch.suspend_paused_for_pressure(None, deadline, &mut |event| {
-                                if let BatchEvent::LaneSuspended {
-                                    grant_id: Some(grant_id),
-                                    suspended_id,
-                                    ..
-                                } = event
-                                    && engine
-                                        .release_grant_for_suspend_deferred(
-                                            grant_id,
-                                            suspended_id,
-                                            (clock)(),
-                                            unix_ms_now(),
-                                        )
-                                        .is_some()
-                                {
-                                    spilled_this_round = true;
-                                    spilled_ids.push(suspended_id);
-                                    refresh_shared(&engine);
-                                }
-                                Ok(())
-                            });
-                            MULTI_DEVICE_BATCHES.with(|cell| {
-                                cell.borrow_mut().insert(id.clone(), batch);
-                            });
-                            if !spilled_this_round {
-                                break;
-                            }
-                            let (admitted, actions) = engine.schedule_after_same_model_suspend(
-                                &id,
-                                (clock)(),
-                                (shared.available)(),
-                            );
-                            pending_actions.extend(actions);
-                            if admitted {
-                                admitted_head = true;
-                                break;
-                            }
-                        }
-                        if !pending_actions.is_empty() {
-                            process_actions(pending_actions, &mut engine, &mut state);
-                        } else if !spilled_ids.is_empty() {
-                            refresh_shared(&engine);
-                        }
-                        if !spilled_ids.is_empty() && !admitted_head {
-                            rollback_spilled_ids(&id, &spilled_ids, &mut engine, &mut state);
-                            engine.mark_unsatisfied_same_model_spill(&id);
-                        }
+                        active_spill = Some(ActivePressureSpill::new(
+                            ActiveSpillKind::SameModel { model_id: id },
+                            deadline,
+                        ));
+                        advance_spill(&mut active_spill, &mut engine, &mut state);
                     }
-                } else if let Some((target_id, head_ticket_id)) =
-                    engine.cross_model_pressured_target(now_ms, PRESSURE_SUSPEND_WAIT_MS)
+                } else if !any_same_model_suspending
+                    && let Some((target_id, head_ticket_id)) =
+                        engine.cross_model_pressured_target(now_ms, PRESSURE_SUSPEND_WAIT_MS)
                 {
-                    let victim_ids: Vec<String> = MULTI_DEVICE_BATCHES.with(|cell| {
-                        let batches = cell.borrow();
-                        engine
-                            .cross_model_spill_victims(&target_id)
-                            .into_iter()
-                            .filter(|vid| {
-                                batches.get(vid).is_some_and(TextBatch::has_active_hosts)
-                            })
-                            .collect()
-                    });
-                    if !victim_ids.is_empty() {
+                    let (has_spillable_victim, any_suspending) =
+                        MULTI_DEVICE_BATCHES.with(|cell| {
+                            let batches = cell.borrow();
+                            let victims = engine.cross_model_spill_victims(&target_id);
+                            let any_suspending = victims
+                                .iter()
+                                .any(|vid| batches.get(vid).is_some_and(TextBatch::has_suspending));
+                            let has_spillable = victims.iter().any(|vid| {
+                                batches.get(vid).is_some_and(|b| {
+                                    b.has_active_hosts()
+                                        && b.has_spillable_paused_lane()
+                                        && !b.has_suspending()
+                                })
+                            });
+                            (has_spillable, any_suspending)
+                        });
+                    if !any_suspending && has_spillable_victim {
                         last_pressure_suspend_ms = Some(now_ms);
                         let deadline =
                             Instant::now() + vesperforge::text_engine::SUSPEND_DURABLE_TIMEOUT;
-                        let mut spilled_records: Vec<(String, u64)> = Vec::new();
-                        let mut satisfied_target = false;
-                        let mut timed_out = false;
-                        let mut pending_actions = Vec::new();
-                        'victims: for victim_id in victim_ids {
-                            loop {
-                                if Instant::now() >= deadline {
-                                    timed_out = true;
-                                    break 'victims;
-                                }
-                                let Some(mut batch) = MULTI_DEVICE_BATCHES
-                                    .with(|cell| cell.borrow_mut().remove(&victim_id))
-                                else {
-                                    break;
-                                };
-                                let mut spilled_this_round = false;
-                                let _ = batch.suspend_paused_for_pressure(
-                                    None,
-                                    deadline,
-                                    &mut |event| {
-                                        if let BatchEvent::LaneSuspended {
-                                            grant_id: Some(grant_id),
-                                            suspended_id,
-                                            ..
-                                        } = event
-                                            && engine
-                                                .release_grant_for_suspend_deferred(
-                                                    grant_id,
-                                                    suspended_id,
-                                                    (clock)(),
-                                                    unix_ms_now(),
-                                                )
-                                                .is_some()
-                                        {
-                                            spilled_this_round = true;
-                                            spilled_records
-                                                .push((victim_id.clone(), suspended_id));
-                                            refresh_shared(&engine);
-                                        }
-                                        Ok(())
-                                    },
-                                );
-                                MULTI_DEVICE_BATCHES.with(|cell| {
-                                    cell.borrow_mut().insert(victim_id.clone(), batch);
-                                });
-                                if !spilled_this_round {
-                                    if Instant::now() >= deadline {
-                                        timed_out = true;
-                                        break 'victims;
-                                    }
-                                    break;
-                                }
-                                let (satisfied, actions) = engine
-                                    .schedule_after_cross_model_suspend(
-                                        &target_id,
-                                        (clock)(),
-                                        (shared.available)(),
-                                    );
-                                pending_actions.extend(actions);
-                                if satisfied {
-                                    satisfied_target = true;
-                                    break 'victims;
-                                }
-                                if Instant::now() >= deadline {
-                                    timed_out = true;
-                                    break 'victims;
-                                }
-                            }
-                        }
-                        if !pending_actions.is_empty() {
-                            process_actions(pending_actions, &mut engine, &mut state);
-                        } else if !spilled_records.is_empty() {
-                            refresh_shared(&engine);
-                        }
-                        if !spilled_records.is_empty() && !satisfied_target {
-                            for (victim_id, suspended_id) in spilled_records.into_iter().rev() {
-                                rollback_spilled_ids(
-                                    &victim_id,
-                                    &[suspended_id],
-                                    &mut engine,
-                                    &mut state,
-                                );
-                            }
-                            if !timed_out {
-                                engine.mark_unsatisfied_cross_model_spill(
-                                    &target_id,
-                                    head_ticket_id,
-                                );
-                            }
-                            refresh_shared(&engine);
-                        }
+                        active_spill = Some(ActivePressureSpill::new(
+                            ActiveSpillKind::CrossModel {
+                                target_id,
+                                head_ticket_id,
+                            },
+                            deadline,
+                        ));
+                        advance_spill(&mut active_spill, &mut engine, &mut state);
                     }
                 }
             }
@@ -3145,6 +3320,7 @@ fn run_multi(
             last_pressure_suspend_ms = None;
         }
         if closed {
+            active_spill = None;
             for (_, mut flight) in std::mem::take(&mut state.loads) {
                 flight.loader.abort();
             }
@@ -3242,6 +3418,8 @@ fn run_multi(
                 engine.set_external_usage(el, ew, ep);
                 let before_vision = batch.vision_resident_bytes();
                 let mut suspended_any = false;
+                let mut suspended_ids = Vec::new();
+                let mut aborted_suspends = Vec::new();
                 let mut dropped_suspended = Vec::new();
                 state.ticking_text = Some(id.clone());
                 batch.tick(|| rx.waiting(), |event| match event {
@@ -3303,8 +3481,13 @@ fn run_multi(
                                 .is_some()
                         {
                             suspended_any = true;
+                            suspended_ids.push(suspended_id);
                             refresh_shared(&engine);
                         }
+                        Ok(())
+                    }
+                    BatchEvent::LaneSuspendAborted { lane_id } => {
+                        aborted_suspends.push(lane_id);
                         Ok(())
                     }
                     BatchEvent::SuspendedDropped { suspended_id } => {
@@ -3316,6 +3499,12 @@ fn run_multi(
                         memory,
                         out,
                     } => {
+                        if active_spill
+                            .as_ref()
+                            .is_some_and(|spill| spill.blocks_resume(&id, suspended_id))
+                        {
+                            return Err(memory_fault());
+                        }
                         let (el, ew, ep) = shared.external_usage();
                         engine.set_external_usage(el, ew, ep);
                         let Some(tx) = resume_tx.upgrade() else {
@@ -3375,6 +3564,9 @@ fn run_multi(
                     engine.set_external_usage(el, ew, ep);
                 }
                 if !dropped_suspended.is_empty() {
+                    if let Some(spill) = active_spill.as_mut() {
+                        spill.remove_dropped(&id, &dropped_suspended);
+                    }
                     let actions = engine.drop_suspended_lanes(
                         &id,
                         &dropped_suspended,
@@ -3388,17 +3580,44 @@ fn run_multi(
                         refresh_shared(&engine);
                     }
                 }
+                if !aborted_suspends.is_empty()
+                    && let Some(spill) = active_spill.as_mut()
+                {
+                    spill.record_aborted(&id, &aborted_suspends);
+                }
                 if suspended_any {
-                    let (_, actions) = engine.schedule_after_same_model_suspend(
-                        &id,
-                        (clock)(),
-                        (shared.available)(),
-                    );
-                    if !actions.is_empty() {
-                        process_actions(actions, &mut engine, &mut state);
+                    let now_ms = (clock)();
+                    if let Some(spill) = active_spill.as_mut() {
+                        let (satisfied, actions) = spill.on_suspended(
+                            &id,
+                            &suspended_ids,
+                            &mut engine,
+                            now_ms,
+                            (shared.available)(),
+                        );
+                        if !actions.is_empty() {
+                            process_actions(actions, &mut engine, &mut state);
+                        } else {
+                            refresh_shared(&engine);
+                        }
+                        if satisfied {
+                            active_spill = None;
+                        }
                     } else {
-                        refresh_shared(&engine);
+                        let (_, actions) = engine.schedule_after_same_model_suspend(
+                            &id,
+                            now_ms,
+                            (shared.available)(),
+                        );
+                        if !actions.is_empty() {
+                            process_actions(actions, &mut engine, &mut state);
+                        } else {
+                            refresh_shared(&engine);
+                        }
                     }
+                }
+                if active_spill.as_ref().is_some_and(|spill| !spill.is_inflight()) {
+                    advance_spill(&mut active_spill, &mut engine, &mut state);
                 }
                 rr_cursor = Some(id);
                 text_since = Instant::now();

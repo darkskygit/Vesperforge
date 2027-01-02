@@ -242,6 +242,17 @@ pub const SUSPEND_DURABLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Off-thread Phase 1 preparation task for resuming a suspended lane.
 pub type ResumePrepTask = Box<dyn FnOnce() -> Result<Option<Restored>, TextError> + Send>;
 
+/// Off-thread Phase 2 task that waits for disk durability and verifies a queued suspend plan.
+pub type SuspendVerifyTask =
+    Box<dyn FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<bool, TextError> + Send>;
+
+/// Device-side state prepared by Phase 1 of an asynchronous slot suspend while Phase 2
+/// verifies disk durability off the device thread.
+pub struct PreparedSuspendDevice {
+    pub state: SuspendedDeviceState,
+    pub verify: SuspendVerifyTask,
+}
+
 /// Device-side state saved when a paused prefill lane is spilled to disk.
 pub struct SuspendedDeviceState {
     pub plan: SnapshotPlan,
@@ -477,6 +488,28 @@ pub trait Device {
     fn can_suspend_slot(&self, _slot: usize) -> bool {
         false
     }
+    /// Whether this device supports 2-phase asynchronous suspend via [`begin_suspend_slot`](Self::begin_suspend_slot).
+    fn supports_async_suspend(&self) -> bool {
+        false
+    }
+    /// Phase 1 of asynchronous suspend: queue the slot's snapshot into the write-behind ring
+    /// without closing the slot or blocking on disk durability. Any failure keeps the slot intact.
+    fn begin_suspend_slot(
+        &mut self,
+        _slot: usize,
+        _ragged: bool,
+        _deadline: std::time::Instant,
+    ) -> Result<Option<PreparedSuspendDevice>, TextError> {
+        Ok(None)
+    }
+    /// Phase 3 of asynchronous suspend: close `slot` (never retire) and release device cache
+    /// after Phase 2 disk verification succeeds.
+    fn finish_suspend_slot(&mut self, slot: usize) {
+        self.close(slot);
+    }
+    /// Abort an in-flight asynchronous suspend after Phase 2 failure, timeout, or cancellation,
+    /// keeping `slot` intact.
+    fn abort_suspend_slot(&mut self, _slot: usize) {}
     /// Durably capture `slot` to the disk context store, verify it, close the slot and
     /// release device cache. Returns `Ok(None)` leaving the slot untouched if ineligible
     /// or if capture or verification fails.
@@ -636,6 +669,10 @@ struct Lane {
     qsa_paging_required: bool,
     /// True after a `SnapshotFault` on a required-paged lane while awaiting host monolithic top-up.
     pending_monolithic_restart: bool,
+    /// True while Phase 2 disk durability verification is running off the device thread.
+    suspending: bool,
+    /// Prefilled token count at which an async suspend verification failed on this lane.
+    failed_suspend_prefilled: Option<u64>,
 }
 
 impl Lane {
@@ -766,6 +803,8 @@ impl TextEngine {
             snapshot_restarted: false,
             qsa_paging_required,
             pending_monolithic_restart: false,
+            suspending: false,
+            failed_suspend_prefilled: None,
         });
         Ok((LaneId { slot: slot_id, generation: self.generation }, opened))
     }
@@ -965,7 +1004,11 @@ impl TextEngine {
             if exclude == Some(id) {
                 continue;
             }
-            if !matches!(lane.phase, Phase::Prefill) || lane.pending_monolithic_restart || self.holds(slot) {
+            if !matches!(lane.phase, Phase::Prefill)
+                || lane.pending_monolithic_restart
+                || lane.suspending
+                || self.holds(slot)
+            {
                 continue;
             }
             let facts = self.device.facts(slot);
@@ -976,12 +1019,109 @@ impl TextEngine {
                 continue;
             }
             let prefilled = lane.prompt.saturating_sub(facts.prefill_remaining as u64);
+            if lane.failed_suspend_prefilled == Some(prefilled) {
+                continue;
+            }
             if prefilled >= min_tokens {
                 candidates.push((id, prefilled));
             }
         }
         candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         candidates
+    }
+
+    /// Whether the underlying device supports 2-phase asynchronous slot suspend.
+    pub fn supports_async_suspend(&self) -> bool {
+        self.device.supports_async_suspend()
+    }
+
+    /// Phase 1 of asynchronous suspend: queue the lane's snapshot into the disk write-behind
+    /// ring without closing the slot or removing the lane, marking it as suspending until
+    /// [`finish_suspend_lane`](Self::finish_suspend_lane) or [`abort_suspend_lane`](Self::abort_suspend_lane).
+    pub fn begin_suspend_lane(
+        &mut self,
+        lane_id: LaneId,
+        deadline: std::time::Instant,
+    ) -> Result<Option<PreparedSuspendDevice>, TextError> {
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let slot = lane_id.slot as usize;
+        let Some(lane) = self.lane(lane_id) else {
+            return Ok(None);
+        };
+        if !matches!(lane.phase, Phase::Prefill)
+            || lane.pending_monolithic_restart
+            || lane.suspending
+            || self.holds(slot)
+        {
+            return Ok(None);
+        }
+        let facts = self.device.facts(slot);
+        if facts.has_media || facts.prefill_cohort.is_some() {
+            return Ok(None);
+        }
+        let ragged = lane.ragged;
+        let Some(prepared) = self.device.begin_suspend_slot(slot, ragged, deadline)? else {
+            return Ok(None);
+        };
+        self.slot(slot).suspending = true;
+        Ok(Some(prepared))
+    }
+
+    /// Phase 3 of asynchronous suspend: close the device slot and move the lane out of active
+    /// slots after Phase 2 disk verification succeeds.
+    pub fn finish_suspend_lane(
+        &mut self,
+        lane_id: LaneId,
+        device: SuspendedDeviceState,
+    ) -> Option<SuspendedLaneState> {
+        let slot = lane_id.slot as usize;
+        let lane = self.lane(lane_id)?;
+        if !lane.suspending {
+            return None;
+        }
+        self.device.finish_suspend_slot(slot);
+        let lane = self.lanes[slot].take().expect("open lane");
+        self.settled.retain(|event| event.lane() != lane_id);
+        Some(SuspendedLaneState {
+            readout: lane.readout,
+            constraint: lane.constraint,
+            prompt: lane.prompt,
+            limit: lane.limit,
+            produced: lane.produced,
+            prefilled: lane.prefilled,
+            draft: lane.draft,
+            dflash2_armed: lane.dflash2_armed,
+            ragged: lane.ragged,
+            long: lane.long,
+            snapshot_restarted: lane.snapshot_restarted,
+            device,
+        })
+    }
+
+    /// Clear the suspending mark and keep the lane intact after Phase 2 failure, timeout,
+    /// or cancellation. When `mark_failed_boundary` is true, skip this lane at its current
+    /// prefilled boundary until prefill advances or the slot closes.
+    pub fn abort_suspend_lane(&mut self, lane_id: LaneId, mark_failed_boundary: bool) {
+        let slot = lane_id.slot as usize;
+        let prompt = {
+            let Some(lane) = self.lane_mut(lane_id) else {
+                return;
+            };
+            if !lane.suspending {
+                return;
+            }
+            lane.suspending = false;
+            lane.prompt
+        };
+        if mark_failed_boundary {
+            let prefilled = prompt.saturating_sub(self.device.facts(slot).prefill_remaining as u64);
+            if let Some(lane) = self.lane_mut(lane_id) {
+                lane.failed_suspend_prefilled = Some(prefilled);
+            }
+        }
+        self.device.abort_suspend_slot(slot);
     }
 
     /// Spill an eligible paused prefill lane to the disk context store before `deadline` and
@@ -999,7 +1139,11 @@ impl TextEngine {
         let Some(lane) = self.lane(lane_id) else {
             return Ok(None);
         };
-        if !matches!(lane.phase, Phase::Prefill) || lane.pending_monolithic_restart || self.holds(slot) {
+        if !matches!(lane.phase, Phase::Prefill)
+            || lane.pending_monolithic_restart
+            || lane.suspending
+            || self.holds(slot)
+        {
             return Ok(None);
         }
         let facts = self.device.facts(slot);
@@ -1094,6 +1238,8 @@ impl TextEngine {
             snapshot_restarted: suspended.snapshot_restarted || opened.cached_tokens == 0,
             qsa_paging_required: qsa_paging_required && opened.cached_tokens > 0,
             pending_monolithic_restart: false,
+            suspending: false,
+            failed_suspend_prefilled: None,
         });
         Ok((LaneId { slot: slot_id, generation: self.generation }, opened))
     }
@@ -1124,7 +1270,10 @@ impl TextEngine {
     pub fn has_work(&self) -> bool {
         !self.paused.is_empty() || !self.settled.is_empty() || self.decoding() || self.open_slots().any(|slot| {
             let lane = self.lanes[slot].as_ref().expect("open lane");
-            matches!(lane.phase, Phase::Prefill) && !lane.stalled && !lane.pending_monolithic_restart
+            matches!(lane.phase, Phase::Prefill)
+                && !lane.stalled
+                && !lane.pending_monolithic_restart
+                && !lane.suspending
         })
     }
 
@@ -1247,7 +1396,10 @@ impl TextEngine {
         self.open_slots()
             .filter(|&slot| {
                 let lane = self.lanes[slot].as_ref().expect("open lane");
-                matches!(lane.phase, Phase::Decode(_)) && !lane.stalled && lane.remaining() > 0
+                matches!(lane.phase, Phase::Decode(_))
+                    && !lane.stalled
+                    && !lane.suspending
+                    && lane.remaining() > 0
             })
             .collect()
     }
@@ -1259,6 +1411,7 @@ impl TextEngine {
                 // A held step finishes even when one of its lanes stalls.
                 matches!(lane.phase, Phase::Prefill)
                     && !lane.pending_monolithic_restart
+                    && !lane.suspending
                     && (!lane.stalled || self.holds(slot))
                     && !self.device.facts(slot).capture_due
             })
@@ -1277,6 +1430,7 @@ impl TextEngine {
                 matches!(lane.phase, Phase::Prefill)
                     && !lane.stalled
                     && !lane.pending_monolithic_restart
+                    && !lane.suspending
                     && self.device.facts(slot).capture_due
             })
             .collect();
@@ -3046,20 +3200,22 @@ impl Device for ModelDevice<'_> {
         at > 0 && lane.session.prefill_boundaries(lane.prompt.len()).contains(&at)
     }
 
-    fn suspend_slot(
+    fn supports_async_suspend(&self) -> bool {
+        true
+    }
+
+    fn begin_suspend_slot(
         &mut self,
         slot: usize,
         ragged: bool,
         deadline: std::time::Instant,
-    ) -> Result<Option<SuspendedDeviceState>, TextError> {
-        // Step 1: eligibility check (aligned prefill boundary, no media, no paused layer,
-        // no deferred cohort, disk-backed scope).
+    ) -> Result<Option<PreparedSuspendDevice>, TextError> {
+        // Phase 1: check eligibility and queue the snapshot into the write-behind ring
+        // without blocking on disk durability or closing the slot.
         if std::time::Instant::now() >= deadline || !self.can_suspend_slot(slot) {
             return Ok(None);
         }
-        // Step 2: verify weights, durably capture blocks + anchor with bounded timeout,
-        // and verify the persisted plan on disk. Any failure keeps the slot intact.
-        let (plan, scope, canonical, ragged_domain, anchor_at, from_ragged) = {
+        let (pending, scope, canonical, ragged_domain, anchor_at, from_ragged) = {
             let lane = self.lane_mut(slot);
             if lane.session.model().verify_streaming_weights().is_err() {
                 return Ok(None);
@@ -3067,8 +3223,8 @@ impl Device for ModelDevice<'_> {
             let Some(capture) = lane.capture.as_mut() else {
                 return Ok(None);
             };
-            let captured = if ragged {
-                capture.scope.capture_durable_at_with_chains(
+            let queued = if ragged {
+                capture.scope.queue_durable_at_with_chains(
                     &capture.ragged,
                     Some(&mut capture.ragged_chain),
                     Some((
@@ -3081,7 +3237,7 @@ impl Device for ModelDevice<'_> {
                     deadline,
                 )
             } else {
-                capture.scope.capture_durable_at_with_chains(
+                capture.scope.queue_durable_at_with_chains(
                     &capture.canonical,
                     Some(&mut capture.canonical_chain),
                     None,
@@ -3090,14 +3246,11 @@ impl Device for ModelDevice<'_> {
                     deadline,
                 )
             };
-            let Ok(Some(plan)) = captured else {
+            let Ok(Some(pending)) = queued else {
                 return Ok(None);
             };
-            if !capture.scope.verify_durable_plan_before(&plan, deadline) {
-                return Ok(None);
-            }
             (
-                plan,
+                pending,
                 capture.scope.clone(),
                 capture.canonical.clone(),
                 capture.ragged.clone(),
@@ -3118,26 +3271,56 @@ impl Device for ModelDevice<'_> {
                 lane.qsa_paging,
             )
         };
-        // Step 3: only after disk verification succeeds, close the slot (never retire) and
-        // release device allocator cache.
+        let plan = pending.plan().clone();
+        let verify: SuspendVerifyTask = Box::new(move |cancel| {
+            Ok(pending.wait_and_verify_before(deadline, Some(&cancel)))
+        });
+        Ok(Some(PreparedSuspendDevice {
+            state: SuspendedDeviceState {
+                plan,
+                prompt,
+                mode,
+                scheduled_plan,
+                stop_ids,
+                mtp,
+                dflash2,
+                scope,
+                canonical,
+                ragged_domain,
+                anchor_at,
+                from_ragged,
+                live_qsa_paging_disabled,
+                qsa_paging,
+            },
+            verify,
+        }))
+    }
+
+    fn finish_suspend_slot(&mut self, slot: usize) {
         self.close(slot);
         crate::text::mlx_synchronize_and_clear_cache();
-        Ok(Some(SuspendedDeviceState {
-            plan,
-            prompt,
-            mode,
-            scheduled_plan,
-            stop_ids,
-            mtp,
-            dflash2,
-            scope,
-            canonical,
-            ragged_domain,
-            anchor_at,
-            from_ragged,
-            live_qsa_paging_disabled,
-            qsa_paging,
-        }))
+    }
+
+    fn suspend_slot(
+        &mut self,
+        slot: usize,
+        ragged: bool,
+        deadline: std::time::Instant,
+    ) -> Result<Option<SuspendedDeviceState>, TextError> {
+        let Some(prepared) = self.begin_suspend_slot(slot, ragged, deadline)? else {
+            return Ok(None);
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match (prepared.verify)(cancel) {
+            Ok(true) => {
+                self.finish_suspend_slot(slot);
+                Ok(Some(prepared.state))
+            }
+            Ok(false) | Err(_) => {
+                self.abort_suspend_slot(slot);
+                Ok(None)
+            }
+        }
     }
 
     fn prepare_resume(&self, state: &SuspendedDeviceState) -> Option<ResumePrepTask> {
