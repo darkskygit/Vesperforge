@@ -150,13 +150,13 @@ fn member_speeds(conn: &Connection, team: i64) -> Result<HashMap<i64, SpeedTotal
 }
 
 #[derive(Default)]
-struct MemberLastGen {
-    cache_read_tokens: Option<u64>,
-    prompt_tokens: Option<u64>,
-    last_turn_speed: Option<SpeedTotals>,
+pub(super) struct MemberLastGen {
+    pub(super) cache_read_tokens: Option<u64>,
+    pub(super) prompt_tokens: Option<u64>,
+    pub(super) last_turn_speed: Option<SpeedTotals>,
 }
 
-fn member_last_turn_gen(
+pub(super) fn member_last_turn_gen(
     conn: &Connection,
     nodes: &[vf_harness_proto::tree::Node],
 ) -> Result<MemberLastGen, KernelError> {

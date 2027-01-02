@@ -13,6 +13,8 @@ pub use vf_harness_proto::team::{
 pub const TEAM_SPARK_LEN: usize = 24;
 /// Minimum interval in ms between consecutive rate sparkline samples.
 pub const TEAM_SPARK_SAMPLE_MS: u64 = 250;
+/// Live member rates expire after this span without a fresh telemetry update.
+pub const TEAM_RATE_STALE_MS: u64 = 1500;
 
 /// Fixed-capacity ring buffer of rate samples in chronological order.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -89,6 +91,8 @@ struct MemberLiveState {
     telemetry: TeamLiveTelemetry,
     queued_since_ms: Option<u64>,
     last_sample_ms: Option<u64>,
+    last_update_ms: Option<u64>,
+    dirty: bool,
     sparkline: RateRing,
 }
 
@@ -267,41 +271,57 @@ impl TeamState {
         self.member_live.retain(|uid, _| running_uids.contains(uid));
     }
 
-    /// Samples current per-member and team-wide decode rates into the 24-point ring buffers at
-    /// most once every `TEAM_SPARK_SAMPLE_MS` (250 ms).
+    /// Samples fresh per-member and team-wide decode rates into the 24-point ring buffers at
+    /// most once every `TEAM_SPARK_SAMPLE_MS` (250 ms), expiring stale frozen rates.
     pub fn sample_telemetry(&mut self, now_ms: u64) {
         self.prune_live_telemetry();
         if self.running_count() == 0 {
             return;
         }
+        let mut any_fresh_decode = false;
         for live in self.member_live.values_mut() {
             if live.telemetry.stage == Some(TeamLiveStage::Queued) {
                 live.queued_since_ms.get_or_insert(now_ms);
             } else {
                 live.queued_since_ms = None;
             }
-            let sample = match live.telemetry.stage {
-                Some(TeamLiveStage::Decoding) => {
-                    live.telemetry.tg_tok_s.filter(|v| v.is_finite() && *v >= 0.0)
+            if live.dirty {
+                live.dirty = false;
+                live.last_update_ms = Some(now_ms);
+                let sample = match live.telemetry.stage {
+                    Some(TeamLiveStage::Decoding) => {
+                        let rate = live.telemetry.tg_tok_s.filter(|v| v.is_finite() && *v > 0.0);
+                        if rate.is_some() {
+                            any_fresh_decode = true;
+                        }
+                        rate
+                    }
+                    Some(TeamLiveStage::Prefilling) => {
+                        live.telemetry.pp_tok_s.filter(|v| v.is_finite() && *v > 0.0)
+                    }
+                    _ => None,
+                };
+                if let Some(value) = sample
+                    && live
+                        .last_sample_ms
+                        .is_none_or(|last| now_ms.saturating_sub(last) >= TEAM_SPARK_SAMPLE_MS)
+                {
+                    live.last_sample_ms = Some(now_ms);
+                    live.sparkline.push(value);
                 }
-                Some(TeamLiveStage::Prefilling) => {
-                    live.telemetry.pp_tok_s.filter(|v| v.is_finite() && *v >= 0.0)
-                }
-                _ => None,
-            };
-            if let Some(value) = sample
-                && live
-                    .last_sample_ms
-                    .is_none_or(|last| now_ms.saturating_sub(last) >= TEAM_SPARK_SAMPLE_MS)
+            } else if live
+                .last_update_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) > TEAM_RATE_STALE_MS)
             {
-                live.last_sample_ms = Some(now_ms);
-                live.sparkline.push(value);
+                live.telemetry.tg_tok_s = None;
+                live.telemetry.pp_tok_s = None;
             }
         }
         if let Some(total_decode) = self.team_decode_tok_s() {
-            if self
-                .team_last_sample_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= TEAM_SPARK_SAMPLE_MS)
+            if any_fresh_decode
+                && self
+                    .team_last_sample_ms
+                    .is_none_or(|last| now_ms.saturating_sub(last) >= TEAM_SPARK_SAMPLE_MS)
             {
                 self.team_last_sample_ms = Some(now_ms);
                 self.team_decode_sparkline.push(total_decode);
@@ -385,6 +405,25 @@ impl TeamState {
             summary.decode_sparkline = self.team_decode_sparkline.to_vec();
         }
         summary
+    }
+
+    /// Returns the effective context usage for a member: while prefilling a prompt larger than
+    /// `context_used`, uses `pp_total` so cards and popovers match the live prefill row.
+    pub fn effective_member_context_used(
+        &self,
+        member: &vf_harness_proto::team::TeamMemberView,
+    ) -> Option<u64> {
+        let live_total = self
+            .member_live_telemetry(&member.session)
+            .filter(|t| t.stage == Some(TeamLiveStage::Prefilling))
+            .and_then(|t| t.pp_total)
+            .filter(|&total| total > 0);
+        match (member.context_used, live_total) {
+            (Some(used), Some(total)) => Some(used.max(total)),
+            (Some(used), None) => Some(used),
+            (None, Some(total)) => Some(total),
+            (None, None) => None,
+        }
     }
 
     /// Returns the latest live telemetry snapshot for a single running member.
@@ -827,6 +866,18 @@ impl TeamState {
                     member.activity = pulse.subject.activity.clone();
                     member.diff_stats = pulse.subject.diff_stats;
                     member.speed = pulse.subject.speed.or(member.speed);
+                    if pulse.subject.context_used.is_some() {
+                        member.context_used = pulse.subject.context_used;
+                    }
+                    if pulse.subject.cache_read_tokens.is_some() {
+                        member.cache_read_tokens = pulse.subject.cache_read_tokens;
+                    }
+                    if pulse.subject.prompt_tokens.is_some() {
+                        member.prompt_tokens = pulse.subject.prompt_tokens;
+                    }
+                    if pulse.subject.last_turn_speed.is_some() {
+                        member.last_turn_speed = pulse.subject.last_turn_speed;
+                    }
                     updated_active = true;
                 }
                 if updated_active && let Some(telemetry) = pulse.subject.telemetry {
@@ -841,7 +892,10 @@ impl TeamState {
                             live.queued_since_ms = None;
                         }
                     }
-                    live.telemetry = telemetry;
+                    if live.telemetry != telemetry {
+                        live.telemetry = telemetry;
+                        live.dirty = true;
+                    }
                 } else {
                     self.member_live.remove(&pulse.subject.session_uid);
                 }
@@ -1135,23 +1189,33 @@ mod tests {
             json!({"stage": "queued"}),
         ));
         team.sample_telemetry(10_000);
-        team.sample_telemetry(22_000);
 
         let summary = team.live_telemetry_summary();
         assert_eq!(summary.prefill_progress, Some((6_200, 10_000)));
         assert_eq!(summary.prefill_tok_s, Some(3_200.0));
         assert_eq!(summary.decode_tok_s, Some(47.3));
         assert_eq!(summary.queued_count, 1);
-        assert_eq!(summary.decode_sparkline, vec![47.3, 47.3]);
+        assert_eq!(summary.decode_sparkline, vec![47.3]);
+        assert_eq!(team.member_sparkline("w1"), vec![3_200.0]);
 
+        // 12s later with no new pulses: queued timer advances, frozen rates decay without
+        // appending flatline duplicates.
+        team.sample_telemetry(22_000);
         assert_eq!(team.member_live_status("lead", 22_000, "Writing").as_deref(), Some("Writing"));
         assert_eq!(team.member_live_status("lead", 22_000, "").as_deref(), Some("Decoding"));
         assert_eq!(team.member_live_status("w1", 22_000, "").as_deref(), Some("Prefilling 62%"));
         assert_eq!(team.member_live_status("w2", 22_000, "").as_deref(), Some("Queued 12s"));
-        assert_eq!(team.member_sparkline("w1"), vec![3_200.0, 3_200.0]);
+        assert_eq!(team.member_sparkline("w1"), vec![3_200.0]);
+        assert_eq!(team.live_telemetry_summary().decode_tok_s, None);
+        assert!(team.live_telemetry_summary().decode_sparkline.is_empty());
 
         // Once all running members are decoding (carrying stale pp_tok_s from their prior prefill),
         // team summary must not report an active prefill rate.
+        team.apply_event(pulse_event(
+            "lead",
+            json!({"kind": "writing", "summary": "", "started_ms": 1_000}),
+            json!({"stage": "decoding", "pp_tok_s": 2_400.0, "tg_tok_s": 47.3}),
+        ));
         team.apply_event(pulse_event(
             "w1",
             json!({"kind": "writing", "summary": "", "started_ms": 2_000}),
@@ -1248,3 +1312,7 @@ mod tests {
         assert_eq!(app.compute_next_timer_ms(), None);
     }
 }
+
+#[cfg(test)]
+#[path = "team_context_tests.rs"]
+mod context_tests;

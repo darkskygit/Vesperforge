@@ -2469,14 +2469,13 @@ impl SessionKernel {
                             if let Some(progress) = job.progress && let ImageSource::Chat { run, epoch, addr, job, .. } = source {
                                 self.emit_volatile(addr, Some(run), super::driver::progress_event(
                                     addr, run, epoch, Progress {
-                                        stage: RunProgressStage::WaitingJob {
+                                        completed: progress.step, total: progress.total_steps,
+                                        ..Progress::stage(RunProgressStage::WaitingJob {
                                             job_id: job.to_owned(), pattern: None,
                                             backend_stage: Some(if count == 1 { progress.stage } else {
                                                 format!("{}/{count} · {}", index + 1, progress.stage)
                                             }), queue_position: progress.queue_position,
-                                        },
-                                        completed: progress.step, total: progress.total_steps, percent: None,
-                                        detail: None,
+                                        })
                                     },
                                 ));
                             }

@@ -93,14 +93,16 @@ impl PulseState {
     }
 }
 
-/// Rate window of the live `tok/s` figures. A window always keeps its last two points, so a
-/// slow chunked prefill still has a rate.
-const RATE_WINDOW_MS: u64 = 2500;
+/// Rate window of the live `tok/s` figures.
+const RATE_WINDOW_MS: u64 = 2000;
+/// Live rates decay to `None` when no fresh progress arrived within this span.
+const RATE_STALE_MS: u64 = 1500;
+const PREFILL_FALLBACK_MIN_DELTA: u64 = 64;
 const SPARK_SAMPLE_MS: u64 = 250;
 const SPARK_LEN: usize = 24;
 
-/// Live rates of the active branch's run: decode `tok/s` counted from stream delta frames and
-/// prefill `tok/s` from chunk progress events, each with its speed line samples.
+/// Live rates of the active branch's run: decode `tok/s` from engine progress or stream delta
+/// frames and prefill `tok/s` from chunk progress events, each with its speed line samples.
 #[derive(Clone, Debug, Default)]
 pub struct TelemetryTracker {
     /// The run the figures belong to: session, branch and run id.
@@ -112,9 +114,13 @@ pub struct TelemetryTracker {
     pub last_sample_ms: Option<u64>,
     pub total_tokens: u64,
     pub window: VecDeque<(u64, u64)>,
+    /// Engine-reported `(now_ms, elapsed_ms, generated_tokens)` decode samples.
+    pub engine_decode_points: VecDeque<(u64, f64, u64)>,
     pub sparkline: Vec<f32>,
     /// `(ms, completed)` of recent prefill progress events.
     pub prefill_points: VecDeque<(u64, u64)>,
+    pub prefill_base: Option<u64>,
+    pub last_prefill_ms: Option<u64>,
     pub prefill_sparkline: Vec<f32>,
     pub prefill_tok_s: Option<f32>,
     pub cached_percent: Option<u8>,
@@ -181,22 +187,66 @@ impl TelemetryTracker {
         if self
             .last_sample_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= SPARK_SAMPLE_MS)
-            && let Some(tps) = self.tok_per_sec()
+            && let Some(tps) = self.tok_per_sec_at(now_ms)
         {
             self.last_sample_ms = Some(now_ms);
             push_sample(&mut self.sparkline, tps);
         }
     }
 
-    /// The decode rate over the window: frames after the first one over the time between the
-    /// first and the newest. `None` until two frames arrived at different times.
-    pub fn tok_per_sec(&self) -> Option<f32> {
+    pub fn record_decode_progress(&mut self, generated_tokens: u64, elapsed_ms: f64, now_ms: u64) {
+        if !elapsed_ms.is_finite() || elapsed_ms < 0.0 {
+            return;
+        }
+        self.first_token_ms.get_or_insert(now_ms);
+        if self.engine_decode_points.back().is_some_and(|&(_, pm, pg)| elapsed_ms < pm || generated_tokens < pg) {
+            self.engine_decode_points.clear();
+        }
+        if self.engine_decode_points.is_empty() && generated_tokens > 1 && elapsed_ms > 0.0 {
+            self.engine_decode_points.push_back((now_ms, 0.0, 1));
+        }
+        self.engine_decode_points.push_back((now_ms, elapsed_ms, generated_tokens));
+        while self.engine_decode_points.len() > 2
+            && self.engine_decode_points.front().is_some_and(|&(_, ms, _)| elapsed_ms - ms > RATE_WINDOW_MS as f64)
+        {
+            self.engine_decode_points.pop_front();
+        }
+        if self.last_sample_ms.is_none_or(|last| now_ms.saturating_sub(last) >= SPARK_SAMPLE_MS)
+            && let Some(tps) = self.tok_per_sec_at(now_ms)
+        {
+            self.last_sample_ms = Some(now_ms);
+            push_sample(&mut self.sparkline, tps);
+        }
+    }
+
+    pub fn tok_per_sec_at(&self, now_ms: u64) -> Option<f32> {
+        if let (Some(&(_, old_ms, old_gen)), Some(&(new_now, new_ms, new_gen))) =
+            (self.engine_decode_points.front(), self.engine_decode_points.back())
+        {
+            if now_ms.saturating_sub(new_now) > RATE_STALE_MS {
+                return None;
+            }
+            let (dt_s, d_tok) = ((new_ms - old_ms) / 1000.0, new_gen.saturating_sub(old_gen));
+            return (self.engine_decode_points.len() >= 2 && dt_s > 0.0 && d_tok > 0)
+                .then(|| d_tok as f32 / dt_s as f32);
+        }
         let (&(oldest, first), &(newest, _)) = (self.window.front()?, self.window.back()?);
-        if self.window.len() < 2 || newest <= oldest {
+        if now_ms.saturating_sub(newest) > RATE_STALE_MS || self.window.len() < 2 || newest <= oldest {
             return None;
         }
         let sum: u64 = self.window.iter().map(|&(_, t)| t).sum();
         Some((sum - first) as f32 / ((newest - oldest) as f32 / 1000.0))
+    }
+
+    pub fn tok_per_sec(&self) -> Option<f32> {
+        let now_ms = self.engine_decode_points.back().map(|&(t, _, _)| t)
+            .or_else(|| self.window.back().map(|&(t, _)| t))?;
+        self.tok_per_sec_at(now_ms)
+    }
+
+    pub fn prefill_tok_s_at(&self, now_ms: u64) -> Option<f32> {
+        self.last_prefill_ms.is_none_or(|t| now_ms.saturating_sub(t) <= RATE_STALE_MS)
+            .then_some(self.prefill_tok_s).flatten()
     }
 
     /// Starts the rates of the next model call of the same run, after a tool step. The run, its
@@ -211,18 +261,45 @@ impl TelemetryTracker {
         };
     }
 
-    /// Records a prefill progress event. A count lower than the last one is the next model
-    /// call, which starts a new rate.
+    /// Records a prefill progress event without engine timing metadata.
     pub fn record_prefill(&mut self, completed: u64, now_ms: u64) {
+        self.record_prefill_progress(completed, None, None, now_ms);
+    }
+
+    /// Records a prefill progress event. Uses engine `(cached_tokens, elapsed_ms)` when present,
+    /// or falls back to the sliding window once `completed - completed_0 >= 64`.
+    pub fn record_prefill_progress(
+        &mut self,
+        completed: u64,
+        cached_tokens: Option<u64>,
+        elapsed_ms: Option<f64>,
+        now_ms: u64,
+    ) {
+        if let (Some(cached), Some(ms)) = (cached_tokens, elapsed_ms) {
+            let uncached = completed.saturating_sub(cached);
+            self.last_prefill_ms = Some(now_ms);
+            if uncached > 0 && ms.is_finite() && ms > 0.0 {
+                let rate = uncached as f32 / (ms as f32 / 1000.0);
+                self.prefill_tok_s = Some(rate);
+                push_sample(&mut self.prefill_sparkline, rate);
+            } else {
+                self.prefill_tok_s = None;
+            }
+            return;
+        }
         if self.prefill_points.back().is_some_and(|&(_, c)| completed < c) {
             self.prefill_points.clear();
+            self.prefill_base = None;
+            self.last_prefill_ms = None;
             self.prefill_sparkline.clear();
             self.prefill_tok_s = None;
         }
         if self.prefill_points.back().is_some_and(|&(_, c)| c == completed) {
             return;
         }
+        let base = *self.prefill_base.get_or_insert(completed);
         self.prefill_points.push_back((now_ms, completed));
+        self.last_prefill_ms = Some(now_ms);
         while self.prefill_points.len() > 2
             && self
                 .prefill_points
@@ -230,6 +307,10 @@ impl TelemetryTracker {
                 .is_some_and(|&(ts, _)| now_ms.saturating_sub(ts) > RATE_WINDOW_MS)
         {
             self.prefill_points.pop_front();
+        }
+        if completed.saturating_sub(base) < PREFILL_FALLBACK_MIN_DELTA {
+            self.prefill_tok_s = None;
+            return;
         }
         if let (Some(&(t0, c0)), Some(&(t1, c1))) = (self.prefill_points.front(), self.prefill_points.back())
             && self.prefill_points.len() >= 2
@@ -517,8 +598,9 @@ fn render_team_pulse(
     let elapsed = if mins > 0 { format!("{mins}m {secs:02}s") } else { format!("{secs}s") };
     let elapsed_w = measure_mono(measurer, &elapsed, mono_tm.size, FontWeight::Regular);
 
+    let narrow = rect.w < 520.0;
     let decode_parts = team.decode_tok_s.filter(|v| v.is_finite() && *v > 0.0).map(|rate| {
-        let label = "decode";
+        let label = if narrow { "tg" } else { "decode" };
         let label_w = measurer.measure_width(label, label_tm.size, false, FontWeight::Regular);
         let value = format!("{rate:.1}");
         let value_w = measure_mono(measurer, &value, rate_tm.size, FontWeight::Medium);
@@ -529,13 +611,9 @@ fn render_team_pulse(
     });
 
     let prefill_parts = team.prefill_tok_s.filter(|v| v.is_finite() && *v > 0.0).map(|rate| {
-        let label = "prefill";
+        let label = if narrow { "pp" } else { "prefill" };
         let label_w = measurer.measure_width(label, label_tm.size, false, FontWeight::Regular);
-        let value = if decode_parts.is_some() {
-            format_prefill_rate(rate)
-        } else {
-            format!("{} tok/s", format_prefill_rate(rate))
-        };
+        let value = format!("{} tok/s", format_prefill_rate(rate));
         let value_w = measure_mono(measurer, &value, mono_tm.size, FontWeight::Regular);
         let total_w = label_w + 4.0 + value_w;
         (label, label_w, value, value_w, total_w)
@@ -595,10 +673,6 @@ fn render_team_pulse(
             x -= gap + queued_w;
             label_in(scene, line(x, queued_w), queued, pal.activity, label_tm, FontWeight::Medium, TextAlign::Left);
         }
-    }
-
-    if let Some((completed, total)) = team.prefill_progress && total > 0 {
-        draw_bottom_progress(scene, pal, rect, completed as f32 / total as f32);
     }
 }
 
@@ -1050,7 +1124,7 @@ mod tests {
         });
         let wide = draw_at_width(&pulse, 760.0);
         let wide_words = texts(&wide);
-        for token in ["3 of 9 running", "prefill", "5.6k", "decode", "212.4", "tok/s", "51m 52s"] {
+        for token in ["3 of 9 running", "prefill", "5.6k tok/s", "decode", "212.4", "tok/s", "51m 52s"] {
             assert!(wide_words.iter().any(|t| t == token), "wide missing {token}: {wide_words:?}");
         }
         assert!(!wide_words.iter().any(|t| t.contains("Global")), "no Global prefix");
@@ -1063,20 +1137,20 @@ mod tests {
         );
         assert_eq!(paths(&wide), 1, "wide shows the decode sparkline");
 
-        // Verify bottom 2px progress bar is drawn for prefill_progress.
+        // TeamLive omits the bottom 2px aggregate progress bar (per-member rows show prefill %).
         let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
         let has_progress = wide.all_commands().any(|c| matches!(
             c,
             DrawCommand::FillRect { rect, color, .. }
                 if *color == pal.progress.to_css() && (rect.h - 2.0).abs() < 0.01 && rect.w > 0.0
         ));
-        assert!(has_progress, "team prefill must draw a 2px progress line");
+        assert!(!has_progress, "team pulse must not draw a bottom 2px progress line");
 
-        // Medium width drops the sparkline first while keeping prefill and decode.
+        // Medium width (<520px) uses compact pp/tg labels and drops the sparkline first.
         let medium = draw_at_width(&pulse, 420.0);
         let medium_words = texts(&medium);
         assert_eq!(paths(&medium), 0, "medium drops sparkline first");
-        for token in ["3 of 9 running", "prefill", "5.6k", "decode", "212.4", "tok/s", "51m 52s"] {
+        for token in ["3 of 9 running", "pp", "5.6k tok/s", "tg", "212.4", "tok/s", "51m 52s"] {
             assert!(medium_words.iter().any(|t| t == token), "medium missing {token}: {medium_words:?}");
         }
 
@@ -1084,8 +1158,8 @@ mod tests {
         let narrow = draw_at_width(&pulse, 340.0);
         let narrow_words = texts(&narrow);
         assert_eq!(paths(&narrow), 0);
-        assert!(!narrow_words.iter().any(|t| t == "prefill"), "narrow drops prefill: {narrow_words:?}");
-        for token in ["3 of 9 running", "decode", "212.4", "tok/s", "51m 52s"] {
+        assert!(!narrow_words.iter().any(|t| t == "pp" || t == "prefill"), "narrow drops prefill: {narrow_words:?}");
+        for token in ["3 of 9 running", "tg", "212.4", "tok/s", "51m 52s"] {
             assert!(narrow_words.iter().any(|t| t == token), "narrow missing {token}: {narrow_words:?}");
         }
 
@@ -1171,3 +1245,7 @@ fn backend_wait_maps_the_image_wire_stages() {
         assert_eq!(backend_wait(stage, pos, Some(steps)), (label, target.to_owned()));
     }
 }
+
+#[cfg(test)]
+#[path = "pulse_rate_tests.rs"]
+mod rate_tests;

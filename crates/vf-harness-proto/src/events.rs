@@ -209,6 +209,12 @@ pub enum ServerEvent {
         percent: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generated_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<f64>,
     },
     ToolCallUpdated {
         session_uid: String,
@@ -784,6 +790,9 @@ mod tests {
                 total,
                 percent,
                 detail: detail.map(ToOwned::to_owned),
+                cached_tokens: None,
+                generated_tokens: None,
+                elapsed_ms: None,
             }
         };
         let head = json!({"type": "run_progress", "session_uid": "s1", "branch_id": "main", "run_id": 7, "epoch": 2});

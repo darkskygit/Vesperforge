@@ -335,7 +335,39 @@ fn contract(format: &Value) -> Result<OutputContract> {
     }
 }
 
-type Credited = (SemanticEvent, OwnedSemaphorePermit);
+const DECODE_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+enum StreamEvent {
+    Semantic(SemanticEvent),
+    PrefillProgress { completed: u64, total: u64, cached_tokens: u64, elapsed_ms: f64 },
+    DecodeProgress { generated_tokens: u64, elapsed_ms: f64 },
+}
+
+type Credited = (StreamEvent, OwnedSemaphorePermit);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DecodeProgressThrottle {
+    first_token_at: Option<Instant>,
+    last_emitted_at: Option<Instant>,
+    last_generated: u64,
+}
+
+impl DecodeProgressThrottle {
+    fn note_started(&mut self, at: Instant) {
+        self.first_token_at.get_or_insert(at);
+    }
+
+    fn poll(&mut self, generated: u64, now: Instant) -> Option<(u64, f64)> {
+        let first = *self.first_token_at.get_or_insert(now);
+        let anchor = self.last_emitted_at.unwrap_or(first);
+        if generated <= self.last_generated || now.saturating_duration_since(anchor) < DECODE_PROGRESS_INTERVAL {
+            return None;
+        }
+        self.last_emitted_at = Some(now);
+        self.last_generated = generated;
+        Some((generated, now.saturating_duration_since(first).as_secs_f64() * 1000.0))
+    }
+}
 
 struct Terminal {
     event: SemanticEvent,
@@ -378,7 +410,7 @@ struct Link {
     terminal: Option<oneshot::Sender<Terminal>>,
     bytes: Arc<Semaphore>,
     max_bytes: usize,
-    pending: VecDeque<(SemanticEvent, u32)>,
+    pending: VecDeque<(StreamEvent, u32)>,
     pending_terminal: Option<SemanticEvent>,
     output_bytes: usize,
     output_cap: usize,
@@ -435,7 +467,11 @@ impl Link {
     /// Queue one batch of events. Fails when the batch exceeds the credit or the response
     /// exceeds its output cap.
     fn push(&mut self, events: Vec<SemanticEvent>) -> Result<()> {
-        let sizes: Vec<_> = events.iter().map(event_bytes).collect();
+        self.push_stream(events.into_iter().map(StreamEvent::Semantic).collect())
+    }
+
+    fn push_stream(&mut self, events: Vec<StreamEvent>) -> Result<()> {
+        let sizes: Vec<_> = events.iter().map(stream_event_bytes).collect();
         if events.len() > self.events.max_capacity()
             || sizes
                 .iter()
@@ -450,12 +486,17 @@ impl Link {
         let batch_bytes = events
             .iter()
             .map(|event| match event {
-                SemanticEvent::OutputTextDelta { text, .. }
-                | SemanticEvent::ReasoningDelta { text, .. } => text.len(),
-                SemanticEvent::ToolCallArgsDelta { delta, .. } => delta.len(),
-                SemanticEvent::ToolCallAdded { .. } | SemanticEvent::ToolCallDone { .. } => {
-                    event_bytes(event)
+                StreamEvent::Semantic(
+                    SemanticEvent::OutputTextDelta { text, .. }
+                    | SemanticEvent::ReasoningDelta { text, .. },
+                ) => text.len(),
+                StreamEvent::Semantic(SemanticEvent::ToolCallArgsDelta { delta, .. }) => {
+                    delta.len()
                 }
+                StreamEvent::Semantic(
+                    event @ (SemanticEvent::ToolCallAdded { .. }
+                    | SemanticEvent::ToolCallDone { .. }),
+                ) => event_bytes(event),
                 _ => 0,
             })
             .sum::<usize>();
@@ -510,6 +551,7 @@ struct Host {
     first_token_at: Option<Instant>,
     /// When the lane produced its terminal event.
     finished_at: Option<Instant>,
+    decode_progress: DecodeProgressThrottle,
 }
 
 impl Host {
@@ -1231,6 +1273,7 @@ impl TextBatch {
                         prefill_at: host.prefill_at,
                         first_token_at: None,
                         finished_at: None,
+                        decode_progress: DecodeProgressThrottle::default(),
                     },
                 );
             }
@@ -1400,6 +1443,7 @@ impl TextBatch {
                     prefill_at: None,
                     first_token_at: None,
                     finished_at: None,
+                    decode_progress: DecodeProgressThrottle::default(),
                 };
                 self.hosts.insert(id, host);
                 None
@@ -1508,9 +1552,15 @@ impl TextBatch {
             match event {
                 text_engine::Event::Prefilled { lane, completed, total } => {
                     let Some(host) = self.hosts.get_mut(&lane).filter(|host| !host.closed) else { continue };
-                    host.prefill_at.get_or_insert(tick_at);
+                    let prefill_at = *host.prefill_at.get_or_insert(tick_at);
                     if host.link.progress {
-                        let pushed = host.link.push(vec![SemanticEvent::PrefillProgress { completed, total }]);
+                        let elapsed_ms = Instant::now().saturating_duration_since(prefill_at).as_secs_f64() * 1000.0;
+                        let pushed = host.link.push_stream(vec![StreamEvent::PrefillProgress {
+                            completed,
+                            total,
+                            cached_tokens: host.opened.cached_tokens as u64,
+                            elapsed_ms,
+                        }]);
                         if let Err(fault) = pushed {
                             host.run.interrupt();
                             self.end_fault(lane, fault, &mut on_event);
@@ -1520,7 +1570,9 @@ impl TextBatch {
                 text_engine::Event::Started { lane, token } => {
                     let Some(host) = self.hosts.get_mut(&lane) else { continue };
                     host.prefill_at.get_or_insert(tick_at);
-                    host.first_token_at = Some(Instant::now());
+                    let now = Instant::now();
+                    host.first_token_at = Some(now);
+                    host.decode_progress.note_started(now);
                     host.generated += 1;
                     let step = host.run.start(host.opened, token);
                     self.apply(lane, step, &mut on_event);
@@ -1531,6 +1583,19 @@ impl TextBatch {
                         host.generated += 1;
                         let step = host.run.accept(token);
                         self.apply(lane, step, &mut on_event);
+                    }
+                    if let Some(host) = self.hosts.get_mut(&lane).filter(|host| !host.closed && host.link.progress)
+                        && let Some((generated_tokens, elapsed_ms)) =
+                            host.decode_progress.poll(host.generated, Instant::now())
+                    {
+                        let pushed = host.link.push_stream(vec![StreamEvent::DecodeProgress {
+                            generated_tokens,
+                            elapsed_ms,
+                        }]);
+                        if let Err(fault) = pushed {
+                            host.run.interrupt();
+                            self.end_fault(lane, fault, &mut on_event);
+                        }
                     }
                 }
                 text_engine::Event::SnapshotMiss { lane } => {
@@ -1968,6 +2033,15 @@ fn unavailable() -> Fault {
         "device_unavailable",
         "The checkpoint could not be initialized or evaluated",
     )
+}
+
+fn stream_event_bytes(event: &StreamEvent) -> usize {
+    match event {
+        StreamEvent::Semantic(ev) => event_bytes(ev),
+        StreamEvent::PrefillProgress { .. } | StreamEvent::DecodeProgress { .. } => {
+            std::mem::size_of::<StreamEvent>()
+        }
+    }
 }
 
 fn event_bytes(event: &SemanticEvent) -> usize {
@@ -2554,7 +2628,7 @@ impl Execution {
             }
             while let Some((event, credit)) = events.recv().await {
                 if !cancel.0.is_cancelled() {
-                    for wire in output.apply(event) {
+                    for wire in output.apply_stream(event) {
                         yield Frame { wire, ephemeral: None, stop_reason: None };
                     }
                 }
@@ -2672,7 +2746,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
     let (send, events_rx) = mpsc::channel(events.len().max(1));
     for event in events {
         let credit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        send.try_send((event, credit)).unwrap();
+        send.try_send((StreamEvent::Semantic(event), credit)).unwrap();
     }
     drop(send);
     let stored = matches!(terminal, SemanticEvent::Completed { .. });
@@ -2759,6 +2833,21 @@ impl Projection {
 
     fn item_id(&self, index: u32) -> String {
         format!("{}_{}", self.id, index)
+    }
+
+    fn apply_stream(&mut self, event: StreamEvent) -> Vec<Value> {
+        match event {
+            StreamEvent::Semantic(ev) => self.apply(ev),
+            StreamEvent::PrefillProgress { completed, total, cached_tokens, elapsed_ms } => vec![json!({
+                "type": PROGRESS_EVENT, "stage": "prefilling", "completed": completed, "total": total,
+                "cached_tokens": cached_tokens.max(self.cached_tokens), "elapsed_ms": elapsed_ms,
+                "vf_precision": self.response["vf_precision"].clone(),
+            })],
+            StreamEvent::DecodeProgress { generated_tokens, elapsed_ms } => vec![json!({
+                "type": PROGRESS_EVENT, "stage": "decoding", "generated_tokens": generated_tokens,
+                "elapsed_ms": elapsed_ms, "vf_precision": self.response["vf_precision"].clone(),
+            })],
+        }
     }
 
     fn apply(&mut self, event: SemanticEvent) -> Vec<Value> {
@@ -3916,7 +4005,7 @@ mod tests {
 
     fn vision_test_lane(
         token: u32, media: bool, base: u64, per_token: u64, reserved: u64, max_tokens: u64,
-    ) -> (TextLane, mpsc::Receiver<(SemanticEvent, OwnedSemaphorePermit)>, oneshot::Receiver<Terminal>) {
+    ) -> (TextLane, mpsc::Receiver<Credited>, oneshot::Receiver<Terminal>) {
         let (events, events_rx) = mpsc::channel(8);
         let (terminal, terminal_rx) = oneshot::channel();
         let vision_bytes = if media { TEST_VISION_BYTES } else { 0 };
@@ -4285,10 +4374,10 @@ mod tests {
         let prefill_credit = bytes.clone().try_acquire_many_owned(1).unwrap();
         events_tx
             .try_send((
-                SemanticEvent::OutputTextDelta {
+                StreamEvent::Semantic(SemanticEvent::OutputTextDelta {
                     item_index: 0,
                     text: "0".into(),
-                },
+                }),
                 prefill_credit,
             ))
             .unwrap();
@@ -5073,10 +5162,10 @@ mod tests {
             .link
             .events
             .try_send((
-                SemanticEvent::OutputTextDelta {
+                StreamEvent::Semantic(SemanticEvent::OutputTextDelta {
                     item_index: 0,
                     text: String::new(),
-                },
+                }),
                 lane_b
                     .link
                     .bytes
@@ -10279,3 +10368,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "text_api_progress_tests.rs"]
+mod progress_tests;

@@ -335,4 +335,12 @@ pub struct TeamMemberActivityUpdate {
     pub speed: Option<crate::session::SpeedTotals>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<TeamLiveTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_speed: Option<crate::session::SpeedTotals>,
 }

@@ -7337,6 +7337,9 @@ fn a_tool_step_restarts_the_live_rates_of_the_run() {
         total: completed.map(|_| 8_000),
         percent: None,
         detail: None,
+        cached_tokens: None,
+        generated_tokens: None,
+        elapsed_ms: None,
     };
     let delta = || ServerEvent::TokenDelta {
         session_uid: "s2".to_owned(),
@@ -12512,18 +12515,21 @@ fn team_render_frame_samples_telemetry_and_schedules_250ms_timer_until_idle() {
         ]
     })).unwrap());
 
-    // Single decoding pulse; subsequent frames advance only via set_now_ms + render_frame.
-    app.ingest_team_event(serde_json::from_value(json!({
-        "seq": 0,
-        "kind": "member_pulse",
-        "subject": {
-            "session_uid": "s-lead",
-            "member": "s-lead",
-            "activity": {"kind": "writing", "summary": "", "started_ms": 1_000},
-            "diff_stats": {"files": 0, "added": 0, "removed": 0},
-            "telemetry": {"stage": "decoding", "tg_tok_s": 54.0}
-        }
-    })).unwrap());
+    // Fresh decoding pulses sample every 250ms; frames without a new pulse do not repeat frozen values.
+    let send_decode = |app: &mut VfWebApp, rate: f32| {
+        app.ingest_team_event(serde_json::from_value(json!({
+            "seq": 0,
+            "kind": "member_pulse",
+            "subject": {
+                "session_uid": "s-lead",
+                "member": "s-lead",
+                "activity": {"kind": "writing", "summary": "", "started_ms": 1_000},
+                "diff_stats": {"files": 0, "added": 0, "removed": 0},
+                "telemetry": {"stage": "decoding", "tg_tok_s": rate}
+            }
+        })).unwrap());
+    };
+    send_decode(&mut app, 54.0);
 
     let _ = app.render_frame(1440.0, 900.0, 1.0);
     let t1 = app.compute_next_timer_ms().expect("active decoding must schedule 250ms sample timer");
@@ -12531,15 +12537,18 @@ fn team_render_frame_samples_telemetry_and_schedules_250ms_timer_until_idle() {
     assert_eq!(app.team.as_ref().unwrap().member_sparkline("s-lead").len(), 1);
     assert_eq!(app.team.as_ref().unwrap().live_telemetry_summary().decode_sparkline.len(), 1);
 
+    // Without a new pulse, advancing time must not append a duplicate flatline sample.
     app.set_now_ms(1_250);
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.team.as_ref().unwrap().member_sparkline("s-lead").len(), 1);
+    assert_eq!(app.team.as_ref().unwrap().live_telemetry_summary().decode_sparkline.len(), 1);
+
+    // A fresh pulse at 1_500ms appends the next sample.
+    send_decode(&mut app, 62.0);
+    app.set_now_ms(1_500);
     let _ = app.render_frame(1440.0, 900.0, 1.0);
     assert_eq!(app.team.as_ref().unwrap().member_sparkline("s-lead").len(), 2);
     assert_eq!(app.team.as_ref().unwrap().live_telemetry_summary().decode_sparkline.len(), 2);
-
-    app.set_now_ms(1_500);
-    let _ = app.render_frame(1440.0, 900.0, 1.0);
-    assert_eq!(app.team.as_ref().unwrap().member_sparkline("s-lead").len(), 3);
-    assert_eq!(app.team.as_ref().unwrap().live_telemetry_summary().decode_sparkline.len(), 3);
 
     // Once the team becomes idle, compute_next_timer_ms must return None.
     app.set_now_ms(1_750);

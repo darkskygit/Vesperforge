@@ -138,7 +138,7 @@ pub fn build_pulse_state(
                 let progress = prog.completed.zip(prog.total).filter(|&(_, total)| total > 0);
                 return PulseState::Prefilling {
                     progress,
-                    tok_s: progress.and(telemetry.prefill_tok_s),
+                    tok_s: progress.and(telemetry.prefill_tok_s_at(now_ms)),
                     sparkline: telemetry.prefill_sparkline.clone(),
                     cached_percent: telemetry.cached_percent,
                     elapsed_s,
@@ -146,7 +146,7 @@ pub fn build_pulse_state(
             }
             vf_harness_proto::events::RunProgressStage::Decoding => {
                 return PulseState::Decoding {
-                    tok_s: telemetry.tok_per_sec(),
+                    tok_s: telemetry.tok_per_sec_at(now_ms),
                     sparkline: telemetry.sparkline.clone(),
                     cached_percent: telemetry.cached_percent,
                     prefill_tok_s: telemetry.prefill_tok_s,
@@ -196,7 +196,7 @@ pub fn build_pulse_state(
         || !run.streaming_tools.is_empty()
     {
         return PulseState::Decoding {
-            tok_s: telemetry.tok_per_sec(),
+            tok_s: telemetry.tok_per_sec_at(now_ms),
             sparkline: telemetry.sparkline.clone(),
             cached_percent: telemetry.cached_percent,
             prefill_tok_s: telemetry.prefill_tok_s,

@@ -1082,6 +1082,7 @@ mod tests {
                 lead.apply_server_event(ServerEventEnvelope { seq: i as u64 + 1, event: ServerEvent::RunProgress {
                     session_uid: "s-lead".to_owned(), branch_id: "main".to_owned(), run_id: 1, epoch: 1,
                     stage, completed: None, total: None, percent: None, detail: None,
+                    cached_tokens: None, generated_tokens: None, elapsed_ms: None,
                 } });
             }
             let live = team_live_stage(&team, &lead, wall_ms).expect("live stage while running");

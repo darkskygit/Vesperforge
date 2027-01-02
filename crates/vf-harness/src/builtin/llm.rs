@@ -799,6 +799,11 @@ fn parse_progress(data: &Value) -> Option<Progress> {
             .as_str()
             .filter(|detail| !detail.is_empty())
             .map(|detail| detail.chars().take(MAX_DETAIL_CHARS).collect()),
+        cached_tokens: count("cached_tokens"),
+        generated_tokens: count("generated_tokens"),
+        elapsed_ms: data["elapsed_ms"]
+            .as_f64()
+            .filter(|ms| ms.is_finite() && *ms >= 0.0),
     })
 }
 
@@ -2636,6 +2641,9 @@ mod tests {
             total,
             percent,
             detail: detail.map(ToOwned::to_owned),
+            cached_tokens: None,
+            generated_tokens: None,
+            elapsed_ms: None,
         };
         let typed = |extra: Value| {
             let mut data = json!({ "type": PROGRESS_EVENT });

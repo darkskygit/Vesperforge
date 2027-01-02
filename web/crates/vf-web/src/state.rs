@@ -2707,6 +2707,7 @@ impl ClientState {
                 total,
                 percent,
                 detail,
+                ..
             } => {
                 if !self.matches_session(&session_uid) || self.terminal_runs.contains(&run_id) {
                     return;

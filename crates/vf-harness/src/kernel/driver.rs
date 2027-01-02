@@ -137,44 +137,64 @@ pub(super) enum IdleFinish {
 /// The shortest decode window a step's output rate is measured over, in seconds.
 const MIN_RATE_WINDOW_S: f64 = 0.05;
 
-/// In-memory 1-second monotonic sliding window for live team telemetry rates.
+const LIVE_RATE_WINDOW: Duration = Duration::from_secs(2);
+const LIVE_RATE_STALE: Duration = Duration::from_millis(1500);
+const PREFILL_FALLBACK_MIN_DELTA: u64 = 64;
+
+/// In-memory 2-second monotonic sliding window for live team telemetry rates.
 #[derive(Default)]
 struct LiveRateWindow {
     decode_samples: std::collections::VecDeque<(tokio::time::Instant, u64)>,
+    engine_decode_samples: std::collections::VecDeque<(tokio::time::Instant, f64, u64)>,
     prefill_samples: std::collections::VecDeque<(tokio::time::Instant, u64)>,
+    prefill_base: Option<u64>,
+    last_prefill_at: Option<tokio::time::Instant>,
     last_pp_tok_s: Option<f32>,
 }
 
 impl LiveRateWindow {
-    fn record_prefill(&mut self, completed: u64, now: tokio::time::Instant) -> Option<f32> {
-        if self
-            .prefill_samples
-            .back()
-            .is_some_and(|&(_, prev)| completed < prev)
-        {
-            self.prefill_samples.clear();
-            self.last_pp_tok_s = None;
-        }
-        if self
-            .prefill_samples
-            .back()
-            .is_some_and(|&(_, prev)| prev == completed)
-        {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn record_prefill(
+        &mut self,
+        completed: u64,
+        cached_tokens: Option<u64>,
+        elapsed_ms: Option<f64>,
+        now: tokio::time::Instant,
+    ) -> Option<f32> {
+        if let (Some(cached), Some(ms)) = (cached_tokens, elapsed_ms) {
+            let uncached = completed.saturating_sub(cached);
+            self.last_prefill_at = Some(now);
+            self.last_pp_tok_s = (uncached > 0 && ms.is_finite() && ms > 0.0)
+                .then(|| uncached as f32 / (ms as f32 / 1000.0));
             return self.last_pp_tok_s;
         }
+        if self.prefill_samples.back().is_some_and(|&(_, prev)| completed < prev) {
+            self.prefill_samples.clear();
+            self.prefill_base = None;
+            self.last_prefill_at = None;
+            self.last_pp_tok_s = None;
+        }
+        if self.prefill_samples.back().is_some_and(|&(_, prev)| prev == completed) {
+            return self.pp_tok_s(now);
+        }
+        let base = *self.prefill_base.get_or_insert(completed);
         self.prefill_samples.push_back((now, completed));
+        self.last_prefill_at = Some(now);
         while self.prefill_samples.len() > 2
-            && self
-                .prefill_samples
-                .front()
-                .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > Duration::from_secs(1))
+            && self.prefill_samples.front().is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > LIVE_RATE_WINDOW)
         {
             self.prefill_samples.pop_front();
         }
+        if completed.saturating_sub(base) < PREFILL_FALLBACK_MIN_DELTA {
+            self.last_pp_tok_s = None;
+            return None;
+        }
         if let (Some(&(oldest_t, oldest_c)), Some(&(newest_t, newest_c))) =
             (self.prefill_samples.front(), self.prefill_samples.back())
-            && self.prefill_samples.len() >= 2
-            && newest_t > oldest_t
+            && self.prefill_samples.len() >= 2 && newest_t > oldest_t
         {
             let dt = newest_t.saturating_duration_since(oldest_t).as_secs_f32();
             if dt > 0.0 {
@@ -184,23 +204,54 @@ impl LiveRateWindow {
         self.last_pp_tok_s
     }
 
+    fn pp_tok_s(&self, now: tokio::time::Instant) -> Option<f32> {
+        let last = self.last_prefill_at?;
+        (now.saturating_duration_since(last) <= LIVE_RATE_STALE).then_some(self.last_pp_tok_s).flatten()
+    }
+
+    fn record_decode_engine(&mut self, generated_tokens: u64, elapsed_ms: f64, now: tokio::time::Instant) -> Option<f32> {
+        if !elapsed_ms.is_finite() || elapsed_ms < 0.0 {
+            return self.tg_tok_s(now);
+        }
+        if self.engine_decode_samples.back().is_some_and(|&(_, pm, pg)| elapsed_ms < pm || generated_tokens < pg) {
+            self.engine_decode_samples.clear();
+        }
+        if self.engine_decode_samples.is_empty() && generated_tokens > 1 && elapsed_ms > 0.0 {
+            self.engine_decode_samples.push_back((now, 0.0, 1));
+        }
+        self.engine_decode_samples.push_back((now, elapsed_ms, generated_tokens));
+        let win_ms = LIVE_RATE_WINDOW.as_secs_f64() * 1000.0;
+        while self.engine_decode_samples.len() > 2
+            && self.engine_decode_samples.front().is_some_and(|&(_, ms, _)| elapsed_ms - ms > win_ms)
+        {
+            self.engine_decode_samples.pop_front();
+        }
+        self.tg_tok_s(now)
+    }
+
     fn record_decode(&mut self, now: tokio::time::Instant) -> Option<f32> {
         self.decode_samples.push_back((now, 1));
         while self.decode_samples.len() > 2
-            && self
-                .decode_samples
-                .front()
-                .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > Duration::from_secs(1))
+            && self.decode_samples.front().is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > LIVE_RATE_WINDOW)
         {
             self.decode_samples.pop_front();
         }
-        self.tg_tok_s()
+        self.tg_tok_s(now)
     }
 
-    fn tg_tok_s(&self) -> Option<f32> {
-        let (&(oldest_t, first), &(newest_t, _)) =
-            (self.decode_samples.front()?, self.decode_samples.back()?);
-        if self.decode_samples.len() < 2 || newest_t <= oldest_t {
+    fn tg_tok_s(&self, now: tokio::time::Instant) -> Option<f32> {
+        if let (Some(&(_, old_ms, old_gen)), Some(&(new_t, new_ms, new_gen))) =
+            (self.engine_decode_samples.front(), self.engine_decode_samples.back())
+        {
+            if now.saturating_duration_since(new_t) > LIVE_RATE_STALE {
+                return None;
+            }
+            let (dt_s, d_tok) = ((new_ms - old_ms) / 1000.0, new_gen.saturating_sub(old_gen));
+            return (self.engine_decode_samples.len() >= 2 && dt_s > 0.0 && d_tok > 0)
+                .then(|| d_tok as f32 / dt_s as f32);
+        }
+        let (&(oldest_t, first), &(newest_t, _)) = (self.decode_samples.front()?, self.decode_samples.back()?);
+        if now.saturating_duration_since(newest_t) > LIVE_RATE_STALE || self.decode_samples.len() < 2 || newest_t <= oldest_t {
             return None;
         }
         let sum: u64 = self.decode_samples.iter().map(|&(_, n)| n).sum();
@@ -1231,7 +1282,14 @@ async fn step_loop(
                     step_timing,
                 ).await?;
                 if let Some((team, name)) = team_ctx.as_ref() {
-                    kernel.member_refresh_speed(*team, &addr.session, name, start.run_id, start.session_id);
+                    kernel.member_refresh_metrics(
+                        *team,
+                        &addr.session,
+                        name,
+                        start.run_id,
+                        start.session_id,
+                        addr,
+                    );
                 }
                 if let Some(hold) = hold {
                     estimate = hold.settle(budget::spent_tokens(&turn.usage));
@@ -1355,21 +1413,22 @@ async fn step_loop(
                         .first_key_value()
                         .is_some_and(|(key, _)| *key == index);
                     activity.remove(&index);
-                    if let Some((team, name)) = team_ctx.as_ref()
-                        && displayed
-                    {
-                        let next = activity
-                            .first_key_value()
-                            .map(|(_, summary)| (TeamActivityKind::Tool, summary.as_str()));
-                        kernel.member_activity_cached(
-                            *team,
-                            &addr.session,
-                            name,
-                            start.run_id,
-                            next,
-                            None,
-                            true,
-                        );
+                    if let Some((team, name)) = team_ctx.as_ref() {
+                        if displayed {
+                            let next = activity
+                                .first_key_value()
+                                .map(|(_, summary)| (TeamActivityKind::Tool, summary.as_str()));
+                            kernel.member_activity_cached(
+                                *team,
+                                &addr.session,
+                                name,
+                                start.run_id,
+                                next,
+                                None,
+                                true,
+                            );
+                        }
+                        kernel.member_refresh_context(*team, &addr.session, name, start.run_id, addr);
                     }
                 }
                 // The batch has ended, so its writer lease goes before any hook, model step or
@@ -3131,6 +3190,9 @@ pub(super) fn progress_event(addr: &SessionAddr, run_id: i64, epoch: i64, progre
         total: progress.total,
         percent: progress.percent,
         detail: progress.detail,
+        cached_tokens: progress.cached_tokens,
+        generated_tokens: progress.generated_tokens,
+        elapsed_ms: progress.elapsed_ms,
     }
 }
 
@@ -3223,8 +3285,14 @@ impl SessionKernel {
                         ..TeamLiveTelemetry::default()
                     }),
                     RunProgressStage::Prefilling => {
+                        let now = tokio::time::Instant::now();
                         let pp_tok_s = progress.completed.and_then(|c| {
-                            d.timing.live_rate.record_prefill(c, tokio::time::Instant::now())
+                            d.timing.live_rate.record_prefill(
+                                c,
+                                progress.cached_tokens,
+                                progress.elapsed_ms,
+                                now,
+                            )
                         });
                         Some(TeamLiveTelemetry {
                             stage: Some(TeamLiveStage::Prefilling),
@@ -3234,14 +3302,27 @@ impl SessionKernel {
                             tg_tok_s: None,
                         })
                     }
-                    RunProgressStage::Decoding => Some(TeamLiveTelemetry {
-                        stage: Some(TeamLiveStage::Decoding),
-                        pp_completed: None,
-                        pp_total: None,
-                        pp_tok_s: d.timing.live_rate.last_pp_tok_s,
-                        tg_tok_s: d.timing.live_rate.tg_tok_s(),
-                    }),
-                    RunProgressStage::RunningTool | RunProgressStage::WaitingJob { .. } => None,
+                    RunProgressStage::Decoding => {
+                        let now = tokio::time::Instant::now();
+                        let tg_tok_s = match (progress.generated_tokens, progress.elapsed_ms) {
+                            (Some(generated), Some(elapsed_ms)) => d
+                                .timing
+                                .live_rate
+                                .record_decode_engine(generated, elapsed_ms, now),
+                            _ => d.timing.live_rate.tg_tok_s(now),
+                        };
+                        Some(TeamLiveTelemetry {
+                            stage: Some(TeamLiveStage::Decoding),
+                            pp_completed: None,
+                            pp_total: None,
+                            pp_tok_s: d.timing.live_rate.last_pp_tok_s,
+                            tg_tok_s,
+                        })
+                    }
+                    RunProgressStage::RunningTool | RunProgressStage::WaitingJob { .. } => {
+                        d.timing.live_rate.clear();
+                        None
+                    }
                 };
                 drop(d);
                 self.send_progress(addr, start, Some(step_base_seq), progress);
@@ -5061,3 +5142,7 @@ mod tests {
 #[cfg(test)]
 #[path = "driver/draft_tests.rs"]
 mod draft_tests;
+
+#[cfg(test)]
+#[path = "driver/rate_tests.rs"]
+mod rate_tests;

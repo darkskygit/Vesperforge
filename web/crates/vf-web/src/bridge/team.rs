@@ -170,7 +170,7 @@ pub(crate) fn build_agent(
     } else {
         brief.to_owned()
     };
-    let used = m.context_used.unwrap_or(0);
+    let used = team.effective_member_context_used(m).unwrap_or(0);
     let window = m.context_window.unwrap_or(0);
     let effective = m
         .context_effective

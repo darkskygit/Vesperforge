@@ -2793,10 +2793,29 @@ impl VfWebApp {
                 run_id,
                 stage: vf_harness_proto::events::RunProgressStage::Prefilling,
                 completed: Some(completed),
+                cached_tokens,
+                elapsed_ms,
                 ..
             } if self.is_active_branch(session_uid, branch_id) => {
                 self.telemetry.ensure_run((session_uid, branch_id, *run_id), self.now_ms);
-                self.telemetry.record_prefill(*completed, self.now_ms);
+                self.telemetry.record_prefill_progress(
+                    *completed,
+                    *cached_tokens,
+                    *elapsed_ms,
+                    self.now_ms,
+                );
+            }
+            vf_harness_proto::events::ServerEvent::RunProgress {
+                session_uid,
+                branch_id,
+                run_id,
+                stage: vf_harness_proto::events::RunProgressStage::Decoding,
+                generated_tokens: Some(generated),
+                elapsed_ms: Some(elapsed_ms),
+                ..
+            } if self.is_active_branch(session_uid, branch_id) => {
+                self.telemetry.ensure_run((session_uid, branch_id, *run_id), self.now_ms);
+                self.telemetry.record_decode_progress(*generated, *elapsed_ms, self.now_ms);
             }
             // A tool step, or a prefill without chunk counts, starts the next model call of the
             // run: its rates start over.

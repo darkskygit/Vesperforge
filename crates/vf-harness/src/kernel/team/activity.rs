@@ -56,6 +56,10 @@ impl Pulses {
                     diff_stats: TeamDiffStats::default(),
                     speed: None,
                     telemetry: None,
+                    context_used: None,
+                    cache_read_tokens: None,
+                    prompt_tokens: None,
+                    last_turn_speed: None,
                 },
             });
         if pulse.run > run {
@@ -170,21 +174,67 @@ impl SessionKernel {
         }
     }
 
-    pub(in crate::kernel) fn member_refresh_speed(
+    pub(in crate::kernel) fn member_refresh_metrics(
         &self,
         team: i64,
         uid: &str,
         name: &str,
         run_id: i64,
         session_id: i64,
+        addr: &SessionAddr,
     ) {
-        let Ok(speed) = self.with_db(|conn| tree::session_speed(conn, session_id)) else {
+        let Ok((speed, context_used, last_gen)) = self.with_db(|conn| {
+            use rusqlite::OptionalExtension as _;
+            let speed = tree::session_speed(conn, session_id)?;
+            let tail: Option<i64> = conn
+                .query_row("SELECT tail_node_id FROM run WHERE id = ?1", [run_id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            let (context_used, _) = crate::kernel::path_input(conn, addr, tail)?;
+            let nodes = tree::path(conn, &addr.session, tail)?;
+            let last_gen = super::feed::member_last_turn_gen(conn, &nodes)?;
+            Ok((speed, context_used, last_gen))
+        }) else {
+            return;
+        };
+        if let Some(update) = self.inner.team_pulses.mutate(team, uid, name, run_id, |u| {
+            u.speed = speed;
+            u.context_used = context_used;
+            u.cache_read_tokens = last_gen.cache_read_tokens;
+            u.prompt_tokens = last_gen.prompt_tokens;
+            u.last_turn_speed = last_gen.last_turn_speed;
+        }) {
+            self.inner.bus.teams.send(&team, || TeamSignal::Pulse(update));
+        }
+    }
+
+    pub(in crate::kernel) fn member_refresh_context(
+        &self,
+        team: i64,
+        uid: &str,
+        name: &str,
+        run_id: i64,
+        addr: &SessionAddr,
+    ) {
+        let Ok(context_used) = self.with_db(|conn| {
+            use rusqlite::OptionalExtension as _;
+            let tail: Option<i64> = conn
+                .query_row("SELECT tail_node_id FROM run WHERE id = ?1", [run_id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            let (used, _) = crate::kernel::path_input(conn, addr, tail)?;
+            Ok(used)
+        }) else {
             return;
         };
         if let Some(update) = self
             .inner
             .team_pulses
-            .mutate(team, uid, name, run_id, |u| u.speed = speed)
+            .mutate(team, uid, name, run_id, |u| u.context_used = context_used)
         {
             self.inner.bus.teams.send(&team, || TeamSignal::Pulse(update));
         }

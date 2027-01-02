@@ -326,6 +326,9 @@ pub struct Progress {
     pub total: Option<u64>,
     pub percent: Option<f32>,
     pub detail: Option<String>,
+    pub cached_tokens: Option<u64>,
+    pub generated_tokens: Option<u64>,
+    pub elapsed_ms: Option<f64>,
 }
 
 impl Progress {
@@ -337,6 +340,9 @@ impl Progress {
             total: None,
             percent: None,
             detail: None,
+            cached_tokens: None,
+            generated_tokens: None,
+            elapsed_ms: None,
         }
     }
 }

@@ -381,7 +381,7 @@ pub(crate) fn build_member_context_popover(
         .iter()
         .find(|m| m.session == session_uid)?;
     let window = member.context_window.filter(|&w| w > 0);
-    let used = member.context_used;
+    let used = team.effective_member_context_used(member);
     let fraction = window.map_or(0.0, |w| (used.unwrap_or(0) as f32 / w as f32).clamp(0.0, 1.0));
     let running = crate::bridge::team::member_has_live_run(member);
     let preset = member.context_ratio.unwrap_or(60);
